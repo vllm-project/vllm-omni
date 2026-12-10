@@ -16,12 +16,13 @@ import torch
 from vllm.sampling_params import SamplingParams
 
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
-from vllm_omni.engine.duplex.contracts import DuplexFence, DuplexOutputAction
+from vllm_omni.engine.duplex.contracts import DuplexFence, DuplexOutputAction, duplex_resource_request_id
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexPolicy
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
     MiniCPMO45Stage0DuplexRuntime,
     _MiniCPMO45Stage0SessionState,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import MiniCPMO45SchedulerWindowPolicy
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import default_prompt_wav
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import MiniCPMO45OmniForConditionalGeneration
 from vllm_omni.model_executor.models.sage_interaction.duplex.delegation import (
@@ -353,6 +354,69 @@ def test_decide_output_and_data_plane_delegate_round_trip() -> None:
     assert retired[SAGE_SUBMITTED_TOOL_RESULT_GENERATION_KEY] == 2
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("delegate_text", "model_listen"),
+    [("", True), ('{"query":" "}', True), ('{"query":"weather in Shanghai"}', False)],
+    ids=["empty-listen", "blank-query-listen", "standalone-call"],
+)
+async def test_committed_delegate_settles_its_own_model_turn(delegate_text: str, model_listen: bool) -> None:
+    from tests.engine.duplex.test_session_runner import (
+        append_audio,
+        close_harness,
+        commands,
+        find,
+        listen_output,
+        open_harness,
+    )
+    from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import _residual_unit_decided
+
+    plugin = SageInteractionDuplexPlugin(_encode_audio_noop)
+    tok = _FakeSageTokenizer()
+    plugin._tokenizers["/fake/sage"] = tok
+    h = await open_harness(plugin=plugin, stage_count=3)
+    try:
+        await h.run(append_audio(samples=16001))
+        commit = find(await h.run(commands.Commit()), "input_audio_buffer.committed").to_realtime()
+        assert commit["event"]["processing_required"] is True
+        output = listen_output(h.stage0_request_id())
+        tokens = [151748, *tok.encode(delegate_text), 151718]
+        output.outputs[0].token_ids = tokens
+        # On a resumable request the completion text can still include an earlier query.
+        output.outputs[0].text = '{"query":"previous unit"}'
+        output.outputs[0].stop_reason = 151718
+        output.multimodal_output = {"special_token_ids": {"delegate_token_id": 151748, "chunk_eos_token_id": 151718}}
+        turn = h.session.turn_id + 1
+        events = await h.deliver_and_settle(
+            output,
+            stage_id=0,
+            model_turn_id=turn,
+            segment_finished=True,
+            segment_token_ids=tokens[-1:],
+            segment_output_metadata={
+                "meta.duplex_input_item_id_utf8": torch.tensor(list(commit["item_id"].encode()), dtype=torch.uint8)
+            },
+        )
+        ack = find(events, "duplex.input.processed").to_realtime()["event"]
+        assert ack["model_listen"] is model_listen
+        if not model_listen:
+            assert ack["model_turn_id"] == turn
+            created = find(events, "response.created").to_realtime()["response"]
+            assert created["metadata"]["duplex_event"]["model_turn_id"] == turn
+            assert created["metadata"]["duplex_event"]["epoch"] == ack["epoch"]
+            done = find(events, "response.done").to_realtime()["response"]
+            assert done["id"] == created["id"]
+            assert done["output"][0]["type"] == "function_call"
+            assert json.loads(done["output"][0]["arguments"]) == {"query": "weather in Shanghai"}
+        else:
+            listen = find(events, "response.listen").to_realtime()
+            assert listen["response"]["metadata"]["model_listen"] is True
+            assert all(event.type != "response.created" for event in events)
+        assert _residual_unit_decided([commit, *(event.to_realtime() for event in events)], 0)
+    finally:
+        await close_harness(h)
+
+
 def test_stage0_prefill_wraps_audio_markers_and_prepends_tool_tokens() -> None:
     tok = _FakeSageTokenizer()
     embed = torch.nn.Embedding(151750, 8)
@@ -372,7 +436,7 @@ def test_stage0_prefill_wraps_audio_markers_and_prepends_tool_tokens() -> None:
         config=SimpleNamespace(),
     )
     runtime = MiniCPMO45Stage0DuplexRuntime(stage_model, device="cpu")
-    runtime._stage_audio_embeddings_batch = lambda reqs: [torch.ones(10, 8) for _ in reqs]
+    runtime._stage_audio_embeddings_batch = lambda reqs, *, streams=None: [torch.ones(10, 8) for _ in reqs]
 
     state = _MiniCPMO45Stage0SessionState(session_id="s1")
     runtime._prepare_session_context(
@@ -420,6 +484,63 @@ def test_stage0_prefill_wraps_audio_markers_and_prepends_tool_tokens() -> None:
     assert state.pending_speech_context is True
 
 
+@pytest.mark.parametrize("mode", ["basic", "off"])
+def test_sage_window_preserves_append_boundaries_without_cross_epoch_replay(mode: str) -> None:
+    fence = DuplexFence(session_id="sage", epoch=0)
+    request_id = duplex_resource_request_id(fence, "stage0")
+    runtime = {
+        "duplex_first_append_context_tokens": 50,
+        "duplex_scheduler_token_id": 151683,
+        "duplex_boundary_token_ids": MiniCPMO45DuplexPolicy.token_ids_from_tokenizer(_FakeSageTokenizer()),
+        "duplex_window_config": {
+            "sliding_window_mode": mode,
+            "basic_window_high_tokens": 75,
+            "basic_window_low_tokens": 65,
+        },
+    }
+
+    def append(request_id: str, fence: DuplexFence, seq: int):
+        prompt = build_sage_data_plane_prompt(
+            request_id=request_id,
+            fence=fence,
+            session_config={},
+            runtime_config=runtime,
+            seq=seq,
+            turn_seq=seq,
+            payload={"audio": _pcm_b64(16000), "format": "pcm_f32le", "sample_rate_hz": 16000},
+            final=False,
+        )
+        assert prompt["model_intermediate_buffer"]["duplex"]["session_window_replay"] is False
+        return SimpleNamespace(request_id=request_id, **prompt)
+
+    request = append(request_id, fence, 1)
+    request.num_prompt_tokens = len(request.prompt_token_ids)
+    update = append(request_id, fence, 2)
+    policy = MiniCPMO45SchedulerWindowPolicy()
+    assert policy.prepare_admission(request, max_prompt_len=100) is None
+    policy.observe_progress(request)
+    terminator = runtime["duplex_boundary_token_ids"]["listen_token_id"]
+    replacement = policy.prepare_append(
+        SimpleNamespace(), request, update, segment_output_ids=[], completed_terminator=terminator
+    )
+    duplex = update.model_intermediate_buffer["duplex"]
+    assert duplex["stage0_window"]["completed_terminator_token_id"] == terminator
+    assert "open_input_start" not in duplex
+    if mode == "basic":
+        assert replacement == 63
+        assert duplex["stage0_window"]["drop_units"] == 1
+    else:
+        assert replacement is None
+        assert not getattr(request, "_minicpmo45_window_units", None)
+
+    next_fence = DuplexFence(session_id=fence.session_id, epoch=1)
+    successor = append(duplex_resource_request_id(next_fence, "stage0"), next_fence, 1)
+    assert policy.superseded_by(successor, {request_id: request}) == []
+    assert policy.prepare_admission(successor, max_prompt_len=100) is None
+    assert "stage0_window" not in successor.model_intermediate_buffer["duplex"]
+    assert policy.carry is None
+
+
 def test_stage0_sampler_delegate_budget_and_interruption_isolation() -> None:
     model = object.__new__(MiniCPMO45OmniForConditionalGeneration)
     state_sage = _MiniCPMO45Stage0SessionState(
@@ -451,10 +572,14 @@ def test_stage0_sampler_delegate_budget_and_interruption_isolation() -> None:
         model._finalize_minicpmo45_native_duplex_sample(1, token_ids["listen_token_id"], token_ids)
         == token_ids["tts_bos_token_id"]
     )
+    model._record_minicpmo45_duplex_terminator(0, token_ids["listen_token_id"], token_ids)
+    assert state_sage.current_turn_ended
 
     # Recording <|delegate|> keeps turn ended and enters delegate unit mode.
     model._record_minicpmo45_duplex_terminator(0, token_ids["delegate_token_id"], token_ids)
     assert state_sage.in_delegate_unit is True
+    assert state_sage.current_turn_ended is True
+    model._record_minicpmo45_duplex_terminator(0, 200, token_ids)
     assert state_sage.current_turn_ended is True
 
     # At 25 tokens: delegate unit is NOT capped (budget 64), whereas speak unit on row 1 IS capped (budget 20).

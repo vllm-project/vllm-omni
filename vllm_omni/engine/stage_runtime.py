@@ -10,6 +10,7 @@ import contextlib
 import copy
 import os
 import threading
+import uuid as _uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
@@ -60,6 +61,7 @@ from vllm_omni.engine.stage_init_utils import (
     ReplicaInitPlan,
     StageMetadata,
     _inject_inferred_kv_tp_topology,
+    _resolve_omni_metadata_hook,
     acquire_device_locks,
     build_engine_args_dict,
     build_engine_args_dict_from_omni_stage_config,
@@ -76,6 +78,7 @@ from vllm_omni.engine.stage_init_utils import (
     parse_physical_device_ids,
     prepare_engine_environment,
     release_device_locks,
+    stage_pipeline_hook,
     stage_runtime_env,
 )
 from vllm_omni.engine.stage_pool import StagePool
@@ -93,6 +96,7 @@ class StageRuntimeInfo:
     final_output_type: FinalOutputModalityType | None
     stage_type: str
     model_stage: str | None = None
+    mrv2_unsupported_sampling_params: tuple[str, ...] = ()
 
 
 @dataclass
@@ -113,6 +117,7 @@ class OmniClientConfig(TypedDict, total=False):
     client_count: int
     client_index: int
     stage_addresses: dict[int | str, dict[int | str, dict[str, Any]]]
+    first_frame_codec_stages: dict[str, int]
     input_address: str
     output_address: str
     stats_update_address: str
@@ -234,10 +239,12 @@ class StageRuntime:
         if self._client_index != -1 and not 0 <= self._client_index < self._client_count:
             raise ValueError(f"client_index must be in [0, {self._client_count}), got {self._client_index}")
         self._external_stage_addresses = (client_config or {}).get("stage_addresses")
+        self._launched_first_frame_codecs = (client_config or {}).get("first_frame_codec_stages")
         self._api_process_rank = self._client_index
 
         # Populated by initialize()
         self.stage_pools: list[StagePool] = []
+        self.stage_metadata: list[StageMetadata] = []
         self._stage_init_executor: concurrent.futures.ThreadPoolExecutor | None = None
         self._spawn_device_lock = threading.Lock()
         # Serialize process spawning and process-global environment overlays.
@@ -422,11 +429,19 @@ class StageRuntime:
             self._reject_unguardable_executors(stage_plans)
             self._run_stage_admission(stage_plans)
 
+        # API frontends attach to these workers and may resolve model refs later.
+        first_frame_codec_stages = {
+            str(plan.stage_id): replica.stage_connector_spec["first_frame_codec_stage_id"]
+            for plan in stage_plans
+            for replica in plan.replicas
+            if "first_frame_codec_stage_id" in replica.stage_connector_spec
+        }
         client_configs: list[OmniClientConfig] = [
             OmniClientConfig(
                 client_count=num_api_servers,
                 client_index=client_index,
                 stage_addresses={},
+                first_frame_codec_stages=first_frame_codec_stages,
             )
             for client_index in range(num_api_servers)
         ]
@@ -733,7 +748,15 @@ class StageRuntime:
             self._stage_configs, local_replica_counts=self._get_local_replica_counts()
         )
         prepare_engine_environment()
-        omni_transfer_config = load_omni_transfer_config_for_model(self._model, self._config_path)
+        # DistStageRuntime sets one id before this call and the master echoes
+        # it to --headless. A local launch has neither and keeps one UUID for
+        # the stages this call creates.
+        deployment_scope = getattr(self, "_deployment_id", None) or None
+        omni_transfer_config = load_omni_transfer_config_for_model(
+            self._model,
+            self._config_path,
+            deployment_scope=deployment_scope,
+        )
         stage_plans = self._build_logical_stage_init_plans(
             omni_transfer_config,
             replicas_per_stage,
@@ -754,6 +777,7 @@ class StageRuntime:
     ) -> None:
         """Populate runtime fields after replica initialization succeeds."""
         self.stage_pools = self._assemble_stage_pools(stage_plans, initialized_clients)
+        self.stage_metadata = [plan.metadata for plan in stage_plans]
 
     def _before_initialize_stage_replicas(self, stage_plans: Sequence[LogicalStageInitPlan]) -> None:
         """Hook for runtimes that need infrastructure before replica init."""
@@ -785,10 +809,12 @@ class StageRuntime:
 
     def _validate_native_kv_topology(self, plans: list[LogicalStageInitPlan]) -> None:
         """Reject unsupported native AR->DiT graphs before launching any Worker."""
-        if not any(plan.replicas[0].metadata.stage_type == "diffusion" for plan in plans):
+        if not any(plan.metadata.stage_type == "diffusion" for plan in plans):
             return  # Native LLM prefill/decode is outside this path.
+        # Only stages with replicas on this server have a config to read here.
+        local_plans = [plan for plan in plans if plan.replicas]
         roles = {}
-        for plan in plans:
+        for plan in local_plans:
             replica = plan.replicas[0]
             if replica.stage_vllm_config is not None:
                 config = getattr(replica.stage_vllm_config, "kv_transfer_config", None)
@@ -808,6 +834,13 @@ class StageRuntime:
                 roles[plan.stage_id] = config.get("kv_role") if isinstance(config, Mapping) else config.kv_role
         if not roles:
             return
+        # The producer needs a known receiver for its KV, but if we are running a subset of the
+        # pipeline to run inference through /v1/run, downstream calls may go to any server.
+        if len(local_plans) < len(plans):
+            raise ValueError(
+                "Native AR-to-DiT KV transfer needs every stage in one deployment, "
+                "so it cannot run with --stage-id and no master"
+            )
         if (
             self._async_chunk
             or len(plans) != 2
@@ -922,6 +955,10 @@ class StageRuntime:
                 omni_transfer_config=omni_transfer_config,
                 stage_id=stage_id,
                 async_chunk=self._async_chunk,
+                stage_config=stage_cfg,
+                # A distributed head can register remote replicas even if it
+                # initially launches every stage locally.
+                local_stages=() if isinstance(self, DistStageRuntime) else self._stage_configs,
             )
             omni_kv_connector = resolve_omni_kv_config_for_stage(omni_transfer_config, stage_id)
             num_replicas = replicas_per_stage[stage_idx]
@@ -1018,9 +1055,21 @@ class StageRuntime:
                     stage_idx=stage_idx,
                     stage_id=stage_id,
                     replicas=replicas,
+                    metadata=base_metadata,
+                    stage_vllm_config=stage_vllm_config,
                 )
             )
 
+        for plan in stage_plans:
+            for replica in plan.replicas:
+                codec_id = replica.stage_connector_spec.get("first_frame_codec_stage_id")
+                if codec_id is not None:
+                    finalize = _resolve_omni_metadata_hook(
+                        stage_pipeline_hook(replica.stage_cfg, "first_frame_finalize_func")
+                    )
+                    assert finalize is not None, "first_frame_codec_stage_id requires first_frame_finalize_func"
+                    codec_replicas = stage_plans[codec_id].replicas
+                    finalize(replica, codec_replicas[0] if codec_replicas else None)
         return stage_plans
 
     def _get_launch_mode(self, stage_id: int) -> str:
@@ -1494,16 +1543,16 @@ class StageRuntime:
 
         for plan in stage_plans:
             replica_clients = initialized_clients_by_stage[plan.stage_idx]
-            if all(client is None for client in replica_clients):
+            # A stage without replicas has no clients and fails only if no replica came up
+            if replica_clients and all(client is None for client in replica_clients):
                 raise RuntimeError(f"Stage {plan.stage_idx} initialization completed with a missing client")
 
             stage_vllm_config = None
             output_processor = None
-            metadata = plan.replicas[0].metadata
             # Initialize watermarkers based on the output type as needed
-            watermarkers = StagePool.initialize_watermarkers(metadata.final_output_type, self._watermark_config)
-            if metadata.stage_type != "diffusion":
-                stage_vllm_config = plan.replicas[0].stage_vllm_config
+            watermarkers = StagePool.initialize_watermarkers(plan.metadata.final_output_type, self._watermark_config)
+            if plan.metadata.stage_type != "diffusion":
+                stage_vllm_config = plan.stage_vllm_config
                 if stage_vllm_config is None:
                     raise RuntimeError(f"Stage {plan.stage_id} is missing vllm_config")
                 output_processor = build_llm_stage_output_processor(
@@ -1519,6 +1568,17 @@ class StageRuntime:
                     output_processor=output_processor,
                     stage_vllm_config=stage_vllm_config,
                     watermarkers=watermarkers,
+                    # Attached API frontends can resolve a moving ref again. Use the
+                    # dependency confirmed by the process that spawned the workers.
+                    first_frame_codec_stage_id=(
+                        self._launched_first_frame_codecs.get(str(plan.stage_id))
+                        if self._launched_first_frame_codecs is not None
+                        else (
+                            plan.replicas[0].stage_connector_spec.get("first_frame_codec_stage_id")
+                            if plan.replicas
+                            else None
+                        )
+                    ),
                     strict_watermarking=self._watermark_config is not None and self._watermark_config.strict,
                 )
             )
@@ -1609,6 +1669,8 @@ class DistStageRuntime(StageRuntime):
 
     def _prepare_stage_plans(self) -> list[LogicalStageInitPlan]:
         self._validate_single_stage_mode_replica_constraints()
+        if not getattr(self, "_deployment_id", None):
+            self._deployment_id = _uuid.uuid4().hex
         stage_plans = super()._prepare_stage_plans()
         if all(replica.launch_mode == "remote" for plan in stage_plans for replica in plan.replicas):
             logger.info("All stage replicas are remote; running only the frontend (API server + orchestrator)")
@@ -1778,6 +1840,8 @@ class DistStageRuntime(StageRuntime):
             heartbeat_timeout=self._omni_heartbeat_timeout,
         )
 
+        if not getattr(self, "_deployment_id", None):
+            self._deployment_id = _uuid.uuid4().hex
         self._omni_master_server = OmniMasterServer(
             master_address=self._omni_master_address,
             master_port=self._omni_master_port,
@@ -1786,6 +1850,7 @@ class DistStageRuntime(StageRuntime):
             coordinator_router_address=self._coordinator_runtime.router_address,
             on_register=self._dispatch_master_register,
             head_local_replicas=head_local_replicas,
+            deployment_id=self._deployment_id,
         )
         self._omni_master_server.start()
         logger.info("[DistStageRuntime] OmniMasterServer started for stages %s", all_stage_ids)

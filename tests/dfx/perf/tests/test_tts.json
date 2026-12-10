@@ -65,48 +65,48 @@
           },
           "H100": {
             "median_audio_ttfp_ms": [
-              113.263
+              66.6562
             ],
             "median_audio_rtf": [
               0.1045
             ],
             "request_throughput": [
-              2.0722
+              2.2177
             ],
             "mean_e2el_ms": [
               483.1199
             ],
             "mean_audio_ttfp_ms": [
-              114.4824
+              73.212
             ],
             "mean_audio_rtf": [
               0.107
             ],
             "audio_throughput": [
-              9.571
+              10.0801
             ]
           },
           "A3": {
             "median_audio_ttfp_ms": [
-              220.3239
+              152.084
             ],
             "median_audio_rtf": [
-              0.3995
+              0.2687
             ],
             "request_throughput": [
-              0.3743
+              0.8441
             ],
             "mean_e2el_ms": [
-              2892.7748
+              1269.794
             ],
             "mean_audio_ttfp_ms": [
-              238.3013
+              150.9359
             ],
             "mean_audio_rtf": [
-              0.6243
+              0.271
             ],
             "audio_throughput": [
-              1.744
+              4.0082
             ]
           }
         }
@@ -130,30 +130,6 @@
         ],
         "seed_tts_locale": "en",
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "baseline_confirmation": {
-          "MI300": {
-            "metrics": [
-              "median_audio_ttfp_ms",
-              "mean_audio_ttfp_ms",
-              "mean_e2el_ms",
-              "mean_audio_rtf"
-            ],
-            "attempts": 3,
-            "tolerance": 0.1
-          },
-          "H100": {
-            "metrics": [
-              "median_audio_ttfp_ms",
-              "mean_audio_ttfp_ms"
-            ],
-            "attempts": 3,
-            "tolerance": [
-              0.1,
-              0.1,
-              0.2
-            ]
-          }
-        },
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -194,76 +170,76 @@
           },
           "H100": {
             "median_audio_ttfp_ms": [
-              130.2628,
-              74.8594,
-              596.889
+              77.0982,
+              72.0193,
+              585.2251
             ],
             "median_audio_rtf": [
-              0.2057,
+              0.1556,
               0.1344,
-              0.3753
+              0.3707
             ],
             "audio_throughput": [
-              40.7791,
-              98.0287,
-              159.1806
+              53.1997,
+              107.2393,
+              162.3273
             ],
             "request_throughput": [
-              9.4583,
-              22.9114,
-              37.1243
+              12.4032,
+              24.8777,
+              37.6991
             ],
             "mean_e2el_ms": [
-              828.2049,
-              667.4215,
-              1579.9485
+              682.9096,
+              651.2564,
+              1572.8832
             ],
             "mean_audio_ttfp_ms": [
-              140.3161,
-              102.533,
-              629.0015
+              98.3401,
+              89.5128,
+              564.3871
             ],
             "mean_audio_rtf": [
-              0.1946,
-              0.161,
-              0.3847
+              0.1594,
+              0.1538,
+              0.3827
             ]
           },
           "A3": {
             "median_audio_ttfp_ms": [
-              345.5784,
-              424.197,
+              215.6437,
+              274.8826,
               1140.1605
             ],
             "median_audio_rtf": [
-              0.6414,
-              0.7981,
-              1.7064
+              0.4364,
+              0.5107,
+              1.0002
             ],
             "audio_throughput": [
-              12.2961,
-              18.9478,
-              31.6908
+              18.8173,
+              31.6202,
+              65.1174
             ],
             "request_throughput": [
-              2.2676,
-              3.6742,
-              7.0458
+              4.3882,
+              7.3332,
+              15.0026
             ],
             "mean_e2el_ms": [
-              3567.9805,
-              4214.6533,
-              7559.9614
+              1858.5487,
+              2233.1621,
+              4173.042
             ],
             "mean_audio_ttfp_ms": [
-              366.4724,
-              451.8776,
-              1336.6221
+              235.9654,
+              302.8449,
+              1289.4127
             ],
             "mean_audio_rtf": [
-              0.8344,
-              0.9881,
-              1.7718
+              0.437,
+              0.5242,
+              0.9863
             ]
           }
         }
@@ -365,7 +341,7 @@
           },
           "H100": {
             "median_audio_ttfp_ms": [
-              22.4748
+              21.9447
             ],
             "median_audio_rtf": [
               0.0881
@@ -377,7 +353,7 @@
               496.5752
             ],
             "mean_audio_ttfp_ms": [
-              23.1222
+              22.5411
             ],
             "mean_audio_rtf": [
               0.0882
@@ -412,20 +388,6 @@
           "task_type": "CustomVoice"
         },
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "baseline_confirmation": {
-          "H100": {
-            "metrics": [
-              "median_audio_ttfp_ms",
-              "mean_audio_ttfp_ms"
-            ],
-            "attempts": 3,
-            "tolerance": [
-              0.1,
-              0.1,
-              0.2
-            ]
-          }
-        },
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -466,8 +428,8 @@
           },
           "H100": {
             "median_audio_ttfp_ms": [
-              29.6018,
-              33.5364,
+              29.357,
+              32.3293,
               129.2319
             ],
             "median_audio_rtf": [
@@ -477,7 +439,7 @@
             ],
             "audio_throughput": [
               73.8802,
-              126.089,
+              126.5878,
               225.7789
             ],
             "request_throughput": [
@@ -492,8 +454,8 @@
             ],
             "mean_audio_ttfp_ms": [
               32.2869,
-              39.5704,
-              140.4855
+              38.5769,
+              135.9621
             ],
             "mean_audio_rtf": [
               0.1033,
@@ -579,13 +541,13 @@
           },
           "H100": {
             "median_audio_ttfp_ms": [
-              25.7631
+              25.149
             ],
             "median_audio_rtf": [
               0.0921
             ],
             "audio_throughput": [
-              11.1367
+              11.147
             ],
             "request_throughput": [
               1.9764
@@ -594,7 +556,7 @@
               517.4759
             ],
             "mean_audio_ttfp_ms": [
-              26.5259
+              25.9624
             ],
             "mean_audio_rtf": [
               0.0922
@@ -719,27 +681,6 @@
           "language": "English"
         },
         "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "baseline_confirmation": {
-          "MI300": {
-            "metrics": [
-              "mean_audio_rtf"
-            ],
-            "attempts": 3,
-            "tolerance": 0.1
-          },
-          "H100": {
-            "metrics": [
-              "median_audio_ttfp_ms",
-              "mean_audio_ttfp_ms"
-            ],
-            "attempts": 3,
-            "tolerance": [
-              0.1,
-              0.1,
-              0.2
-            ]
-          }
-        },
         "baseline": {
           "MI300": {
             "median_audio_ttfp_ms": [
@@ -780,8 +721,8 @@
           },
           "H100": {
             "median_audio_ttfp_ms": [
-              33.4549,
-              36.392,
+              32.584,
+              35.8946,
               114.5276
             ],
             "median_audio_rtf": [
@@ -791,12 +732,12 @@
             ],
             "audio_throughput": [
               68.8888,
-              114.687,
-              214.7879
+              115.0285,
+              215.1896
             ],
             "request_throughput": [
               15.1764,
-              25.9533,
+              25.968,
               48.6876
             ],
             "mean_e2el_ms": [
@@ -805,9 +746,9 @@
               1183.4333
             ],
             "mean_audio_ttfp_ms": [
-              37.131,
-              43.8621,
-              143.9237
+              35.8136,
+              42.9965,
+              142.9632
             ],
             "mean_audio_rtf": [
               0.1119,
@@ -881,768 +822,6 @@
             ],
             "mean_audio_rtf": [
               0.0948
-            ]
-          }
-        }
-      }
-    ]
-  },
-  {
-    "test_name": "test_voxtral_tts",
-    "mark": [
-      {
-        "hardware_marks": {
-          "res": {
-            "cuda": ["H100", "B200"],
-            "rocm": "MI325"
-          },
-          "num_cards": 1
-        }
-      },
-      "full_model",
-      "tts"
-    ],
-    "server_params": {
-      "model": "mistralai/Voxtral-4B-TTS-2603"
-    },
-    "benchmark_params": [
-      {
-        "task": "default_voice",
-        "eval_phase": "latency",
-        "dataset_name": "seed-tts-text",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "benchmarks/build_dataset/seed_tts_smoke",
-        "num_prompts": [
-          20
-        ],
-        "max_concurrency": [
-          1
-        ],
-        "seed_tts_locale": "en",
-        "extra_body": {
-          "voice": "casual_male"
-        },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "baseline": {
-          "MI300": {
-            "median_audio_ttfp_ms": [
-              83.10818788595498
-            ],
-            "median_audio_rtf": [
-              0.22103237767963707
-            ]
-          },
-          "H100": {
-            "median_audio_ttfp_ms": [
-              82.6344
-            ],
-            "median_audio_rtf": [
-              0.1277
-            ]
-          }
-        }
-      },
-      {
-        "task": "default_voice",
-        "eval_phase": "throughput",
-        "dataset_name": "seed-tts-text",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "benchmarks/build_dataset/seed_tts_smoke",
-        "num_prompts": [
-          80
-        ],
-        "max_concurrency": [
-          8
-        ],
-        "seed_tts_locale": "en",
-        "extra_body": {
-          "voice": "casual_male"
-        },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "baseline": {
-          "MI300": {
-            "median_audio_ttfp_ms": [
-              727.2405025432818
-            ],
-            "median_audio_rtf": [
-              0.36148580612998726
-            ],
-            "audio_throughput": [
-              18.906802081646592
-            ]
-          },
-          "H100": {
-            "median_audio_ttfp_ms": [
-              170.3737
-            ],
-            "median_audio_rtf": [
-              0.2076
-            ],
-            "audio_throughput": [
-              37.0834
-            ]
-          }
-        }
-      },
-      {
-        "task": "default_voice",
-        "eval_phase": "stress",
-        "dataset_name": "seed-tts-text",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "benchmarks/build_dataset/seed_tts_smoke",
-        "num_prompts": [
-          100
-        ],
-        "request_rate": [
-          2.0
-        ],
-        "seed_tts_locale": "en",
-        "extra_body": {
-          "voice": "casual_male"
-        },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "baseline": {
-          "MI300": {
-            "median_audio_ttfp_ms": [
-              92.03534136759117
-            ],
-            "median_audio_rtf": [
-              0.12952993507221133
-            ],
-            "audio_throughput": [
-              10.135538412492284
-            ]
-          },
-          "H100": {
-            "median_audio_ttfp_ms": [
-              101.0293
-            ],
-            "median_audio_rtf": [
-              0.1498
-            ],
-            "audio_throughput": [
-              10.1186
-            ]
-          }
-        }
-      }
-    ]
-  },
-  {
-    "test_name": "test_chatterbox_turbo_graph",
-    "mark": [
-      {
-        "hardware_marks": {
-          "res": {
-            "cuda": [
-              "H100",
-              "B200"
-            ]
-          },
-          "num_cards": 1
-        }
-      },
-      "full_model",
-      "tts"
-    ],
-    "server_params": {
-      "model": "ResembleAI/chatterbox-turbo",
-      "stage_overrides": {
-        "0": {
-          "enforce_eager": false
-        }
-      }
-    },
-    "benchmark_params": [
-      {
-        "task": "default_voice",
-        "eval_phase": "latency",
-        "dataset_name": "seed-tts-text",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "benchmarks/build_dataset/seed_tts_smoke",
-        "num_prompts": [
-          20
-        ],
-        "max_concurrency": [
-          1
-        ],
-        "seed_tts_locale": "en",
-        "extra_body": {
-          "voice": "default",
-          "seed": 42
-        },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "baseline": {
-          "H100": {
-            "median_audio_ttfp_ms": [
-              207.6016
-            ],
-            "median_audio_rtf": [
-              0.1235
-            ]
-          }
-        }
-      },
-      {
-        "task": "default_voice",
-        "eval_phase": "throughput",
-        "dataset_name": "seed-tts-text",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "benchmarks/build_dataset/seed_tts_smoke",
-        "num_prompts": [
-          80,
-          128,
-          128
-        ],
-        "max_concurrency": [
-          8,
-          16,
-          64
-        ],
-        "seed_tts_locale": "en",
-        "extra_body": {
-          "voice": "default",
-          "seed": 42
-        },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "baseline": {
-          "H100": {
-            "median_audio_ttfp_ms": [
-              503.5965,
-              622.2417,
-              1282.1897
-            ],
-            "median_audio_rtf": [
-              0.2326,
-              0.3346,
-              0.737
-            ],
-            "audio_throughput": [
-              33.8077,
-              47.4091,
-              83.5436
-            ]
-          }
-        }
-      },
-      {
-        "task": "default_voice",
-        "eval_phase": "quality",
-        "enabled": false,
-        "dataset_name": "seed-tts-text",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "benchmarks/build_dataset/seed_tts_smoke",
-        "num_prompts": [
-          200
-        ],
-        "max_concurrency": [
-          4
-        ],
-        "seed_tts_locale": "en",
-        "extra_body": {
-          "voice": "default",
-          "seed": 42
-        },
-        "seed_tts_wer_eval": true,
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration"
-      },
-      {
-        "task": "default_voice",
-        "eval_phase": "stress",
-        "dataset_name": "seed-tts-text",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "benchmarks/build_dataset/seed_tts_smoke",
-        "num_prompts": [
-          100
-        ],
-        "seed_tts_locale": "en",
-        "extra_body": {
-          "voice": "default",
-          "seed": 42
-        },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "request_rate": [
-          2.0
-        ],
-        "baseline": {
-          "H100": {
-            "median_audio_ttfp_ms": [
-              322.4515
-            ],
-            "median_audio_rtf": [
-              0.1598
-            ],
-            "audio_throughput": [
-              8.0164
-            ]
-          }
-        }
-      },
-      {
-        "task": "voice_clone",
-        "eval_phase": "latency",
-        "dataset_name": "seed-tts",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "linyueqian/seed-tts-eval-subset",
-        "num_prompts": [
-          20
-        ],
-        "max_concurrency": [
-          1
-        ],
-        "seed_tts_locale": "en",
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "extra_body": {
-          "seed": 42
-        },
-        "hf_output_len": 1000,
-        "baseline": {
-          "H100": {
-            "median_audio_ttfp_ms": [
-              412.1749
-            ],
-            "median_audio_rtf": [
-              0.1655
-            ]
-          }
-        }
-      },
-      {
-        "task": "voice_clone",
-        "eval_phase": "throughput",
-        "dataset_name": "seed-tts",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "linyueqian/seed-tts-eval-subset",
-        "num_prompts": [
-          80,
-          128,
-          128
-        ],
-        "max_concurrency": [
-          8,
-          16,
-          64
-        ],
-        "seed_tts_locale": "en",
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "extra_body": {
-          "seed": 42
-        },
-        "hf_output_len": 1000,
-        "baseline": {
-          "H100": {
-            "median_audio_ttfp_ms": [
-              814.8279,
-              728.6036,
-              1707.1782
-            ],
-            "median_audio_rtf": [
-              0.3442,
-              0.3758,
-              0.9068
-            ],
-            "audio_throughput": [
-              21.6362,
-              38.5755,
-              65.4968
-            ]
-          }
-        }
-      },
-      {
-        "task": "voice_clone",
-        "eval_phase": "quality",
-        "enabled": false,
-        "dataset_name": "seed-tts",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "linyueqian/seed-tts-eval-subset",
-        "num_prompts": [
-          200
-        ],
-        "max_concurrency": [
-          4
-        ],
-        "seed_tts_locale": "en",
-        "seed_tts_wer_eval": true,
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "extra_body": {
-          "seed": 42
-        },
-        "hf_output_len": 1000
-      }
-    ]
-  },
-  {
-    "test_name": "test_chatterbox_turbo_eager",
-    "mark": [
-      {
-        "hardware_marks": {
-          "res": {
-            "cuda": [
-              "H100",
-              "B200"
-            ]
-          },
-          "num_cards": 1
-        }
-      },
-      "full_model",
-      "tts"
-    ],
-    "server_params": {
-      "model": "ResembleAI/chatterbox-turbo",
-      "stage_overrides": {
-        "0": {
-          "enforce_eager": true
-        }
-      }
-    },
-    "benchmark_params": [
-      {
-        "task": "default_voice",
-        "eval_phase": "latency",
-        "dataset_name": "seed-tts-text",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "benchmarks/build_dataset/seed_tts_smoke",
-        "num_prompts": [
-          20
-        ],
-        "max_concurrency": [
-          1
-        ],
-        "seed_tts_locale": "en",
-        "extra_body": {
-          "voice": "default",
-          "seed": 42
-        },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "baseline": {
-          "H100": {
-            "median_audio_ttfp_ms": [
-              396.3779
-            ],
-            "median_audio_rtf": [
-              0.3231
-            ]
-          }
-        }
-      }
-    ]
-  },
-  {
-    "test_name": "test_chatterbox_original_graph",
-    "mark": [
-      {
-        "hardware_marks": {
-          "res": {
-            "cuda": [
-              "H100",
-              "B200"
-            ]
-          },
-          "num_cards": 1
-        }
-      },
-      "full_model",
-      "tts"
-    ],
-    "server_params": {
-      "model": "ResembleAI/chatterbox",
-      "stage_overrides": {
-        "0": {
-          "enforce_eager": false
-        }
-      }
-    },
-    "benchmark_params": [
-      {
-        "task": "default_voice",
-        "eval_phase": "latency",
-        "dataset_name": "seed-tts-text",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "benchmarks/build_dataset/seed_tts_smoke",
-        "num_prompts": [
-          20
-        ],
-        "max_concurrency": [
-          1
-        ],
-        "seed_tts_locale": "en",
-        "extra_body": {
-          "voice": "default",
-          "seed": 42
-        },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "baseline": {
-          "H100": {
-            "median_audio_ttfp_ms": [
-              520.129
-            ],
-            "median_audio_rtf": [
-              0.3819
-            ]
-          }
-        }
-      },
-      {
-        "task": "default_voice",
-        "eval_phase": "throughput",
-        "dataset_name": "seed-tts-text",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "benchmarks/build_dataset/seed_tts_smoke",
-        "num_prompts": [
-          80,
-          128,
-          128
-        ],
-        "max_concurrency": [
-          8,
-          16,
-          64
-        ],
-        "seed_tts_locale": "en",
-        "extra_body": {
-          "voice": "default",
-          "seed": 42
-        },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "baseline": {
-          "H100": {
-            "median_audio_ttfp_ms": [
-              1360.6923,
-              1480.6268,
-              3019.836
-            ],
-            "median_audio_rtf": [
-              0.7648,
-              0.8375,
-              2.1704
-            ],
-            "audio_throughput": [
-              10.6786,
-              19.513,
-              30.4518
-            ]
-          }
-        }
-      },
-      {
-        "task": "default_voice",
-        "eval_phase": "quality",
-        "enabled": false,
-        "dataset_name": "seed-tts-text",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "benchmarks/build_dataset/seed_tts_smoke",
-        "num_prompts": [
-          200
-        ],
-        "max_concurrency": [
-          4
-        ],
-        "seed_tts_locale": "en",
-        "extra_body": {
-          "voice": "default",
-          "seed": 42
-        },
-        "seed_tts_wer_eval": true,
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration"
-      },
-      {
-        "task": "default_voice",
-        "eval_phase": "stress",
-        "dataset_name": "seed-tts-text",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "benchmarks/build_dataset/seed_tts_smoke",
-        "num_prompts": [
-          100
-        ],
-        "seed_tts_locale": "en",
-        "extra_body": {
-          "voice": "default",
-          "seed": 42
-        },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "request_rate": [
-          2.0
-        ],
-        "baseline": {
-          "H100": {
-            "median_audio_ttfp_ms": [
-              1338.9125
-            ],
-            "median_audio_rtf": [
-              0.7962
-            ],
-            "audio_throughput": [
-              6.7298
-            ]
-          }
-        }
-      },
-      {
-        "task": "voice_clone",
-        "eval_phase": "latency",
-        "dataset_name": "seed-tts",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "linyueqian/seed-tts-eval-subset",
-        "num_prompts": [
-          20
-        ],
-        "max_concurrency": [
-          1
-        ],
-        "seed_tts_locale": "en",
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "extra_body": {
-          "seed": 42
-        },
-        "hf_output_len": 1000,
-        "baseline": {
-          "H100": {
-            "median_audio_ttfp_ms": [
-              714.6736
-            ],
-            "median_audio_rtf": [
-              0.3954
-            ]
-          }
-        }
-      },
-      {
-        "task": "voice_clone",
-        "eval_phase": "throughput",
-        "dataset_name": "seed-tts",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "linyueqian/seed-tts-eval-subset",
-        "num_prompts": [
-          80,
-          128,
-          128
-        ],
-        "max_concurrency": [
-          8,
-          16,
-          64
-        ],
-        "seed_tts_locale": "en",
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "extra_body": {
-          "seed": 42
-        },
-        "hf_output_len": 1000,
-        "baseline": {
-          "H100": {
-            "median_audio_ttfp_ms": [
-              1674.8664,
-              1732.6542,
-              4200.859
-            ],
-            "median_audio_rtf": [
-              0.8639,
-              0.9255,
-              2.0975
-            ],
-            "audio_throughput": [
-              9.035,
-              16.4599,
-              29.5074
-            ]
-          }
-        }
-      },
-      {
-        "task": "voice_clone",
-        "eval_phase": "quality",
-        "enabled": false,
-        "dataset_name": "seed-tts",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "linyueqian/seed-tts-eval-subset",
-        "num_prompts": [
-          200
-        ],
-        "max_concurrency": [
-          4
-        ],
-        "seed_tts_locale": "en",
-        "seed_tts_wer_eval": true,
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "extra_body": {
-          "seed": 42
-        },
-        "hf_output_len": 1000
-      }
-    ]
-  },
-  {
-    "test_name": "test_chatterbox_original_eager",
-    "mark": [
-      {
-        "hardware_marks": {
-          "res": {
-            "cuda": [
-              "H100",
-              "B200"
-            ]
-          },
-          "num_cards": 1
-        }
-      },
-      "full_model",
-      "tts"
-    ],
-    "server_params": {
-      "model": "ResembleAI/chatterbox",
-      "stage_overrides": {
-        "0": {
-          "enforce_eager": true
-        }
-      }
-    },
-    "benchmark_params": [
-      {
-        "task": "default_voice",
-        "eval_phase": "latency",
-        "dataset_name": "seed-tts-text",
-        "backend": "openai-audio-speech",
-        "endpoint": "/v1/audio/speech",
-        "dataset_path": "benchmarks/build_dataset/seed_tts_smoke",
-        "num_prompts": [
-          20
-        ],
-        "max_concurrency": [
-          1
-        ],
-        "seed_tts_locale": "en",
-        "extra_body": {
-          "voice": "default",
-          "seed": 42
-        },
-        "percentile-metrics": "ttft,e2el,audio_rtf,audio_ttfp,audio_duration",
-        "baseline": {
-          "H100": {
-            "median_audio_ttfp_ms": [
-              768.4281
-            ],
-            "median_audio_rtf": [
-              0.4617
             ]
           }
         }

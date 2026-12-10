@@ -1,0 +1,735 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""CPU-only tests for the Vidu S3 pipeline.
+
+Covers the request payloads, post-processing, construction and parallel
+layouts, rank-zero conditioning, checkpoint resolution, and the media shapes
+the Encoding stage hands to the VAE. The tests build their own media and model
+indexes, so they need no checkpoint files.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import wave
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from PIL import Image
+
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3
+from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import (
+    ViduS3Pipeline,
+    build_payload,
+    resolve_model_root,
+    run_on_rank_zero,
+    text_encoder_path,
+    vidu_s3_post_process,
+)
+from vllm_omni.diffusion.request import OmniDiffusionRequest
+from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.errors import OmniClientError
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _batch(tmp_path, *, task, extra_overrides=None, num_frames=None, prompt="A test prompt.", size=(640, 360)):
+    """Build a request whose media paths point at real files.
+
+    ``build_payload`` probes the source aspect ratio, so the placeholder
+    files must be decodable: a 640x360 PNG for Avatar and a 640x360 MP4 for
+    Editing unless *size* says otherwise.
+    """
+    width, height = size
+    extra: dict = {}
+    if task == "avatar":
+        image = tmp_path / "image.png"
+        Image.new("RGB", (width, height)).save(image)
+        audio = tmp_path / "audio.wav"
+        audio.write_bytes(b"RIFF")
+        extra = {"image_path": str(image), "audio_path": str(audio)}
+    else:
+        video = tmp_path / "video.mp4"
+        if shutil.which("ffmpeg") is not None:
+            subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    f"color=c=black:s={width}x{height}:r=24:d=1",
+                    "-frames:v",
+                    "10",
+                    str(video),
+                ],
+                check=True,
+            )
+        else:
+            from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
+
+            frames = np.zeros((10, height, width, 3), dtype=np.uint8)
+            video.write_bytes(mux_video_audio_bytes(frames, None, fps=24.0))
+        refs = [tmp_path / "ref1.png", tmp_path / "ref2.png"]
+        for r in refs:
+            Image.new("RGB", (width, height)).save(r)
+        extra = {"video_path": str(video), "reference_image_paths": [str(r) for r in refs]}
+    if extra_overrides:
+        extra.update(extra_overrides)
+    sampling = OmniDiffusionSamplingParams(
+        num_frames=num_frames or (25 if task == "avatar" else 8),
+        extra_args=extra,
+    )
+    return DiffusionRequestBatch(
+        requests=[OmniDiffusionRequest(prompt=prompt, sampling_params=sampling, request_id="t")]
+    )
+
+
+def _make_model_index(tmp_path, variants=("avatar-pro", "avatar-mini")) -> Path:
+    root = tmp_path / "vidu_s3_model"
+    root.mkdir()
+    index = {
+        "_class_name": "ViduS3Pipeline",
+        "models": {
+            variant: {
+                "task": variant.split("-")[0],
+                "variant": variant.split("-")[1],
+                "subfolder": variant,
+            }
+            for variant in variants
+        },
+    }
+    (root / "model_index.json").write_text(json.dumps(index))
+    return root
+
+
+def _config_for(
+    tmp_path,
+    variant: str,
+    parallel: DiffusionParallelConfig | None = None,
+) -> OmniDiffusionConfig:
+    root = _make_model_index(tmp_path, variants=(variant,))
+    return OmniDiffusionConfig(
+        model=str(root),
+        model_class_name="ViduS3Pipeline",
+        task_type=variant.rsplit("-", 1)[0],
+        dtype=torch.bfloat16,
+        enforce_eager=True,
+        # Resolved in __post_init__ from parallel_config.world_size, which is
+        # what the pipeline's layout check reads.
+        parallel_config=parallel or DiffusionParallelConfig(tensor_parallel_size=1),
+        model_config={"model_variant": variant},
+    )
+
+
+@pytest.fixture
+def od_config(tmp_path):
+    return _config_for(tmp_path, "avatar-mini")
+
+
+class _Group:
+    """Two-rank stand-in for a GroupCoordinator, sharing one broadcast slot."""
+
+    world_size = 2
+
+    def __init__(self, rank: int, shared: dict):
+        self.rank_in_group = self.rank = rank
+        self._shared = shared
+
+    def broadcast_object(self, obj, src=0):
+        if self.rank_in_group == src:
+            self._shared["object"] = obj
+            return obj
+        return self._shared["object"]
+
+
+# ---------------------------------------------------------------------------
+# Request payloads
+# ---------------------------------------------------------------------------
+
+
+def test_avatar_payload_valid(tmp_path):
+    payload = build_payload(_batch(tmp_path, task="avatar"), "avatar")
+    assert payload["task"] == "avatar"
+    assert payload["num_frames"] == 25
+    assert payload["resolution"] == "512"
+    assert isinstance(payload["seed"], int)
+    assert Path(payload["image_path"]).exists()
+    assert Path(payload["audio_path"]).exists()
+
+    batch = _batch(tmp_path, task="avatar", extra_overrides={"backbone_resolution": "480p"})
+    assert build_payload(batch, "avatar")["resolution"] == "480p"
+
+
+def test_avatar_framework_default_frames_becomes_25(tmp_path):
+    batch = _batch(tmp_path, task="avatar")
+    batch.sampling_params.num_frames = OmniDiffusionSamplingParams().num_frames
+    assert batch.sampling_params.num_frames == 1  # the framework default, not a pinned value
+    assert build_payload(batch, "avatar")["num_frames"] == 25
+
+
+def test_avatar_payload_seed(tmp_path):
+    batch = _batch(tmp_path, task="avatar")
+    batch.sampling_params.seed = 7
+    assert build_payload(batch, "avatar")["seed"] == 7
+
+
+@pytest.mark.parametrize(("num_frames", "message"), [(13, "25..1441"), (30, "1 \\+ 12\\*N")])
+def test_avatar_rejects_invalid_frame_counts(tmp_path, num_frames, message):
+    with pytest.raises(OmniClientError, match=message):
+        build_payload(_batch(tmp_path, task="avatar", num_frames=num_frames), "avatar")
+
+
+def test_editing_payload_valid(tmp_path):
+    payload = build_payload(_batch(tmp_path, task="editing"), "editing")
+    assert payload["task"] == "editing"
+    assert payload["num_frames"] == 8
+    assert payload["resolution"] == "512"
+    assert payload["source_size"] == (640, 360)
+    assert len(payload["reference_image_paths"]) == 2
+    # The pipeline sizes each reference canvas from these, so they must survive
+    # the payload as the reference images' own aspect ratios.
+    assert payload["reference_sizes"] == [(640, 360), (640, 360)]
+
+
+def test_editing_default_frames_cover_the_whole_source(tmp_path):
+    batch = _batch(tmp_path, task="editing")
+    batch.sampling_params.num_frames = OmniDiffusionSamplingParams().num_frames
+    assert batch.sampling_params.num_frames == 1  # the framework default, not a pinned value
+    payload = build_payload(batch, "editing")
+    assert payload["num_frames"] == 10
+
+
+def test_editing_rejects_a_source_shorter_than_num_frames(tmp_path):
+    with pytest.raises(ValueError, match="at least 12"):
+        build_payload(_batch(tmp_path, task="editing", num_frames=12), "editing")
+
+
+@pytest.mark.parametrize(
+    ("task", "overrides", "message"),
+    [
+        ("avatar", {"image_path": None}, "image_path"),
+        ("avatar", {"audio_path": ""}, "audio_path"),
+        ("editing", {"video_path": None}, "video_path"),
+        ("editing", {"reference_image_paths": []}, "1 or 2"),
+    ],
+)
+def test_rejects_missing_media(tmp_path, task, overrides, message):
+    with pytest.raises(OmniClientError, match=message):
+        build_payload(_batch(tmp_path, task=task, extra_overrides=overrides), task)
+
+
+def test_rejects_bad_request(tmp_path):
+    with pytest.raises(OmniClientError, match="non-empty"):
+        build_payload(_batch(tmp_path, task="avatar", prompt="   "), "avatar")
+    double = DiffusionRequestBatch(requests=_batch(tmp_path, task="avatar").requests * 2)
+    with pytest.raises(OmniClientError, match="one request"):
+        build_payload(double, "avatar")
+
+
+# ---------------------------------------------------------------------------
+# Post-process
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("sample_rate", "has_audio"), [(None, False), (48000, True)])
+def test_post_process(sample_rate, has_audio):
+    result = vidu_s3_post_process((b"\x00\x01\x02", sample_rate))
+    assert result["fps"] == 24
+    assert result["video"] == [b"\x00\x01\x02"]
+    assert ("audio" in result) is has_audio
+    if has_audio:
+        assert result["audio"] == [None]
+        assert result["audio_sample_rate"] == 48000
+
+
+# ---------------------------------------------------------------------------
+# Construction and configuration
+# ---------------------------------------------------------------------------
+
+
+def test_pipeline_lazy_construction(od_config):
+    """The pipeline must construct without checkpoint files on disk."""
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    assert pipeline.task == "avatar"
+    # The fixture asks for avatar-mini, the non-default variant, so this also
+    # covers model_config.model_variant reaching the pipeline.
+    assert pipeline.variant == "mini"
+    assert not pipeline.loaded
+    # Heavy components are not built yet.
+    assert pipeline.backbone is None
+    assert pipeline.refiner is None
+    assert pipeline.vae is None
+    # Idempotent metadata is available without loading, and every weight is
+    # loaded lazily, so the loader's strict check stays empty.
+    assert pipeline.checkpoint.backbone.name == "quantized"
+    assert "avatar" in str(pipeline.checkpoint.backbone)
+    assert list(pipeline.weights_sources) == []
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value", "message"),
+    [
+        ("dtype", torch.float16, "BF16"),
+        ("max_num_seqs", 2, "does not support"),
+        ("lora_path", "/tmp/lora", "does not support"),
+    ],
+)
+def test_pipeline_rejects_unsupported_options(od_config, attribute, value, message):
+    setattr(od_config, attribute, value)
+    with pytest.raises(ValueError, match=message):
+        ViduS3Pipeline(od_config=od_config)
+
+
+def test_pipeline_rejects_text_encoder_device_with_tensor_parallelism(tmp_path):
+    # Every TP rank keeps its T5Gemma shard on its own device.
+    config = _config_for(tmp_path, "avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4))
+    config.model_config["text_encoder_device"] = "cuda:1"
+    with pytest.raises(ValueError, match="tensor_parallel_size=1"):
+        ViduS3Pipeline(od_config=config)
+
+
+def test_pipeline_rejects_a_task_type_that_does_not_match_the_variant(tmp_path):
+    config = _config_for(tmp_path, "editing-mini")
+    config.task_type = "avatar"
+    with pytest.raises(ValueError, match="does not match model_variant"):
+        ViduS3Pipeline(od_config=config)
+
+
+@pytest.mark.parametrize(
+    ("variant", "parallel", "message"),
+    [
+        # Pro shards over the TP group, so the world must be exactly those 4 ranks.
+        ("editing-pro", DiffusionParallelConfig(tensor_parallel_size=1, ulysses_degree=4), "tensor_parallel_size=4"),
+        ("editing-pro", DiffusionParallelConfig(tensor_parallel_size=4, ulysses_degree=2), "tensor_parallel_size=4"),
+        # Mini shards over the Ulysses group, so no other axis may take ranks.
+        ("editing-mini", DiffusionParallelConfig(ulysses_degree=2, tensor_parallel_size=2), "sequence group"),
+        ("editing-mini", DiffusionParallelConfig(ulysses_degree=2, cfg_parallel_size=2), "sequence group"),
+        ("editing-mini", DiffusionParallelConfig(ulysses_degree=2, ring_degree=2), "ulysses_degree only"),
+        ("editing-mini", DiffusionParallelConfig(ulysses_degree=3), "1, 2 or 4"),
+    ],
+)
+def test_pipeline_rejects_parallel_layouts(tmp_path, variant, parallel, message):
+    with pytest.raises(ValueError, match=message):
+        ViduS3Pipeline(od_config=_config_for(tmp_path, variant, parallel))
+
+
+@pytest.mark.parametrize(
+    ("variant", "parallel"),
+    [
+        ("editing-mini", DiffusionParallelConfig(ulysses_degree=1)),
+        ("editing-mini", DiffusionParallelConfig(ulysses_degree=2)),
+        ("editing-mini", DiffusionParallelConfig(ulysses_degree=4)),
+        ("editing-pro", DiffusionParallelConfig(tensor_parallel_size=4)),
+        ("avatar-mini", DiffusionParallelConfig(ulysses_degree=2)),
+        ("avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4)),
+    ],
+)
+def test_pipeline_accepts_supported_parallel_layouts(tmp_path, variant, parallel):
+    ViduS3Pipeline(od_config=_config_for(tmp_path, variant, parallel))
+
+
+# ---------------------------------------------------------------------------
+# Rank-zero conditioning
+# ---------------------------------------------------------------------------
+
+
+def test_missing_editing_input_is_a_client_error(tmp_path, monkeypatch):
+    # An unreadable source must fail the request, not escape build_payload:
+    # forward builds the payload through run_on_rank_zero, so rank 0 has to catch it.
+    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "editing-mini"))
+    monkeypatch.setattr(pipeline, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: _Group(0, {}))
+    batch = _batch(tmp_path, task="editing", extra_overrides={"video_path": str(tmp_path / "missing.mp4")})
+    with pytest.raises(OmniClientError, match="missing.mp4"):
+        pipeline.forward(batch)
+
+
+def test_rank_zero_conditioning_runs_once():
+    shared: dict = {}
+    assert run_on_rank_zero(_Group(0, shared), lambda: "embeddings") == "embeddings"
+    assert run_on_rank_zero(_Group(1, shared), lambda: pytest.fail("rank 1 must not encode")) == "embeddings"
+
+
+def test_rank_zero_failure_reaches_the_other_ranks_as_a_client_error():
+    def missing():
+        raise FileNotFoundError("missing.mp4")
+
+    shared: dict = {}
+    with pytest.raises(FileNotFoundError, match="missing.mp4"):
+        run_on_rank_zero(_Group(0, shared), missing, client_error=OmniClientError)
+    with pytest.raises(OmniClientError, match="FileNotFoundError: missing.mp4"):
+        run_on_rank_zero(_Group(1, shared), missing, client_error=OmniClientError)
+
+
+def test_rank_zero_failure_without_a_client_error_is_a_runtime_error():
+    def fail():
+        raise ValueError("bad prompt")
+
+    shared: dict = {}
+    with pytest.raises(ValueError, match="bad prompt"):
+        run_on_rank_zero(_Group(0, shared), fail)
+    with pytest.raises(RuntimeError, match="ValueError: bad prompt"):
+        run_on_rank_zero(_Group(1, shared), fail)
+
+
+# ---------------------------------------------------------------------------
+# Checkpoint resolution
+# ---------------------------------------------------------------------------
+
+
+def test_model_root_uses_a_local_snapshot_without_downloading(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        pipeline_vidu_s3, "download_weights_from_hf_specific", lambda *a, **k: pytest.fail("downloaded")
+    )
+    assert resolve_model_root(str(tmp_path), None, "editing-mini") == tmp_path
+
+
+@pytest.mark.parametrize(
+    ("variant", "expected", "absent"),
+    [
+        ("editing-mini", {"model_index.json", "lightvae/*", "editing-mini/*", "refiner/editing/*"}, "audio_vae/*"),
+        ("avatar-pro", {"avatar-pro/*", "refiner/avatar/*", "audio_vae/*"}, "editing-pro/*"),
+    ],
+)
+def test_model_root_downloads_only_the_requested_partition(tmp_path, monkeypatch, variant, expected, absent):
+    calls = []
+
+    def download(repo, **kwargs):
+        calls.append((repo, kwargs))
+        return str(tmp_path / "hub" / variant)
+
+    monkeypatch.setattr(pipeline_vidu_s3, "download_weights_from_hf_specific", download)
+    assert resolve_model_root("GensPI/Vidu-S3", "abc123", variant) == tmp_path / "hub" / variant
+    ((repo, kwargs),) = calls
+    assert repo == "GensPI/Vidu-S3"
+    assert kwargs["revision"] == "abc123" and kwargs["require_all"]
+    patterns = set(kwargs["allow_patterns"])
+    # A request must not pull the other task's partitions or the other variant.
+    assert expected <= patterns, patterns
+    assert absent not in patterns
+    assert not any(p.startswith("transformer/") for p in patterns)
+
+
+def test_pipeline_builds_from_a_hub_repository(tmp_path, monkeypatch):
+    # Omni(model="GensPI/Vidu-S3") must work like every other native pipeline,
+    # so construction resolves the snapshot before reading model_index.json.
+    config = _config_for(tmp_path, "editing-mini")
+    snapshot = Path(config.model).resolve()
+
+    def download(repo, **kwargs):
+        assert repo == "GensPI/Vidu-S3"
+        return str(snapshot)
+
+    monkeypatch.setattr(pipeline_vidu_s3, "download_weights_from_hf_specific", download)
+    config.model = "GensPI/Vidu-S3"
+    pipeline = ViduS3Pipeline(od_config=config)
+    assert pipeline.model_root == snapshot
+    assert pipeline.checkpoint.backbone == snapshot / "editing-mini" / "backbone" / "quantized"
+
+
+def test_invalid_model_variant_fails_before_hub_download(tmp_path, monkeypatch):
+    config = _config_for(tmp_path, "editing-mini")
+    config.model = "GensPI/Vidu-S3"
+    config.model_config["model_variant"] = "editing-unknown"
+    monkeypatch.setattr(
+        pipeline_vidu_s3,
+        "download_weights_from_hf_specific",
+        lambda *args, **kwargs: pytest.fail("downloaded before validating model_variant"),
+    )
+    with pytest.raises(ValueError, match="model_variant must be one of"):
+        ViduS3Pipeline(od_config=config)
+
+
+def test_wan_vae_falls_back_to_the_upstream_repository(tmp_path, monkeypatch):
+    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "editing-mini"))
+    downloaded = tmp_path / "hub" / "wan"
+    downloaded.mkdir(parents=True)
+    (downloaded / "Wan2.2_VAE.pth").write_bytes(b"vae")
+    calls = []
+
+    def download(repo, **kwargs):
+        calls.append((repo, kwargs))
+        return str(downloaded)
+
+    monkeypatch.setattr(pipeline_vidu_s3, "download_weights_from_hf_specific", download)
+    assert pipeline.wan_vae_path() == downloaded / "Wan2.2_VAE.pth"
+    assert calls[0][0] == "Wan-AI/Wan2.2-TI2V-5B"
+    assert calls[0][1]["allow_patterns"] == ["Wan2.2_VAE.pth"]
+    assert "revision" not in calls[0][1]
+
+
+def test_wan_vae_prefers_the_snapshot_copy(tmp_path, monkeypatch):
+    config = _config_for(tmp_path, "editing-mini")
+    local = Path(config.model) / "local" / "video_vae" / "Wan2.2_VAE.pth"
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b"vae")
+    pipeline = ViduS3Pipeline(od_config=config)
+    monkeypatch.setattr(
+        pipeline_vidu_s3, "download_weights_from_hf_specific", lambda *a, **k: pytest.fail("downloaded")
+    )
+    assert pipeline.wan_vae_path() == local
+
+
+def test_text_encoder_prefers_the_snapshot_copy(tmp_path, monkeypatch):
+    local = tmp_path / "local" / "text_encoder"
+    local.mkdir(parents=True)
+    monkeypatch.setattr(
+        pipeline_vidu_s3, "download_weights_from_hf_specific", lambda *a, **k: pytest.fail("downloaded")
+    )
+    assert text_encoder_path(tmp_path) == str(local)
+
+
+def test_text_encoder_falls_back_to_the_hugging_face_snapshot(tmp_path, monkeypatch):
+    calls = []
+
+    def download(repo, **kwargs):
+        calls.append((repo, kwargs))
+        return str(tmp_path / "hub" / "snapshot")
+
+    monkeypatch.setattr(pipeline_vidu_s3, "download_weights_from_hf_specific", download)
+    assert text_encoder_path(tmp_path) == str(tmp_path / "hub" / "snapshot")
+    ((repo, kwargs),) = calls
+    assert repo == "google/t5gemma-9b-9b-prefixlm-it"
+    assert "*.safetensors" in kwargs["allow_patterns"] and kwargs["require_all"]
+
+
+# ---------------------------------------------------------------------------
+# Encoding stage media shapes
+# ---------------------------------------------------------------------------
+
+
+def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
+    """Editing hands the VAE one video window and one image per reference.
+
+    Each covers the backbone area at its own aspect ratio; the refiner's
+    doubled canvas belongs to Avatar's HR portrait only.
+    """
+    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "editing-mini"))
+    pipeline.device = torch.device("cpu")
+    monkeypatch.setattr(pipeline_vidu_s3, "encode_prompts", lambda *args: (None, None))
+    encoded: dict[str, list[tuple[int, ...]]] = {"source": [], "reference": []}
+
+    class _VAE:
+        def encode(self, pixels, image=False):
+            encoded["reference" if image else "source"].append(tuple(pixels.shape))
+            if image:
+                assert pixels.eq(1).all()
+            return torch.zeros(1, 4, 1, 2, 2)
+
+    monkeypatch.setattr(pipeline, "load_vae", _VAE)
+    monkeypatch.setattr(pipeline, "load_backbone", lambda: None)
+    monkeypatch.setattr(pipeline, "run_backbone", lambda **kwargs: [])
+    monkeypatch.setattr(pipeline, "refine_and_decode", lambda **kwargs: [torch.zeros(1, 3, 1, 16, 16)])
+    monkeypatch.setattr(pipeline_vidu_s3, "encode_mp4", lambda *args, **kwargs: b"")
+
+    portrait = tmp_path / "portrait.png"
+    Image.new("RGBA", (480, 640), (0, 0, 0, 0)).save(portrait)
+    batch = _batch(
+        tmp_path,
+        task="editing",
+        extra_overrides={"reference_image_paths": [str(portrait)], "backbone_resolution": "384"},
+    )
+    pipeline.run(build_payload(batch, "editing"), _Group(0, {}))
+
+    assert encoded["source"] == [(1, 3, 9, 288, 512)]
+    assert encoded["reference"] == [(1, 3, 1, 432, 320)]
+
+
+@dataclass(frozen=True)
+class _DeviceDouble:
+    type: str
+    index: int | None = None
+
+
+@dataclass(frozen=True)
+class _TensorDouble:
+    device: _DeviceDouble
+    is_cuda: bool = False
+
+
+def test_gpu_device_and_collective_helpers_support_cuda_and_musa(monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3.utils import (
+        is_gpu_collective_backend,
+        is_gpu_device,
+        is_gpu_tensor,
+        resolve_gpu_device,
+    )
+
+    assert is_gpu_device(_DeviceDouble("cuda"))
+    assert is_gpu_device(_DeviceDouble("musa"))
+    assert not is_gpu_device(torch.device("cpu"))
+    assert is_gpu_tensor(_TensorDouble(_DeviceDouble("musa", 0)))
+    assert not is_gpu_tensor(torch.zeros(2, 2, device="cpu"))
+
+    assert is_gpu_collective_backend("nccl")
+    assert is_gpu_collective_backend("mccl")
+    assert not is_gpu_collective_backend("gloo")
+
+    class _FakeMusaPlatform:
+        @staticmethod
+        def get_torch_device(index: int | None = None) -> _DeviceDouble:
+            return _DeviceDouble("musa", index)
+
+    monkeypatch.setattr("vllm_omni.diffusion.models.vidu_s3.utils.current_omni_platform", _FakeMusaPlatform())
+    assert resolve_gpu_device(2) == _DeviceDouble("musa", 2)
+    assert resolve_gpu_device(None) == _DeviceDouble("musa")
+    assert resolve_gpu_device(None, default="cpu") == torch.device("cpu")
+    assert resolve_gpu_device(torch.device("cuda", 1)) == torch.device("cuda", 1)
+
+
+def test_rope_accepts_musa_device_and_rejects_cpu():
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import temporal_rotary, video_rotary
+    from vllm_omni.diffusion.models.vidu_s3.utils import is_gpu_device
+
+    with pytest.raises(ValueError, match="GPU device"):
+        video_rotary([(1, 2, 2)], 0, 64, torch.device("cpu"), mode="exp2")
+    with pytest.raises(ValueError, match="GPU device"):
+        temporal_rotary(0, 4, 16, torch.device("cpu"), mode="exp2")
+    assert is_gpu_device(_DeviceDouble("musa", 0))
+
+
+@pytest.mark.parametrize(
+    ("capability", "m", "n", "expected"),
+    [
+        ((8, 9), 64, 4096, (16, 64, 64, 4, 2)),
+        ((8, 9), 2048, 4096, (64, 128, 64, 4, 2)),
+        ((8, 9), 8192, 4096, (128, 128, 64, 8, 2)),
+        ((9, 0), 64, 4096, (16, 64, 64, 4, 3)),
+        ((9, 0), 8192, 4096, (64, 128, 64, 4, 3)),
+    ],
+)
+def test_int8_tile_follows_the_product_size_and_the_card(monkeypatch, capability, m, n, expected):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    assert gemm._int8_tile(m, n, 64, torch.device("cuda", 0)) == expected
+    assert gemm._int8_tile(m, n, 64, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1)
+
+
+def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):
+    pytest.importorskip("av")
+    from vllm_omni.diffusion.models.vidu_s3.conditioning import load_video, probe_editing_source
+    from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
+
+    video_path = tmp_path / "synthetic_24fps.mp4"
+    raw_frames = np.zeros((10, 360, 640, 3), dtype=np.uint8)
+    for idx in range(10):
+        raw_frames[idx, :, :, 0] = idx * 20
+        raw_frames[idx, :, :, 1] = 100
+    video_path.write_bytes(mux_video_audio_bytes(raw_frames, None, fps=24.0))
+
+    has_ffmpeg = shutil.which("ffmpeg") is not None
+    if has_ffmpeg:
+        ref_w, ref_h, ref_n = probe_editing_source(video_path, None)
+        ref_tensor = load_video(video_path, (320, 180), ref_n, (ref_w, ref_h))
+
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda cmd: None if cmd == "ffmpeg" else real_which(cmd))
+
+    av_w, av_h, av_n = probe_editing_source(video_path, None)
+    av_tensor = load_video(video_path, (320, 180), av_n, (av_w, av_h))
+
+    assert (av_w, av_h, av_n) == (640, 360, 10)
+    assert av_tensor.shape == (1, 3, 10, 180, 320)
+    if has_ffmpeg:
+        assert (ref_w, ref_h, ref_n) == (640, 360, 10)
+        assert torch.allclose(av_tensor, ref_tensor, atol=2e-2)
+
+    corrupt_path = tmp_path / "corrupt.mp4"
+    corrupt_path.write_bytes(b"not-a-valid-mp4")
+    with pytest.raises(OSError, match="Could not open Editing source video"):
+        probe_editing_source(corrupt_path, None)
+
+    audio_only = tmp_path / "audio_only.wav"
+    with wave.open(str(audio_only), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(48_000)
+        wf.writeframes(b"\x00\x00" * 4800)
+    with pytest.raises(OSError, match="no video stream"):
+        probe_editing_source(audio_only, None)
+
+
+def test_t5_gemma_attention_cpu_falls_back_to_forward_native(monkeypatch):
+    from vllm_omni.diffusion.models.t5_encoder import t5_gemma_encoder
+
+    called = {"native": 0, "oot": 0}
+
+    class _FakeRotary(torch.nn.Module):
+        def forward_native(self, positions, q, k):
+            called["native"] += 1
+            return q, k
+
+        def forward(self, positions, q, k):
+            called["oot"] += 1
+            raise NotImplementedError("PrivateUse1 rotary custom op does not accept CPU tensors")
+
+    monkeypatch.setattr(t5_gemma_encoder, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(t5_gemma_encoder, "get_rope", lambda *args, **kwargs: _FakeRotary())
+
+    class _PlainQKV(torch.nn.Module):
+        def __init__(self, hidden_size, head_size, total_num_heads, total_num_kv_heads, bias=False):
+            super().__init__()
+            out = (total_num_heads + 2 * total_num_kv_heads) * head_size
+            self.proj = torch.nn.Linear(hidden_size, out, bias=bias)
+
+        def forward(self, x):
+            return self.proj(x), None
+
+    class _PlainRow(torch.nn.Module):
+        def __init__(self, input_size, output_size, bias=False, input_is_parallel=True):
+            del input_is_parallel
+            super().__init__()
+            self.proj = torch.nn.Linear(input_size, output_size, bias=bias)
+
+        def forward(self, x):
+            return self.proj(x), None
+
+    monkeypatch.setattr(t5_gemma_encoder, "QKVParallelLinear", _PlainQKV)
+    monkeypatch.setattr(t5_gemma_encoder, "RowParallelLinear", _PlainRow)
+
+    attn = t5_gemma_encoder.T5GemmaAttention(
+        hidden_size=32,
+        num_heads=2,
+        num_kv_heads=1,
+        head_dim=16,
+        max_position_embeddings=64,
+        rope_theta=10000.0,
+    )
+    x = torch.randn(1, 5, 32)
+    pos = torch.arange(5).unsqueeze(0)
+    out = attn(pos, x)
+    assert out.shape == (1, 5, 32)
+    assert called == {"native": 1, "oot": 0}
+
+
+def test_validate_export_accepts_gemm_backend_metadata(tmp_path):
+    from vllm_omni.diffusion.models.vidu_s3.weights import validate_export
+
+    directory = tmp_path / "editing-mini" / "backbone" / "quantized"
+    directory.mkdir(parents=True)
+    (directory / "model.safetensors").write_bytes(b"weights")
+    (directory / "config.json").write_text('{"task": "editing", "gemm_backend": "int8"}')
+    (directory / "export_manifest.json").write_text(
+        '{"task": "editing", "kind": "mini", "gemm_backend": "int8", "shards": ["model.safetensors"]}'
+    )
+    validate_export(directory, "editing", "mini")
+
+    (directory / "config.json").write_text('{"task": "editing", "gemm_backend": "w4a8"}')
+    with pytest.raises(ValueError, match="expected editing mini int8 weights"):
+        validate_export(directory, "editing", "mini")

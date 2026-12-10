@@ -21,6 +21,50 @@ def _storage_device(device: torch.device) -> torch.device:
     return device
 
 
+def _record_stream(tensor: torch.Tensor) -> None:
+    """Pin a tensor to the current stream of its own device.
+
+    ``tensor.is_cuda`` is only true for CUDA tensors, so a device-type guard
+    silently skips the protection on NPU (and any other accelerator whose
+    torch module exposes ``current_stream``). Resolve the stream module from
+    the device type instead so CUDA and torch_npu-managed devices are covered.
+    """
+    if tensor.device.type == "cpu":
+        return
+    stream_module = getattr(torch, tensor.device.type, None)
+    if stream_module is None or not hasattr(stream_module, "current_stream"):
+        return
+    tensor.record_stream(stream_module.current_stream(tensor.device))
+
+
+def _current_device_stream(device: torch.device) -> torch.Stream:
+    """Current stream of ``device``, resolved from its torch backend module."""
+    module = getattr(torch, device.type, None)
+    if module is not None and hasattr(module, "current_stream"):
+        return module.current_stream(device)
+    return torch.accelerator.current_stream()
+
+
+def _record_device_event(device: torch.device) -> torch.Event | None:
+    """Record a backend-dispatched ``torch.Event`` on ``device``'s current stream.
+
+    ``torch.cuda.Event`` cannot be waited on from another device backend's
+    stream wrapper. The generic ``torch.Event`` dispatches through the active
+    accelerator hooks and stays cross-stream compatible, matching the event
+    convention used by the platform ``record_device_event`` implementations.
+    CPU storage has no cross-stream ordering to fence, so it records nothing.
+    """
+    if device.type == "cpu":
+        return None
+    module = getattr(torch, device.type, None)
+    if module is None or not hasattr(module, "current_stream"):
+        return None
+    stream = module.current_stream(device)
+    event = torch.Event()
+    event.record(stream)
+    return event
+
+
 class ConditioningKVStorage(Protocol):
     """Atomic storage operations; ARDiffusionKVCache satisfies this protocol."""
 
@@ -148,7 +192,7 @@ class ConditioningKVScope:
         self._lock = RLock()
         self._generations: dict[tuple[str, str], int] = {}
         self._identities: dict[tuple[str, str], ConditioningKVIdentity] = {}
-        self._ready_events: dict[tuple[str, str], torch.cuda.Event] = {}
+        self._ready_events: dict[tuple[str, str], torch.Event] = {}
         self._closed = False
 
     def _ensure_open(self) -> None:
@@ -169,7 +213,7 @@ class ConditioningKVScope:
                 return None
             ready_event = self._ready_events.get(key)
             if ready_event is not None:
-                torch.cuda.current_stream(self.kv_cache.device).wait_event(ready_event)
+                _current_device_stream(self.kv_cache.device).wait_event(ready_event)
             layers = [
                 self.kv_cache.read_cross_attention_kv(
                     self._storage_session_id, identity.cache_name, layer, identity.kv_branch
@@ -180,8 +224,7 @@ class ConditioningKVScope:
                 for name in ("k", "v"):
                     tensor = layer[name]
                     assert isinstance(tensor, torch.Tensor)
-                    if tensor.is_cuda:
-                        tensor.record_stream(torch.cuda.current_stream(tensor.device))
+                    _record_stream(tensor)
             return layers
 
     def begin_build(self, identity: ConditioningKVIdentity) -> ConditioningKVBuildTicket:
@@ -216,9 +259,8 @@ class ConditioningKVScope:
                     raise RuntimeError("Conditioning K/V build was invalidated before publication")
                 yield
                 try:
-                    if self.kv_cache.device.type == "cuda":
-                        event = torch.cuda.Event()
-                        event.record(torch.cuda.current_stream(self.kv_cache.device))
+                    event = _record_device_event(self.kv_cache.device)
+                    if event is not None:
                         self._ready_events[key] = event
                     else:
                         self._ready_events.pop(key, None)

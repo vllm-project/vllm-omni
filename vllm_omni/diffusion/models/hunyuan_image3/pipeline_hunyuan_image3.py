@@ -47,6 +47,7 @@ from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.inputs.data import OmniTextPrompt
 from vllm_omni.model_executor.models.hunyuan_image3.siglip2 import Siglip2VisionTransformer
+from vllm_omni.platforms import current_omni_platform
 
 from . import request_layout as request_layout_utils
 from .hunyuan_image3_tokenizer import TokenizerEncodeOutput, TokenizerWrapper
@@ -418,6 +419,9 @@ class HunyuanImage3Pipeline(
     ]
 
     def __init__(self, od_config: OmniDiffusionConfig, backbone_meta: bool = False) -> None:
+        vae_cudnn_benchmark = od_config.additional_config.get("vae_cudnn_benchmark", False)
+        if not isinstance(vae_cudnn_benchmark, bool):
+            raise ValueError("vae_cudnn_benchmark must be a boolean")
         self.hf_config = get_config(od_config.model, trust_remote_code=True, revision=od_config.revision)
         self.hf_config.cfg_distilled = _config_flag(self.hf_config, "cfg_distilled")
         self.hf_config.use_meanflow = _config_flag(self.hf_config, "use_meanflow")
@@ -470,6 +474,12 @@ class HunyuanImage3Pipeline(
 
         self.vae = DistributedAutoencoderKLHunyuan.from_config(self.hf_config.vae)
         self.vae.use_spatial_tiling = self.od_config.vae_use_tiling
+        if current_omni_platform.is_cuda():
+            from .layers.nvidia.autoencoder_blocks import ResnetBlock
+
+            for block in self.vae.modules():
+                if isinstance(block, ResnetBlock):
+                    block.cudnn_benchmark = vae_cudnn_benchmark
         self._pipeline = None
         self._tkwrapper = TokenizerWrapper(od_config.model, revision=od_config.revision)
         self.image_processor = HunyuanImage3ImageProcessor(self.hf_config)
@@ -2515,7 +2525,13 @@ class HunyuanImage3Pipeline(
         sigma = None
         if get_forward_context().attention_sigma_schedule:
             sigma = denoise_sigma(state.step_index, scheduler.sigmas)
-        return request_denoise_progress(state.step_index, state.total_steps, timestep, sigma=sigma)
+        return request_denoise_progress(
+            state.step_index,
+            state.total_steps,
+            timestep,
+            sigma=sigma,
+            attention_schedule_trace=state.attention_schedule_trace,
+        )
 
     def step_scheduler(
         self,

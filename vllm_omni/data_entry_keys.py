@@ -85,6 +85,8 @@ class HiddenStates(TypedDict, total=False):
 
 
 class Embeddings(TypedDict, total=False):
+    decode_projection_keys: list[str] | None
+    pending_projection_keys: list[str | None] | None
     prepared_prefill: torch.Tensor
     prefill: torch.Tensor
     decode: torch.Tensor
@@ -127,6 +129,7 @@ class OmniPayloadMeta(TypedDict, total=False):
     stream_finished: torch.Tensor
     request_id: str
     chunk_seq: int
+    is_segment_start: bool
     cache_epoch: int
     codec_chunk_frames: int
     codec_left_context_frames: int
@@ -176,8 +179,6 @@ class OmniPayloadMeta(TypedDict, total=False):
     token_role_ids: torch.Tensor
     minimax_h3_prepared_reference_videos: str
     decode_span: bool
-    # Talker runtime state only: MRv1's indexed cache has become a pending queue.
-    decode_span_queue_started: bool
     committed_token_count: int
     consumed_input_span: bool
 
@@ -216,6 +217,7 @@ class HiddenStatesStruct(_StructBase):
 
 
 class EmbeddingsStruct(_StructBase):
+    decode_projection_keys: list[str] | None = None
     prefill: torch.Tensor | None = None
     prefill_shape: list[int] | None = None
     decode: torch.Tensor | None = None
@@ -256,6 +258,7 @@ class MetaStruct(_StructBase):
     stream_finished: torch.Tensor | None = None
     request_id: str | None = None
     chunk_seq: int | None = None
+    is_segment_start: bool | None = None
     cache_epoch: int | None = None
     last_chunk: bool | None = None
     req_id: list[str] | None = None

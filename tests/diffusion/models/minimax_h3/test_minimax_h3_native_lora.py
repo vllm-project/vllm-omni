@@ -41,7 +41,10 @@ _TINY_INNER = _TINY_QKV_SLICE
 
 
 @pytest.fixture(autouse=True)
-def _use_tiny_native_dimensions(monkeypatch):
+def _use_tiny_native_dimensions(monkeypatch, request):
+    # Preserve the hardware test while keeping CPU layout tests CUDA-free.
+    if request.node.get_closest_marker("cpu") is not None:
+        monkeypatch.setattr("vllm.lora.lora_model.PIN_MEMORY", False)
     monkeypatch.setattr(lora_module, "_NATIVE_RANK", _TINY_RANK)
     monkeypatch.setattr(lora_module, "_NATIVE_ALPHA", _TINY_RANK)
     monkeypatch.setattr(lora_module, "_NATIVE_HIDDEN_SIZE", _TINY_HIDDEN)
@@ -280,7 +283,7 @@ def test_native_stack_rejected_before_composition(tmp_path, monkeypatch, cached,
         if request.lora_int_id == native.lora_int_id:
             return pipeline._load_diffusion_lora_adapter(lora_request=request, lora_path=path, dtype=torch.float32)
         # Loading another source prunes the transient native ID in the old path.
-        pipeline._prune_native_lora_specs()
+        pipeline._prune_lora_specs()
         return LoRAModel(lora_model_id=peft.lora_int_id, rank=_TINY_RANK, loras={}), None
 
     if cached:

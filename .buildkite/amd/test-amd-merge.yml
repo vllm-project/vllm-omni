@@ -120,15 +120,14 @@ steps:
           RUN_ADVANCED
 
     # Mirrors the CUDA MERGE "Entrypoint Test with H100" selection: the advanced
-    # Qwen3-Omni duplex-playback and /v1/realtime cases (21 + 8). CUDA runs them
+    # Qwen3-Omni duplex-playback and /v1/realtime cases (22 + 9). CUDA runs them
     # in about 31 minutes on H100; MI300 also pays cold AITER compilation.
-    # test_livekit_client_vad_replay_without_runtime_jit stays CUDA-only: on MI300
-    # the Triton kernel_unified_attention JIT-compiles mid-request (AMD #17564).
+    # Blocking after 23 consecutive green main runs.
     - label: "MERGE · Qwen3-Omni Realtime and Duplex Entrypoints · 2-GPU"
       agent_pool: mi300_2
       depends_on: amd-build
       mirror_hardwares: [amdproduction]
-      grade: NonBlocking
+      grade: Blocking
       timeout_in_minutes: 90
       source_file_dependencies: omni_qwen3_omni_duplex_playback_function
       artifact_paths:
@@ -139,7 +138,7 @@ steps:
         - mkdir -p "$$ROCM_MERGE_ARTIFACT_DIR"
         - |
           set -euo pipefail
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 29 \
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 31 \
             tests/entrypoints/openai_api/test_qwen3_omni_duplex_playback.py \
             tests/entrypoints/openai_api/test_qwen3_omni_realtime_websocket.py \
             -m 'advanced_model and omni and rocm and MI325 and cards_2 and not nvidia_only' \
@@ -169,8 +168,8 @@ steps:
           skipped = sum(int(suite.attrib.get("skipped", "0")) for suite in suites)
           failures = sum(int(suite.attrib.get("failures", "0")) for suite in suites)
           errors = sum(int(suite.attrib.get("errors", "0")) for suite in suites)
-          if tests != 29 or skipped != 0 or failures != 0 or errors != 0:
-              print("Expected exactly 29 executed Qwen3-Omni realtime and duplex entrypoint tests; "
+          if tests != 31 or skipped != 0 or failures != 0 or errors != 0:
+              print("Expected exactly 31 executed Qwen3-Omni realtime and duplex entrypoint tests; "
                     f"tests={tests}, skipped={skipped}, failures={failures}, errors={errors}", file=sys.stderr)
               raise SystemExit(5)
           ' "$$ROCM_MERGE_ARTIFACT_DIR/pytest.xml"; then
@@ -358,7 +357,9 @@ steps:
         - python -m pip freeze > "$$ROCM_MERGE_ARTIFACT_DIR/packages.txt"
         - >-
           ps -eo pid=,ppid=,lstart=,stat=,comm= >
-          "$$ROCM_MERGE_ARTIFACT_DIR/processes-before.txt"
+          "$$ROCM_MERGE_ARTIFACT_DIR/processes-before.txt" &&
+          python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot >
+          "$$ROCM_MERGE_ARTIFACT_DIR/process-identities-before.json"
         - |
           bash <<'COLLECT_ADVANCED'
           set -euo pipefail
@@ -415,31 +416,11 @@ steps:
           set -o pipefail
           sleep 5
           ps -eo pid=,ppid=,lstart=,stat=,comm= > "$$ROCM_MERGE_ARTIFACT_DIR/processes-after.txt"
-          # Compare PID plus process start time so PID reuse cannot hide a leak.
-          # Double dollars preserve awk field references through Buildkite interpolation.
-          awk '
-            NR == FNR {
-              if ($$9 != "ps") {
-                baseline[$$1 "|" $$3 "|" $$4 "|" $$5 "|" $$6 "|" $$7] = 1
-              }
-              next
-            }
-            $$9 != "ps" {
-              identity = $$1 "|" $$3 "|" $$4 "|" $$5 "|" $$6 "|" $$7
-              if (!(identity in baseline)) {
-                print
-                leaked = 1
-              }
-            }
-            END {
-              if (leaked) {
-                print "status=FAIL leaked_processes_detected=1"
-                exit 1
-              }
-              print "status=PASS leaked_processes=0"
-            }
-          ' "$$ROCM_MERGE_ARTIFACT_DIR/processes-before.txt" \
-            "$$ROCM_MERGE_ARTIFACT_DIR/processes-after.txt" \
+          python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot \
+            > "$$ROCM_MERGE_ARTIFACT_DIR/process-identities-after.json" &&
+          python3 .buildkite/amd/scripts/check_process_cleanup.py check \
+            "$$ROCM_MERGE_ARTIFACT_DIR/process-identities-before.json" \
+            "$$ROCM_MERGE_ARTIFACT_DIR/process-identities-after.json" \
             2>&1 | tee "$$ROCM_MERGE_ARTIFACT_DIR/process-cleanup.txt"
 
 - group: ":card_index_dividers: Diffusion Test"
@@ -1056,7 +1037,9 @@ steps:
         - python -m pip freeze > "$$ROCM_MERGE_ARTIFACT_DIR/packages.txt"
         - >-
           ps -eo pid=,ppid=,lstart=,stat=,comm= >
-          "$$ROCM_MERGE_ARTIFACT_DIR/processes-before.txt"
+          "$$ROCM_MERGE_ARTIFACT_DIR/processes-before.txt" &&
+          python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot >
+          "$$ROCM_MERGE_ARTIFACT_DIR/process-identities-before.json"
         - |
           bash <<'COLLECT_ADVANCED'
           set -euo pipefail
@@ -1111,31 +1094,11 @@ steps:
           set -o pipefail
           sleep 5
           ps -eo pid=,ppid=,lstart=,stat=,comm= > "$$ROCM_MERGE_ARTIFACT_DIR/processes-after.txt"
-          # Compare PID plus process start time so PID reuse cannot hide a leak.
-          # Double dollars preserve awk field references through Buildkite interpolation.
-          awk '
-            NR == FNR {
-              if ($$9 != "ps") {
-                baseline[$$1 "|" $$3 "|" $$4 "|" $$5 "|" $$6 "|" $$7] = 1
-              }
-              next
-            }
-            $$9 != "ps" {
-              identity = $$1 "|" $$3 "|" $$4 "|" $$5 "|" $$6 "|" $$7
-              if (!(identity in baseline)) {
-                print
-                leaked = 1
-              }
-            }
-            END {
-              if (leaked) {
-                print "status=FAIL leaked_processes_detected=1"
-                exit 1
-              }
-              print "status=PASS leaked_processes=0"
-            }
-          ' "$$ROCM_MERGE_ARTIFACT_DIR/processes-before.txt" \
-            "$$ROCM_MERGE_ARTIFACT_DIR/processes-after.txt" \
+          python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot \
+            > "$$ROCM_MERGE_ARTIFACT_DIR/process-identities-after.json" &&
+          python3 .buildkite/amd/scripts/check_process_cleanup.py check \
+            "$$ROCM_MERGE_ARTIFACT_DIR/process-identities-before.json" \
+            "$$ROCM_MERGE_ARTIFACT_DIR/process-identities-after.json" \
             2>&1 | tee "$$ROCM_MERGE_ARTIFACT_DIR/process-cleanup.txt"
 
 - group: ":test_tube: ROCm minicpmo-duplex-window MERGE"
@@ -1158,7 +1121,9 @@ steps:
         - python -m pip freeze > "$$ROCM_MERGE_ARTIFACT_DIR/packages.txt"
         - >-
           ps -eo pid=,ppid=,lstart=,stat=,comm= >
-          "$$ROCM_MERGE_ARTIFACT_DIR/processes-before.txt"
+          "$$ROCM_MERGE_ARTIFACT_DIR/processes-before.txt" &&
+          python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot >
+          "$$ROCM_MERGE_ARTIFACT_DIR/process-identities-before.json"
         - |
           bash <<'COLLECT_ADVANCED'
           set -euo pipefail
@@ -1219,31 +1184,11 @@ steps:
           set -o pipefail
           sleep 5
           ps -eo pid=,ppid=,lstart=,stat=,comm= > "$$ROCM_MERGE_ARTIFACT_DIR/processes-after.txt"
-          # Compare PID plus process start time so PID reuse cannot hide a leak.
-          # Double dollars preserve awk field references through Buildkite interpolation.
-          awk '
-            NR == FNR {
-              if ($$9 != "ps") {
-                baseline[$$1 "|" $$3 "|" $$4 "|" $$5 "|" $$6 "|" $$7] = 1
-              }
-              next
-            }
-            $$9 != "ps" {
-              identity = $$1 "|" $$3 "|" $$4 "|" $$5 "|" $$6 "|" $$7
-              if (!(identity in baseline)) {
-                print
-                leaked = 1
-              }
-            }
-            END {
-              if (leaked) {
-                print "status=FAIL leaked_processes_detected=1"
-                exit 1
-              }
-              print "status=PASS leaked_processes=0"
-            }
-          ' "$$ROCM_MERGE_ARTIFACT_DIR/processes-before.txt" \
-            "$$ROCM_MERGE_ARTIFACT_DIR/processes-after.txt" \
+          python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot \
+            > "$$ROCM_MERGE_ARTIFACT_DIR/process-identities-after.json" &&
+          python3 .buildkite/amd/scripts/check_process_cleanup.py check \
+            "$$ROCM_MERGE_ARTIFACT_DIR/process-identities-before.json" \
+            "$$ROCM_MERGE_ARTIFACT_DIR/process-identities-after.json" \
             2>&1 | tee "$$ROCM_MERGE_ARTIFACT_DIR/process-cleanup.txt"
 
 - group: ":full_moon: MiniCPM-o 4.5 MERGE"

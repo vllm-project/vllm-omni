@@ -18,7 +18,7 @@ import json
 import math
 from base64 import b64decode
 from binascii import Error as BinasciiError
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 from tokenizers import Tokenizer
+from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 from vllm.multimodal.media import MediaConnector
 from vllm.sampling_params import SamplingParams
@@ -54,6 +55,11 @@ from vllm_omni.model_executor.common.request_outputs import coerce_int as _coerc
 from vllm_omni.model_executor.common.request_outputs import coerce_int_list as _coerce_int_list
 from vllm_omni.model_executor.common.request_outputs import first_completion as _first_completion
 from vllm_omni.model_executor.common.request_outputs import multimodal_output as _multimodal_output
+from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+    COLOCATED_NPU_DUPLEX_KEY,
+    COLOCATED_NPU_DUPLEX_PLACEMENT_KEY,
+    MiniCPMODuplexPlacement,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.capabilities import (
     minicpmo45_native_capabilities,
 )
@@ -64,18 +70,23 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.data_plane import (
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.input import MiniCPMO45PcmAppendBuffer
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     APPEND_TEXT_TOKEN_IDS_KEY,
+    INTERRUPTION_KEY,
     MiniCPMO45DuplexPolicy,
     MiniCPMO45DuplexWindowConfig,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import (
     load_default_prompt_audio,
 )
+from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizerBase
     from vllm.config import ModelConfig
 
+    from vllm_omni.config.omni_config import StageConfigType
     from vllm_omni.config.stage_config import PipelineConfig
+
+logger = init_logger(__name__)
 
 
 @dataclass(slots=True)
@@ -132,6 +143,7 @@ PRIVATE_RUNTIME_CONFIG_KEYS = frozenset(
         "duplex_window_suffix_token_ids",
         "duplex_window_previous_marker_token_ids",
         "duplex_window_special_token_ids",
+        "duplex_boundary_token_ids",
     }
 )
 
@@ -323,11 +335,15 @@ def build_duplex_data_plane_prompt(
     vision_tokens = _duplex_vision_tokens(payload, tile_pixels=_duplex_vision_tile_pixels(runtime_config))
     token_budget = _duplex_audio_token_budget(payload) + vision_tokens
     if isinstance(payload, dict) and payload.get("type") == "text":
-        text_ids = payload["text_token_ids"]
-        if not isinstance(text_ids, list) or not text_ids:
-            raise ValueError("Text append requires encoded text tokens")
+        if payload.get(INTERRUPTION_KEY) is True:
+            text_tokens = 1  # Reserve a turn EOS until the scheduler knows the previous unit's accepted tail.
+        else:
+            text_ids = payload.get("text_token_ids")
+            if not isinstance(text_ids, list) or not text_ids:
+                raise ValueError("Text append requires encoded text tokens")
+            text_tokens = len(text_ids)
         lead_tokens = duplex_first_append_context_reserve(runtime_config) if seq <= 1 else 2
-        token_budget = lead_tokens + 1 + len(text_ids)
+        token_budget = lead_tokens + 1 + text_tokens
     elif _duplex_payload_is_vision_only(payload):
         # Surplus slots are filled with </unit> pad embeddings that stay in the KV.
         # A VISION unit is <unit> + frame blocks; later units first close the
@@ -640,9 +656,10 @@ def _apply_first_append_context_tokens(
     runtime_config["duplex_window_suffix_token_ids"] = [int(token_id) for token_id in suffix_ids]
     marker_ids = tokenizer.encode("\n\nprevious: ", add_special_tokens=False)
     runtime_config["duplex_window_previous_marker_token_ids"] = [int(token_id) for token_id in marker_ids]
+    runtime_config["duplex_boundary_token_ids"] = MiniCPMO45DuplexPolicy.token_ids_from_tokenizer(tokenizer)
     runtime_config["duplex_window_special_token_ids"] = sorted(
         MiniCPMO45DuplexPolicy.native_special_token_ids(
-            MiniCPMO45DuplexPolicy.token_ids_from_tokenizer(tokenizer),
+            runtime_config["duplex_boundary_token_ids"],
             tokenizer_special_ids=list(getattr(tokenizer, "all_special_ids", ()) or ()),
         )
     )
@@ -730,6 +747,12 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
     input_clock_input_modalities = frozenset({"audio"})
     silence_continuation_samples = 16000
 
+    def interruption_payload(self) -> dict[str, object] | None:
+        # Stage0 places EOS before the previous unit's deferred closure, then
+        # opens a LISTEN control unit without advancing the audio encoder or
+        # replaying history. The worker owns the EOS token ID.
+        return {"type": "text", "force_listen": True, INTERRUPTION_KEY: True}
+
     def __init__(self, encode_audio: EncodeAudio) -> None:
         super().__init__(encode_audio)
         self.data_plane = MiniCPMO45DataPlaneSession(encode_audio)
@@ -790,7 +813,7 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         final: bool,
         sampling_params: object,
     ) -> DuplexAppendPlan:
-        if isinstance(payload, dict) and payload.get("type") == "text":
+        if isinstance(payload, dict) and payload.get("type") == "text" and payload.get(INTERRUPTION_KEY) is not True:
             key = runtime_config.get(TOKENIZER_KEY, "")
             tokenizer = self._tokenizers.get(key) if isinstance(key, str) else None
             if tokenizer is None:
@@ -798,6 +821,11 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             text = payload.get("text")
             if not isinstance(text, str) or not text:
                 raise ValueError("Text append requires non-empty text")
+            if payload.get("opens_after_interruption") is True:
+                # After multiple speech units BOS alone can continue the cancelled answer.
+                # Use the same user/assistant boundary as a seeded text turn in resident KV.
+                text = MiniCPMO45DuplexPolicy.user_turn_text(text)
+                payload = {**payload, "text_before_unit": True}
             text_ids = await asyncio.to_thread(tokenizer.encode, text, add_special_tokens=False)
             payload = {**payload, "text_token_ids": text_ids}
         return self.plan_append(
@@ -896,11 +924,14 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         output: object,
         streaming_context: object | None = None,
     ) -> DuplexOutputDecision | None:
-        if stage_id >= final_stage_id or not segment_finished:
+        if not segment_finished:
             return None
 
         completion = _first_completion(output)
         output_metadata = _multimodal_output(output, completion)
+        interruption = stage_id == 0 and _coerce_int(output_metadata.get(INTERRUPTION_KEY)) == 1
+        if stage_id >= final_stage_id and not interruption:
+            return None
         special_token_ids = _special_token_ids(segment_output_metadata)
         special_token_ids.update(_special_token_ids(output_metadata))
         listen_id = special_token_ids.get("listen_token_id")
@@ -913,6 +944,11 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
             (token_ids, _coerce_int_list(getattr(completion, "cumulative_token_ids", None)), list(segment_token_ids)),
             key=len,
         )
+        # A length-capped unit can leave TURN_EOS immediately before a later
+        # standalone LISTEN. Bound the processed snapshot by the raw unit size.
+        count = segment_output_metadata.get("segment_output_token_count")
+        if stage_id == 0 and isinstance(count, int) and count > 0:
+            unit_ids = unit_ids[-count:]
         # Text can end its first generation unit before producing content.
         # There is nothing for the Talker; notify the session so an opened
         # response can advance through the normal continuation clock.
@@ -922,19 +958,30 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         chunk_eos_id = special_token_ids.get("chunk_eos_token_id")
         unit_terminators = {listen_id, chunk_eos_id, special_token_ids.get("chunk_tts_eos_token_id")}
         empty_unit = (
-            _coerce_int(output_metadata.get("duplex_text_input")) == 1
+            not interruption
+            and _coerce_int(output_metadata.get("duplex_text_input")) == 1
             and bool(unit_ids)
             and unit_ids[-1] == chunk_eos_id
             and (len(unit_ids) == 1 or unit_ids[-2] in unit_terminators)
         )
         if not empty_unit and _coerce_int(stop_reason) != listen_id and (not token_ids or token_ids[-1] != listen_id):
             return None
-        if MiniCPMO45DuplexPolicy.speech_unit_closed_by_listen(unit_ids, special_token_ids):
+        # A marked control is its own append. A length-capped predecessor can
+        # leave TURN_EOS immediately before this LISTEN in cumulative output.
+        if not interruption and MiniCPMO45DuplexPolicy.speech_unit_closed_by_listen(unit_ids, special_token_ids):
             # The unit's final speech and <|turn_eos|> must reach the Talker,
             # or the response never ends.
             return None
 
         metadata = dict(output_metadata)
+        if interruption:
+            # Advance at the control unit's output, never when its append is
+            # queued: older units can still be running then. Downstream chunks
+            # already carry the old turn and the next Talker handoff resets it.
+            bridges = getattr(streaming_context, "bridge_states", None)
+            bridge = bridges.get("duplex") if isinstance(bridges, dict) else None
+            if isinstance(bridge, dict) and isinstance(bridge.get("model_turn_id"), int):
+                bridge["model_turn_id"] += 1
         for key, value in special_token_ids.items():
             metadata.setdefault(f"meta.{key}", value)
         metadata.update(
@@ -966,9 +1013,52 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
     def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
         return minicpmo45_native_capabilities(max_sessions=max_sessions)
 
+    def action_capture_stage_ids(self) -> frozenset[int]:
+        """Stage 0 (the duplex Thinker) samples the units action capture records."""
+        return frozenset({0})
+
     def configure_pipeline(self, pipeline_config: PipelineConfig) -> None:
         super().configure_pipeline(pipeline_config)
         self.data_plane.thinker_only = not self.deployment_capabilities(max_sessions=1).emits_audio
+
+    def configure_resolved_stages(self, stages: Sequence[StageConfigType], *, local_full_pipeline: bool) -> None:
+        thinker = next((stage for stage in stages if stage.model_stage == "llm"), None)
+        if thinker is None:
+            logger.info("MiniCPM-o duplex preparation disabled: no Thinker stage")
+            return
+        extra = dict(thinker.runtime_config.additional_config or {})
+        extra.pop(COLOCATED_NPU_DUPLEX_PLACEMENT_KEY, None)
+        device = (thinker.runtime_config.devices or "").strip()
+        if extra.get(COLOCATED_NPU_DUPLEX_KEY) is False:
+            reason = "disabled in the Thinker additional_config"
+        elif not current_omni_platform.is_npu():
+            reason = "requires Ascend"
+        elif (
+            self._pipeline_config is None
+            or self._pipeline_config.model_type != "minicpmo_4_5"
+            or not local_full_pipeline
+            or len(stages) != 3
+            or {stage.model_stage for stage in stages} != {"llm", "tts", "code2wav"}
+        ):
+            reason = "requires all three local stages"
+        elif not device.isdecimal() or any(
+            stage.runtime_config.num_replicas != 1
+            or (stage.runtime_config.devices or "").strip() != device
+            or stage.parallel_config.tensor_parallel_size != 1
+            or stage.parallel_config.pipeline_parallel_size != 1
+            or stage.parallel_config.data_parallel_size != 1
+            or not stage.model_config.use_v2_model_runner
+            for stage in stages
+        ):
+            reason = "requires local single-replica MRv2 stages sharing one device without parallel sharding"
+        else:
+            extra[COLOCATED_NPU_DUPLEX_PLACEMENT_KEY] = MiniCPMODuplexPlacement.COLOCATED_SINGLE_NPU
+            reason = None
+        thinker.runtime_config.additional_config = extra or None
+        if reason is None:
+            logger.info("MiniCPM-o duplex preparation eligible on device %s; the Thinker checks for 910B1", device)
+        else:
+            logger.info("MiniCPM-o duplex preparation disabled: %s", reason)
 
     def validate_client_extra_body(self, extra_body: object) -> None:
         reject_private_runtime_keys(
