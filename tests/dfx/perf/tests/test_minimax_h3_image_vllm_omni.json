@@ -18,6 +18,7 @@
       "model": "MiniMaxAI/MiniMax-H3-Image",
       "serve_args": {
         "num-gpus": 1,
+        "init-timeout": 1200,
         "enable-distributed-layerwise-offload": true,
         "dlo-no-use-allgather": true,
         "cache-config": {
@@ -113,6 +114,7 @@
       "model": "MiniMaxAI/MiniMax-H3-Image",
       "serve_args": {
         "num-gpus": 4,
+        "init-timeout": 1200,
         "tensor-parallel-size": 4,
         "usp": 1,
         "text-encoder-tp-size": 4,
@@ -207,6 +209,7 @@
       "model": "MiniMaxAI/MiniMax-H3-Image",
       "serve_args": {
         "num-gpus": 2,
+        "init-timeout": 1200,
         "enforce-eager": true,
         "usp": 2,
         "text-encoder-tp-size": 2,
@@ -305,6 +308,7 @@
       "model": "MiniMaxAI/MiniMax-H3-Image",
       "serve_args": {
         "num-gpus": 8,
+        "init-timeout": 1200,
         "enforce-eager": true,
         "tensor-parallel-size": 8,
         "usp": 1,

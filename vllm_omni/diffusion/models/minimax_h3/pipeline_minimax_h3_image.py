@@ -470,11 +470,13 @@ class MiniMaxH3ImagePipeline(
             plan_updates["retain_resident_storage"] = retain
         if pack_bf16:
             plan_updates["pack_rank_local_bf16"] = True
-            if self._online_adaln:
-                plan_updates["component_backing"] = {
-                    **self._offload_plan.component_backing,
-                    "transformer": BackingKind.PINNED,
-                }
+        if self._online_adaln and (
+            pack_bf16 or getattr(od_config, "host_weight_runtime_mode", "disabled") == "disabled"
+        ):
+            plan_updates["component_backing"] = {
+                **self._offload_plan.component_backing,
+                "transformer": BackingKind.PINNED,
+            }
         if plan_updates:
             self._offload_plan = replace(self._offload_plan, **plan_updates)
 
