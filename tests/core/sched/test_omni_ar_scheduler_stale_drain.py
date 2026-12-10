@@ -71,11 +71,18 @@ def _replace_streaming_session(session: Request) -> None:
     sched._new_prompt_len_snapshot = {}
     sched.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=0))
     sched.num_waiting_for_streaming_input = 0
-    sched.log_stats = False
+    sched.collect_stats = False
     # Upstream Scheduler.__init__ resolves hash_block_size = block_size (16 by
     # default); the super()._update_request_as_session call at the pinned
     # target truncates session.block_hashes with it.
     sched.hash_block_size = 16
+    # The pinned _update_request_as_session reads num_sampled_tokens_per_step
+    # and max_model_len unguarded (AR: one sampled token per step; the drain
+    # fixture's sessions are far below any overflow).
+    sched.num_sampled_tokens_per_step = 1
+    sched.max_model_len = 512
+    sched.dropped_streaming_updates = []
+    sched.queued_workload_tally = None
     sched.chunk_transfer_adapter = None
     sched.kv_holding_waiting = set()
     sched.deferred_waiting = set()
@@ -93,6 +100,7 @@ def _replace_streaming_session(session: Request) -> None:
 
 def _make_drain_sched(session: Request) -> MagicMock:
     sched = MagicMock()
+    sched.grammar_compile_error_reqs = {}
     sched.requests = {session.request_id: session}
     sched.perf_metrics = None
     sched.structured_output_manager.accept_tokens.return_value = True
@@ -128,11 +136,15 @@ def _run_step(sched: MagicMock, session: Request, *, num_scheduled: int, token: 
     model_runner_output.sampled_token_ids = [[token]]
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.num_nans_in_logits = None
     model_runner_output.kv_connector_output = None
     model_runner_output.cudagraph_stats = None
-    model_runner_output.req_id_to_index = {session.request_id: 0}
+    # req_id_to_index was dropped upstream; the pin derives it from req_ids.
+    model_runner_output.req_ids = [session.request_id]
     model_runner_output.routed_experts = None
     model_runner_output.inter_stage_outputs = None
 

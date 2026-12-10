@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.util
 import multiprocessing
 import sys
@@ -16,6 +17,27 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
+
+
+def load_class_methods(relative_path, class_name, method_names, namespace, *, base_class=object):
+    """Execute selected production methods without GPU-heavy module imports."""
+    path = Path(__file__).resolve().parents[3] / relative_path
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name)
+    cls.bases = [ast.Name(id="_TestBase", ctx=ast.Load())]
+    namespace["_TestBase"] = base_class
+    cls.keywords = []
+    cls.decorator_list = []
+    methods = [
+        node
+        for node in cls.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in method_names
+    ]
+    assert {node.name for node in methods} == set(method_names)
+    cls.body = [*methods]
+    module = ast.fix_missing_locations(ast.Module(body=[cls], type_ignores=[]))
+    exec(compile(module, str(path), "exec"), namespace)
+    return namespace[class_name]
 
 
 def load_weight_sharing() -> ModuleType:
@@ -40,6 +62,37 @@ def load_weight_sharing() -> ModuleType:
     except BaseException:
         for loaded_name in tuple(sys.modules):
             if loaded_name == name or loaded_name.startswith(f"{name}."):
+                del sys.modules[loaded_name]
+        raise
+    return module
+
+
+def load_offload_config() -> ModuleType:
+    """Import the real offload config under a private package.
+
+    ``config.py`` uses relative imports, so loading it as a standalone script
+    has no parent package and fails. A synthetic package rooted at the real
+    offloader directory keeps that import graph intact without executing the
+    GPU-heavy ``vllm_omni.diffusion.offloader.__init__``.
+    """
+    package_name = "_offload_config_test_package"
+    directory = Path(__file__).resolve().parents[3] / "vllm_omni" / "diffusion" / "offloader"
+    if package_name not in sys.modules:
+        package = ModuleType(package_name)
+        package.__path__ = [str(directory)]
+        sys.modules[package_name] = package
+    name = f"{package_name}.config"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, directory / "config.py")
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:
+        for loaded_name in tuple(sys.modules):
+            if loaded_name == package_name or loaded_name.startswith(f"{package_name}."):
                 del sys.modules[loaded_name]
         raise
     return module

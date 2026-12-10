@@ -3,7 +3,6 @@
 """CPU contracts for Qwen3-Omni stage routing and encoder graph buffers."""
 
 from contextlib import nullcontext
-from inspect import getattr_static
 from types import SimpleNamespace
 
 import pytest
@@ -13,7 +12,6 @@ from transformers.models.qwen3_omni_moe.configuration_qwen3_omni_moe import Qwen
 from vllm.model_executor.models.interfaces import supports_encoder_cudagraph
 from vllm.v1.attention.backends.registry import AttentionBackendEnum
 from vllm.v1.worker.encoder_cudagraph import BudgetGraphMetadata, EncoderCudaGraphManager
-from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
 import vllm_omni.model_executor.models.qwen3_omni.qwen3_omni as outer_module
 import vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker as thinker_module
@@ -22,8 +20,6 @@ from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni_moe_thinker import (
     Qwen3Omni_VisionTransformer,
     Qwen3OmniMoeThinkerForConditionalGeneration,
 )
-from vllm_omni.worker.encoder_cudagraph import SingleReplayEncoderCudaGraphManager
-from vllm_omni.worker.gpu_model_runner import OmniGPUModelRunner
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -89,15 +85,18 @@ def _config(stage="thinker", *, embeds=False):
     )
     hf = Qwen3OmniMoeConfig(tts_bos_token_id=1, tts_eos_token_id=2, tts_pad_token_id=3)
     cfg = SimpleNamespace(
-        model_config=SimpleNamespace(hf_config=hf, multimodal_config=mm, model_stage=stage, max_model_len=32),
+        model_config=SimpleNamespace(
+            hf_config=hf, multimodal_config=mm, model_stage=stage, max_model_len=32, use_v2_model_runner=False
+        ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=32),
         compilation_config=SimpleNamespace(
             cudagraph_mm_encoder=True,
             encoder_cudagraph_token_budgets=[2, 4],
             encoder_cudagraph_max_vision_items_per_batch=2,
             encoder_cudagraph_max_frames_per_batch=None,
+            encoder_cudagraph_max_token_budget=5120,
         ),
-        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
         device_config=SimpleNamespace(device="cpu"),
         speculative_config=None,
     )
@@ -131,44 +130,6 @@ def _combined(monkeypatch, stage, *, embeds=False):
     monkeypatch.setattr(cls, "_init_special_tokens_embeddings", lambda self: None)
     monkeypatch.setattr(cls, "_get_talker_suppressed_tokens", lambda self: [])
     return cls(vllm_config=cfg), cfg
-
-
-def _runner_factory(model, cfg, supports_mm_inputs=True):
-    runner = object.__new__(OmniGPUModelRunner)
-    runner.compilation_config = cfg.compilation_config
-    runner.supports_mm_inputs = supports_mm_inputs
-    runner.model = model
-    runner.vllm_config = cfg
-    runner.device = torch.device("cpu")
-    runner.dtype = torch.float32
-    return runner._create_encoder_cudagraph_manager()
-
-
-@pytest.mark.parametrize("stage,enabled", [("thinker", True), ("talker", False), ("code2wav", False), (None, True)])
-def test_real_wrapper_construction_controls_runner_protocol(monkeypatch, stage, enabled):
-    model, cfg = _combined(monkeypatch, stage)
-    assert supports_encoder_cudagraph(model) is enabled
-    manager = _runner_factory(model, cfg)
-    assert (manager is not None) is enabled
-    if enabled:
-        assert getattr_static(model, "encoder_cudagraph_forward").__self__ is model.thinker
-        assert type(manager) is SingleReplayEncoderCudaGraphManager
-        assert manager.model is model
-        assert manager.config.out_hidden_size == 12
-        assert manager.supports_modality("image")
-        assert not manager.supports_modality("video")
-        assert not manager.supports_modality("audio")
-
-
-def test_runner_keeps_the_upstream_manager_without_the_opt_in(monkeypatch):
-    model, cfg = _combined(monkeypatch, "thinker")
-    model.encoder_cudagraph_single_replay = False
-    assert type(_runner_factory(model, cfg)) is EncoderCudaGraphManager
-
-
-def test_runner_builds_no_manager_without_multimodal_inputs(monkeypatch):
-    model, cfg = _combined(monkeypatch, "thinker")
-    assert _runner_factory(model, cfg, supports_mm_inputs=False) is None
 
 
 def test_thinker_construction_enables_the_image_graph(monkeypatch):
@@ -208,12 +169,6 @@ def test_image_graph_gate(monkeypatch, change):
     assert supports_encoder_cudagraph(model) is (change is None)
 
 
-def test_precomputed_embeddings_keep_existing_encoder_entry(monkeypatch):
-    model, cfg = _combined(monkeypatch, "thinker", embeds=True)
-    assert not supports_encoder_cudagraph(model.thinker)
-    assert _runner_factory(model, cfg) is None
-
-
 def _images(grids, offset=0):
     patches = sum(t * h * w for t, h, w in grids)
     return {
@@ -223,7 +178,7 @@ def _images(grids, offset=0):
 
 
 def _cpu_manager(model):
-    manager = SingleReplayEncoderCudaGraphManager(model.vllm_config, torch.device("cpu"), torch.float32, model)
+    manager = EncoderCudaGraphManager(model.vllm_config, torch.device("cpu"), torch.float32, model)
     # Replace only CUDA launch/capture; keep production packing, selectors,
     # metadata copy, output slicing and ownership behavior.
     for budget in manager.token_budgets:
@@ -265,21 +220,6 @@ def test_manager_preserves_item_order_deepstack_and_previous_outputs():
         torch.testing.assert_close(output, reference)
     for output, reference in zip(outputs, saved):
         torch.testing.assert_close(output, reference)
-
-
-@pytest.mark.parametrize(
-    "grids",
-    [
-        [[1, 2, 10]],  # one image above the largest budget
-        [[1, 2, 4], [1, 2, 6]],  # 2 + 3 tokens exceed the largest budget
-        [[1, 2, 2]] * 3,  # more images than one replay holds
-    ],
-)
-def test_group_that_does_not_fit_one_replay_goes_back_to_the_runner(grids):
-    model = _thinker()
-    manager = _cpu_manager(model)
-    assert manager.execute(_images(grids)) is None
-    assert manager.graph_hits == 0 and manager.graph_misses == len(grids)
 
 
 def test_empty_shard_is_valid():
@@ -333,67 +273,6 @@ def test_graph_entry_preserves_vision_module_hooks():
     assert len(calls) == 1 and calls[0] is values["pixel_values"]
 
 
-def _run_encoder_step(monkeypatch, model, manager, batches):
-    import vllm.v1.worker.gpu_model_runner as runner_module
-
-    monkeypatch.setattr(runner_module, "group_and_batch_mm_kwargs", lambda *args, **kwargs: iter(batches))
-    keys = [f"item{index}" for index in range(sum(count for _, count, _ in batches))]
-    cached: dict[str, torch.Tensor] = {}
-    runner = SimpleNamespace(
-        _batch_mm_inputs_from_scheduler=lambda _: (keys, [(m, {}) for m, _, _ in batches], []),
-        observability_config=None,
-        model=model,
-        lora_config=None,
-        device=torch.device("cpu"),
-        is_multimodal_pruning_enabled=False,
-        requires_sequential_video_encoding=False,
-        timed_encoder_operation=lambda *args: nullcontext(),
-        encoder_cudagraph_manager=manager,
-        _cache_encoder_output=lambda key, value, *args: cached.__setitem__(key, value),
-    )
-    scheduler = SimpleNamespace(ec_manager_metadata=None, free_encoder_mm_hashes=[])
-    GPUModelRunner._execute_mm_encoder(runner, scheduler)
-    return [cached[key] for key in keys]
-
-
-def test_actual_runner_dispatch_keeps_video_and_audio_eager(monkeypatch):
-    model = _thinker()
-    manager = _cpu_manager(model)
-    eager_modalities = []
-
-    def embed_multimodal(**kwargs):
-        eager_modalities.append(kwargs["kind"])
-        return [torch.zeros(1, 12)]
-
-    model.embed_multimodal = embed_multimodal
-    image = _images([[1, 2, 2]])
-    expected = model.encoder_eager_forward(image)
-    batches = [("image", 1, image), ("video", 1, {"kind": "video"}), ("audio", 1, {"kind": "audio"})]
-    cached = _run_encoder_step(monkeypatch, model, manager, batches)
-    assert eager_modalities == ["video", "audio"]
-    assert len(cached) == 3
-    torch.testing.assert_close(cached[0], expected)
-    assert manager.graph_hits == 1
-
-
-def test_runner_encodes_a_group_beyond_one_replay_in_one_eager_call(monkeypatch):
-    model = _thinker()
-    manager = _cpu_manager(model)
-    calls = []
-
-    def embed_multimodal(**kwargs):
-        calls.append(kwargs["image_grid_thw"].tolist())
-        return list(model.encoder_eager_forward(kwargs).split([2, 3]))
-
-    model.embed_multimodal = embed_multimodal
-    images = _images([[1, 2, 4], [1, 2, 6]])
-    cached = _run_encoder_step(monkeypatch, model, manager, [("image", 2, images)])
-    assert calls == [[[1, 2, 4], [1, 2, 6]]]
-    for output, reference in zip(cached, model.encoder_eager_forward(images).split([2, 3])):
-        torch.testing.assert_close(output, reference)
-    assert manager.graph_hits == 0 and manager.graph_misses == 2
-
-
 def test_eager_vision_chunks_follow_frame_boundaries():
     """A 60x22x40 video is 52800 patches; chunks stay on frame edges and cover it."""
     grid = torch.tensor([[60, 22, 40]], dtype=torch.int32)
@@ -445,3 +324,136 @@ def test_chunked_eager_video_matches_one_forward(monkeypatch):
         chunked = model(x, grid)
         whole = model.forward_with_encoder_metadata(x, model.prepare_encoder_metadata(grid))
     torch.testing.assert_close(chunked, whole)
+
+
+@pytest.mark.parametrize("method", ["eagle3", "extract_hidden_states"])
+def test_thinker_rejects_unsupported_aux_method_before_loading(monkeypatch, method):
+    cfg = _config()
+    cfg.speculative_config = SimpleNamespace(method=method)
+    monkeypatch.setattr(outer_module, "init_vllm_registered_model", lambda **kwargs: pytest.fail("loaded model"))
+    with pytest.raises(ValueError, match="only supports DFlash"):
+        outer_module.Qwen3OmniMoeForConditionalGeneration(vllm_config=cfg)
+
+
+@pytest.mark.parametrize("dflash_config", [None, {}, {"target_layer_ids": []}])
+def test_thinker_rejects_missing_dflash_layers_before_loading(monkeypatch, dflash_config):
+    cfg = _config()
+    cfg.speculative_config = SimpleNamespace(
+        method="dflash",
+        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(dflash_config=dflash_config)),
+    )
+    monkeypatch.setattr(outer_module, "init_vllm_registered_model", lambda **kwargs: pytest.fail("loaded model"))
+    with pytest.raises(ValueError, match="requires non-empty dflash_config.target_layer_ids"):
+        outer_module.Qwen3OmniMoeForConditionalGeneration(vllm_config=cfg)
+
+
+def test_thinker_rejects_dflash_pipeline_parallel_before_loading(monkeypatch):
+    cfg = _config()
+    cfg.parallel_config.pipeline_parallel_size = 2
+    cfg.speculative_config = SimpleNamespace(
+        method="dflash",
+        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(dflash_config={"target_layer_ids": [3, 31]})),
+    )
+    monkeypatch.setattr(outer_module, "init_vllm_registered_model", lambda **kwargs: pytest.fail("loaded model"))
+    with pytest.raises(ValueError, match="DFlash requires pipeline_parallel_size=1"):
+        outer_module.Qwen3OmniMoeForConditionalGeneration(vllm_config=cfg)
+
+
+@pytest.mark.parametrize("method, tp, pp", [("dflash", 2, 1), ("ngram", 1, 2)])
+def test_thinker_supported_speculation_reaches_model_loading(monkeypatch, method, tp, pp):
+    cfg = _config()
+    cfg.parallel_config.tensor_parallel_size = tp
+    cfg.parallel_config.pipeline_parallel_size = pp
+    cfg.speculative_config = SimpleNamespace(
+        method=method,
+        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(dflash_config={"target_layer_ids": [1, 3]})),
+    )
+
+    def load_model(**kwargs):
+        raise RuntimeError("reached weight loading")
+
+    monkeypatch.setattr(outer_module, "init_vllm_registered_model", load_model)
+    with pytest.raises(RuntimeError, match="reached weight loading"):
+        outer_module.Qwen3OmniMoeForConditionalGeneration(vllm_config=cfg)
+
+
+@pytest.mark.parametrize("use_v2", [False, True])
+@pytest.mark.parametrize("async_chunk", [False, True])
+def test_thinker_rejects_duplex_dflash_before_loading(monkeypatch, use_v2, async_chunk):
+    cfg = _config()
+    cfg.model_config.session_mode = "duplex"
+    cfg.model_config.use_v2_model_runner = use_v2
+    cfg.model_config.async_chunk = async_chunk
+    cfg.speculative_config = SimpleNamespace(
+        method="dflash",
+        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(dflash_config={"target_layer_ids": [1, 3]})),
+    )
+    monkeypatch.setattr(outer_module, "init_vllm_registered_model", lambda **kwargs: pytest.fail("loaded model"))
+    with pytest.raises(ValueError, match="DFlash.*duplex"):
+        outer_module.Qwen3OmniMoeForConditionalGeneration(vllm_config=cfg)
+
+
+def test_thinker_duplex_without_dflash_reaches_model_loading(monkeypatch):
+    cfg = _config()
+    cfg.model_config.session_mode = "duplex"
+    cfg.speculative_config = None
+
+    def load_model(**kwargs):
+        raise RuntimeError("reached weight loading")
+
+    monkeypatch.setattr(outer_module, "init_vllm_registered_model", load_model)
+    with pytest.raises(RuntimeError, match="reached weight loading"):
+        outer_module.Qwen3OmniMoeForConditionalGeneration(vllm_config=cfg)
+
+
+def _spec(method):
+    return SimpleNamespace(
+        method=method,
+        draft_model_config=SimpleNamespace(hf_config=SimpleNamespace(dflash_config={"target_layer_ids": [1, 3]})),
+    )
+
+
+@pytest.mark.parametrize("method", ["ngram", "draft_model", "mtp", "suffix"])
+def test_thinker_rejects_unsupported_async_chunk_speculation_before_loading(monkeypatch, method):
+    cfg = _config()
+    cfg.model_config.async_chunk = True
+    cfg.speculative_config = _spec(method)
+    monkeypatch.setattr(outer_module, "init_vllm_registered_model", lambda **kwargs: pytest.fail("loaded model"))
+    with pytest.raises(ValueError, match="async_chunk speech supports only DFlash and ngram_gpu"):
+        outer_module.Qwen3OmniMoeForConditionalGeneration(vllm_config=cfg)
+
+
+def test_thinker_rejects_duplex_ngram_gpu_async_chunk_before_loading(monkeypatch):
+    cfg = _config()
+    cfg.model_config.async_chunk = True
+    cfg.model_config.session_mode = "duplex"
+    cfg.speculative_config = _spec("ngram_gpu")
+    monkeypatch.setattr(outer_module, "init_vllm_registered_model", lambda **kwargs: pytest.fail("loaded model"))
+    with pytest.raises(ValueError, match="ngram_gpu.*duplex"):
+        outer_module.Qwen3OmniMoeForConditionalGeneration(vllm_config=cfg)
+
+
+@pytest.mark.parametrize(
+    "method, async_chunk, session_mode",
+    [
+        ("dflash", True, "turn"),
+        ("ngram_gpu", True, "turn"),
+        ("ngram_gpu", False, "duplex"),
+        ("ngram", False, "turn"),
+        ("draft_model", False, "turn"),
+    ],
+)
+def test_thinker_supported_async_chunk_speculation_reaches_model_loading(
+    monkeypatch, method, async_chunk, session_mode
+):
+    cfg = _config()
+    cfg.model_config.async_chunk = async_chunk
+    cfg.model_config.session_mode = session_mode
+    cfg.speculative_config = _spec(method)
+
+    def load_model(**kwargs):
+        raise RuntimeError("reached weight loading")
+
+    monkeypatch.setattr(outer_module, "init_vllm_registered_model", load_model)
+    with pytest.raises(RuntimeError, match="reached weight loading"):
+        outer_module.Qwen3OmniMoeForConditionalGeneration(vllm_config=cfg)

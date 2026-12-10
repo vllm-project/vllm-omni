@@ -18,6 +18,8 @@ from vllm_omni.diffusion.cache.seacache.hook import apply_sea_cache_hook
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
+IMAGE_MODEL_FAMILIES = ("flux", "flux2", "klein", "qwen", "qwen_edit")
+
 
 @dataclass
 class _StepMetadata:
@@ -65,7 +67,7 @@ def _image_ids(height: int, width: int, axes: int, time: int = 0) -> torch.Tenso
     return ids
 
 
-@pytest.fixture(params=["flux", "flux2", "klein", "qwen", "qwen_edit"])
+@pytest.fixture
 def image_model(request, cpu_model_runtime):
     torch.manual_seed(7)
     family = request.param
@@ -117,16 +119,19 @@ def image_model(request, cpu_model_runtime):
         }
         image_tokens = sum(frames * height * width for frames, height, width in shapes)
 
-    # vLLM linear weights are allocated without initialization until load_weights.
+    from vllm_omni.diffusion.layers.rope import RotaryEmbedding
+
+    # Initialize the synthetic weights and run vLLM's normal post-load kernel setup.
     with torch.no_grad():
         for parameter in module.parameters():
             parameter.normal_(mean=0.0, std=0.05)
-    # Keep rotary operations on CPU even when the host has an accelerator.
-    from vllm_omni.diffusion.layers.rope import RotaryEmbedding
-
-    for submodule in module.modules():
-        if isinstance(submodule, RotaryEmbedding):
-            submodule._forward_method = submodule.forward_native
+        for submodule in module.modules():
+            quant_method = getattr(submodule, "quant_method", None)
+            if quant_method is not None:
+                quant_method.process_weights_after_loading(submodule)
+            # Keep rotary operations on CPU even when the host has an accelerator.
+            if isinstance(submodule, RotaryEmbedding):
+                submodule._forward_method = submodule.forward_native
     module.eval()
     inputs.update(
         hidden_states=torch.randn(1, image_tokens, 8),
@@ -137,6 +142,7 @@ def image_model(request, cpu_model_runtime):
     return module, adapter, _qwen_batch_inputs(inputs) if family == "qwen" else inputs
 
 
+@pytest.mark.parametrize("image_model", IMAGE_MODEL_FAMILIES, indirect=True)
 def test_modulated_indicator_matches_native_attention_and_preserves_full_execution(image_model, mocker):
     module, adapter, inputs = image_model
     attention = mocker.spy(module.transformer_blocks[0].attn, "forward")
@@ -186,6 +192,7 @@ def _apply_image_hook(module, adapter, metadata, threshold=1e6):
     )
 
 
+@pytest.mark.parametrize("image_model", IMAGE_MODEL_FAMILIES, indirect=True)
 @pytest.mark.parametrize("threshold, full_count, skip_count", [(0.0, 4, 0), (1e6, 2, 2)])
 def test_image_cache_execution(image_model, threshold, full_count, skip_count, mocker):
     module, adapter, inputs = image_model
@@ -311,9 +318,11 @@ def test_qwen_edit_batch_fallback_preserves_forward_and_clears_history(image_mod
             "vllm_omni.diffusion.cache.seacache.extractors.get_extractor",
             side_effect=AssertionError("Unsupported batch must bypass shared extraction"),
         )
+        vote = mocker.spy(hook, "_synchronize_decision")
         with hook.cache_context("cond"):
             actual_batch = module(positional_hidden, **batched_inputs)
             assert hook.state_manager._states == {}
+        vote.assert_called_once_with(2, positional_hidden.device)
         mocker.stop(lookup)
         original_forward.assert_called_once_with(positional_hidden, **batched_inputs)
         assert type(actual_batch) is type(expected_batch)

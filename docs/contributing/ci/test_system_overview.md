@@ -1,5 +1,15 @@
 # Multi-Level Automated Testing System Overview
 
+## H100 and L4 job isolation
+
+H100 and L4 jobs use fresh per-job caches, isolated service accounts without
+Kubernetes API tokens, and restricted container privileges. The command container
+receives `hf-readonly-token/token` as `VLLM_CI_HF_TOKEN`; the uploader exports it
+as `HF_TOKEN` at runtime so a stale scheduled-build value cannot override it.
+The cluster admission policy must explicitly permit this alias. The token only
+authorizes the repositories granted to that account; it does not automatically
+provide access to gated models.
+
 ## Document Overview
 
 This testing system aims to build a complete, efficient, and well-structured quality assurance framework for the development, integration, and release of model services. It draws on the concept of the test pyramid from modern software engineering, progressively expanding testing activities from basic code logic verification to complex end-to-end (E2E) functionality, performance, accuracy, and even long-term stability validation.
@@ -192,11 +202,12 @@ On CUDA **L2** and **L3**, **E2E Test** Buildkite jobs may be omitted at pipelin
 
 ### Test helper environment variables
 
-Some shared helpers under `tests/helpers/` honor optional environment variables for local debugging. These are **not** set in CI by default.
+Some shared helpers under `tests/helpers/` honor optional environment variables for local debugging. CI sets `VLLM_OMNI_FAILED_SPEECH_AUDIO_DIR` on selected TTS steps and uploads the retained files as artifacts; `VLLM_OMNI_KEEP_REQUEST_MEDIA` is not set in CI.
 
 | Variable | Accepted values | Description |
 | -------- | --------------- | ----------- |
 | `VLLM_OMNI_KEEP_REQUEST_MEDIA` | `1`, `true`, `yes` (case-insensitive) | When enabled, temporary WAV files created by `tests.helpers.media.convert_audio_bytes_to_text` are **not** deleted when the pytest process exits. By default, each call writes a unique file under the system temp directory via `tempfile.mkstemp` and registers `atexit` cleanup. Use this when debugging audio output validation (Whisper transcription, keyword checks, text–audio similarity). The saved path is logged as `audio data is saved: <path>`. |
+| `VLLM_OMNI_FAILED_SPEECH_AUDIO_DIR` | Directory path | When set, at the `advanced_model` and `full_model` run levels, `tests.helpers.assertions.assert_audio_speech_response` retains failing speech-API audio before the test fails: a transcript mismatch writes the exact audio given to ASR as `failed_speech_<hash>.wav`, and a PCM HNR failure writes the raw response as `failed_speech_<hash>.pcm`, each with a `.json` holding the transcript, expected text, assertion message, audio format and sample rate. Sample-rate and size failures, and tests that assert on audio without this helper, write nothing. `tests.helpers.speaker_similarity` uses the same directory for `failed_voice_isolation_*` files. |
 
 Example (Linux / macOS):
 
