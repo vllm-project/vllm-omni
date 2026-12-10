@@ -250,10 +250,17 @@ reads zeros from the pool for those positions rather than raising. Abort still
 writes: once a hash entered this step's batch it must land in the cache.
 
 `enable_prefix_caching` is refused on KV-consumer stages (`kv_role` of
-`kv_consumer` or `kv_both`), except the supported Qwen3-Omni MRv2 Mooncake
-configuration. Other connectors report producer KV as `num_computed_tokens`
-without first installing the matching local pool rows. Mooncake promotes those
-rows before receive completion, making the combined hit safe to reuse.
+`kv_consumer` or `kv_both`) unless the stage loads `OmniMooncakeStoreConnector`;
+`check_prefix_cache_kv_transfer` matches its class name and module path. That
+connector refuses every other configuration when the scheduler and the worker
+construct it (`_validate_supported`: the CUDA Qwen3-Omni Thinker at TP=1,
+`kv_both` with recompute recovery, one ordinary full-attention KV group), and
+CUDA AR stages always run Model Runner V2. The worker binds row promotion before
+serving: when the local pool is built, or in `extend_kv_cache` when vLLM commits
+an extensible KV cache after warmup. Other connectors report producer KV as
+`num_computed_tokens` without first installing the matching local pool rows.
+Mooncake promotes those rows before receive completion, making the combined hit
+safe to reuse.
 External promotion stages bounded CPU chunks through the same pages and writer
 queue. Releasing each import step's page holder after queueing lets staging of
 the next chunk overlap the prior pool write; that writer keeps its own page
@@ -274,7 +281,7 @@ Which stages may set `enable_prefix_caching: true`:
 | AR stage that appends its mm outputs in `sample()` and sets `mm_outputs_written_in_sample = True` together with `requires_full_prefix_cached_hidden_states = False` (YuE2) | supported | The step snapshot is taken before `sample()` and cannot hold those outputs, so the runner discards the step context and builds the payload from the live outputs. KV blocks are still reused on a hit. Setting the flag without the hidden-state opt-out is refused when the policy is built. |
 | Token-only AR stage with `uses_native_kv_cache_only = True` and `requires_full_prefix_cached_hidden_states = False` (Ming3 Thinker) | native cache only | Bypasses the Omni stage-output tensor cache; native vLLM KV and aligned recurrent-state caching retain their own validation. No prefix hidden states or deferred multimodal outputs may be requested by this policy. |
 | Pooling stage | ignored | Never saves; the gate returns no config. |
-| `kv_role: kv_consumer` / `kv_both` | refused except the supported Qwen3-Omni MRv2 Mooncake configuration | Mooncake promotes matching output rows before receive completion; other consumers do not provide this guarantee. |
+| `kv_role: kv_consumer` / `kv_both` | refused unless the stage loads `OmniMooncakeStoreConnector`, which refuses unsupported configurations at startup | Mooncake promotes matching output rows before receive completion; other consumers do not provide this guarantee. |
 | Speculative decoding on the stage | refused at kv-cache init | Under async scheduling vLLM keeps `num_computed_tokens_cpu` optimistic (all drafts accepted) during the forward and corrects it afterwards; `step_slots_cpu` would mirror rows at the wrong slots. Not verified; refused as a whole. |
 | `prefix_match_unit` smaller than `block_size` | refused at kv-cache init | Sub-block hits make `num_computed_tokens` unaligned; the hit registry only mirrors whole blocks. |
 | Hybrid / sliding-window / multi-group kv cache (e.g. a talker with `attention_type: sliding_recompute`) | refused at kv-cache init | The cache mirrors exactly one full-attention block table. |
