@@ -1712,17 +1712,21 @@ class HunYuanSparseMoeBlock(nn.Module):
         self.n_logical_experts = self.n_routed_experts
         self.n_redundant_experts = 0
 
-        # The DiT backbone matches the AR/AR-adapter contract: the MoE router
-        # always runs in FP32 (official Hunyuan ``HunyuanTopKGate.wg`` is
-        # constructed with ``dtype=torch.float32``). ``None`` remains accepted
-        # for callers that explicitly opt out of the FP32 router.
-        self._shared_router_dtype = shared_router_dtype
+        # Preserve the FP32 router for floating-point checkpoints and load the
+        # serialized router method when ModelSlim explicitly quantizes it.
+        gate_quant_config = None
+        if quant_config is not None and current_omni_platform.is_npu():
+            from vllm_omni.platforms.npu.platform import get_modelslim_layer_quant_type
+
+            if get_modelslim_layer_quant_type(quant_config, f"{prefix}.gate") == "W8A8_MXFP8":
+                gate_quant_config = quant_config
+        self._shared_router_dtype = None if gate_quant_config is not None else shared_router_dtype
         self.gate = ReplicatedLinear(
             config.hidden_size,
             config.num_experts,
             bias=False,
-            quant_config=None,
-            params_dtype=shared_router_dtype,
+            quant_config=gate_quant_config,
+            params_dtype=self._shared_router_dtype,
             prefix=f"{prefix}.gate",
         )
         if config.use_mixed_mlp_moe > 0:

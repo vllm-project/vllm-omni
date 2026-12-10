@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.v1.kv_cache_interface import AttentionSpec
 from vllm_ascend.platform import NPUPlatform
 
@@ -22,6 +23,25 @@ _DIFFUSION_PACKED_MODULES_MAPPING = {
         "experts": ["experts.0.gate_up_proj", "experts.0.down_proj"],
     },
 }
+
+
+def get_modelslim_layer_quant_type(quant_config: QuantizationConfig | None, prefix: str) -> str | None:
+    if quant_config is None:
+        return None
+
+    from vllm.config import get_current_vllm_config
+    from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig, get_quant_type_for_layer
+
+    if not isinstance(quant_config, AscendModelSlimConfig):
+        return None
+    model_type = get_current_vllm_config().model_config.hf_config.model_type
+    quant_config._update_packed_modules_mapping(model_type)
+    return get_quant_type_for_layer(
+        quant_config.quant_description,
+        prefix,
+        quant_config.packed_modules_mapping,
+        prefix_mapper=lambda name: quant_config.quant_prefix_mapper(model_type, name),
+    )
 
 
 @cache
