@@ -605,6 +605,25 @@ class MiniMaxH3ImagePipeline(
                 weights_dir, num_layers=self.transformer.arch.num_layers, weight_files=weight_files
             )
 
+    def post_load_weights(self) -> None:
+        self.transformer.post_load_weights()
+        if self._online_adaln and not self.transformer.adaln_cache._online_tensor_files:
+            self.transformer.adaln_cache.bind_online_checkpoint(
+                self.model_root / "transformer", num_layers=self.transformer.arch.num_layers
+            )
+        if self.transformer.final_layer.fused_pdd_heads is None:
+            steps = self.transformer.final_layer.load_fused_pdd_heads(str(self.pdd_heads_path))
+            if steps != self.num_steps:
+                raise ValueError(
+                    f"{self.pdd_heads_path} holds {steps} heads, but pdd_config.json lists {self.num_steps}"
+                )
+            logger.info("MiniMax-H3-Image: %d fused PDD output heads loaded from %s", steps, self.pdd_heads_path)
+        # Startup is done: serve with vLLM's runtime CPU-thread policy. Each
+        # rank otherwise keeps one OpenMP thread per core, and the per-request
+        # host work (noise, Qwen image preprocessing, VAE input) spends tens of
+        # milliseconds in spin-wait contention across the ranks.
+        set_torch_threads_for_runtime()
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def component_of(item: tuple[str, torch.Tensor]) -> str:
             component = item[0].partition(".")[0]
@@ -622,21 +641,8 @@ class MiniMaxH3ImagePipeline(
                 (name[len(component) + 1 :], tensor) for name, tensor in group
             )
             loaded.update(f"{component}.{name}" for name in names)
-        self.transformer.post_load_weights()
-        if self._online_adaln and not self.transformer.adaln_cache._online_tensor_files:
-            self.transformer.adaln_cache.bind_online_checkpoint(
-                self.model_root / "transformer", num_layers=self.transformer.arch.num_layers
-            )
-        steps = self.transformer.final_layer.load_fused_pdd_heads(str(self.pdd_heads_path))
-        if steps != self.num_steps:
-            raise ValueError(f"{self.pdd_heads_path} holds {steps} heads, but pdd_config.json lists {self.num_steps}")
-        logger.info("MiniMax-H3-Image: %d fused PDD output heads loaded from %s", steps, self.pdd_heads_path)
+        self.post_load_weights()
         loaded.update(f"vae.{name}" for name, _ in self.vae.named_parameters())
-        # Startup is done: serve with vLLM's runtime CPU-thread policy. Each
-        # rank otherwise keeps one OpenMP thread per core, and the per-request
-        # host work (noise, Qwen image preprocessing, VAE input) spends tens of
-        # milliseconds in spin-wait contention across the ranks.
-        set_torch_threads_for_runtime()
         return loaded
 
     # -- request parsing -------------------------------------------------------

@@ -646,6 +646,8 @@ class MiniMaxH3FinalLayer(nn.Module):
             heads = {key: handle.get_tensor(key) for key in handle.keys()}
         steps = self.check_fused_pdd_heads(heads)
         device = self.video_out.weight.device
+        if device.type == "meta":
+            device = torch.device("cpu")
         self.fused_pdd_heads = {key: value.to(device=device, dtype=_FP32_DTYPE) for key, value in heads.items()}
         return steps
 
@@ -686,6 +688,8 @@ class MiniMaxH3FinalLayer(nn.Module):
         if self.pdd_steps is not None:
             raise ValueError("fused PDD heads cannot replace the FastH3 pdd_steps heads")
         device = self.video_out.weight.device
+        if device.type == "meta":
+            device = torch.device("cpu")
         self.fused_pdd_heads = {key: value.to(device=device, dtype=_FP32_DTYPE) for key, value in heads.items()}
 
     def _fused_pdd_project(self, h: torch.Tensor, name: str, step: int | None) -> torch.Tensor:

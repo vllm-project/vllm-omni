@@ -1021,6 +1021,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 logger.info("Quantization complete, offloaded model back to CPU")
 
         try:
+            post_load = getattr(model, "post_load_weights", None)
+            if callable(post_load):
+                post_load()
             self._apply_skip_softmax_calibration(model)
             model = model.eval()
             if self._hwr_state is not None:

@@ -194,3 +194,128 @@ def test_online_adaln_tp_prefill_syncs_rank_failure_before_all_gather(tmp_path, 
     with pytest.raises(torch.OutOfMemoryError, match="MiniMax H3 online AdaLN failed"):
         cache.prefill_online_plans({"t2i": torch.randn(1, arch.time_embed_dim)})
     assert sync_calls == 2 and not cache._online_plans
+
+
+def test_hwr_warm_hit_initializes_pdd_heads_without_ordinary_sources(tmp_path, monkeypatch):
+    import vllm_omni.diffusion.model_loader.diffusers_loader as dl_mod
+    from vllm_omni.diffusion.model_loader.host_weight_plan import HostWeightPlan, TensorBinding
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
+    from vllm_omni.diffusion.offloader.base import OffloadConfig, OffloadStrategy
+
+    arch = _small_arch()
+    weights, _ = _make_adaln_weights(arch, seed=31)
+    transformer_dir = tmp_path / "transformer"
+    transformer_dir.mkdir()
+    shard = transformer_dir / "model-00001-of-00001.safetensors"
+    save_file(weights, str(shard))
+    (transformer_dir / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {k: shard.name for k in weights}}), encoding="utf-8"
+    )
+    pdd_path = tmp_path / "pdd_heads.safetensors"
+    save_file(
+        {
+            "video_out.weight": torch.randn(2, 16, arch.hidden_size),
+            "video_out.bias": torch.randn(2, 16),
+        },
+        str(pdd_path),
+    )
+
+    class _FailDefaultHead(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_size = arch.hidden_size
+            self.output_size = 16
+            self.weight = torch.nn.Parameter(torch.empty(16, arch.hidden_size, device="meta"))
+
+        def forward(self, *_a, **_kw):
+            pytest.fail("Entered default TP output head instead of fused PDD head")
+
+    cache = MiniMaxH3RuntimeAdalnCache(online_checkpoint=True)
+    final_layer = object.__new__(h3.MiniMaxH3FinalLayer)
+    torch.nn.Module.__init__(final_layer)
+    final_layer.norm = torch.nn.LayerNorm(arch.hidden_size, elementwise_affine=False)
+    final_layer.adaln_proj = MiniMaxH3AdalnProj(
+        arch,
+        arch.final_adaln_out_features,
+        None,
+        expand_ratio=2,
+        modality_num=1,
+        prefix="final_layer.adaln_proj",
+        adaln_cache=cache,
+    )
+    final_layer.pdd_steps = None
+    final_layer.video_out = _FailDefaultHead()
+    final_layer.audio_out = None
+    final_layer.fused_pdd_heads = None
+
+    # Simulate rank 1 under DiT TP2 + text_encoder TP1 on an HWR warm hit:
+    # weights_sources has only transformer, so ordinary_sources is empty and load_weights() is skipped.
+    source = DiffusersPipelineLoader.ComponentSource("MiniMaxAI/MiniMax-H3-Image", "transformer", None, "transformer.")
+
+    class _Rank1Pipeline(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._online_adaln = True
+            self.model_root = tmp_path
+            self.pdd_heads_path = pdd_path
+            self.num_steps = 2
+            self.weights_sources = [source]
+            self.transformer = SimpleNamespace(
+                arch=arch, adaln_cache=cache, final_layer=final_layer, post_load_weights=lambda: None
+            )
+
+        on_weight_source_resolved = MiniMaxH3ImagePipeline.on_weight_source_resolved
+        post_load_weights = MiniMaxH3ImagePipeline.post_load_weights
+
+        def load_weights(self, *_a, **_kw):
+            pytest.fail("Rank 1 has no ordinary sources on HWR warm hit")
+
+    stub = _Rank1Pipeline()
+    hwr_plan = HostWeightPlan(
+        backing_kind="host_weight_runtime",
+        bindings={"transformer.x": TensorBinding("x", "")},
+        planned_source_prefixes=frozenset({"transformer."}),
+    )
+    loader = object.__new__(DiffusersPipelineLoader)
+    loader.load_config = SimpleNamespace(use_tqdm_on_load=False, safetensors_load_strategy="lazy")
+    loader.od_config = SimpleNamespace(model="MiniMaxAI/MiniMax-H3-Image", dtype=torch.bfloat16)
+    loader.parallel_config = SimpleNamespace(
+        tensor_parallel_size=2, use_hsdp=False, data_parallel_size=1, sequence_parallel_size=1
+    )
+    loader.quant_config = None
+    loader._force_canonical_load = False
+
+    def fake_resolve_hwr(model, modules, **_kw):
+        loader._prepare_hwr_sources(model, SimpleNamespace(dit_names=("transformer",)), (source,))
+        return {"plan": hwr_plan}
+
+    monkeypatch.setattr(dl_mod, "resolve_offload", lambda _cfg: OffloadConfig(OffloadStrategy.DISTRIBUTED_LAYER_WISE))
+    monkeypatch.setattr(
+        dl_mod.ModuleDiscovery,
+        "discover",
+        staticmethod(lambda _m: SimpleNamespace(dit_names=(), dits=(), encoder_names=(), encoders=())),
+    )
+    monkeypatch.setattr(loader, "_init_from_load_format", lambda *_a, **_kw: stub)
+    monkeypatch.setattr(loader, "_prepare_weights", lambda *_a: (str(transformer_dir), [str(shard)], True))
+    monkeypatch.setattr(loader, "_get_checkpoint_adapter", lambda *_a, **_kw: None)
+    monkeypatch.setattr(loader, "_resolve_hwr", fake_resolve_hwr)
+    monkeypatch.setattr(loader, "_apply_skip_softmax_calibration", lambda _m: None)
+    monkeypatch.setattr(loader, "_publish_hwr_after_load", lambda *_a: None)
+    monkeypatch.setattr(loader, "_validate_attention_schedule_candidates", lambda _m: None)
+    monkeypatch.setattr(loader, "_log_w4a8_fallback_load_summaries", lambda _m: None)
+    monkeypatch.setattr(loader, "_attach_offload_startup_state", lambda _m: None)
+
+    loader.load_model("cpu")
+    assert set(cache._online_tensor_files.values()) == {str(shard)}
+    assert final_layer.fused_pdd_heads is not None
+
+    # Forward on rank 1 uses the fused PDD head (never touching _FailDefaultHead / TP all_gather).
+    t_emb = torch.randn(1, arch.time_embed_dim)
+    cache.prepare(t_emb, digest="t2i")
+    video, _ = final_layer(
+        torch.randn(4, arch.hidden_size),
+        t_emb=t_emb,
+        inverse_indices=torch.zeros(4, dtype=torch.long),
+        pdd_step=1,
+    )
+    assert video.shape == (4, 16)
