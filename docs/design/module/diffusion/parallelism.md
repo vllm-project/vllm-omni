@@ -109,8 +109,8 @@ resource cache includes actual lengths, strides, metadata and softmax scale.
 Capacity eviction retires graphs before releasing their buffers. A cache miss
 does not prevent metadata selection. Unsupported replicated query-prefix and
 piecewise schedules retain one image-head group; KV-only prefixes are modeled
-with their actual lengths. Prefix buckets do not permit one graph to replay
-different sequence lengths. Generic denoise graph support remains unchanged.
+with their actual lengths. Different lengths prepare distinct layouts and
+cannot replay one captured graph. Generic denoise graph support remains unchanged.
 
 Calibration creates an explicit capture stream after each callback's resources
 are prepared, avoiding aliases from recycling the default capture stream.

@@ -46,8 +46,6 @@ class PolicyFacts:
     min_gain_fraction: float = 0.05
     max_model_error: float = 0.15
     max_prefix_rows: int = 1024
-    prefix_buckets: tuple[int, ...] = (0, 64, 256, 1024)
-    max_workspace_bytes: int | None = None
     preserve_split_k: bool = True
     candidate_widths: tuple[tuple[int, ...], ...] | None = None
 
@@ -60,18 +58,8 @@ class PolicyFacts:
             raise ValueError("min_gain_us must be finite and nonnegative")
         if not 0 <= self.min_gain_fraction < 1 or not 0 <= self.max_model_error < 1:
             raise ValueError("gain and error fractions must be in [0, 1)")
-        if self.max_prefix_rows < 0 or not self.prefix_buckets or self.prefix_buckets[0] != 0:
-            raise ValueError("prefix buckets must start at zero")
-        if any(type(x) is not int or x < 0 for x in self.prefix_buckets):
-            raise ValueError("prefix buckets must be nonnegative integers")
-        if tuple(sorted(set(self.prefix_buckets))) != self.prefix_buckets:
-            raise ValueError("prefix buckets must be strictly increasing")
-        if self.prefix_buckets[-1] < self.max_prefix_rows:
-            raise ValueError("prefix buckets must cover max_prefix_rows")
-        if self.max_workspace_bytes is not None and (
-            type(self.max_workspace_bytes) is not int or self.max_workspace_bytes < 0
-        ):
-            raise ValueError("workspace budget must be nonnegative")
+        if self.max_prefix_rows < 0:
+            raise ValueError("max_prefix_rows must be nonnegative")
         if self.candidate_widths is not None:
             if len(self.candidate_widths) > 8 or any(type(parts) is not tuple for parts in self.candidate_widths):
                 raise ValueError("at most eight tuple candidates are supported")
@@ -83,8 +71,6 @@ class HeadPlan:
     reason: str
     predicted_us: float | None = None
     native_us: float | None = None
-    prefix_capacity: int = 0
-    workspace_bytes: int = 0
 
 
 class UnsupportedCostError(ValueError):
@@ -285,22 +271,6 @@ def candidates(facts: LayoutFacts, cost: KernelCostModel, policy: PolicyFacts) -
     return tuple(result)
 
 
-def workspace_bytes(facts: LayoutFacts, groups: int, prefix_capacity: int) -> int:
-    """CE symmetric workspace only, matching _configure's byte accounting.
-
-    Excludes backend scratch, graph-private pools and packed output scratch.
-    Capacity bucketing is NOT a claim that graphs can replay dynamic lengths.
-    """
-    if groups <= 0 or prefix_capacity < facts.prefix_rows:
-        raise ValueError("invalid group count or prefix capacity")
-    local_heads = facts.heads // facts.n
-    rows = facts.n * facts.rows_per_rank
-    flags = 2 * ((4 * facts.n * (groups + 2) + 4095) // 4096) * 4096
-    inputs = (3 * rows + 2 * prefix_capacity) * local_heads * facts.d * 2
-    output_rows = rows if facts.direct_output else facts.rows_per_rank
-    return flags + inputs + output_rows * facts.heads * facts.d * 2
-
-
 def select(plan_in: LayoutFacts, cost: KernelCostModel, policy: PolicyFacts = PolicyFacts()) -> HeadPlan:
     """Evaluate actual Q/KV lengths on every call, then freeze before capture.
 
@@ -317,16 +287,14 @@ def select(plan_in: LayoutFacts, cost: KernelCostModel, policy: PolicyFacts = Po
         return HeadPlan(None, "world size or rank-local heads do not permit splitting")
     if facts.prefix_rows > policy.max_prefix_rows:
         return HeadPlan(None, "prefix exceeds policy support range")
-    bucket = next(b for b in policy.prefix_buckets if facts.prefix_rows <= b)
     error = cost.unsupported_reason(facts)
     if error:
-        return HeadPlan(None, error, prefix_capacity=bucket)
+        return HeadPlan(None, error)
     residual = cost.relative_error
     if not cost.trusted or not math.isfinite(residual) or not 0 <= residual <= policy.max_model_error:
         return HeadPlan(
             None,
             "untrusted cost model or excessive validation residual",
-            prefix_capacity=bucket,
         )
     try:
         native = estimate_makespan(facts, cost, (heads,))
@@ -335,13 +303,10 @@ def select(plan_in: LayoutFacts, cost: KernelCostModel, policy: PolicyFacts = Po
             raise ValueError("split-K factors must be positive integers")
         choices = candidates(facts, cost, policy)
     except (UnsupportedCostError, ValueError, OverflowError) as exc:
-        return HeadPlan(None, f"unsupported or invalid cost model: {exc}", prefix_capacity=bucket)
-    best, winner, allocation = native, None, 0
+        return HeadPlan(None, f"unsupported or invalid cost model: {exc}")
+    best, winner = native, None
     for parts in choices:
         if not 2 <= len(parts) <= 4 or not valid_widths(parts, heads, policy.min_width):
-            continue
-        needed = workspace_bytes(facts, len(parts), bucket)
-        if policy.max_workspace_bytes is not None and needed > policy.max_workspace_bytes:
             continue
         try:
             if policy.preserve_split_k and any(cost.split_kv(facts, w) != native_split for w in parts):
@@ -351,20 +316,17 @@ def select(plan_in: LayoutFacts, cost: KernelCostModel, policy: PolicyFacts = Po
             continue
         margin = max(policy.min_gain_us, policy.min_gain_fraction * native)
         if predicted < best and native - predicted > margin:
-            best, winner, allocation = predicted, parts, needed
+            best, winner = predicted, parts
     if winner is None:
         return HeadPlan(
             None,
             "no supported candidate beats the unsplit reference and minimum gain threshold",
             native,
             native,
-            bucket,
         )
     return HeadPlan(
         winner,
         f"predicted saving {native - best:.3f} us exceeds the minimum gain threshold",
         best,
         native,
-        bucket,
-        allocation,
     )

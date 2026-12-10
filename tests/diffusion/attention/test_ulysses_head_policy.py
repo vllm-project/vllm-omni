@@ -8,7 +8,7 @@ from types import MethodType, SimpleNamespace
 import pytest
 import torch
 
-from vllm_omni.diffusion.attention.parallel.head_overlap.head_candidates import eligible
+from vllm_omni.diffusion.attention.parallel.head_overlap.head_policy import eligible
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 

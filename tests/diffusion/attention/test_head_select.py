@@ -19,7 +19,6 @@ from vllm_omni.diffusion.attention.parallel.head_overlap.head_select import (
     pipeline_makespan,
     select,
     valid_widths,
-    workspace_bytes,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -106,9 +105,7 @@ def test_pipeline_handles_empty_or_mismatched_stages():
 
 
 def test_optimal_partition_changes_with_actual_kv_and_no_cache():
-    policy = PolicyFacts(
-        min_gain_fraction=0, max_prefix_rows=32768, prefix_buckets=(0, 32768), candidate_widths=((5, 11), (7, 9))
-    )
+    policy = PolicyFacts(min_gain_fraction=0, max_prefix_rows=32768, candidate_widths=((5, 11), (7, 9)))
     short = replace(FACTS, variant="prefix_kv", prefix_rows=1024, nkv=10240)
     long = replace(short, prefix_rows=21504, nkv=30720)
     assert estimate_makespan(short, COST, (5, 11)) == 89
@@ -265,18 +262,6 @@ def test_packed_physical_rows_determine_transfer_not_logical_rows():
     assert estimate_makespan(packed, replace(COST, wave_slope=0), (16,)) == 64
 
 
-def test_prefix_buckets_are_capacity_only_and_workspace_is_in_bytes():
-    facts = replace(FACTS, variant="prefix_kv", prefix_rows=65, nkv=9281)
-    plan = select(facts, COST)
-    assert plan.prefix_capacity == 256
-    expected = 8192 + (3 * 9216 + 2 * 256) * 16 * 128 * 2 + 4608 * 32 * 128 * 2
-    assert workspace_bytes(facts, 4, 256) == expected
-    assert select(facts, COST, PolicyFacts(max_workspace_bytes=expected - 1)).widths is None
-    assert workspace_bytes(replace(FACTS, direct_output=True), 2, 0) == (
-        8192 + 3 * 9216 * 16 * 128 * 2 + 9216 * 32 * 128 * 2
-    )
-
-
 @pytest.mark.parametrize(
     "changes",
     [
@@ -285,10 +270,6 @@ def test_prefix_buckets_are_capacity_only_and_workspace_is_in_bytes():
         {"min_gain_us": math.nan},
         {"min_gain_fraction": 1},
         {"max_model_error": math.nan},
-        {"prefix_buckets": (0, 64, 64, 1024)},
-        {"prefix_buckets": (64, 1024)},
-        {"prefix_buckets": (0, 64)},
-        {"max_workspace_bytes": -1},
         {"candidate_widths": ((8, 8),) * 9},
     ],
 )
