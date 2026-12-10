@@ -1487,9 +1487,7 @@ def _materialize_replay_rows(rows: list, *, keep_streaming: bool) -> list:
     segmented output branch rebuilds the next part list from it.
     """
     types: tuple[type, ...] = (
-        (ResidentAttCache,)
-        if keep_streaming
-        else (ResidentAttCache, StreamingAttCache, PromptBackedAttCache)
+        (ResidentAttCache,) if keep_streaming else (ResidentAttCache, StreamingAttCache, PromptBackedAttCache)
     )
     return [row.materialize() if isinstance(row, types) else row for row in rows]
 
