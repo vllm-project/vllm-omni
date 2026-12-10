@@ -19,8 +19,9 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import INTERRUPT
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
-CHUNK_EOS, CHUNK_TTS_EOS, LISTEN, TURN_EOS = 5, 6, 7, 9
+SPEAK, CHUNK_EOS, CHUNK_TTS_EOS, LISTEN, TURN_EOS = 4, 5, 6, 7, 9
 SPECIAL_TOKEN_IDS = {
+    "speak_token_id": SPEAK,
     "chunk_eos_token_id": CHUNK_EOS,
     "chunk_tts_eos_token_id": CHUNK_TTS_EOS,
     "listen_token_id": LISTEN,
@@ -48,29 +49,92 @@ def test_speech_unit_closed_by_listen(token_ids: list[int], closes_speech: bool)
     assert MiniCPMO45DuplexPolicy.speech_unit_closed_by_listen(token_ids, SPECIAL_TOKEN_IDS) is closes_speech
 
 
-def _stage0_output(token_ids: list[int], *, finished: bool = True, text_input: bool = False) -> SimpleNamespace:
+@pytest.mark.parametrize(
+    ("token_ids", "carries_speech"),
+    [
+        ([SPEAK, TEXT, LISTEN], True),
+        ([TEXT, TEXT, LISTEN], True),
+        ([SPEAK, TEXT, TURN_EOS, LISTEN], True),
+        ([SPEAK, LISTEN], False),
+        ([TEXT, LISTEN], False),
+        ([TURN_EOS, LISTEN], False),
+        ([SPEAK, TEXT, CHUNK_EOS, LISTEN], False),
+        ([LISTEN], False),
+        ([SPEAK, TEXT, CHUNK_EOS], False),
+        ([], False),
+    ],
+)
+def test_listen_unit_carries_speech(token_ids: list[int], carries_speech: bool) -> None:
+    assert MiniCPMO45DuplexPolicy.listen_unit_carries_speech(token_ids, SPECIAL_TOKEN_IDS) is carries_speech
+
+
+def _stage0_output(
+    token_ids: list[int], *, finished: bool = True, text_input: bool = False, speech_yield: bool = False
+) -> SimpleNamespace:
     completion = SimpleNamespace(token_ids=token_ids, stop_reason=token_ids[-1], text="", multimodal_output={})
     return SimpleNamespace(
         request_id="duplex-s.c2Vzc2lvbg==.e.0.r.stage0",
         outputs=[completion],
         finished=finished,
-        multimodal_output={"special_token_ids": dict(SPECIAL_TOKEN_IDS), "duplex_text_input": text_input},
+        multimodal_output={
+            "special_token_ids": dict(SPECIAL_TOKEN_IDS),
+            "duplex_text_input": text_input,
+            "duplex_speech_yield": speech_yield,
+        },
     )
 
 
-def _decide(token_ids: list[int], *, text_input: bool = False):
+def _decide(token_ids: list[int], *, text_input: bool = False, speech_yield: bool = False):
     return MiniCPMO45DuplexPlugin(lambda *args: None).decide_output(
         stage_id=0,
         final_stage_id=2,
         segment_finished=True,
         segment_token_ids=tuple(token_ids),
         segment_output_metadata={},
-        output=_stage0_output(token_ids, text_input=text_input),
+        output=_stage0_output(token_ids, text_input=text_input, speech_yield=speech_yield),
     )
 
 
 def test_plugin_forwards_speech_closed_by_listen_to_the_talker() -> None:
     assert _decide([TEXT, TEXT, TURN_EOS, LISTEN]) is None
+
+
+def test_plugin_forwards_a_flagged_speech_yield_unit_to_the_talker() -> None:
+    output = _stage0_output([TEXT, TEXT, TURN_EOS, LISTEN])
+    output.multimodal_output["duplex_speech_yield"] = True
+    assert (
+        MiniCPMO45DuplexPlugin(lambda *args: None).decide_output(
+            stage_id=0,
+            final_stage_id=2,
+            segment_finished=True,
+            segment_token_ids=(TEXT, TEXT, TURN_EOS, LISTEN),
+            segment_output_metadata={},
+            output=output,
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize("speech_yield", [True, False], ids=["flagged", "unflagged"])
+@pytest.mark.parametrize(
+    ("token_ids", "carries_speech"),
+    [
+        ([SPEAK, TEXT, LISTEN], True),
+        ([TEXT, TEXT, LISTEN], True),
+        ([SPEAK, LISTEN], False),
+        ([SPEAK, TEXT, CHUNK_EOS, LISTEN], False),
+        ([LISTEN], False),
+    ],
+    ids=["speak_and_text", "text_only", "bare_speak", "speech_in_earlier_unit", "bare_listen"],
+)
+def test_plugin_forwards_a_flagged_yield_only_when_its_unit_carries_speech(
+    token_ids: list[int], carries_speech: bool, speech_yield: bool
+) -> None:
+    decision = _decide(token_ids, speech_yield=speech_yield)
+
+    assert (decision is None) is (speech_yield and carries_speech)
+    if decision is not None:
+        assert decision.metadata["duplex_native_decision"] == "listen"
 
 
 @pytest.mark.parametrize("final_stage", [0, 2])
@@ -149,15 +213,14 @@ def test_data_plane_does_not_project_speech_closed_by_listen_as_model_listen() -
     assert _projected_model_listens([TEXT, TEXT, TURN_EOS, LISTEN]) == []
 
 
-@pytest.mark.parametrize(
-    ("text_input", "explicit_reply", "continues"),
-    [(False, False, False), (True, False, True), (False, True, False), (True, True, False)],
-)
-def test_data_plane_projects_listen_with_the_append_boundary(text_input, explicit_reply, continues) -> None:
+@pytest.mark.parametrize("text_input", [False, True])
+@pytest.mark.parametrize("ending", [None, "duplex_explicit_reply", "duplex_speech_yield"])
+def test_data_plane_projects_listen_with_the_append_boundary(text_input, ending) -> None:
     session = MiniCPMO45DataPlaneSession(lambda *args, **kwargs: "")
     output = _stage0_output([LISTEN], text_input=text_input)
-    output.multimodal_output["duplex_explicit_reply"] = explicit_reply
+    if ending is not None:
+        output.multimodal_output[ending] = True
     (result,) = session.project_output(output)
     assert result["model_listen"] is True
-    assert result["end_of_turn"] is explicit_reply
-    assert bool(result.get("continue_with_partial_input")) is continues
+    assert result["end_of_turn"] is (ending is not None)
+    assert bool(result.get("continue_with_partial_input")) is (text_input and ending is None)
