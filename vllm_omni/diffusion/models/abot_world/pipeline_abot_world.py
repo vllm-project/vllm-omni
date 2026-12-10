@@ -24,6 +24,11 @@ from vllm.distributed import get_tensor_model_parallel_world_size
 
 from vllm_omni.diffusion.data import ARDiffusionChunkMetadata, DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
+from vllm_omni.diffusion.distributed.autoencoders.streaming_decode import (
+    StreamingDecodeState,
+    SupportsStreamingDecode,
+)
+from vllm_omni.diffusion.distributed.autoencoders.wan_streaming_decode import WanStreamingDecoder
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import set_forward_context_denoise_step_idx
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
@@ -44,7 +49,6 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionKVBranchSpec,
     ARDiffusionKVCacheSpec,
 )
-from vllm_omni.experimental.ar_diffusion.streaming_decode import StreamingDecodeState, WanStreamingDecoder
 
 from .abot_world_transformer import (
     ABotAttentionCache,
@@ -460,6 +464,7 @@ class ABotWorldCausalPipeline(
 
         # Both decoders use the original Wan image encoder and latent contract.
         self.vae_encoder = self._load_vae(model_path, dtype)
+        self._streaming_decoder: SupportsStreamingDecode
         if self._vae_backend == "taew2_2":
             self.vae = TAEW2Decoder(os.path.join(model_path, "taew2_2.pth"), dtype).to(self.device)
             self._streaming_decoder = self.vae
