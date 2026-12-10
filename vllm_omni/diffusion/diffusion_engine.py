@@ -76,6 +76,7 @@ from vllm_omni.diffusion.sched.interface import (
     DiffusionSchedulerOutput,
     SchedulerRequestState,
 )
+from vllm_omni.diffusion.torch_tweak import TorchTweakSettings
 from vllm_omni.diffusion.utils.pipeline_utils import (
     pipeline_supports,
     resolve_custom_pipeline_cls,
@@ -292,6 +293,9 @@ class DiffusionEngine:
     # Disabled until runtime initialization resolves the pipeline capability.
     _request_cancellations: RequestCancellationRegistry | None = None
     _streaming_playback: dict[str, _StreamingPlayback] | None = None
+    _torch_tweak_enabled: bool = False
+    _torch_tweak_idle_seconds: float | None = None
+    _torch_tweak_idle_since: float | None = None
 
     def __init__(
         self,
@@ -523,6 +527,10 @@ class DiffusionEngine:
         # Copied onto the existing output metrics payload so queue monitoring
         # reuses the normal diffusion result path without additional IPC.
         self._scheduler_num_waiting_reqs = 0
+        settings = TorchTweakSettings.from_config(self.od_config)
+        self._torch_tweak_enabled = settings is not None
+        self._torch_tweak_idle_seconds = None if settings is None else settings.idle_tuning_seconds
+        self._torch_tweak_idle_since = None
 
     def _init_execute_fn(self) -> None:
         if self.execution_mode == DiffusionExecutionMode.STEP_BATCH:
@@ -748,9 +756,8 @@ class DiffusionEngine:
                 # A paused/idle engine has no next wave to deliver an abort.
                 # This also covers an abort of the last request when no later
                 # scheduler wave exists to surface its terminal output.
-                with self._cv:
-                    pending_finished = self.scheduler.pending_finished_request_ids()
-                self._emit_finished_outputs(pending_finished, None)
+                self._emit_pending_finished_outputs()
+            self._tune_torch_tweak_when_idle()
 
             with self._cv:
                 if self._rpc_queue.empty() and self.abort_queue.empty() and not self.stop_event.is_set():
@@ -875,6 +882,7 @@ class DiffusionEngine:
                 # local would also retain the previous video during execute_fn
                 # on the next iteration. Do not mutate the shared result.
                 del runner_output
+                self._torch_tweak_idle_since = time.monotonic()
 
             if not sched_output.scheduled_request_ids and self.scheduler._kv_draining_requests:
                 # Only exceptional in-flight receives need idle polling. New
@@ -1172,6 +1180,46 @@ class DiffusionEngine:
                 state.played_seconds = played_seconds
                 self._cv.notify_all()
 
+    def _tune_torch_tweak_when_idle(self) -> None:
+        """Lets the worker tune one shape that waits for Torch Tweak once the engine has had no work for a while.
+
+        `_torch_tweak_idle_since` is None while no shape may wait.
+        """
+        if self._torch_tweak_idle_seconds is None or self._torch_tweak_idle_since is None:
+            return
+        now = time.monotonic()
+        with self._cv:
+            if self.stop_event is None or self.stop_event.is_set():
+                return
+            busy = (
+                self._scheduling_paused
+                or self.scheduler.has_requests()
+                or not self._rpc_queue.empty()
+                or not self.abort_queue.empty()
+            )
+        if busy:
+            self._torch_tweak_idle_since = now
+            return
+        if now - self._torch_tweak_idle_since < self._torch_tweak_idle_seconds:
+            return
+        try:
+            pending = self.executor.collective_rpc("tune_torch_tweak", unique_reply_rank=0)
+        except Exception:
+            logger.warning("Torch Tweak tuning failed", exc_info=True)
+            pending = 0
+        self._torch_tweak_idle_since = time.monotonic() if pending else None
+
+    def _emit_pending_finished_outputs(self) -> None:
+        with self._cv:
+            pending_finished = self.scheduler.pending_finished_request_ids()
+        self._emit_finished_outputs(pending_finished, None)
+        if pending_finished:
+            self._restart_torch_tweak_idle_window()
+
+    def _restart_torch_tweak_idle_window(self) -> None:
+        if self._torch_tweak_idle_since is not None:
+            self._torch_tweak_idle_since = time.monotonic()
+
     def _process_rpc_queue(self) -> None:
         """Execute pending collective_rpc tasks from the busy-loop thread.
 
@@ -1187,6 +1235,7 @@ class DiffusionEngine:
             try:
                 self._run_rpc_task(task)
             finally:
+                self._restart_torch_tweak_idle_window()
                 if task.method == "submit_interaction":
                     request_id = task.args[0] if task.args else (task.kwargs or {})["request_id"]
                     interaction = task.args[1] if len(task.args) >= 2 else (task.kwargs or {}).get("interaction")
@@ -1610,6 +1659,8 @@ class DiffusionEngine:
         """Run model-owned preprocessing once, before entering Engine locks."""
 
         self._validate_pre_tokenized_prompt(request)
+        if self._torch_tweak_enabled and request.sampling_params.lora_request is not None:
+            raise ValueError("A Torch Tweak stage serves no per-request LoRA: its backends hold the base weights.")
         pre_process_func = getattr(self, "pre_process_func", None)
         if pre_process_func is not None:
             request = pre_process_func(request)
@@ -2392,6 +2443,7 @@ class DiffusionEngine:
             request_ids.extend((ids,) if isinstance(ids, str) else ids)
 
         self._abort_requests(request_ids)
+        self._restart_torch_tweak_idle_window()
 
     def _abort_requests(self, request_ids: str | Iterable[str]) -> None:
         request_ids = [request_ids] if isinstance(request_ids, str) else list(request_ids)

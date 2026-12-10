@@ -891,10 +891,13 @@ class DiffusionWorker:
         )
 
     def get_mixfusion_capabilities(self) -> list[MixFusionCapability]:
+        from vllm_omni.diffusion.mixfusion.scheduling import MixFusionCapability
         from vllm_omni.diffusion.mixfusion.setup import inspect_mixfusion_capability
 
         assert self.model_runner is not None and self.model_runner.pipeline is not None
         pipeline = self.model_runner.pipeline
+        if self.model_runner.torch_tweak is not None:
+            return [MixFusionCapability(reason="Torch Tweak tunes this stage without the MixFusion step")]
         return _run_and_gather_rank_values(
             "MixFusion capability discovery", lambda: inspect_mixfusion_capability(pipeline)
         )
@@ -904,6 +907,12 @@ class DiffusionWorker:
         if self.model_runner is None:
             raise RuntimeError("Model runner must be initialized before Helios VAE warmup")
         self.model_runner.run_helios_vae_warmup()
+
+    def tune_torch_tweak(self) -> int:
+        """Restores or tunes one shape that waits for Torch Tweak. Returns the shapes still waiting."""
+        if self.model_runner is None:
+            return 0
+        return self.model_runner.tune_torch_tweak()
 
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
         """Return native rank-local specs for every diffusion Worker."""

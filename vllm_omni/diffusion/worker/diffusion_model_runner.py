@@ -14,7 +14,7 @@ import copy
 import gc
 import math
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
 from typing import TYPE_CHECKING, Any, ClassVar, cast
@@ -97,7 +97,7 @@ from vllm_omni.diffusion.sched.interface import (
     NewRequestData,
     validate_new_request_data_identity,
 )
-from vllm_omni.diffusion.torch_tweak import tune_with_torch_tweak
+from vllm_omni.diffusion.torch_tweak import TorchTweakModules, tune_with_torch_tweak
 from vllm_omni.diffusion.worker.chunk_executor import advance_chunk
 from vllm_omni.diffusion.worker.input_batch import InputBatch, scatter_latents
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
@@ -239,6 +239,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
     """
 
     _chunk_step_grouping: ClassVar[bool] = False
+    torch_tweak: TorchTweakModules | None = None
 
     def __init__(
         self,
@@ -535,8 +536,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             if not current_omni_platform.supports_torch_inductor() or hasattr(self.pipeline, "setup_compile"):
                 raise ValueError("Attention strategies require the shared transformer compiler")
 
-        # Apply torch.compile if not in eager mode and Torch Tweak does not tune the stage
-        if not self.od_config.enforce_eager and not tune_with_torch_tweak(self.pipeline, self.od_config, self.device):
+        self.torch_tweak = tune_with_torch_tweak(self.pipeline, self.od_config, self.device)
+        # Apply torch.compile if not in eager mode
+        if not self.od_config.enforce_eager and self.torch_tweak is None:
             if current_omni_platform.supports_torch_inductor():
                 if hasattr(self.pipeline, "setup_compile"):
                     try:
@@ -667,7 +669,21 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         warmup = getattr(self.pipeline, "warmup_vae_profiles", None)
         if not callable(warmup):
             raise ValueError("additional_config.helios_vae_warmup_profiles is only supported by HeliosPipeline")
-        warmup(profiles)
+        with self.torch_tweak.untuned() if self.torch_tweak is not None else nullcontext():
+            warmup(profiles)
+
+    def tune_torch_tweak(self) -> int:
+        """Restores or tunes one shape that waits for Torch Tweak. Returns the shapes still waiting."""
+        if self.torch_tweak is None:
+            return 0
+        with set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=self.od_config):
+            return self.torch_tweak.tune_one()
+
+    def _untuned_for_warmup(self, request_ids: Iterable[str]) -> AbstractContextManager[None]:
+        """Keeps the shapes of startup warm-up and memory profiling requests out of Torch Tweak."""
+        if self.torch_tweak is None or not all(map(OmniDiffusionRequest.is_dummy_run_request_id, request_ids)):
+            return nullcontext()
+        return self.torch_tweak.untuned()
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """Collect native specs from cache-enabled loaded attention modules."""
@@ -1019,7 +1035,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             OffloadStrategy.SUBMODULE,
         )
         grad_context = torch.no_grad() if (use_hsdp or use_distributed_offload) else torch.inference_mode()
-        with grad_context:
+        with grad_context, self._untuned_for_warmup(req.request_id for req in reqs):
             for req in reqs:
                 self._prepare_request_for_forward(
                     req,
@@ -1822,7 +1838,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
 
         use_hsdp = self.od_config.parallel_config.use_hsdp
         grad_context = torch.no_grad() if use_hsdp else torch.inference_mode()
-        with grad_context:
+        with grad_context, self._untuned_for_warmup(scheduler_output.scheduled_request_ids):
             pipeline = self.pipeline
             assert pipeline is not None, "Model not loaded. Call load_model() first."
             had_active_states = bool(self.state_cache)
