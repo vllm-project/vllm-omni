@@ -190,15 +190,24 @@ The native image pipeline also offers exact request-local text refinement reuse:
 --additional-config '{"minimax_h3_reuse_refined_text":true}'
 ```
 
-This option defaults to false. It requires unquantized native CUDA Flash
-Attention, TP2, USP1 and DP1. For text-to-image, one denoise invocation owns
-the full refined text activation. The first step computes it at the original
-point in the forward pass. Later steps reuse those rows before local slicing,
-while latent projections, timestep embeddings and every main DiT block still
-run. The activation is released with that invocation and is never reused for
-another prompt or adapter. Image editing and video keep their existing path.
-Execution must use eval and no-grad mode. This is exact activation reuse,
-not approximate cross-step denoising or a prompt cache across requests.
+On CUDA, this option defaults to false and requires unquantized native Flash
+Attention with TP2, USP1 and DP1. It applies to text-to-image requests.
+
+On Ascend, the eager image pipeline enables this reuse by default for
+unquantized native Flash Attention with TP4, USP1 and DP1. Reference editing
+uses the same request-constant text embedding regardless of the number of
+reference images. The reported quality and latency checks used one reference. Set `minimax_h3_reuse_refined_text` to `false` to
+disable it. This path requires the default attention schedule and KV dtype,
+with CPU and layerwise offload, diffusion profiling, LoRA and diffusion cache
+backends disabled. The four ranks check eligibility together so that a hook
+or replaced refiner on one rank selects the ordinary path for the request.
+On Ascend 910B1, the separate native row-parallel projection path also requires
+`HCCL_DETERMINISTIC=true` for a reproducible reduction order.
+
+In eval and no-grad mode the first denoising step computes the refined text
+activation. Subsequent steps within that request reuse it before local
+slicing. Latent projections, timestep embeddings and every main DiT block
+still run at each step. The request releases the activation when it finishes.
 When combining additional options, supply them in one JSON object.
 
 ## Host-weight loading

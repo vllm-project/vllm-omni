@@ -71,6 +71,8 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.data import OmniDiffusionConfig
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
 
+    from .npu.row_parallel import RequestProjectionReplicas
+
 logger = init_logger(__name__)
 
 
@@ -768,6 +770,7 @@ class MiniMaxH3DiTModel(nn.Module):
     _layerwise_offload_blocks_attrs = ["blocks"]
     # Set by enable_vdn for a VDN-H3 checkpoint.
     vdn_config: VDNConfig | None = None
+    _use_image_row_parallel = False
 
     @staticmethod
     def _is_transformer_block(name: str, module: nn.Module) -> bool:
@@ -1225,11 +1228,13 @@ class MiniMaxH3DiTModel(nn.Module):
 
     def _apply(self, fn, recurse=True):
         # Derived outputs must not keep the old device alive after offload/move.
+        self._native_projection_replicas = None
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.clear()
         return super()._apply(fn, recurse=recurse)
 
     def post_load_weights(self) -> None:
+        self._native_projection_replicas = None
         for name, param in self.named_parameters():
             if name in MINIMAX_H3_FP32_PARAM_NAMES and param.dtype != _FP32_DTYPE:
                 raise ValueError(f"{name} must stay fp32 after load, got {param.dtype}.")
@@ -1573,6 +1578,7 @@ class MiniMaxH3DiTModel(nn.Module):
         pdd_step: int | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
         adaln_step: MiniMaxH3AdalnStep | None = None,
+        request_projection_replicas: RequestProjectionReplicas | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed inference forward.
@@ -1873,6 +1879,30 @@ class MiniMaxH3DiTModel(nn.Module):
         if getattr(self, "adaln_cache", None) is not None:
             self.adaln_cache.prepare(t_emb, digest=adaln_step.digest if adaln_step is not None else None)
 
+        native_rows = None
+        if self._use_image_row_parallel:
+            from .npu.row_parallel import native_residual
+
+            # Only the native eager image pipeline enables this group-wide
+            # entry. A local wrapper can still omit the optional request state.
+            eligible_step = (
+                request_projection_replicas is not None
+                and not self.training
+                and not torch.is_grad_enabled()
+                and not torch.compiler.is_compiling()
+                and not hints
+                and local_len == seq_len
+                and reference_kv_state is None
+                and reference_isolation is None
+                and vdn_window is None
+            )
+            native_rows = native_residual(self, hidden, eligible_step=eligible_step)
+            if native_rows is not None:
+                assert request_projection_replicas is not None
+                request_projection_replicas.prepare(self, native_rows, hidden)
+                hidden = native_rows.shard(hidden)
+                block_combined = native_rows.shard(block_combined)
+
         last_block = len(self.blocks) - 1
         handover = {}
         for block_index, block in enumerate(self.blocks):
@@ -1893,6 +1923,21 @@ class MiniMaxH3DiTModel(nn.Module):
                 reference_isolation=reference_isolation,
                 vdn_window=vdn_window,
                 **handover,
+                **({"native_rows": native_rows} if native_rows is not None else {}),
+                **(
+                    {"output_weights": request_projection_replicas.weights[block.attn][0]}
+                    if native_rows is not None
+                    and request_projection_replicas is not None
+                    and block.attn in request_projection_replicas.weights
+                    else {}
+                ),
+                **(
+                    {"replica_weights": request_projection_replicas.weights[block.mlp]}
+                    if native_rows is not None
+                    and request_projection_replicas is not None
+                    and block.mlp in request_projection_replicas.weights
+                    else {}
+                ),
                 **({"defer_gate": True} if defer_gate else {}),
             )
             handover = {}
@@ -1901,6 +1946,8 @@ class MiniMaxH3DiTModel(nn.Module):
                 handover = {"pending_gate": pending_gate}
             if block_index in hints:
                 hidden = hidden + hints.pop(block_index) * control_scale
+        if native_rows is not None:
+            hidden = native_rows.gather(hidden)
         if local_len == seq_len:
             hidden = self.sp_gather(hidden)
             final_inverse_indices = (
@@ -1973,6 +2020,8 @@ class MiniMaxH3DiTModel(nn.Module):
                 audio_logits = audio_logits * update_audio_mask.view(-1).unsqueeze(-1)
         return video_logits, audio_logits
 
+
+_NATIVE_DIT_FORWARD = MiniMaxH3DiTModel.forward
 
 EntryClass = MiniMaxH3DiTModel
 

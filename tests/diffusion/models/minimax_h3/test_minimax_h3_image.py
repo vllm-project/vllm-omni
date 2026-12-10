@@ -336,6 +336,109 @@ def test_vae_round_trip_shapes_and_fp32_statistics(tmp_path):
     assert pixels.dtype == torch.float32 and 0.0 <= pixels.min() and pixels.max() <= 1.0
 
 
+def test_eager_decoder_groups_preserve_tile_order_and_single_tile_projections():
+    vae = image_vae.MiniMaxH3ImageVAE.__new__(image_vae.MiniMaxH3ImageVAE)
+    torch.nn.Module.__init__(vae)
+    vae.post_quant_conv = torch.nn.Identity()
+    vae.decoder = image_vae._ViT2dDecoder(_tiny_vae_config()["vit_decoder_kwargs"], in_channels=24)
+    generator = torch.Generator().manual_seed(17)
+    tile_count = 17
+    tiles = list(torch.randn(tile_count, 24, 1, 2, 3, generator=generator).split(1))
+    linear_batches = []
+    decoder_batches = []
+
+    def record_linear_batch(module, args):
+        linear_batches.append(args[0].shape[0])
+
+    with torch.no_grad():
+        for block in vae.decoder.transformer_blocks:
+            block.scale1.fill_(1)
+            block.scale2.fill_(1)
+        expected = [vae._decode_tile(tile) for tile in tiles]
+        hooks = [
+            layer.register_forward_pre_hook(record_linear_batch)
+            for layer in vae.decoder.modules()
+            if isinstance(layer, torch.nn.Linear)
+        ]
+        hooks.append(
+            vae.decoder.register_forward_pre_hook(lambda module, args: decoder_batches.append(args[0].shape[0]))
+        )
+        try:
+            actual = vae._decode_eager_tiles(tiles)
+        finally:
+            for hook in hooks:
+                hook.remove()
+    assert linear_batches and set(linear_batches) == {1}
+    assert decoder_batches == [tile_count - 1, 1]
+    for output, ref in zip(actual, expected, strict=True):
+        torch.testing.assert_close(output, ref, atol=1e-6, rtol=1e-5)
+
+
+@pytest.mark.parametrize("decode", [False, True])
+def test_tiled_forward_preserves_batch_dependent_child_hook(decode):
+    vae = image_vae.MiniMaxH3ImageVAE.__new__(image_vae.MiniMaxH3ImageVAE)
+    torch.nn.Module.__init__(vae)
+    vae.tile_size, vae.tile_overlap_min = 32, 16
+    stage = torch.nn.Sequential(torch.nn.Identity())
+    if decode:
+        vae.decoder, vae.post_quant_conv = stage, torch.nn.Identity()
+    else:
+        vae.encoder, vae.quant_conv = stage, torch.nn.Identity()
+    extent = 4 if decode else 64
+    image = torch.arange(extent**2, dtype=torch.float32).view(1, 1, 1, extent, extent)
+    batches = []
+
+    def center(module, args, output):
+        batches.append(output.shape[0])
+        return output - output.mean(dim=0, keepdim=True)
+
+    def tile(value):
+        value = stage(value)
+        return value.repeat_interleave(16, dim=-1).repeat_interleave(16, dim=-2) if decode else value[..., ::16, ::16]
+
+    def grouped(tiles):
+        return list(tile(torch.cat(tiles)).split(1))
+
+    with stage[0].register_forward_hook(center):
+        output = vae._tiled(image, tile, latent_in=decode, map_tiles=grouped)
+
+    assert len(batches) > 1 and set(batches) == {1}
+    assert torch.count_nonzero(output).item() == 0
+
+
+@pytest.mark.parametrize("class_override", [False, True])
+def test_decoder_respects_custom_attention_forward_without_tile_keyword(monkeypatch, class_override):
+    vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config())
+    decoder = vae.decoder
+    assert vae._can_group_decode_tiles(vae._decode_tile)
+    assert not vae._can_group_decode_tiles(lambda tile: vae._decode_tile(tile))
+    block = decoder.transformer_blocks[0]
+    calls = []
+
+    def attention(hidden, rope):
+        calls.append(hidden.shape[0])
+        return torch.zeros_like(hidden)
+
+    if class_override:
+        monkeypatch.setattr(type(block.attn), "forward", lambda self, hidden, rope: attention(hidden, rope))
+    else:
+        monkeypatch.setattr(block.attn, "forward", attention)
+    assert not vae._can_group_decode_tiles(vae._decode_tile)
+    pixels = decoder(torch.randn(1, 24, 2, 3))
+    assert pixels.shape == (1, 3, 32, 48)
+    assert calls == [1]
+
+
+def test_decoder_respects_shape_compatible_feed_forward_replacement():
+    vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config())
+    block = vae.decoder.transformer_blocks[0]
+    dim = block.scale2.shape[0]
+    block.ff = torch.nn.Linear(dim, dim)
+
+    assert not vae._can_group_decode_tiles(vae._decode_tile)
+    assert vae.decoder(torch.randn(1, 24, 2, 3)).shape == (1, 3, 32, 48)
+
+
 def test_prepare_decoder_weights_keeps_fp32_rope_bases():
     with torch.device("cpu"):
         vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config())
@@ -678,3 +781,67 @@ def test_denoise_clears_forward_context_progress_on_error():
             None,
             None,
         )
+
+
+@pytest.mark.parametrize("changed_word", [False, True])
+def test_independent_decoder_projection_witness_preserves_rng_and_detects_rounding(changed_word, monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3.npu import vae
+
+    calls = []
+
+    def grouped(xs, weight, bias):
+        calls.append(xs.shape)
+        result = torch.stack([torch.nn.functional.linear(x, weight, bias) for x in xs])
+        if changed_word:
+            result.view(torch.int16)[-1, -1, -1].bitwise_xor_(1)
+        return result
+
+    monkeypatch.setattr(vae, "_grouped_linear", grouped)
+    vae._matches_tile_linear.cache_clear()
+    try:
+        state = torch.get_rng_state().clone()
+        for _ in range(2):
+            assert vae._matches_tile_linear(torch.device("cpu"), 3, 5, 32, 16) is not changed_word
+        assert calls == [(3, 5, 16)]
+        assert torch.equal(state, torch.get_rng_state())
+    finally:
+        vae._matches_tile_linear.cache_clear()
+
+
+@pytest.mark.parametrize("case", ["native", "pre_hook", "replaced", "class_replaced", "odd", "noncontiguous", "veto"])
+def test_grouped_decoder_linear_uses_only_qualified_native_weights(case, mocker):
+    import sys
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.minimax_h3.npu import vae
+
+    features = 17 if case == "odd" else 16
+    linear = torch.nn.Linear(features, features, dtype=torch.bfloat16)
+    tiles = torch.randn(2, 16, features, dtype=torch.bfloat16)
+    if case == "pre_hook":
+        linear.register_forward_pre_hook(lambda module, args: args)
+    elif case == "replaced":
+        mocker.patch.object(linear, "forward")
+    elif case == "class_replaced":
+        mocker.patch.object(torch.nn.Linear, "forward", lambda self, x: x)
+    elif case == "noncontiguous":
+        linear.weight = torch.nn.Parameter(linear.weight.T)
+    mocker.patch.object(torch, "npu", SimpleNamespace(get_device_name=lambda index: "Ascend910B1"), create=True)
+    mocker.patch.object(torch, "is_autocast_enabled", return_value=True)
+    mocker.patch.object(torch, "get_autocast_dtype", return_value=torch.bfloat16)
+    backend = SimpleNamespace(npu_grouped_matmul=lambda *args: None, get_npu_format=lambda weight: 2)
+    mocker.patch.dict(sys.modules, {"torch_npu": backend})
+    qualify = mocker.patch.object(vae, "_matches_tile_linear", return_value=case != "veto")
+    grouped = mocker.patch.object(vae, "_grouped_linear", return_value=tiles)
+    with torch.no_grad():
+        result = vae.grouped_decoder_linear(linear, tiles)
+    if case in ("native", "veto"):
+        qualify.assert_called_once_with(tiles.device, 2, 16, features, features)
+    else:
+        qualify.assert_not_called()
+    if case == "native":
+        assert result is tiles
+        grouped.assert_called_once_with(tiles, linear.weight, linear.bias)
+    else:
+        assert result is None
+        grouped.assert_not_called()
