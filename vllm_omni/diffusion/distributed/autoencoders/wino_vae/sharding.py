@@ -40,11 +40,16 @@ class WinoVaeSharding:
     stores into the neighbours' symmetric-memory buffers where the ranks can map each other's memory, else over
     NCCL (see :class:`~.wino_vae_shard.Shard`). The model stays sharded between calls; :meth:`release` returns it
     to whole frames.
+
+    A call can be captured as a CUDA graph on every rank once it has run with the same input shape; the ranks then
+    agree that every capture succeeded before any of them replays (the votes inside a call are rank-local during a
+    capture, see :func:`~.wino_vae_shard.all_ranks_agree`). A first call of a shape is refused inside a capture.
     """
 
     def __init__(self, model: WinoVae, group: dist.ProcessGroup, split_dim: str, *, _halo: str = "auto") -> None:
         if split_dim not in ("height", "width"):
             raise ValueError(f"split_dim must be 'height' or 'width', got {split_dim!r}")
+        _refuse_setup_in_capture()
         self.model = model
         self.group = group
         self.split_dim = split_dim
@@ -132,10 +137,12 @@ class WinoVaeSharding:
         return size % unit == 0 and size // unit >= self.world_size
 
     def _activate(self, x: torch.Tensor) -> None:
+        layout = (tuple(x.shape[1:]), x.dtype)
+        if self.model.shard is not self.shard or self._layout != layout:
+            _refuse_setup_in_capture()
         if self.model.shard is not self.shard:
             self.model.set_shard(self.shard)
         # A new frame size: the symmetric-memory buffers of the previous one are not reused, free them.
-        layout = (tuple(x.shape[1:]), x.dtype)
         if self._layout is not None and self._layout != layout:
             self.model.release_frame_buffers(direct=True)
             self.shard.release_direct()
@@ -171,6 +178,17 @@ class WinoVaeSharding:
             lambda i: self._gather(self.model._encode(self._split(x[i : i + 1], unit))),
             x.shape[0],
             self.shard.allocated,
+        )
+
+
+def _refuse_setup_in_capture() -> None:
+    """Raise while the current stream captures a CUDA graph. For the points that set up a call's communication
+    buffers: the ranks exchange them on the host, guarded by votes a capture cannot hold, so the same call must
+    have run once before it is captured. Every rank is at the same point, so every rank raises."""
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "a sharded WinoVae call can be captured as a CUDA graph only after it has run once with the same "
+            "input shape (its communication buffers are set up by host exchanges between the ranks)"
         )
 
 

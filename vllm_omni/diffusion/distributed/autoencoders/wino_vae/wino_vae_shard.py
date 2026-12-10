@@ -128,9 +128,16 @@ def agreement_flag(group: dist.ProcessGroup) -> torch.Tensor:
 def all_ranks_agree(ok: bool, group: dist.ProcessGroup, flag: torch.Tensor | None = None) -> bool:
     """Whether ``ok`` holds on every rank of ``group`` (a collective: every rank calls it). For choices that pick
     between paths with different collectives, so no rank takes one its peers do not. ``flag``: an
-    :func:`agreement_flag` to reduce in, so a rank that has just run out of memory can still vote."""
+    :func:`agreement_flag` to reduce in, so a rank that has just run out of memory can still vote.
+
+    While the current stream captures a CUDA graph the answer is this rank's own ``ok``: a capture records the
+    collectives without running them, so no peer waits on this rank, and a graph cannot hand a vote's result back to
+    the host. Whoever captures has the ranks agree, outside the capture, that every rank's capture succeeded before
+    any of them replays."""
     if flag is None:
         flag = agreement_flag(group)
+    if flag.is_cuda and torch.cuda.is_current_stream_capturing():
+        return ok
     flag.fill_(int(ok))
     dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=group)
     return bool(flag.item())

@@ -297,6 +297,112 @@ def test_distributed_wan_vae_routes_spatial_shard_to_wino(world_size: int, split
     assert dict(results) == {r: "ok" for r in range(world_size)}, dict(results)
 
 
+def _graph_worker(rank: int, world_size: int, port: int, split_dim: str, results) -> None:
+    """A CUDA graph of the sharded decode and of the sharded encode, captured on every rank through
+    ``DistributedAutoencoderKLWan`` with ``wino`` installed through the registry: the capture goes through the sharded
+    WinoVae, and a replay on new input gives the eager call's bytes. A call that has not run yet is refused inside
+    a capture on every rank, and runs afterwards."""
+    from vllm_omni.diffusion import vae_fast_path as vfp
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae import sharding as sharding_module
+    from vllm_omni.diffusion.distributed.autoencoders.wino_vae.wino_vae_shard import all_ranks_agree
+    from vllm_omni.diffusion.distributed.parallel_state import (
+        destroy_model_parallel,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm_omni.platforms import current_omni_platform
+
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(port)
+    torch.accelerator.set_device_index(rank)
+    init_distributed_environment(world_size=world_size, rank=rank, local_rank=rank, backend="nccl")
+    initialize_model_parallel(sequence_parallel_size=world_size, ulysses_degree=world_size, backend="nccl")
+    try:
+        torch.manual_seed(0)
+        vae = DistributedAutoencoderKLWan(**CONFIG).to("cuda", torch.bfloat16).eval()
+        vae.init_distributed()
+        vae.set_parallel_size(world_size, mode=f"spatial_shard_{split_dim}")
+        pipeline = torch.nn.Module()
+        pipeline.vae = vae
+        vfp.apply_vae_fast_paths(
+            pipeline,
+            OmniDiffusionConfig(vae_fast_path="wino", vae_encode_fast_path="wino"),
+            platform=current_omni_platform,
+        )
+        sharded_calls = []
+        for name in ("decode", "encode"):
+            original = getattr(sharding_module.WinoVaeSharding, name)
+
+            def counted(self, x, *args, _original=original, _name=name, **kwargs):
+                sharded_calls.append(_name)
+                return _original(self, x, *args, **kwargs)
+
+            setattr(sharding_module.WinoVaeSharding, name, counted)
+        gen = torch.Generator().manual_seed(1)
+        latents = torch.randn(2, 1, CONFIG["z_dim"], 5, 8, 12, generator=gen).to("cuda", torch.bfloat16)
+        pixels = (torch.rand(2, 1, 3, 9, 128, 192, generator=gen) * 2 - 1).to("cuda", torch.bfloat16)
+        cases = (
+            ("decode", latents, lambda x: vae.decode(x).sample),
+            ("encode", pixels, lambda x: vae.encode(x).latent_dist.mode()),
+        )
+        with torch.inference_mode():
+            for name, inputs, call in cases:
+                x = inputs[0].clone()
+                with pytest.raises(RuntimeError, match="only after it has run once"):
+                    with torch.cuda.graph(torch.cuda.CUDAGraph()):
+                        call(x)
+                torch.accelerator.synchronize()
+                expected = []
+                for source in inputs:
+                    x.copy_(source)
+                    expected.append(call(x).clone())
+                graph = torch.cuda.CUDAGraph()
+                failure: BaseException | None = None
+                out = None
+                try:
+                    with torch.cuda.graph(graph):
+                        out = call(x)
+                except RuntimeError as exc:
+                    failure = exc
+                # A capture records the collectives without running them: the ranks agree it succeeded on every
+                # rank before any of them replays.
+                assert all_ranks_agree(failure is None, dist.group.WORLD), f"{name}: {failure}"
+                for source, want in zip(inputs, expected):
+                    x.copy_(source)
+                    graph.replay()
+                    assert torch.equal(out, want), f"{name}: a replay differs from the eager call"
+                del graph, out
+        # Per operation: two eager calls and the capture. The refused captures stop before the sharded call: the
+        # decode's when the sharded WinoVae is first built, the encode's at its new input shape.
+        assert sharded_calls == ["decode"] * 3 + ["encode"] * 4, sharded_calls
+        results[rank] = "ok"
+    except BaseException as exc:
+        results[rank] = f"{type(exc).__name__}: {exc}"
+        raise
+    finally:
+        destroy_model_parallel()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+@pytest.mark.core_model
+@pytest.mark.diffusion
+@pytest.mark.parallel
+@pytest.mark.nvidia_only
+@pytest.mark.parametrize(
+    "world_size", [pytest.param(2, marks=hardware_marks(res={"cuda": ["L4", "H100", "B200"]}, num_cards=2))]
+)
+@pytest.mark.parametrize("split_dim", ["height", "width"])
+def test_sharded_wino_replays_from_a_cuda_graph(world_size: int, split_dim: str) -> None:
+    if torch.accelerator.device_count() < world_size:
+        pytest.skip(f"needs {world_size} GPUs")
+    results = mp.get_context("spawn").Manager().dict()
+    mp.spawn(_graph_worker, args=(world_size, _free_port(), split_dim, results), nprocs=world_size, join=True)
+    assert dict(results) == {r: "ok" for r in range(world_size)}, dict(results)
+
+
 @pytest.mark.core_model
 @pytest.mark.cpu
 def test_shard_extents() -> None:
