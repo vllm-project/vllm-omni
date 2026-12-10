@@ -254,6 +254,14 @@ vllm serve Qwen/Qwen-Image --omni --ulysses-degree 2 --ulysses-a2a-backend copy_
 On NPU, the flag retains the existing
 [NPU symmetric-memory requirements](../../../design/feature/sequence_parallel.md#npu-symmetric-memory-ulysses).
 
+`additional_config.hccl_expansion_mode` optionally selects the engine for
+Ulysses and AllGather-KV groups: `2` for AICPU or `3` for AIV. Omit it to keep
+the runtime's HCCL default. Use the same configuration on all ranks and check
+the group creation debug logs for the effective override.
+
+On A5, mode 3 requires `ulysses_overlap_chunks=0`. Use mode 2 for native
+Ulysses chunking. The worker checks this before creating process groups.
+
 ## Best Practices
 
 ### When to Use

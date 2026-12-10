@@ -188,14 +188,68 @@ class StageConfigFactory:
         """
         hf_config = None
         try:
+            # Upstream `get_config` requires a bool; treat an unspecified (None) flag as False.
             return get_config(
                 _materialize_object_storage_configs(model),
-                trust_remote_code=trust_remote_code,
+                trust_remote_code=bool(trust_remote_code),
                 revision=revision,
             )
         except Exception as e:
             logger.debug(f"`get_config` failed with exception {e}; inferred HF config is None")
         return hf_config
+
+    @classmethod
+    @functools.cache
+    def get_top_level_hf_config(
+        cls, model: str, trust_remote_code: bool, *, revision: str | None = None
+    ) -> PretrainedConfig | None:
+        """Rebuild the checkpoint's top-level config when upstream unwrapped it.
+
+        Reads ``config.json`` from the source and revision ``get_hf_config``
+        used, so top-level fields such as ``enable_audio_output`` are available
+        without a second hub round trip. No remote code is loaded.
+
+        Returns:
+            The top-level config, or None when the checkpoint was not
+            unwrapped or the top-level config cannot be rebuilt.
+        """
+        hf_config = cls.get_hf_config(model=model, trust_remote_code=trust_remote_code, revision=revision)
+        if hf_config is None:
+            return None
+        try:
+            config_source = _materialize_object_storage_configs(model)
+            config_dict = get_hf_file_to_dict("config.json", config_source, revision=revision)
+            if not config_dict or "thinker_config" not in config_dict:
+                return None
+            top_model_type = config_dict.get("model_type")
+            if not top_model_type or top_model_type == hf_config.model_type:
+                return None
+            from transformers import CONFIG_MAPPING
+
+            return CONFIG_MAPPING[top_model_type].from_dict(config_dict, name_or_path=str(config_source))
+        except Exception as e:
+            logger.debug(f"Failed to rebuild the top-level config for {model}: {e}")
+            return None
+
+    @classmethod
+    def _hf_config_for_resolver(
+        cls,
+        pipeline_key: str | None,
+        hf_config: PretrainedConfig | None,
+        *,
+        model: str,
+        trust_remote_code: bool,
+        revision: str | None,
+    ) -> PretrainedConfig | None:
+        """Give resolver-backed registry keys the pinned top-level config.
+
+        Static ``PipelineConfig`` entries ignore the HF config, so the extra
+        ``config.json`` read only happens for keys registered to a resolver.
+        """
+        if hf_config is None or pipeline_key is None or not callable(OMNI_PIPELINES.get(pipeline_key)):
+            return hf_config
+        top_config = cls.get_top_level_hf_config(model=model, trust_remote_code=trust_remote_code, revision=revision)
+        return hf_config if top_config is None else top_config
 
     @classmethod
     @functools.cache
@@ -238,33 +292,39 @@ class StageConfigFactory:
             trust_remote_code=trust_remote_code,
             revision=revision,
         )
-        if hf_config is not None:
-            return hf_config.model_type
+        model_type = hf_config.model_type if hf_config is not None else None
+        if model_type in OMNI_PIPELINES:
+            return model_type
 
         config_source = _materialize_object_storage_configs(model)
 
         # Fallback: read config.json directly for custom model types that
         # are not registered with transformers (e.g. qwen3_tts).
-        try:
-            config_dict = get_hf_file_to_dict("config.json", config_source, revision=revision)
-            if config_dict:
-                if "model_type" in config_dict:
-                    return config_dict["model_type"]
-                # VoxCPM2-style configs use singular ``architecture`` rather
-                # than HF's standard ``model_type`` / ``architectures``. Accept
-                # it as a fallback so the pipeline registry can still match.
-                if "architecture" in config_dict and isinstance(config_dict["architecture"], str):
-                    return config_dict["architecture"]
-        except Exception as e:
-            logger.debug(f"Failed to auto-detect model type for {model}: {e}")
+        if hf_config is None:
+            try:
+                config_dict = get_hf_file_to_dict("config.json", config_source, revision=revision)
+                if config_dict:
+                    if "model_type" in config_dict:
+                        model_type = config_dict["model_type"]
+                    # VoxCPM2-style configs use singular ``architecture`` rather
+                    # than HF's standard ``model_type`` / ``architectures``. Accept
+                    # it as a fallback so the pipeline registry can still match.
+                    elif "architecture" in config_dict and isinstance(config_dict["architecture"], str):
+                        model_type = config_dict["architecture"]
+            except Exception as e:
+                logger.debug(f"Failed to auto-detect model type for {model}: {e}")
+            if model_type in OMNI_PIPELINES:
+                return model_type
 
         # Fallback for diffusers-style models: check model_index.json.
         # Some models (e.g. GLM-Image) have no root config.json but ship a
         # model_index.json with _class_name that maps to a pipeline key via
         # PipelineConfig.diffusers_class_name.
+        # Others (e.g. Cosmos3-Nano-Sim-Auto) have an unregistered shared HF
+        # model_type but identify their specific pipeline in model_index.json.
         try:
             model_index = get_hf_file_to_dict("model_index.json", config_source, revision=revision)
-            if model_index and "_class_name" in model_index:
+            if model_index and isinstance(model_index.get("_class_name"), str):
                 class_name = model_index["_class_name"]
                 matches: list[PipelineConfig] = []
                 for obj in OMNI_PIPELINES.values():
@@ -288,6 +348,11 @@ class StageConfigFactory:
                     return pipeline_cfg.model_type
         except Exception as e:
             logger.debug(f"Failed to detect model type for diffusers-style models: {e}")
+
+        # Preserve explicit HF metadata when no pipeline class matches. Model
+        # directory names must not override an unregistered root model_type.
+        if model_type is not None:
+            return model_type
 
         # Final fallback: some models (e.g. CosyVoice3) ship an empty
         # config.json and rely on naming conventions. Match the model path
@@ -315,13 +380,31 @@ class StageConfigFactory:
         # If the pipeline is explicitly set, it takes highest priority
         if user_deploy_config is None:
             user_deploy_config = cls._load_user_deploy_config(deploy_config_path)
-        deploy_config_pipe = cls._get_deploy_override_pipe_config(hf_config, user_deploy_config)
+        deploy_config_pipe = cls._get_deploy_override_pipe_config(
+            cls._hf_config_for_resolver(
+                user_deploy_config.pipeline if user_deploy_config is not None else None,
+                hf_config,
+                model=model,
+                trust_remote_code=trust_remote_code,
+                revision=revision,
+            ),
+            user_deploy_config,
+        )
         if deploy_config_pipe is not None:
             return deploy_config_pipe
 
         # Pipeline isn't set in the yaml spec, so we need infer it ourselves.
         if model_type and model_type in OMNI_PIPELINES:
-            pipeline_cfg = resolve_pipeline_config(model_type, hf_config)
+            pipeline_cfg = resolve_pipeline_config(
+                model_type,
+                cls._hf_config_for_resolver(
+                    model_type,
+                    hf_config,
+                    model=model,
+                    trust_remote_code=trust_remote_code,
+                    revision=revision,
+                ),
+            )
             if pipeline_cfg is not None:
                 return pipeline_cfg
 

@@ -444,6 +444,24 @@ def test_encode_image_base64():
     assert decoded_img.format == "PNG"
 
 
+@pytest.mark.parametrize("mode", ["RGB", "P"])
+def test_encode_image_base64_preserves_png_transparency(mode):
+    img = Image.new(mode, (2, 1))
+    if mode == "P":
+        img.putpalette([255, 0, 0, 0, 255, 0])
+        img.putdata([0, 1])
+        img.info["transparency"] = 0
+    else:
+        img.putdata([(255, 0, 0), (0, 255, 0)])
+        img.info["transparency"] = (255, 0, 0)
+
+    payload = base64.b64decode(encode_image_base64(img, output_compression=100), validate=True)
+    with Image.open(io.BytesIO(payload)) as decoded:
+        assert decoded.mode == mode
+        assert decoded.info["transparency"] == img.info["transparency"]
+        assert decoded.convert("RGBA").tobytes() == img.convert("RGBA").tobytes()
+
+
 # Integration Tests (with mocking)
 
 
@@ -2074,6 +2092,39 @@ def test_image_file_response_format_single(test_client, output_format, expected_
     assert img.format == expected_pil_format
 
 
+@pytest.mark.parametrize("image_count", [1, 2])
+def test_image_file_response_preserves_encoded_png_without_base64(async_omni_test_client, monkeypatch, image_count):
+    import base64
+    import zipfile
+
+    images = [Image.new("RGBA", (256, 256), (40, 90, 170, 80 + index)) for index in range(image_count)]
+    async_omni_test_client.app.state.engine_client._images = images
+    request = {"prompt": "a dog", "n": image_count, "output_format": "png", "output_compression": 100}
+    json_response = async_omni_test_client.post("/v1/images/generations", json=request)
+    assert json_response.status_code == 200
+    expected = [base64.b64decode(image["b64_json"]) for image in json_response.json()["data"]]
+    assert len(expected) == image_count
+
+    def reject_base64(*args, **kwargs):
+        pytest.fail("File responses should not encode image bytes as base64")
+
+    monkeypatch.setattr("vllm_omni.entrypoints.openai.api_server.encode_image_base64_with_compression", reject_base64)
+    file_response = async_omni_test_client.post("/v1/images/generations", json={**request, "response_format": "file"})
+    assert file_response.status_code == 200
+    assert int(file_response.headers["content-length"]) == len(file_response.content)
+    if image_count == 1:
+        assert file_response.headers["content-type"] == "image/png"
+        assert file_response.content == expected[0]
+    else:
+        assert file_response.headers["content-type"] == "application/zip"
+        with zipfile.ZipFile(io.BytesIO(file_response.content)) as archive:
+            assert archive.namelist() == ["image_0.png", "image_1.png"]
+            assert [archive.read(name) for name in archive.namelist()] == expected
+    with Image.open(io.BytesIO(expected[0])) as image:
+        assert image.mode == "RGBA"
+        assert image.tobytes() == images[0].tobytes()
+
+
 @pytest.mark.parametrize(
     ("output_format", "image_count", "expected_media_type", "expected_pil_format"),
     [
@@ -2128,19 +2179,27 @@ def make_test_image_bytes(size=(64, 64)) -> bytes:
     return buf.getvalue()
 
 
-def test_image_edit_images_processing(async_omni_test_client):
+def test_image_edit_images_processing(async_omni_test_client, monkeypatch):
     img_bytes_1 = make_test_image_bytes((16, 16))
     img_bytes_2 = make_test_image_bytes((32, 32))
 
-    # uploadfile with image key
-    response = async_omni_test_client.post(
-        "/v1/images/edits",
-        files=[
-            ("image", img_bytes_1),
-            ("image", img_bytes_2),
-        ],
-        data={"prompt": "hello world."},
-    )
+    # Only the generated 64x64 image should need encoding.
+    save = Image.Image.save
+
+    def save_output(image, *args, **kwargs):
+        assert image.size == (64, 64)
+        return save(image, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Image.Image, "save", save_output)
+        response = async_omni_test_client.post(
+            "/v1/images/edits",
+            files=[
+                ("image", img_bytes_1),
+                ("image", img_bytes_2),
+            ],
+            data={"prompt": "hello world."},
+        )
     assert response.status_code == 200
     engine = async_omni_test_client.app.state.engine_client
     captured_prompt = engine.captured_prompt

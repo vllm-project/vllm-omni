@@ -90,6 +90,7 @@ class VenusDataPlane(MiniCPMO45DataPlaneSession):
                         yield {
                             "data_plane_request_id": request_id,
                             "function_call": True,
+                            "model_turn_id": result.get("model_turn_id"),
                             "call_id": f"call_{uuid4().hex}",
                             "name": "delegate",
                             "arguments": json.dumps({"question": query}, ensure_ascii=False),

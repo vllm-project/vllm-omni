@@ -79,6 +79,8 @@ class DiffusionModelMetadata:
     # API's complete-MP4 requests pre-encode on the worker unless they opt out,
     # ask for another frame rate, or enable frame interpolation.
     preencode_mp4_default_fps: float | None = None
+    # Leave seconds-to-frames conversion to the pipeline when FPS is omitted.
+    uses_model_fps_for_video_duration: bool = False
     serving_capabilities: ServingCapabilities | None = None
     serving_capabilities_resolver: str | None = None
 
@@ -208,6 +210,7 @@ def _flux3_profile(profile: CapabilityProfile) -> CapabilityProfile:
 
 
 _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
+    "ViduS3Pipeline": DiffusionModelMetadata(final_output_type="video"),
     "Praxis1Pipeline": DiffusionModelMetadata(
         final_output_type="actions",
         serving_capabilities=declare_capabilities(
@@ -415,6 +418,11 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
             ),
             sources=("vllm_omni/diffusion/models/magi2/pipeline_magi2.py", "vllm_omni/model_extras/magi2.py"),
         ),
+    ),
+    "KyutaiAuraPipeline": DiffusionModelMetadata(
+        supports_multimodal_inputs=True,
+        max_multimodal_image_inputs=1,
+        final_output_type="video",
     ),
     # Joint text/image-to-video-and-audio, same shape as MiniMaxH3Pipeline
     # above (an MP4 with both tracks) — declared "video" for the same reason:
@@ -631,6 +639,11 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
                 "vllm_omni/model_extras/cosmos3.py",
             ),
         ),
+    ),
+    "Cosmos3NanoSimAutoPipeline": DiffusionModelMetadata(
+        supports_multiview_reference_inputs=True,
+        uses_model_fps_for_video_duration=True,
+        final_output_type="video",
     ),
     "SanaWmPipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,

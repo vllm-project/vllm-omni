@@ -115,7 +115,7 @@ Save this as `qwen3_history.yaml`, replacing `base_config` with the absolute pat
 to the repository's Qwen3-Omni duplex deployment:
 
 ```yaml
-base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
+base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
 duplex_session:
   history_ms_per_token: 383
   history_calibration_timeout_ms: 1000
@@ -175,7 +175,7 @@ short calibration deadline.
 Use this overlay as `qwen3_history.yaml` instead of the fixed-rate overlay:
 
 ```yaml
-base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml
+base_config: /path/to/vllm-omni/vllm_omni/deploy/qwen3_omni_duplex.yaml
 duplex_session:
   history_asr_url: http://127.0.0.1:18942/v1/audio/transcriptions
   history_asr_model: history-asr
@@ -1084,7 +1084,7 @@ With the serving environment active, start Qwen's duplex server:
 
 ```bash
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
-  --deploy-config vllm_omni/deploy/qwen3_omni_duplex_mrv2.yaml --port 8099
+  --deploy-config vllm_omni/deploy/qwen3_omni_duplex.yaml --port 8099
 ```
 
 In your working directory, define an async tool and its declaration:
@@ -1953,6 +1953,7 @@ formats (`pcm16`, `pcm_s16le`, `s16le`, `pcm_f32le`, `g711_ulaw`,
 | `input_audio_buffer.speech_started` | 1 | Speech onset detected (server VAD, client hint, or RMS heuristic). |
 | `input_audio_buffer.speech_stopped` | 1 | Speech end detected. |
 | `input_audio_buffer.committed` | 2 | Commit accepted. OpenAI name; wraps the native `input.committed` payload under `event` (`turn_id`, `epoch`, `response_create_deferred`, ...). |
+| `duplex.input.processed` | 3 | Stage0 finished the committed model unit. Match `event.item_id` and `event.epoch` to the commit advertising `processing_required: true`. For a speaking unit, `event.response_id` identifies its already-bound response when available. |
 | `input_audio_buffer.cleared` | 1 | Input buffer cleared (after `input_audio_buffer.clear` or `input.cancel`). |
 | `input_audio_buffer.processed` | 3 | Input-clocked sessions only: one per append / commit / `response.create`, after all of its outputs (see [Input-clocked sessions](#input-clocked-sessions)). |
 | `conversation.item.added` | 2 | Item entered history (GA spelling). OpenAI name; carries `previous_item_id` and echoes the originating event. |
@@ -2306,7 +2307,47 @@ silence/noise declaration (no runtime append; answered with `response.listen`)
 {"type": "conversation.item.done", "previous_item_id": null, "item": {"id": "item_9b2d…", "status": "completed", "…": "…"}}
 ```
 
-deferred commit during an active response (`event.response_create_deferred`)
+Queue acceptance does not prove the model has consumed the audio. When
+`capabilities.supports_input_processing_ack` is true and the commit submits a
+distinct model unit, `input_audio_buffer.committed.event.processing_required`
+is true. This includes an idle manual session whose commit requests a response
+and submits its buffered audio. A commit that only retains audio for a later
+`response.create` omits the flag. Wait for `duplex.input.processed.event.item_id` and `.epoch` matching
+the commit's top-level `item_id` and `event.epoch` before considering that input
+processed. A delayed `response.listen` may belong to earlier queued audio.
+`model_listen: true` means the committed unit chose silence. This includes
+Sage delegates with an empty query. For a speaking unit, wait for
+`response.done` with the `event.response_id` from `duplex.input.processed`
+when present. This ID stays valid when a reply is reserved before Stage0
+confirms an interruption. Otherwise, match the unit's `model_turn_id` and epoch
+to `response.created.response.metadata.duplex_event` when available, including
+for a standalone tool call, then wait for that response ID to finish. If the model ends the
+turn without opening a response, it emits a `response.listen` with reason
+`model_turn_completed_without_output` or `continuation_limit`, the same epoch, and a matching
+`response.metadata.vllm_omni.model_turn_id`. A listen from a later
+silence-padding unit can arrive before the reply opens. Any open response must
+still finish before a client closes the session. A response failure terminates
+the request without promising a processing event. If the model fails before
+opening a response, that failure has no response ID. Omni-DuplexEval restarts
+its quiet window on the error so a queued unit has time to open a response.
+If one opens, the evaluator waits for its `response.done` or the drain deadline.
+For an explicit commit promising a processing acknowledgement, only the matching
+input decision and its turn's terminal event can finish the normal wait. An
+unattributed model error can end the wait at the full drain deadline if it
+arrived after the commit and any matching acknowledgement, all observed
+responses have finished, and the quiet window has elapsed. In server VAD mode, an unmatched
+`input_audio_buffer.speech_started` keeps the turn open until the drain deadline.
+The evaluator retains the original error in either case. For example, MiniCPM-o
+reports `runtime_data_plane_unterminated_unit` if Stage0 reaches its token limit
+without a unit terminator.
+
+A commit deferred behind an active response can be combined with later input before
+Stage0 receives it. Its acceptance event omits `processing_required`, as shown below.
+Completing the earlier response releases the deferred input. If an unattributed
+error arrives, the evaluator keeps waiting for the deferred input's listen or
+reply until the drain deadline. It records the error even if a reply follows.
+If the deadline passes with only the earlier reply complete and that error
+unanswered, the sample reports `response_done: false`.
 
 ```json
 {
