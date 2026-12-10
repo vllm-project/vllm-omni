@@ -113,7 +113,7 @@
   },
   {
     "test_name": "test_minicpmo_4_5_cuda_turn_seed_tts",
-    "description": "CUDA nightly Turn serving with async_chunk, Thinker prefix caching and Ngram. Two Code2Wav replicas leave room for the Talker on the 80 GB H100. One model service runs Seed-TTS C1/32, C16/256, C32/512, and C64/1088 in order. C64 gates WER 0.05 and SIM 0.80. The second GPU scores audio. Performance baselines await calibration for this configuration.",
+    "description": "CUDA nightly Turn serving with async_chunk, Thinker prefix caching and Ngram. One model service runs Seed-TTS C1/32, C16/256, C32/512, and C64/1088 in order. C64 gates WER 0.05 and SIM 0.80. The second GPU scores audio. Performance baselines await calibration for this configuration.",
     "mark": [
       {
         "hardware_marks": {
@@ -128,11 +128,7 @@
     ],
     "server_params": {
       "model": "openbmb/MiniCPM-o-4_5",
-      "extra_cli_args": ["--deploy-config", "vllm_omni/deploy/minicpmo_4_5_turn.yaml", "--trust-remote-code"],
-      "update": {
-        "platforms.cuda.stages.2.num_replicas": 2,
-        "platforms.cuda.stages.2.devices": "0,0"
-      }
+      "extra_cli_args": ["--deploy-config", "vllm_omni/deploy/minicpmo_4_5_turn.yaml", "--trust-remote-code"]
     },
     "benchmark_params": [
       {

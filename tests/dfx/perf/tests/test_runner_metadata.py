@@ -2634,9 +2634,6 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service(mode):
     assert cuda_stages[0]["kernel_config"] == {}
     if mode == "duplex":
         assert cuda_stages[0]["compilation_config"] == {"cudagraph_mode": "FULL"}
-    else:
-        assert cuda_stages[2]["num_replicas"] == 2
-        assert cuda_stages[2]["devices"] == "0,0"
     assert cuda_stages[0]["speculative_config"]["method"] == "ngram"
     assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == 7
     assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 15
