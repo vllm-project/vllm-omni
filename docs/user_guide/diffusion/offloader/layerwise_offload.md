@@ -20,7 +20,14 @@ stream.
 
 Selected, plan-declared text-encoder blocks can use the same rank-local
 streaming mechanism. Image encoders, VAEs, and non-block DiT modules remain
-device resident.
+device resident, unless the pipeline's `OffloadPlan` lists them in
+`on_demand_component_paths` and the server uses the `--enable-layerwise-offload`,
+`--enable-distributed-layerwise-offload` or `--enable-submodule-offload`
+compatibility flag. Such a component waits in host memory, pinned unless
+`pin_cpu_memory` is off, and its pipeline loads it only while it runs.
+`Cosmos3MultiviewPipeline` declares its camera VAE and its LiDAR encoder and
+decoder this way: each is on the device only while a rank encodes or decodes
+with it.
 
 ## Usage
 

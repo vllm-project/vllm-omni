@@ -22,6 +22,7 @@ from diffusers.video_processor import VideoProcessor
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.model_extras.cosmos3 import (
     COSMOS3_MULTIVIEW_FRAME_RATE_FIELDS,
@@ -424,6 +425,9 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
     # model on its first real request instead of weakening request validation.
     dummy_run_num_frames: ClassVar[int] = 0
     _encoder_modules: ClassVar[list[str]] = []
+    _offload_plan: ClassVar[OffloadPlan] = OffloadPlan(
+        on_demand_component_paths=frozenset({"vae", "lidar_encoder", "lidar_decoder"})
+    )
 
     def predict_noise(self, **kwargs):
         # Resolve branch metadata on the host before entering the transformer.
@@ -479,6 +483,9 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
                 od_config.model, multiview_config["lidar"], self.device, od_config=od_config
             )
             self._vae_modules.append("lidar_decoder")
+        for module in (self.vae, self.lidar_encoder, self.lidar_decoder):
+            if module is not None:
+                module.pin_staged_memory = od_config.pin_cpu_memory
         self.multiview_cameras = tuple(multiview_config["cameras"])
         self.multiview_cross_view_past_window_seconds = multiview_config["cross_view_past_window_seconds"]
         self.multiview_backend = resolved_backend
