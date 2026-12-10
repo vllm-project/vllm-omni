@@ -44,7 +44,7 @@ def test_ack_tokens_are_bos_phrase_pads_eos() -> None:
     assert tokens[-1] == 2
     pads = tokens[1 + len(body) : -1]
     assert pads and set(pads) == {12}
-    assert len(pads) == 64
+    assert len(pads) == _MIN_ACK_PAD_TOKENS
 
 
 def test_ack_tokens_are_empty_when_the_phrase_tokenises_to_nothing() -> None:
