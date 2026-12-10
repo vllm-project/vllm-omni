@@ -19,6 +19,7 @@ from http import HTTPStatus
 from inspect import Signature, signature
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import anyio
 import av
@@ -6061,10 +6062,19 @@ class _FakeFishTokenizer:
         return self._vocab.get(token, self.unk_token_id)
 
 
-@pytest.fixture
-def fish_speech_server(mocker: MockerFixture):
+def make_tts_speech_server(
+    mocker: MockerFixture,
+    *,
+    model: str,
+    model_stage: str,
+    model_config: dict[str, Any] | None = None,
+    sampling_params: SimpleNamespace | None = None,
+    engine_args: dict[str, Any] | None = None,
+    engine_client_attrs: dict[str, Any] | None = None,
+    speakers_module: str = "base",
+) -> OmniOpenAIServingSpeech:
     mocker.patch(
-        "vllm_omni.entrypoints.openai.tts_adapters.base.load_supported_speakers",
+        f"vllm_omni.entrypoints.openai.tts_adapters.{speakers_module}.load_supported_speakers",
         return_value=set(),
     )
     mocker.patch(
@@ -6074,13 +6084,15 @@ def fish_speech_server(mocker: MockerFixture):
 
     mock_engine_client = mocker.MagicMock()
     mock_engine_client.errored = False
-    mock_engine_client.model_config = mocker.MagicMock(model="fishaudio/s2-pro")
-    mock_engine_client.default_sampling_params_list = [SimpleNamespace(max_tokens=200)]
+    mock_engine_client.model_config = mocker.MagicMock(model=model, **(model_config or {}))
+    mock_engine_client.default_sampling_params_list = [sampling_params or SimpleNamespace(max_tokens=2048)]
     mock_engine_client.tts_batch_max_items = 32
     mock_engine_client.generate = mocker.MagicMock(return_value="generator")
+    for name, value in (engine_client_attrs or {}).items():
+        setattr(mock_engine_client, name, value)
     mock_engine_client.stage_configs = [
         SimpleNamespace(
-            engine_args=SimpleNamespace(model_stage="fish_speech_slow_ar"),
+            engine_args=SimpleNamespace(model_stage=model_stage, **(engine_args or {})),
             tts_args={},
         )
     ]
@@ -6088,10 +6100,20 @@ def fish_speech_server(mocker: MockerFixture):
     mock_models = mocker.MagicMock()
     mock_models.is_base_model.return_value = True
 
-    server = OmniOpenAIServingSpeech(
+    return OmniOpenAIServingSpeech(
         engine_client=mock_engine_client,
         models=mock_models,
         request_logger=mocker.MagicMock(),
+    )
+
+
+@pytest.fixture
+def fish_speech_server(mocker: MockerFixture):
+    server = make_tts_speech_server(
+        mocker,
+        model="fishaudio/s2-pro",
+        model_stage="fish_speech_slow_ar",
+        sampling_params=SimpleNamespace(max_tokens=200),
     )
     yield server
     server.shutdown()
@@ -6341,35 +6363,10 @@ class TestWAVStreaming:
 
 @pytest.fixture
 def cosyvoice3_server(mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.tts_adapters.base.load_supported_speakers",
-        return_value=set(),
-    )
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.tts_adapters.base.load_codec_frame_rate",
-        return_value=None,
-    )
-
-    mock_engine_client = mocker.MagicMock()
-    mock_engine_client.errored = False
-    mock_engine_client.model_config = mocker.MagicMock(model="FunAudioLLM/Fun-CosyVoice3-0.5B-2512")
-    mock_engine_client.default_sampling_params_list = [SimpleNamespace(max_tokens=2048)]
-    mock_engine_client.tts_batch_max_items = 32
-    mock_engine_client.generate = mocker.MagicMock(return_value="generator")
-    mock_engine_client.stage_configs = [
-        SimpleNamespace(
-            engine_args=SimpleNamespace(model_stage="cosyvoice3_talker"),
-            tts_args={},
-        )
-    ]
-
-    mock_models = mocker.MagicMock()
-    mock_models.is_base_model.return_value = True
-
-    return OmniOpenAIServingSpeech(
-        engine_client=mock_engine_client,
-        models=mock_models,
-        request_logger=mocker.MagicMock(),
+    return make_tts_speech_server(
+        mocker,
+        model="FunAudioLLM/Fun-CosyVoice3-0.5B-2512",
+        model_stage="cosyvoice3_talker",
     )
 
 
@@ -6482,39 +6479,12 @@ class TestCosyVoice3Serving:
 
 @pytest.fixture
 def glm_tts_server(mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.tts_adapters.base.load_supported_speakers",
-        return_value=set(),
-    )
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.tts_adapters.base.load_codec_frame_rate",
-        return_value=None,
-    )
-
-    mock_engine_client = mocker.MagicMock()
-    mock_engine_client.errored = False
-    mock_engine_client.model_config = mocker.MagicMock(
+    return make_tts_speech_server(
+        mocker,
         model="zai-org/GLM-TTS",
-        hf_config=SimpleNamespace(min_token_text_ratio=2, max_token_text_ratio=20),
-    )
-    mock_engine_client.default_sampling_params_list = [
-        SimpleNamespace(max_tokens=2048, min_tokens=None, extra_args=None)
-    ]
-    mock_engine_client.tts_batch_max_items = 32
-    mock_engine_client.generate = mocker.MagicMock(return_value="generator")
-    mock_engine_client.stage_configs = [
-        SimpleNamespace(
-            engine_args=SimpleNamespace(model_stage="glm_tts"),
-            tts_args={},
-        )
-    ]
-
-    mock_models = mocker.MagicMock()
-    mock_models.is_base_model.return_value = True
-    return OmniOpenAIServingSpeech(
-        engine_client=mock_engine_client,
-        models=mock_models,
-        request_logger=mocker.MagicMock(),
+        model_stage="glm_tts",
+        model_config={"hf_config": SimpleNamespace(min_token_text_ratio=2, max_token_text_ratio=20)},
+        sampling_params=SimpleNamespace(max_tokens=2048, min_tokens=None, extra_args=None),
     )
 
 
@@ -6613,41 +6583,13 @@ class TestGLMTTSServing:
 
 @pytest.fixture
 def ming_tts_server(mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.tts_adapters.base.load_supported_speakers",
-        return_value=set(),
-    )
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.tts_adapters.base.load_codec_frame_rate",
-        return_value=None,
-    )
-
-    mock_engine_client = mocker.MagicMock()
-    mock_engine_client.errored = False
-    mock_engine_client.model_config = mocker.MagicMock(
+    return make_tts_speech_server(
+        mocker,
         model="inclusionAI/Ming-omni-tts-0.5B",
-        hf_config=SimpleNamespace(min_token_text_ratio=2, max_token_text_ratio=20),
-    )
-    mock_engine_client.default_sampling_params_list = [
-        SimpleNamespace(max_tokens=2048, min_tokens=None, extra_args=None)
-    ]
-    mock_engine_client.tts_batch_max_items = 32
-    mock_engine_client.generate = mocker.MagicMock(return_value="generator")
-    mock_engine_client.stage_configs = [
-        SimpleNamespace(
-            engine_args=SimpleNamespace(
-                model_stage="llm", model_arch="MingTTSForConditionalGeneration", worker_type="ar"
-            ),
-            tts_args={},
-        )
-    ]
-
-    mock_models = mocker.MagicMock()
-    mock_models.is_base_model.return_value = True
-    return OmniOpenAIServingSpeech(
-        engine_client=mock_engine_client,
-        models=mock_models,
-        request_logger=mocker.MagicMock(),
+        model_stage="llm",
+        model_config={"hf_config": SimpleNamespace(min_token_text_ratio=2, max_token_text_ratio=20)},
+        sampling_params=SimpleNamespace(max_tokens=2048, min_tokens=None, extra_args=None),
+        engine_args={"model_arch": "MingTTSForConditionalGeneration", "worker_type": "ar"},
     )
 
 
@@ -6678,39 +6620,11 @@ class TestMingTTSServing:
 
 @pytest.fixture(params=["ming_tts", "ming3_tts"], ids=["ming2", "ming3"])
 def ming_flash_omni_tts_server(request: pytest.FixtureRequest, mocker: MockerFixture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.tts_adapters.base.load_supported_speakers",
-        return_value=set(),
-    )
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.tts_adapters.base.load_codec_frame_rate",
-        return_value=None,
-    )
-
-    mock_engine_client = mocker.MagicMock()
-    mock_engine_client.errored = False
-    mock_engine_client.model_config = mocker.MagicMock(
+    return make_tts_speech_server(
+        mocker,
         model="inclusionAI/Ming-omni-tts-0.5B",
-    )
-    mock_engine_client.default_sampling_params_list = [
-        SimpleNamespace(max_tokens=2048, min_tokens=None, extra_args=None)
-    ]
-    mock_engine_client.tts_batch_max_items = 32
-    mock_engine_client.generate = mocker.MagicMock(return_value="generator")
-    mock_engine_client.stage_configs = [
-        SimpleNamespace(
-            engine_args=SimpleNamespace(model_stage=request.param),
-            tts_args={},
-        )
-    ]
-
-    mock_models = mocker.MagicMock()
-    mock_models.is_base_model.return_value = True
-
-    return OmniOpenAIServingSpeech(
-        engine_client=mock_engine_client,
-        models=mock_models,
-        request_logger=mocker.MagicMock(),
+        model_stage=request.param,
+        sampling_params=SimpleNamespace(max_tokens=2048, min_tokens=None, extra_args=None),
     )
 
 
@@ -7027,32 +6941,11 @@ class TestTTSAsyncOffloading:
 
     @pytest.fixture
     def voxtral_server(self, mocker: MockerFixture):
-        mocker.patch(
-            "vllm_omni.entrypoints.openai.tts_adapters.voxtral.load_supported_speakers",
-            return_value=set(),
-        )
-        mocker.patch(
-            "vllm_omni.entrypoints.openai.tts_adapters.base.load_codec_frame_rate",
-            return_value=None,
-        )
-        mock_engine_client = mocker.MagicMock()
-        mock_engine_client.errored = False
-        mock_engine_client.model_config = mocker.MagicMock(model="mistralai/Voxtral")
-        mock_engine_client.default_sampling_params_list = [SimpleNamespace(max_tokens=2048)]
-        mock_engine_client.tts_batch_max_items = 32
-        mock_engine_client.generate = mocker.MagicMock(return_value="generator")
-        mock_engine_client.stage_configs = [
-            SimpleNamespace(
-                engine_args=SimpleNamespace(model_stage="audio_generation"),
-                tts_args={},
-            )
-        ]
-        mock_models = mocker.MagicMock()
-        mock_models.is_base_model.return_value = True
-        server = OmniOpenAIServingSpeech(
-            engine_client=mock_engine_client,
-            models=mock_models,
-            request_logger=mocker.MagicMock(),
+        server = make_tts_speech_server(
+            mocker,
+            model="mistralai/Voxtral",
+            model_stage="audio_generation",
+            speakers_module="voxtral",
         )
         server.uploaded_speakers = {}
         yield server
@@ -7060,33 +6953,12 @@ class TestTTSAsyncOffloading:
 
     @pytest.fixture
     def qwen3_tts_server(self, mocker: MockerFixture):
-        mocker.patch(
-            "vllm_omni.entrypoints.openai.tts_adapters.base.load_supported_speakers",
-            return_value=set(),
-        )
-        mocker.patch(
-            "vllm_omni.entrypoints.openai.tts_adapters.base.load_codec_frame_rate",
-            return_value=None,
-        )
-        mock_engine_client = mocker.MagicMock()
-        mock_engine_client.errored = False
-        mock_engine_client.model_config = mocker.MagicMock(model="Qwen/Qwen3-TTS", hf_config=mocker.MagicMock())
-        mock_engine_client.default_sampling_params_list = [SimpleNamespace(max_tokens=2048)]
-        mock_engine_client.tts_batch_max_items = 32
-        mock_engine_client.generate = mocker.MagicMock(return_value="generator")
-        mock_engine_client.tts_max_instructions_length = None
-        mock_engine_client.stage_configs = [
-            SimpleNamespace(
-                engine_args=SimpleNamespace(model_stage="qwen3_tts"),
-                tts_args={},
-            )
-        ]
-        mock_models = mocker.MagicMock()
-        mock_models.is_base_model.return_value = True
-        server = OmniOpenAIServingSpeech(
-            engine_client=mock_engine_client,
-            models=mock_models,
-            request_logger=mocker.MagicMock(),
+        server = make_tts_speech_server(
+            mocker,
+            model="Qwen/Qwen3-TTS",
+            model_stage="qwen3_tts",
+            model_config={"hf_config": mocker.MagicMock()},
+            engine_client_attrs={"tts_max_instructions_length": None},
         )
         yield server
         server.shutdown()
