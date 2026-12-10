@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Exercise generation constructor policy after actual deploy/platform resolution."""
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -73,6 +74,30 @@ def test_stage_additional_config_enables_generation_coalescing(construct_schedul
     assert scheduler._generation_always_wait_target_batch is True
     assert config.additional_config["generation_min_batch_size"] == 4
     assert config.model_config.stage_connector_config == {"extra": extras}
+
+
+@pytest.mark.parametrize("deploy_name", ["minicpmo_4_5.yaml", "minicpmo_4_5_turn.yaml"])
+@pytest.mark.parametrize(("capacity", "target"), [(1, None), (2, None), (3, None), (64, None), (2, 4)])
+def test_minicpmo_cuda_capacity_override(tmp_path, monkeypatch, construct_scheduler, deploy_name, capacity, target):
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    base = Path(get_deploy_config_path(deploy_name)).resolve()
+    overlay = tmp_path / "capacity.yaml"
+    overlay.write_text(
+        f'base_config: "{base.as_posix()}"\n'
+        f"platforms:\n  cuda:\n    stages:\n      - stage_id: 2\n        max_num_seqs: {capacity}\n"
+        + ("" if target is None else f"        additional_config:\n          generation_min_batch_size: {target}\n")
+    )
+    deploy = load_deploy_config(overlay)
+    vocoder = merge_pipeline_deploy(resolve_pipeline_config("minicpmo_4_5"), deploy)[2]
+    config = _config(capacity=vocoder.yaml_engine_args["max_num_seqs"])
+    config.additional_config = vocoder.yaml_engine_args["additional_config"]
+    if target is None:
+        scheduler = construct_scheduler(config)
+        assert scheduler._generation_min_batch_size == min(4, capacity)
+        assert scheduler._generation_max_wait_s == 0.025
+    else:
+        with pytest.raises(ValueError, match="generation_min_batch_size must be in"):
+            construct_scheduler(config)
 
 
 @pytest.mark.parametrize("async_chunk", [False, True])

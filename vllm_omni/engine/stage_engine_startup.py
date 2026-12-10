@@ -1168,7 +1168,8 @@ def _launch_omni_core_engines(
                         local_client=True,
                         handshake_address=handshake_address,
                         executor_class=executor_class,
-                        log_stats=log_stats,
+                        # Upstream class: vLLM v0.35 names this collect_stats.
+                        collect_stats=log_stats,
                     )
 
             yield local_engine_manager, coordinator, addresses
