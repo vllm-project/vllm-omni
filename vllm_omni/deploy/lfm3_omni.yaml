@@ -2,7 +2,6 @@
 # 1x RTX 4090 24 GB; Model Runner V2 is verified on 1x RTX 5090 24 GB.
 # Eager execution owns per-request convolution state.
 async_chunk: false
-model_runner: v2
 dtype: bfloat16
 connectors:
   codec:

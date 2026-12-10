@@ -77,7 +77,14 @@ def test_audio_pipelines_reuse_codec_and_override_speech_sampling():
     assert resolve_deploy_yaml(get_deploy_config_path("lfm3_audio_text.yaml"))["pipeline"] == "lfm3_audio_text"
 
 
-def test_checkpoint_config_wins_over_the_vllm_one(tmp_path):
+@pytest.mark.parametrize(
+    ("model_type", "architecture"),
+    [
+        ("lfm3_audio", "Lfm3AudioForConditionalGeneration"),
+        ("lfm3_omni", "Lfm3OmniForConditionalGeneration"),
+    ],
+)
+def test_checkpoint_config_wins_over_the_vllm_one(tmp_path, model_type, architecture):
     from vllm.transformers_utils.config import get_config
 
     import vllm_omni.transformers_utils.configs  # noqa: F401
@@ -85,8 +92,8 @@ def test_checkpoint_config_wins_over_the_vllm_one(tmp_path):
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
-                "model_type": "lfm3_audio",
-                "architectures": ["Lfm3AudioForConditionalGeneration"],
+                "model_type": model_type,
+                "architectures": [architecture],
                 "auto_map": {"AutoConfig": "configuration_checkpoint.CheckpointConfig"},
             }
         )
@@ -94,6 +101,6 @@ def test_checkpoint_config_wins_over_the_vllm_one(tmp_path):
     (tmp_path / "configuration_checkpoint.py").write_text(
         "from transformers import PreTrainedConfig\n\n\n"
         "class CheckpointConfig(PreTrainedConfig):\n"
-        '    model_type = "lfm3_audio"\n'
+        f'    model_type = "{model_type}"\n'
     )
     assert type(get_config(str(tmp_path), trust_remote_code=True)).__name__ == "CheckpointConfig"

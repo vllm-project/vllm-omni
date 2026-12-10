@@ -1,7 +1,7 @@
 # LFM3-Audio-2B on CUDA
 
-> **Model Runner V2.** With vLLM 0.34, both profiles run on Model Runner V2;
-> see [Model Runner V2 validation](#model-runner-v2-validation). The RTX 4090
+> **Model Runner V2.** Both profiles run on Model Runner V2; see
+> [Model Runner V2 validation](#model-runner-v2-validation). The RTX 4090
 > measurements below are historical Model Runner V1 results.
 
 ## Model and execution
@@ -109,7 +109,7 @@ Transformers version. Each request ran alone.
 - `tests/e2e/online_serving/test_lfm3_audio.py` covers speech with
   `--async-chunk`, two concurrent streams, and ASR.
 
-vLLM 0.34 has its own `lfm3_audio` config class. vLLM-Omni uses the
+vLLM has its own `lfm3_audio` config class. vLLM-Omni uses the
 checkpoint's config instead, because the model is built from the checkpoint's
 modeling code. Interleaved speech-to-speech and performance have not been
 remeasured on Model Runner V2.

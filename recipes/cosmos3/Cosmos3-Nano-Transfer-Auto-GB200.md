@@ -411,6 +411,7 @@ count, parallel topology, steps, cold/warm latency and peak memory.
 | Tensor parallelism | Configuration-only (`--tensor-parallel-size`); not with HSDP | [Tensor parallel](../../docs/user_guide/diffusion/parallelism/tensor_parallel.md) |
 | HSDP | Configuration-only (`--use-hsdp --hsdp-shard-size N`); not with TP | [HSDP](../../docs/user_guide/diffusion/parallelism/hsdp.md) |
 | Regional compilation | ✅ static GEN layers; `--enforce-eager` disables it | [Regional compilation](../../docs/user_guide/diffusion/regional_compilation.md) |
-| Cache-DiT / TeaCache | ❌ disabled at startup with a warning | [Cache-DiT](../../docs/user_guide/diffusion/cache_acceleration/cache_dit.md) |
+| SeaCache | Opt-in (`--cache-backend sea_cache`); the skip decision reads the camera target only | [Cosmos3-Nano](./Cosmos3-Nano.md) |
+| Cache-DiT / TeaCache | ❌ rejected at startup | [Cache-DiT](../../docs/user_guide/diffusion/cache_acceleration/cache_dit.md) |
 | Session state | ❌ rejected at load time | — |
 | LiDAR decoder parallelism | ❌ the decoder runs eager FP32 on every rank | — |

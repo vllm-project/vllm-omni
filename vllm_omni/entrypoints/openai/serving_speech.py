@@ -71,7 +71,12 @@ from vllm_omni.entrypoints.openai.tts_adapters import (
     resolve_adapter,
     tts_entry_stage_archs,
 )
-from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter, conditioning_cache_salt, validate_tts_request
+from vllm_omni.entrypoints.openai.tts_adapters.base import (
+    ARTTSAdapter,
+    IncrementalTTSInput,
+    conditioning_cache_salt,
+    validate_tts_request,
+)
 from vllm_omni.entrypoints.utils import coerce_param_message_types
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.metrics.modality import observe_audio_first_packet, observe_audio_streaming_finalize
@@ -1879,6 +1884,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         target_sample_rate: int | None = None,
         cumulative_audio: bool = False,
         audio_format: dict[str, int] | None = None,
+        stream_flag: str = "true",
     ):
         """Generate audio chunks for streaming response.
 
@@ -2222,15 +2228,17 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             if first_audio_chunk_s is not None:
                 first_chunk_ms = (first_audio_chunk_s - stream_start_s) * 1000.0
                 self._log_request(
-                    "[SpeechE2E] request_id=%s stream=true status=ok total_ms=%.2f first_chunk_ms=%.2f",
+                    "[SpeechE2E] request_id=%s stream=%s status=ok total_ms=%.2f first_chunk_ms=%.2f",
                     request_id,
+                    stream_flag,
                     total_ms,
                     first_chunk_ms,
                 )
             else:
                 self._log_request(
-                    "[SpeechE2E] request_id=%s stream=true status=ok total_ms=%.2f first_chunk_ms=NA",
+                    "[SpeechE2E] request_id=%s stream=%s status=ok total_ms=%.2f first_chunk_ms=NA",
                     request_id,
+                    stream_flag,
                     total_ms,
                 )
         except GeneratorExit:
@@ -2240,8 +2248,9 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             record_stream_abort("cancelled")
             total_ms = (time.perf_counter() - stream_start_s) * 1000.0
             logger.info(
-                "[SpeechE2E] request_id=%s stream=true status=cancelled total_ms=%.2f",
+                "[SpeechE2E] request_id=%s stream=%s status=cancelled total_ms=%.2f",
                 request_id,
+                stream_flag,
                 total_ms,
             )
             logger.info("Streaming request %s cancelled by client", request_id)
@@ -2250,8 +2259,9 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             record_stream_abort("engine_dead")
             total_ms = (time.perf_counter() - stream_start_s) * 1000.0
             logger.error(
-                "[SpeechE2E] request_id=%s stream=true status=engine_dead total_ms=%.2f",
+                "[SpeechE2E] request_id=%s stream=%s status=engine_dead total_ms=%.2f",
                 request_id,
+                stream_flag,
                 total_ms,
             )
             logger.error(
@@ -2270,8 +2280,9 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             record_stream_abort("error")
             total_ms = (time.perf_counter() - stream_start_s) * 1000.0
             logger.exception(
-                "[SpeechE2E] request_id=%s stream=true status=error total_ms=%.2f error=%s",
+                "[SpeechE2E] request_id=%s stream=%s status=error total_ms=%.2f error=%s",
                 request_id,
+                stream_flag,
                 total_ms,
                 e,
             )
@@ -2335,6 +2346,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                     target_sample_rate=request.sample_rate if request is not None else None,
                     audio_format=audio_format,
                     collect=collect,
+                    stream_flag="true" if (request is None or request.stream) else "false",
                 )
             ) as chunks:
                 async for chunk in chunks:
@@ -2435,6 +2447,10 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         request_id: str | None = None,
         has_inline_ref_audio: bool | None = None,
         arrival_time: float | None = None,
+        *,
+        incremental_input: IncrementalTTSInput | None = None,
+        input_complete: bool = False,
+        submitted: asyncio.Future[None] | None = None,
     ) -> tuple[str, Any, dict[str, Any]]:
         if self.engine_client.errored:
             raise self.engine_client.dead_error
@@ -2444,6 +2460,10 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         sample_rate_error = self._validate_speech_sample_rate(request)
         if sample_rate_error is not None:
             raise ValueError(sample_rate_error)
+
+        adapter = self._get_tts_adapter()
+        if adapter is not None and request.temperature is not None and not adapter.supports_temperature:
+            raise ValueError(f"Model '{adapter.name}' does not support 'temperature'")
 
         request_id = request_id or f"speech-{random_uuid()}"
 
@@ -2516,12 +2536,16 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         additional_prompts: list[dict[str, Any]] = []
         segment_silence_ms = 200
         has_inline_ref_audio = (request.ref_audio is not None) if has_inline_ref_audio is None else has_inline_ref_audio
-        if (adapter := self._get_tts_adapter()) is not None:
+        if adapter is not None:
             adapter.normalize(request)
             validation_error = validate_tts_request(adapter, request)
             if validation_error:
                 raise ValueError(validation_error)
-            prepared = await adapter.build(request, sampling_params_list, has_inline_ref_audio)
+            prepared = (
+                await incremental_input.build(request.input, final=input_complete)
+                if incremental_input is not None
+                else await adapter.build(request, sampling_params_list, has_inline_ref_audio)
+            )
             prompt = prepared.prompt
             tts_params = prepared.tts_params
             model_type = prepared.model_type
@@ -2584,10 +2608,13 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             if stage0_params.extra_args is None:
                 stage0_params.extra_args = {}
             stage0_params.extra_args["tts_local_seed"] = request.seed
-            # Only this stage received the client seed, so it is the only one
-            # that opts into seeded-request isolation; stage defaults stay
-            # unmarked and keep normal batching.
-            stage0_params.extra_args["omni_user_seed"] = True
+            # #11226: a client seed alone controls request-local randomness and
+            # keeps normal batching; isolation is an explicit opt-in on the
+            # request. Only this stage received the client seed, so it is the
+            # only one that can opt into seeded-request isolation; stage
+            # defaults stay unmarked and keep normal batching.
+            if request.seeded_isolation:
+                stage0_params.extra_args["omni_user_seed"] = True
 
         # When word_timestamps is requested, also ask for the aligner stage's
         # output so the orchestrator drives the request through the forced-aligner
@@ -2629,6 +2656,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 sampling_params_list=sampling_params_list,
                 output_modalities=output_modalities,
                 arrival_time=arrival_time,
+                **({"submitted": submitted} if submitted is not None else {}),
                 watermarking=request.watermarking,
             )
         # Only the non-streaming path consumes output policies (in
@@ -2654,6 +2682,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         target_sample_rate: int | None = None,
         cumulative_audio: bool = False,
         audio_format: dict[str, int] | None = None,
+        usage_acc: SpeechOutputTokenCounter | None = None,
     ):
         """Yield raw PCM byte chunks from the engine generator.
 
@@ -2675,6 +2704,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 target_sample_rate=target_sample_rate,
                 cumulative_audio=cumulative_audio,
                 audio_format=audio_format,
+                usage_acc=usage_acc,
             )
         ) as chunks:
             async for chunk in chunks:
@@ -2893,6 +2923,9 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             adapter = self._get_tts_adapter()
             if adapter is None:
                 raise ValueError(f"Model {self._diffusion_model_name!r} does not provide a diffusion TTS adapter.")
+
+            if request.temperature is not None:
+                raise ValueError("Diffusion TTS models do not support 'temperature'")
 
             adapter.normalize(request)
 
@@ -3120,6 +3153,10 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                     "Streaming is not supported by diffusion speech models. Use a non-streaming request.",
                     status_code=400,
                 )
+            if request.word_timestamps:
+                return self._diffusion_error_response(
+                    "word_timestamps is not supported by diffusion speech models.", status_code=400
+                )
             return await self._create_diffusion_speech(request)
 
         error_check_ret = await self._check_model(request)
@@ -3181,6 +3218,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                         tts_params=raw_tts_params,
                         target_sample_rate=request.sample_rate,
                         audio_format=audio_format,
+                        stream_flag="true" if request.stream else "false",
                     )
                 )
                 return _SpeechStreamingResponse(

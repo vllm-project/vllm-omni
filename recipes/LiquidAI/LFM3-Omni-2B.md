@@ -1,9 +1,9 @@
 # LFM3-Omni-2B on Ascend and CUDA
 
-> **Model Runner V2.** With vLLM 0.34, both profiles run on Model Runner V2.
-> They are validated on CUDA; see [Model Runner V2 validation](#model-runner-v2-validation).
-> The Ascend path has not been revalidated on V2, so the Ascend measurements
-> below, like the RTX 4090 ones, are historical Model Runner V1 results.
+> **Model Runner V2.** Both profiles run on Model Runner V2. They are validated
+> on CUDA; see [Model Runner V2 validation](#model-runner-v2-validation). The
+> Ascend path has not been revalidated on V2, so the Ascend measurements below,
+> like the RTX 4090 ones, are historical Model Runner V1 results.
 
 ## Model and execution
 

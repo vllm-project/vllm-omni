@@ -39,7 +39,8 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.cuda_graph import GraphedForward
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import ARDiffusionChunkMetadata, DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.ulysses_transport import require_default_ulysses_transport
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.modality_handlers.taomate_h3_prompt import sync_prompt_length
 from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
@@ -63,7 +64,6 @@ from vllm_omni.experimental.ar_diffusion.capability import (
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
-from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionChunkMetadata
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderMediaInput
@@ -174,8 +174,7 @@ def _validate_parallel_config(od_config: OmniDiffusionConfig) -> None:
         )
     if str(getattr(parallel, "ulysses_mode", "strict") or "strict") != "strict":
         raise ValueError("TaoMate-H3 supports ulysses_mode='strict' only.")
-    if bool(getattr(parallel, "ulysses_a2a_permute", False)):
-        raise ValueError("TaoMate-H3 does not support ulysses_a2a_permute.")
+    require_default_ulysses_transport(parallel, "TaoMate-H3")
     if int(getattr(parallel, "cfg_parallel_size", 1) or 1) != 1:
         raise ValueError("TaoMate-H3 is CFG-distilled; cfg_parallel_size must be 1.")
     if int(getattr(parallel, "pipeline_parallel_size", 1) or 1) != 1:
