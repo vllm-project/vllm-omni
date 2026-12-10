@@ -5,16 +5,17 @@
 Every level gets its own copy of the VAE (the same weights) and all of them stay resident. Each timed round runs one
 call per level, rotating which level goes first, with L2 flushed before every call, so clock and power drift land on
 every level alike. A call's time is its GPU span: first kernel start to last kernel end, over the device events
-``torch.profiler`` records for that call. ``--graph`` replays a captured CUDA graph per level instead of eager calls
-(levels whose call does not capture report it and run eagerly).
+``torch.profiler`` records for that call. Each level's call is captured as a CUDA graph and the timed calls replay it:
+the call without the host work of launching its kernels one by one. A level whose call does not capture reports it
+and runs eagerly; ``--no-cuda-graph`` times eager calls for every level.
 
 A level's peak memory is the most a single call of it allocates above what was allocated before the call: its
 activations and per-call workspaces. Allocated before the call, so not counted: the weights and what the level keeps
-from one call to the next (WinoVae's transformed filters, cuDNN workspaces), warmed by the earlier calls. Under
-``--graph`` it is the capture's, the allocations every replay reuses.
+from one call to the next (WinoVae's transformed filters, cuDNN workspaces), warmed by the earlier calls. For a
+captured call it is the capture's, the allocations every replay reuses.
 
 Accuracy is against the same VAE in fp32 with the reference forwards (``off``), decoding the same latents and
-encoding the same pixels: relative L2 and PSNR. Under ``--graph`` the output compared is a replay's.
+encoding the same pixels: relative L2 and PSNR. For a captured call the output compared is a replay's.
 
     python benchmarks/diffusion/bench_wan_vae_levels.py --model /path/to/Cosmos3-Nano \\
         --fast-path channels_last,wino --op decode --size 1280x720 --frames 189
@@ -94,7 +95,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--video", help="Encode the first --frames frames of this clip (resized) instead of noise")
     parser.add_argument("--warmup", type=nonnegative_int, default=2, help="Untimed rounds after the first call")
     parser.add_argument("--iters", type=positive_int, default=5, help="Timed rounds")
-    parser.add_argument("--graph", action="store_true", help="Replay a captured CUDA graph per level")
+    parser.add_argument(
+        "--cuda-graph",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Time replays of a CUDA graph captured per level; --no-cuda-graph times eager calls",
+    )
     parser.add_argument("--no-accuracy", action="store_true", help="Skip the fp32 reference")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--json", type=Path, help="Write the results here")
@@ -396,9 +402,10 @@ def result_rows(
 
 def print_table(args: argparse.Namespace, gpu: str, env: dict[str, str], rows: list[dict]) -> None:
     baseline = rows[0]["level"]
+    mode = "CUDA graph" if args.cuda_graph else "eager"
     print(
         f"\n{args.op} {size_text(args.size)} {args.frames} frames, {gpu}, bf16, "
-        f"{'graph' if args.graph else 'eager'}, {args.iters} timed rounds (interleaved, L2 flushed), profiler GPU span"
+        f"{mode}, {args.iters} timed rounds (interleaved, L2 flushed), profiler GPU span"
     )
     print("  " + ", ".join(f"{k} {v}" for k, v in env.items()))
     header = f"{'level':14} {'median ms':>9} {'min ms':>9} {'max ms':>9} {'vs ' + baseline:>12} {'first ms':>9}"
@@ -418,7 +425,7 @@ def print_table(args: argparse.Namespace, gpu: str, env: dict[str, str], rows: l
 def write_json(args: argparse.Namespace, gpu: str, env: dict[str, str], rows: list[dict]) -> None:
     args.json.parent.mkdir(parents=True, exist_ok=True)
     workload = {"op": args.op, "size": size_text(args.size), "frames": args.frames, "gpu": gpu}
-    run = {"graph": args.graph, "iters": args.iters}
+    run = {"cuda_graph": args.cuda_graph, "iters": args.iters}
     args.json.write_text(json.dumps({**workload, **env, **run, "results": rows}, indent=1))
 
 
@@ -432,7 +439,7 @@ def main() -> None:
     vaes, notes = build_levels(base, args.levels, args.op)
     del base
 
-    calls, outputs, first_ms, peaks = first_calls(vaes, args.op, x, args.graph, notes, device)
+    calls, outputs, first_ms, peaks = first_calls(vaes, args.op, x, args.cuda_graph, notes, device)
     spans = timed_rounds(calls, args.levels, args.warmup, args.iters, device)
     env = environment(args.model, args.subfolder)
     accuracy = {}

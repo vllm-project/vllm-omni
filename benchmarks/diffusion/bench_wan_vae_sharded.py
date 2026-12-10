@@ -8,10 +8,10 @@ both resident. Rounds alternate the levels (rotating which goes first) with L2 f
 call; a call's time is rank 0's GPU span (first kernel start to last kernel end, from ``torch.profiler``). A level's
 peak memory is the most one call allocates on rank 0 above what was allocated before it.
 
-``--graph`` replays a CUDA graph of each level's call, captured on every rank, instead of eager calls: the call
-without the host work of launching its kernels one by one. A level whose call does not capture on every rank reports
-it and runs eagerly on all of them. A captured level's peak is its capture's, the allocations every replay reuses,
-and its output is a replay's.
+Each level's call is captured as a CUDA graph on every rank and the timed calls replay it: the call without the
+host work of launching its kernels one by one. A level whose call does not capture on every rank reports it and runs
+eagerly on all of them; ``--no-cuda-graph`` times eager calls for every level. A captured level's peak is its
+capture's, the allocations every replay reuses, and its output is a replay's.
 
     torchrun --nproc-per-node 2 -m benchmarks.diffusion.bench_wan_vae_sharded --model /path/to/Cosmos3-Nano \\
         --split height --op decode --size 1280x720 --frames 189
@@ -85,7 +85,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--warmup", type=nonnegative_int, default=2)
     parser.add_argument("--iters", type=positive_int, default=5)
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--graph", action="store_true", help="Replay a captured CUDA graph per level, one per rank")
+    parser.add_argument(
+        "--cuda-graph",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Time replays of a CUDA graph captured per level on every rank; --no-cuda-graph times eager calls",
+    )
     return parser.parse_args()
 
 
@@ -197,10 +202,10 @@ def report(
     ).to(device)
     with torch.inference_mode():
         expected = run_fn(reference.eval(), args.op, x_cpu.to(device, torch.float32))().float().cpu()
+    mode = "CUDA graph" if args.cuda_graph else "eager"
     print(
         f"\n{args.op} {size_text(args.size)} {args.frames} frames, {world}x {torch.cuda.get_device_name(device)}, "
-        f"spatial_shard_{args.split}, bf16, {'graph' if args.graph else 'eager'}, {args.iters} timed rounds, "
-        "profiler GPU span on rank 0"
+        f"spatial_shard_{args.split}, bf16, {mode}, {args.iters} timed rounds, profiler GPU span on rank 0"
     )
     print("  " + ", ".join(f"{k} {v}" for k, v in env.items()))
     base_ms = statistics.median(spans[LEVELS[0]])
@@ -234,7 +239,7 @@ def main() -> None:
     vaes = build_levels(base, args.op, args.split, world)
     del base
 
-    calls, outputs, peaks, notes = first_calls(vaes, args.op, x, args.graph, device)
+    calls, outputs, peaks, notes = first_calls(vaes, args.op, x, args.cuda_graph, device)
     spans = timed_rounds(calls, args.warmup, args.iters, device, peaks)
     # Every rank frees the measured VAEs (symmetric halo buffers and graph pools included) before rank 0 loads the
     # reference.
