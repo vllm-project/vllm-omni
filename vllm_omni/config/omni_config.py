@@ -1479,6 +1479,16 @@ _DIFFUSION_MOVED_SHARED_FIELDS = frozenset(
         "enable_multithread_weight_load",
         "enable_broadcast_weight_load",
         "num_weight_load_threads",
+        "load_format",
+        "download_dir",
+        "safetensors_load_strategy",
+        "safetensors_prefetch_num_threads",
+        "safetensors_prefetch_block_size",
+        "shuffle_safetensors_files",
+        "model_loader_extra_config",
+        "ignore_patterns",
+        "pt_load_map_location",
+        "use_tqdm_on_load",
         "disable_autocast",
     }
 )
@@ -1600,8 +1610,23 @@ _LLM_STAGE_ENGINE_FIELDS = (
     | _LLM_LORA_ENGINE_FIELDS
     | {"parallel_config"}
 )
+_DIFFUSION_LOAD_CONFIG_FIELDS = frozenset(
+    {
+        "load_format",
+        "download_dir",
+        "safetensors_load_strategy",
+        "safetensors_prefetch_num_threads",
+        "safetensors_prefetch_block_size",
+        "shuffle_safetensors_files",
+        "model_loader_extra_config",
+        "ignore_patterns",
+        "pt_load_map_location",
+        "use_tqdm_on_load",
+    }
+)
 _DIFFUSION_OWNED_STAGE_ENGINE_FIELDS = (
     _COMMON_STAGE_ENGINE_FIELDS
+    | _DIFFUSION_LOAD_CONFIG_FIELDS
     | _DIFFUSION_PARALLEL_CONFIG_ENGINE_FIELDS
     | _DIFFUSION_STAGE_ENGINE_FIELDS
     | {"parallel_config"}
@@ -1638,7 +1663,7 @@ _SCHEDULER_STAGE_ENGINE_FIELD_MAP = {
     **{name: name for name in _SCHEDULER_ENGINE_FIELDS},
     **_SCHEDULER_CONFIG_ENGINE_FIELD_MAP,
 }
-_DIFFUSION_LOAD_STAGE_ENGINE_FIELD_MAP = {name: name for name in _LOAD_ENGINE_FIELDS}
+_DIFFUSION_LOAD_STAGE_ENGINE_FIELD_MAP = {name: name for name in (_LOAD_ENGINE_FIELDS | _DIFFUSION_LOAD_CONFIG_FIELDS)}
 _DIFFUSION_CACHE_STAGE_ENGINE_FIELD_MAP = {name: name for name in _CACHE_ENGINE_FIELDS}
 _DIFFUSION_SCHEDULER_STAGE_ENGINE_FIELD_MAP = {name: name for name in _SCHEDULER_ENGINE_FIELDS}
 
@@ -1932,7 +1957,7 @@ def _stage_engine_values(
         runtime_engine_fields = _RUNTIME_ENGINE_FIELDS
         lora_engine_fields = _LLM_LORA_ENGINE_FIELDS
     else:
-        load_engine_fields = _LOAD_ENGINE_FIELDS
+        load_engine_fields = _LOAD_ENGINE_FIELDS | _DIFFUSION_LOAD_CONFIG_FIELDS
         cache_engine_fields = _CACHE_ENGINE_FIELDS
         scheduler_engine_fields = _SCHEDULER_ENGINE_FIELDS
         runtime_engine_fields = _RUNTIME_ENGINE_FIELDS - {"additional_config"}

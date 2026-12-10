@@ -684,6 +684,15 @@ class StageDeployConfig:
     enable_flashinfer_autotune: bool | None = None
     config_format: str | None = None
     load_format: str | None = None
+    download_dir: str | None = None
+    safetensors_load_strategy: str | None = None
+    safetensors_prefetch_num_threads: int | None = None
+    safetensors_prefetch_block_size: int | None = None
+    shuffle_safetensors_files: bool | None = None
+    model_loader_extra_config: dict[str, Any] | None = None
+    ignore_patterns: list[str] | str | None = None
+    pt_load_map_location: str | dict[str, str] | None = None
+    use_tqdm_on_load: bool | None = None
     tokenizer_mode: str | None = None
 
     # === Diffusion stage runtime fields ===

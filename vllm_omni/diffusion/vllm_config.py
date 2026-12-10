@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 import torch
-from vllm.config import CompilationConfig, DeviceConfig, KernelConfig, KVTransferConfig, VllmConfig
+from vllm.config import CompilationConfig, DeviceConfig, KernelConfig, KVTransferConfig, LoadConfig, VllmConfig
 from vllm.config.lora import LoRAConfig
 from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_hf_text_config
@@ -281,15 +281,51 @@ def _is_native_modelopt_nvfp4_moe(od_config: OmniDiffusionConfig) -> bool:
     return cutlass_fp4_supported()
 
 
+def build_diffusion_load_config(od_config: OmniDiffusionConfig) -> LoadConfig:
+    """Build a validated vLLM ``LoadConfig`` from ``OmniDiffusionConfig``."""
+    kwargs: dict[str, Any] = {}
+    load_format = getattr(od_config, "load_format", None)
+    if load_format is not None:
+        kwargs["load_format"] = load_format
+    download_dir = getattr(od_config, "download_dir", None)
+    if download_dir is not None:
+        kwargs["download_dir"] = download_dir
+    safetensors_load_strategy = getattr(od_config, "safetensors_load_strategy", None)
+    if safetensors_load_strategy is not None:
+        kwargs["safetensors_load_strategy"] = safetensors_load_strategy
+    prefetch_threads = getattr(od_config, "safetensors_prefetch_num_threads", None)
+    if prefetch_threads is not None:
+        kwargs["safetensors_prefetch_num_threads"] = int(prefetch_threads)
+    prefetch_block_size = getattr(od_config, "safetensors_prefetch_block_size", None)
+    if prefetch_block_size is not None:
+        kwargs["safetensors_prefetch_block_size"] = int(prefetch_block_size)
+    if getattr(od_config, "shuffle_safetensors_files", False):
+        kwargs["shuffle_safetensors_files"] = True
+    extra_config = getattr(od_config, "model_loader_extra_config", None)
+    if extra_config:
+        kwargs["model_loader_extra_config"] = dict(extra_config)
+    ignore_patterns = getattr(od_config, "ignore_patterns", None)
+    if ignore_patterns is not None:
+        kwargs["ignore_patterns"] = ignore_patterns
+    pt_load_map_location = getattr(od_config, "pt_load_map_location", None)
+    if pt_load_map_location is not None:
+        kwargs["pt_load_map_location"] = pt_load_map_location
+    use_tqdm_on_load = getattr(od_config, "use_tqdm_on_load", None)
+    if use_tqdm_on_load is not None:
+        kwargs["use_tqdm_on_load"] = bool(use_tqdm_on_load)
+    return LoadConfig(**kwargs)
+
+
 def create_base_diffusion_vllm_config(
     device: torch.device,
     od_config: OmniDiffusionConfig,
 ) -> VllmConfig:
-    """Create the native vLLM 0.27 config used by diffusion."""
+    """Create the native vLLM config used by diffusion."""
 
     return VllmConfig(
         compilation_config=CompilationConfig(),
         device_config=DeviceConfig(device=device),
+        load_config=build_diffusion_load_config(od_config),
         additional_config=od_config.additional_config,
         kernel_config=KernelConfig(moe_backend=od_config.moe_backend, linear_backend=od_config.linear_backend),
     )

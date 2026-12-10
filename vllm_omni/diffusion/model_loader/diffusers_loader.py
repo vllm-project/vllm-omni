@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import fnmatch
 import glob
+import inspect
 import json
 import os
 import re
@@ -321,9 +322,24 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         is_local = os.path.isdir(model_name_or_path)
         load_format = self.load_config.load_format
         use_safetensors = False
+        if load_format == "auto":
+            load_format = "hf"
+
+        safetensors_only_formats = {"safetensors", "fastsafetensors", "instanttensor"}
+        if load_format == "hf":
+            index_candidates: tuple[list[str], ...] = (SAFETENSORS_INDEX_FILES, PT_INDEX_FILES)
+            allow_patterns = ["*.safetensors", "*.bin"]
+            if fall_back_to_pt:
+                allow_patterns += ["*.pt"]
+        elif load_format in safetensors_only_formats:
+            index_candidates = (SAFETENSORS_INDEX_FILES,)
+            allow_patterns = ["*.safetensors"]
+        else:
+            raise ValueError(f"Unknown load_format: {load_format}")
+
         indexed_weight_files = None
         if allow_patterns_overrides is None:
-            for index_files in (SAFETENSORS_INDEX_FILES, PT_INDEX_FILES):
+            for index_files in index_candidates:
                 indexed_weight_files = self._resolve_weight_index(
                     model_name_or_path,
                     subfolder,
@@ -332,19 +348,6 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 )
                 if indexed_weight_files is not None:
                     break
-
-        # only hf is supported currently
-        if load_format == "auto":
-            load_format = "hf"
-
-        # Some quantized models use .pt files for storing the weights.
-        if load_format == "hf":
-            allow_patterns = ["*.safetensors", "*.bin"]
-        else:
-            raise ValueError(f"Unknown load_format: {load_format}")
-
-        if fall_back_to_pt:
-            allow_patterns += ["*.pt"]
 
         if allow_patterns_overrides is not None:
             allow_patterns = allow_patterns_overrides
@@ -397,12 +400,73 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
         return str(hf_folder), hf_weights_files, use_safetensors
 
+    def _validate_specialized_fast_loader(
+        self,
+        load_format: str,
+        *,
+        use_safetensors: bool,
+        source: "ComponentSource",
+    ) -> None:
+        """Enforce strict eligibility gates for GPU-direct fast loaders."""
+        reasons: list[str] = []
+        if not use_safetensors:
+            reasons.append("checkpoint does not use safetensors files")
+        if source.weight_name_patterns is not None:
+            reasons.append("tensor-name filtered loading is not supported")
+        if self.load_config.safetensors_load_strategy == "torchao":
+            reasons.append("safetensors_load_strategy='torchao' is not supported")
+        if bool(getattr(self.parallel_config, "use_hsdp", False)):
+            reasons.append("HSDP loading is not supported by collective fast loaders")
+        if self._get_shared_weight_group() is not None:
+            reasons.append("shared-backbone weight loading is not supported")
+        num_gpus = int(getattr(self.od_config, "num_gpus", 1) or 1)
+        world_size = int(getattr(self.parallel_config, "world_size", 1) or 1)
+        if num_gpus > 1 or world_size > 1:
+            reasons.append(
+                f"multi-GPU diffusion (num_gpus={num_gpus}, world_size={world_size}) is not yet supported "
+                "for fastsafetensors/instanttensor"
+            )
+        last_req = getattr(self, "_last_load_request", None) or {}
+        load_device = str(last_req.get("load_device", ""))
+        if load_device == "cpu" or load_device.startswith("cpu:"):
+            reasons.append("CPU/offload loading (load_device='cpu') is incompatible with GPU-direct fast loaders")
+        if not torch.cuda.is_available():
+            reasons.append("CUDA device is required")
+        if reasons:
+            raise ValueError(
+                f"Diffusion load_format={load_format!r} is ineligible for this configuration: " + "; ".join(reasons)
+            )
+
+    @staticmethod
+    def _call_with_supported_kwargs(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Pass only keyword arguments accepted by *fn* (preserves mock/version compat)."""
+        try:
+            sig = inspect.signature(fn)
+            if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()):
+                return fn(*args, **kwargs)
+            filtered = {k: v for k, v in kwargs.items() if k in sig.parameters}
+            return fn(*args, **filtered)
+        except (TypeError, ValueError):
+            return fn(*args)
+
     def _get_weights_iterator(
         self,
         source: "ComponentSource",
         model: nn.Module | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
-        """Get an iterator for the model weights based on the load format."""
+        """Get an iterator for the model weights with explicit loader precedence.
+
+        Precedence:
+        1. Explicit specialized fast loader (``fastsafetensors`` / ``instanttensor``),
+           validated against strict single-GPU CUDA eligibility gates.
+        2. Non-safetensors checkpoints (``.bin`` / ``.pt`` / ``.pth``).
+        3. Tensor-name filtered safetensors loading (``source.weight_name_patterns``).
+        4. Explicit strategy-aware safetensors loading (when
+           ``safetensors_load_strategy`` is explicitly set, or multithread load
+           is disabled), forwarding prefetch and shuffle settings.
+        5. Default multithread safetensors loading, forwarding thread count and
+           shuffle settings.
+        """
         _, hf_weights_files, use_safetensors = self._prepare_weights(
             source.model_or_path,
             source.subfolder,
@@ -410,21 +474,32 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             source.fall_back_to_pt,
             source.allow_patterns_overrides,
         )
-        use_multithread = (
-            use_safetensors
-            and source.weight_name_patterns is None
-            and self.od_config.enable_multithread_weight_load
-            and self.load_config.safetensors_load_strategy != "torchao"
-        )
-        if use_multithread:
-            num_threads = self.od_config.num_weight_load_threads
-            # Keep deterministic shard order before passing to vLLM helper.
-            sorted_hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
-            weights_iterator = multi_thread_safetensors_weights_iterator(
-                sorted_hf_weights_files,
-                self.load_config.use_tqdm_on_load,
-                max_workers=num_threads,
+        load_format = self.load_config.load_format
+        if load_format in ("fastsafetensors", "instanttensor"):
+            self._validate_specialized_fast_loader(
+                load_format,
+                use_safetensors=use_safetensors,
+                source=source,
             )
+            sorted_hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
+            if load_format == "fastsafetensors":
+                from vllm.model_executor.model_loader.weight_utils import (
+                    fastsafetensors_weights_iterator,
+                )
+
+                weights_iterator = fastsafetensors_weights_iterator(
+                    sorted_hf_weights_files,
+                    self.load_config.use_tqdm_on_load,
+                )
+            else:
+                from vllm.model_executor.model_loader.weight_utils import (
+                    instanttensor_weights_iterator,
+                )
+
+                weights_iterator = instanttensor_weights_iterator(
+                    sorted_hf_weights_files,
+                    self.load_config.use_tqdm_on_load,
+                )
         elif not use_safetensors:
             # PyTorch pickles (.bin/.pt/.pth); torchao-serialized checkpoints take this path too.
             sorted_hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
@@ -433,7 +508,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 self.load_config.use_tqdm_on_load,
                 self.load_config.pt_load_map_location,
             )
-        elif use_safetensors and source.weight_name_patterns is not None:
+        elif source.weight_name_patterns is not None:
             if self.load_config.safetensors_load_strategy == "torchao":
                 raise ValueError("Tensor-name filtered loading does not support safetensors_load_strategy='torchao'.")
 
@@ -449,11 +524,53 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                                 yield name, handle.get_tensor(name)
 
             weights_iterator = filtered_safetensors_iterator()
+        elif (
+            self.load_config.safetensors_load_strategy is not None or not self.od_config.enable_multithread_weight_load
+        ):
+            default_load_cfg = LoadConfig()
+            extra_iter_kwargs: dict[str, Any] = {}
+            if (
+                getattr(self.od_config, "safetensors_prefetch_num_threads", None) is not None
+                or self.load_config.safetensors_prefetch_num_threads
+                != default_load_cfg.safetensors_prefetch_num_threads
+            ):
+                extra_iter_kwargs["safetensors_prefetch_num_threads"] = (
+                    self.load_config.safetensors_prefetch_num_threads
+                )
+            if (
+                getattr(self.od_config, "safetensors_prefetch_block_size", None) is not None
+                or self.load_config.safetensors_prefetch_block_size != default_load_cfg.safetensors_prefetch_block_size
+            ):
+                extra_iter_kwargs["safetensors_prefetch_block_size"] = self.load_config.safetensors_prefetch_block_size
+            if self.load_config.shuffle_safetensors_files:
+                extra_iter_kwargs["shuffle_safetensors_files"] = True
+
+            if extra_iter_kwargs:
+                weights_iterator = self._call_with_supported_kwargs(
+                    safetensors_weights_iterator,
+                    hf_weights_files,
+                    self.load_config.use_tqdm_on_load,
+                    self.load_config.safetensors_load_strategy,
+                    **extra_iter_kwargs,
+                )
+            else:
+                weights_iterator = safetensors_weights_iterator(
+                    hf_weights_files,
+                    self.load_config.use_tqdm_on_load,
+                    self.load_config.safetensors_load_strategy,
+                )
         else:
-            weights_iterator = safetensors_weights_iterator(
-                hf_weights_files,
+            num_threads = self.od_config.num_weight_load_threads
+            # Keep deterministic shard order before passing to vLLM helper.
+            sorted_hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
+            mt_kwargs: dict[str, Any] = {"max_workers": num_threads}
+            if self.load_config.shuffle_safetensors_files:
+                mt_kwargs["shuffle_safetensors_files"] = True
+            weights_iterator = self._call_with_supported_kwargs(
+                multi_thread_safetensors_weights_iterator,
+                sorted_hf_weights_files,
                 self.load_config.use_tqdm_on_load,
-                self.load_config.safetensors_load_strategy,
+                **mt_kwargs,
             )
 
         if self.counter_before_loading_weights == 0.0:

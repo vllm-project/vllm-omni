@@ -471,7 +471,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             # Own uncertain imports even when the loader never returns a pipeline.
             self._weight_share_backend = weight_sharing_backend
             self._weight_share_session_id = shared_group.session_id
-        load_config = LoadConfig()
+        vllm_load_config = getattr(self.vllm_config, "load_config", None)
+        load_config = vllm_load_config if isinstance(vllm_load_config, LoadConfig) else LoadConfig()
         model_loader = DiffusersPipelineLoader(load_config, od_config=self.od_config)
         time_before_load = time.perf_counter()
 

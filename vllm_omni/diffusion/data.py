@@ -1216,6 +1216,19 @@ class OmniDiffusionConfig:
     enable_broadcast_weight_load: bool = False
     num_weight_load_threads: int = 4
 
+    # Checkpoint reader LoadConfig fields propagated to vLLM LoadConfig & DiffusersPipelineLoader.
+    # Kept distinct from ``diffusion_load_format`` (pipeline construction mode).
+    load_format: str = "auto"
+    download_dir: str | None = None
+    safetensors_load_strategy: str | None = None
+    safetensors_prefetch_num_threads: int | None = None
+    safetensors_prefetch_block_size: int | None = None
+    shuffle_safetensors_files: bool = False
+    model_loader_extra_config: dict[str, Any] = field(default_factory=dict)
+    ignore_patterns: list[str] | str | None = None
+    pt_load_map_location: str | dict[str, str] = "cpu"
+    use_tqdm_on_load: bool = True
+
     # Shard meta parameters before reading rank-local HF safetensors slices.
     hsdp_weight_load_strategy: str = "full"
 
