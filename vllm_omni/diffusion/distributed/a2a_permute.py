@@ -247,6 +247,20 @@ def _get_symm_buffer(
             return buffer
 
 
+def a2a_permute_graph_resources(device: torch.device) -> tuple:
+    """Retain native CE addresses and copy resources for a captured graph.
+
+    Growth replaces a workspace; graphs referencing the previous allocation
+    keep it alive through their normal bounded cache lifetime.
+    """
+    return tuple(
+        resource
+        for (owner_device, _), workspace in _SYMM_WORKSPACES.items()
+        if owner_device == device
+        for resource in (workspace, *workspace.ce_plans.values())
+    )
+
+
 def clear_a2a_permute_workspaces() -> None:
     """Release cached symmetric-memory workspaces during worker shutdown."""
     npu_transport = sys.modules.get("vllm_omni.diffusion.distributed.ulysses_symmetric_memory_npu")
@@ -318,12 +332,15 @@ class _CEPlan:
         if not self.use_graph or torch.cuda.is_current_stream_capturing():
             return self._run_eager(inputs, copy_out=not zero_copy)
         if self.graph is None:
-            if self.coalesce_inputs:
-                batch, sequence, heads, dim = inputs[0].shape
-                self.staging = inputs[0].new_empty(3 * batch, sequence, heads, dim)
-                self.static_inputs = self.staging.view(3, batch, sequence, heads, dim).unbind(0)
-            else:
-                self.static_inputs = tuple(torch.empty_like(x, memory_format=torch.contiguous_format) for x in inputs)
+            with torch.inference_mode(False):
+                if self.coalesce_inputs:
+                    batch, sequence, heads, dim = inputs[0].shape
+                    self.staging = inputs[0].new_empty(3 * batch, sequence, heads, dim)
+                    self.static_inputs = self.staging.view(3, batch, sequence, heads, dim).unbind(0)
+                else:
+                    self.static_inputs = tuple(
+                        torch.empty_like(x, memory_format=torch.contiguous_format) for x in inputs
+                    )
             capture_stream = torch.cuda.Stream(device=self.shared.device)
             capture_stream.wait_stream(self.current)
             with torch.cuda.stream(capture_stream):

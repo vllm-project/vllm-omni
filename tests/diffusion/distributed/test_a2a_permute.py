@@ -124,10 +124,11 @@ def test_ce_reuses_plans_and_graphs_across_qkv_gate_output_cycles(monkeypatch, m
     retained: tuple[tuple[a2a_permute._CEPlan, torch.cuda.CUDAGraph | None], ...] = ()
     for step in range(3):
         # New data/pointers with unchanged layouts must replay the same Graphs.
-        incoming = x + step
-        a2a_permute._exchange_ce((incoming, incoming, incoming), "group", 2)
-        a2a_permute._exchange_ce((incoming,), "group", 2)
-        a2a_permute._exchange_ce((incoming.view(1, 16, 2, 4),), "group", 2, reverse=True)
+        with torch.inference_mode(step == 0):
+            incoming = x + step
+            a2a_permute._exchange_ce((incoming, incoming, incoming), "group", 2)
+            a2a_permute._exchange_ce((incoming,), "group", 2)
+            a2a_permute._exchange_ce((incoming.view(1, 16, 2, 4),), "group", 2, reverse=True)
         plans = tuple(workspace.ce_plans.values())
         assert len(plans) == 3
         assert captures.call_count == 3
