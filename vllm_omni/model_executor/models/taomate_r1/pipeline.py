@@ -3,7 +3,7 @@
 """TaoMate-R1 single-stage streaming topology.
 
 Serving is opt-in through
-``--deploy-config vllm_omni/deploy/taomate_r1_usp8_realtime.yaml``. There is
+``--deploy-config vllm_omni/deploy/taomate_r1_usp4_realtime.yaml``. There is
 deliberately no ``default_deploy_config_name``: the checkpoint directory is the
 MiniMax-H3 Ref2VA snapshot, whose model-type inference must keep resolving to
 the regular MiniMax-H3 pipeline unless a deploy config names TaoMate-R1.

@@ -40,15 +40,17 @@ the adapter weights once per session.
   hf download TaoLiveAIGC/TaoMate-R1 --local-dir TaoMate-R1
   ```
 
-- Hopper or newer GPUs with FlashAttention-3. The supplied configuration uses eight
-  H200-class 141 GB GPUs: BF16 DiT replicated per rank, Ulysses 8, and text encoder TP8.
+- Four 96 GB GPUs (validated on RTX PRO 6000 Blackwell). The supplied configurations run
+  Ulysses 4 with the FP8 DiT (`fp8_per_channel`) replicated per rank at 480x864, stream
+  the text encoder's layers from host memory, and keep the warm bank's condition K/V
+  in pinned host memory as FP8 (about 18 GB of host memory per rank).
 - One session per server (`max_num_seqs: 1`).
 
 ## Realtime serving
 
 ```bash
 vllm serve /path/to/MiniMax-H3/Ref2VA --omni --trust-remote-code \
-  --deploy-config vllm_omni/deploy/taomate_r1_usp8_realtime.yaml \
+  --deploy-config vllm_omni/deploy/taomate_r1_usp4_realtime.yaml \
   --lora-path /path/to/TaoMate-R1 --port 8000 \
   --stage-init-timeout 1800 --init-timeout 2100
 ```
@@ -60,7 +62,7 @@ Stream a ten-second clip with two references, in order:
 
 ```bash
 python examples/online_serving/streaming_video_generation/streaming_video_client.py \
-  --port 8000 --model /path/to/MiniMax-H3/Ref2VA --size 768x1344 --fps 24 --num-frames 243 \
+  --port 8000 --model /path/to/MiniMax-H3/Ref2VA --size 480x864 --fps 24 --num-frames 243 \
   --seed 9111 --no-helios-distilled-preset \
   --image-reference presenter.png --image-reference product.png \
   --prompt "The presenter from <Picture 1> holds the mug from <Picture 2> and describes it." \
@@ -76,18 +78,18 @@ for large references.
 
 ## Ordinary full-request inference
 
-`taomate_r1_usp8_full_request.yaml` returns one MP4 with stereo audio through
+`taomate_r1_usp4_full_request.yaml` returns one MP4 with stereo audio through
 `/v1/videos`:
 
 ```bash
 vllm serve /path/to/MiniMax-H3/Ref2VA --omni --trust-remote-code \
-  --deploy-config vllm_omni/deploy/taomate_r1_usp8_full_request.yaml \
+  --deploy-config vllm_omni/deploy/taomate_r1_usp4_full_request.yaml \
   --lora-path /path/to/TaoMate-R1 --port 8000
 
 curl --fail-with-body --silent --show-error http://localhost:8000/v1/videos \
   -F 'prompt=The presenter from <Picture 1> holds the mug from <Picture 2> and describes it.' \
   -F 'image_reference=[{"image_url":"https://example.com/presenter.png"},{"image_url":"https://example.com/product.png"}]' \
-  -F 'size=768x1344' -F 'num_frames=243' -F 'fps=24' -F 'seed=9111'
+  -F 'size=480x864' -F 'num_frames=243' -F 'fps=24' -F 'seed=9111'
 ```
 
 `image_reference` is a JSON list in reference order; each entry is an http(s) URL or a
@@ -108,7 +110,7 @@ These keys live under the stage's `model_config`.
 | `taomate_r1_warmup_chunks` | 3 | Chunks in the startup rollout. |
 | `taomate_r1_reference_short_edge` | 2048 | Reference resize short edge, a multiple of 32 in [256, 4096]. Values other than 2048 depart from the release and only serve capacity smoke tests. |
 | `taomate_r1_condition_tokens` | two 3:2 references + 1024 (25600 at 2048) | KV staging reserved for the text and reference rows. Each reference costs two rows per 32x32 pixels (Qwen3-VL tokens and anchor rows). A session that needs more grows staging when it starts, or is rejected before streaming if memory cannot hold the larger buffer. |
-| `taomate_r1_condition_kv_cache` | false | Store the warm bank's text and reference K/V for each forward phase (the three student steps and the clean commit) in the first warm chunk. Later chunks then run only their media rows. Costs four phases x `taomate_r1_condition_tokens` rows of this rank's K/V per layer in GPU memory (about 37 GB per rank for Ulysses 4 at the default 25600 rows). With `--kv-offload-config '{"mode":"on","kv_host_quantization":"fp8"}'` the cache lives in pinned host memory instead (`none`, `fp8` or `int8`; FP8 halves it) and each layer's rows are copied back while earlier layers compute; `kv_refresh_interval` does not apply. A session with more condition rows than the capacity runs uncached. |
+| `taomate_r1_condition_kv_cache` | false (true in the supplied configurations) | Store the warm bank's text and reference K/V for each forward phase (the three student steps and the clean commit) in the first warm chunk. Later chunks then run only their media rows. Costs four phases x `taomate_r1_condition_tokens` rows of this rank's K/V per layer in GPU memory (about 37 GB per rank for Ulysses 4 at the default 25600 rows). With `kv_offload_config: {mode: "on", kv_host_quantization: fp8}` (or `--kv-offload-config`) the cache lives in pinned host memory instead (`none`, `fp8` or `int8`; FP8 halves it) and each layer's rows are copied back while earlier layers compute; `kv_refresh_interval` does not apply. A session with more condition rows than the capacity runs uncached. The media-only forward changes the per-rank GEMM shapes, so its output matches the uncached forward to BF16 tolerance rather than bit for bit. |
 | `taomate_r1_dump_latents_dir` | unset | Parity debugging: the output rank saves each chunk's final video/audio rows to `<dir>/<session>/chunk_<i>.pt`. Adds a device-to-host copy per chunk. |
 
 The TaoMate decoder and logging controls keep their TaoMate-H3 names because the
@@ -126,7 +128,7 @@ options do not apply.
   rejected; the release's video-reference preprocessing has not been ported.
 - The prompt is fixed for the session; `session.interaction` events are rejected.
 - Text-to-video without a reference is rejected; use TaoMate-H3 for T2AV.
-- The parallel layout differs from the release (Ulysses 8 with TP 1 here, TP2 x Ulysses
+- The parallel layout differs from the release (Ulysses 4 with TP 1 here, TP2 x Ulysses
   in the release), so outputs match only to numerical tolerance.
 - Per-chunk audio decoding has less right context at chunk edges than the release's
   offline decode of the whole session.
