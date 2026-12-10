@@ -84,10 +84,10 @@ def _tp_range(group: Any) -> tuple[int, int]:
 
 
 _QKV_PROJECTION_RE = re.compile(
-    r"^(layers\.\d+\.self_attn\.)(?P<part>[qkv])_proj\.(?P<kind>weight(?:_packed|_scale)?)$"
+    r"^(layers\.\d+\.self_attn\.)(?P<part>[qkv])_proj\.(?P<kind>weight(?:_packed|_scale)?|mul_scale)$"
 )
 _GATE_UP_PROJECTION_RE = re.compile(
-    r"^(layers\.\d+\.mlp\.)(?P<part>gate|up)_proj\.(?P<kind>weight(?:_packed|_scale)?)$"
+    r"^(layers\.\d+\.mlp\.)(?P<part>gate|up)_proj\.(?P<kind>weight(?:_packed|_scale)?|mul_scale)$"
 )
 _MINIMAX_H3_TEXT_LAYER_PREFIX = "text_encoder.text_model.layers"
 
@@ -1259,7 +1259,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             sources = _fused_source_shards(module)
             if sources is None:
                 continue
-            for suffix in ("weight", "weight_packed", "weight_scale"):
+            for suffix in ("weight", "weight_packed", "weight_scale", "mul_scale"):
                 param_name = f"{module_name}.{suffix}"
                 if param_name in params:
                     expected_fused_shards[param_name] = sources
@@ -1289,6 +1289,15 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         if missing:
             # Listed in full: this aborts startup, so the message is the only diagnostic.
             raise RuntimeError(f"MiniMax H3 text encoder weights not loaded: {len(missing)} params: {missing}")
+        for module in self.modules():
+            qm = getattr(module, "quant_method", None)
+            if (
+                qm is not None
+                and hasattr(qm, "process_weights_after_loading")
+                and qm.__class__.__name__ == "NativeMXLinearMethod"
+                and not getattr(module, "_already_called_process_weights_after_loading", False)
+            ):
+                qm.process_weights_after_loading(module)
         return loaded
 
     def enable_block_offload(self, root: str | Path, *, num_slots: int = 3) -> Qwen3VLBlockOffloader:
