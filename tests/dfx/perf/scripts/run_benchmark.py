@@ -899,6 +899,10 @@ def assert_result(
     assert_duplex_artifact_publication(result, params, num_prompt)
     for metric in params.get("required_duplex_metrics", []):
         if metric == "unit_lag_s":
+            retries = result.get("omni_duplex_eval", {}).get("duplex_retry_count")
+            assert type(retries) is int and retries == 0, (
+                "Native unit comparison requires zero retries; recovered attempts omit failed units"
+            )
             lag = result.get(metric)
             assert isinstance(lag, dict), "Missing unit_lag_s in benchmark result"
             count = lag.get("count")

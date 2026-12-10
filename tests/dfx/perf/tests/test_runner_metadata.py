@@ -1560,6 +1560,7 @@ def test_minicpmo_duplex_eval_skips_per_session_client_latency():
     for session in result["duplex_session_metrics"]:
         session["client_ttft_ms"] = {"count": 0, "mean": 0.0}
         session["client_ttfp_ms"] = {"count": 0, "mean": 0.0}
+    result["omni_duplex_eval"]["duplex_retry_count"] = 0
     result.update(
         unit_lag_s={"count": count, "p90": 0.1},
         units_expected=count,
@@ -1696,6 +1697,7 @@ def test_minicpmo_pr_correction_accepts_zero_success_without_floor():
         "benchmark_params"
     ][0]
     accuracy["pr"]["mean_all_success"] = 0.0
+    result["omni_duplex_eval"]["duplex_retry_count"] = 0
     result.update(
         unit_lag_s={"count": count, "p90": 0.1},
         units_expected=count,
@@ -3045,14 +3047,22 @@ def test_tpot_in_percentile_metrics_requires_samples():
 
 
 @pytest.mark.parametrize(
-    "count,expected,missed,p90,passes",
-    [(2, 2, 0, 0.2, True), (0, 2, 2, None, False), (2, 1, 0, 0.2, False), (1, 2, 0, 0.2, False)],
+    "count,expected,missed,p90,retries,passes",
+    [
+        (2, 2, 0, 0.2, 0, True),
+        (0, 2, 2, None, 0, False),
+        (2, 1, 0, 0.2, 0, False),
+        (1, 2, 0, 0.2, 0, False),
+        (2, 2, 0, 0.2, 1, False),
+        (2, 2, 0, 0.2, None, False),
+    ],
 )
-def test_native_unit_metric_requires_consistent_coverage(count, expected, missed, p90, passes):
+def test_native_unit_metric_requires_consistent_coverage(count, expected, missed, p90, retries, passes):
     from tests.dfx.perf.scripts.run_benchmark import assert_result
 
     result = {
         "completed": 1,
+        "omni_duplex_eval": {"duplex_retry_count": retries},
         "unit_lag_s": {"count": count, "p90": p90},
         "units_expected": expected,
         "units_completed": count,

@@ -71,8 +71,8 @@ class InputClockEvalClient(RealtimeDuplexClient):
 def collect_unit_metrics(collector, *, input_samples, unit_samples, success):
     """Match SGLang's ready-to-done lag; exclude client-added drain units.
 
-    The send receipt belongs to the append containing the final real input
-    sample of a unit. Both transports explicitly pad the last partial unit.
+    The send receipt belongs to the append completing the unit, including
+    explicit client padding for the last partial unit on both transports.
     Failed sessions count every expected unit as missed, as in SGLang's scorer.
     """
     expected = math.ceil(input_samples / unit_samples)

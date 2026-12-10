@@ -75,7 +75,7 @@
     "configuration": "sglang-npu-session-c1",
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "The native Session runs perception, thinker, talker and speech on one inference device. The vLLM source uses two Code2Wav replicas. C1 selects 15 performance-only prompts with judging disabled.",
+      "The native Session runs perception, thinker, talker and speech on one inference device. The vLLM source uses two Code2Wav replicas. Both use force_listen_count=0 and retain their own decoding defaults. C1 selects 15 performance-only prompts with judging disabled.",
       "Thinker KV sliding is disabled because SGLang cannot move entries in the Ascend KV pool. C1 uses the ordinary session context limit.",
       "Compare unit_lag_s and unit_miss_rate using client send and full-pipeline completion receipts. Busy RTF needs additional server spans."
     ],
