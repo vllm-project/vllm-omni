@@ -1676,6 +1676,7 @@ async def test_sglang_session_requires_all_frames_and_input_drain(acknowledge_im
             kind = event["type"]
             if kind == "session.update":
                 assert event["session"]["output_modalities"] == ["audio"]
+                assert event["session"]["sglang"]["sampling"]["force_listen_count"] == 0
                 grant = {
                     "native_full_duplex": False,
                     "input_modalities": ["image", "audio"],
@@ -1706,7 +1707,9 @@ async def test_sglang_session_requires_all_frames_and_input_drain(acknowledge_im
     async with websockets.serve(handler, "127.0.0.1", 0) as server:
         url = f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/v1/realtime"
         async with SGLangEvalClient(url, frame_times=[5], additional_headers=None) as client:
-            await client.configure("model", instructions=None, ref_audio=None, turn_detection=None, extra_body=None)
+            await client.configure(
+                "model", instructions=None, ref_audio=None, turn_detection=None, extra_body={"force_listen_count": 0}
+            )
             await client.stream_av_units([(bytes(320), b"frame"), (bytes(320), None)], realtime=False)
             if acknowledge_image and consumed_ms == 20:
                 await client.finish_input(timeout_s=1)

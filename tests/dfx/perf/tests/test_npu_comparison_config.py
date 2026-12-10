@@ -73,11 +73,8 @@ def test_adapter_keeps_source_workload(name):
             [15],
         )
         assert params["duplex_eval_protocol"] == "sglang-session"
-        assert params["required_duplex_metrics"] == [
-            "duplex_client_rtf",
-            "duplex_client_ttfp_ms",
-            "duplex_client_ttft_ms",
-        ]
+        assert params["required_duplex_metrics"] == ["unit_lag_s", "duplex_client_ttfp_ms", "duplex_client_ttft_ms"]
+        assert params["extra_body"] == {"force_listen_count": 0}
         assert params["duplex_eval_evaluate"] is False
         assert mark["num_cards"] == 2
         deploy = yaml.safe_load((resolver.ROOT / case["server_params"]["serve_args"]["config"]).read_text())
@@ -274,7 +271,7 @@ def test_duplex_realtime_flag_is_bare():
 
     case = resolve(Path("tests/dfx/perf/adapters/minicpmo_duplex_eval_c1_h100.json"))
     assert case["benchmark_params"][0]["required_duplex_metrics"] == [
-        "duplex_client_rtf",
+        "unit_lag_s",
         "duplex_client_ttfp_ms",
         "duplex_client_ttft_ms",
     ]

@@ -445,9 +445,10 @@ def print_duplex_response_latency_metrics(metrics: Mapping[str, object]) -> None
 
 def duplex_stream_metrics(session_metrics: Sequence[Mapping[str, object]]) -> dict[str, object]:
     """Summarize finite, non-negative per-session ``stream_*`` values."""
+    from vllm_omni.benchmarks.duplex.native_units import aggregate_unit_metrics
     from vllm_omni.clients.duplex import distribution_summary
 
-    result: dict[str, object] = {}
+    result: dict[str, object] = aggregate_unit_metrics(session_metrics)
     for session_key, result_key, digits in (
         ("stream_ttft_ms", "duplex_stream_ttft_ms", 3),
         ("stream_ttfp_ms", "duplex_stream_ttfp_ms", 3),

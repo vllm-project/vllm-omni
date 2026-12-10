@@ -819,6 +819,12 @@ async def generate_sample(
         )
     elif protocol != "vllm-omni":
         raise ValueError(f"Unknown DuplexEval protocol {protocol}")
+    elif not server_turns and extra_body and extra_body.get("clock") == "input":
+        from .native_units import InputClockEvalClient
+
+        session_client = InputClockEvalClient(
+            build_realtime_url(url, model, autostart=False), additional_headers=additional_headers
+        )
     client = session_client or RealtimeDuplexClient(
         build_realtime_url(url, model, autostart=False), additional_headers=additional_headers
     )
@@ -1042,7 +1048,9 @@ async def generate_sample(
         "ref_audio_sha256": prepared.ref_audio_sha256,
     }
     if session_client is not None:
-        meta.update(protocol=protocol, frame_transport="sglang.input_image.append", **session_client.delivery)
+        meta.update(protocol=protocol, **session_client.delivery)
+        if protocol == "sglang-session":
+            meta["frame_transport"] = "sglang.input_image.append"
     errors = []
     # Server-side failures are recorded apart from the timeouts below, which are
     # folded into ``error``: a retry policy must tell a reported failure from a stall.
@@ -1095,6 +1103,17 @@ async def generate_sample(
         measure_real_time_factor=server_turns and response_done and not errors,
     )
     session_metrics = _with_sample_identity(bundle.session_metrics, sample)
+    if session_client is not None and session_client.native_unit_samples:
+        from .native_units import collect_unit_metrics
+
+        session_metrics.update(
+            collect_unit_metrics(
+                collector,
+                input_samples=len(pcm) // PCM16_BYTES_PER_SAMPLE,
+                unit_samples=session_client.native_unit_samples,
+                success=response_done and not errors,
+            )
+        )
     if server_stats := _session_stats_diagnostics(session_stats):
         session_metrics["server_stats"] = server_stats
     result = GenerateSampleResult(

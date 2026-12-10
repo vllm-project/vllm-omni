@@ -1857,6 +1857,13 @@ class DuplexSessionRunner:
             self._refuse_append("invalid_input_modality", modality_error, event)
             return
         video_only = has_video and not has_audio
+        if video_only and self.input_clocked:
+            # The clock accounts for audio units. Joint appends attach their
+            # frames to those units; standalone vision has no audio boundary.
+            self._refuse_append(
+                "invalid_input_modality", "Input-clocked video requires audio in the same append", event
+            )
+            return
         if not session.capabilities.supports_barge_in and overlap_policy.event_requests_barge_in(event):
             self._emit_events([helpers.barge_in_unsupported_error()])
             event = dict(event)

@@ -898,6 +898,25 @@ def assert_result(
 
     assert_duplex_artifact_publication(result, params, num_prompt)
     for metric in params.get("required_duplex_metrics", []):
+        if metric == "unit_lag_s":
+            lag = result.get(metric)
+            assert isinstance(lag, dict), "Missing unit_lag_s in benchmark result"
+            count = lag.get("count")
+            expected = result.get("units_expected")
+            missed = result.get("units_missed")
+            assert isinstance(count, int) and not isinstance(count, bool) and count > 0, "No native unit receipts"
+            assert isinstance(expected, int) and not isinstance(expected, bool) and expected >= count, (
+                "Invalid unit coverage"
+            )
+            assert result.get("units_completed") == count, "Inconsistent native unit count"
+            assert (
+                isinstance(missed, int) and not isinstance(missed, bool) and expected - count <= missed <= expected
+            ), "Invalid missed unit count"
+            assert _is_finite_number(lag.get("p90")) and lag["p90"] >= 0, "Invalid unit_lag_s.p90"
+            assert _is_finite_number(result.get("unit_miss_rate")) and math.isclose(
+                result["unit_miss_rate"], missed / expected
+            ), "Invalid unit_miss_rate"
+            continue
         if metric == "real_time_factor":
             factor = result.get(metric)
             assert isinstance(factor, dict), "Missing real_time_factor in benchmark result"

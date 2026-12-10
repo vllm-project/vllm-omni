@@ -1560,6 +1560,17 @@ def test_minicpmo_duplex_eval_skips_per_session_client_latency():
     for session in result["duplex_session_metrics"]:
         session["client_ttft_ms"] = {"count": 0, "mean": 0.0}
         session["client_ttfp_ms"] = {"count": 0, "mean": 0.0}
+    result.update(
+        unit_lag_s={"count": count, "p90": 0.1},
+        units_expected=count,
+        units_completed=count,
+        units_missed=0,
+        unit_miss_rate=0.0,
+    )
+    for metric in ("duplex_client_ttfp_ms", "duplex_client_ttft_ms", "duplex_stall_ratio"):
+        result[f"num_{metric}_samples"] = count
+        for stat in ("mean", "median", "p99"):
+            result[f"{stat}_{metric}"] = 0.1
     assert_result(result, params, count)
 
 
@@ -1685,6 +1696,17 @@ def test_minicpmo_pr_correction_accepts_zero_success_without_floor():
         "benchmark_params"
     ][0]
     accuracy["pr"]["mean_all_success"] = 0.0
+    result.update(
+        unit_lag_s={"count": count, "p90": 0.1},
+        units_expected=count,
+        units_completed=count,
+        units_missed=0,
+        unit_miss_rate=0.0,
+    )
+    for metric in ("duplex_client_ttfp_ms", "duplex_client_ttft_ms", "duplex_stall_ratio"):
+        result[f"num_{metric}_samples"] = count
+        for stat in ("mean", "median", "p99"):
+            result[f"{stat}_{metric}"] = 0.1
     assert_result(result, params, count)
 
 
@@ -3020,3 +3042,26 @@ def test_tpot_in_percentile_metrics_requires_samples():
         assert_result(result, {"percentile-metrics": "ttft,tpot,e2el"}, 1)
     result["num_tpot_samples"] = 1
     assert_result(result, {"percentile-metrics": "ttft,tpot,e2el"}, 1)
+
+
+@pytest.mark.parametrize(
+    "count,expected,missed,p90,passes",
+    [(2, 2, 0, 0.2, True), (0, 2, 2, None, False), (2, 1, 0, 0.2, False), (1, 2, 0, 0.2, False)],
+)
+def test_native_unit_metric_requires_consistent_coverage(count, expected, missed, p90, passes):
+    from tests.dfx.perf.scripts.run_benchmark import assert_result
+
+    result = {
+        "completed": 1,
+        "unit_lag_s": {"count": count, "p90": p90},
+        "units_expected": expected,
+        "units_completed": count,
+        "units_missed": missed,
+        "unit_miss_rate": missed / expected,
+    }
+    params = {"required_duplex_metrics": ["unit_lag_s"]}
+    if passes:
+        assert_result(result, params, 1)
+    else:
+        with pytest.raises(AssertionError):
+            assert_result(result, params, 1)

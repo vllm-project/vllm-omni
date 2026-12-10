@@ -41,18 +41,27 @@
   "benchmark_overrides": {
     "required_duplex_metrics": {
       "expected": [
-        "duplex_client_rtf",
+        "unit_lag_s",
         "duplex_client_ttfp_ms",
         "duplex_client_ttft_ms",
         "duplex_busy_rtf",
         "duplex_stall_ratio"
       ],
       "value": [
-        "duplex_client_rtf",
+        "unit_lag_s",
         "duplex_client_ttfp_ms",
         "duplex_client_ttft_ms"
       ],
-      "reason": "The Session API exposes client timing but does not publish the stage spans used for busy RTF and stall ratio."
+      "reason": "Compare native unit completion lag on both backends. Busy RTF remains a vLLM-only diagnostic."
+    },
+    "extra_body": {
+      "expected": {
+        "clock": "input"
+      },
+      "value": {
+        "force_listen_count": 0
+      },
+      "reason": "The Session pipeline already advances from client input. Match the vLLM client policy permitting replies from the first unit."
     }
   },
   "benchmark_additions": {
@@ -68,7 +77,7 @@
     "comparison_gaps": [
       "The native Session runs perception, thinker, talker and speech on one inference device. The vLLM source uses two Code2Wav replicas. C1 selects 15 performance-only prompts with judging disabled.",
       "Thinker KV sliding is disabled because SGLang cannot move entries in the Ascend KV pool. C1 uses the ordinary session context limit.",
-      "The Session API reports client timing. Source busy RTF and stall ratio require server stage spans."
+      "Compare unit_lag_s and unit_miss_rate using client send and full-pipeline completion receipts. Busy RTF needs additional server spans."
     ],
     "inference_devices": 1
   }

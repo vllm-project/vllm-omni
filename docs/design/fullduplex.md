@@ -1582,7 +1582,11 @@ replays separately, `prepare_commit_prefix`) names the modalities its
 clocked sessions do accept in `input_clock_input_modalities`; the session
 is then created without the others (`apply_input_clock_capabilities`), so
 the modality check refuses them (`invalid_input_modality`). MiniCPM-o 4.5
-opts in, for audio: its Code2Wav stage streams across unit boundaries, so
+opts in for audio with optional frames in the same append. The runner rejects
+frame-only appends with a processed `rejected` acknowledgement, keeping
+independent vision units out of the input clock. Clients align at most one
+frame group with each model unit; queued groups are consumed in append order.
+Its Code2Wav stage streams across unit boundaries, so
 its `unit_output_complete` waits for the Talker segment end and the Code2Wav
 output of the chunk that flushes the unit's remaining codes
 (`tts_is_last_chunk`). The orchestrator reads each stage's stream

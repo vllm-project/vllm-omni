@@ -44,7 +44,7 @@ from bisect import bisect_left, bisect_right, insort
 from collections.abc import AsyncIterator, Awaitable, Callable, Container, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import uuid4
 
@@ -1546,6 +1546,7 @@ class ClientAppendStamp(TypedDict):
 
     sent_at_s: float
     event_id: str
+    pcm_samples: NotRequired[int]
 
 
 _CLIENT_APPEND_TTFP_ORIGIN = (

@@ -4540,7 +4540,14 @@ async def benchmark(
     ]
     if duplex_session_metrics:
         result["duplex_session_metrics"] = duplex_session_metrics
+        from vllm_omni.benchmarks.duplex.native_units import aggregate_unit_metrics
         from vllm_omni.clients.duplex import distribution_summary
+
+        native_metrics = aggregate_unit_metrics(duplex_session_metrics)
+        result.update(native_metrics)
+        if native_metrics and native_metrics["unit_lag_s"]["p90"] is not None:
+            print(f"unit_lag_s.p90: {native_metrics['unit_lag_s']['p90']:.4f}")
+            print(f"unit_miss_rate: {native_metrics['unit_miss_rate']:.4f}")
 
         for session_key, result_key, digits in (
             ("stream_ttft_ms", "duplex_stream_ttft_ms", 3),

@@ -50,7 +50,7 @@ class SGLangEvalClient(RealtimeDuplexClient):
         created = await self._wait("session.created", timeout_s=30)
         if "sglang" not in created["session"]:
             raise ValueError("This comparison requires the SGLang Session pipeline")
-        if extra_body and set(extra_body) - {"return_stage_metrics"}:
+        if extra_body and set(extra_body) - {"return_stage_metrics", "force_listen_count"}:
             raise ValueError(f"Unsupported SGLang Session extra_body options: {sorted(extra_body)}")
         config = {"model": model, "output_modalities": ["audio"]}
         if instructions:
@@ -60,6 +60,8 @@ class SGLangEvalClient(RealtimeDuplexClient):
             if not sep or prefix != "data:audio/wav;base64":
                 raise ValueError("SGLang Session requires a WAV reference")
             config["sglang"] = {"reference_audio": {"media_type": "audio/wav", "data": data}}
+        if extra_body and "force_listen_count" in extra_body:
+            config.setdefault("sglang", {})["sampling"] = {"force_listen_count": extra_body["force_listen_count"]}
         if turn_detection:
             config["audio"] = {"input": {"turn_detection": turn_detection}}
         event_id = uuid4().hex
