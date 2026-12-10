@@ -13,8 +13,7 @@ names and every other op are vLLM's Qwen3.
 import torch
 from vllm.model_executor.layers.activation import SiluAndMul
 from vllm.model_executor.layers.layernorm import RMSNorm
-from vllm.model_executor.models.qwen2 import Qwen2Model
-from vllm.model_executor.models.qwen3 import Qwen3DecoderLayer
+from vllm.model_executor.models.qwen3 import Qwen3DecoderLayer, Qwen3Model
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
@@ -266,11 +265,13 @@ class MossQwen3DecoderLayer(Qwen3DecoderLayer):
         return self.mlp(hidden_states), residual
 
 
-class MossQwen3Model(Qwen2Model):
+class MossQwen3Model(Qwen3Model):
     """vLLM's ``Qwen3Model`` built from ``MossQwen3DecoderLayer`` and a ``MossRMSNorm`` final norm."""
 
+    decoder_layer_type = MossQwen3DecoderLayer
+
     def __init__(self, *, vllm_config, prefix: str = "") -> None:
-        super().__init__(vllm_config=vllm_config, prefix=prefix, decoder_layer_type=MossQwen3DecoderLayer)
+        super().__init__(vllm_config=vllm_config, prefix=prefix)
         if isinstance(self.norm, RMSNorm):
             self.norm = MossRMSNorm(self.config.hidden_size, eps=self.config.rms_norm_eps)
 

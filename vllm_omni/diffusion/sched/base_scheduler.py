@@ -364,6 +364,10 @@ class BaseScheduler(ABC):
             scheduler_output.finished_req_ids.update(self._finished_req_ids)
             scheduler_output.kv_finished_request_ids.update(prefetch_finished_ids)
             scheduler_output.num_waiting_reqs = len(self._waiting)
+        # Set after every registration of this cycle, prefetch included. The
+        # diffusion Scheduler is a consumer (a delayed free raises), so receives
+        # are its only in-flight transfers; without a connector none exist.
+        scheduler_output.has_pending_kv_transfers = self._has_pending_kv_transfers()
 
         # update after schedule
         self._step_id += 1
@@ -455,7 +459,12 @@ class BaseScheduler(ABC):
             num_waiting_reqs=len(self._waiting),
             kv_required_request_ids=self._loading_sequence_ids(drain_request_ids or []),
             kv_poll_only=True,
+            has_pending_kv_transfers=self._has_pending_kv_transfers(),
         )
+
+    def _has_pending_kv_transfers(self) -> bool:
+        """Whether a registered receive still awaits acknowledgement by every rank."""
+        return self._kv_connector is not None and bool(self._kv_loading_request_ids)
 
     @abstractmethod
     def update_from_output(self, sched_output: DiffusionSchedulerOutput, output: BaseRunnerOutput) -> set[str]:

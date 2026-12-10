@@ -812,7 +812,8 @@ def test_drafter_loading_finds_the_codec_table_and_no_head(mocker):
     assert not hasattr(view, "lm_head")
     # The MRv2 EAGLE / DFlash / DSpark loaders look both up with these helpers.
     assert eagle_utils.get_target_lm_head(talker, view) is None
-    mocker.patch.object(eagle_utils, "get_pp_group", return_value=SimpleNamespace(world_size=1))
+    # The pinned helper consults in_single_pp_stage() (was get_pp_group()).
+    mocker.patch.object(eagle_utils, "in_single_pp_stage", return_value=True)
     draft = torch.nn.Module()
     draft.model = torch.nn.Module()
     draft.model.embed_tokens = torch.nn.Embedding(10, 4)
