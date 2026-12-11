@@ -257,15 +257,19 @@ construct it (`_validate_supported`: the CUDA Qwen3-Omni Thinker at TP=1,
 `kv_both` with recompute recovery, one ordinary full-attention KV group), and
 CUDA AR stages always run Model Runner V2. The worker binds row promotion before
 serving: when the local pool is built, or in `extend_kv_cache` when vLLM commits
-an extensible KV cache after warmup. Other connectors report producer KV as
-`num_computed_tokens` without first installing the matching local pool rows.
+an extensible KV cache after warmup. Promotion addresses pool rows by KV block
+id, so `extend_kv_cache` refuses more KV blocks than the pool has. Other
+connectors report producer KV as `num_computed_tokens` without first
+installing the matching local pool rows.
 Mooncake promotes those rows before receive completion, making the combined hit
 safe to reuse.
 External promotion stages bounded CPU chunks through the same pages and writer
 queue. Releasing each import step's page holder after queueing lets staging of
 the next chunk overlap the prior pool write; that writer keeps its own page
-holder until it finishes. Promotion joins all writes before reporting receive
-completion and retains the ordinary slot claims and delayed-reader preservation.
+holder until it finishes. Promotion joins every submitted write before it
+reports receive completion or raises, even when a later chunk fails, and it
+retains the ordinary slot claims and delayed-reader preservation. A sticky
+writer failure raises before promotion allocates storage for a new key.
 The regular local save path is unchanged.
 Producer-only stages are unaffected. Pooling stages never save, so they get
 no cache. This gate is one function, `stage_prefix_cache_config`, called by
@@ -528,7 +532,7 @@ Threads, locks, and what each may block on:
 
 | Thread | Role | May block on | Must not hold while blocked |
 | --- | --- | --- | --- |
-| Engine | `new_step_starts`, `save_outputs` | previous-step `join` (`done`) / finished-write `join_host_ready`; `reserve()` GPU-byte flush; staging-slot claim; `dispatch()` / finish-abort `escalate()` (eager mode: the copy + pool write run inline) | `_state_lock` |
+| Engine | `new_step_starts`, `save_outputs`; `promote_blocks` from the Mooncake connector's `get_transfer_results` | previous-step `join` (`done`) / finished-write `join_host_ready`; `reserve()` GPU-byte flush; staging-slot claim; `dispatch()` / finish-abort `escalate()` (eager mode: the copy + pool write run inline); `join` of the promotion's own writes | `_state_lock` |
 | Async output builder | `materialize` (may overlap the next engine step) | this step's `step_d2h_event`; `join` (`done`); deferred `fetch_host` | `_state_lock` |
 | Committer | `_worker_loop`: wait device→host / deferred copy / pool write | `_wake.wait`; `step_d2h_event` or copy-stream sync | never takes `_state_lock` |
 | Prefetch pool | hit-span gather during forward | `join` (`done`); deferred `fetch_host` | `_state_lock` |

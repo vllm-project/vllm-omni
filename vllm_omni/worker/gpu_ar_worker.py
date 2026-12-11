@@ -42,7 +42,6 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
         mooncake = is_omni_mooncake_connector(self.vllm_config.kv_transfer_config)
         cache = self.model_runner.omni_prefix_cache
         if mooncake and cache is not None and num_blocks > cache.num_blocks:
-            # Promotion addresses the CPU pool by KV block id.
             raise ValueError(
                 f"extensible KV cache has {num_blocks} blocks; the Mooncake local prefix pool has {cache.num_blocks}"
             )

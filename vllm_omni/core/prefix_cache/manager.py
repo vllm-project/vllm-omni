@@ -498,8 +498,6 @@ class OmniPrefixCacheManager:
                     raise ValueError(f"incompatible prefix promotion layout for {key}")
         self._wait_for_host_ready()
         with self._state_lock:
-            # A sticky write failure must raise before a new key's pool storage
-            # is allocated.
             self._commit_drained_writes()
         new_storage = {
             key: storage
@@ -546,8 +544,6 @@ class OmniPrefixCacheManager:
                     finally:
                         write_ctx.snapshot.release()
         finally:
-            # Even when a later chunk fails, no submitted pool write may remain
-            # in flight after the caller regains its destination blocks.
             self._controller.join(promoted_tids)
         with self._state_lock:
             self._commit_drained_writes()

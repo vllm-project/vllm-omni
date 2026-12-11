@@ -94,7 +94,6 @@ _KV_POLL_SECONDS = 0.005
 # The load path and library version do not change cached values;
 # model_revision identifies the weights.
 _UNSTABLE_CONFIG_KEYS = frozenset({"_name_or_path", "transformers_version"})
-# vLLM 0.35 serves a Qwen3-Omni checkpoint with only its Thinker config.
 _QWEN3_OMNI_THINKER_TYPES = frozenset({"qwen3_omni_moe", "qwen3_omni_moe_thinker"})
 
 
@@ -186,8 +185,6 @@ class _KVReadService:
     def get(self, keys: list[str], addrs: list[list[int]], sizes: list[list[int]]) -> list[int]:
         if not len(keys) == len(addrs) == len(sizes):
             raise ValueError("KV read keys, pointers, and sizes must align")
-        # The native service checks each batch's result count, so a short
-        # result fails only the keys of its own batch.
         result: list[int] = []
         first, used = 0, 0
         for index, parts in enumerate(sizes):
@@ -239,8 +236,6 @@ class JointStoreWorker(MooncakeStoreWorker):
     def lookup(self, num_tokens: int, block_hashes: Sequence[BlockHash]) -> MooncakeLookupResult | None:
         result = super().lookup(num_tokens, block_hashes)
         if result is None:
-            # The native lookup failed and recorded it; the server reports an
-            # error reply, which the client counts as a failure and a miss.
             return None
         started = time.perf_counter()
         found = result.hit_length // self.block_size
@@ -641,9 +636,6 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         for req_id in connector_output.failed_recving or ():
             self._bypass.add(req_id)
             if self.local_prefix_caching and req_id in reused:
-                # A failed load is not looked up again. If recovery keeps
-                # the local prefix, only that prefix remains reused; save the
-                # recomputed suffix.
                 reused[req_id] = self._local_tokens.get(req_id, 0)
         for req_id in connector_output.finished_recving or ():
             if req_id not in self._bypass:
@@ -825,9 +817,6 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
             keys = [hs_key(self.namespace, block_hash) for block_hash in batch]
             return store.get_batch([name for key in keys for name in (key, key + ":ready")])
 
-        # Pools start only when there is work to overlap: a single batch is
-        # read on this worker, and a single block is decoded here. Leaving the
-        # stack still drains every started pool before the read returns.
         with ExitStack() as pools:
             reader: ThreadPoolExecutor | None = None
             decoder: ThreadPoolExecutor | None = None
@@ -892,8 +881,6 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
                     req.block_ids[0][attempt.local_tokens // self.block_size : tokens // self.block_size]
                 )
                 pending.block_ids = frozenset(pending.ordered_block_ids)
-                # Saves have separate slots and workers, but a save's staging
-                # reservation shares max_hs_bytes until it is released.
                 if (
                     len(self._reads) >= self.settings.max_pending_transfers
                     or self._memory_used() + reserve > self.settings.max_hs_bytes
@@ -1076,7 +1063,6 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
         layout = self.connector_worker.token_dbs[0].store_layout
         kv_keys = [layout.key_for(shard, block_hash) for shard in layout.local_shard_ids]
         if not kv_keys:
-            # With no KV object to wait for, readiness would be vacuous.
             return None
         key = hs_key(self.namespace, block_hash)
         spec = self._spec(block_hash, index)

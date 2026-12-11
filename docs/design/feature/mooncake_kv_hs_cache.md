@@ -329,8 +329,9 @@ slot claims replace stale rows when slots are reassigned. Store eviction is
 independent: missing or invalid external data triggers recomputation. Attempt
 fencing discards late reads after cancellation/preemption. Whole-request
 receive failure follows vLLM's recompute policy; the retry may hit the valid
-local prefix again. Failed external reads never promote partial rows or
-invalidate unrelated local pool entries.
+local prefix again. When it does, only that prefix counts as reused, so the
+recomputed suffix is saved again. Failed external reads never promote partial
+rows or invalidate unrelated local pool entries.
 Promotion validation errors before writing also recompute. An internal local
 pool writer or occupancy failure remains fatal: recomputation cannot safely
 repair a pool whose published KV identities no longer have reliable rows.

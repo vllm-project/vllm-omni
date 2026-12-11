@@ -2280,7 +2280,7 @@ def test_external_promotion_preserves_delayed_reader_across_chunks(monkeypatch, 
         mgr.shutdown()
 
 
-def test_external_promotion_writer_failure_remains_fatal(monkeypatch):
+def test_promotion_writer_failure_stays_fatal_before_new_key_storage(monkeypatch):
     mgr = _threaded_cpu_promotion_manager(monkeypatch)
     write = mgr._pool.write
     writes = 0
@@ -2305,7 +2305,6 @@ def test_external_promotion_writer_failure_remains_fatal(monkeypatch):
         with pytest.raises(OmniPrefixCacheUnmatchError, match="failed"):
             mgr.promote_blocks([1, 2, 3, 4, 5], {"capture": torch.ones(20, 3)})
         assert allocated == ["capture"]
-        # The sticky failure raises before a new key's pool storage exists.
         with pytest.raises(OmniPrefixCacheUnmatchError, match="failed"):
             mgr.promote_blocks([1], {"fresh": torch.ones(4, 3)})
         assert allocated == ["capture"]
@@ -2354,7 +2353,6 @@ def test_failed_promotion_chunk_still_joins_every_submitted_write(monkeypatch):
         assert not any(mgr._controller._staging_pool._busy)
         assert mgr._controller._staged_bytes == 0
 
-        # The caller's retry reclaims those slots and installs its own rows.
         mgr.promote_blocks(block_ids, {"capture": rows + 100})
         slots = mgr._get_hit_slots(12, block_ids)
         torch.testing.assert_close(mgr._pool.rows("capture", slots), rows + 100, rtol=0, atol=0)

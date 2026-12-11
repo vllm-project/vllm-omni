@@ -180,7 +180,6 @@ class PlatformSeam:
 
 @dataclass
 class HFConfigSeam:
-    # vLLM 0.35 serves a Qwen3-Omni checkpoint with only its Thinker config.
     model_type: str = "qwen3_omni_moe_thinker"
 
 
@@ -194,7 +193,6 @@ class ModelConfigSeam:
     dtype: torch.dtype = torch.bfloat16
     quantization: str | None = None
     multimodal_config: MultiModalConfig = field(default_factory=MultiModalConfig)
-    # OmniModelConfig keeps the full checkpoint config for the Talker handoff.
     _qwen3_omni_handoff_config: Qwen3OmniMoeConfig | None = None
 
 
@@ -1385,7 +1383,6 @@ def scheduler_role_config():
             kv_role="kv_both",
             kv_connector_extra_config={"omni_mooncake": settings},
         ),
-        # As vLLM 0.35 serves it: the Thinker config, with the checkpoint config kept for the handoff.
         model_config=ModelConfigSeam(
             hf_config=thinker, hf_text_config=thinker.text_config, _qwen3_omni_handoff_config=checkpoint
         ),
@@ -1446,7 +1443,6 @@ def test_namespace_isolates_resolved_physical_kv_layouts(scheduler_role):
 
 
 def test_hs_layer_comes_from_the_full_checkpoint_config(scheduler_role):
-    # The served Thinker config does not name the Talker's input layer.
     scheduler_role.setattr(connector_module, "JointStoreScheduler", lookup_scheduler)
     checkpoint = Qwen3OmniMoeConfig()
     checkpoint.talker_config.accept_hidden_layer = 7
@@ -1458,7 +1454,6 @@ def test_hs_layer_comes_from_the_full_checkpoint_config(scheduler_role):
 
     scheduler_role.setattr(connector_module, "load_outer_hf_config", load_outer_hf_config)
     namespaces = []
-    # Without the handoff config, the connector loads the checkpoint config as the model does.
     for handoff in (checkpoint, None):
         config = scheduler_role_config()
         config.model_config._qwen3_omni_handoff_config = handoff
@@ -1999,8 +1994,6 @@ def test_failed_mixed_load_saves_recomputed_suffix_when_local_prefix_is_kept(con
     connector.update_connector_output(KVConnectorOutput(failed_recving={"mixed", "retired"}))
     assert connector.connector_scheduler.reused_tokens == {"mixed": 16}
 
-    # A recovery that keeps the local prefix schedules the rest without a new
-    # lookup; the recomputed external block must be saved again.
     request.num_computed_tokens = 16
     block_ids = blocks.get_block_ids()
     step = SchedulerOutput.make_empty()

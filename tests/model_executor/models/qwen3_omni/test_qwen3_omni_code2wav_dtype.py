@@ -122,8 +122,6 @@ def test_invalid_fallback_option_fails_before_model_construction(mocker, value):
 
 @pytest.mark.parametrize("batch_invariant", [False, True])
 def test_batch_invariant_mode_disables_cudnn_autotuning(mocker, monkeypatch, batch_invariant):
-    # Autotuned algorithms depend on measured time, so separate processes
-    # could decode different audio.
     monkeypatch.setattr(qwen3_omni_code2wav.envs, "VLLM_BATCH_INVARIANT", batch_invariant)
     model = _codec(mocker, torch.float32, device="cpu", connector={"extra": {"codec_cudnn_benchmark": True}})
     assert model._cudnn_benchmark is not batch_invariant

@@ -169,9 +169,6 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         if not isinstance(self._cudnn_benchmark, bool):
             raise ValueError("codec_cudnn_benchmark must be a boolean")
         if self._cudnn_benchmark and envs.VLLM_BATCH_INVARIANT:
-            # Autotuning picks cuDNN algorithms by measured time, so separate
-            # processes can decode the same codes into different audio.
-            # Batch-invariant mode requires reproducible output.
             logger.info("Code2Wav ignores codec_cudnn_benchmark under VLLM_BATCH_INVARIANT=1")
             self._cudnn_benchmark = False
         cudnn_fp32_fallback = kernel_options["codec_cudnn_fp32_fallback"]

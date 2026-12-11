@@ -214,7 +214,6 @@ class PrefixCacheRunnerMixin:
                 if _is_step_token_tensor(val, n, num_tokens_padded)
                 and not self._omni_cache_policy.skip_immediate_mm(key)
             )
-            # A step without token-aligned rows takes the ordinary save path.
             if rows and self._prefix_cache_buffer_decode(layout.writes, layout.slots_cpu, rows):
                 return None
         if self._prefix_cache_pure_decode:

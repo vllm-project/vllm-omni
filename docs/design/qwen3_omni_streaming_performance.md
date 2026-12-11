@@ -59,8 +59,12 @@ sampling behavior; short KV is explicitly selected by the deployment profile.
 Use `vllm_omni/deploy/qwen3_omni_moe_h200.yaml` for the experimental H200
 profile. Preserve a control with `code_predictor_fused_sampling=false` and
 `codec_cudnn_benchmark=false` when C64 P99 is the primary requirement.
-cuDNN search restores process settings on exit and has startup cost. Kernel
-arithmetic is not bitwise-equivalent; the first-frame decoder uses additional
+cuDNN search restores process settings on exit and has startup cost. Code2Wav
+skips it under `VLLM_BATCH_INVARIANT=1`: autotuning picks algorithms by
+measured time, so separate processes could decode the same codes into
+different audio, and with vLLM's per-operator TF32 settings `cudnn.flags()`
+fails on PyTorch 2.14. Kernel arithmetic is not bitwise-equivalent; the
+first-frame decoder uses additional
 model memory. `vllm_omni/deploy/qwen3_omni_duplex.yaml` runs these MRv2
 stages for duplex. Qwen duplex submits each committed utterance as a new
 request, so it uses the turn-mode data plane. Turn-mode measurements do not

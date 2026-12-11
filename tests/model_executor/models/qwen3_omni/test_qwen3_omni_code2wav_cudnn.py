@@ -137,9 +137,7 @@ def test_codec_failure_restores_cudnn_settings(mocker, enabled):
 
 
 @torch.inference_mode()
-def test_batch_invariant_codec_skips_cudnn_search(mocker, monkeypatch):
-    # vLLM's batch-invariant mode also sets per-operator TF32 precision. On
-    # PyTorch 2.14, cudnn.flags() then fails while saving the legacy flag.
+def test_batch_invariant_codec_skips_cudnn_flags_with_per_operator_tf32(mocker, monkeypatch):
     monkeypatch.setattr(qwen3_omni_code2wav.envs, "VLLM_BATCH_INVARIANT", True)
     cudnn = torch.backends.cudnn
     saved = cudnn.conv.fp32_precision, cudnn.rnn.fp32_precision
