@@ -1,0 +1,136 @@
+[
+  {
+    "test_name": "test_minicpmo_4_5_a3_2card",
+    "description": "A3 two-card Seed-TTS Turn. From #11863, TTFT measures the first streamed text delta. Earlier Duplex runs timed completed Thinker text.",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "npu": "A3"
+          },
+          "num_cards": 2
+        }
+      },
+      "full_model",
+      "omni"
+    ],
+    "server_params": {
+      "model": "openbmb/MiniCPM-o-4_5",
+      "extra_cli_args": [
+        "--deploy-config",
+        "vllm_omni/deploy/minicpmo_4_5_2device_turn.yaml",
+        "--trust-remote-code",
+        "--stage-init-timeout",
+        "1200",
+        "--init-timeout",
+        "1500",
+        "--log-stats"
+      ],
+      "update": {
+        "platforms.npu.stages.0.kv_cache_memory_bytes": 12884901888
+      }
+    },
+    "benchmark_params": [
+      {
+        "dataset_name": "seed-tts",
+        "dataset_path": "zhaochenyang20/seed-tts-eval",
+        "backend": "openai-chat-omni",
+        "endpoint": "/v1/chat/completions",
+        "num_prompts": [
+          32,
+          256,
+          512
+        ],
+        "max_concurrency": [
+          1,
+          16,
+          32
+        ],
+        "metadata": ["session_mode=turn", "ttft_event=first_streamed_text_delta"],
+        "no_oversample": true,
+        "disable_shuffle": true,
+        "trust_remote_code": true,
+        "seed_tts_locale": "en",
+        "extra_body": {
+          "modalities": [
+            "text",
+            "audio"
+          ],
+          "chat_template_kwargs": {
+            "enable_thinking": false,
+            "use_tts_template": true
+          }
+        },
+        "percentile-metrics": "ttft,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
+        "require_speculative_stage": 0,
+        "baseline": {
+          "A3": {
+            "request_throughput": [
+              2.0708,
+              7.0498,
+              8.9983
+            ],
+            "audio_throughput": [
+              8.5212,
+              29.9789,
+              39.3167
+            ],
+            "mean_e2el_ms": [
+              492.9813,
+              2448.2558,
+              4087.232
+            ],
+            "mean_audio_ttfp_ms": [
+              256.7297,
+              1401.8303,
+              2707.4887
+            ],
+            "mean_audio_rtf": [
+              0.121,
+              0.6001,
+              0.9755
+            ]
+          }
+        }
+      },
+      {
+        "dataset_name": "seed-tts",
+        "dataset_path": "zhaochenyang20/seed-tts-eval",
+        "backend": "openai-chat-omni",
+        "endpoint": "/v1/chat/completions",
+        "num_prompts": [
+          1088
+        ],
+        "max_concurrency": [
+          64
+        ],
+        "metadata": ["session_mode=turn", "ttft_event=first_streamed_text_delta"],
+        "no_oversample": true,
+        "disable_shuffle": true,
+        "trust_remote_code": true,
+        "seed_tts_locale": "en",
+        "extra_body": {
+          "modalities": [
+            "text",
+            "audio"
+          ],
+          "chat_template_kwargs": {
+            "enable_thinking": false,
+            "use_tts_template": true
+          }
+        },
+        "percentile-metrics": "ttft,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
+        "require_speculative_stage": 0,
+        "seed_tts_wer_eval": true,
+        "require_seed_tts_sim_coverage": true,
+        "benchmark_env": {
+          "SEED_TTS_WER_EVAL": "1",
+          "SEED_TTS_SIM_EVAL": "1",
+          "SEED_TTS_UTMOS_EVAL": "0",
+          "SEED_TTS_EVAL_DEVICE": "npu:0",
+          "SEED_TTS_SIM_DEVICE": "npu:0"
+        }
+      }
+    ]
+  }
+]

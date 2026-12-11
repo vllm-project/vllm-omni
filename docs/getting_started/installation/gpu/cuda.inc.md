@@ -9,13 +9,22 @@
 # --8<-- [start:set-up-using-python]
 
 vLLM-Omni depends on the matching major/minor release of vLLM. This source
-checkout targets vLLM 0.33.0 at commit
-`4ba787ec9959e566d3b587a796dff07673324da5` on `releases/v0.33.0` (tagged `v0.33.0`).
-The combined Python metadata range for this checkout and vLLM is
-`>=3.11,<3.14`. The final CUDA wheel uses PyTorch 2.14.0 and CUDA 13.0
-(`cu130`); the current validation environment uses Python 3.12.
-The pre-built Omni wheel instructions below install
-the published 0.32.0 release with its matching vLLM dependency.
+checkout targets the vLLM 0.35.0 release at commit
+`4cc0dd4cb95e7cbe783e2532778520cfda95b914` (tagged `v0.35.0`).
+This checkout requires Python `>=3.11,<3.15`; the current validation
+environment uses Python 3.12.
+
+Two CUDA selections apply and are set separately:
+
+- **vLLM wheel index** (`cu132`): the commit-scoped index
+  `https://wheels.vllm.ai/4cc0dd4cb95e7cbe783e2532778520cfda95b914/cu132`
+  provides the 0.35.0 wheels for Linux x86_64 and aarch64. This commit has
+  no `cu130` index.
+- **PyTorch wheel index** (`https://download.pytorch.org/whl/cu132`): provides
+  the PyTorch builds required by vLLM 0.35.0. The published
+  0.34.0 packages and images use `cu130`.
+
+The 0.35.0 combination has not yet been validated with vLLM-Omni.
 
 !!! note
     PyTorch installed via `conda` will statically link `NCCL` library, which can cause issues when vLLM tries to use `NCCL`. See <gh-issue:8420> for more details.
@@ -28,24 +37,33 @@ Therefore, it is recommended to install vLLM and vLLM-Omni with a **fresh new** 
 
 #### Installation of vLLM
 
-These pre-built wheel instructions install the published vLLM-Omni 0.32.0 release.
+These pre-built wheel instructions install the published vLLM-Omni 0.34.0
+release with its matching vLLM 0.34.0 (`cu130`) runtime. No vLLM-Omni wheel is
+published for vLLM 0.35.0; to use it, build from source below.
 
 vLLM-Omni is built based on vLLM. Please install it with command below.
 
 ```bash
-uv pip install vllm==0.32.0 --torch-backend=cu130
+uv pip install vllm==0.34.0 --torch-backend=cu130
 ```
 
 #### Installation of vLLM-Omni
 
 ```bash
-uv pip install vllm-omni==0.32.0
+uv pip install vllm-omni==0.34.0
+uv pip check
 ```
 
-To run Gradio demos, also install the optional extras:
+For Gradio demos, build the Pillow 13 compatible Gradio wheel from the
+matching Omni tag, then install it together with the pinned demo extra:
 
 ```bash
-uv pip install 'vllm-omni[demo]==0.32.0'
+git clone --depth 1 --branch v0.34.0 https://github.com/vllm-project/vllm-omni.git
+cd vllm-omni
+python tools/build_gradio_pillow13.py --output-dir /tmp/gradio-pillow13
+uv pip install 'vllm-omni[demo]==0.34.0' \
+  /tmp/gradio-pillow13/gradio-6.31.0+omni.pillow13-py3-none-any.whl
+uv pip check
 ```
 
 # --8<-- [end:pre-built-wheels]
@@ -54,20 +72,23 @@ uv pip install 'vllm-omni[demo]==0.32.0'
 
 #### Installation of vLLM
 
-If you do not need to modify source code of vLLM, install the final
-0.33.0 wheel directly from the frozen commit:
+If you do not need to modify vLLM, install the 0.35.0 wheel from its
+commit-scoped CUDA 13.2 index:
 
 ```bash
-uv pip install --torch-backend=cu130 \
-  "vllm @ https://wheels.vllm.ai/4ba787ec9959e566d3b587a796dff07673324da5/vllm-0.33.0-cp38-abi3-manylinux_2_28_x86_64.whl"
+uv pip install vllm==0.35.0 --index-strategy unsafe-first-match \
+  --extra-index-url https://wheels.vllm.ai/4cc0dd4cb95e7cbe783e2532778520cfda95b914/cu132 \
+  --extra-index-url https://download.pytorch.org/whl/cu132
+python -c 'from vllm._version import __version__, __commit_id__; print(__version__, __commit_id__)'
 ```
 
-This command selects the Linux x86_64 CUDA 13.0 wheel and matching PyTorch
-backend. It requires a CUDA 13 compatible driver. For another architecture,
-CUDA variant or an existing incompatible PyTorch installation, build vLLM
-from source instead. The final commit-index wheel is available; native model
-and full CI validation remain pending. Install
-Omni from this source checkout.
+The check must report version `0.35.0` and a commit that is a prefix of
+`4cc0dd4cb95e7cbe783e2532778520cfda95b914`.
+The vLLM index provides Linux x86_64 and aarch64 wheels. The PyTorch
+index supplies its matching dependencies. Use a driver compatible with CUDA 13.2. For another CUDA variant or an existing incompatible PyTorch
+installation, follow the
+[vLLM v0.35.0 CUDA installation instructions](https://github.com/vllm-project/vllm/blob/v0.35.0/docs/getting_started/installation/gpu.cuda.inc.md).
+Install Omni from this source checkout.
 
 #### Installation of vLLM-Omni
 
@@ -86,6 +107,8 @@ installer verifies the pinned NVIDIA wheel hash and retains its license
 outside Python site-packages.
 The original Qwen-Image 2.1 IT2I test passes on L20X with this runtime;
 native H100 and full CI qualification remain pending.
+These cuDNN results were obtained with the vLLM 0.34.0 `cu130` environment
+and have not been repeated with vLLM 0.35.0 and a `cu132` PyTorch build.
 
 For a source installation, configure the same runtime before starting Python:
 
@@ -133,20 +156,27 @@ If you want to check, modify or debug with source code of vLLM, install the libr
 ```bash
 git clone https://github.com/vllm-project/vllm.git
 cd vllm
-git checkout 4ba787ec9959e566d3b587a796dff07673324da5
+git checkout v0.35.0
 ```
 
-Set up environment variables to get pre-built wheels. If there are internet problems, just download the whl file manually. And set `VLLM_PRECOMPILED_WHEEL_LOCATION` as your local absolute path of whl file.
+Set up environment variables to get pre-built wheels from the commit-scoped
+CUDA 13.2 index. If there are internet problems, download the wheel for your
+architecture from
+`https://wheels.vllm.ai/4cc0dd4cb95e7cbe783e2532778520cfda95b914/cu132/vllm/`
+manually and set `VLLM_PRECOMPILED_WHEEL_LOCATION` to its local absolute path
+instead.
 
 ```bash
-# CUDA 13.0 final wheel for the exact source commit on x86_64
-export VLLM_PRECOMPILED_WHEEL_LOCATION=https://wheels.vllm.ai/4ba787ec9959e566d3b587a796dff07673324da5/vllm-0.33.0-cp38-abi3-manylinux_2_28_x86_64.whl
+# Precompiled CUDA 13.2 binaries matching the source tag
+export VLLM_PRECOMPILED_WHEEL_COMMIT=4cc0dd4cb95e7cbe783e2532778520cfda95b914
+export VLLM_PRECOMPILED_WHEEL_VARIANT=cu132
 ```
 
 Install vllm with command below (If you have no existing PyTorch).
 
 ```bash
-VLLM_USE_PRECOMPILED=1 uv pip install --editable . --torch-backend=cu130
+VLLM_USE_PRECOMPILED=1 uv pip install --editable . --index-strategy unsafe-first-match \
+  --extra-index-url https://download.pytorch.org/whl/cu132
 ```
 
 Install vllm with command below (If you already have PyTorch).
@@ -176,9 +206,10 @@ Nightly CUDA images built from the latest `main` are also available:
 
 Use a commit-pinned tag when you need a reproducible nightly environment.
 
-The [v0.32.0 release](https://github.com/vllm-project/vllm-omni/releases/tag/v0.32.0)
+The [v0.34.0 release](https://github.com/vllm-project/vllm-omni/releases/tag/v0.34.0)
 provides CUDA images for `linux/amd64` and `linux/arm64`. Use the versioned
 tag for a reproducible release environment rather than the rolling `latest` tag.
+It contains vLLM 0.34.0, not the vLLM 0.35.0 that this source checkout targets.
 
 Example deployment on two GPUs (adjust hardware and memory capacity for your
 model):
@@ -189,7 +220,7 @@ docker run --runtime nvidia --gpus 2 \
     --env "HF_TOKEN=$HF_TOKEN" \
     -p 8091:8091 \
     --ipc=host \
-    vllm/vllm-omni:v0.32.0 \
+    vllm/vllm-omni:v0.34.0 \
     vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091
 ```
 
@@ -202,18 +233,25 @@ docker run --runtime nvidia --gpus 2 \
 
 #### Build docker image
 
-The production Dockerfile bootstraps from the published
-`vllm/vllm-openai:v0.33.0` CUDA 13 image and verifies the frozen
-vLLM 0.33.0 wheel with its matching dependencies:
+The published `vllm/vllm-openai:v0.35.0` image ships Python 3.14, while
+Omni's Docker image pins still validate on Python 3.12. The production
+Dockerfile therefore keeps the published `vllm/vllm-openai:v0.34.0` CUDA 13
+image (Python 3.12) as its base and replaces vLLM with the 0.35.0 wheel from
+the commit-scoped `cu132` index:
 
 ```bash
 DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.cuda -t vllm-omni-cuda .
 ```
 
-Both CUDA Dockerfiles pin the same bootstrap image by digest and install the
-final wheel. The telemetry repair validates that exact base before removing
-its unused incompatible exporter; retained exporters and LMCache remain pinned
-in the normal dependency solve. Full CI validation remains pending:
+Both CUDA Dockerfiles pin the same base image by digest and verify the
+installed vLLM version and source revision. Two build arguments are kept
+separate: `VLLM_CUDA_WHEEL_VARIANT` (default `cu132`) selects the vLLM wheel
+index, and `TORCH_BACKEND` (default `cu132`) selects the PyTorch build that
+replaces the base image's `cu130` PyTorch. The build fails if the installed
+PyTorch is not from `TORCH_BACKEND`. LMCache remains pinned and is rebuilt
+against the installed PyTorch; the normal dependency solve checks package
+consistency. These images have not yet been built or validated with vLLM
+0.35.0:
 
 ```bash
 DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.ci -t vllm-omni-cuda-ci .

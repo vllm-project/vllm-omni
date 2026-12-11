@@ -638,6 +638,56 @@ def test_pipeline_load_weights_rejects_missing_fast_h3_compression_gate():
         pipeline.load_weights([("transformer.blocks.0.attn.qkv_proj.weight", torch.zeros(1))])
 
 
+class _GatedPipelineLoadTransformer(_PipelineLoadTransformer):
+    def __init__(self) -> None:
+        super().__init__(set())
+        self.blocks = nn.ModuleList([nn.Module()])
+        self.blocks[0].attn = nn.Module()
+        self.blocks[0].attn.to_gate_compress = nn.Linear(3, 1, bias=False)
+
+
+class _TextEncoderLoad(nn.Module):
+    def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        return {name for name, _ in weights}
+
+
+def _fast_h3_checkpoint_pipeline():
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.transformer = _GatedPipelineLoadTransformer()
+    pipeline.text_encoder = _TextEncoderLoad()
+    pipeline.video_vae = None
+    pipeline.audio_vae = None
+    pipeline._fasth3 = None
+    pipeline._fasth3_checkpoint = FastH3CheckpointSpec.from_metadata(_fastvideo_metadata())
+    return pipeline
+
+
+def test_pipeline_load_weights_skips_gate_check_when_host_weight_plan_owns_transformer():
+    # #10441: with a DLO host-weight plan (e.g. a warm Host Weight Runtime
+    # restore) the loader drops the ``transformer.`` source before calling
+    # load_weights, so only the remaining components stream through here.
+    pipeline = _fast_h3_checkpoint_pipeline()
+
+    loaded = pipeline.load_weights([("text_encoder.layers.0.weight", torch.zeros(1))])
+
+    assert loaded == {"text_encoder.layers.0.weight"}
+
+
+def test_pipeline_load_weights_still_rejects_streamed_checkpoint_without_gates():
+    pipeline = _fast_h3_checkpoint_pipeline()
+
+    with pytest.raises(ValueError, match=r"missing compression gates: \['blocks.0.attn.to_gate_compress.weight'\]"):
+        pipeline.load_weights(
+            [
+                ("transformer.blocks.0.attn.qkv_proj.weight", torch.zeros(1)),
+                ("text_encoder.layers.0.weight", torch.zeros(1)),
+            ]
+        )
+
+
 def _load_fixture(
     *, diffusers_weights: bool
 ) -> tuple[MiniMaxH3DiTModel, list[tuple[str | None, torch.Tensor]], list[tuple[int, torch.Tensor]]]:
@@ -889,7 +939,7 @@ def test_resolve_sigma_positions_uses_release_metadata_schedule():
     pipeline = object.__new__(MiniMaxH3Pipeline)
     nn.Module.__init__(pipeline)
     pipeline._fasth3 = None
-    pipeline._lora_sigma_schedules = {}
+    pipeline._native_lora_specs = {}
     spec = FastH3CheckpointSpec.from_metadata(_fastvideo_metadata())
     pipeline._base_schedule_by_partition = {
         "fl2va": DMD2SigmaSchedule.from_metadata(spec.release_metadata()),
@@ -900,3 +950,35 @@ def test_resolve_sigma_positions_uses_release_metadata_schedule():
     assert steps == 8 == len(positions) - 1
     with pytest.raises(OmniClientError, match="must be 8"):
         pipeline._resolve_sigma_positions("t2va", _sampling(num_inference_steps=9))
+
+
+@pytest.mark.parametrize(
+    "default,category,exact,topk,error",
+    [
+        ("FASTVIDEO_VSA", "FASTVIDEO_VSA", "TORCH_SDPA", None, "FASTVIDEO_VSA"),
+        ("TORCH_SDPA", "TORCH_SDPA", "FASTVIDEO_VSA", None, None),
+        ("TORCH_SDPA", "TORCH_SDPA", "FASTVIDEO_VSA", 2, "fixed fastvideo_vsa_topk"),
+        ("TORCH_SDPA", "FASTVIDEO_VSA", None, None, None),
+        ("TORCH_SDPA", "FASTVIDEO_VSA", None, 2, "fixed fastvideo_vsa_topk"),
+    ],
+)
+def test_v2_dit_role_precedence(default, category, exact, topk, error):
+    roles = {"self": AttentionSpec(backend=category, fastvideo_vsa_topk=topk if exact is None else None)}
+    if exact is not None:
+        roles["minimax_h3.dit"] = AttentionSpec(backend=exact, fastvideo_vsa_topk=topk)
+    config = _od_config(backend=default, per_role=roles)
+    spec = FastH3CheckpointSpec.from_metadata(_fastvideo_metadata())
+    if error:
+        with pytest.raises(ValueError, match=error):
+            spec.check_serving_contract(partition="fl2va", od_config=config)
+    else:
+        spec.check_serving_contract(partition="fl2va", od_config=config)
+
+
+def test_v2_legacy_backend_only_config():
+    from types import SimpleNamespace
+
+    config = SimpleNamespace(diffusion_attention_backend="FASTVIDEO_VSA")
+    FastH3CheckpointSpec.from_metadata(_fastvideo_metadata()).check_serving_contract(
+        partition="fl2va", od_config=config
+    )

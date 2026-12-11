@@ -7,14 +7,20 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
+from PIL import Image
 
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.models.minimax_h3 import image_vae
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as h3i
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3DiTArchConfig
 from vllm_omni.diffusion.models.minimax_h3.packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
+from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.errors import OmniClientError
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -219,6 +225,33 @@ def test_post_process_truncates_like_the_released_writer():
     array = post(pixels, output_type="np")
     assert array.dtype.name == "uint8"
     assert array[0, 0, :, 0].tolist() == [0, 127, 254, 255]
+
+
+def test_post_process_honors_request_output_type():
+    engine = object.__new__(DiffusionEngine)
+    engine.od_config = OmniDiffusionConfig(model_class_name="MiniMaxH3ImagePipeline")
+    engine._init_process_hooks(engine.od_config)
+
+    latent = torch.full((1, h3i._LATENT_CHANNELS, 1, 4, 6), 0.25)
+    latent_request = OmniDiffusionRequest("a bicycle", OmniDiffusionSamplingParams(output_type="latent"), "latent")
+    result = engine.postprocess_output(latent_request, DiffusionOutput(output=latent))[0]
+    assert len(result.images) == 1
+    assert result.images[0] is latent
+
+    pixels = torch.tensor([17, 32, 255], dtype=torch.uint8).view(1, 1, 1, 3)
+    pil_request = OmniDiffusionRequest("a bicycle", OmniDiffusionSamplingParams(), "pil")
+    result = engine.postprocess_output(pil_request, DiffusionOutput(output=pixels))[0]
+    assert len(result.images) == 1
+    image = result.images[0]
+    assert isinstance(image, Image.Image)
+    assert image.getpixel((0, 0)) == (17, 32, 255)
+
+    np_request = OmniDiffusionRequest("a bicycle", OmniDiffusionSamplingParams(output_type="np"), "np")
+    result = engine.postprocess_output(np_request, DiffusionOutput(output=pixels))[0]
+    assert len(result.images) == 1
+    array = result.images[0]
+    assert isinstance(array, np.ndarray)
+    np.testing.assert_array_equal(array, pixels.numpy())
 
 
 @pytest.mark.parametrize(
@@ -428,6 +461,19 @@ def test_rope_follows_position_device_when_buffer_is_offloaded():
     assert freqs.device.type == "meta" and freqs.shape == (4, 96)
 
 
+def test_retained_cores_reject_sleep_before_loading_weights(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    monkeypatch.setattr(h3i, "get_local_device", lambda: torch.device("cpu"))
+    config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        enable_sleep_mode=True,
+        additional_config={"minimax_h3_retain_resident_cores": True},
+    )
+    with pytest.raises(ValueError, match="minimax_h3_retain_resident_cores.*sleep"):
+        h3i.MiniMaxH3ImagePipeline(od_config=config)
+
+
 def test_offload_plan_streams_encoder_and_keeps_graph_replayed_vae_resident():
     plan = h3i.MiniMaxH3ImagePipeline._offload_plan
     assert plan.encoder_block_attrs == {"text_encoder": ("vision.blocks", "text_model.layers")}
@@ -507,3 +553,128 @@ def test_reference_limit_matches_model_metadata():
     assert h3i.MINIMAX_H3_IMAGE_MAX_REFERENCES == 16
     metadata = get_diffusion_model_metadata("MiniMaxH3ImagePipeline")
     assert metadata.max_multimodal_image_inputs == h3i.MINIMAX_H3_IMAGE_MAX_REFERENCES
+
+
+@pytest.mark.parametrize("count", [1, 16, 17])
+def test_request_reference_limit_and_order(count):
+    from PIL import Image
+
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.num_steps = 6
+    pipe.supported_tasks = {"t2i", "edit"}
+    pipe.min_generation_area = 2048 * 2048
+    images = [Image.new("RGB", (32, 32), (i, 0, 0)) for i in range(count)]
+    request = DiffusionRequestBatch(
+        requests=[
+            OmniDiffusionRequest(
+                prompt={"prompt": "Combine the reference images.", "multi_modal_data": {"image": images}},
+                sampling_params=OmniDiffusionSamplingParams(seed=42, generator_device="cpu"),
+                request_id="reference-limit",
+            )
+        ]
+    )
+    if count > 16:
+        with pytest.raises(OmniClientError, match="at most 16"):
+            pipe._parse_request(request)
+    else:
+        parsed = pipe._parse_request(request)
+        assert len(parsed["references"]) == count
+        assert [image.getpixel((0, 0))[0] for image in parsed["references"]] == list(range(count))
+        assert parsed["steps"] == 6
+        assert parsed["canvas"] == (2048, 2048)
+
+
+def _make_stub_denoise_pipeline(transformer: Any) -> h3i.MiniMaxH3ImagePipeline:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    pipe = h3i.MiniMaxH3ImagePipeline.__new__(h3i.MiniMaxH3ImagePipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.device = torch.device("cpu")
+    pipe.transformer = transformer
+    pipe.pdd_sigmas = h3i.minimax_h3_image_pdd_grid(_RELEASE_PDD)
+    pipe._prefill_adaln = False
+    pipe._reuse_refined_text = False
+    pipe.od_config = OmniDiffusionConfig(model="dummy")
+    pipe.progress_bar = lambda total: nullcontext(SimpleNamespace(update=lambda *a, **k: None))
+    return pipe
+
+
+def test_denoise_publishes_and_clears_forward_context_progress():
+    from vllm_omni.diffusion.forward_context import get_forward_context, set_forward_context
+
+    seen: list[tuple[int | None, int | None, float | None, float | None]] = []
+
+    class _RecordingDiT:
+        def prepare_rope_table(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def __call__(self, **kwargs: Any) -> tuple[torch.Tensor, None]:
+            ctx = get_forward_context()
+            seen.append((ctx.denoise_step_idx, ctx.total_denoise_steps, ctx.denoise_sigma, ctx.denoise_timestep))
+            return torch.zeros((4, 96)), None
+
+    pipe = _make_stub_denoise_pipeline(_RecordingDiT())
+    expected_sigmas = h3i.minimax_h3_image_run_sigmas(pipe.pdd_sigmas)
+
+    with set_forward_context(vllm_config=None, omni_diffusion_config=pipe.od_config):
+        pipe._denoise(
+            hidden=torch.zeros((2, 5120)),
+            text_tags=torch.zeros((2,), dtype=torch.long),
+            grids=[],
+            anchors=torch.zeros((0, 96)),
+            target_noise=torch.zeros((4, 96)),
+            latent_h=4,
+            latent_w=4,
+            num_steps=6,
+        )
+        ctx = get_forward_context()
+        after = (ctx.denoise_step_idx, ctx.total_denoise_steps, ctx.denoise_sigma, ctx.denoise_timestep)
+
+    assert len(seen) == 6
+    for step, (step_idx, total_steps, sigma, timestep) in enumerate(seen):
+        assert step_idx == step
+        assert total_steps == 6
+        assert sigma is None
+        assert timestep == pytest.approx(expected_sigmas[step])
+    assert after == (None, None, None, None)
+
+
+def test_denoise_clears_forward_context_progress_on_error():
+    from vllm_omni.diffusion.forward_context import get_forward_context, set_forward_context
+
+    class _FailingDiT:
+        def prepare_rope_table(self, *args: Any, **kwargs: Any) -> None:
+            return None
+
+        def __call__(self, *, pdd_step: int, **kwargs: Any) -> tuple[torch.Tensor, None]:
+            if pdd_step == 2:
+                raise RuntimeError("boom")
+            return torch.zeros((4, 96)), None
+
+    pipe = _make_stub_denoise_pipeline(_FailingDiT())
+
+    with set_forward_context(vllm_config=None, omni_diffusion_config=pipe.od_config):
+        with pytest.raises(RuntimeError, match="boom"):
+            pipe._denoise(
+                hidden=torch.zeros((2, 5120)),
+                text_tags=torch.zeros((2,), dtype=torch.long),
+                grids=[],
+                anchors=torch.zeros((0, 96)),
+                target_noise=torch.zeros((4, 96)),
+                latent_h=4,
+                latent_w=4,
+                num_steps=6,
+            )
+        ctx = get_forward_context()
+        assert (ctx.denoise_step_idx, ctx.total_denoise_steps, ctx.denoise_sigma, ctx.denoise_timestep) == (
+            None,
+            None,
+            None,
+            None,
+        )

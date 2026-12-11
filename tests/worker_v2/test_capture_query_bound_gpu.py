@@ -9,7 +9,8 @@ import torch
 from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend, FlashAttentionImpl
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -41,9 +42,23 @@ def _check_prefill():
     c.compilation_config.cudagraph_mode = CUDAGraphMode.FULL
     c.compilation_config.max_cudagraph_capture_size = 256
     c.attention_config.flash_attn_version = 3
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=8, head_size=128, dtype=torch.bfloat16)
-    kvconfig = KVCacheConfig(num_blocks=1024, kv_cache_tensors=[], kv_cache_groups=[KVCacheGroupSpec(["attn"], spec)])
+    spec = AttentionSpec(block_size=16, num_kv_heads=8, head_size=128, dtype=torch.bfloat16)
+    kvconfig = KVCacheConfig(
+        num_blocks=1024,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup(
+                {"attn": spec},
+                FullAttentionManager.config(),
+                spec.block_size,
+                spec.dcp_sharded,
+            )
+        ],
+    )
     state = OmniModelState.__new__(OmniModelState)
+    # Upstream DefaultModelState.prepare_attn reads mm_prefix_ranges
+    # (None is the disabled-feature default).
+    state.mm_prefix_ranges = None
     state.model_config = SimpleNamespace(max_model_len=256)
     state.vllm_config = c
     state.supports_mm_inputs = False
@@ -63,6 +78,9 @@ def _check_prefill():
             _q_scale=torch.ones((), device=device),
             _k_scale=torch.ones((), device=device),
             _v_scale=torch.ones((), device=device),
+            _q_scale_float=1.0,
+            _k_scale_float=1.0,
+            _v_scale_float=1.0,
         )
         batch.query_start_loc.copy_(torch.arange(65, device=device, dtype=torch.int32) * 4)
         batch.seq_lens.fill_(4)

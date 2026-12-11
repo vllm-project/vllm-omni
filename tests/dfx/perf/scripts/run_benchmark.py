@@ -4,22 +4,27 @@
 import json
 import math
 import os
+import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, TypeGuard
+from typing import Any, NamedTuple, TypeGuard
 
 import pytest
 
 from tests.dfx.conftest import (
+    PerformanceBaselineRegressionError,
+    annotate_dataset_result,
+    assert_baseline_within_tolerance,
     create_paired_omni_benchmark_pytest_params,
     create_test_parameter_mapping,
     get_benchmark_params_for_server,
     get_runtime_resource_label,
-    is_diffusion_perf_config,
     load_benchmark_configs,
+    prepare_dataset_benchmark,
     run_benchmark,
 )
 from tests.helpers.assertions import assert_duplex_artifact_publication
@@ -49,24 +54,15 @@ _PERF_TESTS_DIR = Path(__file__).resolve().parent.parent / "tests"
 
 CONFIG_FILE_PATH = _get_config_file_from_argv()
 if CONFIG_FILE_PATH is None:
-    _all_configs = load_benchmark_configs(config_dir=_PERF_TESTS_DIR)
-    BENCHMARK_CONFIGS = [cfg for cfg in _all_configs if not is_diffusion_perf_config(cfg)]
+    BENCHMARK_CONFIGS = load_benchmark_configs(config_dir=_PERF_TESTS_DIR)
     print(
-        f"No --test-config-file: loaded {len(BENCHMARK_CONFIGS)} omni/tts/generation case(s) from "
-        f"{_PERF_TESTS_DIR}/*.json (skipped {len(_all_configs) - len(BENCHMARK_CONFIGS)} diffusion; "
-        f"use -m to filter, e.g. -m tts)"
+        f"No --test-config-file: loaded {len(BENCHMARK_CONFIGS)} case(s) from "
+        f"{_PERF_TESTS_DIR}/*.json (use -m to filter, e.g. -m tts)"
     )
 else:
-    _loaded = load_benchmark_configs(CONFIG_FILE_PATH)
-    BENCHMARK_CONFIGS = [cfg for cfg in _loaded if not is_diffusion_perf_config(cfg)]
-    skipped = len(_loaded) - len(BENCHMARK_CONFIGS)
-    if skipped:
-        print(
-            f"--test-config-file: loaded {len(BENCHMARK_CONFIGS)} omni/tts/generation case(s); "
-            f"skipped {skipped} remaining diffusion case(s) (chat completions / custom jsonl)"
-        )
+    BENCHMARK_CONFIGS = load_benchmark_configs(CONFIG_FILE_PATH)
 
-DEPLOY_CONFIGS_DIR = Path(__file__).parent.parent / "deploy"
+DEPLOY_CONFIGS_DIR = Path(__file__).resolve().parents[4] / "vllm_omni" / "deploy"
 server_to_benchmark_mapping = create_test_parameter_mapping(BENCHMARK_CONFIGS)
 paired_benchmark_params = create_paired_omni_benchmark_pytest_params(BENCHMARK_CONFIGS, DEPLOY_CONFIGS_DIR)
 
@@ -162,6 +158,10 @@ def _start_judge_server(judge_params: dict[str, object]):
         [str(item) for item in extra],
         use_omni=bool(judge_params.get("use_omni", False)),
         env_dict={device_env: visible},
+        # The primary model is alive on another visible device. Its outer
+        # OmniServer owns the final device-memory wait after both servers exit.
+        wait_for_device_memory=False,
+        defer_stderr=True,
     ) as judge:
         print(f"Benchmark judge started on {judge.host}:{judge.port}")
         yield judge
@@ -216,7 +216,18 @@ def _omni_server_env() -> dict[str, str]:
     return {"VLLM_OMNI_STORAGE_PATH": str(storage_path)}
 
 
-def _resolve_offline_model(model: str) -> str:
+def _cli_flag_value(args: tuple[str, ...] | list[str], flag: str) -> str | None:
+    # Match argparse when extra_cli_args overrides a serve_args default.
+    for index in range(len(args) - 1, -1, -1):
+        arg = args[index]
+        if arg == flag and index + 1 < len(args):
+            return args[index + 1]
+        if arg.startswith(f"{flag}="):
+            return arg.split("=", 1)[1]
+    return None
+
+
+def _resolve_offline_model(model: str, revision: str | None = None) -> str:
     """Resolve HF ids / MiniMax env overrides the same way as the diffusion runner."""
     import huggingface_hub
 
@@ -249,17 +260,14 @@ def _resolve_offline_model(model: str) -> str:
 
     if not huggingface_hub.constants.HF_HUB_OFFLINE:
         return model
-    return hf_api().snapshot_download(model, local_files_only=True)
+    # A pinned download (``hf download --revision <sha>``) caches no refs/main.
+    return hf_api().snapshot_download(model, revision=revision, local_files_only=True)
 
 
 @contextmanager
 def _start_omni_server(server_param):
     test_name, model, stage_config_path, stage_overrides, extra_cli_args, use_omni = server_param
     extra = tuple(extra_cli_args or ())
-    model = _resolve_offline_model(model)
-
-    print(f"Starting OmniServer with test: {test_name}, model: {model}")
-
     server_args: list[str] = _merge_omni_default_server_args(extra, use_omni=use_omni)
     # --deploy-config and --stage-overrides compose at the CLI (see vllm_omni/entrypoints/utils.py):
     # deploy-config sets the base; stage-overrides are applied on top. Both can be set.
@@ -269,8 +277,18 @@ def _start_omni_server(server_param):
         server_args = ["--stage-overrides", stage_overrides] + server_args
     if extra:
         server_args = list(extra) + server_args
+    if use_omni:
+        _preflight_server_vad(test_name, server_args)
+    model = _resolve_offline_model(model, revision=_cli_flag_value(extra, "--revision"))
+    print(f"Starting OmniServer with test: {test_name}, model: {model}")
     judge_params = _judge_server_params_for_test(test_name)
-    with OmniServer(model, server_args, use_omni=use_omni, env_dict=_omni_server_env()) as server:
+    with OmniServer(
+        model,
+        server_args,
+        use_omni=use_omni,
+        env_dict=_omni_server_env(),
+        defer_stderr=True,
+    ) as server:
         server.test_name = test_name
         server.judge_base_url = None
         print("OmniServer started successfully")
@@ -283,6 +301,36 @@ def _start_omni_server(server_param):
         print("OmniServer stopping...")
 
     print("OmniServer stopped")
+
+
+def _preflight_server_vad(test_name: str, server_args: list[str]) -> None:
+    """Validate a required local VAD backend before allocating model GPUs."""
+    config = _config_for_test(test_name)
+    if config is None:
+        return
+    benchmark_params = config.get("benchmark_params") or []
+    if not isinstance(benchmark_params, list):
+        raise TypeError(f"benchmark_params for {test_name} must be a list")
+    if not any(
+        isinstance(params, dict)
+        and params.get("enabled", True)
+        and (
+            params.get("duplex_eval_turn_detection") == "server_vad"
+            or params.get("omniinteract_turn_detection") == "server_vad"
+        )
+        for params in benchmark_params
+    ):
+        return
+
+    from vllm_omni.config.stage_config import resolve_deploy_yaml
+    from vllm_omni.engine.duplex.vad import SileroVADBackendProvider
+
+    model_path = None
+    if deploy_path := _cli_flag_value(server_args, "--deploy-config"):
+        model_path = (resolve_deploy_yaml(deploy_path).get("duplex_session") or {}).get("server_vad_model_path")
+    print(f"Checking server_vad before model startup: {model_path or 'local cache / silero-vad package'}", flush=True)
+    backend = SileroVADBackendProvider(model_path=model_path).get()
+    print(f"server_vad preflight passed: {type(backend).__name__}", flush=True)
 
 
 @pytest.fixture(scope="module")
@@ -323,10 +371,14 @@ def benchmark_params(request):
 
     params = dict(all_params[param_index])
     with ExitStack() as stack:
+        params = prepare_dataset_benchmark(params, stack)
         if params.get("duplex_eval_accuracy_config"):
             # The judge reads these files during evaluation. Keep the temporary
             # directory under the configured root, within its allowed media path.
-            root = Path(params.get("duplex_eval_response_root", "omni-duplex-eval-output")).expanduser().resolve()
+            response_root = params.get("duplex_eval_response_root", "omni-duplex-eval-output")
+            if not isinstance(response_root, str):
+                raise ValueError("duplex_eval_response_root must be a string")
+            root = Path(response_root).expanduser().resolve()
             root.mkdir(parents=True, exist_ok=True)
             params["duplex_eval_response_root"] = stack.enter_context(TemporaryDirectory(prefix="tmp-", dir=root))
         yield {"test_name": test_name, "params": params}
@@ -378,11 +430,77 @@ def _is_finite_number(value: object) -> TypeGuard[int | float]:
     return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
 
 
+def _selected_percentile_metrics(params: Mapping[str, object]) -> set[str]:
+    raw = params.get("percentile-metrics") or params.get("percentile_metrics") or ""
+    if not isinstance(raw, str):
+        return set()
+    return {item.strip() for item in raw.split(",") if item.strip()}
+
+
+def _assert_chat_accuracy(result: Mapping[str, object], params: Mapping[str, object]) -> None:
+    min_accuracy = params.get(_MIN_DAILY_OMNI_ACCURACY)
+    if min_accuracy is not None:
+        from tests.e2e.accuracy.helpers import validate_daily_omni
+
+        assert _is_finite_number(min_accuracy), "min_daily_omni_accuracy must be a finite number"
+        errs = validate_daily_omni(dict(result), min_accuracy=float(min_accuracy))
+        assert not errs, "; ".join(errs)
+    if not params.get(_SEED_TTS_WER_EVAL):
+        return
+    from tests.e2e.accuracy.helpers import validate_seed_tts
+
+    max_wer = params.get(_MAX_SEED_TTS_MEAN_WER)
+    min_sim = params.get(_MIN_SEED_TTS_MEAN_SIM)
+    min_utmos = params.get(_MIN_SEED_TTS_MEAN_UTMOS)
+    for label, value in (
+        (_MAX_SEED_TTS_MEAN_WER, max_wer),
+        (_MIN_SEED_TTS_MEAN_SIM, min_sim),
+        (_MIN_SEED_TTS_MEAN_UTMOS, min_utmos),
+    ):
+        if value is not None:
+            assert _is_finite_number(value), f"{label} must be a finite number"
+    errs = validate_seed_tts(
+        dict(result),
+        max_mean_wer=float(max_wer) if _is_finite_number(max_wer) else None,
+        min_mean_sim=float(min_sim) if _is_finite_number(min_sim) else None,
+        min_mean_utmos=float(min_utmos) if _is_finite_number(min_utmos) else None,
+        require_sim_coverage=params.get("require_seed_tts_sim_coverage") is True,
+    )
+    assert not errs, "; ".join(errs)
+
+
 _OMNIINTERACT_AGGREGATE_MIN_IA_QTF1 = "omniinteract_aggregate_min_ia_qtf1"
 _OMNIINTERACT_AGGREGATE_SUBSETS = "omniinteract_aggregate_subsets"
 _OMNIINTERACT_AGGREGATE_GROUP = "omniinteract_aggregate_group"
-_OMNIINTERACT_AGGREGATE_COUNTS: dict[tuple[str, str], tuple[float, float, float]] = {}
+_OMNIINTERACT_PERSIST_ARTIFACTS = "omniinteract_persist_artifacts"
 _OMNIINTERACT_MIN_EVALUATED_CASES = 1
+_MIN_DAILY_OMNI_ACCURACY = "min_daily_omni_accuracy"
+_MAX_SEED_TTS_MEAN_WER = "max_seed_tts_mean_wer"
+_MIN_SEED_TTS_MEAN_SIM = "min_seed_tts_mean_sim"
+_MIN_SEED_TTS_MEAN_UTMOS = "min_seed_tts_mean_utmos"
+_SEED_TTS_WER_EVAL = "seed_tts_wer_eval"
+
+
+class _OmniInteractSubsetCounts(NamedTuple):
+    tp: float
+    fp: float
+    fn: float
+    num_prompts: int
+    completed: int
+    failed: int
+
+
+class _OmniInteractPooledAggregate(NamedTuple):
+    tp: float
+    fp: float
+    fn: float
+    ia_qtf1: float
+    num_prompts: int
+    completed: int
+    failed: int
+
+
+_OMNIINTERACT_AGGREGATE_COUNTS: dict[tuple[str, str], _OmniInteractSubsetCounts] = {}
 
 
 def _reset_omniinteract_aggregate_counts() -> None:
@@ -449,7 +567,18 @@ def _aggregate_accuracy_params_for_test(test_name: str) -> dict[str, object]:
     }
 
 
-def _maybe_assert_aggregate_ia_qtf1(params: dict[str, object], acc_summary: dict[str, object]) -> None:
+def _request_count(value: object, fallback: int) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return fallback
+
+
+def _maybe_assert_aggregate_ia_qtf1(
+    params: dict[str, object],
+    acc_summary: dict[str, object],
+    result: Mapping[str, object],
+    num_prompt: int,
+) -> None:
     min_ia_qtf1 = params.get(_OMNIINTERACT_AGGREGATE_MIN_IA_QTF1)
     if min_ia_qtf1 is None:
         return
@@ -472,36 +601,155 @@ def _maybe_assert_aggregate_ia_qtf1(params: dict[str, object], acc_summary: dict
     tp = _finite_accuracy_count(acc_summary.get("Global_TP"), "Global_TP")
     fp = _finite_accuracy_count(acc_summary.get("Global_FP"), "Global_FP")
     fn = _finite_accuracy_count(acc_summary.get("Global_FN"), "Global_FN")
-    _OMNIINTERACT_AGGREGATE_COUNTS[(group, subset)] = (tp, fp, fn)
-    recorded = [_OMNIINTERACT_AGGREGATE_COUNTS.get((group, name)) for name in subsets]
-    present = [counts for counts in recorded if counts is not None]
-    if len(present) != len(subsets):
-        return
-    total_tp = sum(counts[0] for counts in present)
-    total_fp = sum(counts[1] for counts in present)
-    total_fn = sum(counts[2] for counts in present)
-    ia_qtf1 = _ia_qtf1_from_counts(total_tp, total_fp, total_fn)
-    print(
-        f"OmniInteract aggregate All Global IA-QTF1: {ia_qtf1:.6f} "
-        f"(TP={total_tp:.6f} / FP={total_fp:.6f} / FN={total_fn:.6f})"
+    _OMNIINTERACT_AGGREGATE_COUNTS[(group, subset)] = _OmniInteractSubsetCounts(
+        tp,
+        fp,
+        fn,
+        num_prompt,
+        _request_count(result.get("completed"), num_prompt),
+        _request_count(result.get("failed"), 0),
     )
-    assert ia_qtf1 >= float(min_ia_qtf1), f"OmniInteract aggregate All Global IA-QTF1 {ia_qtf1} is below {min_ia_qtf1}"
+    pooled = _pooled_omniinteract_aggregate(params)
+    if pooled is None:
+        return
+    print(
+        f"OmniInteract aggregate All Global IA-QTF1: {pooled.ia_qtf1:.6f} "
+        f"(TP={pooled.tp:.6f} / FP={pooled.fp:.6f} / FN={pooled.fn:.6f})"
+    )
+    assert pooled.ia_qtf1 >= float(min_ia_qtf1), (
+        f"OmniInteract aggregate All Global IA-QTF1 {pooled.ia_qtf1} is below {min_ia_qtf1}"
+    )
 
 
-def _duplex_eval_score_floors_enforced(params: dict, hardware: object) -> bool:
-    calibrated = params.get("duplex_eval_score_floor_hardware")
-    if calibrated is None:
-        return True
-    if (
-        not isinstance(calibrated, list)
-        or not calibrated
-        or not all(isinstance(item, str) and item for item in calibrated)
-        or len(set(calibrated)) != len(calibrated)
-    ):
-        raise ValueError("duplex_eval_score_floor_hardware must be a non-empty list of unique hardware labels")
-    if not isinstance(hardware, str) or not hardware:
-        raise ValueError("duplex_eval_score_floor_hardware requires a runtime hardware label")
-    return hardware in calibrated
+def _pooled_omniinteract_aggregate(params: Mapping[str, object]) -> _OmniInteractPooledAggregate | None:
+    subsets = params.get(_OMNIINTERACT_AGGREGATE_SUBSETS)
+    group = params.get(_OMNIINTERACT_AGGREGATE_GROUP)
+    if not isinstance(subsets, list | tuple) or not subsets or not isinstance(group, str) or not group:
+        return None
+    recorded = [_OMNIINTERACT_AGGREGATE_COUNTS.get((group, name)) for name in subsets]
+    if any(counts is None for counts in recorded):
+        return None
+    present = [counts for counts in recorded if counts is not None]
+    total_tp = sum(counts.tp for counts in present)
+    total_fp = sum(counts.fp for counts in present)
+    total_fn = sum(counts.fn for counts in present)
+    return _OmniInteractPooledAggregate(
+        total_tp,
+        total_fp,
+        total_fn,
+        _ia_qtf1_from_counts(total_tp, total_fp, total_fn),
+        sum(counts.num_prompts for counts in present),
+        sum(counts.completed for counts in present),
+        sum(counts.failed for counts in present),
+    )
+
+
+def _omniinteract_accuracy_baseline(params: Mapping[str, object], test_name: str) -> dict[str, object]:
+    baseline: dict[str, object] = {}
+    min_ia_qtf1 = params.get("omniinteract_min_ia_qtf1")
+    if min_ia_qtf1 is not None:
+        baseline["omniinteract_min_ia_qtf1"] = min_ia_qtf1
+    aggregate = _aggregate_accuracy_params_for_test(test_name)
+    aggregate_floor = aggregate.get(_OMNIINTERACT_AGGREGATE_MIN_IA_QTF1)
+    if aggregate_floor is not None:
+        baseline[_OMNIINTERACT_AGGREGATE_MIN_IA_QTF1] = aggregate_floor
+    return baseline
+
+
+def _maybe_write_omniinteract_aggregate_accuracy_result(
+    result: Mapping[str, object],
+    params: Mapping[str, object],
+) -> Path | None:
+    if not params.get("omniinteract_evaluate"):
+        return None
+    pooled = _pooled_omniinteract_aggregate(params)
+    if pooled is None:
+        return None
+    from tests.e2e.accuracy.helpers import (
+        _OMNIINTERACT_AGGREGATE_SUITE,
+        _OMNIINTERACT_DATASET,
+        _acc_result_filename,
+        omniinteract_accuracy_result_dir,
+        write_dfx_accuracy_result,
+    )
+
+    model_id = result.get("model_id") or "model"
+    when = datetime.now()
+    accuracy_path = omniinteract_accuracy_result_dir() / _acc_result_filename(
+        str(model_id),
+        _OMNIINTERACT_AGGREGATE_SUITE,
+        when=when,
+    )
+    subsets = params.get(_OMNIINTERACT_AGGREGATE_SUBSETS)
+    max_concurrency = result.get("max_concurrency")
+    min_ia_qtf1 = params.get(_OMNIINTERACT_AGGREGATE_MIN_IA_QTF1)
+    passed = not _is_finite_number(min_ia_qtf1) or pooled.ia_qtf1 >= float(min_ia_qtf1)
+    write_dfx_accuracy_result(
+        accuracy_path,
+        test_name=str(result.get("test_name") or params.get(_OMNIINTERACT_AGGREGATE_GROUP) or ""),
+        name="aggregate",
+        model_id=str(model_id),
+        dataset=_OMNIINTERACT_DATASET,
+        dataset_path=str(params.get("dataset_path") or _OMNIINTERACT_DATASET),
+        date=str(result.get("date") or when.strftime("%Y%m%d-%H%M%S")),
+        hardware=str(result.get("Hardware") or ""),
+        baseline={
+            key: value
+            for key, value in (
+                ("omniinteract_min_ia_qtf1", params.get("omniinteract_min_ia_qtf1")),
+                (_OMNIINTERACT_AGGREGATE_MIN_IA_QTF1, min_ia_qtf1),
+            )
+            if value is not None
+        },
+        branch=str(result.get("branch") or os.environ.get("BUILDKITE_BRANCH", "")),
+        num_prompts=pooled.num_prompts,
+        max_concurrency=max_concurrency if isinstance(max_concurrency, int) else None,
+        benchmark_exit_code=0 if passed else 1,
+        generation={
+            "completed": pooled.completed,
+            "failed": pooled.failed,
+            "subsets": list(subsets) if isinstance(subsets, list | tuple) else [],
+        },
+        accuracy={
+            "status": "ok" if passed else "failed",
+            "IA_QTF1": pooled.ia_qtf1,
+            "Global_TP": pooled.tp,
+            "Global_FP": pooled.fp,
+            "Global_FN": pooled.fn,
+        },
+    )
+    print(f"Accuracy result saved to {accuracy_path}")
+    return accuracy_path
+
+
+def _pr_correction_accuracy_baseline(params: dict, hardware: str | None) -> dict | None:
+    floor = params.get("duplex_eval_min_pr_mean_all_success", {}).get(hardware)
+    if floor is None:
+        return None
+    if not _is_finite_number(floor) or not 0 < floor <= 1:
+        raise ValueError(f"Invalid PR correction score floor for {hardware}: {floor!r}")
+    return {"min_pr_mean_all_success": floor}
+
+
+def _is_minicpmo_duplex_eval(result: dict, params: dict) -> bool:
+    """True for MiniCPM-o Omni-DuplexEval nightly (native duplex).
+
+    That path may finish a session with audio and an empty transcript, or
+    text without PCM. Run-level ``required_duplex_metrics`` still require
+    some client TTFT/TTFP samples for the batch.
+    """
+    blob = " ".join(
+        str(value)
+        for value in (
+            result.get("test_name"),
+            result.get("model_id"),
+            params.get("test_name"),
+            params.get("model"),
+        )
+        if value
+    ).lower()
+    compact = blob.replace("_", "-")
+    return "minicpm-o" in compact or "minicpmo" in compact.replace("-", "")
 
 
 def _assert_duplex_eval_result(result: dict, params: dict, num_prompt: int) -> None:
@@ -509,15 +757,23 @@ def _assert_duplex_eval_result(result: dict, params: dict, num_prompt: int) -> N
     sessions = result.get("duplex_session_metrics")
     assert isinstance(sessions, list) and len(sessions) == num_prompt, "Omni-DuplexEval session metrics are missing"
     if path := params.get("duplex_eval_accuracy_config"):
-        from tests.e2e.accuracy.omni_duplex_eval.validation import assert_accuracy_result, load_accuracy_config
+        from tests.e2e.accuracy.omni_duplex_eval.validation import (
+            assert_accuracy_result,
+            load_accuracy_config,
+            select_duplex_eval_baseline,
+        )
 
         # The accuracy suite scores collected output, including silence and
         # close-boundary responses. Preserve its eligibility policy; missing
         # client measurements and unfinished counts remain visible in artifacts.
+        config = load_accuracy_config(path, params)
+        selected = select_duplex_eval_baseline(
+            config, result.get("Hardware"), required=params.get("duplex_eval_require_score_floors", False)
+        )
         assert_accuracy_result(
             result,
-            load_accuracy_config(path, params),
-            enforce_score_floors=_duplex_eval_score_floors_enforced(params, result.get("Hardware")),
+            {**config, "baseline": selected},
+            enforce_score_floors=bool(selected),
         )
         # Allow individual silent sessions, but fail a batch-wide audio outage
         # even when the text-only RTD/PR judge accepts the responses.
@@ -527,12 +783,13 @@ def _assert_duplex_eval_result(result: dict, params: dict, num_prompt: int) -> N
         )
         return
     assert summary.get("published_with_unfinished_responses") == 0, "Omni-DuplexEval responses are unfinished"
-    for session in sessions:
-        for name in ("client_ttft_ms", "client_ttfp_ms"):
-            metric = session.get(name, {})
-            assert metric.get("count", 0) > 0 and _is_finite_number(metric.get("mean")), (
-                f"Omni-DuplexEval session has no measured {name}"
-            )
+    if not _is_minicpmo_duplex_eval(result, params):
+        for session in sessions:
+            for name in ("client_ttft_ms", "client_ttfp_ms"):
+                metric = session.get(name, {})
+                assert metric.get("count", 0) > 0 and _is_finite_number(metric.get("mean")), (
+                    f"Omni-DuplexEval session has no measured {name}"
+                )
     if params.get("duplex_eval_evaluate"):
         accuracy = summary.get("accuracy")
         assert isinstance(accuracy, dict), "Omni-DuplexEval accuracy is missing"
@@ -554,10 +811,52 @@ def _assert_duplex_eval_result(result: dict, params: dict, num_prompt: int) -> N
             )
             score = scores.get("mean_all_success")
             assert _is_finite_number(score) and 0 <= score <= 1, "Omni-DuplexEval correction score is invalid"
+            if baseline := _pr_correction_accuracy_baseline(params, result.get("Hardware")):
+                minimum = baseline["min_pr_mean_all_success"]
+                assert score >= minimum, f"PR correction mean_all_success {score} is below {minimum}"
 
 
-def assert_result(result, params, num_prompt) -> None:
-    assert result["completed"] == num_prompt, "Request failures exist"
+def assert_result(
+    result,
+    params,
+    num_prompt,
+    *,
+    check_baseline: bool = False,
+    require_baseline: bool = False,
+) -> None:
+    if result["completed"] != num_prompt:
+        first_error = next((error for error in result.get("errors", []) if error), "No per-request error recorded")
+        raise AssertionError(
+            f"Request failures exist: {result['completed']}/{num_prompt} completed. First request error: {first_error}"
+        )
+    if params.get("result_validation") is not None:
+        errors = result.get("validation_errors")
+        assert isinstance(errors, list), "Dataset validation diagnostics are missing"
+        assert not errors, "\n".join(errors)
+    if params.get("dataset_name") == "realtime-video":
+        video = result.get("realtime_video")
+        assert isinstance(video, dict) and video.get("passed") is True, "Realtime video measurement is incomplete"
+        assert not video.get("finalization_errors"), "Realtime video finalization failed"
+        sessions = video.get("sessions")
+        assert isinstance(sessions, list) and len(sessions) == num_prompt, "Realtime video sessions are missing"
+        warmups = video.get("warmups")
+        assert isinstance(warmups, list) and len(warmups) == _resolve_num_warmups(params, default=2), (
+            "Realtime video warmups are missing"
+        )
+        assert all(row.get("success") is True and not row.get("error") for row in [*sessions, *warmups]), (
+            "Realtime video session or warmup failed"
+        )
+        for name in (
+            "mean_e2el_ms",
+            "request_throughput",
+            "mean_video_ttfc_ms",
+            "min_video_fps",
+            "mean_video_steady_interval_ms",
+            "p95_video_steady_interval_ms",
+            "mean_video_rtf",
+        ):
+            value = result.get(name)
+            assert _is_finite_number(value) and value >= 0, f"Realtime video has no valid {name} measurement"
     _assert_fixed_stage_workloads(result, params, num_prompt)
     assert_duplex_artifact_publication(result, params, num_prompt)
     for metric in params.get("required_duplex_metrics", []):
@@ -575,7 +874,22 @@ def assert_result(result, params, num_prompt) -> None:
                 assert _is_finite_number(result.get(f"p{percentile}_{metric}{suffix}")), (
                     f"Missing or invalid P{percentile} {metric}"
                 )
+    hardware = result.get("Hardware")
+    baseline_regression: PerformanceBaselineRegressionError | None = None
+    if check_baseline or require_baseline:
+        baseline = result.get("baseline")
+        try:
+            assert_baseline_within_tolerance(
+                result,
+                baseline if isinstance(baseline, dict) else None,
+                hardware if isinstance(hardware, str) else None,
+                required=require_baseline,
+            )
+        except PerformanceBaselineRegressionError as exc:
+            baseline_regression = exc
     if params.get("duplex_performance_only"):
+        if baseline_regression is not None:
+            raise baseline_regression
         return
     if params.get("dataset_name") == "omni-duplex-eval":
         _assert_duplex_eval_result(result, params, num_prompt)
@@ -607,7 +921,16 @@ def assert_result(result, params, num_prompt) -> None:
                 assert float(ia_qtf1) >= float(min_ia_qtf1), (
                     f"OmniInteract All Global IA-QTF1 {ia_qtf1} is below {min_ia_qtf1}"
                 )
-            _maybe_assert_aggregate_ia_qtf1(params, acc_summary)
+            _maybe_assert_aggregate_ia_qtf1(params, acc_summary, result, num_prompt)
+    # Dataset cases declare required metrics separately from the percentiles they report.
+    if params.get("result_validation") is None and "tpot" in _selected_percentile_metrics(params):
+        num_tpot_samples = result.get("num_tpot_samples")
+        mean_tpot_ms = result.get("mean_tpot_ms")
+        assert isinstance(num_tpot_samples, int) and not isinstance(num_tpot_samples, bool) and num_tpot_samples > 0, (
+            "No measured tpot samples"
+        )
+        assert _is_finite_number(mean_tpot_ms) and mean_tpot_ms >= 0, "Missing or invalid mean_tpot_ms"
+    _assert_chat_accuracy(result, params)
     baseline = params.get("baseline")
     hardware = result.get("Hardware")
     hardware_baseline = baseline.get(hardware) if isinstance(baseline, dict) and isinstance(hardware, str) else None
@@ -631,6 +954,33 @@ def assert_result(result, params, num_prompt) -> None:
             isinstance(metric, dict) and metric.get("audio_turn_count") == expected_audio_turns
             for metric in session_metrics
         ), f"Not every duplex session emitted {expected_audio_turns} audio turns"
+    if baseline_regression is not None:
+        raise baseline_regression
+
+
+def _assert_sweep_result(
+    result: dict[str, Any],
+    params: dict[str, Any],
+    num_prompt: int,
+    pytestconfig: pytest.Config,
+    *,
+    context: str,
+    baseline_regressions: list[tuple[str, PerformanceBaselineRegressionError]],
+) -> None:
+    try:
+        assert_result(
+            result,
+            params,
+            num_prompt,
+            check_baseline=pytestconfig.getoption("assert_baseline"),
+            require_baseline=pytestconfig.getoption("require_baseline"),
+        )
+    except PerformanceBaselineRegressionError as exc:
+        baseline_regressions.append((context, exc))
+        print(
+            f"[baseline-check] DEFER {context}; continuing remaining sweeps to preserve diagnostic artifacts",
+            flush=True,
+        )
 
 
 @pytest.mark.benchmark
@@ -639,25 +989,61 @@ def assert_result(result, params, num_prompt) -> None:
     paired_benchmark_params,
     indirect=["omni_server", "benchmark_params"],
 )
-def test_performance_benchmark(omni_server, benchmark_params):
+def test_performance_benchmark(omni_server, benchmark_params, pytestconfig: pytest.Config):
     test_name = benchmark_params["test_name"]
     params = dict(benchmark_params["params"])
     dataset_name = params.get("dataset_name", "")
     resource_label = get_runtime_resource_label()
+    resource_label = params.pop("runtime_resource_aliases", {}).get(resource_label, resource_label)
+    check_baseline = pytestconfig.getoption("assert_baseline")
+    require_baseline = pytestconfig.getoption("require_baseline")
+    result_transform: Callable[[dict[str, object], int], dict[str, object]] | None = None
+    if params.get("result_validation") is not None:
+        if params["result_validation"].get("smoke", False) and require_baseline:
+            raise ValueError("Smoke cannot qualify a full-dataset performance baseline")
+
+        def transform(result: dict[str, object], code: int) -> dict[str, object]:
+            return annotate_dataset_result(
+                result, code, params, check_baseline=check_baseline, require_baseline=require_baseline
+            )
+
+        result_transform = transform
     accuracy_baseline = None
     if path := params.get("duplex_eval_accuracy_config"):
-        from tests.e2e.accuracy.omni_duplex_eval.validation import load_accuracy_config
+        from tests.e2e.accuracy.omni_duplex_eval.validation import load_accuracy_config, select_duplex_eval_baseline
 
+        params["duplex_eval_require_score_floors"] = params.get(
+            "duplex_eval_require_score_floors", False
+        ) or pytestconfig.getoption("require_duplex_eval_score_floors")
         accuracy_config = load_accuracy_config(path, params)
-        accuracy_baseline = (
-            accuracy_config["baseline"] if _duplex_eval_score_floors_enforced(params, resource_label) else {}
+        accuracy_baseline = select_duplex_eval_baseline(
+            accuracy_config, resource_label, required=params.get("duplex_eval_require_score_floors", False)
         )
+    elif params.get("duplex_eval_split") == "PR_correction" and params.get("duplex_eval_evaluate"):
+        accuracy_baseline = _pr_correction_accuracy_baseline(params, resource_label)
+    elif params.get("omniinteract_evaluate"):
+        accuracy_baseline = _omniinteract_accuracy_baseline(params, test_name)
+    elif params.get(_MIN_DAILY_OMNI_ACCURACY) is not None or params.get(_SEED_TTS_WER_EVAL):
+        accuracy_baseline = {
+            key: value
+            for key, value in (
+                (_MIN_DAILY_OMNI_ACCURACY, params.get(_MIN_DAILY_OMNI_ACCURACY)),
+                (_MAX_SEED_TTS_MEAN_WER, params.get(_MAX_SEED_TTS_MEAN_WER)),
+                (_MIN_SEED_TTS_MEAN_SIM, params.get(_MIN_SEED_TTS_MEAN_SIM)),
+                (_MIN_SEED_TTS_MEAN_UTMOS, params.get(_MIN_SEED_TTS_MEAN_UTMOS)),
+            )
+            if value is not None
+        }
     for dataset_prefix in ("omniinteract", "duplex_eval"):
         if params.get(f"{dataset_prefix}_evaluate"):
             judge_base_url = getattr(omni_server, "judge_base_url", None)
             if not isinstance(judge_base_url, str) or not judge_base_url:
                 raise ValueError(f"{dataset_prefix}_evaluate requires top-level judge_server_params to start a judge")
             params[f"{dataset_prefix}_judge_base_url"] = judge_base_url
+    artifact_root: tempfile.TemporaryDirectory[str] | None = None
+    if dataset_name == "omniinteract" and not params.get(_OMNIINTERACT_PERSIST_ARTIFACTS, True):
+        artifact_root = tempfile.TemporaryDirectory(prefix="omniinteract-artifacts-")
+        params["omniinteract_output_dir"] = artifact_root.name
 
     host = omni_server.host
     port = omni_server.port
@@ -665,6 +1051,7 @@ def test_performance_benchmark(omni_server, benchmark_params):
 
     print(f"Running benchmark for model: {model}")
     print(f"Benchmark parameters: {benchmark_params}")
+    baseline_regressions: list[tuple[str, PerformanceBaselineRegressionError]] = []
 
     def to_list(value, default=None):
         if value is None:
@@ -689,6 +1076,10 @@ def test_performance_benchmark(omni_server, benchmark_params):
 
     args = ["--host", host, "--port", str(port)]
     exclude_keys = {
+        "dataset_source",
+        "result_validation",
+        "result_metadata",
+        "benchmark_env",
         "request_rate",
         "baseline",
         "num_prompts",
@@ -703,11 +1094,20 @@ def test_performance_benchmark(omni_server, benchmark_params):
         _OMNIINTERACT_AGGREGATE_MIN_IA_QTF1,
         _OMNIINTERACT_AGGREGATE_SUBSETS,
         _OMNIINTERACT_AGGREGATE_GROUP,
+        _OMNIINTERACT_PERSIST_ARTIFACTS,
         "judge_server_params",
         "duplex_eval_accuracy_config",
+        "duplex_eval_require_score_floors",
         "duplex_eval_score_floor_hardware",
+        "duplex_eval_min_pr_mean_all_success",
         "duplex_performance_only",
         "required_duplex_metrics",
+        _MIN_DAILY_OMNI_ACCURACY,
+        _MAX_SEED_TTS_MEAN_WER,
+        _MIN_SEED_TTS_MEAN_SIM,
+        _MIN_SEED_TTS_MEAN_UTMOS,
+        "require_speculative_stage",
+        "require_seed_tts_sim_coverage",
         "name",
         "enable_negative_prompt",
         "random_request_config",
@@ -747,47 +1147,107 @@ def test_performance_benchmark(omni_server, benchmark_params):
             args.append("--trust-remote-code")
         break
 
-    # QPS / request-rate sweep
-    for sweep_index, (qps, num_prompt) in enumerate(zip(qps_list, num_prompt_list)):
-        args = args + ["--request-rate", str(qps), "--num-prompts", str(num_prompt)]
-        result = run_benchmark(
-            args=args,
-            test_name=test_name,
-            flow=qps,
-            dataset_name=dataset_name,
-            num_prompt=num_prompt,
-            baseline_config=params.get("baseline"),
-            sweep_index=sweep_index,
-            random_input_len=params.get("random_input_len"),
-            random_output_len=params.get("random_output_len"),
-            resource_label=resource_label,
-            num_warmups=_resolve_num_warmups(params, default=2, sweep_index=sweep_index, sweep_size=len(qps_list)),
-            benchmark_params_name=params.get("name") if isinstance(params.get("name"), str) else None,
-            accuracy_baseline=accuracy_baseline,
-        )
-        assert_result(result, {**params, **_aggregate_accuracy_params_for_test(test_name)}, num_prompt)
-
-    # concurrency test
-    for sweep_index, (concurrency, num_prompt) in enumerate(zip(max_concurrency_list, num_prompt_list)):
-        args = args + ["--max-concurrency", str(concurrency), "--num-prompts", str(num_prompt), "--request-rate", "inf"]
-        result = run_benchmark(
-            args=args,
-            test_name=test_name,
-            flow=concurrency,
-            dataset_name=dataset_name,
-            num_prompt=num_prompt,
-            baseline_config=params.get("baseline"),
-            sweep_index=sweep_index,
-            random_input_len=params.get("random_input_len"),
-            random_output_len=params.get("random_output_len"),
-            resource_label=resource_label,
-            num_warmups=_resolve_num_warmups(
-                params,
-                default=max(2, int(concurrency)),
+    try:
+        # QPS / request-rate sweep
+        for sweep_index, (qps, num_prompt) in enumerate(zip(qps_list, num_prompt_list)):
+            args = args + ["--request-rate", str(qps), "--num-prompts", str(num_prompt)]
+            result = run_benchmark(
+                args=args,
+                test_name=test_name,
+                flow=qps,
+                dataset_name=dataset_name,
+                num_prompt=num_prompt,
+                baseline_config=params.get("baseline"),
                 sweep_index=sweep_index,
-                sweep_size=len(max_concurrency_list),
-            ),
-            benchmark_params_name=params.get("name") if isinstance(params.get("name"), str) else None,
-            accuracy_baseline=accuracy_baseline,
-        )
-        assert_result(result, {**params, **_aggregate_accuracy_params_for_test(test_name)}, num_prompt)
+                random_input_len=params.get("random_input_len"),
+                random_output_len=params.get("random_output_len"),
+                resource_label=resource_label,
+                num_warmups=_resolve_num_warmups(params, default=2, sweep_index=sweep_index, sweep_size=len(qps_list)),
+                benchmark_params_name=params.get("name") if isinstance(params.get("name"), str) else None,
+                accuracy_baseline=accuracy_baseline,
+                check_duplex_eval_exit_code=bool(params.get("duplex_eval_accuracy_config")),
+                result_transform=result_transform,
+            )
+            assert_params = {**params, "test_name": test_name, **_aggregate_accuracy_params_for_test(test_name)}
+            try:
+                _assert_sweep_result(
+                    result,
+                    assert_params,
+                    num_prompt,
+                    pytestconfig,
+                    context=f"request_rate={qps!r} num_prompts={num_prompt}",
+                    baseline_regressions=baseline_regressions,
+                )
+            finally:
+                _maybe_write_omniinteract_aggregate_accuracy_result(result, assert_params)
+
+        # concurrency test
+        for sweep_index, (concurrency, num_prompt) in enumerate(zip(max_concurrency_list, num_prompt_list)):
+            args = args + [
+                "--max-concurrency",
+                str(concurrency),
+                "--num-prompts",
+                str(num_prompt),
+                "--request-rate",
+                "inf",
+            ]
+            result = run_benchmark(
+                args=args,
+                test_name=test_name,
+                flow=concurrency,
+                dataset_name=dataset_name,
+                num_prompt=num_prompt,
+                baseline_config=params.get("baseline"),
+                sweep_index=sweep_index,
+                random_input_len=params.get("random_input_len"),
+                random_output_len=params.get("random_output_len"),
+                resource_label=resource_label,
+                num_warmups=_resolve_num_warmups(
+                    params,
+                    default=max(2, int(concurrency)),
+                    sweep_index=sweep_index,
+                    sweep_size=len(max_concurrency_list),
+                ),
+                benchmark_params_name=params.get("name") if isinstance(params.get("name"), str) else None,
+                accuracy_baseline=accuracy_baseline,
+                check_duplex_eval_exit_code=bool(params.get("duplex_eval_accuracy_config")),
+                result_transform=result_transform,
+            )
+            assert_params = {**params, "test_name": test_name, **_aggregate_accuracy_params_for_test(test_name)}
+            try:
+                _assert_sweep_result(
+                    result,
+                    assert_params,
+                    num_prompt,
+                    pytestconfig,
+                    context=f"max_concurrency={concurrency!r} num_prompts={num_prompt}",
+                    baseline_regressions=baseline_regressions,
+                )
+            finally:
+                _maybe_write_omniinteract_aggregate_accuracy_result(result, assert_params)
+        if baseline_regressions:
+            failed_metrics = frozenset().union(*(error.failed_metrics for _, error in baseline_regressions))
+            pure_threshold_regression = all(error.is_threshold_regression for _, error in baseline_regressions)
+            details = "\n\n".join(f"{context}\n{error}" for context, error in baseline_regressions)
+            raise PerformanceBaselineRegressionError(
+                f"performance baseline regression across {len(baseline_regressions)} sweep(s); "
+                "all configured sweeps completed:\n\n" + details,
+                failed_metrics=failed_metrics,
+                threshold_metrics=failed_metrics if pure_threshold_regression else frozenset(),
+            )
+        if (stage_id := params.get("require_speculative_stage")) is not None:
+            import httpx
+            from prometheus_client.parser import text_string_to_metric_families
+
+            response = httpx.get(f"http://{host}:{port}/metrics", timeout=10)
+            response.raise_for_status()
+            assert any(
+                sample.name == "vllm:spec_decode_num_accepted_tokens_total"
+                and sample.labels.get("stage") == str(stage_id)
+                and sample.value > 0
+                for family in text_string_to_metric_families(response.text)
+                for sample in family.samples
+            ), f"Stage {stage_id} accepted no speculative tokens"
+    finally:
+        if artifact_root is not None:
+            artifact_root.cleanup()

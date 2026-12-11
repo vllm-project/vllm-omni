@@ -14,12 +14,31 @@ This module is now the only interpreter; both consumers call
 
 from typing import Any
 
-# Hard ceiling on K codec frames per Talker decode step. Same TND ceiling as
-# stage 0: at most 16 query positions per sequence.
+# The Talker's vLLM-level vocabulary is two tokens wide: `compute_logits`
+# returns one-hot stop rows ([0, -inf] / [-inf, 0]) and `sample` takes their
+# argmax, so 0 means "keep going" and 1 is the stop token the deploy config
+# names in `stop_token_ids`.
+CONTINUE_TOKEN_ID = 0
+
+# The id that same row emits to mean stop: the stop column wins the argmax,
+# `parse_output` keeps ids below the two-wide vocab, and vLLM's `check_stop`
+# only fires if this id is in the request's `stop_token_ids` -- which stage 1's
+# pipeline constraints derive from this constant.
+STOP_TOKEN_ID = 1
+
+# Width of the Talker vLLM-level head: the two-wide continue/stop row.
+# input_batch.vocab_size must report the same, because InputBatch stores
+# top_k = vocab_size as its no-top-k sentinel and that holds only for 0 or 2.
+STOP_ROW_WIDTH = 2
+
+
+# TND supports at most 16 query positions per sequence. CUDA MRv2
+# replay issues one query per frame and can fill a 25-frame audio chunk.
 MINICPMO_TALKER_FRAMES_MAX = 16
+MINICPMO_TALKER_CUDA_MRV2_FRAMES_MAX = 25
 
 
-def talker_kstep_frames(model_stage: Any, speculative_config: Any) -> int:
+def talker_kstep_frames(model_stage: Any, speculative_config: Any, *, model_config: Any = None) -> int:
     """K codec frames per Talker step, or 0 when the loop must not engage.
 
     ``method`` must be present and equal to ``"ngram"``: the engine injects it
@@ -42,6 +61,12 @@ def talker_kstep_frames(model_stage: Any, speculative_config: Any) -> int:
     frames = int(num_spec) + 1
     if frames < 2:
         return 0
-    if frames > MINICPMO_TALKER_FRAMES_MAX:
-        raise ValueError(f"K-step frame count is capped at {MINICPMO_TALKER_FRAMES_MAX}, got {frames}")
+    limit = MINICPMO_TALKER_FRAMES_MAX
+    if frames > limit and getattr(model_config, "use_v2_model_runner", False):
+        from vllm_omni.platforms import current_omni_platform
+
+        if current_omni_platform.is_cuda():
+            limit = MINICPMO_TALKER_CUDA_MRV2_FRAMES_MAX
+    if frames > limit:
+        raise ValueError(f"K-step frame count is capped at {limit}, got {frames}")
     return frames

@@ -7,7 +7,9 @@
 #   src/alpamayo2_super/action_space/unicycle_accel_curvature.py
 #   src/alpamayo2_super/action_space/utils.py
 #   src/alpamayo2_super/geometry/rotation.py
-"""Alpamayo 2 Super action expert: flow-matching denoiser and action space."""
+# and from NVlabs/alpamayo2-edge (Apache-2.0), commit 02f55a7:
+#   src/alpamayo2_edge/action_space/unicycle_accel_curvature_course.py
+"""Alpamayo 2 action expert (Super and Edge): flow-matching denoiser and action space."""
 
 from __future__ import annotations
 
@@ -160,7 +162,7 @@ class UnicycleAccelCurvatureActionSpace(nn.Module):
 
         dt = self.dt
         velocity = torch.cat([v0.unsqueeze(-1), v0.unsqueeze(-1) + torch.cumsum(accel * dt, dim=-1)], dim=-1)
-        initial_yaw = torch.zeros_like(v0)
+        initial_yaw = self._initial_heading(traj_history_xyz, traj_history_rot)
         theta = torch.cat(
             [
                 initial_yaw.unsqueeze(-1),
@@ -187,8 +189,85 @@ class UnicycleAccelCurvatureActionSpace(nn.Module):
         traj_future_xyz[..., 0] = x
         traj_future_xyz[..., 1] = y
         traj_future_xyz[..., 2] = traj_history_xyz[..., -1:, 2]
-        traj_future_rot = _rot_2d_to_3d(_rotation_matrix_2d(theta[..., 1:]))
+        heading = self._output_heading(theta, velocity, initial_yaw)
+        traj_future_rot = _rot_2d_to_3d(_rotation_matrix_2d(heading[..., 1:]))
         return traj_future_xyz, traj_future_rot
+
+    def _initial_heading(self, traj_history_xyz: torch.Tensor, traj_history_rot: torch.Tensor) -> torch.Tensor:
+        """Heading at t0 relative to the t0 rig yaw that integration starts from: 0."""
+        return torch.zeros_like(traj_history_xyz[..., -1, 0])
+
+    def _output_heading(
+        self, theta: torch.Tensor, velocity: torch.Tensor, initial_heading: torch.Tensor
+    ) -> torch.Tensor:
+        """Yaw of the decoded rotations: the integrated heading itself."""
+        return theta
+
+
+_COURSE_FADE_START_MPS = 0.5
+_COURSE_FADE_END_MPS = 1.0
+_MAX_COURSE_OFFSET_RAD = 0.05
+
+
+def _course_offset(chord_xy: torch.Tensor, yaw: torch.Tensor, chord_dt: float) -> torch.Tensor:
+    """Course minus body yaw along a position chord, faded to 0 at low speed."""
+    cos_yaw, sin_yaw = torch.cos(yaw), torch.sin(yaw)
+    along = cos_yaw * chord_xy[..., 0] + sin_yaw * chord_xy[..., 1]
+    across = cos_yaw * chord_xy[..., 1] - sin_yaw * chord_xy[..., 0]
+    offset = torch.atan2(across * torch.sign(along), along.abs())
+    offset = torch.where(offset.abs() > _MAX_COURSE_OFFSET_RAD, torch.zeros_like(offset), offset)
+    speed = torch.linalg.vector_norm(chord_xy, dim=-1) / chord_dt
+    fade = (speed - _COURSE_FADE_START_MPS) / (_COURSE_FADE_END_MPS - _COURSE_FADE_START_MPS)
+    return offset * fade.clamp(min=0.0, max=1.0)
+
+
+class UnicycleAccelCurvatureCourseActionSpace(UnicycleAccelCurvatureActionSpace):
+    """Unicycle space integrated along the course (the rear axle's direction of travel), not the body yaw.
+
+    Integration starts from the course at t0, estimated from the last history
+    chord. Decoded rotations estimate the body yaw: the course plus a sideslip
+    anchored at t0 that changes with lateral acceleration at ``slip_gradient``
+    rad per m/s^2.
+    """
+
+    def __init__(
+        self,
+        accel_mean: float = 0.0,
+        accel_std: float = 1.0,
+        curvature_mean: float = 0.0,
+        curvature_std: float = 1.0,
+        dt: float = 0.1,
+        n_waypoints: int = 64,
+        v_lambda: float = 1e-6,
+        v_ridge: float = 1e-4,
+        slip_gradient: float = 2.5e-3,
+    ) -> None:
+        super().__init__(
+            accel_mean=accel_mean,
+            accel_std=accel_std,
+            curvature_mean=curvature_mean,
+            curvature_std=curvature_std,
+            dt=dt,
+            n_waypoints=n_waypoints,
+            v_lambda=v_lambda,
+            v_ridge=v_ridge,
+        )
+        self.slip_gradient = slip_gradient
+
+    def _initial_heading(self, traj_history_xyz: torch.Tensor, traj_history_rot: torch.Tensor) -> torch.Tensor:
+        last_yaw = _unwrap_angle(_so3_to_yaw(traj_history_rot[..., -2:, :, :]))
+        return _course_offset(
+            chord_xy=traj_history_xyz[..., -1, :2] - traj_history_xyz[..., -2, :2],
+            yaw=last_yaw.mean(dim=-1),
+            chord_dt=self.dt,
+        )
+
+    def _output_heading(
+        self, theta: torch.Tensor, velocity: torch.Tensor, initial_heading: torch.Tensor
+    ) -> torch.Tensor:
+        lateral_accel = velocity * torch.gradient(theta, spacing=self.dt, dim=-1)[0]
+        slip_change = self.slip_gradient * (lateral_accel - lateral_accel[..., :1])
+        return theta - initial_heading.unsqueeze(-1) + slip_change
 
 
 class _RMSNorm(nn.Module):
@@ -279,14 +358,22 @@ _REFERENCE_ONLY_KEYS = {
 }
 
 
+_ACTION_SPACES = {
+    cls.__name__: cls for cls in (UnicycleAccelCurvatureActionSpace, UnicycleAccelCurvatureCourseActionSpace)
+}
+
+
 def _module_kwargs(expert_config: Mapping[str, Any], name: str) -> dict[str, Any]:
     return {key: value for key, value in expert_config[name].items() if key not in _REFERENCE_ONLY_KEYS[name]}
 
 
 class Alpamayo2SuperActionExpert(nn.Module):
-    """Non-causal Qwen3-VL text decoder that denoises trajectory controls.
+    """Non-causal text decoder that denoises trajectory controls.
 
-    Parameter names match the checkpoint's ``expert.*`` weights.
+    The decoder is the checkpoint's ``llm_config`` model (Qwen3-VL text for
+    Super, Cosmos3-Edge text for Edge), and the action space is the one its
+    ``action_space_cfg`` names. Parameter names match the checkpoint's
+    ``expert.*`` weights.
     """
 
     def __init__(self, expert_config: Mapping[str, Any]) -> None:
@@ -300,7 +387,13 @@ class Alpamayo2SuperActionExpert(nn.Module):
         self.expert = AutoModel.from_config(llm_config, attn_implementation="sdpa")
         del self.expert.embed_tokens
 
-        self.action_space = UnicycleAccelCurvatureActionSpace(**_module_kwargs(expert_config, "action_space_cfg"))
+        target = expert_config["action_space_cfg"].get("_target_") or UnicycleAccelCurvatureActionSpace.__name__
+        space_name = str(target).rsplit(".", 1)[-1]
+        if space_name not in _ACTION_SPACES:
+            raise ValueError(
+                f"Unsupported Alpamayo 2 action space {space_name!r}; expected one of {sorted(_ACTION_SPACES)}"
+            )
+        self.action_space = _ACTION_SPACES[space_name](**_module_kwargs(expert_config, "action_space_cfg"))
         action_dims = self.action_space.get_action_space_dims()
         hidden_size = self.expert.config.hidden_size
         self.action_in_proj = PerWaypointActionInProj(

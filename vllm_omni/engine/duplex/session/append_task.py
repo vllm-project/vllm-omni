@@ -76,6 +76,8 @@ class AppendAttempt:
     on_append_prepared: Callable[[], None] | None = None
     #: Last chance to call the append off, checked once the predecessor is done.
     before_append: Callable[[], bool] | None = None
+    #: Input eligibility consumed before this append; restored only on capacity rejection.
+    unanswered_source_ids: tuple[int, ...] = ()
 
     # ------------------------------------------------------------------ #
     # Compensation                                                       #
@@ -192,19 +194,27 @@ class AppendAttempt:
     async def _submit(self) -> bool:
         session = self.ctx.session
         model_state = self.ctx.model_state
-        # Mark before await so a concurrent commit cannot merge this PCM into
-        # the next turn while Stage0/1 are still running.
-        if self.retained_committed_payload is not None and (
+        consumes_retained = self.retained_committed_payload is not None and (
             model_state.committed_audio_payload is self.retained_committed_payload
-        ):
+        )
+        # The retain's first submission is the model's first look at that audio;
+        # only a later one resubmits audio it already consumed.
+        replays_retained = consumes_retained and model_state.committed_audio_consume_started
+        if consumes_retained:
+            # Mark before await so a concurrent commit cannot merge this PCM into
+            # the next turn while Stage0/1 are still running.
             mark = getattr(model_state, "mark_committed_audio_consume_started", None)
             if callable(mark):
                 mark()
             else:
                 model_state.committed_audio_consume_started = True
+        payload = self.payload
+        if replays_retained:
+            payload = dict(self.payload)
+            payload["retained_committed_unit"] = True
         try:
             append_ok, emitted_response = await self.model.append_runtime_input(
-                self.payload,
+                payload,
                 operation_id=(
                     self.pcm_reservation.operation_id if self.pcm_reservation is not None else self.operation_id
                 ),
@@ -243,6 +253,8 @@ class AppendAttempt:
             raise
         except DuplexInputCapacityError as exc:
             self.abandon(reason=exc.code)
+            if not self.ctx.run.closing and session.state == DuplexSessionState.OPEN and session.epoch == self.epoch:
+                session.restore_unanswered_user_sources(self.unanswered_source_ids)
             self.out.emit_error(exc.code, str(exc), retryable=True)
             # Already queued successors keep their failed predecessor. A new
             # client commit may retry admission without a poisoned append tail.

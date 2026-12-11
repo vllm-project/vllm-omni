@@ -28,6 +28,29 @@ in deep DiT blocks.
 Legend: `✅` supported, `❌` unsupported, `⭕` not verified in this
 guide. FP8 on Ampere may use a weight-only path where available.
 
+### Online blockwise FP8
+
+The upstream `fp8_per_block` method is also available through Omni's
+quantization factory. It quantizes checkpoint weights in 128×128 blocks and
+uses dynamic activation scales for groups of 128 elements. For DiT-only
+quantization, use:
+
+```bash
+vllm serve <model> --omni \
+  --diffusion-quantization-config '{"transformer":{"method":"fp8_per_block"}}'
+```
+
+The Python equivalent is
+`quantization_config={"transformer": {"method": "fp8_per_block"}}` when
+constructing `Omni`. Kernel availability depends on the installed vLLM runtime
+and GPU. This path reuses vLLM's online blockwise FP8 implementation; it does
+not require the CUDA MXFP8 adapter. MXFP8 uses a different scaling format and
+is selected with `mxfp8`.
+
+For the separate ROCm-specific `online_block_size` option, which exposes
+32/64/128-element groups through the `fp8` method, see
+[Online FP8 Block Scaling](rocm_online_fp8.md).
+
 ### Faster FP8 GEMM on Blackwell (quack)
 
 On Blackwell (SM 100+), vLLM runs FP8 linears through the FlashInfer kernel, which
@@ -88,6 +111,54 @@ warmup_quack_fp8([(14040, 2048, 6144), (14040, 2048, 2048)])
 > The PyPI package is `quack-kernels` (imported as `quack`); plain `pip install
 > quack` is an unrelated statistics library. Requires CUDA 12.9+ and Python 3.12.
 
+### FlashInfer autotune for diffusion stages
+
+On SM100+ vLLM runs some quantized linears through FlashInfer: MXFP8 linears
+(`FlashInferCutedslMxfp8LinearKernel`, e.g. AutoRound MXFP8 checkpoints) and FP8
+linears with per-tensor activation scales (`FlashInferFP8ScaledMMLinearKernel`).
+FlashInfer picks their GEMM tactic by heuristic unless it is autotuned, and vLLM
+autotunes FlashInfer only in its LLM worker warm-up. Diffusion stages therefore
+autotune FlashInfer themselves, by default on CUDA SM100+ with FlashInfer
+installed (on SM90 FlashInfer's heuristic already matches the tuned tactic).
+Online `--quantization fp8` is not affected: it uses dynamic per-token
+activation scales on CUTLASS, so nothing is tuned.
+
+```bash
+vllm serve <mxfp8-checkpoint> --omni                                  # SM100+: on by default
+vllm serve <mxfp8-checkpoint> --omni --no-diffusion-flashinfer-autotune  # off
+vllm serve <mxfp8-checkpoint> --omni --diffusion-flashinfer-autotune     # force on (e.g. SM90)
+```
+
+On one B200, Wan2.2-T2V-A14B MXFP8 (832x480, 81 frames, 40 steps) went from
+112 s to 95 s per request with identical output.
+
+The first forward of each new batch runs under FlashInfer's autotune context,
+which profiles the GEMM shapes it has not seen; with step execution that covers
+every step of the requests in that batch, since prefill and decode differ. That
+forward is slower, so send a warm-up request at the measured shape and batch
+size before timing. A batch is identified by the scheduler's
+batch-compatibility key of each request it batches -- output size, frame count,
+outputs per prompt, CFG, LoRA and the pipeline's own condition key (for example
+Qwen-Image-2.1's reference-image sizes) -- so two requests of one shape count
+as a new batch after a single one, and a new reference-image geometry is tuned
+again. Rows that depend on the prompt text are not covered: text embeddings are
+padded to the longest prompt in the batch, so no request predicts them at
+admission, and those GEMMs keep FlashInfer's heuristic tactic. A request that
+fails or is cancelled part way through leaves its batch untuned, so a retry
+tunes the steps it never reached. Later requests
+run in FlashInfer's normal mode and use the tuned tactics: tune mode is not kept
+on, because it adds host time to every FlashInfer call even when the tactic is
+cached. Tactics are cached per rank under
+`$VLLM_CACHE_ROOT/flashinfer_autotune/diffusion/<key>/rank<N>.json`, keyed on the
+model, quantization, dtype and parallel layout, and are reused after a restart.
+A tactic is only valid for the GPU and library versions it was tuned on;
+FlashInfer rejects such a file and will not overwrite it, so the worker then
+writes `rank<N>.env-<fingerprint>.json` next to it instead of re-tuning on every
+start.
+Captured CUDA graphs are compatible: their eager warm-up runs before capture, so
+the capture only sees cached tactics. The flag is a no-op off CUDA or without
+FlashInfer.
+
 ## Model Type Support
 
 ### Diffusion Models
@@ -106,6 +177,7 @@ warmup_quack_fp8([(14040, 2048, 6144), (14040, 2048, 2048)])
 | HunyuanImage-3.0 | `tencent/HunyuanImage-3.0`, `tencent/HunyuanImage-3.0-Instruct` | Yes | Yes | All layers; use the Hunyuan deploy config for multi-stage runs | None | |
 | HunyuanVideo-1.5 | `hunyuanvideo-community/HunyuanVideo-1.5-Diffusers-480p_t2v`, `720p_t2v`, `480p_i2v` | Yes | Yes | All layers | None | |
 | Cosmos3 | `nvidia/Cosmos3-Nano`, `nvidia/Cosmos3-Super` | Yes | Not validated | All layers | None | |
+| DreamZero | `GEAR-Dreams/DreamZero-DROID` | Yes (measured on ROCm gfx950 only; against BF16 over 141 decoded frames with `step_cache` off: PSNR 23.3 dB, MAE 7.2, SSIM 0.89, which passes the smoke thresholds in the quantization overview but misses the stricter target) | Not validated | Component key `transformer`. Quantizes the DiT blocks' `self_attn.qkv`/`o`, `cross_attn.q`/`k`/`v`/`o`/`k_img`/`v_img` and `ffn.0`/`ffn.2`; `img_emb` and plain `nn.Linear` projections stay in checkpoint precision | None | |
 | MiniMax-H3 | `MiniMaxAI/MiniMax-H3` (`FL2VA` / `Ref2VA`) | Yes | Not validated | `quantization="fp8"` quantizes eligible DiT and text-encoder linears; mixed-precision input/output heads stay FP32 | None | ✅︎ |
 | MiniMax-H3-Image | `MiniMaxAI/MiniMax-H3-Image` (`t2i` / `edit`) | Yes | Not validated | DiT linears only; fused PDD heads stay FP32 and the text encoder stays BF16. On 4× RTX PRO 6000 (USP 4) median latency drops 16–20%; edits stay close to BF16 (~32 dB) while t2i layouts can shift (16–19 dB), so validate output quality before enabling | None | |
 | SenseNova-U1.5 | `sensenova/SenseNova-U1.5-8B-MoT` | Yes | Not validated | UND/GEN language-model linears only | None | |
@@ -227,6 +299,14 @@ weight and scale sharding contracts are qualified.
 
 The available `ignored_layers` names depend on the model architecture, for
 example `to_qkv`, `to_out`, `img_mlp`, or `txt_mlp`.
+
+An entry names a layer's **full prefix** by default, so a short module name
+covers nothing on its own. A pipeline that documents short names as patterns
+raises the match mode for its own components — Qwen-Image-2.1 does, which is
+what makes `img_mlp` there stand for every block's `img_mlp.*` and keeps whole
+subtrees such as the text encoder's vision tower out of FP8. Check the model
+recipe before relying on a short name, and give the full prefix
+(`transformer_blocks.3.attn.to_qkv`) for a model that does not document one.
 
 ## Validation and Notes
 
