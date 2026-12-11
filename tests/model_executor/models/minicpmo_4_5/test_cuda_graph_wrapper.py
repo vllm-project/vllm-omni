@@ -84,7 +84,7 @@ def test_hift_graph_replay_matches_eager_for_uncached_and_cached_shapes() -> Non
     )
     wrapper = HiFTGraphWrapper(
         token2wav,
-        connector_config={"codec_chunk_frames": 2, "codec_left_context_frames": 3},
+        connector_config={"codec_chunk_frames": 2, "codec_left_context_frames": 3, "full_payload_frames": 16},
         capture_batch_sizes=[1],
     )
     wrapper.capture()
@@ -99,6 +99,18 @@ def test_hift_graph_replay_matches_eager_for_uncached_and_cached_shapes() -> Non
             actual_speech, actual_source = wrapper.replay(speech_feat, cache_source)
             torch.testing.assert_close(actual_speech, expected_speech, rtol=1e-4, atol=1e-5)
             torch.testing.assert_close(actual_source, expected_source, rtol=1e-4, atol=1e-5)
+
+        # Whole-utterance replay pads the last mel to the capture width, then
+        # removes the matching waveform and excitation samples from the tail.
+        mel = torch.randn(1, 80, 27, device="cuda")
+        empty = mel.new_zeros((1, 1, 0))
+        assert wrapper._width_pad_target(27, 0, 1) == 32
+        padded = torch.cat([mel, mel[:, :, -1:].expand(-1, -1, 5)], dim=2)
+        speech, source = hift.inference(padded, empty)
+        hop = speech.shape[-1] // 32
+        actual_speech, actual_source = wrapper.replay(mel, empty)
+        torch.testing.assert_close(actual_speech, speech[..., : 27 * hop], rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(actual_source, source[..., : -5 * hop], rtol=1e-4, atol=1e-5)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
@@ -239,6 +251,7 @@ def test_full_payload_hift_padding_needs_a_captured_single_row(monkeypatch):
     wrapper.width_pad_bucket = 16
     wrapper._full_payload_widths = (64, 96)
     wrapper.graph[(1, 96, 0)] = object()
+    assert wrapper._width_pad_target(62, 0, 1) is None
     assert wrapper._width_pad_target(81, 0, 1) == 96
     assert wrapper._width_pad_target(81, 0, 2) is None
     assert wrapper._width_pad_target(81, 960, 1) is None

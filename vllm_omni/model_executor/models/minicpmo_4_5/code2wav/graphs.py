@@ -183,7 +183,7 @@ class HiFTGraphWrapper:
         self._full_payload_widths = ()
         if full_mels and self.width_pad_bucket > 0 and 1 in capture_batch_sizes:
             stride = 2 * self.width_pad_bucket
-            first = _align_up(max(self.capture_bucket_size) + 1, stride)
+            first = _align_up(max(w for w, cache in self._legit_shapes if cache == 0) + 1, stride)
             self._full_payload_widths = tuple(range(first, _align_up(full_mels, stride) + 1, stride))
             self._exact_keys.update(dict.fromkeys((1, width, 0) for width in self._full_payload_widths))
         self.capture_batch_sizes = capture_batch_sizes
@@ -407,7 +407,9 @@ class HiFTGraphWrapper:
             frames for frames, cache_len in self._legit_shapes if cache_len == cache_source_len and frames >= num_frames
         ]
         if not candidates and batch_size == 1 and cache_source_len == 0:
-            return next((w for w in self._full_payload_widths if w >= num_frames and (1, w, 0) in self.graph), None)
+            width = _align_up(num_frames, 2 * self.width_pad_bucket)
+            if width in self._full_payload_widths and (1, width, 0) in self.graph:
+                return width
         return min(candidates) if candidates else None
 
     def _replay_frames(self, speech_feat, cache_source, num_frames, cache_source_len, batch_size, census_width=None):
