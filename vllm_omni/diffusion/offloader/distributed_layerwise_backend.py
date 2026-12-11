@@ -1957,13 +1957,20 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         selected DLO group; the resolver rejects every other layout before
         this method installs anything.
         """
-        block_groups = [stack.blocks for stack in component.stacks]
-        if not block_groups:
+        if not component.stacks:
             return False
+
+        resident_blocks: list[nn.Module] = []
+        streaming_groups: list[tuple[nn.Module, ...]] = []
+        for stack in component.stacks:
+            if stack.resident_head:
+                resident_blocks.extend(stack.resident)
+            if stack.streaming:
+                streaming_groups.append(stack.streaming)
 
         module = component.module
         encoder_hooks: list[DistributedLayerwiseOffloadHook] = []
-        for blocks in block_groups:
+        for blocks in streaming_groups:
             encoder_hooks.extend(
                 self._install_hook_group(
                     blocks,
@@ -1977,21 +1984,31 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         if not component.on_demand:
             move_non_block_state_to_device(
                 module,
-                block_groups,
+                streaming_groups,
                 self.device,
                 tensor_inventory=self._tensor_inventory,
             )
+        elif resident_blocks:
+            for block in resident_blocks:
+                move_non_block_state_to_device(
+                    block,
+                    (),
+                    self.device,
+                    tensor_inventory=self._tensor_inventory,
+                )
         set_encoder_layerwise_state(
             module,
             encoder_hooks,
-            block_groups,
+            streaming_groups,
         )
         logger.info(
-            "Enabled %s DLO transfer for text encoder %s (%d blocks across %d stacks, group_size=%d)",
+            "Enabled %s DLO transfer for text encoder %s "
+            "(%d resident, %d streamed blocks across %d stacks, group_size=%d)",
             self.config.transfer_for(TEXT_ENCODER_COMPONENT).value,
             component.path,
-            sum(len(blocks) for blocks in block_groups),
-            len(block_groups),
+            len(resident_blocks),
+            sum(len(blocks) for blocks in streaming_groups),
+            len(component.stacks),
             self._component_transport(TEXT_ENCODER_COMPONENT)[1],
         )
         return True

@@ -308,6 +308,81 @@ class TestResidentLayers:
             resolve_offload_plan(_WanStylePipeline(), self._dlo_config(2, {"dit"}))
 
 
+class TestEncoderResidentLayers:
+    def _encoder_config(
+        self,
+        resident_layers: int,
+        components: set[str] | None = None,
+        *,
+        strategy: OffloadStrategy = OffloadStrategy.LAYER_WISE,
+    ) -> OffloadConfig:
+        return _config(
+            components,
+            strategy=strategy,
+            resident_layers_by_component={"text_encoder": resident_layers},
+        )
+
+    def test_single_stack_encoder_splits_leading_resident_blocks(self):
+        pipeline = _WanStylePipeline()
+        pipeline.text_encoder.encoder.block = nn.ModuleList([_DummyBlock() for _ in range(5)])
+        resolved = resolve_offload_plan(pipeline, self._encoder_config(2, {"text_encoder"}))
+
+        stack = _stack_of(resolved.encoders[0])
+        assert stack.attrs == ("encoder.block",)
+        assert stack.resident_head == 2
+        assert list(stack.resident) == list(pipeline.text_encoder.encoder.block)[:2]
+        assert list(stack.streaming) == list(pipeline.text_encoder.encoder.block)[2:]
+
+    def test_declared_resident_encoder_block_attrs_targets_selected_stack(self):
+        class _MultiStackPipeline(_StagedComponentPipeline):
+            _offload_plan = OffloadPlan(
+                encoder_component_types={"text_encoder": "text_encoder"},
+                encoder_block_attrs={"text_encoder": ("vision.blocks", "text_model.layers")},
+                resident_encoder_block_attrs={"text_encoder": ("text_model.layers",)},
+                on_demand_component_paths=frozenset({"text_encoder", "vae"}),
+                resident_dit_paths=frozenset({"transformer"}),
+            )
+
+        pipeline = _MultiStackPipeline()
+        pipeline.text_encoder.text_model.layers = nn.ModuleList([_DummyBlock() for _ in range(6)])
+        resolved = resolve_offload_plan(pipeline, self._encoder_config(4, {"text_encoder"}))
+
+        vision_stack, text_stack = resolved.encoders[0].stacks
+        assert vision_stack.attrs == ("vision.blocks",)
+        assert vision_stack.resident_head == 0
+        assert len(vision_stack.streaming) == 2
+
+        assert text_stack.attrs == ("text_model.layers",)
+        assert text_stack.resident_head == 4
+        assert list(text_stack.resident) == list(pipeline.text_encoder.text_model.layers)[:4]
+        assert list(text_stack.streaming) == list(pipeline.text_encoder.text_model.layers)[4:]
+
+    def test_encoder_resident_count_beyond_stack_keeps_all_blocks_resident(self):
+        pipeline = _WanStylePipeline()
+        resolved = resolve_offload_plan(pipeline, self._encoder_config(10, {"text_encoder"}))
+
+        stack = _stack_of(resolved.encoders[0])
+        assert stack.resident_head == 2
+        assert stack.streaming == ()
+
+    def test_encoder_resident_head_leaving_one_streaming_block_is_rejected(self):
+        pipeline = _WanStylePipeline()
+        pipeline.text_encoder.encoder.block = nn.ModuleList([_DummyBlock() for _ in range(4)])
+        with pytest.raises(ValueError, match="leaves only one streaming block"):
+            resolve_offload_plan(pipeline, self._encoder_config(3, {"text_encoder"}))
+
+    def test_encoder_resident_head_without_matching_declared_stack_is_rejected(self):
+        class _BadResidentEncoderPipeline(_WanStylePipeline):
+            _offload_plan = OffloadPlan(
+                encoder_component_types={"text_encoder": "text_encoder"},
+                encoder_block_attrs={"text_encoder": ("encoder.block",)},
+                resident_encoder_block_attrs={"text_encoder": ("missing.layers",)},
+            )
+
+        with pytest.raises(ValueError, match="resident_encoder_block_attrs"):
+            resolve_offload_plan(_BadResidentEncoderPipeline(), self._encoder_config(1, {"text_encoder"}))
+
+
 class TestValidation:
     def test_selected_dit_requires_a_discovered_module(self):
         pipeline = nn.Module()

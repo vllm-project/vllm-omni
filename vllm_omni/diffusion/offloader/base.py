@@ -15,6 +15,7 @@ from vllm_omni.diffusion.data import OmniDiffusionConfig, validate_dlo_host_regi
 from .component_utils import encoder_component_type
 from .config import (
     DIT_COMPONENT,
+    OFFLOAD_COMPONENTS,
     TEXT_ENCODER_COMPONENT,
     DLOTransfer,
     OffloadStrategy,
@@ -78,6 +79,7 @@ class OffloadConfig:
     # a frozenset is an explicit compact-API selection.
     components: frozenset[str] | None = None
     dlo_transfers: dict[str, DLOTransfer] | None = None
+    resident_layers_by_component: dict[str, int] | None = None
 
     def __post_init__(self) -> None:
         if self.components is not None:
@@ -90,6 +92,19 @@ class OffloadConfig:
         self.dlo_transfers = parse_dlo_transfer(self.dlo_transfers)
         # Preserve the old field as the DiT transfer compatibility view.
         self.dlo_use_allgather = self.uses_allgather(DIT_COMPONENT)
+        resident_map: dict[str, int] = {
+            DIT_COMPONENT: self.dlo_resident_layers,
+            TEXT_ENCODER_COMPONENT: 0,
+        }
+        if self.resident_layers_by_component is not None:
+            for component, count in self.resident_layers_by_component.items():
+                if component not in OFFLOAD_COMPONENTS:
+                    raise ValueError(f"Unknown offload component {component!r}")
+                if type(count) is not int or count < 0:
+                    raise ValueError(f"resident_layers for {component} must be a non-negative integer")
+                resident_map[component] = count
+        self.resident_layers_by_component = resident_map
+        self.dlo_resident_layers = resident_map[DIT_COMPONENT]
 
     def offloads(self, component: str) -> bool:
         # Historically the generic selector covered DiT directly while model
@@ -106,6 +121,14 @@ class OffloadConfig:
 
     def uses_allgather(self, component: str) -> bool:
         return self.transfer_for(component) is DLOTransfer.ALLGATHER
+
+    def resident_layers_for(self, component: str = DIT_COMPONENT) -> int:
+        if self.resident_layers_by_component is None:
+            raise RuntimeError("Resident layer counts were not initialized")
+        try:
+            return self.resident_layers_by_component[component]
+        except KeyError as exc:
+            raise ValueError(f"Unknown offload component {component!r}") from exc
 
     def offloads_encoder(self, name: str, plan: OffloadPlan | None = None) -> bool:
         """Return whether the selector covers a discovered encoder path.
@@ -222,6 +245,7 @@ class OffloadConfig:
             dlo_host_registration_limit_gib=dlo_host_registration_limit_gib,
             components=components,
             dlo_transfers=dlo_transfers,
+            resident_layers_by_component=dict(resolved.resident_layers_by_component),
         )
 
 

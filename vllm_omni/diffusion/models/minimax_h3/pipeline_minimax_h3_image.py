@@ -344,6 +344,7 @@ class MiniMaxH3ImagePipeline(
         resident_dit_paths=frozenset({"transformer"}),
         encoder_component_types={"text_encoder": TEXT_ENCODER_COMPONENT},
         encoder_block_attrs={"text_encoder": ("vision.blocks", "text_model.layers")},
+        resident_encoder_block_attrs={"text_encoder": ("text_model.layers",)},
         on_demand_component_paths=frozenset({"text_encoder"}),
     )
     _PROFILER_TARGETS: ClassVar[list[str]] = ["_encode_text", "_encode_references", "_denoise", "vae.decode_latent"]
@@ -525,6 +526,7 @@ class MiniMaxH3ImagePipeline(
                 self._offload_plan,
                 encoder_component_types={},
                 encoder_block_attrs={},
+                resident_encoder_block_attrs={},
                 on_demand_component_paths=frozenset(),
             )
         if rank < tp_size:
