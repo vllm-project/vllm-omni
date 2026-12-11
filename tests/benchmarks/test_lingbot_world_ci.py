@@ -107,11 +107,11 @@ def test_measure_capture_checks_all_three_reports(tmp_path, monkeypatch, failed_
     monkeypatch.setattr(runner, "measurement_data", lambda settings: (settings["generation"], {}))
 
     def provision(root, selected):
+        assert calls == ["precision"]
         assert selected == backend
         return root / "bin/python"
 
     monkeypatch.setattr(prepare, "prepare_evaluators", provision)
-    monkeypatch.setattr(prepare.subprocess, "run", lambda *args, **kwargs: None)
     calls = []
 
     def measure(path, *, suite, output_dir, evaluator_requirements, **_):
@@ -138,9 +138,11 @@ def test_evaluator_locks_pin_the_same_backend_independent_packages():
 
     cuda, rocm = pins("cuda"), pins("rocm")
     cuda.pop("triton")
-    assert rocm.pop("pytorch-triton-rocm") == "3.0.0"
+    assert rocm.pop("pytorch-triton-rocm") == "3.0.0+rocm6.3.1.75cc27c26a"
+    assert rocm.pop("sympy") == "1.12.1"
+    cuda.pop("sympy")
     for package in ("torch", "torchvision"):
-        assert rocm.pop(package) == cuda.pop(package).replace("+cu124", "+rocm6.1")
+        assert rocm.pop(package) == cuda.pop(package).replace("+cu124", "+rocm6.3.1")
     assert rocm == {name: version for name, version in cuda.items() if not name.startswith("nvidia-")}
     assert evaluator_cache_key(ROOT, "rocm") != evaluator_cache_key(ROOT, "cuda")
 

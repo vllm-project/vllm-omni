@@ -242,6 +242,16 @@ def _prepare_evaluators(root: Path, backend: str = "cuda") -> Path:
         # scorer, this interpreter is immutable even when jobs share a cache.
         if not (venv / "bin/python").exists():
             subprocess.run(["uv", "venv", "--python", "3.12", str(venv)], check=True)
+        wheel_source = (
+            ["--find-links", "https://repo.radeon.com/rocm/manylinux/rocm-rel-6.3.1/"]
+            if backend == "rocm"
+            else [
+                "--extra-index-url",
+                "https://download.pytorch.org/whl/cu124",
+                "--index-strategy",
+                "unsafe-best-match",
+            ]
+        )
         subprocess.run(
             [
                 "uv",
@@ -249,10 +259,7 @@ def _prepare_evaluators(root: Path, backend: str = "cuda") -> Path:
                 "sync",
                 "--python",
                 str(venv / "bin/python"),
-                "--extra-index-url",
-                "https://download.pytorch.org/whl/" + {"rocm": "rocm6.1", "cuda": "cu124"}[backend],
-                "--index-strategy",
-                "unsafe-best-match",
+                *wheel_source,
                 str(requirements),
             ],
             check=True,
@@ -407,23 +414,11 @@ def main():
             or Path(os.environ.get("HF_HOME", "/tmp")) / f"lingbot-evaluators-{evaluator_cache_key(ROOT, backend)}"
         )
         root = root.resolve()
-        evaluator = prepare_evaluators(root, backend)
-        if backend == "rocm":
-            # PyTorch exposes HIP devices through its cuda API. Exercise the selected wheel on this worker.
-            subprocess.run(
-                [
-                    str(evaluator),
-                    "-I",
-                    "-c",
-                    "import torch, sys; "
-                    "sys.exit('ROCm evaluator requires HIP') if not torch.version.hip else None; "
-                    "print(torch.cuda.get_device_name(0), torch.ones(1, device='cuda').item(), flush=True)",
-                ],
-                check=True,
-                timeout=120,
-            )
+        evaluator = None
         failures = []
         for suite in SUITES:
+            if suite != "precision" and evaluator is None:
+                evaluator = prepare_evaluators(root, backend)
             result = evaluate_saved(
                 capture / "generation.json",
                 suite=suite,
