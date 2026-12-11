@@ -165,7 +165,14 @@ def test_hunyuan_ar_a2_graph_profile(platform):
         "cudagraph_mode": "FULL",
         "cudagraph_capture_sizes": [1, 2, 4, 8],
     }
-    assert all(value is False for value in stage.engine_extras["additional_config"]["ascend_compilation_config"].values())
+    assert stage.engine_extras["additional_config"]["ascend_compilation_config"] == {
+        "enable_npugraph_ex": False,
+        "enable_static_kernel": False,
+        "enable_super_kernel": False,
+        "fuse_norm_quant": False,
+        "fuse_qknorm_rope": False,
+        "fuse_muls_add": False,
+    }
 
 
 def test_higgs_default_profile_enables_mrv2_async_audio_payload() -> None:
