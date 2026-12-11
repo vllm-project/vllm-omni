@@ -231,6 +231,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         weight_name_patterns: tuple[str, ...] | None = None
         """Optional tensor-name globs applied before safetensor materialization."""
 
+        weight_iterator_factory: Callable[[], Iterable[tuple[str, torch.Tensor]]] | None = None
+        """Optional streaming reader yielding unprefixed names; bypasses default prep and DLO mmap."""
+
     counter_before_loading_weights: float = 0.0
     counter_after_loading_weights: float = 0.0
 
@@ -403,6 +406,22 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         model: nn.Module | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
+        if source.weight_iterator_factory is not None:
+            if self.counter_before_loading_weights == 0.0:
+                self.counter_before_loading_weights = time.perf_counter()
+
+            factory = source.weight_iterator_factory
+
+            def prefixed_weights() -> Generator[tuple[str, torch.Tensor], None, None]:
+                reader = iter(factory())
+                try:
+                    for name, tensor in reader:
+                        yield source.prefix + name, tensor
+                finally:
+                    if close := getattr(reader, "close", None):
+                        close()
+
+            return prefixed_weights()
         _, hf_weights_files, use_safetensors = self._prepare_weights(
             source.model_or_path,
             source.subfolder,
@@ -857,14 +876,14 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     if unsupported_methods:
                         raise ValueError(
                             "DLO+AllGather supports online quantization only for "
-                            "per-tensor FP8, INT8, MXFP8, and MXFP4 linears "
+                            "per-tensor FP8, INT8, MXFP8, MXFP4, and opt-in plain-byte MX linears "
                             "(host-loaded unquantized fallback layers are also allowed); "
                             f"unsupported online methods: {', '.join(sorted(unsupported_methods))}. "
                             "Use rank-local transfer for the affected component or "
                             "disable online quantization."
                         )
                     logger.info(
-                        "Validated online methods (per-tensor FP8, INT8, MXFP8, MXFP4) "
+                        "Validated online methods (per-tensor FP8, INT8, MXFP8, MXFP4, opt-in plain-byte MX) "
                         "for every component using DLO+AllGather"
                     )
 
@@ -910,6 +929,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     and not hwr_active
                     and not self._force_canonical_load
                     and not (plan and plan.independently_managed_submodules)
+                    and not any(source.weight_iterator_factory is not None for source in weight_sources)
                 ):
                     lora_backend = self.od_config.lora_backend
                     has_distilled_lora = lora_backend in (LoRABackend.DISTILL, "distill") and bool(
@@ -1148,6 +1168,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
           contiguous (K/32, N) buffer).
         - online MXFP4 (vLLM XPU kernel): packed float4_e2m1fn_x2 weight plus
           a uint8/e8m0 block scale, both one-byte transport dtypes.
+        - H3 native MX: plain ND uint8 weight and E8M0 scale tensors.
 
         Both shape families are already covered by the physical-order packing
         that online FP8 requires. Other online methods may create different
@@ -1209,7 +1230,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             quant_method = getattr(module, "quant_method", None)
             if not getattr(quant_method, "uses_meta_device", False):
                 continue
-            if not isinstance(quant_method, allowed_online_methods):
+            if not isinstance(quant_method, allowed_online_methods) and (
+                getattr(quant_method, "supports_dlo_allgather_plain_bytes", False) is not True
+            ):
                 unsupported.add(type(quant_method).__name__)
         return tuple(sorted(unsupported))
 
@@ -1339,12 +1362,17 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         disallow_weights: Iterable[str] = (),
     ) -> None:
         weights_to_load = self._get_expected_parameter_names(model)
-        weights = self.get_all_weights(model) if sources is None else self.get_all_weights(model, sources=sources)
-        if weight_name_filter is not None:
-            weights = ((name, tensor) for name, tensor in weights if not weight_name_filter(name))
-        if stream_online_quant_to_cpu:
-            weights = self._stream_online_quant_weights_to_cpu(model, weights)
-        loaded_weights = model.load_weights(weights)
+        reader = self.get_all_weights(model) if sources is None else self.get_all_weights(model, sources=sources)
+        try:
+            weights = reader
+            if weight_name_filter is not None:
+                weights = ((name, tensor) for name, tensor in weights if not weight_name_filter(name))
+            if stream_online_quant_to_cpu:
+                weights = self._stream_online_quant_weights_to_cpu(model, weights)
+            loaded_weights = model.load_weights(weights)
+        finally:
+            if close := getattr(reader, "close", None):
+                close()
         if stream_online_quant_to_cpu:
             self._finalize_online_quant_weights_to_cpu(model)
         if loaded_weights is None:

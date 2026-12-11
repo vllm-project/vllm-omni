@@ -157,6 +157,14 @@ This prevents a model from interpreting serialized weights with an online
 loader or silently applying the wrong method to one transformer in a
 multi-transformer pipeline.
 
+MiniMax H3's `additional_config.offline_quantization` overrides the transformer
+weight source with ModelSlim MXFP8/MXFP4 deliveries while keeping the original
+snapshot's architecture and other components (`dequantize` reconstructs on CPU;
+`native_mx` on Ascend A5 encodes once into plain ND uint8 bytes for native MX
+GEMM without floating fallback, compatible with DLO AllGather and bypassing
+direct mmap; HSDP/HWR rejected). See the
+[MXFP8 guide](../../user_guide/quantization/mxfp8.md#minimax-h3-offline-mx-checkpoints).
+
 ## Model and layer integration
 
 Diffusion model constructors receive the resolved configuration and pass it to
@@ -300,7 +308,10 @@ passing factory tests alone does not establish production support.
 ## Design invariants
 
 - `quantization_config` is the single runtime source of truth after config
-  normalization.
+  normalization, except for MiniMax H3 offline transformer overrides where
+  `additional_config.offline_quantization` requires resolved transformer
+  `quantization_config=None` (and `native_mx` enables per-layer native methods
+  from delivery metadata).
 - A checkpoint method mismatch fails loudly instead of risking weight
   corruption.
 - Components without an explicit supported quantization path remain in their
