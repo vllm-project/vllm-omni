@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.distributed as dist
@@ -15,6 +15,11 @@ from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor impor
     DistributedVaeMixin,
     GridSpec,
     TileTask,
+)
+from vllm_omni.diffusion.distributed.autoencoders.spatial_tiling import (
+    merge_spatial_cores,
+    merge_spatial_tiles,
+    split_spatial_tiles,
 )
 from vllm_omni.diffusion.distributed.parallel_state import (
     get_classifier_free_guidance_world_size,
@@ -29,15 +34,28 @@ logger = init_logger(__name__)
 
 # We use base class because some model re-implement AutoencoderKL, but split is share.
 class DistributedAutoencoderKL_base(DistributedVaeMixin):
+    if TYPE_CHECKING:
+        config: Any
+        dtype: torch.dtype
+        tile_latent_min_size: int
+        tile_sample_min_size: int
+        tile_overlap_factor: float
+        post_quant_conv: torch.nn.Module
+        decoder: torch.nn.Module
+
+        def blend_v(self, a: torch.Tensor, b: torch.Tensor, blend_extent: int) -> torch.Tensor: ...
+
+        def blend_h(self, a: torch.Tensor, b: torch.Tensor, blend_extent: int) -> torch.Tensor: ...
+
     @classmethod
     def from_pretrained(cls, *args: Any, **kwargs: Any):
-        model = super().from_pretrained(*args, **kwargs)
+        model = super().from_pretrained(*args, **kwargs)  # type: ignore[misc]
         model.init_distributed()
         return model
 
     @classmethod
     def from_config(cls, *args: Any, **kwargs: Any):
-        model = super().from_config(*args, **kwargs)
+        model = super().from_config(*args, **kwargs)  # type: ignore[misc]
         model.init_distributed()
         return model
 
@@ -85,36 +103,19 @@ class DistributedAutoencoderKL_base(DistributedVaeMixin):
         return DecoderOutput(sample=result) if return_dict else (result,)
 
     def tile_split(self, z: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
-        # mostly copy from AutoencoderKL
         overlap_size = int(self.tile_latent_min_size * (1 - self.tile_overlap_factor))
         blend_extent = int(self.tile_sample_min_size * self.tile_overlap_factor)
         row_limit = self.tile_sample_min_size - blend_extent
 
-        # Split z into overlapping 64x64 tiles and decode them separately.
-        # The tiles have an overlap to avoid seams between tiles.
-        tiletask_list = []
-        for i in range(0, z.shape[2], overlap_size):
-            for j in range(0, z.shape[3], overlap_size):
-                tile = z[:, :, i : i + self.tile_latent_min_size, j : j + self.tile_latent_min_size]
-                tiletask_list.append(
-                    TileTask(
-                        len(tiletask_list),
-                        (i // overlap_size, j // overlap_size),
-                        tile,
-                        workload=tile.shape[2] * tile.shape[3],
-                    )
-                )
-
-        tile_spec = {
-            "blend_extent": blend_extent,
-            "row_limit": row_limit,
-        }
-        grid_spec = GridSpec(
-            split_dims=(2, 3),
-            grid_shape=(tiletask_list[-1].grid_coord[0] + 1, tiletask_list[-1].grid_coord[1] + 1),
-            tile_spec=tile_spec,
+        return split_spatial_tiles(
+            z,
+            tile_size=(self.tile_latent_min_size, self.tile_latent_min_size),
+            stride=(overlap_size, overlap_size),
+            tile_spec={
+                "blend_extent": blend_extent,
+                "row_limit": row_limit,
+            },
         )
-        return tiletask_list, grid_spec
 
     def tile_exec(self, task: TileTask) -> torch.Tensor:
         """Decode a single latent tile into RGB space."""
@@ -125,23 +126,19 @@ class DistributedAutoencoderKL_base(DistributedVaeMixin):
         return decoded
 
     def tile_merge(self, coord_tensor_map: dict[tuple[int, ...], torch.Tensor], grid_spec: GridSpec) -> torch.Tensor:
-        """Merge decoded tiles into a full image."""
+        """Blend overlapping spatial tiles into one tensor."""
 
-        grid_h, grid_w = grid_spec.grid_shape
-        result_rows = []
-        for i in range(grid_h):
-            result_row = []
-            for j in range(grid_w):
-                tile = coord_tensor_map[(i, j)]
-                if i > 0:
-                    tile = self.blend_v(coord_tensor_map[(i - 1, j)], tile, grid_spec.tile_spec["blend_extent"])
-                if j > 0:
-                    tile = self.blend_h(coord_tensor_map[(i, j - 1)], tile, grid_spec.tile_spec["blend_extent"])
-                result_row.append(tile[:, :, : grid_spec.tile_spec["row_limit"], : grid_spec.tile_spec["row_limit"]])
-            result_rows.append(torch.cat(result_row, dim=3))
-
-        dec = torch.cat(result_rows, dim=2)
-        return dec
+        spec = grid_spec.tile_spec
+        blend_extent = spec["blend_extent"]
+        row_limit = spec["row_limit"]
+        return merge_spatial_tiles(
+            coord_tensor_map,
+            grid_spec.grid_shape,
+            blend_v=self.blend_v,
+            blend_h=self.blend_h,
+            blend_extent=(blend_extent, blend_extent),
+            keep_size=(row_limit, row_limit),
+        )
 
     def patch_split(self, z: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
         overlap_latent = int(self.tile_latent_min_size * float(self.tile_overlap_factor))
@@ -156,8 +153,8 @@ class DistributedAutoencoderKL_base(DistributedVaeMixin):
             if max_parallel_size % rows == 0:
                 grid_rows, grid_cols = rows, max_parallel_size // rows
                 break
-        tiletask_list = []
-        halo_size = dict()
+        tiletask_list: list[TileTask] = []
+        crops = {}
         for i in range(grid_rows):
             for j in range(grid_cols):
                 h0 = (i * latent_h) // grid_rows
@@ -174,21 +171,15 @@ class DistributedAutoencoderKL_base(DistributedVaeMixin):
                 pw1 = min(latent_w, w1 + halo)
                 tile = z[:, :, ph0:ph1, pw0:pw1]
                 tiletask_list.append(TileTask(len(tiletask_list), (i, j), tile, tile.shape[2] * tile.shape[3]))
-                halo_size[(i, j)] = {
-                    "up": h0 - ph0,
-                    "down": ph1 - h1,
-                    "left": w0 - pw0,
-                    "right": pw1 - w1,
-                }
+                crops[i, j] = (
+                    slice((h0 - ph0) * scale, (h1 - ph1) * scale if h1 < ph1 else None),
+                    slice((w0 - pw0) * scale, (w1 - pw1) * scale if w1 < pw1 else None),
+                )
 
-        tile_spec = {
-            "halo_size": halo_size,
-            "scale": scale,
-        }
         grid_spec = GridSpec(
             split_dims=(2, 3),
-            grid_shape=(tiletask_list[-1].grid_coord[0] + 1, tiletask_list[-1].grid_coord[1] + 1),
-            tile_spec=tile_spec,
+            grid_shape=(grid_rows, grid_cols),
+            tile_spec={"crops": crops},
             output_dtype=self.dtype,
         )
         return tiletask_list, grid_spec
@@ -197,30 +188,7 @@ class DistributedAutoencoderKL_base(DistributedVaeMixin):
         return self.tile_exec(task)
 
     def patch_merge(self, coord_tensor_map: dict[tuple[int, ...], torch.Tensor], grid_spec: GridSpec) -> torch.Tensor:
-        grid_h, grid_w = grid_spec.grid_shape
-        result_rows = []
-        for i in range(grid_h):
-            result_row = []
-            for j in range(grid_w):
-                halo = grid_spec.tile_spec["halo_size"][(i, j)]
-                scale = grid_spec.tile_spec["scale"]
-
-                tile = coord_tensor_map[(i, j)]
-                halo_up = halo["up"] * scale
-                halo_down = halo["down"] * scale
-                halo_left = halo["left"] * scale
-                halo_right = halo["right"] * scale
-
-                core_tile = tile[
-                    :,
-                    :,
-                    halo_up : (None if halo_down == 0 else -halo_down),
-                    halo_left : (None if halo_right == 0 else -halo_right),
-                ]
-                result_row.append(core_tile)
-            result_rows.append(torch.cat(result_row, dim=3))
-        dec = torch.cat(result_rows, dim=2)
-        return dec
+        return merge_spatial_cores(coord_tensor_map, grid_spec.grid_shape, grid_spec.tile_spec["crops"])
 
     def _strategy_select(self, z: torch.Tensor):
         tile_latent_min_size = getattr(self, "tile_latent_min_size", None)
@@ -238,7 +206,7 @@ class DistributedAutoencoderKL_base(DistributedVaeMixin):
         if self.distributed_executor.parallel_mode == "batch":
             return self._batch_parallel_decode(z, return_dict, *args, **kwargs)
         if not self.is_distributed_enabled():
-            return super().decode(z, return_dict=return_dict, *args, **kwargs)
+            return super().decode(z, return_dict, *args, **kwargs)  # type: ignore[misc]
 
         split, exec, merge = self._strategy_select(z)
 
@@ -255,7 +223,7 @@ class DistributedAutoencoderKL_base(DistributedVaeMixin):
 
             return DecoderOutput(sample=result)
         else:
-            return super().decode(z, return_dict=return_dict, *args, **kwargs)
+            return super().decode(z, return_dict, *args, **kwargs)  # type: ignore[misc]
 
 
 class DistributedAutoencoderKL(DistributedAutoencoderKL_base, Diffusers_AutoencoderKL):
