@@ -29,6 +29,7 @@ class _CudaHandle:
     slot: int
     event: torch.cuda.Event
     output: torch.Tensor
+    replica: _CudaGraphReplica | None
 
 
 @dataclass
@@ -37,6 +38,7 @@ class _CudaGraphReplica:
     static_input: torch.Tensor
     static_output: torch.Tensor
     resident_bytes: int
+    busy: bool = False
 
 
 class CudaVaeTileBackend:
@@ -65,8 +67,6 @@ class CudaVaeTileBackend:
         self._last_capture_peak_bytes: int | None = None
         self._shared_bytes = 0
 
-    # ---- lifecycle -------------------------------------------------------
-
     def open(self, streams: int) -> None:
         if streams < 1 or streams > self.max_streams:
             raise ValueError(f"streams must be in [1, {self.max_streams}], got {streams}")
@@ -89,8 +89,6 @@ class CudaVaeTileBackend:
             stream.synchronize()
         torch.cuda.current_stream(self.device).synchronize()
 
-    # ---- preparation -----------------------------------------------------
-
     def measure_costs(
         self,
         representatives: Mapping[Hashable, torch.Tensor],
@@ -110,10 +108,6 @@ class CudaVaeTileBackend:
         stream = self._streams[0]
         stream.wait_stream(caller)
 
-        # Shared residency is whatever is already on the device for this decoder
-        # (weights). We do not re-measure weights here; the Worker budget already
-        # subtracts other resident work. Report 0 shared from the backend and
-        # let the runtime budget include weight residency separately.
         self._shared_bytes = 0
         signatures: dict[Hashable, SignatureCost] = {}
         with torch.cuda.device(self.device.index if self.device.index is not None else self.device):
@@ -148,6 +142,7 @@ class CudaVaeTileBackend:
         with torch.cuda.device(self.device.index if self.device.index is not None else self.device):
             torch.accelerator.reset_peak_memory_stats(self.device)
             baseline = torch.accelerator.memory_allocated(self.device)
+            reserved = torch.accelerator.memory_reserved(self.device)
             for sig, count in replicas.items():
                 if count <= 0:
                     continue
@@ -160,15 +155,18 @@ class CudaVaeTileBackend:
                     caller.wait_stream(stream)
                 self._graphs[sig] = slots
                 captured[str(sig)] = len(slots)
-            peak = max(0, torch.accelerator.max_memory_allocated(self.device) - baseline)
+            peak = max(
+                torch.accelerator.max_memory_allocated(self.device) - baseline,
+                torch.accelerator.max_memory_reserved(self.device) - reserved,
+            )
+        resident = sum(replica.resident_bytes for group in self._graphs.values() for replica in group)
+        peak = max(peak, resident)
         self._last_capture_peak_bytes = peak
         return {"captured": captured, "capture_peak_bytes": peak}
 
     @property
     def last_capture_peak_bytes(self) -> int | None:
         return self._last_capture_peak_bytes
-
-    # ---- execution -------------------------------------------------------
 
     def submit(self, slot: int, decode: Callable[[torch.Tensor], torch.Tensor], packed: torch.Tensor) -> _CudaHandle:
         if not self._streams:
@@ -185,13 +183,15 @@ class CudaVaeTileBackend:
         signature = (tuple(packed.shape), packed.dtype, str(packed.device))
         replicas = self._graphs.get(signature)
 
+        replica = None
         with torch.cuda.stream(stream):
             packed.record_stream(stream)
             if replicas:
-                replica = replicas[slot % len(replicas)]
+                replica = next((item for item in replicas if not item.busy), None)
+                if replica is None:
+                    raise RuntimeError(f"No idle graph replica for {signature}")
                 replica.static_input.copy_(packed)
                 replica.graph.replay()
-                # Clone on the producing stream before the slot can be reused.
                 output = replica.static_output.clone()
             else:
                 output = decode(packed)
@@ -200,22 +200,26 @@ class CudaVaeTileBackend:
                 output = output.detach().clone()
             output.record_stream(caller)
             event.record(stream)
-        return _CudaHandle(slot=slot, event=event, output=output)
+        if replica is not None:
+            replica.busy = True
+        return _CudaHandle(slot=slot, event=event, output=output, replica=replica)
 
     def finish(self, handle: _CudaHandle) -> torch.Tensor:
         handle.event.synchronize()
         caller = torch.cuda.current_stream(self.device)
         caller.wait_event(handle.event)
+        if handle.replica is not None:
+            handle.replica.busy = False
         return handle.output
 
     def discard(self, handle: _CudaHandle) -> None:
         try:
             handle.event.synchronize()
         except Exception:
-            # Best-effort drain of a failed unit; the runner will synchronize next.
             pass
-
-    # ---- internals -------------------------------------------------------
+        else:
+            if handle.replica is not None:
+                handle.replica.busy = False
 
     def _ensure_at_least_one_stream(self) -> None:
         if not self._streams:
@@ -229,31 +233,23 @@ class CudaVaeTileBackend:
         stream: torch.cuda.Stream,
     ) -> tuple[int, int]:
         """Return (first_replica_bytes, additional_replica_bytes) for one signature."""
-        # Without a decode fn we can only bound by the packed input itself; that
-        # under-estimates workspace, so callers should pass decode for real budgets.
         if decode is None:
             nbytes = example.untyped_storage().nbytes()
             return nbytes, nbytes
 
-        with torch.cuda.stream(stream):
-            example = example.detach()
-            example.record_stream(stream)
-            torch.accelerator.synchronize(self.device)
-            before = torch.accelerator.memory_allocated(self.device)
-            out = decode(example)
+        with torch.inference_mode(), torch.cuda.stream(stream):
             stream.synchronize()
-            after_first = torch.accelerator.memory_allocated(self.device)
-            first = max(0, after_first - before)
-            # A second decode on the same stream approximates an additional
-            # concurrent replica's steady incremental cost (allocator reuse may
-            # make this lower than first). Keep a floor of first//2 so admission
-            # never assumes free replicas.
-            out2 = decode(example)
+            torch.accelerator.reset_peak_memory_stats(self.device)
+            baseline = torch.accelerator.memory_allocated(self.device)
+            packed = example.detach().clone()
+            decoded = decode(packed)
+            owned = decoded.detach().clone()
             stream.synchronize()
-            after_second = torch.accelerator.memory_allocated(self.device)
-            additional = max(first // 2, after_second - after_first)
-            del out, out2
-        return int(first), int(additional)
+            cost = torch.accelerator.max_memory_allocated(self.device) - baseline
+            if self.enable_graph:
+                cost += packed.untyped_storage().nbytes()
+            del packed, decoded, owned
+        return cost, cost
 
     def _capture_one(
         self,
@@ -269,8 +265,6 @@ class CudaVaeTileBackend:
                 del warm
             stream.synchronize()
             graph = torch.cuda.CUDAGraph()
-            # Omitting pool => independent graph-private pool. Concurrent
-            # replicas must not share a pool (MiniMax / RFC contract).
             with torch.cuda.graph(graph, stream=stream, capture_error_mode="global"):
                 static_output = decode(static_input)
             graph.replay()

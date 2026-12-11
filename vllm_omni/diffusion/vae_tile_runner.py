@@ -31,6 +31,7 @@ from vllm_omni.diffusion.vae_tile_admission import (
     DEFAULT_QUALIFIED_STREAM_CAP,
     AdmissionReport,
     SignatureCost,
+    VaeTileAdmissionError,
     VaeTileBudget,
     VaeTileCostProfile,
     WorkShape,
@@ -362,6 +363,7 @@ class VaeTileRunner:
                 raise ValueError("prepare() needs at least one bounded example")
             work, representatives = self._derive_work(examples)
             self._prepared = None
+            self.last_prepare_capture = {}
             self.backend.release("prepare")
             try:
                 profile = self.backend.measure_costs(
@@ -382,15 +384,22 @@ class VaeTileRunner:
                 if callable(check):
                     check(batch_size=self.limits.batch_size, streams=report.selected_n)
                 self.backend.open(report.selected_n)
-                self.last_prepare_capture = {}
                 if self.contract.capture_safe:
                     capture = getattr(self.backend, "capture_replicas")
-                    self.last_prepare_capture = capture(
+                    capture_report = capture(
                         representatives,
                         self._decode_tensor,
                         report.replicas,
                         authorization=authorization,
                     )
+                    observed_peak = (
+                        capture_report["capture_peak_bytes"] + profile.shared_bytes + budget.peak_headroom_bytes
+                    )
+                    if observed_peak > budget.limit_bytes:
+                        raise VaeTileAdmissionError(
+                            f"Measured graph peak with headroom {observed_peak} exceeds budget {budget.limit_bytes}"
+                        )
+                    self.last_prepare_capture = capture_report
             except BaseException:
                 self.backend.release("prepare_failed")
                 raise
@@ -431,6 +440,8 @@ class VaeTileRunner:
     def _run_locked(self, tasks: list[TileTask]) -> list[tuple[int, torch.Tensor]]:
         units = self._plan(tasks)
         active_slots, replica_caps, fallback_reason = self._admission_for(units)
+        if units and fallback_reason == "unprepared":
+            self.backend.open(1)
         k = self.limits.batch_size
 
         in_flight: deque[tuple[int, Any, _PackedBatch, Hashable]] = deque()

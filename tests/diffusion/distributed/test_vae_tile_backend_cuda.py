@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
+from tests.helpers.vae_tile_graph import assert_replica_ownership, assert_temporary_workspace_measured
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan import (
     DistributedAutoencoderKLHunyuan,
 )
@@ -57,6 +58,22 @@ def _prepare(runner: VaeTileRunner, examples, limit: int):
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_graph_replicas_are_exclusive_across_slots():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    assert_replica_ownership(CudaVaeTileBackend(device, max_streams=3, enable_graph=True))
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_replica_cost_includes_temporary_workspace():
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required")
+    device = torch.device("cuda", torch.accelerator.current_device_index())
+    assert_temporary_workspace_measured(CudaVaeTileBackend(device))
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_factory_selects_cuda_backend():
     if not torch.cuda.is_available():
         pytest.skip("CUDA required")
@@ -95,11 +112,9 @@ def test_eager_multi_stream_matches_serial_and_owns_outputs():
         assert torch.equal(got, oracle[tid])
         owned.append((tid, got.data_ptr(), got.detach().clone()))
 
-    # A second run must not mutate previously returned storage.
     second = dict(runner.run(tasks))
     for tid, ptr, snapshot in owned:
         assert torch.equal(snapshot, second[tid])
-        # Snapshot still equals the first returned tensor object contents.
         first = dict(outputs)[tid]
         assert first.data_ptr() == ptr
         assert torch.equal(first, snapshot)
@@ -140,6 +155,10 @@ def test_graph_replay_matches_eager_and_records_capture_peak():
     for tid in graph_out:
         assert torch.allclose(graph_out[tid], eager_out[tid], rtol=1e-5, atol=1e-5)
     assert runner.last_run["mode"] == "graph"
+    runner.invalidate("wake")
+    for tid, value in runner.run(tasks):
+        torch.testing.assert_close(value, eager_out[tid])
+    assert runner.last_run["fallback_reason"] == "unprepared"
 
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
@@ -225,7 +244,6 @@ def test_hunyuan_cuda_backend_matches_native_tiles(enable_graph: bool):
     native = {task.tile_id: vae.tile_exec(task).detach().clone() for task in tasks}
     for tid, expected in native.items():
         assert torch.allclose(run_out[tid], expected, rtol=1e-3, atol=1e-3)
-    # Retained outputs survive a second run.
     second = dict(runner.run(tasks))
     for tid, first in run_out.items():
         assert torch.equal(first, second[tid])

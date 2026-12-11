@@ -35,6 +35,7 @@ class _NpuHandle:
     slot: int
     event: Any
     output: torch.Tensor
+    replica: _NpuGraphReplica | None
 
 
 @dataclass
@@ -43,6 +44,7 @@ class _NpuGraphReplica:
     static_input: torch.Tensor
     static_output: torch.Tensor
     resident_bytes: int
+    busy: bool = False
 
 
 class NpuVaeTileBackend:
@@ -55,8 +57,6 @@ class NpuVaeTileBackend:
         max_streams: int = DEFAULT_QUALIFIED_STREAM_CAP,
         enable_graph: bool = False,
         warmup_iters: int = 2,
-        # MiniMax NPU path historically rejected K>1 together with N>1; keep the
-        # gate explicit until a combination-specific acceptance passes.
         allow_batch_and_streams: bool = False,
     ) -> None:
         self.device = torch.device(device)
@@ -138,6 +138,7 @@ class NpuVaeTileBackend:
         caller = torch.npu.current_stream(self.device)
         torch.npu.reset_peak_memory_stats(self.device)
         baseline = torch.npu.memory_allocated(self.device)
+        reserved = torch.npu.memory_reserved(self.device)
         captured: dict[str, int] = {}
         for sig, count in replicas.items():
             if count <= 0:
@@ -151,7 +152,12 @@ class NpuVaeTileBackend:
                 caller.wait_stream(stream)
             self._graphs[sig] = slots
             captured[str(sig)] = len(slots)
-        peak = max(0, torch.npu.max_memory_allocated(self.device) - baseline)
+        peak = max(
+            torch.npu.max_memory_allocated(self.device) - baseline,
+            torch.npu.max_memory_reserved(self.device) - reserved,
+        )
+        resident = sum(replica.resident_bytes for group in self._graphs.values() for replica in group)
+        peak = max(peak, resident)
         self._last_capture_peak_bytes = peak
         return {"captured": captured, "capture_peak_bytes": peak}
 
@@ -174,10 +180,13 @@ class NpuVaeTileBackend:
         signature = (tuple(packed.shape), packed.dtype, str(packed.device))
         replicas = self._graphs.get(signature)
 
+        replica = None
         with torch.npu.stream(stream):
             packed.record_stream(stream)
             if replicas:
-                replica = replicas[slot % len(replicas)]
+                replica = next((item for item in replicas if not item.busy), None)
+                if replica is None:
+                    raise RuntimeError(f"No idle graph replica for {signature}")
                 replica.static_input.copy_(packed)
                 replica.graph.replay()
                 output = replica.static_output.clone()
@@ -188,11 +197,15 @@ class NpuVaeTileBackend:
                 output = output.detach().clone()
             output.record_stream(caller)
             event.record(stream)
-        return _NpuHandle(slot=slot, event=event, output=output)
+        if replica is not None:
+            replica.busy = True
+        return _NpuHandle(slot=slot, event=event, output=output, replica=replica)
 
     def finish(self, handle: _NpuHandle) -> torch.Tensor:
         handle.event.synchronize()
         torch.npu.current_stream(self.device).wait_event(handle.event)
+        if handle.replica is not None:
+            handle.replica.busy = False
         return handle.output
 
     def discard(self, handle: _NpuHandle) -> None:
@@ -200,6 +213,9 @@ class NpuVaeTileBackend:
             handle.event.synchronize()
         except Exception:
             pass
+        else:
+            if handle.replica is not None:
+                handle.replica.busy = False
 
     def check_combination(self, *, batch_size: int, streams: int) -> None:
         if batch_size > 1 and streams > 1 and not self.allow_batch_and_streams:
@@ -222,19 +238,19 @@ class NpuVaeTileBackend:
         if decode is None:
             nbytes = example.untyped_storage().nbytes()
             return nbytes, nbytes
-        with torch.npu.stream(stream):
-            torch.npu.synchronize(self.device)
-            before = torch.npu.memory_allocated(self.device)
-            out = decode(example)
+        with torch.inference_mode(), torch.npu.stream(stream):
             stream.synchronize()
-            after_first = torch.npu.memory_allocated(self.device)
-            first = max(0, after_first - before)
-            out2 = decode(example)
+            torch.npu.reset_peak_memory_stats(self.device)
+            baseline = torch.npu.memory_allocated(self.device)
+            packed = example.detach().clone()
+            decoded = decode(packed)
+            owned = decoded.detach().clone()
             stream.synchronize()
-            after_second = torch.npu.memory_allocated(self.device)
-            additional = max(first // 2, after_second - after_first)
-            del out, out2
-        return int(first), int(additional)
+            cost = torch.npu.max_memory_allocated(self.device) - baseline
+            if self.enable_graph:
+                cost += packed.untyped_storage().nbytes()
+            del packed, decoded, owned
+        return cost, cost
 
     def _capture_one(
         self,
@@ -254,6 +270,5 @@ class NpuVaeTileBackend:
                 static_output = decode(static_input)
             graph.replay()
             stream.synchronize()
-        # NPU pool accounting differs by CANN build; fall back to I/O bytes.
         resident = static_input.untyped_storage().nbytes() + static_output.untyped_storage().nbytes()
         return _NpuGraphReplica(graph, static_input, static_output, resident)

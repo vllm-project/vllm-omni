@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
+from tests.helpers.vae_tile_graph import assert_replica_ownership, assert_temporary_workspace_measured
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan import (
     DistributedAutoencoderKLHunyuan,
 )
@@ -60,6 +61,20 @@ def _prepare(runner: VaeTileRunner, examples, limit: int):
     gate = DeviceSubmissionGate()
     with gate.authorize_capture("npu-test") as auth:
         return runner.prepare(examples, VaeTileBudget(limit), auth, **NO_MARGIN)
+
+
+@hardware_test(res={"npu": "A2"}, num_cards=1)
+def test_graph_replicas_are_exclusive_across_slots():
+    device = _require_npu()
+    if not npu_graph_supported():
+        pytest.skip("NPUGraph APIs unavailable")
+    assert_replica_ownership(NpuVaeTileBackend(device, max_streams=3, enable_graph=True))
+
+
+@hardware_test(res={"npu": "A2"}, num_cards=1)
+def test_replica_cost_includes_temporary_workspace():
+    device = _require_npu()
+    assert_temporary_workspace_measured(NpuVaeTileBackend(device))
 
 
 @hardware_test(res={"npu": "A2"}, num_cards=1)
@@ -143,6 +158,10 @@ def test_npu_graph_replay_if_supported():
     for tid in graph_out:
         assert torch.allclose(graph_out[tid], eager_out[tid], rtol=1e-5, atol=1e-5)
     assert runner.last_run["mode"] == "graph"
+    runner.invalidate("wake")
+    for tid, value in runner.run(tasks):
+        torch.testing.assert_close(value, eager_out[tid])
+    assert runner.last_run["fallback_reason"] == "unprepared"
 
 
 @hardware_test(res={"npu": "A2"}, num_cards=1)
