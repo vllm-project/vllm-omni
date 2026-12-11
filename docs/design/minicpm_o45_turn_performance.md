@@ -711,10 +711,12 @@ Within each YAML layer, `minicpmo_vocoder_replica_route` is read only when the n
 is absent or null. The layers are merged after normalization, so an explicit
 legacy null in a child overlay clears an inherited policy.
 
-The CUDA turn profile keeps four Code2Wav replicas. It prefers the worker
-that last received the same reference waveform when that worker has at
-most two more outstanding requests than the least loaded worker. The
-digest only affects placement. Each worker still validates its own cache.
+The single-GPU CUDA Turn and shared duplex deployments use two Code2Wav
+replicas to limit memory used by replicated weights, graphs and runtime
+allocations. The turn profile prefers the worker that last received the same
+reference waveform when that worker has at most two more outstanding requests
+than the least loaded worker. The digest only affects placement. Each worker
+still validates its own cache.
 
 CUDA MRv2 advances one codec frame per attention query. Turn inherits the
 25-frame Talker step from the shared CUDA profile. The audio chunk size and
@@ -722,12 +724,13 @@ CFM step count are unchanged. NPU retains its 16-frame Talker step.
 Realtime-Venus inherits the CUDA step size. Sage-Interaction keeps K16 and
 prefix caching disabled. A short repetition occurred with K16 as well.
 The long repetition appeared only in the K25 screen with prefix caching enabled.
-The H200 profile selects four Code2Wav replicas.
-The shared duplex deployment admits 16 live sessions and uses two replicas
-to reduce replicated weights, graphs and runtime allocations. This capacity split is not a hardware qualification or a
-guarantee of the same throughput on different GPUs. Connector tuning is scoped
-to `platforms.cuda.connectors` in the existing YAML; other platforms retain their
-shared defaults, including FP32 Flow for NPU cross-reference CFM batching.
+The H200 duplex profile selects four Code2Wav replicas.
+
+The shared duplex deployment admits 16 live sessions. This capacity split is not
+a hardware qualification or a guarantee of the same throughput on different GPUs.
+Connector tuning is scoped to `platforms.cuda.connectors` in the existing YAML;
+other platforms retain their shared defaults, including FP32 Flow for NPU
+cross-reference CFM batching.
 Speaker replay also checks the selected backend, so CPU ONNX Runtime and
 TensorRT overrides remain usable. The development runs used private CUDA MPS
 on one L20X; the CUDA tuning is not qualified for other platforms.
