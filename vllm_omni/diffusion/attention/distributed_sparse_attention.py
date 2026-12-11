@@ -300,7 +300,7 @@ def try_distributed_sparse_attention(
         spans,
         used_len=plan.used_len,
         scale=impl.softmax_scale,
-        sparsity=rf.sparsity,
+        sparsity=rf.video_sparsity(),
         pre_rearranged=pre_rearranged and packet_attention is None,
         image_spans=plan.image_spans if packet_attention is None else None,
         image_sparsity=rf.image_sparsity,
