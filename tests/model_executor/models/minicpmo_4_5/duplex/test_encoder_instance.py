@@ -3,6 +3,7 @@
 
 from multiprocessing import Pipe
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -10,6 +11,7 @@ import torch
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance import (
     _connector,
     _consume,
+    _cuda_ipc_buffer,
     _ProducerRuntime,
     _publish,
     _receive,
@@ -19,7 +21,8 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance import
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
 
-def test_ec_round_trip_preserves_frame_and_request_boundaries(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ipc_buffer", [None, torch.empty(8, dtype=torch.uint8)])
+def test_ec_round_trip_preserves_frame_and_request_boundaries(tmp_path, monkeypatch, ipc_buffer):
     monkeypatch.setattr(
         "vllm.platforms.current_platform", SimpleNamespace(device_type="cpu", is_cuda_alike=lambda: False)
     )
@@ -28,7 +31,7 @@ def test_ec_round_trip_preserves_frame_and_request_boundaries(tmp_path, monkeypa
     audio = torch.arange(24, dtype=torch.bfloat16).view(3, 8)
     video = torch.ones(64, 8, dtype=torch.bfloat16)
     output = ([video, video + 1], [None, audio, audio[:0]])
-    descriptor = _publish(producer, output)
+    descriptor = _publish(producer, output, ipc_buffer)
     assert producer.has_cache_item(descriptor[0])
     reader, writer = Pipe(duplex=False)
     with reader, writer:
@@ -56,3 +59,14 @@ def test_encoder_tracks_streaming_history_per_session():
     assert encoder.dispatch("audio", [("a", 0, {"tag": 5})]) == [[5]]
     with pytest.raises(KeyError):
         encoder.dispatch("audio", [("unknown", 1, {"tag": 6})])
+
+
+def test_failed_cuda_ipc_export_releases_slot_and_clears_error(monkeypatch):
+    lib = Mock()
+    lib.cudaIpcGetMemHandle.side_effect = RuntimeError("IPC unsupported")
+    monkeypatch.setattr("vllm.distributed.device_communicators.cuda_wrapper.CudaRTLibrary", lambda: lib)
+    with _cuda_ipc_buffer("cuda:0") as (buffer, handle):
+        assert buffer is None and handle is None
+        lib.cudaGetLastError.assert_called_once_with()
+        lib.cudaFree.assert_called_once_with(lib.cudaMalloc.return_value)
+    lib.cudaFree.assert_called_once()
