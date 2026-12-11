@@ -240,13 +240,33 @@ additional_config:
     backend: vllm_ascend
 ```
 
-MindIE-SD supports floating-point experts, dynamic INT8 on A2/A3 and MXFP8 on A5.
-Online quantization uses the existing Ascend expert quantizer during weight loading.
-Use the Omni quantization config `{method: int8, quantize_experts: true}`
-for INT8 or `{method: mxfp8}` for MXFP8. Set it in the DiT stage's
-`quantization_config` or in the HunyuanImage3 AR stage's
-`additional_config.quantization_config`.
-For serialized experts, supply each gate, up and down weight in checkpoint order
+MindIE-SD supports floating-point experts and both online and offline quantization
+for INT8 on A2/A3 and MXFP8 on A5.
+
+#### Online quantization
+
+For a floating-point checkpoint, the existing Ascend expert quantizer runs during weight loading.
+HunyuanImage3 AR and DiT accept the same vLLM online quantization configuration.
+For routed experts on A5, put this configuration in either stage:
+
+```yaml
+quantization_config:
+  moe:
+    weight: mxfp8
+```
+
+Use `int8_per_channel_static` as the weight format on A2/A3. The `moe` entry
+quantizes routed experts and leaves dense layers in their original dtype. DiT also accepts the Omni
+configs `{method: int8, quantize_experts: true}` and `{method: mxfp8}` for
+quantizing both eligible dense layers and routed experts.
+
+#### Offline quantization
+
+Use the checkpoint's quantization configuration for serialized weights. For a
+ModelSlim W8A8 MXFP8 checkpoint on A5, use `quantization: ascend` in the DiT stage.
+MindIE-SD selects the offline expert method for layers marked `W8A8_MXFP8`.
+
+For Omni serialized configs, supply each gate, up and down weight in checkpoint order
 `[out, in]`, together with its per-output INT8 scale or one E8M0 scale byte per
 32 input channels for MXFP8. For serialized INT8 expert weights, set
 `quantize_experts: true` in the checkpoint quantization config. MXFP8 requires input shards divisible by 64.

@@ -45,6 +45,65 @@ def test_stage_expert_selection(monkeypatch, stage, spec, method):
 
 
 @hardware_test(res={"npu": "A5"})
+@pytest.mark.parametrize("stage", ["ar", "dit_ascend", "dit_mindiesd"])
+@pytest.mark.parametrize(
+    ("weight", "method"),
+    [("int8_per_channel_static", "int8"), ("mxfp8", "mxfp8")],
+)
+def test_online_moe_weight_only_selects_routed_experts(monkeypatch, stage, weight, method):
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+
+    from vllm_omni.platforms.npu.layers.moe import mindiesd_moe, online_moe
+    from vllm_omni.platforms.npu.platform import NPUOmniPlatform
+    from vllm_omni.quantization.factory import build_quant_config
+
+    prefix = "model.layers.0.mlp.experts"
+    ignored = "model.layers.1.mlp.experts"
+    spec = {"moe": {"weight": weight}, "ignore": [ignored]}
+    model = SimpleNamespace(quantization_config=QuantizationConfigArgs(**spec), hf_config=None)
+    monkeypatch.setattr("vllm.config.get_current_vllm_config", lambda: SimpleNamespace(model_config=model))
+
+    if stage == "ar":
+        config = NPUOmniPlatform.prepare_model_quant_config(None, model_config=model)
+    else:
+        config = build_quant_config(spec)
+    if stage == "dit_mindiesd":
+        experts = Mock(
+            spec=mindiesd_moe.MindIESDFusedMoE,
+            create_expert_quant_method=mindiesd_moe.MindIESDFusedMoE.create_expert_quant_method,
+        )
+        monkeypatch.setattr(mindiesd_moe, "MindIESDExpertMethod", lambda mode, prefix, *, offline: mode)
+    else:
+        experts = Mock(spec=RoutedExperts, moe_config=object())
+        monkeypatch.setattr(online_moe, "AscendOnlineMoEMethod", lambda mode, moe: mode)
+    experts_config = NPUOmniPlatform.resolve_expert_quant_config(config, prefix)
+    assert experts_config.get_quant_method(experts, prefix) == method
+    assert NPUOmniPlatform.resolve_expert_quant_config(config, ignored) is None
+    assert set(config.quantized_layers) == {prefix}
+    dense_method = config.get_quant_method(Mock(spec=LinearBase), "model.layers.0.mlp.gate_up_proj")
+    assert isinstance(dense_method, UnquantizedLinearMethod)
+
+
+@hardware_test(res={"npu": "A5"})
+def test_expert_config_keeps_serialized_quantization_config():
+    from vllm_ascend.quantization.configs.modelslim_config import AscendModelSlimConfig
+
+    from vllm_omni.platforms.npu.platform import NPUOmniPlatform
+    from vllm_omni.quantization.int8_config import DiffusionInt8Config
+    from vllm_omni.quantization.mxfp8_config import DiffusionMXFP8Config
+
+    configs = (
+        DiffusionInt8Config(is_checkpoint_int8_serialized=True, quantize_experts=True),
+        DiffusionMXFP8Config(is_checkpoint_mxfp8_serialized=True),
+        Mock(spec=AscendModelSlimConfig),
+    )
+    for config in configs:
+        assert NPUOmniPlatform.resolve_expert_quant_config(config, "model.layers.0.mlp.experts") is config
+
+
+@hardware_test(res={"npu": "A5"})
 def test_prebuilt_component_preserves_omni_expert_skip_rules():
     from vllm_omni.platforms.npu.layers.moe.mindiesd_moe import MindIESDFusedMoE
     from vllm_omni.quantization.component_config import ComponentQuantizationConfig
