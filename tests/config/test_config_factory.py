@@ -1763,7 +1763,7 @@ class TestDeployConfigLoading:
         ("deploy_name", "replicas", "devices", "mode"),
         [
             (None, 2, "0,0", "duplex"),
-            ("minicpmo_4_5_turn.yaml", 4, "0,0,0,0", "turn"),
+            ("minicpmo_4_5_turn.yaml", 2, "0,0", "turn"),
             ("minicpmo_4_5_duplex_h200.yaml", 4, "0,0,0,0", "duplex"),
         ],
         ids=["auto", "turn", "h200"],
