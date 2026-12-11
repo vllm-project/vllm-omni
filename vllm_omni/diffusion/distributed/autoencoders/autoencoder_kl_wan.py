@@ -521,51 +521,52 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
         if not per_rank or self.config.patch_size is not None:
             return self._tile_split_fixed(z)
         ratio = self.spatial_compression_ratio
-        overlap = (self.tile_sample_min_height - self.tile_sample_stride_height) // ratio  # 8 latent (64 px)
+        overlap = (int(self.tile_sample_min_height) - int(self.tile_sample_stride_height)) // ratio  # 8 latent
         _, _, _, height, width = z.shape
         ranks = min(int(self.distributed_executor.parallel_size), int(self.distributed_executor.world_size))
         rows, cols = self._crop_grid(height, width, ranks, overlap // 2)
         stride_h, stride_w = -(-height // rows), -(-width // cols)
-        saved = (
-            self.tile_sample_min_height,
-            self.tile_sample_min_width,
+        return self._tile_split_fixed(
+            z,
+            tile_sample_min=((stride_h + overlap) * ratio, (stride_w + overlap) * ratio),
+            tile_sample_stride=(stride_h * ratio, stride_w * ratio),
+        )
+
+    def _tile_split_fixed(
+        self,
+        z: torch.Tensor,
+        tile_sample_min: tuple[int, int] | None = None,
+        tile_sample_stride: tuple[int, int] | None = None,
+    ) -> tuple[list[TileTask], GridSpec]:
+        """Split ``z`` into overlapping tiles of ``tile_sample_min`` pixels at ``tile_sample_stride``.
+
+        Both default to the VAE's own (diffusers') tile size and stride.
+        """
+        min_h, min_w = tile_sample_min or (self.tile_sample_min_height, self.tile_sample_min_width)
+        stride_sample_h, stride_sample_w = tile_sample_stride or (
             self.tile_sample_stride_height,
             self.tile_sample_stride_width,
         )
-        self.tile_sample_stride_height, self.tile_sample_stride_width = stride_h * ratio, stride_w * ratio
-        self.tile_sample_min_height = (stride_h + overlap) * ratio
-        self.tile_sample_min_width = (stride_w + overlap) * ratio
-        try:
-            return self._tile_split_fixed(z)
-        finally:
-            (
-                self.tile_sample_min_height,
-                self.tile_sample_min_width,
-                self.tile_sample_stride_height,
-                self.tile_sample_stride_width,
-            ) = saved
-
-    def _tile_split_fixed(self, z: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
         _, _, num_frames, height, width = z.shape
         sample_height = height * self.spatial_compression_ratio
         sample_width = width * self.spatial_compression_ratio
 
-        tile_latent_min_height = self.tile_sample_min_height // self.spatial_compression_ratio
-        tile_latent_min_width = self.tile_sample_min_width // self.spatial_compression_ratio
-        tile_latent_stride_height = self.tile_sample_stride_height // self.spatial_compression_ratio
-        tile_latent_stride_width = self.tile_sample_stride_width // self.spatial_compression_ratio
-        tile_sample_stride_height = self.tile_sample_stride_height
-        tile_sample_stride_width = self.tile_sample_stride_width
+        tile_latent_min_height = min_h // self.spatial_compression_ratio
+        tile_latent_min_width = min_w // self.spatial_compression_ratio
+        tile_latent_stride_height = stride_sample_h // self.spatial_compression_ratio
+        tile_latent_stride_width = stride_sample_w // self.spatial_compression_ratio
+        tile_sample_stride_height = stride_sample_h
+        tile_sample_stride_width = stride_sample_w
         if self.config.patch_size is not None:
             sample_height = sample_height // self.config.patch_size
             sample_width = sample_width // self.config.patch_size
             tile_sample_stride_height = tile_sample_stride_height // self.config.patch_size
             tile_sample_stride_width = tile_sample_stride_width // self.config.patch_size
-            blend_height = self.tile_sample_min_height // self.config.patch_size - tile_sample_stride_height
-            blend_width = self.tile_sample_min_width // self.config.patch_size - tile_sample_stride_width
+            blend_height = min_h // self.config.patch_size - tile_sample_stride_height
+            blend_width = min_w // self.config.patch_size - tile_sample_stride_width
         else:
-            blend_height = self.tile_sample_min_height - tile_sample_stride_height
-            blend_width = self.tile_sample_min_width - tile_sample_stride_width
+            blend_height = min_h - tile_sample_stride_height
+            blend_width = min_w - tile_sample_stride_width
 
         tiletask_list: list[TileTask] = []
         for i in range(0, height, tile_latent_stride_height):
