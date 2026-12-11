@@ -23,6 +23,7 @@ import importlib.metadata
 import importlib.util
 import shutil
 import sys
+from pathlib import Path
 
 version = importlib.metadata.version("sglang")
 if not version.startswith("1.0.0"):
@@ -32,6 +33,17 @@ if importlib.util.find_spec("sglang_omni") is not None:
 if shutil.which("sgl-omni"):
     raise SystemExit("sgl-omni must not be present")
 import sglang.multimodal_gen  # noqa: F401
+
+sglang_root = Path(importlib.util.find_spec("sglang").origin).parent
+adaln = sglang_root / "multimodal_gen/runtime/models/dits/minimax_h3_adaln_cache.py"
+source = adaln.read_text(encoding="utf-8")
+old = 'device=device if device.type == "cuda" else "cpu",'
+new = 'device=device if device.type in {"cuda", "npu"} else "cpu",'
+if source.count(old) != 1:
+    raise SystemExit("unexpected MiniMax-H3 AdaLN collective device selection in the pinned image")
+patched = source.replace(old, new)
+compile(patched, str(adaln), "exec")
+adaln.write_text(patched, encoding="utf-8")
 
 print(f"sglang {version}", file=sys.stderr)
 PY
@@ -61,7 +73,7 @@ RUN command -v sglang >/dev/null \
 # The case image is the Buildkite job image. Its trust store must verify the
 # artifact upload, and the NPU runtime expects libjemalloc.so.2 to preload.
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates libjemalloc2 && \
+    apt-get install -y --no-install-recommends ca-certificates ffmpeg libjemalloc2 && \
     update-ca-certificates && \
     apt-get clean && \
     rm -rf /var/lib/apt/lists/*
@@ -111,7 +123,7 @@ RUN python -m venv "${VLLM_OMNI_VENV}" \
         "${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed \
         --extra-index-url https://download.pytorch.org/whl/cpu \
         "torch==2.14.0+cpu" \
-        /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl \
+        "vllm[bench] @ file:///tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl" \
         -e /opt/vllm-omni \
         "pytest==9.1.0" \
         watchfiles \
@@ -127,5 +139,6 @@ RUN python -m venv "${VLLM_OMNI_VENV}" \
         "torchvision==0.29.0+cpu" \
         "torchaudio==2.11.0+cpu" \
     && "${VLLM_OMNI_VENV}/bin/vllm" bench serve --omni --help \
+    && "${VLLM_OMNI_VENV}/bin/python" -c "import pandas; from vllm.benchmarks.datasets import CustomDataset" \
     && rm -f /tmp/comparison-npu-floor.txt /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl
 ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"

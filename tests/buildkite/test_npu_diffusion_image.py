@@ -53,11 +53,12 @@ def test_dockerfile_locks_official_a3_and_checks_diffusion(builder):
     assert 'python3 -c "import attentions"' not in text
     assert text.index("importlib.metadata.version('attentions')") < text.index('python -m venv "${VLLM_OMNI_VENV}"')
     assert "laser_attn" in (ROOT / "tests/dfx/perf/deploy/sgl_minimax_h3_t2va_npu_4.yaml").read_text()
-    omni = (ROOT / "docker/Dockerfile.comparison-npu").read_text()
-    marker = 'python -m venv "${VLLM_OMNI_VENV}"'
-    assert text[text.index(marker) : text.index('ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"')] == omni[
-        omni.index(marker) : omni.index('ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"')
-    ]
+    assert 'device=device if device.type in {"cuda", "npu"} else "cpu",' in text
+    assert "source.count(old) != 1" in text
+    assert "ca-certificates ffmpeg libjemalloc2" in text
+    client_extra = "vllm[bench] @ file:///tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl"
+    client_check = "import pandas; from vllm.benchmarks.datasets import CustomDataset"
+    assert text.index(client_extra) < text.index(client_check)
     broken = text.replace("import sglang.multimodal_gen", "import sglang.srt")
     with pytest.raises(ValueError, match="missing"):
         builder.validate_dockerfile(broken)

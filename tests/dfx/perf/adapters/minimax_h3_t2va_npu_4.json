@@ -11,7 +11,8 @@
   "test_name": "test_sglang_minimax_h3_t2va_npu_4",
   "server_type": "sglang-diffusion",
   "server_params": {
-    "serve_args": {"config": "tests/dfx/perf/deploy/sgl_minimax_h3_t2va_npu_4.yaml"}
+    "serve_args": {"config": "tests/dfx/perf/deploy/sgl_minimax_h3_t2va_npu_4.yaml"},
+    "env": {"PYTORCH_NPU_ALLOC_CONF": "expandable_segments:True"}
   },
   "source_deploy": {
     "profile": "minimax-h3-t2va",

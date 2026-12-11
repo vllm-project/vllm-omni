@@ -83,6 +83,7 @@ def test_h100_job_keeps_the_official_t2va_request_and_sglang_topology():
 
 def test_npu_candidate_keeps_the_official_request_and_measured_sglang_serve():
     case = resolve_comparison_config(NPU_ADAPTER, repo_root=ROOT)[0]
+    assert case["server_params"]["env"]["PYTORCH_NPU_ALLOC_CONF"] == "expandable_segments:True"
     (params,) = case["benchmark_params"]
     source_case = next(
         item

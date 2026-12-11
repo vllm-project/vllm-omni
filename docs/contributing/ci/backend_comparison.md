@@ -364,11 +364,12 @@ data continues to come from existing nightly artifacts.
 
 The SGLang Diffusion image keeps that client in its own venv and installs
 `vllm[bench]` at the same version pin. Upstream `CustomDataset` reads custom
-JSONL, including MiniMax-H3 T2VA, through pandas from that extra. The
-diffusion image build runs `check_vllm_runtime.py --benchmark-client`, and
-that check imports pandas and `CustomDataset`, so a missing extra fails on
-the CPU image build before a GPU job starts. The SGLang server interpreter
-does not receive this vLLM install.
+JSONL, including MiniMax-H3 T2VA, through pandas from that extra. The CUDA
+and A3 diffusion image builds import pandas and `CustomDataset` in their
+client venvs. The A3 image uses the verified aarch64 CPU wheel with the
+same extra and includes FFmpeg for MiniMax-H3 media processing. Its
+MiniMax-H3 AdaLN collective uses the model's NPU device, and the A3 adapter
+enables expandable allocator segments for the server.
 
 Manual diagnostic selections retain explicit historical inputs for replay
 (SGLang-Omni `137eaa97b`, SGLang `0.5.22`, or the previously validated native
