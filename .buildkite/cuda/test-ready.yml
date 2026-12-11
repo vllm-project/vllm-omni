@@ -109,6 +109,20 @@ steps:
           - "timeout 30m pytest -sv tests/diffusion/models/cosmos3/test_cosmos3_strategy_ulysses.py -m 'core_model and cuda and H100 and cards_2' --run-level=core_model"
         mirror_hardwares: h100_2
 
+      - label: "Diffusion · Cosmos3 compiled Ring recipes · 2-GPU"
+        timeout_in_minutes: 45
+        source_file_dependencies: diffusion_sparse_models
+        commands:
+          - pytest -sv tests/diffusion/models/cosmos3/test_cosmos3_strategy_parallel_compile.py -m 'core_model and cuda and H100 and cards_2' --run-level=core_model
+        mirror_hardwares: h100_2
+
+      - label: "Diffusion · Cosmos3 Ring recipes with parallel guidance · 4-GPU"
+        timeout_in_minutes: 45
+        source_file_dependencies: diffusion_sparse_models
+        commands:
+          - pytest -sv tests/diffusion/models/cosmos3/test_cosmos3_strategy_parallel_compile.py -m 'core_model and cuda and H100 and cards_4' --run-level=core_model
+        mirror_hardwares: h100_4
+
       - label: "Diffusion · Offloader Test"
         timeout_in_minutes: 15
         automatic_shard: true
@@ -174,7 +188,7 @@ steps:
         timeout_in_minutes: 15
         automatic_shard: true
         commands:
-          - pytest -sv tests/diffusion/models/ --ignore=tests/diffusion/models/cosmos3/test_cosmos3_strategy_offload.py --ignore=tests/diffusion/models/cosmos3/test_cosmos3_attention_strategy.py --ignore=tests/diffusion/models/cosmos3/test_cosmos3_strategy_ulysses.py --ignore=tests/diffusion/models/cosmos3/test_cosmos3_sparse_ulysses.py --ignore=tests/diffusion/models/minimax_h3/test_minimax_h3_sparse_ulysses.py -m 'core_model and cuda' --run-level "core_model"
+          - pytest -sv tests/diffusion/models/ --ignore=tests/diffusion/models/cosmos3/test_cosmos3_strategy_offload.py --ignore=tests/diffusion/models/cosmos3/test_cosmos3_attention_strategy.py --ignore=tests/diffusion/models/cosmos3/test_cosmos3_strategy_ulysses.py --ignore=tests/diffusion/models/cosmos3/test_cosmos3_strategy_parallel_compile.py --ignore=tests/diffusion/models/cosmos3/test_cosmos3_sparse_ulysses.py --ignore=tests/diffusion/models/minimax_h3/test_minimax_h3_sparse_ulysses.py -m 'core_model and cuda' --run-level "core_model"
         mirror_hardwares: l4_1
 
       - label: "Diffusion · Hy-Nomas PixelUMM FP8"

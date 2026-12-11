@@ -1424,7 +1424,7 @@ class Cosmos3VFMTransformer(nn.Module):
     ``Attention`` layer (with Ulysses all-to-all) or plain SDPA accordingly.
     """
 
-    attention_strategy_support = StrategyModelSupport(prepares_inputs=True, ulysses=True)
+    attention_strategy_support = StrategyModelSupport(prepares_inputs=True, ulysses=True, ring=True)
     attention_execution = DEFAULT_ATTENTION_EXECUTION
 
     _cache_dit_adapter_config = CacheDiTAdapterConfig(

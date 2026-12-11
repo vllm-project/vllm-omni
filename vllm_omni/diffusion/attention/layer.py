@@ -662,6 +662,15 @@ class Attention(nn.Module):
                 logger.debug("Attention(role=%s) → platform default (%s)", role, self.backend_pref)
 
             if _attention_spec is not None:
+                if getattr(parallel_config, "ring_degree", 1) > 1 and not (
+                    skip_sequence_parallel or self._explicit_cross_contract
+                ):
+                    if (
+                        not isinstance(spec, AttentionSpec)
+                        or spec.backend.upper() not in {"TORCH_SDPA", "FLASH_ATTN"}
+                        or spec != AttentionSpec(backend=spec.backend)
+                    ):
+                        raise ValueError("Ring attention strategies require a plain TORCH_SDPA or FLASH_ATTN preset")
                 validate_strategy_attention(
                     spec,
                     attn_backend_cls,
