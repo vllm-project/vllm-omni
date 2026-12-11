@@ -1859,8 +1859,8 @@ def test_send_single_request_cleans_up_after_finished_payload(build_adapter, mon
 class _TerminalSend:
     """One terminal send on its own thread, as the save loop would run it."""
 
-    def __init__(self, adapter, task):
-        self.done = threading.Event()
+    def __init__(self, adapter, task, done=None):
+        self.done = done or threading.Event()
         self._errors: list[Exception] = []
         self._adapter = adapter
         self._task = task
@@ -1887,11 +1887,13 @@ class _TerminalSend:
         assert self._errors == []
 
 
-def _finished_payload(**kwargs):
+def _finished_payload(**_):
+    """A payload whose meta marks the request finished."""
     return OmniPayloadStruct(meta=MetaStruct(finished=torch.tensor(True, dtype=torch.bool)))
 
 
 def _finished_batch(transfer_manager, outputs, requests, finished_flags):
+    """One finished payload per request, for the batch send path."""
     return [_finished_payload() for _ in requests]
 
 
@@ -1915,20 +1917,21 @@ def test_terminal_send_during_restore_queues_does_not_mutate_parked_queue(build_
     finished = _req("finished", RequestStatus.FINISHED_STOPPED, external_req_id="ext-finished")
     task = _queue_terminal_send(adapter, finished)
 
-    class _SendAfterPurge(dict):
-        lookups = 0
+    queue = getattr(adapter, parked_attr)
+    sent_at: list[str] = []
 
+    class _SendDuringIteration(dict):
         def __contains__(self, key):
-            self.lookups += 1
-            first_lookup_after_purge = len(parked) + 1
-            if self.lookups == first_lookup_after_purge:
+            if not sent_at and len(queue) == len(parked):
+                sent_at.append(key)
                 _TerminalSend(adapter, task).start().join()
             return super().__contains__(key)
 
     waiting = Mock()
     running: list[object] = []
-    adapter.restore_queues(waiting, running, _SendAfterPurge({r.request_id: r for r in parked}))
+    adapter.restore_queues(waiting, running, _SendDuringIteration({r.request_id: r for r in parked}))
 
+    assert sent_at == [parked[0].request_id]
     connector.put.assert_called_once()
     assert [c.args[0] for c in waiting.add_request.call_args_list] + running == parked
 
@@ -1951,8 +1954,7 @@ def test_terminal_send_cannot_lose_a_parked_request(build_adapter):
     parked = _Parked()
     adapter.waiting_for_chunk_running_requests.append(parked)
     finished = _req("finished", RequestStatus.FINISHED_STOPPED, external_req_id="ext-finished")
-    send = _TerminalSend(adapter, _queue_terminal_send(adapter, finished))
-    send.done = sender_paused_or_done
+    send = _TerminalSend(adapter, _queue_terminal_send(adapter, finished), done=sender_paused_or_done)
     send.start()
     assert sender_paused_or_done.wait(timeout=5)
     running: list[object] = []
