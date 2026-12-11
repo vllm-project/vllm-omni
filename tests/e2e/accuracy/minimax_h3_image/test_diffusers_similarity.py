@@ -57,14 +57,9 @@ IMAGE_REQUEST_TIMEOUT_S = 180
 PROFILE_CASES = [
     pytest.param(
         "default-dlo",
-        [
-            "--num-gpus",
-            "1",
-            "--diffusion-offload-config",
-            '{"mode":"layer","components":["dit","text_encoder"]}',
-        ],
+        ["--num-gpus", "1"],
         id="default-dlo",
-        marks=hardware_marks(res={"cuda": "H100", "npu": "A3"}, num_cards=1),
+        marks=hardware_marks(res={"cuda": "H100", "rocm": "MI325", "npu": "A3"}, num_cards=1),
     ),
     pytest.param(
         "cuda-tp1-nightly",
@@ -155,7 +150,8 @@ def diffusers_reference(accuracy_artifact_root):
     )
     revision = Path(model).name  # The Hub returns a snapshots/<commit> directory.
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    ref_dir = (accuracy_artifact_root / "minimax_h3_image" / run_id).resolve()
+    artifact_dir = Path(os.environ.get("H3_IMAGE_ARTIFACT_DIR", accuracy_artifact_root / "minimax_h3_image"))
+    ref_dir = (artifact_dir / run_id).resolve()
     ref_dir.mkdir(parents=True)
     edit_input = ref_dir / "edit-input.png"
     if "edit" in cases:
@@ -237,6 +233,10 @@ def test_diffusers_similarity(diffusers_reference, profile, profile_args):
     output = (ref_dir / profile).resolve()
     output.mkdir(parents=True, exist_ok=True)
     args = [*profile_args, "--init-timeout", str(init_timeout)]
+    if profile == "default-dlo" and not current_omni_platform.is_rocm():
+        # MI300-class GPUs hold the whole model, and layerwise offload of both
+        # components exceeds the 150 GiB host memory of the one-GPU AMD CI pod.
+        args += ["--diffusion-offload-config", '{"mode":"layer","components":["dit","text_encoder"]}']
     if device_type == "npu":
         args.append("--enforce-eager")
     with OmniServer(model, args, startup_timeout=startup_timeout) as server:
