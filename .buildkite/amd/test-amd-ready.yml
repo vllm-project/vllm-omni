@@ -1025,7 +1025,7 @@ steps:
 
 # CUDA READY runs these in "Distributed Test · 1GPU/2GPU". HIP IPC carries the
 # native allocator path; expandable-segment IPC is nvidia_only (HIP rejects the
-# import).
+# import). The NPU module skips at import without torch_npu.
 - label: "ROCm · Weight Sharing IPC GPU Test · 2-GPU"
   agent_pool: mi300_2
   depends_on: amd-build
@@ -1041,6 +1041,7 @@ steps:
       bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
       2 22 20m rocm-weight-sharing-2gpu
       tests/distributed/weight_sharing/
+      --ignore=tests/distributed/weight_sharing/test_npu_ipc.py
       -m 'core_model and rocm and MI325 and not nvidia_only'
 
 - label: "ROCm · One-Card Worker GPU Test"
