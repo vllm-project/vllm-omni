@@ -9,7 +9,7 @@
 # Overlay CausVid student DiT via model_config.causvid_ckpt:
 #   tianweiy/CausVid autoregressive_checkpoint/model.pt
 #
-# Design: docs/design/feature/noisy_kv.md
+# Design: docs/design/feature/noisy_pp.md
 
 pipeline: causvid_wan
 async_chunk: false
@@ -22,7 +22,7 @@ stages:
     max_num_seqs: 1
     enforce_eager: true
     model_class_name: CausVidWanPipeline
-    engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine
+    diffusion_model_runner_cls: vllm_omni.experimental.ar_diffusion.runner.ARDiffusionModelRunner
     parallel_config:
       pipeline_parallel_size: 2
     default_sampling_params:

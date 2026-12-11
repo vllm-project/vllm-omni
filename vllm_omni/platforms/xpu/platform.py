@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import os
 from collections.abc import Callable, Sequence
 
 import torch
@@ -9,20 +8,13 @@ from vllm.config import VllmConfig
 from vllm.config.kernel import IrOpPriorityConfig
 from vllm.logger import init_logger
 from vllm.platforms.xpu import XPUPlatform
-from vllm.utils.torch_utils import supports_xpu_graph
 
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
 from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum
 from vllm_omni.platforms.xpu.patch import apply_patches
+from vllm_omni.platforms.xpu.utils import supports_xpu_graph
 
 logger = init_logger(__name__)
-
-
-# Use the native query; vLLM's XPU custom op reports free=0 in spawned workers.
-torch.accelerator.get_memory_info = lambda device=None: torch.xpu.mem_get_info(device)
-
-# The XPU sampler kernel is broken for omni on the current vLLM; use the native path.
-os.environ.setdefault("VLLM_XPU_USE_SAMPLER_KERNEL", "0")
 
 
 class XPUOmniPlatform(OmniPlatform, XPUPlatform):
@@ -121,6 +113,16 @@ class XPUOmniPlatform(OmniPlatform, XPUPlatform):
         with torch.xpu.graph(graph):
             capture()
         return graph
+
+    @classmethod
+    def is_graph_capturing(cls) -> bool:
+        return supports_xpu_graph() and torch.xpu.is_current_stream_capturing()
+
+    @classmethod
+    def get_graphed_forward_cls(cls) -> type:
+        from vllm_omni.diffusion.xpu_graph import XPUGraphedForward
+
+        return XPUGraphedForward
 
     @classmethod
     def record_device_event(cls) -> torch.Event | None:

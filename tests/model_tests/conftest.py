@@ -2,10 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
+import os
+import socket
+import tempfile
+from collections.abc import Iterator
+from pathlib import Path
 from shutil import rmtree
 
 import pytest
-from filelock import ReadWriteLock
+from filelock import FileLock, ReadWriteLock, Timeout
 
 from tests.model_tests.diffusion.model_settings import DIFFUSION_TEST_SETTINGS
 
@@ -64,3 +69,29 @@ def tiny_model_paths(request, run_level, tmp_path_factory):
         for path in built_paths:
             print(f"Removing tiny model: {path}")
             rmtree(path, ignore_errors=True)
+
+
+@pytest.fixture
+def diffusion_master_port(monkeypatch: pytest.MonkeyPatch) -> Iterator[int]:
+    """Lease a distributed port across model startup and teardown in parallel tests.
+
+    The advisory lock coordinates model tests before their subprocesses listen.
+    It does not reserve the port against unrelated applications.
+    """
+    owner = getattr(os, "getuid", lambda: 0)()
+    for _ in range(128):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+            lock = FileLock(Path(tempfile.gettempdir()) / f"vllm-omni-test-port-{owner}-{port}.lock")
+            try:
+                lock.acquire(timeout=0)
+            except Timeout:
+                continue
+        monkeypatch.setenv("MASTER_PORT", str(port))
+        try:
+            yield port
+        finally:
+            lock.release()
+        return
+    raise RuntimeError("Could not lease a diffusion test master port after 128 attempts")

@@ -9,12 +9,12 @@ No request dictionary holds a view into a mutable slot or CUDA graph buffer.
 
 import numpy as np
 import torch
+import vllm.v1.worker.gpu.buffer_utils as buffer_utils
 from vllm.config import CUDAGraphMode
 from vllm.forward_context import set_forward_context
 from vllm.logger import init_logger
 from vllm.utils.platform_utils import is_uva_available
 from vllm.utils.torch_utils import async_tensor_h2d
-from vllm.v1.worker.gpu import buffer_utils
 from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
 from vllm.v1.worker.gpu.sample.bad_words import BadWordsState
 from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
@@ -119,16 +119,16 @@ class MossLocalModelState(OmniModelState):
     def __init__(self, vllm_config, model, encoder_cache, device):
         super().__init__(vllm_config, model, encoder_cache, device)
         self._init_slot_buffers(self.scheduler_config.max_num_seqs, model.hidden_size, device, self.dtype)
-        self._batch_prefill = bool(getattr(model.config, "mrv2_batch_prefill", False))
-        self._direct_tokens = bool(getattr(model.config, "mrv2_direct_tokens", False))
-        self._local_eager_mtp = bool(getattr(model.config, "mrv2_eager_mtp", False))
+        self._batch_prefill = bool(getattr(model.config, "local_batch_prefill", False))
+        self._direct_tokens = bool(getattr(model.config, "local_direct_tokens", False))
+        self._local_eager_mtp = bool(getattr(model.config, "local_eager_mtp", False))
         logger.info(
-            "MOSS Local MRV2 batch prefill=%s, determined tokens=%s, eager MTP=%s",
+            "MOSS Local batch prefill=%s, determined tokens=%s, eager MTP=%s",
             self._batch_prefill,
             self._direct_tokens,
             self._local_eager_mtp,
         )
-        logger.info("MOSS Local MRV2 GPU slot state enabled: capacity=%d", self.scheduler_config.max_num_seqs)
+        logger.info("MOSS Local GPU slot state enabled: capacity=%d", self.scheduler_config.max_num_seqs)
         # Per-step slot/offset indices go through pinned device-mapped (UVA)
         # ring buffers read directly by fused copy kernels, instead of a pinned
         # allocation + H2D upload and several eager gathers per step.
@@ -138,7 +138,7 @@ class MossLocalModelState(OmniModelState):
             # Round-robin depth: CPU may run a few steps ahead of the GPU.
             depth = buffer_utils._DEFAULT_MAX_CONCURRENCY + 2
             self._uva = _UvaIndexPools(self.scheduler_config.max_num_seqs, depth)
-            logger.info("MOSS Local MRV2 UVA slot-state indices enabled (depth=%d)", depth)
+            logger.info("MOSS Local UVA slot-state indices enabled (depth=%d)", depth)
         self._partitioned_rows = bool(getattr(getattr(vllm_config, "model_config", None), "async_chunk", False))
         self._early_first_audio = None
         decoder = getattr(model, "first_frame_decoder", None)
@@ -406,7 +406,7 @@ class MossLocalModelState(OmniModelState):
             if prefill and computed is not None and prompt_len is not None and computed + count >= prompt_len:
                 completing_rows.append(row)
                 early = getattr(self, "_early_first_audio", None)
-                if early is not None:
+                if early is not None and not (buf.get("meta") or {}).get("ref_code_len", 0):
                     early.record_prefill(str(buf["req_id"]), buf.get("sampling_params"), prompt_len=prompt_len)
             if count == 1 and not prefill and isinstance(buf.get("audio_state"), dict):
                 active = not bool(buf["audio_state"].get("is_stopping"))

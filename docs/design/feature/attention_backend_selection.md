@@ -14,7 +14,8 @@ separate from vLLM's autoregressive attention selector.
 
 The selection path has four responsibilities:
 
-1. normalize user configuration into `AttentionConfig` and `AttentionSpec`;
+1. normalize user configuration into `AttentionConfig` and a complete-backend
+   `AttentionSpec` or selected-block `BlockSparseAttentionSpec`;
 2. resolve a spec for an attention role;
 3. ask the active platform to validate an explicit backend or choose a
    hardware default; and
@@ -29,8 +30,8 @@ The selection path has four responsibilities:
 3. `default`;
 4. platform default.
 
-An explicit resolution returns both the backend class and its
-`AttentionSpec`. A platform-default resolution returns the class and `None`.
+An explicit resolution returns both the backend class and its typed spec.
+A platform-default resolution returns the class and `None`.
 Layers must therefore treat the spec as optional and must not infer that a
 missing spec means SDPA.
 
@@ -45,7 +46,8 @@ qualified class paths. `register_diffusion_backend()` may replace a path at
 runtime without changing the public enum value.
 
 The active `OmniPlatform` owns compatibility policy through
-`get_diffusion_attn_backend_cls()`. It must:
+`resolve_diffusion_attn_backend()`. Dense requests delegate to each platform’s
+existing `get_diffusion_attn_backend_cls()` implementation. It must:
 
 - validate explicit selections and fail with an actionable error when the
   requested kernel cannot run;
@@ -53,16 +55,40 @@ The active `OmniPlatform` owns compatibility policy through
 - account for head size and other platform-visible constraints; and
 - return a qualified class path implementing `AttentionBackend`.
 
+Hub preflight and execution share the same version resolver. FlashAttention 2
+tries versions 1, 2, then 3 so Torch stable-ABI builds remain available when
+older per-Torch builds do not match. An explicit selection still fails when
+no compatible published build resolves.
+
+Explicit backend validation must avoid initializing unrelated runtimes. The
+cuDNN version probe belongs to automatic Blackwell fallback selection.
+
 The selector must not duplicate device capability or package-availability
 policy that belongs to the platform.
+
+For `method="block_sparse"`, the platform requires an explicit provider and
+checks the shared method's CUDA requirement before loading it. It resolves the
+registered backend and calls its adapter's `validate_selection()` with the
+unchanged implementation ID and head size (`-1` for capability queries).
+Dense availability and head-size checks do not establish sparse support and
+are not applied to this path. Missing adapters and provider errors propagate;
+there is no fallback. Platforms may override the method-aware entry point.
+Actual tensor compatibility is established during sparse request preparation,
+not by selection or capability queries.
+
+For model-facing capability queries, the selected-block method exposes
+`BlockSparseBackend` rather than the provider's dense capability surface. The
+execution adapter and any strict Ulysses wrapper establish the actual prepared
+execution path. Scheduling must preserve that distinction; see the
+[proposed composition with RFC #8382](fa4_subblock_poc.md#composition-with-scheduling-and-sparse-plugins).
 
 ## Typed backend options
 
 Backend-specific settings remain typed fields on `AttentionSpec` rather than
 unstructured keyword dictionaries:
 
-- `quant` is consumed by FlashInfer and TRTLLM with backend-specific value
-  validation;
+- `quant` is consumed by FlashInfer, TRTLLM and FLASH_ATTN with backend-specific
+  value validation;
 - `skip_softmax` is consumed by TRTLLM; and
 - `block_sparse` is consumed by block-sparse backends such as RainFusion; and
 - `fastvideo_vsa_topk` is consumed by FastVideo VSA; and
@@ -71,6 +97,13 @@ unstructured keyword dictionaries:
 A backend reads only the fields it owns and rejects incompatible values. New
 options should be added to a shared typed spec only when more than one backend
 shares their semantics; otherwise add a dedicated typed block.
+
+For FLASH_ATTN MindIE execution options, configuration validation resolves
+`quant.precision` or the global `diffusion_kv_cache_dtype` before checking option
+compatibility. FP8 modes require FP8, and MXFP4 options require MXFP4. Options
+without a matching selected precision are rejected for default, per-role and
+scheduled specs. Skip-step, skip-layer and model opt-outs do not change this
+configuration contract; they may still select native attention at execution.
 
 ## Model integration contract
 
@@ -113,6 +146,16 @@ provider consumes tile64 or tile128 directly; selecting it does not change
 the model's top-k policy. Startup checks and execution use the same provider
 resolution path.
 
+Qwen-Image-2.1 publishes a zero-based denoising index in
+`ForwardContext.denoise_step_idx` before running the transformer. Both CFG
+branches see the same index. In step execution, Qwen defers new first-step
+requests while a batch is decoding. The runner advances each scheduled request
+once per iteration, so requests admitted together share an index even if their
+total step counts differ. After prefix-length grouping, each transformer forward
+requires a common index. Mixed indices within a group raise a `ValueError`
+before step publication, including in native precision. On exit the pipeline restores the
+previous index directly, preserving the worker's paged-KV activation scope.
+
 The explicit Triton provider accepts H3 tile64/128 on SM80+ in BF16.
 For tile128 it expands the selected mask into 64-token compute blocks
 without recomputing top-k or splitting the softmax reduction. Ada tile128
@@ -121,6 +164,10 @@ missing-kernel errors remain startup failures, not runtime fallbacks.
 
 Use a new backend for a new provider/capability contract. `custom_attention`
 instead owns communication and requires `skip_sequence_parallel=True`.
+
+## MindIE-SD benchmarking
+
+The shared diffusion `Attention` layer dispatches eligible RainFusion self-attention to SD. H3 can relabel tokens before sharding; SD owns both A2A directions and the SP coordinator drains its state before teardown. Reference isolation declines delegation before allocation and rejects hoisting; incompatible reordered calls raise. See the [configuration contract](../../user_guide/diffusion/parallelism/mindiesd.md). Record hot synchronized DiT/E2E samples, inputs, topology, revisions and SDK path evidence; CPU tests do not qualify NPU numerics or performance.
 
 ## Adding or changing a backend
 
@@ -156,3 +203,16 @@ MiniMax-H3 supplies `MiniMaxH3VSAImpl` through `impl_overrides`.
 `models/minimax_h3/attention/fastvideo_h3.py` owns its prefix layout, video tiling, and
 learned compression gate. Pooling, block-map construction, and tile64 provider
 calls are shared through `attention/ops/block_sparse.py`.
+
+## CosyVoice3 Ascend graph region
+
+CosyVoice3 has an opt-in, model-owned NPU graph adapter around the complete
+Flow Euler solve. The adapter directly calls the FIA inference API for dense,
+noncausal FP16/BF16 DiT attention with a boolean key-padding mask. It converts
+keep-mask semantics to FIA's blocked-mask semantics and preserves masking of
+padded query outputs in the model. FIA also serves the adapter's eager warmup
+and graph-limit fallback paths. Selecting another backend does not replace FIA
+while the adapter is enabled. Disable the adapter to exercise the generic
+backend path. The ordinary selector and other models are unchanged.
+See the [CosyVoice3 serving guide](../../user_guide/examples/online_serving/text_to_speech.md#ascend-stage-1-graph-regions)
+for enablement, supported dtypes, capture limits, and failure behavior.

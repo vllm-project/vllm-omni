@@ -49,10 +49,12 @@ def _make_update_sched(scheduler_cls) -> MagicMock:
     """MagicMock scheduler driving the real ``update_from_output`` with an
     empty batch; only the fence state carries real values."""
     sched = MagicMock()
+    sched.grammar_compile_error_reqs = {}
     sched.requests = {}
     sched.perf_metrics = None
     sched.chunk_transfer_adapter = None
     sched.defer_block_free = True
+    sched.defer_async_loads = False
     sched.processed_step_seq = 0
     return sched
 
@@ -62,9 +64,15 @@ def _empty_frame(*, total_num_scheduled_tokens: int):
     scheduler_output.num_scheduled_tokens = {}
     scheduler_output.total_num_scheduled_tokens = total_num_scheduled_tokens
     model_runner_output = MagicMock(spec=ModelRunnerOutput)
+    # req_ids is a required field without a class-level default, so a spec'd
+    # mock rejects it; set it explicitly (the pin's scheduler reads it first).
+    model_runner_output.req_ids = []
     model_runner_output.sampled_token_ids = []
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.num_nans_in_logits = None
     model_runner_output.kv_connector_output = None
@@ -81,6 +89,31 @@ def test_update_from_output_advances_fence_and_drains(scheduler_cls) -> None:
 
     assert sched.processed_step_seq == 1
     sched._drain_deferred_frees.assert_called_once_with()
+
+
+@pytest.mark.parametrize("scheduler_cls", [OmniARScheduler, OmniGenerationScheduler])
+def test_completed_step_starts_fenced_async_kv_load(scheduler_cls) -> None:
+    """A queued HiSparse load must become runnable when its GPU fence completes."""
+    sched = _make_update_sched(scheduler_cls)
+    sched.defer_async_loads = True
+    pending_loads = {"remote-request": 1}
+    started_loads = []
+
+    def drain_loads():
+        for request_id, fence in list(pending_loads.items()):
+            if fence <= sched.processed_step_seq:
+                started_loads.append(request_id)
+                del pending_loads[request_id]
+
+    sched._drain_deferred_loads.side_effect = drain_loads
+    empty_step, model_output = _empty_frame(total_num_scheduled_tokens=0)
+    scheduler_cls.update_from_output(sched, empty_step, model_output)
+    assert not started_loads
+
+    completed_step, model_output = _empty_frame(total_num_scheduled_tokens=3)
+    scheduler_cls.update_from_output(sched, completed_step, model_output)
+    assert started_loads == ["remote-request"]
+    assert not pending_loads
 
 
 @pytest.mark.parametrize("scheduler_cls", [OmniARScheduler, OmniGenerationScheduler])
@@ -142,10 +175,9 @@ def _make_fast_path_sched(*, defer_block_free: bool) -> tuple[MagicMock, Request
     sched.chunk_transfer_adapter = None
     sched.scheduler_config = MagicMock(enable_chunked_prefill=True)
     sched.num_lookahead_tokens = 0
-    sched.log_stats = False
+    sched.collect_stats = False
     sched.kv_cache_config = MagicMock(kv_cache_groups=[])
     sched.use_v2_model_runner = False
-    sched.prev_step_scheduled_req_ids = set()
     sched.needs_kv_cache_zeroing = False
     sched.connector = None
     sched.ec_connector = None

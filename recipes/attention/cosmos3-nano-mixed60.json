@@ -1,0 +1,72 @@
+{
+  "layouts": {
+    "dense": {
+      "default": "dense"
+    },
+    "mixed60": {
+      "default": "sparse",
+      "overrides": [
+        {
+          "attention_role": "cosmos3.und",
+          "use": "dense"
+        },
+        {
+          "attention_role": "cosmos3.gen_multi_control",
+          "use": "dense"
+        },
+        {
+          "attention_role": "cosmos3.gen",
+          "layers": [
+            1,
+            2,
+            22,
+            31,
+            32,
+            33
+          ],
+          "use": "dense"
+        }
+      ]
+    }
+  },
+  "presets": {
+    "dense": {
+      "backend": "FLASH_ATTN"
+    },
+    "sparse": {
+      "config": {
+        "backend": {
+          "require": "FLASH_ATTN"
+        },
+        "block_size": [
+          256,
+          128
+        ],
+        "selection": {
+          "config": {
+            "target_sparsity": 0.6
+          },
+          "name": "block_topk"
+        }
+      },
+      "name": "block_sparse"
+    }
+  },
+  "schedule": {
+    "coordinate": "step_index",
+    "phases": [
+      {
+        "layout": "dense",
+        "until": 10
+      },
+      {
+        "layout": "mixed60",
+        "until": null
+      }
+    ]
+  },
+  "small_request": {
+    "below_tokens": 20000,
+    "layout": "dense"
+  }
+}

@@ -33,6 +33,37 @@ def test_weight_transfer_config_is_pipeline_wide_field():
     assert "weight_transfer_config" in PIPELINE_WIDE_ENGINE_FIELDS
 
 
+@pytest.mark.parametrize("execution_type_name", ["LLM_AR", "LLM_GENERATION"])
+def test_weight_transfer_config_is_owned_by_llm_stages(execution_type_name):
+    """LLM stage ownership validation must accept vLLM's weight-transfer config."""
+    from vllm_omni.config.omni_config import _validate_stage_engine_override_ownership
+    from vllm_omni.config.stage_config import StageExecutionType
+
+    _validate_stage_engine_override_ownership(
+        0,
+        getattr(StageExecutionType, execution_type_name),
+        {"weight_transfer_config": {"backend": "omni_lora_ipc"}},
+    )
+
+
+def test_weight_transfer_config_reaches_ar_stage_engine_args():
+    """The pipeline-wide setting must reach the LLM worker's VllmConfig."""
+    from transformers import Qwen3OmniMoeConfig
+
+    from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.config.pipeline_registry import resolve_pipeline_config
+    from vllm_omni.config.stage_config import DeployConfig
+    from vllm_omni.engine.stage_init_utils import _project_omni_stage_engine_args
+
+    transfer = {"backend": "omni_lora_ipc"}
+    pipeline = resolve_pipeline_config("qwen3_omni_moe", Qwen3OmniMoeConfig())
+    deploy = DeployConfig(weight_transfer_config=transfer)
+
+    stage = VllmOmniConfig.from_pipeline_config(pipeline, user_deploy_config=deploy).stage_by_id(0)
+    assert stage.weight_transfer_config == transfer
+    assert _project_omni_stage_engine_args(stage)["weight_transfer_config"] == transfer
+
+
 def test_weight_transfer_config_is_deploy_override_key():
     """It must survive build_stage_runtime_overrides' internal-key filter."""
     from vllm_omni.config.stage_config import deploy_runtime_override_keys
@@ -61,6 +92,9 @@ def test_stage_scoped_weight_transfer_config_targets_one_stage():
     assert build_stage_runtime_overrides(0, cli) == {}
 
 
+# --- Qwen3-Omni pipeline selection from an unwrapped thinker config ---
+
+
 # --- AR stage: inherited from upstream GPUWorker ---
 
 
@@ -86,11 +120,146 @@ def test_ar_worker_still_inherits_upstream_gpu_worker():
     from vllm_omni.worker.base import OmniGPUWorkerBase
 
     assert issubclass(OmniGPUWorkerBase, GPUWorker)
-    for method in _LIFECYCLE_METHODS:
+    for method in _LIFECYCLE_METHODS[:-1]:
         assert method not in vars(OmniGPUWorkerBase), (
             f"{method} is overridden on OmniGPUWorkerBase; the AR stage should "
             "reuse upstream's implementation so the two stay in sync."
         )
+
+
+def test_ar_merged_backend_rejects_runtime_lora_before_model_load():
+    from vllm.config.weight_transfer import WeightTransferConfig
+
+    from vllm_omni.worker.base import OmniGPUWorkerBase
+
+    worker = object.__new__(OmniGPUWorkerBase)
+    worker.vllm_config = SimpleNamespace(
+        weight_transfer_config=WeightTransferConfig(backend="omni_lora_ipc"),
+        lora_config=object(),
+    )
+    with pytest.raises(ValueError, match="requires enable_lora=False"):
+        worker.load_model()
+
+
+def test_ar_merged_finish_failure_uses_pinned_worker_cleanup(monkeypatch):
+    from vllm.v1.worker.gpu_worker import Worker as GPUWorker
+
+    from vllm_omni.lora.weight_transfer import MergedLoRAIPCWeightTransferEngine
+    from vllm_omni.worker.base import OmniGPUWorkerBase
+
+    engine = object.__new__(MergedLoRAIPCWeightTransferEngine)
+    engine.reset_weight_update_target = MagicMock()
+    worker = object.__new__(OmniGPUWorkerBase)
+    worker.weight_transfer_engine = engine
+    worker._weight_update_active = True
+    worker._end_weight_update = lambda **kwargs: pytest.fail("unpinned private vLLM cleanup called")
+
+    def fail_finish(self):
+        raise RuntimeError("rank vote failed")
+
+    monkeypatch.setattr(GPUWorker, "finish_weight_update", fail_finish)
+    with pytest.raises(RuntimeError, match="rank vote failed"):
+        worker.finish_weight_update()
+
+    assert worker._weight_update_active is False
+    engine.reset_weight_update_target.assert_called_once_with()
+
+
+# --- Merged-LoRA engine: packed adapter sessions ---
+
+
+def _bare_merged_adapter_engine(consumer):
+    """An adapter session with staged tensors, with __init__ and CUDA bypassed."""
+    import torch
+
+    from vllm_omni.lora.weight_transfer import MergedLoRAIPCWeightTransferEngine
+
+    engine = object.__new__(MergedLoRAIPCWeightTransferEngine)
+    engine.lora_manager = MagicMock()
+    engine.reset_weight_update_target = MagicMock()
+    engine.packed = True
+    engine.start_weight_update()
+    engine._kind = "adapter"
+    engine._peft_config = {"r": 1}
+    engine._staged.tensors["lora_A"] = torch.zeros(1)
+    engine._packed_consumer = consumer
+    return engine
+
+
+def _unfinished_packed_consumer():
+    """A real upstream consumer left mid-transfer (no chunk carried ``last``)."""
+    from vllm.distributed.weight_transfer.packed_tensor import PackedIpcConsumer
+
+    consumer = PackedIpcConsumer(0, "gpu-uuid")
+    consumer._unpacker = object()
+    return consumer
+
+
+def test_merged_adapter_finish_rejects_missing_last_chunk_before_commit(monkeypatch):
+    """A packed transfer cut short must fail the vote before prepare or commit."""
+    from vllm_omni.lora import weight_transfer
+
+    engine = _bare_merged_adapter_engine(_unfinished_packed_consumer())
+    engine.cpu_group = group = object()
+    votes = []
+
+    def record_vote(error, vote_group):
+        votes.append((error, vote_group))
+        if error is not None:
+            raise error
+
+    monkeypatch.setattr(weight_transfer, "check_merge_error", record_vote)
+
+    with pytest.raises(RuntimeError, match="before its last chunk"):
+        engine.finish_weight_update()
+
+    engine.lora_manager.prepare_merged_adapter.assert_not_called()
+    engine.lora_manager.commit_merged_adapter.assert_not_called()
+    assert len(votes) == 1
+    assert isinstance(votes[0][0], RuntimeError) and votes[0][1] is group
+    assert engine._packed_consumer is None
+    assert engine._staged.tensors == {}
+    engine.reset_weight_update_target.assert_called_once_with()
+
+
+def test_merged_adapter_finish_closes_complete_transfer_before_prepare(monkeypatch):
+    """Completion is validated first, and a committed session closes only once."""
+    from vllm_omni.lora import weight_transfer
+
+    order = MagicMock()
+    engine = _bare_merged_adapter_engine(order.consumer)
+    engine.lora_manager = order.manager
+    order.manager.prepare_merged_adapter.return_value = ("prepared",)
+    monkeypatch.setattr(weight_transfer, "TensorLoRARequest", MagicMock())
+
+    engine.finish_weight_update()
+
+    steps = [call[0] for call in order.mock_calls]
+    assert steps == ["consumer.close", "manager.prepare_merged_adapter", "manager.commit_merged_adapter"]
+    order.manager.commit_merged_adapter.assert_called_once_with("prepared", group=None)
+    assert engine._packed_consumer is None
+
+
+def test_merged_adapter_shutdown_and_abort_cleanup_are_idempotent():
+    """Tearing down an unfinished packed session never raises or double-closes."""
+    from vllm_omni.lora.weight_transfer import MergedLoRAIPCWeightTransferEngine
+
+    consumer = MagicMock()
+    consumer.close.side_effect = RuntimeError("packed IPC transfer ended before its last chunk")
+    engine = _bare_merged_adapter_engine(consumer)
+    engine.shutdown()
+    engine.shutdown()
+    consumer.close.assert_called_once_with()
+    assert engine._packed_consumer is None
+
+    engine = _bare_merged_adapter_engine(_unfinished_packed_consumer())
+    assert engine.abort_weight_update() is True
+    assert engine.abort_weight_update() is True
+    assert engine._packed_consumer is None and engine._staged.tensors == {}
+
+    never_started = object.__new__(MergedLoRAIPCWeightTransferEngine)
+    never_started.reset_weight_update_target = MagicMock()
+    assert never_started.abort_weight_update() is True
 
 
 # --- Diffusion stage: implemented on DiffusionWorker ---
@@ -183,16 +352,22 @@ def test_custom_pipeline_reload_rebinds_weight_transfer(monkeypatch, has_existin
     if has_existing_engine:
         worker._init_weight_transfer_engine()
         previous = worker.weight_transfer_engine
-        previous._packed_importer = MagicMock()
+        previous._packed_consumer = MagicMock()
     worker.load_model = lambda **kwargs: setattr(worker.model_runner, "pipeline", replacement)
     worker.init_lora_manager = MagicMock()
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
 
+    # The pin's shutdown (eff4de9be3) drops _packed_consumer, so capture the
+    # double before re_init_pipeline; re_init closes it before shutdown.
+    packed_consumer = previous._packed_consumer if has_existing_engine else None
     CustomPipelineWorkerExtension.re_init_pipeline(worker, {"pipeline_class": "test.Pipeline"})
     if has_existing_engine:
-        previous._packed_importer.close.assert_called_once()
+        packed_consumer.close.assert_called_once()
     for value in (1.0, 2.0):
-        worker.init_weight_transfer_engine({"packed": True})
+        # Unpacked: the target vLLM creates the packed consumer in
+        # start_weight_update, which needs the local GPU. This CPU test loads
+        # the weights directly and covers only the rebinding.
+        worker.init_weight_transfer_engine({"packed": False})
         worker.start_weight_update()
         assert worker.weight_transfer_engine.model is replacement
         worker.weight_transfer_engine.model.load_weights([("weight", torch.full((2,), value))])
@@ -345,6 +520,59 @@ def test_orchestrator_rejects_when_no_stage_configured():
     omni.collective_rpc.assert_not_awaited()
 
 
+def test_orchestrator_start_weight_update_with_id_routes_to_tagged_rpc():
+    """AsyncOmni routes untagged starts to start_weight_update and tagged starts to start_weight_update_with_id."""
+    import asyncio
+
+    enabled = SimpleNamespace(weight_transfer_config={"backend": "omni_lora_ipc"})
+    omni = _omni_with_stages([enabled])
+    omni.collective_rpc = AsyncMock(return_value=[True])
+
+    asyncio.run(omni.start_weight_update())
+    omni.collective_rpc.assert_awaited_once_with(
+        method="start_weight_update",
+        args=(),
+        stage_ids=[0],
+    )
+
+    omni.collective_rpc.reset_mock()
+    asyncio.run(omni.start_weight_update(update_id="tok-123"))
+    omni.collective_rpc.assert_awaited_once_with(
+        method="start_weight_update_with_id",
+        args=("tok-123",),
+        stage_ids=[0],
+    )
+
+
+def test_weight_transfer_api_start_weight_update_optional_update_id():
+    """Omni's /start_weight_update route accepts both empty bodies and {"update_id": ...}."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from vllm_omni.entrypoints.serve.weight_transfer_api import router
+
+    app = FastAPI()
+    app.include_router(router)
+    engine = SimpleNamespace(start_weight_update=AsyncMock())
+    app.state.engine_client = engine
+
+    client = TestClient(app)
+
+    resp_empty = client.post("/start_weight_update")
+    assert resp_empty.status_code == 200
+    engine.start_weight_update.assert_awaited_once_with()
+
+    engine.start_weight_update.reset_mock()
+    resp_tagged = client.post("/start_weight_update", json={"update_id": "tok-abc"})
+    assert resp_tagged.status_code == 200
+    engine.start_weight_update.assert_awaited_once_with(update_id="tok-abc")
+
+    engine.start_weight_update.reset_mock()
+    resp_bad = client.post("/start_weight_update", json={"update_id": "   "})
+    assert resp_bad.status_code == 400
+    engine.start_weight_update.assert_not_awaited()
+
+
 def _reload_config(**overrides):
     return SimpleNamespace(
         **{
@@ -455,7 +683,11 @@ def test_loader_prepares_default_and_custom_pipelines(monkeypatch, load_format):
             super().__init__()
             self.weight = torch.nn.Parameter(torch.zeros(2))
 
-    monkeypatch.setattr(diffusers_loader, "initialize_model", lambda config: Pipeline())
+    monkeypatch.setattr(
+        diffusers_loader,
+        "initialize_model",
+        lambda config, model_init_kwargs=None: Pipeline(**(model_init_kwargs or {})),
+    )
     monkeypatch.setattr(diffusers_loader, "_resolve_custom_pipeline_cls", lambda name: Pipeline)
     loader = object.__new__(diffusers_loader.DiffusersPipelineLoader)
     loader.od_config = _reload_config()

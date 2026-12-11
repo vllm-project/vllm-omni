@@ -55,9 +55,6 @@
 # — docs/design/module/input_output_modality_contracts.md
 /vllm_omni/engine/messages.py @Sy0307 @amy-why-3459 @Gaohan123 @alex-jw-brooks
 /vllm_omni/engine/serialization.py @Sy0307 @amy-why-3459 @Gaohan123 @alex-jw-brooks
-/vllm_omni/engine/mm_outputs.py @Sy0307 @amy-why-3459 @Gaohan123 @alex-jw-brooks
-/vllm_omni/engine/output_modality.py @Sy0307 @amy-why-3459 @Gaohan123 @alex-jw-brooks
-/vllm_omni/engine/output_processor.py @Sy0307 @amy-why-3459 @Gaohan123 @alex-jw-brooks
 
 # Input/output modality contracts — docs/design/module/input_output_modality_contracts.md
 /vllm_omni/inputs/ @Sy0307 @amy-why-3459 @Gaohan123 @alex-jw-brooks
@@ -94,6 +91,7 @@
 # primary_code_path_owners. Last-match-wins, so these must stay after /platforms/.
 /vllm_omni/platforms/npu/ @gcanlin @tjtanaa @xuechendi @FayeSpica
 /vllm_omni/platforms/rocm/ @gcanlin @tjtanaa @xuechendi @haic0
+/vllm_omni/platforms/musa/ @gcanlin @tjtanaa @xuechendi @yeahdongcn
 /vllm_omni/attention/ @gcanlin @tjtanaa @xuechendi @david6666666 @lishunyang12
 
 # Configuration & deploy — docs/design/module/vllm_omni_config.md
@@ -144,7 +142,7 @@
 
 # Diffusion model integration (pipelines, registration, checkpoint loading)
 # — docs/design/module/diffusion/diffusion_model_integration.md
-/vllm_omni/diffusion/models/ @fhfuih @Bounty-hunter @wtomin @timzsu
+/vllm_omni/diffusion/models/ @fhfuih @Bounty-hunter @wtomin @timzsu @wtz2333
 /vllm_omni/diffusion/model_loader/ @fhfuih @Bounty-hunter @wtomin @RuixiangMa
 /vllm_omni/diffusion/lora/ @fhfuih @Bounty-hunter @wtomin @RuixiangMa @timzsu
 
