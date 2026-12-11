@@ -380,11 +380,23 @@ def omni_server_context():
             active_context.close()
 
 
+@contextmanager
+def _start_sglang_server(server_config: dict[str, Any]):
+    judge_params = _judge_server_params_for_test(server_config["test_name"])
+    with SglangOmniServer(server_config) as server:
+        if judge_params is None:
+            yield server
+        else:
+            with _start_judge_server(judge_params) as judge:
+                server.judge_base_url = f"http://{judge.host}:{judge.port}"
+                yield server
+
+
 @pytest.fixture
 def omni_server(request, omni_server_context):
     if SERVER_TYPE in SGLANG_SERVER_TYPES:
         key = json.dumps(request.param, sort_keys=True)
-        return omni_server_context.acquire(key, lambda: SglangOmniServer(request.param))
+        return omni_server_context.acquire(key, lambda: _start_sglang_server(request.param))
     return omni_server_context.acquire(request.param, lambda: _start_omni_server(request.param))
 
 

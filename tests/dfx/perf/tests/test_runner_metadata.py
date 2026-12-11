@@ -1744,6 +1744,38 @@ def test_judge_uses_allocated_device(monkeypatch, device_env, devices, judge_ind
         runner._resolve_judge_visible_devices(str(len(devices.split(","))), device_env)
 
 
+@pytest.mark.parametrize("evaluate", [True, False])
+def test_sglang_server_manages_source_judge(monkeypatch, evaluate):
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    events = []
+    judge_params = {"model": "judge"} if evaluate else None
+    case = {"test_name": "comparison", "judge_server_params": judge_params}
+    monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", [case])
+
+    @contextmanager
+    def inference(config):
+        assert config["test_name"] == "comparison"
+        events.append("inference started")
+        yield ServerEndpoint(model="inference")
+        events.append("inference stopped")
+
+    @contextmanager
+    def judge(params):
+        assert params is judge_params
+        events.append("judge started")
+        yield ServerEndpoint(model="judge", host="127.0.0.1", port=8001)
+        events.append("judge stopped")
+
+    monkeypatch.setattr(runner, "SglangOmniServer", inference)
+    monkeypatch.setattr(runner, "_start_judge_server", judge)
+    with runner._start_sglang_server({"test_name": "comparison"}) as server:
+        assert getattr(server, "judge_base_url", None) == ("http://127.0.0.1:8001" if evaluate else None)
+
+    expected = ["judge started", "judge stopped"] if evaluate else []
+    assert events == ["inference started", *expected, "inference stopped"]
+
+
 def test_performance_server_defers_stderr_replay(monkeypatch):
     from tests.dfx.perf.scripts import run_benchmark as runner
 

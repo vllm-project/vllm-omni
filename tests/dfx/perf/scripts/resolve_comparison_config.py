@@ -843,15 +843,21 @@ def resolve_comparison_config(adapter_path: str | Path, *, repo_root: Path = ROO
         recorded["source"]["benchmark_name"] = params.get("name")
         recorded["request_additions"] = additions
         params["result_metadata"]["comparison_config"] = recorded
-    return [
-        {
-            "test_name": adapter["test_name"],
-            "server_type": adapter["server_type"],
-            "mark": marks,
-            "server_params": server,
-            "benchmark_params": prepared,
-        }
-    ]
+    resolved = {
+        "test_name": adapter["test_name"],
+        "server_type": adapter["server_type"],
+        "mark": marks,
+        "server_params": server,
+        "benchmark_params": prepared,
+    }
+    if "cuda" in hardware[0]["res"] and any(
+        params.get("duplex_eval_evaluate") or params.get("omniinteract_evaluate") for params in prepared
+    ):
+        judge_params = source.get("judge_server_params")
+        if not isinstance(judge_params, dict) or not judge_params:
+            raise ValueError("Selected evaluation requires top-level judge_server_params in the source")
+        resolved["judge_server_params"] = copy.deepcopy(judge_params)
+    return [resolved]
 
 
 def main() -> None:

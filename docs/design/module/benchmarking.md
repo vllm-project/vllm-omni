@@ -111,6 +111,12 @@ the source, adapter, deployment (including parent YAMLs) and effective configura
 baselines belonging to the source backend are not inherited. This explicit
 preparation does not expand ordinary test discovery or weekly job selection.
 
+CUDA comparison workloads that enable evaluation inherit the selected source
+case's judge configuration. The SGLang benchmark runner starts that judge
+alongside the inference server and uses its endpoint for scoring. Ascend
+comparisons use a CPU-only benchmark client and still need an Ascend judge
+runtime for scored workloads.
+
 CUDA generated candidates require explicit selection in a manual comparison
 refresh. The uploader resolves and validates the shared source before building
 an image and derives accelerator resources from that resolved case. The model
