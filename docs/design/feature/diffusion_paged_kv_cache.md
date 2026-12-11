@@ -186,7 +186,9 @@ Before real requests are admitted, the engine and Workers:
    a latency sample. On NPU, it may use SDPA only when MindIE-SD is
    unavailable; this is the sole intentional fallback and applies only to this
    startup profile.
-4. Build the native cache configuration and resolve block geometry.
+4. Build the native cache configuration and resolve block geometry and physical
+   layout. Each Worker adopts the control-plane layout before constructing its
+   native KV connector; connectors may read the layout during initialization.
 5. Allocate rank-local physical pages and create the Scheduler facade over the
    same geometry.
 
@@ -320,6 +322,9 @@ those modes are not a runtime support claim until the follow-up pipeline PR
 lands.
 
 The current paged KV format is unquantized BF16 with identity Q/K/V scales.
+Marked scheduler-paged attention layers reject explicit `quant.precision`
+at startup, including resolved per-role specs and schedule candidates, because
+`forward_paged` does not apply the dense attention quantization policy.
 Model weight quantization, CPU offload, layerwise offload, and distributed
 layerwise offload (DLO) have not been validated with this path. Leave those
 options disabled for a validated paged setup; use `dense_legacy` when they are

@@ -41,7 +41,11 @@ from vllm.pooling_params import PoolingParams
 from vllm_omni.config.stage_config import (
     _DEPLOY_DIR,
     _STAGE_DEPLOY_FIELDS,
+    _STAGE_OVERRIDE_PATTERN,
+    _STAGE_RUNNER_FIELDS,
+    NON_STAGE_OVERRIDE_FIELDS,
     PIPELINE_WIDE_ENGINE_FIELDS,
+    SERVE_CLI_SCOPE_KEY,
     DeployConfig,
     PipelineConfig,
     StageDeployConfig,
@@ -51,19 +55,21 @@ from vllm_omni.config.stage_config import (
     _apply_diffusion_parallel_runtime_overrides,
     _apply_platform_overrides,
     _get_recursively_merged_dict,
+    _normalize_replica_route_aliases,
     _resolve_scheduler,
     _scheduler_path,
     _select_processor_funcs,
     build_stage_runtime_overrides,
+    derive_dtps_config,
     load_deploy_config,
     merge_pipeline_deploy,
-    merge_sampling_constraints,
     normalize_pipeline_cli_overrides,
     reconcile_diffusion_attention_overrides,
     resolve_stage_async_chunk,
-    resolve_stage_model_runner,
+    resolve_stage_runner_args,
+    resolve_stage_sampling_defaults,
     update_deploy_config_async_chunk_enabled,
-    validate_native_mrv2_session,
+    validate_stage_runner_overrides,
 )
 from vllm_omni.config.weight_sharing import WeightSharingConfig
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
@@ -78,10 +84,23 @@ _EXECUTION_TYPE_TO_STAGE_WORKER: dict[StageExecutionType, tuple[StageType, str |
 
 _PIPELINE_DEPLOY_CLI_FIELDS = PIPELINE_WIDE_ENGINE_FIELDS
 
+# Keep model source pins and settings shared with the serving frontend global.
+_SERVE_SHARED_CLI_FIELDS = frozenset(
+    {
+        "allowed_local_media_path",
+        "allowed_media_domains",
+        "code_revision",
+        "revision",
+        "served_model_name",
+        "tokenizer_revision",
+    }
+)
+
 _NON_STAGE_ENGINE_CLI_FIELDS = frozenset(
     {
         "async_chunk",
         "disable_log_stats",
+        "disable_websocket_compression",
         "command",
         "headless",
         "model",
@@ -93,6 +112,17 @@ _NON_STAGE_ENGINE_CLI_FIELDS = frozenset(
         "stage_id",
         "subparser",
         "tokenizer",
+        "video_output_warmup",
+        "video_output_warmup_timeout",
+        SERVE_CLI_SCOPE_KEY,
+        # Subcommand selected by omni's `vllm bench` parser
+        "bench_type",
+        # `vllm bench startup --omni` flags
+        # Ref: https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/benchmarks/startup.py#L192
+        "num_iters_cold",
+        "num_iters_warm",
+        "num_iters_warmup",
+        "output_json",
     }
 )
 
@@ -114,6 +144,11 @@ _DIFFUSION_SHARED_ONLY_ENGINE_FIELDS = frozenset({"kv_cache_dtype", "seed"})
 # stages that own them (``--no-guardrails`` rides on ``model_config``). Stages
 # that do not own them skip them silently instead of rejecting the flag.
 _OWNER_ONLY_GLOBAL_STAGE_CLI_FIELDS = frozenset({"model_config"})
+_DIFFUSION_STAGE_CLI_ALIASES = {
+    "diffusion_attention_backend": "diffusion_attention_config",
+    "fastvideo_vsa_topk": "diffusion_attention_config",
+    "diffusion_quantization_config": "quantization_config",
+}
 
 
 class _QuantizationEngineOverrides(TypedDict, total=False):
@@ -185,11 +220,10 @@ class _ModelEngineOverrides(TypedDict, total=False):
     hf_overrides: Any
     limit_mm_per_prompt: dict[str, Any]
     interleave_mm_strings: bool
+    renderer_num_workers: int
     media_io_kwargs: dict[str, Any]
     final_output: bool
     active_stream_window: int
-    use_v2_model_runner: bool
-    supports_native_mrv2_data_plane: bool
     enable_sleep_mode: bool
     subtalker_sampling_params: dict[str, Any]
     silence_ban_frames: int
@@ -217,6 +251,7 @@ class _ModelEngineOverrides(TypedDict, total=False):
     generation_config: str
     override_generation_config: dict[str, Any]
     enable_prompt_embeds: bool
+    dit_load_aware_config: dict[str, Any] | None
 
 
 class _PoolingEngineOverrides(TypedDict, total=False):
@@ -278,15 +313,18 @@ class _ParallelConfigEngineOverrides(TypedDict, total=False):
     ring_degree: int
     allgather_degree: int
     ulysses_mode: str
-    ulysses_a2a_permute: bool
+    ulysses_overlap_chunks: int
+    ulysses_a2a_backend: str
     cfg_parallel_size: int
     vae_patch_parallel_size: int
     vae_parallel_mode: str
     text_encoder_tp_size: int
     use_hsdp: bool
+    hsdp_data_parallel: bool
     mask_sp_padding: bool
     hsdp_shard_size: int
     hsdp_replicate_size: int
+    hsdp_shard_layers: int
     enable_expert_parallel: bool
 
 
@@ -371,6 +409,19 @@ def _resolve_scheduler_path(execution_type: StageExecutionType, async_scheduling
     return _scheduler_path(_resolve_scheduler(execution_type, async_scheduling))
 
 
+def _global_stage_engine_fields(
+    execution_type: StageExecutionType,
+    *,
+    stage_scoped_lora: bool,
+) -> frozenset[str]:
+    owned_fields = _STAGE_ENGINE_FIELDS_BY_EXECUTION_TYPE[execution_type]
+    if execution_type == StageExecutionType.DIFFUSION:
+        return owned_fields - _DIFFUSION_SHARED_ONLY_ENGINE_FIELDS
+    if stage_scoped_lora:
+        owned_fields = owned_fields - _LLM_LORA_ENGINE_FIELDS
+    return owned_fields - {"step_execution"}
+
+
 def _stage_cli_overrides(
     stage_id: int,
     cli_overrides: Mapping[str, Any],
@@ -378,6 +429,11 @@ def _stage_cli_overrides(
     execution_type: StageExecutionType | None = None,
     stage_scoped_lora: bool = False,
 ) -> dict[str, Any]:
+    scoped_inputs = {
+        match[2]: value
+        for name, value in cli_overrides.items()
+        if (match := _STAGE_OVERRIDE_PATTERN.fullmatch(name)) is not None and int(match[1]) == stage_id
+    }
     if execution_type == StageExecutionType.DIFFUSION:
         stage_override_pattern = re.compile(r"^stage_\d+_")
         stage_scoped = {
@@ -391,23 +447,20 @@ def _stage_cli_overrides(
             ),
             **stage_scoped,
         }
-    elif stage_scoped_lora and execution_type is not None:
-        # Filter global LoRA inputs before merging stage-scoped values so a
-        # diffusion cache size cannot overwrite an LLM stage's explicit value.
-        cli_overrides = {name: value for name, value in cli_overrides.items() if name not in _LLM_LORA_ENGINE_FIELDS}
-    runtime_overrides = build_stage_runtime_overrides(stage_id, dict(cli_overrides))
+    runtime_overrides = build_stage_runtime_overrides(
+        stage_id,
+        dict(cli_overrides),
+        warn_dropped=execution_type is not StageExecutionType.DIFFUSION,
+    )
     global_stage_fields = _global_stage_cli_fields() | _OWNER_ONLY_GLOBAL_STAGE_CLI_FIELDS
-    owned_fields = None if execution_type is None else _STAGE_ENGINE_FIELDS_BY_EXECUTION_TYPE[execution_type]
+    owned_fields = (
+        None
+        if execution_type is None
+        else _global_stage_engine_fields(execution_type, stage_scoped_lora=stage_scoped_lora)
+    )
     result: dict[str, Any] = {}
     for key, value in runtime_overrides.items():
-        stage_key = f"stage_{stage_id}_{key}"
-        stage_specific = stage_key in cli_overrides
-        if (
-            execution_type == StageExecutionType.DIFFUSION
-            and key in _DIFFUSION_SHARED_ONLY_ENGINE_FIELDS
-            and not stage_specific
-        ):
-            continue
+        stage_specific = scoped_inputs.get(key) is not None
         if stage_specific or (key in global_stage_fields and (owned_fields is None or key in owned_fields)):
             result[key] = _copy_value(value)
 
@@ -416,19 +469,104 @@ def _stage_cli_overrides(
     if execution_type is not None and execution_type is not StageExecutionType.DIFFUSION:
         result.pop("step_execution", None)
     if execution_type == StageExecutionType.DIFFUSION:
-        prefix = f"stage_{stage_id}_"
-        for key, value in cli_overrides.items():
-            if key.startswith(prefix):
-                field_name = key.removeprefix(prefix)
-                if field_name in {"model", "model_arch", "stage_id"}:
-                    raise ValueError(f"Diffusion stage {stage_id} cannot override identity field {field_name!r}.")
-                if field_name in _DIFFUSION_SHARED_ONLY_ENGINE_FIELDS:
-                    raise ValueError(
-                        f"Diffusion stage {stage_id} cannot override shared engine field {field_name!r}; "
-                        "it has no diffusion stage-config consumer."
-                    )
-                result.setdefault(field_name, _copy_value(value))
+        for field_name, value in scoped_inputs.items():
+            if field_name in {"model", "model_arch", "stage_id"}:
+                raise ValueError(f"Diffusion stage {stage_id} cannot override identity field {field_name!r}.")
+            if field_name in _DIFFUSION_SHARED_ONLY_ENGINE_FIELDS:
+                raise ValueError(
+                    f"Diffusion stage {stage_id} cannot override shared engine field {field_name!r}; "
+                    "it has no diffusion stage-config consumer."
+                )
+            if field_name in NON_STAGE_OVERRIDE_FIELDS or field_name == "default_sampling_params":
+                logger.warning(
+                    "Ignoring --stage-overrides[%s].%s: this field is not a per-stage override.",
+                    stage_id,
+                    field_name,
+                )
+                continue
+            result.setdefault(field_name, _copy_value(value))
     return result
+
+
+def _scope_serve_stage_flags(pipeline: PipelineConfig, cli_overrides: dict[str, Any]) -> None:
+    """Prevent a flat serve flag from silently overriding multiple stage configs."""
+    if len(pipeline.stages) <= 1:
+        return
+
+    cli_fields = _global_stage_cli_fields() | _OWNER_ONLY_GLOBAL_STAGE_CLI_FIELDS | _DIFFUSION_STAGE_CLI_ALIASES.keys()
+    stage_fields = cli_fields - _SERVE_SHARED_CLI_FIELDS - set(_PIPELINE_DEPLOY_CLI_FIELDS)
+    explicit_flags = {
+        name: value for name, value in cli_overrides.items() if name in stage_fields and value is not None
+    }
+    if not explicit_flags:
+        return
+
+    scoped_overrides = {name: value for name, value in cli_overrides.items() if _STAGE_OVERRIDE_PATTERN.fullmatch(name)}
+    scoped_by_stage: dict[int, set[str]] = {}
+    owners_by_stage: dict[int, frozenset[str]] = {}
+    diffusion_stage_ids = {
+        stage.stage_id for stage in pipeline.stages if stage.execution_type == StageExecutionType.DIFFUSION
+    }
+    for stage in pipeline.stages:
+        stage_overrides = build_stage_runtime_overrides(stage.stage_id, scoped_overrides, warn_dropped=False)
+        scoped_fields = set(stage_overrides)
+        nested_parallel = _mapping_or_empty(stage_overrides.get("parallel_config"))
+        if nested_parallel:
+            if stage.execution_type == StageExecutionType.DIFFUSION:
+                # Flat diffusion flags move into parallel_config before the
+                # scoped mapping is merged. Even a nested null replaces one.
+                scoped_fields.update(nested_parallel.keys() & _DIFFUSION_PARALLEL_CONFIG_ENGINE_FIELDS)
+            else:
+                field_map = _PARALLEL_CONFIG_ENGINE_FIELD_MAP
+                effective_parallel = _normalize_config_mapping(nested_parallel, field_map)
+                scoped_fields.update(field_map[field] for field in effective_parallel if field in field_map)
+        scoped_by_stage[stage.stage_id] = scoped_fields
+        owners_by_stage[stage.stage_id] = _global_stage_engine_fields(stage.execution_type, stage_scoped_lora=True)
+
+    selected_id = cli_overrides.get("stage_id")
+    selected = next((stage for stage in pipeline.stages if stage.stage_id == selected_id), None)
+    ambiguous = []
+    for name, value in explicit_flags.items():
+        recipients = []
+        owners = []
+        for stage in pipeline.stages:
+            aliases = _DIFFUSION_STAGE_CLI_ALIASES if stage.execution_type == StageExecutionType.DIFFUSION else {}
+            field = aliases.get(name, name)
+            if field not in owners_by_stage[stage.stage_id]:
+                continue
+            owners.append(stage.stage_id)
+            # Diffusion globals are normalized before they are merged with raw
+            # stage-scoped inputs. Only the same resulting key masks a global.
+            if field not in scoped_by_stage[stage.stage_id]:
+                recipients.append(stage.stage_id)
+
+        # Leave flags consumed outside the stage engines to their own validation.
+        if not owners:
+            continue
+        flag = "--" + name.replace("_", "-")
+        if selected is not None:
+            if selected.stage_id not in owners:
+                raise ValueError(
+                    f"{flag} is not used by stage {selected.stage_id} of pipeline {pipeline.model_type!r}; "
+                    "use --stage-overrides or set it in the owning stage's deploy YAML entry."
+                )
+            del cli_overrides[name]
+            if selected.stage_id in recipients and name not in scoped_by_stage[selected.stage_id]:
+                cli_overrides[f"stage_{selected.stage_id}_{name}"] = value
+        elif len(recipients) > 1:
+            ambiguous.append(f"{flag} (stages {recipients})")
+        elif diffusion_stage_ids and diffusion_stage_ids.isdisjoint(owners):
+            # Route LLM-only flags before diffusion ingress validates global inputs.
+            del cli_overrides[name]
+            if recipients:
+                cli_overrides[f"stage_{recipients[0]}_{name}"] = value
+
+    if ambiguous:
+        flags = ", ".join(ambiguous)
+        raise ValueError(
+            f"Pipeline {pipeline.model_type!r} has stage-specific flags targeting multiple stages: {flags}. "
+            "Use --stage-overrides or set the values in the corresponding deploy YAML stages."
+        )
 
 
 def _validate_global_stage_cli_ownership(
@@ -528,15 +666,17 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     limit_mm_per_prompt: dict[str, Any] | None = None
     # MiniCPM interleaved AV packing and media decode knobs (Daily-Omni).
     interleave_mm_strings: bool | None = None
+    renderer_num_workers: int | None = None
     media_io_kwargs: dict[str, Any] | None = None
     final_output: bool = False
+    has_downstream_stages: bool = True
     supports_running_prefix_cache_reset: bool = True
     supports_pending_generation: bool = False
     recompute_preemption: Literal["allow", "fail"] = "allow"
     active_stream_window: int = Field(default=0, ge=0)
     session_mode: str = "turn"
     duplex_max_sessions: int = Field(default=1, ge=1)
-    use_v2_model_runner: bool = False
+    use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
     enable_sleep_mode: bool = False
     default_sampling_params: dict[str, Any] | None = None
@@ -560,6 +700,7 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     tokenizer_subdir: str | None = None
     requires_full_payload_input: bool = False
     scheduling_metadata_adapter: str | None = None
+    scheduler_window_policy: str | None = None
     # Upstream ModelConfig inputs that users pass as global CLI flags.
     served_model_name: str | list[str] | None = None
     allowed_local_media_path: str | None = None
@@ -573,6 +714,7 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     generation_config: str | None = None
     override_generation_config: dict[str, Any] | None = None
     enable_prompt_embeds: bool | None = None
+    dit_load_aware_config: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         kernels = KernelConfig(moe_backend=self.moe_backend, linear_backend=self.linear_backend)
@@ -779,15 +921,18 @@ class OmniStageDiffusionParallelConfig(OmniStageParallelConfig):
     ring_degree: int = Field(default=1, ge=1)
     allgather_degree: int = Field(default=1, ge=1)
     ulysses_mode: str = "strict"
-    ulysses_a2a_permute: bool = False
+    ulysses_overlap_chunks: int = Field(default=0, ge=0)
+    ulysses_a2a_backend: str = "auto"
     cfg_parallel_size: int = Field(default=1, ge=1)
     vae_patch_parallel_size: int = Field(default=1, ge=1)
     text_encoder_tp_size: int = Field(default=1, ge=1)
     vae_parallel_mode: str = "tile"
     use_hsdp: bool = False
+    hsdp_data_parallel: bool = False
     mask_sp_padding: bool = False
     hsdp_shard_size: int = -1
     hsdp_replicate_size: int = Field(default=1, ge=1)
+    hsdp_shard_layers: int = Field(default=-1, ge=-1)
 
     def __post_init__(self) -> None:
         self.data_parallel_index = self.data_parallel_rank
@@ -800,19 +945,26 @@ class OmniStageDiffusionParallelConfig(OmniStageParallelConfig):
             )
         if self.ulysses_mode not in {"strict", "advanced_uaa"}:
             raise ValueError("ulysses_mode must be 'strict' or 'advanced_uaa'")
+        from vllm_omni.diffusion.data import ULYSSES_A2A_BACKENDS
+
+        if self.ulysses_a2a_backend not in ULYSSES_A2A_BACKENDS:
+            raise ValueError(f"ulysses_a2a_backend must be one of {ULYSSES_A2A_BACKENDS}")
         if self.vae_parallel_mode not in {"tile", "batch", "spatial_shard_height", "spatial_shard_width"}:
             raise ValueError(
                 "vae_parallel_mode must be one of {'tile', 'batch', 'spatial_shard_height', 'spatial_shard_width'}, "
                 f"but got {self.vae_parallel_mode!r}."
             )
-        if self.vae_parallel_mode == "batch" and (
-            self.data_parallel_size != 1 or self.pipeline_parallel_size != 1 or self.cfg_parallel_size != 1
-        ):
-            raise ValueError("VAE batch parallel decode requires DP, PP, and CFG parallel sizes to be 1")
-
+        if self.hsdp_shard_layers == 0 or self.hsdp_shard_layers < -1:
+            raise ValueError(
+                "hsdp_shard_layers must be -1 (shard every block) or a positive layer count, "
+                f"got {self.hsdp_shard_layers}"
+            )
+        if self.hsdp_shard_layers > 0 and not self.use_hsdp:
+            raise ValueError("hsdp_shard_layers requires use_hsdp")
+        world_size_dp_factor = 1 if self.use_hsdp and self.hsdp_data_parallel else self.data_parallel_size
         other_parallel_world_size = (
             self.pipeline_parallel_size
-            * self.data_parallel_size
+            * world_size_dp_factor
             * self.tensor_parallel_size
             * self.sequence_parallel_size
             * self.cfg_parallel_size
@@ -821,7 +973,7 @@ class OmniStageDiffusionParallelConfig(OmniStageParallelConfig):
             incompatible = []
             if self.tensor_parallel_size > 1:
                 incompatible.append("TP")
-            if self.data_parallel_size > 1:
+            if self.data_parallel_size > 1 and not self.hsdp_data_parallel:
                 incompatible.append("DP")
             if self.pipeline_parallel_size > 1:
                 incompatible.append("PP")
@@ -829,6 +981,24 @@ class OmniStageDiffusionParallelConfig(OmniStageParallelConfig):
                 incompatible.append("EP")
             if incompatible:
                 raise ValueError("HSDP (FSDP2) is not compatible with " + ", ".join(incompatible))
+            if self.hsdp_data_parallel and (
+                self.tensor_parallel_size
+                * self.sequence_parallel_size
+                * self.pipeline_parallel_size
+                * self.cfg_parallel_size
+                != 1
+            ):
+                raise ValueError(
+                    "hsdp_data_parallel requires tensor, sequence, pipeline, and CFG parallel sizes to all be 1"
+                )
+            if self.hsdp_data_parallel and self.text_encoder_tp_size > 1:
+                # Encoder TP collectives require every encoder rank to process
+                # the same input, while HSDP request ranks own different prompts.
+                raise ValueError("hsdp_data_parallel requires text_encoder_tp_size to be 1")
+            if self.hsdp_data_parallel and self.vae_patch_parallel_size > 1:
+                # Patch-parallel VAE decode splits and stitches tiles across WORLD,
+                # which would mix latents from the different requests on each rank.
+                raise ValueError("hsdp_data_parallel requires vae_patch_parallel_size to be 1")
             if self.hsdp_shard_size == -1:
                 if other_parallel_world_size == 1:
                     raise ValueError("Cannot auto-calculate hsdp_shard_size when other parallelism is all 1")
@@ -853,8 +1023,22 @@ class OmniStageDiffusionParallelConfig(OmniStageParallelConfig):
                             f"({other_parallel_world_size})"
                         )
                     self.world_size = other_parallel_world_size
+            if self.hsdp_data_parallel:
+                if self.data_parallel_size not in (1, self.world_size):
+                    raise ValueError(
+                        f"hsdp_data_parallel data_parallel_size must be 1 or HSDP world size "
+                        f"({self.world_size}), but got {self.data_parallel_size}"
+                    )
+                self.data_parallel_size: int = self.world_size
         else:
+            if self.hsdp_data_parallel:
+                raise ValueError("hsdp_data_parallel requires use_hsdp=True")
             self.world_size = other_parallel_world_size
+
+        if self.vae_parallel_mode == "batch" and (
+            self.data_parallel_size != 1 or self.pipeline_parallel_size != 1 or self.cfg_parallel_size != 1
+        ):
+            raise ValueError("VAE batch parallel decode requires DP, PP, and CFG parallel sizes to be 1")
 
 
 @config(config=ConfigDict(arbitrary_types_allowed=True, extra="forbid"))
@@ -872,7 +1056,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     model_class_name: str | None = None
     engine_backend: str | type = "default"
     diffusion_model_runner_cls: str | type | None = None
-    request_batch_max_wait_ms: float = 0.0
+    request_batch_max_wait_ms: float | None = None
     streaming_output: bool = False
     model_arch: str | None = None
     task_type: str | None = None
@@ -895,6 +1079,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     cache_config: Any = field(default_factory=dict)
     video_output_transport: object = field(default_factory=dict)
     enable_cache_dit_summary: bool = False
+    enable_execution_summary: bool = False
     diffusion_kv_mode: DiffusionKVCacheMode = DiffusionKVCacheMode.DENSE_LEGACY
     enable_prefix_caching: bool = False
     diffusion_kv_max_rows_per_request: int | None = Field(default=None, ge=1, strict=True)
@@ -916,11 +1101,13 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     output_type: str = "pil"
     diffusion_offload_config: dict[str, Any] | None = None
     kv_offload_config: dict[str, Any] | None = None
+    kv_isolate: bool = False
     # Compatibility aliases for existing callers and model-specific stage
     # lifecycles that are broader than the compact dit/text_encoder selector.
     enable_cpu_offload: bool = False
     enable_layerwise_offload: bool = False
     enable_distributed_layerwise_offload: bool = False
+    enable_submodule_offload: bool = False
     dlo_use_allgather: bool = True
     dlo_chunk_size_mb: int = Field(default=64, gt=0, strict=True)
     dlo_resident_layers: int = Field(default=0, ge=0)
@@ -934,6 +1121,9 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     # model (Qwen-Image-2.1) together with enforce_eager, which lives in the
     # shared engine config.
     enable_cuda_graph_decode: bool = True
+    # Mirrors OmniDiffusionConfig.cuda_graph_persistent_decode; None defers to
+    # the transformer constructor / checkpoint default (opt-in retention off).
+    cuda_graph_persistent_decode: bool | None = None
     diffusion_use_graph: bool = False
     diffusion_graph_release_after_denoise: bool = False
     fa_deterministic: bool = False
@@ -941,8 +1131,10 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     enable_cfg_batching: bool = False
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
+    vae_stack_tiles: bool = True
     vae_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
     vae_encode_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
+    vae_spatial_temporal_chunk_size: int | None = Field(default=None, ge=1, strict=True)
     mask_strategy_file_path: str | None = None
     skip_time_steps: int = 15
     VSA_sparsity: float = 0.0
@@ -1033,12 +1225,19 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
         # Validate before stage construction while retaining the raw mapping
         # needed by dataclass/config serialization across process boundaries.
         parse_diffusion_offload_config(normalized.get("diffusion_offload_config"))
-        from vllm_omni.diffusion.kv_offload_config import parse_reference_kv_config
+        from vllm_omni.diffusion.kv_offload_config import parse_reference_kv_config, validate_kv_isolate
 
-        parse_reference_kv_config(normalized.get("kv_offload_config"))
+        validate_kv_isolate(normalized.get("kv_isolate"))
+        if normalized.get("kv_isolate", False):
+            normalized["kv_offload_config"] = None
+        else:
+            parse_reference_kv_config(normalized.get("kv_offload_config"))
         return cls(**{name: value for name, value in normalized.items() if value is not None})
 
     def __post_init__(self) -> None:
+        from vllm_omni.diffusion.kv_offload_config import validate_kv_isolate
+
+        validate_kv_isolate(self.kv_isolate)
         # Keep diffusion imports lazy so importing vllm_omni.config does not
         # pull in the full diffusion stack unless a diffusion stage is built.
         from vllm_omni.diffusion.data import (
@@ -1155,7 +1354,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
         )
         self.dlo_host_registration_limit_gib = validate_dlo_host_registration_options(
             limit_gib=self.dlo_host_registration_limit_gib,
-            enable_dlo=self.enable_distributed_layerwise_offload,
+            enable_dlo=(self.enable_distributed_layerwise_offload or self.enable_submodule_offload),
             use_allgather=self.dlo_use_allgather,
             hwr_mode=self.host_weight_runtime_mode,
         )
@@ -1481,6 +1680,7 @@ _DIFFUSION_STAGE_METADATA_FIELDS = frozenset(
         "async_chunk",
         "custom_process_next_stage_input_func",
         "engine_output_type",
+        "has_downstream_stages",
         "has_sampling_extra_args",
         "hf_config_name",
         "model_arch",
@@ -1499,12 +1699,15 @@ _DIFFUSION_ENGINE_ADAPTER_METADATA_FIELDS = frozenset(
     {
         # Serialized shared model settings are consumed outside the terminal
         # diffusion config; accepting them here does not widen raw ingress.
+        *_STAGE_RUNNER_FIELDS,
         "duplex_max_sessions",
+        "has_downstream_stages",
         "has_sampling_extra_args",
         "inline_diffusion",
         "requires_full_payload_input",
         "sampling_extra_args_keys",
         "scheduling_metadata_adapter",
+        "scheduler_window_policy",
         "session_mode",
     }
 )
@@ -1518,6 +1721,48 @@ def _frontend_cli_fields() -> frozenset[str]:
     return frozenset(config_field.name for config_field in fields(FrontendArgs))
 
 
+def diffusion_ingress_stage_consumed_fields() -> frozenset[str]:
+    """Raw-ingress field names the diffusion stage config consumes itself.
+
+    Shared by the ingress validator (its return filter) and
+    :func:`diffusion_ingress_allowed_fields`, so the two cannot drift.
+    """
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    return (
+        frozenset(config_field.name for config_field in fields(OmniDiffusionConfig))
+        | _DIFFUSION_OWNED_STAGE_ENGINE_FIELDS
+        | frozenset(_STAGE_DEPLOY_ENGINE_FIELDS)
+        | frozenset(_PIPELINE_DEPLOY_CLI_FIELDS)
+        | _DIFFUSION_STAGE_METADATA_FIELDS
+        | _DIFFUSION_DEFAULT_FACTORY_FIELDS
+    ) - _DIFFUSION_SHARED_ONLY_ENGINE_FIELDS
+
+
+def diffusion_ingress_allowed_fields() -> frozenset[str]:
+    """Field names the diffusion ingress validator accepts from raw engine kwargs.
+
+    The stage-consumed fields plus the ones consumed elsewhere (shared engine,
+    serving frontend and orchestrator). Single source of truth for the
+    raw-ingress contract: ``normalize_and_validate_diffusion_engine_ingress_kwargs``
+    validates against it, and external embedders (RL frameworks strip their
+    LLM-only engine args against this set before submitting diffusion
+    requests, instead of mirroring the private per-owner sets).
+    """
+    from vllm_omni.engine.arg_utils import orchestrator_field_names
+
+    externally_consumed_fields = (
+        _DIFFUSION_SHARED_ONLY_ENGINE_FIELDS
+        | _NON_STAGE_ENGINE_CLI_FIELDS
+        | _frontend_cli_fields()
+        | orchestrator_field_names()
+        # Coordination fields also live on the typed orchestrator config, not
+        # all of them are present on the CLI-only OrchestratorArgs dataclass.
+        | frozenset(config_field.name for config_field in fields(cast(Any, VllmOmniOrchestratorConfig)))
+    )
+    return diffusion_ingress_stage_consumed_fields() | externally_consumed_fields
+
+
 def normalize_and_validate_diffusion_engine_ingress_kwargs(
     kwargs: Mapping[str, Any],
     *,
@@ -1525,11 +1770,9 @@ def normalize_and_validate_diffusion_engine_ingress_kwargs(
 ) -> dict[str, Any]:
     """Normalize and validate raw diffusion input without inserting defaults."""
     from vllm_omni.diffusion.data import (
-        OmniDiffusionConfig,
         normalize_omni_diffusion_kwargs,
         validate_omni_diffusion_kwargs,
     )
-    from vllm_omni.engine.arg_utils import orchestrator_field_names
 
     mixed_kwargs = {name: _copy_value(value) for name, value in kwargs.items()}
     engine_owned = {
@@ -1542,26 +1785,8 @@ def normalize_and_validate_diffusion_engine_ingress_kwargs(
         raise ValueError("Diffusion config fields 'quantization' and 'quantization_config' cannot both be provided.")
     normalized.update(engine_owned)
 
-    diffusion_fields = frozenset(config_field.name for config_field in fields(OmniDiffusionConfig))
-    stage_consumed_fields = (
-        diffusion_fields
-        | _DIFFUSION_OWNED_STAGE_ENGINE_FIELDS
-        | frozenset(_STAGE_DEPLOY_ENGINE_FIELDS)
-        | frozenset(_PIPELINE_DEPLOY_CLI_FIELDS)
-        | _DIFFUSION_STAGE_METADATA_FIELDS
-        | _DIFFUSION_DEFAULT_FACTORY_FIELDS
-    ) - _DIFFUSION_SHARED_ONLY_ENGINE_FIELDS
-    externally_consumed_fields = (
-        _DIFFUSION_SHARED_ONLY_ENGINE_FIELDS
-        | _NON_STAGE_ENGINE_CLI_FIELDS
-        | _frontend_cli_fields()
-        | orchestrator_field_names()
-        # Coordination fields also live on the typed orchestrator config, not
-        # all of them are present on the CLI-only OrchestratorArgs dataclass.
-        | frozenset(config_field.name for config_field in fields(cast(Any, VllmOmniOrchestratorConfig)))
-    )
-    allowed_fields = stage_consumed_fields | externally_consumed_fields
-    validate_omni_diffusion_kwargs(normalized, allowed_fields, stage_id=stage_id)
+    validate_omni_diffusion_kwargs(normalized, diffusion_ingress_allowed_fields(), stage_id=stage_id)
+    stage_consumed_fields = diffusion_ingress_stage_consumed_fields()
     return {name: value for name, value in normalized.items() if name in stage_consumed_fields}
 
 
@@ -1683,10 +1908,15 @@ def _stage_engine_values(
             reconcile_diffusion_attention_overrides(engine, stage_cli_overrides)
         for key, value in stage_cli_overrides.items():
             existing = engine.get(key)
+            if key == "additional_config":
+                existing = _normalize_replica_route_aliases(existing)
+                if isinstance(value, Mapping):
+                    value = _normalize_replica_route_aliases(dict(value))
             if key != "omni_kv_config" and isinstance(existing, dict) and isinstance(value, Mapping):
                 engine[key] = _get_recursively_merged_dict(existing, dict(value))
             else:
                 engine[key] = _copy_value(value)
+    validate_stage_runner_overrides(topology.stage_id, engine)
     if topology.execution_type == StageExecutionType.DIFFUSION:
         diffusion_kwargs = extract_diffusion_stage_config_kwargs(engine, stage_id=topology.stage_id)
     else:
@@ -1746,17 +1976,6 @@ def _stage_engine_values(
         speculative_config=_copy_value(engine.get("speculative_config")),
         weight_transfer_config=_copy_value(engine.get("weight_transfer_config")),
     )
-
-
-def _stage_sampling_params(
-    stage_deploy: StageDeployConfig | None,
-    topology: StagePipelineConfig,
-) -> dict[str, Any] | None:
-    sampling = merge_sampling_constraints(
-        _copy_value(stage_deploy.default_sampling_params) if stage_deploy is not None else None,
-        _copy_value(topology.sampling_constraints),
-    )
-    return sampling or None
 
 
 def _orchestrator_cli_overrides(cli_overrides: Mapping[str, Any]) -> dict[str, Any]:
@@ -2022,6 +2241,10 @@ def _build_ar_stage_config(
     *,
     model: str | None,
 ) -> VllmOmniARStageConfig:
+    deploy_by_id = {s.stage_id: s for s in deploy.stages}
+    _dtps_config = derive_dtps_config(pipeline, deploy_by_id, topology.stage_id, stage_deploy)
+    if _dtps_config is not None:
+        engine.model["dit_load_aware_config"] = _dtps_config
     common_kwargs, input_proc, next_stage_proc = _build_common_stage_config_kwargs(
         pipeline,
         deploy,
@@ -2049,6 +2272,10 @@ def _build_generation_stage_config(
     *,
     model: str | None,
 ) -> VllmOmniGenerationStageConfig:
+    deploy_by_id = {s.stage_id: s for s in deploy.stages}
+    _dtps_config = derive_dtps_config(pipeline, deploy_by_id, topology.stage_id, stage_deploy)
+    if _dtps_config is not None:
+        engine.model["dit_load_aware_config"] = _dtps_config
     common_kwargs, input_proc, next_stage_proc = _build_common_stage_config_kwargs(
         pipeline,
         deploy,
@@ -2076,6 +2303,10 @@ def _build_diffusion_stage_config(
     *,
     model: str | None,
 ) -> VllmOmniDiffusionStageConfig:
+    deploy_by_id = {s.stage_id: s for s in deploy.stages}
+    _dtps_config = derive_dtps_config(pipeline, deploy_by_id, topology.stage_id, stage_deploy)
+    if _dtps_config is not None:
+        engine.model["dit_load_aware_config"] = _dtps_config
     common_kwargs, input_proc, next_stage_proc = _build_common_stage_config_kwargs(
         pipeline,
         deploy,
@@ -2158,11 +2389,12 @@ def _build_model_config(
     duplex_max_sessions: int,
     model: str | None,
 ) -> OmniStageModelConfig:
-    default_sampling_params = _stage_sampling_params(stage_deploy, topology)
+    default_sampling_params = _copy_value(resolve_stage_sampling_defaults(topology, stage_deploy)) or None
     kwargs = _config_kwargs(engine)
     kwargs["requires_full_payload_input"] = topology.requires_full_payload_input
     kwargs["model"] = _first_defined(kwargs.get("model"), model)
     kwargs["scheduling_metadata_adapter"] = topology.scheduling_metadata_adapter
+    kwargs["scheduler_window_policy"] = topology.scheduler_window_policy
     if "model_arch" not in kwargs:
         kwargs["model_arch"] = topology.model_arch or pipeline.model_arch or None
     if "trust_remote_code" not in kwargs and deploy.trust_remote_code is not None:
@@ -2172,6 +2404,7 @@ def _build_model_config(
     if "active_stream_window" not in kwargs:
         kwargs["active_stream_window"] = _copy_value(deploy.active_stream_window)
     kwargs["final_output"] = topology.final_output
+    kwargs["has_downstream_stages"] = any(topology.stage_id in other.input_sources for other in pipeline.stages)
     kwargs["supports_pending_generation"] = topology.supports_pending_generation
     if not topology.supports_running_prefix_cache_reset:
         kwargs["supports_running_prefix_cache_reset"] = False
@@ -2181,13 +2414,7 @@ def _build_model_config(
         kwargs["recompute_preemption"] = topology.recompute_preemption
     if "custom_voice_dir" not in kwargs and deploy.custom_voice_dir is not None:
         kwargs["custom_voice_dir"] = _copy_value(deploy.custom_voice_dir)
-    stage_runner = resolve_stage_model_runner(deploy, stage_deploy)
-    validate_native_mrv2_session(deploy, topology, stage_runner)
-    kwargs.setdefault("use_v2_model_runner", stage_runner == "v2")
-    kwargs.setdefault(
-        "supports_native_mrv2_data_plane",
-        topology.supports_native_mrv2_data_plane,
-    )
+    kwargs.update(resolve_stage_runner_args(deploy, topology))
     if "has_sampling_extra_args" not in kwargs:
         kwargs["has_sampling_extra_args"] = bool((default_sampling_params or {}).get("extra_args"))
     if "model_subdir" not in kwargs and topology.model_subdir is not None:
@@ -2441,6 +2668,8 @@ class VllmOmniConfig:
         if cli_overrides is None:
             cli_overrides = {}
         cli_overrides = normalize_pipeline_cli_overrides(pipeline_cfg, cli_overrides)
+        if cli_overrides.pop(SERVE_CLI_SCOPE_KEY, False):
+            _scope_serve_stage_flags(pipeline_cfg, cli_overrides)
         _validate_global_stage_cli_ownership(pipeline_cfg, cli_overrides)
 
         deploy, loaded_deploy_config_path = _get_deploy_config(
@@ -2459,12 +2688,45 @@ class VllmOmniConfig:
         if cli_async_chunk is not None:
             deploy.async_chunk = bool(cli_async_chunk)
 
+        deploy_by_id = {stage.stage_id: stage for stage in deploy.stages}
+        pipeline_stage_ids = {stage.stage_id for stage in pipeline_cfg.stages}
+        sampling_defaults = cli_overrides.get("default_sampling_params")
+        if isinstance(sampling_defaults, str):
+            sampling_defaults = json.loads(sampling_defaults)
+        for stage_key, overrides in (sampling_defaults or {}).items():
+            try:
+                stage_id = int(stage_key)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid default_sampling_params stage key {stage_key!r}: expected an integer stage ID"
+                ) from exc
+            if stage_id not in pipeline_stage_ids:
+                logger.warning(
+                    f"Ignoring default_sampling_params for unknown stage ID {stage_id}; "
+                    f"pipeline stages are {sorted(pipeline_stage_ids)}"
+                )
+                continue
+            if stage_id not in deploy_by_id:
+                stage_deploy = StageDeployConfig(stage_id=stage_id)
+                deploy.stages.append(stage_deploy)
+                deploy_by_id[stage_id] = stage_deploy
+            stage_deploy = deploy_by_id[stage_id]
+            defaults = stage_deploy.default_sampling_params or {}
+            merged = {**defaults, **overrides}
+            if "extra_args" in overrides:
+                merged["extra_args"] = {**defaults.get("extra_args", {}), **overrides["extra_args"]}
+            stage_deploy.default_sampling_params = merged
+
         strategy_result = None
         if strategy_specs:
             from vllm_omni.config.composable_parallel import apply_strategy_specs
 
-            strategy_stages = merge_pipeline_deploy(pipeline_cfg, copy.deepcopy(deploy))
-            strategy_result = apply_strategy_specs(strategy_stages, strategy_specs)
+            # The deploy already contains platform settings and the higher-priority CLI defaults.
+            strategy_deploy = copy.deepcopy(deploy)
+            strategy_deploy.platforms = None
+            strategy_stages = merge_pipeline_deploy(pipeline_cfg, strategy_deploy)
+            # Device counts are checked below, once CLI overrides are applied.
+            strategy_result = apply_strategy_specs(strategy_stages, strategy_specs, check_devices=False)
             strategy_overrides: dict[str, Any] = {}
             axis_fields = {
                 "tp": "tensor_parallel_size",
@@ -2473,7 +2735,7 @@ class VllmOmniConfig:
             }
             for stage_id, parallel in strategy_result.per_stage_config.items():
                 declared = set(parallel.l1_owners)
-                explicit = build_stage_runtime_overrides(stage_id, cli_overrides)
+                explicit = build_stage_runtime_overrides(stage_id, cli_overrides, warn_dropped=False)
                 for axis, field_name in axis_fields.items():
                     if axis not in declared:
                         continue
@@ -2514,34 +2776,6 @@ class VllmOmniConfig:
             if strategy_result.omni_lb_policy is not None and cli_overrides.get("omni_lb_policy") is None:
                 cli_overrides["omni_lb_policy"] = strategy_result.omni_lb_policy
 
-        deploy_by_id = {stage.stage_id: stage for stage in deploy.stages}
-        pipeline_stage_ids = {stage.stage_id for stage in pipeline_cfg.stages}
-        sampling_defaults = cli_overrides.get("default_sampling_params")
-        if isinstance(sampling_defaults, str):
-            sampling_defaults = json.loads(sampling_defaults)
-        for stage_key, overrides in (sampling_defaults or {}).items():
-            try:
-                stage_id = int(stage_key)
-            except ValueError as exc:
-                raise ValueError(
-                    f"Invalid default_sampling_params stage key {stage_key!r}: expected an integer stage ID"
-                ) from exc
-            if stage_id not in pipeline_stage_ids:
-                logger.warning(
-                    f"Ignoring default_sampling_params for unknown stage ID {stage_id}; "
-                    f"pipeline stages are {sorted(pipeline_stage_ids)}"
-                )
-                continue
-            if stage_id not in deploy_by_id:
-                stage_deploy = StageDeployConfig(stage_id=stage_id)
-                deploy.stages.append(stage_deploy)
-                deploy_by_id[stage_id] = stage_deploy
-            stage_deploy = deploy_by_id[stage_id]
-            defaults = stage_deploy.default_sampling_params or {}
-            merged = {**defaults, **overrides}
-            if "extra_args" in overrides:
-                merged["extra_args"] = {**defaults.get("extra_args", {}), **overrides["extra_args"]}
-            stage_deploy.default_sampling_params = merged
         update_deploy_config_async_chunk_enabled(pipeline_cfg, deploy)
         model = cli_overrides.get("model")
 

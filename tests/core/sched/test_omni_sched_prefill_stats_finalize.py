@@ -92,11 +92,15 @@ def _frame(request: Request):
     model_runner_output.sampled_token_ids = [[42]]
     model_runner_output.logprobs = None
     model_runner_output.prompt_logprobs_dict = {}
+    # The pin added this field to ModelRunnerOutput; a spec'd mock must carry
+    # the real default or .get() returns a child mock instead of None.
+    model_runner_output.prompt_token_id_logprobs_dict = {}
     model_runner_output.pooler_output = None
     model_runner_output.num_nans_in_logits = None
     model_runner_output.kv_connector_output = None
     model_runner_output.cudagraph_stats = None
-    model_runner_output.req_id_to_index = {request.request_id: 0}
+    # req_id_to_index was dropped upstream; the pin derives it from req_ids.
+    model_runner_output.req_ids = [request.request_id]
     model_runner_output.routed_experts = None
     return scheduler_output, model_runner_output
 

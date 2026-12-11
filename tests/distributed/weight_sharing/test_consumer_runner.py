@@ -2,18 +2,22 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Consumer load ownership: production runner/loader methods with CPU IPC tokens."""
 
-import runpy
 import sys
 import time
 from contextlib import nullcontext
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
 
-from tests.distributed.weight_sharing.helpers import FakeCodec, load_class_methods, make_context, make_weights
+from tests.distributed.weight_sharing.helpers import (
+    FakeCodec,
+    load_class_methods,
+    load_offload_config,
+    make_context,
+    make_weights,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -24,9 +28,7 @@ class LoadError(RuntimeError):
 
 @pytest.fixture
 def consumer_load(weight_sharing, contracts, monkeypatch):
-    offload_config = runpy.run_path(
-        str(Path(__file__).resolve().parents[3] / "vllm_omni/diffusion/offloader/config.py")
-    )
+    offload_config = vars(load_offload_config())
     codec = FakeCodec(contracts)
     provider = weight_sharing.TorchIpcBackend(codec=codec)
     backend = weight_sharing.TorchIpcBackend(codec=codec)
@@ -77,7 +79,15 @@ def consumer_load(weight_sharing, contracts, monkeypatch):
         },
     )
     loader = loader_cls()
-    loader.od_config = SimpleNamespace(weight_sharing=group, dtype="float32")
+    loader.od_config = SimpleNamespace(
+        lora_application="runtime",
+        enable_prompt_embed_cache=False,
+        prompt_embed_cache_size=32,
+        parallel_config=SimpleNamespace(data_parallel_size=1),
+        weight_sharing=group,
+        dtype="float32",
+        diffusion_attention_schedule=None,
+    )
     loader.quant_config = None
     loader.parallel_config = SimpleNamespace(use_hsdp=False)
     loader._init_from_load_format = Mock(return_value=model)

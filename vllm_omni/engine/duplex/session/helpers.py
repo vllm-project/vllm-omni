@@ -56,11 +56,15 @@ def append_fence(session: DuplexEngineSession, payload: object, *, epoch: int | 
         turn_id = session.active_response_turn_id
     if turn_id is None:
         turn_id = session.turn_id
-    return DuplexFence(
-        session.session_id,
-        epoch=session.epoch if epoch is None else epoch,
-        turn_id=turn_id,
-    )
+    epoch = session.epoch if epoch is None else epoch
+    # The reply to an earlier turn can still own the response slot after the
+    # user has opened a newer one (they talked over it). New input belongs to
+    # the newer turn: an append fenced at the older turn would be rejected as
+    # stale, and every later append with it.
+    accepted = session.accepted_fence
+    if accepted.session_id == session.session_id and accepted.epoch == epoch:
+        turn_id = max(turn_id, accepted.turn_id)
+    return DuplexFence(session.session_id, epoch=epoch, turn_id=turn_id)
 
 
 def response_in_progress(session: DuplexEngineSession, tasks: DuplexSessionTasks) -> bool:
@@ -107,10 +111,37 @@ def assistant_playback_active(session: DuplexEngineSession) -> bool:
 
 def audio_payload_size_bytes(payload: Mapping[str, object]) -> int:
     audio = payload.get("audio") or payload.get("data")
+    if isinstance(audio, memoryview):
+        return audio.nbytes
+    if isinstance(audio, (bytes, bytearray)):
+        return len(audio)
     if not isinstance(audio, str):
         return 0
     # Measured, not decoded: by here the audio is base64 this process encoded.
     return base64_decoded_size(audio) or 0
+
+
+def pcm_bytes_per_sample(fmt: object) -> int:
+    """Bytes per mono sample of an engine-side PCM payload format."""
+    if isinstance(fmt, str) and fmt.lower() in {"pcm16", "pcm_s16le", "s16le"}:
+        return 2
+    return 4  # pcm_f32le, the engine's decoded format
+
+
+def pcm_sample_count(audio: object, fmt: object) -> int:
+    """Mono samples in an engine-side PCM payload: the decoded bytes of a client append, or base64 text.
+
+    The input clock counts the client's audio from this. A client append
+    arrives as decoded bytes (``payload(encode_audio=False)``); what the
+    converter hands back for pcm16 / G.711 is base64 text. Anything else
+    would count nothing, so that is an error here rather than a silently
+    stalled ``audio_end_ms``.
+    """
+    if isinstance(audio, bytes):
+        return len(audio) // pcm_bytes_per_sample(fmt)
+    if not isinstance(audio, str):
+        raise TypeError(f"engine-side PCM payload must be bytes or base64 text, got {type(audio).__name__}")
+    return audio_payload_size_bytes({"audio": audio}) // pcm_bytes_per_sample(fmt)
 
 
 # --------------------------------------------------------------------------- #
@@ -191,6 +222,7 @@ def audio_committed_payload(
     committed: DuplexCommittedInput | None = None,
     realtime_item_id: object | None = None,
     transcript: object | None = None,
+    submitted_payload: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     message = committed.message if committed is not None else None
     if not isinstance(message, dict):
@@ -214,4 +246,10 @@ def audio_committed_payload(
         payload["transcript"] = transcript
     if isinstance(realtime_item_id, str) and realtime_item_id:
         payload["realtime_item_id"] = realtime_item_id
+        if (
+            session.capabilities.supports_input_processing_ack
+            and submitted_payload is not None
+            and submitted_payload.get("realtime_item_id") == realtime_item_id
+        ):
+            payload["processing_required"] = True
     return payload

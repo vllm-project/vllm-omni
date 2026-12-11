@@ -29,7 +29,7 @@ from diffusers.schedulers import FlowMatchEulerDiscreteScheduler
 from diffusers.utils import logging
 from diffusers.utils.torch_utils import randn_tensor
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
-from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl import DistributedAutoencoderKL
@@ -38,7 +38,7 @@ from vllm_omni.diffusion.graph import build_denoise_graph_runner, release_denois
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.model_loader.hub_prefetch import prefetch_subfolders
 from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
-from vllm_omni.diffusion.models.utils import create_transformers_model
+from vllm_omni.diffusion.models.utils import calculate_shift, create_transformers_model
 from vllm_omni.diffusion.models.z_image.z_image_transformer import (
     ZImageTransformer2DModel,
 )
@@ -72,20 +72,6 @@ def get_post_process_func(
         return image_processor.postprocess(images)
 
     return post_process_func
-
-
-# Copied from diffusers.pipelines.flux.pipeline_flux.calculate_shift
-def calculate_shift(
-    image_seq_len,
-    base_seq_len: int = 256,
-    max_seq_len: int = 4096,
-    base_shift: float = 0.5,
-    max_shift: float = 1.15,
-):
-    m = (max_shift - base_shift) / (max_seq_len - base_seq_len)
-    b = base_shift - m * base_seq_len
-    mu = image_seq_len * m + b
-    return mu
 
 
 # Copied from diffusers
@@ -748,7 +734,13 @@ class ZImagePipeline(nn.Module, DiffusionPipelineProfilerMixin, SupportsComponen
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loader = AutoWeightsLoader(self)
-        loaded_weights = loader.load_weights(weights)
+        # Diffusers re-saves the encoder as Qwen3Model, without the causal-LM prefix.
+        mapper = WeightsMapper(
+            orig_to_new_prefix={
+                f"text_encoder.{name}.": f"text_encoder.model.{name}." for name in ("embed_tokens", "layers", "norm")
+            }
+        )
+        loaded_weights = loader.load_weights(weights, mapper=mapper)
         # Record components loaded by diffusers submodules to satisfy strict checks.
         loaded_weights |= {f"vae.{name}" for name, _ in self.vae.named_parameters()}
         # downstream pipelines (e.g. MingImagePipeline) may set ``self.text_encoder = None`` when they

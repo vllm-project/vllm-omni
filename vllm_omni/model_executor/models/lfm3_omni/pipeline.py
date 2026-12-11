@@ -16,7 +16,12 @@ LFM3_OMNI_PIPELINE = PipelineConfig(
         StagePipelineConfig(
             stage_id=0,
             model_stage="lfm3_temporal",
+            unsupported_runner_reason=(
+                "Model Runner V2 warmup cannot initialize the LFM3 temporal stage's per-request state. "
+                "Speech and text serving are unavailable."
+            ),
             execution_type=StageExecutionType.LLM_AR,
+            supports_native_mrv2_data_plane=True,
             input_sources=(),
             final_output=True,
             final_output_type="text",
@@ -33,6 +38,7 @@ LFM3_OMNI_PIPELINE = PipelineConfig(
             model_stage="lfm3_code2wav",
             model_arch="Lfm3OmniCode2Wav",
             execution_type=StageExecutionType.LLM_GENERATION,
+            supports_native_mrv2_data_plane=True,
             input_sources=(0,),
             final_output=True,
             final_output_type="audio",

@@ -18,7 +18,6 @@ Everything about a duplex *session* lives inside the engine (see
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -40,6 +39,7 @@ from vllm_omni.engine.duplex.events import (
     SessionUpdated,
     new_event_id,
 )
+from vllm_omni.engine.duplex.json_utils import json_loads
 from vllm_omni.engine.duplex.messages import DuplexSessionError
 from vllm_omni.entrypoints.duplex.realtime_input import RealtimeEnvelope, ResumeRequest, parse_resume_request
 from vllm_omni.entrypoints.duplex.session_attachment import (
@@ -234,8 +234,8 @@ class OmniDuplexSessionHandler:
             await send_json(envelope.error_payload("config_timeout", "Timeout waiting for session.update"))
             return None
         try:
-            first = json.loads(raw)
-        except json.JSONDecodeError:
+            first = json_loads(raw)
+        except ValueError:
             await send_json(envelope.error_payload("invalid_json", "Invalid JSON in session.update"))
             return None
         if not isinstance(first, dict):
@@ -714,12 +714,14 @@ class OmniDuplexSessionHandler:
                 # lease decides whether the session itself expires.
                 await self._on_disconnect(attachment)
                 return
-            if len(raw.encode("utf-8")) > MAX_EVENT_BYTES:
+            if len(raw) > MAX_EVENT_BYTES or (
+                len(raw) * 4 > MAX_EVENT_BYTES and len(raw.encode("utf-8")) > MAX_EVENT_BYTES
+            ):
                 await send_json(envelope.error_payload("event_too_large", "Duplex event too large"))
                 continue
             try:
-                payload = json.loads(raw)
-            except json.JSONDecodeError:
+                payload = json_loads(raw)
+            except ValueError:
                 await send_json(envelope.error_payload("invalid_json", "Invalid JSON event"))
                 continue
             if not isinstance(payload, dict) or not isinstance(payload.get("type"), str):

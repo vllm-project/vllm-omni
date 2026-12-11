@@ -6,6 +6,8 @@
 import gc
 import json
 import weakref
+from dataclasses import replace
+from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -17,6 +19,7 @@ from torch import nn
 from torch.distributed.tensor import DeviceMesh, DTensor, Replicate
 
 import vllm_omni.diffusion.offloader.distributed_layerwise_backend as dist_backend_module
+import vllm_omni.diffusion.offloader.tensor_utils as tensor_utils_module
 from tests.diffusion.offloader.helpers import (
     DummyStream,
     _PlainEncoder,
@@ -27,12 +30,14 @@ from tests.diffusion.offloader.helpers import (
 )
 from vllm_omni.diffusion.data import validate_dlo_host_registration_options
 from vllm_omni.diffusion.model_loader.host_weight_plan import (
+    FusedTensorBinding,
     HostWeightPlan,
     TensorBinding,
     build_checkpoint_mmap_plan,
 )
 from vllm_omni.diffusion.offloader import plan_resolver
 from vllm_omni.diffusion.offloader.base import OffloadConfig, OffloadStrategy
+from vllm_omni.diffusion.offloader.chunked_transport import build_part_manifest, pack_local_shard
 from vllm_omni.diffusion.offloader.distributed_layerwise_backend import (
     DistributedLayerwiseOffloadBackend,
     DistributedLayerwiseOffloadHook,
@@ -44,6 +49,7 @@ from vllm_omni.diffusion.offloader.host_registration import (
 )
 from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
 from vllm_omni.diffusion.offloader.offload_plan import (
+    BackingKind,
     OffloadPlan,
     get_offload_plan,
 )
@@ -71,6 +77,437 @@ class TinyBlock(nn.Module):
 
 def _make_values(start: float) -> torch.Tensor:
     return torch.arange(start, start + 4, dtype=torch.float32)
+
+
+def _independent_projection_pipeline():
+    class Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.projection = nn.Linear(2, 2, bias=False)
+            self.core = nn.Linear(2, 2, bias=False)
+
+        def forward(self, x):
+            return self.core(x) + self.projection(x)
+
+    class Refiner(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = nn.ModuleList([nn.Linear(2, 2) for _ in range(2)])
+
+        def forward(self, x):
+            for block in self.blocks:
+                x = block(x)
+            return x
+
+    class Transformer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = nn.ModuleList([Block() for _ in range(5)])
+            self.token_refiner = Refiner()
+            self.final_projection = nn.Linear(2, 2, bias=False)
+
+        def forward(self, x):
+            x = self.token_refiner(x)
+            for block in self.blocks:
+                x = block(x)
+            return self.final_projection(x)
+
+    class Pipeline(nn.Module):
+        _dit_modules = ["transformer"]
+
+        def __init__(self):
+            super().__init__()
+            self.transformer = Transformer()
+            paths = {f"transformer.blocks.{i}.projection" for i in range(5)}
+            paths.add("transformer.final_projection")
+            self._offload_plan = OffloadPlan(
+                block_attrs={"transformer": ("blocks",)},
+                offload_submodules={"token_refiner": "blocks"},
+                resident_dit_paths=frozenset({"transformer"}),
+                independently_managed_submodules=frozenset(paths),
+            )
+
+    return Pipeline()
+
+
+def test_non_block_placement_preserves_independent_cpu_storage(patched_offload_runtime):
+    pipeline = _independent_projection_pipeline()
+    transformer = pipeline.transformer
+    weight = transformer.final_projection.weight
+    pointer = weight.data_ptr()
+    transformer.final_projection = nn.Sequential(transformer.final_projection)
+    pipeline._offload_plan = replace(
+        pipeline._offload_plan,
+        independently_managed_submodules=frozenset({"transformer.final_projection.0"}),
+        offload_submodules={},
+    )
+    backend = DistributedLayerwiseOffloadBackend(
+        OffloadConfig(
+            strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+            dlo_use_allgather=False,
+            pin_cpu_memory=False,
+            dlo_resident_layers=len(transformer.blocks),
+        ),
+        torch.device("meta"),
+    )
+
+    backend.enable(pipeline)
+
+    assert transformer.token_refiner.blocks[0].weight.is_meta
+    assert transformer.final_projection[0].weight is weight
+    assert weight.device.type == "cpu" and weight.data_ptr() == pointer
+    backend.disable()
+
+
+@pytest.mark.parametrize("stackless_owner", ["transformer", "transformer.token_refiner", "encoder", "vae", "resident"])
+def test_independent_root_in_whole_module_placement_rejected(patched_offload_runtime, stackless_owner):
+    pipeline = _independent_projection_pipeline()
+    if stackless_owner == "transformer":
+        pipeline.transformer.blocks = nn.ModuleList()
+        root = "transformer.final_projection"
+    elif stackless_owner == "transformer.token_refiner":
+        pipeline.transformer.token_refiner = _StagedVAE()
+        root = "transformer.token_refiner.proj"
+    else:
+        pipeline._encoder_modules = []
+        pipeline._vae_modules = []
+        pipeline._resident_modules = []
+        setattr(pipeline, f"_{stackless_owner}_modules", ["transformer.final_projection"])
+        root = "transformer.final_projection"
+    pipeline._offload_plan = replace(pipeline._offload_plan, independently_managed_submodules=frozenset({root}))
+    backend = DistributedLayerwiseOffloadBackend(
+        OffloadConfig(strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE, dlo_use_allgather=False, pin_cpu_memory=False),
+        torch.device("cpu"),
+    )
+
+    with pytest.raises(ValueError, match="Independent.*whole-module placement"):
+        backend.enable(pipeline)
+    if stackless_owner == "transformer.token_refiner":
+        assert pipeline.transformer.token_refiner.offload_calls == 0
+
+
+@pytest.mark.parametrize(
+    "resident_layers,retain",
+    [(0, False), (2, False), (5, False), (2, True), (5, True)],
+)
+def test_independent_cpu_weights_survive_dlo_and_reenable(
+    patched_offload_runtime,
+    resident_layers,
+    retain,
+):
+    pipeline = _independent_projection_pipeline()
+    pipeline._offload_plan = replace(
+        pipeline._offload_plan,
+        retain_resident_storage=retain,
+    )
+    backend = DistributedLayerwiseOffloadBackend(
+        OffloadConfig(
+            strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+            pin_cpu_memory=False,
+            dlo_use_allgather=False,
+            dlo_resident_layers=resident_layers,
+            components=frozenset({"dit"}),
+        ),
+        torch.device("cpu"),
+    )
+    x = torch.tensor([[0.25, -0.5], [0.75, 1.0]])
+    with torch.no_grad():
+        for cycle in range(2):
+            projection = pipeline.transformer.blocks[0].projection
+            if cycle:
+                projection.weight = nn.Parameter(projection.weight + 0.125)
+            expected = pipeline.transformer(x)
+            original = pipeline.state_dict()
+            state = {name: value.clone() for name, value in original.items()}
+            independent = {
+                name: (value, value.data_ptr(), value.clone())
+                for name, value in pipeline.named_parameters()
+                if "projection" in name
+            }
+            backend.enable(pipeline)
+            for group in backend._all_hook_groups:
+                assert all(not hook.is_materialized for hook in group)
+            backend.load_resident_layers()
+            for _ in range(3):
+                actual = pipeline.transformer(x)
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                for value, pointer, original in independent.values():
+                    assert value.device.type == "cpu"
+                    assert value.data_ptr() == pointer
+                    torch.testing.assert_close(value, original, atol=0, rtol=0)
+            backend.offload_resident_layers()
+            backend.disable()
+            restored = pipeline.state_dict()
+            assert restored.keys() == state.keys()
+            for name, value in state.items():
+                torch.testing.assert_close(restored[name], value, atol=0, rtol=0)
+
+
+def _run_tp_resident_retry(rank, rendezvous):
+    from vllm.distributed import parallel_state
+
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import MiniMaxH3ImagePipeline
+
+    dist.init_process_group(
+        "gloo", init_method=f"file://{rendezvous}", rank=rank, world_size=2, timeout=timedelta(seconds=30)
+    )
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            tp = SimpleNamespace(world_size=2, cpu_group=dist.group.WORLD)
+            patch.setattr(parallel_state, "_TP", tp)
+            patch.setattr(parallel_state, "_PP", SimpleNamespace(world_size=1))
+            patch_offload_runtime(patch, current_omni_platform, synchronize=True)
+            pipeline = _independent_projection_pipeline()
+            pipeline._offload_plan = replace(pipeline._offload_plan, retain_resident_storage=True)
+            backend = DistributedLayerwiseOffloadBackend(
+                OffloadConfig(
+                    strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                    pin_cpu_memory=False,
+                    dlo_use_allgather=False,
+                    dlo_resident_layers=5,
+                    components=frozenset({"dit"}),
+                ),
+                torch.device("cpu"),
+            )
+            x = torch.ones(1, 2)
+            with torch.no_grad():
+                expected = pipeline.transformer(x)
+                backend.enable(pipeline)
+
+                def fail(*args):
+                    raise torch.OutOfMemoryError("injected resident OOM")
+
+                denoise_scope = MiniMaxH3ImagePipeline._resident_dit_layers_on_device
+                with pytest.MonkeyPatch.context() as fault:
+                    if rank == 1:
+                        fault.setattr(backend._resident_layer_group, "_bind_device_buffers", fail)
+                    with pytest.raises(torch.OutOfMemoryError):
+                        with denoise_scope(pipeline):
+                            pytest.fail(f"Rank {rank} entered denoise after its peer failed")
+
+                assert pipeline.transformer.blocks[0].core.weight.numel() == 0
+                assert not backend._resident_layer_group._gpu_buffers
+                with denoise_scope(pipeline):
+                    actual = pipeline.transformer(x)
+                    peers = [torch.empty_like(actual) for _ in range(2)]
+                    dist.all_gather(peers, actual)
+                    torch.testing.assert_close(peers[rank], expected)
+                backend.disable()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_tp_resident_load_failure_allows_next_request(tmp_path):
+    torch.multiprocessing.spawn(_run_tp_resident_retry, args=(str(tmp_path / "rendezvous"),), nprocs=2)
+
+
+@pytest.mark.parametrize("shared_storage", [False, True])
+def test_independent_alias_rejected_before_dlo_mutation(
+    patched_offload_runtime,
+    shared_storage,
+):
+    pipeline = _independent_projection_pipeline()
+    block = pipeline.transformer.blocks[0]
+    if shared_storage:
+        block.core.weight = nn.Parameter(block.projection.weight.detach())
+    else:
+        block.core.weight = block.projection.weight
+    expected = {name: value.clone() for name, value in pipeline.state_dict().items()}
+    backend = DistributedLayerwiseOffloadBackend(
+        OffloadConfig(
+            strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+            pin_cpu_memory=False,
+            dlo_use_allgather=False,
+        ),
+        torch.device("cpu"),
+    )
+    with pytest.raises(ValueError, match="owners"):
+        backend.enable(pipeline)
+    for name, value in pipeline.state_dict().items():
+        torch.testing.assert_close(value, expected[name], atol=0, rtol=0)
+
+
+def test_independent_weights_survive_failed_dlo_enable(
+    patched_offload_runtime,
+    monkeypatch,
+):
+    pipeline = _independent_projection_pipeline()
+    original = pipeline.state_dict()
+    expected = {name: value.clone() for name, value in original.items()}
+    backend = DistributedLayerwiseOffloadBackend(
+        OffloadConfig(
+            strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+            pin_cpu_memory=False,
+            dlo_use_allgather=False,
+            dlo_resident_layers=2,
+        ),
+        torch.device("cpu"),
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            backend,
+            "_allocate_shared_buffers",
+            Mock(side_effect=RuntimeError("injected allocation failure")),
+        )
+        with pytest.raises(RuntimeError, match="injected allocation"):
+            backend.enable(pipeline)
+    for name, value in pipeline.state_dict().items():
+        torch.testing.assert_close(value, expected[name], atol=0, rtol=0)
+    backend.enable(pipeline)
+    backend.disable()
+    for name, value in pipeline.state_dict().items():
+        torch.testing.assert_close(value, expected[name], atol=0, rtol=0)
+
+
+@pytest.mark.parametrize(
+    "root",
+    [
+        "transformer.blocks",
+        "transformer.blocks.0",
+        "transformer.token_refiner.blocks.0",
+    ],
+)
+def test_independent_root_cannot_capture_a_streamed_block(
+    patched_offload_runtime,
+    root,
+):
+    pipeline = _independent_projection_pipeline()
+    pipeline._offload_plan = replace(
+        pipeline._offload_plan,
+        independently_managed_submodules=frozenset({root}),
+    )
+    backend = DistributedLayerwiseOffloadBackend(
+        OffloadConfig(
+            strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+            pin_cpu_memory=False,
+            dlo_use_allgather=False,
+        ),
+        torch.device("cpu"),
+    )
+    with pytest.raises(ValueError, match="whole block"):
+        backend.enable(pipeline)
+
+
+def _install_flat_shards(hook: DistributedLayerwiseOffloadHook, source_block: nn.Module) -> None:
+    """Replace chunk-packed shards with the legacy flat-shard layout."""
+    params = dict(source_block.named_parameters())
+    bufs = dict(source_block.named_buffers())
+    hook.cpu_shards, hook.metadata = DistributedLayerwiseOffloadHook._shard_and_pin(
+        params,
+        bufs,
+        hook.dp_size,
+        hook.rank,
+        hook.pin_memory,
+        hook.tensor_transforms,
+    )
+    hook.manifest = None
+    hook._ag_output_sizes = {dtype: sum(meta["numel"] for meta in metas) for dtype, metas in hook.metadata.items()}
+    hook._cached_repoint = tuple(
+        (
+            hook.next_block_parameters[m["name"]]
+            if m["name"] in hook.next_block_parameters
+            else hook.next_block_buffers[m["name"]],
+            dtype,
+            m["offset"],
+            m["numel"],
+            m["shape"],
+            m["stride"],
+        )
+        for dtype, metas in hook.metadata.items()
+        for m in metas
+    )
+
+
+@pytest.fixture
+def fail_packed_fp4_zeros(monkeypatch):
+    real_zeros = torch.zeros
+
+    def guarded_zeros(*args, **kwargs):
+        if kwargs.get("dtype") == torch.float4_e2m1fn_x2:
+            raise NotImplementedError('"fill_cpu" not implemented for Float4_e2m1fn_x2')
+        return real_zeros(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "zeros", guarded_zeros)
+
+
+@pytest.fixture
+def fail_packed_fp4_zero_(monkeypatch):
+    real_zero_ = torch.Tensor.zero_
+
+    def guarded_zero_(self, *args, **kwargs):
+        if self.dtype == torch.float4_e2m1fn_x2:
+            raise NotImplementedError('"fill_cpu" not implemented for Float4_e2m1fn_x2')
+        return real_zero_(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "zero_", guarded_zero_)
+
+
+class TestPackedMxfp4Storage:
+    def test_zeros_for_storage_uses_byte_backing_for_packed_fp4(self, fail_packed_fp4_zeros):
+        tensor = tensor_utils_module.zeros_for_storage(8, torch.float4_e2m1fn_x2)
+        assert tensor.dtype == torch.float4_e2m1fn_x2
+        assert tensor.view(torch.uint8).tolist() == [0] * 8
+
+    def test_zero_tensor_storage_uses_byte_view_for_packed_fp4(self, fail_packed_fp4_zero_):
+        tensor = torch.arange(8, dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+        tensor_utils_module.zero_tensor_storage(tensor)
+        assert tensor.view(torch.uint8).tolist() == [0] * 8
+
+    def test_flatten_physical_storage_uses_byte_backing_for_packed_fp4(self, fail_packed_fp4_zeros):
+        backing = torch.arange(12, dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+        tensor = backing.view(3, 4).t()
+        flattened = tensor_utils_module.flatten_physical_storage(tensor)
+        assert flattened.view(torch.uint8).tolist() == list(range(12))
+
+    def test_shard_and_pin_allocates_packed_fp4_without_fill(self, fail_packed_fp4_zeros):
+        block = nn.Module()
+        block.weight = nn.Parameter(
+            torch.arange(12, dtype=torch.uint8).view(torch.float4_e2m1fn_x2),
+            requires_grad=False,
+        )
+        shards, _ = DistributedLayerwiseOffloadHook._shard_and_pin(
+            dict(block.named_parameters()),
+            {},
+            dp_size=2,
+            rank=0,
+            pin_memory=False,
+        )
+        assert shards[torch.float4_e2m1fn_x2].view(torch.uint8).tolist() == list(range(6))
+
+    def test_pack_local_shard_zeroes_packed_fp4_without_fill(self, fail_packed_fp4_zero_):
+        tensor = torch.arange(7, dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+        specs = [("weight", tensor, False)]
+        manifest = build_part_manifest(
+            specs,
+            block_id=0,
+            part_id="block",
+            weight_shard_size=2,
+            weight_shard_rank=1,
+            chunk_size_bytes=8,
+            alignment_bytes=1,
+        )
+        shards = pack_local_shard(
+            specs,
+            manifest,
+            allocator=lambda numel, dtype: torch.empty(numel, dtype=torch.uint8).fill_(0xFF).view(dtype),
+        )
+        assert shards[torch.float4_e2m1fn_x2].view(torch.uint8).tolist() == [4, 5, 6, 0]
+
+    def test_all_gather_shard_byte_views_packed_fp4(self, monkeypatch):
+        local = torch.arange(4, dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+        output = torch.empty(8, dtype=torch.float4_e2m1fn_x2)
+        calls = []
+
+        def fake_allgather(output, input_tensor, *, group):
+            del group
+            calls.append((output.dtype, input_tensor.dtype))
+            output.view(torch.uint8)[:4].copy_(input_tensor.view(torch.uint8))
+            output.view(torch.uint8)[4:].copy_(torch.arange(4, 8, dtype=torch.uint8))
+
+        monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", fake_allgather)
+        dist_backend_module._all_gather_shard(output, local, None)
+        assert calls == [(torch.uint8, torch.uint8)]
+        assert output.view(torch.uint8).tolist() == list(range(8))
 
 
 class TestDistributedLayerwiseOffloadHook:
@@ -430,10 +867,12 @@ class TestDistributedLayerwiseOffloadHook:
                 atol=0,
             )
 
+    @pytest.mark.parametrize("chunked", [True, False], ids=["manifest", "flat"])
     def test_allgather_reconstructs_online_mxfp8_weight_and_scale(
         self,
         patched_offload_runtime,
         monkeypatch,
+        chunked,
     ):
         """DLO must reconstruct finalized online-MXFP8 tensors byte-for-byte.
 
@@ -484,21 +923,49 @@ class TestDistributedLayerwiseOffloadHook:
 
         rank0_hook = make_hook(rank0_block, 0)
         rank1_hook = make_hook(rank1_block, 1)
+        rank0_flat_source = OnlineMxfp8Block()
+        rank1_flat_source = OnlineMxfp8Block()
         rank0_hook.initialize_hook(current_block)
         rank1_hook.initialize_hook(OnlineMxfp8Block())
+        if chunked:
+            # dp_size > 1 normally takes the chunk-manifest path.
+            assert rank0_hook.manifest is not None
+        else:
+            _install_flat_shards(rank0_hook, rank0_flat_source)
+            _install_flat_shards(rank1_hook, rank1_flat_source)
+            assert rank0_hook.manifest is None
         rank0_hook.gpu_shard_buffers = [
             {dtype: torch.empty_like(shard) for dtype, shard in rank0_hook.cpu_shards.items()} for _ in range(2)
         ]
 
+        source_dtypes = []
+        original_all_gather = dist_backend_module._all_gather_shard
+
+        def recording_all_gather(output, input_tensor, group):
+            # Record the dtype before the helper applies its uint8 byte view,
+            # so the fake can route to the correct rank-1 shard even when a
+            # block later carries a real uint8 dtype group.
+            source_dtypes.append(input_tensor.dtype)
+            original_all_gather(output, input_tensor, group)
+
+        monkeypatch.setattr(dist_backend_module, "_all_gather_shard", recording_all_gather)
+        collective_dtypes = []
+
         def fake_allgather(output, local_shard, *, group):
             del group
-            remote_shard = rank1_hook.cpu_shards[local_shard.dtype]
-            shard_size = local_shard.numel()
-            output[:shard_size].copy_(local_shard)
-            output[shard_size : 2 * shard_size].copy_(remote_shard)
+            collective_dtypes.append(local_shard.dtype)
+            local_bytes = local_shard.view(torch.uint8)
+            remote_bytes = rank1_hook.cpu_shards[source_dtypes.pop(0)].view(torch.uint8)
+            shard_size = local_bytes.numel()
+            output_bytes = output.view(torch.uint8)
+            output_bytes[:shard_size].copy_(local_bytes)
+            output_bytes[shard_size : 2 * shard_size].copy_(remote_bytes)
 
         monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", fake_allgather)
         rank0_hook.prefetch_layer(slot=0, non_blocking=False)
+
+        assert torch.uint8 in collective_dtypes
+        assert torch.float8_e8m0fnu not in collective_dtypes
 
         for name, tensor in rank0_block.named_parameters():
             assert tensor.stride() == expected_strides[name]
@@ -860,6 +1327,137 @@ class TestDistributedLayerwiseOffloadHook:
 
 
 class TestPinnedResidentLayerGroup:
+    @pytest.mark.parametrize("retain", [False, True])
+    def test_backing_policy_preserves_outputs_and_releases_unbound_storage(
+        self,
+        patched_offload_runtime,
+        mocker,
+        retain,
+    ):
+        blocks = [nn.Linear(2, 2), nn.Linear(2, 2)]
+        x = torch.tensor([[0.5, -0.25]])
+        with torch.no_grad():
+            expected = blocks[1](blocks[0](x))
+            group = PinnedResidentLayerGroup(
+                blocks,
+                device=torch.device("cpu"),
+                copy_stream=DummyStream(),
+                pin_memory=False,
+                retain_device_storage=retain,
+            )
+            copies = mocker.spy(group, "_copy_to_device")
+            for _ in range(2):
+                group.load()
+                actual = blocks[1](blocks[0](x))
+                torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+                group.offload()
+                assert all(block.weight.numel() == 0 for block in blocks)
+            assert copies.call_count == (1 if retain else 2)
+            backing = [weakref.ref(t) for b in group._gpu_buffers for t in b.values()]
+            group.restore_to_cpu()
+            assert all(reference() is None for reference in backing)
+            actual = blocks[1](blocks[0](x))
+            torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+
+    @pytest.mark.parametrize("retain", [False, True])
+    @pytest.mark.parametrize("failure", ["allocation", "copy", "binding"])
+    def test_failed_load_releases_partial_backing_and_can_retry(
+        self,
+        patched_offload_runtime,
+        monkeypatch,
+        failure,
+        retain,
+    ):
+        blocks = [nn.Linear(2, 2), nn.Linear(2, 2)]
+        expected = [block.weight.detach().clone() for block in blocks]
+        group = PinnedResidentLayerGroup(
+            blocks,
+            device=torch.device("cpu"),
+            copy_stream=DummyStream(),
+            pin_memory=False,
+            retain_device_storage=retain,
+        )
+        if failure == "allocation":
+            target, method = torch, "empty"
+        elif failure == "copy":
+            target, method = torch.Tensor, "copy_"
+        else:
+            target, method = dist_backend_module, "set_tensor_storage"
+        original = getattr(target, method)
+        calls = 0
+
+        def fail_second(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise RuntimeError("injected resident load failure")
+            return original(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(target, method, fail_second)
+            with pytest.raises(RuntimeError, match="injected resident load"):
+                group.load()
+        assert all(block.weight.numel() == 0 for block in blocks)
+        assert not group._gpu_buffers
+        group.load()
+        for block, weight in zip(blocks, expected, strict=True):
+            torch.testing.assert_close(block.weight, weight, atol=0, rtol=0)
+        group.restore_to_cpu()
+
+    @pytest.mark.parametrize("failure", ["drain", "restore"])
+    @torch.no_grad()
+    def test_failed_cleanup_retains_backing_for_retry(
+        self,
+        patched_offload_runtime,
+        monkeypatch,
+        failure,
+    ):
+        group = PinnedResidentLayerGroup(
+            [nn.Linear(2, 2)],
+            device=torch.device("cpu"),
+            copy_stream=DummyStream(),
+            pin_memory=False,
+            retain_device_storage=True,
+        )
+        if failure == "drain":
+
+            def fail_bind(_buffers):
+                raise RuntimeError("injected load failure")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    group,
+                    "_bind_device_buffers",
+                    fail_bind,
+                )
+                patch.setattr(
+                    current_omni_platform,
+                    "synchronize",
+                    Mock(side_effect=RuntimeError("injected cleanup failure")),
+                )
+                with pytest.raises(RuntimeError, match="injected cleanup"):
+                    group.load()
+                with pytest.raises(RuntimeError, match="restore CPU"):
+                    group.load()
+            target, method = current_omni_platform, "synchronize"
+        else:
+            group.load()
+            group.offload()
+            target, method = dist_backend_module, "restore_tensor_storage"
+        backing = weakref.ref(group._gpu_buffers[0][torch.float32])
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                target,
+                method,
+                Mock(side_effect=RuntimeError("injected cleanup failure")),
+            )
+            with pytest.raises(RuntimeError, match="injected cleanup"):
+                group.restore_to_cpu()
+            assert backing() is not None
+        group.restore_to_cpu()
+        gc.collect()
+        assert backing() is None
+
     def test_constructor_failure_leaves_every_block_materialized(self, monkeypatch):
         blocks = [nn.Linear(2, 2), nn.Linear(2, 2)]
         expected = [block.weight.detach().clone() for block in blocks]
@@ -1403,6 +2001,86 @@ class TestMmapWeightLoading:
                 if registry is not None:
                     assert registry.get_hook("distributed_layerwise_offload") is None
 
+    def test_pinned_dit_keeps_ordinary_weights_beside_a_planned_dit(self, tmp_path, patched_offload_runtime):
+        class Transformer(nn.Module):
+            _layerwise_offload_blocks_attrs = ["blocks"]
+
+            def __init__(self):
+                super().__init__()
+                self.blocks = nn.ModuleList([nn.Linear(2, 2, bias=False) for _ in range(2)])
+
+            def forward(self, x):
+                for block in self.blocks:
+                    x = block(x)
+                return x
+
+        class Pipeline(nn.Module):
+            _offload_plan = OffloadPlan(component_backing={"transformer_2": BackingKind.PINNED})
+
+            def __init__(self):
+                super().__init__()
+                self.transformer = Transformer()
+                self.transformer_2 = Transformer()
+
+            @staticmethod
+            def _remap_ckpt_key(key):
+                return key
+
+        pipeline = Pipeline()
+        with torch.no_grad():
+            for block in pipeline.transformer.blocks:
+                block.weight.copy_(torch.randn_like(block.weight))
+            for block in pipeline.transformer_2.blocks:
+                block.weight.copy_(torch.randn_like(block.weight))
+        planned_weights = {
+            name: parameter.detach().clone()
+            for name, parameter in pipeline.named_parameters()
+            if name.startswith("transformer.")
+        }
+        pinned_weights = {
+            name: parameter.detach().clone()
+            for name, parameter in pipeline.named_parameters()
+            if name.startswith("transformer_2.")
+        }
+        x = torch.randn(1, 2)
+        with torch.no_grad():
+            expected_planned = pipeline.transformer(x)
+            expected_pinned = pipeline.transformer_2(x)
+        checkpoint_file = tmp_path / "model.safetensors"
+        save_file(planned_weights, str(checkpoint_file))
+        plan = HostWeightPlan(
+            backing_kind="checkpoint_mmap",
+            bindings={
+                name: TensorBinding(checkpoint_key=name, file_path=str(checkpoint_file)) for name in planned_weights
+            },
+            planned_source_prefixes=frozenset({"transformer."}),
+        )
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=False,
+            ),
+            torch.device("cpu"),
+            host_weight_plan=plan,
+        )
+
+        try:
+            backend.enable(pipeline)
+            # The backend stages the PINNED DiT instead of converting it to
+            # meta; its forward below proves the ordinary weights survived.
+            assert all(not parameter.is_meta for parameter in pipeline.transformer_2.parameters())
+            with torch.no_grad():
+                torch.testing.assert_close(pipeline.transformer(x), expected_planned)
+                torch.testing.assert_close(pipeline.transformer_2(x), expected_pinned)
+        finally:
+            backend.disable()
+
+        for name, parameter in pipeline.named_parameters():
+            torch.testing.assert_close(
+                parameter,
+                planned_weights.get(name, pinned_weights.get(name)),
+            )
+
     def test_runs_model_post_load_hook(self, tmp_path, patched_offload_runtime):
         pipeline = _MmapPostLoadPipeline()
         weights = {name: torch.ones(param.shape, dtype=torch.bfloat16) for name, param in pipeline.named_parameters()}
@@ -1493,6 +2171,97 @@ class TestMmapWeightLoading:
         assert backend.dp_group is None
         assert all(hook.rank_local_mmap for group in backend._all_hook_groups for hook in group)
         backend.disable()
+
+    def test_multirank_allgather_keeps_checkpoint_qkv_reordering(self, tmp_path, patched_offload_runtime, monkeypatch):
+        """Regression test: a multi-rank AllGather still applies plan transforms.
+
+        The loader skips ordinary DiT loading once a checkpoint-mmap plan
+        exists, so every transport must apply the plan's layout conversion
+        while packing. Dropping it on AllGather preserves every shape and
+        silently consumes grouped QKV in the wrong runtime order.
+        """
+
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                # Two heads; the checkpoint groups rows per head as (q, k, v)
+                # while the runtime expects every q row, then k, then v.
+                self.qkv = nn.Linear(6, 2, bias=False)
+
+        class Transformer(nn.Module):
+            _layerwise_offload_blocks_attrs = ["blocks"]
+
+            def __init__(self):
+                super().__init__()
+                self.blocks = nn.ModuleList([Block(), Block()])
+
+        class Pipeline(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.transformer = Transformer()
+
+        def to_runtime_layout(tensor):
+            return tensor.view(2, 3, 2).transpose(0, 1).reshape(6, 2)
+
+        # Ordinary loading yields these runtime weights.
+        ordinary = {index: torch.arange(12, dtype=torch.float32).view(6, 2) + 12 * index for index in range(2)}
+        checkpoint = {
+            f"blocks.{index}.qkv.weight": weight.view(3, 2, 2).transpose(0, 1).reshape(6, 2)
+            for index, weight in ordinary.items()
+        }
+        checkpoint_file = tmp_path / "model.safetensors"
+        save_file(checkpoint, str(checkpoint_file))
+
+        def build_rank(rank):
+            pipeline = Pipeline()
+            bindings = {
+                f"transformer.blocks.{index}.qkv.weight": TensorBinding(
+                    checkpoint_key=f"blocks.{index}.qkv.weight",
+                    file_path=str(checkpoint_file),
+                    transform=to_runtime_layout,
+                )
+                for index in range(2)
+            }
+            backend = DistributedLayerwiseOffloadBackend(
+                OffloadConfig(
+                    strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                    pin_cpu_memory=False,
+                    dp_size=2,
+                    dlo_use_allgather=True,
+                ),
+                torch.device("cpu"),
+                host_weight_plan=HostWeightPlan(backing_kind="checkpoint_mmap", bindings=bindings),
+            )
+            backend.dp_group = object()
+            backend.rank = rank
+            backend.enable(pipeline)
+            assert not backend._using_rank_local_mmap
+            return pipeline, backend
+
+        ranks = [build_rank(rank) for rank in range(2)]
+
+        # Emulate the collective: the gathered output is rank 0's shard
+        # followed by rank 1's.  The test runs the ranks one hook at a time.
+        pending = {}
+
+        def fake_all_gather(output, local_shard, group=None):
+            if output.numel() not in pending:
+                pending[output.numel()] = (output, local_shard.clone())
+                return
+            first_output, first_shard = pending.pop(output.numel())
+            gathered = torch.cat([first_shard, local_shard])
+            first_output.copy_(gathered)
+            output.copy_(gathered)
+
+        monkeypatch.setattr(dist, "all_gather_into_tensor", fake_all_gather)
+
+        for index in range(2):
+            for rank in range(2):
+                ranks[rank][1]._all_hook_groups[0][index].prefetch_layer(slot=index, non_blocking=False)
+            # Both ranks now hold the gathered runtime weights.
+            for rank in range(2):
+                assert torch.equal(ranks[rank][0].transformer.blocks[index].qkv.weight, ordinary[index])
+        assert not pending
 
     def test_hwr_carrier_is_taken_and_released_after_bounded_staging(self, patched_offload_runtime):
         """A warm HWR plan uses the existing two-slot rank-local transport."""
@@ -1605,12 +2374,43 @@ class TestMmapWeightLoading:
         assert not backend._blocks
         assert not backend._all_hook_groups
 
+    def test_independent_root_rejection_releases_hwr_lease(self, patched_offload_runtime):
+        _, backend, carrier, lease = _hwr_backend()
+
+        with pytest.raises(ValueError, match="Independent CPU roots"):
+            backend.enable(_independent_projection_pipeline())
+
+        assert not carrier.taken
+        assert lease.closed
+
 
 class TestCrossGroupSharedBuffer:
     """Regression test: when multiple DiT groups share the same 2 GPU
     buffers, the first block of each group must always sync-prefetch on
     entry, because another group may have overwritten the shared slot.
     """
+
+    def test_reenter_streamed_group_after_explicit_offload(self, patched_offload_runtime):
+        pipeline = _independent_projection_pipeline()
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE, pin_cpu_memory=False, dlo_use_allgather=False
+            ),
+            torch.device("cpu"),
+        )
+        refiner = pipeline.transformer.token_refiner
+        x = torch.ones(1, 2)
+        with torch.no_grad():
+            expected = refiner(x)
+            backend.enable(pipeline)
+            torch.testing.assert_close(refiner(x), expected)
+            # Encoder scope exit drops the bindings even if its tail still owns
+            # the first block's slot when the request aborts before denoise.
+            for hooks in backend._all_hook_groups:
+                for hook in hooks:
+                    hook.offload_layer()
+            torch.testing.assert_close(refiner(x), expected)
+            backend.disable()
 
     def test_group_first_hook_forces_sync_prefetch(self, dist_group, patched_offload_runtime):
         """Verify _is_group_first=True forces sync-prefetch in pre_forward
@@ -1663,6 +2463,66 @@ class TestCrossGroupSharedBuffer:
         sync_called[0] = False
         hook_a.pre_forward(block_a)
         assert not sync_called[0], "Should skip sync-prefetch when slot_group matches (non-contaminated)"
+
+    def test_group_first_rematerializes_after_whole_group_offload(self, patched_offload_runtime):
+        """A whole-group offload must not leave the next pass on empty weights.
+
+        The tail hook prefetches block 0 for the next pass and stamps the
+        shared slot with this group. Releasing every hook afterwards, as
+        MiniMax-H3's encoder offload_to_cpu() does, drops that prefetch but
+        leaves the stamp. The following group-first pre_forward has to load
+        block 0 again.
+        """
+        blocks = nn.ModuleList([nn.Linear(2, 2, bias=False) for _ in range(2)])
+        with torch.no_grad():
+            blocks[0].weight.copy_(torch.arange(4, dtype=torch.float32).reshape(2, 2))
+            blocks[1].weight.copy_(torch.arange(10, 14, dtype=torch.float32).reshape(2, 2))
+        expected_first = blocks[0].weight.detach().clone()
+
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=False,
+                dlo_use_allgather=False,
+            ),
+            torch.device("cpu"),
+        )
+        hooks = backend._install_hook_group(blocks, "dit")
+        shared_buffers = backend._allocate_shared_buffers(hooks)
+        shared_slot_group = [-1, -1]
+        shared_slot_owner = [-1, -1]
+        for hook in hooks:
+            hook.gpu_buffers = shared_buffers
+            hook._group_id = 0
+            hook._shared_slot_group = shared_slot_group
+            hook._shared_slot_owner = shared_slot_owner
+
+        def hook_for(block: nn.Module) -> DistributedLayerwiseOffloadHook:
+            registry = block._hook_registry
+            found = registry.get_hook(DistributedLayerwiseOffloadHook._HOOK_NAME)
+            assert isinstance(found, DistributedLayerwiseOffloadHook)
+            return found
+
+        def run_pass() -> None:
+            for block in blocks:
+                hook = hook_for(block)
+                hook.pre_forward(block)
+                hook.post_forward(block, None)
+
+        run_pass()
+        first_hook = hook_for(blocks[0])
+        assert first_hook.is_materialized
+        torch.testing.assert_close(blocks[0].weight, expected_first)
+
+        for block in blocks:
+            hook_for(block).offload_layer()
+
+        assert not first_hook.is_materialized
+        assert blocks[0].weight.is_meta or blocks[0].weight.numel() == 0
+
+        first_hook.pre_forward(blocks[0])
+        assert first_hook.is_materialized
+        torch.testing.assert_close(blocks[0].weight, expected_first)
 
 
 class TestAllGatherOutputSlicing:
@@ -2073,7 +2933,7 @@ class TestMmapValidation:
         )
 
         assert result.plan is None
-        assert "1 required DiT tensors" in result.fallback_reason
+        assert "1 required component tensors" in result.fallback_reason
         assert pipeline.transformer.blocks[0].weight is original_weight
         assert not original_weight.is_meta
 
@@ -2107,6 +2967,25 @@ class TestMmapValidation:
 
         assert result.plan is None
         assert result.fallback_reason == "TP=2 requires the ordinary loader"
+
+    def test_load_time_fusion_falls_back_before_checkpoint_discovery(self):
+        class FusedPipeline(nn.Module):
+            @property
+            def lora_is_fused(self) -> bool:
+                return True
+
+        result = build_checkpoint_mmap_plan(
+            FusedPipeline(),
+            dit_modules=(),
+            sources=(),
+            model_path="unused",
+            tensor_parallel_size=1,
+            use_hsdp=False,
+            online_quantization=False,
+        )
+
+        assert result.plan is None
+        assert result.fallback_reason == "load-time weight fusion requires the ordinary loader"
 
     @pytest.mark.parametrize(
         ("use_hsdp", "online_quantization", "expected_reason"),
@@ -2626,99 +3505,13 @@ class TestConfigValidation:
 
 
 class TestDynamicSlotTracking:
-    """Tests for dynamic slot tracking with odd and even block counts.
+    """Test the production hooks that track dynamic prefetch slots.
 
     With i%2 initialization alone, odd block counts cause the circular
     tail→head prefetch to collide with the head's read slot (both map
     to slot 0).  Dynamic slot tracking via _prefetched_slot corrects
     this by reading the actual slot from the previous hook's prefetch.
     """
-
-    @staticmethod
-    def _trace_slots(num_blocks: int, num_iterations: int = 1):
-        """Trace slot assignments through forward passes (pure logic, no hooks).
-
-        Returns a list of (read_slot, write_slot) per block per iteration.
-        """
-        # Initial i%2 assignment (same as enable())
-        current_slots = [i % 2 for i in range(num_blocks)]
-        prefetched_slots: list[int | None] = [None] * num_blocks
-
-        # Sync-prefetch: tail hook prefetches into slot 0
-        prefetched_slots[-1] = 0
-
-        results = []
-        for _ in range(num_iterations):
-            for i in range(num_blocks):
-                prev_idx = (i - 1) % num_blocks
-
-                # Dynamic slot tracking: read from prev's prefetched slot
-                prefetched_slot = prefetched_slots[prev_idx]
-                if prefetched_slot is not None:
-                    current_slots[i] = prefetched_slot
-
-                read_slot = current_slots[i]
-
-                # Prefetch into other slot
-                next_slot = 1 - read_slot
-                current_slots[i] = next_slot
-                prefetched_slots[i] = next_slot
-
-                results.append((read_slot, next_slot))
-
-        return results
-
-    def test_odd_block_count_no_collision(self):
-        """3 blocks (odd): no read/write slot collision."""
-        results = self._trace_slots(3)
-        for i, (read, write) in enumerate(results):
-            assert read != write, f"Block {i % 3} (step {i}): read={read} == write={write}"
-
-    def test_even_block_count_no_collision(self):
-        """4 blocks (even): no read/write slot collision."""
-        results = self._trace_slots(4)
-        for i, (read, write) in enumerate(results):
-            assert read != write, f"Block {i % 4} (step {i}): read={read} == write={write}"
-
-    def test_large_odd_block_count(self):
-        """7 blocks (odd): no collision across all blocks."""
-        results = self._trace_slots(7)
-        for i, (read, write) in enumerate(results):
-            assert read != write, f"Block {i % 7} (step {i}): read={read} == write={write}"
-
-    def test_5_blocks_two_iterations(self):
-        """5 blocks (odd), 2 iterations: no collision in either pass."""
-        results = self._trace_slots(5, num_iterations=2)
-        n = 5
-        for iteration in range(2):
-            for i in range(n):
-                idx = iteration * n + i
-                read, write = results[idx]
-                assert read != write, f"Iter {iteration} block {i}: read={read} == write={write}"
-
-    def test_3_blocks_three_iterations(self):
-        """3 blocks (odd), 3 iterations: no collision across all passes."""
-        results = self._trace_slots(3, num_iterations=3)
-        n = 3
-        for iteration in range(3):
-            for i in range(n):
-                idx = iteration * n + i
-                read, write = results[idx]
-                assert read != write, f"Iter {iteration} block {i}: read={read} == write={write}"
-
-    def test_72_blocks_cosmos3(self):
-        """72 blocks (Cosmos3, even): no collision."""
-        results = self._trace_slots(72)
-        for i, (read, write) in enumerate(results):
-            assert read != write, f"Block {i % 72} (step {i}): read={read} == write={write}"
-
-    def test_slots_alternate_within_iteration(self):
-        """Within one iteration, consecutive blocks should use alternating slots."""
-        results = self._trace_slots(6)
-        for i in range(6):
-            read, write = results[i]
-            # Each block reads from one slot and writes to the other
-            assert {read, write} == {0, 1}, f"Block {i}: slots {read},{write} don't cover both"
 
     def test_prefetched_slot_set_after_prefetch(self, dist_group, patched_offload_runtime):
         """prefetch_layer should set _prefetched_slot to the slot argument."""
@@ -2894,6 +3687,40 @@ class TestDistributedComponentSelection:
         )
         backend.disable()
 
+    def test_fused_checkpoint_binding_is_rejected_on_a_collective_transport(self, patched_offload_runtime):
+        """A fused binding packed by AllGather would ship the empty placeholder.
+
+        Only rank-local staging assembles fused runtime tensors, so the
+        collective transport must fail closed instead of silently packing the
+        uninitialized placeholder the mmap loader leaves behind.
+        """
+        pipeline = _GenericDistributedEncoderPipeline()
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=False,
+                dp_size=2,
+                components=frozenset({"dit", "text_encoder"}),
+                dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
+            ),
+            torch.device("cpu"),
+            host_weight_plan=HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={
+                    "transformer.blocks.0.weight": FusedTensorBinding(
+                        checkpoint_keys=("a", "b"),
+                        file_paths=("a.safetensors", "b.safetensors"),
+                        fuse=torch.cat,
+                    ),
+                },
+                planned_source_prefixes=frozenset({"transformer."}),
+            ),
+        )
+        backend.dp_group = object()
+
+        with pytest.raises(RuntimeError, match="rank-local transport"):
+            backend.enable(pipeline)
+
     def test_partial_dit_enable_failure_restores_weights_and_hooks(
         self,
         patched_offload_runtime,
@@ -2930,6 +3757,91 @@ class TestDistributedComponentSelection:
             registry = getattr(block, "_hook_registry", None)
             assert registry is None or registry.get_hook("distributed_layerwise_offload") is None
             torch.testing.assert_close(block.weight, expected)
+
+    @pytest.mark.parametrize(
+        ("pin_cpu_memory", "is_cuda", "configured"),
+        [(True, True, True), (False, True, False), (True, False, False)],
+    )
+    def test_enable_configures_pinned_allocator_before_pinning(
+        self, patched_offload_runtime, monkeypatch, pin_cpu_memory, is_cuda, configured
+    ):
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=pin_cpu_memory,
+                dlo_use_allgather=False,
+                components=frozenset({"dit"}),
+            ),
+            torch.device("cpu"),
+        )
+        monkeypatch.setattr(dist_backend_module.current_omni_platform, "is_cuda", lambda: is_cuda)
+        calls: list[str] = []
+        monkeypatch.setattr(dist_backend_module, "_configure_pinned_host_allocator", lambda: calls.append("configured"))
+
+        def stop_before_pinning(*_args, **_kwargs):
+            calls.append("planned")
+            raise RuntimeError("stop before pinning")
+
+        # Settings only affect later allocations, so they must precede the
+        # plan that leads to every shard being pinned.
+        monkeypatch.setattr(dist_backend_module, "resolve_offload_plan", stop_before_pinning)
+
+        with pytest.raises(RuntimeError, match="stop before pinning"):
+            backend.enable(nn.Module())
+        assert calls == (["configured", "planned"] if configured else ["planned"])
+
+    @pytest.mark.parametrize(
+        ("allocator_conf", "expected"),
+        [
+            ("", "pinned_max_round_threshold_mb:64,pinned_use_cuda_host_register:True,pinned_num_register_threads:8"),
+            (
+                "expandable_segments:True,pinned_use_cuda_host_register:False",
+                "expandable_segments:True,pinned_use_cuda_host_register:False,"
+                "pinned_max_round_threshold_mb:64,pinned_num_register_threads:8",
+            ),
+            (
+                "pinned_max_round_threshold_mb:128,pinned_num_register_threads:4,pinned_use_cuda_host_register:False",
+                None,
+            ),
+            (
+                "expandable_segments:True,pinned_use_hip_host_register:False",
+                "expandable_segments:True,pinned_use_hip_host_register:False,"
+                "pinned_max_round_threshold_mb:64,pinned_num_register_threads:8",
+            ),
+            (
+                "pinned_max_round_threshold_mb:128,pinned_num_register_threads:4,pinned_use_hip_host_register:False",
+                None,
+            ),
+            (
+                "max_split_size_mb:128",
+                "max_split_size_mb:128,pinned_max_round_threshold_mb:64,"
+                "pinned_use_cuda_host_register:True,pinned_num_register_threads:8",
+            ),
+            (
+                "max_split_size_mb:128, ",
+                "max_split_size_mb:128,pinned_max_round_threshold_mb:64,"
+                "pinned_use_cuda_host_register:True,pinned_num_register_threads:8",
+            ),
+            (
+                "max_split_size_mb:128,roundup_power2_divisions:[256:1,512:2,>:4],"
+                "garbage_collection_threshold:0.8,max_non_split_rounding_mb:64",
+                "max_split_size_mb:128,roundup_power2_divisions:[256:1,512:2,>:4],"
+                "garbage_collection_threshold:0.8,max_non_split_rounding_mb:64,"
+                "pinned_max_round_threshold_mb:64,pinned_use_cuda_host_register:True,pinned_num_register_threads:8",
+            ),
+        ],
+    )
+    def test_pinned_allocator_settings_keep_user_choices(self, monkeypatch, allocator_conf, expected):
+        for name in ("PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"):
+            monkeypatch.delenv(name, raising=False)
+        # Runtime settings may differ from the environment that initialized PyTorch.
+        monkeypatch.setattr(torch._C, "_accelerator_getAllocatorSettings", lambda: allocator_conf)
+        applied: list[str] = []
+        monkeypatch.setattr(torch._C, "_accelerator_setAllocatorSettings", applied.append)
+
+        dist_backend_module._configure_pinned_host_allocator()
+
+        assert applied == ([expected] if expected else [])
 
     def test_multirank_enable_failure_cleanup_skips_restore_collective(
         self, monkeypatch, mocker, patched_offload_runtime
@@ -2976,7 +3888,7 @@ class TestDistributedComponentSelection:
         with pytest.raises(RuntimeError, match="recreate the backend and reload the pipeline"):
             backend.enable(nn.Module())
 
-    def test_worker_shutdown_skips_allgather_restore(self, patched_offload_runtime, mocker):
+    def test_worker_shutdown_skips_allgather_and_rank_local_restore(self, patched_offload_runtime, mocker):
         # Restoring AllGather blocks rebuilds the full DiT on every rank's host,
         # which outlived the executor's shutdown grace period (issue 8081).
         backend = DistributedLayerwiseOffloadBackend(
@@ -3000,7 +3912,7 @@ class TestDistributedComponentSelection:
         worker.shutdown()
 
         allgather_hook.restore_next_block_to_cpu.assert_not_called()
-        rank_local_hook.restore_next_block_to_cpu.assert_called_once_with()
+        rank_local_hook.restore_next_block_to_cpu.assert_not_called()
         assert not backend.enabled
         assert not backend._all_hook_groups
 

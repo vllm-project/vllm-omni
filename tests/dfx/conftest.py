@@ -2,13 +2,18 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import json
+import logging
+import math
 import os
 import subprocess
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from datetime import datetime
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Any
+from tempfile import TemporaryDirectory
+from typing import Any, TypeGuard
 
 import pytest
 
@@ -17,6 +22,232 @@ from tests.helpers.hardware import get_runtime_resource_label as get_runtime_res
 from tests.helpers.mark import get_hardware_mark_list, hardware_marks
 from tests.helpers.runtime import OmniServerParams
 from tests.helpers.stage_config import modify_stage_config
+
+BASELINE_REGRESSION_TOLERANCE = 0.10
+
+BUILDKITE_BASELINE_FAILURE_EXIT_STATUS = 42
+_BASELINE_FAILURE_COUNT = pytest.StashKey[int]()
+_PLUGIN_NAME = "vllm-omni-baseline-retry"
+_THRESHOLD_REGRESSION_PROPERTY = "performance_baseline_threshold_regression"
+
+
+class PerformanceBaselineRegressionError(AssertionError):
+    """One or more measured metrics exceeded their configured envelope."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        failed_metrics: set[str] | frozenset[str] = frozenset(),
+        threshold_metrics: set[str] | frozenset[str] = frozenset(),
+    ) -> None:
+        super().__init__(message)
+        self.failed_metrics = frozenset(failed_metrics)
+        self.threshold_metrics = frozenset(threshold_metrics)
+
+    @property
+    def is_threshold_regression(self) -> bool:
+        return bool(self.failed_metrics) and self.failed_metrics == self.threshold_metrics
+
+
+def _is_threshold_regression_report(report: pytest.TestReport) -> bool:
+    return any(name == _THRESHOLD_REGRESSION_PROPERTY and value is True for name, value in report.user_properties)
+
+
+class _BaselineFailureCounter:
+    """Count threshold regressions on the process that owns the exit status."""
+
+    def __init__(self, config: pytest.Config) -> None:
+        self.config = config
+
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        if report.when != "call" or not _is_threshold_regression_report(report):
+            return
+        stash = self.config.stash
+        stash[_BASELINE_FAILURE_COUNT] = stash.get(_BASELINE_FAILURE_COUNT, 0) + 1
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    if config.pluginmanager.has_plugin(_PLUGIN_NAME):
+        return
+    config.pluginmanager.register(_BaselineFailureCounter(config), _PLUGIN_NAME)
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]):
+    report = yield
+    error = call.excinfo.value if call.excinfo is not None else None
+    if (
+        report.failed
+        and report.when == "call"
+        and isinstance(error, PerformanceBaselineRegressionError)
+        and error.is_threshold_regression
+    ):
+        report.user_properties.append((_THRESHOLD_REGRESSION_PROPERTY, True))
+    return report
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    if exitstatus != pytest.ExitCode.TESTS_FAILED or not os.environ.get("BUILDKITE_BRANCH"):
+        return
+    baseline_failures = session.config.stash.get(_BASELINE_FAILURE_COUNT, 0)
+    if baseline_failures and baseline_failures == session.testsfailed:
+        session.exitstatus = BUILDKITE_BASELINE_FAILURE_EXIT_STATUS
+
+
+# Substrings, not a closed metric list. ``throughput_qps`` matches the higher
+# group only; ``mean_audio_rtf`` and ``peak_memory_mb_mean`` match the lower group.
+_LOWER_IS_BETTER_TOKENS = ("latency", "ttft", "tpot", "itl", "e2el", "ttfp", "ttfc", "interval", "rtf", "memory")
+_HIGHER_IS_BETTER_TOKENS = ("throughput", "qps", "fps")
+
+
+def metric_lower_is_better(name: str) -> bool:
+    """Return whether a smaller measured value is the better one."""
+    key = name.lower().replace("-", "_")
+    lower = any(token in key for token in _LOWER_IS_BETTER_TOKENS)
+    higher = any(token in key for token in _HIGHER_IS_BETTER_TOKENS)
+    if lower and higher:
+        raise ValueError(f"baseline metric {name!r} matches both a higher-is-better token and a lower-is-better token")
+    if lower:
+        return True
+    if higher:
+        return False
+    raise ValueError(
+        f"baseline metric {name!r} has no regression direction; "
+        "use a latency/memory/rtf-style name or a throughput/qps-style name"
+    )
+
+
+def _is_finite_number(value: object) -> TypeGuard[int | float]:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _worse_ratio(measured: float, baseline: float, *, lower_is_better: bool) -> float:
+    """Fraction by which ``measured`` is worse than ``baseline``.
+
+    Zero baseline has no percentage scale: any move in the bad direction is
+    treated as an unbounded regression, and a value that is not worse passes.
+    """
+    if baseline == 0:
+        bad = measured > 0 if lower_is_better else measured < 0
+        return math.inf if bad else 0.0
+    if lower_is_better:
+        return (measured - baseline) / baseline
+    return (baseline - measured) / baseline
+
+
+def _regressed(worse_ratio: float, tolerance: float) -> bool:
+    # Only regressions strictly beyond tolerance fail; allow float noise at the boundary.
+    if worse_ratio <= tolerance:
+        return False
+    return not math.isclose(worse_ratio, tolerance, rel_tol=1e-9, abs_tol=1e-12)
+
+
+def assert_baseline_within_tolerance(
+    measured: Mapping[str, Any],
+    baseline: Mapping[str, Any] | None,
+    hardware: str | None,
+    *,
+    tolerance: float = BASELINE_REGRESSION_TOLERANCE,
+    required: bool = False,
+) -> None:
+    """Fail when any metric in the current hardware bucket is more than ``tolerance`` worse.
+
+    ``baseline`` is the sweep-resolved hardware-nested map
+    (``{"H100": {"request_throughput": 1.2}}``). Missing or empty baselines
+    and missing or unmatched hardware log a warning and skip comparison,
+    unless ``required=True`` requests a failure instead.
+    """
+    baseline_hardware = hardware
+    # Ascend runtime labels use the A2/A3 resource buckets when no exact bucket exists.
+    if isinstance(baseline, dict) and hardware not in baseline:
+        if hardware in ("910B", "910B4") and "A2" in baseline:
+            baseline_hardware = "A2"
+        elif hardware == "910" and "A3" in baseline:
+            baseline_hardware = "A3"
+    if (
+        not isinstance(baseline, dict)
+        or not baseline
+        or not isinstance(baseline_hardware, str)
+        or not baseline_hardware
+        or baseline_hardware not in baseline
+    ):
+        available = list(baseline) if isinstance(baseline, dict) else []
+        message = f"No matching baseline for hardware {hardware!r}; available hardware: {available}"
+        if required:
+            raise AssertionError(message)
+        logging.getLogger(__name__).warning("[baseline-check] SKIP: %s", message)
+        print(f"[baseline-check] WARNING SKIP: {message}", flush=True)
+        return
+    bucket = baseline[baseline_hardware]
+    if not isinstance(bucket, dict) or not bucket:
+        raise AssertionError(f"baseline[{baseline_hardware!r}] must be a non-empty metric map, got {bucket!r}")
+
+    print(
+        f"[baseline-check] START hardware={hardware} baseline_hardware={baseline_hardware} "
+        f"tolerance={tolerance:.0%} metrics={len(bucket)}",
+        flush=True,
+    )
+    failures: list[str] = []
+    failed_metrics: set[str] = set()
+    threshold_metrics: set[str] = set()
+    for name, expected in bucket.items():
+        if isinstance(expected, (list, tuple)):
+            failures.append(f"{name}: baseline is still a sweep list; resolve the sweep step before comparing")
+            failed_metrics.add(str(name))
+            continue
+        if not _is_finite_number(expected):
+            failures.append(f"{name}: baseline {expected!r} is not a finite number")
+            failed_metrics.add(str(name))
+            continue
+        if expected < 0:
+            failures.append(f"{name}: negative baseline {expected} is not supported")
+            failed_metrics.add(str(name))
+            continue
+        actual = measured.get(name)
+        if not _is_finite_number(actual):
+            failures.append(f"{name}: measured value {actual!r} is not a finite number")
+            failed_metrics.add(str(name))
+            continue
+        if actual < 0:
+            failures.append(f"{name}: negative measured value {actual} is not supported")
+            failed_metrics.add(str(name))
+            continue
+        try:
+            lower_is_better = metric_lower_is_better(str(name))
+        except ValueError as exc:
+            failures.append(str(exc))
+            failed_metrics.add(str(name))
+            continue
+        ratio = _worse_ratio(float(actual), float(expected), lower_is_better=lower_is_better)
+        regressed = _regressed(ratio, tolerance)
+        print(
+            f"[baseline-check] {'FAIL' if regressed else 'PASS'} {name}: "
+            f"measured={actual} baseline={expected} regression={ratio:.2%} tolerance={tolerance:.0%}",
+            flush=True,
+        )
+        if not regressed:
+            continue
+        if lower_is_better:
+            limit = float(expected) * (1 + tolerance)
+            direction = "above"
+        else:
+            limit = float(expected) * (1 - tolerance)
+            direction = "below"
+        failures.append(
+            f"{name}: measured {actual} is more than {tolerance:.0%} {direction} "
+            f"baseline {expected} on {hardware} (limit {limit})"
+        )
+        failed_metrics.add(str(name))
+        threshold_metrics.add(str(name))
+    if failures:
+        logging.getLogger(__name__).error("[baseline-check] FAIL hardware=%s: %s", hardware, "; ".join(failures))
+        raise PerformanceBaselineRegressionError(
+            "performance baseline regression:\n" + "\n".join(failures),
+            failed_metrics=failed_metrics,
+            threshold_metrics=threshold_metrics,
+        )
+    print(f"[baseline-check] PASS hardware={hardware}: all {len(bucket)} metrics passed", flush=True)
 
 
 def _named_pytest_marks(names: list[str]) -> list[pytest.MarkDecorator]:
@@ -86,22 +317,6 @@ def resolve_pytest_marks(mark_field: Any) -> list[pytest.MarkDecorator]:
         return marks
 
     raise ValueError(f"mark must be a list; got {type(mark_field).__name__}")
-
-
-def is_diffusion_perf_config(cfg: dict[str, Any]) -> bool:
-    """True for perf JSON cases intended for ``run_diffusion_benchmark.py``.
-
-    Schema split (not marks / endpoints):
-
-    - ``benchmark_params[].dataset`` → diffusion client (``run_diffusion_benchmark.py``)
-    - ``benchmark_params[].dataset_name`` → ``vllm bench serve --omni`` (``run_benchmark.py``)
-    """
-    for params in cfg.get("benchmark_params") or []:
-        if not isinstance(params, dict):
-            continue
-        if "dataset" in params and "dataset_name" not in params:
-            return True
-    return False
 
 
 def _marks_by_test_name(configs: list[dict[str, Any]]) -> dict[str, list[pytest.MarkDecorator]]:
@@ -180,6 +395,33 @@ def load_configs(config_path: str) -> list[dict[str, Any]]:
         raise RuntimeError(f"Failed to load configuration file: {str(e)}")
 
 
+def _reject_retired_perf_schema(configs: list[Any], source: str) -> None:
+    """Fail before parametrization when a case still uses the retired perf schema.
+
+    ``benchmark_params[].dataset`` without ``dataset_name`` was the diffusion-client
+    shape previously routed to ``run_diffusion_benchmark.py``. That runner is gone.
+    Do not skip the case: an explicit file or a leftover JSON in a directory merge
+    must not reach ``run_benchmark.py``.
+    """
+    if not isinstance(configs, list):
+        return
+    for config in configs:
+        if not isinstance(config, dict):
+            continue
+        params_list = config.get("benchmark_params") or []
+        if not isinstance(params_list, list):
+            continue
+        for params in params_list:
+            if isinstance(params, dict) and "dataset" in params and "dataset_name" not in params:
+                test_name = config.get("test_name", "<unnamed>")
+                raise ValueError(
+                    f"{source}: case {test_name!r} uses the retired diffusion-client schema "
+                    "(benchmark_params has 'dataset' without 'dataset_name'). "
+                    "Migrate to the standard dataset_name schema used by run_benchmark.py; "
+                    "run_diffusion_benchmark.py is retired."
+                )
+
+
 def load_benchmark_configs(
     config_path: str | None = None,
     *,
@@ -190,14 +432,22 @@ def load_benchmark_configs(
     When *config_path* is omitted, every ``*.json`` in *config_dir* is loaded and
     concatenated. Pytest ``-m`` expressions then select cases via each entry's
     ``mark`` field (e.g. ``-m tts`` after bulk load).
+
+    Both the explicit file and the directory merge reject the retired perf schema
+    (``dataset`` without ``dataset_name``) before the caller parametrizes cases.
+    ``load_configs`` stays a raw JSON parse for callers that still use that shape.
     """
     if config_path is not None:
-        return load_configs(config_path)
+        configs = load_configs(config_path)
+        _reject_retired_perf_schema(configs, str(Path(config_path).resolve()))
+        return configs
     if config_dir is None:
         raise ValueError("load_benchmark_configs requires config_path or config_dir")
     configs: list[dict[str, Any]] = []
     for path in sorted(config_dir.glob("*.json")):
-        configs.extend(load_configs(str(path)))
+        loaded = load_configs(str(path))
+        _reject_retired_perf_schema(loaded, str(path.resolve()))
+        configs.extend(loaded)
     if not configs:
         raise ValueError(f"No benchmark JSON files found under {config_dir}")
     return configs
@@ -577,6 +827,80 @@ def _cli_int_argument(args: list[str], name: str) -> int | None:
     return int(args[args.index(name) + 1])
 
 
+def _prefixed_accuracy_metrics(result: Mapping[str, object], prefix: str) -> dict[str, object]:
+    return {key: value for key, value in result.items() if isinstance(key, str) and key.startswith(prefix)}
+
+
+def _without_prefixed_keys(result: Mapping[str, object], prefix: str) -> Mapping[str, object]:
+    """Drop ``prefix*`` keys from the persisted perf JSON only; callers keep ``result``."""
+    if not any(isinstance(key, str) and key.startswith(prefix) for key in result):
+        return result
+    return {key: value for key, value in result.items() if not (isinstance(key, str) and key.startswith(prefix))}
+
+
+def _write_chat_accuracy_result(
+    result: Mapping[str, object],
+    *,
+    args: list[str],
+    test_name: str,
+    dataset_name: str,
+    suite: str,
+    metric_prefix: str,
+    default_acc_dir: Path,
+    num_prompt: int,
+    returncode: int,
+    started_at: datetime,
+    current_dt: str,
+    benchmark_params_name: str | None,
+    accuracy_baseline: Mapping[str, object] | None,
+) -> Path | None:
+    """Copy Daily-Omni / Seed-TTS scores into ``result_acc_*.json`` when CI opts in.
+
+    Opt-in is ``ACC_BENCH_RESULT_DIR``. Unset jobs keep scores only in the perf JSON.
+    When set, the persist path also strips those prefixed keys from the written
+    perf JSON and leaves them on the in-memory result for quality assertions.
+    """
+    if not os.environ.get("ACC_BENCH_RESULT_DIR"):
+        return None
+    from tests.e2e.accuracy.helpers import (
+        _acc_result_filename,
+        dfx_accuracy_result_dir,
+        write_dfx_accuracy_result,
+    )
+
+    model_id = result.get("model_id") or _cli_argument(args, "--model")
+    accuracy_path = dfx_accuracy_result_dir(default_acc_dir) / _acc_result_filename(
+        str(model_id),
+        suite,
+        when=started_at,
+    )
+    accuracy = _prefixed_accuracy_metrics(result, metric_prefix)
+    if not accuracy:
+        accuracy = {"status": "failed", "error": "benchmark did not produce an accuracy result"}
+    write_dfx_accuracy_result(
+        accuracy_path,
+        test_name=test_name,
+        name=benchmark_params_name,
+        model_id=str(model_id),
+        dataset=suite,
+        dataset_path=_cli_argument(args, "--dataset-path", dataset_name),
+        date=str(result.get("date") or current_dt),
+        hardware=str(result["Hardware"]),
+        baseline=accuracy_baseline or {},
+        branch=str(result["branch"]),
+        num_prompts=num_prompt,
+        max_concurrency=_cli_int_argument(args, "--max-concurrency"),
+        benchmark_exit_code=returncode,
+        generation={
+            "completed": result.get("completed", 0),
+            "failed": result.get("failed", 0),
+        },
+        accuracy=accuracy,
+    )
+    print(f"Accuracy result saved to {accuracy_path}")
+    return accuracy_path
+
+
 def _write_omniinteract_accuracy_result(
     result: dict[str, Any],
     *,
@@ -639,6 +963,140 @@ def _write_omniinteract_accuracy_result(
     return accuracy_path
 
 
+def prepare_dataset_benchmark(params: dict[str, object], stack: ExitStack) -> dict[str, object]:
+    """Apply a scenario's environment and materialize its verified dataset subset."""
+    from vllm_omni.benchmarks.data_modules import DatasetSource
+
+    prepared = dict(params)
+    environment = params.get("benchmark_env", {})
+    if not isinstance(environment, dict):
+        raise ValueError("benchmark_env must be an object")
+    if environment:
+        patch = stack.enter_context(pytest.MonkeyPatch.context())
+        for key, value in environment.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise ValueError("benchmark_env keys and values must be strings")
+            patch.setenv(key, value)
+    raw_source = params.get("dataset_source")
+    if raw_source is None:
+        return prepared
+    if not isinstance(raw_source, dict):
+        raise ValueError("dataset_source must be an object")
+    source = DatasetSource.from_config(raw_source)
+    counts = params.get("num_prompts")
+    if (
+        not isinstance(counts, list)
+        or len(counts) != 1
+        or type(counts[0]) is not int
+        or not 0 < counts[0] <= source.count
+    ):
+        raise ValueError("Each pinned dataset scenario requires one positive request count within the source")
+    count = counts[0]
+    validation = params.get("result_validation")
+    if not isinstance(validation, dict) or not isinstance(validation.get("accuracy"), bool):
+        raise ValueError("Pinned dataset scenarios require an explicit result_validation.accuracy boolean")
+    smoke = validation.get("smoke", False)
+    if not isinstance(smoke, bool):
+        raise ValueError("result_validation.smoke must be a boolean")
+    if validation["accuracy"] and not smoke and count != source.count:
+        raise ValueError("Accuracy qualification requires the complete pinned dataset; mark subsets as smoke")
+    limits = validation.get("accuracy_baseline", {})
+    if not isinstance(limits, dict) or any(not _is_finite_number(value) for value in limits.values()):
+        raise ValueError("accuracy_baseline must contain finite numerical thresholds")
+    metrics = validation.get("metrics", {})
+    if not isinstance(metrics, dict) or any(
+        not isinstance(key, str) or not isinstance(value, str) for key, value in metrics.items()
+    ):
+        raise ValueError("result_validation.metrics must map metric names to sample-count fields")
+    if not isinstance(validation.get("require_audio", False), bool):
+        raise ValueError("result_validation.require_audio must be a boolean")
+    indices = raw_source.get("sample_indices")
+    if indices is not None and (
+        not smoke or params.get("dataset_name") != "daily-omni" or not isinstance(indices, list)
+    ):
+        raise ValueError("Sample indices require a matching Daily-Omni smoke subset")
+    work = Path(stack.enter_context(TemporaryDirectory(prefix="benchmark-dataset-")))
+    if params.get("dataset_name") == "daily-omni":
+        from vllm_omni.benchmarks.data_modules.daily_omni_dataset import prepare_daily_omni_inputs
+
+        prepared.update(prepare_daily_omni_inputs(source, count, work, indices=indices))
+    elif params.get("dataset_name") == "seed-tts":
+        from vllm_omni.benchmarks.data_modules.seed_tts_dataset import prepare_seed_tts_inputs
+
+        prepared.update(prepare_seed_tts_inputs(source, count, work))
+    else:
+        raise ValueError(f"No pinned dataset preparation for {params.get('dataset_name')}")
+    return prepared
+
+
+def annotate_dataset_result(
+    result: dict[str, object],
+    returncode: int,
+    params: Mapping[str, object],
+    *,
+    check_baseline: bool,
+    require_baseline: bool,
+) -> dict[str, object]:
+    """Persist configured dataset coverage and quality diagnostics before asserting."""
+    from tests.e2e.accuracy import helpers
+    from vllm_omni.benchmarks.validation import coverage_errors, metric_coverage_errors
+
+    source = params["dataset_source"]
+    validation = params["result_validation"]
+    counts = params["num_prompts"]
+    metadata = params.get("result_metadata", {})
+    assert isinstance(source, dict) and isinstance(validation, dict) and isinstance(counts, list)
+    assert isinstance(metadata, dict), "result_metadata must be an object"
+    expected = counts[0]
+    accuracy = validation["accuracy"]
+    smoke = validation.get("smoke", False)
+    dataset = str(params["dataset_name"])
+    errors = coverage_errors(result, expected, require_audio=validation.get("require_audio", False))
+    errors += metric_coverage_errors(result, expected, validation.get("metrics", {}))
+    limits = validation.get("accuracy_baseline", {}) if accuracy else {}
+    if accuracy:
+        errors += helpers.dataset_accuracy_errors(result, dataset, expected, limits, enforce_thresholds=not smoke)
+    if returncode != 0:
+        errors.append(f"Benchmark subprocess exited with {returncode}")
+    annotated = dict(result)
+    for key, value in metadata.items():
+        if key in result and result[key] != value:
+            errors.append(f"result_metadata cannot overwrite measured result field {key}")
+        else:
+            annotated[key] = value
+    baseline = result.get("baseline") or {}
+    reference = baseline.get(result.get("Hardware")) if isinstance(baseline, dict) else None
+    versions = {}
+    for package in ("vllm", "vllm-omni", "torch"):
+        try:
+            versions[package] = version(package)
+        except PackageNotFoundError:
+            versions[package] = "not-installed"
+    annotated.update(
+        accuracy_evaluated=accuracy,
+        qualification_scope="smoke"
+        if smoke
+        else "full-dataset"
+        if expected == source["count"]
+        else "performance-subset",
+        performance_baseline_status="enforced" if require_baseline or (check_baseline and reference) else "collecting",
+        performance_baseline=reference,
+        dataset=dataset.replace("-", "_"),
+        dataset_revision=source["revision"],
+        dataset_manifest_sha256=source["sha256"],
+        commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        software_versions=versions,
+        quality_thresholds=limits,
+        benchmark_exit_code=returncode,
+        validation_errors=errors,
+    )
+    if annotated.get("num_tpot_samples") == 0:
+        for key in annotated:
+            if key.endswith("_tpot_ms"):
+                annotated[key] = None
+    return helpers._json_safe_metric_value(annotated)
+
+
 def run_benchmark(
     args: list[str],
     test_name: str,
@@ -654,6 +1112,8 @@ def run_benchmark(
     num_warmups: int = 2,
     benchmark_params_name: str | None = None,
     accuracy_baseline: dict[str, Any] | None = None,
+    check_duplex_eval_exit_code: bool = True,
+    result_transform: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run one ``vllm bench serve --omni`` iteration and return parsed metrics.
 
@@ -769,8 +1229,10 @@ def run_benchmark(
     result["test_name"] = test_name
     if benchmark_params_name:
         result["name"] = benchmark_params_name
-    # Accuracy is published only in ``result_acc_*.json`` below; the perf result
-    # must not carry a second copy of it. ``result`` keeps it in memory so the
+    if result_transform is not None:
+        result = result_transform(result, returncode)
+    # OmniInteract accuracy is published only in ``result_acc_*.json`` below;
+    # its perf result must not carry a second copy. ``result`` keeps it in memory so the
     # caller's IA-QTF1 floor assertions still see it.
     persisted = result
     if isinstance(omniinteract_summary := result.get("omniinteract"), dict) and "accuracy" in omniinteract_summary:
@@ -778,9 +1240,19 @@ def run_benchmark(
             **result,
             "omniinteract": {key: value for key, value in omniinteract_summary.items() if key != "accuracy"},
         }
+    # Daily-Omni / Seed-TTS follow the same persist split when CI sets
+    # ``ACC_BENCH_RESULT_DIR``: prefixed scores live only in ``result_acc_*.json``.
+    if os.environ.get("ACC_BENCH_RESULT_DIR") and (
+        dataset_name == "daily-omni" or (dataset_name == "seed-tts" and "--seed-tts-wer-eval" in args)
+    ):
+        from tests.e2e.accuracy.helpers import _DAILY_OMNI_METRIC_PREFIX, _SEED_TTS_METRIC_PREFIX
+
+        prefix = _DAILY_OMNI_METRIC_PREFIX if dataset_name == "daily-omni" else _SEED_TTS_METRIC_PREFIX
+        persisted = _without_prefixed_keys(persisted, prefix)
     with open(result_path, "w", encoding="utf-8") as f:
         json.dump(persisted, f, ensure_ascii=False, indent=2)
-    if dataset_name == "omni-duplex-eval" and "--duplex-eval-evaluate" in args and accuracy_baseline is not None:
+    # Evaluated scores must be published even when no quality baseline is configured.
+    if dataset_name == "omni-duplex-eval" and "--duplex-eval-evaluate" in args:
         from tests.e2e.accuracy.helpers import (
             _DUPLEX_EVAL_DEFAULT_ACC_DIR,
             _acc_result_filename,
@@ -820,12 +1292,41 @@ def run_benchmark(
             accuracy=accuracy,
         )
         print(f"Accuracy result saved to {accuracy_path}")
-        from vllm_omni.platforms import current_omni_platform
+        if check_duplex_eval_exit_code and accuracy_baseline is not None:
+            from vllm_omni.platforms import current_omni_platform
 
-        # Preserve the accuracy job's torch_npu shutdown exception while
-        # requiring complete artifacts and scores in the caller's assertions.
-        allowed_exit_codes = (0, -6) if current_omni_platform.is_npu() else (0,)
-        assert returncode in allowed_exit_codes, f"benchmark exited with unexpected code {returncode}"
+            # Keep the accuracy-config CLI policy, including the NPU shutdown
+            # exception, independent of publishing record-only evaluated scores.
+            allowed_exit_codes = (0, -6) if current_omni_platform.is_npu() else (0,)
+            assert returncode in allowed_exit_codes, f"benchmark exited with unexpected code {returncode}"
+    if dataset_name == "daily-omni" or (dataset_name == "seed-tts" and "--seed-tts-wer-eval" in args):
+        from tests.e2e.accuracy.helpers import (
+            _DAILY_OMNI_DATASET,
+            _DAILY_OMNI_DEFAULT_ACC_DIR,
+            _DAILY_OMNI_METRIC_PREFIX,
+            _SEED_TTS_DATASET,
+            _SEED_TTS_DEFAULT_ACC_DIR,
+            _SEED_TTS_METRIC_PREFIX,
+        )
+
+        chat_suite = _DAILY_OMNI_DATASET if dataset_name == "daily-omni" else _SEED_TTS_DATASET
+        chat_prefix = _DAILY_OMNI_METRIC_PREFIX if dataset_name == "daily-omni" else _SEED_TTS_METRIC_PREFIX
+        chat_dir = _DAILY_OMNI_DEFAULT_ACC_DIR if dataset_name == "daily-omni" else _SEED_TTS_DEFAULT_ACC_DIR
+        _write_chat_accuracy_result(
+            result,
+            args=args,
+            test_name=test_name,
+            dataset_name=dataset_name,
+            suite=chat_suite,
+            metric_prefix=chat_prefix,
+            default_acc_dir=chat_dir,
+            num_prompt=num_prompt,
+            returncode=returncode,
+            started_at=started_at,
+            current_dt=current_dt,
+            benchmark_params_name=benchmark_params_name,
+            accuracy_baseline=accuracy_baseline,
+        )
     if dataset_name == "omniinteract" and "--omniinteract-evaluate" in args:
         _write_omniinteract_accuracy_result(
             result,
@@ -851,11 +1352,28 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         help=("Path to benchmark config JSON. Example: --test-config-file tests/dfx/perf/tests/test_tts.json"),
     )
     parser.addoption(
+        "--require-duplex-eval-score-floors",
+        action="store_true",
+        default=False,
+        help="Fail Omni-DuplexEval accuracy cases without score floors for the runtime hardware (default: off).",
+    )
+    parser.addoption(
         "--assert-baseline",
         action="store_true",
         default=False,
         help=(
-            "When set, omni/diffusion perf runners compare metrics against the baseline block in the JSON config "
-            "(default: off)."
+            "Fail a perf case when a metric is more than 10% worse than the baseline for this hardware. "
+            "Throughput and QPS fail when they fall below 90% of the baseline. "
+            "Latency, memory, and real-time factor fail when they rise above 110% of the baseline. "
+            "Missing or unmatched hardware logs a warning and skips baseline validation (default: off)."
+        ),
+    )
+    parser.addoption(
+        "--require-baseline",
+        action="store_true",
+        default=False,
+        help=(
+            "Enforce the same 10% performance tolerance as --assert-baseline, "
+            "and fail when the runtime hardware has no matching baseline (default: off)."
         ),
     )

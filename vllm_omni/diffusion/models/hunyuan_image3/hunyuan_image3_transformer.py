@@ -900,9 +900,8 @@ class HunYuanRotary2DEmbedder:
         q = self.rope(q.to(torch.float32), cos, sin)
         k = self.rope(k.to(torch.float32), cos, sin)
 
-        # 5. Restore original shape + convert to bfloat16
-        q = q.reshape(hidden_states.shape[0], self.num_heads * self.head_dim).to(torch.bfloat16)
-        k = k.reshape(hidden_states.shape[0], self.num_kv_heads * self.head_dim).to(torch.bfloat16)
+        q = q.reshape(hidden_states.shape[0], self.num_heads * self.head_dim)
+        k = k.reshape(hidden_states.shape[0], self.num_kv_heads * self.head_dim)
         hidden_states = hidden_states.reshape(hidden_states_shape)
         return q, k
 
@@ -971,8 +970,6 @@ class ImageKVCacheManager(nn.Module):
             num_kv_heads=self.num_kv_heads,
             prefix=f"{prefix}.attn" if prefix else "",
             paged_kv_cache_role="primary",
-            # Hunyuan image RoPE produces bfloat16 K and denoising runs under
-            # bfloat16 autocast, independent of the weight-loading dtype.
             paged_kv_cache_dtype=torch.bfloat16,
         )
         # The dense image attention path always sends a 4D mask together with full_attn_spans.
@@ -1695,7 +1692,7 @@ class HunYuanSparseMoeBlock(nn.Module):
         layer_id: int = -1,
         prefix: str = "",
         enable_eplb: bool = False,
-        shared_router_dtype: torch.dtype | None = None,
+        shared_router_dtype: torch.dtype = torch.float32,
     ):
         super().__init__()
         self.tp_size = get_tensor_model_parallel_world_size()
@@ -1727,13 +1724,16 @@ class HunYuanSparseMoeBlock(nn.Module):
         self.n_logical_experts = self.n_routed_experts
         self.n_redundant_experts = 0
 
-        # None preserves the ordinary model dtype and autocast behavior.
+        # The DiT backbone matches the AR/AR-adapter contract: the MoE router
+        # always runs in FP32 (official Hunyuan ``HunyuanTopKGate.wg`` is
+        # constructed with ``dtype=torch.float32``). ``None`` remains accepted
+        # for callers that explicitly opt out of the FP32 router.
         self._shared_router_dtype = shared_router_dtype
         self.gate = ReplicatedLinear(
             config.hidden_size,
             config.num_experts,
             bias=False,
-            quant_config=quant_config,
+            quant_config=None,
             params_dtype=shared_router_dtype,
             prefix=f"{prefix}.gate",
         )
@@ -1766,7 +1766,7 @@ class HunYuanSparseMoeBlock(nn.Module):
             hidden_size=config.hidden_size,
             intermediate_size=intermediate_size,
             renormalize=top_k > 1,
-            quant_config=quant_config,
+            quant_config=current_omni_platform.resolve_expert_quant_config(quant_config, f"{prefix}.experts"),
             prefix=f"{prefix}.experts",
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
@@ -1779,7 +1779,8 @@ class HunYuanSparseMoeBlock(nn.Module):
         hidden_dim = hidden_states.shape[-1]
         hidden_states = hidden_states.view(-1, hidden_dim)
 
-        # Only shared routers override the ordinary dtype/autocast contract.
+        # MoE routing runs in FP32 by default, matching the official Hunyuan
+        # implementation. ``None`` opts a caller back into the model dtype.
         if self._shared_router_dtype is not None:
             with torch.autocast(device_type=hidden_states.device.type, enabled=False):
                 router_logits, _ = self.gate(hidden_states.to(dtype=self._shared_router_dtype))
@@ -1931,17 +1932,26 @@ class HunYuanAttention(nn.Module):
             value_states = v.reshape(bsz, q_len, self.num_key_value_heads, self.head_dim).transpose(1, 2)
             cache_kwargs = {"cache_position": position_ids}
             key_states, value_states = past_key_value.update(key_states, value_states, self.layer_id, cache_kwargs)
-        # for image_generation
-        if kwargs.get("mode", "gen_text") == "gen_image":
-            # assert positions is None, "positions should be None for image attention"
+        is_image = kwargs.get("mode", "gen_text") == "gen_image"
+        fp32_image_qk_norm = (
+            is_image
+            and self.use_qk_norm
+            and v.dtype == torch.bfloat16
+            and v.is_cuda
+            and current_omni_platform.is_cuda()
+        )
+        if is_image:
             q, k = self.image_rope2d_emb(q, k, hidden_states, custom_pos_emb, **kwargs)
+            if not fp32_image_qk_norm:
+                q, k = q.bfloat16(), k.bfloat16()
         else:
             q, k = self.rotary_emb(positions, q, k)
         if self.use_qk_norm:
             q = self.query_layernorm(q.view(-1, self.num_heads, self.head_dim).contiguous())
             k = self.key_layernorm(k.view(-1, self.num_kv_heads, self.head_dim).contiguous())
-        # for image_generation
-        if kwargs.get("mode", "gen_text") == "gen_image":
+        if is_image:
+            if fp32_image_qk_norm:
+                q, k = q.to(v.dtype), k.to(v.dtype)
             attn_output = self.image_attn(q, k, v, attention_mask=attention_mask, **kwargs)
         else:
             attn_output = self.attn(q, k, v)
@@ -1960,7 +1970,7 @@ class HunyuanImage3DecoderLayer(nn.Module):
         quant_config: QuantizationConfig | None,
         layer_idx: int,
         prefix: str = "",
-        shared_router_dtype: torch.dtype | None = None,
+        shared_router_dtype: torch.dtype = torch.float32,
         rope_device: torch.device | None = None,
     ):
         super().__init__()
@@ -2203,7 +2213,7 @@ class HunyuanImage3Model(nn.Module):
         config: HunyuanImage3Config,
         quant_config=None,
         prefix: str = "",
-        shared_router_dtype: torch.dtype | None = None,
+        shared_router_dtype: torch.dtype = torch.float32,
         rope_device: torch.device | None = None,
     ):
         super().__init__()
