@@ -77,6 +77,7 @@ def _pipeline():
             "strict": False,
         },
         custom_pipeline_args={},
+        diffusion_use_graph=False,
     )
     return Gr00tN1d7Pipeline(od_config=od_config)
 

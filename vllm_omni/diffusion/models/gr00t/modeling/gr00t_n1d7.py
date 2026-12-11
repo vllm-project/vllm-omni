@@ -119,6 +119,57 @@ class Gr00tN1d7ActionHead(nn.Module):
 
         return BatchFeature(data={"backbone_features": vl_embeds, "state_features": state_features})
 
+    def denoise_step(
+        self,
+        *,
+        actions: torch.Tensor,
+        timestep: torch.Tensor,
+        vl_embeds: torch.Tensor,
+        state_features: torch.Tensor,
+        embodiment_id: torch.Tensor,
+        image_mask: torch.Tensor | None,
+        backbone_attention_mask: torch.Tensor | None,
+        vel_strength: torch.Tensor,
+        dt: float,
+    ) -> torch.Tensor:
+        """Advance the noised action chunk by one Euler step.
+
+        A device graph may record this function, so everything that changes between
+        steps or requests must be an argument, and nothing here may sync with the host.
+        """
+        # Embed noised action trajectory.
+        action_features = self.action_encoder(actions, timestep, embodiment_id)
+        # Add position embedding.
+        if self.config.add_pos_embed:
+            pos_ids = torch.arange(action_features.shape[1], dtype=torch.long, device=actions.device)
+            pos_embs = self.position_embedding(pos_ids).unsqueeze(0)
+            action_features = action_features + pos_embs
+
+        # Join vision, language, state and action embedding along sequence dimension.
+        sa_embs = torch.cat((state_features, action_features), dim=1)
+
+        # Run model forward.
+        if self.config.use_alternate_vl_dit:
+            model_output = self.model(
+                hidden_states=sa_embs,
+                encoder_hidden_states=vl_embeds,
+                timestep=timestep,
+                image_mask=image_mask,
+                backbone_attention_mask=backbone_attention_mask,
+            )
+        else:
+            model_output = self.model(
+                hidden_states=sa_embs,
+                encoder_hidden_states=vl_embeds,
+                timestep=timestep,
+            )
+        pred = self.action_decoder(model_output, embodiment_id)
+
+        pred_velocity = pred[:, -self.action_horizon :]
+
+        # Update actions using euler integration.
+        return actions + dt * pred_velocity * vel_strength
+
     @torch.no_grad()
     def get_action_with_features(
         self,
@@ -141,6 +192,8 @@ class Gr00tN1d7ActionHead(nn.Module):
                 the initial action noise; ``None`` leaves ``torch.randn`` on the
                 global RNG, as upstream Isaac-GR00T does. The ``rtc_*`` keys drive
                 real-time chunking when ``action_input`` carries a previous chunk.
+                ``denoise_graph_runner`` (a graphed ``denoise_step``) replays the
+                denoising steps as a device graph; absent or ``None`` runs them eager.
         """
         vl_embeds = backbone_features
 
@@ -192,43 +245,25 @@ class Gr00tN1d7ActionHead(nn.Module):
                 :,
             ] = ramp[None, :, None].to(device)
 
+        image_mask = backbone_output.image_mask if self.config.use_alternate_vl_dit else None
+        backbone_attention_mask = backbone_output.backbone_attention_mask if self.config.use_alternate_vl_dit else None
+        graph_runner = options.get("denoise_graph_runner") if options else None
+        denoise_step = self.denoise_step if graph_runner is None else graph_runner
+
         # Run denoising steps.
         for t in range(self.num_inference_timesteps):
             t_discretized = t * self.num_timestep_buckets // self.num_inference_timesteps
-
-            # Embed noised action trajectory.
-            timesteps_tensor = torch.full(size=(batch_size,), fill_value=t_discretized, device=device)
-            action_features = self.action_encoder(actions, timesteps_tensor, embodiment_id)
-            # Add position embedding.
-            if self.config.add_pos_embed:
-                pos_ids = torch.arange(action_features.shape[1], dtype=torch.long, device=device)
-                pos_embs = self.position_embedding(pos_ids).unsqueeze(0)
-                action_features = action_features + pos_embs
-
-            # Join vision, language, state and action embedding along sequence dimension.
-            sa_embs = torch.cat((state_features, action_features), dim=1)
-
-            # Run model forward.
-            if self.config.use_alternate_vl_dit:
-                model_output = self.model(
-                    hidden_states=sa_embs,
-                    encoder_hidden_states=vl_embeds,
-                    timestep=timesteps_tensor,
-                    image_mask=backbone_output.image_mask,
-                    backbone_attention_mask=backbone_output.backbone_attention_mask,
-                )
-            else:
-                model_output = self.model(
-                    hidden_states=sa_embs,
-                    encoder_hidden_states=vl_embeds,
-                    timestep=timesteps_tensor,
-                )
-            pred = self.action_decoder(model_output, embodiment_id)
-
-            pred_velocity = pred[:, -self.action_horizon :]
-
-            # Update actions using euler integration.
-            actions = actions + dt * pred_velocity * vel_strength
+            actions = denoise_step(
+                actions=actions,
+                timestep=torch.full(size=(batch_size,), fill_value=t_discretized, device=device),
+                vl_embeds=vl_embeds,
+                state_features=state_features,
+                embodiment_id=embodiment_id,
+                image_mask=image_mask,
+                backbone_attention_mask=backbone_attention_mask,
+                vel_strength=vel_strength,
+                dt=dt,
+            )
 
         return BatchFeature(
             data={
