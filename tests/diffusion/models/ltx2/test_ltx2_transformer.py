@@ -528,3 +528,130 @@ def test_ltx_gated_attention_uses_tp_sharded_projection(monkeypatch):
     assert gate_kwargs["gather_output"] is False
     assert gate_kwargs["return_bias"] is False
     assert attention.query_num_heads == 2
+
+
+@pytest.mark.parametrize(
+    ("is_per_token", "expected_sharded"),
+    [
+        pytest.param(False, False, id="1d_per_batch_unsplit"),
+        pytest.param(True, True, id="2d_per_token_sharded"),
+    ],
+)
+def test_ltx_sp_plan_timestep_sharding(monkeypatch, is_per_token, expected_sharded):
+    from vllm_omni.diffusion.hooks import sequence_parallel
+
+    shards: list[tuple[tuple[int, ...], int]] = []
+
+    def recording_sp_shard(x: torch.Tensor, dim: int, **_kwargs) -> torch.Tensor:
+        shards.append((tuple(x.shape), dim))
+        return x.narrow(dim, 0, x.size(dim) // 2)
+
+    monkeypatch.setattr(sequence_parallel, "sp_shard", recording_sp_shard)
+    plan = LTX2VideoTransformer3DModel._build_sp_plan("split")[""]
+    hook = sequence_parallel.SequenceParallelSplitHook(
+        plan,
+        sequence_parallel.SequenceParallelConfig(ulysses_degree=2),
+    )
+
+    per_batch = torch.tensor([900.0, 450.0])
+    if not is_per_token:
+        out = hook._prepare_sp_input(per_batch, plan["timestep"])
+        assert out is per_batch
+        assert shards == []
+    else:
+        per_token = per_batch.reshape(2, 1).expand(2, 16).contiguous()
+        out = hook._prepare_sp_input(per_token, plan["timestep"])
+        assert expected_sharded
+        assert out.shape == (2, 8)
+        assert shards == [((2, 16), 1)]
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16], ids=["fp32", "bf16"])
+def test_ltx_transformer_per_batch_timestep_matches_expanded(monkeypatch, dtype):
+    class StubAttention(nn.Module):
+        def __init__(self, *, query_dim, **_kwargs):
+            super().__init__()
+            self.proj = nn.Linear(query_dim, query_dim, bias=False)
+
+        def forward(self, hidden_states, encoder_hidden_states=None, **_kwargs):
+            out = self.proj(hidden_states)
+            if encoder_hidden_states is not None:
+                out = out + encoder_hidden_states.mean(dim=1, keepdim=True)[..., : hidden_states.shape[-1]]
+            return out
+
+    class StubFeedForward(nn.Module):
+        def __init__(self, dim, **_kwargs):
+            super().__init__()
+            self.net = nn.Sequential(nn.Linear(dim, dim), nn.GELU(), nn.Linear(dim, dim))
+
+        def forward(self, hidden_states):
+            return self.net(hidden_states)
+
+    monkeypatch.setattr(ltx2_transformer, "LTX2Attention", StubAttention)
+    monkeypatch.setattr(ltx2_transformer, "LTX2FeedForward", StubFeedForward)
+    torch.manual_seed(0)
+    model = LTX2VideoTransformer3DModel(
+        in_channels=4,
+        out_channels=4,
+        num_attention_heads=2,
+        attention_head_dim=4,
+        cross_attention_dim=8,
+        vae_scale_factors=(1, 1, 1),
+        pos_embed_max_pos=4,
+        base_height=8,
+        base_width=8,
+        audio_in_channels=4,
+        audio_out_channels=4,
+        audio_num_attention_heads=2,
+        audio_attention_head_dim=4,
+        audio_cross_attention_dim=8,
+        audio_scale_factor=1,
+        audio_pos_embed_max_pos=4,
+        audio_sampling_rate=16,
+        audio_hop_length=4,
+        num_layers=2,
+        caption_channels=8,
+        use_prompt_embeddings=False,
+        cross_attn_mod=True,
+        audio_cross_attn_mod=True,
+    ).to(dtype=dtype)
+    model.eval()
+
+    batch_size, video_tokens, audio_tokens = 2, 6, 4
+    hidden_states = torch.randn(batch_size, video_tokens, 4, dtype=dtype)
+    audio_hidden_states = torch.randn(batch_size, audio_tokens, 4, dtype=dtype)
+    encoder_hidden_states = torch.randn(batch_size, 3, 8, dtype=dtype)
+    audio_encoder_hidden_states = torch.randn(batch_size, 3, 8, dtype=dtype)
+    video_coords = torch.zeros(batch_size, 3, video_tokens, 2)
+    audio_coords = torch.zeros(batch_size, 1, audio_tokens, 2)
+    ts = torch.tensor([900.0, 450.0], dtype=torch.float32)
+
+    with torch.no_grad():
+        out_1d = model(
+            hidden_states=hidden_states,
+            audio_hidden_states=audio_hidden_states,
+            encoder_hidden_states=encoder_hidden_states,
+            audio_encoder_hidden_states=audio_encoder_hidden_states,
+            timestep=ts,
+            audio_timestep=ts,
+            sigma=ts,
+            audio_sigma=ts,
+            video_coords=video_coords,
+            audio_coords=audio_coords,
+        )
+        out_2d = model(
+            hidden_states=hidden_states,
+            audio_hidden_states=audio_hidden_states,
+            encoder_hidden_states=encoder_hidden_states,
+            audio_encoder_hidden_states=audio_encoder_hidden_states,
+            timestep=ts.reshape(batch_size, 1).expand(batch_size, video_tokens).contiguous(),
+            audio_timestep=ts.reshape(batch_size, 1).expand(batch_size, audio_tokens).contiguous(),
+            sigma=ts,
+            audio_sigma=ts,
+            video_coords=video_coords,
+            audio_coords=audio_coords,
+        )
+
+    tol = 1e-5 if dtype == torch.float32 else 1e-2
+    torch.testing.assert_close(out_1d.sample, out_2d.sample, rtol=tol, atol=tol)
+    torch.testing.assert_close(out_1d.audio_sample, out_2d.audio_sample, rtol=tol, atol=tol)
