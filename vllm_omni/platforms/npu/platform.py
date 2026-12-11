@@ -99,6 +99,36 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
         return quant_config
 
     @classmethod
+    def resolve_expert_quant_config(cls, quant_config, prefix: str):
+        """Resolve vLLM online targets while preserving checkpoint quantization configs."""
+        from vllm.config import get_current_vllm_config
+        from vllm.model_executor.layers.fused_moe import RoutedExperts
+        from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+        from vllm.model_executor.layers.quantization.utils.quant_utils import kInt8StaticChannelSym, kMxfp8Static
+
+        from vllm_omni.quantization.component_config import resolve_component_quant_config
+        from vllm_omni.quantization.factory import build_quant_config
+
+        online_config = resolve_component_quant_config(quant_config, prefix)
+        if type(online_config) is not OnlineQuantizationConfig:
+            return quant_config
+        resolved = online_config.resolve_quant_method_cls(RoutedExperts, prefix)
+        if resolved is None:
+            return None
+        source, key, pattern, spec, _ = resolved
+        model_config = get_current_vllm_config().model_config
+        if getattr(getattr(model_config, "hf_config", None), "quantization_config", None):
+            raise ValueError(f"{prefix}: online Ascend MoE requires floating-point checkpoint weights")
+        if spec.weight == kInt8StaticChannelSym:
+            config = build_quant_config("int8", quantize_experts=True)
+        elif spec.weight == kMxfp8Static:
+            config = build_quant_config("mxfp8")
+        else:
+            raise ValueError(f"{prefix}: unsupported Ascend online MoE weight spec {spec.weight}")
+        online_config.quantized_layers[prefix] = (source.value, key, pattern)
+        return config
+
+    @classmethod
     def get_attn_backend_cls(cls, selected_backend, attn_selector_config, num_heads: int | None = None):
         """Route short-context decoders onto the static-shape decode backend.
 

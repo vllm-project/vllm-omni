@@ -78,6 +78,10 @@ class OmniPlatform(Platform):
         return quant_config
 
     @classmethod
+    def resolve_expert_quant_config(cls, quant_config, prefix: str):
+        return quant_config
+
+    @classmethod
     def prepare_stage_engine(cls) -> None:
         """Install platform runtime compatibility before constructing a stage engine."""
         return None

@@ -456,7 +456,7 @@ def build_quant_config(
 
     Args:
         spec: None/"none", method name str, dict with "method" key,
-              per-component dict, or QuantizationConfig passthrough.
+              vLLM online config dict, per-component dict, or QuantizationConfig passthrough.
         **kwargs: Extra params merged with dict spec.
     """
     if spec is None:
@@ -474,7 +474,28 @@ def build_quant_config(
     if isinstance(spec, Mapping):
         spec = dict(spec)
 
-        if _is_per_component_dict(spec):
+        per_component = _is_per_component_dict(spec)
+        # Preserve existing component configs when string and null values are
+        # ambiguous. A structured online slot has no component method key.
+        if (
+            spec
+            and spec.keys() <= {"linear", "moe", "ignore", "targets"}
+            and (
+                not per_component
+                or any(
+                    isinstance(value, Mapping) and not ({"method", "quant_method"} & value.keys())
+                    for value in spec.values()
+                )
+            )
+        ):
+            from vllm.config.quantization import resolve_quantization_config
+            from vllm.model_executor.layers.quantization.online.base import OnlineQuantizationConfig
+
+            args = resolve_quantization_config(None, {**spec, **kwargs})
+            assert args is not None
+            return OnlineQuantizationConfig(args)
+
+        if per_component:
             return _build_component_config(spec)
 
         modelopt_method = _detect_modelopt_method(spec)
@@ -485,8 +506,8 @@ def build_quant_config(
         method = _pop_method_name(spec)
         if method is None:
             raise ValueError(
-                "Dict quantization config must have a 'method' or 'quant_method' key or "
-                "be a per-component config with component prefixes as keys."
+                "Dict quantization config must have a 'method' or 'quant_method' key, use vLLM online "
+                "quantization fields, or be a per-component config with component prefixes as keys."
             )
         merged = {**spec, **kwargs}
         logger.info("Building quantization config: %s", method)
