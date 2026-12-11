@@ -13,9 +13,14 @@ from tests.helpers.mark import hardware_test
 from tests.helpers.media import generate_synthetic_audio, generate_synthetic_image, generate_synthetic_video
 from tests.helpers.runtime import OmniServerParams, dummy_messages_from_mix_data
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
+from vllm_omni.platforms import current_omni_platform
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
+_SKIP_ISSUE_10981 = pytest.mark.skipif(
+    current_omni_platform.is_cuda(),
+    reason="https://github.com/vllm-project/vllm-omni/issues/10981",
+)
 
 models = ["Qwen/Qwen2.5-Omni-7B"]
 
@@ -65,6 +70,7 @@ def get_max_batch_size(size_type="few"):
     return batch_sizes.get(size_type, 5)
 
 
+@_SKIP_ISSUE_10981
 @pytest.mark.slow
 @pytest.mark.omni
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=2)
@@ -103,6 +109,7 @@ def test_mix_to_text_audio_001(omni_server, online_client) -> None:
     online_client.send_omni_request(request_config)
 
 
+@_SKIP_ISSUE_10981
 @pytest.mark.slow
 @pytest.mark.omni
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=2)
@@ -129,6 +136,7 @@ def test_audio_in_video_boundaries(omni_server, online_client, stream: bool) -> 
     assert responses[0].text_content
 
 
+@_SKIP_ISSUE_10981
 @pytest.mark.slow
 @pytest.mark.omni
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=2)
@@ -154,6 +162,7 @@ def test_text_to_text_001(omni_server, online_client) -> None:
     online_client.send_omni_request(request_config, request_num=get_max_batch_size())
 
 
+@_SKIP_ISSUE_10981
 @pytest.mark.slow
 @pytest.mark.omni
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=2)

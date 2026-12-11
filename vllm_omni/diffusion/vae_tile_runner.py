@@ -429,7 +429,8 @@ class VaeTileRunner:
                 raise
             # Unpack outside InferenceMode so callers (e.g. Hunyuan blend_h/v)
             # may update returned storage in place; finish() waited for the device.
-            values = self._unpack(raw, packed)
+            with torch.inference_mode(False):
+                values = self._unpack(raw, packed)
             if len(values) != len(packed.tasks):
                 raise RuntimeError("Unpack produced the wrong number of tiles")
             for task, value in zip(packed.tasks, values):
