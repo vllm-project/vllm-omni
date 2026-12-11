@@ -149,14 +149,11 @@ def test_diffusers_similarity(accuracy_artifact_root):
                 check=True,
                 timeout=REFERENCE_PREFLIGHT_TIMEOUT_S if preflight else reference_timeout,
             )
-    args = [
-        "--num-gpus",
-        "1",
-        "--diffusion-offload-config",
-        '{"mode":"layer","components":["dit","text_encoder"]}',
-        "--init-timeout",
-        str(init_timeout),
-    ]
+    args = ["--num-gpus", "1", "--init-timeout", str(init_timeout)]
+    # MI300-class GPUs hold the whole model, and layerwise offload of both
+    # components exceeds the 150 GiB host memory of the one-GPU AMD CI pod.
+    if not current_omni_platform.is_rocm():
+        args += ["--diffusion-offload-config", '{"mode":"layer","components":["dit","text_encoder"]}']
     if device_type == "npu":
         args.append("--enforce-eager")
     with OmniServer(model, args, startup_timeout=startup_timeout) as server:
