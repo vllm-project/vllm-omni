@@ -1451,7 +1451,12 @@ def test_hs_layer_comes_from_the_full_checkpoint_config(scheduler_role):
     checkpoint = Qwen3OmniMoeConfig()
     checkpoint.talker_config.accept_hidden_layer = 7
     loads = []
-    scheduler_role.setattr(connector_module, "load_outer_hf_config", lambda model: loads.append(model) or checkpoint)
+
+    def load_outer_hf_config(model):
+        loads.append(model)
+        return checkpoint
+
+    scheduler_role.setattr(connector_module, "load_outer_hf_config", load_outer_hf_config)
     namespaces = []
     # Without the handoff config, the connector loads the checkpoint config as the model does.
     for handoff in (checkpoint, None):
