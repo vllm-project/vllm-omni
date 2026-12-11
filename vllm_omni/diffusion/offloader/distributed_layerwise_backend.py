@@ -1839,20 +1839,38 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             and any(name.startswith(f"{component.path}.") for name in plan.bindings)
         )
 
-    def _component_mmap_eligible(self, component: ResolvedComponent) -> bool:
+    def _component_mmap_eligible(self, component: ResolvedComponent, component_type: str) -> bool:
         """Whether a resolved component streams its checkpoint-mmap source rank-locally.
 
         This selects the transport only.  The plan's checkpoint transforms are
         required by every transport, because the loader skipped ordinary
         loading for every planned tensor.
 
-        This composes the loader-side rank-local preflight (TP=1, non-quantized,
-        HSDP-free, single-rank transfer) that ``_using_rank_local_mmap`` already
-        encodes with the resolver-side ``backing`` declaration. A component that
-        resolved to a non-mmapped backing is ineligible even when the loader
-        produced a plan.
+        Eligibility is resolved per component, not inherited from the DiT
+        transport. The loader-side rank-local preflight (TP=1, non-quantized,
+        HSDP-free, single-rank transfer) is encoded by ``self._using_mmap`` plus
+        the resolver-side ``backing`` declaration, while single-rank transfer
+        must hold for this component's own transport group. A rank-local
+        encoder therefore stays eligible even when the DiT streams via a
+        multi-rank AllGather.
+
+        An encoder additionally requires the loader's checkpoint-mmap plan to
+        own its weights: the loader only plans the components its own
+        resolution selected, so a legacy DLO flag must leave the
+        ordinary-loaded encoder unstreamed instead of moving it to ``meta``
+        with no bindings to fill it from.
         """
-        return component.selected and self._using_rank_local_mmap and component.backing is BackingKind.CHECKPOINT_MMAP
+        if not (
+            component.selected
+            and self._using_mmap
+            and component.backing is BackingKind.CHECKPOINT_MMAP
+            and self._component_transport(component_type)[1] <= 1
+        ):
+            return False
+        if component_type is TEXT_ENCODER_COMPONENT:
+            plan = self.host_weight_plan
+            return plan is not None and f"{component.path}." in plan.planned_source_prefixes
+        return True
 
     def _reject_fused_bindings_on_collective_transport(
         self,
@@ -1930,7 +1948,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     self.comm_stream,
                     self.config.pin_cpu_memory,
                     shared_buffers=[None, None],
-                    rank_local_mmap=self._using_rank_local_mmap if use_dit_mmap else False,
+                    rank_local_mmap=use_dit_mmap,
                     tensor_transforms=self._mmap_transforms_by_tensor_id,
                     fused_sources=self._mmap_fused_by_tensor_id if use_dit_mmap else None,
                     materialization_probe_tensor=probes[id(block)],
@@ -1968,7 +1986,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 self._install_hook_group(
                     blocks,
                     TEXT_ENCODER_COMPONENT,
-                    use_dit_mmap=self._component_mmap_eligible(component),
+                    use_dit_mmap=self._component_mmap_eligible(component, TEXT_ENCODER_COMPONENT),
                 )
             )
         # Track the module before placement, which may fail, so outer rollback
@@ -2015,7 +2033,9 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             self.device,
             tensor_inventory=self._tensor_inventory,
         )
-        self._install_hook_group(stack.blocks, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component))
+        self._install_hook_group(
+            stack.blocks, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component, DIT_COMPONENT)
+        )
 
     def _prepare_dit_non_block_modules(
         self,
@@ -2179,7 +2199,9 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 )
                 planned_dits = self._planned_dits(resolved.dits, host_weight_plan)
                 planned_encoders = tuple(
-                    component for component in resolved.encoders if self._component_mmap_eligible(component)
+                    component
+                    for component in resolved.encoders
+                    if self._component_mmap_eligible(component, TEXT_ENCODER_COMPONENT)
                 )
                 if planned_dits or planned_encoders:
                     self._load_weights_via_mmap(
@@ -2237,7 +2259,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             streaming = list(stack.streaming)
             if stack.resident_head:
                 self._resident_blocks.extend(stack.resident)
-                resident_eligibility.add(self._component_mmap_eligible(component))
+                resident_eligibility.add(self._component_mmap_eligible(component, DIT_COMPONENT))
                 logger.info(
                     "Keeping %d leading blocks resident on %s; streaming %d tail blocks",
                     stack.resident_head,
@@ -2251,7 +2273,9 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 logger.info("All blocks for %s are resident; no streaming hooks required", component.path)
                 continue
 
-            self._install_hook_group(streaming, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component))
+            self._install_hook_group(
+                streaming, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component, DIT_COMPONENT)
+            )
         if self._resident_blocks:
             if len(resident_eligibility) > 1:
                 # Residents with different host backings cannot share one
@@ -2313,7 +2337,14 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         unified_shard_buffers = self._allocate_shared_shard_buffers(allgather_hooks) if allgather_hooks else None
         unified_cpu_staging = None
         cpu_staging_events = None
-        if self._using_rank_local_mmap and not self._using_registered_mmap:
+        # A resident group that owns rank-local mmap states needs the shared
+        # staging slots even when no streamed hook is rank-local: a fully
+        # resident DiT beside an AllGather encoder has no rank-local hook at
+        # all, yet its resident group still loads through those slots.
+        needs_staging = bool(mmap_hooks) or (
+            self._resident_layer_group is not None and self._resident_layer_group.rank_local_mmap
+        )
+        if needs_staging and not self._using_registered_mmap:
             unified_cpu_staging = self._allocate_shared_cpu_staging_buffers(
                 mmap_hooks,
                 self._resident_layer_group,

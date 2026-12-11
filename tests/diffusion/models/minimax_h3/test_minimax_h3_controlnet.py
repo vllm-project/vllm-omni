@@ -693,7 +693,7 @@ def test_control_rejects_external_vae_encoder_before_weight_loading(control_star
     config.model_loaded["vae_encoder"] = False
     config.model_loaded["text_encoder"] = False
     with patch.object(pipeline_module, "_resolve_minimax_h3_model_root") as resolve_root:
-        with pytest.raises(ValueError, match="local VAE encoding"):
+        with pytest.raises(ValueError, match="vae_encoder=true"):
             pipeline_module.MiniMaxH3Pipeline(od_config=config)
         resolve_root.assert_not_called()
 

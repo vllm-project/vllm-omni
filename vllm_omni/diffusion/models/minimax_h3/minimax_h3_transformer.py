@@ -922,12 +922,9 @@ class MiniMaxH3DiTModel(nn.Module):
             raise ValueError("minimax_h3_adaln_cache_mb must be a nonnegative integer")
         cache_active = enabled and cache_mb > 0
         offload = resolve_offload(od_config)
-        file_backed = (getattr(od_config, "additional_config", None) or {}).get("minimax_h3_file_backed_offload")
         conflicting_offload = (
-            file_backed is True
-            or (offload.strategy is not OffloadStrategy.NONE and offload.offloads(DIT_COMPONENT))
-            or getattr(od_config.parallel_config, "use_hsdp", False)
-        )
+            offload.strategy is not OffloadStrategy.NONE and offload.offloads(DIT_COMPONENT)
+        ) or getattr(od_config.parallel_config, "use_hsdp", False)
         # Default to host staging for the NPU image pipeline and SM120 CUDA.
         # Other pipelines/platforms keep resident weights unless opted in.
         # Use the worker's current device, not logical device zero.

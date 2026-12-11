@@ -68,12 +68,14 @@ from vllm_omni.diffusion.offloader.config import (
     DIT_COMPONENT,
     TEXT_ENCODER_COMPONENT,
     OffloadStrategy,
+    ResolvedOffload,
     offload_streams_blocks,
     resolve_offload,
     resolve_offload_strategy,
     should_offload_component,
 )
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
+from vllm_omni.diffusion.offloader.offload_plan import BackingKind
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
     DiffusionPipelineProfilerMixin,
 )
@@ -304,13 +306,54 @@ def _minimax_h3_partition_for_task(
     return resolve_minimax_h3_partition(model or "", task_type, auto_partition="combined")
 
 
+def _minimax_h3_lifecycle_download_patterns(
+    partition: str,
+    *,
+    load_transformer: bool,
+    load_vae: bool,
+    load_text_encoder: bool,
+) -> list[str]:
+    """The checkpoint files a non-file-backed lifecycle configuration reads.
+
+    ``model_index.json`` is always fetched because the pipeline validates the
+    partition contract from it before any weight is read.
+    """
+    main = "Ref2VA" if partition == "ref2va" else "FL2VA"
+    allow_patterns = [f"{main}/model_index.json"]
+    if partition == "combined":
+        allow_patterns.append("Ref2VA/model_index.json")
+    if load_transformer:
+        allow_patterns.append(f"{main}/transformer/**")
+        if partition == "combined":
+            allow_patterns.append("Ref2VA/transformer/**")
+    if load_vae:
+        allow_patterns += [
+            f"{main}/video_vae/**",
+            f"{main}/audio_vae/**",
+            f"{main}/vae_decoder_nvfp4/**",
+            f"{main}/vae_decoder_nvfp4_fast/**",
+        ]
+    if load_text_encoder:
+        allow_patterns += [f"{main}/text_encoder/**", f"{main}/tokenizer/**", f"{main}/processor/**"]
+    return allow_patterns
+
+
 def _resolve_minimax_h3_model_root(
     model: str,
     revision: str | None,
     partition: str,
     *,
     load_text_encoder: bool,
+    load_transformer: bool = True,
+    load_vae: bool = True,
+    file_backed: bool = False,
 ) -> Path:
+    """Resolve the checkpoint root, fetching only what the lifecycle loads.
+
+    The file-backed route mmaps the checkpoint as its weight source, so it
+    keeps fetching the full partition regardless of the lifecycle switches;
+    every other configuration scopes the download to the selected components.
+    """
     path = Path(model)
     if path.is_dir():
         if path.name in {"FL2VA", "Ref2VA"}:
@@ -320,17 +363,26 @@ def _resolve_minimax_h3_model_root(
         from vllm_omni.model_executor.models.minimax_h3.checkpoint import minimax_h3_transformer_subfolder
 
         component = minimax_h3_transformer_subfolder(model=model, revision=revision)
-        allow_patterns = ["modular_model_index.json", "fastvideo_inference.json", "provenance.json", f"{component}/**"]
-        if component == "transformer_ref":
+        allow_patterns = ["modular_model_index.json", "fastvideo_inference.json", "provenance.json"]
+        if load_transformer or file_backed:
+            allow_patterns.append(f"{component}/**")
+        if (load_vae or file_backed) and component == "transformer_ref":
+            # The VAE factory reads the bundled decoder from the release root
+            # whenever the decoder is loaded, independently of the DiT.
             allow_patterns += ["vae_decoder_nvfp4/**", "vae_decoder_nvfp4_fast/**"]
-        if load_text_encoder:
+        if load_text_encoder or file_backed:
             allow_patterns += ["text_encoder/**", "tokenizer/**", "processor/**"]
-    elif load_text_encoder:
+    elif file_backed:
         allow_patterns = (
             MINIMAX_H3_DOWNLOAD_PATTERNS if partition == "combined" else MINIMAX_H3_TASK_DOWNLOAD_PATTERNS[partition]
         )
     else:
-        allow_patterns = MINIMAX_H3_DIFFUSION_DOWNLOAD_PATTERNS[partition]
+        allow_patterns = _minimax_h3_lifecycle_download_patterns(
+            partition,
+            load_transformer=load_transformer,
+            load_vae=load_vae,
+            load_text_encoder=load_text_encoder,
+        )
     return Path(
         download_weights_from_hf_specific(
             model_name_or_path=model,
@@ -390,6 +442,15 @@ _STEP_SHAPE = "minimax_h3_shape"
 _STEP_TRANSFORMER = "minimax_h3_transformer"
 _STEP_VIDEO_EDIT = "minimax_h3_video_edit"
 _STEP_AUDIO_EDIT = "minimax_h3_audio_edit"
+
+# Raised by every generation entry point of a worker started without a DiT. Such a
+# worker serves the text encoder stage only; the standalone encoder path never
+# reaches these entry points.
+_TRANSFORMER_REQUIRED_MESSAGE = (
+    "MiniMax H3 generation requires the transformer, but this worker was started with "
+    "model_loaded.transformer=false and serves the text encoder stage only; "
+    "send generation requests to a diffusion-stage worker"
+)
 
 
 def _read_base_schedule(release: Mapping[str, Any]) -> DMD2SigmaSchedule | None:
@@ -814,6 +875,38 @@ class _SingleRankEncoderGroup:
         self.device_group = None
 
 
+MODEL_LOADED_COMPONENTS = ("transformer", "text_encoder", "vae_encoder", "vae_decoder")
+
+
+def _resolve_model_loaded(model_loaded: dict[str, bool]) -> tuple[bool, bool, bool, bool]:
+    """Read the four component switches, rejecting anything the stage cannot honor.
+
+    Unknown keys and non-bool values used to fall through ``dict.get`` defaults,
+    so a misspelled key silently left its component loaded and defeated the
+    memory bound the caller asked for. The historical ``vae`` key is accepted as
+    a deprecated alias of ``vae_decoder`` so existing deployment files keep
+    working after the default dictionary was corrected.
+    """
+    if "vae" in model_loaded:
+        if "vae_decoder" in model_loaded:
+            raise ValueError("model_loaded.vae and model_loaded.vae_decoder cannot be combined")
+        logger.warning("model_loaded.vae is deprecated; use model_loaded.vae_decoder")
+        model_loaded = {**model_loaded, "vae_decoder": model_loaded["vae"]}
+        model_loaded.pop("vae")
+    unknown = sorted(set(model_loaded) - set(MODEL_LOADED_COMPONENTS))
+    if unknown:
+        raise ValueError(f"Unknown model_loaded key(s) {unknown}; MiniMax H3 accepts {list(MODEL_LOADED_COMPONENTS)}")
+    for key, value in model_loaded.items():
+        if not isinstance(value, bool):
+            raise TypeError(f"model_loaded.{key} must be a bool, got {type(value).__name__}")
+    return (
+        model_loaded.get("transformer", True),
+        model_loaded.get("text_encoder", True),
+        model_loaded.get("vae_encoder", True),
+        model_loaded.get("vae_decoder", True),
+    )
+
+
 class MiniMaxH3Pipeline(
     nn.Module,
     DenoiseProgressMixin,
@@ -847,6 +940,11 @@ class MiniMaxH3Pipeline(
         encoder_component_types={"text_encoder": TEXT_ENCODER_COMPONENT},
         encoder_block_attrs={"text_encoder": ("vision.blocks", "text_model.layers")},
         on_demand_component_paths=frozenset({"text_encoder", "video_vae", "audio_vae"}),
+        # The encoder runs one forward per prompt and reads each block once, so
+        # it may stream from its checkpoint file instead of pinning 48-62GB of
+        # BF16 weights in host RAM.
+        one_shot_component_paths=frozenset({TEXT_ENCODER_COMPONENT}),
+        component_backing={TEXT_ENCODER_COMPONENT: BackingKind.CHECKPOINT_MMAP},
     )
     _PROFILER_TARGETS: ClassVar[list[str]] = [
         "encode_prompt",
@@ -1242,26 +1340,44 @@ class MiniMaxH3Pipeline(
                 or getattr(od_config, "weight_sharing", None) is not None
             ):
                 raise ValueError("MiniMax H3 file-backed offload cannot be combined with other weight management modes")
-        self.load_text_encoder = od_config.model_loaded.get("text_encoder", True)
-        self.load_vae_encoder = od_config.model_loaded.get("vae_encoder", True)
-        self.load_vae_decoder = od_config.model_loaded.get("vae_decoder", True)
+        self.load_transformer, self.load_text_encoder, self.load_vae_encoder, self.load_vae_decoder = (
+            _resolve_model_loaded(od_config.model_loaded)
+        )
+        # Legal ``model_loaded`` sub-keys are independent except one VAE invariant:
+        # ``vae_encoder`` requires ``vae_decoder`` (decoding needs the encoder).
+        # Text-only tasks may set ``transformer=false`` / ``vae_encoder=false`` /
+        # ``vae_decoder=false`` while keeping ``text_encoder=true``; the text
+        # encoder no longer forces VAE loading (RFC #10943 Phase 2).
         if not self.load_vae_decoder and self.load_vae_encoder:
             raise ValueError(
                 "MiniMax H3 external decoding requires vae_encoder=false and external encoder conditioning"
             )
-        if self.load_vae_encoder is False and self.load_text_encoder is True:
-            raise ValueError(
-                "MiniMax H3 does not support local text encoding with external media conditioning; "
-                "set text_encoder=false or enable vae_encoder"
+        if file_backed:
+            # The switch is the user-facing contract; route it through the
+            # shared offload chain instead of a model-private transport. The
+            # mutual-exclusion checks above ran against the user's own policy.
+            self._adopt_file_backed_offload(
+                od_config,
+                load_transformer=od_config.model_loaded.get("transformer", True),
+                load_text_encoder=self.load_text_encoder,
             )
+        # A standalone text encoder does not need the VAE encoders: only media
+        # (image/video/audio) conditioning paths require ``vae_encoder``, and
+        # those raise at request time when it is disabled (RFC #10943).
         self._encoder_modules = ["text_encoder"] if self.load_text_encoder else []
         self._PROFILER_TARGETS = list(type(self)._PROFILER_TARGETS)
         encoder_block_attrs = dict(self._offload_plan.encoder_block_attrs)
-        if not self.load_text_encoder:
-            encoder_block_attrs.pop("text_encoder", None)
+        one_shot_component_paths = set(self._offload_plan.one_shot_component_paths)
+        component_backing = dict(self._offload_plan.component_backing)
         on_demand_component_paths = set(self._offload_plan.on_demand_component_paths)
         if not self.load_text_encoder:
-            on_demand_component_paths.discard("text_encoder")
+            # The declaration must not outlive the component it describes: a
+            # later reader would otherwise treat a component this pipeline never
+            # loads as one-shot and disk-backed.
+            encoder_block_attrs.pop("text_encoder", None)
+            one_shot_component_paths.discard(TEXT_ENCODER_COMPONENT)
+            component_backing.pop(TEXT_ENCODER_COMPONENT, None)
+            on_demand_component_paths.discard(TEXT_ENCODER_COMPONENT)
         if not self.load_vae_decoder:
             on_demand_component_paths.difference_update(("video_vae", "audio_vae"))
             self._vae_modules = []
@@ -1274,6 +1390,8 @@ class MiniMaxH3Pipeline(
             self._offload_plan,
             encoder_block_attrs=encoder_block_attrs,
             on_demand_component_paths=frozenset(on_demand_component_paths),
+            one_shot_component_paths=frozenset(one_shot_component_paths),
+            component_backing=component_backing,
         )
         if not self.load_text_encoder:
             self._PROFILER_TARGETS.remove("encode_prompt")
@@ -1301,7 +1419,8 @@ class MiniMaxH3Pipeline(
                     "H3 control binds to one DiT; start the server with --task-type fl2va or --task-type ref2va"
                 )
             unsupported = (
-                not self.load_vae_encoder
+                not self.load_transformer
+                or not self.load_vae_encoder
                 or int(self.parallel_config.ulysses_degree) != 1
                 or int(self.parallel_config.ring_degree) != 1
                 or int(self.parallel_config.allgather_degree) != 1
@@ -1315,6 +1434,19 @@ class MiniMaxH3Pipeline(
                 or getattr(od_config, "kv_offload_config", None)
             )
             if unsupported:
+                disabled = [
+                    key
+                    for key, enabled in (
+                        ("transformer", self.load_transformer),
+                        ("vae_encoder", self.load_vae_encoder),
+                    )
+                    if not enabled
+                ]
+                if disabled:
+                    raise ValueError(
+                        f"H3 control needs model_loaded.{disabled[0]}=true; it runs the DiT and encodes "
+                        "VAE latents locally"
+                    )
                 raise ValueError(
                     "H3 control requires request mode, local VAE encoding, dense weights, "
                     "and no cache/offload/SP/HSDP or reference-KV offload; TP is supported"
@@ -1327,6 +1459,9 @@ class MiniMaxH3Pipeline(
             od_config.revision,
             self.partition,
             load_text_encoder=self.load_text_encoder,
+            load_transformer=self.load_transformer,
+            load_vae=self.load_vae_decoder,
+            file_backed=file_backed,
         )
         if modular:
             model_path = model_root
@@ -1351,10 +1486,14 @@ class MiniMaxH3Pipeline(
             release = self._fasth3_checkpoint.release_metadata()
             if isinstance(self._fasth3_checkpoint, FastH3OmniCheckpointSpec):
                 vae_model_path = self._fasth3_checkpoint.resolve_base_components(
-                    load_text_encoder=self.load_text_encoder and not (model_root / "text_encoder/config.json").is_file()
+                    load_text_encoder=self.load_text_encoder
+                    and not (model_root / "text_encoder/config.json").is_file(),
+                    load_vaes=self.load_vae_decoder or file_backed,
                 )
             else:
-                vae_model_path = self._fasth3_checkpoint.resolve_native_vaes(model_root)
+                vae_model_path = self._fasth3_checkpoint.resolve_native_vaes(
+                    model_root, load_vaes=self.load_vae_decoder or file_backed
+                )
         else:
             model_path = model_root / ("Ref2VA" if self.partition == "ref2va" else "FL2VA")
             model_index = json.loads((model_path / "model_index.json").read_text(encoding="utf-8"))
@@ -1399,148 +1538,153 @@ class MiniMaxH3Pipeline(
             else model_path
         )
         transformer_component = self._fasth3_checkpoint.transformer_component if modular else "transformer"
-        self.weights_sources = [
-            DiffusersPipelineLoader.ComponentSource(
-                model_or_path=str(model_path),
-                subfolder=transformer_component,
-                revision=od_config.revision,
-                prefix="transformer.",
-                fall_back_to_pt=False,
-            )
-        ]
-        if control_path:
+        self.weights_sources = []
+        self._dit_modules: list[str] = []
+        if self.load_transformer:
             self.weights_sources.append(
-                DiffusersPipelineLoader.ComponentSource(
-                    model_or_path=str(Path(control_path).parent),
-                    subfolder=None,
-                    revision=None,
-                    prefix="controlnet.",
-                    fall_back_to_pt=False,
-                    allow_patterns_overrides=[Path(control_path).name],
-                )
-            )
-        self._dit_modules = ["transformer"]
-        if ref2va_model_path is not None:
-            self.weights_sources.append(
-                DiffusersPipelineLoader.ComponentSource(
-                    model_or_path=str(ref2va_model_path),
-                    subfolder="transformer",
-                    revision=od_config.revision,
-                    prefix="transformers_ref.",
-                    fall_back_to_pt=False,
-                )
-            )
-            self._dit_modules.append("transformers_ref")
-        transformer_quant_config = _resolve_component_quant_config(
-            od_config.quantization_config,
-            "transformer",
-        )
-        from vllm_omni.quantization.fp8_config import SerializedPerChannelFp8Config
-
-        if isinstance(transformer_quant_config, SerializedPerChannelFp8Config):
-            from .checkpoint_quantization import fasth3_fp8_config
-
-            transformer_quant_config = fasth3_fp8_config(model_path / transformer_component)
-        packed_dit = model_path / transformer_component / "nvfp4_weights.safetensors"
-        if packed_dit.is_file():
-            from vllm.distributed import get_tensor_model_parallel_rank
-
-            from .checkpoint_quantization import FastH3NVFP4Config
-            from .vae_nvfp4 import require_nvfp4_linear
-
-            require_nvfp4_linear(self.device)
-            if transformer_quant_config is not None:
-                raise ValueError("FastH3 QAD already contains NVFP4 weights; remove the quantization override")
-            transformer_quant_config = FastH3NVFP4Config.from_dit(packed_dit, rank=get_tensor_model_parallel_rank())
-            self.weights_sources.insert(
-                1,
                 DiffusersPipelineLoader.ComponentSource(
                     model_or_path=str(model_path),
                     subfolder=transformer_component,
                     revision=od_config.revision,
                     prefix="transformer.",
                     fall_back_to_pt=False,
-                    allow_patterns_overrides=["nvfp4_weights.safetensors"],
-                ),
+                )
             )
-        transformer_cls = type(self)._transformer_cls or MiniMaxH3DiTModel
-        with torch.device("meta") if file_backed else nullcontext():
-            self.transformer = transformer_cls(
-                od_config,
-                quant_config=self._record_component_quantization("transformer", transformer_quant_config),
-                diffusers_weights=modular,
+            if control_path:
+                self.weights_sources.append(
+                    DiffusersPipelineLoader.ComponentSource(
+                        model_or_path=str(Path(control_path).parent),
+                        subfolder=None,
+                        revision=None,
+                        prefix="controlnet.",
+                        fall_back_to_pt=False,
+                        allow_patterns_overrides=[Path(control_path).name],
+                    )
+                )
+            self._dit_modules.append("transformer")
+            if ref2va_model_path is not None:
+                self.weights_sources.append(
+                    DiffusersPipelineLoader.ComponentSource(
+                        model_or_path=str(ref2va_model_path),
+                        subfolder="transformer",
+                        revision=od_config.revision,
+                        prefix="transformers_ref.",
+                        fall_back_to_pt=False,
+                    )
+                )
+                self._dit_modules.append("transformers_ref")
+            transformer_quant_config = _resolve_component_quant_config(
+                od_config.quantization_config,
+                "transformer",
             )
-        if self._fasth3_checkpoint is not None:
-            spec = self._fasth3_checkpoint
-            if isinstance(spec, FastH3OmniCheckpointSpec) and self.transformer.arch.pdd_steps != 32:
-                raise ValueError("FastH3 Omni transformer_ref/config.json must declare pdd_steps=32")
-            self.transformer.enable_vsa_gates(
-                sparsity=spec.vsa_sparsity,
-                tile_size=spec.vsa_tile_size,
-                ref_policy=spec.vsa_ref_policy,
-                ref_keep_rate=spec.vsa_ref_keep_rate,
-            )
-            logger.info(
-                "%s: 8 forwards, video/audio shifts %s/3, VSA sparsity=%s tile=%s",
-                spec.name,
-                spec.video_shift,
-                spec.vsa_sparsity,
-                spec.vsa_tile_size,
-            )
-        if ref2va_model_path is not None:
-            self.transformers_ref = MiniMaxH3DiTModel(
-                od_config,
-                quant_config=transformer_quant_config,
-                diffusers_weights=modular,
-            )
+            from vllm_omni.quantization.fp8_config import SerializedPerChannelFp8Config
 
-        self._vdn = VDNCheckpoint.from_od_config(od_config, self.transformer)
-        if self._vdn is not None:
-            self._vdn.check_serving_contract(partition=self.partition, od_config=od_config)
-            # The hybrid modules must exist before the branch tensors stream in.
-            self.transformer.enable_vdn(self._vdn.config)
-        if self._vdn is None and not modular:
-            self._regenerate = resolve_regenerate_adapter(od_config, self.transformer)
-        if self._regenerate is not None:
-            self._regenerate.check_serving_contract(partition=self.partition, od_config=od_config)
-        self._fasth3 = (
-            resolve_fasth3_fusion(od_config, self.transformer)
-            if self._vdn is None and self._regenerate is None
-            else None
-        )
-        if self._fasth3 is not None and self._fasth3.requires_vsa:
-            # The artifact assigns a compression gate per DiT block, so those
-            # modules have to exist before load_weights streams them in. Only
-            # the ``transformer.`` stream is fused, and ``check_task`` admits
-            # T2VA only, so the Ref2VA DiT would carry 50 gates that nothing
-            # ever fills or reads.
-            self.transformer.enable_vsa_gates()
-        if self._fasth3 is not None:
-            self._fasth3.check_serving_contract(
-                partition=self.partition,
-                od_config=od_config,
-                video_shift=self.default_video_shift,
-                audio_shift=self.default_audio_shift,
-            )
+            if isinstance(transformer_quant_config, SerializedPerChannelFp8Config):
+                from .checkpoint_quantization import fasth3_fp8_config
 
-        self._configure_adaln_sidecar(
-            self.transformer,
-            "minimax_h3_adaln_cache_path",
-            expected_partition,
-            self._fasth3.source if self._fasth3 is not None else None,
-            eligible=transformer_quant_config is None
-            and not modular
-            and self._vdn is None
-            and self._regenerate is None,
-        )
-        if ref2va_model_path is not None:
+                transformer_quant_config = fasth3_fp8_config(model_path / transformer_component)
+            packed_dit = model_path / transformer_component / "nvfp4_weights.safetensors"
+            if packed_dit.is_file():
+                from vllm.distributed import get_tensor_model_parallel_rank
+
+                from .checkpoint_quantization import FastH3NVFP4Config
+                from .vae_nvfp4 import require_nvfp4_linear
+
+                require_nvfp4_linear(self.device)
+                if transformer_quant_config is not None:
+                    raise ValueError("FastH3 QAD already contains NVFP4 weights; remove the quantization override")
+                transformer_quant_config = FastH3NVFP4Config.from_dit(packed_dit, rank=get_tensor_model_parallel_rank())
+                self.weights_sources.insert(
+                    1,
+                    DiffusersPipelineLoader.ComponentSource(
+                        model_or_path=str(model_path),
+                        subfolder=transformer_component,
+                        revision=od_config.revision,
+                        prefix="transformer.",
+                        fall_back_to_pt=False,
+                        allow_patterns_overrides=["nvfp4_weights.safetensors"],
+                    ),
+                )
+            transformer_cls = type(self)._transformer_cls or MiniMaxH3DiTModel
+            with torch.device("meta") if file_backed else nullcontext():
+                self.transformer = transformer_cls(
+                    od_config,
+                    quant_config=self._record_component_quantization("transformer", transformer_quant_config),
+                    diffusers_weights=modular,
+                )
+            if self._fasth3_checkpoint is not None:
+                spec = self._fasth3_checkpoint
+                if isinstance(spec, FastH3OmniCheckpointSpec) and self.transformer.arch.pdd_steps != 32:
+                    raise ValueError("FastH3 Omni transformer_ref/config.json must declare pdd_steps=32")
+                self.transformer.enable_vsa_gates(
+                    sparsity=spec.vsa_sparsity,
+                    tile_size=spec.vsa_tile_size,
+                    ref_policy=spec.vsa_ref_policy,
+                    ref_keep_rate=spec.vsa_ref_keep_rate,
+                )
+                logger.info(
+                    "%s: 8 forwards, video/audio shifts %s/3, VSA sparsity=%s tile=%s",
+                    spec.name,
+                    spec.video_shift,
+                    spec.vsa_sparsity,
+                    spec.vsa_tile_size,
+                )
+            if ref2va_model_path is not None:
+                self.transformers_ref = MiniMaxH3DiTModel(
+                    od_config,
+                    quant_config=transformer_quant_config,
+                    diffusers_weights=modular,
+                )
+
+            self._vdn = VDNCheckpoint.from_od_config(od_config, self.transformer)
+            if self._vdn is not None:
+                self._vdn.check_serving_contract(partition=self.partition, od_config=od_config)
+                # The hybrid modules must exist before the branch tensors stream in.
+                self.transformer.enable_vdn(self._vdn.config)
+            if self._vdn is None and not modular:
+                self._regenerate = resolve_regenerate_adapter(od_config, self.transformer)
+            if self._regenerate is not None:
+                self._regenerate.check_serving_contract(partition=self.partition, od_config=od_config)
+            self._fasth3 = (
+                resolve_fasth3_fusion(od_config, self.transformer)
+                if self._vdn is None and self._regenerate is None
+                else None
+            )
+            if self._fasth3 is not None and self._fasth3.requires_vsa:
+                # The artifact assigns a compression gate per DiT block, so those
+                # modules have to exist before load_weights streams them in. Only
+                # the ``transformer.`` stream is fused, and ``check_task`` admits
+                # T2VA only, so the Ref2VA DiT would carry 50 gates that nothing
+                # ever fills or reads.
+                self.transformer.enable_vsa_gates()
+            if self._fasth3 is not None:
+                self._fasth3.check_serving_contract(
+                    partition=self.partition,
+                    od_config=od_config,
+                    video_shift=self.default_video_shift,
+                    audio_shift=self.default_audio_shift,
+                )
+
             self._configure_adaln_sidecar(
-                self.transformers_ref,
-                "minimax_h3_ref_adaln_cache_path",
-                "ref2va",
-                None,
-                eligible=transformer_quant_config is None and not modular,
+                self.transformer,
+                "minimax_h3_adaln_cache_path",
+                expected_partition,
+                self._fasth3.source if self._fasth3 is not None else None,
+                eligible=transformer_quant_config is None
+                and not modular
+                and self._vdn is None
+                and self._regenerate is None,
             )
+            if ref2va_model_path is not None:
+                self._configure_adaln_sidecar(
+                    self.transformers_ref,
+                    "minimax_h3_ref_adaln_cache_path",
+                    "ref2va",
+                    None,
+                    eligible=transformer_quant_config is None and not modular,
+                )
+        else:
+            self.transformer = None
 
         if self.load_text_encoder:
             self.tokenizer = Qwen2TokenizerFast.from_pretrained(
@@ -1654,8 +1798,7 @@ class MiniMaxH3Pipeline(
         # The upscaler works one normalization below the pipeline latent, so it
         # needs the same per-channel statistics the VAE denormalizes with.
         def _upscaler_latent_stats() -> tuple[list[float], list[float]]:
-            config = _load_component_config(os.path.join(vae_model_path, "video_vae"))
-            return config["latents_mean"], config["latents_std"]
+            return self._resolve_upscaler_latent_stats(Path(vae_model_path) / "video_vae", model_root)
 
         self.latent_upscaler = resolve_minimax_h3_latent_upscaler(
             od_config,
@@ -1686,54 +1829,59 @@ class MiniMaxH3Pipeline(
         self._cache_dit_runtime = RequestScopedCacheDiTRuntime(self)
         self._latent_clip_cache = LatentClipCache(latent_cache_clips(od_config.additional_config))
 
-        if file_backed:
-            self.prepare_file_backed_offload()
-
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=(od_config.enable_diffusion_pipeline_profiler)
         )
 
-    def prepare_file_backed_offload(self) -> None:
-        """Claim checkpoint sources after their manifests have been validated."""
-        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-        from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+    @staticmethod
+    def _file_backed_offload_selection(
+        *, load_transformer: bool = True, load_text_encoder: bool = True
+    ) -> dict[str, Any]:
+        """Minimal shared-chain selection that replaces the file-backed switch.
 
-        from .dit_offload import MiniMaxH3DiTOffloader
+        Rank-local transfer keeps each checkpoint-mmap source on the node, and
+        one resident DiT layer is what selects the distributed backend: without
+        it a rank-local selection degrades to plain layerwise offload and the
+        loader stops building a checkpoint-mmap plan.
+        """
+        components = [DIT_COMPONENT] if load_transformer else []
+        if load_text_encoder:
+            components.append(TEXT_ENCODER_COMPONENT)
+        if not components:
+            raise ValueError("MiniMax H3 file-backed offload needs at least one streamed component")
+        layer_options: dict[str, dict[str, Any]] = {}
+        if load_transformer:
+            layer_options[DIT_COMPONENT] = {"resident_layers": 1}
+        else:
+            # A single rank makes AllGather a no-op; it only selects the
+            # distributed backend so the encoder still joins the plan.
+            layer_options[TEXT_ENCODER_COMPONENT] = {"weight_transfer": "allgather"}
+        return {"mode": "layer", "components": components, "layer_options": layer_options}
 
-        dit_offloader: MiniMaxH3DiTOffloader | None = None
-        covered_sources: set[str] = set()
-        covered_weights: set[str] = set()
-        for source in self.weights_sources:
-            root = Path(source.model_or_path) / (source.subfolder or "")
-            if source.prefix == "transformer.":
-                component = self.transformer
-                dit_offloader = MiniMaxH3DiTOffloader(component, root, self.device)
-                entries = dit_offloader.entries
-            elif source.prefix == "text_encoder.":
-                component = self.text_encoder
-                entries = component.enable_block_offload(root).entries
-            else:
-                continue
-            names = {entry["runtime_name"] for entry in entries if not entry.get("buffer", False)}
-            for module in component.modules():
-                method = getattr(module, "quant_method", None)
-                if not isinstance(method, QuantizeMethodBase):
-                    continue
-                if type(method) is not UnquantizedLinearMethod:
-                    raise ValueError("MiniMax H3 file-backed offload requires native CUDA linear weights")
-                # On CUDA this method needs no resident weights. Use the existing
-                # completion marker so the loader never tries to move meta tensors.
-                method.process_weights_after_loading(module)
-                module._already_called_process_weights_after_loading = True
-            covered_sources.add(source.prefix)
-            covered_weights.update(source.prefix + name for name in names)
-
-        if dit_offloader is None:
-            raise ValueError("MiniMax H3 file-backed offload requires a native DiT checkpoint source")
-        dit_offloader.install_hooks()
-        self._file_backed_dit = dit_offloader
-        self._file_backed_weight_names = covered_weights
-        self.weights_sources = [source for source in self.weights_sources if source.prefix not in covered_sources]
+    @classmethod
+    def _adopt_file_backed_offload(
+        cls,
+        od_config: Any,
+        *,
+        load_transformer: bool = True,
+        load_text_encoder: bool = True,
+    ) -> ResolvedOffload:
+        """Point the file-backed switch at the shared DLO chain."""
+        od_config.diffusion_offload_config = cls._file_backed_offload_selection(
+            load_transformer=load_transformer,
+            load_text_encoder=load_text_encoder,
+        )
+        # ``resolve_offload`` caches on the owning config, and the constructor
+        # resolved the user's own (empty) policy before this point: drop that
+        # result rather than leaving the adopted selection stale.
+        getattr(od_config, "__dict__", {}).pop("_resolved_diffusion_offload", None)
+        resolved = resolve_offload(od_config)
+        if resolved.strategy is not OffloadStrategy.DISTRIBUTED_LAYER_WISE:
+            raise ValueError(
+                f"MiniMax H3 file-backed offload resolved to {resolved.strategy.value}; "
+                "it needs a distributed layerwise selection"
+            )
+        return resolved
 
     @staticmethod
     def _media_requires_audio_encoder(media: MiniMaxH3EncoderMediaInput | None) -> bool:
@@ -1759,13 +1907,19 @@ class MiniMaxH3Pipeline(
                     decode_only=False,
                     decoder_source=None,
                     pin_memory=False,
+                    meta_load=True,
                 )
                 if encode_audio:
                     self.audio_vae = audio_factory(encode_only=True, decode_only=False, pin_memory=False)
             else:
-                # Reuse full native loading, including the unused video encoder.
-                self.video_vae = video_factory(decode_only=False, pin_memory=False)
-                self.audio_vae = audio_factory(decode_only=False, pin_memory=False)
+                # The decode stage never runs the video encoder, so load the
+                # decoder-only branch and keep the unused encoder tensors out of
+                # the VAE and its host stager. This selective checkpoint load
+                # applies to the video VAE only: the audio VAE still calls
+                # from_pretrained() with the full checkpoint and drops its
+                # encoder afterwards.
+                self.video_vae = video_factory(decode_only=True, pin_memory=False, meta_load=True)
+                self.audio_vae = audio_factory(decode_only=True, pin_memory=False)
             self.vae = self.video_vae
             yield
         finally:
@@ -1786,7 +1940,7 @@ class MiniMaxH3Pipeline(
                 return prefix
             raise ValueError(f"unexpected MiniMax-H3 weight {name!r}")
 
-        loaded_with_prefix = set(getattr(self, "_file_backed_weight_names", ()))
+        loaded_with_prefix: set[str] = set()
         loaded_prefixes: set[str] = set()
         transformer_loaded: set[str] = set()
         for prefix, grouped_weights in groupby(weights, key=source_prefix):
@@ -1938,9 +2092,12 @@ class MiniMaxH3Pipeline(
             self._adaln_adapter_identity = identity
 
     def _transformer_for_task(self, task: str) -> MiniMaxH3DiTModel:
-        if task == "ref2va" and hasattr(self, "transformers_ref"):
-            return self.transformers_ref
-        return self.transformer
+        transformer = (
+            self.transformers_ref if task == "ref2va" and hasattr(self, "transformers_ref") else self.transformer
+        )
+        if transformer is None:
+            raise OmniClientError(_TRANSFORMER_REQUIRED_MESSAGE)
+        return transformer
 
     def _resolve_sigma_positions(self, task: str, sampling: Any) -> tuple[tuple[float, ...] | None, int]:
         """Pick the rectified-flow positions this request denoises on.
@@ -2170,12 +2327,42 @@ class MiniMaxH3Pipeline(
         self.text_encoder.load_to_device()
         return self.text_encoder.encode_ids(input_ids, **vision_kwargs)
 
+    def _needs_local_media_vae(self, media_input: Any) -> bool:
+        """Whether this request's media needs a locally constructed VAE encoder."""
+        file_backed_vaes = getattr(self, "_file_backed_vae_factories", None) is not None
+        return bool(
+            media_input is not None
+            and media_input.requires_vae_encoder
+            and (self.load_vae_encoder or not file_backed_vaes)
+        )
+
+    def _resolve_upscaler_latent_stats(
+        self, video_vae_config: Path, model_root: Path
+    ) -> tuple[list[float], list[float]]:
+        """Load the latent statistics the upscaler normalizes with.
+
+        An external-decode worker never fetches the native VAE, but a
+        configured latent upscaler still needs the VAE's per-channel
+        statistics. Keep that dependency to the single config file.
+        """
+        if not (video_vae_config / "config.json").is_file() and not self.load_vae_decoder:
+            checkpoint = getattr(self, "_fasth3_checkpoint", None)
+            if checkpoint is not None:
+                video_vae_config = checkpoint.resolve_native_vae_config(model_root)
+        config = _load_component_config(str(video_vae_config))
+        return config["latents_mean"], config["latents_std"]
+
     def _uses_manual_component_offload(self, component: nn.Module) -> bool:
-        if getattr(self, "_file_backed_offload", False):
-            return True
         od_config = getattr(self, "od_config", None)
         if od_config is None:
             return False
+        if getattr(self, "_file_backed_vae_factories", None) is not None and isinstance(
+            component, (MiniMaxH3VideoVAE, MiniMaxH3AudioVAE, _VideoVAEPartProxy)
+        ):
+            # Per-stage VAEs are built on the host and staged by their own
+            # residency stagers around each codec phase, so the shared offload
+            # policy does not describe them.
+            return True
         if od_config.diffusion_offload_config is None:
             # The compatibility topology stages every component it can.
             return offload_streams_blocks(od_config)
@@ -2442,14 +2629,6 @@ class MiniMaxH3Pipeline(
 
     @contextmanager
     def _resident_dit_layers_on_device(self, *, enabled: bool = True):
-        offloader = getattr(self, "_file_backed_dit", None)
-        if offloader is not None and enabled:
-            try:
-                offloader.activate()
-                yield
-            finally:
-                offloader.deactivate()
-            return
         controller = getattr(self, "_dlo_residency_controller", None)
         if controller is not None and enabled:
             controller.load_resident_layers()
@@ -3550,7 +3729,12 @@ class MiniMaxH3Pipeline(
         # host-side over the gloo group like every other object collective
         # here (issue #10645). The tensor broadcasts keep the device group.
         group, rank, world_size = _dit_cpu_rank_world()
-        distributed_video = self.video_vae.is_distributed_enabled()
+        # Media encoding needs the VAE encoders; a decode-only or absent VAE
+        # cannot join the codec collectives. Requests that carry media inputs
+        # are rejected below with OmniClientError (RFC #10943 Phase 2) instead
+        # of dying on a None/decode-only VAE attribute; text-only requests
+        # encode to an empty conditioning without touching any VAE.
+        distributed_video = self.load_vae_encoder and self.video_vae.is_distributed_enabled()
         if distributed_video:
             media = self._distribute_media_inputs(media)
         conditioning = None
@@ -3558,6 +3742,12 @@ class MiniMaxH3Pipeline(
         try:
             if rank == 0 or distributed_video:
                 assert media is not None
+                if not self.load_vae_encoder and media.requires_vae_encoder:
+                    raise OmniClientError(
+                        "MiniMax H3 media conditioning requires a local VAE encoder in this stage "
+                        "(enable model_loaded.vae_encoder); send pre-encoded media requests to a "
+                        "worker configured for external conditioning"
+                    )
                 conditioning = encode_media(
                     media,
                     video_vae=self.video_vae,
@@ -3588,6 +3778,14 @@ class MiniMaxH3Pipeline(
         self,
         media: MiniMaxH3EncoderMediaInput,
     ) -> tuple[tuple[int, int, int], ...]:
+        if media.videos and not self.load_vae_encoder:
+            # Shape prediction needs the VAE's latent geometry; without the
+            # encoder the reference would only reach a bare AttributeError
+            # later, in ``encode_media``.
+            raise OmniClientError(
+                "MiniMax H3 video references require a local VAE encoder "
+                "(enable model_loaded.vae_encoder or pre-encode the reference)"
+            )
         shapes = [(1, int(image.shape[0]) // 16, int(image.shape[1]) // 16) for image in media.images]
         for video in media.videos:
             frames = np.asarray(video.detach().cpu().to(torch.uint8).contiguous().numpy())
@@ -3933,12 +4131,19 @@ class MiniMaxH3Pipeline(
                 window_text = [(hidden, tags), *([later_text] * text_only_windows)]
             media_input = prepared.media if prepared is not None else None
             # Only file-backed offload loads VAEs per stage; the resident path
-            # keeps both VAEs and needs no audio inspection.
+            # keeps both VAEs and needs no audio inspection. A text-only request
+            # never touches a VAE, so do not build the encode-only context when
+            # the lifecycle disabled the VAE encoder.
             file_backed_vaes = getattr(self, "_file_backed_vae_factories", None) is not None
-            with self._file_backed_vaes(
-                encode_only=True,
-                encode_audio=file_backed_vaes and self._media_requires_audio_encoder(media_input),
-            ):
+            vae_context = (
+                self._file_backed_vaes(
+                    encode_only=True,
+                    encode_audio=file_backed_vaes and self._media_requires_audio_encoder(media_input),
+                )
+                if self._needs_local_media_vae(media_input)
+                else nullcontext()
+            )
+            with vae_context:
                 media = self._encode_local_media(media_input)
             if initial_noise is not None:
                 assert request_context is not None
@@ -3965,6 +4170,11 @@ class MiniMaxH3Pipeline(
                 executor.shutdown(wait=True, cancel_futures=True)
 
     def _prepare_request_inputs(self, raw_prompt: Any, sampling: Any) -> dict[str, Any]:
+        # Request mode and step mode both come through here before any encoder forward
+        # and both go on to denoise, so a worker without a transformer rejects the
+        # request up front rather than after paying for conditioning.
+        if self.transformer is None:
+            raise OmniClientError(_TRANSFORMER_REQUIRED_MESSAGE)
         if (getattr(sampling, "extra_args", None) or {}).get(
             "continuation_prompts"
         ) is not None and not self.load_text_encoder:

@@ -982,3 +982,74 @@ def test_v2_legacy_backend_only_config():
     FastH3CheckpointSpec.from_metadata(_fastvideo_metadata()).check_serving_contract(
         partition="fl2va", od_config=config
     )
+
+
+def test_base_component_fetch_skips_the_vaes_when_both_are_disabled(monkeypatch):
+    """A text-only worker must not fetch codec weights it never loads."""
+    from vllm_omni.diffusion.models.minimax_h3 import fasth3_checkpoint as module
+
+    calls = []
+
+    def fake_download(**kwargs):
+        calls.append(kwargs)
+        return "/tmp/h3-cache"
+
+    monkeypatch.setattr(module, "download_weights_from_hf_specific", fake_download)
+    spec = object.__new__(module.FastH3OmniCheckpointSpec)
+    spec.resolve_base_components(load_text_encoder=False, load_vaes=False)
+    assert calls == []
+
+
+def test_native_vae_config_fetches_only_the_video_config(tmp_path, monkeypatch):
+    """An external VAE keeps its weights remote; the upscaler needs one file."""
+    model_root = tmp_path / "FastH3"
+    model_root.mkdir()
+    revision = "base-revision-456"
+    (model_root / "provenance.json").write_text(
+        json.dumps({"base_model": f"hf://{FASTH3_BASE_MODEL}@{revision}"}),
+        encoding="utf-8",
+    )
+    calls: dict[str, object] = {}
+
+    def fake_download(**kwargs: object) -> str:
+        calls.update(kwargs)
+        return "/downloaded/snapshot"
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.minimax_h3.fasth3_checkpoint.download_weights_from_hf_specific",
+        fake_download,
+    )
+
+    result = FastH3CheckpointSpec.from_metadata(_fastvideo_metadata()).resolve_native_vae_config(model_root)
+
+    assert str(result) == "/downloaded/snapshot/FL2VA/video_vae"
+    assert calls == {
+        "model_name_or_path": FASTH3_BASE_MODEL,
+        "cache_dir": None,
+        "allow_patterns": ["FL2VA/video_vae/config.json"],
+        "revision": revision,
+        "require_all": True,
+    }
+
+
+def test_omni_native_vae_config_uses_its_pinned_base_revision(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3.fasth3_checkpoint import FastH3OmniCheckpointSpec
+
+    calls: dict[str, object] = {}
+
+    def fake_download(**kwargs: object) -> str:
+        calls.update(kwargs)
+        return "/downloaded/snapshot"
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.minimax_h3.fasth3_checkpoint.download_weights_from_hf_specific",
+        fake_download,
+    )
+
+    spec = FastH3OmniCheckpointSpec(base_revision="omni-revision")
+    result = spec.resolve_native_vae_config(object())  # type: ignore[arg-type]
+
+    assert str(result) == "/downloaded/snapshot/Ref2VA/video_vae"
+    assert calls["allow_patterns"] == ["Ref2VA/video_vae/config.json"]
+    assert calls["revision"] == "omni-revision"
+    assert calls["require_all"] is True

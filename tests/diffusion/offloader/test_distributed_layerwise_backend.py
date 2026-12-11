@@ -55,6 +55,7 @@ from vllm_omni.diffusion.offloader.offload_plan import (
 )
 from vllm_omni.diffusion.offloader.plan_resolver import ResolvedComponent, resolve_offload_plan
 from vllm_omni.diffusion.offloader.startup import OffloadStartupState, attach_offload_startup_state
+from vllm_omni.diffusion.offloader.submodule_offload_backend import SubmoduleOffloadBackend
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 from vllm_omni.host_weight_runtime import MappedHostRegion
 from vllm_omni.platforms import current_omni_platform
@@ -3720,6 +3721,121 @@ class TestDistributedComponentSelection:
 
         with pytest.raises(RuntimeError, match="rank-local transport"):
             backend.enable(pipeline)
+
+    def test_rank_local_mmap_encoder_streams_beside_an_allgather_dit(self, tmp_path, patched_offload_runtime):
+        """A plan-backed encoder keeps streaming after the plan mappings are released.
+
+        With a multi-rank AllGather DiT the backend releases the checkpoint
+        mappings at the end of enable(). A rank-local mmap encoder planned
+        next to that DiT must still stage checkpoint values afterwards.
+        """
+
+        class Pipeline(_GenericDistributedEncoderPipeline):
+            # The H3 pipeline declares this; the resolver turns it into backing.
+            _offload_plan = replace(
+                _GenericDistributedEncoderPipeline._offload_plan,
+                component_backing={"text_encoder": BackingKind.CHECKPOINT_MMAP},
+            )
+
+        pipeline = Pipeline()
+        pipeline.transformer = _SingleBlockModel(num_blocks=2)
+        expected = {}
+        for name, parameter in pipeline.named_parameters():
+            parameter.data.copy_(torch.arange(parameter.numel(), dtype=torch.float32).view_as(parameter) + 1)
+            expected[name] = parameter.detach().clone()
+        checkpoint_file = tmp_path / "model.safetensors"
+        save_file(expected, str(checkpoint_file))
+
+        backend = DistributedLayerwiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+                pin_cpu_memory=False,
+                dp_size=2,
+                components=frozenset({"dit", "text_encoder"}),
+                dlo_transfers={"dit": "allgather", "text_encoder": "rank-local"},
+            ),
+            torch.device("cpu"),
+            host_weight_plan=HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={
+                    name: TensorBinding(checkpoint_key=name, file_path=str(checkpoint_file)) for name in expected
+                },
+                planned_source_prefixes=frozenset({"transformer.", "text_encoder."}),
+            ),
+        )
+        backend.dp_group = object()
+
+        backend.enable(pipeline)
+
+        # The AllGather DiT is packed, so the checkpoint mappings are gone.
+        assert not hasattr(backend, "_mmap_file_cache")
+        encoder_groups = [group for group in backend._all_hook_groups if all(hook.rank_local_mmap for hook in group)]
+        assert len(encoder_groups) == 1
+        encoder_hooks = encoder_groups[0]
+        for slot, hook in enumerate(encoder_hooks):
+            hook.prefetch_layer(slot=slot, non_blocking=False)
+        for index in range(2):
+            name = f"text_encoder.encoder.block.{index}.weight"
+            assert torch.equal(pipeline.text_encoder.encoder.block[index].weight, expected[name]), name
+
+    def test_submodule_backend_streams_a_planned_encoder_including_vision_blocks(
+        self, tmp_path, patched_offload_runtime
+    ):
+        """SUBMODULE inherits the encoder mmap path; pin the vision blocks too.
+
+        The H3 encoder declares both ``vision.blocks`` and ``text_model.layers``.
+        The real-checkpoint e2e only executes the text stack, so this stages a
+        checkpoint through every declared block and checks the values.
+        """
+
+        class Pipeline(_DistributedComponentPipeline):
+            _offload_plan = replace(
+                _DistributedComponentPipeline._offload_plan,
+                component_backing={"text_encoder": BackingKind.CHECKPOINT_MMAP},
+            )
+
+        pipeline = Pipeline()
+        expected = {}
+        for name, parameter in pipeline.text_encoder.named_parameters():
+            parameter.data.copy_(torch.arange(parameter.numel(), dtype=torch.float32).view_as(parameter) + 1)
+            expected[f"text_encoder.{name}"] = parameter.detach().clone()
+        checkpoint_file = tmp_path / "encoder.safetensors"
+        save_file(expected, str(checkpoint_file))
+
+        backend = SubmoduleOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.SUBMODULE,
+                pin_cpu_memory=False,
+                dlo_use_allgather=False,
+                components=frozenset({"text_encoder"}),
+            ),
+            torch.device("cpu"),
+            host_weight_plan=HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={
+                    name: TensorBinding(checkpoint_key=name, file_path=str(checkpoint_file)) for name in expected
+                },
+                planned_source_prefixes=frozenset({"text_encoder."}),
+            ),
+        )
+
+        backend.enable(pipeline)
+
+        encoder_groups = [group for group in backend._all_hook_groups if all(hook.rank_local_mmap for hook in group)]
+        assert len(encoder_groups) == 2
+        encoder_hooks = [hook for group in encoder_groups for hook in group]
+        blocks = [*pipeline.text_encoder.vision.blocks, *pipeline.text_encoder.text_model.layers]
+        names = [f"text_encoder.vision.blocks.{index}.weight" for index in range(2)] + [
+            f"text_encoder.text_model.layers.{index}.weight" for index in range(2)
+        ]
+        name_by_block = {id(block): name for block, name in zip(blocks, names, strict=True)}
+        assert len(encoder_hooks) == len(blocks) == 4
+        # The hook groups share two staging slots, so check each block right
+        # after its prefetch instead of staging all four at once.
+        for index, hook in enumerate(encoder_hooks):
+            name = name_by_block[id(hook.next_block)]
+            hook.prefetch_layer(slot=index % 2, non_blocking=False)
+            assert torch.equal(hook.next_block.weight, expected[name]), name
 
     def test_partial_dit_enable_failure_restores_weights_and_hooks(
         self,
