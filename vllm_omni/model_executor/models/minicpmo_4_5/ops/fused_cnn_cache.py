@@ -27,7 +27,14 @@ def _update_cnn_cache(
     second_channels: tl.constexpr,
     width: tl.constexpr,
     block: tl.constexpr,
+    first_layer: tl.constexpr = 0,
+    second_layer: tl.constexpr = 0,
+    output_layer: tl.constexpr = 0,
 ):
+    layer = tl.program_id(2)
+    first += layer * first_layer
+    second += layer * second_layer
+    out += layer * output_layer
     row = tl.program_id(0)
     offsets = tl.program_id(1) * block + tl.arange(0, block)
     channels = offsets // width
@@ -81,4 +88,57 @@ def update_cnn_cache(first: torch.Tensor, second: torch.Tensor, lengths: torch.T
         width,
         256,
         num_warps=4,
+    )
+
+
+def update_layer_cnn_caches(
+    first: torch.Tensor, second: torch.Tensor, lengths: torch.Tensor, out: torch.Tensor
+) -> None:
+    """Gather every DiT layer's final convolution state in one launch."""
+    depth, rows, _, first_channels = first.shape
+    width = out.shape[-1]
+    second_channels = second.shape[-1]
+    _update_cnn_cache[(rows, triton.cdiv((first_channels + second_channels) * width, 256), depth)](
+        first,
+        second,
+        lengths,
+        out,
+        *first.stride()[1:],
+        *second.stride()[1:],
+        *out.stride()[1:],
+        lengths.stride(0),
+        first_channels,
+        second_channels,
+        width,
+        256,
+        first.stride(0),
+        second.stride(0),
+        out.stride(0),
+        num_warps=4,
+    )
+
+
+@triton.jit
+def _copy_planes(src, dst, width, shape: tl.constexpr, ss, ds, block: tl.constexpr):
+    plane = tl.program_id(1)
+    src_base = tl.full((), 0, tl.int64)
+    dst_base = tl.full((), 0, tl.int64)
+    for index in tl.static_range(4, -1, -1):
+        coord = plane % shape[index]
+        plane = plane // shape[index]
+        src_base += coord.to(tl.int64) * ss[index]
+        dst_base += coord.to(tl.int64) * ds[index]
+    offsets = tl.program_id(0) * block + tl.arange(0, block)
+    data = tl.load(src + src_base + offsets, offsets < width)
+    tl.store(dst + dst_base + offsets, data, offsets < width)
+
+
+def copy_kv_planes(target: torch.Tensor, source: torch.Tensor) -> None:
+    """Copy contiguous frame spans between strided per-request and graph KV rows."""
+    if source.ndim != 7 or target.ndim != 7:
+        raise ValueError(f"copy_kv_planes expects 7D tensors, got {source.ndim}D and {target.ndim}D")
+    width = source.shape[-1] * source.shape[-2]
+    block = 1024
+    _copy_planes[(triton.cdiv(width, block), source.numel() // width)](
+        source, target, width, tuple(source.shape[:-2]), source.stride()[:-2], target.stride()[:-2], block
     )

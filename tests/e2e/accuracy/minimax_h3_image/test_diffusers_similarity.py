@@ -55,7 +55,7 @@ NPU_OMNI_STARTUP_TIMEOUT_S = 1260
 IMAGE_REQUEST_TIMEOUT_S = 180
 
 
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325", "npu": "A3"}, num_cards=1)
 def test_diffusers_similarity(accuracy_artifact_root):
     device_type = current_omni_platform.device_type
     cases = CASES.copy()
@@ -102,7 +102,8 @@ def test_diffusers_similarity(accuracy_artifact_root):
     )
     revision = Path(model).name  # The Hub returns a snapshots/<commit> directory.
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-    output = (accuracy_artifact_root / "minimax_h3_image" / run_id).resolve()
+    artifact_dir = Path(os.environ.get("H3_IMAGE_ARTIFACT_DIR", accuracy_artifact_root / "minimax_h3_image"))
+    output = (artifact_dir / run_id).resolve()
     output.mkdir(parents=True)
     edit_input = output / "edit-input.png"
     if "edit" in cases:
@@ -148,14 +149,11 @@ def test_diffusers_similarity(accuracy_artifact_root):
                 check=True,
                 timeout=REFERENCE_PREFLIGHT_TIMEOUT_S if preflight else reference_timeout,
             )
-    args = [
-        "--num-gpus",
-        "1",
-        "--diffusion-offload-config",
-        '{"mode":"layer","components":["dit","text_encoder"]}',
-        "--init-timeout",
-        str(init_timeout),
-    ]
+    args = ["--num-gpus", "1", "--init-timeout", str(init_timeout)]
+    # MI300-class GPUs hold the whole model, and layerwise offload of both
+    # components exceeds the 150 GiB host memory of the one-GPU AMD CI pod.
+    if not current_omni_platform.is_rocm():
+        args += ["--diffusion-offload-config", '{"mode":"layer","components":["dit","text_encoder"]}']
     if device_type == "npu":
         args.append("--enforce-eager")
     with OmniServer(model, args, startup_timeout=startup_timeout) as server:

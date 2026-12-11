@@ -155,6 +155,7 @@ def test_venus_deploy_inherits_minicpm_settings(mode, suffix, platform):
     )
     assert config.session_mode == mode
     expected.pipeline = "realtime_venus_omni"
+    assert config.duplex_session.max_sessions == 16
     if platform == "cuda":
         thinker, talker, vocoder = expected.stages
         thinker.max_num_seqs = talker.max_num_seqs = 16

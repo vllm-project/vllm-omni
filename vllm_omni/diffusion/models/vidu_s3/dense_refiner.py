@@ -12,18 +12,25 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.platforms import current_omni_platform
+
 from .kernels.rope import (
     RotaryPhases,
     apply_rotary,
     temporal_rotary,
     video_rotary,
 )
-from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding
+from .layers import GatedMLP, Int8Linear, RMSNorm, TimestepEmbedding, move_adaln_to_device, vidu_attention
 from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
+    ascend_fast_mode,
     gather_sequence,
     heads_to_sequence,
+    is_gpu_collective_backend,
+    is_gpu_device,
+    resolve_gpu_device,
     sequence_counts,
     sequence_to_heads,
     split_sequence,
@@ -59,11 +66,9 @@ class ViduS3DenseRefiner(nn.Module):
             raise ValueError(f"Refiner gemm_backend must be 'int8' or 'bf16', got {gemm_backend!r}")
         if dtype != torch.bfloat16 and not (isinstance(dtype, str) and dtype.lower() == "bf16"):
             raise ValueError("Refiner requires BF16 activations")
-        if device is None:
-            device = "cuda"
-        self.device = torch.device("cuda", device) if isinstance(device, int) else torch.device(device)
-        if self.device.type != "cuda":
-            raise ValueError("Refiner requires a CUDA device")
+        self.device = resolve_gpu_device(device)
+        if self.device.type != "npu" and not is_gpu_device(self.device):
+            raise ValueError("Refiner requires a GPU or Ascend NPU device")
         self.task, self.gemm_backend, self.dtype = task, gemm_backend, torch.bfloat16
         self.cp_group = cp_group
 
@@ -83,8 +88,11 @@ class ViduS3DenseRefiner(nn.Module):
             raise ValueError("Attention heads must be divisible by the CP group size")
         if cp_size == 1:
             self.cp_group = cp_group = None
-        elif dist.get_backend(cp_group) != dist.Backend.NCCL:
-            raise ValueError("Refiner requires an NCCL CP group")
+        else:
+            backend = dist.get_backend(cp_group)
+            compatible = backend == "hccl" if self.device.type == "npu" else is_gpu_collective_backend(backend)
+            if not compatible:
+                raise ValueError("Refiner requires an HCCL CP group on NPU or NCCL/MCCL on GPU")
         self.rope_interpolate_factor = config["rope_interpolate_factor"] if avatar else 1.0
         if not math.isfinite(self.rope_interpolate_factor) or self.rope_interpolate_factor <= 0:
             raise ValueError("rope_interpolate_factor must be positive and finite")
@@ -116,17 +124,19 @@ class ViduS3DenseRefiner(nn.Module):
             self.final_layer = FinalLayer(hidden, channels)
             self.upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
         load_weights(self, self.path)
+        precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
+        if precompute_device.type == "npu":
+            move_adaln_to_device(self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer))
         with torch.no_grad(), torch.autocast("cpu", enabled=False):
             embeddings = tuple(
-                self.timestep_embed(torch.tensor([time], dtype=self.dtype, device="cpu")) for time in (0.0, 0.5)
+                self.timestep_embed(torch.tensor([time], dtype=self.dtype, device=precompute_device))
+                for time in (0.0, 0.5)
             )
             for block in self.vidu_blocks:
                 block.precompute_adaln(embeddings)
             self.final_layer.precompute_adaln(embeddings)
         self.timestep_embed = None
-        # load_weights() assigns CPU tensors; AdaLN precompute runs on CPU on
-        # purpose, then the finished module moves to its device as a whole.
-        self.to(self.device).eval().requires_grad_(False)
+        self.to(self.device, non_blocking=precompute_device.type == "npu").eval().requires_grad_(False)
         self.reset()
 
     @torch.inference_mode()
@@ -170,6 +180,7 @@ class ViduS3DenseRefiner(nn.Module):
         video = video.to(self.device, torch.float32)
         window = video if first else torch.cat((previous, video), dim=2)
         first_new = start + int(avatar and first)
+        noise_device = torch.device("cpu") if self.device.type == "npu" else self.device
         with torch.autocast(self.device.type, enabled=False):
             state = self.upscaler(window)
             if reference is not None:
@@ -179,14 +190,14 @@ class ViduS3DenseRefiner(nn.Module):
                 # Keep the existing per-frame seed convention independent of chunk boundaries.
                 key = f"astra-windowed-refiner-v1:{seed}:{first_new + offset}".encode("ascii")
                 noise_seed = int.from_bytes(hashlib.sha256(key).digest()[:8], "little") % 2**63
-                generator = torch.Generator(device=self.device).manual_seed(noise_seed)
+                generator = torch.Generator(device=noise_device).manual_seed(noise_seed)
                 frame = new[0, :, offset]
                 noise = torch.randn(
                     frame.shape,
                     generator=generator,
-                    device=self.device,
+                    device=noise_device,
                     dtype=torch.float32,
-                )
+                ).to(frame.device)
                 frame.copy_(0.5 * frame + 0.5 * noise)
             velocity = self.forward_with_positions(state, audio, self.prepare_positions(state, audio))
             new.sub_(0.5 * velocity[:, :, prefix:])
@@ -248,7 +259,12 @@ class ViduS3DenseRefiner(nn.Module):
 
 def refiner_affine(x, scale, residual=None, *, selector=None):
     values = x.float()
-    normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
+    if ascend_fast_mode(x.device):
+        from vllm_omni.platforms.npu.models.vidu_s3 import refiner_rms_norm
+
+        normalized = refiner_rms_norm(values)
+    else:
+        normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
     delta = (normalized * (scale if selector is None else scale[selector])).to(x.dtype)
     return delta if residual is None else residual + delta
 
@@ -266,6 +282,21 @@ class RefinerAttention(nn.Module):
         super().__init__()
         self.cp_group = cp_group
         self.heads, self.head_dim = heads, hidden // heads
+        cp_size = dist.get_world_size(cp_group) if cp_group is not None else 1
+        self.local_heads = heads // cp_size
+        self._attention = (
+            None
+            if current_omni_platform.is_npu()
+            else Attention(
+                self.local_heads,
+                self.head_dim,
+                causal=False,
+                softmax_scale=self.head_dim**-0.5,
+                role="vidu_s3.refiner",
+                role_category="self",
+                skip_sequence_parallel=True,
+            )
+        )
         linear = Int8Linear if quantized else nn.Linear
         self.x_qkv = linear(hidden, 3 * hidden, bias=False, dtype=torch.bfloat16)
         self.x_proj = linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
@@ -289,6 +320,12 @@ class RefinerAttention(nn.Module):
         local = heads_to_sequence(value, counts, self.cp_group)
         return projection(local.permute(2, 0, 1, 3).flatten(2))
 
+    def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+        """Attention over ``[batch, heads, tokens, head_dim]``, returning ``[tokens, heads, batch, head_dim]``."""
+        if q.device.type == "npu" or self._attention is None:
+            return vidu_attention(q, k, v).permute(2, 1, 0, 3)
+        return self._attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).permute(1, 2, 0, 3)
+
     def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.project_qkv(video, self.x_qkv, video_counts)
@@ -307,10 +344,7 @@ class RefinerAttention(nn.Module):
                 torch.cat((k, ak), dim=2),
                 torch.cat((v, av), dim=2),
             )
-        # q, k and v are [batch, heads, tokens, head_dim], the layout SDPA
-        # attends over; the backbones transpose because they hold [batch,
-        # tokens, heads, head_dim]. The result returns as [tokens, heads, batch, head_dim].
-        out = F.scaled_dot_product_attention(q, k, v).permute(2, 1, 0, 3)
+        out = self.attend(q, k, v)
         if audio is None:
             return self.project_output(out, self.x_proj, video_counts), None
         x_out, a_out = out.split((sum(video_counts), sum(audio_counts)))
