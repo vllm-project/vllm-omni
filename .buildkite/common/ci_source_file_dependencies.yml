@@ -664,6 +664,7 @@ source_file_dependencies:
     - vllm_omni/diffusion/offloader/
 
   diffusion_quantization:
+    - benchmarks/diffusion/quantization_quality.py
     - tests/diffusion/quantization/
     - vllm_omni/diffusion/quantization/
 
