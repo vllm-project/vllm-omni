@@ -52,6 +52,7 @@ from types import SimpleNamespace
 from typing import Any, NoReturn
 
 import pytest
+import vllm.entrypoints.openai.models.protocol as models_protocol
 from fastapi import FastAPI, HTTPException
 from fastapi.routing import APIRoute, APIWebSocketRoute
 from fastapi.testclient import TestClient
@@ -60,7 +61,6 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.websockets import WebSocketDisconnect
 from vllm.entrypoints.anthropic import api_router as anthropic_api_router
-from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.serve.tokenize import api_router as tokenization_api_router
 from vllm.entrypoints.serve.tokenize.protocol import DetokenizeResponse, TokenizeResponse, TokenizerInfoResponse
 from vllm.exceptions import RetryableRequestError
@@ -95,7 +95,9 @@ class _FakeModels(SessionServingModels):
 
 @pytest.mark.parametrize("registry_type", [_DiffusionServingModels, SessionServingModels])
 def test_served_model_guard_uses_registry_membership(registry_type, mocker):
-    registry = registry_type([BaseModelPath(name=name, model_path="model") for name in ("primary", "alias")])
+    registry = registry_type(
+        [models_protocol.BaseModelPath(name=name, model_path="model") for name in ("primary", "alias")]
+    )
     app = FastAPI()
     app.state.openai_serving_models = registry
     request = Request({"type": "http", "app": app})
@@ -1533,7 +1535,9 @@ def test_images_generation_without_multistage_chat_handler_preserves_unavailable
     # ``_get_engine_and_model`` lives in ``app_state`` and binds utils directly.
     app.state.engine_client = SimpleNamespace(stage_configs=[{"stage_type": "llm"}, {"stage_type": "diffusion"}])
     app.state.stage_configs = app.state.engine_client.stage_configs
-    app.state.openai_serving_models = SessionServingModels([BaseModelPath(name="demo-model", model_path="demo-model")])
+    app.state.openai_serving_models = SessionServingModels(
+        [models_protocol.BaseModelPath(name="demo-model", model_path="demo-model")]
+    )
     app.state.openai_serving_chat = None
     app.state.args = SimpleNamespace(max_generated_image_size=None)
     app.state.supported_tasks = ("x2i",)

@@ -75,26 +75,13 @@ def _decode(video: str, format: str) -> list[np.ndarray]:
         return [frame.to_ndarray(format=format) for frame in container.decode(video=0)]
 
 
-@pytest.mark.parametrize(
-    "model", [None, "auto", "depth-anything/Video-Depth-Anything-Small", "depth-alias", "missing-model"]
-)
-def test_video_depth_returns_a_normalized_depth_video_and_cleans_up_the_upload(model):
+def test_video_depth_returns_a_normalized_depth_video_and_cleans_up_the_upload():
     engine = FakeVideoDepthEngine()
-    client = _client(engine)
-    client.app.state.openai_serving_models.base_model_paths.append(BaseModelPath(name="depth-alias", model_path="vda"))
-    data = {"input_size": "392", "max_res": "960"}
-    if model is not None:
-        data["model"] = model
-    response = client.post(
+    response = _client(engine).post(
         "/v1/videos/depth",
         files={"video": ("clip.mp4", b"fake video bytes", "video/mp4")},
-        data=data,
+        data={"input_size": "392", "max_res": "960"},
     )
-    if model == "missing-model":
-        assert response.status_code == HTTPStatus.BAD_REQUEST
-        assert "Model mismatch" in response.text
-        assert engine.captured_prompt is None
-        return
     assert response.status_code == HTTPStatus.OK, response.text
     body = response.json()
     assert (body["width"], body["height"], body["num_frames"], body["fps"]) == (WIDTH, HEIGHT, FRAMES, 24.0)
@@ -148,3 +135,24 @@ def test_video_depth_is_rejected_for_models_without_support():
     )
     assert response.status_code == HTTPStatus.BAD_REQUEST
     assert "does not support video depth" in response.text
+
+
+@pytest.mark.parametrize(
+    "model", [None, "auto", "depth-anything/Video-Depth-Anything-Small", "depth-alias", "missing-model"]
+)
+def test_video_depth_served_model_names(model):
+    engine = FakeVideoDepthEngine()
+    client = _client(engine)
+    client.app.state.openai_serving_models.base_model_paths.append(BaseModelPath(name="depth-alias", model_path="vda"))
+    data = {} if model is None else {"model": model}
+    response = client.post("/v1/videos/depth", files={"video": ("clip.mp4", b"video input", "video/mp4")}, data=data)
+    if model == "missing-model":
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        assert "Model mismatch" in response.text
+        assert engine.captured_prompt is None
+    else:
+        assert response.status_code == HTTPStatus.OK, response.text
+        assert len(_decode(response.json()["video"], "gray")) == FRAMES
+        assert engine.video_bytes == b"video input"
+        assert engine.captured_prompt is not None
+        assert not os.path.exists(engine.captured_prompt["multi_modal_data"]["video"])
