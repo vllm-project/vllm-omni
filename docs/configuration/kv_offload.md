@@ -123,11 +123,12 @@ outputs and does not add prefix reuse.
 
 This implements milestone M1 (turn serving) of
 [RFC #9908](https://github.com/vllm-project/vllm-omni/issues/9908) and adds
-duplex sessions from milestone M2. Set `enable_prefix_caching: true` on the
-Thinker stage to combine local GPU KV reuse with Mooncake; the CUDA
-`qwen3_omni_moe.yaml` turn profile already sets it. Setting it to `false`, or
-leaving it unset in a profile that does not set it, retains the Mooncake-only
-mode. Without `mooncake_config`,
+duplex sessions from milestone M2. For turn serving, set
+`enable_prefix_caching: true` on the Thinker stage to combine local GPU KV reuse
+with Mooncake; the CUDA `qwen3_omni_moe.yaml` turn profile already sets it.
+Setting it to `false`, or leaving it unset in a profile that does not set it,
+retains the Mooncake-only mode. Duplex sessions use only the Mooncake-only mode;
+startup rejects `enable_prefix_caching: true` with `session_mode: duplex`. Without `mooncake_config`,
 local prefix caching behaves as before. The
 [design document](../design/feature/mooncake_kv_hs_cache.md) describes the
 request lifecycle and two-level cooperation.
@@ -148,7 +149,8 @@ Thinker at TP=1: `qwen3_omni_moe.yaml` for turn serving or
 Runtime quantization is rejected
 to prevent incompatible effective models from sharing cached KV and hidden
 states. Keep the deployment's normal async-chunk handoff and downstream stage
-settings. Set this on the Thinker stage:
+settings. Set this on the Thinker stage, with `enable_prefix_caching: false`
+for duplex sessions:
 
 ```yaml
 stages:

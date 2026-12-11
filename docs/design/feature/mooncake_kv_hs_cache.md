@@ -37,7 +37,10 @@ With local prefix caching on, vLLM still computes content hashes.
 **Cache modes.** With `mooncake_config`, an explicit
 `enable_prefix_caching: true` selects local-first two-level caching; the CUDA
 `qwen3_omni_moe.yaml` turn profile sets it. False, or unset in a profile that
-does not set it, retains the external-only mode. Without `mooncake_config`, the
+does not set it, retains the external-only mode. Duplex sessions run only the
+external-only mode: the connector rejects local prefix caching outside turn
+sessions, the only mode the two-level acceptance tests cover. Without
+`mooncake_config`, the
 existing local-cache behavior is unchanged. Online connector reset remains
 unsupported.
 
@@ -320,8 +323,7 @@ retain their existing policy.
 `prefix_tokens` operation records use token counts as `num_keys`, with statuses
 `local`, `external`, and `recomputed`. External counts require a successful
 load and a subsequent output step; failed receives contribute through their
-retry's computation instead. `request_cache_stats` exposes the current attempt's
-source counts to worker-side diagnostics. The standard external-cache lookup
+retry's computation instead. The standard external-cache lookup
 counter still counts admitted hits before transfer validation.
 
 **Eviction and failure.** GPU KV slot ownership governs local pool reuse;

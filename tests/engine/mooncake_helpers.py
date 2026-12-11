@@ -69,6 +69,13 @@ class AuditedGPUARWorker(GPUARWorker):
                 for future in saves:
                     future.result(timeout=connector.settings.load_timeout_seconds + 5)
                 inserted = merged["embedding"].shape[0] - tensors["embedding"].shape[0]
+                with connector._lock:
+                    attempt = connector._attempts[req_id]
+                    sources = {
+                        "local_tokens": attempt.local_tokens,
+                        "external_tokens": attempt.external_tokens,
+                        "recomputed_tokens": attempt.recomputed_tokens,
+                    }
                 _record(
                     directory,
                     "capture",
@@ -79,7 +86,7 @@ class AuditedGPUARWorker(GPUARWorker):
                         "prompt_len": prompt_len,
                         "fresh_rows": tensors["embedding"].shape[0],
                         "inserted_rows": inserted,
-                        **connector.request_cache_stats(req_id),
+                        **sources,
                     },
                 )
             return merged

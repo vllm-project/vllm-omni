@@ -464,6 +464,8 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
             raise ValueError("Mooncake KV/HS does not yet support a quantized Thinker")
         if config.speculative_config or config.lora_config:
             raise ValueError("Mooncake KV/HS does not support speculation or LoRA")
+        if config.cache_config.enable_prefix_caching and getattr(model, "session_mode", "turn") != "turn":
+            raise ValueError("Mooncake KV/HS combines with local prefix caching for turn sessions only")
         multimodal = getattr(model, "multimodal_config", None)
         if (
             multimodal is not None
@@ -725,16 +727,6 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
     def set_prefix_cache_promoter(self, promote: Callable[[list[int], CaptureTensors], None]) -> None:
         """Install matching pool rows before loaded KV becomes locally reusable."""
         self._prefix_cache_promoter = promote
-
-    def request_cache_stats(self, req_id: str) -> dict[str, int]:
-        """Request-attempt counters; external counts reflect successful loads."""
-        with self._lock:
-            attempt = self._attempts[req_id]
-            return {
-                "local_tokens": attempt.local_tokens,
-                "external_tokens": attempt.external_tokens,
-                "recomputed_tokens": attempt.recomputed_tokens,
-            }
 
     def current_attempt(self, req_id: str) -> str | None:
         with self._lock:

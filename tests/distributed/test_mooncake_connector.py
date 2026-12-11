@@ -1074,6 +1074,15 @@ def _full_attention_group(layer: str, spec: AttentionSpec) -> KVCacheGroup:
     )
 
 
+def _source_tokens(connector, req_id: str) -> dict[str, int]:
+    attempt = connector._attempts[req_id]
+    return {
+        "local_tokens": attempt.local_tokens,
+        "external_tokens": attempt.external_tokens,
+        "recomputed_tokens": attempt.recomputed_tokens,
+    }
+
+
 @pytest.fixture
 def supported_config(monkeypatch):
     monkeypatch.setattr(
@@ -1122,6 +1131,14 @@ def test_duplex_sessions_pass_startup_guard(supported_config):
     config, kv_config = supported_config
     config.model_config.session_mode = "duplex"
     OmniMooncakeStoreConnector._validate_supported(config, kv_config)
+
+
+def test_duplex_sessions_reject_local_prefix_caching(supported_config):
+    config, kv_config = supported_config
+    config.model_config.session_mode = "duplex"
+    config.cache_config.enable_prefix_caching = True
+    with pytest.raises(ValueError, match="turn sessions only"):
+        OmniMooncakeStoreConnector._validate_supported(config, kv_config)
 
 
 @pytest.mark.parametrize(
@@ -1845,7 +1862,7 @@ def test_mixed_load_ignores_evicted_store_local_rows_and_promotes_before_complet
     promoted = []
     connector.set_prefix_cache_promoter(lambda ids, rows: promoted.append((ids, rows)))
     pending = begin_read(connector, attempt, local_tokens=4)
-    assert connector.request_cache_stats(attempt.req_id)["external_tokens"] == 0
+    assert _source_tokens(connector, attempt.req_id)["external_tokens"] == 0
     assert pending.block_ids == frozenset({12})
     assert pending.reserved_bytes == 3 * 4 * connector._row_bytes + connector_module._HS_HEADER_ALLOWANCE
     connector.native_result = KVConnectorTransferResults(finished_recving={attempt.token})
@@ -1857,7 +1874,7 @@ def test_mixed_load_ignores_evicted_store_local_rows_and_promotes_before_complet
     assert promoted[0][0] == [12]
     assert torch.equal(promoted[0][1]["hidden"], captures(4, 8)["hidden"])
     assert connector.connector_worker.store.batch_reads == [2]
-    assert connector.request_cache_stats(attempt.req_id)["external_tokens"] == 4
+    assert _source_tokens(connector, attempt.req_id)["external_tokens"] == 4
 
 
 @pytest.mark.parametrize("failure", ["missing", "promotion"])
@@ -1882,7 +1899,7 @@ def test_failed_mixed_load_does_not_publish_or_touch_local_rows(connector, failu
     assert result.failed_recving == result.finished_recving == {attempt.req_id}
     assert touched == ([] if failure == "missing" else [12])
     assert torch.equal(local_rows["hidden"], captures(0, 4)["hidden"])
-    assert connector.request_cache_stats(attempt.req_id)["external_tokens"] == 0
+    assert _source_tokens(connector, attempt.req_id)["external_tokens"] == 0
     assert connector._reserved_bytes == 0
 
 
@@ -1892,7 +1909,7 @@ def test_two_level_capture_stages_only_computed_blocks_and_leaves_merge_to_pool(
     attempt.local_tokens, attempt.external_tokens = 4, 4
     output = connector.capture_step(attempt.req_id, attempt.token, 8, 13, captures(8, 13))
     assert torch.equal(output["hidden"], captures(8, 13)["hidden"])
-    assert connector.request_cache_stats(attempt.req_id) == {
+    assert _source_tokens(connector, attempt.req_id) == {
         "local_tokens": 4,
         "external_tokens": 4,
         "recomputed_tokens": 5,
@@ -1912,7 +1929,7 @@ def test_replayed_final_loaded_token_is_counted_as_compute_once(connector):
     attempt.external_tokens = 8
     output = connector.capture_step(attempt.req_id, attempt.token, 7, 8, captures(7, 9))
     assert torch.equal(output["hidden"], captures(7, 9)["hidden"])
-    assert connector.request_cache_stats(attempt.req_id) == {
+    assert _source_tokens(connector, attempt.req_id) == {
         "local_tokens": 0,
         "external_tokens": 7,
         "recomputed_tokens": 1,
@@ -2050,7 +2067,7 @@ def test_promotion_does_not_hold_capture_lock_and_rechecks_attempt(connector, ca
     connector.native_result = KVConnectorTransferResults(finished_recving={attempt.token})
     result = connector.get_transfer_results(set())
     assert result.finished_recving == (set() if cancel else {attempt.req_id})
-    assert connector.request_cache_stats(attempt.req_id)["external_tokens"] == (0 if cancel else 4)
+    assert _source_tokens(connector, attempt.req_id)["external_tokens"] == (0 if cancel else 4)
     assert connector._reserved_bytes == 0
 
 
@@ -2081,7 +2098,7 @@ def test_resumed_local_hit_counts_only_prompt_rows(connector):
     attempt = install_attempt(connector, prompt_len=9)
     attempt.local_tokens = 12
     connector.capture_step(attempt.req_id, attempt.token, 12, 9, captures(12, 13))
-    assert connector.request_cache_stats(attempt.req_id) == {
+    assert _source_tokens(connector, attempt.req_id) == {
         "local_tokens": 9,
         "external_tokens": 0,
         "recomputed_tokens": 0,
