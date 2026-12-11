@@ -351,6 +351,36 @@ class OmniSenseNovaVisionForConditionalGeneration(OmniBagelForConditionalGenerat
         """AR stage produces KV caches, never latents."""
         return None
 
+    def get_mrope_input_positions(self, input_tokens: list[int], mm_features: list) -> tuple[torch.Tensor, int]:
+        positions, delta = super().get_mrope_input_positions(input_tokens, mm_features)
+        repeated = torch.zeros(len(input_tokens), dtype=torch.bool)
+        for feature in mm_features:
+            if feature.modality != "img2img":
+                continue
+            (vae_start, _), (vit_start, vit_end) = feature.mm_position.extract_embeds_range()
+            # The separator shares the VAE position. ViT starts a new block.
+            repeated[vae_start + 1 : vit_start] = True
+            repeated[vit_start + 1 : vit_end + 1] = True
+        positions -= repeated.cumsum(0)
+        return positions, delta - int(repeated.sum())
+
+    def _adjust_positions_for_img2img(
+        self,
+        positions: torch.Tensor,
+        input_ids: torch.Tensor | None,
+        seq_token_counts: Sequence[int],
+        layouts: Sequence[tuple[int, int, int, int] | None],
+    ) -> torch.Tensor:
+        # BAGEL still sets the MoT routing mask and image geometry metadata.
+        # MRv2 already supplies compressed positions for this model.
+        pending_start = len(self._ropes_pending)
+        super()._adjust_positions_for_img2img(positions, input_ids, seq_token_counts, layouts)
+        end = 0
+        for count, metadata in zip(seq_token_counts, self._ropes_pending[pending_start:]):
+            end += int(count)
+            metadata["ropes"] = [int(positions[end - 1].item()) + 1]
+        return positions
+
     def _resize_to_stride(self, pixel_values: torch.Tensor) -> torch.Tensor:
         """Resize to the official SenseNova-Vision VAE grid.
 
