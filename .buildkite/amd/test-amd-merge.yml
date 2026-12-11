@@ -423,6 +423,28 @@ steps:
             "$$ROCM_MERGE_ARTIFACT_DIR/process-identities-after.json" \
             2>&1 | tee "$$ROCM_MERGE_ARTIFACT_DIR/process-cleanup.txt"
 
+- group: ":test_tube: ROCm bagel-mooncake-connector MERGE"
+  steps:
+    # CUDA MERGE "Distributed Test" runs this on H100. mooncake_master ships in
+    # the ROCm image; the connector uses its TCP transport here.
+    - label: "MERGE · Bagel Mooncake Connector"
+      agent_pool: mi300_1
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: Blocking
+      timeout_in_minutes: 45
+      env:
+        ROCM_DIFFUSION_RUN_LEVEL: advanced_model
+        DIFFUSION_ATTENTION_BACKEND: "TORCH_SDPA"
+      artifact_paths:
+        - "artifacts/rocm-merge-bagel-mooncake/**/*"
+      commands:
+        - >-
+          bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+          1 1 35m rocm-merge-bagel-mooncake
+          tests/distributed/omni_connectors/test_bagel_mooncake_connector.py
+          -m 'advanced_model and diffusion and rocm and MI325 and cards_1'
+
 - group: ":card_index_dividers: Diffusion Test"
   steps:
     - label: "MiniMax-H3-Image · Multi-Image Editing"
