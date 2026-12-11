@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Cosmos3 recipe parity under Ring and classifier-free guidance parallelism."""
+"""Cosmos3 recipe parity under tensor, Ring, and classifier-free guidance parallelism."""
 
 import pytest
 import torch
@@ -25,15 +25,16 @@ def _worker(rank, mode, granularity, init_method):
 
     device = current_omni_platform.get_torch_device(rank)
     current_omni_platform.set_device(device)
-    ring = 2
+    tp, ring = (2, 1) if mode == "tp" else (1, 2)
     cfg = 2 if mode == "cfg_ring" else 1
-    world = ring * cfg
+    world = tp * ring * cfg
     parallel_state.init_distributed_environment(
         world_size=world, rank=rank, local_rank=rank, distributed_init_method=init_method, backend="nccl"
     )
     try:
         parallel_state.initialize_model_parallel(
             data_parallel_size=1,
+            tensor_parallel_size=tp,
             sequence_parallel_size=ring,
             ring_degree=ring,
             cfg_parallel_size=cfg,
@@ -55,7 +56,7 @@ def _worker(rank, mode, granularity, init_method):
                 },
             ),
             parallel_config=DiffusionParallelConfig(
-                sequence_parallel_size=ring, ring_degree=ring, cfg_parallel_size=cfg
+                tensor_parallel_size=tp, sequence_parallel_size=ring, ring_degree=ring, cfg_parallel_size=cfg
             ),
             num_gpus=world,
             enforce_eager=granularity == "eager",
@@ -77,7 +78,7 @@ def _worker(rank, mode, granularity, init_method):
                     omni_diffusion_config=config,
                     denoise_step_idx=step,
                     total_denoise_steps=3,
-                    sp_plan_hooks_applied=True,
+                    sp_plan_hooks_applied=ring > 1,
                 )
             )
 
@@ -95,7 +96,8 @@ def _worker(rank, mode, granularity, init_method):
                 else:
                     parameter.normal_(std=0.02)
             model.post_load_weights()
-            apply_sequence_parallel(model, SequenceParallelConfig(ring_degree=ring), model._sp_plan)
+            if ring > 1:
+                apply_sequence_parallel(model, SequenceParallelConfig(ring_degree=ring), model._sp_plan)
             values = dict(
                 hidden_states=torch.randn(1, 2, 1, 8, 12, device=device, dtype=torch.bfloat16),
                 timestep=torch.ones(1, device=device, dtype=torch.bfloat16),
@@ -169,10 +171,11 @@ def _worker(rank, mode, granularity, init_method):
         parallel_state.destroy_distributed_env()
 
 
+@pytest.mark.parametrize("mode", ["tp", "ring"])
 @pytest.mark.parametrize("granularity", ["regional", "full"])
 @hardware_test(res={"cuda": "H100"}, num_cards=2)
-def test_compiled_parallel_strategy(tmp_path, granularity):
-    torch.multiprocessing.spawn(_worker, args=("ring", granularity, f"file://{tmp_path / 'init'}"), nprocs=2)
+def test_compiled_parallel_strategy(tmp_path, mode, granularity):
+    torch.multiprocessing.spawn(_worker, args=(mode, granularity, f"file://{tmp_path / 'init'}"), nprocs=2)
 
 
 @pytest.mark.parametrize("granularity", ["eager", "regional", "full"])

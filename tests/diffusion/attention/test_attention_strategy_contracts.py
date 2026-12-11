@@ -267,7 +267,6 @@ def test_model_copy_and_state_dict_preserve_strategy(local_attention, compiled):
     [
         {"ring_degree": 2, "ulysses_degree": 2},
         {"allgather_degree": 2},
-        {"tensor_parallel_size": 2},
         {"pipeline_parallel_size": 2},
         {"data_parallel_size": 2},
         {"use_hsdp": True},
@@ -289,6 +288,23 @@ def test_ring_strategy_rejects_presets_the_ring_runner_cannot_execute(local_atte
     config.parallel_config.ring_degree = 2
     with set_current_diffusion_config(config), pytest.raises(ValueError, match="plain TORCH_SDPA or FLASH_ATTN"):
         NewlySupportedTransformer("first")
+
+
+def test_strategy_admits_pure_tp():
+    from vllm_omni.diffusion.attention.contracts import AttentionExecutionEnvironment
+
+    config = configuration(presets={"base": "TORCH_SDPA"}, layout={"default": "base"})
+    config.num_gpus = 2
+    config.parallel_config = SimpleNamespace(tensor_parallel_size=2, world_size=2, sequence_parallel_size=1)
+    config.enforce_eager = False
+    support = StrategyModelSupport(tensor_parallel=True)
+    environment = AttentionExecutionEnvironment.for_model(config, support)
+    assert environment.single_device_strategy
+    with pytest.raises(ValueError, match="does not declare tensor-parallel"):
+        AttentionExecutionEnvironment.for_model(config, StrategyModelSupport())
+    config.parallel_config.ring_degree = 2
+    with pytest.raises(ValueError, match="pure TP"):
+        AttentionExecutionEnvironment.for_model(config, support)
 
 
 def test_strategy_admits_ring():
@@ -379,15 +395,15 @@ def test_strategy_admits_ulysses_within_cfg_branches(ulysses_degree):
 
 
 @pytest.mark.parametrize(
-    "mismatch",
+    ("mismatch", "error"),
     [
-        {"num_gpus": 3},
-        {"world_size": 2},
-        {"sequence_parallel_size": 4},
-        {"tensor_parallel_size": 2},
+        ({"num_gpus": 3}, "single-device"),
+        ({"world_size": 2}, "single-device"),
+        ({"sequence_parallel_size": 4}, "single-device"),
+        ({"tensor_parallel_size": 2}, "Tensor-parallel attention strategies require pure TP"),
     ],
 )
-def test_strategy_rejects_cfg_branches_combined_with_other_parallelism(mismatch):
+def test_strategy_rejects_cfg_branches_combined_with_other_parallelism(mismatch, error):
     from vllm_omni.diffusion.attention.contracts import validate_strategy_parallel
 
     config = configuration(presets={"base": "FLASH_ATTN"}, layout={"default": "base"})
@@ -398,7 +414,7 @@ def test_strategy_rejects_cfg_branches_combined_with_other_parallelism(mismatch)
     config.diffusion_compile_granularity = "regional"
     for name, value in mismatch.items():
         setattr(config if name == "num_gpus" else config.parallel_config, name, value)
-    with pytest.raises(ValueError, match="single-device"):
+    with pytest.raises(ValueError, match=error):
         validate_strategy_parallel(config)
 
 
