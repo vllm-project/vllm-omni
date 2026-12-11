@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 model_path: Wan-AI/Wan2.2-TI2V-5B-Diffusers
-serve_args:
-  model-type: diffusion
-  num-gpus: 1
-  tp-size: 1
+model_type: diffusion
+num_gpus: 1
+tp_size: 1
