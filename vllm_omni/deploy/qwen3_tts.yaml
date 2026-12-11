@@ -1,23 +1,18 @@
 # Qwen3-TTS deploy: talker → code2wav via shared-memory chunk streaming.
 # Verified on 1x H100.
 #
-# Runner selection:
-#   Model Runner V2 (MRV2) is EXPERIMENTAL and is the default on CUDA, ROCm,
-#   NPU and XPU. V1 overrides are unsupported with vLLM 0.34; MUSA still
-#   requests V1 and is rejected.
-#   See docs/configuration/stage_configs.md ("Qwen3-TTS with Model Runner V2").
+# See the Qwen3-TTS deployment settings in docs/configuration/stage_configs.md.
 #
 # Fields omitted from a stage fall back to StageDeployConfig defaults (see
 # vllm_omni/config/stage_config.py). Notable choices for this model:
 #   * Stage 0 (talker) sets max_num_batched_tokens=512 for async-chunk
 #     latency tuning (not correctness) — small per-step batches keep
-#     first-chunk latency low, and the MRV2 profiles rely on that bound.
+#     first-chunk latency low across the deployment profiles.
 #   * Stage 1 (code2wav) sets max_num_batched_tokens=65536 for correctness:
 #     codec prefill length (Q * num_frames) exceeds the 32k default.
 #   * Stage 0 uses the existing platform graph defaults.
 #     Stage 1 defaults to false so Code2Wav can use its inner cudagraph;
 #     set true to disable that path in eager mode.
-model_runner: v2
 async_chunk: true
 
 connectors:
@@ -90,7 +85,7 @@ stages:
     # See docs/design/feature/prefix_caching.md for the stage matrix.
     enable_prefix_caching: false
     async_scheduling: true
-    # Bound per-step prefill work (validated MRV2 basic profile). Small
+    # Bound per-step prefill work. Small
     # per-step batches keep first-chunk latency low.
     max_num_batched_tokens: 512
     max_model_len: 4096
@@ -153,8 +148,7 @@ stages:
 
 platforms:
   rocm:
-    # vLLM 0.34 supports only MRV2. Keep Code2Wav eager on ROCm below.
-    model_runner: v2
+    # Keep Code2Wav eager on ROCm.
     stages:
       - stage_id: 1
         # MIOpen Conv1d cannot be invoked while vLLM captures the outer
@@ -162,12 +156,10 @@ platforms:
         # Stage 1 eager on ROCm so decoder convolutions execute normally.
         enforce_eager: true
   npu:
-    model_runner: v2
     stages:
       - stage_id: 0
         enforce_eager: false
         compilation_config:
-          # Full decode graphs require Model Runner V2 on NPU.
           cudagraph_mode: FULL_AND_PIECEWISE
       - stage_id: 1
         async_scheduling: false
@@ -180,5 +172,3 @@ platforms:
       - stage_id: 1
         # Level Zero cannot capture the Code2Wav graph.
         enforce_eager: true
-  musa:
-    model_runner: v1

@@ -26,6 +26,46 @@ def test_scaled_softmax_preserves_bf16_rounding(tokens: int) -> None:
 
 @pytest.mark.core_model
 @hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
+def test_scaled_softmax_reuses_kernel_across_video_shapes(monkeypatch) -> None:
+    from vllm_omni.model_executor.models.minicpmo_4_5.ops.scaled_softmax import (
+        _scaled_softmax_kernel,
+        scaled_softmax,
+    )
+
+    generator = torch.Generator(device="cuda").manual_seed(9583)
+    scale = 72**-0.5
+
+    # Triton returns the compiled kernel selected for each launch, cold or cached.
+    launched = []
+    run = _scaled_softmax_kernel.run
+
+    def record_launch(*args, **kwargs):
+        kernel = run(*args, **kwargs)
+        launched.append(kernel)
+        return kernel
+
+    monkeypatch.setattr(_scaled_softmax_kernel, "run", record_launch)
+
+    def check(rows: int, tokens: int) -> None:
+        scores = torch.randn((rows, tokens), device="cuda", dtype=torch.bfloat16, generator=generator) * 8
+        expected = (scores * scale).softmax(-1, dtype=torch.float32).to(scores.dtype)
+        torch.testing.assert_close(scaled_softmax(scores, scale), expected, rtol=0, atol=0)
+
+    check(1, 1025)
+    # Different resolutions, batch sizes, alignments and a partial four-row
+    # tile must share one reduction bucket without changing BF16 arithmetic.
+    for rows, tokens in [(3, 1032), (64, 1056), (65, 1040)]:
+        check(rows, tokens)
+    # The next 32-column bucket selects a different shared variant.
+    for rows, tokens in [(5, 1057), (66, 1088)]:
+        check(rows, tokens)
+    first, second, third, fourth, fifth, sixth = launched
+    assert first is second is third is fourth
+    assert fifth is sixth and fifth is not first
+
+
+@pytest.mark.core_model
+@hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
 @pytest.mark.parametrize("layout", ["transposed", "strided"])
 def test_noncontiguous_scores_use_reference_attention(layout: str) -> None:
     attention = SiglipAttention(SiglipVisionConfig(hidden_size=32, num_attention_heads=4)).eval()

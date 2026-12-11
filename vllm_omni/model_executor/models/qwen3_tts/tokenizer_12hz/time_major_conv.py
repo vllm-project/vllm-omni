@@ -188,19 +188,19 @@ if HAS_TRITON:
             chan_mask = chans < c_len
             shift = (K - 1 - tap) * dilation
             a = tl.load(
-                x_ptr + (rows - shift)[:, None] * c_len + chans[None, :],
+                x_ptr + (rows - shift)[:, None].to(tl.int64) * c_len + chans[None, :],
                 mask=(row_mask & (t >= shift))[:, None] & chan_mask[None, :],
                 other=0.0,
             )
             b = tl.load(
-                w_ptr + (tap * c_len + chans)[:, None] * n_cols + cols[None, :],
+                w_ptr + (tap * c_len + chans)[:, None].to(tl.int64) * n_cols + cols[None, :],
                 mask=chan_mask[:, None] & col_mask[None, :],
                 other=0.0,
             )
             acc = tl.dot(a, b, acc, input_precision=PRECISION)
         if HAS_BIAS:
             acc += tl.load(bias_ptr + cols, mask=col_mask, other=0.0).to(tl.float32)[None, :]
-        out_offsets = rows[:, None] * n_cols + cols[None, :]
+        out_offsets = rows[:, None].to(tl.int64) * n_cols + cols[None, :]
         out_mask = row_mask[:, None] & col_mask[None, :]
         if HAS_RES:
             acc += tl.load(res_ptr + out_offsets, mask=out_mask, other=0.0).to(tl.float32)
@@ -301,8 +301,6 @@ def causal_conv(
     n_rows, n_cols = bsz * t, weight.shape[1]
     if weight.shape[0] != kernel_size * c:
         raise ValueError(f"conv weight has {weight.shape[0]} rows, expected {kernel_size} taps x {c} channels")
-    if max(n_rows * max(c, n_cols), weight.numel()) >= 2**31:
-        raise ValueError("causal_conv offsets are 32-bit; split the batch")
     out = torch.empty(bsz, t, n_cols, dtype=x.dtype, device=x.device)
     if residual is not None:
         residual = residual.contiguous()

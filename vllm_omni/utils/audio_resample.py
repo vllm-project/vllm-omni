@@ -40,6 +40,10 @@ class StreamingAudioResampler:
             raise ValueError("source and target sample rates have an unsupported resampling ratio")
         self._half_len, self._phase_kernels = self._design_polyphase_filter()
         self._history_samples = self._phase_kernels.shape[1] - 1
+        self._history: np.ndarray
+        self._input_samples: int
+        self._output_samples: int
+        self._flushed: bool
         self.reset()
 
     def _design_polyphase_filter(self) -> tuple[int, np.ndarray]:
@@ -83,14 +87,20 @@ class StreamingAudioResampler:
         if output_count <= 0:
             return np.empty(0, dtype=np.float32)
 
-        output_indexes = np.arange(first_output, first_output + output_count, dtype=np.int64)
-        filter_indexes = output_indexes * self._down + self._half_len
-        source_indexes = filter_indexes // self._up
-        phases = filter_indexes % self._up
         windows = np.lib.stride_tricks.sliding_window_view(
             combined,
             self._phase_kernels.shape[1],
         )
+        if self._up == 1:
+            # Integer decimation uses one kernel and evenly spaced windows.
+            start = first_output * self._down + self._half_len - input_start
+            stop = start + output_count * self._down
+            return np.sum(windows[start : stop : self._down] * self._phase_kernels[0], axis=1, dtype=np.float32)
+
+        output_indexes = np.arange(first_output, first_output + output_count, dtype=np.int64)
+        filter_indexes = output_indexes * self._down + self._half_len
+        source_indexes = filter_indexes // self._up
+        phases = filter_indexes % self._up
         selected_windows = windows[source_indexes - input_start]
         return np.sum(
             selected_windows * self._phase_kernels[phases],
