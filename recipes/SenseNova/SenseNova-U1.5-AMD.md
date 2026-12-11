@@ -2,6 +2,13 @@
 
 ## Summary
 
+- Vendor: SenseNova
+- Model: `sensenova/SenseNova-U1.5-8B-MoT`, with the 8-step distilled LoRA
+- Task: text-to-image, image editing, image and text understanding
+- Mode: offline examples and `vllm serve --omni`
+- Hardware: 1x AMD Instinct MI325X
+- Maintainer: Community
+
 This recipe runs [`sensenova/SenseNova-U1.5-8B-MoT`](https://huggingface.co/sensenova/SenseNova-U1.5-8B-MoT)
 and its 8-step distilled LoRA on one AMD Instinct MI325X (`gfx942`, 256 GiB).
 The model, commands and request formats are the same as in the
@@ -15,6 +22,32 @@ the paged K/V decode path needs vLLM's bundled FlashAttention extension,
 which is CUDA-only. On ROCm the pipeline falls back to the regular cache on
 its own; `VLLM_OMNI_SENSENOVA_PAGED_DECODE` has no effect.
 
+## Supported model contract
+
+The contract is the one of the [CUDA recipe](./SenseNova-U1.5.md); the table
+lists what was run on the MI325X.
+
+| Task | Entrypoint | Input | Output |
+| --- | --- | --- | --- |
+| Text-to-image | `examples/offline_inference/text_to_image/text_to_image.py` | one prompt | 1024x1024 image (`--width`/`--height`) |
+| Text-to-image, distilled LoRA | same, `--lora-path ... --lora-backend distill`, 8 steps, cfg 1.0 | one prompt | 1024x1024 image |
+| Image editing | `examples/offline_inference/image_to_image/image_edit.py` | one prompt and one image | 2048x2048 image unless the request sets `height`/`width` |
+| Image understanding | `vllm serve --omni`, chat completions | one prompt and one image | text, 512 output tokens by default |
+| Text understanding | `vllm serve --omni`, chat completions | one prompt | text, 512 output tokens by default |
+
+Deployment profile: 1x MI325X, BF16, TP=1, eager, batch 1.
+
+## Supported features
+
+| Feature | Status on MI325X |
+| --- | --- |
+| BF16 | Tested |
+| 8-step distilled LoRA (`distill` backend) | Tested |
+| Think mode | Tested in image editing |
+| Paged K/V decode | Not available: falls back to the regular cache |
+| Online FP8 | Not tested |
+| Multi-GPU (TP/SP/CFG parallel) | Not tested |
+
 ## Environment
 
 The runs used the vLLM-Omni AMD CI image with vLLM-Omni at commit
@@ -23,7 +56,8 @@ The runs used the vLLM-Omni AMD CI image with vLLM-Omni at commit
 | Component | Version |
 | --- | --- |
 | Image | `rocm/vllm-omni:e1d3986225697e7761eca14790f59b647bb4f704` |
-| OS | Ubuntu 22.04 |
+| OS | Ubuntu 22.04 (container), Linux 6.8 host |
+| Host driver | `amdgpu` 6.19.14 |
 | vLLM | `0.35.0` |
 | PyTorch | `2.13.0+rocm10.0.0` |
 | Transformers | `5.22.0` |
