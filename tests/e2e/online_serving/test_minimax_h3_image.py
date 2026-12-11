@@ -67,7 +67,10 @@ DLO_ARGS = [
     "--diffusion-offload-config",
     '{"mode":"layer","components":["dit","text_encoder"]}',
 ]
-DLO_SERVER = OmniServerParams(model=MODEL, server_args=DLO_ARGS, init_timeout=1800)
+DLO_CUDA_SERVER = OmniServerParams(model=MODEL, server_args=DLO_ARGS, init_timeout=1800)
+# MI300-class GPUs hold the whole model (about 116 GiB), and layerwise offload of
+# the DiT and text encoder exceeds the 150 GiB host memory of the one-GPU CI pod.
+RESIDENT_ROCM_SERVER = OmniServerParams(model=MODEL, server_args=["--num-gpus", "1"], init_timeout=1800)
 DLO_NPU_SERVER = OmniServerParams(
     model=MODEL,
     server_args=[*DLO_ARGS, "--enforce-eager"],
@@ -75,9 +78,14 @@ DLO_NPU_SERVER = OmniServerParams(
 )
 DLO_CASES = [
     pytest.param(
-        DLO_SERVER,
+        DLO_CUDA_SERVER,
         id="single-gpu-dlo",
-        marks=[pytest.mark.core_model, *hardware_marks(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=1)],
+        marks=[pytest.mark.core_model, *hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=1)],
+    ),
+    pytest.param(
+        RESIDENT_ROCM_SERVER,
+        id="single-mi325-resident",
+        marks=[pytest.mark.core_model, *hardware_marks(res={"rocm": "MI325"}, num_cards=1)],
     ),
     pytest.param(
         DLO_NPU_SERVER,
@@ -141,9 +149,14 @@ def test_image_edit(omni_server, online_client, tmp_path):
     "omni_server",
     [
         pytest.param(
-            DLO_SERVER,
+            DLO_CUDA_SERVER,
             id="single-gpu-dlo",
-            marks=hardware_marks(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=1),
+            marks=hardware_marks(res={"cuda": ["H100", "B200"]}, num_cards=1),
+        ),
+        pytest.param(
+            RESIDENT_ROCM_SERVER,
+            id="single-mi325-resident",
+            marks=hardware_marks(res={"rocm": "MI325"}, num_cards=1),
         ),
         pytest.param(
             DLO_NPU_SERVER,

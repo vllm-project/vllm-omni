@@ -24,9 +24,11 @@ two-GPU cases with
 
 AMD READY runs the same two generation and editing cases on one MI325. AMD MERGE
 runs two-reference editing on one MI325 and generation and single-reference
-editing with TP2 on two MI325s. For a local run, use `rocm and MI325` in place
-of `cuda and H100` in the matching selector and keep the same run level and
-`cards_1` or `cards_2` mark.
+editing with TP2 on two MI325s. The one-GPU AMD cases serve the whole model
+resident (about 116 GiB) instead of offloading it: layerwise offload of both
+components exceeds the 150 GiB host memory of the one-GPU CI pod. For a local
+run, use `rocm and MI325` in place of `cuda and H100` in the matching selector
+and keep the same run level and `cards_1` or `cards_2` mark.
 
 For NPU Ready on Atlas 800T A3, use `npu and A3 and cards_1` in place of
 `cuda and H100 and cards_1` in the `core_model` command. The eager DLO server
