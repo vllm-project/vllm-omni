@@ -758,7 +758,7 @@ class DuplexOmni(AsyncOmni):
 
     def shutdown(self, timeout: float | None = None) -> None:
         if isinstance(self.engine, ProcessDuplexEngineClient):
-            if getattr(self, "_shutdown_called", False):
+            if self._shutdown_called:
                 return
             if timeout is not None and timeout > 0:
                 self._drain_from_executor(timeout)

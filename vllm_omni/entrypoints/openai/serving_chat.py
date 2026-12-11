@@ -3914,18 +3914,17 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 logger.error("EngineDeadError during streaming image edit: %s", exc)
             data = self.create_streaming_error_response(exc)
             yield f"data: {data}\n\n"
-            if isinstance(exc, OmniServerShuttingDownError):
-                pass
-            elif raw_request is not None:
-                terminate_if_errored(
-                    server=raw_request.app.state.server,
-                    engine=self.engine_client,
-                )
-            else:
-                logger.warning(
-                    "[OmniOpenAIServingChat] Engine dead during streaming image edit, "
-                    "but cannot terminate server (no raw_request context)."
-                )
+            if not isinstance(exc, OmniServerShuttingDownError):
+                if raw_request is not None:
+                    terminate_if_errored(
+                        server=raw_request.app.state.server,
+                        engine=self.engine_client,
+                    )
+                else:
+                    logger.warning(
+                        "[OmniOpenAIServingChat] Engine dead during streaming image edit, "
+                        "but cannot terminate server (no raw_request context)."
+                    )
         except OmniClientError as exc:
             logger.info("Client error during streaming image edit: %s", exc)
             client_error_chunk = ImageEditStreamError(

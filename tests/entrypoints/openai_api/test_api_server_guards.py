@@ -71,6 +71,7 @@ from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.engine.omni_engine_base import OmniEngineBase, _derive_supported_tasks
 from vllm_omni.entrypoints.openai import api_server
 from vllm_omni.entrypoints.serve.utils import errors as serve_errors
+from vllm_omni.utils.tracking_parser import TrackingNamespace
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -315,8 +316,6 @@ async def test_omni_run_server_worker_forwards_shutdown_timeout(
     monkeypatch, explicit_timeout, initial_timeout, expected_timeout
 ):
     """Explicit --shutdown-timeout updates launcher config without clobbering YAML defaults when omitted."""
-    from vllm_omni.utils.tracking_parser import TrackingNamespace
-
     vllm_config = _FakeVllmConfig(_FakeParallelConfig(_api_process_rank=0), shutdown_timeout=initial_timeout)
     raw_ns = _minimal_args(shutdown_timeout=0 if explicit_timeout is None else explicit_timeout)
     explicit_fields = frozenset() if explicit_timeout is None else frozenset({"shutdown_timeout"})

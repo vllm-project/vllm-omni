@@ -20,7 +20,7 @@ import socket
 import time
 from argparse import Namespace
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack, asynccontextmanager, nullcontext, suppress
+from contextlib import AbstractAsyncContextManager, AsyncExitStack, asynccontextmanager, nullcontext, suppress
 from http import HTTPStatus
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -31,6 +31,7 @@ import vllm.envs as envs
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from PIL import Image
+from starlette import status as starlette_status
 from starlette.datastructures import State
 from starlette.types import ASGIApp, Receive, Scope, Send
 from vllm.engine.protocol import EngineClient
@@ -274,6 +275,23 @@ logger = init_logger(__name__)
 router = APIRouter()
 
 VIDEO_ABORT_TIMEOUT_S = ABORT_TIMEOUT_S
+
+_SHUTDOWN_ERROR_PAYLOAD = {
+    "error": {
+        "message": "Server is shutting down",
+        "type": "ServiceUnavailableError",
+        "code": HTTPStatus.SERVICE_UNAVAILABLE.value,
+    }
+}
+_SHUTDOWN_ERROR_BYTES = json.dumps(_SHUTDOWN_ERROR_PAYLOAD, separators=(",", ":")).encode("utf-8")
+
+
+def _engine_in_flight(raw_request: Request) -> AbstractAsyncContextManager[None]:
+    """Return the engine client's shutdown-drain context manager when supported."""
+    engine_client = getattr(raw_request.app.state, "engine_client", None)
+    in_flight = getattr(engine_client, "in_flight", None)
+    return in_flight() if callable(in_flight) else nullcontext()
+
 
 profiler_router = APIRouter()
 
@@ -584,33 +602,22 @@ async def omni_run_server_worker(
 
         # Check if pure diffusion mode (vllm_config will be None)
         is_pure_diffusion = vllm_config is None
-        explicit_cli_args = (
-            args.get_explicit_kwargs_dict()
-            if hasattr(args, "get_explicit_kwargs_dict")
-            else vars(args)
-            if hasattr(args, "__dict__")
-            else {}
-        )
-        explicit_shutdown_timeout = explicit_cli_args.get("shutdown_timeout")
+        explicit_args = args.get_explicit_kwargs_dict() if isinstance(args, TrackingNamespace) else vars(args)
+        explicit_shutdown_timeout = explicit_args.get("shutdown_timeout")
         if is_pure_diffusion:
             logger.info(
                 "Starting vLLM API server without a frontend LLM configuration on %s",
                 listen_address,
             )
-            resolved_shutdown_timeout = explicit_shutdown_timeout
-            if resolved_shutdown_timeout is None:
-                for stage_cfg in getattr(engine_client, "stage_configs", None) or ():
-                    resolved_shutdown_timeout = getattr(
-                        getattr(stage_cfg, "runtime_config", None), "shutdown_timeout", None
-                    )
-                    if resolved_shutdown_timeout is None:
-                        resolved_shutdown_timeout = getattr(
-                            getattr(stage_cfg, "engine_args", None), "shutdown_timeout", None
-                        )
-                    if resolved_shutdown_timeout is not None:
-                        break
-            if resolved_shutdown_timeout is None:
-                resolved_shutdown_timeout = getattr(args, "shutdown_timeout", 0) or 0
+            stage_timeouts = (
+                stage_cfg.runtime_config.shutdown_timeout
+                for stage_cfg in (getattr(engine_client, "stage_configs", None) or ())
+            )
+            resolved_shutdown_timeout = (
+                explicit_shutdown_timeout
+                if explicit_shutdown_timeout is not None
+                else next((t for t in stage_timeouts if t is not None), getattr(args, "shutdown_timeout", 0) or 0)
+            )
             # The vLLM 0.27 launcher's shutdown path reads
             # engine_client.vllm_config.shutdown_timeout; AsyncOmni.vllm_config
             # is None for pure diffusion (no comprehension stage), which would
@@ -639,15 +646,6 @@ async def omni_run_server_worker(
                 raise ValueError("Idle sleep requires AsyncOmni with one frontend; duplex is unsupported")
             engine_client.enable_idle_sleep(idle_timeout)
 
-        _SHUTDOWN_ERROR_PAYLOAD = {
-            "error": {
-                "message": "Server is shutting down",
-                "type": "ServiceUnavailableError",
-                "code": HTTPStatus.SERVICE_UNAVAILABLE.value,
-            }
-        }
-        _SHUTDOWN_ERROR_BYTES = json.dumps(_SHUTDOWN_ERROR_PAYLOAD, separators=(",", ":")).encode("utf-8")
-
         class _TimestampMiddleware:
             """Pure-ASGI outermost wrapper for request arrival stamping and shutdown drain gating.
 
@@ -667,9 +665,7 @@ async def omni_run_server_worker(
                 return getattr(self._inner, name)
 
             async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-                shutting_down = getattr(engine_client, "is_shutting_down", False) or not getattr(
-                    engine_client, "accepting_requests", True
-                )
+                shutting_down = bool(getattr(engine_client, "is_shutting_down", False))
                 scope_type = scope["type"]
                 if scope_type == "http":
                     is_video_poll = scope.get("method") in ("GET", "HEAD") and str(scope.get("path", "")).startswith(
@@ -696,7 +692,13 @@ async def omni_run_server_worker(
                         )
                         await send({"type": "websocket.http.response.body", "body": _SHUTDOWN_ERROR_BYTES})
                     else:
-                        await send({"type": "websocket.close", "code": 1013, "reason": "Server is shutting down"})
+                        await send(
+                            {
+                                "type": "websocket.close",
+                                "code": starlette_status.WS_1013_TRY_AGAIN_LATER,
+                                "reason": "Server is shutting down",
+                            }
+                        )
                     return
 
                 await self._asgi(scope, receive, send)
@@ -3535,10 +3537,9 @@ async def create_video(
         ref = video_response_from_request(effective_model_name, request, handler.resolve_video_params(request))
         ref.remixed_from_video_id = continue_from
         await VIDEO_STORE.upsert(ref.id, ref)
-        in_flight = getattr(getattr(raw_request.app.state, "engine_client", None), "in_flight", None)
 
         async def _run_tracked_video_job(video_id: str) -> None:
-            async with in_flight() if callable(in_flight) else nullcontext():
+            async with _engine_in_flight(raw_request):
                 await _run_video_generation_job(
                     handler,
                     request,
@@ -3614,8 +3615,7 @@ async def create_video_sync(
     try:
         handler.reject_async_only_outputs(request)
         await validate_latent_continuation_source(handler, request)
-        in_flight = getattr(getattr(raw_request.app.state, "engine_client", None), "in_flight", None)
-        async with in_flight() if callable(in_flight) else nullcontext():
+        async with _engine_in_flight(raw_request):
             result = await asyncio.wait_for(
                 handler.generate_video_bytes(
                     request,

@@ -9,7 +9,7 @@ import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
 import huggingface_hub
 import vllm.envs as envs
@@ -153,6 +153,8 @@ OutputMessageHandleResult = tuple[Literal[True], None, None, None] | tuple[Liter
 
 class OmniBase(PDDisaggregationMixin):
     """Shared runtime foundation for AsyncOmni and Omni."""
+
+    _shutdown_called: bool = False
 
     @classmethod
     def from_cli_args(
@@ -587,7 +589,23 @@ class OmniBase(PDDisaggregationMixin):
 
         return False, req_id, stage_id, req_state
 
-    def _raise_nonfatal_error_message(self, msg: ErrorMessage) -> None:
+    def _raise_error_message(self, msg: ErrorMessage, *, request_id: str | None = None) -> NoReturn:
+        """Raise the typed exception for a queued request ErrorMessage."""
+        if msg.fatal and msg.status_code == HTTPStatus.SERVICE_UNAVAILABLE:
+            raise OmniServerShuttingDownError(msg.error)
+        if request_id is not None:
+            logger.error(
+                "[%s] Orchestrator error for req=%s stage-%s: %s",
+                self.__class__.__name__,
+                request_id,
+                msg.stage_id,
+                msg.error,
+            )
+        if msg.fatal:
+            raise OmniEngineDeadError(msg.error, error_stage_id=msg.stage_id)
+        self._raise_nonfatal_error_message(msg)
+
+    def _raise_nonfatal_error_message(self, msg: ErrorMessage) -> NoReturn:
         """Raise the exception for a non-fatal, request-scoped error message."""
         if msg.mm_cache_miss_hashes and msg.status_code == 503 and msg.error_type == "ServiceUnavailableError":
             raise RetryableRequestError(msg.error)
@@ -882,7 +900,7 @@ class OmniBase(PDDisaggregationMixin):
         return self.engine.collective_rpc(method="profile", args=(False, None), stage_ids=stages)
 
     def _shutdown_base(self) -> None:
-        if getattr(self, "_shutdown_called", False):
+        if self._shutdown_called:
             return
         self._shutdown_called = True
         finalizer = getattr(self, "_weak_finalizer", None)

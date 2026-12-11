@@ -2316,10 +2316,10 @@ async def test_shutdown_releases_pending_request(monkeypatch, pending):
 
 @pytest.mark.asyncio
 async def test_shutdown_rejects_request_waiting_for_resume(monkeypatch):
-    engine = FakeAsyncOmniEngine()
+    engine = FakeAsyncOmniEngine(stage_metadata=DIFFUSION_ONLY_META)
     _patch_engine(monkeypatch, engine)
     app = AsyncOmni(model="dummy-model")
-    app._paused = True
+    await app.pause_generation()
     request = asyncio.create_task(anext(app.generate("prompt", request_id="paused")))
     await asyncio.sleep(0)
     try:
@@ -2364,11 +2364,12 @@ async def test_shutdown_aborts_unfinished_request(monkeypatch, timeout, stage_me
 @pytest.mark.asyncio
 async def test_shutdown_drain_keeps_idle_sleep_open_until_drain_finishes(monkeypatch):
     submitted = asyncio.Event()
-    engine = FakeAsyncOmniEngine(on_add_request=lambda *_: submitted.set())
+    engine = FakeAsyncOmniEngine(stage_metadata=DIFFUSION_ONLY_META, on_add_request=lambda *_: submitted.set())
+    engine.stage_configs[0].model_config = {"enable_sleep_mode": True}
     monkeypatch.setattr(engine, "check_health_async", lambda: asyncio.sleep(0), raising=False)
     _patch_engine(monkeypatch, engine)
     app = AsyncOmni(model="dummy-model")
-    app._idle_timeout_s = 300.0
+    app.enable_idle_sleep(300.0)
 
     async def consume():
         return [output async for output in app.generate("prompt", request_id="draining-idle")]
@@ -2378,12 +2379,10 @@ async def test_shutdown_drain_keeps_idle_sleep_open_until_drain_finishes(monkeyp
     shutdown = asyncio.create_task(asyncio.to_thread(app.shutdown, timeout=5))
     try:
         await asyncio.sleep(0.05)
-        assert not app._idle_closed
         await app.check_health()
         engine.output_q.put(make_output_msg("draining-idle", 0, payload="done", output_finished=True))
         await asyncio.wait_for(request, timeout=2)
         await asyncio.wait_for(shutdown, timeout=2)
-        assert app._idle_closed
         with pytest.raises(OmniEngineDeadError, match="Idle sleep closed"):
             await app.check_health()
     finally:
