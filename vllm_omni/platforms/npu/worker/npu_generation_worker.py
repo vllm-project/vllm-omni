@@ -23,6 +23,9 @@ class NPUGenerationWorker(OmniWorkerMixin, OmniNPUWorkerBase):
 
     model_runner_cls = NPUGenerationModelRunnerV2
 
+    def get_stage_post_warmup_memory_stats(self) -> None:
+        return OmniNPUWorkerBase.get_stage_post_warmup_memory_stats(self)
+
     def init_device(self):
         self.device = self._init_device()
         num_ubatches = 1
