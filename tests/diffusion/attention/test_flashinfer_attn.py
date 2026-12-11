@@ -142,6 +142,7 @@ def test_hopper_explicit_flashinfer_is_mask_capable(monkeypatch):
     assert FlashInferAttentionBackend.supports_attention_mask(spec) is True
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_flashinfer_real_init_selects_fa2_on_sm80():
     if not torch.cuda.is_available():
