@@ -220,3 +220,90 @@ def test_helios_width_modulation_kernels_cuda(has_history_condition: bool) -> No
             # Both paths return BF16. Inductor can change FP32 reduction and FMA
             # rounding before that cast, so use assert_close's BF16 tolerance.
             torch.testing.assert_close(actual, expected)
+
+
+def _apply_segment_broadcast_reference(
+    x_f32: torch.Tensor,
+    scale: torch.Tensor,
+    shift: torch.Tensor,
+    history_context_length: int | None,
+) -> torch.Tensor:
+    """The segment-broadcast affine that `main` applies inside the block."""
+    if history_context_length is None:
+        return x_f32 * (1 + scale) + shift
+    return torch.cat(
+        (
+            x_f32[:, :history_context_length] * (1 + scale[:, 0:1]) + shift[:, 0:1],
+            x_f32[:, history_context_length:] * (1 + scale[:, 1:2]) + shift[:, 1:2],
+        ),
+        dim=1,
+    )
+
+
+def _apply_segment_broadcast_gate_reference(
+    x_f32: torch.Tensor,
+    gate: torch.Tensor,
+    history_context_length: int | None,
+) -> torch.Tensor:
+    """The segment-broadcast gate that `main` applies inside the block."""
+    if history_context_length is None:
+        return x_f32 * gate
+    return torch.cat(
+        (
+            x_f32[:, :history_context_length] * gate[:, 0:1],
+            x_f32[:, history_context_length:] * gate[:, 1:2],
+        ),
+        dim=1,
+    )
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("history_context_length", "has_history_condition"),
+    [(0, False), (3, True), (3, False)],
+)
+def test_indexed_path_matches_segment_broadcast(
+    history_context_length: int,
+    has_history_condition: bool,
+) -> None:
+    """The indexed rows reproduce the segment-broadcast block arithmetic exactly.
+
+    `main` slices two condition rows out of the expanded modulation and
+    broadcasts each over its own span of the sequence. This change selects the
+    same rows per token through `modulation_indices` instead, so the two must
+    agree bit for bit; only the storage and the kernel differ.
+    """
+    torch.manual_seed(11)
+    batch_size, sequence_length, hidden_size = 2, 7, 5120
+    compact, indices, expanded = _make_modulation_case(
+        batch_size,
+        sequence_length,
+        history_context_length,
+        hidden_size,
+        has_history_condition,
+        torch.float32,
+    )
+
+    # Rebuild the reference the way `main` does, from the expanded layout.
+    segment_history: int | None = history_context_length
+    if not (0 < history_context_length < sequence_length):
+        segments = expanded[:, :1]
+        segment_history = None
+    else:
+        segments = torch.stack((expanded[:, 0], expanded[:, history_context_length]), dim=1)
+    ref_shift, ref_scale, ref_gate, *_ = segments.float().chunk(6, dim=2)
+    ref_shift, ref_scale, ref_gate = ref_shift.squeeze(2), ref_scale.squeeze(2), ref_gate.squeeze(2)
+
+    shift, scale, gate, *_ = compact.float().chunk(6, dim=1)
+    shift, scale, gate = shift.squeeze(1), scale.squeeze(1), gate.squeeze(1)
+
+    x = torch.randn(batch_size, sequence_length, hidden_size)
+    branch = torch.randn(batch_size, sequence_length, hidden_size)
+
+    expected_affine = _apply_segment_broadcast_reference(x, ref_scale, ref_shift, segment_history)
+    actual_affine = indexed_scale_shift_(x.flatten(0, 1).clone(), shift, scale, indices).view_as(x)
+    assert torch.equal(actual_affine, expected_affine)
+
+    expected_gate = x + _apply_segment_broadcast_gate_reference(branch, ref_gate, segment_history)
+    actual_gate = indexed_gate(x.flatten(0, 1), gate, branch.flatten(0, 1), indices).view_as(x)
+    assert torch.equal(actual_gate, expected_gate)
