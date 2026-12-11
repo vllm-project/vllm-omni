@@ -29,6 +29,7 @@ from vllm_omni.diffusion.cache.exact_projection_cache import (
 from vllm_omni.diffusion.cache.exact_projection_cache import (
     canonical_json as canonical_json,
 )
+from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.distributed.utils import sync_stage_errors
 
 from .time_request import minimax_h3_time_shift_sigmas
@@ -158,6 +159,7 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
             if device.type == "cuda"
             else str(device)
         )
+        check_request_cancellation()
         with guard():
             silu_inputs = [(d, torch.nn.functional.silu(e).to(dtype=torch.bfloat16)) for d, e in missing]
         built: dict[str, dict[str, torch.Tensor]] = {d: {} for d, _ in silu_inputs}
@@ -188,6 +190,7 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
                 return tensor.to(device=device, dtype=torch.bfloat16)
 
             for prefix in prefixes:
+                check_request_cancellation()
                 local_outputs: list[tuple[str, torch.Tensor]] = []
                 with guard():
                     weight, bias = read_shard(f"{prefix}.weight"), read_shard(f"{prefix}.bias")

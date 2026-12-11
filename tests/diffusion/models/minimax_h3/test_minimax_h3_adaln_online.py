@@ -3,6 +3,7 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -10,7 +11,9 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 
 import vllm_omni.diffusion.distributed.utils as dist_utils
+from vllm_omni.diffusion.data import DiffusionRequestAbortedError
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
+from vllm_omni.diffusion.models.minimax_h3 import adaln_cache as adaln_cache_mod
 from vllm_omni.diffusion.models.minimax_h3.adaln_cache import MiniMaxH3RuntimeAdalnCache
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3AdalnProj, MiniMaxH3DiTArchConfig
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_image import MiniMaxH3ImagePipeline
@@ -51,19 +54,50 @@ def _make_adaln_weights(arch: MiniMaxH3DiTArchConfig, *, seed: int = 7):
     return weights, refs
 
 
-def _assert_matches_dense(cache: MiniMaxH3RuntimeAdalnCache, arch: MiniMaxH3DiTArchConfig, refs, t_emb, digest: str):
+def _assert_matches_dense(
+    cache: MiniMaxH3RuntimeAdalnCache,
+    arch: MiniMaxH3DiTArchConfig,
+    refs,
+    t_emb,
+    digest: str,
+    *,
+    expect_warm: bool = False,
+):
     projs = {
         name: MiniMaxH3AdalnProj(
             arch, w.shape[0], None, expand_ratio=exp, modality_num=mod, prefix=name, adaln_cache=cache
         )
         for name, (w, _, mod, exp) in refs.items()
     }
-    cache.prepare(t_emb, digest=digest)
-    for name, (w, b, mod, exp) in refs.items():
-        assert projs[name].linear is None and list(projs[name].parameters()) == []
-        x = F.linear(F.silu(t_emb).to(torch.bfloat16), w, b).view(t_emb.shape[0] * mod, exp * arch.hidden_size)
-        for a, e in zip(projs[name](t_emb), x.chunk(exp, dim=-1), strict=True):
-            assert torch.equal(a, e)
+    with torch.no_grad():
+        cache.prepare(t_emb, digest=digest)
+        assert cache._key == digest
+        if expect_warm:
+            with (
+                patch.object(
+                    adaln_cache_mod,
+                    "safe_open",
+                    side_effect=AssertionError("Warm online AdaLN hit must not read checkpoints"),
+                ),
+                patch.object(
+                    cache,
+                    "prefill_online_plans",
+                    side_effect=AssertionError("Warm online AdaLN hit must not rebuild projections"),
+                ),
+            ):
+                for name, (w, b, mod, exp) in refs.items():
+                    assert projs[name].linear is None and list(projs[name].parameters()) == []
+                    x = F.linear(F.silu(t_emb).to(torch.bfloat16), w, b).view(
+                        t_emb.shape[0] * mod, exp * arch.hidden_size
+                    )
+                    for a, e in zip(projs[name](t_emb), x.chunk(exp, dim=-1), strict=True):
+                        assert torch.equal(a, e)
+        else:
+            for name, (w, b, mod, exp) in refs.items():
+                assert projs[name].linear is None and list(projs[name].parameters()) == []
+                x = F.linear(F.silu(t_emb).to(torch.bfloat16), w, b).view(t_emb.shape[0] * mod, exp * arch.hidden_size)
+                for a, e in zip(projs[name](t_emb), x.chunk(exp, dim=-1), strict=True):
+                    assert torch.equal(a, e)
 
 
 def test_online_checkpoint_adaln_matches_dense_and_drops_weights(tmp_path):
@@ -77,13 +111,15 @@ def test_online_checkpoint_adaln_matches_dense_and_drops_weights(tmp_path):
     t_edit = torch.randn(2, arch.time_embed_dim, dtype=torch.float32)
     cache.prefill_online_plans({"t2i": t_t2i, "edit": t_edit})
 
-    _assert_matches_dense(cache, arch, refs, t_t2i, "t2i")
-    _assert_matches_dense(cache, arch, refs, t_edit, "edit")
+    # Prefilled entries must be served directly without reading shards or rebuilding plans.
+    _assert_matches_dense(cache, arch, refs, t_t2i, "t2i", expect_warm=True)
+    _assert_matches_dense(cache, arch, refs, t_edit, "edit", expect_warm=True)
 
     # clear() drops cached plan tensors but retains checkpoint binding for lazy rebuild.
     cache.clear()
     assert not cache._online_plans
-    _assert_matches_dense(cache, arch, refs, t_t2i, "t2i")
+    _assert_matches_dense(cache, arch, refs, t_t2i, "t2i", expect_warm=False)
+    _assert_matches_dense(cache, arch, refs, t_t2i, "t2i", expect_warm=True)
 
 
 def test_online_adaln_prefers_index_weight_map_over_stale_shards(tmp_path):
@@ -194,6 +230,58 @@ def test_online_adaln_tp_prefill_syncs_rank_failure_before_all_gather(tmp_path, 
     with pytest.raises(torch.OutOfMemoryError, match="MiniMax H3 online AdaLN failed"):
         cache.prefill_online_plans({"t2i": torch.randn(1, arch.time_embed_dim)})
     assert sync_calls == 2 and not cache._online_plans
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_online_adaln_prefill_cancellation_stops_subsequent_shard_reads(tmp_path, monkeypatch, tp_size):
+    import vllm.distributed as vllm_dist
+    import vllm.distributed.parallel_state as vllm_ps
+
+    arch = _small_arch()
+    weights, _ = _make_adaln_weights(arch, seed=29)
+    shards = {
+        "layer0.safetensors": {k: v for k, v in weights.items() if k.startswith("blocks.0.")},
+        "layer1.safetensors": {k: v for k, v in weights.items() if k.startswith("blocks.1.")},
+        "final.safetensors": {k: v for k, v in weights.items() if k.startswith("final_layer.")},
+    }
+    for name, shard_weights in shards.items():
+        save_file(shard_weights, str(tmp_path / name))
+
+    cache = MiniMaxH3RuntimeAdalnCache(online_checkpoint=True)
+    cache.bind_online_checkpoint(tmp_path, num_layers=arch.num_layers)
+
+    if tp_size > 1:
+        monkeypatch.setattr(vllm_ps, "model_parallel_is_initialized", lambda: True)
+        monkeypatch.setattr(vllm_dist, "get_tensor_model_parallel_world_size", lambda: tp_size)
+        monkeypatch.setattr(vllm_dist, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(vllm_ps, "get_tp_group", lambda: SimpleNamespace(cpu_group=object()))
+        monkeypatch.setattr(dist_utils.dist, "all_reduce", lambda status, op, group: None)
+        monkeypatch.setattr(vllm_dist, "tensor_model_parallel_all_gather", lambda t: t)
+
+    opened: list[str] = []
+    real_safe_open = adaln_cache_mod.safe_open
+
+    def tracking_safe_open(path, *args, **kwargs):
+        opened.append(str(path))
+        return real_safe_open(path, *args, **kwargs)
+
+    cancel_calls = 0
+
+    def cancel_before_layer1():
+        nonlocal cancel_calls
+        cancel_calls += 1
+        # Call 1: before silu_inputs; call 2: before blocks.0; call 3: before blocks.1.
+        if cancel_calls == 3:
+            raise DiffusionRequestAbortedError("cancelled during cold online prefill")
+
+    monkeypatch.setattr(adaln_cache_mod, "safe_open", tracking_safe_open)
+    monkeypatch.setattr(adaln_cache_mod, "check_request_cancellation", cancel_before_layer1)
+
+    with pytest.raises(DiffusionRequestAbortedError, match="cancelled during cold online prefill"):
+        cache.prefill_online_plans({"t2i": torch.randn(1, arch.time_embed_dim)})
+
+    assert opened == [str(tmp_path / "layer0.safetensors")]
+    assert not cache._online_plans
 
 
 def test_hwr_warm_hit_initializes_pdd_heads_without_ordinary_sources(tmp_path, monkeypatch):

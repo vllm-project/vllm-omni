@@ -287,6 +287,27 @@ def test_vae_batches_tiles_in_order_with_a_short_final_batch():
     assert all(torch.equal(decoded, tile + 1) for decoded, tile in zip(actual, tiles, strict=True))
 
 
+def test_vae_decode_latent_batched_matches_single_tile_with_uneven_final_batch():
+    torch.manual_seed(0)
+    with torch.device("cpu"):
+        vae = image_vae.MiniMaxH3ImageVAE(_tiny_vae_config()).eval()
+    for parameter in vae.decoder.parameters():
+        parameter.data.normal_(0, 0.02)
+    latent = torch.randn(1, 24, 1, 6, 8)
+    num_tiles = len(image_vae._split_tiles(6 * 16, 32, 16)[0]) * len(image_vae._split_tiles(8 * 16, 32, 16)[0])
+    batch_size = 6
+    assert num_tiles > batch_size and num_tiles % batch_size != 0
+
+    with torch.no_grad():
+        vae.decode_tile_batch_size = 1
+        ref = vae.decode_latent(latent)
+        vae.decode_tile_batch_size = batch_size
+        batched = vae.decode_latent(latent, use_cuda_graph=True)
+
+    assert vae._decode_graphs is None
+    torch.testing.assert_close(batched, ref, rtol=1e-5, atol=1e-5)
+
+
 def test_vae_tiles_reassemble_identity():
     # Encoder inputs are cropped to the 16px grid.
     x = torch.arange(3 * 608 * 528, dtype=torch.float32).view(1, 3, 608, 528)
