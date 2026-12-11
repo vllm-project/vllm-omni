@@ -14,6 +14,7 @@ from typing import Literal
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.mh_moe_head_groups import (
     MoEParallelGroup,
@@ -30,6 +31,8 @@ from ...parallel import (
 )
 
 RoutingScore = Literal["softmax", "sigmoid"]
+
+logger = init_logger(__name__)
 
 
 def swiglu7_pair(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
@@ -208,6 +211,15 @@ class Magi2MultiHeadMoE(nn.Module):
                     f"({head_group_layout.head_group_size})"
                 )
             self.ep_group = moe_ep_group
+            logger.info(
+                "Cross-card experts: constructing %s with head_group_size=%d "
+                "(storing %d of %d experts per group, exchange world_size=%d)",
+                type(self).__name__,
+                head_group_layout.head_group_size,
+                head_group_layout.experts_per_card,
+                head_group_layout.experts_per_group,
+                moe_ep_group.world_size,
+            )
         else:
             self.ep_group = ep_group or get_magi2_ep_group()
 
