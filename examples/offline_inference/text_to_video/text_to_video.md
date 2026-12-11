@@ -317,6 +317,10 @@ the shared [`image_to_video.py`](../image_to_video/README.md) example with
 - `--frame-rate`: generation FPS for pipelines that require it (e.g., LTX2).
 - `--audio-sample-rate`: fallback audio sample rate when the pipeline returns audio.
 - `--quantization`: quantization method (such as `fp8` for FP8).
+
+- `--lingbot-reuse-last-step-kv`: opt in to LingBot-World's final-step KV
+  reuse. This skips the clean-latent KV writeback and can reduce latency, but
+  may change generated pixels; it is disabled by default.
 - `--flow-shift`: scheduler flow_shift parameter.
 - `--lora-path`: path to PEFT LoRA adapter folder or checkpoint file.
 - `--lora-scale`: scale factor for LoRA weights.
