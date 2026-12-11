@@ -87,6 +87,12 @@ class OmniStaticShapeMetadataBuilder(AscendAttentionMetadataBuilder):
                 mode,
             )
             self._omni_buckets = ()
+        if self._omni_buckets and is_950():
+            logger.info_once(
+                "Ascend 950: fixed-KV TND+pse_shift attention is unavailable; "
+                "using ordinary updatable ACL decode graphs"
+            )
+            self._omni_buckets = ()
 
     def build(self, *args, **kwargs):
         attn_metadata = super().build(*args, **kwargs)
@@ -384,7 +390,7 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         workspace = static_shape_decode.graph_workspace(
             num_tokens,
             capacity,
-            (rows, self.num_heads, self.num_kv_heads, self.head_size, block_size, capacity, query.dtype),
+            (rows, q_len, self.num_heads, self.num_kv_heads, self.head_size, block_size, capacity, query.dtype),
             lambda: torch_npu._npu_fused_infer_attention_score_get_max_workspace(**fia_kwargs),
         )
         torch_npu.npu_fused_infer_attention_score.out(workspace=workspace, out=[output, softmax_lse], **fia_kwargs)
@@ -456,7 +462,7 @@ class OmniStaticShapeAttentionBackendImpl(AscendAttentionBackendImpl):
         workspace = static_shape_decode.graph_workspace(
             rows,
             capacity,
-            (rows, self.num_heads, self.num_kv_heads, self.head_size, block_size, capacity, query.dtype),
+            (rows, 1, self.num_heads, self.num_kv_heads, self.head_size, block_size, capacity, query.dtype),
             lambda: torch_npu._npu_fused_infer_attention_score_get_max_workspace(**kwargs),
         )
         torch_npu.npu_fused_infer_attention_score.out(workspace=workspace, out=[output, lse], **kwargs)
