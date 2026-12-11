@@ -327,39 +327,52 @@ def _is_sm89_tuned(group_size: int, device: torch.device) -> bool:
 
 def _int8_tile(
     m: int, n: int, group_size: int, device: torch.device, pro_k: int | None = None
-) -> tuple[int, int, int, int, int]:
-    """Return ``(block_m, block_n, block_k, warps, stages)`` for the grouped INT8 matmul.
+) -> tuple[int, int, int, int, int, int]:
+    """Return ``(block_m, block_n, block_k, warps, stages, waves_per_eu)`` for the grouped INT8 matmul.
 
     Hopper and Ada (SM89) take three-stage rectangular tiles tuned to their
     shared-memory budgets. Only the CUDA Pro refiner supplies pro_k; Hopper
-    uses measured FFN tiles for it without online tuning. None of these
-    choices changes the per-group INT32 dots or the order of the FP32
-    accumulation, so the output does not depend on the choice.
+    uses measured FFN tiles for it without online tuning. ROCm gfx942 (MI300
+    series) takes its own tiles with ``waves_per_eu=2``; other ROCm targets
+    keep the default launch until measured. ``waves_per_eu=0`` leaves the
+    backend default. None of these choices changes the per-group INT32 dots or
+    the order of the FP32 accumulation, so the output does not depend on the
+    choice.
     """
     if device.type == "musa":
         if m >= 512 and n >= 256 and group_size % 32 == 0:
             # Wide video projections favor the larger row tile even for shorter sequences on S5000.
             if m >= 4096 or n >= 4096:
-                return 128, 256, 32, 16, 1
-            return 64, 256, 32, 8, 1
-        return 16, 128 if n >= 128 else 64, 64, 4, 1
+                return 128, 256, 32, 16, 1, 0
+            return 64, 256, 32, 8, 1, 0
+        return 16, 128 if n >= 128 else 64, 64, 4, 1, 0
     block_k = max(32, triton.next_power_of_2(group_size))
+    if (
+        block_k <= 128
+        and current_omni_platform.is_rocm()
+        and current_omni_platform.get_device_capability(device.index or 0) == (9, 4)
+    ):
+        if min(m, n) < 128:
+            return 16, 32, block_k, 2, 3, 2
+        if m * n >= (1 << 26):
+            return 128, 256, block_k, 8, 2, 2
+        return 128, 128, block_k, 4, 2, 2
     capability = cuda_capability(device)
     if capability == (8, 9) and group_size in (64, 128):
         if min(m, n) < 128:
-            return 16, 64, block_k, 4, 3
+            return 16, 64, block_k, 4, 3, 0
         if group_size == 128 or m >= n:
-            return 128, 64, block_k, 4, 3
-        return 64, 128, block_k, 4, 3
+            return 128, 64, block_k, 4, 3, 0
+        return 64, 128, block_k, 4, 3, 0
     hopper = capability == (9, 0)
     stages = 3 if hopper else 2
     if min(m, n) < 128 or block_k > 128:
-        return 16, 64, block_k, 4, stages
+        return 16, 64, block_k, 4, stages, 0
     if hopper and (n, pro_k, group_size) == (4096, 10880, 64):
-        return (64, 64, 64, 4, 4) if m < 2048 else (128, 64, 64, 4, 3)
+        return (64, 64, 64, 4, 4, 0) if m < 2048 else (128, 64, 64, 4, 3, 0)
     if hopper or m * n < (1 << 24):
-        return 64, 128, block_k, 4, stages
-    return 128, 128, block_k, 8, stages
+        return 64, 128, block_k, 4, stages, 0
+    return 128, 128, block_k, 8, stages, 0
 
 
 def _int8_linear_sm90(flat: Tensor, weight: Tensor, weight_scale: Tensor, output: Tensor) -> bool:
@@ -410,7 +423,8 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output, *, autotune: b
         tile = _int8_tile(m, n, group_size, quantized.device, k)
     else:
         tile = _int8_tile(m, n, group_size, quantized.device)
-    block_m, block_n, block_k, warps, stages = tile
+    block_m, block_n, block_k, warps, stages, waves_per_eu = tile
+    launch_options = {"waves_per_eu": waves_per_eu} if waves_per_eu else {}
     if pro and not _is_hopper(quantized.device) and min(m, n) >= 128 and block_k <= 128:
 
         def tuned_grid(meta):
@@ -469,6 +483,7 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output, *, autotune: b
         num_warps=warps,
         num_stages=stages,
         enable_fp_fusion=False,
+        **launch_options,
     )
 
 
