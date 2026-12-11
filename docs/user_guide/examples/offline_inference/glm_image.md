@@ -7,7 +7,7 @@ declarative config system. The pipeline topology and stage structure are declare
 
 ## Architecture
 
-```
+```text
 Stage 0 (AR Model)                Stage 1 (Diffusion)
 ┌───────────────────┐            ┌─────────────────────┐
 │ vLLM-optimized    │  prior     │  GlmImagePipeline   │
@@ -45,6 +45,14 @@ if __name__ == "__main__":
     )
     outputs[0].images[0].save("output.png")
 ```
+
+If the AR stage generates more image tokens than the expected grid budget
+allows, the parser rejects the sequence. The AR-to-diffusion bridge logs the
+token-count error and skips the invalid prior instead of passing a truncated,
+misaligned grid to the diffusion stage. The request then terminates with an
+error output instead of an image: offline `outputs[0].images` is empty (with
+`outputs[0].error` set, so `outputs[0].images[0]` raises `IndexError`) and
+online requests return no image, with the token-count detail in the engine log.
 
 ## Image-to-Image (Image Editing)
 
