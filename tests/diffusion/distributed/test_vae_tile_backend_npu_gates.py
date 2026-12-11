@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import pytest
+import torch
 
 from vllm_omni.diffusion.vae_tile_backend import create_vae_tile_backend
 from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
@@ -67,3 +68,11 @@ def test_capture_safe_requires_graph_capable_backend():
 
 def test_npu_graph_supported_is_bool():
     assert isinstance(npu_graph_supported(), bool)
+
+
+def test_rocm_cuda_device_uses_serial_backend(monkeypatch):
+    from vllm_omni.diffusion.vae_tile_backend import create_vae_tile_backend
+    from vllm_omni.diffusion.vae_tile_runner import EagerTileBackend
+
+    monkeypatch.setattr(torch.version, "hip", "6.0")
+    assert isinstance(create_vae_tile_backend("cuda", enable_graph=True), EagerTileBackend)

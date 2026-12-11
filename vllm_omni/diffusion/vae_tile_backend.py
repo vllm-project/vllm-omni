@@ -25,7 +25,7 @@ def create_vae_tile_backend(
 ) -> VaeTileBackend:
     """Return the platform backend for ``device``, or the serial eager fallback."""
     device = torch.device(device)
-    if device.type == "cuda":
+    if device.type == "cuda" and torch.version.hip is None:
         from vllm_omni.platforms.cuda.vae_tile_backend import CudaVaeTileBackend
 
         return CudaVaeTileBackend(device, max_streams=max_streams, enable_graph=enable_graph, **kwargs)
