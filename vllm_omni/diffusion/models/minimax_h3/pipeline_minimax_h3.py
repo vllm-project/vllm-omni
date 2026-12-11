@@ -804,12 +804,15 @@ class _TimedMP4Session:
 
     ``push`` and ``finish`` synchronize the device first, so decode kernels
     still in flight are charged to the VAE rather than to the writer, and again
-    after, so the writer's own device work stays on its side.
+    after, so the writer's own device work stays on its side. These syncs
+    serialize decode and writer, so a profiled request does not have the
+    overlap of an unprofiled one.
     """
 
     def __init__(self, session: Any) -> None:
         self._session = session
         self.seconds = 0.0
+        self.pushes = 0
 
     def _timed(self, method: Any, *args: Any) -> Any:
         _sync_if_useful()
@@ -821,6 +824,7 @@ class _TimedMP4Session:
             self.seconds += time.perf_counter() - start
 
     def push(self, chunk: torch.Tensor) -> None:
+        self.pushes += 1
         self._timed(self._session.push, chunk)
 
     def finish(self) -> list[bytes]:
@@ -3119,8 +3123,14 @@ class MiniMaxH3Pipeline(
         The profiler times this whole span, which also covers the MP4 writer
         (quantize, host copy, encoder backpressure and the ``finish`` tail).
         With the profiler on, the session is also timed on its own, and the
-        remainder is recorded as ``video_vae.decode_chunks``: the VAE-only time
-        that ``vae_decode_s`` counts.
+        remainder is recorded as ``video_vae.decode_chunks``, which is what
+        ``vae_decode_s`` counts for this path.
+
+        ``video_vae.decode_chunks`` is a profiler-on wall-clock residual, not
+        kernel time: it is the span minus the writer calls, measured with the
+        device synchronized around every writer call (which removes the
+        decode/writer overlap of an unprofiled request), and it still includes
+        the decoder residency transitions of ``_component_on_device``.
         """
         from vllm_omni.diffusion.utils.chunked_video import (
             decode_to_mp4 as decode_chunks_to_mp4,
@@ -3147,10 +3157,11 @@ class MiniMaxH3Pipeline(
             decode_s = max(time.perf_counter() - start - timed.seconds, 0.0)
             metric_name = f"{type(self).__name__}.video_vae.decode_chunks"
             logger.info(
-                "[DiffusionPipelineProfiler] %s took %.6fs (MP4 writer %.6fs excluded)",
+                "[DiffusionPipelineProfiler] %s took %.6fs (MP4 writer %.6fs over %d chunks excluded)",
                 metric_name,
                 decode_s,
                 timed.seconds,
+                timed.pushes,
             )
             with self._profiler_lock:
                 self._stage_durations[metric_name] = self._stage_durations.get(metric_name, 0.0) + decode_s
