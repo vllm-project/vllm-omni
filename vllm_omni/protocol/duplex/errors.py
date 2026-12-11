@@ -61,6 +61,8 @@ REALTIME_ERROR_TYPES_BY_CODE: dict[str, str] = {
     "action_capture_update_unsupported": "invalid_request_error",
     "invalid_seed": "invalid_request_error",
     "invalid_action_capture": "invalid_request_error",
+    "invalid_top_p": "invalid_request_error",
+    "invalid_top_k": "invalid_request_error",
     "engine_error": "server_error",
     "input_backpressure": "rate_limit_error",
     "output_backpressure": "rate_limit_error",

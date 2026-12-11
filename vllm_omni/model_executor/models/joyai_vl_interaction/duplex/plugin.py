@@ -319,6 +319,8 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
             "instructions": config.instructions,
             "initial_user_text": config.initial_user_text,
             "temperature": config.temperature,
+            "top_p": config.top_p,
+            "top_k": config.top_k,
             "max_tokens": config.max_tokens,
             **{
                 key: extra.get(key, default)
@@ -366,7 +368,7 @@ class JoyAIDuplexPlugin(DuplexModelPlugin):
                 if index == self.joyai_stage_id:
                     params.detokenize = True
                     params.skip_special_tokens = False
-                    for key in ("temperature", "max_tokens"):
+                    for key in ("temperature", "top_p", "top_k", "max_tokens"):
                         if runtime_config.get(key) is not None:
                             setattr(params, key, runtime_config[key])
                 elif index == talker_stage_id:
