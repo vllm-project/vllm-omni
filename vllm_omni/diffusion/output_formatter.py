@@ -154,11 +154,27 @@ def format_diffusion_outputs(
     is_text_output = postprocess_output.primary_key == "text"
 
     is_audio_output = supports_audio_output(od_config.model_class_name)
-    final_output_type = (
-        postprocess_output.primary_key
-        if postprocess_output.primary_key in {"image", "video"}
-        else get_diffusion_output_type(od_config.model_class_name)
-    )
+
+    # Analyse both the defined and inferred final output type for the request
+    # Favour the defined output type from the diffusion metadata registry
+    # If `get_diffusion_output_type`` returns the fallback "image" response,
+    # compare against the inferred result for a more accurate description based off runtime info
+    final_output_type = get_diffusion_output_type(od_config.model_class_name)
+
+    if final_output_type == "image":
+        inferred_final_output_type = next(
+            (
+                key
+                for key in (*STRUCTURED_PAYLOAD_KEYS, "video", "image", "text", "audio", "output")
+                if key in postprocess_output.outputs
+            ),
+            None,
+        )
+
+        final_output_type = (
+            inferred_final_output_type if inferred_final_output_type != final_output_type else final_output_type
+        )
+
     audio_sample_rate = _metadata_audio_sample_rate(postprocess_output.metadata)
     if is_audio_output and audio_sample_rate is None:
         model_cls = DiffusionModelRegistry._try_load_model_cls(od_config.model_class_name)

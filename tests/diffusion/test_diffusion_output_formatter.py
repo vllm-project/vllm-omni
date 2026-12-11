@@ -77,6 +77,7 @@ def test_robot_policy_envelope_formats_into_validated_openpi_actions(monkeypatch
     serving = ServingRealtimeRobotOpenPI(engine_client=engine)
     extracted = serving._extract_actions(result)
     assert result.multimodal_output["metadata"]["actions"] == metadata
+    assert result.final_output_type == "actions"
     if named:
         assert isinstance(extracted, dict)
         assert isinstance(actions, dict)
@@ -127,7 +128,7 @@ def test_formatter_preserves_single_video_audio_actions_and_metadata(
     result = results[0]
     assert result.images == ["frame-0"]
     assert result.prompt == "prompt-0"
-    assert result.final_output_type == "video"
+    assert result.final_output_type == "actions"
     assert result.multimodal_output == {
         "metadata": {
             "audio": {"sample_rate": 48000},
@@ -206,6 +207,8 @@ def test_formatter_normalizes_payload_metadata_envelope(
         "actions": "action-0",
     }
 
+    assert result.final_output_type == "actions"
+
 
 def test_formatter_maps_trajectory_payload_to_request_output(
     monkeypatch: pytest.MonkeyPatch,
@@ -249,6 +252,7 @@ def test_formatter_maps_trajectory_payload_to_request_output(
             "log_probs": log_probs,
         },
     }
+    assert result.final_output_type == "trajectory"
 
 
 def test_formatter_preserves_text_envelope_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -366,7 +370,7 @@ def test_formatter_preserves_audio_model_video_audio_and_actions(
 
     assert result.images == ["frame-0"]
     assert result.prompt == "watch and listen"
-    assert result.final_output_type == "video"
+    assert result.final_output_type == "actions"
     assert result.multimodal_output == {
         "metadata": {
             "audio": {"sample_rate": 16000},
@@ -481,6 +485,7 @@ def test_formatter_preserves_single_prompt_audio_and_action_payloads(
     assert results[0].multimodal_output["metadata"] == {"video": {"fps": 12.5}}
     assert results[0].multimodal_output["audio"] == ["audio-0", "audio-1"]
     assert results[0].multimodal_output["fps"] == 12.5
+    assert results[0].final_output_type == "actions"
     torch.testing.assert_close(
         results[0].multimodal_output["actions"],
         torch.tensor([[1.0, 2.0], [3.0, 4.0]]),
@@ -527,3 +532,4 @@ def test_formatter_routes_segmentation_payload_to_multimodal_output(
     # Structured payloads are not images: they travel under their own key.
     assert result.images == []
     assert result.multimodal_output[key] is segmentation
+    assert result.final_output_type == key
