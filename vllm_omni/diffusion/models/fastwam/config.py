@@ -56,13 +56,17 @@ class ActionCodecConfig:
         """
         if int(cfg.get("video_cond_dim", 0)) != 0:
             raise ValueError("Video-conditioned action VAEs are not supported (video_cond_dim must be 0).")
+        if "num_suites" not in cfg:
+            # Required: defaulting to 0 would silently drop the suite embedding of a
+            # suite-conditioned decoder. An explicit 0 (suite-agnostic decoder) is still accepted.
+            raise ValueError("Action VAE config is missing num_suites.")
         codec = cls(
             action_dim=int(cfg["action_dim"]),
             action_horizon=int(cfg["action_horizon"]),
             num_tokens=int(cfg["num_tokens"]),
             latent_dim=int(cfg["latent_dim"]),
             decoder_hidden=int(cfg["decoder_hidden"]),
-            num_suites=int(cfg.get("num_suites", 0)),
+            num_suites=int(cfg["num_suites"]),
         )
         if codec.action_horizon % codec.num_tokens:
             raise ValueError(

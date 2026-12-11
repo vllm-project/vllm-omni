@@ -94,6 +94,10 @@ def test_codec_config_from_checkpoint_and_validation():
         ActionCodecConfig.from_checkpoint_config({**CAE_ACTION_VAE_CONFIG, "video_cond_dim": 12288})
     with pytest.raises(ValueError, match="divisible"):
         ActionCodecConfig.from_checkpoint_config({**CAE_ACTION_VAE_CONFIG, "num_tokens": 5})
+    without_suites = {k: v for k, v in CAE_ACTION_VAE_CONFIG.items() if k != "num_suites"}
+    with pytest.raises(ValueError, match="num_suites"):
+        ActionCodecConfig.from_checkpoint_config(without_suites)
+    assert ActionCodecConfig.from_checkpoint_config({**without_suites, "num_suites": 0}).num_suites == 0
 
 
 def test_original_fastwam_checkpoint_with_cae_preset_names_the_right_deploy_config(tmp_path):
