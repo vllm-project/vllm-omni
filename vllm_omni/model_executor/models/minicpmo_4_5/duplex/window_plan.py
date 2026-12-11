@@ -294,6 +294,14 @@ def closed_unit_record(
     ids = ids if isinstance(ids, dict) else {}
     turn_eos = int(ids.get("turn_eos_token_id", 151717))
     listen = int(ids.get("listen_token_id", 151705))
+    chunk_eos = int(ids.get("chunk_eos_token_id", 151718))
+    prev_force_listen = isinstance(prev_payload, dict) and prev_payload.get("force_listen") is True
+    if is_interruption or prev_force_listen:
+        sampled_token_count = 0
+    elif completed_terminator is None or completed_terminator == chunk_eos:
+        sampled_token_count = len(generated_ids)
+    else:
+        sampled_token_count = len(generated_ids) + 1
     current_payload = current_duplex.get("payload")
     closed_by_interruption = isinstance(current_payload, dict) and current_payload.get(INTERRUPTION_KEY) is True
     turn_closed = bool(
@@ -307,7 +315,7 @@ def closed_unit_record(
         "length": int(unit_len),
         "input_length": input_length,
         "raw_generated_count": len(generated_ids),
-        "sampled_token_count": len(generated_ids) + int(completed_terminator is not None),
+        "sampled_token_count": sampled_token_count,
         "generated_token_ids": [int(token_id) for token_id in generated_ids if token_id not in special_ids],
         "silence_continuation": is_silence,
         "has_speech_context": has_speech_context,
@@ -339,6 +347,7 @@ def plan_tail_rollback(
     first_unit_start: int,
     closed_units: list[dict[str, object]],
     open_unit: dict[str, object],
+    min_cut_pos: int = 0,
 ) -> TailRollbackPlan | None:
     """Plan unit-level tail KV truncation past ``keep_seq``.
 
@@ -359,16 +368,31 @@ def plan_tail_rollback(
     ):
         return None
 
-    for u in closed_units:
+    min_split_idx = 0
+    for idx, u in enumerate(closed_units):
         u_seq = u.get("seq")
-        if u.get("is_interruption") is True and isinstance(u_seq, int):
+        is_compacted_prefix = u.get("partial_head") is True or u.get("partial_fragment") is True
+        if is_compacted_prefix:
+            min_split_idx = idx + 1
+        if (u.get("is_interruption") is True or is_compacted_prefix) and isinstance(u_seq, int):
             keep = max(keep, u_seq)
+
+    while min_split_idx > 0 and closed_units[min_split_idx - 1].get("partial_fragment") is True:
+        if min_split_idx >= len(closed_units):
+            return None
+        next_u = closed_units[min_split_idx]
+        min_split_idx += 1
+        next_seq = next_u.get("seq")
+        if isinstance(next_seq, int):
+            keep = max(keep, next_seq)
 
     if keep >= open_seq:
         return None
 
     split_idx = len(closed_units)
     for idx, u in enumerate(closed_units):
+        if idx < min_split_idx:
+            continue
         u_seq = u.get("seq")
         if not isinstance(u_seq, int) or u_seq <= 0:
             continue
@@ -389,6 +413,8 @@ def plan_tail_rollback(
     cut_pos = kept_span_end
     if kept_closed:
         last_kept = kept_closed[-1]
+        if last_kept.get("partial_fragment") is True:
+            return None
         if last_kept.get("turn_closed") is not True:
             if int(last_kept["length"]) <= 2:
                 return None
@@ -400,7 +426,7 @@ def plan_tail_rollback(
                 "turn_closed": True,
             }
 
-    if cut_pos < int(first_unit_start):
+    if cut_pos < max(int(first_unit_start), int(min_cut_pos)):
         return None
 
     rolled_all = [*rolled_closed, open_unit]

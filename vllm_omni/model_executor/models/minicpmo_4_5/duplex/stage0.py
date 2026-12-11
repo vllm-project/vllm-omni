@@ -151,6 +151,7 @@ class _MiniCPMO45WindowUnit:
     token_ids: list[int] = field(default_factory=list)
     seq: int | None = None
     input_len: int | None = None
+    history_before: list[int] | None = None
 
 
 @dataclass
@@ -1035,9 +1036,15 @@ class MiniCPMO45Stage0DuplexRuntime:
             units_built += 1
             if state.window_enabled:
                 if state.pending_window_unit is None:
-                    state.pending_window_unit = _MiniCPMO45WindowUnit(seq=seq)
-                elif state.pending_window_unit.seq is None:
-                    state.pending_window_unit.seq = seq
+                    state.pending_window_unit = _MiniCPMO45WindowUnit(
+                        seq=seq,
+                        history_before=list(state.generated_tokens),
+                    )
+                else:
+                    if state.pending_window_unit.seq is None:
+                        state.pending_window_unit.seq = seq
+                    if state.pending_window_unit.history_before is None:
+                        state.pending_window_unit.history_before = list(state.generated_tokens)
                 state.pending_window_unit.embeds.extend(embed_parts[unit_embed_start:])
                 state.pending_window_unit.token_ids.extend(token_ids[unit_token_start:])
                 state.pending_window_unit.input_len = len(state.pending_window_unit.token_ids)
@@ -1140,6 +1147,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 token_ids=token_ids,
                 seq=pending.seq,
                 input_len=input_len,
+                history_before=pending.history_before,
             )
         )
         state.pending_window_unit = None
@@ -1169,6 +1177,8 @@ class MiniCPMO45Stage0DuplexRuntime:
         )
         raw_dropped_gen = tail_rb.get("dropped_generated_tokens", 0)
         dropped_gen = max(0, int(raw_dropped_gen)) if isinstance(raw_dropped_gen, int) else 0
+        raw_drop_units = tail_rb.get("drop_units", 0)
+        drop_units = max(0, int(raw_drop_units)) if isinstance(raw_drop_units, int) else 0
         in_place = tail_rb.get("in_place") is True
 
         if state.carried_window_units:
@@ -1178,6 +1188,13 @@ class MiniCPMO45Stage0DuplexRuntime:
         kept_units = list(state.window_units[:kept_count])
         rolled_closed = list(state.window_units[kept_count:])
         open_pending = state.pending_window_unit
+
+        first_rolled = rolled_closed[0] if rolled_closed else open_pending
+        if first_rolled is not None and first_rolled.history_before is not None:
+            state.generated_tokens = list(first_rolled.history_before)
+        elif dropped_gen > 0:
+            del state.generated_tokens[-dropped_gen:]
+        restored_history = list(state.generated_tokens)
 
         by_seq: dict[int, _MiniCPMO45WindowUnit] = {u.seq: u for u in rolled_closed if isinstance(u.seq, int)}
         if open_pending is not None:
@@ -1197,6 +1214,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 token_ids=[*last_kept.token_ids[:base_len], *reclose_ids],
                 seq=last_kept.seq,
                 input_len=last_kept.input_len,
+                history_before=last_kept.history_before,
             )
 
         listen_close_ids = [self.listen_token_id, self.unit_end_token_id]
@@ -1217,14 +1235,23 @@ class MiniCPMO45Stage0DuplexRuntime:
                     token_ids=[*in_ids, *listen_close_ids],
                     seq=r_seq,
                     input_len=r_in_len,
+                    history_before=list(restored_history),
                 )
             )
 
         state.window_units = [*kept_units, *replayed_units]
+        if not in_place and drop_units > 0:
+            del state.window_units[:drop_units]
         ctrl_embed = self._embed_token(self.unit_token_id)
         ctrl_id = self.unit_token_id
         state.pending_window_unit = (
-            _MiniCPMO45WindowUnit(embeds=[ctrl_embed], token_ids=[ctrl_id], seq=seq, input_len=1)
+            _MiniCPMO45WindowUnit(
+                embeds=[ctrl_embed],
+                token_ids=[ctrl_id],
+                seq=seq,
+                input_len=1,
+                history_before=list(restored_history),
+            )
             if state.window_enabled
             else None
         )
@@ -1232,8 +1259,6 @@ class MiniCPMO45Stage0DuplexRuntime:
         state.pending_terminator_token = None
         if state.audio_chunk_idx <= 0:
             state.audio_chunk_idx = 1
-        if dropped_gen > 0:
-            del state.generated_tokens[-dropped_gen:]
         state.replay_inputs.clear()
         state.replay_samples.clear()
 

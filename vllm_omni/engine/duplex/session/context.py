@@ -48,10 +48,20 @@ class SubmittedUnitAudioSpan:
     seq: int
     turn_id: int
     silence_continuation: bool = False
+    stage0_decided: str | None = None
     audio_start_ms: int | None = None
-    audio_end_ms: int | None = None
     audio_completed: bool = False
     listened_only: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class InterruptionPlaybackSnapshot:
+    """Playback truth captured before response cancellation clears the active cursor."""
+
+    epoch: int
+    active_turn: int
+    ack_received: bool
+    acked_ms: int
 
 
 @dataclass(slots=True)
@@ -92,6 +102,7 @@ class DuplexRunState:
     #: Client frames dropped because the model was on the fast path.
     fast_path_dropped_frames: int = 0
     unvoiced_silence_units: int = 0
+    unmatched_tts_speak_units: int = 0
     submitted_unit_ledger: list[SubmittedUnitAudioSpan] = field(default_factory=list)
 
     @property

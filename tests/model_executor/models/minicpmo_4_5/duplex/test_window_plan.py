@@ -18,6 +18,7 @@ try:
         TailRollbackPlan,
         align_up,
         cdiv,
+        closed_unit_record,
         plan_position_reanchor,
         plan_tail_rollback,
         unit_starts,
@@ -45,6 +46,7 @@ except (ImportError, ModuleNotFoundError):
     TailRollbackPlan = _wp.TailRollbackPlan
     align_up = _wp.align_up
     cdiv = _wp.cdiv
+    closed_unit_record = _wp.closed_unit_record
     plan_position_reanchor = _wp.plan_position_reanchor
     plan_tail_rollback = _wp.plan_tail_rollback
     unit_starts = _wp.unit_starts
@@ -411,3 +413,111 @@ def test_plan_tail_rollback_respects_already_heard_and_interruption_barriers():
     assert plan.kept_unit_count == 2
     assert plan.reclose_last_kept is False
     assert plan.cut_pos == 20 + u1["length"] + u2_ctrl["length"]
+
+
+def test_closed_unit_record_sampled_token_count_matches_repetition_history():
+    """chunk_eos and forced/interruption listens never enter state.generated_tokens."""
+    from dataclasses import dataclass
+
+    @dataclass
+    class _ClosedSessionStub:
+        num_prompt_tokens: int
+        model_intermediate_buffer: dict[str, object]
+
+    runtime_cfg = {
+        "duplex_boundary_token_ids": {
+            "listen_token_id": 151705,
+            "turn_eos_token_id": 151717,
+            "chunk_eos_token_id": 151718,
+        }
+    }
+    special_ids = {151705, 151717, 151718}
+
+    prev_session = _ClosedSessionStub(
+        num_prompt_tokens=31,
+        model_intermediate_buffer={"duplex": {"seq": 1, "silence_continuation": False, "payload": {"type": "audio"}}},
+    )
+    chunk_rec = closed_unit_record(
+        session=prev_session,
+        current_duplex={"seq": 2, "payload": {"type": "audio"}},
+        runtime_config=runtime_cfg,
+        open_start=20,
+        unit_len=16,
+        generated_ids=[201, 202, 203],
+        completed_terminator=151718,
+        special_ids=special_ids,
+    )
+    assert chunk_rec["sampled_token_count"] == 3
+    assert chunk_rec["turn_closed"] is False
+
+    turn_eos_rec = closed_unit_record(
+        session=prev_session,
+        current_duplex={"seq": 2, "payload": {"type": "audio"}},
+        runtime_config=runtime_cfg,
+        open_start=20,
+        unit_len=17,
+        generated_ids=[201, 202, 151717],
+        completed_terminator=151718,
+        special_ids=special_ids,
+    )
+    assert turn_eos_rec["sampled_token_count"] == 3
+    assert turn_eos_rec["turn_closed"] is True
+
+    forced_session = _ClosedSessionStub(
+        num_prompt_tokens=31,
+        model_intermediate_buffer={
+            "duplex": {"seq": 3, "silence_continuation": False, "payload": {"type": "audio", "force_listen": True}}
+        },
+    )
+    forced_listen_rec = closed_unit_record(
+        session=forced_session,
+        current_duplex={"seq": 4, "payload": {"type": "audio"}},
+        runtime_config=runtime_cfg,
+        open_start=20,
+        unit_len=13,
+        generated_ids=[],
+        completed_terminator=151705,
+        special_ids=special_ids,
+    )
+    assert forced_listen_rec["sampled_token_count"] == 0
+    assert forced_listen_rec["turn_closed"] is True
+
+
+def test_plan_tail_rollback_treats_head_compacted_fragments_and_sink_end_as_barriers():
+    """Sink-retained fragments lacking unit closure and head-sliced units cannot be cut across."""
+    u1_sink_frag = {
+        "length": 12,
+        "generated_token_ids": [],
+        "raw_generated_count": 0,
+        "sampled_token_count": 0,
+        "seq": 1,
+        "partial_head": True,
+        "partial_fragment": True,
+    }
+    u2_heard = _unit_rec(2, input_len=11, gen_len=3, silence=False, turn_closed=False)
+    u3_unplayed = _unit_rec(3, input_len=11, gen_len=4, silence=True, turn_closed=False)
+
+    plan = plan_tail_rollback(
+        keep_seq=0,
+        first_unit_start=100,
+        closed_units=[u1_sink_frag, u2_heard],
+        open_unit=u3_unplayed,
+        min_cut_pos=112,
+    )
+    assert plan is not None
+    assert plan.keep_seq == 2
+    assert plan.kept_unit_count == 2
+    assert plan.cut_pos == 100 + 12 + u2_heard["length"] - 2
+    assert plan.reclose_last_kept is True
+    assert plan.dropped_unit_seqs == (3,)
+
+    assert (
+        plan_tail_rollback(
+            keep_seq=0,
+            first_unit_start=100,
+            closed_units=[u1_sink_frag],
+            open_unit=u3_unplayed,
+            min_cut_pos=112,
+        )
+        is None
+    )

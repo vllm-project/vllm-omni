@@ -599,6 +599,16 @@ class DuplexSessionRunner:
                 self._resident_tts_drained_at_turn = (
                     None if context.model_turn_id is None else context.model_turn_id + 1
                 )
+                if not self.run.closing and self.session.state != DuplexSessionState.CLOSED:
+                    self._mailbox.put_nowait(
+                        _Internal(
+                            "stage0_unit_forwarded",
+                            {
+                                "epoch": context.identity.fence.epoch,
+                                "model_turn_id": context.model_turn_id,
+                            },
+                        )
+                    )
 
     # ------------------------------------------------------------------ #
     # Input clock (``extra_body.clock == "input"``)                       #
@@ -1202,6 +1212,15 @@ class DuplexSessionRunner:
             if isinstance(stage_metrics, Mapping):
                 self.session.stash_stage_metrics(stage_metrics)
             return
+        if item.kind == "stage0_unit_forwarded":
+            epoch = item.payload.get("epoch")
+            model_turn_id = item.payload.get("model_turn_id")
+            if isinstance(epoch, int) and epoch == self.session.epoch:
+                self.model.record_unit_stage0_forwarded(
+                    epoch=epoch,
+                    model_turn_id=model_turn_id if isinstance(model_turn_id, int) else None,
+                )
+            return
         if item.kind == "promote_deferred_overlap":
             if self.run.closing or self.session.state != DuplexSessionState.OPEN:
                 return
@@ -1285,6 +1304,7 @@ class DuplexSessionRunner:
             )
             self._emit_events(events)
             self._settle_playback_committed_answer(events)
+            self.model.prune_submitted_unit_ledger()
             self._maybe_rearm_playback_deferred_silence()
         elif event_type in _CANCEL_EVENTS:
             await self._on_cancel(payload)
@@ -1401,6 +1421,7 @@ class DuplexSessionRunner:
             )
             self._emit_events(events)
             self._settle_playback_committed_answer(events)
+            self.model.prune_submitted_unit_ledger()
             self._maybe_rearm_playback_deferred_silence()
             # A camera commit can arrive after response.done while its audio
             # is still playing. In that case the final ACK, not another model
@@ -2650,29 +2671,45 @@ class DuplexSessionRunner:
     ) -> None:
         self._playback_deferred_silence = (expected_epoch, expected_response_id, expected_model_turn_id)
 
-    def _maybe_rearm_playback_deferred_silence(self) -> None:
-        if self._playback_deferred_silence is None:
-            return
-        if not self._silence_continuation_enabled():
+    def _prune_stale_playback_deferred_silence(self) -> tuple[int | None, str | None, int | None] | None:
+        deferred = self._playback_deferred_silence
+        if deferred is None:
+            return None
+        expected_epoch, expected_response_id, expected_model_turn_id = deferred
+        session = self.session
+        stale_owner = (
+            session.active_response_id != expected_response_id
+            if expected_response_id is not None
+            else (
+                session.active_response_id is not None
+                or (expected_model_turn_id is not None and session.turn_id != expected_model_turn_id)
+            )
+        )
+        if (
+            not self._silence_continuation_enabled()
+            or self.run.closing
+            or session.state != DuplexSessionState.OPEN
+            or self.run.interruption_pending
+            or session.active_request_id is None
+            or (expected_epoch is not None and session.epoch != expected_epoch)
+            or stale_owner
+        ):
             self._playback_deferred_silence = None
+            return None
+        return deferred
+
+    def _maybe_rearm_playback_deferred_silence(self) -> None:
+        if self._prune_stale_playback_deferred_silence() is None:
             return
-        if self.run.closing or self.model.silence_continuation_playback_backpressured():
+        if self.model.silence_continuation_playback_backpressured():
             return
         self.spawn(self._rearm_playback_deferred_silence(), name="duplex-continue")
 
     async def _rearm_playback_deferred_silence(self) -> None:
-        deferred = self._playback_deferred_silence
+        deferred = self._prune_stale_playback_deferred_silence()
         if deferred is None:
             return
-        if not self._silence_continuation_enabled():
-            self._playback_deferred_silence = None
-            return
-        if (
-            self.run.closing
-            or self.session.state != DuplexSessionState.OPEN
-            or self._real_input_waiting()
-            or self.model.silence_continuation_playback_backpressured()
-        ):
+        if self._real_input_waiting() or self.model.silence_continuation_playback_backpressured():
             return
         expected_epoch, expected_response_id, expected_model_turn_id = deferred
         self._playback_deferred_silence = None
@@ -2864,12 +2901,7 @@ class DuplexSessionRunner:
             # Commit timing state once the runtime accepts the append.
             model_state.last_native_submit_monotonic = submit_time
             if not fast_path:
-                playback = self.session.playback
-                if self.session.capabilities.emits_audio and (
-                    max(playback.sent_ms, playback.generated_ms) > 0
-                    or "audio" in self.session.response_config.resolved_modalities
-                ):
-                    self.run.unvoiced_silence_units += 1
+                self.model.sync_unvoiced_silence_units()
                 # If the submission is more than one chunk period past the
                 # planned deadline, the schedule is stale: restart from the
                 # actual submission. Small delays keep the planned cadence so
@@ -3139,7 +3171,7 @@ class DuplexSessionRunner:
             or self._real_input_waiting(include_queued=False)
             or self.model_state.committed_audio_payload is not None
             or self._deferred_silence is not None
-            or self._playback_deferred_silence is not None
+            or self._prune_stale_playback_deferred_silence() is not None
             or any(t.get_name() == "duplex-continue" and not t.done() for t in self._background_tasks)
         ):
             return False
@@ -3172,7 +3204,7 @@ class DuplexSessionRunner:
             # reply only owes the client its acknowledgement.
             self._emit_events([OutputAudioCleared(response_id=session.last_response_id)])
             return True
-        rollback_after_seq = self.model.compute_interruption_rollback_seq()
+        playback_snapshot = self.model.capture_interruption_playback_snapshot()
         self.run.pending_interruptions += 1
         self.model_state.clear_continuation()
         self._deferred_silence = None
@@ -3184,14 +3216,25 @@ class DuplexSessionRunner:
         if not cancelled and reason == "output_audio_buffer_clear":
             # Input can still be in flight after the failed response released its binding.
             self._emit_events([OutputAudioCleared(response_id=session.last_response_id)])
-        if rollback_after_seq is not None:
-            payload = {**payload, "rollback_after_seq": rollback_after_seq}
-            self.model.apply_interruption_rollback_ledger(rollback_after_seq)
+        control_payload = dict(payload)
+
+        def _resolve_rollback_before_control() -> bool:
+            if playback_snapshot is not None and session.epoch == playback_snapshot.epoch:
+                rollback_after_seq = self.model.resolve_interruption_rollback_seq(playback_snapshot)
+                if rollback_after_seq is not None:
+                    control_payload["rollback_after_seq"] = rollback_after_seq
+                    self.model.apply_interruption_rollback_ledger(rollback_after_seq)
+            return True
+
         # Already accepted units finish before this control, and subsequent
         # client input follows it. Cancelling their submit tasks would
         # compensate by aborting the resident KV.
         epoch = session.epoch
-        task = await self._start_append(payload, final=False)
+        task = await self._start_append(
+            control_payload,
+            final=False,
+            before_append=_resolve_rollback_before_control,
+        )
 
         def settle_control(done: asyncio.Task[bool]) -> None:
             if done.cancelled() or done.exception() is not None or not done.result():

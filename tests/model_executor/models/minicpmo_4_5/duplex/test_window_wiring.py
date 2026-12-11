@@ -1597,7 +1597,7 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
             "length": 16,
             "input_length": 11,
             "raw_generated_count": 3,
-            "sampled_token_count": 4,
+            "sampled_token_count": 3,
             "generated_token_ids": u1_gen_ids,
             "silence_continuation": False,
             "turn_closed": False,
@@ -1608,7 +1608,7 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
             "length": 17,
             "input_length": 11,
             "raw_generated_count": 4,
-            "sampled_token_count": 5,
+            "sampled_token_count": 4,
             "generated_token_ids": u2_gen_ids,
             "silence_continuation": True,
             "turn_closed": False,
@@ -1664,6 +1664,7 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
     @dataclass
     class _ReqStateStub:
         mrope_positions: torch.Tensor
+        _last_applied_stage0_rollback_id: str | None = None
 
     @dataclass
     class _InputBatchStub:
@@ -1785,12 +1786,14 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
                 token_ids=[*u1_in_ids, *u1_gen_ids, *u1_close_ids],
                 seq=1,
                 input_len=11,
+                history_before=[],
             ),
             _MiniCPMO45WindowUnit(
                 embeds=[u2_in_embeds, *[helper._embed_token(t) for t in [*u2_gen_ids, *u2_close_ids]]],
                 token_ids=[*u2_in_ids, *u2_gen_ids, *u2_close_ids],
                 seq=2,
                 input_len=11,
+                history_before=list(u1_gen_ids),
             ),
         ],
         pending_window_unit=_MiniCPMO45WindowUnit(
@@ -1798,8 +1801,9 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
             token_ids=list(u3_in_ids),
             seq=3,
             input_len=11,
+            history_before=[*u1_gen_ids, *u2_gen_ids],
         ),
-        generated_tokens=[*u1_gen_ids, chunk_eos_id, *u2_gen_ids, chunk_eos_id, *u3_gen_ids, chunk_eos_id],
+        generated_tokens=[*u1_gen_ids, *u2_gen_ids, *u3_gen_ids],
     )
 
     duplex_info = update.model_intermediate_buffer["duplex"]
@@ -1838,6 +1842,11 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
         )
         MiniCPMO45DuplexWorkerHelper.maybe_apply_reanchor(runner)
         assert req_state.mrope_positions.shape == (3, 34)
+        assert not hasattr(runner, "_applied_stage0_rollback_ids")
+        assert req_state._last_applied_stage0_rollback_id == tail_rb["rollback_id"]
+        req_state.mrope_positions = torch.arange(50 * 3).view(3, 50)
+        MiniCPMO45DuplexWorkerHelper.maybe_apply_reanchor(runner)
+        assert req_state.mrope_positions.shape == (3, 50)
     else:
         assert replacement_len == 51
         assert len(update.prompt_token_ids) == 51
@@ -1849,7 +1858,7 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
     assert worker_state.window_units[1].token_ids[-2:] == [listen_id, unit_end_id]
     replayed_u3_tensor = torch.cat(worker_state.window_units[1].embeds, dim=0)
     assert torch.equal(replayed_u3_tensor[:11], u3_in_embeds)
-    assert worker_state.generated_tokens == [*u1_gen_ids, chunk_eos_id]
+    assert worker_state.generated_tokens == list(u1_gen_ids)
     assert worker_state.current_turn_ended is True
     assert worker_state.pending_speech_context is True
 
@@ -1857,3 +1866,285 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
         {session.request_id: session}, _SchedulerOutputStub({session.request_id: len(update.prompt_token_ids)})
     )
     assert session._minicpmo45_settled is None
+
+
+def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserves_speech_latch():
+    """Tail rollback restores history_before across repetition cap, evicts head over watermark, and keeps speech latch."""
+    prefix_tokens = 16
+    unit_id, unit_end_id = 151683, 151684
+    listen_id, turn_eos_id, chunk_eos_id, chunk_tts_eos_id = 151705, 151717, 151718, 151721
+
+    u1_in_embeds = torch.full((11, 8), 1.0)
+    u1_in_ids = [unit_id, *([11] * 10)]
+    u1_gen_ids = [201, 202, 203]
+    u1_close_ids = [chunk_eos_id, unit_end_id]
+
+    u2_in_embeds = torch.full((11, 8), 2.0)
+    u2_in_ids = [unit_id, *([12] * 10)]
+    u2_gen_ids = [301, 302, 303]
+    u2_close_ids = [chunk_eos_id, unit_end_id]
+
+    u3_in_embeds = torch.full((11, 8), 3.0)
+    u3_in_ids = [unit_id, *([13] * 10)]
+    u3_gen_ids = [401, 402]
+
+    exact_history_before_u2 = list(range(1000, 1512))
+    capped_current_history = [*exact_history_before_u2[5:], *u2_gen_ids, *u3_gen_ids]
+    assert len(exact_history_before_u2) == len(capped_current_history) == 512
+
+    closed_units = [
+        {
+            "seq": 1,
+            "length": 16,
+            "input_length": 11,
+            "raw_generated_count": 3,
+            "sampled_token_count": 3,
+            "generated_token_ids": u1_gen_ids,
+            "silence_continuation": False,
+            "turn_closed": False,
+            "is_interruption": False,
+        },
+        {
+            "seq": 2,
+            "length": 16,
+            "input_length": 11,
+            "raw_generated_count": 3,
+            "sampled_token_count": 3,
+            "generated_token_ids": u2_gen_ids,
+            "silence_continuation": False,
+            "turn_closed": False,
+            "is_interruption": False,
+        },
+    ]
+
+    @dataclass
+    class _CacheCfgStub:
+        block_size: int = 16
+
+    @dataclass
+    class _ModelCfgStub:
+        max_model_len: int = 40960
+
+    @dataclass
+    class _CoordinatorStub:
+        single_type_managers: list[object]
+
+    @dataclass
+    class _KVCacheMgrStub:
+        coordinator: _CoordinatorStub
+
+    @dataclass
+    class _SchedulerStub:
+        cache_config: _CacheCfgStub
+        model_config: _ModelCfgStub
+        kv_cache_manager: _KVCacheMgrStub
+
+    @dataclass
+    class _SessionStub:
+        request_id: str
+        prompt_token_ids: list[int]
+        _all_token_ids: list[int]
+        _output_token_ids: list[int]
+        num_prompt_tokens: int
+        num_computed_tokens: int
+        num_in_flight_tokens: int
+        num_tokens: int
+        block_hashes: list[int]
+        _minicpmo45_window_open_start: int
+        _minicpmo45_window_units: list[dict[str, object]]
+        model_intermediate_buffer: dict[str, object]
+        _minicpmo45_settled: dict[str, object] | None = None
+
+    @dataclass
+    class _UpdateStub:
+        prompt_token_ids: list[int]
+        model_intermediate_buffer: dict[str, object]
+
+    duplex_mgr = MiniCPMO45DuplexWindowManager.__new__(MiniCPMO45DuplexWindowManager)
+    duplex_mgr.enable_caching = False
+    duplex_mgr.block_size = 16
+    duplex_mgr._null_block = -1
+    duplex_mgr.req_to_blocks = {"duplex-s.dGVzdA.e.0.r.stage0": [0, 1, 2, 3, 4]}
+    duplex_mgr.num_cached_block = {"duplex-s.dGVzdA.e.0.r.stage0": 4}
+
+    scheduler = _SchedulerStub(
+        cache_config=_CacheCfgStub(block_size=16),
+        model_config=_ModelCfgStub(max_model_len=40960),
+        kv_cache_manager=_KVCacheMgrStub(coordinator=_CoordinatorStub(single_type_managers=[duplex_mgr])),
+    )
+
+    session = _SessionStub(
+        request_id="duplex-s.dGVzdA.e.0.r.stage0",
+        prompt_token_ids=[0] * 59,
+        _all_token_ids=[*([0] * 59), *u3_gen_ids, chunk_eos_id],
+        _output_token_ids=[*u3_gen_ids, chunk_eos_id],
+        num_prompt_tokens=59,
+        num_computed_tokens=61,
+        num_in_flight_tokens=0,
+        num_tokens=62,
+        block_hashes=[1, 2, 3, 4],
+        _minicpmo45_window_open_start=48,
+        _minicpmo45_window_units=[dict(u) for u in closed_units],
+        model_intermediate_buffer={
+            "duplex": {
+                "data_plane": True,
+                "seq": 3,
+                "silence_continuation": False,
+                "payload": {"type": "audio", "audio": "AAAA", "is_speech": True},
+            }
+        },
+        _minicpmo45_settled={"seq": 3},
+    )
+
+    runtime_cfg = {
+        "duplex_first_append_context_tokens": prefix_tokens,
+        "duplex_window_prefix_tokens": prefix_tokens,
+        "duplex_scheduler_token_id": 0,
+        "duplex_window_special_token_ids": [
+            unit_id,
+            unit_end_id,
+            listen_id,
+            turn_eos_id,
+            chunk_eos_id,
+            chunk_tts_eos_id,
+        ],
+        "duplex_boundary_token_ids": {
+            "unit_token_id": unit_id,
+            "unit_end_token_id": unit_end_id,
+            "listen_token_id": listen_id,
+            "turn_eos_token_id": turn_eos_id,
+            "chunk_eos_token_id": chunk_eos_id,
+            "chunk_tts_eos_token_id": chunk_tts_eos_id,
+        },
+        "duplex_window_config": {
+            "sliding_window_mode": "basic",
+            "basic_window_high_tokens": 40,
+            "basic_window_low_tokens": 30,
+        },
+    }
+    update = _UpdateStub(
+        prompt_token_ids=[0] * 4,
+        model_intermediate_buffer={
+            "duplex": {
+                "data_plane": True,
+                "seq": 4,
+                "payload": {
+                    "type": "text",
+                    "force_listen": True,
+                    "duplex_interruption": True,
+                    "rollback_after_seq": 1,
+                },
+                "runtime_config": runtime_cfg,
+            }
+        },
+    )
+
+    tight_scheduler = _SchedulerStub(
+        cache_config=_CacheCfgStub(block_size=16),
+        model_config=_ModelCfgStub(max_model_len=40),
+        kv_cache_manager=scheduler.kv_cache_manager,
+    )
+    policy = MiniCPMO45SchedulerWindowPolicy()
+    overflow_len = policy.prepare_append(
+        tight_scheduler,
+        session,
+        update,
+        segment_output_ids=u3_gen_ids,
+        completed_terminator=chunk_eos_id,
+    )
+    assert overflow_len == 43
+    assert duplex_mgr.req_to_blocks[session.request_id] == [0, 1, 2, 3, 4]
+    assert [u["seq"] for u in session._minicpmo45_window_units] == [1, 2]
+
+    replacement_len = policy.prepare_append(
+        scheduler,
+        session,
+        update,
+        segment_output_ids=u3_gen_ids,
+        completed_terminator=chunk_eos_id,
+    )
+    assert replacement_len == 43
+    assert [u["seq"] for u in session._minicpmo45_window_units] == [2, 3]
+    duplex_buf = update.model_intermediate_buffer["duplex"]
+    assert isinstance(duplex_buf, dict)
+    stage0_win = duplex_buf["stage0_window"]
+    assert isinstance(stage0_win, dict)
+    tail_rb = stage0_win["tail_rollback"]
+    assert isinstance(tail_rb, dict)
+    assert tail_rb["in_place"] is False
+    assert tail_rb["drop_units"] == 1
+    assert tail_rb["replayed_has_speech_context"] is True
+
+    helper = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+    helper.unit_token_id = unit_id
+    helper.unit_end_token_id = unit_end_id
+    helper.listen_token_id = listen_id
+    helper.turn_eos_token_id = turn_eos_id
+    helper.chunk_eos_token_id = chunk_eos_id
+    helper.chunk_tts_eos_token_id = chunk_tts_eos_id
+    helper._embed_token = lambda tok: torch.full((1, 8), float(tok % 97))
+    helper._special_token_ids = lambda: {
+        "unit_token_id": unit_id,
+        "unit_end_token_id": unit_end_id,
+        "listen_token_id": listen_id,
+        "turn_eos_token_id": turn_eos_id,
+        "chunk_eos_token_id": chunk_eos_id,
+    }
+
+    worker_state = _MiniCPMO45Stage0SessionState(
+        session_id="sess-rb-wm",
+        window_enabled=True,
+        audio_chunk_idx=3,
+        context_embeds=[torch.full((prefix_tokens, 8), 0.5)],
+        context_token_ids=[1] * prefix_tokens,
+        window_units=[
+            _MiniCPMO45WindowUnit(
+                embeds=[u1_in_embeds, *[helper._embed_token(t) for t in [*u1_gen_ids, *u1_close_ids]]],
+                token_ids=[*u1_in_ids, *u1_gen_ids, *u1_close_ids],
+                seq=1,
+                input_len=11,
+                history_before=exact_history_before_u2[:-3],
+            ),
+            _MiniCPMO45WindowUnit(
+                embeds=[u2_in_embeds, *[helper._embed_token(t) for t in [*u2_gen_ids, *u2_close_ids]]],
+                token_ids=[*u2_in_ids, *u2_gen_ids, *u2_close_ids],
+                seq=2,
+                input_len=11,
+                history_before=list(exact_history_before_u2),
+            ),
+        ],
+        pending_window_unit=_MiniCPMO45WindowUnit(
+            embeds=[u3_in_embeds],
+            token_ids=list(u3_in_ids),
+            seq=3,
+            input_len=11,
+            history_before=[*exact_history_before_u2[3:], *u2_gen_ids],
+        ),
+        generated_tokens=list(capped_current_history),
+    )
+
+    result = helper._build_tail_rollback_prefill(
+        worker_state,
+        tail_rb,
+        seq=4,
+        append_identity=(0, 4),
+        force_listen=True,
+        start_time=0.0,
+    )
+    inputs_embeds = result["inputs_embeds"]
+    assert isinstance(inputs_embeds, torch.Tensor)
+    assert inputs_embeds.shape[0] == replacement_len == 43
+    assert [u.seq for u in worker_state.window_units] == [2, 3]
+    assert worker_state.generated_tokens == exact_history_before_u2
+    assert worker_state.pending_speech_context is True
+
+    session.model_intermediate_buffer = update.model_intermediate_buffer
+    session.prompt_token_ids = [0] * replacement_len
+    session._all_token_ids = [*([0] * replacement_len), listen_id]
+    session.num_prompt_tokens = replacement_len
+    session.num_computed_tokens = replacement_len
+    session.num_tokens = replacement_len + 1
+    session._minicpmo45_settled = None
+    policy.observe_progress(session)
+    assert session._minicpmo45_settled is not None
+    assert session._minicpmo45_settled["turn"].pending_speech_context is True
