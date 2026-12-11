@@ -113,8 +113,15 @@ the reference and vLLM-Omni action tensors of every parity case with their
 inputs and fixed noise, `parity.json`, the OpenPI session results of both
 precisions, the 30 raw round-trip samples per camera count, the `rocm-smi`
 memory samples, the server logs and `SHA256SUMS`. Run the commands below from
-the repository root at the commit above, with `lerobot/pi05_base` in the
-Hugging Face cache.
+the repository root at the commit above. The measured checkpoint revision is the
+`main` of `lerobot/pi05_base` as of 2026-12-11. `vllm serve lerobot/pi05_base`
+loads the current `main`, so check that it still resolves to this revision
+before comparing serving numbers. The parity runner loads the pinned snapshot
+directly:
+
+```bash
+export PI05_PARITY_MODEL_PATH=$(hf download lerobot/pi05_base --revision 22c30e5b34f9e7ab738b1b34fc2fc5ecfe2d28f0)
+```
 
 Parity. The LeRobot side runs in a virtual environment on top of the image's
 packages, so PyTorch stays the image's ROCm build (LeRobot 0.6.1 pins an older
@@ -127,7 +134,6 @@ lerobot-venv/bin/pip install --no-deps lerobot==0.6.1
 lerobot-venv/bin/pip install -c constraints.txt "transformers==5.5.4" "draccus>=0.11.6,<0.12" \
   "einops>=0.8,<0.9" "gymnasium>=1.1.1,<2" "scipy>=1.14,<2" "termcolor>=2.4,<4" "kernels>=0.12,<0.13"
 
-export PI05_PARITY_MODEL_PATH=<snapshot directory of lerobot/pi05_base>
 # The image's OpenBLAS supports at most 96 threads; the CPU reference corrupts its heap beyond that.
 export OPENBLAS_NUM_THREADS=32 OMP_NUM_THREADS=32
 TEST=tests/diffusion/models/pi05/test_pi05_parity.py
@@ -138,11 +144,14 @@ PYTHONPATH=. python parity_split.py omni $TEST parity_out      # vLLM-Omni, comp
 `parity_split.py` reuses the model constructors, dummy batch, fixed noise and
 tolerances of `test_pi05_parity.py`.
 
-Round trip and memory, per precision, with the server of [Serve](#serve)
-running on port 8000:
+Round trip and memory, per precision. Memory sampling starts before the server
+so it also records the weight-loading peak; the serving peak is the maximum after
+the server reports healthy:
 
 ```bash
 while true; do rocm-smi -d <gpu> --showmeminfo vram --json | tail -n 1 >> vram_float32.jsonl; sleep 0.5; done &
+# Start the server of the Serve section on port 8000, then wait for it.
+until curl -sf http://127.0.0.1:8000/health > /dev/null; do sleep 5; done
 PYTHONPATH=. python bench_client.py 8000 bench_float32.json float32
 ```
 
