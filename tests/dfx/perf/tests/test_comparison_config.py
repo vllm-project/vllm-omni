@@ -23,7 +23,7 @@ ADAPTER = Path("tests/dfx/perf/adapters/qwen3_omni_seed_tts_replica2.json")
     [
         ("minicpmo_duplex_eval_c8_h100", True, "1"),
         ("qwen3_omni_duplex_eval_c8_h100", True, "2"),
-        ("minicpmo_duplex_eval_c8_npu", True, None),
+        ("minicpmo_duplex_eval_c8_npu", False, None),
         ("minicpmo_duplex_eval_c1_h100", False, None),
     ],
 )

@@ -54,6 +54,13 @@
       }
     }
   },
+  "benchmark_overrides": {
+    "duplex_eval_evaluate": {
+      "expected": true,
+      "value": false,
+      "reason": "The A3 comparison client uses CPU-only vLLM and cannot start an Ascend judge. Run the C8 workload for performance metrics only."
+    }
+  },
   "benchmark_additions": {
     "duplex_eval_protocol": {
       "value": "sglang-session",
@@ -65,7 +72,7 @@
     "configuration": "sglang-npu-session-c8",
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "This adapter selects the unnamed source duplexEval bench at concurrency 8 (120 prompts). Source judging stays enabled."
+      "This adapter selects the unnamed source DuplexEval benchmark at concurrency 8 (120 prompts). Judge scoring is disabled for this A3 comparison."
     ],
     "inference_devices": 1
   }
