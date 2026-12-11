@@ -158,10 +158,13 @@ def test_npu_graph_replay_if_supported():
     for tid in graph_out:
         assert torch.allclose(graph_out[tid], eager_out[tid], rtol=1e-5, atol=1e-5)
     assert runner.last_run["mode"] == "graph"
+    assert runner.last_run["graph_batches"] == runner.last_run["units"]
+    assert runner.last_run["eager_batches"] == 0
     runner.invalidate("wake")
     for tid, value in runner.run(tasks):
         torch.testing.assert_close(value, eager_out[tid])
     assert runner.last_run["fallback_reason"] == "unprepared"
+    assert runner.last_run["graph_batches"] == 0
 
 
 @hardware_test(res={"npu": "A2"}, num_cards=1)

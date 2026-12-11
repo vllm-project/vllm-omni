@@ -119,6 +119,11 @@ class AdmissionReport:
     replicas: Mapping[Hashable, int] = field(default_factory=dict)
     limited_by: str = ""
     fallback_reason: str | None = None
+    measured_peak_bytes: int = 0
+
+    @property
+    def budget_charge_bytes(self) -> int:
+        return max(self.measured_peak_bytes, self.predicted_peak_bytes)
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -128,6 +133,7 @@ class AdmissionReport:
             "limit_bytes": self.limit_bytes,
             "peak_headroom_bytes": self.peak_headroom_bytes,
             "predicted_peak_bytes": self.predicted_peak_bytes,
+            "measured_peak_bytes": self.measured_peak_bytes,
             "predicted_by_n": dict(self.predicted_by_n),
             "replicas": {str(k): v for k, v in self.replicas.items()},
             "limited_by": self.limited_by,

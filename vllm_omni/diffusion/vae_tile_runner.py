@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections import Counter, OrderedDict, deque
 from collections.abc import Callable, Hashable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import Lock
 from typing import Any, Protocol
 
@@ -410,6 +410,7 @@ class VaeTileRunner:
                         raise VaeTileAdmissionError(
                             f"Measured graph peak with headroom {observed_peak} exceeds budget {budget.limit_bytes}"
                         )
+                    report = replace(report, measured_peak_bytes=observed_peak)
                     self.last_prepare_capture = capture_report
             except BaseException:
                 self._release("prepare_failed")
@@ -459,7 +460,7 @@ class VaeTileRunner:
         free_slots = list(range(active_slots))
         per_signature: Counter[Hashable] = Counter()
         outputs: dict[int, torch.Tensor] = {}
-        stats = {"full": 0, "tail": 0, "max_in_flight": 0}
+        stats = {"full": 0, "tail": 0, "max_in_flight": 0, "graph": 0}
 
         def retire_oldest() -> None:
             slot, handle, packed, signature = in_flight.popleft()
@@ -487,6 +488,8 @@ class VaeTileRunner:
                 with torch.inference_mode():
                     handle = self.backend.submit(slot, self._decode_tensor, packed.tensor)
                 in_flight.append((slot, handle, packed, unit.signature))
+                if getattr(handle, "replica", None) is not None:
+                    stats["graph"] += 1
                 per_signature[unit.signature] += 1
                 stats["max_in_flight"] = max(stats["max_in_flight"], len(in_flight))
                 if len(unit.tasks) == k:
@@ -507,7 +510,8 @@ class VaeTileRunner:
             "batch_size": k,
             "full_batches": stats["full"],
             "tail_batches": stats["tail"],
-            "eager_batches": len(units),
+            "eager_batches": len(units) - stats["graph"],
+            "graph_batches": stats["graph"],
             "units": len(units),
             "selected_n": self.selected_n,
             "active_slots": active_slots,
@@ -515,7 +519,7 @@ class VaeTileRunner:
             "prepared": self._prepared is not None and self._prepared.generation == self.generation,
             "generation": self.generation,
             "fallback_reason": fallback_reason,
-            "mode": "graph" if self.contract.capture_safe and self._prepared is not None else "eager",
+            "mode": ("mixed" if stats["graph"] < len(units) else "graph") if stats["graph"] else "eager",
             "capture_peak_bytes": getattr(self.backend, "last_capture_peak_bytes", None),
         }
         return [(task.tile_id, outputs[task.tile_id]) for task in tasks]
