@@ -171,6 +171,12 @@ def test_load_codec_without_encoder_preserves_decode_and_guards_encode(tmp_path,
 
     with pytest.raises(RuntimeError, match="encoder is not loaded"):
         dec.batch_encode([torch.zeros(1, 16)]) if codec_version == 1 else dec._encode_frame(torch.zeros(1, 2, 16))
+    if codec_version == 2:
+        with pytest.raises(RuntimeError, match="encoder is not loaded"):
+            dec.encode(
+                torch.zeros(1, 2, dec.downsample_rate * 2),
+                chunk_duration=dec.downsample_rate / dec.sampling_rate,
+            )
 
     codes = torch.tensor([[1, 3, 5, 7, 2, 4], [6, 4, 2, 0, 7, 1]], dtype=torch.long)
     torch.testing.assert_close(
