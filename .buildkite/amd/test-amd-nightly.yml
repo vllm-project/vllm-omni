@@ -178,6 +178,25 @@ steps:
             --test-config-file tests/dfx/perf/tests/test_qwen_image_21_vllm_omni.json --assert-baseline
             -m 'full_model and diffusion and rocm and MI325 and cards_1'
 
+      - label: "Diffusion X2I · Perf · MiniMax-H3-Image · 4-GPU"
+        agent_pool: mi300_4
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 180
+        source_file_dependencies: [diffusion_minimax_h3_image_perf, rocm_diffusion_nightly_runner]
+        artifact_paths:
+          - artifacts/rocm-perf-minimax-h3-image-4gpu/**/*
+        commands:
+          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-minimax-h3-image-4gpu/benchmark-results"
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            4 2 165m rocm-perf-minimax-h3-image-4gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json
+            -m 'full_model and diffusion and rocm and MI325 and cards_4'
+
       - label: "Diffusion X2V · Perf · Wan2.2 I2V · 1-GPU"
         agent_pool: mi300_1
         depends_on: amd-build
@@ -271,6 +290,24 @@ steps:
             --deselect tests/diffusion/quantization/test_quantization_fp8.py::test_single_stage_ltx2_fp8_uses_less_memory
             --deselect "tests/diffusion/quantization/test_quantization_quality.py::test_quantization_quality[fp8_ltx2]"
             -m '(core_model or full_model or slow) and diffusion and rocm and MI325 and cards_1 and not nvidia_only'
+
+      - label: "Diffusion · MiniMax-H3 FP8 Quality · 2-GPU"
+        agent_pool: mi300_2
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 120
+        source_file_dependencies: [diffusion_minimax_h3_function, diffusion_quantization]
+        env:
+          DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
+        artifact_paths:
+          - artifacts/rocm-minimax-h3-fp8-quality/**/*
+        commands:
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            2 1 105m rocm-minimax-h3-fp8-quality
+            "tests/diffusion/models/minimax_h3/test_minimax_h3_quantization_quality.py::test_minimax_h3_quantization_quality[fp8_minimax_h3_fl2va]"
+            -m 'full_model and diffusion and rocm and MI325 and cards_2'
 
       # vllm-gguf-plugin replaces DiffusersPipelineLoader.load_weights with a
       # narrower signature, breaking online-quant CPU streaming; CUDA likewise
@@ -502,6 +539,10 @@ steps:
         grade: NonBlocking
         timeout_in_minutes: 180
         source_file_dependencies: [omni_qwen3_omni_perf, ci_rocm]
+        retry:
+          automatic:
+            - exit_status: 42
+              limit: 2
         env:
           VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
           MIOPEN_FIND_MODE: "FAST"
@@ -1471,6 +1512,45 @@ steps:
             fi
             exit "$$status"
 
+  - group: ":full_moon: MiniMax-H3-Image Accuracy MI300 Nightly"
+    steps:
+      - label: "MiniMax-H3-Image · Diffusers Accuracy Calibration"
+        agent_pool: mi300_1
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 90
+        source_file_dependencies: diffusion_minimax_h3_image_diffusers_accuracy
+        env:
+          H3_IMAGE_CALIBRATE: "1"
+        artifact_paths:
+          - artifacts/rocm-minimax-h3-image-calibration/**/*
+        commands:
+          - |
+            set -euo pipefail
+            root="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-minimax-h3-image-calibration"
+            mkdir -p "$$root"
+            H3_IMAGE_ARTIFACT_DIR=$$(mktemp -d "$$root/attempt.XXXXXXXX")
+            export H3_IMAGE_ARTIFACT_DIR
+            source tests/e2e/accuracy/minimax_h3_image/setup_reference.sh
+            pytest -sv -rs tests/e2e/accuracy/minimax_h3_image/test_diffusers_similarity.py::test_diffusers_similarity \
+              -m 'full_model and diffusion and rocm and MI325 and cards_1' --run-level full_model \
+              --junitxml="$$H3_IMAGE_ARTIFACT_DIR/pytest.xml"
+            python - "$$H3_IMAGE_ARTIFACT_DIR" <<'PY'
+            import json
+            import sys
+            from pathlib import Path
+
+            results = list(Path(sys.argv[1]).glob("*/metrics.json"))
+            if len(results) != 1:
+                sys.exit(f"Expected one completed calibration from this attempt, found {len(results)}")
+            metrics_path = results[0]
+            metrics = json.loads(metrics_path.read_text())
+            assert set(metrics) == {"t2i", "edit"}, f"Missing calibration cases in {metrics_path}"
+            for case, scores in metrics.items():
+                assert -1 <= scores["ssim"] <= 1, f"Invalid {case} SSIM: {scores}"
+                assert float(scores["psnr_db"]) >= 0, f"Invalid {case} PSNR: {scores}"
+            PY
+
   - group: ":full_moon: MiniMax-H3 Accuracy MI300 Nightly"
     steps:
       - label: "MiniMax-H3 Timeline Guide Accuracy"
@@ -1654,6 +1734,10 @@ steps:
         grade: NonBlocking
         timeout_in_minutes: 180
         source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner]
+        retry: &tts_perf_retry
+          automatic:
+            - exit_status: 42
+              limit: 2
         env:
           # Use cached/immediate solvers instead of searching during decoding.
           MIOPEN_FIND_MODE: "FAST"
@@ -1679,6 +1763,7 @@ steps:
         grade: NonBlocking
         timeout_in_minutes: 180
         source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner]
+        retry: *tts_perf_retry
         env:
           # Use cached/immediate solvers instead of searching during decoding.
           MIOPEN_FIND_MODE: "FAST"
