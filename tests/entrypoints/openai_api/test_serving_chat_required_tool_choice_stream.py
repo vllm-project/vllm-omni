@@ -19,6 +19,9 @@ import jinja2
 import pytest
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.models.protocol import BaseModelPath
+from vllm.entrypoints.openai.models.serving import OpenAIServingModels
+from vllm.entrypoints.serve.engine.protocol import ErrorResponse
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.sampling_params import SamplingParams
 from vllm.tool_parsers import ToolParser
@@ -594,12 +597,19 @@ async def test_required_tool_choice_propagates_structured_outputs_to_comprehensi
     engine_client.errored = False
     engine_client.output_modalities = ["text", "audio"]
     engine_client.resolve_entry_stage_id.return_value = 0
+    engine_client.get_diffusion_od_config.return_value = None
+    engine_client.model_config.max_model_len = 4096
+    engine_client.model_config.multimodal_config = None
     engine_client.stage_configs = [comprehension_stage, talker_stage]
     engine_client.default_sampling_params_list = [
         SamplingParams(temperature=0.4, max_tokens=512),
         SamplingParams(temperature=0.9, max_tokens=1024),
     ]
-    serving = build_serving_chat(engine_client=engine_client)
+    models = OpenAIServingModels(
+        engine_client=engine_client,
+        base_model_paths=[BaseModelPath(name="test-model", model_path="test-model")],
+    )
+    serving = build_serving_chat(engine_client=engine_client, models=models)
     serving.parser_cls = SimpleNamespace(tool_parser_cls=_JsonRequiredToolParser, reasoning_parser_cls=None)
     serving._check_model = AsyncMock(return_value=None)
     serving._maybe_get_adapters = MagicMock(return_value=None)
@@ -613,7 +623,9 @@ async def test_required_tool_choice_propagates_structured_outputs_to_comprehensi
     # End-to-end entrypoint check: _create_chat_completion -> _preprocess_chat
     # (tool_parser.adjust_request) -> engine_client.generate(sampling_params_list=...).
     request = _request()
-    await serving._create_chat_completion(request)
+    response = await serving._create_chat_completion(request)
+
+    assert not isinstance(response, ErrorResponse)
 
     assert request.structured_outputs is not None
     assert request.structured_outputs.json is not None
