@@ -26,6 +26,7 @@ import torch
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import GridSpec, TileTask
+from vllm_omni.diffusion.distributed.autoencoders.spatial_tiling import merge_spatial_cores
 
 logger = init_logger(__name__)
 
@@ -87,7 +88,7 @@ def rank_split(vae: Any, x: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
     frame_range = 1 + (num_frames - 1) // temporal_compression
 
     tasks: list[TileTask] = []
-    crops: dict[tuple[int, int], tuple[int, int, int, int]] = {}
+    crops: dict[tuple[int, int], tuple[slice, slice]] = {}
     for i, (h0, h1) in enumerate(even_bounds(latent_height, rows)):
         for j, (w0, w1) in enumerate(even_bounds(latent_width, cols)):
             # Latent-aligned sample window: owned range plus margin, clipped to the frame.
@@ -99,7 +100,7 @@ def rank_split(vae: Any, x: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
             for k in range(frame_range):
                 t = slice(0, 1) if k == 0 else slice(1 + temporal_compression * (k - 1), 1 + temporal_compression * k)
                 time_list.append(x[:, :, t, hs:he, ws:we])
-            crops[(i, j)] = (h0 - eh0, h1 - h0, w0 - ew0, w1 - w0)
+            crops[i, j] = (slice(h0 - eh0, h1 - eh0), slice(w0 - ew0, w1 - ew0))
             tasks.append(TileTask(len(tasks), (i, j), time_list, workload=(he - hs) * (we - ws)))
 
     logger.info_once(
@@ -122,13 +123,4 @@ def rank_split(vae: Any, x: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
 
 def rank_merge(coord_tensor_map: dict[tuple[int, ...], torch.Tensor], grid_spec: GridSpec) -> torch.Tensor:
     """Crop each piece's margin and concatenate; no blending."""
-    rows, cols = grid_spec.grid_shape
-    crops = grid_spec.tile_spec["crops"]
-    result_rows = []
-    for i in range(rows):
-        row = []
-        for j in range(cols):
-            top, h, left, w = crops[(i, j)]
-            row.append(coord_tensor_map[(i, j)][:, :, :, top : top + h, left : left + w])
-        result_rows.append(torch.cat(row, dim=-1))
-    return torch.cat(result_rows, dim=3)
+    return merge_spatial_cores(coord_tensor_map, grid_spec.grid_shape, grid_spec.tile_spec["crops"])

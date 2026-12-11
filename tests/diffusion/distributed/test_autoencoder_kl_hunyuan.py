@@ -50,56 +50,31 @@ def test_cuda_vae_benchmark_is_scoped(monkeypatch, benchmark, fail):
     assert (torch.backends.cudnn.benchmark, torch.backends.cudnn.deterministic) == before
 
 
-class _DummyDistributedAutoencoderKLHunyuan(DistributedAutoencoderKLHunyuan):
+class _TileCodec:
+    @property
+    def dtype(self) -> torch.dtype:
+        return torch.float32
+
+    def encoder(self, x: torch.Tensor) -> torch.Tensor:
+        return x[..., ::2, ::2] + 20
+
+    def decoder(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.interpolate(x, scale_factor=(1, 2, 2), mode="nearest") + 10
+
+
+class _DummyDistributedAutoencoderKLHunyuan(_TileCodec, DistributedAutoencoderKLHunyuan):
     def __init__(self):
         torch.nn.Module.__init__(self)
-        self.tile_latent_min_size = 8
+        self.tile_latent_min_size = 4
         self.tile_sample_min_size = 8
-        self.tile_overlap_factor = 0.25
         self.use_spatial_tiling = False
 
-    @property
-    def dtype(self) -> torch.dtype:
-        return torch.float32
 
-    def decoder(self, x: torch.Tensor) -> torch.Tensor:
-        return x + 10
-
-    def encoder(self, x: torch.Tensor) -> torch.Tensor:
-        return x + 20
-
-    def blend_v(self, _a: torch.Tensor, b: torch.Tensor, _blend_extent: int) -> torch.Tensor:
-        return b
-
-    def blend_h(self, _a: torch.Tensor, b: torch.Tensor, _blend_extent: int) -> torch.Tensor:
-        return b
-
-
-class _DummyDistributedAutoencoderKLHunyuanVideo15(DistributedAutoencoderKLHunyuanVideo15):
+class _DummyDistributedAutoencoderKLHunyuanVideo15(_TileCodec, DistributedAutoencoderKLHunyuanVideo15):
     def __init__(self):
         torch.nn.Module.__init__(self)
-        self.tile_sample_min_height = 8
-        self.tile_sample_min_width = 12
-        self.tile_latent_min_height = 8
-        self.tile_latent_min_width = 12
-        self.tile_overlap_factor = 0.25
-        self.use_tiling = False
-
-    @property
-    def dtype(self) -> torch.dtype:
-        return torch.float32
-
-    def decoder(self, x: torch.Tensor) -> torch.Tensor:
-        return x + 10
-
-    def encoder(self, x: torch.Tensor) -> torch.Tensor:
-        return x + 20
-
-    def blend_v(self, _a: torch.Tensor, b: torch.Tensor, _blend_extent: int) -> torch.Tensor:
-        return b
-
-    def blend_h(self, _a: torch.Tensor, b: torch.Tensor, _blend_extent: int) -> torch.Tensor:
-        return b
+        self.tile_latent_min_height, self.tile_latent_min_width = 4, 8
+        self.tile_sample_min_height, self.tile_sample_min_width = 8, 16
 
 
 def test_hunyuan_vae_use_tiling_aliases_spatial_tiling():
@@ -113,73 +88,62 @@ def test_hunyuan_vae_use_tiling_aliases_spatial_tiling():
     assert vae.use_spatial_tiling
 
 
-def test_hunyuan_vae_decode_tiles_round_trip():
-    # Validate decode tile split/exec/merge returns expected reconstructed tensor.
-    vae = _DummyDistributedAutoencoderKLHunyuan()
-    z = torch.arange(144, dtype=torch.float32).reshape(1, 1, 1, 12, 12)
+@pytest.mark.parametrize(
+    ("vae_type", "latent_width"),
+    [(_DummyDistributedAutoencoderKLHunyuan, 6), (_DummyDistributedAutoencoderKLHunyuanVideo15, 12)],
+)
+@pytest.mark.parametrize("encode", [False, True], ids=["decode", "encode"])
+@pytest.mark.parametrize("overlap", [0.0, 0.25])
+def test_hunyuan_tiles_match_full_frame(vae_type, latent_width, encode, overlap):
+    vae = vae_type()
+    vae.tile_overlap_factor = overlap
+    height, width = (12, 2 * latent_width) if encode else (6, latent_width)
+    x = torch.arange(3 * height * width, dtype=vae.dtype).reshape(1, 1, 3, height, width)
+    if encode:
+        tasks, spec = vae.encode_tile_split(x)
+        tiles = {task.grid_coord: vae.encode_tile_exec(task) for task in tasks}
+        merge = getattr(vae, "encode_tile_merge", vae.tile_merge)
+        expected = vae.encoder(x)
+    else:
+        tasks, spec = vae.tile_split(x)
+        tiles = {task.grid_coord: vae.tile_exec(task) for task in tasks}
+        merge = vae.tile_merge
+        expected = vae.decoder(x)
 
-    tile_tasks, grid_spec = vae.tile_split(z)
-    decoded_tiles = {task.grid_coord: vae.tile_exec(task) for task in tile_tasks}
-    output = vae.tile_merge(decoded_tiles, grid_spec)
+    if vae_type is _DummyDistributedAutoencoderKLHunyuan:
+        out_min = vae.tile_latent_min_size if encode else vae.tile_sample_min_size
+        blend = int(out_min * overlap)
+        expected_tile_spec = {"blend_extent": blend, "row_limit": out_min - blend}
+    else:
+        out_h, out_w = (
+            (vae.tile_latent_min_height, vae.tile_latent_min_width)
+            if encode
+            else (vae.tile_sample_min_height, vae.tile_sample_min_width)
+        )
+        blend_h, blend_w = int(out_h * overlap), int(out_w * overlap)
+        expected_tile_spec = {
+            "blend_height": blend_h,
+            "blend_width": blend_w,
+            "row_limit_height": out_h - blend_h,
+            "row_limit_width": out_w - blend_w,
+        }
 
-    assert grid_spec.split_dims == (3, 4)
-    assert grid_spec.grid_shape == (2, 2)
-    assert grid_spec.tile_spec == {"blend_extent": 2, "row_limit": 6}
-    assert len(tile_tasks) == 4
-    assert torch.equal(output, z + 10)
-
-
-def test_hunyuan_vae_encode_tiles_round_trip():
-    # Validate encode tile split/exec/merge returns expected latent tensor.
-    vae = _DummyDistributedAutoencoderKLHunyuan()
-    x = torch.arange(144, dtype=torch.float32).reshape(1, 1, 1, 12, 12)
-
-    tile_tasks, grid_spec = vae.encode_tile_split(x)
-    encoded_tiles = {task.grid_coord: vae.encode_tile_exec(task) for task in tile_tasks}
-    output = vae.encode_tile_merge(encoded_tiles, grid_spec)
-
-    assert grid_spec.split_dims == (3, 4)
-    assert grid_spec.grid_shape == (2, 2)
-    assert grid_spec.tile_spec == {"blend_extent": 2, "row_limit": 6}
-    assert len(tile_tasks) == 4
-    assert torch.equal(output, x + 20)
+    assert spec.split_dims == (3, 4) and spec.grid_shape == (2, 2)
+    assert spec.tile_spec == expected_tile_spec
+    assert spec.output_dtype == x.dtype and len(tasks) == 4
+    torch.testing.assert_close(merge(tiles, spec), expected, rtol=0, atol=0)
 
 
-def test_hunyuan_video15_vae_decode_tiles_round_trip():
+def test_hunyuan_video15_encode_blends_tile_seams():
     vae = _DummyDistributedAutoencoderKLHunyuanVideo15()
-    z = torch.arange(192, dtype=torch.float32).reshape(1, 1, 1, 12, 16)
+    vae.tile_overlap_factor = 0.25
+    tasks, spec = vae.encode_tile_split(torch.zeros(1, 1, 1, 12, 24))
+    assert spec.grid_shape == (2, 2)
 
-    tile_tasks, grid_spec = vae.tile_split(z)
-    decoded_tiles = {task.grid_coord: vae.tile_exec(task) for task in tile_tasks}
-    output = vae.tile_merge(decoded_tiles, grid_spec)
+    tiles = {task.grid_coord: vae.encode_tile_exec(task) + 4 * task.tile_id for task in tasks}
+    output = vae.tile_merge(tiles, spec)
 
-    assert grid_spec.split_dims == (3, 4)
-    assert grid_spec.grid_shape == (2, 2)
-    assert grid_spec.tile_spec == {
-        "blend_height": 2,
-        "blend_width": 3,
-        "row_limit_height": 6,
-        "row_limit_width": 9,
-    }
-    assert len(tile_tasks) == 4
-    assert torch.equal(output, z + 10)
-
-
-def test_hunyuan_video15_vae_encode_tiles_round_trip():
-    vae = _DummyDistributedAutoencoderKLHunyuanVideo15()
-    x = torch.arange(192, dtype=torch.float32).reshape(1, 1, 1, 12, 16)
-
-    tile_tasks, grid_spec = vae.encode_tile_split(x)
-    encoded_tiles = {task.grid_coord: vae.encode_tile_exec(task) for task in tile_tasks}
-    output = vae.tile_merge(encoded_tiles, grid_spec)
-
-    assert grid_spec.split_dims == (3, 4)
-    assert grid_spec.grid_shape == (2, 2)
-    assert grid_spec.tile_spec == {
-        "blend_height": 2,
-        "blend_width": 3,
-        "row_limit_height": 6,
-        "row_limit_width": 9,
-    }
-    assert len(tile_tasks) == 4
-    assert torch.equal(output, x + 20)
+    top = torch.tensor([20.0] * 7 + [22.0] + [24.0] * 4)
+    crossing = torch.tensor([20.0] * 7 + [21.0] + [24.0] * 4)
+    expected = torch.stack([top] * 3 + [crossing] + [top + 8] * 2)
+    torch.testing.assert_close(output, expected[None, None, None], rtol=0, atol=0)

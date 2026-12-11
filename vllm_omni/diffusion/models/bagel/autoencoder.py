@@ -1,6 +1,7 @@
 # Copyright (c) 2024 Black Forest Labs.
 # Copyright (c) 2025 Bytedance Ltd. and/or its affiliates.
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 #
 # This file has been modified by ByteDance Ltd. and/or its affiliates. on 2025-05-20.
 #
@@ -22,6 +23,7 @@ from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor impor
     GridSpec,
     TileTask,
 )
+from vllm_omni.diffusion.distributed.autoencoders.spatial_tiling import merge_spatial_tiles, split_spatial_tiles
 
 logger = init_logger(__name__)
 
@@ -380,26 +382,10 @@ class DistributedAutoEncoder(AutoEncoder, DistributedVaeMixin):
         blend_height = self.tile_sample_min_height - self.tile_sample_stride_height
         blend_width = self.tile_sample_min_width - self.tile_sample_stride_width
 
-        tiletask_list = []
-        for i in range(0, latent_height, tile_latent_stride_height):
-            for j in range(0, latent_width, tile_latent_stride_width):
-                tile = z[
-                    :,
-                    :,
-                    i : i + tile_latent_min_height,
-                    j : j + tile_latent_min_width,
-                ]
-                tiletask_list.append(
-                    TileTask(
-                        tile_id=len(tiletask_list),
-                        grid_coord=(i // tile_latent_stride_height, j // tile_latent_stride_width),
-                        tensor=tile,
-                        workload=tile.shape[-2] * tile.shape[-1],
-                    )
-                )
-        grid_spec = GridSpec(
-            split_dims=(2, 3),
-            grid_shape=(tiletask_list[-1].grid_coord[0] + 1, tiletask_list[-1].grid_coord[1] + 1),
+        return split_spatial_tiles(
+            z,
+            tile_size=(tile_latent_min_height, tile_latent_min_width),
+            stride=(tile_latent_stride_height, tile_latent_stride_width),
             tile_spec={
                 "sample_height": sample_height,
                 "sample_width": sample_width,
@@ -408,7 +394,6 @@ class DistributedAutoEncoder(AutoEncoder, DistributedVaeMixin):
             },
             output_dtype=z.dtype,
         )
-        return tiletask_list, grid_spec
 
     def decode_tile_exec(self, task: TileTask) -> Tensor:
         tile = task.tensor
@@ -416,35 +401,16 @@ class DistributedAutoEncoder(AutoEncoder, DistributedVaeMixin):
         return self.decoder(tile)
 
     def decode_tile_merge(self, coord_tensor_map: dict[tuple[int, ...], Tensor], grid_spec: GridSpec) -> Tensor:
-        grid_h, grid_w = grid_spec.grid_shape
-        result_rows = []
-
-        for i in range(grid_h):
-            result_row = []
-            for j in range(grid_w):
-                tile = coord_tensor_map[(i, j)]
-                if i > 0:
-                    tile = self.blend_v(coord_tensor_map[(i - 1, j)], tile, grid_spec.tile_spec["blend_height"])
-                if j > 0:
-                    tile = self.blend_h(coord_tensor_map[(i, j - 1)], tile, grid_spec.tile_spec["blend_width"])
-
-                result_row.append(
-                    tile[
-                        :,
-                        :,
-                        : self.tile_sample_stride_height,
-                        : self.tile_sample_stride_width,
-                    ]
-                )
-            result_rows.append(torch.cat(result_row, dim=-1))
-
-        dec = torch.cat(result_rows, dim=-2)[
-            :,
-            :,
-            : grid_spec.tile_spec["sample_height"],
-            : grid_spec.tile_spec["sample_width"],
-        ]
-        return dec
+        spec = grid_spec.tile_spec
+        return merge_spatial_tiles(
+            coord_tensor_map,
+            grid_spec.grid_shape,
+            blend_v=self.blend_v,
+            blend_h=self.blend_h,
+            blend_extent=(spec["blend_height"], spec["blend_width"]),
+            keep_size=(self.tile_sample_stride_height, self.tile_sample_stride_width),
+            output_size=(spec["sample_height"], spec["sample_width"]),
+        )
 
     def decode(self, z: Tensor) -> Tensor:
         if not self.is_distributed_enabled():
@@ -476,26 +442,10 @@ class DistributedAutoEncoder(AutoEncoder, DistributedVaeMixin):
         blend_height = tile_latent_min_height - tile_latent_stride_height
         blend_width = tile_latent_min_width - tile_latent_stride_width
 
-        tiletask_list = []
-        for i in range(0, height, self.tile_sample_stride_height):
-            for j in range(0, width, self.tile_sample_stride_width):
-                tile = x[
-                    :,
-                    :,
-                    i : i + self.tile_sample_min_height,
-                    j : j + self.tile_sample_min_width,
-                ]
-                tiletask_list.append(
-                    TileTask(
-                        tile_id=len(tiletask_list),
-                        grid_coord=(i // self.tile_sample_stride_height, j // self.tile_sample_stride_width),
-                        tensor=tile,
-                        workload=tile.shape[-2] * tile.shape[-1],
-                    )
-                )
-        grid_spec = GridSpec(
-            split_dims=(2, 3),
-            grid_shape=(tiletask_list[-1].grid_coord[0] + 1, tiletask_list[-1].grid_coord[1] + 1),
+        return split_spatial_tiles(
+            x,
+            tile_size=(self.tile_sample_min_height, self.tile_sample_min_width),
+            stride=(self.tile_sample_stride_height, self.tile_sample_stride_width),
             tile_spec={
                 "latent_height": latent_height,
                 "latent_width": latent_width,
@@ -506,7 +456,6 @@ class DistributedAutoEncoder(AutoEncoder, DistributedVaeMixin):
             },
             output_dtype=next(self.parameters()).dtype,
         )
-        return tiletask_list, grid_spec
 
     def encode_tile_exec(self, task: TileTask) -> Tensor:
         tile = task.tensor
@@ -515,35 +464,16 @@ class DistributedAutoEncoder(AutoEncoder, DistributedVaeMixin):
         return z
 
     def encode_tile_merge(self, coord_tensor_map: dict[tuple[int, ...], Tensor], grid_spec: GridSpec) -> Tensor:
-        grid_h, grid_w = grid_spec.grid_shape
-        result_rows = []
-
-        for i in range(grid_h):
-            result_row = []
-            for j in range(grid_w):
-                tile = coord_tensor_map[(i, j)]
-                if i > 0:
-                    tile = self.blend_v(coord_tensor_map[(i - 1, j)], tile, grid_spec.tile_spec["blend_height"])
-                if j > 0:
-                    tile = self.blend_h(coord_tensor_map[(i, j - 1)], tile, grid_spec.tile_spec["blend_width"])
-
-                result_row.append(
-                    tile[
-                        :,
-                        :,
-                        : grid_spec.tile_spec["tile_latent_stride_height"],
-                        : grid_spec.tile_spec["tile_latent_stride_width"],
-                    ]
-                )
-            result_rows.append(torch.cat(result_row, dim=-1))
-
-        enc = torch.cat(result_rows, dim=-2)[
-            :,
-            :,
-            : grid_spec.tile_spec["latent_height"],
-            : grid_spec.tile_spec["latent_width"],
-        ]
-        return enc
+        spec = grid_spec.tile_spec
+        return merge_spatial_tiles(
+            coord_tensor_map,
+            grid_spec.grid_shape,
+            blend_v=self.blend_v,
+            blend_h=self.blend_h,
+            blend_extent=(spec["blend_height"], spec["blend_width"]),
+            keep_size=(spec["tile_latent_stride_height"], spec["tile_latent_stride_width"]),
+            output_size=(spec["latent_height"], spec["latent_width"]),
+        )
 
     def encode(self, x: Tensor) -> Tensor:
         if not self.is_distributed_enabled():
