@@ -557,9 +557,9 @@ source_file_dependencies:
   # Hardware presets and shared test helpers. Not a job key — do not attach this
   # to a step. Fallback-only diffs keep every job, even when a job lists a shared
   # path. Mixed diffs use normal job dependencies when any job-key prefix matches.
+  # Registry changes are only scoped when a consumer key lists the registry path.
   source_filter_fallback:
     - .buildkite/common/ci_mirror_hardwares.yml
-    - .buildkite/common/ci_source_file_dependencies.yml
     - tests/helpers/
 
   # Optional Intel XPU Ready pipeline. Reuse shared CUDA scopes where source
@@ -590,6 +590,25 @@ source_file_dependencies:
   intel_xpu_platform_function:
     - tests/platforms/test_record_device_event.py
     - vllm_omni/platforms/xpu/
+
+  intel_xpu_ci:
+    - .buildkite/intel/
+    - .buildkite/common/ci_source_file_dependencies.yml
+    - docker/Dockerfile.xpu
+    - requirements/xpu.txt
+
+  intel_xpu_shared_runtime:
+    - tests/engine/
+    - tests/entrypoints/
+    - tests/model_executor/
+    - tests/worker/
+    - tests/worker_v2/
+    - vllm_omni/attention/
+    - vllm_omni/engine/
+    - vllm_omni/entrypoints/
+    - vllm_omni/model_executor/
+    - vllm_omni/worker
+    - vllm_omni/worker_v2/
 
   # --- features ---
   ar_diffusion_kv:
