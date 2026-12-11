@@ -368,7 +368,8 @@ JSONL, including MiniMax-H3 T2VA, through pandas from that extra. The CUDA
 and A3 diffusion image builds import pandas and `CustomDataset` in their
 client venvs. The A3 image uses the verified aarch64 CPU wheel with the
 same extra and includes FFmpeg for MiniMax-H3 media processing. Its
-MiniMax-H3 AdaLN collective uses the model's NPU device, and the A3 adapter
+MiniMax-H3 AdaLN collective uses the model's NPU device, and MiniMax-H3
+uses the unfused gated residual and RMSNorm path on NPU. The A3 adapter
 enables expandable allocator segments for the server.
 
 Manual diagnostic selections retain explicit historical inputs for replay

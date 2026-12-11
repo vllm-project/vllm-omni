@@ -45,6 +45,19 @@ patched = source.replace(old, new)
 compile(patched, str(adaln), "exec")
 adaln.write_text(patched, encoding="utf-8")
 
+dit = sglang_root / "multimodal_gen/runtime/models/dits/minimax_h3.py"
+source = dit.read_text(encoding="utf-8")
+start = source.index("    def _fuses_gate_norm2(")
+end = source.index("\ndef ", start)
+method = source[start:end]
+old = "            not self.preserve_input_for_cache_dit\n"
+new = "            not current_platform.is_npu()\n            and not self.preserve_input_for_cache_dit\n"
+if method.count(old) != 1:
+    raise SystemExit("unexpected MiniMax-H3 gate_norm2 fusion check in the pinned image")
+patched = source[:start] + method.replace(old, new) + source[end:]
+compile(patched, str(dit), "exec")
+dit.write_text(patched, encoding="utf-8")
+
 print(f"sglang {version}", file=sys.stderr)
 PY
 

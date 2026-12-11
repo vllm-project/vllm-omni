@@ -55,6 +55,8 @@ def test_dockerfile_locks_official_a3_and_checks_diffusion(builder):
     assert "laser_attn" in (ROOT / "tests/dfx/perf/deploy/sgl_minimax_h3_t2va_npu_4.yaml").read_text()
     assert 'device=device if device.type in {"cuda", "npu"} else "cpu",' in text
     assert "source.count(old) != 1" in text
+    assert 'start = source.index("    def _fuses_gate_norm2(")' in text
+    assert 'not current_platform.is_npu()\\n            and not self.preserve_input_for_cache_dit' in text
     assert "ca-certificates ffmpeg libjemalloc2" in text
     client_extra = "vllm[bench] @ file:///tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl"
     client_check = "import pandas; from vllm.benchmarks.datasets import CustomDataset"
