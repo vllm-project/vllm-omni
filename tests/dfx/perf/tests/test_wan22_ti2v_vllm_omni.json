@@ -13,7 +13,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "GPU workload using the existing native pipeline: single H100, combined text-plus-image-to-video pipeline, concurrency 1, BF16 for DiT/text encoder/VAE, eager mode, no VAE tiling or CPU offload. Collect client latency and throughput without server profiling. Calibrate an H100 baseline from actual runs. Workload: 24 requested frames, 25 actual output frames at 24 FPS in retained local validation (native pipeline rounding).",
+    "description": "GPU workload using the existing native pipeline: single H100, combined text-plus-image-to-video pipeline, concurrency 1, BF16 for DiT/text encoder/VAE, eager mode, no VAE tiling or CPU offload. Collect client latency and throughput without server profiling. Calibrate an H100 baseline from actual runs. Workload: 1280x704, 121 requested frames at 24 FPS, 50 steps, guidance 5.0 and flow shift 5.0, matching the SGLang generation settings. Execution and realized output frame count for this 121-frame workload remain to be validated.",
     "server_params": {
       "model": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
       "serve_args": {
@@ -25,7 +25,7 @@
     },
     "benchmark_params": [
       {
-        "name": "1280x704_frames24_fps24_steps50_c1",
+        "name": "1280x704_frames121_fps24_steps50_c1",
         "dataset_name": "random-mm",
         "tokenizer": "gpt2",
         "endpoint": "/v1/videos",
@@ -47,7 +47,7 @@
         "extra_body": {
           "width": 1280,
           "height": 704,
-          "num_frames": 24,
+          "num_frames": 121,
           "fps": 24,
           "num_inference_steps": 50,
           "guidance_scale": 5.0,
@@ -71,7 +71,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "NPU workload using the existing native pipeline: single A3 device, combined text-plus-image-to-video pipeline, concurrency 1, BF16 for DiT/text encoder/VAE, eager mode, no VAE tiling or CPU offload. Collect client latency and throughput without server profiling. Collect an A3 baseline from repeated target-hardware runs; no calibrated baseline is configured. Workload: 24 requested frames, 25 actual output frames at 24 FPS in retained local validation (native pipeline rounding).",
+    "description": "NPU workload using the existing native pipeline: single A3 device, combined text-plus-image-to-video pipeline, concurrency 1, BF16 for DiT/text encoder/VAE, eager mode, no VAE tiling or CPU offload. Collect client latency and throughput without server profiling. Collect an A3 baseline from repeated target-hardware runs; no calibrated baseline is configured. Workload: 1280x704, 121 requested frames at 24 FPS, 50 steps, guidance 5.0 and flow shift 5.0, matching the SGLang generation settings. Execution and realized output frame count for this 121-frame workload remain to be validated.",
     "server_params": {
       "model": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
       "serve_args": {
@@ -85,7 +85,7 @@
     },
     "benchmark_params": [
       {
-        "name": "1280x704_frames24_fps24_steps50_c1",
+        "name": "1280x704_frames121_fps24_steps50_c1",
         "dataset_name": "random-mm",
         "tokenizer": "gpt2",
         "endpoint": "/v1/videos",
@@ -107,7 +107,7 @@
         "extra_body": {
           "width": 1280,
           "height": 704,
-          "num_frames": 24,
+          "num_frames": 121,
           "fps": 24,
           "num_inference_steps": 50,
           "guidance_scale": 5.0,
