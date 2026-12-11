@@ -56,6 +56,50 @@ def test_table_skipped_on_cpu():
     assert _with_qk_norm_rope_table({"other": 1}, (cos, sin), x) == {"other": 1}
 
 
+@pytest.mark.parametrize(
+    "batch_size,min_tokens,head_dim,expect_packed",
+    [
+        (1, None, 128, True),
+        (1, "", 128, True),
+        (1, "40", 128, True),
+        (1, "41", 128, False),
+        (2, "80", 128, True),
+        (2, "81", 128, False),
+        (1, "0", 256, False),
+    ],
+)
+def test_table_gate_honors_threshold_head_dim_and_strips_stale_key(
+    batch_size, min_tokens, head_dim, expect_packed, monkeypatch
+):
+    """Gate on B*(text+image), reject partial RoPE, and never leak a stale table."""
+    from vllm_omni.diffusion.layers import fused_qk_norm_rope
+    from vllm_omni.diffusion.models.flux.flux_transformer import QK_NORM_ROPE_TABLE_KEY, _with_qk_norm_rope_table
+
+    env = "VLLM_OMNI_FUSED_QK_NORM_ROPE_MIN_TOKENS"
+    if min_tokens is None:
+        monkeypatch.delenv(env, raising=False)
+    else:
+        monkeypatch.setenv(env, min_tokens)
+    # Keep the real packer/geometry checks; only bypass the CUDA device check on CPU.
+    monkeypatch.setattr(fused_qk_norm_rope, "fused_qk_norm_rope_available", lambda *args, **kwargs: True)
+
+    cos, sin = torch.randn(40, 64), torch.randn(40, 64)
+    x = torch.zeros(batch_size, 1, _DIM, dtype=torch.bfloat16)
+    stale_table = torch.empty(1)
+    caller_kwargs = {QK_NORM_ROPE_TABLE_KEY: stale_table, "other": 1}
+
+    result = _with_qk_norm_rope_table(caller_kwargs, (cos, sin), x, head_dim=head_dim)
+
+    assert caller_kwargs[QK_NORM_ROPE_TABLE_KEY] is stale_table
+    assert result is not None and result is not caller_kwargs
+    assert result["other"] == 1
+    if expect_packed:
+        assert result[QK_NORM_ROPE_TABLE_KEY].shape == (batch_size * 40, 128)
+        assert result[QK_NORM_ROPE_TABLE_KEY].dtype == torch.bfloat16
+    else:
+        assert QK_NORM_ROPE_TABLE_KEY not in result
+
+
 @pytest.mark.skipif(not current_platform.is_cuda() or not torch.cuda.is_available(), reason="NVIDIA CUDA required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
 def test_table_and_kwargs():

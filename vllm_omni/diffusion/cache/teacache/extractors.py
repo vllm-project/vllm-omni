@@ -1388,7 +1388,12 @@ def extract_flux_context(
         from vllm_omni.diffusion.models.flux.flux_transformer import _with_qk_norm_rope_table
 
         # Cache hits skip this closure, so only pack on steps that run blocks.
-        block_attention_kwargs = _with_qk_norm_rope_table(joint_attention_kwargs, image_rotary_emb, hidden_states)
+        block_attention_kwargs = _with_qk_norm_rope_table(
+            joint_attention_kwargs,
+            image_rotary_emb,
+            hidden_states,
+            head_dim=getattr(module, "attention_head_dim", None),
+        )
         h = hidden_states
         e = encoder_hidden_states
 

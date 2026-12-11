@@ -44,6 +44,7 @@ from vllm_omni.diffusion.layers.fused_qk_norm_rope import (
     _fused_cuda_supported,
     fused_joint_qkv_norm_rope,
     fused_qk_norm_rope,
+    fused_qk_norm_rope_min_tokens,
     pack_qk_norm_rope_table,
 )
 from vllm_omni.diffusion.layers.linear import MergedRowParallelLinear, merged_row_parallel_supported
@@ -242,8 +243,10 @@ class FluxAttention(torch.nn.Module):
         # the CUDA RMSNorm reduction. Bitwise parity also depends on the eager
         # RoPE provider and execution mode; compiled RoPE may round differently.
         qk_norm_rope_table = kwargs.get(QK_NORM_ROPE_TABLE_KEY)
-        use_fused_qk_norm_rope = qk_norm_rope_table is not None and _fused_cuda_supported(
-            query, key, self.head_dim, qk_norm_rope_table.shape[-1], interleaved=True
+        use_fused_qk_norm_rope = (
+            qk_norm_rope_table is not None
+            and self.head_dim == qk_norm_rope_table.shape[-1] == 128
+            and _fused_cuda_supported(query, key, self.head_dim, qk_norm_rope_table.shape[-1], interleaved=True)
         )
         if not use_fused_qk_norm_rope:
             query = self.norm_q(query)
@@ -551,14 +554,30 @@ def _with_qk_norm_rope_table(
     joint_attention_kwargs: dict[str, Any] | None,
     image_rotary_emb: tuple[torch.Tensor, torch.Tensor],
     hidden_states: torch.Tensor,
+    *,
+    head_dim: int | None = None,
 ) -> dict[str, Any] | None:
     """Return the block kwargs with one packed ``[cos | sin]`` table for the
     fused QK RMSNorm + RoPE of every block (double blocks: joint text/image
     op; single blocks: joint sequence). Stored in the activation dtype — the
     eager chain rotates with ``cos``/``sin`` cast to that dtype too."""
     cos, sin = image_rotary_emb
-    table = pack_qk_norm_rope_table(cos, sin, hidden_states.shape[0], dtype=hidden_states.dtype, cuda_rms_norm=True)
+    total_tokens = hidden_states.shape[0] * cos.shape[0]
+    table = (
+        pack_qk_norm_rope_table(
+            cos,
+            sin,
+            hidden_states.shape[0],
+            dtype=hidden_states.dtype,
+            head_dim=head_dim,
+            cuda_rms_norm=True,
+        )
+        if total_tokens >= fused_qk_norm_rope_min_tokens(0)
+        else None
+    )
     if table is None:
+        if joint_attention_kwargs and QK_NORM_ROPE_TABLE_KEY in joint_attention_kwargs:
+            return {k: v for k, v in joint_attention_kwargs.items() if k != QK_NORM_ROPE_TABLE_KEY}
         return joint_attention_kwargs
     return {**(joint_attention_kwargs or {}), QK_NORM_ROPE_TABLE_KEY: table}
 
@@ -646,6 +665,7 @@ class FluxTransformer2DModel(nn.Module):
         self.in_channels = in_channels
         self.out_channels = out_channels or in_channels
         self.inner_dim = num_attention_heads * attention_head_dim
+        self.attention_head_dim = attention_head_dim
         self.guidance_embeds = guidance_embeds
 
         self.pos_embed = FluxPosEmbed(theta=theta, axes_dim=axes_dims_rope)
@@ -770,7 +790,12 @@ class FluxTransformer2DModel(nn.Module):
             image_rotary_emb = (freqs_cos.npu(), freqs_sin.npu())
         else:
             image_rotary_emb = self.pos_embed(ids)
-        joint_attention_kwargs = _with_qk_norm_rope_table(joint_attention_kwargs, image_rotary_emb, hidden_states)
+        joint_attention_kwargs = _with_qk_norm_rope_table(
+            joint_attention_kwargs,
+            image_rotary_emb,
+            hidden_states,
+            head_dim=self.attention_head_dim,
+        )
 
         for index_block, block in enumerate(self.transformer_blocks):
             encoder_hidden_states, hidden_states = block(
@@ -915,7 +940,12 @@ class FluxKontextTransformer2DModel(FluxTransformer2DModel):
 
         ids = torch.cat((txt_ids, img_ids), dim=0)
         image_rotary_emb = self.pos_embed(ids)
-        joint_attention_kwargs = _with_qk_norm_rope_table(joint_attention_kwargs, image_rotary_emb, hidden_states)
+        joint_attention_kwargs = _with_qk_norm_rope_table(
+            joint_attention_kwargs,
+            image_rotary_emb,
+            hidden_states,
+            head_dim=self.attention_head_dim,
+        )
 
         for block in self.transformer_blocks:
             encoder_hidden_states, hidden_states = block(
