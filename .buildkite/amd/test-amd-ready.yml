@@ -187,6 +187,24 @@ steps:
     - pytest -s -v tests/e2e/features/custom_pipeline/ -m "core_model"
 
 
+# CUDA READY "TTS · Chatterbox Turbo and Original Test".
+- label: "ROCm · TTS Chatterbox GPU Test"
+  agent_pool: mi300_1
+  depends_on: amd-build
+  mirror_hardwares: [amdproduction]
+  grade: Blocking
+  timeout_in_minutes: 40
+  env:
+    ROCM_DIFFUSION_RUN_LEVEL: core_model
+  artifact_paths:
+    - "artifacts/rocm-tts-chatterbox/**/*"
+  commands:
+    - >-
+      bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+      1 2 30m rocm-tts-chatterbox
+      tests/e2e/online_serving/test_chatterbox.py
+      -m 'core_model and rocm and MI325 and cards_1 and not nvidia_only'
+
 - label: "Voxtral TTS CUDA Unit Test"
   agent_pool: mi300_1
   depends_on: amd-build
@@ -1548,13 +1566,17 @@ steps:
         - export VLLM_ALLOW_LONG_MAX_MODEL_LEN="1"
         # Card counts match, so hardware_test does not add a platform id suffix.
         - |
-          timeout 30m bash <<'QWEN3_TTS_READY'
+          timeout 50m bash <<'QWEN3_TTS_READY'
           set -euo pipefail
           nodes=(
             "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_cached_predictor_streaming_audio[omni_server0]"
             "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_default_cuda_graph_startup[async_chunk]"
             "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_text_to_audio_001[async_chunk]"
             "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_text_to_audio_002[async_chunk]"
+            "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_run_stage_chain_returns_speech[omni_server0]"
+            "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_run_rejects_edited_stage_input_and_keeps_serving[edit0-omni_server0]"
+            "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_run_rejects_edited_stage_input_and_keeps_serving[edit1-omni_server0]"
+            "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_run_stage_chain_across_single_stage_servers"
           )
           printf '%s\n' "$${nodes[@]}" | sort > /tmp/qwen3-tts-ready-expected.txt
           pytest -q tests/e2e/online_serving/test_qwen3_tts_customvoice.py \
