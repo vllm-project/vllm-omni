@@ -26,7 +26,6 @@ STAGE_CONFIG = modify_stage_config(
     get_deploy_config_path("kimi_audio_async_chunk.yaml"),
     updates={"stages": {0: {"max_num_seqs": 2}, 1: {"max_num_seqs": 2}}},
 )
-# Real-weight speech cases. CUDA weekly E2E collects them as slow.
 pytestmark = [
     pytest.mark.slow,
     pytest.mark.tts,
@@ -54,7 +53,7 @@ TEXT = (
 )
 
 
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("request_num", [1, 2], ids=["single", "concurrent"])
 def test_speech_requests_complete(omni_server, online_client, request_num):
     responses = online_client.send_audio_speech_request(
@@ -81,7 +80,7 @@ def test_speech_requests_complete(omni_server, online_client, request_num):
         assert np.isfinite(audio).all() and np.any(audio != 0)
 
 
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 def test_speech_stream_delivers_audio_deltas(omni_server, online_client):
     chunks = []
     finished = False
