@@ -473,6 +473,35 @@ _PDL_CONFIGS: tuple[tuple[int, dict[str, tuple]], ...] = (
 )  # fmt: skip
 
 
+# Smaller-tile PDL configs for GPUs with <= 101 KB opt-in shared memory per block
+# (e.g., SM120 RTX PRO 6000 / RTX 5090, 99 KB opt-in vs 227 KB on SM90/SM100).
+# Above batch 32, the cuBLAS path is faster on 99 KB SMEM GPUs, so the table stops at 32.
+_PDL_SMEM_LARGE_THRESHOLD = 163840
+_PDL_CONFIGS_SMALL_SMEM: tuple[tuple[int, dict[str, tuple]], ...] = (
+    (1, {
+        "qkv": (64, 256, 2, 16, 4, 1, 1), "o": (32, 256, 1, 16, 4, 1, 2), "gu": (64, 256, 2, 16, 4, 1, 1),
+        "down": (32, 128, 4, 16, 4, 1, 1), "lm": (64, 256, 2, 16, 8, 1, 1),
+    }),
+    (16, {
+        "qkv": (64, 256, 2, 16, 4, 1, 1), "o": (64, 256, 2, 16, 4, 1, 1), "gu": (64, 256, 2, 16, 4, 1, 1),
+        "down": (64, 256, 2, 16, 4, 1, 1), "lm": (64, 256, 2, 16, 4, 1, 1),
+    }),
+    (32, {
+        "qkv": (64, 256, 2, 32, 4, 2, 1), "o": (32, 256, 2, 32, 4, 2, 1), "gu": (64, 256, 2, 32, 4, 2, 1),
+        "down": (32, 256, 2, 32, 4, 2, 1), "lm": (64, 256, 2, 32, 4, 2, 1),
+    }),
+)  # fmt: skip
+
+
+def _pdl_configs_for_device(device: torch.device) -> tuple[tuple[int, dict[str, tuple]], ...]:
+    if not _PDL_CONFIGS:
+        return ()
+    option_smem = getattr(torch.cuda.get_device_properties(device), "shared_memory_per_block_optin", 0)
+    if 0 < option_smem < _PDL_SMEM_LARGE_THRESHOLD:
+        return _PDL_CONFIGS_SMALL_SMEM
+    return _PDL_CONFIGS
+
+
 def _pdl_supported(device: torch.device) -> bool:
     """Programmatic dependent launch (``gdc_wait``) needs Hopper or newer and a Triton that exposes it."""
     from vllm_omni.platforms import current_omni_platform
@@ -559,7 +588,8 @@ class FusedCodePredictor:
         kv = (len(self.layers), 2, max_batch, self.kv_heads, self.max_pos, self.head_dim)
         self.cache = torch.zeros(kv, device=dev, dtype=dt)
         self._dummy = torch.zeros(1, device=dev, dtype=dt)
-        self._pdl_configs = _PDL_CONFIGS if _pdl_supported(dev) and self._pdl_shapes_fit() else ()
+        pdl_configs = _pdl_configs_for_device(dev) if _pdl_supported(dev) else ()
+        self._pdl_configs = pdl_configs if pdl_configs and self._pdl_shapes_fit(pdl_configs) else ()
         if self._pdl_configs:
             self._init_pdl(max_batch)
         if self.layers[0]["qkv"] is not None:
@@ -571,7 +601,7 @@ class FusedCodePredictor:
                 L["qkv"] = c(L["qkv"].float() * L["ln1"].float()[:, None])
                 L["gu"] = c(L["gu"].float() * L["ln2"].float()[:, None])
 
-    def _pdl_shapes_fit(self) -> bool:
+    def _pdl_shapes_fit(self, configs: tuple[tuple[int, dict[str, tuple]], ...] = _PDL_CONFIGS) -> bool:
         L = self.layers[0]
         inter = L["gu"].shape[1] // 2
         shapes = {
@@ -580,7 +610,7 @@ class FusedCodePredictor:
         }  # fmt: skip
         if inter % (_PDL_GU_BN // 2) or self.hidden % 64:
             return False
-        for _, cfg in _PDL_CONFIGS:
+        for _, cfg in configs:
             gu = cfg["gu"]
             if (gu[1] if gu[0] == "s" else gu[0]) != _PDL_GU_BN:
                 return False

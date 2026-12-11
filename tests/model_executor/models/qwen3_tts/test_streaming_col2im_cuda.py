@@ -7,7 +7,10 @@ import torch
 from vllm.triton_utils import triton
 
 from tests.helpers.mark import hardware_test
-from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.streaming_decoder import _col2im_kernel
+from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.streaming_decoder import (
+    _bias_snake_kernel,
+    _col2im_kernel,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.tts]
 
@@ -58,3 +61,26 @@ def test_col2im_partial_tiles_and_reordered_slot_state(batch: int, frames: int, 
     )
     torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
     torch.testing.assert_close(state_gpu.cpu(), expected_state, rtol=0, atol=0)
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+def test_bias_snake_kernel_handles_large_row_count():
+    # Exceeds gridDim.y == 65535 when tiled by BU=32 (regression for 128-seq streaming decode).
+    torch.manual_seed(7)
+    bu, channels = 32, 16
+    n_rows = 65536 * bu + 7
+    x = torch.randn(n_rows, channels, device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn(channels, device="cuda", dtype=torch.bfloat16)
+    alpha = torch.rand(channels, device="cuda", dtype=torch.float32) + 0.5
+    ibeta = torch.rand(channels, device="cuda", dtype=torch.float32) + 0.5
+    out = torch.empty_like(x)
+
+    bc = min(128, triton.next_power_of_2(channels))
+    _bias_snake_kernel[(triton.cdiv(n_rows, bu), triton.cdiv(channels, bc))](
+        x, bias, alpha, ibeta, out, n_rows, C=channels, BU=bu, BC=bc
+    )
+
+    sample_idx = torch.tensor([0, 31, 65535 * bu - 1, 65535 * bu, n_rows - 1], device="cuda")
+    v = x[sample_idx].float() + bias.float()
+    expected = (v + ibeta * torch.sin(v * alpha).square()).to(torch.bfloat16)
+    torch.testing.assert_close(out[sample_idx], expected, rtol=1e-2, atol=2e-2)
