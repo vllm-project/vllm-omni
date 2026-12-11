@@ -55,21 +55,19 @@ def looks_like_hyperflow_h3_flash(model: str | None) -> bool:
     path = Path(normalized)
     if not path.is_dir():
         return False
-    return (
-        any((path / subfolder / "config.json").is_file() for subfolder in PARTITIONS.values())
-        or (path / "config.json").is_file()
-        and _config_looks_hyperflow(path / "config.json")
+    configs = (
+        path / "config.json",
+        *(path / partition / "config.json" for partition in dict.fromkeys(PARTITIONS.values())),
     )
+    return any(config.is_file() and _config_looks_hyperflow(config) for config in configs)
 
 
 def _config_looks_hyperflow(config_path: Path) -> bool:
     try:
         cfg = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeError, json.JSONDecodeError):
         return False
-    return isinstance(cfg, Mapping) and (
-        "dropped_blocks" in cfg or "lowrank_ranks" in cfg or cfg.get("quantization", {}).get("method") == "int8_convrot"
-    )
+    return isinstance(cfg, Mapping) and cfg.get("_class_name") == "HyperFlowH3FlashTransformer3DModel"
 
 
 def resolve_hyperflow_partition(task_type: str | None) -> str:

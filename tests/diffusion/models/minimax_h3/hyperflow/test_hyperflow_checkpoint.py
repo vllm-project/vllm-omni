@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from vllm_omni.diffusion.data import resolve_model_class_name
 from vllm_omni.diffusion.models.minimax_h3.hyperflow.checkpoint import (
     HYPERFLOW_H3_FLASH_MODEL_ID,
     HyperFlowH3FlashLayout,
@@ -27,10 +28,21 @@ def test_hub_id_resolves_to_minimax_pipeline():
     assert not looks_like_hyperflow_h3_flash("MiniMaxAI/MiniMax-H3")
 
 
-def test_local_partition_detection(tmp_path: Path):
-    (tmp_path / "fl2va_int8_convrot").mkdir()
-    (tmp_path / "fl2va_int8_convrot" / "config.json").write_text("{}", encoding="utf-8")
-    assert looks_like_hyperflow_h3_flash(str(tmp_path))
+@pytest.mark.parametrize("subdir", ["", "fl2va_int8_convrot", "ref2va_int8_convrot"])
+def test_local_partition_detection(tmp_path, subdir):
+    partition = tmp_path / subdir
+    partition.mkdir(exist_ok=True)
+    (partition / "config.json").write_text(json.dumps({"_class_name": "HyperFlowH3FlashTransformer3DModel"}))
+    assert resolve_model_class_name(str(tmp_path)) == "MiniMaxH3Pipeline"
+
+
+@pytest.mark.parametrize(
+    "config", [{"quantization": None}, {"quantization": "fp8"}, {"dropped_blocks": [7]}, {"lowrank_ranks": {}}]
+)
+def test_other_local_checkpoints_keep_their_pipeline(tmp_path, config):
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    (tmp_path / "model_index.json").write_text(json.dumps({"_class_name": "StableDiffusionPipeline"}))
+    assert resolve_model_class_name(str(tmp_path)) == "StableDiffusionPipeline"
 
 
 def test_partition_and_subfolder_mapping():
@@ -58,7 +70,12 @@ def test_prepare_reuses_staged_layout(tmp_path, monkeypatch, partition, native):
     source = tmp_path / "source"
     transformer = source / resolve_hyperflow_subfolder(partition)
     transformer.mkdir(parents=True)
-    config = {"time_embed_dim": 16, "dropped_blocks": [9], "hyperflow_gate": 0.5}
+    config = {
+        "_class_name": "HyperFlowH3FlashTransformer3DModel",
+        "time_embed_dim": 16,
+        "dropped_blocks": [9],
+        "hyperflow_gate": 0.5,
+    }
     (transformer / "config.json").write_text(json.dumps(config), encoding="utf-8")
     base = tmp_path / "base"
     (base / native / "video_vae").mkdir(parents=True)
