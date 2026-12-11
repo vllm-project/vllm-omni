@@ -47,6 +47,12 @@ DENOISE_GRAPH_MAX_ENTRIES = 2
 # Every live runner in this process, so state owned outside the pipeline (LoRA
 # adapters) can drop the graphs that froze it.
 _RUNNERS: weakref.WeakSet[GraphedForward] = weakref.WeakSet()
+_INVALIDATION_GENERATION = 0
+
+
+def denoise_graph_generation() -> int:
+    """Version of external state also observed by model-local graph managers."""
+    return _INVALIDATION_GENERATION
 
 
 class _StepForward(nn.Module):
@@ -67,6 +73,8 @@ def invalidate_denoise_graphs(reason: str) -> None:
     the pipeline, such as which LoRA adapter is active: its Python branches ran
     once at capture time, so a replay keeps the capture-time adapter.
     """
+    global _INVALIDATION_GENERATION
+    _INVALIDATION_GENERATION += 1
     for runner in list(_RUNNERS):
         if runner.num_graphs:
             logger.debug("%s: dropping %d captured denoise graph(s) (%s)", runner.name, runner.num_graphs, reason)

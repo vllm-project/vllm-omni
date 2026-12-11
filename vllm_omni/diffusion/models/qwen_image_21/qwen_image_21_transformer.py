@@ -47,7 +47,7 @@ from vllm_omni.diffusion.layers.exact_bf16_pointwise import eligible as pointwis
 from vllm_omni.diffusion.layers.exact_bf16_pointwise import residual, rotary, silu_mul
 from vllm_omni.diffusion.layers.exact_bf16_qk_norm_rope import qk_rotary
 from vllm_omni.diffusion.layers.exact_bf16_rope_musa import musa_qk_rotary, musa_rotary
-from vllm_omni.diffusion.models.qwen_image_21.decode_graph import QwenImage21DecodeGraphManager
+from vllm_omni.diffusion.models.qwen_image_21.decode_graph import QwenImage21DecodeGraphManager, on_decode_stream
 from vllm_omni.diffusion.models.qwen_image_21.npu_attention import QwenImage21SDPAImpl
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
 
@@ -579,6 +579,7 @@ class QwenImage21Attention(nn.Module):
         )
 
         self.attn = Attention(
+            borrow_ulysses_output=True,
             num_heads=self.num_heads,
             head_size=dim_head,
             softmax_scale=1.0 / (dim_head**0.5),
@@ -1005,16 +1006,22 @@ class QwenImage21SequencePrepare(nn.Module):
 
 
 def _qwen_image21_rope_text_mask(
-    text_mask: torch.Tensor | None, device: torch.device, sp_active: bool
+    text_mask: torch.Tensor | None, device: torch.device, sp_active: bool, geometry: dict | None = None
 ) -> torch.Tensor | None:
     if text_mask is None:
         return None
     if sp_active or device.type not in ("cuda", "npu"):
+        version = None if text_mask.is_inference() else text_mask._version
+        checked = geometry.get("validated_text_mask") if geometry is not None else None
+        if checked is not None and checked[0]() is text_mask and checked[1] == version:
+            return None
         if not bool(text_mask.all()):
             raise ValueError(
                 "Qwen-Image-2.1 mixed-length text padding requires CUDA or NPU without sequence parallelism "
                 "for per-request image RoPE."
             )
+        if geometry is not None:
+            geometry["validated_text_mask"] = (weakref.ref(text_mask), version)
         return None
     return text_mask
 
@@ -1410,6 +1417,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             return "piecewise"
         return "mask"
 
+    @on_decode_stream
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1476,7 +1484,7 @@ class QwenImage21Transformer2DModel(CachedTransformer):
 
         is_decode = kv_cache is not None and len(kv_cache) > 0 and "key" in kv_cache[0].get(cache_branch, {})
 
-        if is_decode and self._decode_graph_manager is not None:
+        if is_decode and not sp_active and self._decode_graph_manager is not None:
             graph_output = self._decode_graph_manager.try_decode(
                 hidden_states=hidden_states,
                 timestep=timestep,
@@ -1513,7 +1521,9 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             )
             geometry = self._geometry_for_request(kv_cache, img_mask, signature)
         self.sequence_prepare._request_geometry = geometry
-        per_request_mask = _qwen_image21_rope_text_mask(encoder_hidden_states_mask, hidden_states.device, sp_active)
+        per_request_mask = _qwen_image21_rope_text_mask(
+            encoder_hidden_states_mask, hidden_states.device, sp_active, geometry
+        )
         prefix_hidden_states, target_hidden_states, prefix_freqs, target_freqs = self.sequence_prepare(
             hidden_states,
             txt_hidden_states,
@@ -1549,6 +1559,19 @@ class QwenImage21Transformer2DModel(CachedTransformer):
             and ctx.sp_padding_size > 0
         ):
             sp_padding = int(ctx.sp_padding_size)
+        if is_decode and sp_active and not sp_padding and self._decode_graph_manager is not None:
+            graph_output = self._decode_graph_manager.try_decode(
+                hidden_states=target_hidden_states,
+                timestep=timestep,
+                kv_cache=kv_cache,
+                cache_branch=cache_branch,
+                img_shapes=layout,
+                img_mask=img_mask,
+                encoder_hidden_states_mask=encoder_hidden_states_mask,
+            )
+            if graph_output is not None:
+                graph_output = self.proj_out(graph_output)
+                return (graph_output,) if not return_dict else Transformer2DModelOutput(sample=graph_output)
         # Local layout is always [prefix, target (shard)]: full sequence when SP is off.
         joint_hidden_states = torch.cat([prefix_hidden_states, target_hidden_states], dim=1)
         freqs = torch.cat([prefix_freqs, target_freqs], dim=-2)
@@ -1777,10 +1800,20 @@ class QwenImage21Transformer2DModel(CachedTransformer):
         attention dispatch as eager decode, and an all-ones modulation mask.
         All inputs live in the entry's fixed-address buffers.
         """
-        hidden_states = self.img_in(entry.hidden)
+        hidden_states = entry.hidden if entry.sequence_parallel else self.img_in(entry.hidden)
         timestep = torch.cat([entry.timestep, entry.timestep.new_zeros(1)], dim=0)
         temb = self.time_text_embed(timestep, hidden_states)
         modulation = self.modulation(temb)
+        scale1, gate1, scale2, gate2 = modulation.chunk(4, dim=-1)
+        prepared_modulation = (
+            1 + _select_modulation_rows(scale1, entry.target_token_mask),
+            _select_modulation_rows(gate1, entry.target_token_mask).tanh(),
+            1 + _select_modulation_rows(scale2, entry.target_token_mask),
+            _select_modulation_rows(gate2, entry.target_token_mask).tanh(),
+        )
+        pointwise_validated = getattr(self, "_pointwise_contract_allowed", False) and pointwise_eligible(
+            hidden_states, prepared_modulation[1], prepared_modulation[3]
+        )
         for index_block, block in enumerate(self.transformer_blocks):
             hidden_states = block(
                 hidden_states=hidden_states,
@@ -1789,13 +1822,15 @@ class QwenImage21Transformer2DModel(CachedTransformer):
                 target_token_mask=entry.target_token_mask,
                 attn_metadata=entry.attn_metadata,
                 sp_prefix_len=0,
-                sp_decode=False,
+                sp_decode=entry.sequence_parallel,
                 kv_cache=entry.block_caches[index_block],
                 cache_branch=entry.branch,
                 cache_write_len=None,
+                prepared_modulation=prepared_modulation,
+                _pointwise_validated=pointwise_validated,
             )
         hidden_states = self.norm_out(hidden_states, temb, entry.target_token_mask)
-        return self.proj_out(hidden_states)
+        return hidden_states if entry.sequence_parallel else self.proj_out(hidden_states)
 
     def _geometry_for_request(self, kv_cache: list, img_mask: torch.Tensor, signature: tuple) -> dict | None:
         # Caller-created plain lists keep the uncached path. Pipeline-owned

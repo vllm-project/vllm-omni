@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import weakref
+
 import pytest
 import torch
 from torch import nn
@@ -88,6 +90,52 @@ def test_unsupported_mixed_padding_is_rejected(device, sp_active):
     text_mask = torch.tensor([[0, 1, 1]])
     with pytest.raises(ValueError, match="mixed-length text padding requires CUDA or NPU without sequence parallelism"):
         _qwen_image21_rope_text_mask(text_mask, torch.device(device), sp_active)
+
+
+@pytest.mark.parametrize("inference", [False, True])
+def test_sp_text_mask_validated_once_per_request_and_identity(monkeypatch, inference):
+    with torch.inference_mode(inference):
+        mask = torch.ones(1, 8, dtype=torch.bool)
+    reductions = []
+    original_all = torch.Tensor.all
+
+    def counted_all(tensor, *args, **kwargs):
+        reductions.append(id(tensor))
+        return original_all(tensor, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "all", counted_all)
+    geometry: dict = {}
+    for _ in range(8):
+        assert _qwen_image21_rope_text_mask(mask, torch.device("cuda"), True, geometry) is None
+    assert len(reductions) == 1
+    _qwen_image21_rope_text_mask(mask, torch.device("cuda"), True, {})
+    assert len(reductions) == 2
+    replacement = mask.clone()
+    replacement[0, 0] = False
+    for _ in range(2):
+        with pytest.raises(ValueError, match="mixed-length text padding"):
+            _qwen_image21_rope_text_mask(replacement, torch.device("cuda"), True, geometry)
+    assert len(reductions) == 4
+    ref = weakref.ref(mask)
+    del mask
+    assert ref() is None
+
+
+def test_sp_text_mask_mutation_is_revalidated():
+    mask = torch.ones(1, 8, dtype=torch.bool)
+    geometry: dict = {}
+    _qwen_image21_rope_text_mask(mask, torch.device("cuda"), True, geometry)
+    mask[0, 0] = False
+    with pytest.raises(ValueError, match="mixed-length text padding"):
+        _qwen_image21_rope_text_mask(mask, torch.device("cuda"), True, geometry)
+
+
+def test_uncached_sp_text_mask_is_always_validated(monkeypatch):
+    mask = torch.ones(1, 8, dtype=torch.bool)
+    _qwen_image21_rope_text_mask(mask, torch.device("cuda"), True)
+    mask[0, 0] = False
+    with pytest.raises(ValueError, match="mixed-length text padding"):
+        _qwen_image21_rope_text_mask(mask, torch.device("cuda"), True)
 
 
 def test_batched_rotary_matches_individual_requests():

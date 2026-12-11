@@ -538,8 +538,10 @@ class Attention(nn.Module):
         cross_parallel_layout: CrossAttentionParallelLayout | str | None = None,
         cross_mask_kind: str | None = None,
         _attention_spec: "AttentionSpec | BlockSparseAttentionSpec | None" = None,
+        borrow_ulysses_output: bool = False,
     ):
         super().__init__()
+        self.borrow_ulysses_output = borrow_ulysses_output
 
         self.role = role
         self.role_category = role_category
@@ -1091,11 +1093,11 @@ class Attention(nn.Module):
                     *encoded,
                 )
             return self._forward_schedule_compile_boundary(query, key, value, attn_metadata)
-        if torch.compiler.is_compiling() and self._uses_hsdp_compile_boundary():
-            # Keep HSDP/FSDP2 parameter all-gather outside Inductor's
-            # attention graph; otherwise scheduler dependency analysis can
-            # fail on the fused attention region.
-            return self._forward_hsdp_compile_boundary(query, key, value, attn_metadata)
+        if torch.compiler.is_compiling() and (
+            self._uses_hsdp_compile_boundary()
+            or getattr(getattr(self, "parallel_strategy", None), "_ulysses_a2a_permute", False)
+        ):
+            return self._forward_parallel_compile_boundary(query, key, value, attn_metadata)
 
         return self._forward_impl(query, key, value, attn_metadata)
 
@@ -1328,7 +1330,7 @@ class Attention(nn.Module):
         )
 
     @torch.compiler.disable
-    def _forward_hsdp_compile_boundary(
+    def _forward_parallel_compile_boundary(
         self,
         query: torch.Tensor,
         key: torch.Tensor,

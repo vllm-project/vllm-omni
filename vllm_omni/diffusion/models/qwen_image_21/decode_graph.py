@@ -38,8 +38,14 @@ The model runner regionally torch.compile's the transformer blocks even when
 decode graphs are enabled, so capture records the compiled (fused) kernels;
 inductor's own cudagraphs stay off so the two graph layers never stack.
 
+Ulysses captures the local decode blocks and final normalization. Input
+projection/sharding and output projection/gather keep their normal hooks
+outside the graph, including the Python SP scope lifetime. Static head plans
+are prepared during eager warmup before capture; workspace retirement
+invalidates captured graphs before releasing their referenced buffers.
+
 Fallbacks (all logged, all eager): CUDA unavailable, model-level CPU offload
-without persistent weight staging, sequence/ring/tensor parallelism,
+without persistent weight staging, padded Ulysses targets, ring/tensor parallelism,
 HSDP/offload hooks, KV-cache quantization, dynamic LoRA wrappers, padded text
 masks (the masked attention path branches on mask contents, which cannot be
 captured), unknown graph key at decode, a second live request aliasing an
@@ -48,8 +54,11 @@ owned graph key, and capture failure.
 
 from __future__ import annotations
 
+import math
+import traceback
 import weakref
 from collections import OrderedDict
+from functools import wraps
 from typing import TYPE_CHECKING
 
 import torch
@@ -63,6 +72,28 @@ if TYPE_CHECKING:
     )
 
 logger = init_logger(__name__)
+
+
+def on_decode_stream(forward):
+    """Keep SP eager calls, graph preparation and replay on one compute stream."""
+
+    @wraps(forward)
+    def wrapped(model, *args, **kwargs):
+        manager = model._decode_graph_manager
+        if manager is None or not manager.sequence_parallel or not manager.eligible():
+            return forward(model, *args, **kwargs)
+        caller = torch.cuda.current_stream()
+        if manager.stream is None:
+            manager.stream = torch.cuda.Stream()
+        stream = manager.stream
+        stream.wait_stream(caller)
+        try:
+            with torch.cuda.stream(stream):
+                return forward(model, *args, **kwargs)
+        finally:
+            caller.wait_stream(stream)
+
+    return wrapped
 
 
 def _dynamic_lora_wrappers_present(module: torch.nn.Module) -> bool:
@@ -102,10 +133,12 @@ class QwenImage21DecodeGraphEntry:
         kv_shapes: list[torch.Size],
         kv_dtype: torch.dtype,
         freqs: torch.Tensor,
+        sequence_parallel: bool = False,
     ):
         self.branch = branch
         self.target_tokens = target_tokens
         self.prefix_len = prefix_len
+        self.sequence_parallel = sequence_parallel
         with torch.inference_mode(False):
             self.hidden = torch.zeros(batch_size, target_tokens, in_channels, dtype=dtype, device=device)
             self.timestep = torch.zeros(batch_size, dtype=dtype, device=device)
@@ -123,6 +156,8 @@ class QwenImage21DecodeGraphEntry:
         self.graph: torch.cuda.CUDAGraph | None = None
         self.output: torch.Tensor | None = None
         self.captures = 0
+        self.replays = 0
+        self.keep_alive: tuple = ()
         self.prefix_sources: list[tuple[weakref.ReferenceType[torch.Tensor], int | None]] = []
 
     def refresh_prefix(self, kv_cache: list[dict[str, dict[str, torch.Tensor]]]) -> None:
@@ -151,7 +186,7 @@ class QwenImage21DecodeGraphEntry:
         idempotent.
         """
         caller_stream = torch.cuda.current_stream()
-        side = torch.cuda.Stream()
+        side = caller_stream if self.sequence_parallel else torch.cuda.Stream()
         side.wait_stream(caller_stream)
         try:
             with torch.cuda.stream(side), torch.inference_mode(False), torch.no_grad():
@@ -175,11 +210,15 @@ class QwenImage21DecodeGraphEntry:
             # capture_end can also raise before restoration. Keep an outer
             # stream context so the eager fallback runs on the caller's stream.
             with torch.cuda.stream(caller_stream), torch.inference_mode(False), torch.no_grad():
-                with torch.cuda.graph(graph):
+                with torch.cuda.graph(graph, stream=caller_stream if self.sequence_parallel else None):
                     self.output = body()
         finally:
             torch._C._cuda_clearCublasWorkspaces()
         self.graph = graph
+        if self.sequence_parallel:
+            from vllm_omni.diffusion.distributed.a2a_permute import a2a_permute_graph_resources
+
+            self.keep_alive = a2a_permute_graph_resources(self.hidden.device)
         self.captures += 1
 
 
@@ -210,6 +249,28 @@ class QwenImage21DecodeGraphManager:
         # finished and its cache was released, so the key is free to adopt.
         self._owners: dict[tuple, weakref.ReferenceType[torch.Tensor]] = {}
         self._static_eligible: bool | None = None
+        self._lora_generation = -1
+        self._has_dynamic_lora = False
+        parallel = getattr(model, "parallel_config", None)
+        self.sequence_parallel = (getattr(parallel, "sequence_parallel_size", None) or 1) > 1
+        self.stream: torch.cuda.Stream | None = None
+
+    def _agree(self, ready: bool) -> bool:
+        if not self.sequence_parallel:
+            return ready
+        from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+
+        group = get_sp_group().cpu_group
+        status = torch.tensor(int(ready), dtype=torch.int32, device="cpu")
+        torch.distributed.all_reduce(status, op=torch.distributed.ReduceOp.MIN, group=group)
+        return bool(status.item())
+
+    def invalidate_graphs(self) -> None:
+        """Drop graphs before head-plan buffers or decisions can be retired."""
+        for entry in self.entries.values():
+            if entry is not None:
+                entry.graph = entry.output = None
+                entry.keep_alive = ()
 
     # ── eligibility ──
 
@@ -250,9 +311,8 @@ class QwenImage21DecodeGraphManager:
         elif reason is None:
             parallel_config = getattr(model, "parallel_config", None)
             if parallel_config is not None:
-                sp = getattr(parallel_config, "sequence_parallel_size", None) or 1
-                if sp > 1 or getattr(parallel_config, "ring_degree", 1) > 1:
-                    reason = "sequence/ring parallelism changes decode shapes per rank"
+                if getattr(parallel_config, "ring_degree", 1) > 1:
+                    reason = "ring parallelism is not supported by decode graphs"
                 elif getattr(parallel_config, "use_hsdp", False):
                     reason = "HSDP wraps blocks with gather hooks outside the captured region"
             if reason is None:
@@ -288,6 +348,19 @@ class QwenImage21DecodeGraphManager:
 
     # ── prefill registration ──
 
+    def _dynamic_lora_present(self, *, prefill: bool = False) -> bool:
+        from vllm_omni.diffusion.graph import denoise_graph_generation
+
+        generation = denoise_graph_generation()
+        if generation != self._lora_generation:
+            self.clear()
+        if prefill or generation != self._lora_generation:
+            self._has_dynamic_lora = _dynamic_lora_wrappers_present(self.model)
+            self._lora_generation = generation
+            if self._has_dynamic_lora:
+                self.clear()
+        return self._has_dynamic_lora
+
     def register_prefill(
         self,
         *,
@@ -307,13 +380,8 @@ class QwenImage21DecodeGraphManager:
         """
         if not self.eligible() or torch.compiler.is_compiling():
             return
-        if _dynamic_lora_wrappers_present(self.model):
-            if self.entries:
-                logger.warning_once(
-                    "Qwen-Image-2.1 CUDA graph decode: LoRA wrappers appeared; "
-                    "dropping captured graphs and falling back to eager decode."
-                )
-                self.entries.clear()
+        if self._dynamic_lora_present(prefill=True):
+            logger.warning_once("Qwen-Image-2.1 CUDA graph decode: dynamic LoRA wrappers require eager decode.")
             return
         if joint_key_valid is not None and not bool(joint_key_valid.all()):
             # The masked decode path (varlen-unpack or 4D mask) branches on mask
@@ -321,6 +389,11 @@ class QwenImage21DecodeGraphManager:
             logger.warning_once(
                 "Qwen-Image-2.1 CUDA graph decode: padded text mask present; this request falls back to eager decode."
             )
+            return
+        if self.sequence_parallel and target_freqs.shape[
+            0
+        ] * self.model.parallel_config.sequence_parallel_size != math.prod(img_shapes[-1]):
+            logger.warning_once("Qwen-Image-2.1 decode graph: padded SP target stays eager.")
             return
 
         first = kv_cache[0].get(cache_branch)
@@ -360,23 +433,24 @@ class QwenImage21DecodeGraphManager:
                     batch_size=batch_size,
                     prefix_len=prefix_len,
                     target_tokens=target_freqs.shape[0],
-                    in_channels=self.model.in_channels,
+                    in_channels=self.model.inner_dim if self.sequence_parallel else self.model.in_channels,
                     dtype=dtype,
                     device=first["key"].device,
                     kv_shapes=[block_cache[cache_branch]["key"].shape for block_cache in kv_cache],
                     kv_dtype=first["key"].dtype,
                     freqs=target_freqs,
+                    sequence_parallel=self.sequence_parallel,
                 )
             except torch.OutOfMemoryError as exc:
                 allocation_error = str(exc)
-            if allocation_error is not None:
+            if not self._agree(allocation_error is None):
                 # Keep a bounded failure marker without retaining tensors or the exception traceback.
                 self.entries[key] = None
                 current_omni_platform.empty_cache()
                 logger.warning(
                     "Qwen-Image-2.1 CUDA graph allocation failed for key=%s: %s. Falling back to eager decode.",
                     key,
-                    allocation_error,
+                    allocation_error or "a peer rank failed to allocate",
                 )
                 return
         else:
@@ -386,7 +460,7 @@ class QwenImage21DecodeGraphManager:
         if entry is not None:
             owner = self._owners.get(key)
             owner_prefix = owner() if owner is not None else None
-            if owner_prefix is not None and owner_prefix is not first["key"]:
+            if not self._agree(owner_prefix is None or owner_prefix is first["key"]):
                 # Another in-flight request still owns this entry's static
                 # buffers; refreshing them would overwrite that request's
                 # prefix mid-generation. This request decodes eagerly until
@@ -423,10 +497,9 @@ class QwenImage21DecodeGraphManager:
         """Replay the captured decode step, or return None to fall back to eager."""
         if not self.eligible() or torch.compiler.is_compiling():
             return None
-        if _dynamic_lora_wrappers_present(self.model):
-            self.clear()
+        if self._dynamic_lora_present():
             return None
-        if encoder_hidden_states_mask is not None:
+        if encoder_hidden_states_mask is not None and not self.sequence_parallel:
             text_positions = ~img_mask[0, : encoder_hidden_states_mask.shape[1]]
             if not bool(encoder_hidden_states_mask[:, text_positions].all()):
                 return None
@@ -453,7 +526,7 @@ class QwenImage21DecodeGraphManager:
 
         owner = self._owners.get(key)
         owner_prefix = owner() if owner is not None else None
-        if owner_prefix is not None and owner_prefix is not cached_key:
+        if owner_prefix is not cached_key:
             # The entry is owned by a different in-flight request (see
             # register_prefill); this request stays on the eager decode path
             # until the owner's cache is released.
@@ -468,9 +541,9 @@ class QwenImage21DecodeGraphManager:
             capture_error = None
             try:
                 entry.capture(lambda: self.model._decode_graph_forward(entry))
-            except Exception as exc:
-                capture_error = str(exc)
-            if capture_error is not None:
+            except Exception:
+                capture_error = traceback.format_exc()
+            if not self._agree(capture_error is None):
                 self.entries[key] = None
                 del entry
                 current_omni_platform.empty_cache()
@@ -478,12 +551,15 @@ class QwenImage21DecodeGraphManager:
                     "Qwen-Image-2.1 CUDA graph capture failed for key=%s: %s. "
                     "Falling back to eager decode for this shape.",
                     key,
-                    capture_error,
+                    capture_error or "a peer rank failed to capture",
                 )
                 return None
             logger.info("Captured Qwen-Image-2.1 decode graph for key=%s", key)
         entry.graph.replay()
+        entry.replays += 1
         assert entry.output is not None
+        if entry.sequence_parallel:
+            return entry.output
         # Clone before returning: the next replay of this graph overwrites its output.
         return entry.output.clone()
 
@@ -533,7 +609,7 @@ class QwenImage21DecodeGraphManager:
         released = False
         for key in list(self.entries):
             owner = self._owners.get(key)
-            if owner is not None and owner() is not None:
+            if not self._agree(owner is None or owner() is None):
                 continue
             self.entries.pop(key, None)
             self._owners.pop(key, None)

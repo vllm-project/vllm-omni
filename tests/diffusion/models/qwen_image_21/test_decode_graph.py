@@ -104,6 +104,136 @@ def decode(manager, cache, layout=(1, 2, 2)):
 
 
 @pytest.mark.cpu
+def test_lora_guard_reuses_scan_until_external_state_changes(graph_case, monkeypatch):
+    from vllm_omni.diffusion.graph import invalidate_denoise_graphs
+
+    manager, device, _ = graph_case
+    cache = make_cache(device, 1.0)
+    scans = []
+    wrappers = False
+
+    def scan(model):
+        scans.append(model)
+        return wrappers
+
+    monkeypatch.setattr(decode_graph, "_dynamic_lora_wrappers_present", scan)
+    register(manager, cache)
+    for _ in range(7):
+        decode(manager, cache)
+    assert len(scans) == 1
+    assert manager.entries
+
+    wrappers = True
+    invalidate_denoise_graphs("LoRA adapter activated")
+    assert decode(manager, cache) is None
+    assert not manager.entries
+    assert not manager._owners
+    for _ in range(7):
+        assert decode(manager, cache) is None
+    assert len(scans) == 2
+
+    wrappers = False
+    invalidate_denoise_graphs("LoRA manager closed")
+    register(manager, cache)
+    assert manager.entries
+    assert len(scans) == 3
+
+    invalidate_denoise_graphs("merged weights changed")
+    assert decode(manager, cache) is None
+    assert not manager.entries
+    assert len(scans) == 4
+
+
+@pytest.mark.cpu
+def test_prefill_rechecks_externally_installed_lora(graph_case, monkeypatch):
+    manager, device, _ = graph_case
+    cache = make_cache(device, 1.0)
+    monkeypatch.setattr(decode_graph, "_dynamic_lora_wrappers_present", lambda model: False)
+    register(manager, cache)
+    assert manager.entries
+    monkeypatch.setattr(decode_graph, "_dynamic_lora_wrappers_present", lambda model: True)
+    register(manager, make_cache(device, 2.0))
+    assert not manager.entries
+    assert not manager._owners
+
+
+@pytest.mark.cpu
+def test_sp_registration_uses_local_projected_rows_and_rejects_padding(graph_case, monkeypatch):
+    manager, device, _ = graph_case
+    manager.sequence_parallel = True
+    manager.model.inner_dim = 12
+    manager.model.parallel_config = SimpleNamespace(sequence_parallel_size=2)
+    monkeypatch.setattr(manager, "_agree", lambda ready: ready)
+    cache = make_cache(device, 1.0)
+    manager.register_prefill(
+        kv_cache=cache,
+        cache_branch="cond",
+        prefix_len=2,
+        img_shapes=[(1, 2, 2)],
+        target_freqs=torch.ones(2, 4),
+        joint_key_valid=None,
+        dtype=torch.float32,
+    )
+    entry = next(iter(manager.entries.values()))
+    assert entry.hidden.shape == (1, 2, 12)
+    assert entry.sequence_parallel
+    manager.register_prefill(
+        kv_cache=cache,
+        cache_branch="cond",
+        prefix_len=2,
+        img_shapes=[(1, 1, 3)],
+        target_freqs=torch.ones(2, 4),
+        joint_key_valid=None,
+        dtype=torch.float32,
+    )
+    assert list(manager.entries.values()) == [entry]
+
+
+@pytest.mark.cpu
+def test_sp_agreement_stays_on_cpu_under_default_device_context(graph_case, monkeypatch):
+    from vllm_omni.diffusion.distributed import parallel_state
+
+    manager, _, _ = graph_case
+    manager.sequence_parallel = True
+    group = object()
+    monkeypatch.setattr(parallel_state, "get_sp_group", lambda: SimpleNamespace(cpu_group=group))
+
+    def reduce(status, *, op, group):
+        assert status.device.type == "cpu"
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", reduce)
+    with torch.device("meta"):
+        assert manager._agree(True)
+        assert not manager._agree(False)
+
+
+@pytest.mark.cpu
+def test_peer_allocation_failure_discards_successful_local_entry(graph_case, monkeypatch):
+    manager, device, cleanup = graph_case
+    cache = make_cache(device, 1.0)
+    monkeypatch.setattr(manager, "_agree", lambda ready: False)
+    register(manager, cache)
+    assert list(manager.entries.values()) == [None]
+    assert cleanup
+    assert not manager._owners
+
+
+@pytest.mark.cpu
+def test_head_workspace_invalidation_keeps_prefix_and_owner(graph_case):
+    manager, device, _ = graph_case
+    cache = make_cache(device, 1.0)
+    register(manager, cache)
+    entry = next(iter(manager.entries.values()))
+    entry.graph = object()
+    entry.output = torch.zeros(4)
+    prefix = entry.k[0]
+    manager.invalidate_graphs()
+    assert entry.graph is None and entry.output is None
+    assert entry.k[0] is prefix
+    assert next(iter(manager._owners.values()))() is cache[0]["cond"]["key"]
+
+
+@pytest.mark.cpu
 def test_release_idle_entries_drops_dead_owners_and_keeps_live_ones(graph_case):
     manager, device, cleanup = graph_case
     manager.max_entries = 8
@@ -694,6 +824,29 @@ class WorkspaceGemmModel(DecodeModel):
 
     def _decode_graph_forward(self, entry):
         return super()._decode_graph_forward(entry) + torch.mm(self.lhs, self.rhs).float().mean()
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_static_policy_keeps_normal_capture_and_replay(graph_case, monkeypatch):
+    manager, device, _ = graph_case
+    cache = make_cache(device, 1.0)
+    register(manager, cache)
+    calls = []
+    original = manager.model._decode_graph_forward
+
+    def observe(entry):
+        calls.append((torch.is_inference_mode_enabled(), torch.is_grad_enabled()))
+        return original(entry)
+
+    monkeypatch.setattr(manager.model, "_decode_graph_forward", observe)
+    entry = next(iter(manager.entries.values()))
+    with torch.inference_mode():
+        actual = decode(manager, cache)
+        torch.testing.assert_close(actual, torch.ones_like(actual).sin() + 5.0)
+        assert calls == [(False, False)] * 3
+        assert entry.captures == entry.replays == 1
+        torch.testing.assert_close(decode(manager, cache), actual, rtol=0, atol=0)
+        assert len(calls) == 3 and entry.replays == 2
 
 
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
