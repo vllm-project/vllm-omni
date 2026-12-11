@@ -2777,6 +2777,7 @@ class AttentionConfig:
     layouts: dict[str, Any] | None = None
     schedule: dict[str, Any] | None = None
     small_request: dict[str, Any] | None = None
+    additional_schedules: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         active = any(value is not None for value in (self.layout, self.layouts, self.schedule))
@@ -2805,8 +2806,10 @@ class AttentionConfig:
             from vllm_omni.diffusion.attention.strategy import AttentionStrategy
 
             self.strategy = AttentionStrategy(
-                self.presets, self.layout, self.layouts, self.schedule, self.small_request
+                self.presets, self.layout, self.layouts, self.schedule, self.small_request, self.additional_schedules
             )
+        elif self.additional_schedules:
+            raise ValueError("Named schedules require an active attention strategy")
         elif self.small_request is not None:
             raise ValueError("small_request requires an active strategy with layouts and a schedule")
 

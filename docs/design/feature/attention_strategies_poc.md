@@ -20,6 +20,19 @@ recipe = Path("recipes/attention/cosmos3-nano-mixed60.json")
 diffusion_attention_config = json.loads(recipe.read_text())
 ```
 
+The serving CLI accepts the same recipe as JSON:
+
+```bash
+vllm serve nvidia/Cosmos3-Nano --omni \
+  --diffusion-attention-config "$(cat recipes/attention/cosmos3-nano-mixed60.json)"
+```
+
+Cosmos3 transfer uses `additional_schedules.transfer` when present, including for small requests.
+The bundled recipe keeps transfer dense at every step. A transfer schedule shares the default
+schedule's layouts and supports the same `step_index` and `step_fraction` coordinates.
+Omitting it lets transfer follow the default schedule and small-request rule.
+The pipeline rejects unsupported mode names at startup.
+
 The recipe targets Hopper (SM90) and datacenter Blackwell (SM100 and SM103).
 Requests below 20,000 generation tokens use dense FlashAttention for every step.
 Cosmos3 counts video latent patches before sequence sharding. At 20,000 tokens or more,
