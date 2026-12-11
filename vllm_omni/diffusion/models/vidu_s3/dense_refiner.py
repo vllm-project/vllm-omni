@@ -12,6 +12,10 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.cuda_graph import GraphedForward
+from vllm_omni.platforms import current_omni_platform
+
 from .kernels.rope import (
     RotaryPhases,
     apply_rotary,
@@ -23,6 +27,7 @@ from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
     ascend_fast_mode,
+    gather_heads,
     gather_sequence,
     heads_to_sequence,
     is_gpu_collective_backend,
@@ -42,6 +47,35 @@ class ViduS3DenseRefiner(nn.Module):
 
     ALLOWED_GEMM_BACKENDS = frozenset({"int8", "bf16"})
     DEFAULT_GEMM_BACKEND = "int8"
+    refiner_graph: GraphedForward | None = None
+
+    def enable_refiner_graph(self) -> None:
+        """Capture and replay the refiner transformer blocks with GraphedForward."""
+        graph_cls = current_omni_platform.get_graphed_forward_cls()
+        self.refiner_graph = graph_cls(
+            self._forward_blocks,
+            device=self.device,
+            max_entries=8,
+            group=self.cp_group,
+            name="vidu-s3-refiner",
+        )
+
+    def enable_fp8_linear(self) -> None:
+        """Convert every quantized ``Int8Linear`` layer in the refiner to per-channel W8A8 FP8."""
+        for module in self.modules():
+            if isinstance(module, Int8Linear):
+                module.enable_fp8_linear()
+
+    def enable_sm90_int8(self) -> bool:
+        """Prepare the SM90 TMA+WGMMA INT8 extension and enable it on refiner ``Int8Linear`` layers."""
+        from .kernels.int8_sm90 import prepare_sm90_module
+
+        if prepare_sm90_module(self.device) is None:
+            return False
+        for module in self.modules():
+            if isinstance(module, Int8Linear):
+                module.enable_sm90_int8()
+        return True
 
     def __init__(
         self,
@@ -230,6 +264,19 @@ class ViduS3DenseRefiner(nn.Module):
             )
         return selector, video_rope, audio_rope
 
+    def _forward_blocks(
+        self,
+        video: Tensor,
+        audio: Tensor | None,
+        selector: Tensor | int,
+        video_rope: RotaryPhases,
+        audio_rope: RotaryPhases | None,
+    ) -> Tensor:
+        """Run all refiner transformer blocks followed by the final projection."""
+        for block in self.vidu_blocks:
+            video, audio = block(video, audio, selector, video_rope, audio_rope)
+        return self.final_layer(video, selector)
+
     def forward_with_positions(self, state: Tensor, audio_ref: Tensor | None, positions: Positions) -> Tensor:
         batch, _, frames, height, width = state.shape
         selector, video_rope, audio_rope = positions
@@ -238,10 +285,17 @@ class ViduS3DenseRefiner(nn.Module):
         audio = None
         if self.task == "avatar":
             audio = audio_ref.permute(2, 0, 1).to(self.dtype)
-            audio = self.a_embed(split_sequence(audio, self.cp_group).transpose(0, 1))
-        for block in self.vidu_blocks:
-            video, audio = block(video, audio, selector, video_rope, audio_rope)
-        velocity = self.final_layer(video, selector).transpose(0, 1)
+            audio = self.a_embed(audio.transpose(0, 1))
+        if self.refiner_graph is not None:
+            velocity = self.refiner_graph(
+                video=video,
+                audio=audio,
+                selector=selector,
+                video_rope=video_rope,
+                audio_rope=audio_rope,
+            ).transpose(0, 1)
+        else:
+            velocity = self._forward_blocks(video, audio, selector, video_rope, audio_rope).transpose(0, 1)
         velocity = gather_sequence(
             velocity,
             sequence_counts(frames * height * width, self.cp_group),
@@ -279,6 +333,22 @@ class RefinerAttention(nn.Module):
         super().__init__()
         self.cp_group = cp_group
         self.heads, self.head_dim = heads, hidden // heads
+        cp_size = dist.get_world_size(cp_group) if cp_group is not None else 1
+        self.local_heads = heads // cp_size
+        self.head_start = self.local_heads * (dist.get_rank(cp_group) if cp_group is not None else 0)
+        self._attention = (
+            None
+            if current_omni_platform.is_npu()
+            else Attention(
+                self.local_heads,
+                self.head_dim,
+                causal=False,
+                softmax_scale=self.head_dim**-0.5,
+                role="vidu_s3.refiner",
+                role_category="self",
+                skip_sequence_parallel=True,
+            )
+        )
         linear = Int8Linear if quantized else nn.Linear
         self.x_qkv = linear(hidden, 3 * hidden, bias=False, dtype=torch.bfloat16)
         self.x_proj = linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
@@ -302,6 +372,12 @@ class RefinerAttention(nn.Module):
         local = heads_to_sequence(value, counts, self.cp_group)
         return projection(local.permute(2, 0, 1, 3).flatten(2))
 
+    def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+        """Attention over ``[batch, heads, tokens, head_dim]``, returning ``[tokens, heads, batch, head_dim]``."""
+        if q.device.type == "npu" or self._attention is None:
+            return vidu_attention(q, k, v).permute(2, 1, 0, 3)
+        return self._attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).permute(1, 2, 0, 3)
+
     def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.project_qkv(video, self.x_qkv, video_counts)
@@ -310,9 +386,10 @@ class RefinerAttention(nn.Module):
         q = apply_rotary(self.q_layernorm(q.float()), video_rope, output_dtype=q.dtype)
         k = apply_rotary(self.k_layernorm(k.float()), video_rope, output_dtype=k.dtype)
         if audio is not None:
-            audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
-            aqkv = self.project_qkv(audio, self.a_qkv, audio_counts)
-            aq, ak, av = aqkv.permute(2, 1, 0, 3, 4).unbind(-2)
+            band = slice(self.head_start, self.head_start + self.local_heads)
+            aqkv = self.a_qkv(audio).unflatten(-1, (self.heads, 3, self.head_dim))[:, :, band]
+            aq, ak, av = aqkv.transpose(1, 2).unbind(-2)
+            audio_tokens = audio.size(1)
             aq = apply_rotary(self.a_q_layernorm(aq.float()), audio_rope, output_dtype=aq.dtype)
             ak = apply_rotary(self.a_k_layernorm(ak.float()), audio_rope, output_dtype=ak.dtype)
             q, k, v = (
@@ -320,16 +397,12 @@ class RefinerAttention(nn.Module):
                 torch.cat((k, ak), dim=2),
                 torch.cat((v, av), dim=2),
             )
-        # q, k and v are [batch, heads, tokens, head_dim], the layout SDPA
-        # attends over; the backbones transpose because they hold [batch,
-        # tokens, heads, head_dim]. The result returns as [tokens, heads, batch, head_dim].
-        out = vidu_attention(q, k, v).permute(2, 1, 0, 3)
+        out = self.attend(q, k, v)
         if audio is None:
             return self.project_output(out, self.x_proj, video_counts), None
-        x_out, a_out = out.split((sum(video_counts), sum(audio_counts)))
-        return self.project_output(x_out, self.x_proj, video_counts), self.project_output(
-            a_out, self.a_proj, audio_counts
-        )
+        x_out, a_out = out.split((sum(video_counts), audio_tokens))
+        a_local = gather_heads(a_out, self.cp_group).permute(2, 0, 1, 3).flatten(2)
+        return self.project_output(x_out, self.x_proj, video_counts), self.a_proj(a_local)
 
 
 class RefinerAdaLN(nn.Module):
