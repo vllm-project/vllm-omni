@@ -1447,6 +1447,24 @@ existing weight placement. Disabling the result cache also disables automatic
 AdaLN offload. Explicitly enabling it in an incompatible configuration raises
 an error.
 
+`minimax_h3_adaln_cache_mb` bounds the resident projection cache in MiB
+(default 256). The cache holds one entry per block and timestep, so a long
+schedule keeps more of it when the budget is larger:
+
+```bash
+--cache-config '{"minimax_h3_adaln_offload": true, "minimax_h3_adaln_cache_mb": 1024}'
+```
+
+A 50-step schedule alone fills about 970 MiB. With the default 256 MiB budget, a
+server that serves both the 8-step and 50-step schedules cannot keep both: once
+the budget is full, later entries are not stored, so every request recomputes
+the steps outside the retained subset, adding roughly 2.8-3.3 s per request.
+Size the budget for both schedules:
+
+```bash
+--cache-config '{"minimax_h3_adaln_cache_mb": 2048}'
+```
+
 ### Optional offline sidecar
 
 An offline sidecar can seed the first projection results; it is not required to

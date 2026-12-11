@@ -47,9 +47,16 @@ class _Request:
     resumable: bool = False
     max_tokens: int = 128
     spec_token_ids: list[int] = field(default_factory=list)
+    # check_stop reads the frozen stop_token_ids_set SamplingParams derives
+    # from stop_token_ids in __post_init__, not the list itself.
     sampling_params: object = field(
         default_factory=lambda: SimpleNamespace(
-            num_logprobs=None, eos_token_id=_EOS, stop_token_ids=[_TTS_EOS], min_tokens=0, repetition_detection=None
+            num_logprobs=None,
+            eos_token_id=_EOS,
+            stop_token_ids=[_TTS_EOS],
+            stop_token_ids_set=frozenset({_TTS_EOS}),
+            min_tokens=0,
+            repetition_detection=None,
         )
     )
 
@@ -251,6 +258,7 @@ def test_length_stop_after_an_end_token_outside_the_stop_list_ends_length_capped
     # terminal forward still returns the final token's own row.
     scheduler, request = _scheduler(monkeypatch)
     request.sampling_params.stop_token_ids = []
+    request.sampling_params.stop_token_ids_set = frozenset()
     request.output_token_ids = [11, _TTS_EOS]
     request.num_computed_tokens = 3
     request.max_tokens = 3

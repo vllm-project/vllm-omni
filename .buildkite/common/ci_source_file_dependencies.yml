@@ -476,7 +476,8 @@ x-lingbot-world: &lingbot_world
   - vllm_omni/diffusion/models/lingbot_world/
 
 # Sparse FA4 Ready jobs. pyproject.toml stays here because the fa4 extra
-# pins flash-attn-4[cu13].
+# pins flash-attn-4[cu13]; docker/Dockerfile.ci stays here because vLLM/cuDNN
+# pin bumps must re-qualify Hopper sparse kernels.
 x-sparse-fa4: &sparse_fa4
   - tests/conftest.py
   - tests/helpers/
@@ -484,6 +485,7 @@ x-sparse-fa4: &sparse_fa4
   - vllm_omni/diffusion/
   - vllm_omni/platforms/
   - pyproject.toml
+  - docker/Dockerfile.ci
 
 
 source_file_dependencies:
@@ -662,6 +664,7 @@ source_file_dependencies:
     - vllm_omni/diffusion/offloader/
 
   diffusion_quantization:
+    - benchmarks/diffusion/quantization_quality.py
     - tests/diffusion/quantization/
     - vllm_omni/diffusion/quantization/
 
@@ -707,6 +710,8 @@ source_file_dependencies:
 
   omni_qwen3_omni_function:
     - *qwen3_omni
+    - tests/helpers/backend_logs.py
+    - tests/helpers/tests/test_backend_logs.py
     - tests/helpers/assertions.py
     - vllm_omni/lora/
     - tests/e2e/features/rlhf_test/test_qwen3_omni_merged_lora.py
