@@ -145,7 +145,8 @@ is gated to NVIDIA and XPU (it passes on the MI325X with the gate removed).
 | --- | ---: | ---: | --- |
 | Text-to-image, 1024x1024, 50 steps, cfg 4.0, think off | 4.53 s (4.52-4.55) | 35.1 | portrait as prompted |
 | Image editing, 25 steps, cfg 4.0, think on | 19.14 s (19.10-19.23) | 38.8-39.3 | same subject and layout, oil-painting style, 2048x2048 |
-| 8-step distilled LoRA, 1024x1024, cfg 1.0 | 0.86 s (0.82-0.87) | 34.9-35.6 | sharp, not blown out |
+| 8-step distilled LoRA, 1024x1024, cfg 1.0, default allocator | 0.85 s (0.82-0.91) | 35.1-35.6 | sharp, not blown out |
+| 8-step distilled LoRA, same, expandable segments | 0.86 s (0.82-0.87) | 34.9 | same image as the default allocator |
 | Online `img2text`, `Describe this image.` | 5.82 s (5.74-5.92) | 35.2 | describes the woman, the log wall and the red house outside; cut at the default 512 output tokens, inside the thinking section |
 | Online `text2text`, capital of France | 1.37 s (1.36-1.38) | 35.2 | `Paris` |
 
@@ -154,10 +155,11 @@ Each row runs the command above for its case. Offline latency is the example's
 the peak of each run above its idle `rocm-smi` reading, sampled every second;
 the online rows share one server. The timing and sampling wrapper is `bench.sh`
 in the release (see Reproduce).
-The LoRA row covers runs with the default allocator and with
-`PYTORCH_HIP_ALLOC_CONF=expandable_segments:True`, which give the same peak and
-a bitwise-identical image. The generated images are bitwise identical across
-the measured runs. The image-editing command passes
+The two LoRA rows differ only in the allocator: the expandable-segments run
+sets both `PYTORCH_HIP_ALLOC_CONF` and `PYTORCH_CUDA_ALLOC_CONF` to
+`expandable_segments:True`. Their peaks are similar, and the two settings
+produce bitwise-identical images. The generated images are bitwise identical
+across the measured runs. The image-editing command passes
 `--resolution 1024`, which the SenseNova pipeline does not read: without
 `height` and `width` in the request it uses its default 2048x2048 on every
 platform.
