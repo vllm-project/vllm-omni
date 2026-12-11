@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -27,11 +28,13 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from safetensors.torch import load_file
 from torch import nn
+from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.platforms import current_omni_platform
 
 MINIMAX_H3_IMAGE_VAE_RATIO = 16
+_VAE_TRITON_3PT_ENV = "VLLM_OMNI_VAE_TRITON_3PT"
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
 _IMAGENET_STD = (0.229, 0.224, 0.225)
 
@@ -282,6 +285,70 @@ class _ViT2dDecoder(nn.Module):
         with torch.autocast(x.device.type, enabled=False):
             return linear(x.to(linear.weight.dtype)).to(out_dtype)
 
+    def _forward_blocks_triton_3pt(self, hidden: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        """Run transformer blocks via 3-point Triton fusion (QK-Norm+RoPE & Scaled-Res+RMSNorm)."""
+        from .vae_triton_vit import (
+            fused_vae_qk_norm_rope,
+            fused_vae_scaled_res_rmsnorm,
+        )
+
+        batch, seq, _ = hidden.shape
+        x_cur = hidden.to(torch.bfloat16).contiguous()
+        cos_r, sin_r = rope
+        blks = self.transformer_blocks
+        h_in = _fp32_norm(blks[0].norm1, x_cur)
+        for bi, blk in enumerate(blks):
+            attn = blk.attn
+            qkv = attn.to_qkv(h_in).view(batch, seq, attn.heads, 3 * attn.dim_head)
+            q_eps = float(attn.norm_q.eps) if attn.norm_q.eps is not None else 1e-5
+            q, k, v = fused_vae_qk_norm_rope(qkv, cos_r, sin_r, eps=q_eps)
+            ao = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+            ao = attn.to_out(ao.transpose(1, 2).reshape(batch, seq, -1)).contiguous()
+            norm2_eps = float(blk.norm2.eps) if blk.norm2.eps is not None else 1e-5
+            x_cur, h2 = fused_vae_scaled_res_rmsnorm(x_cur, ao, blk.scale1, blk.norm2.weight, eps=norm2_eps)
+            mo = blk.ff(h2).contiguous()
+            if bi + 1 < len(blks):
+                next_norm1 = blks[bi + 1].norm1
+                norm1_eps = float(next_norm1.eps) if next_norm1.eps is not None else 1e-5
+                x_cur, h_in = fused_vae_scaled_res_rmsnorm(x_cur, mo, blk.scale2, next_norm1.weight, eps=norm1_eps)
+            else:
+                x_cur = (x_cur.float() + mo.float() * blk.scale2.float()).to(x_cur.dtype)
+        return x_cur.to(hidden.dtype)
+
+    def _can_use_triton_3pt(self, hidden: torch.Tensor, rope: tuple[torch.Tensor, torch.Tensor]) -> bool:
+        if (
+            not HAS_TRITON
+            or os.getenv(_VAE_TRITON_3PT_ENV, "0") != "1"
+            or hidden.numel() == 0
+            or not (hidden.device.type == "npu" or (hidden.device.type == "cuda" and torch.version.hip is None))
+            or hidden.dtype != torch.bfloat16
+            or rope[0].dtype != torch.bfloat16
+            or hidden.shape[-1] not in (512, 1024, 2048)
+            or rope[0].shape[-1] != 32
+            or torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
+            or not self.transformer_blocks
+        ):
+            return False
+        if torch.nn.modules.module._global_forward_hooks or torch.nn.modules.module._global_forward_pre_hooks:
+            return False
+        for blk in self.transformer_blocks:
+            if type(blk) is not _TransformerBlock or type(blk.attn) is not _Attention:
+                return False
+            if blk.attn.dim_head != 64 or blk.attn.heads not in (8, 16, 32):
+                return False
+            if (
+                not isinstance(blk.norm1, nn.RMSNorm)
+                or blk.norm1.weight is None
+                or not isinstance(blk.norm2, nn.RMSNorm)
+                or blk.norm2.weight is None
+            ):
+                return False
+            bypassed = (blk, blk.attn, blk.norm1, blk.norm2, blk.attn.norm_q, blk.attn.norm_k)
+            if any(mod._forward_hooks or mod._forward_pre_hooks for mod in bypassed):
+                return False
+        return True
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """``[B, C, h, w]`` latents to ``[B, 3, 16h, 16w]`` normalized pixels."""
         batch, _, height, width = x.shape
@@ -297,8 +364,11 @@ class _ViT2dDecoder(nn.Module):
         )
         cos, sin = self.pos_embed(ids)
         rope = (cos.to(rope_dtype), sin.to(rope_dtype))
-        for block in self.transformer_blocks:
-            hidden = block(hidden, rope)
+        if self._can_use_triton_3pt(hidden, rope):
+            hidden = self._forward_blocks_triton_3pt(hidden, rope)
+        else:
+            for block in self.transformer_blocks:
+                hidden = block(hidden, rope)
         hidden = self.norm_out(hidden)
         out = self._linear_no_autocast(self.proj_out, hidden, hidden.dtype)[:, :num_patches]
         patch = self.patch_size
@@ -343,7 +413,9 @@ def _blend(a: torch.Tensor, b: torch.Tensor, extent: int, dim: int) -> torch.Ten
     return blended
 
 
-def _assemble_tiles(rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_overlap: Sequence[int]) -> torch.Tensor:
+def _assemble_tiles_loop(
+    rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_overlap: Sequence[int]
+) -> torch.Tensor:
     last_row, last_col = len(rows) - 1, len(rows[0]) - 1
     height = sum(row[0].shape[-2] - (y_overlap[i] if i < last_row else 0) for i, row in enumerate(rows))
     width = sum(tile.shape[-1] - (x_overlap[j] if j < last_col else 0) for j, tile in enumerate(rows[0]))
@@ -366,6 +438,31 @@ def _assemble_tiles(rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_
             x_offset += tile.shape[-1]
         y_offset += row_height
     return output
+
+
+def _assemble_tiles(rows: list[list[torch.Tensor]], y_overlap: Sequence[int], x_overlap: Sequence[int]) -> torch.Tensor:
+    first = rows[0][0]
+    if (
+        len(rows) > 1
+        and len(rows[0]) > 1
+        and len(set(y_overlap)) == 1
+        and len(set(x_overlap)) == 1
+        and all(t.shape == first.shape for row in rows for t in row)
+        and first.ndim == 5
+        and first.shape[0] == 1
+        and first.shape[2] == 1
+        and 0 < int(y_overlap[0]) < first.shape[-2]
+        and 0 < int(x_overlap[0]) < first.shape[-1]
+    ):
+        from .vae_triton_vit import assemble_tiles_uniform_bit_exact
+
+        tiles_rc = torch.stack([tile[0, :, 0] for row in rows for tile in row], dim=0).view(
+            len(rows), len(rows[0]), first.shape[1], first.shape[-2], first.shape[-1]
+        )
+        return assemble_tiles_uniform_bit_exact(
+            tiles_rc, overlap_h=int(y_overlap[0]), overlap_w=int(x_overlap[0])
+        ).unsqueeze(2)
+    return _assemble_tiles_loop(rows, y_overlap, x_overlap)
 
 
 # ---------------------------------------------------------------------------
