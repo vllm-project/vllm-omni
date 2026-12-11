@@ -192,6 +192,12 @@ class AttentionBackend(ABC):
         return False
 
     @classmethod
+    def supports_published_mask_mode(cls, attention_spec: object | None = None) -> bool:
+        """Whether this backend honors ``AttentionMetadata.extra['attention_mask_mode']``."""
+        del attention_spec
+        return False
+
+    @classmethod
     def supports_dense_4d_mask(cls, attention_spec: object | None = None) -> bool:
         """Whether a dense ``[B, 1|H, Q, KV]`` Boolean mask can be consumed natively.
 

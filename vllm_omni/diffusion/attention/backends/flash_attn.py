@@ -20,6 +20,10 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     QueryRange,
 )
 from vllm_omni.diffusion.attention.backends.sdpa import _maybe_reshape_attn_mask
+from vllm_omni.diffusion.attention.backends.utils.fa import (
+    resolve_published_mask_mode,
+    should_use_masked_attn,
+)
 from vllm_omni.diffusion.attention.backends.utils.piecewise_attn import (
     piecewise_attn,
     run_paged_piecewise_plan,
@@ -336,18 +340,7 @@ def _normalize_flash_attention_metadata(
     attention_mask = attn_metadata.attn_mask if attn_metadata is not None else None
     full_attn_spans = attn_metadata.full_attn_spans if attn_metadata is not None else None
     extra = attn_metadata.extra if attn_metadata is not None else {}
-    published_mask_mode = extra.get("attention_mask_mode")
-    if attention_mask is None:
-        mask_mode = MaskMode.NONE
-    elif published_mask_mode is None:
-        mask_mode = MaskMode.UNKNOWN
-    else:
-        try:
-            mask_mode = MaskMode(published_mask_mode)
-        except ValueError as error:
-            raise ValueError(f"Unknown attention_mask_mode {published_mask_mode!r}") from error
-        if mask_mode is MaskMode.UNKNOWN:
-            raise ValueError("attention_mask_mode='unknown' is reserved for unpublished semantics")
+    mask_mode = resolve_published_mask_mode(attention_mask, extra)
     # Piecewise dispatch takes precedence and does not consume packed metadata.
     present_packed_keys = [key for key in _PACKED_KEYS if key in extra] if full_attn_spans is None else []
     if present_packed_keys and len(present_packed_keys) != len(_PACKED_KEYS):
@@ -458,6 +451,12 @@ class FlashAttentionBackend(AttentionBackend):
     def supports_attention_mask(cls, attention_spec: object | None = None) -> bool:
         del attention_spec
         return True
+
+    @classmethod
+    def supports_published_mask_mode(cls, attention_spec: object | None = None) -> bool:
+        """Whether this backend honors ``AttentionMetadata.extra['attention_mask_mode']``."""
+        del attention_spec
+        return current_omni_platform.is_cuda() or current_omni_platform.is_rocm() or current_omni_platform.is_musa()
 
     @classmethod
     def supports_dense_4d_mask(cls, attention_spec: object | None = None) -> bool:
@@ -1008,14 +1007,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 max_seqlen_k=extra["max_seqlen_k"],
             )
 
-        use_masked_path = False
-        if attention_mask is not None:
-            use_masked_path = (
-                torch.any(~attention_mask)
-                if metadata_plan.mask_mode is MaskMode.UNKNOWN
-                else metadata_plan.mask_mode is not MaskMode.NONE
-            )
-        if use_masked_path:
+        if attention_mask is not None and should_use_masked_attn(attention_mask, metadata_plan.mask_mode):
             self._warn_fa_deterministic_non_dense("masked-varlen")
             return self._forward_varlen_masked(
                 query,
