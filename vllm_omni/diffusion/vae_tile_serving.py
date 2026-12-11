@@ -144,16 +144,29 @@ def setup_hunyuan_vae_tile_runner(worker: Any) -> dict[str, Any] | None:
     if enable_graph and bool(getattr(od_config, "enforce_eager", False)):
         logger.info("Honoring explicit vae_tile_graph=True for VAE tile decode while stage enforce_eager=True")
 
-    # NPU: K>1 combined with N>1 is not combination-qualified by default.
-    concurrent_safe = True
-    if device.type == "npu" and batch_size > 1:
-        concurrent_safe = False
-
     backend = create_vae_tile_backend(
         device,
         max_streams=DEFAULT_QUALIFIED_STREAM_CAP,
         enable_graph=enable_graph,
     )
+    capture_safe = (
+        enable_graph
+        and bool(getattr(backend, "enable_graph", False))
+        and callable(getattr(backend, "capture_replicas", None))
+    )
+    if enable_graph and not capture_safe:
+        logger.warning(
+            "vae_tile_graph=True requested but backend %s on %s does not support graph capture; running eager",
+            type(backend).__name__,
+            device,
+        )
+        if batch_size == 1:
+            return None
+
+    # Only declare multi-stream concurrency when the backend provides >=2 streams.
+    # NPU: K>1 combined with N>1 is not combination-qualified by default.
+    concurrent_safe = backend.max_streams >= 2 and not (device.type == "npu" and batch_size > 1)
+
     # Match decoder weight dtype: do not force fp16 autocast on float32 weights
     # (that would diverge from native tile_exec and break quality gates).
     weight_dtype = next(vae.decoder.parameters()).dtype
@@ -166,7 +179,7 @@ def setup_hunyuan_vae_tile_runner(worker: Any) -> dict[str, Any] | None:
             operation="decode",
             batching_safe=True,
             concurrent_safe=concurrent_safe,
-            capture_safe=enable_graph,
+            capture_safe=capture_safe,
             mutable_state="none",
             resident_weights=True,
             weight_generation=0,
@@ -185,7 +198,18 @@ def setup_hunyuan_vae_tile_runner(worker: Any) -> dict[str, Any] | None:
 
     worker.register_vae_tile_runner(runner, examples)
     limit_bytes, peak_headroom = derive_vae_tile_budget(device)
-    report = worker.prepare_vae_tile_runners(limit_bytes=limit_bytes, peak_headroom_bytes=peak_headroom)
+    try:
+        report = worker.prepare_vae_tile_runners(limit_bytes=limit_bytes, peak_headroom_bytes=peak_headroom)
+    except Exception as exc:
+        logger.warning(
+            "Hunyuan VaeTileRunner preparation failed (limit_bytes=%d headroom=%d); "
+            "detaching runner and falling back to native tiled decode: %s",
+            limit_bytes,
+            peak_headroom,
+            exc,
+        )
+        _detach_and_unregister(worker, vae, runner)
+        return {"failed": {runner.decoder_identity: {"error": str(exc), "report": None}}}
     if report.get("failed"):
         logger.warning(
             "Hunyuan VaeTileRunner admission failed (limit_bytes=%d headroom=%d); "
@@ -194,22 +218,26 @@ def setup_hunyuan_vae_tile_runner(worker: Any) -> dict[str, Any] | None:
             peak_headroom,
             report["failed"],
         )
-        vae.attach_vae_tile_runner(None)
-        unregister = getattr(worker, "unregister_vae_tile_runner", None)
-        if callable(unregister):
-            unregister(runner.decoder_identity)
-        else:
-            from vllm_omni.diffusion.worker.diffusion_worker import _vae_tile_runtime_of
-
-            _vae_tile_runtime_of(worker).unregister(runner.decoder_identity)
+        _detach_and_unregister(worker, vae, runner)
         return report
     logger.info(
         "Hunyuan VaeTileRunner prepared: K=%d graph=%s selected_n=%s limit_bytes=%d headroom=%d report=%s",
         batch_size,
-        enable_graph,
+        capture_safe,
         getattr(runner, "selected_n", None),
         limit_bytes,
         peak_headroom,
         report,
     )
     return report
+
+
+def _detach_and_unregister(worker: Any, vae: DistributedAutoencoderKLHunyuan, runner: VaeTileRunner) -> None:
+    vae.attach_vae_tile_runner(None)
+    unregister = getattr(worker, "unregister_vae_tile_runner", None)
+    if callable(unregister):
+        unregister(runner.decoder_identity)
+    else:
+        from vllm_omni.diffusion.worker.diffusion_worker import _vae_tile_runtime_of
+
+        _vae_tile_runtime_of(worker).unregister(runner.decoder_identity)

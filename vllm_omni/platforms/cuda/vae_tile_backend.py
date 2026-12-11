@@ -257,7 +257,7 @@ class CudaVaeTileBackend:
         example: torch.Tensor,
         stream: torch.cuda.Stream,
     ) -> _CudaGraphReplica:
-        with torch.cuda.stream(stream):
+        with torch.inference_mode(), torch.cuda.stream(stream):
             static_input = torch.empty_strided(example.shape, example.stride(), dtype=example.dtype, device=self.device)
             static_input.copy_(example)
             for _ in range(self.warmup_iters):
