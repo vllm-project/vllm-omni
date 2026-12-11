@@ -69,6 +69,13 @@
       }
     }
   },
+  "benchmark_overrides": {
+    "duplex_eval_evaluate": {
+      "expected": true,
+      "value": false,
+      "reason": "Run the C8 comparison for performance only, matching the C1 scoring policy."
+    }
+  },
   "benchmark_additions": {
     "duplex_eval_protocol": {
       "value": "sglang-session",
@@ -80,7 +87,7 @@
     "configuration": "sglang-h100-session-c8",
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "This adapter selects c8_accuracy_response_stats (120 prompts, concurrency 8). Source judging stays enabled. The Session config admits 8 sessions, matching concurrency 8."
+      "This adapter selects c8_accuracy_response_stats (120 prompts, concurrency 8) for performance only. The Session config admits 8 sessions, matching concurrency 8."
     ],
     "inference_devices": 2
   }

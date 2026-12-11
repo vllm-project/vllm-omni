@@ -19,28 +19,21 @@ ADAPTER = Path("tests/dfx/perf/adapters/qwen3_omni_seed_tts_replica2.json")
 
 
 @pytest.mark.parametrize(
-    ("adapter_name", "evaluate", "judge_device"),
+    "adapter_name",
     [
-        ("minicpmo_duplex_eval_c8_h100", True, "1"),
-        ("qwen3_omni_duplex_eval_c8_h100", True, "2"),
-        ("minicpmo_duplex_eval_c8_npu", False, None),
-        ("minicpmo_duplex_eval_c1_h100", False, None),
+        "minicpmo_duplex_eval_c8_h100",
+        "qwen3_omni_duplex_eval_c8_h100",
+        "minicpmo_duplex_eval_c8_npu",
     ],
 )
-def test_duplex_comparison_inherits_judge_for_cuda_evaluation(adapter_name, evaluate, judge_device):
+def test_duplex_c8_comparison_runs_for_performance_only(adapter_name):
     path = Path(f"tests/dfx/perf/adapters/{adapter_name}.json")
-    adapter = json.loads((resolver.ROOT / path).read_text(encoding="utf-8"))
-    source = adapter["source"]
-    cases = json.loads((resolver.ROOT / source["file"]).read_text(encoding="utf-8"))
-    source_case = next(case for case in cases if case["test_name"] == source["test_name"])
     (resolved,) = resolver.resolve_comparison_config(path)
-
-    assert bool(resolved["benchmark_params"][0].get("duplex_eval_evaluate")) is evaluate
-    if judge_device is None:
-        assert "judge_server_params" not in resolved
-    else:
-        assert resolved["judge_server_params"] == source_case["judge_server_params"]
-        assert resolved["judge_server_params"]["device_index"] == judge_device
+    (params,) = resolved["benchmark_params"]
+    assert params["max_concurrency"] == [8]
+    assert params["num_prompts"] == [120]
+    assert params["duplex_eval_evaluate"] is False
+    assert "judge_server_params" not in resolved
 
 
 @pytest.fixture
