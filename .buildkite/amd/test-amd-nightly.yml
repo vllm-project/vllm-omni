@@ -270,6 +270,24 @@ steps:
             --deselect "tests/diffusion/quantization/test_quantization_quality.py::test_quantization_quality[fp8_ltx2]"
             -m 'full_model and diffusion and rocm and MI325 and cards_1 and not nvidia_only'
 
+      - label: "Diffusion · MiniMax-H3 FP8 Quality · 2-GPU"
+        agent_pool: mi300_2
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 120
+        source_file_dependencies: [diffusion_minimax_h3_function, diffusion_quantization]
+        env:
+          DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
+        artifact_paths:
+          - artifacts/rocm-minimax-h3-fp8-quality/**/*
+        commands:
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            2 1 105m rocm-minimax-h3-fp8-quality
+            "tests/diffusion/models/minimax_h3/test_minimax_h3_quantization_quality.py::test_minimax_h3_quantization_quality[fp8_minimax_h3_fl2va]"
+            -m 'full_model and diffusion and rocm and MI325 and cards_2'
+
       # vllm-gguf-plugin replaces DiffusersPipelineLoader.load_weights with a
       # narrower signature, breaking online-quant CPU streaming; CUDA likewise
       # installs it only in its L4 job.
