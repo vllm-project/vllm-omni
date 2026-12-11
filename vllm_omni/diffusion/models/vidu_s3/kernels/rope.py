@@ -17,7 +17,7 @@ from vllm.triton_utils import tldevice as libdevice
 
 from vllm_omni.platforms import current_omni_platform
 
-from ..utils import is_gpu_device, is_gpu_tensor
+from ..utils import ascend_stage_parallel, is_gpu_device, is_gpu_tensor
 
 
 class RotaryPhases(NamedTuple):
@@ -333,9 +333,29 @@ def apply_rotary(
     if x.device.type == "npu":
         from vllm_omni.platforms.npu.models import vidu_s3
 
-        result = vidu_s3.apply_grouped_rotary(
-            x, cosine, sine, widths, fused=fused, low_precision=low_precision, dtype=target_dtype
-        )
+        if (
+            ascend_stage_parallel(x.device)
+            and not fused
+            and not low_precision
+            and target_dtype == torch.bfloat16
+            and x.dtype in (torch.float32, torch.bfloat16)
+            and x.shape[-1] == 128
+            and x.stride(-1) == cosine.stride(-1) == sine.stride(-1) == 1
+            and widths == (32, 48, 48)
+            and cosine.shape[0] == tokens
+            and tokens > 0
+            and (x.ndim == 3 or x.shape[0] == 1)
+        ):
+            from vllm_omni.platforms.npu.models.vidu_s3_rotary import video_rotary_bf16
+
+            if x.ndim == 3:
+                result = video_rotary_bf16(x.transpose(0, 1).unsqueeze(0), cosine, sine)[0].transpose(0, 1)
+            else:
+                result = video_rotary_bf16(x, cosine, sine)
+        else:
+            result = vidu_s3.apply_grouped_rotary(
+                x, cosine, sine, widths, fused=fused, low_precision=low_precision, dtype=target_dtype
+            )
         if add_bias is not None:
             result = result + add_bias.to(target_dtype)
         if out is not None:

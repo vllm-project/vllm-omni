@@ -189,8 +189,13 @@ def load_weights(
     tp_rank: int = 0,
     tp_size: int = 1,
     unused_checkpoint_keys: Collection[str] = (),
+    checkpoint_prefix: str = "",
 ) -> None:
-    """Read shared tensors or this rank's leading-axis slice; never quantize or repack."""
+    """Load exact checkpoint tensors or the requested TP slice.
+
+    A nonempty prefix loads a single submodule from a larger checkpoint and
+    strips that prefix before matching the submodule's state dictionary.
+    """
     expected = model.state_dict()
     rank_keys = set()
     dense_slices = {}
@@ -215,16 +220,21 @@ def load_weights(
         shards = {path: None}
     state = {}
     for filename, names in shards.items():
+        if names is not None and checkpoint_prefix and not any(name.startswith(checkpoint_prefix) for name in names):
+            continue
         with safe_open(str(filename), framework="pt", device="cpu") as source:
             if names is not None and set(source.keys()) != set(names):
                 raise ValueError(f"{filename}: shard keys do not match the HF index")
-            for name in source.keys() if names is None else names:
+            for stored_name in source.keys() if names is None else names:
+                if not stored_name.startswith(checkpoint_prefix):
+                    continue
+                name = stored_name.removeprefix(checkpoint_prefix)
                 if name not in expected:
                     if name in unused_checkpoint_keys:
                         continue
                     raise ValueError(f"Unexpected weight: {name}")
                 target = expected[name]
-                view = source.get_slice(name)
+                view = source.get_slice(stored_name)
                 shape = tuple(view.get_shape())
                 stored_shape = (tp_size, *target.shape) if name in rank_keys else tuple(target.shape)
                 if name in dense_slices:
@@ -247,7 +257,7 @@ def load_weights(
                         pieces.append(view[tuple(selection)])
                     value = torch.cat(pieces, dim=axis) if segments > 1 else pieces[0].contiguous()
                 else:
-                    value = source.get_tensor(name)
+                    value = source.get_tensor(stored_name)
                 if value.dtype != target.dtype:
                     raise ValueError(f"{name}: expected {target.dtype}, got {value.dtype}")
                 state[name] = value

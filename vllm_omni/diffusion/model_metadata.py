@@ -276,6 +276,7 @@ _DIFFUSION_MODEL_METADATA_ALIASES = {
     "LTX2DistilledOneStagePipeline": "LTX2DistilledPipeline",
     "LTX2DistilledTwoStagePipeline": "LTX2DistilledPipeline",
     "BooguImageTurboPipeline": "BooguImagePipeline",
+    "ViduS3AscendAvatarPipeline": "ViduS3Pipeline",
 }
 
 

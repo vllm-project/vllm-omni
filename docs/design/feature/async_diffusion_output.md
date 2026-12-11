@@ -22,7 +22,7 @@ The async diffusion output feature moves the D2H (Device→Host) copy and SHM pa
 ### HunyuanImage-3.0 (TP4)
 
 | Resolution | Async Off (QPS) | Async On (QPS) | Change |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 1024×1024 | 0.4773 | 0.4802 | +0.60% |
 | 768×768 | 0.8370 | 0.8533 | +1.95% |
 
@@ -32,7 +32,7 @@ The async diffusion output feature moves the D2H (Device→Host) copy and SHM pa
 
 ### Execution Timeline
 
-```
+```text
 Before (synchronous D2H):
 [forward req1] [D2H+SHM pack req1] [forward req2] [D2H+SHM pack req2]
                                  ^^^^^^^^^^^^^^^^ GPU bubble
@@ -45,7 +45,7 @@ After (async D2H):
 
 ### Data Flow
 
-```
+```text
                     ┌─────────────────────────────────────────────────────┐
                     │                 Worker Process                      │
                     │                                                    │
@@ -150,7 +150,7 @@ All models running in request-mode (`step_execution=False`, the default) automat
 **Verified models**:
 
 | Model | Type | `supports_request_batch` |
-|---|---|---|
+| --- | --- | --- |
 | **HunyuanImage-3.0** | Image | `False` |
 | **Qwen-Image** | Image | `True` |
 | **LTX-2.3** | Video / Audio | `False` |
@@ -204,8 +204,9 @@ Client streaming (`streaming_output=True`):
 
 - Step-capable pipelines automatically enable Stepwise.
 - Request-only pipelines keep Request execution. Intermediate `CHUNK_READY`
-  media is emitted only when the pipeline binds the request chunk emitter
-  (currently CausVid); other request pipelines still return a single final.
+  media is emitted when the pipeline binds the request chunk emitter. CausVid
+  and the Ascend 910B2C Vidu S3 Avatar Mini profile emit intermediate chunks.
+  Other request pipelines return a single final.
 - CausVid streaming always uses `async_chunk_decode`. That path requires a
   vertical topology or single-rank layer PP (`S=1`, `G=1`) and a non-tiled
   single-owner VAE. Layer PP with `S=1` and `G>1`, or tiled/distributed VAE,
@@ -217,7 +218,7 @@ client streaming) needs no extra flag: it is enabled when `step_execution=False`
 (default).
 
 | `step_execution` | Mode | Async Output | Pump Thread | Worker BG Thread |
-|---|---|---|---|---|
+| --- | --- | --- | --- | --- |
 | `False` (default) | request-mode | ✅ enabled | ✅ started | ✅ started |
 | `True` | step-mode | ❌ disabled | ❌ not started | ❌ not started |
 

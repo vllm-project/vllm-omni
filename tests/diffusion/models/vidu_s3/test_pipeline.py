@@ -15,7 +15,7 @@ import shutil
 import subprocess
 import threading
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,13 +25,17 @@ import torch
 from PIL import Image
 
 from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.models.interface import supports_step_execution
 from vllm_omni.diffusion.models.vidu_s3 import pipeline_vidu_s3
 from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import (
+    ViduS3AscendAvatarPipeline,
     ViduS3Pipeline,
     build_payload,
     resolve_model_root,
     run_on_rank_zero,
     text_encoder_path,
+    validate_configuration,
+    validate_parallelism,
     vidu_s3_post_process,
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
@@ -345,6 +349,56 @@ def test_pipeline_accepts_supported_parallel_layouts(tmp_path, variant, parallel
     ViduS3Pipeline(od_config=_config_for(tmp_path, variant, parallel))
 
 
+def test_ascend_avatar_uses_request_streaming(tmp_path, monkeypatch):
+    from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.resolver import resolve_omni_config
+    from vllm_omni.engine.stage_init_utils import build_diffusion_config, extract_stage_metadata_from_omni_stage_config
+    from vllm_omni.platforms import current_omni_platform
+
+    model = str(_make_model_index(tmp_path, variants=("avatar-mini",)))
+    if current_omni_platform.device_control_env_var:
+        monkeypatch.delenv(current_omni_platform.device_control_env_var, raising=False)
+    monkeypatch.setattr(current_omni_platform, "get_device_count", lambda: 8)
+    resolution = resolve_omni_config(
+        model,
+        trust_remote_code=False,
+        deploy_config_path=str(get_deploy_config_path("vidu_s3_avatar_a2.yaml")),
+        cli_overrides={"model_class_name": "ViduS3AscendAvatarPipeline"},
+        stage_overrides=None,
+        strategy_config_path=None,
+    )
+    [stage] = resolution.stage_configs
+    metadata = extract_stage_metadata_from_omni_stage_config(stage)
+    config = build_diffusion_config(model, stage, metadata)
+    assert config.model_class_name == "ViduS3AscendAvatarPipeline"
+    assert config.parallel_config.world_size == config.parallel_config.ulysses_degree == 8
+    assert config.streaming_output and not config.step_execution
+    validate_configuration(config, stage_parallel=True)
+    validate_parallelism(config, "mini", stage_parallel=True)
+    assert not supports_step_execution(ViduS3AscendAvatarPipeline)
+    assert supports_step_execution(ViduS3Pipeline)
+
+
+def test_ascend_avatar_rejects_window_larger_than_stream_budget(tmp_path):
+    request = _batch(tmp_path, task="avatar", size=(256, 256), extra_overrides={"backbone_resolution": "768"})
+    assert build_payload(request, "avatar")["resolution"] == "768"
+    with pytest.raises(OmniClientError, match="first Vidu S3 video window exceeds streaming_max_output_bytes"):
+        build_payload(request, "avatar", stage_parallel=True)
+
+    request.sampling_params.extra_args["backbone_resolution"] = "512"
+    assert build_payload(request, "avatar", stage_parallel=True)["resolution"] == "512"
+
+
+@pytest.mark.parametrize("degree, step_execution, resident", [(4, False, True), (8, True, True), (8, False, False)])
+def test_ascend_avatar_rejects_incompatible_layout(tmp_path, degree, step_execution, resident):
+    config = _config_for(tmp_path, "avatar-mini", DiffusionParallelConfig(ulysses_degree=degree))
+    config.model_config["keep_models_resident"] = resident
+    config.step_execution = step_execution
+    config.streaming_output = True
+    with pytest.raises(ValueError, match="stage-parallel streaming requires avatar-mini"):
+        validate_configuration(config, stage_parallel=True)
+
+
 # ---------------------------------------------------------------------------
 # Rank-zero conditioning
 # ---------------------------------------------------------------------------
@@ -387,6 +441,80 @@ def test_rank_zero_failure_without_a_client_error_is_a_runtime_error():
         run_on_rank_zero(_Group(0, shared), fail)
     with pytest.raises(RuntimeError, match="ValueError: bad prompt"):
         run_on_rank_zero(_Group(1, shared), fail)
+
+
+def test_rank_zero_tensor_payload_uses_tensor_broadcast_and_propagates_failure():
+    class TensorGroup(_Group):
+        def broadcast_object(self, obj, src=0):
+            pytest.fail("Conditioning tensors must not be sent as objects")
+
+        def broadcast_tensor_dict(self, obj, src=0):
+            return super().broadcast_object(obj, src)
+
+    shared: dict = {}
+    leader, peer = TensorGroup(0, shared), TensorGroup(1, shared)
+    expected = {"embedding": torch.arange(4, dtype=torch.bfloat16), "mask": torch.ones(4, dtype=torch.long)}
+    run_on_rank_zero(leader, lambda: expected, tensor_payload=True)
+    received = run_on_rank_zero(peer, lambda: pytest.fail("rank 1 must not encode"), tensor_payload=True)
+    torch.testing.assert_close(received, expected)
+
+    def fail():
+        raise FileNotFoundError("missing.wav")
+
+    with pytest.raises(FileNotFoundError, match="missing.wav"):
+        run_on_rank_zero(leader, fail, tensor_payload=True, client_error=OmniClientError)
+    with pytest.raises(OmniClientError, match="FileNotFoundError: missing.wav"):
+        run_on_rank_zero(peer, fail, tensor_payload=True, client_error=OmniClientError)
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+@torch.inference_mode()
+def test_precomputed_avatar_upscaler_matches_two_refiner_windows(tmp_path, monkeypatch, sharded):
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import LatentUpscaler, ViduS3DenseRefiner
+    from vllm_omni.diffusion.models.vidu_s3.utils import ViduS3AvatarRefinerRequest
+
+    (tmp_path / "config.json").write_text(
+        json.dumps({"video_channels": 2, "upscaler_channels": 32, "upscaler_blocks": 1})
+    )
+    refiner = ViduS3DenseRefiner.__new__(ViduS3DenseRefiner)
+    torch.nn.Module.__init__(refiner)
+    refiner.device = torch.device("cpu")
+    refiner.dtype = torch.bfloat16
+    refiner.task = "avatar"
+    refiner.patch_embed = torch.nn.Sequential(torch.nn.Linear(2, 1))
+    refiner.a_embed = torch.nn.Sequential(torch.nn.Linear(8, 1))
+    refiner.upscaler = LatentUpscaler(2, 32, 1)
+    monkeypatch.setattr(refiner, "prepare_positions", lambda state, audio: None)
+    monkeypatch.setattr(refiner, "forward_with_positions", lambda state, audio, positions: torch.zeros_like(state))
+    tensors = {f"upscaler.{key}": value for key, value in refiner.upscaler.state_dict().items()}
+    unrelated = "final_layer.weight"
+    if sharded:
+        save_file(tensors, tmp_path / "upscaler.safetensors")
+        save_file({unrelated: torch.zeros(1)}, tmp_path / "refiner.safetensors")
+        weight_map = dict.fromkeys(tensors, "upscaler.safetensors") | {unrelated: "refiner.safetensors"}
+        (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
+    else:
+        save_file(tensors | {unrelated: torch.zeros(1)}, tmp_path / "model.safetensors")
+    upscaler = LatentUpscaler.from_checkpoint(tmp_path, refiner.device)
+    generator = torch.Generator().manual_seed(42)
+    head = torch.randn(1, 2, 4, 2, 2, generator=generator)
+    body = torch.randn(1, 2, 3, 2, 2, generator=generator)
+    ref = torch.randn(1, 2, 1, 4, 4, generator=generator)
+    audio = torch.randn(1, 8, 25, generator=generator)
+    first = ViduS3AvatarRefinerRequest(head, audio, ref)
+    second = ViduS3AvatarRefinerRequest(body, audio, ref, latent_start=4)
+
+    refiner.reset()
+    expected = [refiner.infer(first), refiner.infer(second)]
+    refiner.reset()
+    windows = [
+        replace(first, upscaled_latent=upscaler(head)),
+        replace(second, upscaled_latent=upscaler(torch.cat((head[:, :, -1:], body), dim=2))),
+    ]
+    for request, output in zip(windows, expected, strict=True):
+        torch.testing.assert_close(refiner.infer(request), output, atol=0, rtol=0)
 
 
 # ---------------------------------------------------------------------------

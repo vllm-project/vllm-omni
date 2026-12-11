@@ -27,6 +27,7 @@ from .utils import (
     ViduS3AvatarRefinerRequest,
     ViduS3EditingRefinerRequest,
     ascend_fast_mode,
+    ascend_stage_parallel,
     gather_heads,
     gather_sequence,
     heads_to_sequence,
@@ -155,6 +156,16 @@ class ViduS3DenseRefiner(nn.Module):
             self.final_layer = FinalLayer(hidden, channels)
             self.upscaler = LatentUpscaler(channels, config["upscaler_channels"], config["upscaler_blocks"]).float()
         load_weights(self, self.path)
+        if avatar and ascend_stage_parallel(self.device):
+            for block in self.vidu_blocks:
+                for linear in (
+                    block.self_attention.x_qkv,
+                    block.self_attention.x_proj,
+                    block.x_mlp.linear_fc1,
+                    block.x_mlp.linear_fc2,
+                ):
+                    if isinstance(linear, Int8Linear):
+                        linear.use_transposed_ascend_int8 = True
         precompute_device = self.device if ascend_fast_mode(self.device) else torch.device("cpu")
         if precompute_device.type == "npu":
             move_adaln_to_device(self.device, self.timestep_embed, (*self.vidu_blocks, self.final_layer))
@@ -209,11 +220,18 @@ class ViduS3DenseRefiner(nn.Module):
             audio = dac if self.dac_tail is None else torch.cat((self.dac_tail, dac), dim=-1)
 
         video = video.to(self.device, torch.float32)
-        window = video if first else torch.cat((previous, video), dim=2)
+        prepared = request.upscaled_latent if isinstance(request, ViduS3AvatarRefinerRequest) else None
         first_new = start + int(avatar and first)
         noise_device = torch.device("cpu") if self.device.type == "npu" else self.device
         with torch.autocast(self.device.type, enabled=False):
-            state = self.upscaler(window)
+            if prepared is None:
+                window = video if previous is None else torch.cat((previous, video), dim=2)
+                state = self.upscaler(window)
+            else:
+                expected = (1, channels, frames + int(not first), 2 * height, 2 * width)
+                if prepared.shape != expected or prepared.dtype != torch.float32 or prepared.device != self.device:
+                    raise ValueError("Precomputed upscaler output must match the Refiner window")
+                state = prepared
             if reference is not None:
                 state[:, :, :1] = reference.to(self.device, torch.float32)
             new = state[:, :, prefix:]
@@ -242,16 +260,17 @@ class ViduS3DenseRefiner(nn.Module):
         avatar = self.task == "avatar"
         head_dim = self.patch_embed[0].out_features // self.num_heads
         video_rope = video_rotary(((frames, height, width),), 0, head_dim, state.device, mode="exp")
-        if not avatar:
+        boundary = (1 if avatar else frames - 1) * height * width
+        selector = None
+        if not avatar or ascend_stage_parallel(state.device):
             counts = sequence_counts(frames * height * width, self.cp_group)
             rank = dist.get_rank(self.cp_group) if self.cp_group is not None else 0
             start = sum(counts[:rank])
-            boundary = (frames - 1) * height * width
             if start >= boundary or start + counts[rank] <= boundary:
-                return int(start >= boundary), video_rope, None
-        selector = torch.arange(frames, device=state.device) >= (1 if avatar else frames - 1)
-        selector = selector.repeat_interleave(height * width).long()
-        selector = split_sequence(selector, self.cp_group)
+                selector = int(start >= boundary)
+        if selector is None:
+            selector = torch.arange(frames, device=state.device) >= (1 if avatar else frames - 1)
+            selector = split_sequence(selector.repeat_interleave(height * width).long(), self.cp_group)
         audio_rope = None
         if avatar:
             audio_rope = temporal_rotary(
@@ -313,6 +332,9 @@ def refiner_affine(x, scale, residual=None, *, selector=None):
     if ascend_fast_mode(x.device):
         from vllm_omni.platforms.npu.models.vidu_s3 import refiner_rms_norm
 
+        if selector is None and ascend_stage_parallel(x.device):
+            delta = refiner_rms_norm(values, scale).to(x.dtype)
+            return delta if residual is None else residual + delta
         normalized = refiner_rms_norm(values)
     else:
         normalized = values * torch.rsqrt(values.square().mean(-1, keepdim=True) + 1e-6)
@@ -378,20 +400,29 @@ class RefinerAttention(nn.Module):
             return vidu_attention(q, k, v).permute(2, 1, 0, 3)
         return self._attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).permute(1, 2, 0, 3)
 
+    def normalize_qk(self, values: Tensor, norm: RMSNorm) -> Tensor:
+        values = values.float()
+        if ascend_stage_parallel(values.device):
+            from vllm_omni.platforms.npu.models.vidu_s3 import refiner_rms_norm
+
+            weight = norm.weight.float() if norm.weight is not None else None
+            return refiner_rms_norm(values, weight)
+        return norm(values)
+
     def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.project_qkv(video, self.x_qkv, video_counts)
         q, k, v = qkv.permute(2, 1, 0, 3, 4).unbind(-2)
         # Refiner keeps Q/K normalization and rotation in FP32 until this cast.
-        q = apply_rotary(self.q_layernorm(q.float()), video_rope, output_dtype=q.dtype)
-        k = apply_rotary(self.k_layernorm(k.float()), video_rope, output_dtype=k.dtype)
+        q = apply_rotary(self.normalize_qk(q, self.q_layernorm), video_rope, output_dtype=q.dtype)
+        k = apply_rotary(self.normalize_qk(k, self.k_layernorm), video_rope, output_dtype=k.dtype)
         if audio is not None:
             band = slice(self.head_start, self.head_start + self.local_heads)
             aqkv = self.a_qkv(audio).unflatten(-1, (self.heads, 3, self.head_dim))[:, :, band]
             aq, ak, av = aqkv.transpose(1, 2).unbind(-2)
             audio_tokens = audio.size(1)
-            aq = apply_rotary(self.a_q_layernorm(aq.float()), audio_rope, output_dtype=aq.dtype)
-            ak = apply_rotary(self.a_k_layernorm(ak.float()), audio_rope, output_dtype=ak.dtype)
+            aq = apply_rotary(self.normalize_qk(aq, self.a_q_layernorm), audio_rope, output_dtype=aq.dtype)
+            ak = apply_rotary(self.normalize_qk(ak, self.a_k_layernorm), audio_rope, output_dtype=ak.dtype)
             q, k, v = (
                 torch.cat((q, aq), dim=2),
                 torch.cat((k, ak), dim=2),
@@ -528,6 +559,15 @@ class SpatialUpsampler(nn.Module):
 
 
 class LatentUpscaler(nn.Module):
+    @classmethod
+    def from_checkpoint(cls, path: Path, device: torch.device) -> LatentUpscaler:
+        """Load the Refiner's FP32 upscaler on the Backbone leader."""
+        config, weights_path = resolve_checkpoint(path)
+        with torch.device("meta"):
+            model = cls(config["video_channels"], config["upscaler_channels"], config["upscaler_blocks"]).float()
+        load_weights(model, weights_path, checkpoint_prefix="upscaler.")
+        return model.to(device).eval().requires_grad_(False)
+
     def __init__(self, in_channels: int, channels: int, blocks: int):
         super().__init__()
         self.initial_conv = nn.Conv3d(in_channels, channels, 3, padding=1)

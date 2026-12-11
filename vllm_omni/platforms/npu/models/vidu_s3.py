@@ -31,6 +31,12 @@ def supports_avatar_acceleration(device: torch.device) -> bool:
     return torch_npu.npu.get_device_name(device).startswith("Ascend910B4")
 
 
+def supports_avatar_stage_parallel(device: torch.device) -> bool:
+    import torch_npu
+
+    return torch_npu.npu.get_device_name(device).startswith("Ascend910B2C")
+
+
 @contextmanager
 def fast_runtime_settings() -> Iterator[None]:
     """Use ACLNN kernels for this request and restore the TorchNPU process settings."""
@@ -53,10 +59,11 @@ def fused_swiglu(projected: Tensor) -> Tensor:
     return torch_npu.npu_swiglu(projected, dim=-1)
 
 
-def refiner_rms_norm(values: Tensor) -> Tensor:
+def refiner_rms_norm(values: Tensor, weight: Tensor | None = None) -> Tensor:
     import torch_npu
 
-    return torch_npu.npu_rms_norm(values.contiguous(), values.new_ones(values.shape[-1]), epsilon=1e-6)[0]
+    scale = values.new_ones(values.shape[-1]) if weight is None else weight.reshape(-1).contiguous()
+    return torch_npu.npu_rms_norm(values.contiguous(), scale, epsilon=1e-6)[0]
 
 
 def _quantize_int8(values: Tensor, scales: Tensor) -> Tensor:

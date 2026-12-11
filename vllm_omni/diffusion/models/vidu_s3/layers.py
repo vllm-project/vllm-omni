@@ -219,6 +219,7 @@ class Int8Linear(nn.Module):
         self.register_buffer("_fp8_weight_t", None, persistent=False)
         self.register_buffer("_fp8_weight_scale_t", None, persistent=False)
         self._use_sm90_int8 = False
+        self.use_transposed_ascend_int8 = False
 
     def enable_sm90_int8(self) -> None:
         """Enable the preloaded SM90 TMA+WGMMA INT8 GEMM path for this layer."""
@@ -262,9 +263,11 @@ class Int8Linear(nn.Module):
             from vllm_omni.platforms.npu.models.vidu_s3 import native_int8_linear
 
             if self._native_weight_scale is None:
-                # Keep the logical checkpoint shape while storing [K, N] contiguously.
-                self.weight = self.weight.T.contiguous().T
-                self._native_weight_scale = self.weight_scale.T.contiguous().bfloat16()
+                if self.use_transposed_ascend_int8:
+                    self._native_weight_scale = self.weight_scale.bfloat16().contiguous().T
+                else:
+                    self.weight = self.weight.T.contiguous().T
+                    self._native_weight_scale = self.weight_scale.T.contiguous().bfloat16()
             out = native_int8_linear(x, self.weight.T, self._native_weight_scale, self.group_size)
         else:
             weight = self.weight if self._native_weight_scale is None else self.weight.contiguous()
