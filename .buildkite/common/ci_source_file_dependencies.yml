@@ -1167,6 +1167,15 @@ source_file_dependencies:
     - vllm_omni/platforms/npu/models/qwen3_tts.py
     - vllm_omni/platforms/npu/models/qwen3_tts_tokenizer_v2.py
 
+  watermarking_function:
+    - tests/helpers/client.py
+    - vllm_omni/watermarking/
+    - vllm_omni/config/watermarking.py
+    - vllm_omni/metrics/definitions.py
+    - vllm_omni/metrics/prometheus.py
+    - vllm_omni/engine/stage_pool.py
+    - vllm_omni/engine/orchestrator.py
+
   tts_audex_weekly:
     - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
     - tests/e2e/offline_inference/test_audex_s2s.py

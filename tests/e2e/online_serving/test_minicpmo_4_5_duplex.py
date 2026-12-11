@@ -10,14 +10,17 @@ import base64
 import json
 import wave
 from pathlib import Path
-from typing import TypedDict
+from typing import Any, TypedDict
 
 import pytest
 import regex as re
+import soundfile
+import torch
 import websockets
 
 from tests.e2e.online_serving.helpers.minicpmo_4_5_duplex import (
-    SERVER_PARAMS,
+    DEPLOY_CONFIG,
+    MODEL,
     demo_args,
     duplex_camera_frames,
     multi_session_args,
@@ -36,10 +39,38 @@ from tests.e2e.online_serving.run_minicpmo_realtime_duplex_multi_session import 
     run_multi_session,
 )
 from tests.helpers.mark import hardware_test
+from tests.helpers.runtime import OmniServerParams
 from vllm_omni.clients.duplex import build_realtime_url, metric_mean
 from vllm_omni.clients.video_stacking import concat_frames_b64
+from vllm_omni.platforms import current_omni_platform
+from vllm_omni.watermarking import AudioSealWatermarker, AudioTensor
 
 pytestmark = pytest.mark.omni
+
+# For now, we only test watermarking on CUDA, and add it to the server args
+# to avoid multiple server starts. Note that every session opts out
+# of watermarking except the watermarking test.
+WATERMARK_SERVER_ARGS = (
+    ["--watermark-config", '{"modalities":{"audio":{"algorithm":"audioseal"}}}']
+    if current_omni_platform.is_cuda()
+    else []
+)
+SERVER_PARAMS = [
+    pytest.param(
+        OmniServerParams(
+            model=MODEL,
+            stage_config_path=DEPLOY_CONFIG,
+            use_stage_cli=False,
+            server_args=["--trust-remote-code", *WATERMARK_SERVER_ARGS],
+        ),
+        id="three-stage-single-gpu",
+    )
+]
+
+
+def _session_update(session: dict[str, Any]) -> dict[str, Any]:
+    """Build a session.update event, which opts out of watermarking unless the session sets it."""
+    return {"type": "session.update", "session": {"watermarking": False, **session}}
 
 
 def _assert_positive_int(value: object) -> None:
@@ -109,14 +140,13 @@ async def _run_protocol_smoke(*, url: str, model: str, ref_audio: Path) -> list[
     async with websockets.connect(websocket_url, max_size=64 * 1024 * 1024) as ws:
         await ws.send(
             json.dumps(
-                {
-                    "type": "session.update",
-                    "session": {
+                _session_update(
+                    {
                         "model": model,
                         "modalities": ["audio", "text"],
                         "ref_audio": _ref_audio_data_url(str(ref_audio)),
-                    },
-                }
+                    }
+                )
             )
         )
         events = await _receive_protocol_events(
@@ -145,9 +175,8 @@ async def _run_streaming_text_input(
             await ws.send(json.dumps(event))
 
         await send(
-            {
-                "type": "session.update",
-                "session": {
+            _session_update(
+                {
                     "model": model,
                     "modalities": ["text", "audio"],
                     "instructions": "You are a concise assistant. Use the text and speech in this conversation. Answer in English.",
@@ -155,8 +184,8 @@ async def _run_streaming_text_input(
                     "output_audio_format": "pcm16",
                     "temperature": 0,
                     "extra_body": {"auto_response": True, "force_listen_count": 0},
-                },
-            }
+                }
+            )
         )
         events.extend(await _receive_protocol_events(ws, {"session.created"}, timeout_s=60))
         created = next(e for e in events if e["type"] == "session.created")
@@ -272,9 +301,8 @@ async def _run_text_only_response_create(
     async with websockets.connect(websocket_url, max_size=64 * 1024 * 1024) as ws:
         await ws.send(
             json.dumps(
-                {
-                    "type": "session.update",
-                    "session": {
+                _session_update(
+                    {
                         "model": model,
                         "modalities": ["audio", "text"],
                         "output_audio_format": "pcm16",
@@ -282,8 +310,8 @@ async def _run_text_only_response_create(
                         "temperature": 0.0,
                         "ref_audio": _ref_audio_data_url(str(ref_audio)),
                         "extra_body": {"auto_response": False},
-                    },
-                }
+                    }
+                )
             )
         )
         await _receive_protocol_events(ws, {"session.created", "session.updated"}, timeout_s=60)
@@ -365,7 +393,7 @@ async def _run_seeded_text_to_audio(
     if ref_audio is not None:
         session_payload["ref_audio"] = _ref_audio_data_url(str(ref_audio))
     async with websockets.connect(websocket_url, max_size=64 * 1024 * 1024) as ws:
-        await ws.send(json.dumps({"type": "session.update", "session": session_payload}))
+        await ws.send(json.dumps(_session_update(session_payload)))
 
         async def reader() -> None:
             nonlocal audio_bytes
@@ -472,6 +500,40 @@ def test_duplex_single_session_response_required(omni_server, tmp_path: Path) ->
     assert result["transcript_delta_done_ok"] is True
     _assert_request_metrics(result["request_metrics"], expected_count=2)
     _assert_session_metrics(result["session_metrics"], expected_count=2)
+
+
+@pytest.mark.advanced_model
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_audio_is_watermarked_and_counted(omni_server, online_client, tmp_path: Path) -> None:
+    """Ensure duplex audio is watermarked, and each completed response of a session is counted once."""
+    counts_before = online_client.get_watermark_request_counts("audio")
+    args = demo_args(
+        omni_server=omni_server,
+        input_wav=validated_input_wav(),
+        ref_audio=resolve_ref_audio(),
+        output_dir=tmp_path,
+        watermarking=True,
+    )
+    args.turns = 2
+    args.turn_duration_ms = [0] * args.turns
+    result = asyncio.run(run_demo(args))
+
+    # Ensure that nothing new is skipped, and each turn increments the watermarked count
+    assert result["ok"] is True
+    assert result["done_count"] == args.turns
+    counts = online_client.get_watermark_request_counts("audio")
+    assert counts["watermarked"] == counts_before["watermarked"] + args.turns
+    assert counts["skipped"] == counts_before["skipped"]
+
+    # Now reread the joined audio deltas and ensure it's actually watermarked
+    audio_np, sample_rate = soundfile.read(tmp_path / "joined_audio_deltas.wav", dtype="float32")
+    watermarker = AudioSealWatermarker()
+    wrapped_tensor = AudioTensor(torch.from_numpy(audio_np), sample_rate)
+    try:
+        assert watermarker.is_watermarked(wrapped_tensor)
+    finally:
+        watermarker.close()
 
 
 @pytest.mark.advanced_model
@@ -590,9 +652,8 @@ async def _run_video_only_then_audio(
         try:
             await ws.send(
                 json.dumps(
-                    {
-                        "type": "session.update",
-                        "session": {
+                    _session_update(
+                        {
                             "model": model,
                             "modalities": ["audio", "text"],
                             "input_audio_format": "pcm16",
@@ -601,8 +662,8 @@ async def _run_video_only_then_audio(
                             "temperature": 0.0,
                             "ref_audio": _ref_audio_data_url(str(ref_audio)),
                             "extra_body": {"auto_response": True, "force_listen_count": 0},
-                        },
-                    }
+                        }
+                    )
                 )
             )
             await _wait_for_events(

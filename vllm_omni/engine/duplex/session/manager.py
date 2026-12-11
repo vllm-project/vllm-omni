@@ -526,6 +526,9 @@ class DuplexSessionManager:
                 ):
                     return
             output.put(event)
+            if isinstance(event, ResponseDone):
+                # Handle Watermarking metrics for delivered ResponseDone events
+                self.stage_port.response_done(session_id, event.status)
         else:
             if isinstance(event, SessionClosed):
                 self._outputs.pop(session_id, None)

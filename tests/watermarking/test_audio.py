@@ -12,7 +12,7 @@ from vllm.utils.import_utils import PlaceholderModule
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.output_modality import OutputModalityNames
 from vllm_omni.watermarking import AudioSealWatermarker, AudioTensor, AudioWatermarkerBase, audio_seal
-from vllm_omni.watermarking.utils import watermark_outputs, watermark_payload
+from vllm_omni.watermarking.utils import WatermarkResults, watermark_outputs, watermark_payload
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 TEST_SAMPLE_RATE = 16_000
@@ -117,21 +117,28 @@ def test_watermark_outputs_handles_diffusion_audio() -> None:
     assert watermarker.to_wm_shapes == [torch.Size((1, 1, 100))]
 
 
-def test_watermark_outputs_reports_failed_requests() -> None:
-    """Ensure failed watermarking on requests are returned by ID."""
+def test_watermark_outputs_results() -> None:
+    """Ensure watermarked and failed requests are returned by ID, and requests without media are neither."""
     watermarker = _RecordingAudioWatermarker()
-    # Create two requests, where one is valid, but the other isn't since it has no sampling rate
+    samples = np.zeros(100, dtype=np.float32)
+    # check that results are properly filtered for no_media / fail / success
     outputs = [
         OmniRequestOutput.from_diffusion(
             request_id=request_id,
             images=[],
-            multimodal_output={"audio": np.zeros(100, dtype=np.float32), "audio_sample_rate": sample_rate},
+            multimodal_output={"audio": audio, "audio_sample_rate": sample_rate},
             final_output_type="audio",
         )
-        for request_id, sample_rate in (("bad", None), ("good", TEST_SAMPLE_RATE))
+        for request_id, audio, sample_rate in (
+            ("bad", samples, None),
+            ("good", samples, TEST_SAMPLE_RATE),
+            ("empty", [], TEST_SAMPLE_RATE),
+        )
     ]
 
-    assert watermark_outputs(outputs, {"audio": watermarker}) == {"bad"}
+    results = watermark_outputs(outputs, {"audio": watermarker})
+    # empty is no_media, so it's omitted in the WatermarkResults
+    assert results == WatermarkResults(watermarked_request_ids={"good"}, failed_request_ids={"bad"})
     assert watermarker.to_wm_shapes == [torch.Size((1, 1, 100))]
 
 

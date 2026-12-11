@@ -364,7 +364,7 @@ steps:
         mirror_hardwares: l4_1
 
       - label: "TTS · Qwen3-TTS CustomVoice Test"
-        source_file_dependencies: tts_qwen3_tts_function
+        source_file_dependencies: [tts_qwen3_tts_function, watermarking_function]
         timeout_in_minutes: 20
         commands:
           - export VLLM_ALLOW_LONG_MAX_MODEL_LEN=1

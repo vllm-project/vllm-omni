@@ -13,11 +13,14 @@ os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
 import io
 import json
+from collections.abc import Generator
+from typing import Any
 
 import msgspec
 import pytest
 import requests
 import soundfile as sf
+import torch
 from huggingface_hub import hf_hub_download
 from transformers import AutoTokenizer
 
@@ -37,6 +40,9 @@ from vllm_omni.entrypoints.openai.serving_run import decode_output, decode_stage
 from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 from vllm_omni.entrypoints.openai.tts_adapters.base import conditioning_cache_salt
 from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import Qwen3TTSPromptEmbedsBuilder
+from vllm_omni.platforms import current_omni_platform
+from vllm_omni.watermarking import AudioSealWatermarker, AudioTensor
+from vllm_omni.watermarking.metrics import WatermarkStatus
 
 MODEL = "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice"
 
@@ -74,16 +80,38 @@ def get_max_batch_size(size_type="few"):
     return batch_sizes.get(size_type, 5)
 
 
+# For now, we only test watermarking on CUDA, and add it to the server args
+# to avoid multiple server starts. Note that every speech request opts out
+# of watermarking except the watermarking test.
+WATERMARK_SERVER_ARGS = (
+    ["--watermark-config", '{"modalities":{"audio":{"algorithm":"audioseal"}}}']
+    if current_omni_platform.is_cuda()
+    else []
+)
 tts_server_params = [
     pytest.param(
         OmniServerParams(
             model=MODEL,
             stage_config_path=_STAGE_CONFIG,
-            server_args=["--trust-remote-code"],
+            server_args=["--trust-remote-code", *WATERMARK_SERVER_ARGS],
         ),
         id="async_chunk",
     )
 ]
+
+
+def _speech_request(request: dict[str, Any]) -> dict[str, Any]:
+    """Build a speech request, which opts out of watermarking unless the request sets it."""
+    return {"watermarking": False, **request}
+
+
+@pytest.fixture(scope="module")
+def audio_watermarker() -> Generator[AudioSealWatermarker, None, None]:
+    """Reuse the AudioSeal models across streaming modes."""
+    watermarker = AudioSealWatermarker()
+    yield watermarker
+    watermarker.close()
+
 
 # /v1/run rejects async_chunk, so run requests need a server without it.
 run_server_params = [
@@ -140,22 +168,24 @@ _FAST_PATH_STAGE_CONFIG = modify_stage_config(
 def test_cached_predictor_streaming_audio(omni_server, online_client, run_level) -> None:
     """Cover the optimized predictor, first audio and codec path with real weights at L3."""
     online_client.send_audio_speech_request(
-        {
-            "model": omni_server.model,
-            "input": "The quick brown fox jumps over the lazy dog.",
-            "stream": True,
-            "stream_format": "audio",
-            "response_format": "wav",
-            "task_type": "CustomVoice",
-            "voice": "vivian",
-            "transcript_escalation_model": "large-v3",
-            **codec_budget(run_level),
-        },
+        _speech_request(
+            {
+                "model": omni_server.model,
+                "input": "The quick brown fox jumps over the lazy dog.",
+                "stream": True,
+                "stream_format": "audio",
+                "response_format": "wav",
+                "task_type": "CustomVoice",
+                "voice": "vivian",
+                "transcript_escalation_model": "large-v3",
+                **codec_budget(run_level),
+            }
+        ),
         request_num=4,
     )
 
 
-# These three cases must stay adjacent and share one module-scoped OmniServer.
+# These four cases must stay adjacent and share one module-scoped OmniServer.
 @pytest.mark.core_model
 @pytest.mark.advanced_model
 @pytest.mark.tts
@@ -191,15 +221,17 @@ def test_text_to_audio_001(omni_server, online_client, run_level) -> None:
     Input Setting: stream=False
     Datasets: few requests
     """
-    request_config = {
-        "model": omni_server.model,
-        "input": get_prompt(),
-        "stream": False,
-        "response_format": "wav",
-        "task_type": "CustomVoice",
-        "voice": "vivian",
-        **codec_budget(run_level),
-    }
+    request_config = _speech_request(
+        {
+            "model": omni_server.model,
+            "input": get_prompt(),
+            "stream": False,
+            "response_format": "wav",
+            "task_type": "CustomVoice",
+            "voice": "vivian",
+            **codec_budget(run_level),
+        }
+    )
 
     online_client.send_audio_speech_request(request_config, request_num=get_max_batch_size())
 
@@ -218,18 +250,64 @@ def test_text_to_audio_002(omni_server, online_client, run_level) -> None:
     Input Setting: stream=True
     Datasets: single request
     """
-    request_config = {
-        "model": omni_server.model,
-        "input": get_prompt(),
-        "stream": True,
-        "stream_format": "audio",
-        "response_format": "wav",
-        "task_type": "CustomVoice",
-        "voice": "vivian",
-        **codec_budget(run_level),
-    }
+    request_config = _speech_request(
+        {
+            "model": omni_server.model,
+            "input": get_prompt(),
+            "stream": True,
+            "stream_format": "audio",
+            "response_format": "wav",
+            "task_type": "CustomVoice",
+            "voice": "vivian",
+            **codec_budget(run_level),
+        }
+    )
 
     online_client.send_audio_speech_request(request_config)
+
+
+@pytest.mark.advanced_model
+@pytest.mark.tts
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
+@pytest.mark.parametrize("stream", [False, True], ids=["without stream", "with stream"])
+@pytest.mark.parametrize("watermarking", [True, False], ids=["watermarked", "opted out"])
+def test_tts_audio_watermarking(
+    omni_server,
+    online_client,
+    audio_watermarker: AudioSealWatermarker,
+    stream: bool,
+    watermarking: bool,
+) -> None:
+    """Ensure TTS audio is watermarked and counted unless the request opts out, with and without streaming."""
+    request_config = _speech_request(
+        {
+            "model": omni_server.model,
+            "input": "The quick brown fox jumps over the lazy dog.",
+            "response_format": "wav",
+            "task_type": "CustomVoice",
+            "voice": "vivian",
+            "stream": stream,
+            "watermarking": watermarking,
+            "transcript_escalation_model": "large-v3",
+        }
+    )
+    if stream:
+        request_config["stream_format"] = "audio"
+    # Watermarking metrics are created at startup time, so are available regardless of test order
+    counts_before = online_client.get_watermark_request_counts("audio")
+    assert counts_before.keys() == {status.value for status in WatermarkStatus}
+    # Ensure that the appropriate status is incremented
+    status = "watermarked" if watermarking else "not_watermarked"
+    expected_counts = counts_before | {status: counts_before[status] + 1}
+
+    (response,) = online_client.send_audio_speech_request(request_config)
+    assert response.audio_bytes is not None
+    audio_np, sample_rate = sf.read(io.BytesIO(response.audio_bytes), dtype="float32")
+
+    wrapped_tensor = AudioTensor(torch.from_numpy(audio_np), sample_rate)
+    assert audio_watermarker.is_watermarked(wrapped_tensor) is watermarking
+    assert online_client.get_watermark_request_counts("audio") == expected_counts
 
 
 ### Tests for /v1/run

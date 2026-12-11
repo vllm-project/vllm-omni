@@ -642,6 +642,8 @@ def _session_update_event(args: DemoArgs) -> dict[str, object]:
         temperature = 0.0
     if temperature is not None:
         session_payload["temperature"] = temperature
+    if getattr(args, "watermarking", None) is not None:
+        session_payload["watermarking"] = args.watermarking
     ref_audio = _ref_audio_data_url(getattr(args, "ref_audio", None))
     if ref_audio is not None:
         session_payload["ref_audio"] = ref_audio

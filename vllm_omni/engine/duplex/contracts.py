@@ -154,6 +154,9 @@ class DuplexStagePort(ABC):
     def reject_session(self, reason: str) -> None:
         """Observe admission rejection when the stage port enables placement."""
 
+    def response_done(self, session_id: str, response_status: str | None) -> None:
+        """Observe a session's response ending with `response_status`, after its `response.done` is delivered."""
+
     @property
     @abstractmethod
     def stage_count(self) -> int: ...

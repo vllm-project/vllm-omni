@@ -25,6 +25,7 @@ import soundfile as sf
 import torch
 from openai import OpenAI, omit
 from PIL import Image
+from prometheus_client.parser import text_string_to_metric_families
 from vllm.logger import init_logger
 
 from tests.helpers.assertions import (
@@ -40,6 +41,7 @@ from tests.helpers.media import (
     _merge_base64_audio_to_segment,
 )
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
+from vllm_omni.metrics import definitions as metric_defs
 from vllm_omni.outputs import OmniRequestOutput
 
 if TYPE_CHECKING:
@@ -626,6 +628,17 @@ class OnlineOmniClient:
             err_message=cfg.get("err_message"),
         )
         return [resp]
+
+    def get_watermark_request_counts(self, modality: str) -> dict[str, int]:
+        """GET ``/metrics`` and return the server's watermark request counts for ``modality``, by status."""
+        r = requests.get(self._build_url("/metrics"), timeout=30)
+        r.raise_for_status()
+        counts = {}
+        for family in text_string_to_metric_families(r.text):
+            for sample in family.samples:
+                if sample.name == metric_defs.WATERMARK_REQUESTS + "_total" and sample.labels["modality"] == modality:
+                    counts[sample.labels["status"]] = int(sample.value)
+        return counts
 
     def send_chat_completions_http_request(
         self,
@@ -1583,6 +1596,7 @@ class OnlineOmniClient:
             "stream_format",
             "x_vector_only_mode",
             "word_timestamps",
+            "watermarking",
         ):
             if key in request_config:
                 extra_body[key] = request_config[key]

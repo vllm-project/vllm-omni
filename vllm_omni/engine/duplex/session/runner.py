@@ -3078,6 +3078,12 @@ class DuplexSessionRunner:
             and session.turn_id > 0
         )
 
+    def is_late_model_turn(self, epoch: int, turn_id: int) -> bool:
+        """Indicates whether the passed epoch & turn_id are late; this is primarily used
+        for tracking in watermarking when strict watermarking failures are disabled.
+        """
+        return (epoch, turn_id) < (self.session.epoch, self.session.turn_id + self.run.pending_interruptions)
+
     async def _interrupt_resident_response(self, *, reason: str) -> bool:
         """Stop playback and enqueue the model's ordered resident control, if supported."""
         session = self.session

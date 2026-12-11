@@ -519,12 +519,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             return False
         # Resumable resident Stage0: stage failure closes the session.
         # Ephemeral turn-commit: free this turn's stages without tearing down WS.
-        close_session = (
-            not duplex_is_auxiliary_request(req_id)
-            and self.plugin.capabilities(
-                max_sessions=self.duplex_session_config.max_sessions
-            ).supports_core_resumable_request
-        )
+        close_session = self._request_spans_session(req_id)
         runner = self.session_manager.runner_for_request_id(req_id)
         if runner is not None:
             runner.on_stage_failure(next_stage_id, exc, request_id=req_id)
@@ -535,6 +530,17 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             trace_error=type(exc).__name__,
         )
         return True
+
+    def _request_spans_session(self, request_id: str) -> bool:
+        """Whether a session request stays open for the whole session, i.e.,
+        is resumed each turn until the session closes.
+        """
+        return (
+            not duplex_is_auxiliary_request(request_id)
+            and self.plugin.capabilities(
+                max_sessions=self.duplex_session_config.max_sessions
+            ).supports_core_resumable_request
+        )
 
     async def _cleanup_request_ids(
         self,
@@ -647,6 +653,35 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
     def reject_session(self, reason: str) -> None:
         if self.replica_placement is not None and self._prom_metrics is not None:
             self._prom_metrics.inc_duplex_admission_rejected(reason)
+
+    def response_done(self, session_id: str, response_status: str | None) -> None:
+        """Count the watermark status of the requests spanning a session per response, since they never finish.
+
+        Cancelled and failed replies contribute only pending watermark failures.
+        """
+        spanning_request_ids = [
+            request_id
+            for request_id, req_state in self.request_states.items()
+            if isinstance(req_state, DuplexOrchestratorRequestState)
+            and req_state.session_id == session_id
+            and self._request_spans_session(request_id)
+        ]
+        # Output after response.done counts toward the next response, except late output (see _is_late_output)
+        completed = response_status in ("completed", "incomplete")
+        for pool in self.stage_pools:
+            pool.end_watermark_period(spanning_request_ids, count_all_statuses=completed)
+
+    def _is_late_output(self, output: OmniEngineCoreOutput) -> bool:
+        """Whether raw output belongs to a turn below the session's current accounting cutoff.
+
+        Note that only output tagged with the turn that produced it can be marked as late.
+        """
+        tags = output.multimodal_output or {}
+        epoch, turn_id = tags.get("meta.duplex_epoch"), tags.get("meta.duplex_turn_id")
+        if epoch is None or turn_id is None or int(turn_id) < 0 or not self._request_spans_session(output.request_id):
+            return False
+        runner = self.session_manager.runner_for_request_id(output.request_id)
+        return runner is not None and runner.is_late_model_turn(int(epoch), int(turn_id))
 
     def _update_placement_metrics(self) -> None:
         if self.replica_placement is not None and self._prom_metrics is not None:

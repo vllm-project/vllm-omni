@@ -142,6 +142,7 @@ def demo_args(
     input_wav: Path,
     ref_audio: Path,
     output_dir: Path,
+    watermarking: bool = False,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         url=realtime_url(omni_server),
@@ -170,6 +171,7 @@ def demo_args(
         turns=1,
         timeout_s=120.0,
         model_policy_settle_ms=2000,
+        watermarking=watermarking,
     )
 
 
@@ -180,6 +182,8 @@ def multi_session_args(
     ref_audio: Path,
     output_dir: Path,
     response_required: bool,
+    # A CI server can watermark for a single test, so sessions opt out unless they need it
+    watermarking: bool = False,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         url=realtime_url(omni_server),
@@ -206,4 +210,5 @@ def multi_session_args(
         verify_admission_limit=None,
         model_policy_settle_ms=2000,
         timeout_s=180.0,
+        watermarking=watermarking,
     )

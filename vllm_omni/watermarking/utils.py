@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 
 import torch
 from vllm.logger import init_logger
@@ -24,6 +25,14 @@ from vllm_omni.watermarking.converters import (
 logger = init_logger(__name__)
 
 OutputPayload = MultimodalPayload | dict[str, object]
+
+
+@dataclass
+class WatermarkResults:
+    """Request ids whose outputs had media watermarked, or failed watermarking."""
+
+    watermarked_request_ids: set[str] = field(default_factory=set)
+    failed_request_ids: set[str] = field(default_factory=set)
 
 
 def watermark_media(
@@ -54,12 +63,12 @@ def watermark_payload(
     modality: OutputModalityNames,
     watermarker: Watermarker,
     payload: OutputPayload,
-) -> None:
-    """Watermark one modality payload in place."""
+) -> bool:
+    """Watermark one modality payload in place; returns False if it has no media to watermark."""
     modality_key = modality.value
     data = payload.get(modality_key)
     if data is None or isinstance(data, list) and not data:
-        return
+        return False
     metadata: Mapping[str, object] = payload
     if modality == OutputModalityNames.AUDIO and payload.get("sr") is None:
         metadata = {"sr": payload.get("audio_sample_rate")}
@@ -72,28 +81,31 @@ def watermark_payload(
         payload.tensors[modality_key] = result
     else:
         raise WatermarkFailureError("tensor payload must remain a tensor")
+    return True
 
 
 def _watermark_core_output(
     output: OmniEngineCoreOutput,
     watermarkers: Mapping[str, Watermarker],
-) -> None:
+) -> bool:
     """watermark engine core outputs."""
+    applied = False
     if output.multimodal_output is None:
-        return
+        return applied
     for modality_key, watermarker in watermarkers.items():
         modality = OutputModalityNames(modality_key)
         payload = MultimodalPayload.from_raw(output.multimodal_output, modality.value)
         if payload is None:
             continue
-        watermark_payload(output.request_id, modality, watermarker, payload)
+        applied |= watermark_payload(output.request_id, modality, watermarker, payload)
         output.multimodal_output = payload  # type: ignore[assignment]
+    return applied
 
 
 def _watermark_request_output(
     output: RequestOutput,
     watermarkers: Mapping[str, Watermarker],
-) -> None:
+) -> bool:
     payloads: list[OutputPayload] = [
         completion.multimodal_output
         for completion in output.outputs
@@ -104,9 +116,10 @@ def _watermark_request_output(
         if isinstance(output.multimodal_output, dict):
             payloads.append(output.multimodal_output)
 
+    applied = False
     for payload in payloads:
         for modality_key, watermarker in watermarkers.items():
-            watermark_payload(
+            applied |= watermark_payload(
                 output.request_id,
                 OutputModalityNames(modality_key),
                 watermarker,
@@ -116,17 +129,18 @@ def _watermark_request_output(
     if output.finished:
         for watermarker in watermarkers.values():
             watermarker.discard_request_state(output.request_id)
+    return applied
 
 
 def _watermark_output(
     output: object,
     watermarkers: Mapping[str, Watermarker],
-) -> None:
-    """Apply watermark to either core or request outputs."""
+) -> bool:
+    """Apply watermark to either core or request outputs; returns whether any media was watermarked."""
     if isinstance(output, OmniEngineCoreOutput):
-        _watermark_core_output(output, watermarkers)
+        return _watermark_core_output(output, watermarkers)
     elif isinstance(output, RequestOutput):
-        _watermark_request_output(output, watermarkers)
+        return _watermark_request_output(output, watermarkers)
     else:
         # Output type is unhandled for watermarking; this should not happen
         raise TypeError(f"[watermark] unsupported output type: {type(output).__name__}")
@@ -145,17 +159,20 @@ def _handle_watermark_failure(request_id: str, watermarkers: Mapping[str, Waterm
 def watermark_outputs(
     outputs: Sequence[OmniEngineCoreOutput | RequestOutput],
     watermarkers: Mapping[str, Watermarker],
-) -> set[str]:
-    """Watermark outputs in place; returns the request ids whose outputs failed watermarking."""
-    watermark_failed_request_ids: set[str] = set()
+) -> WatermarkResults:
+    """Watermark outputs in place; returns the requests whose outputs were watermarked or failed watermarking."""
+    results = WatermarkResults()
     for output in outputs:
         try:
-            # TODO: Ensure failure behavior is correct for when we are handling multiple modalities
-            _watermark_output(output, watermarkers)
+            # TODO (Alex): Watermark failure / state err handling should be moved
+            # into the modality loop to ensure we handle the case when multiple
+            # different modalities have independent watermarkers
+            if _watermark_output(output, watermarkers):
+                results.watermarked_request_ids.add(output.request_id)
         except WatermarkFailureError:
             _handle_watermark_failure(output.request_id, watermarkers)
-            watermark_failed_request_ids.add(output.request_id)
-    return watermark_failed_request_ids
+            results.failed_request_ids.add(output.request_id)
+    return results
 
 
 def to_vllm_watermark_config(

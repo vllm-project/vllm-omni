@@ -4,16 +4,23 @@
 """Cancellation closes a native reply in order, retaining its resident request."""
 
 import asyncio
+import time
+from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from types import SimpleNamespace
+from typing import Any
 
 import pybase64 as base64
 import pytest
 import torch
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from tests.engine.duplex.test_minicpmo_input_clock import _speak_segment_end
 from tests.engine.duplex.test_session_runner import (
     append_audio,
     close_harness,
     find,
+    listen_output,
     open_harness,
     tts_output,
     types,
@@ -39,13 +46,20 @@ from tests.engine.test_duplex_orchestrator import (
     _stage0_request_id,
     _submit,
 )
+from tests.engine.test_orchestrator import _FailingAudioWatermarker, _processed_request, _watermark_counts
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import _residual_unit_decided
+from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
+from vllm_omni.engine.duplex.messages import DuplexSessionCommandMessage
 from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
+from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator
+from vllm_omni.engine.stage_pool import StagePool
+from vllm_omni.metrics import OmniPrometheusMetrics
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import INTERRUPTION_KEY
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
+from vllm_omni.outputs.output_processor import MultimodalOutputProcessor
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -72,6 +86,88 @@ async def h(request):
         if harness.port.submit_gate is not None:
             harness.port.submit_gate.set()
         await close_harness(harness)
+
+
+@dataclass
+class _WatermarkedCodecSession:
+    orchestrator: DuplexOrchestrator
+    _buffer: DuplexOutputBuffer
+    _output_q: asyncio.Queue[Any]
+    _watermarker: _FailingAudioWatermarker
+    _model_name: str
+    _samples: int = 0
+
+    async def codec_output(self, turn_id: int, *, fail: bool = False, turn_end: bool = False) -> None:
+        self._samples += 24000  # The codec sends a cumulative waveform.
+        self._watermarker.fail = fail
+        chunk = OmniEngineCoreOutput(
+            request_id=_stage0_request_id(),
+            new_token_ids=[1],
+            is_segment_finished=True,
+            multimodal_output={
+                "model_outputs": torch.zeros(self._samples),
+                "sr": torch.tensor(24000),
+                "meta.duplex_epoch": torch.tensor(0),
+                "meta.duplex_turn_id": torch.tensor(turn_id),
+                "meta.llm_output_text_utf8": torch.tensor(list(b"answer"), dtype=torch.uint8),
+                "meta.tts_is_last_chunk": torch.tensor(False),
+                "meta.turn_end": torch.tensor(turn_end),
+            },
+        )
+        terminal_ids: set[str] = set()
+        raw = OmniEngineCoreOutputs(outputs=[chunk], timestamp=time.monotonic())
+        processed = await self.orchestrator._process_llm_stage_outputs(1, 0, raw, terminal_ids)
+        await self.orchestrator._handle_processed_outputs(1, 0, processed)
+        await self.orchestrator._finish_raw_terminal_requests(1, 0, terminal_ids)
+
+    async def stage0_output(self, output: SimpleNamespace) -> None:
+        """Route a Stage 0 segment boundary to the session runner."""
+        output.is_segment_finished = True
+        state = self.orchestrator.request_states[output.request_id]
+        await self.orchestrator._intercept_stage_output(0, 0, output, state, None, None)
+
+    async def submit(self, command: commands.DuplexCommand) -> None:
+        await _submit(self.orchestrator, command)
+
+    async def events(self) -> list[Any]:
+        await _settle(self.orchestrator)
+        return await _drain_events(self._buffer, self._output_q)
+
+    def watermark_counts(self) -> dict[str, float]:
+        return _watermark_counts(self._model_name)
+
+
+@pytest.fixture
+async def session(request: pytest.FixtureRequest) -> AsyncIterator[_WatermarkedCodecSession]:
+    """Helper for driving a resident codec stage with a watermarker & output processors."""
+    orchestrator, clients, rpc, output_q = _build(stages=2, plugin=_plugin(False))
+    buffer = DuplexOutputBuffer(max_bytes=2 * 1024 * 1024, max_events=512)
+    watermarker = _FailingAudioWatermarker()
+    model_name = request.node.nodeid
+    pool = StagePool(
+        1,
+        [clients[1]],
+        output_processor=MultimodalOutputProcessor(tokenizer=None, log_stats=False, engine_core_output_type="audio"),
+        stage_vllm_config=orchestrator.stage_pools[1].stage_vllm_config,
+        watermarkers={"audio": watermarker},
+        prom_metrics=OmniPrometheusMetrics(model_name=model_name),
+    )
+    orchestrator.stage_pools[1] = pool
+    request_id = _stage0_request_id()
+    try:
+        opened = await _open(orchestrator, rpc, output_buffer=buffer, extra_body={"silence_continuation": False})
+        assert opened.ok, opened
+        await _submit(orchestrator, _append_audio())
+        state = orchestrator.request_states[request_id]
+        codec_request = _processed_request(
+            request_id, SamplingParams(detokenize=False, output_kind=RequestOutputKind.DELTA)
+        )
+        codec_request.external_req_id = request_id
+        codec_request.resumable = True
+        await pool.submit_initial(request_id, state, codec_request)
+        yield _WatermarkedCodecSession(orchestrator, buffer, output_q, watermarker, model_name)
+    finally:
+        await orchestrator.session_manager.shutdown()
 
 
 def _control(request_id, tokens=(LISTEN,)):
@@ -774,3 +870,147 @@ async def test_text_queued_during_interruption_can_be_cancelled(h):
     await h.deliver_and_settle(_control(request_id), stage_id=0, segment_finished=True, model_turn_id=1)
     assert h.session.active_response_id is None and not h.runner.run.interruption_pending
     assert not h.port.aborts and not h.port.cleanups
+
+
+### Watermarking
+async def test_late_codec_failures_count_before_and_after_interruption_ack(session: _WatermarkedCodecSession):
+    await session.codec_output(0)
+    assert "response.output_audio.delta" in types(await session.events())
+
+    # Submit a cancel response to the session
+    await session.submit(commands.CancelResponse())
+    assert find(await session.events(), "response.done").status == "cancelled"
+    assert session.watermark_counts() == {}
+
+    # Ensure that a watermark with pending cancel is marked as skipped
+    await session.codec_output(0, fail=True)
+    assert "response.output_audio.delta" not in types(await session.events())
+    assert session.watermark_counts() == {"skipped": 1}
+
+    # Process the pending interruption and ensure another fail also skips
+    await session.stage0_output(_control(_stage0_request_id()))
+    await session.events()
+    await session.codec_output(0, fail=True)
+    assert "response.output_audio.delta" not in types(await session.events())
+    assert session.watermark_counts() == {"skipped": 2}
+
+    # Then append more audio and don't fail watermarking, and ensure turn_end updates happy path
+    await session.submit(_append_audio())
+    await session.codec_output(1, turn_end=True)
+    followup = await session.events()
+    assert "response.output_audio.delta" in types(followup)
+    assert find(followup, "response.done").status == "completed"
+    assert session.watermark_counts() == {"watermarked": 1, "skipped": 2}
+
+
+async def test_cancel_before_first_codec_output_counts_watermark_failure_separately(session: _WatermarkedCodecSession):
+    # Submit audio, create a response, then cancel the reply before first codec out
+    await session.submit(_append_audio(samples=8000))
+    await session.submit(commands.Commit(final=True, create_response=True))
+    response_id = find(await session.events(), "response.created").response_id
+    await session.submit(commands.CancelResponse())
+    done = find(await session.events(), "response.done")
+    assert (done.response_id, done.status) == (response_id, "cancelled")
+    assert session.watermark_counts() == {}
+
+    # Ensure that if the watermark still runs and fails, it's not swallowed by the cancel
+    await session.codec_output(0, fail=True)
+    assert "response.output_audio.delta" not in types(await session.events())
+    assert session.watermark_counts() == {"skipped": 1}
+
+
+async def test_next_codec_output_counts_while_interruption_ack_is_queued(session: _WatermarkedCodecSession, mocker):
+    await session.codec_output(0)
+    await session.events()
+    await session.submit(commands.CancelResponse())
+    await session.submit(_append_audio())
+    await session.events()
+
+    runner = session.orchestrator.session_manager.runners[SESSION_ID]
+    update_started, release_update = asyncio.Event(), asyncio.Event()
+
+    async def hold_update(*args, **kwargs):
+        update_started.set()
+        await release_update.wait()
+
+    mocker.patch.object(runner.control, "on_session_update", side_effect=hold_update)
+    assert await session.orchestrator._dispatch_message(
+        DuplexSessionCommandMessage(session_id=SESSION_ID, command=commands.UpdateSession(patch={}))
+    )
+    try:
+        # Ensure runner's turn_id currently being behind the session codec output turn_id counts properly
+        await asyncio.wait_for(update_started.wait(), timeout=2)
+        await session.stage0_output(_control(_stage0_request_id()))
+        await session.codec_output(1, fail=True, turn_end=True)
+        assert runner.session.turn_id == 0
+    finally:
+        release_update.set()
+
+    followup = await session.events()
+    assert "response.output_audio.delta" in types(followup)
+    assert find(followup, "response.done").status == "completed"
+    assert session.watermark_counts() == {"skipped": 1}
+
+
+async def test_codec_output_after_explicit_listen_counts_toward_its_own_watermark_period(
+    session: _WatermarkedCodecSession,
+):
+    # Submit audio and create an explicit reply on turn 0
+    await session.submit(_append_audio(samples=8000))
+    await session.submit(commands.Commit(final=True, create_response=True))
+    await session.codec_output(0)
+    response_id = find(await session.events(), "response.created").response_id
+
+    # Close the reply with a Stage 0 listen while the model stays on turn 0
+    listen = listen_output(_stage0_request_id())
+    listen.finished = False
+    listen.multimodal_output["duplex_explicit_reply"] = True
+    await session.stage0_output(listen)
+    done = find(await session.events(), "response.done")
+    assert (done.response_id, done.status) == (response_id, "completed")
+
+    # Ensure the turn-0 audio opens a new reply
+    await session.codec_output(0, fail=True)
+    reopened = await session.events()
+    assert "response.output_audio.delta" in types(reopened)
+
+    # Ensure that the pending failure is updated when the reopened reply closes
+    assert session.watermark_counts() == {"watermarked": 1}
+    await session.submit(_append_audio())
+    await session.codec_output(1)  # This makes the runner emit response.done, which publishes wm
+    assert find(await session.events(), "response.done").response_id == find(reopened, "response.created").response_id
+    assert session.watermark_counts() == {"watermarked": 1, "skipped": 1}
+
+
+async def test_codec_output_between_two_pending_interruption_acks_counts_watermark_failure_separately(
+    session: _WatermarkedCodecSession,
+):
+    # Submit 2 cancel responses. Note that this doesn't publish a pending success for watermarking
+    runner = session.orchestrator.session_manager.runners[SESSION_ID]
+    await session.codec_output(0)
+    await session.events()
+    await session.submit(commands.CancelResponse())
+    await session.events()
+    await session.submit(commands.AppendText(text="Queued answer"))
+    await session.events()
+    await session.submit(commands.CancelResponse())
+    assert find(await session.events(), "response.done").status == "cancelled"
+    assert (runner.run.pending_interruptions, runner.session.turn_id) == (2, 0)
+
+    # After the first ack, ensure the late turn-1 failure counts as skipped immediately
+    await session.stage0_output(_control(_stage0_request_id()))
+    await session.events()
+    await session.codec_output(1, fail=True)
+    assert "response.output_audio.delta" not in types(await session.events())
+    assert session.watermark_counts() == {"skipped": 1}
+    await session.stage0_output(_control(_stage0_request_id()))
+    await session.events()
+    assert (runner.run.pending_interruptions, runner.session.turn_id) == (0, 2)
+
+    # Complete the turn 2 reply normally and ensure it still counts as watermarked
+    await session.submit(_append_audio())
+    await session.codec_output(2, turn_end=True)
+    finished = await session.events()
+    assert "response.output_audio.delta" in types(finished)
+    assert find(finished, "response.done").status == "completed"
+    assert session.watermark_counts() == {"watermarked": 1, "skipped": 1}
