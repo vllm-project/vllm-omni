@@ -892,8 +892,8 @@ class OmniMooncakeStoreConnector(MooncakeStoreConnector):
                     req.block_ids[0][attempt.local_tokens // self.block_size : tokens // self.block_size]
                 )
                 pending.block_ids = frozenset(pending.ordered_block_ids)
-                # Saves have separate slots and workers, so they cannot
-                # prevent a load from being admitted or started.
+                # Saves have separate slots and workers, but a save's staging
+                # reservation shares max_hs_bytes until it is released.
                 if (
                     len(self._reads) >= self.settings.max_pending_transfers
                     or self._memory_used() + reserve > self.settings.max_hs_bytes
