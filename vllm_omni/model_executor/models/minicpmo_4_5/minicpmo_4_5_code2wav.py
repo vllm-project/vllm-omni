@@ -448,7 +448,16 @@ class MiniCPMO45Code2Wav(nn.Module):
         self._prefetch_setup_holder: str | None = None
         # The holder's prompt features, to check its setup is still cached.
         self._prefetch_setup_features: PromptFeatures | None = None
+        # With synchronous handoff a terminal row contains the whole utterance.
+        full_payload_frames = (
+            int(extra.get("code2wav_full_payload_frames", 0))
+            if getattr(vllm_config.model_config, "async_chunk", True) is False
+            else 0
+        )
+        if full_payload_frames < 0:
+            raise ValueError("code2wav_full_payload_frames must be nonnegative")
         self._connector_config = {
+            "full_payload_frames": full_payload_frames,
             "codec_chunk_frames": int(extra.get("codec_chunk_frames", 25)),
             "initial_codec_chunk_frames": int(extra.get("initial_codec_chunk_frames", 0)),
             "codec_left_context_frames": int(extra.get("codec_left_context_frames", 3)),
@@ -494,16 +503,7 @@ class MiniCPMO45Code2Wav(nn.Module):
         padded_history = int(extra.get("code2wav_encoder_padded_flow_history", 0))
         if padded_history < 0 or padded_history % 2:
             raise ValueError("code2wav_encoder_padded_flow_history must be zero or a positive even number")
-        # With synchronous handoff a terminal row contains the whole utterance.
-        full_payload_frames = (
-            int(extra.get("code2wav_full_payload_encoder_frames", 0))
-            if getattr(vllm_config.model_config, "async_chunk", True) is False
-            else 0
-        )
-        if full_payload_frames < 0:
-            raise ValueError("code2wav_full_payload_encoder_frames must be nonnegative")
         self._chunk_encoder_graph_config = {
-            "full_payload_frames": full_payload_frames,
             "padded_flow_history": padded_history,
             "padded_flow_continuations": os.getenv("VLLM_OMNI_REPLICA_ID", "0") == "0"
             and read_bool_flag(extra, "code2wav_encoder_padded_flow_continuations", False),

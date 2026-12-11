@@ -575,7 +575,7 @@ class BatchedToken2Wav(nn.Module):
             token_widths.add(left_context + initial_frames)
         self._chunk_encoder_token_widths = tuple(sorted(width for width in token_widths if width > 0))
         self._chunk_encoder_steady_width = left_context + chunk_frames
-        self._full_payload_encoder_frames = int(encoder_cfg.get("full_payload_frames", 0))
+        self._full_payload_frames = int(connector.get("full_payload_frames", 0))
         self._precapture_encoder_tails = bool(encoder_cfg.get("precapture_tails", False))
         self._padded_flow_history = int(encoder_cfg.get("padded_flow_history", 0))
         self._padded_flow_continuations = bool(encoder_cfg.get("padded_flow_continuations", False))
@@ -1518,7 +1518,7 @@ class BatchedToken2Wav(nn.Module):
                 and cnn.shape[-1] == 6
             ):
                 try:
-                    terminal_width = max(self._chunk_encoder_steady_width, self._full_payload_encoder_frames)
+                    terminal_width = max(self._chunk_encoder_steady_width, self._full_payload_frames)
                     if terminal_width > self._chunk_encoder_steady_width:
                         self._ensure_relpos_pe(probe.new_empty((1, terminal_width)), probe_att)
                     self._terminal_flow_graph = TerminalFlowGraph(
@@ -2487,6 +2487,7 @@ class BatchedToken2Wav(nn.Module):
         with self._cfm_autocast(wrapper.device):
             return wrapper.precapture(
                 offsets=range(prompt_len, steady + 1),
+                full_payload_mels=self._full_payload_frames * int(getattr(self.flow, "token_mel_ratio", 2)),
                 steady=steady,
                 channels=int(features.mels.shape[2]),
                 spk_dim=int(self.flow.spk_embed_affine_layer.out_features),

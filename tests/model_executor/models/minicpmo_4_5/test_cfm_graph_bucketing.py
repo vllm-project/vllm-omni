@@ -262,8 +262,8 @@ def test_zero_padded_cnn_cache_uniform_blocks_use_one_write():
     assert torch.count_nonzero(cache[..., 3:]) == 0
 
 
-@pytest.mark.parametrize("max_graphs", [15, 32])
-def test_precapture_covers_final_chunk_without_displacing_steady_graphs(monkeypatch, max_graphs):
+@pytest.mark.parametrize(("max_graphs", "full_payload_mels"), [(15, 0), (32, 0), (32, 160)])
+def test_precapture_covers_serving_shapes_within_budget(monkeypatch, max_graphs, full_payload_mels):
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import graphs as graph_module
 
     captured = []
@@ -293,8 +293,21 @@ def test_precapture_covers_final_chunk_without_displacing_steady_graphs(monkeypa
     )
     monkeypatch.setattr(graph_module, "_memory_snapshot", lambda device: None)
     count = WholeEulerCFMGraphWrapper.precapture(
-        wrapper, offsets=range(300, 401), steady=400, channels=4, spk_dim=4, tail_frames=6
+        wrapper,
+        offsets=range(300, 401),
+        steady=400,
+        channels=4,
+        spk_dim=4,
+        keep=(300, 100),
+        tail_frames=6,
+        full_payload_mels=full_payload_mels,
     )
+    if full_payload_mels:
+        assert captured == [(b, w, 300) for w in [200, 150, 100, 50] for b in [16, 8, 4, 2, 1]] + [
+            (b, 300, 0) for b in [16, 8, 4, 2, 1]
+        ]
+        assert count == 25
+        return
     assert captured[:15] == [(b, 50, o) for b in [16, 8, 4, 2, 1] for o in [400, 350, 300]]
     assert count == min(max_graphs, 30)
     assert wrapper.query_widths == (50,)

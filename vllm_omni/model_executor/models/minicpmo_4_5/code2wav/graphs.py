@@ -177,6 +177,15 @@ class HiFTGraphWrapper:
         self.exact_shapes = self.derive_exact_shapes()
         # Ordered (capture order) and hashable (replay lookups).
         self._exact_keys = dict.fromkeys((b, *shape) for b in self.exact_batch_sizes for shape in self.exact_shapes)
+        # A complete utterance reaches HiFT as one row with no previous source.
+        # Warm a sparse grid for these rows without multiplying it by the streaming batches.
+        full_mels = int(connector_config.get("full_payload_frames", 0)) * self.flow_upsample_rate
+        self._full_payload_widths = ()
+        if full_mels and self.width_pad_bucket > 0 and 1 in capture_batch_sizes:
+            stride = 2 * self.width_pad_bucket
+            first = _align_up(max(self.capture_bucket_size) + 1, stride)
+            self._full_payload_widths = tuple(range(first, _align_up(full_mels, stride) + 1, stride))
+            self._exact_keys.update(dict.fromkeys((1, width, 0) for width in self._full_payload_widths))
         self.capture_batch_sizes = capture_batch_sizes
         self.graph: dict[tuple[int, int, int], torch.cuda.CUDAGraph] = {}
         self.static_speech_inputs: dict[tuple[int, int, int], torch.Tensor] = {}
@@ -360,7 +369,7 @@ class HiFTGraphWrapper:
         # crop the waveform back afterwards; replays stay on captured graphs.
         padded_frames = None
         if (num_frames, cache_source_len) not in self._legit_shapes:
-            pad_target = self._width_pad_target(num_frames, cache_source_len)
+            pad_target = self._width_pad_target(num_frames, cache_source_len, batch_size)
             if pad_target is not None:
                 padded_frames = num_frames
                 pad = pad_target - num_frames
@@ -386,7 +395,7 @@ class HiFTGraphWrapper:
 
         return self._replay_frames(speech_feat, cache_source, num_frames, cache_source_len, batch_size)
 
-    def _width_pad_target(self, num_frames: int, cache_source_len: int) -> int | None:
+    def _width_pad_target(self, num_frames: int, cache_source_len: int, batch_size: int = 1) -> int | None:
         """Narrowest capture bucket at or above ``num_frames`` for this cache length.
 
         ``hift_graph_width_bucket: 0`` disables width padding: tail chunks
@@ -397,6 +406,8 @@ class HiFTGraphWrapper:
         candidates = [
             frames for frames, cache_len in self._legit_shapes if cache_len == cache_source_len and frames >= num_frames
         ]
+        if not candidates and batch_size == 1 and cache_source_len == 0:
+            return next((w for w in self._full_payload_widths if w >= num_frames and (1, w, 0) in self.graph), None)
         return min(candidates) if candidates else None
 
     def _replay_frames(self, speech_feat, cache_source, num_frames, cache_source_len, batch_size, census_width=None):
@@ -2471,6 +2482,7 @@ class WholeEulerCFMGraphWrapper:
         max_graph_bytes: int = 1 << 30,
         keep: tuple[int, int] | None = None,
         tail_frames: int = 0,
+        full_payload_mels: int = 0,
     ) -> int:
         """Capture Whole-Euler graphs for one prompt before serving. Returns the capture count."""
         if not self.enabled:
@@ -2478,19 +2490,30 @@ class WholeEulerCFMGraphWrapper:
         if self.att_slots and keep is not None and self._ensure_slot_pool(keep) is not None:
             return self._precapture_slots(channels=int(channels), spk_dim=int(spk_dim))
         self._att_capacity = max(self._att_capacity, int(steady))
-        grid = sorted({_capture_offset(int(o), self.offset_bucket_frames, int(steady)) for o in offsets}, reverse=True)
         widths = self.query_widths
         if not widths:
             return 0
-        keys = [(b, w, o) for b in sorted(self._graph_batches(), reverse=True) for w in widths for o in grid]
-        # Final chunks include lookahead (50 + 6 -> 100). Warm their
-        # existing replay buckets before serving, after the steady graphs
-        # so a tight cache budget still prioritizes the common shapes.
-        if tail_frames > 0:
-            tail_widths = sorted({_capture_query_width(w + tail_frames, widths) for w in widths} - set(widths))
-            keys.extend(
-                (b, w, o) for b in sorted(self._graph_batches(), reverse=True) for w in tail_widths for o in grid
+        batches = sorted(self._graph_batches(), reverse=True)
+        if full_payload_mels and keep is not None:
+            # Synchronous requests solve the reference once at offset zero, then
+            # decode the utterance at the prompt offset without intermediate chunks.
+            prompt = keep[0]
+            offset = _capture_offset(prompt, self.offset_bucket_frames, steady)
+            payload_widths = sorted({_capture_query_width(w, widths) for w in range(1, full_payload_mels + 1)})
+            # The widest first makes the shared arena fit every smaller solve.
+            keys = [(b, w, offset) for w in reversed(payload_widths) for b in batches]
+            keys.extend((b, _capture_query_width(prompt, widths), 0) for b in batches)
+        else:
+            grid = sorted(
+                {_capture_offset(int(o), self.offset_bucket_frames, int(steady)) for o in offsets}, reverse=True
             )
+            keys = [(b, w, o) for b in batches for w in widths for o in grid]
+            # Final chunks include lookahead (50 + 6 -> 100). Warm their
+            # existing replay buckets after the steady graphs so a tight cache
+            # budget prioritizes the common shapes.
+            if tail_frames > 0:
+                tail_widths = sorted({_capture_query_width(w + tail_frames, widths) for w in widths} - set(widths))
+                keys.extend((b, w, o) for b in batches for w in tail_widths for o in grid)
         room = self.max_graphs - (len(self._cache) + len(self._slot_graphs))
         if len(keys) > room:
             logger.warning(

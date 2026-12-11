@@ -217,6 +217,7 @@ def _fake_wrapper(monkeypatch: pytest.MonkeyPatch) -> HiFTGraphWrapper:
     wrapper._eager_fallbacks = {}
     wrapper._eager_fallback_total = 0
     wrapper.width_pad_bucket = 0
+    wrapper._full_payload_widths = ()
     wrapper.decode_fn = Mock(return_value=(torch.tensor([[99.0]]), torch.tensor([[[98.0]]])))
     wrapper.finalize_fn = lambda magnitude, phase: magnitude + phase
 
@@ -231,6 +232,17 @@ def _fake_wrapper(monkeypatch: pytest.MonkeyPatch) -> HiFTGraphWrapper:
 
     wrapper._capture = Mock(side_effect=capture)
     return wrapper
+
+
+def test_full_payload_hift_padding_needs_a_captured_single_row(monkeypatch):
+    wrapper = _fake_wrapper(monkeypatch)
+    wrapper.width_pad_bucket = 16
+    wrapper._full_payload_widths = (64, 96)
+    wrapper.graph[(1, 96, 0)] = object()
+    assert wrapper._width_pad_target(81, 0, 1) == 96
+    assert wrapper._width_pad_target(81, 0, 2) is None
+    assert wrapper._width_pad_target(81, 960, 1) is None
+    assert wrapper._width_pad_target(97, 0, 1) is None
 
 
 def test_unseen_shape_is_lazily_captured(monkeypatch: pytest.MonkeyPatch) -> None:
