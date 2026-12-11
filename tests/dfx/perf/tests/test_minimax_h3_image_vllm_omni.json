@@ -24,7 +24,9 @@
             "dit",
             "text_encoder"
           ]
-        }
+        },
+        "stage-init-timeout": 1800,
+        "init-timeout": 1800
       }
     },
     "benchmark_params": [
