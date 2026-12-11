@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Alpamayo 2 Super reasoning stage on Model Runner V2.
+"""Alpamayo 2 reasoning stage on Model Runner V2.
 
 The reasoning model records each step's first input token and its M-RoPE
 position (``prepare_runner_inputs``), so that when a request feeds back
@@ -19,7 +19,7 @@ from vllm.v1.worker.gpu.states import RequestState
 from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 
 
-class Alpamayo2SuperModelState(OmniModelState):
+class Alpamayo2ModelState(OmniModelState):
     def prepare_inputs(self, input_batch: InputBatch, req_states: RequestState) -> dict[str, Any]:
         inputs = super().prepare_inputs(input_batch, req_states)
         num_reqs = input_batch.num_reqs

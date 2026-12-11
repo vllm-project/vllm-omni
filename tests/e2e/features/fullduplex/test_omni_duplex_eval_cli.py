@@ -480,8 +480,9 @@ async def test_generate_rejects_unpaced_server_vad_before_preparation_or_cache(t
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pace", ["realtime", "as-fast-as-possible"])
 @pytest.mark.parametrize("collect_stage_metrics", [False, True])
+@pytest.mark.parametrize("advertise_ack", [False, True])
 async def test_generate_exercises_realtime_socket_and_media_clock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pace: str, collect_stage_metrics: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pace: str, collect_stage_metrics: bool, advertise_ack: bool
 ):
     import websockets
 
@@ -493,7 +494,8 @@ async def test_generate_exercises_realtime_socket_and_media_clock(
             event = json.loads(raw)
             received.append(event)
             if event["type"] == "session.update":
-                await websocket.send(json.dumps({"type": "session.created"}))
+                session = {"capabilities": {"supports_playback_ack": True}} if advertise_ack else {}
+                await websocket.send(json.dumps({"type": "session.created", "session": session}))
             elif event["type"] == "input_audio_buffer.append" and not response_started:
                 response_started = True
                 await websocket.send(json.dumps({"type": "response.created", "response": {"id": "r1"}}))
@@ -599,7 +601,7 @@ async def test_generate_exercises_realtime_socket_and_media_clock(
     assert session_extra["temperature"] == 0.2
     assert session_extra["return_stage_metrics"] is collect_stage_metrics
     assert extra_body == {"temperature": 0.2, "return_stage_metrics": False}
-    assert any(event["type"] == "playback.ack" for event in received)
+    assert any(event["type"] == "playback.ack" for event in received) is advertise_ack
 
 
 @pytest.mark.asyncio

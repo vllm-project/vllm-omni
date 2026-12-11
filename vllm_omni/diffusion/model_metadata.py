@@ -17,7 +17,7 @@ class DiffusionModelMetadata:
     # persisted upload through ``extra_args[control_type]["control_path"]``.
     supported_control_upload_types: tuple[str, ...] = ()
     attention_mask_free: bool = False
-    default_attention_backends: tuple[tuple[int, str], ...] = ()
+    default_attention_backends: tuple[tuple[int | None, str], ...] = ()
     final_output_type: str | None = None
     # Additional generation outputs for the default topology (e.g. Cosmos3
     # can return images even though its default output is video).
@@ -49,12 +49,15 @@ class DiffusionModelMetadata:
     # API's complete-MP4 requests pre-encode on the worker unless they opt out,
     # ask for another frame rate, or enable frame interpolation.
     preencode_mp4_default_fps: float | None = None
+    # Leave seconds-to-frames conversion to the pipeline when FPS is omitted.
+    uses_model_fps_for_video_duration: bool = False
 
     def default_attention_backend(self, capability_major: int | None) -> str | None:
-        """This model's default attention backend on a CUDA device of ``capability_major``, if it has one."""
-        if capability_major is None:
-            return None
-        return dict(self.default_attention_backends).get(capability_major)
+        """This model's default attention backend for a CUDA ``capability_major``, or platform-wide for ``None``."""
+        mapping = dict(self.default_attention_backends)
+        if capability_major is not None and capability_major in mapping:
+            return mapping[capability_major]
+        return mapping.get(None)
 
 
 # ``extra_args`` keys that only name a request (the video API's job-id tag for
@@ -76,6 +79,10 @@ FLUX3_MAX_INPUT_IMAGES = 10
 
 
 _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
+    "ViduS3Pipeline": DiffusionModelMetadata(
+        final_output_type="video",
+        default_attention_backends=((None, "TORCH_SDPA"),),
+    ),
     "StableAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
     "StableAudio3Pipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
     "LTX2TextToAudioPipeline": DiffusionModelMetadata(final_output_type="audio", supports_audio_generation=True),
@@ -175,6 +182,11 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         max_multimodal_image_inputs=1,
         final_output_type="video",
     ),
+    "KyutaiAuraPipeline": DiffusionModelMetadata(
+        supports_multimodal_inputs=True,
+        max_multimodal_image_inputs=1,
+        final_output_type="video",
+    ),
     # Joint text/image-to-video-and-audio, same shape as MiniMaxH3Pipeline
     # above (an MP4 with both tracks) — declared "video" for the same reason:
     # the final container is a video file, so /v1/videos* is the right API
@@ -243,6 +255,11 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     ),
     "Cosmos3MultiviewPipeline": DiffusionModelMetadata(
         supports_multiview_reference_inputs=True,
+        final_output_type="video",
+    ),
+    "Cosmos3NanoSimAutoPipeline": DiffusionModelMetadata(
+        supports_multiview_reference_inputs=True,
+        uses_model_fps_for_video_duration=True,
         final_output_type="video",
     ),
     "SanaVideoPipeline": DiffusionModelMetadata(final_output_type="video"),
