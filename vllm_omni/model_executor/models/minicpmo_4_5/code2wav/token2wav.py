@@ -575,6 +575,7 @@ class BatchedToken2Wav(nn.Module):
             token_widths.add(left_context + initial_frames)
         self._chunk_encoder_token_widths = tuple(sorted(width for width in token_widths if width > 0))
         self._chunk_encoder_steady_width = left_context + chunk_frames
+        self._full_payload_encoder_frames = int(encoder_cfg.get("full_payload_frames", 0))
         self._precapture_encoder_tails = bool(encoder_cfg.get("precapture_tails", False))
         self._padded_flow_history = int(encoder_cfg.get("padded_flow_history", 0))
         self._padded_flow_continuations = bool(encoder_cfg.get("padded_flow_continuations", False))
@@ -1517,13 +1518,16 @@ class BatchedToken2Wav(nn.Module):
                 and cnn.shape[-1] == 6
             ):
                 try:
+                    terminal_width = max(self._chunk_encoder_steady_width, self._full_payload_encoder_frames)
+                    if terminal_width > self._chunk_encoder_steady_width:
+                        self._ensure_relpos_pe(probe.new_empty((1, terminal_width)), probe_att)
                     self._terminal_flow_graph = TerminalFlowGraph(
                         self._forward_padded_flow_encoder,
                         cnn=cnn,
                         att=att,
                         split=len(self.flow.encoder.encoders),
                         rows=max(graph.rows),
-                        width=self._chunk_encoder_steady_width,
+                        width=terminal_width,
                         history=max(key[2] for key in keys),
                         position_tables=self._encoder_position_tables,
                     )
@@ -1531,7 +1535,9 @@ class BatchedToken2Wav(nn.Module):
                     logger.info("Insufficient memory for masked final-chunk encoder graph")
                 else:
                     keys = keys[:-1]
-                    logger.info("MiniCPM-o reserved one existing encoder graph slot for terminal chunks")
+                    logger.info(
+                        "MiniCPM-o captured the terminal encoder graph for up to %d codec frames", terminal_width
+                    )
             if getattr(self, "_terminal_flow_graph", None) is not None and len(keys) >= 2:
                 prompt_width = int(features.speech_tokens.shape[1]) + lookahead
                 probe_prompt = torch.zeros((max(graph.rows), prompt_width), dtype=torch.long, device=att.device)

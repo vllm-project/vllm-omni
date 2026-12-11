@@ -378,6 +378,15 @@ def test_encoder_capture_batches_are_exact_and_capped_by_stage_concurrency(rows,
     assert backend._chunk_encoder_graph.rows == tuple(expected)
 
 
+@pytest.mark.parametrize(("async_chunk", "expected"), [(True, 0), (False, 160)])
+def test_full_payload_encoder_width_only_applies_to_synchronous_serving(async_chunk, expected):
+    config = _config()
+    config.model_config.async_chunk = async_chunk
+    config.model_config.stage_connector_config["extra"]["code2wav_full_payload_encoder_frames"] = 160
+    model = MiniCPMO45Code2Wav(vllm_config=config)
+    assert model._chunk_encoder_graph_config["full_payload_frames"] == expected
+
+
 @pytest.mark.parametrize("rows", [0, -1, [], [0, 1]])
 def test_encoder_capture_batches_reject_invalid_configuration(rows):
     config = _config()
