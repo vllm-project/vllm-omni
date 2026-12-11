@@ -4511,7 +4511,11 @@ class MiniMaxH3Pipeline(
         cached = getattr(self, "_regenerate_silence", None)
         if cached is not None and cached[0] == key:
             return cached[1]
-        samples = round(num_frames / MINIMAX_H3_FPS * MINIMAX_H3_AUDIO_SAMPLE_RATE)
+        # Encode exactly the canvas length: the canvas rounds to the nearest
+        # 40 Hz audio latent, while the VAE pads up to a whole latent, so a
+        # frame-derived sample count can encode one latent too many.
+        samples_per_latent = MINIMAX_H3_AUDIO_SAMPLE_RATE // MINIMAX_H3_SHAPE_PLANNER.audio_latent_t(1.0)
+        samples = audio_t * samples_per_latent
         with self._component_on_device(self.audio_vae):
             rows, encoded_t = self.audio_vae.encode_waveform(torch.zeros(2, samples), MINIMAX_H3_AUDIO_SAMPLE_RATE)
         if encoded_t != audio_t:
