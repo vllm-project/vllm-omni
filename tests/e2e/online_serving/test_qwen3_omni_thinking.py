@@ -41,8 +41,14 @@ from tests.helpers.realtime import (
     WEATHER_TOOL_PROMPT,
     WEATHER_TOOL_SPEC,
 )
-from tests.helpers.runtime import OmniServerParams, dummy_messages_from_mix_data
+from tests.helpers.runtime import (
+    QWEN3_OMNI_COLD_INIT_TIMEOUT_S,
+    QWEN3_OMNI_COLD_STAGE_INIT_TIMEOUT_S,
+    OmniServerParams,
+    dummy_messages_from_mix_data,
+)
 from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni.platforms import current_omni_platform
 
 MODEL = "Qwen/Qwen3-Omni-30B-A3B-Thinking"
 STAGE_CONFIG_PATH = get_deploy_config_path("qwen3_omni_moe.yaml")
@@ -73,6 +79,8 @@ test_params = [
         OmniServerParams(
             model=MODEL,
             stage_config_path=STAGE_CONFIG_PATH,
+            stage_init_timeout=QWEN3_OMNI_COLD_STAGE_INIT_TIMEOUT_S if current_omni_platform.is_rocm() else None,
+            init_timeout=QWEN3_OMNI_COLD_INIT_TIMEOUT_S if current_omni_platform.is_rocm() else None,
             server_args=[
                 "--chat-template",
                 str(THINKING_CHAT_TEMPLATE),
@@ -115,7 +123,7 @@ def get_prompt():
 @pytest.mark.omni
 @pytest.mark.slow
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
 def test_analyse_text_input(omni_server, openai_client):
     """
     Input Modal: text
@@ -135,7 +143,7 @@ def test_analyse_text_input(omni_server, openai_client):
 @pytest.mark.omni
 @pytest.mark.slow
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
 def test_analyse_prompt_without_attached_media(omni_server, openai_client):
     """
     Input Modal: text asking to describe media provided but it is absent
@@ -155,7 +163,7 @@ def test_analyse_prompt_without_attached_media(omni_server, openai_client):
 @pytest.mark.omni
 @pytest.mark.slow
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
 def test_analyse_audio_input(omni_server, openai_client):
     """
     Input Modal: audio
@@ -178,7 +186,7 @@ def test_analyse_audio_input(omni_server, openai_client):
 @pytest.mark.omni
 @pytest.mark.slow
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
 def test_analyse_long_audio_input(omni_server, openai_client):
     """
     Input Modal: long audio
@@ -201,7 +209,7 @@ def test_analyse_long_audio_input(omni_server, openai_client):
 @pytest.mark.omni
 @pytest.mark.slow
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
 def test_analyse_image_input(omni_server, openai_client):
     """
     Input Modal: image
@@ -224,7 +232,7 @@ def test_analyse_image_input(omni_server, openai_client):
 @pytest.mark.omni
 @pytest.mark.slow
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
 def test_analyse_large_image_input(omni_server, openai_client):
     """
     Input Modal: large image
@@ -249,7 +257,7 @@ def test_analyse_large_image_input(omni_server, openai_client):
 @pytest.mark.omni
 @pytest.mark.slow
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
 def test_analyse_video_input(omni_server, openai_client):
     """
     Input Modal: video
@@ -274,7 +282,7 @@ def test_analyse_video_input(omni_server, openai_client):
 @pytest.mark.omni
 @pytest.mark.slow
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
 def test_analyse_long_video_input(omni_server, openai_client):
     """
     Input Modal: long video
@@ -297,7 +305,7 @@ def test_analyse_long_video_input(omni_server, openai_client):
 @pytest.mark.omni
 @pytest.mark.slow
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
 def test_analyse_video_with_audio_input(omni_server, openai_client):
     """
     Input Modal: video with audio
@@ -571,7 +579,7 @@ async def run_parser_checks(
 @pytest.mark.omni
 @pytest.mark.slow
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
-@hardware_test(res={"cuda": "H100"}, num_cards=2)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
 async def test_realtime_text_output_strips_reasoning_and_parses_tool_calls(omni_server) -> None:
     """Text-only /v1/realtime turns must hide think markup and surface tool calls."""
     result = await run_parser_checks(
