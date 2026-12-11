@@ -11,6 +11,7 @@ from typing import NamedTuple
 import torch
 import torch.distributed as dist
 from torch import Tensor, nn
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.cuda_graph import GraphedForward
@@ -26,6 +27,7 @@ from .layers import (
     Int8Linear,
     RMSNorm,
     TimestepEmbedding,
+    ViduProjections,
     ViduS3BackboneBlock,
     move_adaln_to_device,
     vidu_attention,
@@ -83,6 +85,7 @@ class ViduS3DenseBackbone(nn.Module):
         device: str | int | torch.device | None = None,
         dtype: str | torch.dtype = "bf16",
         gemm_backend: str | None = None,
+        quant_config: QuantizationConfig | None = None,
         task: str = "avatar",
         timesteps: Sequence[float] | None = None,
         sink_frame_num: int | None = None,
@@ -97,6 +100,8 @@ class ViduS3DenseBackbone(nn.Module):
         gemm_backend = self.DEFAULT_GEMM_BACKEND if gemm_backend is None else gemm_backend
         if gemm_backend not in self.ALLOWED_GEMM_BACKENDS:
             raise ValueError(f"Mini gemm_backend must be 'int8' or 'bf16', got {gemm_backend!r}")
+        if quant_config is not None and gemm_backend != "bf16":
+            raise ValueError("Vidu S3 online quantization requires BF16 backbone weights")
         self.task, self.gemm_backend = task, gemm_backend
         self.device = resolve_gpu_device(device)
         if dtype != torch.bfloat16 and not (isinstance(dtype, str) and dtype.lower() == "bf16"):
@@ -176,6 +181,7 @@ class ViduS3DenseBackbone(nn.Module):
                     ffn,
                     avatar=avatar,
                     last=i == depth - 1,
+                    projections=ViduProjections(quant_config, self.device, f"transformer.vidu_blocks.{i}"),
                     quantized=gemm_backend == "int8",
                     dtype=self.dtype,
                     cp_group=cp_group,
@@ -906,6 +912,7 @@ class DenseAttention(nn.Module):
         dtype: torch.dtype,
         cp_group=None,
         reference_embeddings: int = 0,
+        projections: ViduProjections = ViduProjections(),
     ):
         super().__init__()
         self.heads, self.head_dim = heads, hidden // heads
@@ -926,10 +933,10 @@ class DenseAttention(nn.Module):
             )
         )
         linear = Int8Linear if quantized else nn.Linear
-        self.x_qkv = linear(hidden, 3 * hidden, bias=False, dtype=dtype)
+        self.x_qkv = projections.linear("x_qkv", linear, hidden, 3 * hidden, dtype=dtype)
         if avatar:
-            self.a_qkv = linear(hidden, 3 * hidden, bias=False, dtype=dtype)
-        self.c_qkv = nn.Linear(hidden, 3 * hidden, bias=False, dtype=dtype)
+            self.a_qkv = projections.linear("a_qkv", linear, hidden, 3 * hidden, dtype=dtype)
+        self.c_qkv = projections.linear("c_qkv", nn.Linear, hidden, 3 * hidden, dtype=dtype)
         self.q_layernorm, self.k_layernorm = (
             RMSNorm(self.head_dim, dtype=dtype),
             RMSNorm(self.head_dim, dtype=dtype),
@@ -943,10 +950,10 @@ class DenseAttention(nn.Module):
             RMSNorm(self.head_dim, dtype=dtype),
             RMSNorm(self.head_dim, dtype=dtype),
         )
-        self.x_proj = linear(hidden, hidden, bias=False, dtype=dtype)
+        self.x_proj = projections.linear("x_proj", linear, hidden, hidden, dtype=dtype)
         if avatar:
-            self.a_proj = linear(hidden, hidden, bias=False, dtype=dtype)
-        self.c_proj = None if last else nn.Linear(hidden, hidden, bias=False, dtype=dtype)
+            self.a_proj = projections.linear("a_proj", linear, hidden, hidden, dtype=dtype)
+        self.c_proj = None if last else projections.linear("c_proj", nn.Linear, hidden, hidden, dtype=dtype)
         self.r_embed = nn.Embedding(reference_embeddings, self.head_dim, dtype=dtype) if reference_embeddings else None
 
     def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
@@ -1224,6 +1231,7 @@ class DenseBlock(ViduS3BackboneBlock):
         cp_group=None,
         tp_group=None,
         reference_embeddings: int = 0,
+        projections: ViduProjections = ViduProjections(),
     ):
         super().__init__()
         self.avatar = avatar
@@ -1236,15 +1244,26 @@ class DenseBlock(ViduS3BackboneBlock):
             dtype=dtype,
             cp_group=cp_group,
             reference_embeddings=reference_embeddings,
+            projections=projections.child("self_attention"),
         )
         self.x_adamod = AdaLN(hidden, fp32_silu=avatar, dtype=dtype)
         if avatar:
             self.a_adamod = AdaLN(hidden, fp32_silu=avatar, dtype=dtype)
         self.c_adamod = AdaLN(hidden, fp32_silu=avatar, dtype=dtype)
-        self.x_mlp = GatedMLP(hidden, ffn, quantized=quantized, dtype=dtype, tp_group=tp_group)
+        self.x_mlp = GatedMLP(
+            hidden, ffn, quantized=quantized, dtype=dtype, tp_group=tp_group, projections=projections.child("x_mlp")
+        )
         if avatar:
-            self.a_mlp = GatedMLP(hidden, ffn, quantized=quantized, dtype=dtype, tp_group=tp_group)
-        self.c_mlp = None if last else GatedMLP(hidden, ffn, quantized=quantized, dtype=dtype, tp_group=tp_group)
+            self.a_mlp = GatedMLP(
+                hidden, ffn, quantized=quantized, dtype=dtype, tp_group=tp_group, projections=projections.child("a_mlp")
+            )
+        self.c_mlp = (
+            None
+            if last
+            else GatedMLP(
+                hidden, ffn, quantized=quantized, dtype=dtype, tp_group=tp_group, projections=projections.child("c_mlp")
+            )
+        )
         self.norm = RMSNorm(hidden, affine=False)
 
     def precompute_adaln(self, embeddings: tuple[Tensor, ...]) -> None:

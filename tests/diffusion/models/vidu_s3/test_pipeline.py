@@ -143,6 +143,21 @@ def od_config(tmp_path):
     return _config_for(tmp_path, "avatar-mini")
 
 
+def test_online_backbone_selects_bf16_snapshot(od_config, monkeypatch):
+    from vllm_omni.quantization import build_quant_config
+
+    monkeypatch.setattr("vllm_omni.platforms.npu.is_a5", lambda device: True)
+    od_config.quantization_config = build_quant_config({"transformer": {"method": "mxfp8"}})
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    assert pipeline.backbone_quant_config.get_name() == "mxfp8"
+    assert pipeline.checkpoint.backbone.parts[-2:] == ("backbone", "bf16")
+    assert pipeline.checkpoint.refiner.name == "quantized"
+
+    od_config.model_config["backbone_precision"] = "int8"
+    with pytest.raises(ValueError, match="backbone_precision"):
+        ViduS3Pipeline(od_config=od_config)
+
+
 class _Group:
     """Two-rank stand-in for a GroupCoordinator, sharing one broadcast slot."""
 
@@ -281,6 +296,17 @@ def test_pipeline_lazy_construction(od_config):
     assert pipeline.checkpoint.backbone.name == "quantized"
     assert "avatar" in str(pipeline.checkpoint.backbone)
     assert list(pipeline.weights_sources) == []
+
+
+@pytest.mark.parametrize("size", ["mini", "pro"])
+def test_bf16_backbone_checkpoint_selection(tmp_path, size):
+    from vllm_omni.diffusion.models.vidu_s3.weights import ViduS3Checkpoint
+
+    checkpoint = ViduS3Checkpoint.from_snapshot(tmp_path, f"editing-{size}", backbone_precision="bf16", validate=False)
+    assert checkpoint.backbone == tmp_path / f"editing-{size}" / "backbone" / "bf16"
+    assert checkpoint.refiner == tmp_path / "refiner" / "editing" / "quantized"
+    with pytest.raises(ValueError, match="backbone_precision"):
+        ViduS3Checkpoint.from_snapshot(tmp_path, f"editing-{size}", backbone_precision="fp8", validate=False)
 
 
 @pytest.mark.parametrize(
@@ -1390,6 +1416,7 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
     from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec
     from vllm_omni.diffusion.models.vidu_s3 import dense_backbone, dense_refiner, moe_backbone
     from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import ViduS3Pipeline
+    from vllm_omni.diffusion.models.vidu_s3.weights import ViduS3Checkpoint
 
     od_config = OmniDiffusionConfig(
         model=str(tmp_path),
@@ -1400,16 +1427,19 @@ def test_vidu_s3_lazy_loaders_propagate_diffusion_config(tmp_path, monkeypatch):
     pipe.variant = "mini"
     pipe.task = "avatar"
     pipe.device = torch.device("cpu")
-    pipe.checkpoint = SimpleNamespace(backbone="bb", refiner="ref")
+    pipe.backbone_quant_config = None
+    pipe.checkpoint = ViduS3Checkpoint.from_snapshot(tmp_path, "avatar-mini", backbone_precision="bf16", validate=False)
 
     seen: list[object] = []
 
     class _FakeBackbone:
-        def __init__(self, **_kwargs):
+        def __init__(self, *, gemm_backend, **_kwargs):
+            assert gemm_backend == "bf16"
             seen.append(get_current_diffusion_config())
 
     class _FakeRefiner:
-        def __init__(self, **_kwargs):
+        def __init__(self, *, gemm_backend, **_kwargs):
+            assert gemm_backend == "int8"
             seen.append(get_current_diffusion_config())
 
     class _FakeMoEBackbone:

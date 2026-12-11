@@ -106,10 +106,11 @@ def export_shards(directory: Path, manifest: dict) -> list[str]:
     return shards
 
 
-def validate_export(directory: Path, task: str, kind: str) -> None:
+def validate_export(directory: Path, task: str, kind: str, precision: str | None = None) -> None:
     manifest = json.loads((directory / "export_manifest.json").read_text())
     config = json.loads((directory / "config.json").read_text())
-    precision = "w4a8" if kind == "pro" else "int8"
+    if precision is None:
+        precision = "w4a8" if kind == "pro" else "int8"
     if (
         manifest.get("task") != task
         or manifest.get("kind") != kind
@@ -141,6 +142,8 @@ class ViduS3Checkpoint:
     variant: str
     backbone: Path
     refiner: Path
+    backbone_precision: str | None = None
+    refiner_precision: str = "int8"
 
     @classmethod
     def from_snapshot(
@@ -150,6 +153,8 @@ class ViduS3Checkpoint:
         *,
         backbone: Path | None = None,
         refiner: Path | None = None,
+        backbone_precision: str | None = None,
+        refiner_precision: str = "int8",
         validate: bool = True,
     ) -> ViduS3Checkpoint:
         """Resolve the checkpoint layout for *model_variant*.
@@ -160,17 +165,24 @@ class ViduS3Checkpoint:
         """
         folder = partition_folder(root, model_variant)
         task, variant = model_variant.split("-")
-        backbone = backbone or root / folder / "backbone" / "quantized"
-        refiner = refiner or root / "refiner" / task / "quantized"
+        quantized_precision = "w4a8" if variant == "pro" else "int8"
+        if backbone_precision is None:
+            backbone_precision = quantized_precision
+        if backbone_precision not in (quantized_precision, "bf16"):
+            raise ValueError(f"{variant} backbone_precision must be {quantized_precision!r} or 'bf16'")
+        if refiner_precision not in ("int8", "bf16"):
+            raise ValueError("refiner_precision must be 'int8' or 'bf16'")
+        backbone = backbone or root / folder / "backbone" / ("bf16" if backbone_precision == "bf16" else "quantized")
+        refiner = refiner or root / "refiner" / task / ("bf16" if refiner_precision == "bf16" else "quantized")
+        checkpoint = cls(task, variant, backbone, refiner, backbone_precision, refiner_precision)
         if validate:
-            validate_export(backbone, task, variant)
-            validate_export(refiner, task, "refiner")
-        return cls(task, variant, backbone, refiner)
+            checkpoint.validate()
+        return checkpoint
 
     def validate(self) -> None:
         """Check the backbone/refiner export manifests and shard files."""
-        validate_export(self.backbone, self.task, self.variant)
-        validate_export(self.refiner, self.task, "refiner")
+        validate_export(self.backbone, self.task, self.variant, self.backbone_precision)
+        validate_export(self.refiner, self.task, "refiner", self.refiner_precision)
 
 
 def resolve_checkpoint(path, subfolder=None):
@@ -182,6 +194,7 @@ def resolve_checkpoint(path, subfolder=None):
     )
 
 
+@torch.no_grad()
 def load_weights(
     model: nn.Module,
     path: Path,
@@ -190,8 +203,9 @@ def load_weights(
     tp_size: int = 1,
     unused_checkpoint_keys: Collection[str] = (),
 ) -> None:
-    """Read shared tensors or this rank's leading-axis slice; never quantize or repack."""
-    expected = model.state_dict()
+    """Pass each validated, rank-local checkpoint tensor to its destination."""
+    expected = model.state_dict(keep_vars=True)
+    num_checkpoint_weights = len(expected)
     rank_keys = set()
     dense_slices = {}
     for prefix, module in model.named_modules():
@@ -223,7 +237,7 @@ def load_weights(
                     if name in unused_checkpoint_keys:
                         continue
                     raise ValueError(f"Unexpected weight: {name}")
-                target = expected[name]
+                target = expected.pop(name)
                 view = source.get_slice(name)
                 shape = tuple(view.get_shape())
                 stored_shape = (tp_size, *target.shape) if name in rank_keys else tuple(target.shape)
@@ -250,5 +264,13 @@ def load_weights(
                     value = source.get_tensor(name)
                 if value.dtype != target.dtype:
                     raise ValueError(f"{name}: expected {target.dtype}, got {value.dtype}")
-                state[name] = value
-    model.load_state_dict(state, strict=True, assign=True)
+                loader = getattr(target, "weight_loader", None)
+                if loader is None:
+                    state[name] = value
+                else:
+                    loader(target, value)
+    if expected:
+        raise ValueError(f"Missing checkpoint weights: {sorted(expected)}")
+    # Custom loaders already installed their final weights and derived scales.
+    # Every required input was checked against the original checkpoint schema.
+    model.load_state_dict(state, strict=len(state) == num_checkpoint_weights, assign=True)

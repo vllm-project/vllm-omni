@@ -17,6 +17,8 @@ import torch.nn.functional as F
 from torch import Tensor, nn
 from vllm.logger import init_logger
 
+from vllm_omni.platforms.npu import is_a5
+
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import ExpertRouting
 
@@ -68,6 +70,33 @@ def _quantize_int8(values: Tensor, scales: Tensor) -> Tensor:
     return midpoint.add_(residual).round_().clamp_(-127, 127).to(torch.int8)
 
 
+def _a5_groupwise_int8(
+    quantized: Tensor, activation_scale: Tensor, weight: Tensor, weight_scale: Tensor, result: Tensor
+) -> None:
+    m, n = result.shape
+    if m == 0 or n == 0:
+        return
+
+    import torch_npu
+
+    groups = weight.shape[1]
+    unit_scale = torch.ones(n, dtype=torch.float32, device=quantized.device)
+    # Bound INT32 partials to 512 MiB (or a single large projection) and
+    # apply FP32 scales in the same 64 MiB reduction tiles as the A5 baseline.
+    max_groups = min(groups, 1024, max(1, (128 << 20) // (m * n)))
+    reduce_step = min(max_groups, max(1, (16 << 20) // (m * n)))
+    batch = groups if groups == max_groups else (max_groups // reduce_step) * reduce_step
+    for first in range(0, groups, batch):
+        end = min(first + batch, groups)
+        left = quantized[:, first:end].transpose(0, 1).contiguous()
+        right = weight[:, first:end].transpose(0, 1).contiguous().transpose(-1, -2)
+        dots = torch_npu.npu_quant_matmul(left, right, unit_scale, output_dtype=torch.int32)
+        for start in range(first, end, reduce_step):
+            stop = min(start + reduce_step, end)
+            scales = activation_scale[:, start:stop].T.unsqueeze(-1) * weight_scale[:, start:stop].T.unsqueeze(1)
+            result.add_((dots[start - first : stop - first].float() * scales).sum(0))
+
+
 def groupwise_int8_linear(
     flat: Tensor,
     grouped_weights: Tensor,
@@ -91,6 +120,9 @@ def groupwise_int8_linear(
     del rows
 
     result = torch.zeros((m, n), dtype=torch.float32, device=flat.device)
+    if is_a5(flat.device):
+        _a5_groupwise_int8(quantized, activation_scale, grouped_weights, weight_scale, result)
+        return result.to(flat.dtype)
     group_tile = min(8, groups)
     row_tile = max(16, min(m, (4 << 20) // (group_tile * n)))
     unit_scale = torch.ones(n, dtype=torch.float32, device=flat.device)
@@ -237,6 +269,62 @@ def w4a8_linear(
     unit_scale = torch.ones(weight.shape[-2], dtype=torch.float32, device=flat.device)
     dot = torch_npu.npu_quant_matmul(quantized, unpacked.transpose(-1, -2), unit_scale, output_dtype=torch.int32)
     return dot.float().mul_(row_scale).mul_(channel_scale.unsqueeze(-2)).to(flat.dtype)
+
+
+def grouped_bf16_linear(x: Tensor, weight: Tensor, row_offsets: Tensor) -> Tensor:
+    """Multiply expert-major rows using cumulative end offsets for each expert."""
+    import torch_npu
+
+    return torch_npu.npu_grouped_matmul(
+        [x], [weight], group_list=row_offsets[1:].long(), group_list_type=0, group_type=0, split_item=2
+    )[0]
+
+
+class ViduGroupedMXFP8Linear(nn.Module):
+    """MXFP8 grouped projection over Vidu's already-dispatched expert rows."""
+
+    def __init__(self, experts: int, inputs: int, outputs: int, device: torch.device):
+        super().__init__()
+        self.load_device = device
+        weight = torch.empty((experts, inputs, outputs), dtype=torch.bfloat16, device="meta")
+        weight.weight_loader = self.load_weight
+        self.register_buffer("weight", weight)
+        self.register_buffer("scale", None)
+
+    def load_weight(self, target: Tensor, source: Tensor) -> None:
+        from vllm_omni.platforms.npu.layers.moe.expert_weight_quantization import quantize_expert_weight
+
+        experts, inputs, outputs = source.shape
+        weight = torch.empty(target.shape, dtype=torch.float8_e4m3fn, device=self.load_device)
+        scales = torch.empty((experts, (inputs + 63) // 64, outputs, 2), dtype=torch.uint8, device=self.load_device)
+        # The rank-local shard is [E,K,N]. Stage one BF16 expert at a time.
+        for expert, matrix in enumerate(source.unbind()):
+            q, scale = quantize_expert_weight(matrix.T.contiguous().to(self.load_device), "mxfp8")
+            weight[expert].copy_(q.T)
+            scales[expert].copy_(scale.reshape(outputs, -1, 2).transpose(0, 1))
+        self.weight, self.scale = weight, scales
+
+    def forward(self, x: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
+        import torch_npu
+
+        if gather:
+            x = x.index_select(0, routing.token_indices.long())
+        if x.shape[0] == 0:
+            return x.new_empty((0, self.weight.shape[-1]))
+        q, per_token = torch_npu.npu_dynamic_mx_quant(x.contiguous(), dst_type=torch.float8_e4m3fn)
+        return torch_npu.npu_grouped_matmul(
+            [q],
+            [self.weight],
+            scale=[self.scale],
+            per_token_scale=[per_token],
+            scale_dtype=torch_npu.float8_e8m0fnu,
+            per_token_scale_dtype=torch_npu.float8_e8m0fnu,
+            group_list=routing.row_offsets[1:].long(),
+            group_list_type=0,
+            group_type=0,
+            split_item=2,
+            output_dtype=x.dtype,
+        )[0]
 
 
 def dispatch_expert_routes(
