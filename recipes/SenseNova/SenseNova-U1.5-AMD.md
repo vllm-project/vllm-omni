@@ -42,14 +42,50 @@ for the container setup (`/dev/kfd` and `/dev/dri` passed through).
 
 ## Commands
 
-Run the commands of the [CUDA recipe](./SenseNova-U1.5.md#1x-a800-80gb) as they are.
-For the distilled LoRA, prefix the command with the allocator setting:
+These are the BF16 commands of the [CUDA recipe](./SenseNova-U1.5.md#1x-a800-80gb)
+that were run on the MI325X, from the repository root. Online FP8 was not
+evaluated on ROCm.
+
+Download the pinned checkpoint and the distilled LoRA:
+
+```bash
+hf download sensenova/SenseNova-U1.5-8B-MoT --revision 4bc5fb9bcaebd7d47985c65c1312fd83f674966f
+LORA=$(hf download sensenova/SenseNova-U1.5-8B-MoT-LoRAs SenseNova-U1.5-8B-MoT-LoRA-8step.safetensors \
+    --revision ff23360313d9e9b7f290ec4be4fa22863e96c7e3 --quiet)
+```
+
+Text-to-image. Its output is the input of the editing and `img2text` commands
+below:
+
+```bash
+python examples/offline_inference/text_to_image/text_to_image.py \
+    --model sensenova/SenseNova-U1.5-8B-MoT \
+    --prompt "Close portrait of an elderly woman by a farmhouse window, warm natural light." \
+    --width 1024 --height 1024 \
+    --seed 42 --num-inference-steps 50 --cfg-scale 4.0 \
+    --extra-body '{"think": false, "cfg_norm": "none", "timestep_shift": 3.0, "t_eps": 0.02}' \
+    --output sensenova_u15_t2i.png
+```
+
+Image editing:
+
+```bash
+python examples/offline_inference/image_to_image/image_edit.py \
+    --model sensenova/SenseNova-U1.5-8B-MoT \
+    --prompt "Turn this into an oil painting" \
+    --image sensenova_u15_t2i.png --resolution 1024 \
+    --seed 42 --num-inference-steps 25 --cfg-scale 4.0 \
+    --extra-args '{"think": true, "img_cfg_scale": 1.0, "cfg_norm": "none", "timestep_shift": 3.0}' \
+    --output sensenova_u15_edit.png
+```
+
+8-step distilled LoRA, with the allocator setting:
 
 ```bash
 PYTORCH_HIP_ALLOC_CONF=expandable_segments:True \
 python examples/offline_inference/text_to_image/text_to_image.py \
     --model sensenova/SenseNova-U1.5-8B-MoT \
-    --lora-path SenseNova-U1.5-8B-MoT-LoRA-8step.safetensors --lora-backend distill \
+    --lora-path "$LORA" --lora-backend distill \
     --prompt "Close portrait of an elderly woman by a farmhouse window, warm natural light." \
     --width 1024 --height 1024 \
     --seed 42 --num-inference-steps 8 --cfg-scale 1.0 \
@@ -57,11 +93,21 @@ python examples/offline_inference/text_to_image/text_to_image.py \
     --output sensenova_u15_lora8.png
 ```
 
+Online understanding:
+
+```bash
+vllm serve sensenova/SenseNova-U1.5-8B-MoT --omni --port 8091
+
+python examples/online_serving/sensenova_u1/openai_chat_client.py \
+    -s http://127.0.0.1:8091 -m img2text -i sensenova_u15_t2i.png -p "Describe this image."
+python examples/online_serving/sensenova_u1/openai_chat_client.py \
+    -s http://127.0.0.1:8091 -m text2text -p "What is the capital of France? Answer in one word."
+```
+
 ## Qualification evidence
 
-Each command of the CUDA recipe ran once on one MI325X, BF16, TP=1, eager,
-batch 1. The image-editing input is the text-to-image output, so the whole chain
-starts from the same seed. The model tests `tests/diffusion/models/sensenova_u1/`
+Each command above ran once on one MI325X, BF16, TP=1, eager, batch 1, so the
+whole chain starts from the same seed. The model tests `tests/diffusion/models/sensenova_u1/`
 gave 134 passed and 5 skipped: four paged-decode tests need the CUDA-only
 FlashAttention extension, and `test_cached_vision_grid_has_no_device_scalar_reads`
 is gated to NVIDIA and XPU (it passes on the MI325X with the gate removed).
