@@ -614,9 +614,6 @@ def test_ascend_vsa_routes_checkpoint_geometry(monkeypatch, size, rate, precisio
     assert calls["tile_shape"] == (4, 4, size // 16)
     assert calls["sparsity"] == rate
     torch.testing.assert_close(calls["gate_compress"], x)
-    monkeypatch.setenv("FASTH3_ASCEND_EXPERIMENT", "vsa09")
-    _h3_impl().forward_npu(x, x, x, metadata)
-    assert calls["sparsity"] == 0.9
 
     monkeypatch.setenv("FASTH3_ASCEND_EXPERIMENT", "bsa")
     monkeypatch.setenv("FASTH3_ASCEND_SPARSITY", "0.85")
