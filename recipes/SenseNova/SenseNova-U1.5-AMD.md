@@ -115,8 +115,9 @@ is gated to NVIDIA and XPU (it passes on the MI325X with the gate removed).
 | Online `img2text`, `Describe this image.` | 5.82 s (5.74-5.92) | 35.2 | describes the woman, the log wall and the red house outside; cut at the default 512 output tokens, inside the thinking section |
 | Online `text2text`, capital of France | 1.37 s (1.36-1.38) | 35.2 | `Paris` |
 
-Offline latency is the example's `Total generation time`, online latency the
-client wall time. Device memory was sampled with `rocm-smi` every second, as
+The commands above are the benchmark: no separate harness is needed to
+reproduce the table. Offline latency is the example's `Total generation time`,
+online latency the client wall time. Device memory was sampled with `rocm-smi` every second, as
 the peak of each run above its idle reading; the online rows share one server.
 The LoRA row covers runs with the default allocator and with
 `PYTORCH_HIP_ALLOC_CONF=expandable_segments:True`, which give the same peak and
