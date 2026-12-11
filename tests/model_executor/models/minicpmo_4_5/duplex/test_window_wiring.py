@@ -1629,3 +1629,44 @@ def test_dual_span_is_opt_in_and_respects_media_discontinuities():
     gaps = choose_gaps(units, 0, 8000, 8100, 6000)
     assert gaps and gaps[0][0] == 100
     assert choose_gaps(units, 0, 8000, 8100, 1000) == []
+
+
+def test_score_unit_stamps_scores_and_consumes_each_observation_once():
+    """Pin the salience engine the whole option rests on.
+
+    ``score_unit`` is the only producer of the scores ``choose_gaps`` ranks by,
+    and it reads the observation off the *session* buffer, not the update. A
+    session without one must be a no-op rather than an exception, a repeated
+    ``seq`` must not consume the observation twice, and a new ``seq`` must
+    re-observe against the history built so far.
+    """
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.dual_span import score_unit
+
+    # No observation on the session: the guard returns before touching the unit.
+    bare = SimpleNamespace()
+    untouched: dict = {}
+    score_unit(bare, untouched)
+    assert untouched == {}
+
+    session = SimpleNamespace(
+        model_intermediate_buffer={"duplex": {"seq": 1, "span_observation": (bytes(16), 1.0)}}
+    )
+    unit: dict = {}
+    score_unit(session, unit)
+    assert unit["input_seq"] == 1
+    first = unit["score"]
+    # An empty history cannot rank a positive value, so the first look is 0.0.
+    assert first == 0.0
+
+    # Same seq: the observation is already consumed, so the stamp is unchanged.
+    score_unit(session, unit)
+    assert unit["score"] == first
+    assert unit["input_seq"] == 1
+
+    # New seq: the audio energy outranks the single earlier observation.
+    session.model_intermediate_buffer["duplex"] = {"seq": 2, "span_observation": (bytes(16), 2.0)}
+    score_unit(session, unit)
+    assert unit["input_seq"] == 2
+    assert unit["score"] == 1.0
+    assert unit["score"] != first
+

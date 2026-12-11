@@ -131,7 +131,7 @@ class MiniCPMO45DuplexWindowConfig:
             raise ValueError("basic_window_low_tokens must be less than basic_window_high_tokens")
         return config
 
-    def as_dict(self) -> dict[str, int | str]:
+    def as_dict(self) -> dict[str, int | str | bool]:
         return {
             **({"basic_dual_span": True} if self.basic_dual_span else {}),
             "sliding_window_mode": self.sliding_window_mode,
