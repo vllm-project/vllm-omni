@@ -326,3 +326,73 @@ def test_writing_context_propagates_to_attention_and_transformer():
         assert attention.is_writing() is True
         assert av.is_writing() is True
     assert attention.is_writing() is False
+
+
+def test_prefix_mlp_cache_isolated_across_consecutive_ar_requests(monkeypatch):
+    from vllm_omni.diffusion.models.sparkstreamer_h3 import pipeline as pipeline_mod
+
+    class _ScaleMLP(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * 2.0
+
+    block = SimpleNamespace(mlp=_ScaleMLP())
+    transformer = SimpleNamespace(blocks=[block])
+    monkeypatch.setattr(attention, "_ENABLED", True)
+    status = attention.install_prefix_mlp_cache(transformer)
+    assert status == {"enabled": True, "blocks": 1}
+
+    pipe = object.__new__(pipeline_mod.SparkStreamerH3Pipeline)
+    pipe.transformer = transformer
+    pipe._sessions = {}
+    pipe._ar_state = None
+    pipe._stage_spec = pipeline_mod.STAGES["5"]
+    pipe.height = 768
+    pipe.width = 1344
+    pipe.device = torch.device("cpu")
+
+    def _run_prefix_mlp(prefix_val: float) -> torch.Tensor:
+        x = torch.cat([torch.full((4, 8), prefix_val), torch.full((6, 8), 0.5)], dim=0)
+        attention.set_active_prefix_rows(4)
+        try:
+            return block.mlp(x)
+        finally:
+            attention.set_active_prefix_rows(0)
+
+    # Request 1 populates the prefix MLP cache (prefix=4, conditioning=1.0 -> 2.0).
+    out1 = _run_prefix_mlp(1.0)
+    assert torch.allclose(out1[:4], torch.full((4, 8), 2.0))
+
+    # Closing AR session must clear the prefix MLP cache before Request 2 (same prefix length, conditioning=7.0 -> 14.0).
+    pipe.close_ar_diffusion_session("ar-req-1")
+    out2 = _run_prefix_mlp(7.0)
+    assert torch.allclose(out2[:4], torch.full((4, 8), 14.0))
+
+    # Resetting AR session must also clear the prefix MLP cache before Request 3 (same prefix length, conditioning=9.0 -> 18.0).
+    pipe.reset_ar_diffusion_session("ar-req-2")
+    out3 = _run_prefix_mlp(9.0)
+    assert torch.allclose(out3[:4], torch.full((4, 8), 18.0))
+
+    # prepare_encode must clear any stale prefix MLP cache even if a caller did not close/reset first.
+    fake_inputs = SimpleNamespace(camera=SimpleNamespace(geometry=SimpleNamespace(rollout_latents=10)))
+    fake_session = SimpleNamespace(next_chunk=0)
+    pipe._ar_state = SimpleNamespace(session_id="ar-req-4")
+    pipe._sessions["ar-req-4"] = fake_session
+    pipe._session = lambda sid, inp: fake_session
+    pipe._initial_noise = lambda sess: torch.zeros((1, 24, 5, 2, 2))
+    monkeypatch.setattr(pipeline_mod, "parse_request", lambda *a, **kw: fake_inputs)
+    state = SimpleNamespace(
+        prompt={"prompt": "hi"},
+        sampling=SimpleNamespace(),
+        extra={},
+        total_chunks=0,
+        chunk_index=0,
+        step_index=0,
+        chunk_num_steps=0,
+        timesteps=None,
+        request_denoise_completed=False,
+        latents=None,
+        step_in_chunk=0,
+    )
+    pipe.prepare_encode(state)
+    out4 = _run_prefix_mlp(11.0)
+    assert torch.allclose(out4[:4], torch.full((4, 8), 22.0))

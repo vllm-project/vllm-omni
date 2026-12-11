@@ -1181,6 +1181,18 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         finally:
             self._ar_state = None
 
+    def _reset_request_caches(self) -> None:
+        from .attention import (
+            reset_prefix_mlp_cache,
+            reset_segment_cache,
+            reset_visible_window,
+        )
+
+        if getattr(self, "transformer", None) is not None:
+            reset_prefix_mlp_cache(self.transformer)
+        reset_segment_cache()
+        reset_visible_window()
+
     def close_ar_diffusion_session(self, session_id: str) -> None:
         session = self._sessions.pop(session_id, None)
         if session is not None:
@@ -1192,6 +1204,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
                 session.fast.windows.clear()
                 session.fast.av_windows.clear()
                 session.fast.plans.clear()
+        self._reset_request_caches()
 
     def reset_ar_diffusion_session(self, session_id: str) -> None:
         self.close_ar_diffusion_session(session_id)
@@ -1886,15 +1899,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
         if self._ar_state is not None:
             raise ValueError("SparkStreamer full rollouts require AR step execution or the standard diffusion engine")
         session_id = request.request_id
-        from .attention import (
-            reset_prefix_mlp_cache,
-            reset_segment_cache,
-            reset_visible_window,
-        )
-
-        reset_prefix_mlp_cache(self.transformer)
-        reset_segment_cache()
-        reset_visible_window()
+        self._reset_request_caches()
         session = self._session(session_id, inputs)
         if fastpath.ENABLED and session.fast is None:
             reason = (
@@ -2076,6 +2081,7 @@ class SparkStreamerH3Pipeline(nn.Module, SupportImageInput, SupportsComponentDis
             state.prompt, state.sampling, height=self.height, width=self.width, num_steps=self._stage_spec.steps
         )
         session_id = self._ar_state.session_id
+        self._reset_request_caches()
         session = self._session(session_id, inputs)
         if session.next_chunk != 0:
             raise ValueError("SparkStreamer stepwise rollout requires a new or reset session")
