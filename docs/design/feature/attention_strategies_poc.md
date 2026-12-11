@@ -35,13 +35,22 @@ Understanding and multi-control attention stay dense throughout.
 Dense FlashInfer presets can pin a kernel while retaining the input precision.
 For example, two layouts can select different presets for the same attention operation:
 
-```yaml
-presets:
-  flashinfer_fa2: {backend: FLASHINFER_ATTN, quant: {flashinfer_backend: fa2}}
-  flashinfer_fa3: {backend: FLASHINFER_ATTN, quant: {flashinfer_backend: fa3}}
+```json
+{
+  "presets": {
+    "fa2": {"backend": "FLASHINFER_ATTN", "quant": {"flashinfer_backend": "fa2"}},
+    "fa3": {"backend": "FLASHINFER_ATTN", "quant": {"flashinfer_backend": "fa3"}}
+  },
+  "layouts": {"first": {"default": "fa2"}, "later": {"default": "fa3"}},
+  "schedule": {
+    "coordinate": "step_index",
+    "phases": [{"until": 10, "layout": "first"}, {"until": null, "layout": "later"}]
+  }
+}
 ```
 
-An explicit `quant.flashinfer_backend` is forwarded to FlashInfer’s ragged prefill wrapper.
+A FlashInfer preset uses the same kernel options as a default `FLASHINFER_ATTN` spec.
+An explicit `quant.flashinfer_backend` selects the FlashInfer implementation.
 Omit it or use `auto` for device-specific selection. Dense presets can also set `dtype_qk`
 and `dtype_vo`. For BF16 Q/K and FP8 V on datacenter Blackwell, use
 `{"backend": "FLASHINFER_ATTN", "quant": {"flashinfer_backend": "cute-dsl", "dtype_qk": "bfloat16", "dtype_vo": "fp8_e4m3"}}`.

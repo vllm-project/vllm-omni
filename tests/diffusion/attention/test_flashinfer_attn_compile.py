@@ -430,18 +430,17 @@ def test_flashinfer_fa2_configs_fullgraph_eager_agreement(
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize(
-    ("options", "error"),
-    [
-        ({"flashinfer_backend": ""}, "nonempty"),
-        ({"flashinfer_backend": 42}, "nonempty"),
-        ({"flashinfer_backend": "fa2", "k_block_size": 4}, "block sizes"),
-    ],
-)
-def test_flashinfer_strategy_rejects_unsupported_options(options, error):
-    spec = AttentionSpec(backend="FLASHINFER_ATTN", quant=options)
-    with pytest.raises(ValueError, match=error):
-        flashinfer_attn.FlashInferAttentionBackend.validate_strategy_preset(spec)
+def test_flashinfer_strategy_preserves_provider_options():
+    from vllm_omni.diffusion.attention.contracts import validate_strategy_attention
+
+    options = {"flashinfer_backend": "provider-defined", "dtype_qk": "bfloat16", "k_block_size": 4}
+    default = AttentionSpec(backend="FLASHINFER_ATTN", quant=options)
+    config = AttentionConfig(presets={"candidate": default}, layout={"default": "candidate"})
+    operation = AttentionOperation("layer", 0, "self", None, component="transformer")
+    (selected,) = config.strategy.assignments(operation)
+    validate_strategy_attention(selected, flashinfer_attn.FlashInferAttentionBackend)
+    assert selected == default
+    assert selected.backend_kwargs() == default.backend_kwargs()
 
 
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
