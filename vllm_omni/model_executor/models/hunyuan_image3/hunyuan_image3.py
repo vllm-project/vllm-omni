@@ -1442,6 +1442,7 @@ class HunyuanImage3RotaryEmbedding(nn.Module):
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
     def cos_sin(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return FP32 cosine and sine factors of shape (num_tokens, 1, head_dim)."""
         if positions.dim() == 2 and positions.shape[0] == 3:
             y_pos = positions[1].float()
             x_pos = positions[2].float()
@@ -1810,8 +1811,6 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
             if hasattr(layer, "self_attn") and hasattr(layer.self_attn, "rotary_emb"):
                 layer.self_attn.rotary_emb = custom_rope
                 replaced += 1
-        if replaced:
-            self.model.shared_rotary_emb = custom_rope
         logger.info(
             "Replaced %d rotary embeddings with HunyuanImage3RotaryEmbedding "
             "(interleaved 2D RoPE, head_dim=%d, rope_theta=%.1f)",
@@ -1825,6 +1824,7 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
                 "The custom interleaved 2D mRoPE is not active — model outputs "
                 "will be incorrect. Check that model.layers[*].self_attn.rotary_emb exists."
             )
+        self.model.shared_rotary_emb = custom_rope
 
     def _parse_and_validate_image_input(
         self,
