@@ -27,7 +27,7 @@ from vllm.config import ParallelConfig as VllmParallelConfig
 from vllm.config import ProfilerConfig as VllmProfilerConfig
 from vllm.config import SchedulerConfig as VllmSchedulerConfig
 
-from tests.helpers.stage_config import get_deploy_config_path
+from tests.helpers.stage_config import get_deploy_config_path, resolve_finalized_pipeline_for_test
 from vllm_omni.config import omni_config as omni_config_module
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.omni_config import (
@@ -46,7 +46,7 @@ from vllm_omni.config.omni_config import (
     VllmOmniDiffusionStageConfig,
     VllmOmniGenerationStageConfig,
 )
-from vllm_omni.config.pipeline_registry import OMNI_PIPELINES, resolve_pipeline_config
+from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.config.resolver import _apply_generic_stage_overrides, _flatten_stage_overrides
 from vllm_omni.config.stage_config import (
     _STAGE_DEPLOY_FIELDS,
@@ -114,7 +114,10 @@ def _load_default_deploy(pipeline: PipelineConfig) -> DeployConfig:
 
 
 def _resolve_pipeline_or_skip(model_type: str, hf_config=None) -> PipelineConfig:
-    pipeline = resolve_pipeline_config(model_type, hf_config)
+    # Resolve the way production does (select + finalize LazyCfgValues with a
+    # synthetic checkpoint stand-in), so both construction paths under test
+    # consume the same finalized pipeline.
+    pipeline = resolve_finalized_pipeline_for_test(model_type, hf_config)
     if pipeline is None:
         pytest.skip(f"Pipeline {model_type!r} requires an HF config to resolve")
     return pipeline

@@ -59,6 +59,7 @@ from vllm_omni.config.stage_config import (
     _resolve_scheduler,
     _scheduler_path,
     _select_processor_funcs,
+    assert_finalized,
     build_stage_runtime_overrides,
     derive_dtps_config,
     load_deploy_config,
@@ -2665,6 +2666,10 @@ class VllmOmniConfig:
         strategy_specs: Mapping[Any, Any] | None = None,
     ) -> VllmOmniConfig:
         """Create a structured config from a resolved pipeline and deploy YAML."""
+        # A marker surviving to this point means a selection path skipped
+        # finalization; the engine would receive the marker object where it
+        # expects a plain value and fail far from the root cause.
+        assert_finalized(pipeline_cfg)
         if cli_overrides is None:
             cli_overrides = {}
         cli_overrides = normalize_pipeline_cli_overrides(pipeline_cfg, cli_overrides)

@@ -899,6 +899,55 @@ def stage_config_path_for_run_level(stage_config_path: str | None, run_level: st
     return _add_dummy_load_format(stage_config_path, run_level)
 
 
+def _synthetic_finalize_config(model_type: str):
+    """Checkpoint stand-in for a pipeline whose definition carries LazyCfgValue
+    markers. Each entry emulates the family's reference checkpoint
+    (fish_qwen3_omni -> fishaudio/s2-pro, fish_omni -> fishaudio/drama-3) so
+    finalized values match what production sees for those models. Extend when
+    converting further pipelines (INFERENG-12000).
+    """
+    if model_type == "fish_qwen3_omni":
+        from vllm_omni.model_executor.models.fish_speech.configuration_fish_speech import (
+            FishSpeechConfig,
+        )
+
+        return FishSpeechConfig(eos_token_id=151645)
+    if model_type == "fish_omni":
+        from vllm_omni.model_executor.models.fish_omni.configuration_fish_omni import FishOmniConfig
+
+        return FishOmniConfig()
+    return None
+
+
+def resolve_finalized_pipeline_for_test(model_type: str, hf_config=None):
+    """Resolve a registered pipeline the way production does: select, then finalize.
+
+    Tests that construct stage configs from a registered pipeline must mirror
+    ``StageConfigFactory.get_pipeline_config``, which finalizes ``LazyCfgValue``
+    markers against the model's HF config before any consumer sees the
+    pipeline. Without real checkpoints, the synthetic configs above stand in.
+
+    Returns ``None`` when the pipeline cannot be resolved without an HF config
+    (mirroring ``resolve_pipeline_config``), so callers can ``pytest.skip``.
+    """
+    from vllm_omni.config.pipeline_registry import resolve_pipeline_config
+    from vllm_omni.config.stage_config import finalize_pipeline_config, pipeline_has_lazy_values
+
+    pipeline = resolve_pipeline_config(model_type, hf_config)
+    if pipeline is None:
+        return None
+    if pipeline_has_lazy_values(pipeline):
+        synthetic = hf_config if hf_config is not None else _synthetic_finalize_config(model_type)
+        if synthetic is None:
+            raise AssertionError(
+                f"Pipeline {model_type!r} carries LazyCfgValues but has no synthetic "
+                "HF config in tests/helpers/stage_config.py::_synthetic_finalize_config; "
+                "add one emulating its reference checkpoint."
+            )
+        pipeline = finalize_pipeline_config(pipeline, synthetic)
+    return pipeline
+
+
 __all__ = [
     "get_deploy_config_path",
     "get_deploy_config_stage",
@@ -907,5 +956,6 @@ __all__ = [
     "load_stage_ids",
     "load_stage_replica_counts",
     "modify_stage_config",
+    "resolve_finalized_pipeline_for_test",
     "stage_config_path_for_run_level",
 ]

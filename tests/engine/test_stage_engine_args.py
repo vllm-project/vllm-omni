@@ -23,7 +23,7 @@ from vllm.config import SchedulerConfig as VllmSchedulerConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.models.utils import extract_layer_index
 
-from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
+from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config, resolve_finalized_pipeline_for_test
 from vllm_omni.config.omni_config import (
     _LLM_LORA_ENGINE_FIELDS,
     _LLM_STAGE_ENGINE_FIELDS,
@@ -949,7 +949,9 @@ def _resolve_test_model_path(model, engine_args):
 def test_typed_engine_args_match_current_registry_backend_semantics(model_type, tmp_path, monkeypatch):
     # Compare argument schemas without materializing model-specific checkpoints.
     monkeypatch.setattr(stage_init_utils, "_resolve_model_path", _resolve_test_model_path)
-    pipeline = resolve_pipeline_config(model_type)
+    # Resolve the way production does (select + finalize LazyCfgValues with a
+    # synthetic checkpoint stand-in for marker-carrying pipelines).
+    pipeline = resolve_finalized_pipeline_for_test(model_type)
     if pipeline is None:
         pytest.skip(f"Pipeline {model_type!r} requires an HF config to resolve")
 
@@ -1015,7 +1017,7 @@ def test_skip_tokenizer_init_deploy_configs_do_not_pin_unrelated_hub_tokenizer_o
     import huggingface_hub.constants
 
     monkeypatch.setattr(huggingface_hub.constants, "HF_HUB_OFFLINE", True)
-    pipeline = resolve_pipeline_config(model_type)
+    pipeline = resolve_finalized_pipeline_for_test(model_type)
     assert pipeline is not None
     deploy = load_deploy_config(_DEPLOY_DIR / deploy_yaml)
     model_dir = _fake_model_root(pipeline, tmp_path)
