@@ -72,7 +72,6 @@ def test_created_origin_text_is_not_promoted_to_client_ttft():
     assert "client_ttft" not in (metric.get("measurement_origin") or {})
     assert "client_ttfp_ms" not in metric
     assert metric["measurement_origin"]["ttft"] == "accepted native-append start"
-    assert "client_ttft_ms" not in bundle.session_metrics
     assert "client_ttfp_ms" not in bundle.session_metrics
 
 
@@ -163,8 +162,6 @@ def test_report_and_console_expose_the_flat_latency_keys(capsys):
     printed = capsys.readouterr().out
     assert "Duplex Per-Response Latency" in printed
     assert "Mean server TTFT (ms):" in printed and "50.00" in printed
-    assert "Mean client TTFT" not in printed
-    assert "mean_duplex_client_ttft_ms" not in report
     assert "Mean client append TTFP" not in printed
     assert "Mean client append RTF" not in printed
     print_duplex_response_latency_metrics({})

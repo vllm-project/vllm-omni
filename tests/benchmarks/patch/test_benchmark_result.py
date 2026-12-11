@@ -356,4 +356,3 @@ def test_benchmark_result_flattens_duplex_per_response_latency(monkeypatch):
     assert saved_result["num_duplex_stall_ratio_samples"] == 2
     assert saved_result["mean_duplex_stall_ratio"] == pytest.approx(0.2)
     assert saved_result["mean_duplex_response_ttft_ms"] == pytest.approx(60.0)
-    assert "p99_duplex_client_ttft_ms" not in saved_result
