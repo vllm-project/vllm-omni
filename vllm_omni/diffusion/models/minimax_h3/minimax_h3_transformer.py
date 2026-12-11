@@ -1492,6 +1492,7 @@ class MiniMaxH3DiTModel(nn.Module):
             torch.nonzero(text_mask, as_tuple=False).view(-1),
         )
 
+    @torch.compiler.disable
     def _adaln_cache_key(self, unique_timesteps: torch.Tensor, t_emb: torch.Tensor) -> Any | None:
         """Name the step's timestep values instead of hashing its embedding.
 
