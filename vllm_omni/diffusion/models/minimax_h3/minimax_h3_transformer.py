@@ -1273,15 +1273,20 @@ class MiniMaxH3DiTModel(nn.Module):
         weights: Iterable[tuple[str, torch.Tensor]],
     ) -> set[str]:
         """Load native or Diffusers H3 weights with the existing TP-aware loaders."""
-        if getattr(self, "adaln_cache", None) is not None:
-            self.adaln_cache.clear()
+        adaln_cache = getattr(self, "adaln_cache", None)
+        if adaln_cache is not None:
+            adaln_cache.clear()
         params = dict(self.named_parameters())
         params.update(dict(self.named_buffers()))
         loaded: set[str] = set()
         diffusers_weights = getattr(self, "_diffusers_weights", False)
         qkv_parts: dict[str, set[str]] = {}
         source_names: set[str] = set()
-        skipped_adaln = projection_names(self.arch.num_layers) if self.adaln_cache.online_checkpoint else frozenset()
+        skipped_adaln = (
+            projection_names(self.arch.num_layers)
+            if adaln_cache is not None and adaln_cache.online_checkpoint
+            else frozenset()
+        )
         for name, loaded_weight in weights:
             layout = "plain"
             if diffusers_weights:

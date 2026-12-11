@@ -2293,7 +2293,9 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         # sized to the max block across ALL module groups (gen_layers +
         # language_model).  Groups execute sequentially, so 2 buffers suffice.
         unified_buffers = self._allocate_shared_buffers(all_hooks)
-        packed_hooks = [(hook, payload.numel()) for hook in all_hooks if (payload := hook.packed_bf16) is not None]
+        packed_hooks = [
+            (hook, payload.numel()) for hook in all_hooks if (payload := getattr(hook, "packed_bf16", None)) is not None
+        ]
         if packed_hooks:
             scratch_size = max(size for _, size in packed_hooks)
             scratch = torch.empty(scratch_size, dtype=torch.uint8, device=self.device)
