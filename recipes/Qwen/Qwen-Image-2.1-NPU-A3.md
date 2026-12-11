@@ -116,7 +116,7 @@ pip install pandas pillow aiohttp tqdm requests
 
 ```bash
 curl -L -o /tmp/qwen21-evidence.tar.gz \
-  https://github.com/HowYoung0202/vllm-omni/releases/download/qwen21-a3-evidence-20261208-r3/qwen21_a3_evidence_20261208_r4.tar.gz
+  https://github.com/HowYoung0202/vllm-omni/releases/download/qwen21-a3-evidence-20261208-r4/qwen21_a3_evidence_20261208_r4.tar.gz
 
 mkdir -p /tmp/qwen21-evidence
 tar -xzf /tmp/qwen21-evidence.tar.gz -C /tmp/qwen21-evidence
