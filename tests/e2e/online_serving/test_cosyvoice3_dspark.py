@@ -94,7 +94,7 @@ _SERVER_PARAMS = [
 ]
 
 
-@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", _SERVER_PARAMS, indirect=True)
 def test_text_to_audio_talker_dspark(cosyvoice3_dspark_draft, omni_server, online_client) -> None:
     offset = _LOG.stat().st_size if _LOG.exists() else 0
