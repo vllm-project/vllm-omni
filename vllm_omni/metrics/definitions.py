@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 # Bench-side stems (also used as RequestFuncOutput attribute names)
 # ============================================================================
 AUDIO_TTFP = "audio_ttfp"
+AUDIO_ICL = "audio_icl"
 AUDIO_DURATION = "audio_duration"
 AUDIO_RTF = "audio_rtf"
 AUDIO_FRAMES = "audio_frames"
@@ -44,6 +45,9 @@ MEAN_AUDIO_TTFP_MS = f"mean_{AUDIO_TTFP}_ms"
 MEDIAN_AUDIO_TTFP_MS = f"median_{AUDIO_TTFP}_ms"
 STD_AUDIO_TTFP_MS = f"std_{AUDIO_TTFP}_ms"
 PERCENTILES_AUDIO_TTFP_MS = f"percentiles_{AUDIO_TTFP}_ms"
+MEAN_AUDIO_ICL_MS = f"mean_{AUDIO_ICL}_ms"
+MEDIAN_AUDIO_ICL_MS = f"median_{AUDIO_ICL}_ms"
+PERCENTILES_AUDIO_ICL_MS = f"percentiles_{AUDIO_ICL}_ms"
 TOTAL_AUDIO_DURATION_S = f"total_{AUDIO_DURATION}_s"
 TOTAL_AUDIO_FRAMES = f"total_{AUDIO_FRAMES}"
 AUDIO_THROUGHPUT = "audio_throughput"
@@ -66,6 +70,7 @@ IMAGE_GENERATION = "image_generation"
 IMAGE_GENERATION_TIME_MS = f"{IMAGE_GENERATION}_time_ms"
 IMAGE_PIXELS = "image_pixels"
 DIFFUSION_SCHEDULER_WAITING_KEY = "scheduler_num_waiting_reqs"
+SCHEDULER_QUEUE_WAIT_MS = "scheduler_queue_wait_ms"
 TOTAL_IMAGES = "total_images"
 IMAGE_THROUGHPUT = "image_throughput"
 AVERAGE_PIXELS_PER_IMAGE = "average_pixels_per_image"
@@ -89,6 +94,38 @@ MEAN_VIDEO_RTF = f"mean_{VIDEO_RTF}"
 MEDIAN_VIDEO_RTF = f"median_{VIDEO_RTF}"
 STD_VIDEO_RTF = f"std_{VIDEO_RTF}"
 PERCENTILES_VIDEO_RTF = f"percentiles_{VIDEO_RTF}"
+# Realtime video observations: TTFC/steady samples are seconds on request
+# outputs and milliseconds in aggregates; generated FPS is frames/second.
+VIDEO_TTFC = "video_ttfc"
+VIDEO_FPS = "video_fps"
+VIDEO_STEADY_INTERVAL = "video_steady_interval"
+VIDEO_STEADY_INTERVALS = "video_steady_intervals"
+MEAN_VIDEO_TTFC_MS = f"mean_{VIDEO_TTFC}_ms"
+MEDIAN_VIDEO_TTFC_MS = f"median_{VIDEO_TTFC}_ms"
+STD_VIDEO_TTFC_MS = f"std_{VIDEO_TTFC}_ms"
+PERCENTILES_VIDEO_TTFC_MS = f"percentiles_{VIDEO_TTFC}_ms"
+MIN_VIDEO_FPS = f"min_{VIDEO_FPS}"
+MEAN_VIDEO_FPS = f"mean_{VIDEO_FPS}"
+MEDIAN_VIDEO_FPS = f"median_{VIDEO_FPS}"
+STD_VIDEO_FPS = f"std_{VIDEO_FPS}"
+PERCENTILES_VIDEO_FPS = f"percentiles_{VIDEO_FPS}"
+MEAN_VIDEO_STEADY_INTERVAL_MS = f"mean_{VIDEO_STEADY_INTERVAL}_ms"
+MEDIAN_VIDEO_STEADY_INTERVAL_MS = f"median_{VIDEO_STEADY_INTERVAL}_ms"
+STD_VIDEO_STEADY_INTERVAL_MS = f"std_{VIDEO_STEADY_INTERVAL}_ms"
+PERCENTILES_VIDEO_STEADY_INTERVAL_MS = f"percentiles_{VIDEO_STEADY_INTERVAL}_ms"
+VIDEO_STREAM_METRIC_UNITS = {VIDEO_TTFC: "ms", VIDEO_FPS: "frames/s", VIDEO_STEADY_INTERVAL: "ms", VIDEO_RTF: "ratio"}
+VIDEO_RTF_CLIENT_SCOPE = {
+    "numerator": "client_session_wall_seconds",
+    "denominator": "frames / target_fps",
+    "timing_boundary": (
+        "after session.start send completes through session.done and keepalive cleanup; connection setup/close excluded"
+    ),
+}
+VIDEO_RTF_SERVER_SCOPE = {
+    "numerator": "server_generation_seconds; client_request_latency_seconds fallback",
+    "denominator": "resolved_video_content_duration_seconds",
+    "duration_resolution": "payload duration_s; payload num_frames/fps; request seconds; request num_frames/fps",
+}
 MEAN_VIDEO_GENERATION_MS = f"mean_{VIDEO_GENERATION}_ms"
 MEDIAN_VIDEO_GENERATION_MS = f"median_{VIDEO_GENERATION}_ms"
 STD_VIDEO_GENERATION_MS = f"std_{VIDEO_GENERATION}_ms"
@@ -100,6 +137,7 @@ MEDIAN_PEAK_MEMORY_MB = f"median_{PEAK_MEMORY_MB}"
 STD_PEAK_MEMORY_MB = f"std_{PEAK_MEMORY_MB}"
 PERCENTILES_PEAK_MEMORY_MB = f"percentiles_{PEAK_MEMORY_MB}"
 
+STAGE_ICL_MS = "stage_icl_ms"
 STAGE_DURATIONS_MEAN = "stage_durations_mean"
 STAGE_DURATIONS_P50 = "stage_durations_p50"
 STAGE_DURATIONS_P99 = "stage_durations_p99"
@@ -137,6 +175,10 @@ VLLM_QUEUED_MS = "vllm_queued_ms"
 VLLM_PREFILL_MS = "vllm_prefill_ms"
 VLLM_DECODE_MS = "vllm_decode_ms"
 VLLM_NUM_PREEMPTIONS = "vllm_num_preemptions"
+ORCHESTRATOR_DISPATCH_WAIT_MS = "orchestrator_dispatch_wait_ms"
+ORCHESTRATOR_DISPATCH_WAIT_MAX_MS = "orchestrator_dispatch_wait_max_ms"
+ORCHESTRATOR_DISPATCH_BATCHES = "orchestrator_dispatch_batches"
+ORCHESTRATOR_SNAPSHOT = "orchestrator_snapshot"
 NUM_TOKENS_IN = "num_tokens_in"
 NUM_TOKENS_OUT = "num_tokens_out"
 AUDIO_SAMPLE_RATE = "audio_sample_rate"
@@ -148,6 +190,7 @@ AUDIO_SAMPLE_RATE = "audio_sample_rate"
 NUM_REQUESTS_RUNNING = METRIC_PREFIX + "num_requests_running"
 NUM_REQUESTS_WAITING = METRIC_PREFIX + "num_requests_waiting"
 E2E_REQUEST_LATENCY_S = METRIC_PREFIX + "e2e_request_latency_s"
+IDLE_WAKE_WAIT_S = METRIC_PREFIX + "idle_wake_wait_s"
 
 # Per-finished_reason Counter; finished_reason ∈ {stop, length, abort, ...}.
 # Aborts include client disconnect / cancellation paths. Counter auto-suffixes
@@ -161,7 +204,9 @@ GENERATION_TOKENS = METRIC_PREFIX + "generation_tokens"
 # Session placement families are registered only when the opt-in policy emits.
 DUPLEX_RESERVED_SESSIONS = METRIC_PREFIX + "duplex_reserved_sessions"
 DUPLEX_ADMISSION_REJECTED = METRIC_PREFIX + "duplex_admission_rejected"
-DUPLEX_ADMISSION_REJECT_REASONS = frozenset({"global_capacity_exhausted", "replica_capacity_exhausted", "unknown"})
+DUPLEX_ADMISSION_REJECT_REASONS = frozenset(
+    {"global_capacity_exhausted", "replica_capacity_exhausted", "replica_unavailable", "unknown"}
+)
 
 
 # ============================================================================

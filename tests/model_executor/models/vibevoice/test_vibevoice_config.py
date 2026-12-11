@@ -13,7 +13,7 @@ from transformers import AutoConfig, PreTrainedTokenizerFast
 from transformers.models.vibevoice_acoustic_tokenizer.feature_extraction_vibevoice_acoustic_tokenizer import (
     VibeVoiceAcousticTokenizerFeatureExtractor,
 )
-from vllm.config import CacheConfig, ModelConfig, SchedulerConfig, VllmConfig
+from vllm.config import DeviceConfig, ModelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.cache import MultiModalProcessorOnlyCache
@@ -94,7 +94,19 @@ def test_registration_and_deploy():
     args = stage.yaml_engine_args
     # VibeVoice is eager-only: graph, async scheduling and prefix caching must stay off.
     assert args["enforce_eager"] and not args["async_scheduling"] and not args["enable_prefix_caching"]
-    assert not args["use_v2_model_runner"] and args["max_num_seqs"] == 4
+    assert args["use_v2_model_runner"] and args["max_num_seqs"] == 4
+
+
+def test_model_reports_unsupported_v2_sampling_hooks():
+    config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    model_config = object.__new__(OmniModelConfig)
+    model_config.hf_config = VibeVoiceConfig()
+    model_config.enforce_eager = True
+    config.model_config = model_config
+    model_cls = OmniModelRegistry._try_load_model_cls(ARCH)
+    assert model_cls is not None
+    with pytest.raises(ValueError, match="model runner V2"):
+        model_cls(vllm_config=config)
 
 
 def test_prompt():
@@ -155,29 +167,3 @@ def test_reference_resampling_and_rejection(processor):
     for array in (np.empty(0), np.array([np.nan]), np.zeros(60 * 24000 + 1)):
         with pytest.raises(ValueError):
             _apply(processor, ids, (array, 24000))
-
-
-def test_startup_rejects_unsupported_runtime(mocker):
-    from vllm_omni.model_executor.models.vibevoice.vibevoice import _check_positive_kv_capacity, _check_supported_config
-
-    def config(cache_dtype="auto", v2=False, num_gpu_blocks=4097) -> VllmConfig:
-        runtime = VllmConfig()
-        # Only checkpoint loading is replaced; use the real runtime configs and MRv2 property.
-        runtime.model_config = mocker.Mock(
-            spec=OmniModelConfig, enforce_eager=True, max_model_len=16384, use_v2_model_runner=v2
-        )
-        runtime.scheduler_config = SchedulerConfig(
-            max_model_len=16384, is_encoder_decoder=False, async_scheduling=False, max_num_seqs=4
-        )
-        runtime.cache_config = CacheConfig(enable_prefix_caching=False, cache_dtype=cache_dtype, block_size=16)
-        runtime.cache_config.num_gpu_blocks = num_gpu_blocks
-        return runtime
-
-    _check_supported_config(config())
-    for bad, match in ((config(cache_dtype="fp8"), "quantized KV"), (config(v2=True), "runner V2")):
-        with pytest.raises(ValueError, match=match):
-            _check_supported_config(bad)
-    # 4 requests x 1024 blocks, plus the null block.
-    _check_positive_kv_capacity(config())
-    with pytest.raises(ValueError, match="cannot be preempted"):
-        _check_positive_kv_capacity(config(num_gpu_blocks=4096))

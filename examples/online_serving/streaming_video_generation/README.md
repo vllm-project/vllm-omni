@@ -3,6 +3,17 @@
 This example uses the custom WebSocket endpoint `WS /v1/realtime/video` to receive a video byte stream as chunks are produced.
 It covers text-to-video, and image-conditioned models through `--image-reference`.
 
+The Python client disables WebSocket compression because MP4 chunks are already
+compressed. Recompressing them can delay delivery and return of playback credit
+while saving little bandwidth. Browser clients negotiate compression separately;
+this Python client setting does not change the server or browser defaults.
+
+For browser video streaming, add `--disable-websocket-compression` to the server
+command, for example `vllm serve MODEL --omni --disable-websocket-compression`.
+This opts out of per-message deflate on **all WebSocket routes** served by that
+process, including every frontend with `--api-server-count`; it preserves the
+video codec compression. Without the flag, existing negotiation defaults apply.
+
 ## Start The Server
 
 Start a diffusion video model with streaming output enabled:
@@ -21,7 +32,7 @@ The `--diffusion-streaming-output` CLI flag is forwarded as `streaming_output=Tr
 | Direction | Message | Format | Description |
 | --- | --- | --- | --- |
 | Client to server | `session.start` | JSON text: `{"type":"session.start","model":"...","prompt":"...","format":"m4s"}` | Starts generation. `format` is optional and accepts `m4s` (default). Sampling fields such as `width`, `height`, `fps`, `num_frames`, and `extra_params` may be included. Image-conditioned models take a first frame as `image_reference`: `{"image_url":"https://..."}` or a `data:` URL. |
-| Client to server | `session.interaction` | JSON text: `{"type":"session.interaction","interaction":{"event_id":"xxx","event":{"prompt":"..."},"transition_chunks":3}}` | Updates the active prompt and/or camera midway through generation. Camera at `event.multi_modal_data.camera` is structural SE3 (`mode` + `translation`/`rotation`). `event_id` is optional and `transition_chunks` defaults to the model setting. |
+| Client to server | `session.interaction` | JSON text: `{"type":"session.interaction","interaction":{"event_id":"xxx","event":{"prompt":"..."},"transition_chunks":3}}` | Updates the active prompt and/or camera midway through generation. The schema at `event.multi_modal_data.camera` depends on the model. LingBot accepts structural SE3 (`mode` + `translation`/`rotation`), and Hy-Nomas accepts a named `camera_trajectory` or null. `event_id` is optional and `transition_chunks` defaults to the model setting. |
 | Server to client | `video.start` | JSON text: `{"type":"video.start","request_id":"...","format":"m4s","config":{...}}` | Confirms the session and mirrors the accepted `format`. |
 | Server to client | `video.chunk_metadata` | JSON text: `{"type":"video.chunk_metadata","request_id":"...","kind":"media","transport_chunk_index":0,"generation_chunk_index":0,"num_frames":9,"byte_length":1234,"started_event_ids":[],"active_event_ids":[],"completed_event_ids":[]}` | Precedes each binary frame and describes the immediately following payload. |
 | Server to client | Video chunk | Binary WebSocket frame | Fragmented MP4 (`m4s`) video bytes. |
@@ -63,6 +74,15 @@ pip install av websockets
 pip install 'vllm-omni[demo]' websockets
 ```
 
+The command-line client needs only `av` and `websockets`, including when saving
+video; it does not require PyTorch or a local vLLM/vLLM-Omni installation.
+
+For the Gradio demo in this 0.34 source checkout, install `.[demo]` with the temporary Gradio wheel
+using the [source dependency instructions](https://docs.vllm.ai/projects/vllm-omni/en/latest/getting_started/installation/#source-development-and-demo-dependencies)
+from the repository root, while retaining the `av` and `websockets` client
+dependencies above. The published-package command above applies to released
+versions and does not replace the source setup.
+
 ## Run The Client
 
 ```bash
@@ -81,7 +101,37 @@ python streaming_video_client.py \
 ```
 
 The example client sends one `session.start` message, prints each received binary video chunk with its byte size and elapsed time, and saves the received bytes to `--output` after `session.done`.
-The client remuxes the gathered stream to a regular progressive MP4 file so that local playback knows the video duration.
+Video-only streams are converted to a regular MP4 at the session FPS. Streams
+with audio retain their compressed audio/video tracks and timestamps. Saving
+also runs after interruption using the received chunks. If media cannot be
+decoded or remuxed, the received bytes are retained as a best-effort fallback;
+such a file is not guaranteed to be playable. No file is created when no chunks
+were received, and a failed save does not replace an existing output file.
+
+Frame accounting uses one background decoder for the session, retaining the
+fragmented MP4 context without repeatedly decoding earlier frames. On each chunk
+line, `frames` is the server's declared `num_frames` (`unknown` if absent), while
+`total_frames` is a snapshot of frames actually decoded so far. These snapshots
+can lag reception due to worker scheduling, input buffering (up to a 1 KiB
+read), and codec buffering; differences between snapshots are not per-chunk
+frame counts or instantaneous generation FPS.
+At shutdown, the client signals end-of-input and prints a final `[decode]` total
+and elapsed time after draining the decoder, including any frames in the trailer.
+For interrupted streams, this counts the decodable received media only; it need
+not equal the sum of declared frame counts. The elapsed time includes reception
+and the final drain, not just model inference.
+
+Counting never waits for queued media to be decoded in the receive loop. Its
+pending input is limited to 64 MiB; overflow or a decoder error disables counting
+and reports `total_frames=unknown` with a reason in the final `[decode]` line.
+Shutdown waits up to five seconds for the decoder off the event loop; a timeout
+also reports an unknown total. Cancellation during this drain disables counting,
+preserves the received bytes for saving, and then propagates cancellation. The
+client waits for decoder and scheduled-control cleanup unless cancellation is
+requested again. A native codec call cannot be forcibly interrupted by this
+thread-based helper, so the worker is a daemon. These limits apply to
+accounting only: the client still retains all received chunks for saving, and
+final remuxing is unchanged.
 
 Schedule midway prompt updates with `--prompt-updates`. None are sent unless you ask for them, and only pipelines that implement midway prompt updates accept them. Each entry uses `"at"` as seconds on the client clock after the server sends `video.start`:
 
@@ -131,6 +181,30 @@ python gradio_demo.py \
 ```
 
 The Gradio demo requests fMP4 (`m4s`) chunks and appends them directly in the browser with a Media Source Extensions player.
+
+### Hy-Nomas camera controls
+
+Run this command from the repository root to start the two-GPU streaming deployment.
+
+```bash
+vllm serve tencent/Hy-Nomas-Diffusers --omni --port 8000 \
+  --deploy-config vllm_omni/deploy/hy_nomas_ar.yaml
+```
+
+In the Gradio demo, select **Hy-Nomas** under **Model preset**. If the server
+uses a local path or a served model name, enter that name in **Model**. The
+preset starts at 640 × 384, 24 fps, 241 frames and eight sampling steps.
+Each preset has its own editable model, frame count, step count, FPS and prompt updates.
+Enter a prompt and start streaming. Focus the camera panel and hold an arrow
+key, or hold one of its directional buttons with a pointer or touch. Left and
+right pan the camera. Up and down tilt it. Releasing the last direction clears
+the camera trajectory. Scheduled prompt updates for this model use zero
+transition chunks.
+
+Camera updates apply at generation chunk boundaries. A second update can
+supersede an earlier command before either appears on screen. The queue
+acknowledgment confirms receipt. The chunk metadata identifies the event IDs
+that actually took effect and those that were coalesced.
 
 ## Model Choice
 

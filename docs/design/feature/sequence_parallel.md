@@ -7,6 +7,7 @@ This section describes how to add Sequence Parallel (SP) to a diffusion transfor
 ## Table of Contents
 
 - [Overview](#overview)
+- [Packed QKV exchanges](#packed-qkv-exchanges)
 - [UAA Mode (Experimental)](#uaa-mode-experimental)
 - [Approach 1: Non-Intrusive `_sp_plan` (Recommended)](#approach-1-non-intrusive-_sp_plan-recommended)
 - [Approach 2: Intrusive Modification (For Complex Cases)](#approach-2-intrusive-modification-for-complex-cases)
@@ -44,6 +45,118 @@ from vllm_omni.diffusion.distributed.sp_sharding import sp_shard, sp_gather
 | `SequenceParallelOutput` | Declare output gathering in `_sp_plan` | Auto-gathers tensors at module output |
 | `sp_shard()` | Manual tensor sharding | Splits tensor across SP workers |
 | `sp_gather()` | Manual tensor gathering | Gathers sharded tensors from all workers |
+
+### NPU symmetric-memory Ulysses
+
+On NPU, `--ulysses-a2a-backend copy_engine` uses Python and Triton-Ascend to read peer
+symmetric memory directly into the final attention layout. It requires
+TorchNPU's NPUSHMEM allocator and the native SHMEM runtime. The backend
+loads the runtime from the installed `cann-shmem` wheel, or from the loader
+search path for a separately installed `libshmem.so`. Triton uses its normal
+JIT toolchain; no repository C++/AscendC extension is built.
+
+The backend requires eager execution, strict Ulysses, `ulysses_degree > 1`,
+`ring_degree = 1`, `allgather_degree = 1`, and a Ulysses group containing all
+WORLD ranks in the same order within one HCCS domain. Every rank must issue
+matching exchanges on one stream. A publication barrier precedes peer reads
+and a reuse barrier follows them. Outputs own their storage; one growable staging workspace is reused
+across layers. Worker shutdown must clear it collectively before destroying
+the process group.
+
+The NPU attention factory rejects Ulysses × AllGather-KV when this option is
+enabled: its Ulysses subgroup cannot use the runtime's WORLD-wide barriers.
+The same topology remains available through the standard communication path.
+
+### NPU chunked HCCL overlap
+
+`--ulysses-overlap-chunks N` splits the rank-local heads into `N` groups and
+overlaps each group's exchange with attention on the compute stream. On CUDA
+this rides the copy-engine transport described above. Ascend has no copy
+engines, so on NPU the same pipeline uses asynchronous HCCL
+`all_to_all_single` collectives on a side stream instead; it does **not** need
+the symmetric-memory transport or `cann-shmem`, and works with the default
+(`auto`/`nccl`) exchange.
+
+Ordering is asymmetric because the two directions have different primitives.
+Attention completion is propagated to the side stream with an `NPU Event`
+(events recorded on the compute stream are observed faithfully). An HCCL
+work submitted with `async_op=True` is not observed by a later stream event,
+so communication completion is taken from the returned `Work` objects with
+`wait()`, which blocks the host while the device stays busy on the next
+chunk's collective.
+
+The same exactness guard as the CUDA path applies: the first call for each
+attention kernel and shape runs both the overlapped and the standard exchange
+on every rank and keeps the overlap only if all ranks are bit-identical.
+Because HCCL charges a fixed cost (about 0.2 ms on one HCCS domain) per
+collective, chunking only pays when each chunk's per-peer slice is large
+enough; on NPU the path is skipped below 3 MiB per peer, which keeps small
+shapes on the standard exchange. CUDA-graph capture also disables it.
+
+## Packed QKV exchanges
+
+Set `VLLM_OMNI_PACKED_QKV=1` before worker startup to opt into a packed
+Q/K/V exchange. The option is platform-neutral and defaults to off. All ranks
+in each Ulysses group must use the same setting; changing it requires rebuilding
+the attention strategies, normally by restarting the workers.
+
+In strict Ulysses, eligible `[B, S_local, H, D]` Q/K/V tensors copy directly
+into a destination-major `[world_size, B, S_local, H_local, 3, D]` wire
+buffer. One ordinary `torch.distributed.all_to_all_single` exchanges Q/K/V;
+the receive buffer is unpacked into three contiguous attention inputs.
+The reverse output exchange restores `[B, S_local, H, D]` in one collective.
+This changes three forward plus one reverse exchanges into one forward plus
+one reverse exchange. The logical payload is unchanged.
+
+The path requires all of the following:
+
+- `ulysses_degree > 1` and the standard head-to-sequence layout
+  (`scatter_idx=2`, `gather_idx=1`).
+- Strict Ulysses mode, equal positive Q/K/V shapes, matching dtypes and devices,
+  and a head count divisible by `ulysses_degree`.
+- Inference tensors without gradients and no `gate_compress` tensor.
+- A process-group backend that supports `all_to_all_single` for those tensors.
+
+The existing strict-mode requirement for equally sized local sequence shards
+still applies. Strided producers, batch sizes greater than one, masked padding,
+and replicated joint Q/K/V in either the front or rear position preserve their
+existing ordering and metadata. Each call owns its staging and output storage;
+later calls cannot overwrite a previous result. The implementation uses the
+process group's normal collective backend without peer-memory mappings or a
+persistent workspace.
+
+Advanced UAA, unequal Q/K/V shapes (including GQA), gradients, and compressed
+gates retain their existing exchanges. An explicitly selected
+`--ulysses-a2a-backend` keeps precedence.
+
+Benchmark with the flag off and on using the same model, precision, topology,
+sequence shape, concurrency, and warmup. Larger messages and staging copies can
+offset the reduction in collective launches; fewer collectives alone do not
+guarantee lower end-to-end latency or peak memory. Collect profiler-disabled
+serving measurements separately from traces, and include packing/unpacking
+copies when comparing communication costs. Enabling the option on another
+platform does not establish correctness or a performance gain for that backend.
+
+### Fused ROCm staging (experimental)
+
+For packed exchanges on ROCm, also set
+`VLLM_OMNI_ROCM_FUSED_QKV_PACK=1` before worker startup to enable optional
+Triton layout kernels. Both `VLLM_OMNI_PACKED_QKV` and the fusion option
+default to off; use the same values on every Ulysses rank.
+
+One pack kernel replaces three input copies, and one unpack kernel replaces
+three output materializations. The destination-major wire layout, payload,
+ordinary collective, reverse output exchange, precision and attention
+arithmetic stay unchanged. Projection GEMMs are not fused.
+
+The fusion requires BF16, FP16, FP32 or int32 ROCm inference tensors with
+positive strides, no lazy negative/conjugate views, and bounded signed-32-bit
+wire and address spans. Unsupported inputs or missing Triton retain the
+portable packed staging path. The option does not override transport
+selection or head-chunk overlap routing.
+
+Assess fused staging against the same packed exchange with only the fusion
+switch changed.
 
 ---
 
@@ -94,6 +207,8 @@ The `_sp_plan` mechanism allows SP **without modifying `forward()` logic**. The 
 - Predictable sharding/gathering patterns
 
 This is the ideal approach for integrating sequence parallelism into new models, as it is easier to maintain and ensure compatibility with other types of acceleration.
+
+MixFusion's packed-layout hooks reuse this mechanism: a model declares `_mixfusion_plan` instead of `_sp_plan`, and the framework applies the hooks at initialization in the same way (see [MixFusion layout abstraction](diffusion_continuous_batching.md#layout-abstraction)).
 
 **How it works:**
 1. Declare `_sp_plan` dict in your transformer class
