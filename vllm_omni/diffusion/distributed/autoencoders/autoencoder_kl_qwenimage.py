@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from typing import Any
 
 import torch
@@ -13,6 +13,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import (
     DistributedOperator,
+    DistributedVaeExecutor,
     DistributedVaeMixin,
     GridSpec,
     TileTask,
@@ -48,7 +49,7 @@ class DistributedAutoencoderKLQwenImage(AutoencoderKLQwenImage, DistributedVaeMi
                 )
         return mode in ("spatial_shard_height", "spatial_shard_width")
 
-    def _spatial_decode(self, z: torch.Tensor, return_dict: bool):
+    def _validate_spatial_decode(self) -> tuple[DistributedVaeExecutor, int]:
         executor = self.distributed_executor
         size = executor.parallel_size
         if size < 1:
@@ -64,6 +65,19 @@ class DistributedAutoencoderKLQwenImage(AutoencoderKLQwenImage, DistributedVaeMi
                 raise ValueError(
                     f"Qwen spatial-shard vae_patch_parallel_size={size} must match executor group size={world_size}."
                 )
+        return executor, size
+
+    def spatial_decode_preparation_guard(
+        self, stage: str = "spatial decode preparation"
+    ) -> AbstractContextManager[None]:
+        """Synchronize caller-side preparation errors before entering spatial decode."""
+        if not self._spatial_decode_requested():
+            return nullcontext()
+        executor, size = self._validate_spatial_decode()
+        return executor._sync_errors(stage) if size > 1 else nullcontext()
+
+    def _spatial_decode(self, z: torch.Tensor, return_dict: bool):
+        executor, size = self._validate_spatial_decode()
         try:
             installed = getattr(self, "_qwen_spatial_shard_config", None)
             if size > 1 and installed is None:

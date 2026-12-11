@@ -26,6 +26,7 @@ from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
 )
 from vllm_omni.diffusion.executor import multiproc_executor
 from vllm_omni.diffusion.executor.multiproc_executor import MultiprocDiffusionExecutor, _ExecutorShutdownCleaner
+from vllm_omni.diffusion.models.ming_image.pipeline import MingImageDiffusionPipeline
 from vllm_omni.diffusion.worker.diffusion_worker import WorkerProc
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -228,6 +229,97 @@ def _preparation_failure_worker(rank, path):
 def test_spatial_preparation_oom_propagates_to_all_ranks(tmp_path):
     mp.start_processes(
         _preparation_failure_worker, args=(str(tmp_path / "gloo"),), nprocs=2, join=True, start_method="spawn"
+    )
+
+
+class _FailRescaleFactor:
+    def __init__(self, value: float, fail: bool):
+        self._value = value
+        self._fail = fail
+
+    def __rtruediv__(self, tensor: torch.Tensor) -> torch.Tensor:
+        if self._fail:
+            raise torch.OutOfMemoryError("injected Ming pre-VAE rescale OOM")
+        return tensor / self._value
+
+
+def _ming_pre_vae_preparation_failure_worker(rank, path):
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", init_method=f"file://{path}", rank=rank, world_size=2, timeout=timedelta(seconds=15)
+    )
+    try:
+        error_group = dist.new_group(backend="gloo", timeout=timedelta(seconds=15))
+        for direction in ("height", "width"):
+            torch.manual_seed(17)
+            reference = _model(AutoencoderKLQwenImage)
+            vae = _model()
+            vae.load_state_dict(reference.state_dict())
+            vae.requires_grad_(False)
+            vae.register_to_config(scaling_factor=0.5, shift_factor=0.1)
+            vae.distributed_executor = _executor(f"spatial_shard_{direction}", group=dist.group.WORLD)
+            vae.distributed_executor._error_group = error_group
+
+            pipeline = MingImageDiffusionPipeline.__new__(MingImageDiffusionPipeline)
+            torch.nn.Module.__init__(pipeline)
+            pipeline.vae = vae
+
+            latents = torch.randn(1, 2, 2, 3, 3)
+            with torch.no_grad():
+                flat_ref = pipeline._flatten_latent_frames(latents).to(reference.dtype).unsqueeze(2)
+                expected = reference.decode((flat_ref / 0.5) + 0.1, return_dict=False)[0].squeeze(2)
+
+            def forbid_decode(*args, **kwargs):
+                raise AssertionError("vae.decode entered after another rank failed pre-VAE preparation")
+
+            # 1. Rank-local OOM during rescale BEFORE first spatial-shard installation.
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(vae, "decode", forbid_decode)
+                patch.setattr(vae.config, "scaling_factor", _FailRescaleFactor(0.5, fail=(rank == 1)))
+                with pytest.raises(torch.OutOfMemoryError, match="Ming-Image latent preparation"):
+                    pipeline._decode_latent_frames(latents)
+            assert getattr(vae, "_qwen_spatial_shard_config", None) is None
+
+            # Next decode installs spatial-shard cleanly and matches reference.
+            with torch.no_grad():
+                torch.testing.assert_close(pipeline._decode_latent_frames(latents), expected, rtol=1e-4, atol=1e-5)
+            assert getattr(vae, "_qwen_spatial_shard_config", None) is not None
+
+            # 2. Rank-local OOM during rescale AFTER spatial-shard installation.
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(vae, "decode", forbid_decode)
+                patch.setattr(vae.config, "scaling_factor", _FailRescaleFactor(0.5, fail=(rank == 1)))
+                with pytest.raises(torch.OutOfMemoryError, match="Ming-Image latent preparation"):
+                    pipeline._decode_latent_frames(latents)
+
+            # 3. Rank-local non-OOM failure during latent flatten/reshape.
+            original_flatten = pipeline._flatten_latent_frames
+
+            def fail_flatten(tensor):
+                if rank == 1:
+                    raise ValueError("injected Ming pre-VAE flatten failure")
+                return original_flatten(tensor)
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(vae, "decode", forbid_decode)
+                patch.setattr(pipeline, "_flatten_latent_frames", fail_flatten)
+                with pytest.raises(RuntimeError, match="Ming-Image latent preparation"):
+                    pipeline._decode_latent_frames(latents)
+
+            # Recovery: subsequent decode still succeeds and matches reference.
+            with torch.no_grad():
+                torch.testing.assert_close(pipeline._decode_latent_frames(latents), expected, rtol=1e-4, atol=1e-5)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_ming_pre_vae_preparation_failure_propagates_and_recovers(tmp_path):
+    mp.start_processes(
+        _ming_pre_vae_preparation_failure_worker,
+        args=(str(tmp_path / "gloo"),),
+        nprocs=2,
+        join=True,
+        start_method="spawn",
     )
 
 
