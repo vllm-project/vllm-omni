@@ -59,6 +59,37 @@ _BLOCK = 2048
 _NUM_WARPS = 4
 _MAX_GRID_Y = 65535
 
+_FUSED_NORM_DTYPES = (torch.float16, torch.bfloat16)
+_FUSED_MIN_CHANNELS = 64
+_FUSED_MAX_CHANNELS = 256
+_FUSED_CHANNEL_STEP = 16
+_FUSED_PROBE_SPATIAL = 4096
+_FUSED_NUM_WARPS = 4
+_FUSED_DEFAULT_L2_BYTES = 64 * 1024 * 1024
+_FUSED_PROBE_SEED = 0
+
+_DEVICE_L2_BYTES_CACHE: dict[str, int] = {}
+_FUSED_NORM_EXACT_CACHE: dict[tuple[str, torch.dtype, int, bool, bool, bool], bool] = {}
+
+
+def _device_l2_bytes(device: torch.device) -> int:
+    """Return the GPU L2 cache size in bytes, falling back to a conservative default."""
+    key = str(device)
+    cached = _DEVICE_L2_BYTES_CACHE.get(key)
+    if cached is not None:
+        return cached
+    l2_bytes = _FUSED_DEFAULT_L2_BYTES
+    try:
+        props = torch.get_device_module(device).get_device_properties(device)
+        reported = int(getattr(props, "L2_cache_size", 0))
+        if reported > 0:
+            l2_bytes = reported
+    except Exception:
+        pass
+    _DEVICE_L2_BYTES_CACHE[key] = l2_bytes
+    return l2_bytes
+
+
 if HAS_TRITON:
     if current_omni_platform.is_xpu():
 
@@ -124,6 +155,130 @@ if HAS_TRITON:
         tl.store(OUT + base, v, mask=mask)
 
     _spatial_rms_norm_scale_kernel = triton.jit(_rms_norm_scale_kernel.fn, do_not_specialize=["spatial", "channels"])
+
+    @triton.jit
+    def _aten_reduce_l2_4x4(
+        x_ptr,
+        base_b,
+        s,
+        mask,
+        stride_c,
+        channels: tl.constexpr,
+    ):
+        """Match ATen CUDA ``Reduce.cuh`` (BH=4, VT0=4) strided L2 reduction along ``channels``.
+
+        ATen maps contiguous ``(N, C, S)`` channel reductions with ``output_vec_size=4``
+        to 4 threads along ``C`` each holding 4 strided fp32 accumulators (step 16),
+        combining per-thread as ``((v0 + v1) + v2) + v3`` and across threads as
+        ``(t0 + t2) + (t1 + t3)`` before ``sqrt_rn``.
+        """
+        block_s: tl.constexpr = s.shape[0]
+        acc00 = tl.zeros((block_s,), dtype=tl.float32)
+        acc01 = tl.zeros((block_s,), dtype=tl.float32)
+        acc02 = tl.zeros((block_s,), dtype=tl.float32)
+        acc03 = tl.zeros((block_s,), dtype=tl.float32)
+        acc10 = tl.zeros((block_s,), dtype=tl.float32)
+        acc11 = tl.zeros((block_s,), dtype=tl.float32)
+        acc12 = tl.zeros((block_s,), dtype=tl.float32)
+        acc13 = tl.zeros((block_s,), dtype=tl.float32)
+        acc20 = tl.zeros((block_s,), dtype=tl.float32)
+        acc21 = tl.zeros((block_s,), dtype=tl.float32)
+        acc22 = tl.zeros((block_s,), dtype=tl.float32)
+        acc23 = tl.zeros((block_s,), dtype=tl.float32)
+        acc30 = tl.zeros((block_s,), dtype=tl.float32)
+        acc31 = tl.zeros((block_s,), dtype=tl.float32)
+        acc32 = tl.zeros((block_s,), dtype=tl.float32)
+        acc33 = tl.zeros((block_s,), dtype=tl.float32)
+
+        c = 0
+        while c + 15 < channels:
+            v = tl.load(x_ptr + base_b + (c + 0) * stride_c + s, mask=mask, other=0.0).to(tl.float32)
+            acc00 = tl.fma(v, v, acc00)
+            v = tl.load(x_ptr + base_b + (c + 1) * stride_c + s, mask=mask, other=0.0).to(tl.float32)
+            acc10 = tl.fma(v, v, acc10)
+            v = tl.load(x_ptr + base_b + (c + 2) * stride_c + s, mask=mask, other=0.0).to(tl.float32)
+            acc20 = tl.fma(v, v, acc20)
+            v = tl.load(x_ptr + base_b + (c + 3) * stride_c + s, mask=mask, other=0.0).to(tl.float32)
+            acc30 = tl.fma(v, v, acc30)
+
+            v = tl.load(x_ptr + base_b + (c + 4) * stride_c + s, mask=mask, other=0.0).to(tl.float32)
+            acc01 = tl.fma(v, v, acc01)
+            v = tl.load(x_ptr + base_b + (c + 5) * stride_c + s, mask=mask, other=0.0).to(tl.float32)
+            acc11 = tl.fma(v, v, acc11)
+            v = tl.load(x_ptr + base_b + (c + 6) * stride_c + s, mask=mask, other=0.0).to(tl.float32)
+            acc21 = tl.fma(v, v, acc21)
+            v = tl.load(x_ptr + base_b + (c + 7) * stride_c + s, mask=mask, other=0.0).to(tl.float32)
+            acc31 = tl.fma(v, v, acc31)
+
+            v = tl.load(x_ptr + base_b + (c + 8) * stride_c + s, mask=mask, other=0.0).to(tl.float32)
+            acc02 = tl.fma(v, v, acc02)
+            v = tl.load(x_ptr + base_b + (c + 9) * stride_c + s, mask=mask, other=0.0).to(tl.float32)
+            acc12 = tl.fma(v, v, acc12)
+            v = tl.load(x_ptr + base_b + (c + 10) * stride_c + s, mask=mask, other=0.0).to(tl.float32)
+            acc22 = tl.fma(v, v, acc22)
+            v = tl.load(x_ptr + base_b + (c + 11) * stride_c + s, mask=mask, other=0.0).to(tl.float32)
+            acc32 = tl.fma(v, v, acc32)
+
+            v = tl.load(x_ptr + base_b + (c + 12) * stride_c + s, mask=mask, other=0.0).to(tl.float32)
+            acc03 = tl.fma(v, v, acc03)
+            v = tl.load(x_ptr + base_b + (c + 13) * stride_c + s, mask=mask, other=0.0).to(tl.float32)
+            acc13 = tl.fma(v, v, acc13)
+            v = tl.load(x_ptr + base_b + (c + 14) * stride_c + s, mask=mask, other=0.0).to(tl.float32)
+            acc23 = tl.fma(v, v, acc23)
+            v = tl.load(x_ptr + base_b + (c + 15) * stride_c + s, mask=mask, other=0.0).to(tl.float32)
+            acc33 = tl.fma(v, v, acc33)
+            c += 16
+
+        t0 = ((acc00 + acc01) + acc02) + acc03
+        t1 = ((acc10 + acc11) + acc12) + acc13
+        t2 = ((acc20 + acc21) + acc22) + acc23
+        t3 = ((acc30 + acc31) + acc32) + acc33
+        return tl.sqrt_rn((t0 + t2) + (t1 + t3))
+
+    @triton.jit
+    def _rms_norm_fused_kernel(
+        x_ptr,
+        gamma_ptr,
+        out_ptr,
+        spatial,
+        scale,
+        channels: tl.constexpr,
+        silu: tl.constexpr,
+        block_s: tl.constexpr,
+    ):
+        """Single-pass L1-resident bitwise RMSNorm(+SiLU) for contiguous ``(N, C, S)``.
+
+        Pass 1 computes the exact ATen L2 norm along ``C``, bringing the ``(C, block_s)``
+        tile into L1/L2. Pass 2 normalizes and runs the exact ATen-rounded epilogue
+        directly from cache, avoiding a second HBM read and the ``denom`` buffer.
+        """
+        pid_s = tl.program_id(0).to(tl.int64)
+        batch_idx = tl.program_id(1).to(tl.int64)
+        s = pid_s * block_s + tl.arange(0, block_s)
+        mask = s < spatial
+        stride_c = tl.cast(spatial, tl.int64)
+        base_b = batch_idx * channels * stride_c
+
+        raw_denom = _aten_reduce_l2_4x4(x_ptr, base_b, s, mask, stride_c, channels)
+        # Preserve NaN propagation identically to ATen's ``clamp_min_(1e-12)``.
+        denom = tl.where(raw_denom < 1e-12, 1e-12, raw_denom)
+
+        dtype = x_ptr.dtype.element_ty
+        for c in range(channels):
+            off = base_b + c * stride_c + s
+            x = tl.load(x_ptr + off, mask=mask, other=0.0).to(tl.float32)
+            g = tl.load(gamma_ptr + c).to(tl.float32)
+
+            v = div_rn(x, denom).to(dtype).to(tl.float32)
+            v = (v * scale).to(dtype).to(tl.float32)
+            v = (v * g).to(dtype).to(tl.float32)
+            v = (v + 0.0).to(dtype)
+            if silu:
+                v32 = v.to(tl.float32)
+                v = div_rn(v32, 1.0 + tldevice.exp(-v32)).to(dtype)
+            tl.store(out_ptr + off, v, mask=mask)
+
+    _spatial_rms_norm_fused_kernel = triton.jit(_rms_norm_fused_kernel.fn, do_not_specialize=["spatial"])
 
 
 def rms_norm_scale(
@@ -230,4 +385,138 @@ def silu_epilogue_is_exact(device: torch.device, dtype: torch.dtype, *, spatial_
     return result
 
 
-__all__ = ["rms_norm_scale", "silu_epilogue_is_exact"]
+def _launch_rms_norm_fused(
+    x: torch.Tensor,
+    gamma: torch.Tensor,
+    scale: float,
+    *,
+    silu: bool,
+    spatial_shard: bool,
+) -> torch.Tensor:
+    batch, channels, spatial = x.shape
+    block_s = 128 if channels <= 160 else 64
+    out = torch.empty_like(x)
+    grid = (triton.cdiv(spatial, block_s), batch)
+    with torch.get_device_module().device(x.device):
+        kernel = _spatial_rms_norm_fused_kernel if spatial_shard else _rms_norm_fused_kernel
+        kernel[grid](
+            x,
+            gamma,
+            out,
+            spatial,
+            float(scale),
+            channels=channels,
+            silu=silu,
+            block_s=block_s,
+            num_warps=_FUSED_NUM_WARPS,
+            # FMA contraction in Pass 2 would swallow one of the low-precision roundings.
+            enable_fp_fusion=False,
+        )
+    return out
+
+
+def fused_rms_norm_is_exact(
+    device: torch.device,
+    dtype: torch.dtype,
+    channels: int,
+    *,
+    silu: bool = False,
+    probe_upcast: bool = False,
+    spatial_shard: bool = False,
+) -> bool:
+    """Verify the single-pass fused RMSNorm(+SiLU) kernel is bitwise ATen on ``device``.
+
+    Runs once on a small ``(1, channels, 4096)`` seeded tensor (including signed zeros
+    and an all-zero column) and caches the verdict. Declines without caching during
+    CUDA graph capture so a probe never triggers a host sync inside capture.
+    """
+    if not HAS_TRITON or device.type != "cuda" or dtype not in _FUSED_NORM_DTYPES:
+        return False
+    if channels < _FUSED_MIN_CHANNELS or channels > _FUSED_MAX_CHANNELS or channels % _FUSED_CHANNEL_STEP != 0:
+        return False
+    key = (str(device), dtype, channels, silu, probe_upcast, spatial_shard)
+    cached = _FUSED_NORM_EXACT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        device_module = torch.get_device_module(device)
+        if getattr(device_module, "is_current_stream_capturing", lambda: False)():
+            return False
+    except Exception:
+        return False
+
+    result = False
+    try:
+        with torch.no_grad(), torch.autocast(device.type, enabled=False):
+            generator = torch.Generator(device=device).manual_seed(_FUSED_PROBE_SEED)
+            probe = torch.empty((1, channels, _FUSED_PROBE_SPATIAL), dtype=dtype, device=device).normal_(
+                generator=generator
+            )
+            probe[:, :, 0] = 0.0
+            probe[:, :, 1] = -0.0
+            gamma = torch.empty((channels,), dtype=dtype, device=device).normal_(generator=generator)
+            scale = float(channels**0.5)
+
+            if probe_upcast:
+                denom = probe.float().norm(2, 1, keepdim=True).clamp_min_(1e-12)
+            else:
+                denom = torch.linalg.vector_norm(probe, dim=1, keepdim=True, dtype=torch.float32).clamp_min_(1e-12)
+            reference = (probe.float() / denom).to(dtype) * scale * gamma.view(1, channels, 1) + 0.0
+            if silu:
+                reference = F.silu(reference)
+
+            actual = _launch_rms_norm_fused(probe, gamma, scale, silu=silu, spatial_shard=spatial_shard)
+            result = _bitwise_equal_allow_nan(actual, reference)
+    except (torch.OutOfMemoryError, RuntimeError):
+        return False
+    _FUSED_NORM_EXACT_CACHE[key] = result
+    return result
+
+
+def rms_norm_fused(
+    x: torch.Tensor,
+    gamma: torch.Tensor,
+    scale: float,
+    *,
+    silu: bool = False,
+    probe_upcast: bool = False,
+    spatial_shard: bool | None = None,
+    check_l2_threshold: bool = True,
+) -> torch.Tensor | None:
+    """Single-pass bitwise ``WanRMS_norm`` (optionally + SiLU) for contiguous ``(N, C, S)``, or ``None``.
+
+    Activates on CUDA when input+output spills L2 cache so eliminating the second HBM
+    pass and ``denom`` materialization wins strictly, and only after
+    :func:`fused_rms_norm_is_exact` proves 0-ULP parity on the active device/toolkit.
+    """
+    if not HAS_TRITON or x.device.type != "cuda" or torch.compiler.is_compiling():
+        return None
+    if x.dim() != 3 or x.dtype not in _FUSED_NORM_DTYPES or gamma.dtype is not x.dtype:
+        return None
+    if gamma.device != x.device or not (x.is_contiguous() and gamma.is_contiguous()):
+        return None
+    batch, channels, spatial = x.shape
+    if gamma.shape != (channels,) or batch == 0 or spatial == 0 or batch > _MAX_GRID_Y:
+        return None
+    if channels < _FUSED_MIN_CHANNELS or channels > _FUSED_MAX_CHANNELS or channels % _FUSED_CHANNEL_STEP != 0:
+        return None
+    # ATen's vectorized BH=4 x VT0=4 reduction requires output_vec_size=4 alignment.
+    if spatial % 4 != 0 or x.data_ptr() % (4 * x.element_size()) != 0:
+        return None
+    if check_l2_threshold and 2 * x.nbytes <= _device_l2_bytes(x.device):
+        return None
+    if spatial_shard is None:
+        spatial_shard = in_multi_gpu_spatial_decode()
+    if not fused_rms_norm_is_exact(
+        x.device,
+        x.dtype,
+        channels,
+        silu=silu,
+        probe_upcast=probe_upcast,
+        spatial_shard=spatial_shard,
+    ):
+        return None
+    return _launch_rms_norm_fused(x, gamma, scale, silu=silu, spatial_shard=spatial_shard)
+
+
+__all__ = ["fused_rms_norm_is_exact", "rms_norm_fused", "rms_norm_scale", "silu_epilogue_is_exact"]

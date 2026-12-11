@@ -90,6 +90,30 @@ def _add_channel_bias(x: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
     return x + bias.view(1, -1, *([1] * (x.dim() - 2)))
 
 
+def _as_rows_x(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, Callable[[torch.Tensor], torch.Tensor]] | None:
+    """View dense 4D/5D ``x`` as contiguous ``(N, C, S)`` without copying, plus an output restorer."""
+    if x.dim() == 5:
+        b, c, t, h, w = x.shape
+        if x.is_contiguous():
+            spatial = t * h * w
+            return x.view(b, c, spatial), lambda out: out.view(b, c, t, h, w)
+        frame_major = x.permute(0, 2, 1, 3, 4)
+        if frame_major.is_contiguous():
+            spatial = h * w
+            return (
+                frame_major.view(b * t, c, spatial),
+                lambda out: out.view(b, t, c, h, w).permute(0, 2, 1, 3, 4),
+            )
+        return None
+    if x.dim() == 4 and x.is_contiguous():
+        n, c, h, w = x.shape
+        spatial = h * w
+        return x.view(n, c, spatial), lambda out: out.view(n, c, h, w)
+    return None
+
+
 def _as_rows(
     x: torch.Tensor, denom: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor, Callable[[torch.Tensor], torch.Tensor]] | None:
@@ -157,6 +181,20 @@ def rms_norm_fastpath(
 
     if bias is not None:
         x = _add_channel_bias(x, bias)
+
+    if kernels_allowed(x):
+        x_rows_restore = _as_rows_x(x)
+        if x_rows_restore is not None:
+            x_rows, restore = x_rows_restore
+            out = rn.rms_norm_fused(
+                x_rows,
+                gamma.reshape(-1),
+                norm.scale,
+                silu=silu,
+                probe_upcast=probe_reduction,
+            )
+            if out is not None:
+                return restore(out)
 
     denom = fp32_channel_norm(x, probe=probe_reduction).clamp_min_(1e-12)
 
