@@ -5,6 +5,7 @@
 from types import SimpleNamespace
 
 import numpy as np
+import pybase64
 import pytest
 import torch
 
@@ -83,7 +84,15 @@ def test_cuda_turn_inherits_mrv2_talker_kstep(monkeypatch):
     assert talker.yaml_runtime["cuda_mps"] is True
 
 
-def _model(mocker, *, session="turn", async_chunk=False, speculative_config=None, has_downstream_stages=True):
+def _model(
+    mocker,
+    *,
+    session="turn",
+    async_chunk=False,
+    speculative_config=None,
+    has_downstream_stages=True,
+    additional_config=None,
+):
     thinker = torch.nn.Module()
     thinker.make_empty_intermediate_tensors = lambda: None
     mocker.patch.object(omni, "init_vllm_registered_model", return_value=thinker)
@@ -97,7 +106,7 @@ def _model(mocker, *, session="turn", async_chunk=False, speculative_config=None
             async_chunk=async_chunk,
             has_downstream_stages=has_downstream_stages,
         ),
-        additional_config={},
+        additional_config=additional_config or {},
         speculative_config=speculative_config,
     )
     if session is None:
@@ -704,3 +713,37 @@ def test_mrv2_thinker_only_skips_latent_and_preserves_control_meta(mocker):
         engine_output_type="latent",
     )
     assert decode_inter is None and decode_client is None
+
+
+@pytest.mark.parametrize("stage_encoder", [True, False], ids=["staged", "per-row"])
+def test_duplex_singleton_append_is_encoded_once(mocker, stage_encoder):
+    from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
+
+    model = _model(mocker, session="duplex", additional_config={"minicpmo_duplex_encoder_staging": stage_encoder})
+    runtime = stage0_vision_runtime()
+    state = _MiniCPMO45Stage0SessionState(session_id="s1")
+    runtime.sessions = {"s1": state}
+    runtime._prefetched_vision = {}
+    model._minicpmo45_duplex_data_plane_helper = runtime
+    audio = pybase64.b64encode(np.zeros(4, dtype=np.float32).tobytes()).decode("ascii")
+    duplex = {"data_plane": True, "session_id": "s1", "epoch": 1, "seq": 1, "payload": {"audio": audio}}
+    record = {"req_id": "req-1", "duplex": duplex}
+    encode = mocker.spy(runtime.stage_model, "get_audio_hidden_states")
+    model.preprocess_batch_mrv2(req_infos=[record], device=torch.device("cpu"))
+    staged = state.staged_prefill
+    if stage_encoder:
+        encode.assert_called_once()
+        assert staged[0] == (1, 1)
+    else:
+        encode.assert_not_called()
+        assert staged is None
+    ids, embeds, _ = model.preprocess(torch.zeros(2, dtype=torch.long), torch.zeros(2, 2), **record)
+    assert ids.tolist() == [runtime.unit_token_id, runtime.audio_placeholder_token_id]
+    if staged is not None:
+        torch.testing.assert_close(embeds, staged[1]["inputs_embeds"], rtol=0, atol=0)
+    assert state.staged_prefill is None
+    model.preprocess_batch_mrv2(req_infos=[record], device=torch.device("cpu"))
+    model.preprocess(
+        torch.zeros(1, dtype=torch.long), torch.zeros(1, 2), _omni_num_computed_tokens=1, _omni_prompt_len=2, **record
+    )
+    encode.assert_called_once()

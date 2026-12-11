@@ -62,6 +62,8 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
     assert thinker["speculative_config"]["prompt_lookup_min"] == 1
     assert thinker["compilation_config"]["cudagraph_mode"] == "FULL"
     assert thinker["additional_config"] == {
+        "minicpmo_duplex_encoder_staging": True,
+        "minicpmo_duplex_split_prefill_decode": True,
         "ar_default_generation_min_batch_size": 4,
         "generation_max_wait_ms": 8,
         "generation_always_wait_target_batch": True,
@@ -163,9 +165,44 @@ def test_nested_cuda_engine_extras_override_duplex_defaults(tmp_path, monkeypatc
             "ar_default_generation_min_batch_size": 4,
             "generation_always_wait_target_batch": True,
             "shared_key": 2,
+            "minicpmo_duplex_encoder_staging": True,
+            "minicpmo_duplex_split_prefill_decode": True,
             **scheduling,
         }
     )
+
+
+@pytest.mark.parametrize(("encoder", "split"), [(False, True), (True, False)])
+def test_cuda_duplex_phase_controls_are_independent(tmp_path, monkeypatch, encoder, split):
+    explicit = (
+        {"minicpmo_duplex_split_prefill_decode": False} if encoder else {"minicpmo_duplex_encoder_staging": False}
+    )
+    path = tmp_path / "override.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "base_config": str(get_deploy_config_path(_DEPLOY)),
+                "stages": [{"stage_id": 0, "additional_config": explicit}],
+            }
+        )
+    )
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    config = VllmOmniConfig.from_pipeline_config(MINICPMO_4_5_PIPELINE, deploy_config_path=str(path))
+    settings = config.stage_by_id(0).runtime_config.additional_config
+    assert settings["minicpmo_duplex_encoder_staging"] is encoder
+    assert settings["minicpmo_duplex_split_prefill_decode"] is split
+
+
+@pytest.mark.parametrize("pipeline", ["realtime_venus_omni", "sage_interaction"])
+def test_related_duplex_deployments_keep_mixed_scheduling(monkeypatch, pipeline):
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    config = VllmOmniConfig.from_pipeline_config(
+        OMNI_PIPELINES[pipeline], deploy_config_path=str(get_deploy_config_path(f"{pipeline}.yaml"))
+    )
+    settings = config.stage_by_id(0).runtime_config.additional_config
+    assert settings["minicpmo_duplex_split_prefill_decode"] is False
+    assert settings["minicpmo_duplex_encoder_staging"] is True
+    assert settings["ar_default_generation_min_batch_size"] == 4
 
 
 @pytest.mark.parametrize("parent_nested", [False, True], ids=["flat-parent", "nested-parent"])
@@ -206,6 +243,8 @@ def test_inherited_cuda_engine_extras(tmp_path, monkeypatch, parent_nested, clea
             "generation_always_wait_target_batch": True,
             "generation_min_batch_size": 4,
             "generation_max_wait_ms": 0,
+            "minicpmo_duplex_encoder_staging": True,
+            "minicpmo_duplex_split_prefill_decode": True,
         }
     )
     assert thinker.scheduler_config.max_model_len == 4096
@@ -244,6 +283,9 @@ def test_sage_keeps_cuda_speech_defaults(monkeypatch, suffix):
 def test_duplex_rocm_profile_preserves_shared_contract(monkeypatch) -> None:
     config, stages = _resolve_stages(monkeypatch, "rocm")
     assert config.session_mode == "duplex"
+    settings = stages[0].yaml_engine_args.get("additional_config") or {}
+    assert "minicpmo_duplex_encoder_staging" not in settings
+    assert "minicpmo_duplex_split_prefill_decode" not in settings
     assert [s.yaml_engine_args["use_v2_model_runner"] for s in stages] == [True, True, True]
     assert [s.yaml_engine_args["async_chunk"] for s in stages] == [True, True, True]
     assert [s.yaml_runtime["devices"] for s in stages] == ["0", "0", "0"]

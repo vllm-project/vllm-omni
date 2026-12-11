@@ -838,7 +838,7 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence(interruption):
         token_ids=list(range(unclosed_prompt_len)),
     )
     worker_state.pending_window_generated_tokens = stage0_window["completed_token_ids"]
-    worker_helper._finalize_window_unit(worker_state, closure_token_ids=closure)
+    worker_helper._finalize_window_unit(worker_state, closure, [worker_helper._embed_token(tok) for tok in closure])
 
     # Simulate scheduler extending prompt with the update's tokens
     session.prompt_token_ids.extend(update_reanchor.prompt_token_ids)
@@ -891,7 +891,9 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence(interruption):
         token_ids=[1000] * (64 - 3 - int(interruption)),
     )
     worker_state.pending_window_generated_tokens = [43]
-    worker_helper._finalize_window_unit(worker_state, closure_token_ids=[999, 998])
+    end_ids = [999, 998]
+    end_embeds = [worker_helper._embed_token(tok) for tok in end_ids]
+    worker_helper._finalize_window_unit(worker_state, end_ids, end_embeds)
 
     session.prompt_token_ids.extend(update_ordinary.prompt_token_ids)
     session.num_prompt_tokens = len(session.prompt_token_ids)
@@ -931,7 +933,7 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence(interruption):
         token_ids=[2000] * (64 - 3),
     )
     worker_state.pending_window_generated_tokens = [44]
-    worker_helper._finalize_window_unit(worker_state, closure_token_ids=[999, 998])
+    worker_helper._finalize_window_unit(worker_state, end_ids, end_embeds)
 
     # Worker sets up pending unit for Step 3 append
     worker_state.pending_window_unit = _MiniCPMO45WindowUnit(

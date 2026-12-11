@@ -45,6 +45,25 @@ the model plugins.
 The optional process runtime isolates the orchestrator from the frontend GIL
 and serves sessions only. See [process runtime usage, ownership, and limits](../serving/full_duplex_api.md#run-the-duplex-runtime-in-a-separate-process).
 
+## MiniCPM-o duplex encoder staging and scheduling
+
+The default MiniCPM-o 4.5 CUDA deployment stages each append's audio and video
+embeddings before per-row prefill, including when only one append is ready.
+The Thinker stores the result on the session under the append's epoch and
+sequence number. Prefill consumes it in the same worker step.
+
+On CUDA Stage 0, when prefill and decode requests are both ready, the Thinker
+scheduler serves decode first and alternates phases on subsequent steps. It can
+batch multiple sessions within a phase. If only one phase is ready, it runs that
+phase. If vLLM throttles prefill, decode can continue until prefill is eligible.
+Both phases use the same worker, model weights and KV cache. Set
+`minicpmo_duplex_split_prefill_decode: false` in Stage 0's `additional_config`
+to allow mixed batches. This setting is independent of encoder staging.
+
+To use per-row encoding for a lone append, set
+`minicpmo_duplex_encoder_staging: false` in Stage 0's `additional_config`.
+Eligible appends from multiple sessions can still share encoder calls.
+
 ## Incremental text input
 
 `AppendText` is admitted only when the model advertises `text` as an input

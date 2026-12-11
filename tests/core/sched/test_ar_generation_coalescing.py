@@ -41,11 +41,15 @@ def scheduler(*, native=False, extras=None, population=4, async_scheduling=False
     s.chunk_transfer_adapter = None if native else FakeAdapter()
     s.input_coordinator = OmniSchedulingCoordinator(stage_id=1, async_chunk=True) if native else None
     s._pause_state = PauseState.UNPAUSED
+    s.scheduler_reserve_full_isl = False
+    s.local_prefill_interval = 1
+    s.prefill_capacity_bound = False
     s.requests = {str(i): _make_request(str(i), 8) for i in range(population)}
     s.running = []
     s.policy = SchedulingPolicy.FCFS
     s.waiting = create_request_queue(s.policy)
     s.kv_holding_waiting = create_request_queue(s.policy)
+    s.async_kv_waiting = create_request_queue(s.policy)
     s.deferred_waiting = set()
     s.use_v2_model_runner = True
     s._window_policy = None
@@ -625,3 +629,88 @@ def test_derived_cuda_profile_preserves_explicit_thinker_scheduling(tmp_path, mo
     for elapsed in (0, 0.007, 0.009):
         monkeypatch.setattr("vllm_omni.core.sched.omni_ar_scheduler.time.monotonic", lambda: elapsed)
         assert not s._should_defer_ar_generation({"0"})
+
+
+@pytest.mark.parametrize("split_prefill_decode", [False, True])
+def test_split_prefill_decode_dispatches_one_phase_at_a_time(monkeypatch, split_prefill_decode):
+    s = scheduler()
+    s._split_prefill_decode = split_prefill_decode
+    s.num_waiting_for_streaming_input = 0
+    decode, chunk, new, resumed = s.requests.values()
+    decode.status = chunk.status = RequestStatus.RUNNING
+    decode.num_computed_tokens = decode.num_prompt_tokens
+    decode.num_output_placeholders = 1
+    chunk.num_computed_tokens = chunk.num_prompt_tokens - 1
+    s.running = [chunk, decode]
+    s.waiting.add_request(new)
+    resumed.status = RequestStatus.PREEMPTED
+    s.waiting.add_request(resumed)
+    prepare_schedule_boundary(monkeypatch, s)
+    s.current_step = 0
+    seen = []
+
+    def book(self, throttle_prefills=False):
+        self.current_step += 1
+        ids = [r.request_id for r in self.running if r.next_decode_eligible_step <= self.current_step]
+        if len(self.running) < self.max_num_active_reqs:
+            ids.extend(r.request_id for r in self.waiting)
+        seen.append(ids)
+        out = SchedulerOutput.make_empty()
+        out.num_scheduled_tokens = dict.fromkeys(ids, 1)
+        out.total_num_scheduled_tokens = len(ids)
+        return out
+
+    monkeypatch.setattr(VLLMScheduler, "schedule", book)
+    for _ in range(2):
+        s.schedule()
+        assert s.running == [chunk, decode]
+        assert list(s.waiting) == [new, resumed]
+        assert s.max_num_active_reqs == s.max_num_running_reqs == 128
+    if split_prefill_decode:
+        assert seen == [[decode.request_id], [r.request_id for r in (chunk, new, resumed)]]
+    else:
+        assert seen == [[r.request_id for r in (chunk, decode, new, resumed)]] * 2
+
+
+@pytest.mark.parametrize("queue_name", ["waiting", "kv_holding_waiting", "async_kv_waiting"])
+def test_split_prefill_decode_separates_newly_ready_grammar_from_decode(monkeypatch, mocker, queue_name):
+    from concurrent.futures import Future
+
+    from vllm.sampling_params import StructuredOutputsParams
+    from vllm.v1.structured_output.backend_types import StructuredOutputGrammar
+    from vllm.v1.structured_output.request import StructuredOutputRequest
+
+    s = scheduler()
+    s._split_prefill_decode = True
+    s.current_step = 0
+    s.num_waiting_for_streaming_input = 0
+    decode, prompt, *_ = s.requests.values()
+    decode.status = RequestStatus.RUNNING
+    decode.num_computed_tokens = decode.num_prompt_tokens
+    decode.num_output_placeholders = 1
+    s.running = [decode]
+    grammar: Future[StructuredOutputGrammar] = Future()
+    prompt.structured_output_request = StructuredOutputRequest(StructuredOutputsParams(json_object=True))
+    prompt.structured_output_request.grammar = grammar
+    prompt.status = RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    queue = getattr(s, queue_name)
+    queue.add_request(prompt)
+    prepare_schedule_boundary(monkeypatch, s)
+
+    def book(self, throttle_prefills=False):
+        self.current_step += 1
+        scheduled = [r for r in self.running if r.next_decode_eligible_step <= self.current_step]
+        if len(self.running) < self.max_num_active_reqs:
+            scheduled.extend(r for r in queue if self._handle_blocked_waiting_request(r))
+        out = SchedulerOutput.make_empty()
+        out.num_scheduled_tokens = {r.request_id: 1 for r in scheduled}
+        out.total_num_scheduled_tokens = len(scheduled)
+        return out
+
+    monkeypatch.setattr(VLLMScheduler, "schedule", book)
+    assert s.schedule().num_scheduled_tokens == {decode.request_id: 1}
+    assert prompt.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    grammar.set_result(mocker.Mock(spec=StructuredOutputGrammar))
+    assert s.schedule().num_scheduled_tokens == {decode.request_id: 1}
+    assert s.schedule().num_scheduled_tokens == {prompt.request_id: 1}
+    assert prompt.status == RequestStatus.WAITING
