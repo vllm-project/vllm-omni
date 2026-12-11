@@ -74,6 +74,7 @@ def test_packed_allocation_failure_releases_packs_and_preserves_masters(
     original_copy = residency_module._copy_groups_to_cpu
     allocated = []
     attempts = 0
+    copy_calls = 0
 
     def allocate(*args, **kwargs):
         nonlocal attempts
@@ -87,6 +88,8 @@ def test_packed_allocation_failure_releases_packs_and_preserves_masters(
         return original_empty(*args, **kwargs)
 
     def copy_to_cpu(*args, **kwargs):
+        nonlocal copy_calls
+        copy_calls += 1
         assert not kwargs["pin_memory"]
         assert all(ref() is None for ref in allocated), "release earlier packs before allocating fallback masters"
         return original_copy(*args, **kwargs)
@@ -101,6 +104,8 @@ def test_packed_allocation_failure_releases_packs_and_preserves_masters(
         cache_retention=mocker.Mock(spec=BoundedAllocatorCache),
     )
     assert attempts == fail_at
+    assert copy_calls == 1
+    assert all(ref() is None for ref in allocated)
     assert not any(group.master.is_pinned() for group in stager._groups)
     for transition in (stager.load, stager.offload):
         transition()

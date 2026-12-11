@@ -515,12 +515,7 @@ class PinnedModuleStager:
             except _PinnedSlabAllocationError:
                 del packed_groups
                 logger.debug("Module pinned-host allocation failed; using separate pageable masters", exc_info=True)
-                return _copy_groups_to_cpu(
-                    source_groups,
-                    pin_memory=False,
-                    pack_pinned=False,
-                    non_blocking=False,
-                )
+                return groups
             return packed_groups
         try:
             return _copy_groups_to_cpu(
