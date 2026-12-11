@@ -243,10 +243,11 @@ or all blocks are resident. The hook that owns a block's host shards also
 owns its private device buffer and readiness event.
 
 At stage entry, each rank allocates the full buffers and agrees on success
-over the weight-sharding group's CPU process group before submitting device
+over the diffusion world's CPU process group before submitting device
 collectives. A peer allocation failure releases the partial allocations on
 all ranks. The first ordinary prefetch fills each buffer through the existing
-chunked H2D/AllGather protocol. Subsequent denoise steps bind the same bytes
+chunked H2D/AllGather protocol in the original weight-sharding group.
+Subsequent denoise steps bind the same bytes
 and wait on the recorded event, without another weight transfer. This does
 not cache activations or change the compute operators, weight dtype, chunk
 ordering, or tensor identities.
