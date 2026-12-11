@@ -379,6 +379,15 @@ def test_ascend_avatar_uses_request_streaming(tmp_path, monkeypatch):
     assert supports_step_execution(ViduS3Pipeline)
 
 
+@pytest.mark.parametrize("exception_type", [RuntimeError, ValueError])
+def test_ascend_avatar_retires_workers_after_rank_local_stage_failure(exception_type):
+    stage_error = exception_type("NPU stage failed before the next collective")
+    with pytest.raises(SystemExit, match="Vidu S3 stage communication failed") as stopped:
+        with pipeline_vidu_s3.avatar_stage_transport():
+            raise stage_error
+    assert stopped.value.__cause__ is stage_error
+
+
 def test_ascend_avatar_rejects_window_larger_than_stream_budget(tmp_path):
     request = _batch(tmp_path, task="avatar", size=(256, 256), extra_overrides={"backbone_resolution": "768"})
     assert build_payload(request, "avatar")["resolution"] == "768"

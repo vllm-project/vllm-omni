@@ -5,9 +5,9 @@
 Use eight Ascend 910B2C devices with 64 GiB each for a single
 721-frame Avatar Mini session. Ranks 0–3 run the Refiner and LightVAE.
 Ranks 4–7 run the Backbone for the next window while the current
-window is refined and decoded. The profile uses the INT8 Avatar Mini
-and Avatar Refiner weights described above, with BF16 activations in
-the accelerated Ascend projections. The Backbone leader applies the Refiner's
+window is refined and decoded. The profile uses INT8 Backbone and Refiner
+weights with BF16 activations in the accelerated Ascend projections.
+The Backbone leader applies the Refiner's
 FP32 latent upscaler before handing each window to the Refiner.
 
 ## Serve

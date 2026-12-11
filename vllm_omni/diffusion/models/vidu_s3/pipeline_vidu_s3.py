@@ -988,7 +988,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 transfer = None
                 with sync_stage_errors("Vidu S3 window generation", group.cpu_group, status):
                     if is_backbone and index < total:
-                        with avatar_stage_transport((dist.DistError, torch.OutOfMemoryError)):
+                        with avatar_stage_transport():
                             next_latent = self._denoise_window(rollout, index)
                         if upscaler is not None:
                             lr = next_latent.float()
@@ -1001,7 +1001,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                         if latent is None or upscaled is None:
                             raise RuntimeError("Vidu S3 refinement requires a backbone window")
                         frame_start = rollout.emitted_frames
-                        with avatar_stage_transport((dist.DistError, torch.OutOfMemoryError)):
+                        with avatar_stage_transport():
                             frames = self._refine_window(
                                 rollout, latent, index - 1, last=index == total, upscaled_latent=upscaled
                             )
@@ -1353,13 +1353,11 @@ class ViduS3AscendAvatarPipeline(ViduS3Pipeline):
 
 
 @contextmanager
-def avatar_stage_transport(
-    transport_errors: type[Exception] | tuple[type[Exception], ...] = RuntimeError,
-) -> Iterator[None]:
-    """Retire the worker group when its stage communicators cannot be reused."""
+def avatar_stage_transport() -> Iterator[None]:
+    """Retire the worker group if another rank might be inside a stage collective."""
     try:
         yield
-    except transport_errors as exc:
+    except Exception as exc:
         raise SystemExit("Vidu S3 stage communication failed") from exc
 
 
@@ -1483,7 +1481,7 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str, *, stage_
     if parallel.ring_degree != 1 or parallel.allgather_degree != 1:
         raise ValueError("Vidu S3 Mini supports ulysses_degree only: leave ring_degree and allgather_degree at 1")
     if stage_parallel:
-        return  # validate_configuration requires exactly two groups of four.
+        return
     if parallel.ulysses_degree not in (1, 2, 4):
         raise ValueError(f"Vidu S3 Mini supports ulysses_degree 1, 2 or 4, got {parallel.ulysses_degree}")
 
