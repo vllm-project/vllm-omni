@@ -58,6 +58,19 @@ def test_rope_cache_reuses_and_invalidates(transformer, change, mocker):
     assert transformer._cached_rope_emb is cached
     torch.testing.assert_close(repeated, first, rtol=0, atol=0)
 
+    # The cache key omits batch size; pin rope output staying batch-independent.
+    batched = transformer(
+        hidden_states.repeat(2, 1, 1, 1, 1),
+        timestep.repeat(2),
+        encoder_hidden_states.repeat(2, 1, 1),
+        return_dict=False,
+    )[0]
+    assert rope.call_count == 1
+    assert transformer._cached_rope_emb is cached
+    assert batched.shape[0] == 2
+    torch.testing.assert_close(batched[0], first[0])
+    torch.testing.assert_close(batched[1], first[0])
+
     if change == "resolution":
         hidden_states = torch.randn(1, 4, 2, 4, 6)
     else:
