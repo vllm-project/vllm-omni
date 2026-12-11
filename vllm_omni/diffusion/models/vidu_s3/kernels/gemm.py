@@ -19,17 +19,19 @@ def _maximum_with_nan(left, right):
     return tl.maximum(left, right, propagate_nan=tl.PropagateNan.ALL)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["M", "SCALE_GROUP_STRIDE"])
 def _quantize_groups(
     X,
     QUANTIZED,
     SCALES,
-    M: tl.constexpr,
+    M,
     K: tl.constexpr,
     GROUPS: tl.constexpr,
     GROUP_SIZE: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    TRANSPOSED_SCALES: tl.constexpr = False,
+    SCALE_GROUP_STRIDE=0,
 ):
     rows = tl.program_id(0).to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
     group = tl.program_id(1).to(tl.int64)
@@ -43,7 +45,10 @@ def _quantize_groups(
     quantized = libdevice.nearbyint(tl.div_rn(values, scale[:, None]))
     quantized = tl.minimum(tl.maximum(quantized, -127.0), 127.0).to(tl.int8)
     tl.store(QUANTIZED + offsets, quantized, valid)
-    tl.store(SCALES + rows * GROUPS + group, scale, rows < M)
+    if TRANSPOSED_SCALES:
+        tl.store(SCALES + group * SCALE_GROUP_STRIDE + rows, scale, rows < M)
+    else:
+        tl.store(SCALES + rows * GROUPS + group, scale, rows < M)
 
 
 @triton.jit
@@ -109,11 +114,16 @@ def _grouped_matmul(
     )
 
 
-def _quantize_rows(flat: Tensor, group_size: int) -> tuple[Tensor, Tensor]:
+def _quantize_rows(flat: Tensor, group_size: int, *, transposed_scales: bool = False) -> tuple[Tensor, Tensor]:
     m, k = flat.shape
     groups = k // group_size
     quantized = torch.empty((m, k), device=flat.device, dtype=torch.int8)
-    scales = torch.empty((m, groups), device=flat.device, dtype=torch.float32)
+    if transposed_scales:
+        padded_m = (m + 3) // 4 * 4
+        scales = torch.empty((groups, padded_m), device=flat.device, dtype=torch.float32)
+    else:
+        padded_m = 0
+        scales = torch.empty((m, groups), device=flat.device, dtype=torch.float32)
     if m:
         block_k = max(32, triton.next_power_of_2(group_size))
         _quantize_groups[(triton.cdiv(m, 16), groups)](
@@ -126,6 +136,8 @@ def _quantize_rows(flat: Tensor, group_size: int) -> tuple[Tensor, Tensor]:
             group_size,
             16,
             block_k,
+            transposed_scales,
+            padded_m,
             num_warps=4,
             enable_fp_fusion=False,
         )
@@ -149,6 +161,22 @@ def _int8_tile(m: int, n: int, group_size: int, device: torch.device) -> tuple[i
     if hopper or m * n < (1 << 24):
         return 64, 128, block_k, 4, stages
     return 128, 128, block_k, 8, stages
+
+
+def _int8_linear_sm90(flat: Tensor, weight: Tensor, weight_scale: Tensor, output: Tensor) -> bool:
+    from .int8_sm90 import get_sm90_module, transposed_weight_scale
+
+    n, groups = weight_scale.shape
+    k = weight.shape[-1]
+    group_size = k // groups
+    if output.dtype != torch.bfloat16 or group_size not in (64, 128) or k <= 0 or k % 128 or n <= 0 or n % 8:
+        return False
+    module = get_sm90_module(flat.device)
+    if module is None:
+        return False
+    quantized, scales_t = _quantize_rows(flat, group_size, transposed_scales=True)
+    module.group_gemm(output, quantized, scales_t, weight, transposed_weight_scale(weight_scale), group_size)
+    return True
 
 
 def _int8_matmul(quantized, scales, weight, weight_scale, output):
@@ -178,7 +206,7 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
     )
 
 
-def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
+def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor, *, use_sm90: bool = False) -> Tensor:
     """Apply [N,K] INT8 weights with FP32 [N,K/G] scales; keep x's dtype and leading shape."""
     if (x.device.type != "npu" and not is_gpu_tensor(x)) or x.dtype not in (
         torch.float16,
@@ -213,9 +241,104 @@ def int8_linear(x: Tensor, weight: Tensor, weight_scale: Tensor) -> Tensor:
     output = torch.empty((m, n), device=x.device, dtype=x.dtype)
     if m:
         with current_omni_platform.device(x.device):
-            quantized, scales = _quantize_rows(flat, k // groups)
-            _int8_matmul(quantized, scales, weight, weight_scale, output)
+            if not (use_sm90 and _int8_linear_sm90(flat, weight, weight_scale, output)):
+                quantized, scales = _quantize_rows(flat, k // groups)
+                _int8_matmul(quantized, scales, weight, weight_scale, output)
     return output.reshape(*x.shape[:-1], n)
+
+
+@triton.jit(do_not_specialize=["M", "STRIDE_X"])
+def _swiglu_quantize_fp8_kernel(
+    X,
+    OUT,
+    SCALE,
+    M,
+    K: tl.constexpr,
+    STRIDE_X,
+    BLOCK_K: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    if row >= M:
+        return
+    base_gate = row * STRIDE_X
+    base_up = base_gate + K
+    amax = 0.0
+    for col_start in range(0, K, BLOCK_K):
+        cols = col_start + tl.arange(0, BLOCK_K)
+        mask = cols < K
+        gate = tl.load(X + base_gate + cols, mask=mask, other=0).to(tl.float32)
+        up = tl.load(X + base_up + cols, mask=mask, other=0).to(tl.float32)
+        val = gate * tl.sigmoid(gate) * up
+        amax = tl.maximum(amax, tl.max(tl.abs(val), axis=0))
+    scale = tl.maximum(amax, 1.0e-12) * (1.0 / 448.0)
+    inv_scale = 1.0 / scale
+    tl.store(SCALE + row, scale)
+    base_out = row * K
+    for col_start in range(0, K, BLOCK_K):
+        cols = col_start + tl.arange(0, BLOCK_K)
+        mask = cols < K
+        gate = tl.load(X + base_gate + cols, mask=mask, other=0).to(tl.float32)
+        up = tl.load(X + base_up + cols, mask=mask, other=0).to(tl.float32)
+        val = gate * tl.sigmoid(gate) * up
+        q = tl.minimum(tl.maximum(val * inv_scale, -448.0), 448.0).to(tl.float8e4nv)
+        tl.store(OUT + base_out + cols, q, mask=mask)
+
+
+def _swiglu_quantize_fp8(flat: Tensor) -> tuple[Tensor, Tensor]:
+    m, width = flat.shape
+    k = width // 2
+    out = torch.empty((m, k), device=flat.device, dtype=torch.float8_e4m3fn)
+    scale = torch.empty((m, 1), device=flat.device, dtype=torch.float32)
+    if m:
+        block_k = 2048 if k >= 2048 else max(128, triton.next_power_of_2(k))
+        with current_omni_platform.device(flat.device):
+            _swiglu_quantize_fp8_kernel[(m,)](
+                flat,
+                out,
+                scale,
+                m,
+                k,
+                flat.stride(0),
+                block_k,
+                num_warps=8,
+            )
+    return out, scale
+
+
+def fp8_linear(x: Tensor, weight_t: Tensor, weight_scale_t: Tensor, *, swiglu: bool = False) -> Tensor:
+    """Apply per-channel FP8 weights ``[K, N]`` (column-major) with dynamic per-token FP8 activations.
+
+    Dispatches large Refiner shapes (``M > 4096`` and ``N >= 16384`` or ``4096x4096``) to
+    ``cutlass_scaled_mm`` and remaining shapes to ``torch._scaled_mm``.
+    """
+    from vllm import _custom_ops as ops
+
+    if (
+        x.device.type != "cuda"
+        or torch.version.cuda is None
+        or getattr(torch.version, "hip", None) is not None
+        or x.dtype not in (torch.float16, torch.bfloat16)
+    ):
+        raise ValueError("FP8 linear requires NVIDIA CUDA FP16 or BF16 activations")
+    if weight_t.ndim != 2 or weight_t.stride(0) != 1 or weight_scale_t.ndim != 2:
+        raise ValueError("FP8 linear requires a 2D column-major weight_t and 2D weight_scale_t")
+    k, n = weight_t.shape
+    expected_in = 2 * k if swiglu else k
+    if x.shape[-1] != expected_in or weight_scale_t.shape != (1, n) or k % 16 or n % 16:
+        raise ValueError("FP8 linear shapes must match weight dimensions and be divisible by 16")
+    flat = x.reshape(-1, x.size(-1)).contiguous()
+    m = flat.shape[0]
+    if not m:
+        return torch.empty((*x.shape[:-1], n), device=x.device, dtype=x.dtype)
+    if swiglu:
+        xq, xs = _swiglu_quantize_fp8(flat)
+    else:
+        xq, xs = ops.scaled_fp8_quant(flat, use_per_token_if_dynamic=True)
+    if m > 4096 and (n >= 16384 or (n == 4096 and k == 4096)):
+        out = ops.cutlass_scaled_mm(xq, weight_t, xs, weight_scale_t, out_dtype=x.dtype)
+    else:
+        out = torch._scaled_mm(xq, weight_t, scale_a=xs, scale_b=weight_scale_t, out_dtype=x.dtype)
+    return out.reshape(*x.shape[:-1], n)
 
 
 @triton.jit
