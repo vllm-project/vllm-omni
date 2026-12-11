@@ -119,7 +119,7 @@ def test_unqualified_device_declines_before_probe_or_launch(monkeypatch, capabil
     assert not rn._FUSED_NORM_EXACT_CACHE
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "RTX5090"}, num_cards=1)
 @torch.no_grad()
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("channels", [64, 96, 160, 192, 256])
@@ -175,7 +175,7 @@ def test_rms_norm_fused_is_bitwise_exact_on_qualified_stack(
     assert torch.equal(actual[:, :, 4:].view(torch.int16), expected[:, :, 4:].view(torch.int16))
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "RTX5090"}, num_cards=1)
 @torch.no_grad()
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("layout", ["contiguous", "frame_major"])
@@ -253,17 +253,34 @@ def test_unqualified_and_spatial_decode_fall_back_to_two_pass(monkeypatch) -> No
 
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @torch.no_grad()
-def test_rms_norm_fused_guards_live_shape_cache_and_capture(monkeypatch) -> None:
+def test_rms_norm_fused_input_guards(monkeypatch) -> None:
     if not current_omni_platform.is_cuda():
         pytest.skip("CUDA platform required")
     device = torch.device(current_omni_platform.device_type)
     gamma96 = torch.ones(96, device=device, dtype=torch.bfloat16)
-
     small = torch.randn(1, 96, 1024, device=device, dtype=torch.bfloat16)
+
+    # CPU tensors are always declined by qualification before shape/alignment checks.
+    assert rn.rms_norm_fused(small.cpu(), gamma96.cpu(), 1.0, check_l2_threshold=False) is None
+
+    # Exercise all input, alignment, and L2-threshold guards directly on any CUDA GPU
+    # (including L4) without requiring an SM120 probe or kernel launch.
+    monkeypatch.setattr(rn, "supports_fused_rms_norm", lambda dev: dev.type == "cuda")
+    monkeypatch.setattr(rn, "in_multi_gpu_spatial_decode", lambda: False)
+    monkeypatch.setattr(
+        rn,
+        "fused_rms_norm_is_exact",
+        Mock(side_effect=AssertionError("guarded input must decline before live probe")),
+    )
+    monkeypatch.setattr(
+        rn,
+        "_launch_rms_norm_fused",
+        Mock(side_effect=AssertionError("guarded input must not launch fused kernel")),
+    )
+
     assert rn.rms_norm_fused(small, gamma96, 1.0, check_l2_threshold=True) is None
 
-    # CPU, fp32, mismatched dtypes, non-contiguous, unsupported channel counts, odd spatial, and unaligned pointers.
-    assert rn.rms_norm_fused(small.cpu(), gamma96.cpu(), 1.0, check_l2_threshold=False) is None
+    # fp32, mismatched dtypes, non-contiguous, unsupported channel counts, odd spatial, and unaligned pointers.
     assert rn.rms_norm_fused(small.float(), gamma96.float(), 1.0, check_l2_threshold=False) is None
     assert rn.rms_norm_fused(small, gamma96.half(), 1.0, check_l2_threshold=False) is None
     assert rn.rms_norm_fused(small.transpose(1, 2), gamma96, 1.0, check_l2_threshold=False) is None
@@ -280,9 +297,18 @@ def test_rms_norm_fused_guards_live_shape_cache_and_capture(monkeypatch) -> None
     unaligned = storage[1 : 1 + 96 * 1024].view(1, 96, 1024)
     assert rn.rms_norm_fused(unaligned, gamma96, 1.0, check_l2_threshold=False) is None
 
-    if not rn.supports_fused_rms_norm(device):
-        pytest.skip("Qualified CUDA stack (SM120 + PyTorch 2.13) required for live probe cache checks")
 
+@hardware_test(res={"cuda": "RTX5090"}, num_cards=1)
+@torch.no_grad()
+def test_rms_norm_fused_live_probe_cache_and_capture(monkeypatch) -> None:
+    if not current_omni_platform.is_cuda():
+        pytest.skip("CUDA platform required")
+    device = torch.device(current_omni_platform.device_type)
+    if not rn.supports_fused_rms_norm(device):
+        pytest.skip("Qualified CUDA stack (SM120 + PyTorch 2.13) required")
+
+    gamma96 = torch.ones(96, device=device, dtype=torch.bfloat16)
+    small = torch.randn(1, 96, 1024, device=device, dtype=torch.bfloat16)
     assert rn.rms_norm_fused(small, gamma96, 1.0, check_l2_threshold=False) is not None
 
     # During CUDA graph capture or insufficient free memory, probe declines without poisoning the cache.
