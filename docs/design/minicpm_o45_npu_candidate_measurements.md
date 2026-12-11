@@ -3,44 +3,55 @@
 Four items from the duplex optimization backlog were measured on one Ascend
 910B1 (65 GB HBM, CANN 25.5, vLLM 0.34.0, `torch_npu` with 8 devices) to decide
 which are worth porting. Each section states what the device can do and what the
-measured ceiling is, so a port can be scoped against real numbers instead of
-optimism.
+measured ceiling is — including the transfer cost, which is what decides the
+answer for three of the four.
 
-None of the four exists in the 0.34 tree yet; all four are proposals.
+None of the four exists in the 0.34 tree; all four are proposals. **None was
+adopted**, and the measurements below are why. Two of the earlier write-ups of
+this backlog over-stated a win by measuring device arithmetic without counting
+the data movement; section 1 corrects that.
 
-## 1. Cube resize instead of CPU resize — worth porting
+## 1. Cube resize instead of CPU resize — the win is real but small once transfer is counted
 
 Today every camera frame is decoded and resized on the CPU: `Image.open` →
-`convert("RGB")` → per-slice `resize((448, 448))` for each of the `max_slice_nums`
-slices. The device reaches the same result through `F.interpolate`, which runs on
-the Cube unit.
+`convert("RGB")` → per-slice `resize((448, 448), BICUBIC)`. The device reaches
+the same result through `F.interpolate` on the Cube unit.
 
-Measured over 30 iterations, one frame, four 448×448 slices:
+The naive comparison — CPU resize against a device `interpolate` that ignores
+the transfers — suggests 21–35 ms per frame. **That number is wrong** because it
+never moves the pixels. Split by stage, one slice:
 
-| frame | CPU decode + 4-slice resize | NPU `interpolate` | CPU-side saving |
-| --- | ---: | ---: | ---: |
-| 640×480 | 29.127 ms | 0.139 ms | **29.0 ms/frame** |
-| 1280×720 | 35.644 ms | 0.138 ms | **35.5 ms/frame** |
+| stage | 640×480 | 1280×720 |
+| --- | ---: | ---: |
+| PIL BICUBIC resize | 5.969 ms | 12.924 ms |
+| host → device | 1.207 ms | 3.464 ms |
+| `interpolate` on Cube | **0.110 ms** | **0.155 ms** |
+| device → host + PIL wrap | 0.715 ms | 0.721 ms |
+| **device path total** | **2.032 ms** | **4.340 ms** |
+| **net saving per slice** | **3.9 ms** | **8.6 ms** |
 
-Decode alone (unavoidable on both paths) is 3.552 ms and 10.073 ms, so the
-saving is almost entirely the resize, not the JPEG decode.
+The Cube unit does the resize in 0.11–0.16 ms — 50x faster than PIL — but the
+round trip costs 1.9–4.2 ms, which is what the payable number is.
 
-At C8 that is 230–280 ms of host time per frame round across eight sessions,
-which is the same order as the entire current duplex TTFP.
+Batching every slice into one transfer makes it **worse**, not better:
 
-Caveats for a port:
+| frame | CPU, per slice | one batched device call |
+| --- | ---: | ---: |
+| 640×480, 4 slices | 15.873 ms | 29.025 ms (0.55x) |
+| 1280×720, 6 slices | 33.602 ms | 47.924 ms (0.70x) |
 
-- `torch_npu` exposes no native image-resize op (`npu_bounding_box_decode`,
-  `npu_hans_decode` and `npu_rotated_box_decode` are the only image-shaped
-  entries); the path is `F.interpolate` on an already-transferred tensor, so the
-  frame still has to reach the device as a tensor. The saving above assumes the
-  transfer is already happening, which it is once the frame is headed for the
-  vision tower.
-- Slices must be batched into one interpolate call; per-slice calls would pay
-  launch overhead per slice and erase the win.
-- The resize must land on the same pixel grid the HF processor produces, or the
-  vision tower sees a different image. That equivalence needs a pixel-level test
-  before the CPU path is retired.
+The batched output tensor is larger than the inputs it replaces, so the device →
+host copy grows faster than the launch amortisation saves.
+
+Fidelity, measured against PIL BICUBIC with `antialias=True`: mean absolute
+difference 0.17–0.23 grey levels, 0–0.17% of pixels off by more than 2. Without
+`antialias` the two disagree by a mean of 3.9 (60% of pixels), because PIL's
+BICUBIC is an antialiased Keys kernel — so any port must set the flag.
+
+Verdict: **not adopted.** 3.9–8.6 ms per slice does not pay for relocating
+preprocessing across the device boundary, and the per-frame aggregate is worse.
+The useful conclusion is that the Cube unit is not the problem — the transfer
+is, which is the same lesson the CPU-resize path already reflects.
 
 ## 2. Thinker prefill W8A8 — real but small
 
@@ -97,11 +108,16 @@ work on this device, so the *mechanism* is fine; the *payoff* is not there.
 
 | item | device support | measured ceiling | verdict |
 | --- | --- | --- | --- |
-| Cube resize | `F.interpolate` on Cube | 29–35 ms/frame CPU-side | **port** |
+| Cube resize | `interpolate` 0.11 ms, transfers 1.9–4.2 ms | 3.9–8.6 ms per slice net; batching is negative | **reject** — transfer eats the win |
 | Thinker W8A8 | quant matmul APIs present | 0.95 ms per prefill step | port only for throughput |
 | Whisper paged KV | paged backend present | 32.55 → 6.68 ms component | **blocked** — 0/242 embeddings equal |
 | SigLIP grouped QKV | bf16/quant matmul present | 0.31 ms/frame (1.3%) | reject — payoff vs hazard |
 
-The ordering matters: the item with the mechanical-sounding name (W8A8) is worth
-about a millisecond, and the one that looked like a micro-optimisation (moving
-resize off the CPU) is worth tens of milliseconds per frame.
+All four were measured, and none is worth adopting as reconciliation currently
+stands. The pattern behind the two rejections is the same one the CPU paths
+already encode: on this device the arithmetic is nearly free and the data
+movement is not, so an optimisation that adds a device round trip has to beat
+its own transfer cost before it can beat the CPU.
+
+The one item that survives contact with a real workload is W8A8, and only where
+prefill throughput is the goal rather than latency.
