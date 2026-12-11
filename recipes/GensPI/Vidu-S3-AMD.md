@@ -12,16 +12,21 @@ were not repeated on it. The Pro
 variants (MoE W4A8, TP4) were not validated on ROCm.
 
 ROCm uses the same Triton kernels and PyTorch scaled dot-product attention as
-CUDA; no ROCm-specific setting is required.
+CUDA. On `gfx942` the INT8 GEMM selects its own launch configuration
+automatically; no ROCm-specific setting is required.
 
 ## Environment
 
-The runs used the official ROCm vLLM image with this checkout of vLLM-Omni.
+The runs used an image built from `docker/Dockerfile.rocm`, which rebuilds
+vLLM 0.35.0 from source (see the
+[ROCm installation guide](../../docs/getting_started/installation/gpu/rocm.inc.md)),
+with this checkout of vLLM-Omni on `PYTHONPATH`. The image below is the AMD CI
+build of that Dockerfile.
 
 | Component | Version |
 | --- | --- |
-| Image | `vllm/vllm-openai-rocm:v0.34.0-rocm100` |
-| vLLM | `0.34.0` |
+| Image | `rocm/vllm-omni:e1d3986225697e7761eca14790f59b647bb4f704` |
+| vLLM | `0.35.0` |
 | PyTorch | `2.13.0+rocm10.0.0` |
 | Triton | `3.8.0` |
 | Transformers | `5.22.0` |
@@ -119,6 +124,22 @@ at 24 fps.
 | Avatar | 49 | 768 × 768 | 48 kHz AAC, same duration as the video | The mouth opens and closes with the speech, and the portrait keeps its appearance. |
 | Editing | 13 | 768 × 768 | Video only | The navy blazer becomes an orange shell jacket, snowy mountains appear behind the presenter, and the motion follows the source. |
 
+## Performance on MI325X
+
+The `gfx942` INT8 GEMM launch was measured at the `512` preset with the same
+assets and seed, with one warm-up request and three timed requests in one
+process (median and range). The baseline is the same checkout with only the
+`gfx942` launch selection disabled. The MP4s of both sides are byte-identical.
+
+| Task | Frames | Default launch | `gfx942` launch |
+| --- | --- | --- | --- |
+| Editing | 13 | 1.93 s (1.92 to 1.93) | 1.80 s (1.79 to 1.80), -6.7% |
+| Avatar | 49 | 5.54 s (5.53 to 5.56) | 5.26 s (5.22 to 5.28), -5.1% |
+
+The timed requests repeat the same inputs, so they reuse the cached
+conditioning of the warm-up request; a request with new media also pays for
+encoding it.
+
 These runs cover short offline generation with the Mini variants. Longer
-clips, the `512` preset, the Pro variants, and real-time interaction require
-separate validation.
+clips, the Pro variants, and real-time interaction require separate
+validation.

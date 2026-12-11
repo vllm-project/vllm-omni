@@ -63,7 +63,7 @@ def test_int8_linear_does_not_depend_on_the_tile(monkeypatch, dtype, group_size)
         monkeypatch.setattr(
             gemm,
             "_int8_tile",
-            lambda m, n, group, device, tile=tile: (tile[0], tile[1], max(32, group), tile[2], tile[3]),
+            lambda m, n, group, device, tile=tile: (tile[0], tile[1], max(32, group), tile[2], tile[3], 0),
         )
         outputs.append(gemm.int8_linear(x, weight, scale))
     assert all(torch.equal(outputs[0], other) for other in outputs[1:])

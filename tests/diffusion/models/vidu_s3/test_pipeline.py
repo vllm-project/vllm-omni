@@ -655,21 +655,31 @@ def test_rope_accepts_musa_device_and_rejects_cpu():
 
 
 @pytest.mark.parametrize(
-    ("capability", "m", "n", "expected"),
+    ("rocm", "capability", "m", "n", "expected"),
     [
-        ((8, 9), 64, 4096, (16, 64, 64, 4, 2)),
-        ((8, 9), 2048, 4096, (64, 128, 64, 4, 2)),
-        ((8, 9), 8192, 4096, (128, 128, 64, 8, 2)),
-        ((9, 0), 64, 4096, (16, 64, 64, 4, 3)),
-        ((9, 0), 8192, 4096, (64, 128, 64, 4, 3)),
+        (False, (8, 9), 64, 4096, (16, 64, 64, 4, 2, 0)),
+        (False, (8, 9), 2048, 4096, (64, 128, 64, 4, 2, 0)),
+        (False, (8, 9), 8192, 4096, (128, 128, 64, 8, 2, 0)),
+        (False, (9, 0), 64, 4096, (16, 64, 64, 4, 3, 0)),
+        (False, (9, 0), 8192, 4096, (64, 128, 64, 4, 3, 0)),
+        (True, (9, 4), 64, 4096, (16, 32, 64, 2, 3, 2)),
+        (True, (9, 4), 2048, 4096, (128, 128, 64, 4, 2, 2)),
+        (True, (9, 4), 16384, 4096, (128, 256, 64, 8, 2, 2)),
+        (True, (9, 5), 64, 4096, (16, 64, 64, 4, 2, 0)),
+        (True, (9, 5), 8192, 4096, (128, 128, 64, 8, 2, 0)),
     ],
 )
-def test_int8_tile_follows_the_product_size_and_the_card(monkeypatch, capability, m, n, expected):
+def test_int8_tile_follows_the_product_size_and_the_card(monkeypatch, rocm, capability, m, n, expected):
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
 
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: capability)
+    monkeypatch.setattr(
+        gemm,
+        "current_omni_platform",
+        SimpleNamespace(is_rocm=lambda: rocm, get_device_capability=lambda device_id=0: capability),
+    )
     assert gemm._int8_tile(m, n, 64, torch.device("cuda", 0)) == expected
-    assert gemm._int8_tile(m, n, 64, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1)
+    assert gemm._int8_tile(m, n, 64, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1, 0)
 
 
 def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):

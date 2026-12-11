@@ -26,13 +26,15 @@ def device(request: pytest.FixtureRequest) -> torch.device:
     return torch.device(request.param, 0)
 
 
-@pytest.mark.parametrize(("rows", "groups", "group_size"), [(17, 3, 64), (5, 9, 128), (1, 1, 128)])
+@pytest.mark.parametrize(
+    ("rows", "columns", "groups", "group_size"),
+    [(17, 128, 3, 64), (5, 128, 9, 128), (1, 128, 1, 128), (300, 384, 2, 64), (4096, 16384, 1, 128)],
+)
 @_shared_devices
-def test_vidu_int8_group_scales(device: torch.device, rows: int, groups: int, group_size: int) -> None:
+def test_vidu_int8_group_scales(device: torch.device, rows: int, columns: int, groups: int, group_size: int) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
 
     generator = torch.Generator().manual_seed(9)
-    columns = 128
     x = torch.randn(rows, groups * group_size, generator=generator, dtype=torch.bfloat16)
     weights = torch.randint(-127, 128, (columns, groups * group_size), generator=generator, dtype=torch.int8)
     scales = torch.rand(columns, groups, generator=generator) * 0.01
