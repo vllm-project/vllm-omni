@@ -140,10 +140,15 @@ def prepare_npu_allocation(settings: dict, output: Path) -> str:
     return visible
 
 
-def evaluator_cache_key(root: Path = ROOT) -> str:
+def evaluator_requirements(root: Path, backend: str) -> Path:
+    locks = {"cuda": "video-quality.txt", "rocm": "video-quality-rocm.txt"}
+    return root / "requirements" / locks[backend]
+
+
+def evaluator_cache_key(root: Path = ROOT, backend: str = "cuda") -> str:
     files = (
         root / "vllm_omni/benchmarks/realtime_video/evaluators.lock.json",
-        root / "requirements/video-quality.txt",
+        evaluator_requirements(root, backend),
         root / "tests/e2e/accuracy/lingbot_world/opencv_provider.py",
         root / "tests/e2e/accuracy/lingbot_world/prepare.py",
     )
@@ -197,8 +202,9 @@ def verify_source_imports() -> None:
         raise RegressionError(f"candidate serving import preflight failed: {ROOT}") from error
 
 
-def _prepare_evaluators(root: Path) -> Path:
-    key = evaluator_cache_key(ROOT)
+def _prepare_evaluators(root: Path, backend: str = "cuda") -> Path:
+    requirements = evaluator_requirements(ROOT, backend)
+    key = evaluator_cache_key(ROOT, backend)
     ready = root / "environment-ready"
     if ready.exists() and ready.read_text().strip() != key:
         raise RegressionError(
@@ -244,16 +250,16 @@ def _prepare_evaluators(root: Path) -> Path:
                 "--python",
                 str(venv / "bin/python"),
                 "--extra-index-url",
-                "https://download.pytorch.org/whl/cu124",
+                "https://download.pytorch.org/whl/" + {"rocm": "rocm6.1", "cuda": "cu124"}[backend],
                 "--index-strategy",
                 "unsafe-best-match",
-                str(ROOT / "requirements/video-quality.txt"),
+                str(requirements),
             ],
             check=True,
             timeout=1800,
         )
     python = (venv / "bin/python").absolute()
-    packages = verify_environment(python, ROOT / "requirements/video-quality.txt")
+    packages = verify_environment(python, requirements)
     version = packages.get(PROVIDER)
     if not version or version != packages.get("opencv-python"):
         raise RegressionError("Evaluator OpenCV distributions must have matching pinned versions")
@@ -329,13 +335,13 @@ def _prepare_evaluators(root: Path) -> Path:
     return venv / "bin/python"
 
 
-def prepare_evaluators(root: Path) -> Path:
+def prepare_evaluators(root: Path, backend: str = "cuda") -> Path:
     from filelock import FileLock
 
     root.parent.mkdir(parents=True, exist_ok=True)
     # CUDA and NPU evaluation jobs can share an HF cache on the same host.
     with FileLock(str(root) + ".lock", timeout=7200):
-        return _prepare_evaluators(root)
+        return _prepare_evaluators(root, backend)
 
 
 def prepare_capture(settings):
@@ -374,14 +380,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stage", choices=("capture", "evaluators", "measure"))
     parser.add_argument("--profile", type=Path)
-    parser.add_argument("--root", type=Path, help="Evaluator cache")
+    parser.add_argument("--root", type=Path, help="Evaluator cache (measure defaults to a lock-specific HF_HOME cache)")
+    parser.add_argument("--evaluator-backend", choices=("cuda", "rocm"), default="cuda")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--generation", type=Path, help="Directory containing a downloaded generation.json")
     args = parser.parse_args()
     if args.stage == "evaluators":
         if args.root is None:
             parser.error("--root is required for evaluators")
-        print(prepare_evaluators(args.root.resolve()))
+        print(prepare_evaluators(args.root.resolve(), args.evaluator_backend))
         return
     if args.profile is None or args.output is None:
         parser.error(f"{args.stage} requires --profile and --output")
@@ -389,13 +396,32 @@ def main():
 
     settings = load_settings(args.profile, args.output, generation=args.generation)
     if args.stage == "measure":
-        if args.generation is None or args.root is None:
-            parser.error("measure requires --generation and --root")
+        if args.generation is None:
+            parser.error("measure requires --generation")
         from vllm_omni.benchmarks.realtime_video.eval import SUITES, evaluate_saved
 
         capture, _ = measurement_data(settings)
-        root = args.root.resolve()
-        evaluator = prepare_evaluators(root)
+        backend = args.evaluator_backend
+        root = (
+            args.root
+            or Path(os.environ.get("HF_HOME", "/tmp")) / f"lingbot-evaluators-{evaluator_cache_key(ROOT, backend)}"
+        )
+        root = root.resolve()
+        evaluator = prepare_evaluators(root, backend)
+        if backend == "rocm":
+            # PyTorch exposes HIP devices through its cuda API. Exercise the selected wheel on this worker.
+            subprocess.run(
+                [
+                    str(evaluator),
+                    "-I",
+                    "-c",
+                    "import torch, sys; "
+                    "sys.exit('ROCm evaluator requires HIP') if not torch.version.hip else None; "
+                    "print(torch.cuda.get_device_name(0), torch.ones(1, device='cuda').item(), flush=True)",
+                ],
+                check=True,
+                timeout=120,
+            )
         failures = []
         for suite in SUITES:
             result = evaluate_saved(
@@ -404,7 +430,7 @@ def main():
                 output_dir=settings["output"] / suite,
                 evaluator_root=root,
                 evaluator_python=evaluator,
-                evaluator_requirements=ROOT / "requirements/video-quality.txt",
+                evaluator_requirements=evaluator_requirements(ROOT, backend),
             )
             if not result["passed"]:
                 failures.append(suite)
