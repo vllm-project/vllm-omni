@@ -131,8 +131,11 @@ def test_importing_config_does_not_load_the_pipeline():
         f"import {package}.config\n"
         f"loaded = [name for name in {heavy!r} if name in sys.modules]\n"
         "assert not loaded, loaded\n"
-        f"from {package} import KyutaiAuraPipeline\n"
-        f"assert KyutaiAuraPipeline.__module__ == {module.__name__!r}\n"
+        f"import {package} as package\n"
+        "exports = {name: getattr(package, name) for name in package.__all__}\n"
+        f"assert exports['KyutaiAuraPipeline'].__module__ == {module.__name__!r}\n"
+        f"assert exports['get_kyutai_aura_post_process_func'].__module__ == {module.__name__!r}\n"
+        f"assert exports['KyutaiAuraTransformer'].__module__ == {package + '.transformer'!r}\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
 

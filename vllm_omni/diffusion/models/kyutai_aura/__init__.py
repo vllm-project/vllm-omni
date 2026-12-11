@@ -9,8 +9,6 @@ PyAV.
 
 from __future__ import annotations
 
-from typing import Any
-
 from .config import KYUTAI_AURA_1_3B, KyutaiAuraConfig, resolve_kyutai_aura_config
 
 __all__ = [
@@ -23,7 +21,7 @@ __all__ = [
 ]
 
 
-def __getattr__(name: str) -> Any:
+def __getattr__(name: str) -> object:
     """Import and return a pipeline or transformer export on first access.
 
     Raises:
