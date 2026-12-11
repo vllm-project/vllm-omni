@@ -53,7 +53,11 @@ FlashInfer kernel, device, and mask restrictions still apply. TRTLLM strategy pr
   repeated decoder blocks. Full compilation creates a transformer callable for each layout.
 - **Multiple GPUs.** Strict Ulysses supports eager or regional execution and requires the
   query and KV head counts to be divisible by the Ulysses degree. CFG parallelism can run
-  one complete guidance branch per group.
+  one complete guidance branch per group. Cosmos3 supports eager execution and regional or full compilation with
+  Ring per CFG branch (`ring_degree > 1`, `ulysses_degree=1`). Sharded attention operations can
+  switch between plain `TORCH_SDPA` and `FLASH_ATTN` presets. The generation sequence
+  length must be divisible by the Ring degree. Pure tensor parallelism supports the same execution modes
+  and requires query and KV head counts divisible by the TP size.
 - **CPU offload and caching.** Model-level offload, layerwise offload, and SeaCache support
   eager or regional execution. SeaCache hits can reuse residuals across a layout transition.
 

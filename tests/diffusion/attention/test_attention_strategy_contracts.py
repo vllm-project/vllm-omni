@@ -265,9 +265,8 @@ def test_model_copy_and_state_dict_preserve_strategy(local_attention, compiled):
 @pytest.mark.parametrize(
     "parallel",
     [
-        {"ring_degree": 2},
+        {"ring_degree": 2, "ulysses_degree": 2},
         {"allgather_degree": 2},
-        {"tensor_parallel_size": 2},
         {"pipeline_parallel_size": 2},
         {"data_parallel_size": 2},
         {"use_hsdp": True},
@@ -281,6 +280,53 @@ def test_strategy_rejects_unsupported_parallel_combinations(parallel):
         setattr(config.parallel_config, name, value)
     with pytest.raises(ValueError, match="single-device"):
         validate_strategy_parallel(config)
+
+
+@pytest.mark.parametrize("preset", ["CUDNN_ATTN", {"backend": "FLASH_ATTN", "quant": {"precision": "fp8"}}])
+def test_ring_strategy_rejects_presets_the_ring_runner_cannot_execute(local_attention, preset):
+    config = configuration(presets={"candidate": preset}, layout={"default": "candidate"})
+    config.parallel_config.ring_degree = 2
+    with set_current_diffusion_config(config), pytest.raises(ValueError, match="plain TORCH_SDPA or FLASH_ATTN"):
+        NewlySupportedTransformer("first")
+
+
+def test_strategy_admits_pure_tp():
+    from vllm_omni.diffusion.attention.contracts import AttentionExecutionEnvironment
+
+    config = configuration(presets={"base": "TORCH_SDPA"}, layout={"default": "base"})
+    config.num_gpus = 2
+    config.parallel_config = SimpleNamespace(tensor_parallel_size=2, world_size=2, sequence_parallel_size=1)
+    config.enforce_eager = False
+    support = StrategyModelSupport(tensor_parallel=True)
+    environment = AttentionExecutionEnvironment.for_model(config, support)
+    assert environment.single_device_strategy
+    with pytest.raises(ValueError, match="does not declare tensor-parallel"):
+        AttentionExecutionEnvironment.for_model(config, StrategyModelSupport())
+    config.parallel_config.ring_degree = 2
+    with pytest.raises(ValueError, match="pure TP"):
+        AttentionExecutionEnvironment.for_model(config, support)
+
+
+def test_strategy_admits_ring():
+    from vllm_omni.diffusion.attention.contracts import AttentionExecutionEnvironment
+
+    config = configuration(presets={"base": "TORCH_SDPA"}, layout={"default": "base"})
+    config.num_gpus = 2
+    config.parallel_config = SimpleNamespace(ring_degree=2, world_size=2, sequence_parallel_size=2)
+    config.enforce_eager = False
+    with pytest.raises(ValueError, match="does not declare Ring"):
+        AttentionExecutionEnvironment.for_model(config, StrategyModelSupport())
+    support = StrategyModelSupport(ring=True)
+    environment = AttentionExecutionEnvironment.for_model(config, support)
+    assert environment.ring_degree == 2
+    assert not environment.single_device_strategy
+
+
+def test_full_ring_compilation_requires_a_recipe():
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    with pytest.raises(ValueError, match="sequence parallelism"):
+        OmniDiffusionConfig(parallel_config={"ring_degree": 2}, diffusion_compile_granularity="full")
 
 
 def test_backend_graph_break_is_allowed(local_attention, monkeypatch):
@@ -368,7 +414,7 @@ def test_strategy_rejects_cfg_branches_combined_with_other_parallelism(mismatch)
     config.diffusion_compile_granularity = "regional"
     for name, value in mismatch.items():
         setattr(config if name == "num_gpus" else config.parallel_config, name, value)
-    with pytest.raises(ValueError, match="single-device"):
+    with pytest.raises(ValueError, match="single-device|pure TP"):
         validate_strategy_parallel(config)
 
 

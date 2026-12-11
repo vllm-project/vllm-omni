@@ -487,6 +487,14 @@ class SequenceParallelSplitHook(ModelHook):
             # Keyed groups record their length even when no padding is needed.
             return sp_shard(x, dim, validate=False)
 
+        # Ring attention does not support attention_mask
+        if get_ring_parallel_world_size() > 1:
+            raise ValueError(
+                f"Sequence length ({seq_len}) is not divisible by SP world size ({world_size}). "
+                f"Cannot use Ring attention which does not support attention_mask. "
+                f"Please switch to Ulysses SP only."
+            )
+
         if not mask_free_padding:
             # Check backend compatibility
             attention_config = None
@@ -508,14 +516,6 @@ class SequenceParallelSplitHook(ModelHook):
                     f"Cannot use {attn_backend.get_name()} which does not support attention_mask. "
                     f"Please switch to SDPA or Ascend attention backend."
                 )
-
-        # Ring attention does not support attention_mask
-        if get_ring_parallel_world_size() > 1:
-            raise ValueError(
-                f"Sequence length ({seq_len}) is not divisible by SP world size ({world_size}). "
-                f"Cannot use Ring attention which does not support attention_mask. "
-                f"Please switch to Ulysses SP only."
-            )
 
         # Calculate padding
         pad_size = world_size - remainder
