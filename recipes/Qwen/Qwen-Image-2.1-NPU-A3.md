@@ -49,7 +49,7 @@ resolution and the condition-image count.
 Edit manifests contain 3–5 prompts; `N` counts requests, so the client cycles
 the prompts when `N` is larger than the manifest size.
 
-The prompts and condition images are under `examples/Qwen-Image-2.1/`; the
+The prompts and condition images are under `/path/to/Qwen-Image-2.1/examples/`; the
 automation harness is internal and is not synced to the repository.
 
 ## References
@@ -140,14 +140,17 @@ The die ids above are examples. Use `npu-smi` to pick free dies, set
 `ASCEND_RT_VISIBLE_DEVICES` to those visible dies, and add the matching
 `--device /dev/davinciN` flags to `docker run`.
 
-Set the replay paths once, from the repository root:
+Set the replay paths once:
 
 ```bash
-export REPO_ROOT="$(pwd)"
-export QWEN21_ROOT="$REPO_ROOT/examples/Qwen-Image-2.1"
-export ASSETS="$QWEN21_ROOT/assets"
-export PROMPTS="$QWEN21_ROOT/prompts"
+export QWEN21_MODEL=/path/to/Qwen-Image-2.1
+export ASSETS="$QWEN21_MODEL/examples/assets"
+export PROMPTS="$QWEN21_MODEL/examples/prompts"
 ```
+
+`QWEN21_MODEL/examples` is user-provided and must contain `assets/` and
+`prompts/`. The exact fixtures used here are in the evidence bundle under
+`replay/examples/Qwen-Image-2.1/`. Run the client commands from the repository root.
 
 ### Benchmark client
 
@@ -248,7 +251,7 @@ outputs are in `evidence/sample_*.jpg` in the evidence bundle.
   `result.latency_median`; for the probe, confirm each JSONL has five
   `status=200` rows (its median is a spot check, not the table N); confirm
   `delta_mb = peak_mb - baseline_mb`; check that sample dimensions match the
-  workload resolution. The replay inputs are under `examples/Qwen-Image-2.1/`.
+  workload resolution. The replay inputs are under `$QWEN21_MODEL/examples/`.
   to rerun any table cell with the exact prompts and condition images. The
   `replay/clean_checkout/` log records the public CLI edit replay from a
   detached worktree with no tracked changes.
