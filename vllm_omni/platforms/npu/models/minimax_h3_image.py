@@ -166,15 +166,7 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                 return encoder_runner.run("encode", (pixels,), (), lambda value: (original_encode(value),))[0]
 
         def map_encode_tiles(tiles):
-            if not tiles:
-                return []
-            if any(tile.shape[0] != 1 or tile.shape[1:] != tiles[0].shape[1:] for tile in tiles):
-                return [encode_moments(vae, tile) for tile in tiles]
-            outputs = []
-            for start in range(0, len(tiles), encoder_batch):
-                packed = torch.cat(tiles[start : start + encoder_batch], dim=0)
-                outputs.extend(encode_moments(vae, packed).split(1, dim=0))
-            return outputs
+            return _batched_tile_map(tiles, encoder_batch, lambda batch: encode_moments(vae, batch), require_npu=False)
 
         if encoder_batch > 1:
             setattr(encode_moments, "map", map_encode_tiles)
@@ -218,20 +210,17 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         if tiles[0].device.type != "npu":
             return [original_tile(tile) for tile in tiles]
         if batch_size > 1:
-            if any(tile.shape[0] != 1 or tile.shape[1:] != tiles[0].shape[1:] for tile in tiles):
-                return [original_tile(tile) for tile in tiles]
-            if runner is None:
-                runner = NPUExactGraphRunner(
-                    max_graphs=8,
-                    component_name="MiniMax H3 batched VAE tiles",
-                    disable_config_hint="set npu_vae_tile_batch=1",
-                )
-            outputs = []
-            for start in range(0, len(tiles), batch_size):
-                packed = torch.cat(tiles[start : start + batch_size], dim=0)
-                decoded = runner.run("decode_batch", (packed,), (), lambda value: (original_tile(value),))[0]
-                outputs.extend(decoded.split(1, dim=0))
-            return outputs
+            def decode_batch(packed):
+                nonlocal runner
+                if runner is None:
+                    runner = NPUExactGraphRunner(
+                        max_graphs=8,
+                        component_name="MiniMax H3 batched VAE tiles",
+                        disable_config_hint="set npu_vae_tile_batch=1",
+                    )
+                return runner.run("decode_batch", (packed,), (), lambda value: (original_tile(value),))[0]
+
+            return _batched_tile_map(tiles, batch_size, decode_batch, fallback_fn=original_tile)
         if streams_runner is None:
             streams_runner = _NPUTileGraphs(original_tile, autocast_dtype=torch.bfloat16)
             streams_runner.replicas = stream_count
@@ -242,6 +231,28 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     vae.prepare_decoder_weights = MethodType(prepare, vae)
     vae._decode_tile = MethodType(decode_tile, vae)
     vae._h3_npu_tile_graph_installed = True
+
+
+def _batched_tile_map(
+    tiles: list[torch.Tensor],
+    batch_size: int,
+    batch_fn,
+    *,
+    fallback_fn=None,
+    require_npu: bool = True,
+) -> list[torch.Tensor]:
+    if not tiles:
+        return []
+    single_fn = batch_fn if fallback_fn is None else fallback_fn
+    if (require_npu and tiles[0].device.type != "npu") or any(
+        tile.shape[0] != 1 or tile.shape[1:] != tiles[0].shape[1:] for tile in tiles
+    ):
+        return [single_fn(tile) for tile in tiles]
+    outputs = []
+    for start in range(0, len(tiles), batch_size):
+        packed = torch.cat(tiles[start : start + batch_size], dim=0)
+        outputs.extend(batch_fn(packed).split(1, dim=0))
+    return outputs
 
 
 def _install_native_tile_batching(vae: nn.Module, batch_size: int) -> None:
@@ -265,17 +276,7 @@ def _install_native_tile_batching(vae: nn.Module, batch_size: int) -> None:
         return original_tile(z)
 
     def map_tiles(tiles):
-        if not tiles:
-            return []
-        if tiles[0].device.type != "npu" or any(
-            tile.shape[0] != 1 or tile.shape[1:] != tiles[0].shape[1:] for tile in tiles
-        ):
-            return [original_tile(tile) for tile in tiles]
-        outputs = []
-        for start in range(0, len(tiles), batch_size):
-            packed = torch.cat(tiles[start : start + batch_size], dim=0)
-            outputs.extend(original_tile(packed).split(1, dim=0))
-        return outputs
+        return _batched_tile_map(tiles, batch_size, original_tile)
 
     setattr(decode_tile, "map", map_tiles)
     vae._decode_tile = MethodType(decode_tile, vae)
