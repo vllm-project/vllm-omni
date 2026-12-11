@@ -360,10 +360,16 @@ tested commit.
 ### Multi-card realtime perf-test deployments
 
 Two DFX realtime perf cases cover the larger topologies. Each case baseline
-derives from one recorded Buildkite measurement (three 40-chunk sessions at
-concurrency 1 after an 8-chunk warmup session): build 22179 for 4x H100 and
-build 13872 for 8x910B. Treat them as reference measurements for those
-commits and hardware, not as a guarantee for later revisions.
+derives from one primary recorded Buildkite measurement (three 40-chunk
+sessions at concurrency 1 after an 8-chunk warmup session): build 22179 at
+`ddc5b6add` for 4x H100, with the four options below active, and build 13872
+at `90551671b` for 8x910B. Most limits are the measured value x 0.90
+(throughput, FPS) or x 1.10 (latency, interval, RTF); the case descriptions in
+`tests/dfx/perf/tests/test_lingbot_world_realtime.json` list the exceptions.
+Mean TTFC uses x 1.25 in both cases, and the 8x910B p95 chunk-interval limit
+is the worse value from a retry of the build 13872 job (2682 ms) x 1.25. Treat
+these runs as reference measurements for those commits and hardware, not as a
+guarantee for later revisions.
 
 | Case | Build | Mean TTFC | Mean video RTF | Mean steady chunk interval | Mean e2e |
 | --- | --- | --- | --- | --- | --- |
@@ -385,8 +391,9 @@ server as `--stage-overrides`:
 `0,...,N-1` whichever physical cards are visible. The LingBot pipeline requires
 pure Ulysses parallelism (`sequence_parallel_size == ulysses_degree`, ring 1),
 and `vae_patch_parallel_size` is not set because the pipeline rejects values
-above 1; the VAE decode is sharded across the SP ranks instead. Both use the
-default checkpoint revision and the existing workload: 832x480, concurrency 1,
+above 1; the VAE decode is sharded across the SP ranks instead. Both pin
+checkpoint revision `59cccf49f2d2dd27418ae7a04b82b10868d455c2` and use the
+existing workload: 832x480, concurrency 1,
 three prompts of 40 measured chunks after an 8-chunk session warmup, seed 42.
 
 The 4x H100 case also enables four opt-in options that change the generated
@@ -439,6 +446,7 @@ example for 8x910B:
 ```bash
 vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers --omni \
   --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml --port 8000 \
+  --revision 59cccf49f2d2dd27418ae7a04b82b10868d455c2 \
   --stage-overrides '{"0": {"devices": "0,1,2,3,4,5,6,7", "enable_multithread_weight_load": false, "parallel_config": {"sequence_parallel_size": 8, "ulysses_degree": 8}, "model_config": {"ar_diffusion_kv_config": {"gpu_memory_fraction": 0.1, "warmup_cudagraph": false}}}}'
 ```
 
@@ -457,7 +465,10 @@ the card count, platform, parallel sizes, dtype, step count, and VAE sharding
 flag as typed fields. These fields describe the launched topology: the record
 applies the case's `stage_overrides` to the deploy file before reading them,
 and stores the overrides (including the 4x H100 case's `quantization_config`
-and option flags) next to `deploy_config`.
+and option flags) next to `deploy_config`. The record also carries
+`enforce_eager`. The existing 2x H100 and 4x A2 cases in the same file also set
+`result_record`, so their records get the same `dataset_name` label,
+`dataset_backend: realtime-video`, and typed fields.
 
 ## Current limitations
 
@@ -479,7 +490,9 @@ and option flags) next to `deploy_config`.
   causal-pretrain, and the 1.3B checkpoint are not claimed. Ulysses SP is
   exercised by the multi-card perf cases above; online FP8 is measured for speed
   on 4x H100 only, with no quality gate.
-- No AMD GPU, Ascend NPU, or Intel GPU support is claimed.
+- No AMD GPU or Intel GPU support is claimed. On Ascend NPU, the 8x910B case
+  above measures speed only; no functional or quality support is claimed from
+  it.
 
 ## References
 

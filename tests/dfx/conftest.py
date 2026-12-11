@@ -1148,8 +1148,9 @@ def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[s
       single ``hardware_marks.res`` key (``cuda``, ``npu``, ...).
     * From the case's ``deploy-config`` YAML: ``deploy_config``, ``stage_count``,
       ``dtype`` and, for a single-stage deployment, ``tensor_parallel_size``,
-      ``sequence_parallel_size`` (also as ``usp``), ``ulysses_degree``, ``ring_degree`` and,
-      when the stage sets it, ``default_sampling_params.num_inference_steps``.
+      ``sequence_parallel_size`` (also as ``usp``), ``ulysses_degree``, ``ring_degree``,
+      ``enforce_eager`` (``None`` when the stage omits it) and, when the stage sets it,
+      ``default_sampling_params.num_inference_steps``.
       ``server_params.stage_overrides`` is applied to the YAML stages first, so these
       fields describe the launched topology rather than the base file; the overrides
       themselves are recorded as ``stage_overrides``.
@@ -1214,6 +1215,7 @@ def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[s
         for key in ("tensor_parallel_size", "sequence_parallel_size", "ulysses_degree", "ring_degree"):
             fields[key] = _positive_int(parallel.get(key, 1), f"parallel_config.{key}")
         fields["usp"] = fields["sequence_parallel_size"]
+        fields["enforce_eager"] = stages[0].get("enforce_eager")
         steps = (stages[0].get("default_sampling_params") or {}).get("num_inference_steps")
         if steps is not None:
             fields["num_inference_steps"] = _positive_int(steps, "default_sampling_params.num_inference_steps")
@@ -1226,7 +1228,17 @@ def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[s
 
 
 def apply_result_record_fields(result: dict[str, Any], fields: Mapping[str, Any]) -> dict[str, Any]:
-    """Merge :func:`build_result_record_fields` output into a benchmark result in place."""
+    """Merge :func:`build_result_record_fields` output into a benchmark result in place.
+
+    A differing measured ``dataset_name`` is kept as ``dataset_backend``; any other
+    field that would overwrite a different measured value is rejected, as
+    :func:`annotate_dataset_result` does for ``result_metadata``.
+    """
+    collisions = sorted(
+        key for key, value in fields.items() if key != "dataset_name" and key in result and result[key] != value
+    )
+    if collisions:
+        raise ValueError(f"result_record cannot overwrite measured result fields {collisions}")
     if "dataset_name" in fields and "dataset_name" in result and result["dataset_name"] != fields["dataset_name"]:
         result["dataset_backend"] = result["dataset_name"]
     result.update(fields)

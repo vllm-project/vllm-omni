@@ -2118,13 +2118,13 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
     stepwise = "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml"
     expected = [
-        ("cuda", "H100", 2, "tests/e2e/accuracy/lingbot_world/configs/usp2_compiled.yaml", 2),
-        ("npu", "A2", 4, "tests/e2e/accuracy/lingbot_world/configs/npu_usp4_offload.yaml", 4),
+        ("cuda", "H100", 2, "tests/e2e/accuracy/lingbot_world/configs/usp2_compiled.yaml", 2, False),
+        ("npu", "A2", 4, "tests/e2e/accuracy/lingbot_world/configs/npu_usp4_offload.yaml", 4, True),
         # The larger topologies are the stepwise deploy plus per-case stage_overrides.
-        ("cuda", "H100", 4, stepwise, 4),
-        ("npu", "A2", 8, stepwise, 8),
+        ("cuda", "H100", 4, stepwise, 4, False),
+        ("npu", "A2", 8, stepwise, 8, True),
     ]
-    for config, (platform, resource, cards, deploy, usp) in zip(configs, expected, strict=True):
+    for config, (platform, resource, cards, deploy, usp, eager) in zip(configs, expected, strict=True):
         assert config["mark"][0]["hardware_marks"] == {"res": {platform: resource}, "num_cards": cards}
         assert config["server_params"]["serve_args"]["deploy-config"] == deploy
         params = config["benchmark_params"][0]
@@ -2154,6 +2154,7 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
             "ulysses_degree": usp,
             "ring_degree": 1,
             "usp": usp,
+            "enforce_eager": eager,
             "lingbot_vae_spatial_sharding": True,
         }
     assert len(calls) == 4  # One candidate recipe per topology, with no reference loop.
@@ -2199,7 +2200,7 @@ def test_lingbot_override_cases_launch_the_recorded_topology(
     assert parallel.sequence_parallel_size == parallel.ulysses_degree == record["usp"] == cards
     assert (parallel.tensor_parallel_size, parallel.ring_degree) == (1, 1)
     assert (record["tensor_parallel_size"], record["ring_degree"]) == (1, 1)
-    assert stage.model_config.enforce_eager is eager
+    assert stage.model_config.enforce_eager is record["enforce_eager"] is eager
     assert stage.model_config.enable_multithread_weight_load is multithread_load
     model_config = stage.diffusion_config.model_config
     assert model_config["lingbot_vae_spatial_sharding"] is record["lingbot_vae_spatial_sharding"] is True
@@ -2242,6 +2243,7 @@ def test_result_record_applies_stage_overrides_to_the_base_topology(tmp_path):
     overrides = {
         "0": {
             "devices": "0,1,2,3",
+            "enforce_eager": False,
             "parallel_config": {"sequence_parallel_size": 4, "ulysses_degree": 4},
             "model_config": {"flag": False, "nested": {"change": 3}},
         }
@@ -2263,6 +2265,7 @@ def test_result_record_applies_stage_overrides_to_the_base_topology(tmp_path):
         "ulysses_degree": 4,
         "ring_degree": 1,
         "usp": 4,
+        "enforce_eager": False,
         "num_inference_steps": 4,
         # Nested mappings merge like --stage-overrides; scalars replace.
         "flag": False,
@@ -2353,6 +2356,8 @@ def test_result_record_is_opt_in_and_derives_typed_fields(tmp_path):
         "ulysses_degree": 8,
         "ring_degree": 1,
         "usp": 8,
+        # The stage omits enforce_eager, so the record says so rather than guessing a default.
+        "enforce_eager": None,
         # The YAML value wins; the declared pipeline default fills an omitted key.
         "explicit_flag": False,
         "omitted_flag": True,
@@ -2436,6 +2441,20 @@ def test_run_benchmark_persists_record_dataset_label_and_keeps_backend(tmp_path,
         assert record["physical_model_cards"] == 4 and record["usp"] == 4
     # The filename keeps the backend token used by existing result parsers.
     assert "_realtime-video_" in result_path.name
+
+
+def test_apply_result_record_fields_rejects_overwriting_measured_fields():
+    from tests.dfx.conftest import apply_result_record_fields
+
+    measured = {"dataset_name": "realtime-video", "completed": 3, "usp": 4}
+    # Equal values and the dataset_name rename are allowed.
+    merged = apply_result_record_fields(dict(measured), {"dataset_name": "suite.json", "usp": 4, "platform": "cuda"})
+    assert merged == {**measured, "dataset_name": "suite.json", "dataset_backend": "realtime-video", "platform": "cuda"}
+    # Any other differing measured field is rejected and the result is left untouched.
+    result = dict(measured)
+    with pytest.raises(ValueError, match=r"cannot overwrite measured result fields \['completed', 'usp'\]"):
+        apply_result_record_fields(result, {"dataset_name": "suite.json", "completed": 0, "usp": 8})
+    assert result == measured
 
 
 @pytest.mark.parametrize("failure", ["warmup", "session", "finalization", "missing_scalar", "nonfinite"])
