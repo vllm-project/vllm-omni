@@ -109,7 +109,7 @@ steps:
           - "timeout 30m pytest -sv tests/diffusion/models/cosmos3/test_cosmos3_strategy_ulysses.py -m 'core_model and cuda and H100 and cards_2' --run-level=core_model"
         mirror_hardwares: h100_2
 
-      - label: "Diffusion · Cosmos3 compiled Ring recipes · 2-GPU"
+      - label: "Diffusion · Cosmos3 compiled TP and Ring recipes · 2-GPU"
         timeout_in_minutes: 45
         source_file_dependencies: diffusion_sparse_models
         commands:

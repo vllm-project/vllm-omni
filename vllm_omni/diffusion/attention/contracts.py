@@ -40,6 +40,7 @@ class StrategyModelSupport:
     prepares_inputs: bool = False
     ulysses: bool = False
     ring: bool = False
+    tensor_parallel: bool = False
 
 
 @dataclass(frozen=True)
@@ -59,19 +60,26 @@ class AttentionExecutionEnvironment:
     @classmethod
     def for_model(cls, config, support):
         validate_strategy_parallel(config)
-        degree = getattr(getattr(config, "parallel_config", None), "ulysses_degree", 1)
+        parallel = getattr(config, "parallel_config", None)
+        degree = getattr(parallel, "ulysses_degree", 1)
         if degree > 1 and not support.ulysses:
             raise ValueError("This model does not declare Ulysses attention strategy support")
-        ring = getattr(getattr(config, "parallel_config", None), "ring_degree", 1)
+        ring = getattr(parallel, "ring_degree", 1)
+        tp = getattr(parallel, "tensor_parallel_size", 1)
+        if tp > 1 and not support.tensor_parallel:
+            raise ValueError("This model does not declare tensor-parallel attention strategy support")
         if ring > 1 and not support.ring:
             raise ValueError("This model does not declare Ring attention strategy support")
         return cls(
-            strategy_enabled=True, host_prepared=support.prepares_inputs, ulysses_degree=degree, ring_degree=ring
+            strategy_enabled=True,
+            host_prepared=support.prepares_inputs,
+            ulysses_degree=degree,
+            ring_degree=ring,
         )
 
 
 def validate_strategy_parallel(config):
-    """Admit single-device, strict Ulysses, or pure Ring execution, optionally per CFG branch.
+    """Admit pure TP or single-device, strict Ulysses, or pure Ring execution per CFG branch.
 
     CFG-parallel ranks each run one complete guidance branch with the same
     denoising schedule and exchange only the final noise predictions. Layout
@@ -85,7 +93,11 @@ def validate_strategy_parallel(config):
     degree = getattr(parallel, "ulysses_degree", 1) or 1
     ring = getattr(parallel, "ring_degree", 1) or 1
     sp = degree * ring
-    world = sp * (getattr(parallel, "cfg_parallel_size", 1) or 1)
+    tp = getattr(parallel, "tensor_parallel_size", 1) or 1
+    cfg = getattr(parallel, "cfg_parallel_size", 1) or 1
+    world = sp * tp * cfg
+    if tp > 1 and (sp != 1 or cfg != 1):
+        raise ValueError("Tensor-parallel attention strategies require pure TP")
     if (
         (degree > 1 and ring > 1)
         or getattr(config, "num_gpus", world) != world
@@ -95,7 +107,6 @@ def validate_strategy_parallel(config):
             (getattr(parallel, name, 1) or 1) != 1
             for name in (
                 "allgather_degree",
-                "tensor_parallel_size",
                 "pipeline_parallel_size",
                 "data_parallel_size",
             )
@@ -104,7 +115,7 @@ def validate_strategy_parallel(config):
         or resolve_offload_strategy(config) is OffloadStrategy.DISTRIBUTED_LAYER_WISE
     ):
         raise ValueError(
-            "Attention strategies require single-device, pure Ring, or strict Ulysses, optionally per CFG branch"
+            "Attention strategies require pure TP, or single-device, pure Ring, or strict Ulysses per CFG branch"
         )
     if degree > 1:
         if getattr(parallel, "ulysses_mode", "strict") != "strict":
