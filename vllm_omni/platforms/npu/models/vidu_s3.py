@@ -283,21 +283,26 @@ def grouped_bf16_linear(x: Tensor, weight: Tensor, row_offsets: Tensor) -> Tenso
 class ViduGroupedMXFP8Linear(nn.Module):
     """MXFP8 grouped projection over Vidu's already-dispatched expert rows."""
 
-    def __init__(self, source: Tensor, device: torch.device):
+    def __init__(self, experts: int, inputs: int, outputs: int, device: torch.device):
         super().__init__()
+        self.load_device = device
+        weight = torch.empty((experts, inputs, outputs), dtype=torch.bfloat16, device="meta")
+        weight.weight_loader = self.load_weight
+        self.register_buffer("weight", weight)
+        self.register_buffer("scale", None)
+
+    def load_weight(self, target: Tensor, source: Tensor) -> None:
         from vllm_omni.platforms.npu.layers.moe.expert_weight_quantization import quantize_expert_weight
 
         experts, inputs, outputs = source.shape
-        self.register_buffer("weight", torch.empty(source.shape, dtype=torch.float8_e4m3fn, device=device))
-        self.register_buffer(
-            "scale", torch.empty((experts, (inputs + 63) // 64, outputs, 2), dtype=torch.uint8, device=device)
-        )
-        # The released rank shard is [E,K,N]. Quantize a single [N,K] matrix
-        # at a time so the full BF16 expert bank never has to fit on the NPU.
+        weight = torch.empty(target.shape, dtype=torch.float8_e4m3fn, device=self.load_device)
+        scales = torch.empty((experts, (inputs + 63) // 64, outputs, 2), dtype=torch.uint8, device=self.load_device)
+        # The rank-local shard is [E,K,N]. Stage one BF16 expert at a time.
         for expert, matrix in enumerate(source.unbind()):
-            q, scale = quantize_expert_weight(matrix.T.contiguous().to(device), "mxfp8")
-            self.weight[expert].copy_(q.T)
-            self.scale[expert].copy_(scale.reshape(outputs, -1, 2).transpose(0, 1))
+            q, scale = quantize_expert_weight(matrix.T.contiguous().to(self.load_device), "mxfp8")
+            weight[expert].copy_(q.T)
+            scales[expert].copy_(scale.reshape(outputs, -1, 2).transpose(0, 1))
+        self.weight, self.scale = weight, scales
 
     def forward(self, x: Tensor, routing: ExpertRouting, *, gather: bool = False) -> Tensor:
         import torch_npu

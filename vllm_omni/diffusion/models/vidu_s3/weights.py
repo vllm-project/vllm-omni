@@ -194,6 +194,7 @@ def resolve_checkpoint(path, subfolder=None):
     )
 
 
+@torch.no_grad()
 def load_weights(
     model: nn.Module,
     path: Path,
@@ -202,8 +203,9 @@ def load_weights(
     tp_size: int = 1,
     unused_checkpoint_keys: Collection[str] = (),
 ) -> None:
-    """Read shared tensors or this rank's leading-axis slice; never quantize or repack."""
-    expected = model.state_dict()
+    """Pass each validated, rank-local checkpoint tensor to its destination."""
+    expected = model.state_dict(keep_vars=True)
+    num_checkpoint_weights = len(expected)
     rank_keys = set()
     dense_slices = {}
     for prefix, module in model.named_modules():
@@ -235,7 +237,7 @@ def load_weights(
                     if name in unused_checkpoint_keys:
                         continue
                     raise ValueError(f"Unexpected weight: {name}")
-                target = expected[name]
+                target = expected.pop(name)
                 view = source.get_slice(name)
                 shape = tuple(view.get_shape())
                 stored_shape = (tp_size, *target.shape) if name in rank_keys else tuple(target.shape)
@@ -262,5 +264,13 @@ def load_weights(
                     value = source.get_tensor(name)
                 if value.dtype != target.dtype:
                     raise ValueError(f"{name}: expected {target.dtype}, got {value.dtype}")
-                state[name] = value
-    model.load_state_dict(state, strict=True, assign=True)
+                loader = getattr(target, "weight_loader", None)
+                if loader is None:
+                    state[name] = value
+                else:
+                    loader(target, value)
+    if expected:
+        raise ValueError(f"Missing checkpoint weights: {sorted(expected)}")
+    # Custom loaders already installed their final weights and derived scales.
+    # Every required input was checked against the original checkpoint schema.
+    model.load_state_dict(state, strict=len(state) == num_checkpoint_weights, assign=True)
