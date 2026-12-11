@@ -185,7 +185,7 @@ platforms:
           ref_setup_batch_size: 4
           token2wav_float16: true
           # In synchronous serving Code2Wav receives a complete utterance.
-          code2wav_full_payload_frames: 160
+          code2wav_full_payload_frames: 224
           token2wav_runtime_prompt_cache_size: 16
           # BatchedToken2Wav owns its caches; omit unused upstream chunk buffers
           # before device placement, saving about 1.04 GiB per FP16 replica.
