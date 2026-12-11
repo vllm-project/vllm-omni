@@ -49,7 +49,7 @@ resolution and the condition-image count.
 Edit manifests contain 3–5 prompts; `N` counts requests, so the client cycles
 the prompts when `N` is larger than the manifest size.
 
-The prompts and condition images are downloaded in Command step 3; the
+The prompts and condition images are under `examples/Qwen-Image-2.1/`; the
 automation harness is internal and is not synced to the repository.
 
 ## References
@@ -112,28 +112,7 @@ VLLM_OMNI_TARGET_DEVICE=npu pip install -v -e . --no-build-isolation
 pip install pandas pillow aiohttp tqdm requests
 ```
 
-### 3. Download the replay fixtures
-
-```bash
-curl -L -o /tmp/qwen21-evidence.tar.gz \
-  https://github.com/HowYoung0202/vllm-omni/releases/download/qwen21-a3-evidence-20261208-r4/qwen21_a3_evidence_20261208_r4.tar.gz
-
-mkdir -p /tmp/qwen21-evidence
-tar -xzf /tmp/qwen21-evidence.tar.gz -C /tmp/qwen21-evidence
-
-export REPO_ROOT="$(pwd)"
-export QWEN21_ROOT="$REPO_ROOT/examples/Qwen-Image-2.1"
-export ASSETS="$QWEN21_ROOT/assets"
-export PROMPTS="$QWEN21_ROOT/prompts"
-
-mkdir -p examples
-cp -r "/tmp/qwen21-evidence/replay/examples/Qwen-Image-2.1" examples/
-```
-
-Run every client command below from `/data/vllm-omni` (the repository root).
-The manifests are under `$PROMPTS`; edit `image_paths` are repo-root-relative.
-
-### 4. Start the server (TP1)
+### 3. Start the server (TP1)
 
 ```bash
 export VLLM_WORKER_MULTIPROC_METHOD=spawn
@@ -160,6 +139,15 @@ use `Qwen/Qwen-Image-2.1` and set 20 steps per request.
 The die ids above are examples. Use `npu-smi` to pick free dies, set
 `ASCEND_RT_VISIBLE_DEVICES` to those visible dies, and add the matching
 `--device /dev/davinciN` flags to `docker run`.
+
+Set the replay paths once, from the repository root:
+
+```bash
+export REPO_ROOT="$(pwd)"
+export QWEN21_ROOT="$REPO_ROOT/examples/Qwen-Image-2.1"
+export ASSETS="$QWEN21_ROOT/assets"
+export PROMPTS="$QWEN21_ROOT/prompts"
+```
 
 ### Benchmark client
 
@@ -212,7 +200,7 @@ curl -sS -X POST http://127.0.0.1:8091/v1/images/edits \
   | jq -r '.data[0].b64_json' | base64 -d > edit.png
 ```
 
-The edit images come from the replay fixtures downloaded in step 3. Run this from
+The edit images come from `$ASSETS`. Run this from the repository root.
 the repository root. Expected results: `out.png` and `edit.png` are non-empty
 PNG files, and the API returns `200` with `data[0].b64_json`. Representative
 outputs are in `evidence/sample_*.jpg` in the evidence bundle.
@@ -260,7 +248,7 @@ outputs are in `evidence/sample_*.jpg` in the evidence bundle.
   `result.latency_median`; for the probe, confirm each JSONL has five
   `status=200` rows (its median is a spot check, not the table N); confirm
   `delta_mb = peak_mb - baseline_mb`; check that sample dimensions match the
-  workload resolution; and copy `replay/examples/Qwen-Image-2.1/` into `<repo>/examples/`
+  workload resolution. The replay inputs are under `examples/Qwen-Image-2.1/`.
   to rerun any table cell with the exact prompts and condition images. The
   `replay/clean_checkout/` log records the public CLI edit replay from a
   detached worktree with no tracked changes.
