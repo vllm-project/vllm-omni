@@ -19,7 +19,6 @@ from __future__ import annotations
 from collections.abc import Hashable, Mapping
 from dataclasses import dataclass, field
 
-# Shared first-iteration cap from the RFC; a backend/model may qualify less.
 DEFAULT_QUALIFIED_STREAM_CAP = 4
 
 
@@ -82,7 +81,6 @@ class VaeTileCostProfile:
 
     shared_bytes: int
     signatures: Mapping[Hashable, SignatureCost]
-    # Largest stream count the backend qualified for this operation.
     max_streams: int = DEFAULT_QUALIFIED_STREAM_CAP
 
     def __post_init__(self) -> None:
@@ -117,9 +115,7 @@ class AdmissionReport:
     limit_bytes: int
     peak_headroom_bytes: int
     predicted_peak_bytes: int
-    # Predicted peak for every n that was evaluated, so a rejection is explainable.
     predicted_by_n: Mapping[int, int] = field(default_factory=dict)
-    # Admitted replicas per signature at selected_n.
     replicas: Mapping[Hashable, int] = field(default_factory=dict)
     limited_by: str = ""
     fallback_reason: str | None = None
@@ -201,8 +197,6 @@ def select_streams(
     limited_by = "qualified_cap" if cap <= local_cap else "local_work"
 
     if missing:
-        # Costs are unknown, so a replica budget cannot be evaluated. N=1 is
-        # the pre-existing sequential baseline; report why nothing more runs.
         predicted = profile.shared_bytes + budget.peak_headroom_bytes
         if predicted > budget.limit_bytes:
             raise VaeTileAdmissionError(

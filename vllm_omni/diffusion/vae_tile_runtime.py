@@ -5,7 +5,8 @@
 Owns three things the runner must not own itself:
 
 * a process-scope :class:`DeviceSubmissionGate` that every GPU submitter
-  (inference, async output copies, the runner) enters through a lease, so that
+  (inference and the runner) enters through a lease. Async output copies
+  drain through a process-owned hook, so that
   a preparation window or a weight mutation can *block new submissions first*
   and then drain in-flight ones. Draining without blocking is not enough.
 * :class:`CaptureAuthorization`, a revocable token only the gate can issue.
@@ -132,7 +133,7 @@ class DeviceSubmissionGate:
         reason: str,
         *,
         timeout: float | None = DEFAULT_DRAIN_TIMEOUT_S,
-        drain_hooks: Sequence[Callable[[], None]] = (),
+        drain_hooks: Sequence[Callable[[float | None], None]] = (),
     ) -> GateClosure:
         """Block new submissions, then drain in-flight leases and extra work.
 
@@ -157,7 +158,8 @@ class DeviceSubmissionGate:
                         )
                     self._cond.wait(remaining)
             for hook in drain_hooks:
-                hook()
+                remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+                hook(remaining)
         except BaseException:
             self.reopen(closure)
             raise
@@ -176,7 +178,7 @@ class DeviceSubmissionGate:
         reason: str,
         *,
         timeout: float | None = DEFAULT_DRAIN_TIMEOUT_S,
-        drain_hooks: Sequence[Callable[[], None]] = (),
+        drain_hooks: Sequence[Callable[[float | None], None]] = (),
     ) -> Iterator[GateClosure]:
         closure = self.close(reason, timeout=timeout, drain_hooks=drain_hooks)
         try:
@@ -190,7 +192,7 @@ class DeviceSubmissionGate:
         reason: str,
         *,
         timeout: float | None = DEFAULT_DRAIN_TIMEOUT_S,
-        drain_hooks: Sequence[Callable[[], None]] = (),
+        drain_hooks: Sequence[Callable[[float | None], None]] = (),
     ) -> Iterator[CaptureAuthorization]:
         """Close, drain, then issue authorization; revoke before reopening."""
         with self.closed(reason, timeout=timeout, drain_hooks=drain_hooks):
@@ -220,24 +222,20 @@ class VaeTileRuntime:
     ) -> None:
         self.gate = gate or DeviceSubmissionGate()
         self.generation = generation
-        # Per-replica conservative margin applied to measured costs. The defaults
-        # are experimental (RFC bounded-N probe) and need per-backend qualification.
         self.margin_ratio = margin_ratio
         self.margin_bytes = margin_bytes
         self.budget: VaeTileBudget | None = None
         self._entries: dict[str, _Entry] = {}
-        self._drain_hooks: list[Callable[[], None]] = []
+        self._drain_hooks: list[Callable[[float | None], None]] = []
         self._lock = threading.Lock()
         self._mutation: tuple[GateClosure, str] | None = None
         self.last_prepare: dict[str, Any] = {}
-
-    # ---- configuration -------------------------------------------------
 
     def set_budget(self, budget: VaeTileBudget) -> None:
         """Set the per-device runner budget (after other resident work is reserved)."""
         self.budget = budget
 
-    def add_drain_hook(self, hook: Callable[[], None]) -> None:
+    def add_drain_hook(self, hook: Callable[[float | None], None]) -> None:
         """Register work to complete after leases drain (e.g. async output copies)."""
         self._drain_hooks.append(hook)
 
@@ -259,13 +257,9 @@ class VaeTileRuntime:
         if entry is not None:
             entry.runner.close()
 
-    # ---- submission ----------------------------------------------------
-
     def submission(self):
         """Lease for any device submitter (inference, copies, tile runner)."""
         return self.gate.lease()
-
-    # ---- preparation ---------------------------------------------------
 
     def prepare(self, *, timeout: float | None = DEFAULT_DRAIN_TIMEOUT_S) -> dict[str, Any]:
         """Prepare every registered runner inside one authorized window.
@@ -298,8 +292,6 @@ class VaeTileRuntime:
                     prepared[name] = report.as_dict()
         self.last_prepare = {"generation": self.generation, "prepared": prepared, "failed": failed}
         return self.last_prepare
-
-    # ---- weight lifecycle ----------------------------------------------
 
     def begin_weight_mutation(self, reason: str, *, timeout: float | None = DEFAULT_DRAIN_TIMEOUT_S) -> GateClosure:
         """Block admission and drain active leases before weights change.

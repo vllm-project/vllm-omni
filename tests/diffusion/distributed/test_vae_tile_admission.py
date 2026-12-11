@@ -29,7 +29,6 @@ def _profile(costs, *, shared=100, max_streams=4) -> VaeTileCostProfile:
 def test_selects_largest_n_that_fits_budget():
     work = WorkShape({"A": 6})
     profile = _profile({"A": SignatureCost(50, 30)})
-    # M(n) = 100 + 50 + 30*(n-1) + headroom 10 -> 160, 190, 220, 250
     budget = VaeTileBudget(limit_bytes=225, peak_headroom_bytes=10)
     report = select_streams(work, profile, budget, concurrent_safe=True, **NO_MARGIN)
     assert report.selected_n == 3
@@ -90,7 +89,6 @@ def test_missing_signature_cost_never_enables_multi_stream():
 
 
 def test_full_batches_and_separate_tail_replica_counts():
-    # Three full batches plus one tail with its own packed shape.
     work = WorkShape({"full": 3, "tail": 1})
     assert replica_counts(work, 1) == {"full": 1, "tail": 1}
     assert replica_counts(work, 4) == {"full": 3, "tail": 1}
@@ -101,7 +99,6 @@ def test_different_shapes_are_not_averaged():
     costs = {"small": SignatureCost(10, 10), "large": SignatureCost(1000, 1000)}
     profile = _profile(costs, shared=0)
     budget = VaeTileBudget(limit_bytes=0)
-    # n=2 -> 2*10 + 2*1000, not 2 * average * 2.
     assert m_bound(2, work, profile, budget, **NO_MARGIN) == 2020
 
 
@@ -113,7 +110,6 @@ def test_margin_is_applied_per_replica():
 
 
 def test_inactive_signatures_still_count_against_the_budget():
-    # Every resident signature is counted, not only the one a request uses.
     work = WorkShape({"A": 1, "B": 1})
     profile = _profile({"A": SignatureCost(10, 0), "B": SignatureCost(90, 0)}, shared=0)
     assert m_bound(1, work, profile, VaeTileBudget(0), **NO_MARGIN) == 100

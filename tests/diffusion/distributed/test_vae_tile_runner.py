@@ -120,7 +120,6 @@ def test_duplicate_ids_reentry_invalidation_and_close():
         with pytest.raises(RuntimeError, match="already executing"):
             runner.run(tasks)
     assert len(runner.run(tasks)) == 2
-    # Weight-generation change: serve serially and unprepared until re-admitted.
     runner.invalidate("test")
     assert runner.generation == 1
     assert len(runner.run(tasks)) == 2

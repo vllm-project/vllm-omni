@@ -87,7 +87,7 @@ from vllm_omni.diffusion.sched.interface import (
     validate_new_request_data_identity,
 )
 from vllm_omni.diffusion.vae_tile_admission import VaeTileBudget
-from vllm_omni.diffusion.vae_tile_runtime import VaeTileRuntime
+from vllm_omni.diffusion.vae_tile_runtime import VaeTileDrainTimeoutError, VaeTileRuntime
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config, resolve_diffusion_moe_lora_token_capacity
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput
@@ -449,11 +449,19 @@ def _vae_tile_runtime_of(worker: Any) -> VaeTileRuntime:
     runtime = state.get("_vae_tile_runtime")
     if runtime is None:
         runtime = VaeTileRuntime()
-        # Asynchronous output / D2H copies hold no lease; drain them after the
-        # gate closes so a preparation window starts with an idle device.
-        runtime.add_drain_hook(lambda: worker.synchronize_device())
+        runtime.add_drain_hook(lambda timeout: worker._drain_vae_tile_outputs(timeout))
+        runtime.add_drain_hook(lambda timeout: worker.synchronize_device(timeout=timeout))
         state["_vae_tile_runtime"] = runtime
     return runtime
+
+
+def _leases_vae_tile_submission(fn: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(fn)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with _vae_tile_runtime_of(self).submission():
+            return fn(self, *args, **kwargs)
+
+    return wrapper
 
 
 def _guards_vae_tile_generation(reason: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -496,6 +504,8 @@ class DiffusionWorker:
     All model-related operations (loading, compilation, execution) are
     delegated to DiffusionModelRunner.
     """
+
+    _async_output_drain: Callable[[float | None], bool] | None = None
 
     def weight_sharing_control(self, operation: str, messages: tuple[bytes, ...] = ()) -> dict[str, object]:
         from vllm_omni.distributed.weight_sharing.worker_session import control_runner
@@ -1037,6 +1047,7 @@ class DiffusionWorker:
         assert self.model_runner is not None, "Model runner not initialized"
         return self.model_runner.remove_diffusion_kv_requests(request_ids)
 
+    @_leases_vae_tile_submission
     def prepare_kv_for_forward(self, scheduler_output: DiffusionSchedulerOutput):
         runner = self.model_runner
         assert runner is not None, "Model runner not initialized"
@@ -1190,7 +1201,9 @@ class DiffusionWorker:
         typed_init_info = engine.parse_init_info(init_info)
         engine.init_transfer_engine(typed_init_info)
 
-    # ---- VAE tile runner lifecycle (RFC #10537) ---------------------------
+    def _drain_vae_tile_outputs(self, timeout: float | None) -> None:
+        if self._async_output_drain is not None and not self._async_output_drain(timeout):
+            raise VaeTileDrainTimeoutError("Diffusion async outputs did not drain before the VAE tile window")
 
     def register_vae_tile_runner(self, runner: Any, examples: Callable[[], Any]) -> None:
         """Register a ``VaeTileRunner`` with the bounded examples used to prepare it."""
@@ -1231,7 +1244,6 @@ class DiffusionWorker:
             )
         if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
             raise ValueError("update_id must be a non-empty string")
-        # Block admission and drain active tile leases before any weight write.
         self._begin_vae_tile_weight_mutation("weight_update")
         try:
             if update_id is not None:
@@ -1359,6 +1371,7 @@ class DiffusionWorker:
             runner.set_warmup(active)
         return self.attention_strategy_status()
 
+    @_leases_vae_tile_submission
     def execute_model(
         self,
         req: OmniDiffusionRequest | list[NewRequestData],
@@ -1406,7 +1419,7 @@ class DiffusionWorker:
                 logger.warning("LoRA activation skipped: %s", exc)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward") if profiler else nullcontext()
-        with _vae_tile_runtime_of(self).submission(), ctx, self._flashinfer_autotune_context([request]):
+        with ctx, self._flashinfer_autotune_context([request]):
             kwargs: dict[str, Any] = {"kv_prefetch_job": kv_prefetch_job}
             if diffusion_kv_metadata is not None:
                 kwargs["diffusion_kv_metadata"] = diffusion_kv_metadata
@@ -1423,6 +1436,7 @@ class DiffusionWorker:
             return {"dp_rank": get_data_parallel_rank(), "output": output}
         return output
 
+    @_leases_vae_tile_submission
     def execute_model_batch(
         self, scheduler_output: DiffusionSchedulerOutput, od_config: OmniDiffusionConfig
     ) -> BatchRunnerOutput:
@@ -1440,12 +1454,13 @@ class DiffusionWorker:
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward_batch") if profiler else nullcontext()
         batch_requests = [new_req.req for new_req in scheduler_output.scheduled_new_reqs]
-        with _vae_tile_runtime_of(self).submission(), ctx, self._flashinfer_autotune_context(batch_requests):
+        with ctx, self._flashinfer_autotune_context(batch_requests):
             output = self.model_runner.execute_model_batch(scheduler_output, od_config)
         if profiler:
             profiler.step()
         return output
 
+    @_leases_vae_tile_submission
     def execute_stepwise(self, scheduler_output: DiffusionSchedulerOutput) -> BaseRunnerOutput:
         """Execute one diffusion step by delegating to the model runner."""
         assert self.model_runner is not None, "Model runner not initialized"
@@ -1459,7 +1474,7 @@ class DiffusionWorker:
                 request_ids=list(scheduler_output.scheduled_request_ids),
                 new_request_ids=[new_req.req.request_id for new_req in new_reqs],
             )
-            with _vae_tile_runtime_of(self).submission(), ctx, tune_ctx:
+            with ctx, tune_ctx:
                 output = self.model_runner.execute_stepwise(scheduler_output)
         except Exception:
             # The engine terminates every scheduled request when execution raises.
@@ -1981,6 +1996,7 @@ class WorkerProc:
         # unsynchronized writers can target the same block and drop a message.
         self._result_mq_lock = threading.Lock()
         if not self.od_config.step_execution:
+            self.worker.worker._async_output_drain = self.drain_async_outputs
             self._async_output_queue = queue.Queue()
             self._async_output_thread = threading.Thread(
                 target=self._async_output_loop,
