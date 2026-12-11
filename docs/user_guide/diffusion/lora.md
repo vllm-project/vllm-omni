@@ -21,6 +21,18 @@ MoE kernels for base-model serving. Expert LoRA is enabled when either:
 Use the flag when the server starts without an adapter but must accept
 request-time expert `LoRARequest`s later. Dense-only adapters do not need it.
 
+!!! note "Migration"
+    Before this change, a MoE stage on the PEFT backend installed `lora_config`
+    by default, so request-time expert adapters worked with no flag. That
+    default covered non-quantized MoE, including BF16, and quantized MoE other
+    than native online MXFP4 or native ModelOpt NVFP4. Those FP4 paths also
+    installed `lora_config` when `moe_backend` was `marlin` on non-XPU devices.
+    XPU already left expert LoRA off unless a startup adapter was set. After
+    this change, request-time expert adapters need `--enable-moe-lora` or a
+    startup `--lora-path` / `lora_path`. Sending one without either raises
+    `MOE_LORA_UNAVAILABLE_ERROR`. `moe_backend`, including `marlin`, does not
+    enable expert LoRA.
+
 ### Global merged policy
 
 `--lora-application merged` with `--lora-backend peft` merges a single startup
