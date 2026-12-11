@@ -243,6 +243,57 @@ def test_startup_merge_with_pinned_schedule(tmp_path, mocker, adapter, pinned_pa
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("filename", "parse_spec"),
+    [
+        ("minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors", lora_module.parse_turbo_filename),
+        ("pika_h3_flex_turbo_8step_fl2va.safetensors", lora_module.parse_pika_turbo_filename),
+    ],
+    ids=["lightx2v", "pika"],
+)
+@pytest.mark.parametrize(
+    ("pinned_partition", "pinned_steps", "scale", "reject"),
+    [
+        ("fl2va", 4, 1.0, True),
+        ("fl2va", 8, 1.0, False),
+        ("ref2va", 4, 1.0, False),
+        ("fl2va", 4, 0.0, False),
+    ],
+    ids=["conflict", "matching", "other-partition", "zero-scale"],
+)
+def test_startup_merge_turbo_with_pinned_schedule(
+    tmp_path, mocker, filename, parse_spec, pinned_partition, pinned_steps, scale, reject
+):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+
+    path = tmp_path / filename
+    path.touch()
+    pipeline = _native_pipeline(application="startup-merge", lora_path=str(path), lora_scale=scale)
+    checkpoint = DMD2SigmaSchedule.from_positions([1.0 - step / pinned_steps for step in range(pinned_steps + 1)])
+    pipeline._base_schedule_by_partition = {pinned_partition: checkpoint}
+    adapter = object()
+    spec = parse_spec(filename)
+    assert spec is not None
+
+    def load_adapter(*, lora_request, lora_path, dtype):
+        pipeline._turbo_lora_specs[lora_request.lora_int_id] = spec
+        return adapter, None
+
+    mocker.patch.object(pipeline, "_load_diffusion_lora_adapter", side_effect=load_adapter)
+    fusion = mocker.patch.object(pipeline_module, "MiniMaxH3StartupLoRA")
+    if reject:
+        with pytest.raises(ValueError, match="adapter requires 8 steps.*pins a 4-step base_schedule"):
+            pipeline.prepare_startup_lora()
+        fusion.assert_not_called()
+        assert pipeline._fixed_startup_lora is None
+        return
+
+    pipeline.prepare_startup_lora()
+    fusion.assert_called_once_with(adapter, scale)
+    assert pipeline._startup_lora_fusion is fusion.return_value
+
+
+@pytest.mark.cpu
 def test_native_v2_fl2va_loads_on_combined_partition(tmp_path):
     pipeline = _native_pipeline(partition="combined")
     metadata = _v2_metadata("fl2va")

@@ -2340,6 +2340,44 @@ stages:
             assert decoder.lora_path == "/global/adapter"
             assert decoder.lora_scale == 0.75
 
+    def test_minimax_h3_decode_serve_scopes_startup_lora_and_quantization(self, monkeypatch):
+        pipeline = OMNI_PIPELINES["minimax_h3_disaggregated_decode"]
+        monkeypatch.setattr(StageConfigFactory, "get_pipeline_config", lambda **kwargs: pipeline)
+        quantization = {"transformer": {"method": "mxfp8"}}
+        config = resolve_omni_config(
+            "MiniMaxAI/MiniMax-H3",
+            trust_remote_code=False,
+            deploy_config_path=get_deploy_config_path("minimax_h3_disaggregated_decode.yaml"),
+            cli_overrides={
+                SERVE_CLI_SCOPE_KEY: True,
+                "lora_application": "startup-merge",
+                "lora_backend": "peft",
+                "lora_path": "/adapter",
+                "lora_scale": 1.0,
+            },
+            stage_overrides=parse_stage_overrides(
+                {
+                    "0": {"task_type": "fl2va"},
+                    "1": {"task_type": "fl2va", "quantization_config": quantization},
+                    "2": {"task_type": "fl2va"},
+                }
+            ),
+            strategy_config_path=None,
+        )
+        encoder, dit, decoder = config.stage_configs
+        assert (
+            encoder.model_config.task_type
+            == dit.diffusion_config.task_type
+            == decoder.diffusion_config.task_type
+            == "fl2va"
+        )
+        assert dit.diffusion_config.lora_application == "startup-merge"
+        assert dit.diffusion_config.lora_path == "/adapter"
+        assert dit.diffusion_config.quantization_config == quantization
+        assert decoder.diffusion_config.lora_application == "runtime"
+        assert decoder.diffusion_config.lora_path is None
+        assert decoder.diffusion_config.quantization_config is None
+
     @pytest.mark.parametrize(
         "deploy_name",
         [

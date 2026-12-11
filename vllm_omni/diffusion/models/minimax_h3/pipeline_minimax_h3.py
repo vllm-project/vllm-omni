@@ -912,6 +912,15 @@ class MiniMaxH3Pipeline(
                 )
             if native_spec.video_shift is not None and scale != 1.0:
                 raise ValueError("MiniMax-H3 native LoRA v2 requires lora_scale=1.0")
+        turbo_spec = self._turbo_lora_specs.get(request.lora_int_id)
+        if turbo_spec is not None and scale != 0.0:
+            checkpoint_schedule = self._base_schedule_for_task(self.partition)
+            if checkpoint_schedule is not None and checkpoint_schedule.num_inference_steps != turbo_spec.denoise_steps:
+                raise ValueError(
+                    f"startup-merge cannot activate {turbo_spec.filename}: the adapter requires "
+                    f"{turbo_spec.denoise_steps} steps, but the {self.partition} checkpoint pins "
+                    f"a {checkpoint_schedule.num_inference_steps}-step base_schedule"
+                )
         self._startup_lora_fusion = MiniMaxH3StartupLoRA(model, scale)
         self._fixed_startup_lora = request, scale
         logger.info("MiniMax-H3 startup LoRA will be fused into floating checkpoint weights before TP/quantization")

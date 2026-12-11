@@ -36,16 +36,41 @@ adapter, including `alpha/r` and rsLoRA's `alpha/sqrt(r)`. Ascend performs the
 FP32 update in 4,096-row tiles on the layer's load device and then calls the
 existing loader on that device. Other backends perform CPU fusion.
 
+For a single-stage FL2VA deployment with online DiT MXFP8, set `MODEL` to the
+original H3 checkpoint and `LORA` to the FlashGen adapter file:
+
 ```bash
---lora-backend peft \
---lora-application startup-merge \
---lora-path /path/to/minimax_h3_flashgen.safetensors \
---lora-scale 1.0 \
---diffusion-quantization-config '{"transformer":{"method":"mxfp8"}}'
+vllm-omni serve "$MODEL" --omni --task-type fl2va \
+  --lora-backend peft \
+  --lora-application startup-merge \
+  --lora-path "$LORA" \
+  --lora-scale 1.0 \
+  --diffusion-quantization-config '{"transformer":{"method":"mxfp8"}}'
+```
+
+To launch the encoder, DiT, and VAE decoder together from a checkout, use
+`minimax_h3_disaggregated_decode.yaml`. Set the partition on each stage and
+scope MXFP8 to the DiT on stage 1. The topology routes the fixed LoRA flags
+to stage 1.
+
+```bash
+vllm-omni serve "$MODEL" --omni \
+  --deploy-config vllm_omni/deploy/minimax_h3_disaggregated_decode.yaml \
+  --lora-backend peft \
+  --lora-application startup-merge \
+  --lora-path "$LORA" \
+  --lora-scale 1.0 \
+  --stage-overrides '{
+    "0":{"task_type":"fl2va"},
+    "1":{"task_type":"fl2va","quantization_config":{"transformer":{"method":"mxfp8"}}},
+    "2":{"task_type":"fl2va"}
+  }'
 ```
 
 Requests omit `lora`. Change the fixed adapter or scale by restarting. Native
-FlashGen, LightX2V Turbo, and Pika Flex Turbo keep their task, schedule and sampling constraints. Standard
+FlashGen, LightX2V Turbo, and Pika Flex Turbo keep their task, schedule and
+sampling constraints. Startup rejects a nonzero Turbo adapter whose required
+step count conflicts with the checkpoint's pinned `base_schedule`. Standard
 split deployments leave the request-mode step count unset for native schedules.
 Step execution, including H3 streaming output, uses a 50-step admission default
 unless a step count is configured. Set the adapter's required count when it differs.
