@@ -12,6 +12,9 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.platforms import current_omni_platform
+
 from .kernels.rope import (
     RotaryPhases,
     apply_rotary,
@@ -279,6 +282,21 @@ class RefinerAttention(nn.Module):
         super().__init__()
         self.cp_group = cp_group
         self.heads, self.head_dim = heads, hidden // heads
+        cp_size = dist.get_world_size(cp_group) if cp_group is not None else 1
+        self.local_heads = heads // cp_size
+        self._attention = (
+            None
+            if current_omni_platform.is_npu()
+            else Attention(
+                self.local_heads,
+                self.head_dim,
+                causal=False,
+                softmax_scale=self.head_dim**-0.5,
+                role="vidu_s3.refiner",
+                role_category="self",
+                skip_sequence_parallel=True,
+            )
+        )
         linear = Int8Linear if quantized else nn.Linear
         self.x_qkv = linear(hidden, 3 * hidden, bias=False, dtype=torch.bfloat16)
         self.x_proj = linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
@@ -302,6 +320,12 @@ class RefinerAttention(nn.Module):
         local = heads_to_sequence(value, counts, self.cp_group)
         return projection(local.permute(2, 0, 1, 3).flatten(2))
 
+    def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+        """Attention over ``[batch, heads, tokens, head_dim]``, returning ``[tokens, heads, batch, head_dim]``."""
+        if q.device.type == "npu" or self._attention is None:
+            return vidu_attention(q, k, v).permute(2, 1, 0, 3)
+        return self._attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).permute(1, 2, 0, 3)
+
     def forward(self, video: Tensor, audio: Tensor | None, video_rope, audio_rope):
         video_counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.project_qkv(video, self.x_qkv, video_counts)
@@ -320,10 +344,7 @@ class RefinerAttention(nn.Module):
                 torch.cat((k, ak), dim=2),
                 torch.cat((v, av), dim=2),
             )
-        # q, k and v are [batch, heads, tokens, head_dim], the layout SDPA
-        # attends over; the backbones transpose because they hold [batch,
-        # tokens, heads, head_dim]. The result returns as [tokens, heads, batch, head_dim].
-        out = vidu_attention(q, k, v).permute(2, 1, 0, 3)
+        out = self.attend(q, k, v)
         if audio is None:
             return self.project_output(out, self.x_proj, video_counts), None
         x_out, a_out = out.split((sum(video_counts), sum(audio_counts)))
