@@ -1627,6 +1627,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         stopped_preempted_reqs: set[Request] = set()
         # The per-request emit policy only varies with stop/control state: look the config up once.
         emit_every_step: bool | None = None
+        if getattr(self.vllm_config, "additional_config", {}).get("emit_every_step") is True:
+            emit_every_step = True
         spec_decode_tokens = getattr(scheduler_output, "scheduled_spec_decode_tokens", None)
         # Plain decode rows (one sampled token, nothing but the token and the
         # step's audio to publish) take a short path below when this step

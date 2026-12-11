@@ -24,7 +24,9 @@ EOS = 99
 AUDIO = torch.arange(6, dtype=torch.float32)
 
 
-def _run(spec_decode_tokens: dict) -> tuple[list, dict[str, _Request], SimpleNamespace]:
+def _run(
+    spec_decode_tokens: dict, sender_config: dict | None = None
+) -> tuple[list, dict[str, _Request], SimpleNamespace]:
     requests = [_Request(f"r{i}") for i in range(4)]
     for request in requests:
         request.sampling_params = SimpleNamespace(num_logprobs=None)
@@ -34,6 +36,12 @@ def _run(spec_decode_tokens: dict) -> tuple[list, dict[str, _Request], SimpleNam
     requests[3].num_stale_output_tokens = 1
     requests[3].drop_stale_output = True
     scheduler = _make_scheduler_stub(requests)
+    if sender_config is not None:
+        scheduler.vllm_config.additional_config = sender_config
+        model_config = scheduler.vllm_config.model_config
+        model_config.async_chunk = True
+        model_config.final_output = False
+        model_config.stage_connector_config = {"extra": {"role": "sender"}}
     calls: list[str] = []
 
     def update_request(request, token_ids):
@@ -87,6 +95,20 @@ def _fields(output) -> tuple:
         output.pooling_output_payload,
         None if output.multimodal_output is None else {k: id(v) for k, v in output.multimodal_output.items()},
     )
+
+
+@pytest.mark.parametrize("spec_tokens", [{}, {"elsewhere": [1]}])
+def test_intermediate_sender_can_emit_each_decode_step(spec_tokens):
+    default, _, _ = _run(spec_tokens, sender_config={})
+    enabled, _, _ = _run(spec_tokens, sender_config={"emit_every_step": True})
+
+    assert [output.request_id for output in default] == ["r1"]
+    assert [(output.request_id, list(output.new_token_ids)) for output in enabled] == [
+        ("r0", [5]),
+        ("r1", [EOS]),
+        ("r2", [6]),
+    ]
+    assert enabled[1].finish_reason is FinishReason.STOP
 
 
 def test_fast_decode_matches_the_general_path():
