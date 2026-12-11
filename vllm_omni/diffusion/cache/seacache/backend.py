@@ -57,6 +57,7 @@ def enable_cosmos3_seacache(
 CUSTOM_SEACACHE_ENABLERS = {
     "Cosmos3OmniDiffusersPipeline": enable_cosmos3_seacache,
     "Cosmos3OmniPipeline": enable_cosmos3_seacache,
+    "Cosmos3MultiviewPipeline": enable_cosmos3_seacache,
 }
 
 

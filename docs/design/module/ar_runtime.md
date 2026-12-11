@@ -36,6 +36,12 @@ implementations and their exclusive helpers are removed. Shared utilities under
 `worker/` remain in use by `worker_v2/`. The upstream `vllm.v1` package name
 does not select Model Runner V1.
 
+Cross-stage KV export consumes one bound cache per logical attention layer.
+Ascend MRv2's flat page-copy buffer list contains K and V as separate entries;
+the NPU runner retains the attention bindings for export instead, including
+the logical positions of layers that share KV. Reinitializing KV allocation
+refreshes this view before it is used by the transfer manager.
+
 The experimental Mooncake KV/HS backend uses the existing MRv2 external-load
 state transitions for Qwen3-Omni turn requests and duplex utterances, which
 are also ordinary requests. Its connector must withhold

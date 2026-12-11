@@ -24,17 +24,13 @@ logger = init_logger(__name__)
 
 def uses_native_mrv2_data_plane(
     model_config: Any,
-    *,
-    use_v2_model_runner: bool,
 ) -> bool:
-    return bool(use_v2_model_runner and getattr(model_config, "supports_native_mrv2_data_plane", False))
+    return bool(getattr(model_config, "supports_native_mrv2_data_plane", False))
 
 
 def uses_native_qwen3_omni_resumable(model_config: Any) -> bool:
     return (
-        uses_native_mrv2_data_plane(
-            model_config, use_v2_model_runner=getattr(model_config, "use_v2_model_runner", False)
-        )
+        uses_native_mrv2_data_plane(model_config)
         and getattr(model_config, "async_chunk", False)
         and getattr(model_config, "session_mode", "turn") == "turn"
         and getattr(getattr(model_config, "hf_config", None), "model_type", None) == "qwen3_omni_moe"

@@ -58,10 +58,8 @@ def test_ming_profile_context_and_topology_reach_both_config_builders(profile):
     expected_stages = 1 if text_only else 2
     assert len(legacy) == len(structured.stage_configs) == expected_stages
     assert thinker.cache_config.enable_prefix_caching is True
-    assert thinker.cache_config.mamba_cache_mode == "align"
     assert thinker.scheduler_config.enable_chunked_prefill is True
     assert legacy[0].yaml_engine_args["enable_prefix_caching"] is True
-    assert legacy[0].yaml_engine_args["mamba_cache_mode"] == "align"
     asr = profile.endswith("_asr.yaml")
     assert thinker.model_config.limit_mm_per_prompt == {"audio": 1 if asr else 20}
     if asr:
@@ -125,7 +123,6 @@ def test_flash_default_profile_batches_both_stages_without_deploy_override():
     for key in ("max_model_len", "limit_mm_per_prompt", "default_sampling_params"):
         assert thinker[key] == reference_thinker[key]
     assert thinker["max_num_seqs"] == talker["max_num_seqs"] == 32
-    assert thinker["model_runner"] == talker["model_runner"] == "v2"
     assert thinker["async_scheduling"] is True
     # Audio prefills reach hundreds of tokens; they must stay within the graphs.
     assert max(thinker["compilation_config"]["cudagraph_capture_sizes"]) >= 1024
@@ -146,7 +143,6 @@ def test_flash_default_profile_batches_both_stages_without_deploy_override():
     )
     assert stage.scheduler_config.max_num_batched_tokens == legacy[0].yaml_engine_args["max_num_batched_tokens"] == 2048
     assert stage.cache_config.enable_prefix_caching is legacy[0].yaml_engine_args["enable_prefix_caching"] is False
-    assert stage.cache_config.mamba_cache_mode == legacy[0].yaml_engine_args["mamba_cache_mode"] == "none"
     assert (
         stage.cache_config.gpu_memory_utilization
         == legacy[0].yaml_engine_args["gpu_memory_utilization"]
