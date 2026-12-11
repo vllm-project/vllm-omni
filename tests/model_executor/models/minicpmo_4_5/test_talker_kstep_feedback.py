@@ -1403,6 +1403,55 @@ def test_cuda_kstep_feedback_updates_the_latest_committed_code():
     assert state == {"step": 3, "last_code": 22, "finished": True}
 
 
+def test_kstep_streaming_recompute_reads_a_whole_turn_end_of_confirmed_frames():
+    """#12045: the confirmed-codec ledger must outlive the 16-frame penalty window.
+
+    Under K-step the scheduler replays 0/1 control rows, so a native-duplex
+    streaming prompt recompute rebuilds its window from the tail of
+    ``_request_codec_history``. The CUDA host replay used to trim that list to
+    ``HISTORY_WINDOW``, which left a 25-frame slice with 16 frames and raised
+    "missing confirmed codec frames: history=16, confirmed=25", killing the
+    Stage-1 engine.
+    """
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import (
+        _apply_cuda_kstep_host_frames,
+    )
+
+    confirm_frames = 25
+    model = _make_talker(k_step_frames=8, scripted_samples=[])
+    model.emb_code = nn.ModuleList([nn.Embedding(_NUM_AUDIO_TOKENS, 4)])
+    with torch.no_grad():
+        model.emb_code[0].weight.copy_(
+            torch.arange(_NUM_AUDIO_TOKENS * 4, dtype=torch.float32).reshape(_NUM_AUDIO_TOKENS, 4)
+        )
+    previous_condition = torch.ones(2, 4)
+    current_condition = torch.full((2, 4), 2.0)
+    model._request_condition_states = {
+        "r1": {"condition_seq": 0, "condition": previous_condition, "base_recent_codes": ()}
+    }
+    state = {"step": 0, "codes": torch.empty(0, dtype=torch.long)}
+    model._request_audio_states["r1"] = state
+    confirmed = [500 + frame for frame in range(confirm_frames)]
+    _apply_cuda_kstep_host_frames(
+        model, [[[code, 1, 0]] for code in confirmed], confirm_frames, [state], ["r1"], [None], [None], [None]
+    )
+    # The ledger keeps every confirmed frame, not just the penalty window.
+    assert model._request_codec_history["r1"] == confirmed
+
+    # The replayed slice only carries control-row placeholders; the rebuilt
+    # window must embed the real codec ids it now has.
+    full_embeds = model._build_streaming_recompute_embeddings(
+        current_condition,
+        request_id="r1",
+        info_dict={"ids": {"streaming_prompt_previous_codes": [0] * confirm_frames}},
+        meta={"streaming_condition_seq": 1, "streaming_prompt_recompute": True},
+    )
+    assert torch.equal(
+        full_embeds,
+        torch.cat([previous_condition, model.emb_code[0](torch.tensor(confirmed)), current_condition], dim=0),
+    )
+
+
 @pytest.mark.parametrize("boundary", [None, "floor", "no_audio", "turn_end", "finished", "disabled"])
 def test_native_kstep_requires_guaranteed_frames_and_preserves_condition(boundary):
     model, states, _ = _cuda_prepare_stub()
