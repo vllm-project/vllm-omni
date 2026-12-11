@@ -808,6 +808,7 @@ def test_haru_runtime_gpu_fast_path_ring_wraparound_and_slot_reuse(monkeypatch) 
     assert rt._last_latents is not None and float(rt._last_latents[slot_id].abs().max().item()) == 0.0
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_gdn_pdl_chain_matches_reference() -> None:

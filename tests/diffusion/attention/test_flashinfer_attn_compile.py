@@ -118,6 +118,7 @@ def test_active_parallel_context_keeps_stateful_wrapper(
     assert wrapper.run_calls == 1
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_impl_token_stays_cpu_when_initialized_in_device_context():
     # The diffusers loader initializes models inside a target-device context,
@@ -382,6 +383,7 @@ def test_equivalent_instances_share_one_compiled_graph(monkeypatch):
         assert block.impl._wrapper.run_calls == 2  # eager + compiled calls
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize(
     ("causal", "dtype", "head_dim", "query_gt_kv", "masked"),
