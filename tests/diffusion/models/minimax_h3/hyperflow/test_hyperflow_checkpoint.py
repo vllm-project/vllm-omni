@@ -70,7 +70,7 @@ def test_prepare_reuses_staged_layout(tmp_path, monkeypatch, partition, native):
     )
 
     first = prepare_hyperflow_on_od_config(od_config)
-    od_config.tf_model_config = None
+    del od_config.tf_model_config
     retry = prepare_hyperflow_on_od_config(od_config)
 
     assert first is not None and retry is not None

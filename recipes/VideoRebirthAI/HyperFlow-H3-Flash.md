@@ -130,6 +130,6 @@ the main cause of earlier large visual drift.
 
 ## Upstream
 
-- Weights: https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash
-- Code: https://github.com/Video-Rebirth/hyperflow-h3-flash
+- Weights: <https://huggingface.co/VideoRebirthAI/hyperflow-h3-flash>
+- Code: <https://github.com/Video-Rebirth/hyperflow-h3-flash>
 - Omni H3 recipe: [MiniMax-H3.md](../MiniMaxAI/MiniMax-H3.md)

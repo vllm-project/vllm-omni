@@ -20,6 +20,7 @@ import torch.nn as nn
 from vllm.logger import init_logger
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 
+from vllm_omni.diffusion.layers.indexed_modulation import indexed_gate
 from vllm_omni.diffusion.models.minimax_h3.hyperflow.checkpoint import DEFAULT_DROPPED_BLOCKS
 from vllm_omni.diffusion.models.minimax_h3.hyperflow.int8_convrot import regular_hadamard
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3Attention
@@ -34,7 +35,19 @@ logger = init_logger(__name__)
 class DroppedBlock(nn.Module):
     """Removed DiT block: hidden states pass through unchanged."""
 
-    def forward(self, x: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        *,
+        combined_indices: torch.Tensor,
+        pending_gate: tuple[torch.Tensor, torch.Tensor] | None = None,
+        defer_gate: bool = False,
+        **kwargs: Any,
+    ):
+        if defer_gate:
+            return x, pending_gate
+        if pending_gate is not None:
+            return indexed_gate(x, *pending_gate, combined_indices)
         return x
 
 

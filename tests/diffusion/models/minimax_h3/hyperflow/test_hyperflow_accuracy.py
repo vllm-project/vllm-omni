@@ -28,6 +28,7 @@ from vllm_omni.diffusion.models.minimax_h3.hyperflow.schedule import (
     sigma_grid,
 )
 from vllm_omni.diffusion.models.minimax_h3.hyperflow.transformer import (
+    DroppedBlock,
     HyperFlowH3FlashDiTModel,
     densify_int8,
     densify_lowrank,
@@ -37,6 +38,21 @@ from vllm_omni.errors import OmniClientError
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
+
+def test_consecutive_dropped_blocks_preserve_the_previous_gate():
+    block = DroppedBlock()
+    x = torch.arange(6, dtype=torch.float32).reshape(3, 2)
+    indices = torch.tensor([1, 0, 1])
+    gates = torch.tensor([[1.0, 0.5], [0.25, 0.0]])
+    update = torch.full_like(x, 2.0)
+    args = {"combined_indices": indices}
+
+    assert block(x, **args) is x
+    hidden, pending = block(x, defer_gate=True, **args)
+    assert hidden is x and pending is None
+    hidden, pending = block(x, pending_gate=(gates, update), defer_gate=True, **args)
+    hidden, pending = block(hidden, pending_gate=pending, defer_gate=True, **args)
+    torch.testing.assert_close(block(hidden, pending_gate=pending, **args), x + gates[indices] * update)
 
 
 def test_hsdp_excludes_both_fp32_time_embedders():
