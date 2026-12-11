@@ -224,6 +224,7 @@ class VaeTileRunner:
 
         self._lock = Lock()
         self._closed = False
+        self._cleanup_failed = False
         self._gate: DeviceSubmissionGate | None = None
         self._prepared: _Prepared | None = None
         self.last_run: dict[str, Any] = {}
@@ -254,6 +255,17 @@ class VaeTileRunner:
     def _check_live(self) -> None:
         if self._closed:
             raise RuntimeError("Runner is closed")
+        if self._cleanup_failed:
+            raise RuntimeError("Runner is unavailable after failed backend cleanup")
+
+    def _release(self, reason: str) -> None:
+        self._prepared = None
+        try:
+            self.backend.synchronize()
+            self.backend.release(reason)
+        except BaseException:
+            self._cleanup_failed = True
+            raise
 
     @property
     def prepared_report(self) -> AdmissionReport | None:
@@ -362,9 +374,8 @@ class VaeTileRunner:
             if not examples:
                 raise ValueError("prepare() needs at least one bounded example")
             work, representatives = self._derive_work(examples)
-            self._prepared = None
             self.last_prepare_capture = {}
-            self.backend.release("prepare")
+            self._release("prepare")
             try:
                 profile = self.backend.measure_costs(
                     representatives,
@@ -401,7 +412,7 @@ class VaeTileRunner:
                         )
                     self.last_prepare_capture = capture_report
             except BaseException:
-                self.backend.release("prepare_failed")
+                self._release("prepare_failed")
                 raise
             self._prepared = _Prepared(
                 generation=self.generation,
@@ -524,10 +535,8 @@ class VaeTileRunner:
             new_generation = self.generation + 1 if generation is None else generation
             if new_generation <= self.generation:
                 raise ValueError(f"generation must advance: {new_generation} <= {self.generation}")
-            self.backend.synchronize()
-            self.backend.release(reason)
-            self._prepared = None
             self.generation = new_generation
+            self._release(reason)
             self.last_run = {"invalidated": True, "reason": reason, "generation": new_generation}
 
     def close(self) -> None:
@@ -535,7 +544,5 @@ class VaeTileRunner:
         with self._exclusive():
             if self._closed:
                 return
-            self.backend.synchronize()
-            self.backend.release("close")
-            self._prepared = None
+            self._release("close")
             self._closed = True
