@@ -93,8 +93,11 @@ class SophonFlashTalker(Qwen3TTSTalkerForConditionalGeneration):
         self._reported_missing: set[str] = set()
         self._force_eos: set[str] = set()
         self._text_open: set[str] = set()  # tts_eos not fed yet: codec EOS would cut the reply
-        # Model Runner V2 names the batch's requests (mrv2_sampling_context) only for models asking for output ids.
-        self.logitsprocs_need_output_token_ids = True
+
+    @property
+    def logitsprocs_need_output_token_ids(self) -> bool:
+        """Always: MRV2 opens mrv2_sampling_context, which names the batch's requests, only when this holds."""
+        return True
 
     # ------------------------------------------------------------------ embeddings
     def _text_embed(self, ids, device) -> torch.Tensor:
@@ -318,7 +321,6 @@ class SophonFlashTalker(Qwen3TTSTalkerForConditionalGeneration):
     # ------------------------------------------------------------------ codec EOS control
     def set_batch_req_ids(self, req_ids) -> None:
         super().set_batch_req_ids(req_ids)
-        self.logitsprocs_need_output_token_ids = True  # the parent recomputes it from its own needs
         if self._force_eos:
             self._force_eos &= set(self._batch_req_ids)
 
