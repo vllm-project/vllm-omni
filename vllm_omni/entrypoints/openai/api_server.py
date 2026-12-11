@@ -3016,7 +3016,7 @@ async def segment_image(
 ) -> ImageSegmentationResponse:
     """Segment every instance of a text and/or exemplar-box concept in one image."""
     engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
-    if model not in (None, "auto", model_name):
+    if model is not None and model != "auto" and not _is_served_model(raw_request, model, model_name):
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail=f"Model mismatch: request specifies '{model}' but server is running '{model_name}'.",
@@ -3100,7 +3100,7 @@ async def segment_video(
 ) -> Response:
     """Track every instance of one or more text concepts through a video."""
     engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
-    if model not in (None, "auto", model_name):
+    if model is not None and model != "auto" and not _is_served_model(raw_request, model, model_name):
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail=f"Model mismatch: request specifies '{model}' but server is running '{model_name}'.",
@@ -3176,7 +3176,7 @@ async def estimate_video_depth(
 ) -> Response:
     """Estimate temporally consistent depth for every frame of a video."""
     engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
-    if model not in (None, "auto", model_name):
+    if model is not None and model != "auto" and not _is_served_model(raw_request, model, model_name):
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail=f"Model mismatch: request specifies '{model}' but server is running '{model_name}'.",

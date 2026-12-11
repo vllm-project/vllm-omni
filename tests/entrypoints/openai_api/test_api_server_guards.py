@@ -60,6 +60,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.websockets import WebSocketDisconnect
 from vllm.entrypoints.anthropic import api_router as anthropic_api_router
+from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.entrypoints.serve.tokenize import api_router as tokenization_api_router
 from vllm.entrypoints.serve.tokenize.protocol import DetokenizeResponse, TokenizeResponse, TokenizerInfoResponse
 from vllm.exceptions import RetryableRequestError
@@ -68,6 +69,7 @@ from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.engine.omni_engine_base import OmniEngineBase, _derive_supported_tasks
 from vllm_omni.entrypoints.openai import api_server
+from vllm_omni.entrypoints.openai.models.serving import SessionServingModels, _DiffusionServingModels
 from vllm_omni.entrypoints.serve.utils import errors as serve_errors
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -83,12 +85,34 @@ class _FakeVllmConfig:
     parallel_config: _FakeParallelConfig
 
 
-class _FakeModels:
+class _FakeModels(SessionServingModels):
     def __init__(self, *args, **kwargs):
-        self.base_model_paths = kwargs.get("base_model_paths") or []
+        super().__init__(kwargs.get("base_model_paths") or [])
 
     async def init_static_loras(self):
         return None
+
+
+@pytest.mark.parametrize("registry_type", [_DiffusionServingModels, SessionServingModels])
+def test_served_model_guard_uses_registry_membership(registry_type, mocker):
+    registry = registry_type([BaseModelPath(name=name, model_path="model") for name in ("primary", "alias")])
+    app = FastAPI()
+    app.state.openai_serving_models = registry
+    request = Request({"type": "http", "app": app})
+    membership = mocker.spy(registry, "is_base_model")
+    for name, expected in (("primary", True), ("alias", True), ("missing", False)):
+        assert api_server._is_served_model(request, name, "primary") is expected
+    assert membership.call_args_list == [mocker.call(name) for name in ("primary", "alias", "missing")]
+
+
+@pytest.mark.parametrize("registry", [None, SimpleNamespace(), _DiffusionServingModels([]), SessionServingModels([])])
+def test_served_model_guard_retains_default_without_registered_names(registry):
+    app = FastAPI()
+    if registry is not None:
+        app.state.openai_serving_models = registry
+    request = Request({"type": "http", "app": app})
+    assert api_server._is_served_model(request, "primary", "primary")
+    assert not api_server._is_served_model(request, "missing", "primary")
 
 
 @pytest.fixture
@@ -1509,7 +1533,7 @@ def test_images_generation_without_multistage_chat_handler_preserves_unavailable
     # ``_get_engine_and_model`` lives in ``app_state`` and binds utils directly.
     app.state.engine_client = SimpleNamespace(stage_configs=[{"stage_type": "llm"}, {"stage_type": "diffusion"}])
     app.state.stage_configs = app.state.engine_client.stage_configs
-    app.state.openai_serving_models = SimpleNamespace(base_model_paths=[SimpleNamespace(name="demo-model")])
+    app.state.openai_serving_models = SessionServingModels([BaseModelPath(name="demo-model", model_path="demo-model")])
     app.state.openai_serving_chat = None
     app.state.args = SimpleNamespace(max_generated_image_size=None)
     app.state.supported_tasks = ("x2i",)

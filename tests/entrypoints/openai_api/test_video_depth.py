@@ -75,13 +75,26 @@ def _decode(video: str, format: str) -> list[np.ndarray]:
         return [frame.to_ndarray(format=format) for frame in container.decode(video=0)]
 
 
-def test_video_depth_returns_a_normalized_depth_video_and_cleans_up_the_upload():
+@pytest.mark.parametrize(
+    "model", [None, "auto", "depth-anything/Video-Depth-Anything-Small", "depth-alias", "missing-model"]
+)
+def test_video_depth_returns_a_normalized_depth_video_and_cleans_up_the_upload(model):
     engine = FakeVideoDepthEngine()
-    response = _client(engine).post(
+    client = _client(engine)
+    client.app.state.openai_serving_models.base_model_paths.append(BaseModelPath(name="depth-alias", model_path="vda"))
+    data = {"input_size": "392", "max_res": "960"}
+    if model is not None:
+        data["model"] = model
+    response = client.post(
         "/v1/videos/depth",
         files={"video": ("clip.mp4", b"fake video bytes", "video/mp4")},
-        data={"input_size": "392", "max_res": "960"},
+        data=data,
     )
+    if model == "missing-model":
+        assert response.status_code == HTTPStatus.BAD_REQUEST
+        assert "Model mismatch" in response.text
+        assert engine.captured_prompt is None
+        return
     assert response.status_code == HTTPStatus.OK, response.text
     body = response.json()
     assert (body["width"], body["height"], body["num_frames"], body["fps"]) == (WIDTH, HEIGHT, FRAMES, 24.0)

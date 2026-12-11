@@ -56,8 +56,8 @@ def _is_served_model(request: Request | WebSocket, model_name: str, default_mode
     """
     serving_models = getattr(request.app.state, "openai_serving_models", None)
     base_model_paths = getattr(serving_models, "base_model_paths", None)
-    if base_model_paths:
-        return any(path.name == model_name for path in base_model_paths)
+    if serving_models is not None and base_model_paths:
+        return serving_models.is_base_model(model_name)
     return model_name == default_model_name
 
 

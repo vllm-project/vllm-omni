@@ -45,10 +45,15 @@ the server was started with `--api-key`, include an `Authorization` header with
 
 Use `--served-model-name primary-name alternate-name` to expose multiple names
 for the same model. `GET /v1/models` lists these names. Chat, image generation,
-image editing, and video generation accept any configured name in their
-`model` field; generated-video WebSocket sessions use the same names. Omitting
-an optional `model` field retains the default model. Image requests also retain
-the `model: "auto"` shorthand.
+image editing, image and video segmentation, video depth estimation, and video
+generation accept any configured name in their `model` field. Generated-video
+WebSocket sessions and the OpenAI Realtime handler at `/v1/realtime` also accept
+these names. The first configured name remains the default response name.
+
+Omitting an optional `model` field retains the default model. Image generation,
+image editing, image and video segmentation, and video depth estimation also
+retain the `model: "auto"` shorthand. The OpenAI Realtime handler does not treat
+`auto` as a shorthand; it must be a configured name to be accepted there.
 
 An unconfigured name is rejected before generation. In particular, pure
 diffusion Chat Completions return a model-not-found error (HTTP 404), matching
