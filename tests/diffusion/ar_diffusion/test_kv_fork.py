@@ -11,6 +11,7 @@ from collections import OrderedDict
 import pytest
 import torch
 
+from tests.helpers.mark import hardware_test
 from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionKVBranchSpec,
     ARDiffusionSegmentedKVSpec,
@@ -19,7 +20,7 @@ from vllm_omni.experimental.ar_diffusion.kv_cache import ARDiffusionKVCache, ARD
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
 from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 BRANCHES = (
     ARDiffusionKVBranchSpec("positive", 0),
@@ -94,6 +95,7 @@ def resident(kv, adapter):
     return kv.window_block_ids(adapter)
 
 
+@pytest.mark.cpu
 class TestForkAtLastCommit:
     def test_fork_shares_blocks_without_allocation(self):
         kv = make_cache()
@@ -183,7 +185,7 @@ class TestForkAtLastCommit:
 
     def test_fork_mid_chunk_rejected_even_when_fitting_in_partial_block(self):
         # chunk_size=8 inside block_size=16: second chunk allocates 0 new blocks,
-        # so _in_flight_tokens must still catch the uncommitted chunk.
+        # so _uncommitted_chunk_tokens must still catch the uncommitted chunk.
         kv = make_cache(chunk_size=8, block_size=16, window_chunks=4)
         parent = kv.begin_request("parent")
         run_chunks(kv, parent, 1)
@@ -283,6 +285,42 @@ class TestForkAtLastCommit:
         kv.end_request(child)
         assert kv.manager.block_pool.get_num_free_blocks() == free_at_start
 
+    def test_fork_with_prefill_prefix_isolates_tail(self):
+        # prefill_prefix_tokens=8 with chunk_size=24 and block_size=16 leaves
+        # 56 committed tokens after 2 chunks (3 full blocks + 8 tokens in tail block).
+        kv = make_cache(chunk_size=24, block_size=16, window_chunks=4, device=torch.device("cpu"))
+        free_at_start = kv.manager.block_pool.get_num_free_blocks()
+        parent = kv.begin_request("parent", prefill_prefix_tokens=8)
+        write_filled_chunk(kv, parent, fill=2.0)
+        write_filled_chunk(kv, parent, fill=4.0)
+        assert parent.num_computed_tokens == 56
+        parent_blocks = resident(kv, parent)
+        assert len(parent_blocks) == 4
+
+        free_before_fork = kv.manager.block_pool.get_num_free_blocks()
+        child = kv.fork_at_last_commit(parent, "child")
+        assert child._prefill == 8
+        assert child.num_computed_tokens == parent.num_computed_tokens
+        assert child.absolute_num_computed_tokens == parent.absolute_num_computed_tokens
+        assert kv.manager.block_pool.get_num_free_blocks() == free_before_fork - 1
+        child_blocks = resident(kv, child)
+        assert child_blocks[:3] == parent_blocks[:3]
+        assert child_blocks[3] != parent_blocks[3]
+
+        for layer in range(kv.num_layers):
+            assert torch.equal(kv.key_cache(layer)[child_blocks[3], :8], kv.key_cache(layer)[parent_blocks[3], :8])
+            assert torch.equal(kv.value_cache(layer)[child_blocks[3], :8], kv.value_cache(layer)[parent_blocks[3], :8])
+
+        child_slots = write_filled_chunk(kv, child, fill=13.0)
+        parent_slots = write_filled_chunk(kv, parent, fill=17.0)
+        for layer in range(kv.num_layers):
+            assert torch.all(kv._k_pools[layer][child_slots] == 13.0)
+            assert torch.all(kv._k_pools[layer][parent_slots] == 17.0)
+
+        kv.end_request(parent)
+        kv.end_request(child)
+        assert kv.manager.block_pool.get_num_free_blocks() == free_at_start
+
     def test_partial_tail_fork_raises_cleanly_when_pool_exhausted(self):
         kv = make_cache(chunk_size=24, block_size=16, window_chunks=4, device=torch.device("cpu"))
         parent = kv.begin_request("parent")
@@ -329,57 +367,72 @@ class TestForkAtLastCommit:
         kv.end_request(seg)
 
 
-class TestForkWriteIsolation:
-    """Tensor-level check of the commit-once assumption the fork relies on.
+def _assert_write_isolation(device: torch.device) -> None:
+    kv = make_cache(chunk_size=16, window_chunks=4, device=device)
 
-    Verifies on CPU (always) and CUDA (when available) that after a fork,
-    shared physical slots hold identical bytes for both sessions, and a
-    diverging child never rewrites the parent's committed K/V.
-    """
+    parent = kv.begin_request("parent")
+    parent_slots = [write_filled_chunk(kv, parent, fill=float(i + 1)) for i in range(2)]
 
-    @pytest.mark.parametrize(
-        "device_name",
-        [
-            "cpu",
-            pytest.param(
-                "cuda",
-                marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable"),
-            ),
-        ],
-    )
-    def test_child_divergence_does_not_touch_parent_bytes(self, device_name: str):
-        device = torch.device(device_name)
-        kv = make_cache(chunk_size=16, window_chunks=4, device=device)
+    def read_bytes(slot_list):
+        return [
+            (kv._k_pools[layer][slots].clone(), kv._v_pools[layer][slots].clone())
+            for layer in range(kv.num_layers)
+            for slots in slot_list
+        ]
 
+    before = read_bytes(parent_slots)
+    child = kv.fork_at_last_commit(parent, "child")
+
+    assert kv.window_block_ids(child) == kv.window_block_ids(parent)
+
+    write_filled_chunk(kv, child, fill=99.0)
+    after = read_bytes(parent_slots)
+    for (k0, v0), (k1, v1) in zip(before, after):
+        assert torch.equal(k0, k1)
+        assert torch.equal(v0, v1)
+
+    child_prefix_before = read_bytes(parent_slots)
+    write_filled_chunk(kv, parent, fill=77.0)
+    child_prefix_after = read_bytes(parent_slots)
+    for (k0, v0), (k1, v1) in zip(child_prefix_before, child_prefix_after):
+        assert torch.equal(k0, k1)
+        assert torch.equal(v0, v1)
+
+    kv.end_request(parent)
+    kv.end_request(child)
+
+
+@pytest.mark.cpu
+class TestForkWriteIsolationCPU:
+    """Tensor-level check of the commit-once assumption on CPU-backed pools."""
+
+    def test_child_divergence_does_not_touch_parent_bytes(self):
+        _assert_write_isolation(torch.device("cpu"))
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+class TestForkWriteIsolationCUDA:
+    """Device-level tensor isolation check for block-aligned and partial-tail forks."""
+
+    def test_child_divergence_does_not_touch_parent_bytes_cuda(self):
+        _assert_write_isolation(torch.device("cuda"))
+
+    def test_partial_tail_block_copy_is_isolated_cuda(self):
+        kv = make_cache(chunk_size=24, block_size=16, window_chunks=4, device=torch.device("cuda"))
         parent = kv.begin_request("parent")
-        parent_slots = [write_filled_chunk(kv, parent, fill=float(i + 1)) for i in range(2)]
-
-        def read_bytes(slot_list):
-            return [
-                (kv._k_pools[layer][slots].clone(), kv._v_pools[layer][slots].clone())
-                for layer in range(kv.num_layers)
-                for slots in slot_list
-            ]
-
-        before = read_bytes(parent_slots)
+        parent_slots_0 = write_filled_chunk(kv, parent, fill=3.0)
         child = kv.fork_at_last_commit(parent, "child")
-
-        assert kv.window_block_ids(child) == kv.window_block_ids(parent)
-
-        write_filled_chunk(kv, child, fill=99.0)
-        after = read_bytes(parent_slots)
-        for (k0, v0), (k1, v1) in zip(before, after):
-            assert torch.equal(k0, k1)
-            assert torch.equal(v0, v1)
-
-        child_prefix_before = read_bytes(parent_slots)
-        write_filled_chunk(kv, parent, fill=77.0)
-        child_prefix_after = read_bytes(parent_slots)
-        for (k0, v0), (k1, v1) in zip(child_prefix_before, child_prefix_after):
-            assert torch.equal(k0, k1)
-            assert torch.equal(v0, v1)
+        child_slots_1 = write_filled_chunk(kv, child, fill=11.0)
+        parent_slots_1 = write_filled_chunk(kv, parent, fill=22.0)
+        for layer in range(kv.num_layers):
+            assert torch.all(kv._k_pools[layer][parent_slots_0] == 3.0)
+            assert torch.all(kv._k_pools[layer][child_slots_1] == 11.0)
+            assert torch.all(kv._k_pools[layer][parent_slots_1] == 22.0)
+        kv.end_request(parent)
+        kv.end_request(child)
 
 
+@pytest.mark.cpu
 class TestSessionFork:
     def test_forks_all_configured_kv_branches_and_pins_child(self):
         kv = make_cache()
@@ -493,6 +546,7 @@ class TestSessionFork:
             state.fork("s1")
 
 
+@pytest.mark.cpu
 class TestRunnerPinnedEviction:
     def test_lru_eviction_skips_pinned_forked_sessions(self):
         kv = make_cache(session_capacity=2)

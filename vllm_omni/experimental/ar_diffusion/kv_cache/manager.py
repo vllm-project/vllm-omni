@@ -151,7 +151,8 @@ class ARDiffusionRequestAdapter:
         # Tokens allocated via allocate_token_slots() that have not yet been
         # committed via commit_chunk(). Tracked so fork_at_last_commit() catches
         # in-flight writes even when a chunk fits inside a partial tail block.
-        self._in_flight_tokens = 0
+        # Distinct from num_in_flight_tokens below (which vLLM reads and stays 0).
+        self._uncommitted_chunk_tokens = 0
         # Filled only when cross-request prefix reuse is enabled (Phase 3).
         self.block_hashes: list = []
         self.skip_reading_prefix_cache = True
@@ -932,7 +933,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         blocks = self.manager.allocate_slots(adapter, num_new_tokens=num_tokens)
         if blocks is None:
             raise RuntimeError("AR-Diffusion KV pool exhausted while allocating paged attention slots")
-        adapter._in_flight_tokens += num_tokens
+        adapter._uncommitted_chunk_tokens += num_tokens
         return self.block_table(adapter)
 
     def block_table(self, adapter: ARDiffusionRequestAdapter) -> list[int]:
@@ -995,7 +996,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         self._require_current_adapter(adapter)
         _log.debug("AR-Diffusion commit: req=%s before=%d", adapter.request_id, adapter.completed_chunks)
         adapter.on_chunk_committed()
-        adapter._in_flight_tokens = max(0, adapter._in_flight_tokens - self.spec.chunk_size)
+        adapter._uncommitted_chunk_tokens = max(0, adapter._uncommitted_chunk_tokens - self.spec.chunk_size)
         self.manager.remove_skipped_blocks(
             adapter.request_id,
             adapter.num_computed_tokens,
@@ -1050,11 +1051,11 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         else:
             parent_blocks_list = list(parent_blocks)
 
-        if parent._in_flight_tokens != 0 or len(parent_blocks_list) != committed_logical_blocks:
+        if parent._uncommitted_chunk_tokens != 0 or len(parent_blocks_list) != committed_logical_blocks:
             raise RuntimeError(
                 "fork_at_last_commit requires a chunk-commit boundary: "
                 f"parent has {len(parent_blocks_list)} allocated logical blocks and "
-                f"{parent._in_flight_tokens} in-flight tokens for "
+                f"{parent._uncommitted_chunk_tokens} uncommitted tokens for "
                 f"{committed_logical_blocks} committed blocks"
             )
 

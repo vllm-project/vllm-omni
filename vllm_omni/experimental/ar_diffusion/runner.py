@@ -113,7 +113,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
     The runner never inspects model internals. At load time it consumes an
     :class:`ARDiffusionKVCacheSpec`; during execution it binds a runner-owned
     :class:`ARDiffusionKVState` through the pipeline's context manager. Sessions
-    persist across requests and end on explicit close, LRU eviction, or failed
+    persist across requests and end on explicit close, LRU eviction (which skips
+    pinned sessions and raises if all resident sessions are pinned), or failed
     forward. A request with ``extra_args["reset"]`` releases the old session
     before executing with a fresh one.
     """
