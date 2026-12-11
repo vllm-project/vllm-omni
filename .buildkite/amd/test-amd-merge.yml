@@ -328,6 +328,35 @@ steps:
         - "python -u .buildkite/amd/scripts/run_cpu_suite.py --timing-profile=.buildkite/amd/cpu-timings/other-v1.json other -sv tests/ -m 'core_model and cpu' --ignore=tests/diffusion --ignore=tests/model_executor --ignore=tests/entrypoints --ignore=tests/engine --ignore=tests/diffusion/cache/test_teacache_extractors.py"
 
 
+- label: "MERGE · BAGEL Mooncake Text-to-Image"
+  agent_pool: mi300_1
+  depends_on: amd-build
+  mirror_hardwares: [amdproduction]
+  grade: Blocking
+  timeout_in_minutes: 60
+  source_file_dependencies:
+    - rocm_diffusion_nightly_runner
+    - tests/distributed/omni_connectors/test_bagel_mooncake_connector.py
+    - tests/helpers/
+    - vllm_omni/distributed/
+    - vllm_omni/engine/
+    - vllm_omni/config/
+    - vllm_omni/model_executor/models/bagel/
+    - vllm_omni/diffusion/models/bagel/
+    - vllm_omni/model_executor/stage_input_processors/bagel.py
+    - vllm_omni/deploy/bagel.yaml
+  env:
+    ROCM_DIFFUSION_RUN_LEVEL: advanced_model
+    DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
+  artifact_paths:
+    - artifacts/rocm-merge-bagel-mooncake/**/*
+  commands:
+    - >-
+      bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+      1 1 45m rocm-merge-bagel-mooncake
+      tests/distributed/omni_connectors/test_bagel_mooncake_connector.py::test_bagel_text2img_mooncake_connector
+      -m 'advanced_model and diffusion and rocm and MI325 and cards_1'
+
 - group: ":test_tube: ROCm bagel-shm-connectors MERGE"
   steps:
     - label: "MERGE · Bagel Shared-Memory Connectors"

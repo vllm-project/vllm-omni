@@ -4,7 +4,7 @@
 """
 End-to-end test for Bagel text2img with the Mooncake inter-stage connector.
 
-Validates image output against reference pixels (±5) in advanced_model runs.
+Validates image output against reference pixels in advanced_model runs.
 Shared-memory connector coverage lives in `test_bagel_shared_memory_connector.py`.
 """
 
@@ -204,36 +204,6 @@ def _is_mooncake_master_available() -> bool:
         return True
 
 
-def _cleanup_mooncake_processes(timeout_secs: int = 5) -> None:
-    """Clean up any existing mooncake_master processes.
-
-    Args:
-        timeout_secs: Maximum seconds to wait for graceful termination.
-    """
-    subprocess.run(
-        ["pkill", "-f", "mooncake_master"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    start_time = time.time()
-    while time.time() - start_time < timeout_secs:
-        result = subprocess.run(
-            ["pgrep", "-f", "mooncake_master"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        if result.returncode != 0:
-            break
-        time.sleep(0.5)
-    else:
-        subprocess.run(
-            ["pkill", "-9", "-f", "mooncake_master"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    time.sleep(1)
-
-
 def _load_mooncake_config(host: str, rpc_port: int, http_port: int) -> str:
     """Load Mooncake config from CI overlay and substitute placeholders.
 
@@ -260,7 +230,7 @@ def _load_mooncake_config(host: str, rpc_port: int, http_port: int) -> str:
 
 @pytest.mark.advanced_model
 @pytest.mark.diffusion
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 def test_bagel_text2img_mooncake_connector(run_level):
     """Test Bagel text2img with Mooncake connector for inter-stage communication."""
     if not _is_mooncake_master_available():
@@ -276,8 +246,6 @@ def test_bagel_text2img_mooncake_connector(run_level):
     temp_config_file = None
 
     try:
-        _cleanup_mooncake_processes()
-
         # Start mooncake_master
         mooncake_master_proc = subprocess.Popen(
             [
@@ -290,7 +258,7 @@ def test_bagel_text2img_mooncake_connector(run_level):
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            preexec_fn=os.setsid,
+            start_new_session=True,
         )
 
         assert _wait_for_port(MOONCAKE_HOST, MOONCAKE_RPC_PORT), "mooncake_master failed to start"
@@ -320,6 +288,7 @@ def test_bagel_text2img_mooncake_connector(run_level):
                 pass
         if mooncake_master_proc:
             try:
-                os.killpg(os.getpgid(mooncake_master_proc.pid), signal.SIGKILL)
-            except OSError:
+                os.killpg(mooncake_master_proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
                 pass
+            mooncake_master_proc.wait(timeout=5)
