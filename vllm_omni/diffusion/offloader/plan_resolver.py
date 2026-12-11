@@ -100,6 +100,7 @@ class ResolvedOffloadPlan:
     residents: tuple[ResolvedComponent, ...]
     tensor_inventory: OffloadTensorInventory = OffloadTensorInventory()
     retain_resident_storage: bool = False
+    pack_rank_local_bf16: bool = False
     # Ordinary layerwise offload turns a legacy selection it cannot serve into
     # a complete no-op, placement included. Distributed layerwise offload warns
     # and keeps preparing its other components instead, so this stays scoped to
@@ -571,6 +572,13 @@ def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> Resolved
     retain = declaration is not None and declaration.retain_resident_storage
     if retain and (not independent or config.dlo_resident_layers <= 0):
         raise ValueError("Retained cores need CPU staging and positive residency")
+    pack_bf16 = declaration is not None and declaration.pack_rank_local_bf16
+    if pack_bf16 and (
+        config.strategy is not OffloadStrategy.DISTRIBUTED_LAYER_WISE
+        or not config.pin_cpu_memory
+        or any(config.uses_allgather(kind) for kind in (DIT_COMPONENT, TEXT_ENCODER_COMPONENT))
+    ):
+        raise ValueError("Packed BF16 weights require pinned rank-local DLO")
     resolved = ResolvedOffloadPlan(
         dits=tuple(dits),
         encoders=tuple(encoders),
@@ -578,6 +586,7 @@ def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> Resolved
         residents=tuple(residents),
         tensor_inventory=inventory,
         retain_resident_storage=retain,
+        pack_rank_local_bf16=pack_bf16,
         skip_reason=(
             "No DiT/transformer modules found for selected DiT layerwise offload"
             if config.strategy is OffloadStrategy.LAYER_WISE and dit_selected and not dits

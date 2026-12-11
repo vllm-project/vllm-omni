@@ -3358,7 +3358,10 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 total_ms,
                 e,
             )
-            return self._diffusion_error_response(str(e), status_code=500)
+            response = self._diffusion_error_response(str(e), status_code=500)
+            if e.suppress_client_retry:
+                response.headers["x-should-retry"] = "false"
+            return response
         except Exception as e:
             total_ms = (time.perf_counter() - request_start_s) * 1000.0
             logger.exception(

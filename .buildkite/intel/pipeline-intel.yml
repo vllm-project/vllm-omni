@@ -39,15 +39,12 @@ common_xpu_env: &common_xpu_env
   DOCKER_BUILDKIT: "1"
   # Buildkite will automatically replace this with the actual commit hash
   VLLM_IMAGE_TAG: "${BUILDKITE_COMMIT}"
-  # vLLM release identity, the same tag and commit the CUDA and ROCm builds
-  # target; installed as the official +xpu wheel from the commit-scoped index.
-  # Keep both aligned with docker/Dockerfile.xpu on every rebase.
+  # vLLM release under test, the same tag and commit the CUDA and ROCm builds
+  # target. VLLM_VERSION also selects the vllm/vllm-openai-xpu base image, and
+  # docker/Dockerfile.xpu asserts the base's vLLM matches VLLM_COMMIT. Keep
+  # both aligned with docker/Dockerfile.xpu on every rebase.
   VLLM_VERSION: "v0.35.0"
   VLLM_COMMIT: "4cc0dd4cb95e7cbe783e2532778520cfda95b914"
-  # Published upstream XPU image that supplies the runtime under that wheel.
-  # The v0.35.0 vllm-openai-xpu image ships Python 3.14, which vLLM-Omni
-  # (requires-python <3.14) does not support yet.
-  VLLM_BASE_TAG: "v0.34.0"
   # The CI image is local-only and the run's trap deletes it, so compressing
   # its ~37GB of layers only costs test time.
   EXPORT_COMPRESSION: "uncompressed"
@@ -98,7 +95,7 @@ steps:
           XPU_TEST_CARDS: "1,2"
           XPU_REQUIRE_CARDS: "2"
           XPU_TEST_SCOPE: "broad"
-          XPU_TEST_BUDGET: "95m"
+          XPU_TEST_BUDGET: "105m"
         priority: 100
-        timeout_in_minutes: 120
+        timeout_in_minutes: 130
         soft_fail: false

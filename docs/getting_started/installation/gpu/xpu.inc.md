@@ -87,34 +87,23 @@ DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.xpu -t vllm-omni-xpu --shm-s
 
 The Dockerfile targets vLLM v0.35.0 at commit
 `4cc0dd4cb95e7cbe783e2532778520cfda95b914`, the same release the CUDA and ROCm
-builds use. The published `vllm/vllm-openai-xpu:v0.35.0` image ships
-Python 3.14, while Omni's Docker image pins still validate on Python 3.12, so
-the build starts from the published `vllm/vllm-openai-xpu:v0.34.0` image
-(`VLLM_BASE_TAG`) for the XPU runtime and installs the official
-`vllm==0.35.0+xpu` wheel from
-`https://wheels.vllm.ai/4cc0dd4cb95e7cbe783e2532778520cfda95b914/xpu` together
-with Omni's dependencies. Keep the base's PyTorch and Triton packages paired:
-the Dockerfile excludes them from the install and does not add the older
-`triton-xpu` package. The build then fails unless the installed wheel is
-`0.35.0+xpu`, vLLM reports version `0.35.0` and the pinned commit, and
-Torch and Triton are unchanged from the base and satisfy that wheel's
-requirements. This check needs no XPU device.
+builds use. It starts from the published `vllm/vllm-openai-xpu:v0.35.0` image,
+which supplies the XPU runtime (Python 3.14, PyTorch, Triton, oneCCL and
+vLLM `0.35.0+xpu`), and installs Omni's dependencies on top. The base's vLLM,
+PyTorch and Triton packages are kept, and the older `triton-xpu` package is
+not installed. vLLM v0.35.0 pins `auto-round-lib==0.16.0`; the Dockerfile
+overrides it to `0.17.0`, which Omni's XPU FastH3 VSA path needs and which vLLM
+main already pins. The build fails unless the installed vLLM is `0.35.0+xpu`
+at the pinned commit. This check needs no XPU device.
 
-The resulting image combines the v0.34.0 image's system and PyTorch runtime
-with the v0.35.0 Python packages; it is not an upstream v0.35.0 XPU
-image, and XPU runtime validation with this checkout remains pending.
-
-To target a different vLLM release, pass `--build-arg VLLM_VERSION=<tag>`,
-`--build-arg VLLM_COMMIT=<full commit>`, and
-`--build-arg VLLM_XPU_WHEEL_SHA256=<wheel SHA-256>` together. The build verifies
-the hash of the selected XPU wheel. To change the runtime underneath, pass
-`--build-arg VLLM_BASE_TAG=<tag>`. If the base image cannot be fetched,
-build it from upstream's own Dockerfile first and point the build at it:
+To target a different vLLM release, pass `--build-arg VLLM_VERSION=<tag>` and
+`--build-arg VLLM_COMMIT=<full commit>` together. If the base image cannot be
+fetched, build it from upstream's own Dockerfile first and point the build at
+it:
 
 ```bash
-git clone --depth 1 --branch v0.34.0 https://github.com/vllm-project/vllm /tmp/vllm
+git clone --depth 1 --branch v0.35.0 https://github.com/vllm-project/vllm /tmp/vllm
 DOCKER_BUILDKIT=1 docker build -t vllm-openai-xpu:local --target vllm-openai \
-  --build-arg PYTHON_VERSION=3.12 \
   -f /tmp/vllm/docker/Dockerfile.xpu /tmp/vllm
 DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile.xpu -t vllm-omni-xpu --shm-size=4g \
   --build-arg VLLM_BASE=vllm-openai-xpu:local .

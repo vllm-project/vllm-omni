@@ -240,6 +240,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         materialization_probe_tensor: torch.Tensor | None = None,
         chunk_size_bytes: int = 64 * 1024 * 1024,
         tensor_inventory: OffloadTensorInventory = OffloadTensorInventory(),
+        pack_rank_local_bf16: bool = False,
     ):
         assert isinstance(next_block, nn.Module), "transformer block must be type `torch.nn.Module`"
         if type(dp_size) is not int or dp_size < 1:
@@ -258,6 +259,9 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         self.rank = rank
         self.pin_memory = pin_memory
         self.rank_local_mmap = rank_local_mmap
+        self.pack_rank_local_bf16 = pack_rank_local_bf16
+        self.packed_bf16: torch.Tensor | None = None
+        self.packed_bf16_scratch: torch.Tensor | None = None
         self.registered_mmap = False
         self.tensor_transforms = tensor_transforms or {}
         # Runtime tensors fused from several checkpoint slices during staging;
@@ -384,11 +388,24 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                 self.rank,
                 self.pin_memory,
                 self.tensor_transforms,
+                unpinned_bf16=self.pack_rank_local_bf16,
             )
+            if self.pack_rank_local_bf16 and torch.bfloat16 in self.cpu_shards:
+                from .bf16_transfer import pack_bf16
+
+                master = self.cpu_shards[torch.bfloat16]
+                self.packed_bf16 = pack_bf16(master, pin_memory=self.pin_memory)
+                if self.packed_bf16 is None:
+                    if self.pin_memory:
+                        self.cpu_shards[torch.bfloat16] = master.pin_memory()
+                else:
+                    del self.cpu_shards[torch.bfloat16]
 
         # Allocate device buffers only if not using shared buffers from backend
         if self._owns_buffers:
             self._allocate_device_buffers()
+            if self.packed_bf16 is not None:
+                self.packed_bf16_scratch = torch.empty_like(self.packed_bf16, device=self.device)
 
         # Cache parameter re-pointing metadata to avoid per-layer dict lookups.
         self._cached_repoint = tuple(
@@ -411,7 +428,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
 
         for dtype, metas in self.metadata.items():
             total_numel = sum(m["numel"] for m in metas)
-            if self.rank_local_mmap:
+            if self.rank_local_mmap or (dtype == torch.bfloat16 and self.packed_bf16 is not None):
                 self._ag_output_sizes[dtype] = total_numel
             elif self.manifest is not None:
                 dtype_manifest = next(dm for dm in self.manifest.dtypes if dm.dtype == dtype)
@@ -574,6 +591,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         rank: int,
         pin_memory: bool,
         tensor_transforms: dict[int, Any] | None = None,
+        *,
+        unpinned_bf16: bool = False,
     ) -> tuple[dict[torch.dtype, torch.Tensor], dict[torch.dtype, list[dict[str, Any]]]]:
         """Flatten params+buffers by dtype, split into DP shards, store local shard.
 
@@ -596,7 +615,8 @@ class DistributedLayerwiseOffloadHook(ModelHook):
 
             # Allocate ONLY the shard (1/dp_size), zero-padded to ceil.
             # Avoids materialising the full block on CPU.
-            shard = zeros_for_storage(shard_size, dtype, pin_memory=pin_memory)
+            pinnable = pin_memory and (dtype != torch.bfloat16 or not unpinned_bf16)
+            shard = zeros_for_storage(shard_size, dtype, pin_memory=pinnable)
 
             current_offset = 0
             for spec in specs:
@@ -776,6 +796,13 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                         gw = gpu_weights[dtype]
                         async_copy = non_blocking and cpu_shard.is_pinned()
                         gw[: cpu_shard.numel()].copy_(cpu_shard, non_blocking=async_copy)
+                    if self.packed_bf16 is not None:
+                        from .bf16_transfer import unpack_bf16
+
+                        assert self.packed_bf16_scratch is not None
+                        buffer = self.packed_bf16_scratch[: self.packed_bf16.numel()]
+                        buffer.copy_(self.packed_bf16, non_blocking=non_blocking)
+                        unpack_bf16(buffer, gpu_weights[torch.bfloat16], self._ag_output_sizes[torch.bfloat16])
                     evt.record(self.copy_stream)
                 if self.rank_local_mmap:
                     # The CPU slot may be overwritten only after this H2D copy has
@@ -908,7 +935,12 @@ class DistributedLayerwiseOffloadHook(ModelHook):
 
         if self.dp_size <= 1:
             for dtype, metas in self.metadata.items():
-                flat = self.cpu_shards[dtype]
+                if dtype == torch.bfloat16 and self.packed_bf16 is not None:
+                    from .bf16_transfer import restore_bf16
+
+                    flat = restore_bf16(self.packed_bf16, self._ag_output_sizes[dtype])
+                else:
+                    flat = self.cpu_shards[dtype]
                 for meta in metas:
                     value = torch.as_strided(
                         flat[meta["offset"] : meta["offset"] + meta["numel"]],
@@ -1014,6 +1046,7 @@ def apply_distributed_block_hook(
     materialization_probe_tensor: torch.Tensor | None = None,
     chunk_size_bytes: int = 64 * 1024 * 1024,
     tensor_inventory: OffloadTensorInventory = OffloadTensorInventory(),
+    pack_rank_local_bf16: bool = False,
 ) -> DistributedLayerwiseOffloadHook:
     """Register a DistributedLayerwiseOffloadHook on *module*."""
     registry = HookRegistry.get_or_create(module)
@@ -1033,6 +1066,7 @@ def apply_distributed_block_hook(
         materialization_probe_tensor=materialization_probe_tensor,
         chunk_size_bytes=chunk_size_bytes,
         tensor_inventory=tensor_inventory,
+        pack_rank_local_bf16=pack_rank_local_bf16,
     )
     registry.register_hook(DistributedLayerwiseOffloadHook._HOOK_NAME, hook)
     return hook
@@ -1341,6 +1375,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._using_mmap = False
         self._using_rank_local_mmap = False
         self._using_registered_mmap = False
+        self._pack_rank_local_bf16 = False
         self.host_weight_plan = host_weight_plan
         self._host_weight_lease: HostWeightLease | None = None
         self._host_registration: HostRegistration | None = None
@@ -1901,6 +1936,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     materialization_probe_tensor=probes[id(block)],
                     chunk_size_bytes=self.config.chunk_size_bytes,
                     tensor_inventory=self._tensor_inventory,
+                    pack_rank_local_bf16=self._pack_rank_local_bf16 and component == DIT_COMPONENT,
                 )
             )
 
@@ -2097,6 +2133,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         if self.host_weight_plan is not None and resolved.tensor_inventory.contains_independent(pipeline):
             raise ValueError("Independent CPU roots cannot use loader-owned host plans")
         self._tensor_inventory = resolved.tensor_inventory
+        self._pack_rank_local_bf16 = resolved.pack_rank_local_bf16
+        if self._pack_rank_local_bf16:
+            from vllm.triton_utils import HAS_TRITON
+
+            if not current_omni_platform.is_cuda() or not HAS_TRITON or self.host_weight_plan is not None:
+                raise ValueError("Packed BF16 offload requires CUDA with Triton and ordinary-loader host weights")
         if not resolved.dits and self.config.offloads(DIT_COMPONENT):
             if self.host_weight_plan is not None:
                 raise RuntimeError(
@@ -2251,6 +2293,21 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         # sized to the max block across ALL module groups (gen_layers +
         # language_model).  Groups execute sequentially, so 2 buffers suffice.
         unified_buffers = self._allocate_shared_buffers(all_hooks)
+        packed_hooks = [
+            (hook, payload.numel()) for hook in all_hooks if (payload := getattr(hook, "packed_bf16", None)) is not None
+        ]
+        if packed_hooks:
+            scratch_size = max(size for _, size in packed_hooks)
+            scratch = torch.empty(scratch_size, dtype=torch.uint8, device=self.device)
+            for hook, _ in packed_hooks:
+                hook.packed_bf16_scratch = scratch
+            original_bytes = sum(2 * hook._ag_output_sizes[torch.bfloat16] for hook, _ in packed_hooks)
+            logger.info(
+                "Packed rank-local BF16 weights for %d hooks from %.2f to %.2f GiB",
+                len(packed_hooks),
+                original_bytes / 1024**3,
+                sum(size for _, size in packed_hooks) / 1024**3,
+            )
         allgather_hooks = [hook for hook in all_hooks if hook.dp_size > 1]
         mmap_hooks = [hook for hook in all_hooks if hook.rank_local_mmap]
         unified_shard_buffers = self._allocate_shared_shard_buffers(allgather_hooks) if allgather_hooks else None
@@ -2494,6 +2551,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         # disable can rebuild from restored CPU tensors; a poisoned backend is
         # guarded above and must be recreated.
         self.host_weight_plan = None
+        self._pack_rank_local_bf16 = False
         self._using_mmap = False
         self._using_rank_local_mmap = False
         self._using_registered_mmap = False

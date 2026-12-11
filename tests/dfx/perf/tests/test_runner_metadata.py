@@ -2594,7 +2594,7 @@ def test_offline_model_resolution_uses_the_pinned_revision(monkeypatch, extra):
 def test_minicpmo_cuda_nightly_seed_tts_shares_async_service(mode):
     from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
     from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR, _cli_flag_value
-    from vllm_omni.config.stage_config import resolve_deploy_yaml
+    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config, resolve_deploy_yaml
 
     configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
     cuda_seed_tts = {
@@ -2629,14 +2629,17 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service(mode):
     if mode == "duplex":
         assert deploy["duplex_session"]["max_sessions"] == 64
     assert deploy["async_chunk"] is True
+    effective_deploy = _apply_platform_overrides(load_deploy_config(deploy_path), platform="cuda")
+    extra = effective_deploy.connectors["connector_of_shared_memory"]["extra"]
+    assert extra["micro_batch_size"] == (8 if mode == "turn" else 4)
     cuda_stages = {stage["stage_id"]: stage for stage in deploy["platforms"]["cuda"]["stages"]}
     assert cuda_stages[0]["enable_prefix_caching"] is (mode == "turn")
     assert cuda_stages[0]["kernel_config"] == {}
     if mode == "duplex":
         assert cuda_stages[0]["compilation_config"] == {"cudagraph_mode": "FULL"}
     assert cuda_stages[0]["speculative_config"]["method"] == "ngram"
-    assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == 7
-    assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 15
+    assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == (15 if mode == "turn" else 7)
+    assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 24
 
 
 def test_minicpmo_cuda_nightly_daily_omni_keeps_async_prefix():

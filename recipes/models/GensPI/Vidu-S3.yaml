@@ -167,6 +167,7 @@ guide: |
   | `text_encoder_device` | rank 0's device | `model_config` value for non-TP text encoder placement; omit under TP4 |
   | `task_type` | — | Optional `Omni` startup check matching the variant task |
   | `keep_models_resident` | Mini: whether every rank's card has room (CUDA only); Pro: `false` | Offline `model_config` value keeping the VAE, backbone and refiner loaded between stages and requests; realtime uses `stage_residency` |
+  | `conditioning_cache_size` | Mini: `4`; Pro: `0` | Offline `model_config` value: recent prompts and media whose conditioning is kept, per kind; `0` keeps none; media only on Pro |
   | `num_frames` | 1 at the framework boundary | Avatar treats 1 as omitted and uses 25; Editing treats 1 as whole source |
   | `backbone_resolution` | `512` | Backbone area preset: `384`, `512`, `768`, `360p`, `480p`, `540p`, `720p`, `1080p` |
   | `image_path`, `audio_path` | — | Avatar portrait and driving audio |

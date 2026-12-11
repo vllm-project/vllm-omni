@@ -3,28 +3,25 @@
 # builds use. Keep VLLM_VERSION and VLLM_COMMIT aligned with the target vLLM
 # release on every rebase, here and in .buildkite/intel/pipeline-intel.yml.
 #
-# The published vllm/vllm-openai-xpu:v0.35.0 image ships Python 3.14, which
-# vLLM-Omni (requires-python <3.14) does not support yet, so the base stays
-# the published v0.34.0 image (VLLM_BASE_TAG). It supplies the XPU runtime:
-# Python 3.12, torch-xpu, Triton, oneCCL/UCX+NIXL and the pinned
-# UMD/compute-runtime stack. The Omni layer then replaces the base's vLLM with
-# the official vllm==<VLLM_VERSION>+xpu wheel from the commit-scoped index
-# https://wheels.vllm.ai/<VLLM_COMMIT>/xpu. Torch and Triton are the same
-# versions in both releases and are left as the base ships them.
+# This file layers vLLM-Omni on top of the published upstream XPU image of that
+# release, which already ships a self-consistent XPU runtime (Python, torch-xpu,
+# Triton, oneCCL/UCX+NIXL, the pinned UMD/compute-runtime stack, and vLLM
+# itself) built from
+# https://github.com/vllm-project/vllm/blob/main/docker/Dockerfile.xpu. The
+# build fails unless the base's vLLM is VLLM_VERSION at VLLM_COMMIT.
 #
-# If the base image cannot be fetched, build it from upstream's Dockerfile at
-# the base tag and point VLLM_BASE at the result:
+# If the matching image cannot be fetched, build the base from upstream's
+# Dockerfile at the selected tag and point VLLM_BASE at the result:
 #
-#   git clone --depth 1 --branch $VLLM_BASE_TAG https://github.com/vllm-project/vllm /tmp/vllm
+#   git clone --depth 1 --branch $VLLM_VERSION https://github.com/vllm-project/vllm /tmp/vllm
 #   docker build -t vllm-openai-xpu:local --target vllm-openai \
-#       --build-arg PYTHON_VERSION=3.12 \
 #       -f /tmp/vllm/docker/Dockerfile.xpu /tmp/vllm
 #   docker build -f docker/Dockerfile.xpu --build-arg VLLM_BASE=vllm-openai-xpu:local .
 #
 # .buildkite/intel/scripts/run-xpu-test.sh automates that pull-then-build fallback.
 ARG VLLM_BASE_IMAGE=vllm/vllm-openai-xpu
-ARG VLLM_BASE_TAG=v0.34.0
-ARG VLLM_BASE=${VLLM_BASE_IMAGE}:${VLLM_BASE_TAG}
+ARG VLLM_VERSION=v0.35.0
+ARG VLLM_BASE=${VLLM_BASE_IMAGE}:${VLLM_VERSION}
 
 FROM ${VLLM_BASE} AS vllm-omni
 
@@ -43,22 +40,28 @@ COPY . .
 
 ENV VLLM_OMNI_TARGET_DEVICE=xpu
 
-ARG VLLM_VERSION=v0.35.0
+ARG VLLM_VERSION
 ARG VLLM_COMMIT=4cc0dd4cb95e7cbe783e2532778520cfda95b914
-ARG VLLM_XPU_WHEEL_SHA256=21ad49f366907eeaa604ba81659b8bcf21ee4c7a725c0e2399d04fdce002488b
 
-# Install the target vLLM and keep the base's matching XPU Torch and Triton.
-# Exclude the separate triton-xpu package, which would overwrite Triton.
+# Keep the base's vLLM, XPU Torch and Triton: they are listed at the versions
+# the base ships so the resolver checks Omni's requirements against them.
+# Exclude the separate triton-xpu package so the install never replaces it.
+# The v0.35.0 vLLM pins auto_round_lib==0.16.0, but Omni's FastH3 VSA path
+# needs auto_round_kernel.sparse_attention from 0.17.0 (requirements/xpu.txt).
+# vLLM main moved to the same 0.17.0 pin after the v0.35.0 tag
+# (vllm-project/vllm#71046, pin-only); drop this override once the target
+# vLLM release ships it.
 RUN --mount=type=cache,target=/root/.cache/uv \
     printf 'triton-xpu\n' > /tmp/xpu-excludes.txt && \
+    printf 'auto-round-lib==0.17.0\n' > /tmp/xpu-overrides.txt && \
     python3 tools/build_gradio_pillow13.py --output-dir /tmp/gradio-pillow13 && \
     uv pip install --no-build-isolation --excludes /tmp/xpu-excludes.txt \
+    --overrides /tmp/xpu-overrides.txt \
     --index-strategy unsafe-first-match \
     --extra-index-url https://wheels.vllm.ai/xpu/ \
     --extra-index-url https://download.pytorch.org/whl/xpu \
     --find-links https://vllm-project.github.io/vllm-xpu-kernels/whl/vllm-xpu-kernels/ \
-    'torch==2.15.0+xpu' 'triton==3.9.0+xpu' \
-    "vllm @ https://wheels.vllm.ai/${VLLM_COMMIT}/vllm-${VLLM_VERSION#v}%2Bxpu-cp38-abi3-manylinux_2_34_x86_64.whl#sha256=${VLLM_XPU_WHEEL_SHA256}" \
+    "vllm==${VLLM_VERSION#v}+xpu" 'torch==2.15.0+xpu' 'triton==3.9.0+xpu' \
     /tmp/gradio-pillow13/gradio-6.31.0+omni.pillow13-py3-none-any.whl ".[dev]"
 
 RUN EXPECTED_VERSION="${VLLM_VERSION#v}" EXPECTED_COMMIT="${VLLM_COMMIT}" python3 - <<'PYTHON'
@@ -68,7 +71,7 @@ import sys
 
 from vllm._version import __commit_id__, __version__
 
-assert (3, 11) <= sys.version_info[:2] < (3, 14), sys.version
+assert (3, 11) <= sys.version_info[:2] < (3, 15), sys.version
 assert md.version("vllm") == os.environ["EXPECTED_VERSION"] + "+xpu"
 assert __version__ == os.environ["EXPECTED_VERSION"], __version__
 commit = (__commit_id__ or "").removeprefix("g")

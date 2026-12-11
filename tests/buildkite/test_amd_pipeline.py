@@ -29,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1488
+R2_01_EXPECTED_COUNT = 1493
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -1638,7 +1638,7 @@ def test_distributed_ready_jobs_mirror_cuda_scopes(label: str, pool: str, expect
 
 
 @pytest.mark.parametrize(
-    ("label", "pool", "expected", "config", "cards"),
+    ("label", "pool", "expected", "config", "cards", "grade"),
     [
         (
             "Diffusion X2I · Perf · Qwen-Image-2.1 · 1-GPU",
@@ -1646,6 +1646,15 @@ def test_distributed_ready_jobs_mirror_cuda_scopes(label: str, pool: str, expect
             "1 5 165m rocm-perf-qwen-image-21-1gpu",
             "test_qwen_image_21_vllm_omni",
             1,
+            "NonBlocking",
+        ),
+        (
+            "Diffusion X2I · Perf · MiniMax-H3-Image · 4-GPU",
+            "mi300_4",
+            "4 2 165m rocm-perf-minimax-h3-image-4gpu",
+            "test_minimax_h3_image_vllm_omni",
+            4,
+            "Blocking",
         ),
         (
             "Diffusion X2V · Perf · Wan2.2 I2V · 1-GPU",
@@ -1653,6 +1662,7 @@ def test_distributed_ready_jobs_mirror_cuda_scopes(label: str, pool: str, expect
             "1 1 165m rocm-perf-wan22-i2v-1gpu",
             "test_wan22_i2v_vllm_omni",
             1,
+            "NonBlocking",
         ),
         (
             "Diffusion X2V · Perf · Wan2.2 I2V · 2-GPU",
@@ -1660,6 +1670,7 @@ def test_distributed_ready_jobs_mirror_cuda_scopes(label: str, pool: str, expect
             "2 2 165m rocm-perf-wan22-i2v-2gpu",
             "test_wan22_i2v_vllm_omni",
             2,
+            "NonBlocking",
         ),
         (
             "Diffusion X2V · Perf · MiniMax-H3 · 4-GPU",
@@ -1667,20 +1678,22 @@ def test_distributed_ready_jobs_mirror_cuda_scopes(label: str, pool: str, expect
             "4 4 165m rocm-perf-minimax-h3-4gpu",
             "test_minimax_h3_vllm_omni",
             4,
+            "NonBlocking",
         ),
     ],
 )
 def test_diffusion_perf_nightly_jobs_mirror_cuda_perf(
-    label: str, pool: str, expected: str, config: str, cards: int
+    label: str, pool: str, expected: str, config: str, cards: int, grade: str
 ) -> None:
     step = _find_step(label, AMD_NIGHTLY_PIPELINE)
     command = " ".join("\n".join(step["commands"]).split())
     artifact = expected.split()[-1]
 
     assert step["agent_pool"] == pool
-    assert step["grade"] == "NonBlocking"
+    assert step["grade"] == grade
     assert step["artifact_paths"] == [f"artifacts/{artifact}/**/*"]
     _assert_build_scoped_aiter_mha_cache(step, "run-rocm-diffusion-nightly.sh", publishes=False)
+    baseline_flag = "" if config == "test_minimax_h3_image_vllm_omni" else " --assert-baseline"
     # Results land in the uploaded artifact directory.
     assert (
         f'export BENCHMARK_DIR="$${{BUILDKITE_BUILD_CHECKOUT_PATH:?}}/artifacts/{artifact}/benchmark-results"'
@@ -1688,7 +1701,7 @@ def test_diffusion_perf_nightly_jobs_mirror_cuda_perf(
     )
     assert (
         f"run-rocm-diffusion-nightly.sh {expected} tests/dfx/perf/scripts/run_benchmark.py "
-        f"--test-config-file tests/dfx/perf/tests/{config}.json --assert-baseline "
+        f"--test-config-file tests/dfx/perf/tests/{config}.json{baseline_flag} "
         f"-m 'full_model and diffusion and rocm and MI325 and cards_{cards}'"
     ) in command
 

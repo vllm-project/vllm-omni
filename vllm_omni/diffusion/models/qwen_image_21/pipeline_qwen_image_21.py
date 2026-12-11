@@ -1124,7 +1124,7 @@ class QwenImage21Pipeline(
         width: int,
         output_type: str = "pil",
     ) -> DiffusionOutput:
-        """Unpack, denormalize, and VAE-decode latents into a DiffusionOutput."""
+        """Decode latents, completing PIL's device transfer before the next CUDA graph capture."""
         if output_type == "latent":
             return DiffusionOutput(
                 output=latents,
@@ -1145,6 +1145,8 @@ class QwenImage21Pipeline(
         )
         latents = latents * latents_std + latents_mean
         image = self.vae.decode(latents, return_dict=False)[0][:, :, 0]
+        if output_type == "pil" and image.is_cuda and self.transformer.enable_cuda_graph_decode:
+            image = image.cpu()
         return DiffusionOutput(
             output=image,
             stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,

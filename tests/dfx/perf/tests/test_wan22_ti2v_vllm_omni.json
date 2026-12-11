@@ -1,0 +1,133 @@
+[
+  {
+    "test_name": "test_wan22_ti2v_single_device",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "cuda": "H100"
+          },
+          "num_cards": 1
+        }
+      },
+      "full_model",
+      "diffusion"
+    ],
+    "description": "GPU workload using the existing native pipeline: single H100, combined text-plus-image-to-video pipeline, concurrency 1, BF16 for DiT/text encoder/VAE, eager mode, no VAE tiling or CPU offload. Collect client latency and throughput without server profiling. Calibrate an H100 baseline from actual runs. Workload: 1280x704, 121 requested frames at 24 FPS, 50 steps, guidance 5.0 and flow shift 5.0, matching SGLang TI2V-5B model sampling defaults, not a verified GPU benchmark run. Execution and realized output frame count for this 121-frame workload remain to be validated.",
+    "server_params": {
+      "model": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+      "serve_args": {
+        "deploy-config": "vllm_omni/deploy/wan2_2.yaml",
+        "dtype": "bfloat16",
+        "max-num-seqs": 1,
+        "flow-shift": 5.0
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "1280x704_frames121_fps24_steps50_c1",
+        "dataset_name": "random-mm",
+        "tokenizer": "gpt2",
+        "endpoint": "/v1/videos",
+        "num_prompts": 20,
+        "num_warmups": 2,
+        "max_concurrency": 1,
+        "random_input_len": 8,
+        "random_output_len": 1,
+        "random_range_ratio": 0.0,
+        "percentile_metrics": "e2el",
+        "random_mm_base_items_per_request": 1,
+        "random_mm_num_mm_items_range_ratio": 0,
+        "random_mm_limit_mm_per_prompt": {
+          "image": 1
+        },
+        "random_mm_bucket_config": {
+          "(704, 1280, 1)": 1.0
+        },
+        "extra_body": {
+          "width": 1280,
+          "height": 704,
+          "num_frames": 121,
+          "fps": 24,
+          "num_inference_steps": 50,
+          "guidance_scale": 5.0,
+          "seed": 42,
+          "negative_prompt": "Negative prompt for benchmarking diffusion models"
+        }
+      }
+    ]
+  },
+  {
+    "test_name": "test_wan22_t2v_w8a8_two_devices_a3",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "npu": "A3"
+          },
+          "num_cards": 2
+        }
+      },
+      "full_model",
+      "diffusion"
+    ],
+    "description": "SGLang Ascend case wan2_2_t2v_14b_w8a8_2npu at revision 11e980600071e8209cf76baa6ba6aa95848de2a9: combined text-to-video pipeline on two A3 logical devices, Ulysses 2, TP 1, serialized dynamic W8A8 DiT checkpoint; other components use native BF16. Request 1280x720, 24 frames at 24 FPS, 40 steps, high-noise guidance 4.0, low-noise guidance 3.0, flow shift 12.0. Text-only random-mm inputs intentionally differ from SGLang. Collect client E2E latency and RPS at concurrency 1 with two warmups and 20 measured requests. Encoded frame count and checkpoint execution require target-device validation. Set VLLM_USE_MODELSCOPE=true and HF_HUB_OFFLINE=0 to resolve the ModelScope checkpoint.",
+    "server_params": {
+      "model": "Eco-Tech/Wan2.2-T2V-A14B-Diffusers-w8a8",
+      "serve_args": {
+        "deploy-config": "vllm_omni/deploy/wan2_2.yaml",
+        "dtype": "bfloat16",
+        "max-num-seqs": 1,
+        "flow-shift": 12.0,
+        "stage-init-timeout": 1800,
+        "init-timeout": 2100,
+        "ulysses-degree": 2,
+        "tensor-parallel-size": 1,
+        "diffusion-quantization-config": {
+          "method": "int8",
+          "is_checkpoint_int8_serialized": true,
+          "activation_scheme": "dynamic"
+        }
+      },
+      "stage_overrides": {
+        "0": {
+          "devices": "0,1"
+        }
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "1280x720_frames24_fps24_steps40_c1",
+        "dataset_name": "random-mm",
+        "tokenizer": "AI-ModelScope/gpt2",
+        "endpoint": "/v1/videos",
+        "num_prompts": 20,
+        "num_warmups": 2,
+        "max_concurrency": 1,
+        "random_input_len": 8,
+        "random_output_len": 1,
+        "random_range_ratio": 0.0,
+        "percentile_metrics": "e2el",
+        "random_mm_base_items_per_request": 0,
+        "random_mm_num_mm_items_range_ratio": 0,
+        "random_mm_limit_mm_per_prompt": {
+          "image": 0
+        },
+        "extra_body": {
+          "width": 1280,
+          "height": 720,
+          "num_frames": 24,
+          "fps": 24,
+          "num_inference_steps": 40,
+          "guidance_scale": 4.0,
+          "seed": 42,
+          "negative_prompt": "Negative prompt for benchmarking diffusion models",
+          "guidance_scale_2": 3.0
+        },
+        "random_mm_bucket_config": {
+          "(720, 1280, 1)": 1.0
+        }
+      }
+    ]
+  }
+]

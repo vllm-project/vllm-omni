@@ -13,6 +13,7 @@
 """Inference-only HunYuan V1 internals vendored for vllm-omni HunyuanImage3."""
 
 from itertools import islice
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -49,6 +50,9 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
+
+if TYPE_CHECKING:
+    from .hunyuan_image3 import HunyuanImage3RotaryEmbedding
 
 
 def _is_moe(config: PretrainedConfig) -> bool:
@@ -192,7 +196,7 @@ class HunYuanAttention(nn.Module):
 
     def forward(
         self,
-        positions: torch.Tensor,
+        positions: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         hidden_states: torch.Tensor,
         kv_states: tuple[torch.Tensor] | None = None,
     ) -> torch.Tensor:
@@ -298,7 +302,7 @@ class HunYuanCrossAttention(nn.Module):
 
     def forward(
         self,
-        positions: torch.Tensor,
+        positions: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         hidden_states: torch.Tensor,
         kv_states: tuple[torch.Tensor] | None = None,
     ) -> torch.Tensor:
@@ -502,7 +506,7 @@ class HunYuanDecoderLayer(nn.Module):
 
     def forward(
         self,
-        positions: torch.Tensor,
+        positions: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         kv_states: tuple[torch.Tensor] | None = None,
@@ -558,6 +562,7 @@ class HunYuanModel(nn.Module, EagleModelMixin):
         self.config = config
         self.quant_config = quant_config
 
+        self.shared_rotary_emb: HunyuanImage3RotaryEmbedding | None = None
         self.vocab_size = config.vocab_size
 
         if get_pp_group().is_first_rank or (config.tie_word_embeddings and get_pp_group().is_last_rank):
@@ -610,9 +615,11 @@ class HunYuanModel(nn.Module, EagleModelMixin):
         cla_factor = _get_cla_factor(self.config)
         prev_kv_states = None
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
+        shared_rope = self.shared_rotary_emb
+        layer_positions = positions if shared_rope is None else shared_rope.cos_sin(positions)
         for i, layer in enumerate(islice(self.layers, self.start_layer, self.end_layer)):
             hidden_states, residual, kv_states = layer(
-                positions,
+                layer_positions,
                 hidden_states,
                 residual,
                 prev_kv_states,

@@ -136,6 +136,13 @@ class GatedMLP(nn.Module):
 
     def forward(self, x: Tensor) -> Tensor:
         projected = self.linear_fc1(x)
+        if (
+            self.tp_group is None
+            and isinstance(self.linear_fc2, Int8Linear)
+            and self.linear_fc2._fp8_weight_t is not None
+            and projected.device.type == "cuda"
+        ):
+            return self.linear_fc2(projected, swiglu=True)
         if ascend_fast_mode(projected.device):
             from vllm_omni.platforms.npu.models.vidu_s3 import fused_swiglu
 
@@ -209,8 +216,40 @@ class Int8Linear(nn.Module):
         self.bias = nn.Parameter(torch.empty(out_features, dtype=dtype)) if bias else None
         self.group_size = group_size
         self.register_buffer("_native_weight_scale", None, persistent=False)
+        self.register_buffer("_fp8_weight_t", None, persistent=False)
+        self.register_buffer("_fp8_weight_scale_t", None, persistent=False)
+        self._use_sm90_int8 = False
 
-    def forward(self, x: Tensor) -> Tensor:
+    def enable_sm90_int8(self) -> None:
+        """Enable the preloaded SM90 TMA+WGMMA INT8 GEMM path for this layer."""
+        if self._fp8_weight_t is None:
+            self._use_sm90_int8 = True
+
+    @torch.no_grad()
+    def enable_fp8_linear(self) -> None:
+        """Convert groupwise INT8 weights to per-channel FP8 (e4m3fn) for W8A8 FP8 matmul."""
+        if self._fp8_weight_t is not None or self.weight is None or self.weight_scale is None:
+            return
+        n, k = self.weight.shape
+        groups = self.weight_scale.shape[1]
+        gs = k // groups
+        w_fp32 = (self.weight.float().view(n, groups, gs) * self.weight_scale.unsqueeze(-1)).view(n, k)
+        w_scale = (w_fp32.abs().amax(dim=1, keepdim=True).clamp(min=1e-12) / 448.0).contiguous()
+        w_fp8 = (w_fp32 / w_scale).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        self._fp8_weight_t = w_fp8.t()
+        self._fp8_weight_scale_t = w_scale.t().contiguous()
+        self.weight = None
+        self.weight_scale = None
+        self._use_sm90_int8 = False
+
+    def forward(self, x: Tensor, *, swiglu: bool = False) -> Tensor:
+        if self._fp8_weight_t is not None:
+            from .kernels.gemm import fp8_linear
+
+            out = fp8_linear(x, self._fp8_weight_t, self._fp8_weight_scale_t, swiglu=swiglu)
+            return out if self.bias is None else out + self.bias
+        if swiglu:
+            raise ValueError("swiglu=True on Int8Linear requires enable_fp8_linear()")
         from .kernels.gemm import int8_linear
 
         if (
@@ -229,7 +268,7 @@ class Int8Linear(nn.Module):
             out = native_int8_linear(x, self.weight.T, self._native_weight_scale, self.group_size)
         else:
             weight = self.weight if self._native_weight_scale is None else self.weight.contiguous()
-            out = int8_linear(x, weight, self.weight_scale)
+            out = int8_linear(x, weight, self.weight_scale, use_sm90=self._use_sm90_int8)
         return out if self.bias is None else out + self.bias
 
 
