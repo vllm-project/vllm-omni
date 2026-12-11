@@ -161,16 +161,10 @@ def watermark_outputs(
 def to_vllm_watermark_config(
     watermark_config: WatermarkConfig | None,
     final_output_type: str | None,
-    use_v2_model_runner: bool,
 ) -> dict[str, object] | None:
     """Select vLLM's text watermark config for a stage that outputs text."""
     text_config = None if watermark_config is None else watermark_config.modalities.get(TEXT_MODALITY)
     if text_config is None or final_output_type != TEXT_MODALITY:
-        return None
-
-    # vLLM only supports watermarking text through model runner v2
-    if not use_v2_model_runner:
-        logger.warning("Text output will not be watermarked; vLLM watermarking requires model_runner v2")
         return None
 
     # Validation is left to vLLM since we need to pass it to the vLLM Config initializer anyway

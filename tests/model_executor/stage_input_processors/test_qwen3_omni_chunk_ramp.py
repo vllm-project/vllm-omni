@@ -58,6 +58,11 @@ def _stream(manager, num_frames, finish_after_last=True):
     return chunks
 
 
+def test_null_initial_width_emits_two_steady_packets():
+    chunks = _stream(_manager(initial_codec_chunk_frames=None), 50)
+    assert [len(window) - left for window, left, _ in chunks] == [25, 25]
+
+
 def test_ramp_decode_windows_include_left_context():
     assert ramp_decode_windows(_RAMP, 25) == [1, 3, 7, 15, 31, 50]
     assert ramp_decode_windows([1, 2], 0) == [1, 2]
@@ -103,6 +108,20 @@ def test_without_ramp_the_initial_chunk_setting_is_unchanged():
     chunks = _stream(_manager(), 29 + 3)
 
     assert [(len(window), left) for window, left, _finished in chunks] == [(4, 0), (29, 4), (28, 25)]
+
+
+def test_fixed_chunks_mark_segment_start_with_zero_context():
+    manager = _manager(codec_state_slots=32, codec_left_context_frames=0)
+    request = _request()
+    manager.put_req_chunk["req"] = 8
+    observed = []
+    for index in range(54):
+        payload = q3.talker2code2wav_async_chunk(manager, _frame(index), request)
+        if payload is not None:
+            observed.append((payload.meta.chunk_seq, payload.meta.is_segment_start, payload.meta.left_context_size))
+            manager.put_req_chunk["req"] += 1
+            manager.ramp_chunk_count["req"] += 1
+    assert observed == [(8, True, 0), (9, False, 4), (10, False, 0)]
 
 
 def test_first_audio_marker_only_reaches_initial_codec_chunk():

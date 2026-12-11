@@ -97,6 +97,14 @@ Specify to save benchmark results to a json file
   clocks and timezones must agree. Older result files without `benchmark_end_time`
   cannot establish a sampling window from `date` alone.
 
+- `--omni-isolate-prefix-cache`
+  Give the measured chat/completions requests a fresh, shared `cache_salt`
+  for each benchmark invocation. Ready checks and individual warmup requests
+  use separate salts. Requests within the measured run can still reuse common
+  prefixes. This option rejects an explicit `cache_salt` and does not clear
+  multimodal processor caches or measure cold service startup. Failed warmup
+  requests abort the measurement when this option is enabled.
+
 - `--save-detailed`
 "When saving the results, whether to include per request "
         "information such as response, error, ttfs, tpots, etc."
@@ -414,14 +422,14 @@ This is an annotation-based compatibility selection, not a claim that every
 sample has passed model validation. The job streams question audio with video;
 RTD, future-event reminders and continuous monitoring are outside this workload.
 
-The `c8_accuracy_response_stats_v5` workload uses `--duplex-metric-aggregation response`
+The `c8_accuracy_response_stats` workload uses `--duplex-metric-aggregation response`
 and `--metric-percentiles 50,95` to pool responses for TTFT, audio TTFP and RTF.
 Missing measurements are excluded, never substituted with zero. All sessions
 must finish, publish artifacts and provide measured text/audio latency. The
 judge must evaluate all 120 corrections successfully and produce a finite
 correction success rate. Judging runs after the measured replay and does not
-enter its duration. No calibrated score floor or hardware latency baseline is
-checked in for this expanded workload; establish fresh H100 and B200 baselines.
+enter its duration. See the [Qwen3-Omni benchmark configuration](../../contributing/ci/qwen3_omni_benchmark.md)
+for the hardware-specific accuracy and performance baselines.
 `--dataset-path repo/id@revision` pins a remote Omni-DuplexEval source; local
 directory and parquet paths retain their existing behavior.
 
@@ -437,13 +445,15 @@ or heard in the clip, such as the word-repetition prompts in
 `PR_post_event_reminder` and `RTD_Omni`; a clip without an audio track keeps the
 instruction alone. The standalone `generate` command accepts the same choice as `--mix`.
 The MiniCPM-o Omni-DuplexEval nightly (`tests/dfx/perf/tests/test_minicpmo_4_5_omni_duplex_eval.json`)
-runs with `soundtrack`; the Qwen3-Omni `server_vad` nightly keeps `question`.
-It points `--deploy-config` at stock `minicpmo_4_5.yaml` and applies
-`duplex_session.max_sessions: 8` plus `duplex_session.collect_stats: true` through
-inline `server_params.update` on a temporary copy, the same path as the Qwen3-Omni
-C8 jobs. Score floors come from the accuracy-config `baseline`: H100, B200 and A3
-have calibrated entries, while uncalibrated hardware such as ROCm MI325 omits a
-baseline and still records complete generation, publication and judging.
+runs with `question` on the same 120 `PR_correction` IDs as Qwen3-Omni; the
+Qwen3-Omni `server_vad` nightly also uses `question`. It points `--deploy-config` at
+stock `minicpmo_4_5.yaml` and applies `duplex_session.max_sessions: 8` plus
+`duplex_session.collect_stats: true` through inline `server_params.update` on a
+temporary copy, with prefix caching left off. The job records the correction
+success rate without a numeric floor: every selected ID must complete and be
+judged, and `mean_all_success` must be finite in `[0, 1]`. The shared
+soundtrack 66-ID accuracy-config floors remain available for other callers that
+set `duplex_eval_accuracy_config`.
 
 Each session decodes its media in a
 worker thread after acquiring a concurrency slot, and releases the decoded input
@@ -472,7 +482,9 @@ server errors, failed responses, and drain/close timeouts still fail the sample.
 Failed measured sessions write a compact control-state trace under
 `failed_sessions/<split>/<id>.json`. These files record the committed event,
 response IDs and statuses, listen metadata, open responses, and quiet-window
-timing, but are never passed to the judge.
+timing, but are never passed to the judge. The timeout warning identifies the
+sample and reports the quiet and terminal decisions, unfinished response IDs,
+the latest error, and the model error used by the wait.
 
 `--duplex-eval-response-root` is a **parent directory** and may already exist.
 Each invocation creates an exclusive `run-*` subdirectory, so repeated runs and
@@ -487,6 +499,9 @@ refuses to reuse a proactive-reminder response that has no `chunks`; RTD
 responses are reused from their sentences. Publication occurs after benchmark timing, alongside
 `duplex_metrics.json`; artifact errors are recorded in the saved result's
 `omni_duplex_eval` summary without discarding service measurements.
+If `--profile` cannot stop the profiler after replay, the benchmark still
+publishes the completed samples and metrics. With `--save-result`, the result
+JSON includes `profile_stop_error` before the command exits with an error.
 
 Accuracy scoring is optional. To score immediately after the performance run,
 add these flags to the `vllm bench serve` command above:
@@ -531,6 +546,17 @@ reply still counts as an evaluated sample. Raw judge replies are saved beside ea
 reply trace. A failed retry leaves no active score; a new score is published only
 after all required judge calls succeed.
 
+Empty or whitespace-only PR responses receive `success_score=0` without a judge
+call, including correction tasks and reminders without event timestamps. This
+matches the handling of empty reminder windows: a reference answer cannot earn
+credit for a model that did not respond. Run `evaluate` with the original
+`--response-root` to upgrade older per-event PR scores. It checks the cached
+text and reminder times against the recorded response. Matching entries keep
+their judge results and receive a score format version. A mismatch or a
+credited empty response triggers rescoring. Until that check has run,
+`summarize` identifies the per-event score file that needs verification.
+Historical aggregate-only summaries remain readable.
+
 The saved `omni_duplex_eval.published_with_unfinished_responses` counts published
 samples with non-empty `unfinished_response_ids` in their metadata. A nonzero count
 also emits a warning. These samples remain eligible for scoring using their collected
@@ -566,39 +592,77 @@ An RTD score without a recorded cap counts as source resolution. To change
 the cap, use a fresh `--score-root` or rescore all previously scored RTD samples
 in that root with `--overwrite`.
 
-The standalone `generate` command remains available. It still skips an existing
+Standalone `generate` saves the full drain timeout trace in the sample's
+`<id>.meta.json` under `diagnostics.drain_timeout_state`. It skips an existing
 sample unless `--overwrite` is set, and it reuses that sample only when the
 recorded mix matches (metadata without a mix counts as `question`). A different
 mix is rejected instead of returning the other artifact. This integration does
-not add nightly jobs. The MiniCPM-o job above selects `soundtrack`.
+not add nightly jobs. The MiniCPM-o job above selects `question`.
 
 For shuffled runs, use `evaluate --ids` with the successful selected sample IDs
 instead of `--limit`. Failed sessions have no judge input; do not silently drop
 them when reporting coverage or accuracy.
 
-This adapter retains the standalone runner's completion policy. Without
-`server_vad`, a session finishes once every created response has its
-`response.done`, no commit, listen, or response event has arrived for 2 seconds,
-and the residual unit flushed by the commit has decided. That decision is a
-`response.done` for a response created after `input_audio_buffer.committed`, or a
-`response.listen` with `model_listen` after every reply that was still open at
-that commit has finished. A reply already open when the clip ends does not
-decide the session: completing it normally is what starts the residual unit, and
-that unit can still open a response. A cancelled reply does not decide the
-session either: barge-in cancels that turn, and the residual response can still
-open afterwards. If the full drain timeout expires with every created response
-finished, no completion activity during the same 2-second quiet window, and no
-later response open, the runner accepts the settled terminal silence after the
-in-flight reply completes or is cancelled instead of reporting a drain timeout.
-It never takes this fallback during the normal wait. A failed reply does end the
-wait. The server does not promote another unit after a failure, and a failed
-response created after the commit is itself the residual. The listening outcome is
-a session in which the model never spoke; it publishes empty judge input and
-scores 0 instead of failing on the drain timeout. The runner withholds the last
-PCM sample when the clip ends on a model-unit boundary, so the commit always
-flushes a residual unit and that decision covers the end of the clip. A
-successful transport/session result is therefore not proof that every final
-input produced a response, nor an accuracy score.
+The adapter and the standalone runner use the same completion policy. Without
+`server_vad`, the final commit flushes a residual input unit. When the clip ends
+on a model-unit boundary, the runner withholds one PCM sample. If that would
+drop the last video frame, it appends one sample of silence instead.
+
+- When the commit advertises `processing_required: true`, the runner waits for
+  `duplex.input.processed` with the committed item ID and epoch. A listen
+  decision completes that input. For speech, the runner also waits for the
+  corresponding model turn to finish.
+- Deferred commits and older servers can omit the flag. The runner then uses
+  event order. Completing a reply that was already open at commit can release
+  the deferred input. Its reply or model listen can arrive later.
+
+In both cases, every opened response must finish and completion activity must
+stay quiet for two seconds. Listens generated by silence padding leave that
+timer running. An unattributed model error restarts the timer and can settle a
+failed sample at the full drain deadline. A listening decision can complete a
+session successfully even when it produces no text. An empty proactive reply
+scores zero. For cancellation, failures, and deadline fallbacks, see the
+[Realtime duplex input protocol](../../serving/realtime_duplex_api.md#input).
+
+In `server_vad` mode, the runner waits for detected speech and open responses
+to finish, then for turn activity to stay quiet for two seconds. Timeout traces
+include speech boundaries and use the VAD quiet timer.
+
+#### Per-stage metrics
+
+Add `--print-stage` to the serving command above to aggregate the final cumulative
+snapshot from each assistant response. Each response contributes once, even when
+it sends multiple metric updates; a video can therefore contribute several
+responses to each stage table. Serving tables honor `--percentile-metrics` and
+`--percentiles`.
+
+The standalone generation command also supports stage tables:
+
+```bash
+vllm bench omni-duplex-eval --omni generate \
+  --url 'ws://127.0.0.1:8000/v1/realtime?duplex=1' \
+  --model openbmb/MiniCPM-o-4_5 \
+  --ref-audio /path/to/reference.wav \
+  --dataset Hothan/Omni-DuplexEval \
+  --split PR_correction --limit 1 --concurrency 1 \
+  --response-root ./duplex-eval-responses \
+  --overwrite --print-stage
+```
+
+Standalone generation uses a fixed metric selection (`ttft`, `tpot`, `itl`,
+`audio_ttfp`, `audio_duration`) and reports mean, median and P99 where applicable.
+Only successful samples generated in the current run contribute to this table:
+`response_done` must be true and the result must have no error. Failed sessions
+are excluded from the table and counted in a message on stderr. Existing
+response files are skipped by default; their stage snapshots are not loaded for
+printing. The command reports skipped samples on stderr and suggests
+`--overwrite` to regenerate them. If successful samples return no stage snapshots,
+it reports that instead of printing an empty table.
+
+For both regular and duplex stage tables, missing or null `stage_gen_time_ms`
+and `postprocess_time_ms` values are excluded from timing distributions. Measured
+zeros remain samples. Complete snapshots retain the previous statistics; partial
+snapshots no longer lower timing means by contributing artificial zeros.
 
 ### OmniInteract Realtime Benchmark
 
@@ -679,6 +743,17 @@ prompt preparation; for Qwen3-Omni that is decoding the retained images, the cha
 preprocessing. `duplex_client_ttft_ms` starts when `response.created` is received, after the server detects the end of
 the turn, so Qwen3-Omni's prompt preparation after that event is included. OmniInteract and Omni-DuplexEval record
 append sends, so `duplex_client_ttfp_ms` starts at the last append in that turn window rather than at `response.created`.
+
+Omni-DuplexEval reports each sample's `admission_retry_count` and
+`admission_wait_ms`. The count increases when the client starts another
+connection attempt after a capacity rejection. The wait covers connection,
+configuration and capacity backoff before input, across all attempts for that
+sample. The run totals are
+`duplex_admission_retry_count` and `duplex_admission_wait_ms_total`.
+Sessions that fail before returning a sample result appear under
+`admission_without_result` with their split, ID, retry count and wait time.
+Client time to first audio starts after admission.
+
 On a continuous stream with server VAD, the turn closes after `silence_duration_ms` of trailing silence (500 ms by
 default), so that last append is typically the chunk in which server VAD closed the turn, and
 `duplex_client_ttfp_ms` is about `response_created_to_first_audio_ms` plus a phase in `[0, chunk_ms)`. The phase
@@ -775,7 +850,9 @@ scored slot plus unmatched-chunk false positives. Plain `wav_transcript.json` ti
 timing. If transcript chunks include `aligned_words`, the evaluator splits boundary-crossing chunks and derives trigger
 timing from word alignment.
 
-Per-response TTFT and TTFP start when the server begins executing the native model-turn request that owns the response. RTF
+Per-response TTFT and TTFP start at the server's latest accepted native append before the response's first output, not at
+the first append of the model turn: with 200 ms chunks every pre-response silence chunk moves the start forward, so
+user speech that overlaps the reply shortens both. RTF
 continues to use client receipt of `response.created` through the last audio packet, divided by emitted audio duration.
 When the client recorded `input_audio_buffer.append` sends, `client_ttfp_ms` / `client_rtf` start at the last such send
 before this `response.created` (after the previous `response.created` or stream start). `client_ttft_ms` still starts at
@@ -788,22 +865,27 @@ excluded from TPOT/ITL. Raw request metrics retain `response_created_to_first_te
 
 The checked-in local performance configuration points `--deploy-config` at stock
 `minicpmo_4_5.yaml` and applies `duplex_session.max_sessions: 8` plus
-`duplex_session.collect_stats: true` through inline `server_params.update`. It
-measures eight deterministic cases from `1q1a`, `1q1a_math`, and
-`1qna` (24 videos total), with no benchmark warmups and a maximum concurrency of eight. Each subset also sends one readiness request before its
-measured cases. Case WAV, transcript, event, and evaluation artifacts are written to a temporary directory during the
-run and deleted afterwards; they are not kept under `tests/dfx/perf/results/omniinteract/`. The runner starts MiniCPM-o 4.5 on the first visible GPU and a text judge
-(`Qwen/Qwen2.5-7B-Instruct`) on the second (`CUDA_VISIBLE_DEVICES=1` relative to the process). After each subset finishes it
-scores All Global IA-QTF1 through that local judge and writes a `result_acc_*.json` next to the performance
-JSON (`ACC_BENCH_RESULT_DIR`, else `BENCHMARK_DIR`). After all three subsets finish, pooled TP/FP/FN are written as
-`result_acc_*_omniinteract_aggregate_*.json`. Accuracy is published only in those `result_acc_*.json` files; the
-perf `result_test_*.json` keeps generation and latency metrics but no `omniinteract.accuracy` block.
-This is protocol-compatible with the paper metric, not a GPT-4o
-paper-table score. Run it from the repository root with two visible GPUs:
+`duplex_session.collect_stats: true` through inline `server_params.update`, with
+prefix caching left off. It replays all 60 `1q1a_math` clips once at concurrency
+8, with no benchmark warmups. Case WAV, transcript, event, and evaluation
+artifacts are written to a temporary directory during the run and deleted
+afterwards; they are not kept under `tests/dfx/perf/results/omniinteract/`. The
+runner starts MiniCPM-o 4.5 on the first visible GPU and a text judge
+(`Qwen/Qwen2.5-7B-Instruct`) on the second (`CUDA_VISIBLE_DEVICES=1` relative to
+the process). After the subset finishes it scores All Global IA-QTF1 through that
+local judge and writes a `result_acc_*.json` under `ACC_BENCH_RESULT_DIR`. The
+MiniCPM-o 4.5 local JSON sets that to `tests/e2e/accuracy/omniinteract/results`
+via `benchmark_env`; if the env is unset, OmniInteract still falls back to
+`BENCHMARK_DIR`. Accuracy is published only in those `result_acc_*.json` files;
+the perf `result_test_*.json` keeps generation and latency metrics but no
+`omniinteract.accuracy` block. This is protocol-compatible with the paper metric,
+not a GPT-4o paper-table score. Run it from the repository root with two visible
+GPUs:
 
 ```bash
 export HF_HOME=/path/to/persistent/huggingface-cache
 export BENCHMARK_DIR=tests/dfx/perf/results
+export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/omniinteract/results
 bash tools/nightly/run_nightly_jobs.sh \
   --test-type local \
   --model-type omni \
@@ -815,14 +897,14 @@ The first run downloads the pinned OmniInteract archive and the judge weights in
 It requires every case to commit its input, complete any emitted response lifecycles, and publish the expected WAV,
 transcript, event, and result artifacts without errors while the temporary output directory exists. A valid LISTEN-only case may have no response audio or transcript
 chunks. Official-manifest eligibility is reported separately because clipped or cancelled output is a benchmark-quality
-signal, not a transport failure. Accuracy must finish with `status=ok` on every subset. After all three subsets finish,
-All Global IA-QTF1 is recomputed from pooled `Global_TP` / `Global_FP` / `Global_FN` and must be at or above
-`omniinteract_aggregate_min_ia_qtf1` (checked in as `0.2`).
+signal, not a transport failure. Accuracy must finish with `status=ok`, `failed==0`, and
+`evaluated + skipped == 60`. All Global IA-QTF1 must be finite. There is no numeric
+IA-QTF1 floor; skipped sessions from the official eligibility policy do not fail the job.
 
 `test_qwen3_omni_duplex_omniinteract.json` runs Qwen3-Omni with server VAD
 using the existing `vllm_omni/deploy/qwen3_omni_duplex.yaml` via
 `server_params.extra_cli_args`. Inline `server_params.update` values select
-`model_runner: v2`, `async_chunk: true`, Thinker prefix caching,
+Model Runner V2, `async_chunk: true`, Thinker prefix caching,
 `duplex_session.max_sessions: 8`, and `duplex_session.collect_stats: true`.
 The harness applies these settings to a temporary deploy copy, preserving base
 inheritance and removing the copy when pytest exits. No test-specific deploy
@@ -876,8 +958,6 @@ emitted audio duration. Stall ratio is engine-resident time outside that work
 union divided by emitted audio duration; it is not a playback-underrun ratio.
 These client/server response metrics display mean, median and P99. The harness
 requires nonempty, finite measurements; missing stats do not pass as zeros.
-The stats-enabled workload is named `c8_accuracy_response_stats_v5`; it needs a
-new measured baseline rather than reusing the earlier stats-disabled results.
 
 OmniInteract judging uses the same formal outputs as the performance report and
 records All Global IA-QTF1 plus evaluated/skipped counts. The official eligibility
@@ -904,12 +984,8 @@ The `max_concurrent_requests` statistic counts sessions touching each whole-seco
 bucket. At a wave boundary it can exceed the instantaneous concurrency because
 ending and starting sessions in the same second share a bucket.
 
-The configuration is named `c8_accuracy_response_stats_v5` to distinguish its sample
-selection and judging from older workloads. Use matching hardware and workload
-versions for comparisons; previous C1/C8/C16 16-source-pool results are not baselines
-for these expanded jobs. The earlier `c8_accuracy_response_v3` runs used V1
-with Thinker prefix caching disabled; record the runner and cache settings when
-comparing results.
+For performance comparisons, match the hardware, sample IDs, concurrency, model runner,
+prefix caching and session statistics settings.
 
 ### Seed-TTS reference speech as real audio input
 
@@ -1320,6 +1396,7 @@ Explanation:
   number of remaining output chunks. The TPOP abbreviation follows Qwen3.5-Omni Technical Report.
 
 - ICL (Inter-Chunk Latency): Time between two consecutive output chunks produced by the same stage. Keep the
-  name ITL in text stage for easier mapping.
+  name ITL in text stage for easier mapping. Selecting `icl` with `--save-result` writes the sample count,
+  mean, median, and configured percentiles by internal stream stage ID under `stage_icl_ms`.
 
 </details>

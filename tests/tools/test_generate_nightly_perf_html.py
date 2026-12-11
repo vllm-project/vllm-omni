@@ -24,12 +24,14 @@ def test_generate_html_report_with_perf_templates(tmp_path: Path):
     perf_scripts_dir = repo_root / "tests" / "dfx" / "perf" / "scripts"
 
     omni_template_path = perf_scripts_dir / "result_omni_template.json"
-    diffusion_template_path = perf_scripts_dir / "diffusion_result_template.json"
 
     omni_record = json.loads(omni_template_path.read_text(encoding="utf-8"))
-    diffusion_records = json.loads(diffusion_template_path.read_text(encoding="utf-8"))
-    diffusion_records[0]["endpoint"] = "/v1/videos"
-    diffusion_records[0]["result"]["endpoint"] = "/v1/videos"
+    diffusion_records = [
+        {
+            "endpoint": "/v1/videos",
+            "result": {"endpoint": "/v1/videos"},
+        }
+    ]
 
     input_dir = tmp_path / "input"
     diffusion_input_dir = tmp_path / "diffusion_input"

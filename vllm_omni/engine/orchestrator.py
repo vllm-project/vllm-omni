@@ -43,7 +43,10 @@ from vllm.v1.engine import EngineCoreOutputs, EngineCoreRequest, FinishReason
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.metrics.stats import IterationStats
 
-from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_mrv2_data_plane
+from vllm_omni.core.sched.omni_scheduling_coordinator import (
+    uses_native_mrv2_data_plane,
+    uses_native_qwen3_omni_resumable,
+)
 from vllm_omni.data_entry_keys import (
     ASYNC_CHUNK_PREWARM_NS,
     FIRST_AUDIO_KEY,
@@ -62,6 +65,7 @@ from vllm_omni.engine import (
 )
 from vllm_omni.engine.async_engine_utils import apply_omni_final_stage_metadata, scope_stage_replica_mm_uuids
 from vllm_omni.engine.cfg_companion_tracker import CfgCompanionTracker
+from vllm_omni.engine.dit_load_state import DitLoadState
 from vllm_omni.engine.errors import NativeKVHandoffError
 from vllm_omni.engine.membership_controller import MembershipController
 from vllm_omni.engine.messages import (
@@ -80,12 +84,20 @@ from vllm_omni.engine.messages import (
     ShutdownRequestMessage,
     StageMetricsMessage,
     StageSubmissionMessage,
+    TextInputUpdate,
     UnregisterRemoteReplicaMessage,
 )
-from vllm_omni.engine.orchestrator_monitor import create_orch_monitor, replica_key
+from vllm_omni.engine.orchestrator_monitor import (
+    _NULL_ORCH_MONITOR,
+    OrchestratorMonitorBase,
+    create_orch_monitor,
+    replica_key,
+)
 from vllm_omni.engine.serialization import serialize_additional_information
 from vllm_omni.engine.shared_request_queue import SharedRequestQueue
 from vllm_omni.engine.stage_client import DiffusionSubmitKwargs
+from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClientBase
+from vllm_omni.engine.stage_init_utils import StageMetadata
 from vllm_omni.engine.stage_pool import StagePool, StageRequestMetrics, StageUnavailableError
 from vllm_omni.errors import DEFAULT_CLIENT_ERROR_TYPE, OmniClientError
 from vllm_omni.inputs.data import OmniPromptType, OmniSamplingParams
@@ -204,8 +216,14 @@ def build_engine_core_request_from_tokens(
 
     sampling_params = None
     pooling_params = None
+    return_hidden_states = False
     if isinstance(params, SamplingParams):
         sampling_params = params.clone()
+        extra_args = getattr(sampling_params, "extra_args", None)
+        if isinstance(extra_args, dict) and extra_args.get("return_hidden_states"):
+            # Lift the client-side extra_args opt-in onto the typed wire field
+            # so the runner never inspects free-form extra_args.
+            return_hidden_states = True
         if model_config is not None:
             remaining = model_config.max_model_len - length_from_prompt_token_ids_or_embeds(
                 prompt_token_ids, prompt_embeds
@@ -226,6 +244,9 @@ def build_engine_core_request_from_tokens(
     wire_payload: dict[str, Any] | None = None
     if isinstance(raw_additional_information, dict):
         wire_payload = dict(raw_additional_information)
+        # Deferred image/video stays on the original prompt for the orchestrator;
+        # keep it off the wire, where PIL images and video arrays cannot be serialized.
+        wire_payload.pop("deferred_multi_modal_data", None)
     additional_info_payload = serialize_additional_information(
         wire_payload,
         log_prefix=f"build_engine_core_request_from_tokens req={request_id}",
@@ -245,6 +266,7 @@ def build_engine_core_request_from_tokens(
         resumable=resumable,
         additional_information=additional_info_payload,
         model_intermediate_buffer=model_intermediate_buffer if isinstance(model_intermediate_buffer, dict) else None,
+        return_hidden_states=return_hidden_states,
     )
 
 
@@ -254,7 +276,7 @@ def _attach_async_chunk_prewarm_payload(
     stage_client: Any,
     request_id: str,
     stage_id: int,
-) -> None:
+) -> dict[str, Any] | None:
     """Add the stage's prewarm payload to its placeholder's additional_information.
 
     Keys are flat ``f"{ASYNC_CHUNK_PREWARM_NS}.{name}"`` so tensor values stay
@@ -262,7 +284,7 @@ def _attach_async_chunk_prewarm_payload(
     """
     payload_func = getattr(stage_client, "async_chunk_prewarm_payload_func", None)
     if not callable(payload_func):
-        return
+        return None
     try:
         payload = payload_func(prompt)
     except Exception:
@@ -273,14 +295,15 @@ def _attach_async_chunk_prewarm_payload(
             stage_id,
             exc_info=True,
         )
-        return
+        return None
     if not isinstance(payload, dict) or not payload:
-        return
+        return None
     additional_information = base_input.get("additional_information")
     base_input["additional_information"] = {
         **(additional_information if isinstance(additional_information, dict) else {}),
         **{f"{ASYNC_CHUNK_PREWARM_NS}.{key}": value for key, value in payload.items()},
     }
+    return payload
 
 
 def _update_stale_request_metadata(
@@ -370,6 +393,11 @@ class OrchestratorRequestState:
 
     # Per-request pipeline timing accumulator (milliseconds)
     pipeline_timings: dict[str, float] = field(default_factory=dict)
+    # Event-driven central-dispatch residence accumulated until a stage
+    # segment finishes and consumes the values into StageRequestStats.
+    dispatch_wait_total_ms: dict[int, float] = field(default_factory=dict)
+    dispatch_wait_max_ms: dict[int, float] = field(default_factory=dict)
+    dispatch_batches: dict[int, int] = field(default_factory=dict)
     # A session-owned request's lifetime belongs to a session (duplex), not to
     # its own ``finished`` flag: no synthetic terminal on the client queue, no
     # client emission of stage-0 segment ends, no terminal re-forward, no
@@ -468,8 +496,14 @@ class OrchestratorBase:
     _transfer_emitter: Any = None
     _prom_metrics: Any = None
     _stat_logger: OmniPrometheusStatLogger | None = None
+    _orch_monitor: OrchestratorMonitorBase = _NULL_ORCH_MONITOR
     collect_stage_metrics: bool = True
     tracer: Tracer | None = None
+    _dit_load_state: DitLoadState | None = None
+    _dit_load_aware: bool = False
+    _dit_load_fail_count: dict[tuple[int, int], int] | None = None
+    _DIT_LOAD_POLL_INTERVAL_S: float = 0.01
+    _DIT_LOAD_EVICT_THRESHOLD: int = 5
 
     def __init__(
         self,
@@ -478,6 +512,7 @@ class OrchestratorBase:
         rpc_async_queue: janus.AsyncQueue[EngineQueueMessage],
         stage_pools: list[StagePool],
         *,
+        stage_metadata: list[StageMetadata],
         async_chunk: bool = False,
         pd_config: dict[str, Any] | None = None,
         membership_controller: MembershipController | None = None,
@@ -489,6 +524,7 @@ class OrchestratorBase:
         collect_stage_metrics: bool = True,
         enable_orch_monitor: bool = False,
         tracer: Tracer | None = None,
+        dit_load_aware_config: list[dict[str, Any]] | None = None,
     ) -> None:
         self.tracer = tracer
         self.request_async_queue = request_async_queue
@@ -499,6 +535,7 @@ class OrchestratorBase:
         self.async_chunk = bool(async_chunk)
         self.num_stages = len(stage_pools)
         self.stage_pools: list[StagePool] = stage_pools
+        self.stage_metadata = stage_metadata
         self.log_stats = log_stats
         if log_stats and not collect_stage_metrics:
             raise ValueError("log_stats=True requires collect_stage_metrics=True")
@@ -543,6 +580,13 @@ class OrchestratorBase:
         self._event_driven_orch = _event_driven_orch_enabled()
 
         # Distributed membership (optional, injected by DistStageRuntime)
+        self._dit_load_aware = dit_load_aware_config is not None
+        self._dtps_pairs: list[dict[str, Any]] = dit_load_aware_config or []
+        self._dit_load_dirty_pairs: set[int] = set()
+        if self._dit_load_aware:
+            self._dit_load_state = DitLoadState()
+            self._dit_load_fail_count: dict[tuple[int, int], int] = {}
+
         self._membership = membership_controller
 
     def _init_metrics_state(
@@ -838,6 +882,8 @@ class OrchestratorBase:
 
     def _background_tasks(self) -> list[Coroutine[Any, Any, None]]:
         """Extra coroutines gathered with the request/output handlers in ``run()``."""
+        if self._dit_load_aware:
+            return [self._dit_load_poll_loop()]
         return []
 
     async def _shutdown_extensions(self) -> None:
@@ -1033,6 +1079,22 @@ class OrchestratorBase:
                     continue
                 target_pools.append(self.stage_pools[lid])
 
+        if method in ("reload_weights", "reset_weights"):
+            targets = {pool.stage_id for pool in target_pools}
+            for pool in self.stage_pools:
+                error = await pool.prepare_first_frame_weight_change(targets, bool(self.request_states), timeout)
+                if error is not None:
+                    rejected_ids = [target.stage_id for target in target_pools for _ in target.live_replica_ids()]
+                    await self.rpc_async_queue.put(
+                        CollectiveRPCResultMessage(
+                            rpc_id=rpc_id,
+                            method=method,
+                            stage_ids=rejected_ids,
+                            results=[{"supported": False, "error": error} for _ in rejected_ids],
+                        )
+                    )
+                    return
+
         results: list[Any] = []
         stage_ids: list[int] = []
         for pool in target_pools:
@@ -1089,6 +1151,30 @@ class OrchestratorBase:
                 key = replica_key(stage_id, replica_id)
                 samples[key] = pool.replica_monitor_sample(replica_id)
         return samples
+
+    def _record_dispatch_residence(
+        self,
+        stage_id: int,
+        outputs: list[object],
+        wait_ms: float,
+        raw_terminal_request_ids: set[str] | None = None,
+    ) -> None:
+        """Attribute one ready-queue residence sample to each request in a batch."""
+        request_ids = {str(request_id) for request_id in (raw_terminal_request_ids or ())}
+        for output in outputs:
+            request_id = getattr(output, "request_id", None)
+            if request_id is None:
+                continue
+            request_ids.add(str(request_id))
+
+        wait_ms = max(float(wait_ms), 0.0)
+        for request_id in request_ids:
+            req_state = self.request_states.get(request_id)
+            if req_state is None:
+                continue
+            req_state.dispatch_wait_total_ms[stage_id] = req_state.dispatch_wait_total_ms.get(stage_id, 0.0) + wait_ms
+            req_state.dispatch_wait_max_ms[stage_id] = max(req_state.dispatch_wait_max_ms.get(stage_id, 0.0), wait_ms)
+            req_state.dispatch_batches[stage_id] = req_state.dispatch_batches.get(stage_id, 0) + 1
 
     async def _orchestration_output_handler(self) -> None:
         """Poll all stages, handle transfers, send final outputs to main."""
@@ -1192,16 +1278,44 @@ class OrchestratorBase:
             # Only streaming requests maintain the per-stage segment snapshot.
             if req_state.streaming.enabled:
                 raw_mm = self._completion_multimodal_output(eco, None)
+                output_metadata = dict(raw_mm) if segment_finished and isinstance(raw_mm, dict) else {}
+                if stage_id == 0 and req_state.session_owned:
+                    # Preserve the first nonempty prefill identity until this unit's
+                    # terminal decode. Batched steps can republish another append's
+                    # payload, and MRv2 Thinkers carry the ID only in pooling_output.
+                    input_key = "meta.duplex_input_item_id_utf8"
+                    previous = req_state.streaming.segment(stage_id)
+                    input_item_id = None if previous.finished else previous.output_metadata.get(input_key)
+                    if input_item_id is None:
+                        for channel in (raw_mm, getattr(eco, "pooling_output", None)):
+                            candidate = channel.get(input_key) if isinstance(channel, dict) else None
+                            if isinstance(candidate, torch.Tensor) and candidate.numel():
+                                input_item_id = candidate
+                                break
+                    if input_item_id is not None:
+                        output_metadata[input_key] = input_item_id
+                    if segment_finished or getattr(eco, "finish_reason", None) is not None:
+                        generation_tokens = getattr(eco, "num_generation_tokens", None)
+                        if generation_tokens is not None:
+                            output_metadata["segment_output_token_count"] = generation_tokens
                 req_state.streaming.segments[stage_id] = StreamingSegmentState(
                     finished=segment_finished,
-                    token_ids=(self._coerce_int_list(getattr(eco, "new_token_ids", None)) if segment_finished else []),
-                    output_metadata=(dict(raw_mm) if segment_finished and isinstance(raw_mm, dict) else {}),
+                    token_ids=self._coerce_int_list(getattr(eco, "new_token_ids", None)) if segment_finished else [],
+                    output_metadata=output_metadata,
                 )
                 req_state.streaming.new_prompt_len_snapshot = getattr(
                     eco,
                     "new_prompt_len_snapshot",
                     None,
                 )
+
+            # A capture step is delivered on its own, ahead of any ordinary output
+            # of the same poll: output kinds that withhold nonfinal outputs
+            # (FINAL_ONLY) must not withhold the step's actions.
+            if getattr(eco, "action_capture_payload", None) is not None or getattr(
+                eco, "action_capture_expected", False
+            ):
+                await self._route_capture_step(stage_id, eco, req_state, segment_finished)
 
             if await self._apply_raw_terminal_stage_finish(
                 stage_id,
@@ -1366,6 +1480,139 @@ class OrchestratorBase:
                 self._update_stage_replica_waiting(stage_id, replica_id, int(n_waiting))
         return diffusion_output.request_id == DIFFUSION_METRICS_ONLY_REQUEST_ID
 
+    async def _dit_load_poll_loop(self) -> None:
+        """Periodically collect DiT load and push snapshots to paired AR stages."""
+        while not self._shutdown_event.is_set():
+            try:
+                await self._poll_dit_load_cycle()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.debug("[Orchestrator] DTPS load poll cycle failed", exc_info=True)
+            await asyncio.sleep(self._DIT_LOAD_POLL_INTERVAL_S)
+
+    async def _poll_dit_load_cycle(self) -> None:
+        """One bounded DTPS pass: collect loads per pair, push one snapshot per pair."""
+        state = self._dit_load_state
+        if state is None or not self._dit_load_aware:
+            return
+        for pair in self._dtps_pairs:
+            dit_stage_id = pair["dit_stage_id"]
+            pool = self.stage_pools[dit_stage_id]
+            changed = await self._collect_pair_dit_load(dit_stage_id, pool)
+            if not changed and dit_stage_id not in self._dit_load_dirty_pairs:
+                continue
+            success = await self._push_dit_load_to_ar(state, dit_stage_id)
+            if success:
+                self._dit_load_dirty_pairs.discard(dit_stage_id)
+            else:
+                self._dit_load_dirty_pairs.add(dit_stage_id)
+
+    async def _collect_pair_dit_load(self, stage_id: int, pool: StagePool) -> bool:
+        """Poll one pair's live DiT replicas; return True when any entry changed."""
+        state = self._dit_load_state
+        fail_counts = self._dit_load_fail_count
+        if state is None or fail_counts is None:
+            return False
+        changed = False
+        for replica_id in pool.available_replica_ids():
+            if not pool.check_dit_health(replica_id):
+                logger.warning(
+                    "[OmniDTPS] DiT health check failed for stage-%s rep-%s; evicting its load entry",
+                    stage_id,
+                    replica_id,
+                )
+                self._remove_dit_load_entry(stage_id, replica_id)
+                changed = True
+                continue
+            load = await pool.poll_dit_load(replica_id)
+            key = (stage_id, replica_id)
+            if load is None:
+                fail_counts[key] = fail_counts.get(key, 0) + 1
+                if fail_counts[key] >= self._DIT_LOAD_EVICT_THRESHOLD:
+                    logger.warning(
+                        "[OmniDTPS] DiT load poll returned None %d times for stage-%s rep-%s; evicting its load entry",
+                        self._DIT_LOAD_EVICT_THRESHOLD,
+                        stage_id,
+                        replica_id,
+                    )
+                    self._remove_dit_load_entry(stage_id, replica_id)
+                    fail_counts[key] = 0
+                    changed = True
+                continue
+            fail_counts[key] = 0
+            waiting, running, waiting_ids, running_ids = load
+            try:
+                replica_changed = state.update(
+                    stage_id,
+                    replica_id,
+                    waiting,
+                    running,
+                    waiting_ids=waiting_ids,
+                    running_ids=running_ids,
+                )
+            except Exception:
+                logger.debug(
+                    "[Orchestrator] DitLoadState.update failed for stage-%s rep-%s",
+                    stage_id,
+                    replica_id,
+                    exc_info=True,
+                )
+                continue
+            if replica_changed:
+                logger.info(
+                    "[OmniDTPS] poll stage-%s rep-%s: waiting=%d running=%d",
+                    stage_id,
+                    replica_id,
+                    waiting,
+                    running,
+                )
+                changed = True
+        return changed
+
+    def _remove_dit_load_entry(self, stage_id: int, replica_id: int) -> None:
+        """Drop one replica's load entry, tolerating state-level failures."""
+        state = self._dit_load_state
+        if state is None:
+            return
+        try:
+            state.remove(stage_id, replica_id)
+        except Exception:
+            logger.debug(
+                "[Orchestrator] DitLoadState.remove failed for stage-%s rep-%s",
+                stage_id,
+                replica_id,
+                exc_info=True,
+            )
+
+    async def _invalidate_dit_load(self, stage_id: int, replica_id: int) -> None:
+        """Drop a departed DiT replica's load entry and republish the pair snapshot."""
+        if not self._dit_load_aware or self._dit_load_state is None:
+            return
+        if stage_id not in {p["dit_stage_id"] for p in self._dtps_pairs}:
+            return
+        self._remove_dit_load_entry(stage_id, replica_id)
+        success = await self._push_dit_load_to_ar(self._dit_load_state, stage_id)
+        if success:
+            self._dit_load_dirty_pairs.discard(stage_id)
+        else:
+            self._dit_load_dirty_pairs.add(stage_id)
+
+    async def _push_dit_load_to_ar(self, state: DitLoadState, dit_stage_id: int | None = None) -> bool:
+        """Push pair snapshots to their AR stages via the UTILITY channel."""
+        if not self._dit_load_aware:
+            return True
+        all_ok = True
+        for pair in self._dtps_pairs:
+            if dit_stage_id is not None and pair["dit_stage_id"] != dit_stage_id:
+                continue
+            ar_stage_id = pair["ar_stage_id"]
+            snapshot = state.snapshot(stage_id=pair["dit_stage_id"])
+            pool = self.stage_pools[ar_stage_id]
+            if not await pool.push_dit_load(snapshot):
+                all_ok = False
+        return all_ok
+
     async def _orchestration_loop(self) -> None:
         """Poll stage pools and route logical outputs."""
         while not self._shutdown_event.is_set():
@@ -1439,7 +1686,7 @@ class OrchestratorBase:
         task churn) is removed. Diffusion stages keep their nowait-poll contract
         via a per-pool poller task feeding the same queue.
         """
-        ready_q: asyncio.Queue[tuple[str, int, int, Any]] = asyncio.Queue()
+        ready_q: asyncio.Queue[tuple[float, str, int, int, Any]] = asyncio.Queue()
         readers: dict[tuple[int, int], tuple[asyncio.Task, Any]] = {}
         pollers: dict[int, asyncio.Task] = {}
         reaped: list[asyncio.Task] = []
@@ -1458,12 +1705,12 @@ class OrchestratorBase:
                     if raw_outputs is None:
                         await asyncio.sleep(0.001)
                         continue
-                    await ready_q.put(("llm", stage_id, replica_id, raw_outputs))
+                    await ready_q.put((_time.perf_counter(), "llm", stage_id, replica_id, raw_outputs))
                     self._orch_monitor.set_dispatch_queue_size(ready_q.qsize())
             except asyncio.CancelledError:
                 raise
             except BaseException as e:  # noqa: BLE001 - routed to the dispatcher
-                await ready_q.put(("error", stage_id, replica_id, e))
+                await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, e))
 
         async def _diffusion_poller(stage_id: int, pool: StagePool) -> None:
             try:
@@ -1473,18 +1720,18 @@ class OrchestratorBase:
                         try:
                             output = pool.poll_diffusion_output(replica_id)
                         except EngineDeadError as e:
-                            await ready_q.put(("error", stage_id, replica_id, e))
+                            await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, e))
                             continue
                         if output is None:
                             continue
-                        await ready_q.put(("diffusion", stage_id, replica_id, output))
+                        await ready_q.put((_time.perf_counter(), "diffusion", stage_id, replica_id, output))
                         self._orch_monitor.set_dispatch_queue_size(ready_q.qsize())
                         got = True
                     await asyncio.sleep(0 if got else 0.001)
             except asyncio.CancelledError:
                 raise
             except BaseException as e:  # noqa: BLE001 - routed to the dispatcher
-                await ready_q.put(("error", stage_id, -1, e))
+                await ready_q.put((_time.perf_counter(), "error", stage_id, -1, e))
 
         def _reconcile_readers() -> None:
             """Track available replicas: spawn/reap LLM readers and diffusion pollers.
@@ -1618,8 +1865,9 @@ class OrchestratorBase:
                     if not done:
                         self._orch_monitor.note_loop(idle=True)
                     continue
-                kind, stage_id, replica_id, payload = pending_get.result()
+                enqueued_at, kind, stage_id, replica_id, payload = pending_get.result()
                 pending_get = None
+                dispatch_wait_ms = max((_time.perf_counter() - enqueued_at) * 1000.0, 0.0)
                 # Record the queue after dequeue so the gauge reflects work
                 # still waiting for dispatch rather than producer-side depth.
                 self._orch_monitor.set_dispatch_queue_size(ready_q.qsize())
@@ -1683,6 +1931,12 @@ class OrchestratorBase:
                     )
                     raise
 
+                self._record_dispatch_residence(
+                    stage_id,
+                    processed,
+                    dispatch_wait_ms,
+                    raw_terminal_request_ids,
+                )
                 await self._handle_processed_outputs(stage_id, replica_id, processed)
                 await self._finish_raw_terminal_requests(stage_id, replica_id, raw_terminal_request_ids)
                 # Mirrors the legacy loop, which sets idle=False only after a
@@ -1708,6 +1962,14 @@ class OrchestratorBase:
             if pending_get is not None:
                 cleanup.append(pending_get)
             await asyncio.gather(*cleanup, return_exceptions=True)
+
+    async def _route_capture_step(self, stage_id: int, eco: Any, req_state: Any, segment_finished: bool) -> None:
+        """Hand one step's action-capture payload to the request's session.
+
+        The base orchestrator has no session to deliver to; the duplex
+        orchestrator queues a capture step on the owning session's mailbox.
+        """
+        del stage_id, eco, req_state, segment_finished
 
     async def _handle_processed_outputs(self, stage_id: int, replica_id: int, outputs: list[Any]) -> None:
         """Route processed stage outputs produced by one stage poll."""
@@ -1762,6 +2024,12 @@ class OrchestratorBase:
             req_state.pipeline_timings["queue_wait_ms"] = req_state.pipeline_timings.get("queue_wait_ms", 0.0) + wait_ms
         if self.collect_stage_metrics:
             stage_metrics.pipeline_timings = dict(req_state.pipeline_timings)
+            stage_metrics.orchestrator_snapshot = self._orch_monitor.snapshot()
+        dispatch_batches = req_state.dispatch_batches.pop(stage_id, None)
+        if dispatch_batches is not None:
+            stage_metrics.orchestrator_dispatch_wait_ms = req_state.dispatch_wait_total_ms.pop(stage_id, 0.0)
+            stage_metrics.orchestrator_dispatch_wait_max_ms = req_state.dispatch_wait_max_ms.pop(stage_id, 0.0)
+            stage_metrics.orchestrator_dispatch_batches = dispatch_batches
         return stage_metrics
 
     async def _handle_stage_error(
@@ -1834,6 +2102,7 @@ class OrchestratorBase:
         sessions with a typed error instead of letting them time out.
         """
         self._remove_stage_replica_metrics(stage_id, replica_id)
+        await self._invalidate_dit_load(stage_id, replica_id)
         await self._on_replica_removed(stage_id, replica_id)
 
     async def _on_replica_removed(self, stage_id: int, replica_id: int) -> None:
@@ -1885,6 +2154,7 @@ class OrchestratorBase:
         )
         pool.evict_replica(replica_id)
         self._remove_stage_replica_metrics(stage_id, replica_id)
+        await self._invalidate_dit_load(stage_id, replica_id)
         if failed_request_id is not None:
             # A rejected submission can retain its binding when abort also
             # fails. Evict before cleanup so it cannot abort the dead engine
@@ -2396,13 +2666,19 @@ class OrchestratorBase:
                 final_output_type=final_output_type,
                 audio_sample_rate=pool._infer_audio_sample_rate(),
             )
+            stage_metrics = self._attach_finished_stage_metrics(
+                stage_id,
+                replica_id,
+                terminal_output,
+                req_state,
+            )
             await self.output_async_queue.put(
                 OutputMessage(
                     request_id=request_id,
                     stage_id=stage_id,
                     replica_id=replica_id,
                     engine_outputs=terminal_output,
-                    metrics=None,
+                    metrics=stage_metrics,
                     finished=True,
                     stage_submit_ts=req_state.stage_submit_ts.get(stage_id),
                 )
@@ -2819,6 +3095,24 @@ class OrchestratorBase:
     ) -> Any:
         """Process a bypassing request's raw prompt with the input processor that also prepares the
         prompts forwarded to this stage, so the stage keeps a single multimodal cache sender."""
+        startup_marker = os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP")
+        if (
+            stage_id == 1
+            and startup_marker
+            and req_id.startswith("minicpmo-talker-startup-")
+            and os.path.isfile(startup_marker)
+            and self._next_stage_input_is_tokens(prompt)
+        ):
+            # A synthetic Talker handoff is already tokenized. Use the same
+            # constructor as a normal Thinker-to-Talker transfer.
+            request = await self._build_next_stage_request(
+                req_id,
+                stage_id,
+                prompt,
+                req_state.sampling_params_list[stage_id],
+                replica_id=replica_id,
+            )
+            return apply_omni_final_stage_metadata(request, req_state.final_stage_id)
         if replica_id is not None:
             prompt = await asyncio.to_thread(self._scope_stage_mm_cache_to_replica, stage_id, prompt, replica_id)
         request = await self._process_stage_inputs(
@@ -3143,20 +3437,20 @@ class OrchestratorBase:
         if pinned_replica_id is not None:
             next_pool.bind_request_to_replica(req_id, pinned_replica_id)
         route_kwargs: dict[str, Any] = {} if pinned_replica_id is None else {"pinned_replica_id": pinned_replica_id}
-        if not next_pool.live_replica_ids():
-            # The downstream stage lost all of its replicas before this in-flight
-            # request could be forwarded.
+        # Fail the request if the next stage has no live replica to forward to (i.e., they died
+        # while it was in flight), unless it yields here instead, as /v1/run calls do.
+        if req_state.yield_stage_id != src_stage_id and not next_pool.live_replica_ids():
             await self._fail_request_dead_stage(req_id, next_logical)
             return
-        next_client = next_pool.stage_client
+        next_metadata = self.stage_metadata[next_logical]
         params = req_state.sampling_params_list[next_logical]
         source_outputs = [output]
         next_stage_resumable = is_streaming_session and not is_final_update
         already_submitted = self._next_stage_already_submitted(src_stage_id, req_state)
-        requires_multimodal_data = getattr(next_client, "requires_multimodal_data", False)
+        requires_multimodal_data = next_metadata.requires_multimodal_data
         _t_submit_start = _time.perf_counter()
 
-        if next_pool.stage_type == "diffusion":
+        if next_metadata.stage_type == "diffusion":
             # Gate: never dispatch with an incomplete CFG bundle. Checked
             # non-destructively BEFORE popping — a pop-then-redefer would lose
             # the partial outputs. all_companions_done is trustworthy here
@@ -3201,9 +3495,9 @@ class OrchestratorBase:
                 )
                 return
             diffusion_source_outputs = [output, *companion_outputs]
-            if next_client is not None and next_client.custom_process_input_func is not None:
+            if next_metadata.custom_process_input_func is not None:
                 _t_ar2d = _time.perf_counter()
-                _fn = next_client.custom_process_input_func
+                _fn = next_metadata.custom_process_input_func
                 _extra_kwargs: dict[str, Any] = {}
                 # TODO: replace signature probe with explicit kwarg contract.
                 try:
@@ -3286,7 +3580,7 @@ class OrchestratorBase:
             else:
                 diffusion_prompt = req_state.prompt
 
-            submit_kwargs = self._diffusion_submit_kwargs(req_id, src_stage_id, next_client, req_state, output)
+            submit_kwargs = self._diffusion_submit_kwargs(req_id, src_stage_id, next_metadata, req_state, output)
             payload_sender_info = self._build_payload_sender_info(src_stage_id, request_id=req_id, req_state=req_state)
             if payload_sender_info is not None:
                 submit_kwargs["payload_sender_info"] = payload_sender_info
@@ -3368,9 +3662,9 @@ class OrchestratorBase:
             req_state.streaming.source_token_decoder = decode
 
         try:
-            assert next_client is not None
-            process_inputs = getattr(next_client, "process_engine_inputs")
-            next_inputs = process_inputs(
+            next_inputs = StageEngineCoreClientBase.process_engine_inputs(
+                next_metadata,
+                next_pool.stage_vllm_config,
                 source_outputs,
                 req_state.prompt,
                 streaming_context=req_state.streaming,
@@ -3408,8 +3702,11 @@ class OrchestratorBase:
                 return
 
             final_stage_id = req_state.final_stage_id
+            # async-chunk may have prewarmed stages past this one; they will
+            # never receive input, so abort them instead of waiting for timeout.
+            prewarmed_downstream = any(stage > src_stage_id for stage in req_state.stage_submit_ts)
             final_pool = self.stage_pools[final_stage_id]
-            final_output_type = getattr(final_pool.stage_client, "final_output_type", None)
+            final_output_type = self.stage_metadata[final_stage_id].final_output_type
             terminal_output = _build_terminal_empty_output(
                 req_id,
                 final_output_type=final_output_type,
@@ -3436,7 +3733,9 @@ class OrchestratorBase:
                     stage_submit_ts=submit_ts,
                 )
             )
-            await self._cleanup_request_ids([req_id, *self._cfg_tracker.cleanup_parent(req_id)])
+            await self._cleanup_request_ids(
+                [req_id, *self._cfg_tracker.cleanup_parent(req_id)], abort=prewarmed_downstream
+            )
             return
 
         self._annotate_next_stage_inputs(src_stage_id, req_state, next_inputs)
@@ -3726,6 +4025,8 @@ class OrchestratorBase:
                 except StageUnavailableError:
                     await self._fail_request_dead_stage(request_id, route_stage_id)
                     return False
+            if next_stage_id == 2 and pinned_replica_id is None and not req_state.session_owned:
+                pinned_replica_id = next_pool.select_code2wav_replica(request_id)
             route_kwargs: dict[str, Any] = {} if pinned_replica_id is None else {"pinned_replica_id": pinned_replica_id}
             stamp_downstream_stage_submit(
                 req_state,
@@ -3740,7 +4041,7 @@ class OrchestratorBase:
                 submit_kwargs = self._diffusion_submit_kwargs(
                     request_id,
                     next_stage_id - 1,
-                    next_pool.stage_client,
+                    self.stage_metadata[next_stage_id],
                     req_state,
                 )
                 submitted = await self._dispatch_or_fail_request(
@@ -3790,11 +4091,23 @@ class OrchestratorBase:
                         memo,
                     )
                     if "additional_information" in original_prompt:
+                        raw_additional_info = original_prompt["additional_information"]
+                        if isinstance(raw_additional_info, dict) and "deferred_multi_modal_data" in raw_additional_info:
+                            # Deferred visuals belong to the raw prompt for stage handoff,
+                            # not to prewarmed downstream wire placeholders.
+                            raw_additional_info = {
+                                k: v for k, v in raw_additional_info.items() if k != "deferred_multi_modal_data"
+                            }
                         base_input["additional_information"] = copy_request_snapshot(
-                            original_prompt["additional_information"],
+                            raw_additional_info,
                             memo,
                             shared_types=(torch.Tensor,),
                         )
+                        additional_information = base_input["additional_information"]
+                        if isinstance(additional_information, dict):
+                            for key in list(additional_information):
+                                if key == "input_stream" or key.startswith("input_stream."):
+                                    additional_information.pop(key)
                 else:
                     base_input = {}
 
@@ -3807,13 +4120,19 @@ class OrchestratorBase:
                 if attach_prewarm_payload and not req_state.session_owned and not downstream_resumable:
                     # Pass the original prompt: base_input has already dropped
                     # multi_modal_data, which the payload function may read.
-                    _attach_async_chunk_prewarm_payload(
+                    payload = _attach_async_chunk_prewarm_payload(
                         base_input,
                         req_state.prompt,
                         next_pool.stage_client,
                         request_id,
                         next_stage_id,
                     )
+                    if payload and not route_kwargs and next_pool.route_by_reference:
+                        ref = payload.get("ref_audio")
+                        if isinstance(ref, torch.Tensor) and ref.device.type == "cpu":
+                            replica = next_pool.select_reference_replica(request_id, ref)
+                            if replica is not None:
+                                route_kwargs["pinned_replica_id"] = replica
                 request = build_engine_core_request_from_tokens(
                     request_id=request_id,
                     prompt=base_input,
@@ -3892,7 +4211,7 @@ class OrchestratorBase:
         config = getattr(self.stage_pools[source_stage_id].stage_vllm_config, "kv_transfer_config", None)
         if getattr(config, "kv_role", None) != "kv_producer":
             return
-        if self.stage_pools[source_stage_id + 1].stage_type != "diffusion":
+        if self.stage_metadata[source_stage_id + 1].stage_type != "diffusion":
             return
 
         from vllm_omni.diffusion.diffusion_kv.kv_connector import build_source_kv_transfer_params, mint_transfer_id
@@ -3911,11 +4230,11 @@ class OrchestratorBase:
         self,
         request_id: str,
         source_stage_id: int,
-        next_client: Any,
+        next_metadata: StageMetadata,
         req_state: OrchestratorRequestState,
         output: Any = None,
     ) -> DiffusionSubmitKwargs:
-        source_stage_ids = list(getattr(next_client, "engine_input_source", None) or [source_stage_id])
+        source_stage_ids = list(next_metadata.engine_input_source or [source_stage_id])
         if req_state.native_kv_transfer_id is None:
             return {"kv_sender_info": self._build_kv_sender_info(source_stage_ids, request_id=request_id)}
         if output is None:
@@ -4043,6 +4362,25 @@ class Orchestrator(OrchestratorBase):
             await self._handle_add_request(cast(StageSubmissionMessage, msg))
         elif msg_type == "streaming_update":
             await self._handle_streaming_update(cast(StageSubmissionMessage, msg))
+        elif msg_type == "append_text":
+            append = cast(TextInputUpdate, msg)
+            state = self.request_states.get(append.request_id)
+            if state is None:
+                await self.output_async_queue.put(
+                    ErrorMessage(
+                        request_id=append.request_id,
+                        error="No active request for text input append",
+                        fatal=False,
+                        status_code=400,
+                    )
+                )
+            else:
+                await self._dispatch_or_fail_request(
+                    lambda: self.stage_pools[state.entry_stage_id].append_text(append),
+                    req_id=state.request_id,
+                    stage_id=state.entry_stage_id,
+                    operation="append_text",
+                )
         elif msg_type == "add_companion_request":
             await self._handle_add_companion(cast(AddCompanionRequestMessage, msg))
         elif msg_type == "interaction":
@@ -4085,7 +4423,7 @@ class Orchestrator(OrchestratorBase):
         req_id = msg.request_id
         receiver_stage_id = msg.receiver_stage_id
         try:
-            msg.ensure_valid([pool.stage_type for pool in self.stage_pools])
+            msg.ensure_valid([metadata.stage_type for metadata in self.stage_metadata])
         except ValueError as exc:
             await self._fail_request_client_error(req_id, receiver_stage_id, str(exc))
             return
@@ -4152,10 +4490,7 @@ class Orchestrator(OrchestratorBase):
         for stage_id in range(1, min(final_stage_id, len(self.stage_pools) - 1) + 1):
             vllm_config = getattr(self.stage_pools[stage_id], "stage_vllm_config", None)
             model_config = getattr(vllm_config, "model_config", None)
-            if uses_native_mrv2_data_plane(
-                model_config,
-                use_v2_model_runner=bool(getattr(model_config, "use_v2_model_runner", False)),
-            ):
+            if uses_native_mrv2_data_plane(model_config):
                 return stage_id
         return None
 
@@ -4209,35 +4544,57 @@ class Orchestrator(OrchestratorBase):
             return
 
         if getattr(prompt, "resumable", False):
-            for active_stage_id in range(stage_id, min(final_stage_id, len(self.stage_pools) - 1) + 1):
-                vllm_config = getattr(self.stage_pools[active_stage_id], "stage_vllm_config", None)
-                model_config = getattr(vllm_config, "model_config", None)
-                hf_config = getattr(model_config, "hf_config", None)
-                spec_config = getattr(vllm_config, "speculative_config", None)
-                if (
-                    getattr(hf_config, "model_type", None) == "qwen3_omni_moe"
-                    and spec_config is not None
-                    and spec_config.use_dflash()
-                ):
+            active_configs = [
+                getattr(self.stage_pools[index], "stage_vllm_config", None)
+                for index in range(stage_id, min(final_stage_id + 1, len(self.stage_pools)))
+            ]
+            entry_spec_config = getattr(active_configs[0], "speculative_config", None)
+            native_resume = (
+                entry_spec_config is not None
+                and entry_spec_config.method == "dflash"
+                and all(
+                    uses_native_qwen3_omni_resumable(getattr(config, "model_config", None))
+                    and not getattr(getattr(config, "scheduler_config", None), "async_scheduling", False)
+                    for config in active_configs
+                )
+            )
+            # Thinker-only requests have no cross-stage speech spans.
+            if final_stage_id > stage_id:
+                for active_stage_id in range(stage_id, min(final_stage_id, len(self.stage_pools) - 1) + 1):
+                    vllm_config = getattr(self.stage_pools[active_stage_id], "stage_vllm_config", None)
+                    model_config = getattr(vllm_config, "model_config", None)
+                    hf_config = getattr(model_config, "hf_config", None)
+                    spec_config = getattr(vllm_config, "speculative_config", None)
+                    if getattr(hf_config, "model_type", None) != "qwen3_omni_moe":
+                        continue
+                    if spec_config is None or spec_config.method != "dflash":
+                        continue
+                    if (
+                        self.async_chunk
+                        and active_stage_id == stage_id
+                        and (native_resume or not uses_native_mrv2_data_plane(model_config))
+                        and not getattr(getattr(vllm_config, "scheduler_config", None), "async_scheduling", False)
+                        and not getattr(getattr(vllm_config, "cache_config", None), "enable_prefix_caching", False)
+                        and self._stage_receives_async_chunks(stage_id + 1)
+                    ):
+                        continue
                     cleanup_request_artifact_dirs(artifact_dirs)
                     await self._fail_request_client_error(
                         request_id,
                         stage_id,
                         f"streaming (resumable) input is not supported with Qwen3-Omni DFlash on stage "
-                        f"{active_stage_id}; disable DFlash for streaming input or use a non-resumable request",
+                        f"{active_stage_id} in this configuration; speech requires async_chunk, "
+                        "synchronous Thinker scheduling and disabled Thinker prefix caching",
                     )
                     return
             mrv2_stage_id = self._native_mrv2_receiver_stage(final_stage_id)
-            if mrv2_stage_id is not None:
-                # Streaming-input sessions replace downstream prompts through
-                # the V1 chunk adapter, which MRv2's native data plane lacks.
+            if mrv2_stage_id is not None and not native_resume:
                 cleanup_request_artifact_dirs(artifact_dirs)
                 await self._fail_request_client_error(
                     request_id,
                     stage_id,
-                    f"streaming (resumable) input is not supported: stage {mrv2_stage_id} runs on "
-                    "model_runner v2, which supports turn-based requests only; select a V2 duplex profile "
-                    "for that stage",
+                    f"streaming (resumable) input is not supported: stage {mrv2_stage_id} supports turn-based "
+                    "requests only. Select a deployment with duplex support for that stage.",
                 )
                 return
 

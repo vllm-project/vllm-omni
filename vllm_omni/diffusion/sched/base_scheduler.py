@@ -48,8 +48,10 @@ from vllm_omni.diffusion.sched.interface import (
     StepBatchSamplingParamsKey,
     _AdmissionWaitDecision,
 )
+from vllm_omni.diffusion.utils.flow_matching import normalize_shift
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import per_sample_kv_count
+from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import absorb_attention_schedule_extra_args
 from vllm_omni.lora.utils import build_lora_batch_key
 
@@ -178,6 +180,14 @@ class BaseScheduler(ABC):
         return self._add_request_with_request_id(request.request_id, request)
 
     def _add_request_with_request_id(self, request_id: str, request: OmniDiffusionRequest) -> str:
+        extra_args = request.sampling_params.extra_args or {}
+        for name in ("flow_shift", "audio_flow_shift", "timestep_shift", "timesteps_shift"):
+            value = extra_args.get(name)
+            if value is not None:
+                try:
+                    normalize_shift(value, name=name)
+                except ValueError as exc:
+                    raise OmniClientError(str(exc)) from exc
         try:
             # A schedule written into extra_args after construction reaches here unabsorbed on the
             # inline stage client, whose clone() does not re-run __post_init__; the subprocess client
@@ -354,6 +364,10 @@ class BaseScheduler(ABC):
             scheduler_output.finished_req_ids.update(self._finished_req_ids)
             scheduler_output.kv_finished_request_ids.update(prefetch_finished_ids)
             scheduler_output.num_waiting_reqs = len(self._waiting)
+        # Set after every registration of this cycle, prefetch included. The
+        # diffusion Scheduler is a consumer (a delayed free raises), so receives
+        # are its only in-flight transfers; without a connector none exist.
+        scheduler_output.has_pending_kv_transfers = self._has_pending_kv_transfers()
 
         # update after schedule
         self._step_id += 1
@@ -445,7 +459,12 @@ class BaseScheduler(ABC):
             num_waiting_reqs=len(self._waiting),
             kv_required_request_ids=self._loading_sequence_ids(drain_request_ids or []),
             kv_poll_only=True,
+            has_pending_kv_transfers=self._has_pending_kv_transfers(),
         )
+
+    def _has_pending_kv_transfers(self) -> bool:
+        """Whether a registered receive still awaits acknowledgement by every rank."""
+        return self._kv_connector is not None and bool(self._kv_loading_request_ids)
 
     @abstractmethod
     def update_from_output(self, sched_output: DiffusionSchedulerOutput, output: BaseRunnerOutput) -> set[str]:

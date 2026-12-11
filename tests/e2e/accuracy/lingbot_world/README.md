@@ -1,6 +1,6 @@
 # LingBot World accuracy
 
-Each profile carries WBench and VBench `score_floors`: every recorded score
+Each blocking profile carries WBench and VBench `score_floors`: every recorded score
 minus 0.05, rounded down to four decimals. Binary `dynamic_degree` is reported
 but has no floor. The semantic suites report `comparison_status: score_floor`
 and fail when any listed score is missing or below its floor. A profile without
@@ -12,6 +12,28 @@ floors is rejected.
 - NPU (`configs/npu.json`): vllm-omni-npu-ci build 11412 at
   `49a7059849dd235e26ce43221bf33c06ea2f7ba7` (A2 generation, H100 scoring).
   The largest per-dimension difference against CUDA build 19532 was 0.0499.
+
+### Qualify ROCm accuracy
+
+AMD NIGHTLY captures the same pinned checkpoint, three scenes, SP2 topology and
+fixed-input VAE replay on two MI300-family GPUs. The advisory step publishes
+the generation manifest, checksums and raw outputs. The pinned WBench/VBench
+environment uses CUDA wheels. To score a capture, use an H100 checkout at its
+exact Git commit and set `AMD_BUILD_ID` to the source Buildkite build UUID:
+
+```bash
+buildkite-agent artifact download 'artifacts/rocm-lingbot-world-capture/**/*' . \
+    --build "$AMD_BUILD_ID" --step rocm-lingbot-world-capture
+python -m tests.e2e.accuracy.lingbot_world.prepare measure \
+    --profile tests/e2e/accuracy/lingbot_world/configs/rocm.json \
+    --generation artifacts/rocm-lingbot-world-capture --output artifacts/lingbot-rocm-scores \
+    --root "$HOME/.cache/lingbot-rocm-qualification/evaluators"
+```
+
+The three measurement reports are written under `artifacts/lingbot-rocm-scores`.
+Compare independent captures across workers before recording ROCm score floors
+and a ROCm precision baseline with its source artifact. The normal accuracy
+tests require those baselines for a blocking verdict.
 
 The numerical profiles contain recorded `precision_baseline` values from
 successful CUDA build [19900](https://buildkite.com/vllm/vllm-omni/builds/19900)
@@ -73,8 +95,8 @@ videos from the semantic
 tests. Server/cleanup failures remain failures. Generation hardware, source,
 model and workload are separate from the CUDA evaluator hardware.
 
-CUDA capture requires released vLLM 0.34.0 and Torch 2.14.0. NPU capture keeps
-its existing vLLM-Ascend 0.33.0 image and is not qualified for vLLM 0.34.0.
+Capture records the installed vLLM and PyTorch versions in `model.json` and
+`generation.json`. NPU capture also records `torch-npu` and `vllm-ascend`.
 
 CUDA generation uses two H100 GPUs with Ulysses/SP=2. NPU uses the existing
 four-device A2 configuration, followed by the same scorers on a CUDA worker.

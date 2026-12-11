@@ -19,23 +19,22 @@ from vllm_omni.diffusion.models.minimax_h3.lora import (
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
-# The eight Diffusers-layout artifacts published at lightx2v/Minimax-h3-Turbo,
-# with the contract each one implies. The ComfyUI export of an artifact is a
-# fused-QKV re-packing of the same weights and is not served.
-PUBLISHED = [
+ARTIFACTS = [
     ("minimax_h3_fl2v_turbo_4step_v0.1.safetensors", "fl2v", 4, _TURBO_VIDEO_SHIFT_544P),
     ("minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors", "fl2v", 4, _TURBO_VIDEO_SHIFT_768P),
     ("minimax_h3_fl2v_turbo_4step_v1.1_768p_bf16.safetensors", "fl2v", 4, _TURBO_VIDEO_SHIFT_768P),
     ("minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors", "fl2v", 4, _TURBO_VIDEO_SHIFT_768P),
+    ("minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16.safetensors", "fl2v", 4, _TURBO_VIDEO_SHIFT_768P),
     ("minimax_h3_fl2v_turbo_8step_v1.0_bf16.safetensors", "fl2v", 8, _TURBO_VIDEO_SHIFT_544P),
     ("minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors", "fl2v", 8, _TURBO_VIDEO_SHIFT_768P),
+    ("minimax_h3_fl2v_turbo_8step_v1.1_768p_bf16.safetensors", "fl2v", 8, _TURBO_VIDEO_SHIFT_768P),
     ("minimax_h3_ref2v_turbo_4step_v0.1_bf16.safetensors", "ref2v", 4, _TURBO_VIDEO_SHIFT_544P),
     ("minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors", "ref2v", 8, _TURBO_VIDEO_SHIFT_768P),
 ]
 
 
-@pytest.mark.parametrize(("filename", "task", "steps", "video_shift"), PUBLISHED)
-def test_every_published_artifact_is_recognised(filename: str, task: str, steps: int, video_shift: float) -> None:
+@pytest.mark.parametrize(("filename", "task", "steps", "video_shift"), ARTIFACTS)
+def test_every_matrix_artifact_is_recognised(filename: str, task: str, steps: int, video_shift: float) -> None:
     spec = parse_turbo_filename(filename)
     assert spec is not None, filename
     assert spec.filename == filename
@@ -48,9 +47,9 @@ def test_every_published_artifact_is_recognised(filename: str, task: str, steps:
     assert spec.alpha == 8.0
 
 
-def test_all_eight_artifacts_are_covered() -> None:
-    assert len(PUBLISHED) == 8
-    assert len({name for name, *_ in PUBLISHED}) == 8
+def test_artifact_matrix_has_no_duplicates() -> None:
+    assert len(ARTIFACTS) == 10
+    assert len({name for name, *_ in ARTIFACTS}) == 10
 
 
 @pytest.mark.parametrize(
@@ -85,7 +84,7 @@ def test_turbo_sla_artifact_is_recognised_with_its_training_sparsity() -> None:
     assert spec.attention_sparsity == 0.85
 
 
-@pytest.mark.parametrize(("filename", "task", "steps", "video_shift"), PUBLISHED)
+@pytest.mark.parametrize(("filename", "task", "steps", "video_shift"), ARTIFACTS)
 def test_dense_artifacts_declare_no_attention_sparsity(
     filename: str, task: str, steps: int, video_shift: float
 ) -> None:
@@ -103,7 +102,7 @@ def test_sigma_points_follow_the_step_count() -> None:
     assert _spec("minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors").sigma_points == 9
 
 
-@pytest.mark.parametrize(("filename", "task", "steps", "video_shift"), PUBLISHED)
+@pytest.mark.parametrize(("filename", "task", "steps", "video_shift"), ARTIFACTS)
 def test_turbo_request_counts_evaluations_and_preserves_sigma_grid(filename, task, steps, video_shift):
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
     from vllm_omni.diffusion.models.minimax_h3.time_request import minimax_h3_time_shift_sigmas
@@ -131,3 +130,6 @@ def test_task_family_decides_supported_tasks() -> None:
     ref2v = _spec("minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors")
     assert fl2v.supported_tasks == frozenset({"t2va", "fl2va"})
     assert ref2v.supported_tasks == frozenset({"ref2va"})
+    v1_2 = _spec("minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors")
+    assert v1_2.ref2va_base is False
+    assert v1_2.supported_tasks == frozenset({"t2va", "fl2va"})
