@@ -50,6 +50,7 @@ class CPUAttention(nn.Module):
 
 @pytest.fixture
 def cpu_layers(monkeypatch):
+    monkeypatch.setattr(h3.current_omni_platform, "is_cuda", lambda: False)
     monkeypatch.setattr(blocks, "Attention", CPUAttention)
     with ExitStack() as stack:
         for module in (
@@ -75,7 +76,12 @@ def control_startup(tmp_path, monkeypatch):
         task_type="fl2va",
         model_loaded={"text_encoder": True},
         parallel_config=SimpleNamespace(
-            cfg_parallel_size=1, ulysses_degree=1, ring_degree=1, allgather_degree=1, use_hsdp=False
+            cfg_parallel_size=1,
+            ulysses_degree=1,
+            ring_degree=1,
+            allgather_degree=1,
+            use_hsdp=False,
+            hsdp_shard_layers=-1,
         ),
         additional_config=None,
         step_execution=False,
@@ -356,7 +362,7 @@ def test_transformer_baseline_zero_strength_and_request_isolation(cpu_layers):
     arch = tiny_arch()
     config = SimpleNamespace(
         tf_model_config=vars(arch),
-        parallel_config=SimpleNamespace(ulysses_degree=1, ring_degree=1),
+        parallel_config=SimpleNamespace(ulysses_degree=1, ring_degree=1, use_hsdp=False, hsdp_shard_layers=-1),
         controlnet_model_path=None,
     )
     model = h3.MiniMaxH3DiTModel(config)
@@ -798,7 +804,7 @@ def test_control_hints_target_rows_and_skip_reference_rows(cpu_layers):
     arch = tiny_arch()
     config = SimpleNamespace(
         tf_model_config=vars(arch),
-        parallel_config=SimpleNamespace(ulysses_degree=1, ring_degree=1),
+        parallel_config=SimpleNamespace(ulysses_degree=1, ring_degree=1, use_hsdp=False, hsdp_shard_layers=-1),
         controlnet_model_path=None,
     )
     model = h3.MiniMaxH3DiTModel(config)

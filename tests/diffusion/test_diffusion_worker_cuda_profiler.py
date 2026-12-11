@@ -4,6 +4,7 @@
 import pytest
 from pytest_mock import MockerFixture
 
+from vllm_omni.diffusion.data import AttentionConfig
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
@@ -13,6 +14,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 def mock_od_config(mocker: MockerFixture):
     """Create a mock OmniDiffusionConfig with a CUDA profiler backend."""
     config = mocker.Mock()
+    config.diffusion_attention_config = AttentionConfig()
     config.profiler_config = mocker.Mock()
     config.profiler_config.profiler = "cuda"
     config.diffusion_load_format = "default"

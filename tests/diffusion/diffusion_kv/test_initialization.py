@@ -6,10 +6,10 @@ from unittest.mock import Mock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 import vllm_omni.diffusion.diffusion_kv.initialization as initialization
 import vllm_omni.diffusion.vllm_config as diffusion_vllm_config
+from vllm_omni.diffusion.attention.layer import DiffusionFullAttentionSpec
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.sched.request_scheduler import RequestScheduler
 from vllm_omni.quantization import build_quant_config
@@ -147,7 +147,7 @@ def test_paged_control_plane_requires_prepared_profile_request() -> None:
 def test_native_config_builder_produces_matching_worker_and_scheduler_pools() -> None:
     od_config = _od_config()
     vllm_config = diffusion_vllm_config.create_diffusion_vllm_config(torch.device("cpu"), od_config)
-    spec = FullAttentionSpec(
+    spec = DiffusionFullAttentionSpec(
         block_size=vllm_config.cache_config.block_size,
         num_kv_heads=2,
         head_size=8,
@@ -171,7 +171,7 @@ def test_native_config_builder_produces_matching_worker_and_scheduler_pools() ->
 def test_native_control_plane_config_initializes_scheduler() -> None:
     od_config = _od_config()
     vllm_config = diffusion_vllm_config.create_diffusion_vllm_config(torch.device("cpu"), od_config)
-    spec = FullAttentionSpec(
+    spec = DiffusionFullAttentionSpec(
         block_size=vllm_config.cache_config.block_size,
         num_kv_heads=2,
         head_size=8,
@@ -580,7 +580,7 @@ def test_minus_one_max_model_len_is_auto_fitted_by_native_cache_sizing() -> None
             tf_model_config=SimpleNamespace(max_position_embeddings=4096),
         ),
     )
-    spec = FullAttentionSpec(
+    spec = DiffusionFullAttentionSpec(
         block_size=vllm_config.cache_config.block_size,
         num_kv_heads=2,
         head_size=8,

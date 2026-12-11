@@ -132,6 +132,48 @@ def test_aiter_dense_fake_preserves_value_head_dimension():
         assert output.dtype == query.dtype and output.device == query.device
 
 
+@pytest.mark.cpu
+def test_vllm_varlen_dense_fallback_is_opaque_to_compile(monkeypatch):
+    calls = []
+
+    def kernel(**kwargs):
+        calls.append({key: kwargs[key] for key in ("causal", "softmax_scale", "fa_version")})
+        return kwargs["q"] + kwargs["v"].mean()
+
+    def untraceable_version(requested=None):
+        torch._dynamo.graph_break()
+        return 3
+
+    monkeypatch.setattr(fa, "HAS_FLASH_ATTN", True)
+    monkeypatch.setattr(fa, "IS_AITER", False)
+    monkeypatch.setattr(fa, "IS_FLASH_ATTN_4", False)
+    monkeypatch.setattr(fa, "optional_fa3_fwd_dense_func", None)
+    monkeypatch.setattr(fa, "flash_attn_func", None)
+    monkeypatch.setattr(fa, "flash_attn_varlen_func", kernel)
+    monkeypatch.setattr(fa, "_is_vllm_flash_attn_varlen", lambda func: func is kernel)
+    monkeypatch.setattr(fa, "resolve_vllm_flash_attn_version", untraceable_version)
+    impl = FlashAttentionImpl(2, 16, softmax_scale=0.25, causal=True)
+    query = torch.randn(1, 5, 2, 16)
+    key, value = torch.randn(1, 5, 2, 16), torch.randn(1, 5, 2, 16)
+    expected = impl.forward_cuda(query, key, value)
+    compiled = torch.compile(impl.forward_cuda, backend="eager", fullgraph=True, dynamic=True)
+    torch.testing.assert_close(compiled(query, key, value), expected, rtol=0, atol=0)
+    assert calls == [dict(causal=True, softmax_scale=0.25, fa_version=3)] * 2
+
+
+@pytest.mark.cpu
+def test_varlen_dense_fake_preserves_value_head_dimension():
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        query = torch.empty(2, 5, 4, 16)
+        key = torch.empty(2, 7, 2, 16)
+        value = torch.empty(2, 7, 2, 32)
+        output = torch.ops.vllm_omni.varlen_dense_attention(query, key, value, 0.25, False)
+        assert output.shape == (2, 5, 4, 32)
+        assert output.dtype == query.dtype and output.device == query.device
+
+
 @pytest.mark.parametrize(
     ("device_major", "requested", "supported", "expected"),
     [
@@ -310,7 +352,7 @@ def test_dense_unmasked_fp16_skips_optional_fa3_fwd(monkeypatch):
 
     def fake_varlen(**kwargs):
         captured.update(kwargs)
-        return kwargs["q"]
+        return kwargs["q"].clone()
 
     monkeypatch.setattr(fa, "optional_fa3_fwd_dense_func", fail_if_called)
     monkeypatch.setattr(fa, "flash_attn_func", None)
@@ -336,7 +378,7 @@ def test_dense_cuda_varlen_fallback_passes_resolved_fa_version(monkeypatch):
 
     def fake_varlen(**kwargs):
         captured.update(kwargs)
-        return kwargs["q"]
+        return kwargs["q"].clone()
 
     monkeypatch.setattr(fa, "optional_fa3_fwd_dense_func", None)
     monkeypatch.setattr(fa, "flash_attn_func", None)
@@ -361,7 +403,7 @@ def test_dense_cuda_varlen_fallback_omits_fa_version_for_other_backends(monkeypa
 
     def fake_varlen(**kwargs):
         captured.update(kwargs)
-        return kwargs["q"]
+        return kwargs["q"].clone()
 
     monkeypatch.setattr(fa, "optional_fa3_fwd_dense_func", None)
     monkeypatch.setattr(fa, "flash_attn_func", None)

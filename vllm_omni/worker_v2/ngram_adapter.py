@@ -24,11 +24,7 @@ def is_thinker_ngram(config: VllmConfig) -> bool:
 
 
 def use_scheduler_ngram(config: VllmConfig) -> bool:
-    if (
-        not is_thinker_ngram(config)
-        or config.device_config.device_type != "npu"
-        or not getattr(config.model_config, "use_v2_model_runner", False)
-    ):
+    if not is_thinker_ngram(config) or config.device_config.device_type != "npu":
         return False
     spec = config.speculative_config
     assert spec is not None
