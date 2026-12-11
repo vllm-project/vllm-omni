@@ -378,6 +378,7 @@ class MiniMaxH3ImageVAE(nn.Module):
 
     def __init__(self, config: dict[str, Any]) -> None:
         super().__init__()
+        self.assemble_tiles = _assemble_tiles
         if config.get("_class_name") != "MiniMaxH3ImageVAE" or not config.get("vit_decoder_2d"):
             raise ValueError("expected a MiniMaxH3ImageVAE config with vit_decoder_2d=true")
         channels = int(config["latent_channels"])
@@ -446,9 +447,10 @@ class MiniMaxH3ImageVAE(nn.Module):
         outputs = _run_tiles(tiles, fn, group)
         columns = len(x_idx)
         rows = [outputs[row * columns : (row + 1) * columns] for row in range(len(y_idx))]
-        if latent_in:
-            return _assemble_tiles(rows, y_overlap, x_overlap)
-        return _assemble_tiles(rows, [o // ratio for o in y_overlap], [o // ratio for o in x_overlap])
+        if not latent_in:
+            y_overlap = [overlap // ratio for overlap in y_overlap]
+            x_overlap = [overlap // ratio for overlap in x_overlap]
+        return self.assemble_tiles(rows, y_overlap, x_overlap)
 
     def _encode_moments(self, x: torch.Tensor) -> torch.Tensor:
         return self.quant_conv(self.encoder(x))

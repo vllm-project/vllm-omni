@@ -63,6 +63,10 @@ and a reuse barrier follows them. Outputs own their storage; one growable stagin
 across layers. Worker shutdown must clear it collectively before destroying
 the process group.
 
+MiniMax-H3-Image keeps DiT attention eager even when its independent VAE
+decode graphs are active. It may select the NPU copy engine without setting
+the global `--enforce-eager` flag.
+
 The NPU attention factory rejects Ulysses × AllGather-KV when this option is
 enabled: its Ulysses subgroup cannot use the runtime's WORLD-wide barriers.
 The same topology remains available through the standard communication path.

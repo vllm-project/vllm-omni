@@ -11,8 +11,9 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
+from vllm import triton_utils
 
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import DiffusionOutput, DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.models.minimax_h3 import image_vae
 from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3_image as h3i
@@ -462,8 +463,6 @@ def test_rope_follows_position_device_when_buffer_is_offloaded():
 
 
 def test_retained_cores_reject_sleep_before_loading_weights(tmp_path, monkeypatch):
-    from vllm_omni.diffusion.data import OmniDiffusionConfig
-
     monkeypatch.setattr(h3i, "get_local_device", lambda: torch.device("cpu"))
     config = OmniDiffusionConfig(
         model=str(tmp_path),
@@ -472,6 +471,33 @@ def test_retained_cores_reject_sleep_before_loading_weights(tmp_path, monkeypatc
     )
     with pytest.raises(ValueError, match="minimax_h3_retain_resident_cores.*sleep"):
         h3i.MiniMaxH3ImagePipeline(od_config=config)
+
+
+@pytest.mark.parametrize(
+    ("device_type", "device_name", "ulysses", "quantized", "offloaded", "has_triton", "expected"),
+    [
+        ("npu", "Ascend910B1", 4, False, False, True, True),
+        ("npu", "Ascend910B1", 4, True, False, True, False),
+        ("npu", "Ascend910B1", 4, False, True, True, False),
+        ("npu", "Ascend910B1", 1, False, False, True, False),
+        ("npu", "Ascend910B1", 4, False, False, False, False),
+        ("npu", "Ascend910_9391", 4, False, False, True, False),
+        ("cuda", "NVIDIA H100", 4, False, False, True, False),
+    ],
+)
+def test_ascend_image_fast_paths_are_selected_at_runtime(
+    monkeypatch, mocker, device_type, device_name, ulysses, quantized, offloaded, has_triton, expected
+):
+    config = OmniDiffusionConfig(
+        parallel_config=DiffusionParallelConfig(ulysses_degree=ulysses, data_parallel_size=1),
+        enable_cpu_offload=offloaded,
+    )
+    device = mocker.Mock(spec=torch.device, type=device_type)
+    npu = mocker.patch.object(torch, "npu", create=True)
+    npu.get_device_name.return_value = device_name
+    monkeypatch.setattr(triton_utils, "HAS_TRITON", has_triton)
+
+    assert h3i._can_use_ascend_image_fast_paths(device, config, quantized=quantized) is expected
 
 
 def test_offload_plan_streams_encoder_and_keeps_graph_replayed_vae_resident():
