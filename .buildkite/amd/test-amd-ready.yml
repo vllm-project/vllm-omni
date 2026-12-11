@@ -43,6 +43,26 @@ steps:
           tests/model_executor/models/test_omni_processing.py::test_rocm_processor_snapshot_smoke
           -m 'core_model and cpu and omni' --durations=0
 
+    # The model-executor CPU shards exclude omni-marked tests. Kimi-Audio's
+    # CPU input, processor, renderer and sampling tests run in CUDA READY
+    # "Simple Test" and need no GPU.
+    - label: "Simple · Kimi-Audio Omni CPU Test"
+      agent_pool: mi300_1
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: Blocking
+      timeout_in_minutes: 15
+      commands:
+        - export VLLM_ROCM_USE_AITER=0
+        - >-
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 38
+          tests/model_executor/models/kimi_audio
+          -m 'core_model and cpu and omni'
+        - >-
+          timeout --signal=TERM --kill-after=1m 10m
+          pytest -sv tests/model_executor/models/kimi_audio
+          -m 'core_model and cpu and omni' --durations=0
+
     - label: "Simple · Diffusion Test · Shard %N/%t"
       agent_pool: mi300_1
       parallelism: 5
@@ -743,7 +763,7 @@ steps:
     # Keep the initial ROCm burn-in scoped to tests/model_executor/.
     - |
       if [[ "$${BUILDKITE_PARALLEL_JOB:-0}" == "0" ]]; then
-        bash .buildkite/amd/scripts/assert-pytest-collection.sh 1493 \
+        bash .buildkite/amd/scripts/assert-pytest-collection.sh 1549 \
           tests/model_executor/ \
           -m 'core_model and rocm and MI325 and not nvidia_only and not (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)' \
           --run-level "core_model"
@@ -919,6 +939,7 @@ steps:
             "tests/worker_v2/test_eager_frame_kernels.py::test_history_scatter_preserves_independent_storage_and_offsets"
             "tests/worker_v2/test_eager_frame_kernels.py::test_codec_direct_inputs_wait_for_slow_side_stream"
             "tests/worker_v2/test_eager_frame_kernels.py::test_batched_history_recording_preserves_ragged_reordered_requests"
+            "tests/worker_v2/test_eager_frame_kernels.py::test_eager_mtp_kernels_compile_once_for_every_batch_size"
       )
       printf '%s\n' "$${nodes[@]}" | sort > /tmp/worker-ready-expected.txt
       pytest -q \
@@ -930,7 +951,7 @@ steps:
         | sed -n 's/^\(tests\/.*::.*\)/\1/p' \
         | sort > /tmp/worker-ready-collected.txt
       if ! diff -u /tmp/worker-ready-expected.txt /tmp/worker-ready-collected.txt; then
-        echo "One-card worker READY collection drifted from the 11 MI325 nodes" >&2
+        echo "One-card worker READY collection drifted from the 12 MI325 nodes" >&2
         exit 1
       fi
       WORKER_READY
@@ -944,7 +965,7 @@ steps:
         --run-level "core_model" \
         --junitxml="$$WORKER_READY_ARTIFACT_DIR/pytest.xml" || status=$$?
       if [[ "$$status" -eq 0 ]]; then
-        if python -c 'import sys, xml.etree.ElementTree as ET; root = ET.parse(sys.argv[1]).getroot(); suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite")); tests = sum(int(suite.attrib.get("tests", "0")) for suite in suites); skipped = sum(int(suite.attrib.get("skipped", "0")) for suite in suites); ok = tests == 11 and skipped == 0; print(f"Expected exactly 11 executed one-card worker GPU tests; reported tests={tests}, skipped={skipped}.", file=sys.stderr) if not ok else None; raise SystemExit(0 if ok else 5)' "$$WORKER_READY_ARTIFACT_DIR/pytest.xml"
+        if python -c 'import sys, xml.etree.ElementTree as ET; root = ET.parse(sys.argv[1]).getroot(); suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite")); tests = sum(int(suite.attrib.get("tests", "0")) for suite in suites); skipped = sum(int(suite.attrib.get("skipped", "0")) for suite in suites); ok = tests == 12 and skipped == 0; print(f"Expected exactly 12 executed one-card worker GPU tests; reported tests={tests}, skipped={skipped}.", file=sys.stderr) if not ok else None; raise SystemExit(0 if ok else 5)' "$$WORKER_READY_ARTIFACT_DIR/pytest.xml"
         then
           status=0
         else
@@ -952,6 +973,37 @@ steps:
         fi
       fi
       (exit "$$status")
+
+# MI300 owner for the CUDA READY Engine&Model Executor&Work Test GPU cases in
+# these worker_v2 modules; test_eager_frame_kernels.py runs in the one-card
+# worker step above.
+- label: "ROCm · Worker V2 GPU Test"
+  agent_pool: mi300_1
+  depends_on: amd-build
+  mirror_hardwares: [amdproduction]
+  grade: Blocking
+  timeout_in_minutes: 30
+  commands:
+    - >-
+      bash .buildkite/amd/scripts/assert-pytest-collection.sh 19
+      tests/worker_v2/test_staged_writes.py
+      tests/worker_v2/test_minicpmo_duplex_block_table.py
+      tests/worker_v2/test_shared_stage_cuda.py
+      tests/worker_v2/test_index_staging.py
+      tests/worker_v2/test_omni_ar_model_runner_hidden_states_cuda.py
+      -m 'core_model and rocm and MI325 and not nvidia_only and not
+      (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)'
+      --run-level "core_model"
+    - >-
+      timeout 25m pytest -sv
+      tests/worker_v2/test_staged_writes.py
+      tests/worker_v2/test_minicpmo_duplex_block_table.py
+      tests/worker_v2/test_shared_stage_cuda.py
+      tests/worker_v2/test_index_staging.py
+      tests/worker_v2/test_omni_ar_model_runner_hidden_states_cuda.py
+      -m 'core_model and rocm and MI325 and not nvidia_only and not
+      (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)'
+      --run-level "core_model"
 
 - label: "ROCm · One-Card Worker Copy Test"
   agent_pool: mi300_1
@@ -1034,11 +1086,11 @@ steps:
       python3 .buildkite/amd/scripts/check_process_cleanup.py snapshot >
       "$$R2_02_ARTIFACT_DIR/process-identities-before.json"
     # The preflight prevents marker drift. Collection is not execution:
-    # the run below fails when JUnit is not exactly three tests and zero skips.
+    # the run below fails when JUnit is not exactly five tests and zero skips.
     # The inner timeout leaves five minutes for teardown verification and
     # artifact generation before the Buildkite step timeout.
     - >-
-      bash .buildkite/amd/scripts/assert-pytest-collection.sh 4
+      bash .buildkite/amd/scripts/assert-pytest-collection.sh 5
       tests/entrypoints/
       -m 'core_model and rocm and MI325 and not nvidia_only and not
       (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)'
@@ -1069,9 +1121,9 @@ steps:
       suites = [root] if root.tag == "testsuite" else list(root.findall("testsuite"))
       tests = sum(int(suite.attrib.get("tests", "0")) for suite in suites)
       skipped = sum(int(suite.attrib.get("skipped", "0")) for suite in suites)
-      if tests != 4 or skipped != 0:
+      if tests != 5 or skipped != 0:
           print(
-              f"Expected exactly 4 executed entrypoint GPU tests; "
+              f"Expected exactly 5 executed entrypoint GPU tests; "
               f"reported tests={tests}, skipped={skipped}.",
               file=sys.stderr,
           )

@@ -136,7 +136,7 @@ def test_rejects_unknown_encoder():
         S3CudaGraph(tokenizer, _config())
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @torch.inference_mode()
 def test_replay_keeps_reference_tokens_owned_and_respects_shape_cap():

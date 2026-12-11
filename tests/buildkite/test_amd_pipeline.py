@@ -29,7 +29,7 @@ AMD_WEEKLY_PIPELINE = Path(".buildkite/amd/test-amd-weekly.yml")
 AMD_READY_PIPELINE = Path(".buildkite/amd/test-amd-ready.yml")
 AMD_BOOTSTRAP = Path(".buildkite/amd/scripts/bootstrap-amd-omni.sh")
 AMD_COLLECTION_GUARD = Path(".buildkite/amd/scripts/assert-pytest-collection.sh")
-R2_01_EXPECTED_COUNT = 1493
+R2_01_EXPECTED_COUNT = 1549
 AMD_SOURCE_DEPENDENCIES = Path(".buildkite/common/ci_source_file_dependencies.yml")
 AMD_SUITE_COMBINER = Path(__file__).resolve().parents[2] / ".buildkite/amd/scripts/combine_test_suites.py"
 AMD_RUNNER = Path(".buildkite/amd/scripts/run-amd-test.sh")
@@ -874,7 +874,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "ROCm · Entrypoints GPU Coverage (R2-02)",
         AMD_READY_PIPELINE,
         "Blocking",
-        4,
+        5,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -1017,11 +1017,11 @@ def test_amd_collection_guard_rejects_empty_and_changed_collections() -> None:
 
 
 _R2_02_LABEL = "ROCm · Entrypoints GPU Coverage (R2-02)"
-_R2_02_JUNIT_MESSAGE = "Expected exactly 4 executed entrypoint GPU tests"
+_R2_02_JUNIT_MESSAGE = "Expected exactly 5 executed entrypoint GPU tests"
 
 
 def test_r2_02_entrypoint_execution_guard_is_blocking() -> None:
-    """The blocking job requires four executed tests and clean teardown."""
+    """The blocking job requires five executed tests and clean teardown."""
     step = _find_step(_R2_02_LABEL, AMD_READY_PIPELINE)
     commands = step["commands"]
     joined = "\n".join(commands)
@@ -1030,7 +1030,7 @@ def test_r2_02_entrypoint_execution_guard_is_blocking() -> None:
     assert step["agent_pool"] == "mi300_1"
     assert step["timeout_in_minutes"] == 30
     assert step["artifact_paths"] == ["artifacts/rocm-r2-02/**/*"]
-    assert "assert-pytest-collection.sh 4" in joined
+    assert "assert-pytest-collection.sh 5" in joined
     assert _R2_02_JUNIT_MESSAGE in joined
     assert "PIPESTATUS[0]" in joined
     assert '(exit "$$status")' in joined
@@ -6064,6 +6064,7 @@ _WORKER_ONE_CARD_NODES = (
     "tests/worker_v2/test_eager_frame_kernels.py::test_history_scatter_preserves_independent_storage_and_offsets",
     "tests/worker_v2/test_eager_frame_kernels.py::test_codec_direct_inputs_wait_for_slow_side_stream",
     "tests/worker_v2/test_eager_frame_kernels.py::test_batched_history_recording_preserves_ragged_reordered_requests",
+    "tests/worker_v2/test_eager_frame_kernels.py::test_eager_mtp_kernels_compile_once_for_every_batch_size",
 )
 
 
@@ -6091,7 +6092,7 @@ def test_worker_one_card_ready_stays_outside_r2_01() -> None:
     ]
     assert command.count('--run-level "core_model"') == 2
     assert quoted == _WORKER_ONE_CARD_NODES
-    assert len(_WORKER_ONE_CARD_NODES) == 11
+    assert len(_WORKER_ONE_CARD_NODES) == 12
     for path in _WORKER_ONE_CARD_FILES:
         assert sum(node.startswith(path + "::") for node in quoted) >= 1
         assert command.count(f"\n  {path} \\\n") == 2
@@ -6100,7 +6101,7 @@ def test_worker_one_card_ready_stays_outside_r2_01() -> None:
         assert "MI325" not in Path(path).read_text(encoding="utf-8")
     assert "diff -u /tmp/worker-ready-expected.txt" in command
     assert "--junitxml=" in command
-    assert "Expected exactly 11 executed one-card worker GPU tests" in command
+    assert "Expected exactly 12 executed one-card worker GPU tests" in command
     assert "pytest.log" not in command
     assert "pytest-summary.txt" not in command
     assert "PIPESTATUS" not in command
@@ -6114,7 +6115,7 @@ def test_worker_one_card_ready_stays_outside_r2_01() -> None:
     # expression for this step is still core_model and rocm and MI325 and cards_1.
     eager = Path(_WORKER_ONE_CARD_FILES[1]).read_text(encoding="utf-8")
     assert eager.count('res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards=1') == 3
-    assert eager.count('res={"cuda": "L4", "rocm": "MI325"}, num_cards=1') == 3
+    assert eager.count('res={"cuda": "L4", "rocm": "MI325"}, num_cards=1') == 4
 
     r2_01 = _find_step(
         "ROCm · Model Executor GPU Coverage (R2-01) · Shard %N/%t",
@@ -6713,7 +6714,7 @@ def test_device_reduction_ready_renders_blocking() -> None:
     [
         (
             "ROCm · One-Card Worker GPU Test",
-            "Expected exactly 11 executed one-card worker GPU tests",
+            "Expected exactly 12 executed one-card worker GPU tests",
         ),
         (
             "ROCm · One-Card Worker Copy Test",
@@ -6783,7 +6784,7 @@ class _JunitGuardJob:
     "job",
     [
         _JunitGuardJob(
-            expected_tests=4,
+            expected_tests=5,
             step_label=_R2_02_LABEL,
             expected_message=_R2_02_JUNIT_MESSAGE,
             artifact_env="R2_02_ARTIFACT_DIR",
@@ -6976,9 +6977,9 @@ class _JunitGuardJob:
             command_fragment="pytest -s -v",
         ),
         _JunitGuardJob(
-            expected_tests=11,
+            expected_tests=12,
             step_label="ROCm · One-Card Worker GPU Test",
-            expected_message="Expected exactly 11 executed one-card worker GPU tests",
+            expected_message="Expected exactly 12 executed one-card worker GPU tests",
             artifact_env="WORKER_READY_ARTIFACT_DIR",
             job_id_prefix="worker-ready-guard",
             pipeline_path=AMD_READY_PIPELINE,
