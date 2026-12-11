@@ -1592,3 +1592,30 @@ def test_auto_pad_accepts_mask_free_schedule_profile(monkeypatch):
 
     assert shard.shape == (1, 3, 4)
     assert ctx.sp_padding_size == 1
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("padding_mask_optional", "mask_sp_padding", "rejected"),
+    [(False, False, True), (True, True, True), (True, False, False)],
+)
+def test_auto_pad_needs_a_mask_capable_backend_only_when_the_model_masks_padding(
+    monkeypatch, padding_mask_optional, mask_sp_padding, rejected
+):
+    # TRTLLM_ATTN has no attention_mask support.
+    od_config = OmniDiffusionConfig(
+        diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="TRTLLM_ATTN")),
+        parallel_config=DiffusionParallelConfig(mask_sp_padding=mask_sp_padding),
+    )
+    ctx = _patch_sp_env(monkeypatch, od_config=od_config)
+    metadata = {"hidden_states": SequenceParallelInput(split_dim=1, expected_dims=3, auto_pad=True)}
+    hook = SequenceParallelSplitHook(
+        metadata, SequenceParallelConfig(ulysses_degree=2), padding_mask_optional=padding_mask_optional
+    )
+
+    if rejected:
+        with pytest.raises(ValueError, match="does not support attention_mask"):
+            hook._shard_with_auto_pad(torch.zeros((1, 5, 4)), 1, None)
+    else:
+        assert hook._shard_with_auto_pad(torch.zeros((1, 5, 4)), 1, None).shape == (1, 3, 4)
+        assert ctx.sp_padding_size == 1
