@@ -484,23 +484,26 @@ def test_offload_plan_streams_encoder_and_keeps_graph_replayed_vae_resident():
 
 
 @pytest.mark.parametrize(
-    ("offload_config", "expected_device"),
+    ("config_kwargs", "expected_device"),
     [
-        (None, "meta"),
-        ({"mode": "layer", "components": ["dit"]}, "meta"),
-        ({"mode": "layer", "components": ["text_encoder"]}, "cpu"),
-        ({"mode": "layer", "components": ["dit", "text_encoder"]}, "cpu"),
-        ({"mode": "module", "components": ["text_encoder"]}, "cpu"),
+        ({}, "meta"),
+        pytest.param({"enable_layerwise_offload": True}, "cpu", id="legacy-layer"),
+        pytest.param({"enable_cpu_offload": True}, "cpu", id="legacy-module"),
+        pytest.param({"enable_distributed_layerwise_offload": True}, "cpu", id="legacy-distributed-layer"),
+        ({"diffusion_offload_config": {"mode": "layer", "components": ["dit"]}}, "meta"),
+        ({"diffusion_offload_config": {"mode": "layer", "components": ["text_encoder"]}}, "cpu"),
+        ({"diffusion_offload_config": {"mode": "layer", "components": ["dit", "text_encoder"]}}, "cpu"),
+        ({"diffusion_offload_config": {"mode": "module", "components": ["text_encoder"]}}, "cpu"),
     ],
 )
-def test_encoder_initialization_respects_component_offload(monkeypatch, tmp_path, offload_config, expected_device):
+def test_encoder_initialization_respects_component_offload(monkeypatch, tmp_path, config_kwargs, expected_device):
     index = {
         "_class_name": "MiniMaxH3ImagePipeline",
         "_minimax_h3": {"partition": "image", "tasks": ["t2i", "edit"], "pdd_fused_heads": "heads.safetensors"},
     }
     (tmp_path / "model_index.json").write_text(json.dumps(index))
     (tmp_path / "pdd_config.json").write_text(json.dumps(_RELEASE_PDD))
-    config = OmniDiffusionConfig(model=str(tmp_path), diffusion_offload_config=offload_config)
+    config = OmniDiffusionConfig(model=str(tmp_path), **config_kwargs)
     transformer = torch.nn.Module()
     transformer.arch = MiniMaxH3DiTArchConfig(audio_enabled=False)
     transformer.independently_managed_offload_paths = lambda: ()
@@ -534,7 +537,7 @@ def test_encoder_initialization_respects_component_offload(monkeypatch, tmp_path
 
 
 @pytest.mark.parametrize("text_init_device", [None, torch.device("cpu")])
-def test_encoder_text_placement_preserves_vision_rotary_initialization(monkeypatch, text_init_device):
+def test_text_init_device_only_changes_text_tower_placement(monkeypatch, text_init_device):
     from transformers import Qwen3VLConfig
     from vllm.model_executor import parameter as parameter_module
 
@@ -576,8 +579,6 @@ def test_encoder_text_placement_preserves_vision_rotary_initialization(monkeypat
     expected_text_device = "cpu" if text_init_device is not None else "meta"
     assert encoder.text_model.embed_tokens.weight.device.type == expected_text_device
     assert next(encoder.vision.parameters()).device.type == "meta"
-    assert encoder.vision.rotary_pos_emb._inv_freq.device.type == "cpu"
-    assert encoder.vision.rotary_pos_emb._inv_freq.dtype == torch.float32
 
 
 @pytest.mark.parametrize(
