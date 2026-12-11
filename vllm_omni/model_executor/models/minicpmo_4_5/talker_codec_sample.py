@@ -970,6 +970,22 @@ def _truncate_codec_logits(logits: torch.Tensor, *, top_k: int, top_p: float, fu
     # deployment pins top_k=25/top_p=0.85) -- the eager pair is dominated by
     # per-launch overhead at this vocab. Either path leaves the caller's
     # softmax + multinomial input identical in shape, dtype and RNG stream.
+    if (
+        fused_tail
+        and _HAS_TRITON
+        and logits.is_cuda
+        and torch.version.hip is None
+        and logits.dtype == torch.float32
+        and logits.ndim == 2
+        and logits.shape[0] > 0
+        and logits.shape[-1] == VOCAB_SIZE
+        and logits.is_contiguous()
+        and 0 < top_k <= 32
+        and 0.0 < top_p < 1.0
+    ):
+        from .ops.codec_nucleus import filter_codec_nucleus
+
+        return filter_codec_nucleus(logits, top_k, top_p)
     tail = _topk_topp_fused(logits, top_k, top_p) if (fused_tail and top_k > 0 and 0.0 < float(top_p) < 1.0) else None
     if tail is not None:
         return tail

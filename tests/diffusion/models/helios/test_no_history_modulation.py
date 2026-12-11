@@ -30,6 +30,7 @@ BATCH, SEQ, DIM, HEADS = 2, 6, 32, 4
 @pytest.fixture
 def model_parallel(monkeypatch):
     """One-rank gloo group plus a platform-agnostic SDPA attention backend."""
+    from vllm_omni.diffusion.attention import selector as _attn_selector
     from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
     from vllm_omni.platforms import current_omni_platform
 
@@ -47,22 +48,35 @@ def model_parallel(monkeypatch):
     # vLLM platform, so pretend CUDA — torch SDPA handles CPU tensors fine.
     monkeypatch.setattr(platform_cls, "is_cuda", classmethod(lambda cls: True))
 
-    if parallel_state.model_parallel_is_initialized():
-        yield
-        return
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = sock.getsockname()[1]
-    parallel_state.init_distributed_environment(
-        world_size=1, rank=0, local_rank=0, distributed_init_method=f"tcp://127.0.0.1:{port}", backend="gloo"
+    cached_get_backend_cls = _attn_selector._cached_get_backend_cls
+    log_backend_resolution = _attn_selector._log_backend_resolution
+    cached_get_backend_cls.cache_clear()
+    log_backend_resolution.cache_clear()
+    monkeypatch.setattr(
+        _attn_selector,
+        "_cached_get_backend_cls",
+        lambda *_args, **_kwargs: DiffusionAttentionBackendEnum.TORCH_SDPA.get_class(),
     )
-    with set_current_vllm_config(VllmConfig()):
-        parallel_state.ensure_model_parallel_initialized(1, 1)
+
+    created_group = False
+    if not parallel_state.model_parallel_is_initialized():
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        parallel_state.init_distributed_environment(
+            world_size=1, rank=0, local_rank=0, distributed_init_method=f"tcp://127.0.0.1:{port}", backend="gloo"
+        )
+        with set_current_vllm_config(VllmConfig()):
+            parallel_state.ensure_model_parallel_initialized(1, 1)
+        created_group = True
     try:
         yield
     finally:
-        parallel_state.destroy_model_parallel()
-        parallel_state.destroy_distributed_environment()
+        cached_get_backend_cls.cache_clear()
+        log_backend_resolution.cache_clear()
+        if created_group:
+            parallel_state.destroy_model_parallel()
+            parallel_state.destroy_distributed_environment()
 
 
 def _block() -> HeliosTransformerBlock:

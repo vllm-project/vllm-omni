@@ -528,6 +528,7 @@ class NPUInt8LinearMethod(BaseInt8LinearMethod):
     def process_weights_after_loading(self, layer: Module) -> None:
         layer.weight.data = layer.weight.data.t().contiguous()
         layer.weight_scale.data = layer.weight_scale.data.squeeze()
+        layer.register_buffer("weight_scale_fp32", layer.weight_scale.data.float(), persistent=False)
 
     def apply(
         self,
@@ -625,6 +626,7 @@ class NPUInt8OnlineLinearMethod(LazyWeightMixin, NPUInt8LinearMethod):
         # Update layer with new values.
         replace_parameter(layer, "weight", qweight)
         replace_parameter(layer, "weight_scale", weight_scale)
+        layer.register_buffer("weight_scale_fp32", weight_scale.float(), persistent=False)
 
         # Prevent duplicate processing (e.g., during weight reload)
         layer._already_called_process_weights_after_loading = True

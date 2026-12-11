@@ -13,6 +13,7 @@ from vllm_omni.diffusion.attention.capabilities import (
     ExecutionContext,
     ExecutionPathResult,
 )
+from vllm_omni.diffusion.attention.contracts import MethodCapabilities
 from vllm_omni.platforms import current_omni_platform
 
 
@@ -111,6 +112,13 @@ class AttentionBackend(ABC):
     # tensors instead of materializing a padding mask. Models may use this to
     # avoid a slower masked-attention plan when tail padding is not semantic.
     supports_prefix_kv_slicing: bool = False
+
+    # Providers declare local execution ownership; tracing is backend-owned.
+    strategy_capabilities: MethodCapabilities | None = None
+
+    @classmethod
+    def validate_strategy_preset(cls, spec) -> None:
+        """Check provider options that have additional restrictions in a scheduled layout."""
 
     @classmethod
     def get_block_sparse_adapter(cls) -> type[BlockSparseAdapter] | None:
@@ -316,6 +324,7 @@ class VideoTokenLayout:
     latent_grid: tuple[int, int, int] | None = None
     used_len: int | None = None
     video_spans: tuple[VideoTokenSpan, ...] = ()
+    pre_rearranged: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,6 +355,14 @@ class AttentionMetadata:
     # a replicated tensor among processes appended to the front or rear of value, depends the joint_strategy
     joint_strategy: str = "front"
     # the strategy to joint the query, key, and value, can be "front" or "rear"
+    joint_sharded: bool = False
+    # the joint q/k/v are sequence-sharded across SP ranks (each rank holds its own rows) instead of
+    # replicated on every rank. Ulysses then sends them through the same all-to-all as the query, so
+    # every rank still attends over the full joint sequence with its own head slice.
+    joint_valid_len: int = 0
+    # the real length of a sequence-sharded joint when each rank pads its rows to an equal
+    # all-to-all chunk. The exchange then yields `chunk_len * SP` rows of which only the first
+    # `joint_valid_len` are real (the padding sits at the global tail). 0 means already exact.
     extra: dict[str, Any] = field(default_factory=dict)
     # Opaque backend-specific per-forward parameters (e.g. block masks, KV indices).
     # Backends MUST silently ignore unknown keys.

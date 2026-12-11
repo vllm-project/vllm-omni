@@ -152,18 +152,29 @@ def test_temperature_overrides_reject_values_above_vllm_limit(speech_sampling_se
     speech_sampling_server._get_tts_adapter().build.assert_not_awaited()
 
 
-@pytest.mark.parametrize("seed", [None, 42])
-def test_sampling_overrides_preserve_server_owned_seed_marker(speech_sampling_server, seed):
+@pytest.mark.parametrize(
+    ("seed", "seeded_isolation", "expect_marker"),
+    [(None, False, False), (42, False, False), (42, True, True)],
+)
+def test_sampling_overrides_preserve_server_owned_seed_marker(
+    speech_sampling_server, seed, seeded_isolation, expect_marker
+):
     extras = {"temperature": 1e-6, "omni_user_seed": True}
-    request = OpenAICreateSpeechRequest(input="hello", seed=seed, extra_params=extras)
+    request = OpenAICreateSpeechRequest(
+        input="hello", seed=seed, seeded_isolation=seeded_isolation, extra_params=extras
+    )
     _, params, _ = asyncio.run(speech_sampling_server._prepare_speech_generation(request, request_id="speech-test"))
 
     assert params[0].temperature == 0.01
     assert params[0].extra_args["temperature"] == 0.01
-    if seed is None:
-        assert "omni_user_seed" not in params[0].extra_args
-    else:
+    # The marker is server-owned: the client-passed value never reaches the
+    # stage params, and since #11246 a seed alone no longer opts a request into
+    # scheduler isolation - only seeded_isolation does.
+    if expect_marker:
         assert params[0].extra_args["omni_user_seed"] is True
+    else:
+        assert "omni_user_seed" not in params[0].extra_args
+    if seed is not None:
         assert params[0].extra_args["tts_local_seed"] == seed
         assert params[0].seed == seed
     assert extras == {"temperature": 1e-6, "omni_user_seed": True}
