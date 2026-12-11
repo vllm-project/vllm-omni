@@ -275,7 +275,7 @@ def test_mixed_consumer_keeps_root_common_args_with_nested_extras(mock_engine_cl
     ]
     mock_engine_client.default_sampling_params_list = [
         SamplingParams(),
-        OmniDiffusionSamplingParams(),
+        OmniDiffusionSamplingParams(seed=52),
     ]
     mock_engine_client.output_modalities = ["image"]
     mock_engine_client.errored = False
@@ -320,6 +320,7 @@ def test_mixed_consumer_keeps_root_common_args_with_nested_extras(mock_engine_cl
         num_inference_steps=7,
         size="768x512",
         negative_prompt="avoid blur",
+        seed=42,
         extra_body={"extra_args": {"solver": "euler"}},
     )
 
@@ -330,6 +331,9 @@ def test_mixed_consumer_keeps_root_common_args_with_nested_extras(mock_engine_cl
     diffusion_params = sampling_params_list[1]
     assert isinstance(diffusion_params, OmniDiffusionSamplingParams)
     assert diffusion_params.num_inference_steps == 7
+    # The top-level request seed must reach the diffusion stage, not just
+    # the comprehension stage (#12067).
+    assert diffusion_params.seed == 42
     assert diffusion_params.quality is None
     assert (diffusion_params.height, diffusion_params.width) == (512, 768)
     assert diffusion_params.extra_args == {"solver": "euler"}
