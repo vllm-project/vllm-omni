@@ -12,10 +12,11 @@ pytest.importorskip("vllm_ascend")
 
 import vllm.v1.worker.gpu.spec_decode.speculator  # noqa: F401 -- Populate the module referenced by Ascend V2.
 import vllm_ascend.ops  # noqa: F401 -- Register Ascend operations before importing runners.
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheTensor
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheTensor
 from vllm.v1.worker.utils import AttentionGroup
 from vllm_ascend.attention import utils
 from vllm_ascend.attention.attention_v1 import AscendAttentionBackend
+from vllm_ascend.core.kv_cache_compat import FullAttentionSpec
 from vllm_ascend.worker.v2 import attn_utils
 
 from tests.helpers.kv_groups import full_attention_group
