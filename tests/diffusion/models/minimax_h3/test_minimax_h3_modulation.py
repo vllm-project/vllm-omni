@@ -277,7 +277,9 @@ def test_fused_modulation_preserves_bf16_residual_boundary() -> None:
     assert torch.equal(modulated_out, expected)
 
 
-@hardware_test(res={"cuda": "L4", "xpu": "B60", "npu": ["A2", "A5"]}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+@hardware_test(res={"npu": "A2"}, num_cards=1)
+@hardware_test(res={"npu": "A5"}, num_cards=1)
 @pytest.mark.skipif(
     not (NVIDIA_CUDA_OR_XPU or current_omni_platform.is_npu()), reason="NVIDIA CUDA, XPU or NPU required"
 )
