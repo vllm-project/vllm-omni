@@ -463,6 +463,8 @@ class DiffusionWorker:
         """Dispatch a finite live-audio operation to a supporting pipeline."""
         pipeline = self.model_runner.pipeline if self.model_runner is not None else None
         if not isinstance(pipeline, SupportsLiveVideoAudio) or self.od_config.num_gpus != 1:
+            if operation == "close":
+                return None
             raise ValueError("Live video audio requires a supporting single-GPU pipeline.")
         with (
             set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=self.od_config),

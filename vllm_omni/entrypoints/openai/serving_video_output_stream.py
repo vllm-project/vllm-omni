@@ -97,6 +97,7 @@ class _SessionProgress:
 
     def __init__(self) -> None:
         self._last_at = time.monotonic()
+        self.live_audio_start_attempted = False
 
     def touch(self) -> None:
         self._last_at = time.monotonic()
@@ -392,7 +393,7 @@ class OmniStreamingVideoOutputHandler:
                 if request_id is not None and not generation_done:
                     await self._abort_request(request_id)
                 try:
-                    if live_audio_queue is not None and request_id is not None:
+                    if request_id is not None and progress.live_audio_start_attempted:
                         try:
                             await self._live_audio_rpc("close", request_id)
                         except asyncio.CancelledError:
@@ -1391,11 +1392,13 @@ class OmniStreamingVideoOutputHandler:
         stop: asyncio.Event,
         progress: _SessionProgress,
     ) -> AsyncGenerator[OmniRequestOutput, None]:
+        image = prompt["multi_modal_data"]["image"]
         pending_cleanup = tuple(self._pending_live_audio_cleanup)
+        progress.live_audio_start_attempted = True
         await self._live_audio_rpc(
             "start",
             request_id,
-            prompt["multi_modal_data"]["image"],
+            image,
             prompt["prompt"],
             42 if seed is None else seed,
             pending_cleanup,
