@@ -34,6 +34,8 @@ stages:
   audio_encoder:
     gpu: 1
     gpu_memory_fraction: 0.02
+    comm:
+      cuda_ipc_pool_size_mb: 1536
   thinker:
     gpu: 0
     gpu_memory_fraction: 0.82
