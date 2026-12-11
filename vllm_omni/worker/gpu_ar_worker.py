@@ -117,6 +117,11 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
 
             # take current memory snapshot
             self.init_snapshot = init_snapshot = MemorySnapshot(device=self.device)
+            if self.cache_config.enable_extensible_kv_cache:
+                # Upstream GPUWorker reads this back in
+                # _compile_or_warm_up_model's extensible-KV-cache sizing; take it
+                # here so the attribute always exists when the cache is enabled.
+                self.init_free_memory = current_platform.free_device_memory(self.device)
             self.requested_memory = sharing_memory_request(
                 sharing_budget,
                 role="provider",

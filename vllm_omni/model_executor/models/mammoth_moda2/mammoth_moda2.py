@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import gc
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from itertools import islice
 from typing import Any
 
@@ -28,7 +29,6 @@ from vllm.model_executor.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
 )
 from vllm.model_executor.models.interfaces import SupportsMultiModal, SupportsPP
-from vllm.model_executor.models.qwen2 import Qwen2DecoderLayer, Qwen2MLP
 from vllm.model_executor.models.qwen2_5_vl import (
     Qwen2_5_VLDummyInputsBuilder,
     Qwen2_5_VLForConditionalGeneration,
@@ -36,7 +36,7 @@ from vllm.model_executor.models.qwen2_5_vl import (
     Qwen2_5_VLProcessingInfo,
 )
 from vllm.model_executor.models.qwen2_vl import Qwen2VLMultiModalDataParser
-from vllm.model_executor.models.qwen3 import Qwen3DecoderLayer, Qwen3MLP
+from vllm.model_executor.models.qwen3 import Qwen3DecoderLayer, Qwen3MLP, use_qwen2_attention
 from vllm.model_executor.models.qwen3_vl import (
     Qwen3VLDummyInputsBuilder,
     Qwen3VLForConditionalGeneration,
@@ -57,7 +57,6 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.config import (
     patch_rope_parameters,
-    set_default_rope_theta,
 )
 
 from vllm_omni.model_executor.models.mammoth_moda2.moe_cudagraph import (
@@ -75,6 +74,11 @@ def _runtime_meta(runtime_info: dict[str, Any]) -> dict[str, Any]:
     """Accept both legacy flat metadata and the canonical nested payload."""
     meta = runtime_info.get("meta")
     return meta if isinstance(meta, dict) else runtime_info
+
+
+def _is_t2i(meta: dict[str, Any]) -> bool:
+    task = meta.get("omni_task")
+    return isinstance(task, list) and bool(task) and task[0] == "t2i"
 
 
 def _enable_moe_routing_cudagraph_specialize(vllm_config: VllmConfig) -> None:
@@ -277,8 +281,8 @@ def moe_forward(
             raise RuntimeError(
                 "MammothModa2 MoE CUDA-graph capture requires gen_token_mask; "
                 "keep input_ids on the mm graph path via requires_raw_input_tokens. "
-                "If capture still fails (for example under model_runner: v2 or a "
-                "PP path that drops the mask), set enforce_eager: true. "
+                "If capture still fails (for example on a PP path that drops the mask), "
+                "set enforce_eager: true. "
                 "PIECEWISE is not a workaround: MoE still hits this path whenever "
                 "the current stream is capturing."
             )
@@ -378,35 +382,30 @@ class MammothModa2ARMultiModalProcessor(Qwen2_5_VLMultiModalProcessor):
     """Reuse Qwen2.5-VL's multi-modal processing,"""
 
 
-class Mammoth2DecoderLayer(Qwen2DecoderLayer):
+class Mammoth3DecoderLayer(Qwen3DecoderLayer):
+    """Qwen3 decoder layer with MammothModa2's generation MLP expert."""
+
     def __init__(
         self,
-        config: Qwen2Config,
+        config,
         layer_idx: int,
         cache_config: CacheConfig | None = None,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
     ) -> None:
-        # Must patch rope parameters on config BEFORE calling super().__init__,
-        # because Qwen2DecoderLayer.__init__ creates Qwen2Attention using the
-        # config's rope settings.  Patching afterwards would leave the attention
-        # module initialised with wrong parameters, causing shape mismatches in
-        # rotary_embedding at runtime.
-        patch_rope_parameters(config)
-        set_default_rope_theta(config, default_theta=1000000)
         super().__init__(config, cache_config, quant_config, prefix)
-
         self.moe_enable = moe_enable(config.moe_type, "ffn", layer_idx)
-        if self.moe_enable:
-            self.gen_mlp = Qwen2MLP(
+        self.gen_mlp = (
+            Qwen3MLP(
                 hidden_size=self.hidden_size,
                 intermediate_size=config.intermediate_size,
                 hidden_act=config.hidden_act,
                 quant_config=quant_config,
                 prefix=f"{prefix}.gen_mlp",
             )
-        else:
-            self.gen_mlp = None
+            if self.moe_enable
+            else None
+        )
 
     def forward(
         self,
@@ -415,21 +414,36 @@ class Mammoth2DecoderLayer(Qwen2DecoderLayer):
         residual: torch.Tensor | None,
         gen_token_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Self Attention
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
         else:
             hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states = self.self_attn(
-            positions=positions,
-            hidden_states=hidden_states,
-        )
-
-        # Fully Connected
+        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
         hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        hidden_states = moe_forward(hidden_states, self.mlp, self.gen_mlp, gen_token_mask)
+        hidden_states = moe_forward(
+            hidden_states,
+            self.mlp,
+            self.gen_mlp,
+            gen_token_mask if self.moe_enable else None,
+        )
         return hidden_states, residual
+
+
+class Mammoth2DecoderLayer(Mammoth3DecoderLayer):
+    """Qwen2 attention on the Qwen3 layer; the config must be patched before the attention is built."""
+
+    def __init__(
+        self,
+        config: Qwen2Config,
+        layer_idx: int,
+        cache_config: CacheConfig | None = None,
+        quant_config: QuantizationConfig | None = None,
+        prefix: str = "",
+    ) -> None:
+        patch_rope_parameters(config)
+        use_qwen2_attention(config)
+        super().__init__(config, layer_idx, cache_config, quant_config, prefix)
 
 
 class MammothModa2Qwen2ForCausalLM(nn.Module, SupportsPP):
@@ -740,54 +754,6 @@ class MammothModa2Qwen2ForCausalLM(nn.Module, SupportsPP):
         return loaded_params
 
 
-class Mammoth3DecoderLayer(Qwen3DecoderLayer):
-    """Qwen3 decoder layer with MammothModa2's generation MLP expert."""
-
-    def __init__(
-        self,
-        config,
-        layer_idx: int,
-        cache_config: CacheConfig | None = None,
-        quant_config: QuantizationConfig | None = None,
-        prefix: str = "",
-    ) -> None:
-        super().__init__(config, cache_config, quant_config, prefix)
-        self.moe_enable = moe_enable(config.moe_type, "ffn", layer_idx)
-        self.gen_mlp = (
-            Qwen3MLP(
-                hidden_size=self.hidden_size,
-                intermediate_size=config.intermediate_size,
-                hidden_act=config.hidden_act,
-                quant_config=quant_config,
-                prefix=f"{prefix}.gen_mlp",
-            )
-            if self.moe_enable
-            else None
-        )
-
-    def forward(
-        self,
-        positions: torch.Tensor,
-        hidden_states: torch.Tensor,
-        residual: torch.Tensor | None,
-        gen_token_mask: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        if residual is None:
-            residual = hidden_states
-            hidden_states = self.input_layernorm(hidden_states)
-        else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
-        hidden_states = self.self_attn(positions=positions, hidden_states=hidden_states)
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
-        hidden_states = moe_forward(
-            hidden_states,
-            self.mlp,
-            self.gen_mlp,
-            gen_token_mask if self.moe_enable else None,
-        )
-        return hidden_states, residual
-
-
 class MammothModa2Qwen3ForCausalLM(MammothModa2Qwen2ForCausalLM):
     """MammothModa2 generation-aware language model using Qwen3 attention.
 
@@ -841,34 +807,12 @@ def _drop_parent_language_model(model: nn.Module, prefix: str) -> None:
 
 
 class _MammothModa2T2ITokenConstraints:
-    """Refresh t2i AR-grid constraints on every runner step, including graph replay.
-
-    CUDA-graph FULL replay skips Python ``forward``, which previously cached
-    ``runtime_additional_information``. ``compute_logits`` still runs in Python,
-    so the runner calls ``update_decode_step_metadata`` before each step with
-    the current ``generated_len``. Without that refresh, column_id stays frozen
-    (or the cache stays None after dummy capture) and greedy decode can emit
-    EOS before the visual grid is complete (#7318).
-
-    Any model that stashes per-step metadata in Python ``forward`` and reads it
-    from ``compute_logits`` must set ``supports_omni_decode_step_metadata`` so
-    the runner refreshes that cache outside capture; otherwise FULL replay
-    reintroduces the same stale-cache bug.
-
-    Only the v1 runner (``vllm_omni/worker/gpu_model_runner.py``) calls this
-    hook. A runner that does not call it leaves the cache at whatever Python
-    ``forward`` last wrote, which is the pre-fix behavior.
-    """
-
-    supports_omni_decode_step_metadata = True
+    """Apply AR-grid constraints using metadata refreshed outside graph replay."""
 
     def _cache_runtime_additional_information(self, runtime_infos: Any) -> None:
         self._last_runtime_additional_information = runtime_infos if isinstance(runtime_infos, list) else None
 
     def update_decode_step_metadata(self, **kwargs: Any) -> None:
-        # The runner emits both keys today with the same payload
-        # (gpu_model_runner._build_model_kwargs_extra); only the canonical one
-        # is read here so the contract stays single-sourced.
         if "runtime_additional_information" in kwargs:
             self._cache_runtime_additional_information(kwargs["runtime_additional_information"])
 
@@ -897,8 +841,7 @@ class _MammothModa2T2ITokenConstraints:
                 continue
             runtime_info = runtime_infos[i] if isinstance(runtime_infos[i], dict) else {}
             meta = _runtime_meta(runtime_info)
-            omni_task = meta.get("omni_task")
-            if not isinstance(omni_task, list) or not omni_task or omni_task[0] != "t2i":
+            if not _is_t2i(meta):
                 # Text/understanding/chat: forbid sampling from the extra gen vocab.
                 logits[i, self.language_model.base_vocab_size :] = neg_inf
                 continue
@@ -917,10 +860,20 @@ class _MammothModa2T2ITokenConstraints:
                     "unconstrained. Check the update_decode_step_metadata refresh."
                 )
                 continue
-            generated_len = int(runtime_info["generated_len"])
-
             row = logits[i]
-            column_id = generated_len % (ar_width + 1)
+            generated_len = runtime_info["generated_len"]
+            if isinstance(generated_len, torch.Tensor):
+                # The MRv2 count lives on the device. A Python branch on it
+                # would synchronize with the host for every generated token.
+                at_eol = generated_len.remainder(ar_width + 1) == ar_width
+                eol_logit = row[eol_token_id].masked_fill(~at_eol, neg_inf)
+                row[:visual_start] = neg_inf
+                row[visual_end + 1 :] = neg_inf
+                row[visual_start : visual_end + 1].masked_fill_(at_eol, neg_inf)
+                row[eol_token_id] = eol_logit
+                continue
+
+            column_id = int(generated_len) % (ar_width + 1)
             if column_id == ar_width:
                 # End-of-row token: only allow eol.
                 eol_logit = row[eol_token_id].clone()
@@ -987,9 +940,8 @@ class MammothModa2ARForConditionalGeneration(_MammothModa2T2ITokenConstraints, Q
         )
         self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
 
-        # -------- t2i (AR grid) token constraints --------
-        # Refreshed by update_decode_step_metadata on every runner step so CUDA
-        # graph FULL replay (which skips Python forward) still sees generated_len.
+        # The MRv2 sampling context refreshes this cache with a count per logit row,
+        # including when graph replay skips Python forward.
         self._last_runtime_additional_information: list[dict[str, Any]] | None = None
 
     def forward(
@@ -1000,9 +952,8 @@ class MammothModa2ARForConditionalGeneration(_MammothModa2T2ITokenConstraints, Q
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: Any,
     ):
-        # Eager path: cache from forward kwargs when present. CUDA-graph FULL
-        # replay skips this method; do not clear a cache the runner just
-        # refreshed via update_decode_step_metadata.
+        # Forward kwargs carry request metadata. Sampling adds the current grid
+        # position outside forward, including on graph replay.
         if "runtime_additional_information" in kwargs:
             self._cache_runtime_additional_information(kwargs["runtime_additional_information"])
         hidden_states = super().forward(
@@ -1164,12 +1115,9 @@ class MammothModa2ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppor
                 ],
             )
             self.model = self.ar
-            # Runner reads both flags on the top-level module:
-            # requires_raw_input_tokens keeps input_ids on the mm graph path
-            # (gen_token_mask / MoE routing); supports_omni_decode_step_metadata
-            # refreshes decode metadata outside FULL capture. See AR wrappers.
+            # Keep input_ids for MoE routing and refresh metadata during sampling.
             self.requires_raw_input_tokens = True
-            self.supports_omni_decode_step_metadata = True
+            self.mrv2_sampling_needs_runtime_info = True
         elif self.model_stage == "dit":
             self.dit = init_vllm_registered_model(
                 vllm_config=vllm_config,
@@ -1265,6 +1213,33 @@ class MammothModa2ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppor
         update = getattr(inner, "update_decode_step_metadata", None)
         if callable(update):
             update(**kwargs)
+
+    @contextmanager
+    def mrv2_sampling_context(
+        self,
+        *,
+        req_ids: list[str],
+        num_output_tokens: torch.Tensor,
+        runtime_additional_information: list[dict[str, Any]],
+        num_logits_per_req: list[int] | None = None,
+    ) -> Iterator[None]:
+        """Align request metadata with the sampler's logits rows for this step."""
+        sampling_infos = runtime_additional_information
+        if num_logits_per_req is not None:
+            sampling_infos = [
+                info for info, count in zip(sampling_infos, num_logits_per_req, strict=True) for _ in range(count)
+            ]
+        if any(_is_t2i(_runtime_meta(info)) for info in sampling_infos):
+            lengths = num_output_tokens.clamp_min(0).unbind()
+            sampling_infos = [
+                dict(info, generated_len=length) for info, length in zip(sampling_infos, lengths, strict=True)
+            ]
+
+        self.update_decode_step_metadata(runtime_additional_information=sampling_infos)
+        try:
+            yield
+        finally:
+            self.update_decode_step_metadata(runtime_additional_information=runtime_additional_information)
 
     def compute_logits(self, hidden_states: torch.Tensor | OmniOutput, *args, **kwargs):
         if isinstance(hidden_states, OmniOutput):
