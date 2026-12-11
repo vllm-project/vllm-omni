@@ -629,6 +629,31 @@ Override `token2wav_runtime_prompt_cache_size` in connector `extra` to trade
 retention memory and temporary-file space for reuse. The backend default remains
 four; the CUDA deployment sets it to 16 in connector `extra`.
 
+On CUDA, the reference encoder can replay a startup graph when the prompt
+width, device, precision and position tables match. A partial batch occupies
+the first rows. Copying S3's int32 indices into the graph's int64 input
+preserves every index. Each request owns its returned tensors before the next
+replay can overwrite static graph storage.
+
+Each secondary CFM workspace owns one captured shape, its CUDA stream and its
+graph memory pool. The primary workspace processes other shapes. Concurrent
+micro-batches use the original request order when copying their mel and
+successor caches. The total graph count includes the secondary workspaces.
+Override `cfm_max_companions` in connector `extra` (default 3; `0` disables
+secondary workspaces for serial replay) to cap secondary CFM workspaces per
+replica.
+Only the immutable prompt prefix can be shared: a continuation that outlives
+a replay must own its generated frames. HiFT follows the same lifetime rule
+for its waveform and source tails.
+
+For contiguous NVIDIA FP32 rows of 6,562 codec scores and k up to 32, the
+Talker builds the full-width sorted distribution from the native top-k values
+and the number of ties at the kth value. PyTorch computes the same full-width
+softmax and cumulative sum. A prefix count over vocabulary IDs resolves ties
+at the nucleus boundary in the stable CUDA sort order. Only discarded logits
+are overwritten. Rows with an undefined softmax keep the native top-k mask.
+The sampler uses the existing per-request random draws.
+
 ## Warm-reference retention validation
 
 Compared `4dc28a45f8` with only `token2wav_runtime_prompt_cache_size` changed
@@ -672,12 +697,13 @@ and the CFM setup-cache capacity are unchanged.
 The measured CUDA Seed-TTS configuration used Thinker ngram speculation, 16-frame
 Talker K-step, two Code2Wav replicas on one GPU, grouped reference setup of
 four, HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
-The turn and H200 deployments explicitly select four Code2Wav replicas.
-The shared duplex deployment admits 16 live sessions and uses two replicas
-to reduce replicated weights, graphs and runtime allocations. This capacity split is not a hardware qualification or a
-guarantee of the same throughput on different GPUs. Connector tuning is scoped
-to `platforms.cuda.connectors` in the existing YAML; other platforms retain their
-shared defaults, including FP32 Flow for NPU cross-reference CFM batching.
+The single-GPU CUDA Turn and shared duplex deployments use two Code2Wav
+replicas to limit memory used by replicated weights, graphs and runtime
+allocations. The shared duplex deployment admits 16 live sessions. The H200
+duplex profile selects four replicas. Capacity and throughput depend on the GPU.
+Connector tuning is scoped to `platforms.cuda.connectors` in the existing YAML.
+Other platforms retain their shared defaults, including FP32 Flow for NPU
+cross-reference CFM batching.
 Speaker replay also checks the selected backend, so CPU ONNX Runtime and
 TensorRT overrides remain usable. The development runs used private CUDA MPS
 on one L20X; the CUDA tuning is not qualified for other platforms.
