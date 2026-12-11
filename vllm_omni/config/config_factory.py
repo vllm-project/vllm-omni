@@ -310,6 +310,9 @@ class StageConfigFactory:
                     # it as a fallback so the pipeline registry can still match.
                     elif "architecture" in config_dict and isinstance(config_dict["architecture"], str):
                         model_type = config_dict["architecture"]
+                    # ACE-Music-V1-Flash root config.json identifies the pipeline via "model".
+                    elif "model" in config_dict and isinstance(config_dict["model"], str):
+                        model_type = config_dict["model"].replace("-", "_")
             except Exception as e:
                 logger.debug(f"Failed to auto-detect model type for {model}: {e}")
             if model_type in OMNI_PIPELINES:

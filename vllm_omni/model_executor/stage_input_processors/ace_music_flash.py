@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""Stage-input processors for ACE-Music-V1-Flash: Looped AR LM -> Acoustic (DiT + SpecDecoder)."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import torch
+from vllm.logger import init_logger
+
+from vllm_omni.data_entry_keys import CodesStruct, MetaStruct, OmniPayloadStruct
+from vllm_omni.inputs.data import OmniTokensPrompt
+from vllm_omni.model_executor.models.ace_music_flash.constants import (
+    MUSIC_TOKEN_END,
+    MUSIC_TOKEN_START,
+)
+from vllm_omni.model_executor.models.ace_music_flash.timeline import CONTEXT, HOP
+
+logger = init_logger(__name__)
+
+# Contiguous 32,768 music-token ID range in ACE-Music-V1-Flash tokenizer (<|00000|> .. <|32767|>).
+_STATE_KEY = "_ace_music_flash_async_state"
+
+
+def _music_id_range(request: Any) -> tuple[int, int]:
+    """Read (first, last) music token IDs from request extra_args or checkpoint constants."""
+    extra = getattr(getattr(request, "sampling_params", None), "extra_args", None) or {}
+    if "ace_music_token_start" in extra and "ace_music_token_end" in extra:
+        return int(extra["ace_music_token_start"]), int(extra["ace_music_token_end"])
+    return int(MUSIC_TOKEN_START), int(MUSIC_TOKEN_END)
+
+
+def _extract_raw_music_codes(token_ids: list[int], first: int, last: int) -> list[int]:
+    return [tok - first for tok in token_ids if first <= tok <= last]
+
+
+def _extract_condition_json(request: Any) -> str | None:
+    add_info = getattr(request, "additional_information", None)
+    if isinstance(add_info, dict):
+        val = add_info.get("ace_condition_json")
+        if isinstance(val, (list, tuple)) and val:
+            val = val[0]
+        if isinstance(val, str) and val:
+            return val
+    extra = getattr(getattr(request, "sampling_params", None), "extra_args", None) or {}
+    cond = extra.get("ace_condition_json")
+    if isinstance(cond, str) and cond:
+        return cond
+    if isinstance(cond, dict):
+        return json.dumps(cond, ensure_ascii=False)
+    return None
+
+
+def _forwarder_state(transfer_manager: Any, request_id: str) -> dict[str, Any]:
+    req_state = transfer_manager.request_payload.get(request_id)
+    if not isinstance(req_state, dict) or _STATE_KEY not in req_state:
+        req_state = {
+            _STATE_KEY: {
+                "chunk_seq": 0,
+                "sent_frames": 0,
+                "next_trigger": CONTEXT,
+                "terminal_sent": False,
+            }
+        }
+        transfer_manager.request_payload[request_id] = req_state
+    return req_state[_STATE_KEY]
+
+
+def ar2acoustic_async_chunk(
+    transfer_manager: Any,
+    multimodal_output: dict[str, Any] | None,
+    request: Any,
+    is_finished: bool = False,
+) -> OmniPayloadStruct | None:
+    """Stream music-token windows from Stage 0 (Looped LM) to Stage 1 (DiT + SpecDecoder).
+
+    Emits delta music-token spans as soon as the window trigger is reached (256 frames
+    for the first playable window, then every 512 frames), plus a final flush on EOS.
+    """
+    del multimodal_output
+    extra = getattr(getattr(request, "sampling_params", None), "extra_args", None) or {}
+    if extra.get("ace_stage") in ("plan", "abc"):
+        return None
+
+    request_id = request.external_req_id
+    finished = bool(is_finished or request.is_finished())
+    state = _forwarder_state(transfer_manager, request_id)
+    if state["terminal_sent"]:
+        return None
+
+    first, last = _music_id_range(request)
+    output_ids = list(getattr(request, "output_token_ids", None) or ())
+    all_codes = _extract_raw_music_codes(output_ids, first, last)
+    total_frames = len(all_codes)
+    sent_frames = int(state["sent_frames"])
+
+    should_emit = finished or (total_frames >= int(state["next_trigger"]))
+    if not should_emit:
+        return None
+
+    delta_codes = all_codes[sent_frames:]
+    chunk_seq = int(state["chunk_seq"])
+    state["chunk_seq"] = chunk_seq + 1
+    state["sent_frames"] = total_frames
+    if not finished:
+        while total_frames >= int(state["next_trigger"]):
+            state["next_trigger"] = int(state["next_trigger"]) + HOP
+    else:
+        state["terminal_sent"] = True
+
+    seed = getattr(getattr(request, "sampling_params", None), "seed", None)
+    cond_json = _extract_condition_json(request) if chunk_seq == 0 else None
+
+    finished_flag = torch.tensor(finished, dtype=torch.bool)
+    meta = MetaStruct(
+        chunk_seq=chunk_seq,
+        num_processed_tokens=sent_frames,
+        codec_chunk_frames=len(delta_codes),
+        last_chunk=finished,
+        stream_finished=finished_flag,
+        finished=finished_flag,
+        req_id=[request_id],
+        audio_seed=int(seed) if isinstance(seed, int) else 42,
+        ace_condition_json=cond_json,
+    )
+    if not delta_codes:
+        return OmniPayloadStruct(meta=meta)
+
+    codes_tensor = torch.tensor(delta_codes, dtype=torch.long).unsqueeze(1)  # [T, 1] rank-2
+    return OmniPayloadStruct(codes=CodesStruct(audio=codes_tensor), meta=meta)
+
+
+# Signal OmniARScheduler + ChunkTransferAdapter to invoke ar2acoustic_async_chunk on
+# token-only decode steps with full output_token_ids history so Stage 1 starts decoding
+# Window 0 immediately at 256 frames (true async-chunk streaming & 2-GPU overlap).
+ar2acoustic_async_chunk.requires_token_updates = True  # type: ignore[attr-defined]
+ar2acoustic_async_chunk._requires_full_token_history = True  # type: ignore[attr-defined]
+
+
+def ar2acoustic(
+    source_outputs: list[Any],
+    prompt: Any = None,
+    _requires_multimodal_data: bool = False,
+) -> list[OmniTokensPrompt]:
+    """Non-streaming Stage 0 -> Stage 1 handoff when ``async_chunk: false``."""
+    del prompt, _requires_multimodal_data
+    acoustic_inputs: list[OmniTokensPrompt] = []
+    for ar_output in source_outputs:
+        if not ar_output.finished:
+            continue
+        output = ar_output.outputs[0]
+        first, last = _music_id_range(ar_output)
+        raw_codes = _extract_raw_music_codes(list(output.token_ids), first, last)
+        total_frames = len(raw_codes)
+        cond_json = _extract_condition_json(ar_output)
+        seed = getattr(getattr(ar_output, "sampling_params", None), "seed", None)
+
+        meta: dict[str, Any] = {
+            "chunk_seq": 0,
+            "num_processed_tokens": 0,
+            "codec_chunk_frames": total_frames,
+            "last_chunk": True,
+            "stream_finished": torch.tensor(True, dtype=torch.bool),
+            "req_id": [ar_output.request_id],
+            "audio_seed": int(seed) if isinstance(seed, int) else 42,
+        }
+        if cond_json is not None:
+            meta["ace_condition_json"] = cond_json
+
+        additional_information: dict[str, Any] = {"meta": meta}
+        if raw_codes:
+            additional_information["codes"] = {
+                "audio": torch.tensor(raw_codes, dtype=torch.long).unsqueeze(1),
+            }
+        num_windows = max(1, -(-total_frames // HOP)) if total_frames else 1
+        acoustic_inputs.append(
+            OmniTokensPrompt(
+                prompt_token_ids=[0] * num_windows,
+                multi_modal_data=None,
+                mm_processor_kwargs=None,
+                additional_information=additional_information,
+            )
+        )
+    return acoustic_inputs
+
+
+__all__ = ["ar2acoustic", "ar2acoustic_async_chunk"]

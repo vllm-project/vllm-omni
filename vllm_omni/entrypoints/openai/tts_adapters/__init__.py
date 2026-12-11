@@ -102,6 +102,7 @@ def tts_entry_stage_archs() -> frozenset[str]:
 # Import adapter modules for their registration side effects. Keep at the bottom
 # so the registry helpers above are defined first.
 from vllm_omni.entrypoints.openai.tts_adapters import (  # noqa: E402,F401
+    ace_music_flash,
     audex,
     audex_tta,
     audio8_tts,
