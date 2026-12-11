@@ -83,7 +83,11 @@ top-level JSON sent to the server.
     A literal nested `"extra_body"` JSON object is accepted for compatibility,
     but it is not recommended for new direct HTTP clients. Do not provide the
     same parameter in multiple locations; the server returns a `400` error for
-    duplicate diffusion parameters. Prefer the dedicated [Image Generation
+    duplicate diffusion parameters. Out-of-range values also return a `400`
+    error: `num_outputs_per_prompt` must be 1-10, `num_inference_steps`
+    1-200, `guidance_scale`, `guidance_scale_2` and `true_cfg_scale` 0-20,
+    `height`, `width` and `num_frames` at least 1, and `seed` a signed 64-bit
+    integer. Prefer the dedicated [Image Generation
     API](image_generation_api.md) or [Image Edit API](image_edit_api.md) when
     either endpoint matches the task.
 

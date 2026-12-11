@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
 
+from pydantic import BaseModel, Field
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.schedule import InvalidAttentionScheduleError
+from vllm_omni.entrypoints.openai.protocol.images import _INT64_MAX, _INT64_MIN
 from vllm_omni.inputs.data import (
     DIFFUSION_QUALITY_LEVELS,
     OmniDiffusionSamplingParams,
@@ -15,6 +17,20 @@ from vllm_omni.inputs.data import (
 )
 
 logger = init_logger(__name__)
+
+
+class _DiffusionRequestBounds(BaseModel):
+    """Bounds of the common chat diffusion fields, as declared by VideoGenerationRequest."""
+
+    height: int | None = Field(default=None, ge=1, le=_INT64_MAX)
+    width: int | None = Field(default=None, ge=1, le=_INT64_MAX)
+    num_frames: int | None = Field(default=None, ge=1, le=_INT64_MAX)
+    num_outputs_per_prompt: int | None = Field(default=None, ge=1, le=10)
+    num_inference_steps: int | None = Field(default=None, ge=1, le=200)
+    guidance_scale: float | None = Field(default=None, ge=0.0, le=20.0)
+    guidance_scale_2: float | None = Field(default=None, ge=0.0, le=20.0)
+    true_cfg_scale: float | None = Field(default=None, ge=0.0, le=20.0)
+    seed: int | None = Field(default=None, ge=_INT64_MIN, le=_INT64_MAX)
 
 
 def _request_mapping(name: str, value: object | None) -> dict[str, object]:
@@ -98,6 +114,8 @@ def normalize_diffusion_request_args(
     quality = request_args.get("quality")
     if quality is not None and quality not in DIFFUSION_QUALITY_LEVELS:
         raise ValueError(f"quality must be one of {list(DIFFUSION_QUALITY_LEVELS)}, got {quality!r}")
+    for args in (request_args, normalized_extra_args):
+        args.update(_DiffusionRequestBounds.model_validate(args).model_dump(exclude_unset=True))
     return normalized_extra_args, request_args
 
 
