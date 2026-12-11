@@ -55,3 +55,38 @@ def test_tiled_attention_rejects_mixed_cache_dtype(dtype):
     k = torch.empty_like(q, dtype=cache_dtype)
     with pytest.raises(ValueError, match="matching float32 or float16"):
         cfm_attention(q, k, k)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="CUDA Triton")
+@pytest.mark.parametrize("batch,queries,history", [(2, 50, 127), (8, 100, 300), (8, 300, 0)])
+def test_mask_summary_keeps_arbitrary_masks_and_refreshes_on_graph_replay(batch, queries, history):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.cfm_attention import summarize_cfm_mask
+
+    keys = queries + history
+    q = torch.randn(batch, 2, queries, 64, device="cuda", dtype=torch.float16)
+    k = torch.randn(batch, 2, keys, 64, device=q.device, dtype=q.dtype)
+    v = torch.randn_like(k)
+    mask = torch.ones(batch, queries, keys, device=q.device, dtype=torch.bool)
+
+    def run():
+        layout = summarize_cfm_mask(mask)
+        return layout, cfm_attention(q, k, v, mask, mask_summary=layout)
+
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        layout, result = run()
+    for mode in (2, 1, 0):
+        mask.fill_(True)
+        if mode != 2:
+            mask[:, :, queries - 5 : queries] = False
+            mask[:, -2:] = False
+        if mode == 0:
+            mask[:, 1, 4] = False
+        graph.replay()
+        assert int(layout[0, 0, 0]) == mode
+        with sdpa_kernel(SDPBackend.MATH):
+            expected = F.scaled_dot_product_attention(q, k, v, attn_mask=mask[:, None])
+        torch.testing.assert_close(result, expected, atol=0.002, rtol=0.003)
+        if mode != 2:
+            assert not result[:, :, -2:].any()

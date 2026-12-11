@@ -81,7 +81,11 @@ _REPETITION_PENALTY = 1.05
 
 
 def _duplex_row_outputs(
-    request_infos: list[Any], *, completes_prefill: Iterable[bool], pack_prompt_ids: bool = False
+    request_infos: list[Any],
+    *,
+    completes_prefill: Iterable[bool],
+    pack_prompt_ids: bool = False,
+    include_prompt_token_ids: bool = True,
 ) -> dict[str, Any]:
     """Build the per-row duplex handoff metadata for Thinker outputs."""
     duplex_rows = []
@@ -109,20 +113,21 @@ def _duplex_row_outputs(
                 for duplex_info, row_finished_prefill in zip(duplex_rows, completes_prefill, strict=True)
             ]
         }
-    prompt_rows = []
-    for duplex_info in duplex_rows:
-        prompt_token_ids = duplex_info.get("duplex_prompt_token_ids")
-        # This is a complete per-handoff snapshot, not a generated
-        # tensor delta. Keep it as row-local metadata so output
-        # accumulation replaces the previous value instead of
-        # attempting to concatenate variable-length prompts.
-        if isinstance(prompt_token_ids, list):
-            snapshot = pack_duplex_prompt_ids(prompt_token_ids) if pack_prompt_ids else list(prompt_token_ids)
-        else:
-            snapshot = None
-        prompt_rows.append(snapshot)
-    if any(row is not None for row in prompt_rows):
-        outputs["duplex_prompt_token_ids"] = prompt_rows
+    if include_prompt_token_ids:
+        prompt_rows = []
+        for duplex_info in duplex_rows:
+            prompt_token_ids = duplex_info.get("duplex_prompt_token_ids")
+            # This is a complete per-handoff snapshot, not a generated
+            # tensor delta. Keep it as row-local metadata so output
+            # accumulation replaces the previous value instead of
+            # attempting to concatenate variable-length prompts.
+            if isinstance(prompt_token_ids, list):
+                snapshot = pack_duplex_prompt_ids(prompt_token_ids) if pack_prompt_ids else list(prompt_token_ids)
+            else:
+                snapshot = None
+            prompt_rows.append(snapshot)
+        if any(row is not None for row in prompt_rows):
+            outputs["duplex_prompt_token_ids"] = prompt_rows
 
     special_rows = [
         info if isinstance(info := duplex_info.get("special_token_ids"), dict) else {} for duplex_info in duplex_rows
@@ -360,10 +365,15 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         # Neither AR stage has a postprocess, so step outputs can use the
         # runner's async snapshot instead of a blocking per-step D2H.
         self.use_async_omni_output = self.model_stage in {"llm", "tts"}
-        # Code2Wav consumes codec codes and metadata, not Talker hidden states.
-        # Keep the Thinker hidden-state handoff, but avoid snapshotting and
-        # transporting an unused hidden tensor on every Talker decode step.
-        self.omni_pooler_payload_include_hidden = self.model_stage != "tts"
+        # Code2Wav consumes codec codes and metadata, not Talker hidden states,
+        # and a standalone Thinker-only deployment has no downstream llm2tts stage.
+        # Keep the Thinker hidden-state handoff only when a downstream stage
+        # consumes it; otherwise avoid snapshotting and copying unused latent
+        # tensors on every step while preserving control metadata (``meta.*``).
+        self._emits_downstream_latent = self.model_stage == "llm" and bool(
+            getattr(vllm_config.model_config, "has_downstream_stages", True)
+        )
+        self.omni_pooler_payload_include_hidden = self._emits_downstream_latent
 
         if self.model_stage == "llm" and is_duplex:
             # Only the duplex Thinker exposes the MRv2 batch-preprocess hook.
@@ -418,6 +428,12 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             {row.request_id: row.session_id for row in rows if row.session_id is not None}
         )
         self._minicpmo45_duplex_row_payloads = {row.row_idx: row.payload for row in rows if row.payload is not None}
+        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
+        helper_sessions = getattr(helper, "sessions", None) if helper is not None else None
+        for row in rows:
+            state = helper_sessions.get(row.session_id) if isinstance(helper_sessions, dict) else None
+            if state is not None:
+                state.keep_listen_this_step = self._keeps_listen_this_step(state, row.payload)
         self._minicpmo45_duplex_row_max_tokens = {
             row.row_idx: row.max_tokens for row in rows if row.max_tokens is not None
         }
@@ -442,8 +458,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if not isinstance(force_listen_segments, set):
             force_listen_segments = set()
             self._minicpmo45_force_listen_applied_segments = force_listen_segments
-        helper = getattr(self, "_minicpmo45_duplex_data_plane_helper", None)
-        helper_sessions = getattr(helper, "sessions", None) if helper is not None else None
         for row in rows:
             row_idx = row.row_idx
             if row_idx < 0 or row_idx >= logits.shape[0]:
@@ -804,7 +818,8 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         req_embeds = full_req_embeds[token_offset : token_offset + prompt_rows]
         input_token_ids = full_input_token_ids[token_offset : token_offset + prompt_rows]
         req_input_ids = index_to_device(input_token_ids, input_ids.device, input_ids.dtype)
-        update_result["duplex_prompt_token_ids"] = full_input_token_ids
+        if getattr(self, "_emits_downstream_latent", True):
+            update_result["duplex_prompt_token_ids"] = full_input_token_ids
         if prompt_rows < span_len:
             # A resumed request can schedule both the end of its prompt and
             # already-generated tokens in a single prefill. Preserve the actual
@@ -1133,12 +1148,13 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 req_states=req_states,
                 model_intermediate_buffer=model_intermediate_buffer,
             )
-        num_tokens = model_outputs.shape[0]
-        multimodal_outputs: dict[str, Any] = {
-            "latent": model_outputs,
-            "latent_input_ids": input_batch.input_ids[:num_tokens].reshape(-1, 1),
-            "latent_positions": input_batch.positions[:num_tokens].reshape(-1, 1),
-        }
+        emit_latent = getattr(self, "_emits_downstream_latent", True)
+        multimodal_outputs: dict[str, Any] = {}
+        if emit_latent:
+            num_tokens = model_outputs.shape[0]
+            multimodal_outputs["latent"] = model_outputs
+            multimodal_outputs["latent_input_ids"] = input_batch.input_ids[:num_tokens].reshape(-1, 1)
+            multimodal_outputs["latent_positions"] = input_batch.positions[:num_tokens].reshape(-1, 1)
         if model_intermediate_buffer and any(
             isinstance(info, dict) and info.get("duplex") for info in model_intermediate_buffer
         ):
@@ -1157,6 +1173,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                     model_intermediate_buffer,
                     completes_prefill=completes_prefill,
                     pack_prompt_ids=packed,
+                    include_prompt_token_ids=emit_latent,
                 )
                 if packed and not getattr(self, "_duplex_packed_prompt_logged", False):
                     prompts = handoff.get("duplex_prompt_token_ids", ())
@@ -2158,11 +2175,13 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         state = self._minicpmo45_duplex_state_for_row(row_idx)
         payload = self._minicpmo45_duplex_payload_for_row(row_idx)
         force_listen = isinstance(payload, dict) and payload.get("force_listen") is True
+        keep_listen = self._keeps_speech_listen(state, payload)
         if (
             sampled == listen_id
             and 0 <= tts_bos_id
             and state is not None
             and not force_listen
+            and not keep_listen
             and not getattr(state, "explicit_response_awaiting_content", False)
             and (
                 (
@@ -2180,6 +2199,25 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         ):
             return int(tts_bos_id)
         return int(sampled)
+
+    @staticmethod
+    def _keeps_speech_listen(state: Any, payload: dict[str, Any] | None) -> bool:
+        """An opted-in session keeps a sampled listen when its unit carries the user's speech."""
+        return (
+            getattr(state, "keep_listen_on_speech", False)
+            and isinstance(payload, dict)
+            and payload.get("is_speech") is True
+        )
+
+    @classmethod
+    def _keeps_listen_this_step(cls, state: Any, payload: dict[str, Any] | None) -> bool:
+        """A listen this step returns is a kept speech yield: open turn, opted in, user speech, nothing forced."""
+        return (
+            not getattr(state, "current_turn_ended", True)
+            and cls._keeps_speech_listen(state, payload)
+            and isinstance(payload, dict)
+            and payload.get("force_listen") is not True
+        )
 
     def _record_minicpmo45_duplex_generation_token(self, row_idx: int, sampled: int) -> None:
         """Track tokens returned by the model-policy decoder.

@@ -664,6 +664,7 @@ source_file_dependencies:
     - vllm_omni/diffusion/offloader/
 
   diffusion_quantization:
+    - benchmarks/diffusion/quantization_quality.py
     - tests/diffusion/quantization/
     - vllm_omni/diffusion/quantization/
 
@@ -709,6 +710,8 @@ source_file_dependencies:
 
   omni_qwen3_omni_function:
     - *qwen3_omni
+    - tests/helpers/backend_logs.py
+    - tests/helpers/tests/test_backend_logs.py
     - tests/helpers/assertions.py
     - vllm_omni/lora/
     - tests/e2e/features/rlhf_test/test_qwen3_omni_merged_lora.py
@@ -1679,6 +1682,13 @@ source_file_dependencies:
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/conftest.py
     - tests/dfx/perf/tests/test_wan22_i2v_vllm_omni.json
+
+  diffusion_wan22_ti2v_perf:
+    - *wan22
+    - tests/dfx/perf/scripts/run_benchmark.py
+    - tests/dfx/conftest.py
+    - tests/dfx/perf/tests/test_wan22_ti2v_vllm_omni.json
+    - vllm_omni/deploy/wan2_2.yaml
 
   diffusion_wan22_reliability:
     - *wan22
