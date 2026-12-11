@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+config_cls: MiniCPMODuplexPipelineConfig
+model_path: openbmb/MiniCPM-o-4_5
+max_sessions: 8
+window:
+  sliding_window_mode: "off"
+speech:
+  enable_chunk_cuda_graph: false
+stages:
+  thinker:
+    engine:
+      attention_backend: ascend
+      sampling_backend: pytorch
+      disable_cuda_graph: true
+  talker:
+    engine:
+      attention_backend: ascend
+      sampling_backend: pytorch
+      disable_cuda_graph: true

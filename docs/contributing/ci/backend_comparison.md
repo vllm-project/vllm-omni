@@ -135,6 +135,11 @@ reserves two devices and disables judging for C1. The C8 source benches keep
 judging enabled. The Qwen3-Omni H100 Session config admits 8 sessions, matching
 the C8 client concurrency.
 
+The MiniCPM A3 C8 comparison admits eight sessions and runs for performance
+only. It requires client RTF, TTFP, and TTFT. The A3 Session run did not
+provide samples for busy RTF or stall ratio. The server uses a local
+temporary directory for Triton compilation.
+
 The NPU Qwen3-Omni Seed-TTS adapter stays in the tree, but
 `perf-sglang-npu-qwen3-omni-seed-tts-c64` is not scheduled. talker decode
 NPUGraph capture fails in sglang-omni / torch_npu (`aclnnNonzeroV2`). The H100

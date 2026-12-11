@@ -20,12 +20,13 @@
   "server_type": "sglang-omni",
   "server_params": {
     "serve_args": {
-      "config": "tests/dfx/perf/deploy/sgl_minicpmo_duplex_eval_npu_c1.yaml",
+      "config": "tests/dfx/perf/deploy/sgl_minicpmo_duplex_eval_npu_c8.yaml",
       "enable-realtime": true
     },
     "env": {
       "SGLANG_OMNI_STARTUP_TIMEOUT": "1800",
-      "SGLANG_OMNI_WARMUP_TIMEOUT": "1800"
+      "SGLANG_OMNI_WARMUP_TIMEOUT": "1800",
+      "TMPDIR": "/tmp"
     }
   },
   "hardware_override": {
@@ -55,6 +56,17 @@
     }
   },
   "benchmark_overrides": {
+    "required_duplex_metrics": {
+      "expected": [
+        "duplex_client_rtf",
+        "duplex_client_ttfp_ms",
+        "duplex_client_ttft_ms",
+        "duplex_busy_rtf",
+        "duplex_stall_ratio"
+      ],
+      "value": ["duplex_client_rtf", "duplex_client_ttfp_ms", "duplex_client_ttft_ms"],
+      "reason": "The A3 SGLang Session run reports client timings but supplies no busy RTF or stall ratio samples."
+    },
     "duplex_eval_evaluate": {
       "expected": true,
       "value": false,
@@ -72,7 +84,7 @@
     "configuration": "sglang-npu-session-c8",
     "comparison_status": "candidate",
     "comparison_gaps": [
-      "This adapter selects the unnamed source DuplexEval benchmark at concurrency 8 (120 prompts). Judge scoring is disabled for this A3 comparison."
+      "The SGLang A3 Session pipeline admits eight concurrent sessions for the 120-prompt performance workload. Scoring is disabled, and busy RTF and stall ratio are unavailable."
     ],
     "inference_devices": 1
   }

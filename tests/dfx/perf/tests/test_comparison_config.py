@@ -36,6 +36,20 @@ def test_duplex_c8_comparison_runs_for_performance_only(adapter_name):
     assert "judge_server_params" not in resolved
 
 
+def test_minicpmo_a3_c8_uses_eight_sessions_and_client_metrics():
+    (case,) = resolver.resolve_comparison_config("tests/dfx/perf/adapters/minicpmo_duplex_eval_c8_npu.json")
+    server = case["server_params"]
+    deploy = yaml.safe_load((resolver.ROOT / server["serve_args"]["config"]).read_text(encoding="utf-8"))
+    assert deploy["max_sessions"] == 8
+    assert server["env"]["TMPDIR"] == "/tmp"
+    (params,) = case["benchmark_params"]
+    assert params["required_duplex_metrics"] == [
+        "duplex_client_rtf",
+        "duplex_client_ttfp_ms",
+        "duplex_client_ttft_ms",
+    ]
+
+
 @pytest.fixture
 def recipe(tmp_path):
     adapter = json.loads((resolver.ROOT / ADAPTER).read_text())
