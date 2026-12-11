@@ -666,6 +666,7 @@ source_file_dependencies:
   diffusion_quantization:
     - tests/diffusion/quantization/
     - vllm_omni/diffusion/quantization/
+    - vllm_omni/diffusion/models/cosmos3/mixed_precision/
 
   diffusion_sparse_fa4:
     - *sparse_fa4
