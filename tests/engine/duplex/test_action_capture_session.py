@@ -16,7 +16,8 @@ payload; validation failure closes the session; retention
 spills into the terminal cache so a multi-turn episode never overflows; the
 terminating funnel owns the seal status; close mid-response returns the partial
 set sealed; a client close waits (bounded) for submitted audio to reach the
-ledger before it seals.
+ledger before it seals; the weight-sync fence counts a submit in flight,
+refuses input while armed or dirty and forgets a closed session.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ from tests.engine.duplex.test_session_runner import (
     types,
 )
 from vllm_omni.engine.duplex import commands
+from vllm_omni.engine.duplex.config import DuplexSessionState
 from vllm_omni.engine.duplex.events import DuplexEvent
 from vllm_omni.engine.duplex.messages import CloseDuplexSessionMessage, CollectActionRecordsMessage, DuplexSessionError
 from vllm_omni.engine.duplex.session import runner as runner_module
@@ -1293,6 +1295,117 @@ async def test_capture_off_close_drains_nothing() -> None:
 )
 def test_capture_flush_status_table(recorded: int, unclaimed: int, elapsed: float, expected: str) -> None:
     assert capture_flush_status(recorded, unclaimed, elapsed=elapsed) == expected
+
+
+# --------------------------------------------------------------------------- #
+# Weight-sync fence                                                           #
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.asyncio
+async def test_a_session_is_appending_from_its_first_submit_in_flight_until_it_closes() -> None:
+    """The fence counts a submit in flight and a completed one; an open session that never submitted counts for nothing."""
+    h = await open_harness()
+    h.port.submit_gate = asyncio.Event()
+    try:
+        fence = h.manager.weight_sync_fence
+        assert fence.state() == {"armed": False, "dirty": False, "sessions": []}
+        h.submit(append_audio(event_id="in-flight"))
+        await asyncio.wait_for(h.port.submit_started.wait(), timeout=2.0)
+        assert h.port.submissions == []
+        assert fence.state()["sessions"] == [SESSION_ID]
+        h.port.submit_gate.set()
+        await h.settle()
+        assert len(h.port.submissions) == 1
+        assert fence.state()["sessions"] == [SESSION_ID]
+        await h.manager.handle(
+            CloseDuplexSessionMessage(control_id="c-close-fence", session_id=SESSION_ID, reason="client_close")
+        )
+        await asyncio.wait_for(h.results.get(), timeout=2.0)
+        await settle_closed(h)
+        assert fence.state()["sessions"] == []
+    finally:
+        h.port.submit_gate.set()
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("capture", [False, True])
+async def test_an_armed_fence_refuses_new_input_at_admission_and_the_session_stays_open(capture: bool) -> None:
+    """Armed, the fence refuses an append and a commit with the client's event id and buffers nothing.
+
+    It is a weight-sync guard, not a capture feature: capture on or off changes
+    nothing.
+    """
+    h = await (open_capture_harness() if capture else open_harness())
+    try:
+        await h.run(append_audio(event_id="before"))
+        submitted = len(h.port.submissions)
+        fence = h.manager.weight_sync_fence
+        fence.arm()
+        events = await h.run(append_audio(event_id="evt-append"))
+        events += await h.run(commands.Commit(final=True, event_id="evt-commit"))
+        assert [(event.code, event.related_event_id, event.error["retryable"]) for event in events] == [
+            ("weight_sync_in_progress", "evt-append", True),
+            ("weight_sync_in_progress", "evt-commit", True),
+        ]
+        assert "finish_weight_update" in events[0].message
+        assert h.session.state == DuplexSessionState.OPEN
+        assert not h.runner.closing
+        assert len(h.port.submissions) == submitted
+        assert h.session.pending_input_bytes == 0
+        assert not h.runner.model_state.audio_buffer.has_pending()
+        fence.disarm()
+        await h.run(append_audio(event_id="evt-append"))
+        assert len(h.port.submissions) == submitted + 1
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_a_dirty_fence_refuses_input_until_a_start_clears_it() -> None:
+    h = await open_harness()
+    try:
+        fence = h.manager.weight_sync_fence
+        fence.mark_dirty()
+        events = await h.run(append_audio(event_id="evt"))
+        assert [event.code for event in events] == ["weight_sync_in_progress"]
+        assert "start_weight_update" in events[0].message
+        assert h.port.submissions == []
+        assert fence.state() == {"armed": False, "dirty": True, "sessions": []}
+        fence.clear_dirty()
+        await h.run(append_audio(event_id="evt"))
+        assert len(h.port.submissions) == 1
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_input_admitted_before_the_fence_armed_is_refused_at_the_submit_site_and_dropped() -> None:
+    """An append already inside the runner when the fence arms meets the gate at its submit.
+
+    It is refused once and dropped, not buffered for a later drain, and the
+    session stays open for the client to send it again.
+    """
+    h = await open_harness()
+    try:
+        await h.run(append_audio(event_id="settled"))
+        h.port.submit_gate = asyncio.Event()
+        h.submit(append_audio(event_id="in-flight"))
+        await asyncio.wait_for(h.port.submit_started.wait(), timeout=2.0)
+        h.submit(append_audio(event_id="queued"))
+        h.manager.weight_sync_fence.arm()
+        h.port.submit_gate.set()
+        events = await h.settle(timeout_s=2.0)
+        assert [event.code for event in events if event.type == "error"] == ["weight_sync_in_progress"]
+        assert h.session.state == DuplexSessionState.OPEN
+        assert len(h.port.submissions) == 2
+        assert h.session.pending_input_bytes == 0
+        h.manager.weight_sync_fence.disarm()
+        await h.run(append_audio(event_id="queued"))
+        assert len(h.port.submissions) == 3
+    finally:
+        await close_harness(h)
 
 
 # --------------------------------------------------------------------------- #
