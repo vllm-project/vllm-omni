@@ -141,7 +141,7 @@ class FastWAMBlock(nn.Module):
     to the text+proprio context, and the gated GELU FFN. It returns the updated
     tokens plus this layer's post-RoPE keys and values so the video prefill can
     cache them. Being one ``nn.Module.forward``, the layer is the unit vLLM-Omni's
-    regional ``torch.compile`` wraps (see ``FastWAMModel._repeated_blocks``).
+    regional ``torch.compile`` wraps (see ``FastWAMMoT._repeated_blocks``).
     """
 
     def __init__(self, hidden_dim: int, attn_head_dim: int, num_heads: int, ffn_dim: int, eps: float) -> None:
