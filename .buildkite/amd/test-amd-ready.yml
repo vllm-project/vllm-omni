@@ -387,6 +387,40 @@ steps:
       commands:
         - timeout 20m pytest -s -v tests/diffusion/test_diffusion_worker.py
 
+    # MI300 owner for the CUDA READY "Diffusion · Other Test" GPU scope:
+    # AR-Diffusion KV, AdaLN and indexed-modulation layers, and the diffusion
+    # runner/graph tests. test_paged_attention.py runs in the AR paged-attention
+    # step above.
+    - label: "Diffusion · Other GPU Test"
+      agent_pool: mi300_1
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: Blocking
+      timeout_in_minutes: 40
+      commands:
+        - >-
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 135
+          tests/diffusion/ar_diffusion
+          tests/diffusion/layers
+          tests/diffusion/test_diffusion_model_runner.py
+          tests/diffusion/test_denoise_graph_device.py
+          tests/diffusion/test_graphed_forward_device.py
+          --ignore=tests/diffusion/ar_diffusion/test_paged_attention.py
+          -m 'core_model and rocm and MI325 and not nvidia_only and not
+          (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)'
+          --run-level "core_model"
+        - >-
+          timeout 30m pytest -sv
+          tests/diffusion/ar_diffusion
+          tests/diffusion/layers
+          tests/diffusion/test_diffusion_model_runner.py
+          tests/diffusion/test_denoise_graph_device.py
+          tests/diffusion/test_graphed_forward_device.py
+          --ignore=tests/diffusion/ar_diffusion/test_paged_attention.py
+          -m 'core_model and rocm and MI325 and not nvidia_only and not
+          (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)'
+          --run-level "core_model"
+
     - label: "Diffusion · Model Test"
       agent_pool: mi300_1
       depends_on: amd-build
@@ -399,7 +433,7 @@ steps:
         # H3 VAE ops assume NVIDIA CUDA; ROCm sets torch.version.hip.
         # MAGI-2 NPU modules import torch_npu before marker selection.
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 128
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 276
           tests/diffusion/models/
           --ignore=tests/diffusion/models/auk/test_auk_vae_fastpath.py
           --ignore=tests/diffusion/models/magi2/test_npu_attention.py

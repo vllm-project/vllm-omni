@@ -167,7 +167,7 @@ def test_batched_clean_cache_matches_sequential_cpu(history, window, sink, frame
     )
 
 
-@hardware_test(res={"cuda": "L4"})
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"})
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("history,window,sink,frames", [(0, 5, 0, 4), (4, 5, 0, 4), (8, 2, 0, 3), (8, 2, 1, 4)])
 def test_batched_clean_cache_matches_sequential_cuda(history, window, sink, frames):

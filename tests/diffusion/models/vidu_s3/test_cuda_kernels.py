@@ -10,7 +10,11 @@ import torch.nn.functional as F
 
 from tests.helpers.mark import hardware_marks
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.diffusion,
+    *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1),
+]
 
 
 @pytest.fixture(autouse=True)
