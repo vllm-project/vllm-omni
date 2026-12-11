@@ -1031,6 +1031,9 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             with autocast:
                 yield
         finally:
+            from .vae_encoder_fastpath import clear_h3_vae_encoder_fastpath_cache
+
+            clear_h3_vae_encoder_fastpath_cache(getattr(model, "encoder", None))
             model.stack_tiling = saved_stack
             if saved_runner is None:
                 model.__dict__.pop("_run_tile_tasks", None)

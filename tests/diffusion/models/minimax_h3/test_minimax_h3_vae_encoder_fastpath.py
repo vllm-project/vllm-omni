@@ -270,3 +270,29 @@ def test_fast_encode_options_restores_on_error_and_skips_other_devices():
     assert not model.stack_tiling and "_run_tile_tasks" not in model.__dict__
     with MiniMaxH3VideoVAE._fast_encode_options(_fake_vae(model), torch.device("cpu")):
         assert not model.stack_tiling and "_run_tile_tasks" not in model.__dict__
+
+
+def _cached_convs(encoder):
+    attrs = (fastpath._FP32_SINGLE_ATTR, fastpath._BF16_CACHE_ATTR)
+    return [m for m in encoder.modules() if any(a in m.__dict__ for a in attrs)]
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_fast_encode_options_releases_cached_weights(fail):
+    """Derived conv weights are not parameters/buffers, so offload would not move them: they must be
+    dropped when the encode call exits."""
+    _, fast = _encoder_pair()
+    model = _TileModel()
+    model.encoder = fast
+    try:
+        with MiniMaxH3VideoVAE._fast_encode_options(_fake_vae(model), torch.device("cuda")):
+            with torch.inference_mode():
+                fast(torch.randn(1, 3, 1, 32, 32))
+                with torch.autocast("cpu", dtype=torch.bfloat16):
+                    fast(torch.randn(1, 3, 1, 32, 32))
+            assert _cached_convs(fast)
+            if fail:
+                raise RuntimeError
+    except RuntimeError:
+        assert fail
+    assert not _cached_convs(fast)

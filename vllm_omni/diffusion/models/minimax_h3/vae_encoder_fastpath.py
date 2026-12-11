@@ -216,6 +216,20 @@ def _fp32_single_weight(conv: nn.Conv3d) -> torch.Tensor:
     return hit[1]
 
 
+def clear_h3_vae_encoder_fastpath_cache(encoder: nn.Module | None) -> None:
+    """Drop the derived conv weights cached by the fast path.
+
+    They are plain attributes, not parameters or buffers, so module offload (``PinnedModuleStager``,
+    ``SequentialOffloadHook``) would leave them on the device. Called when an encode call exits; the cache
+    only needs to live across the tiles of one call.
+    """
+    if not isinstance(encoder, nn.Module):
+        return
+    for module in encoder.modules():
+        module.__dict__.pop(_FP32_SINGLE_ATTR, None)
+        module.__dict__.pop(_BF16_CACHE_ATTR, None)
+
+
 def _conv_weights(conv: nn.Conv3d, x: torch.Tensor, single: bool) -> tuple[torch.Tensor, torch.Tensor | None]:
     """(weight, bias) for a conv call: cached bf16 under bf16 autocast (same rounding as autocast's per-call
     cast, minus the cast kernels); the last temporal tap if ``single``."""
@@ -460,4 +474,4 @@ def install_h3_vae_encoder_fastpath(encoder: nn.Module | None) -> bool:
     return True
 
 
-__all__ = ["build_padded_input", "install_h3_vae_encoder_fastpath"]
+__all__ = ["build_padded_input", "clear_h3_vae_encoder_fastpath_cache", "install_h3_vae_encoder_fastpath"]
