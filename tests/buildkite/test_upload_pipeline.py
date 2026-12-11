@@ -353,7 +353,7 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
     assert "depends_on" not in build
     assert build["if"] == cuda_if
     assert build["timeout_in_minutes"] == 120
-    assert by_key["image-build-sglang-omni-npu"]["timeout_in_minutes"] == 90
+    assert by_key["image-build-sglang-omni-npu"]["timeout_in_minutes"] == 120
     expected = {
         "perf-sglang-qwen3-omni-seed-tts": ("tests/dfx/perf/adapters/qwen3_omni_seed_tts_h100.json", "h100_2"),
         "perf-sglang-qwen3-tts-base-c64": ("tests/dfx/perf/adapters/qwen3_tts_base_h100_c64.json", "h100_2"),

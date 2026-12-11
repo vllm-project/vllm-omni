@@ -67,7 +67,7 @@ def render_pipeline(env: dict[str, str], checkout: str, lock: dict | None = None
             key=IMAGE_KEY,
             env={"BACKEND_COMPARISON_COMMIT": commit},
             command="bash .buildkite/npu/scripts/build-comparison-image.sh",
-            timeout_in_minutes=90,
+            timeout_in_minutes=120,
         )
     else:
         digest = lock["image_digest"]

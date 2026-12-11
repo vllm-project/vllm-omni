@@ -198,7 +198,7 @@ steps:
     label: ":docker: Build Ascend SGLang comparison image"
     key: image-build-sglang-omni-npu
     if: build.env("BACKEND_COMPARISON_PLATFORM") == "npu"
-    timeout_in_minutes: 90
+    timeout_in_minutes: 120
     commands:
       - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
       - bash .buildkite/npu/scripts/build-comparison-image.sh --image-only
