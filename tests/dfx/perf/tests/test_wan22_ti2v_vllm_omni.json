@@ -13,7 +13,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "GPU workload using the existing native pipeline: single H100, combined text-plus-image-to-video pipeline, concurrency 1, BF16 for DiT/text encoder/VAE, eager mode, no VAE tiling or CPU offload. Collect client latency and throughput without server profiling. Calibrate an H100 baseline from actual runs. The 24-frame request is rounded by the native pipeline to 25 encoded frames at 24 FPS in local validation.",
+    "description": "GPU workload using the existing native pipeline: single H100, combined text-plus-image-to-video pipeline, concurrency 1, BF16 for DiT/text encoder/VAE, eager mode, no VAE tiling or CPU offload. Collect client latency and throughput without server profiling. Calibrate an H100 baseline from actual runs. Workload: 24 requested frames, 25 actual output frames at 24 FPS in retained local validation (native pipeline rounding).",
     "server_params": {
       "model": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
       "serve_args": {
@@ -71,7 +71,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "NPU workload using the existing native pipeline: single A3 device, combined text-plus-image-to-video pipeline, concurrency 1, BF16 for DiT/text encoder/VAE, eager mode, no VAE tiling or CPU offload. Collect client latency and throughput without server profiling. Collect an A3 baseline from repeated target-hardware runs; no calibrated baseline is configured. The 24-frame request is rounded by the native pipeline to 25 encoded frames at 24 FPS in local validation.",
+    "description": "NPU workload using the existing native pipeline: single A3 device, combined text-plus-image-to-video pipeline, concurrency 1, BF16 for DiT/text encoder/VAE, eager mode, no VAE tiling or CPU offload. Collect client latency and throughput without server profiling. Collect an A3 baseline from repeated target-hardware runs; no calibrated baseline is configured. Workload: 24 requested frames, 25 actual output frames at 24 FPS in retained local validation (native pipeline rounding).",
     "server_params": {
       "model": "Wan-AI/Wan2.2-TI2V-5B-Diffusers",
       "serve_args": {
