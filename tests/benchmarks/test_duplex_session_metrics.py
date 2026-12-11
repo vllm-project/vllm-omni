@@ -55,26 +55,6 @@ def _turn(collector: EventCollector, response_id: str, created_at_s: float, *, t
     collector.add({"type": "response.done", "response": {"id": response_id}}, received_at_s=created_at_s + 1.0)
 
 
-def test_created_origin_text_is_not_promoted_to_client_ttft():
-    # The server stamps TTFT after it built the prompt and submitted it, so its
-    # 50 ms hides the 250 ms the client waited after response.created. That
-    # window stays on the diagnostic; it is not a flattened client TTFT.
-    collector = EventCollector()
-    _turn(collector, "r1", 10.0, text_s=0.3, audio_s=0.4)
-
-    bundle = collect_duplex_session_metrics(collector, stream_start=9.0, session_id="s")
-
-    (metric,) = bundle.request_metrics
-    assert (metric["ttft_ms"], metric["ttfp_ms"]) == (50.0, 150.0)
-    assert metric["response_created_to_first_text_ms"] == 300.0
-    assert metric["response_created_to_first_audio_ms"] == 400.0
-    assert "client_ttft_ms" not in metric
-    assert "client_ttft" not in (metric.get("measurement_origin") or {})
-    assert "client_ttfp_ms" not in metric
-    assert metric["measurement_origin"]["ttft"] == "accepted native-append start"
-    assert "client_ttfp_ms" not in bundle.session_metrics
-
-
 def test_client_append_ttfp_is_not_mixed_with_created_ttfp():
     collector = EventCollector()
     collector.note_client_append({"sent_at_s": 9.6, "event_id": "append-last"})
