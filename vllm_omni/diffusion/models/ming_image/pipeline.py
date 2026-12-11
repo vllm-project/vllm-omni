@@ -7,6 +7,7 @@ from __future__ import annotations
 import logging
 import os
 from collections.abc import Iterable
+from contextlib import nullcontext
 from typing import Any, ClassVar
 
 import torch
@@ -390,8 +391,10 @@ class MingImageDiffusionPipeline(ZImagePipeline):
         )
 
     def _decode_latent_frames(self, latents: torch.Tensor) -> torch.Tensor:
-        latents = self._flatten_latent_frames(latents).to(self.vae.dtype).unsqueeze(2)
-        latents = (latents / self.vae.config.scaling_factor) + self.vae.config.shift_factor
+        prep_guard = getattr(self.vae, "spatial_decode_preparation_guard", None)
+        with prep_guard("Ming-Image latent preparation") if prep_guard is not None else nullcontext():
+            latents = self._flatten_latent_frames(latents).to(self.vae.dtype).unsqueeze(2)
+            latents = (latents / self.vae.config.scaling_factor) + self.vae.config.shift_factor
         image = self.vae.decode(latents, return_dict=False)[0]
         if image.ndim == 5:
             if image.shape[2] != 1:
