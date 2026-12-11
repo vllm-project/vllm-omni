@@ -211,6 +211,10 @@ def validate_strategy_runtime(config):
         unsupported.append(f"KV mode {config.diffusion_kv_mode.value}")
     if config.diffusion_kv_cache_dtype not in (None, "auto", "float"):
         unsupported.append(f"KV quantization ({config.diffusion_kv_cache_dtype})")
+    if getattr(config, "kv_isolate", False):
+        unsupported.append("reference KV isolation (--kv-isolate)")
+    if getattr(config, "kv_offload_config", None) is not None:
+        unsupported.append("reference KV offload (--kv-offload-config)")
     if unsupported:
         raise ValueError("Attention strategies do not support: " + ", ".join(unsupported))
 
@@ -385,6 +389,7 @@ class AttentionStrategyRunner:
                 raise ValueError("Ulysses attention strategies require regional compilation or eager execution")
         if type(recompile_limit) is not int or recompile_limit < 1:
             raise ValueError("Attention strategy recompile_limit must be a positive integer")
+        options = getattr(self._model, "_attention_strategy_inductor_options", None) if backend == "inductor" else None
         if granularity == "regional":
             from vllm_omni.diffusion.compile import regionally_compile
 
@@ -394,6 +399,7 @@ class AttentionStrategyRunner:
             regionally_compile(
                 self._model,
                 backend=backend,
+                options=options,
                 dynamic=dynamic,
                 fullgraph=False,
                 recompile_limit=recompile_limit,
@@ -406,6 +412,7 @@ class AttentionStrategyRunner:
                 torch.compile(
                     forward,
                     backend=backend,
+                    options=options,
                     fullgraph=False,
                     dynamic=dynamic,
                     recompile_limit=recompile_limit,

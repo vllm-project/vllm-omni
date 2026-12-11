@@ -954,6 +954,23 @@ def test_denoise_branch_names_the_timestep_values_for_the_cache():
     assert inverse.tolist() == [0, 0, 0, 2, 1]
 
 
+@torch.inference_mode()
+def test_compiled_host_key_falls_back_for_unversioned_weights():
+    model = object.__new__(h3.MiniMaxH3DiTModel)
+    torch.nn.Module.__init__(model)
+    model.adaln_cache = MiniMaxH3RuntimeAdalnCache(max_bytes=1 << 20, offload_weights=False)
+    model.time_embedder = torch.nn.Linear(4, 4)
+    unique = torch.zeros(2)
+    unique._h3_host_key = ("host",)
+    embedding = torch.zeros(2, 4)
+
+    def uses_host_key(unique, embedding):
+        return embedding.new_tensor(model._adaln_cache_key(unique, embedding) is not None)
+
+    assert not uses_host_key(unique, embedding).item()
+    assert not torch.compile(uses_host_key, backend="eager")(unique, embedding).item()
+
+
 def test_host_key_falls_back_to_the_digest_under_time_embedder_hooks():
     """A hook can change t_emb without changing the timesteps or the weights."""
     model = object.__new__(h3.MiniMaxH3DiTModel)

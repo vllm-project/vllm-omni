@@ -838,6 +838,8 @@ class MiniMaxH3Pipeline(
     supports_request_cancellation: ClassVar[bool] = True
     supports_cpu_load_with_online_quantization = staticmethod(supports_h3_vae_mxfp8_cpu_load)
 
+    attention_strategy_components = ("transformer", "transformers_ref")
+
     _dit_modules: ClassVar[list[str]] = ["transformer", "transformers_ref"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["video_vae", "audio_vae"]
@@ -1492,6 +1494,7 @@ class MiniMaxH3Pipeline(
                 od_config,
                 quant_config=transformer_quant_config,
                 diffusers_weights=modular,
+                attention_component="transformers_ref",
             )
 
         self._vdn = VDNCheckpoint.from_od_config(od_config, self.transformer)
@@ -1508,13 +1511,6 @@ class MiniMaxH3Pipeline(
             if self._vdn is None and self._regenerate is None
             else None
         )
-        if self._fasth3 is not None and self._fasth3.requires_vsa:
-            # The artifact assigns a compression gate per DiT block, so those
-            # modules have to exist before load_weights streams them in. Only
-            # the ``transformer.`` stream is fused, and ``check_task`` admits
-            # T2VA only, so the Ref2VA DiT would carry 50 gates that nothing
-            # ever fills or reads.
-            self.transformer.enable_vsa_gates()
         if self._fasth3 is not None:
             self._fasth3.check_serving_contract(
                 partition=self.partition,
@@ -1522,6 +1518,13 @@ class MiniMaxH3Pipeline(
                 video_shift=self.default_video_shift,
                 audio_shift=self.default_audio_shift,
             )
+        if self._fasth3 is not None and self._fasth3.requires_vsa:
+            # The artifact assigns a compression gate per DiT block, so those
+            # modules have to exist before load_weights streams them in. Only
+            # the ``transformer.`` stream is fused, and ``check_task`` admits
+            # T2VA only, so the Ref2VA DiT would carry 50 gates that nothing
+            # ever fills or reads.
+            self.transformer.enable_vsa_gates()
 
         self._configure_adaln_sidecar(
             self.transformer,
@@ -4347,6 +4350,12 @@ class MiniMaxH3Pipeline(
             )
         if sampler == "heun" and quality_plan.cache_dit is not None:
             raise OmniClientError("Heun requires uncached model runs; set quality=lossless")
+        attention_config = getattr(self.od_config, "diffusion_attention_config", None)
+        if quality_plan.cache_dit is not None and getattr(attention_config, "strategy", None) is not None:
+            raise OmniClientError(
+                "MiniMax H3 attention strategies do not support request cache acceleration; "
+                "use quality=lossless or omit quality with cache_backend=none"
+            )
         if continuation is not None and quality_plan.cache_dit is not None:
             raise OmniClientError("MiniMax H3 continuation requires uncached denoising; set quality=lossless")
         if keep_steps is not None and quality_plan.cache_dit is not None:

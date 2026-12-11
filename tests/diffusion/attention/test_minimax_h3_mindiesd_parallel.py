@@ -13,7 +13,7 @@ from vllm_omni.diffusion.attention import distributed_sparse_attention as module
 from vllm_omni.diffusion.attention.backends import rainfusion_attn
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, VideoTokenLayout
 from vllm_omni.diffusion.attention.backends.rainfusion_attn import RainFusionAttentionImpl
-from vllm_omni.diffusion.attention.layer import Attention, AttentionComputation
+from vllm_omni.diffusion.attention.layer import Attention, AttentionComputation, StrategyAttention
 from vllm_omni.diffusion.data import MindIEParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.group_coordinator import SequenceParallelResources
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
@@ -163,6 +163,15 @@ def use_cp(adapter, ulysses_size, cp_size=2):
     )
     sizes = {None: ulysses_size * cp_size, adapter.coordinator.allgather_group: cp_size, adapter.group: ulysses_size}
     module.dist.get_world_size = lambda group=None: sizes[group]
+
+
+def test_rf_hoist_skips_strategy_attention(mocker):
+    layout = VideoTokenLayout()
+    branch = SimpleNamespace(static_kwargs={"video_token_layout": layout})
+    block = SimpleNamespace(attn=SimpleNamespace(attention=mocker.Mock(spec=StrategyAttention)))
+
+    assert not helper.maybe_hoist_branch(branch, SimpleNamespace(blocks=[block]))
+    assert branch.static_kwargs["video_token_layout"] is layout
 
 
 def test_rf_hoist_preserves_modalities_and_declines_an_unresolved_plan(adapter, monkeypatch):

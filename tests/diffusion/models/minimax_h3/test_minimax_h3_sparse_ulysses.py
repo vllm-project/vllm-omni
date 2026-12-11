@@ -278,8 +278,9 @@ def test_sparse_ulysses_offloading(tmp_path, offload_mode):
 
 
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
+@pytest.mark.parametrize("scheduled", [False, True])
 @torch.inference_mode()
-def test_minimax_sparse_recipe_constructs_model_and_dispatches(monkeypatch):
+def test_minimax_sparse_recipe_constructs_model_and_dispatches(monkeypatch, scheduled):
     from pathlib import Path
 
     from vllm.model_executor import parameter
@@ -294,6 +295,7 @@ def test_minimax_sparse_recipe_constructs_model_and_dispatches(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as transformer
     from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import _attention_isolates_packed_requests
 
+    monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: 0)
@@ -303,6 +305,10 @@ def test_minimax_sparse_recipe_constructs_model_and_dispatches(monkeypatch):
     recipe = json.loads(
         (Path(__file__).resolve().parents[4] / "recipes/attention/minimax-h3-fa4-subblock.json").read_text()
     )
+    if scheduled:
+        recipe = json.loads(
+            (Path(__file__).resolve().parents[4] / "recipes/attention/minimax-h3-subblock-strategy.json").read_text()
+        )
     cfg = SimpleNamespace(
         tf_model_config={
             "num_layers": 1,
@@ -338,11 +344,13 @@ def test_minimax_sparse_recipe_constructs_model_and_dispatches(monkeypatch):
     refiner = model.token_refiner.blocks[0].attn
     assert dit.attention.role == "minimax_h3.dit" and dit.attention.role_category == "self"
     assert refiner.attention.role == "minimax_h3.token_refiner" and refiner.attention.role_category == "self"
-    assert isinstance(dit.attention.attention, BlockSparseAttention)
-    assert dit.attention.attn_backend is BlockSparseBackend
-    assert not isinstance(refiner.attention.attention, BlockSparseAttention)
-    assert refiner.attention.attn_backend.get_name() == "FLASH_ATTN"
-    assert not _attention_isolates_packed_requests(dit.attention)
+    sparse_attention = dit.attention.for_layout(1) if scheduled else dit.attention
+    assert isinstance(sparse_attention.attention, BlockSparseAttention)
+    assert sparse_attention.attn_backend is BlockSparseBackend
+    refiner_attention = refiner.attention.for_layout(0) if scheduled else refiner.attention
+    assert not isinstance(refiner_attention.attention, BlockSparseAttention)
+    assert refiner_attention.attn_backend.get_name() == "FLASH_ATTN"
+    assert not _attention_isolates_packed_requests(sparse_attention)
     calls = []
     real_length = 1089
 
@@ -361,8 +369,8 @@ def test_minimax_sparse_recipe_constructs_model_and_dispatches(monkeypatch):
         torch.testing.assert_close(output[:, :real_length].float(), reference, atol=0.004, rtol=0.02)
         assert torch.count_nonzero(output[:, real_length:]) == 0 and output.is_contiguous()
 
-    dit.attention.register_forward_hook(check_sparse_dispatch)
-    refiner.attention.register_forward_hook(lambda layer, args, output: calls.append(layer.role))
+    sparse_attention.register_forward_hook(check_sparse_dispatch)
+    refiner_attention.register_forward_hook(lambda layer, args, output: calls.append(layer.role))
     text = torch.randn(97, 256, device="cuda", dtype=cfg.dtype)
     refined = model.token_refiner(
         text,
@@ -374,10 +382,54 @@ def test_minimax_sparse_recipe_constructs_model_and_dispatches(monkeypatch):
     hidden[real_length:] = float("nan")
     cu = torch.tensor([0, real_length, hidden.shape[0]], device=hidden.device, dtype=torch.int32)
     calls.clear()
-    actual = dit(hidden, rope_table=None, cu_seqlens=cu, max_seqlen=real_length)
+    actual = dit(
+        hidden, rope_table=None, cu_seqlens=cu, max_seqlen=real_length, attention_layout=1 if scheduled else None
+    )
     assert calls == ["minimax_h3.dit"] and actual.shape == hidden.shape
     hidden[real_length:] = 10000
-    repeated = dit(hidden, rope_table=None, cu_seqlens=cu, max_seqlen=real_length)
+    repeated = dit(
+        hidden, rope_table=None, cu_seqlens=cu, max_seqlen=real_length, attention_layout=1 if scheduled else None
+    )
     torch.testing.assert_close(repeated[:real_length], actual[:real_length], atol=0, rtol=0)
     with pytest.raises(ValueError, match="does not isolate multi-document"):
-        dit(hidden, rope_table=None, cu_seqlens=cu, max_seqlen=real_length, num_requests=2)
+        dit(
+            hidden,
+            rope_table=None,
+            cu_seqlens=cu,
+            max_seqlen=real_length,
+            num_requests=2,
+            attention_layout=1 if scheduled else None,
+        )
+
+    if scheduled:
+        from vllm_omni.diffusion.forward_context import ForwardContext, override_forward_context
+        from vllm_omni.diffusion.models.minimax_h3.denoise_loop import MiniMaxH3DenoiseBranch
+        from vllm_omni.diffusion.models.minimax_h3.packed_sequence import minimax_h3_packed_sequence
+
+        sparse_attention._forward_hooks.clear()
+        refiner_attention._forward_hooks.clear()
+        packed = minimax_h3_packed_sequence(
+            text_len=97, latent_t=1, latent_h=32, latent_w=32, audio_t=8, include_keyframe_cond=False
+        )
+        branch = MiniMaxH3DenoiseBranch(
+            packed=packed, text_embeddings=text, token_tags=packed["token_tags"], device=hidden.device
+        )
+        kwargs = branch.forward_kwargs(
+            video_rows=torch.randn(branch.img_pos.shape[0], 96, device=hidden.device),
+            audio_rows=torch.randn(branch.audio_pos.shape[0], 32, device=hidden.device),
+            t_video=0.5,
+            t_audio=0.5,
+            imgvid_cond_timestep=0.5,
+            audio_ref_cond_timestep=0.5,
+        )
+        # The fixture uses two latent channels; keep the production packing geometry.
+        kwargs["x"] = kwargs["x"][..., :2].contiguous()
+        kwargs["audio_x"] = kwargs["audio_x"][..., :2].contiguous()
+        references = {}
+        for step in (19, 20):
+            with override_forward_context(ForwardContext(denoise_step_idx=step, total_denoise_steps=50)):
+                references[step] = model(**kwargs)
+        model._attention_strategy_runner.compile(dynamic=True)
+        for step in (19, 20, 19, 20):
+            with override_forward_context(ForwardContext(denoise_step_idx=step, total_denoise_steps=50)):
+                torch.testing.assert_close(model(**kwargs), references[step], atol=0.02, rtol=0.02)

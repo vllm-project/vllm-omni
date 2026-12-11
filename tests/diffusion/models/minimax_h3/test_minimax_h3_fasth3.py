@@ -448,6 +448,13 @@ def test_adopting_the_contract_refuses_a_vsa_variant_and_ref2va(tmp_path):
     with pytest.raises(ValueError, match="Video Sparse Attention variant"):
         _load(sparse.parent).check_serving_contract(partition="fl2va", **contract)
 
+    contract["od_config"].diffusion_attention_config = AttentionConfig(
+        presets={"dense": {"backend": "FLASH_ATTN"}},
+        layout={"default": "dense"},
+    )
+    with pytest.raises(ValueError, match="Remove the attention strategy and use --diffusion-attention-backend"):
+        _load(sparse.parent).check_serving_contract(partition="fl2va", **contract)
+
     with pytest.raises(ValueError, match="cannot serve a Ref2VA partition"):
         _fusion(tmp_path).check_serving_contract(partition="ref2va", **contract)
 
