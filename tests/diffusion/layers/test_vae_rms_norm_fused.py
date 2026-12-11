@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Bit-exactness and guard tests for the single-pass fused 5D NCDHW VAE RMSNorm kernel."""
+"""Qualification, live-shape probe, and bit-exactness tests for single-pass fused 5D VAE RMSNorm."""
 
 from __future__ import annotations
+
+from unittest.mock import Mock
 
 import pytest
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-from tests.helpers.mark import hardware_marks
+from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.layers import vae_norm_epilogue as rn
 from vllm_omni.diffusion.layers import vae_rms_norm as vrn
 from vllm_omni.platforms import current_omni_platform
@@ -17,8 +19,6 @@ from vllm_omni.platforms import current_omni_platform
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.diffusion,
-    *hardware_marks(res={"cuda": "L4"}, num_cards=1),
-    pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="CUDA platform required"),
 ]
 
 
@@ -51,20 +51,92 @@ def _bits_equal(actual: torch.Tensor, expected: torch.Tensor) -> bool:
     return bool((same_bits | both_nan).all().item())
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    "version,cuda_ver,hip_ver,device,capability,expected",
+    [
+        ("2.13.0+cu130", "13.0", None, "cuda:0", (12, 0), True),
+        ("2.13.1+cu130", "13.0", None, "cuda:1", (12, 0), True),
+        ("2.13.0+cu130", "13.0", None, "cuda:0", (8, 0), False),
+        ("2.13.0+cu130", "13.0", None, "cuda:0", (8, 9), False),
+        ("2.13.0+cu130", "13.0", None, "cuda:0", (9, 0), False),
+        ("2.13.0+cu130", "13.0", None, "cuda:0", (10, 0), False),
+        ("2.13.0+cu130", "13.0", None, "cuda:0", (10, 3), False),
+        ("2.12.0+cu128", "12.8", None, "cuda:0", (12, 0), False),
+        ("2.13.0", None, None, "cuda:0", (12, 0), False),
+        ("2.13.0", "13.0", "7.0", "cuda:0", (12, 0), False),
+        ("2.13.0+cu130", "13.0", None, "cpu", (12, 0), False),
+    ],
+)
+def test_supports_fused_rms_norm_stack_and_capability(
+    monkeypatch,
+    version: str,
+    cuda_ver: str | None,
+    hip_ver: str | None,
+    device: str,
+    capability: tuple[int, int],
+    expected: bool,
+) -> None:
+    backend = Mock()
+    backend.get_device_capability.return_value = capability
+    monkeypatch.setattr(rn, "HAS_TRITON", True)
+    monkeypatch.setattr(torch, "get_device_module", Mock(return_value=backend))
+    monkeypatch.setattr(torch, "__version__", version)
+    monkeypatch.setattr(torch.version, "cuda", cuda_ver)
+    monkeypatch.setattr(torch.version, "hip", hip_ver)
+    assert rn.supports_fused_rms_norm(torch.device(device)) is expected
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("capability", [(8, 0), (8, 9), (9, 0), (10, 0), (10, 3)])
+@torch.no_grad()
+def test_unqualified_device_declines_before_probe_or_launch(monkeypatch, capability: tuple[int, int]) -> None:
+    device = torch.device("cuda", 0)
+    backend = Mock()
+    backend.get_device_capability.return_value = capability
+    monkeypatch.setattr(rn, "HAS_TRITON", True)
+    monkeypatch.setattr(torch, "get_device_module", Mock(return_value=backend))
+    monkeypatch.setattr(torch, "__version__", "2.13.0+cu130")
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(rn, "_FUSED_NORM_EXACT_CACHE", {})
+    monkeypatch.setattr(
+        rn,
+        "_launch_rms_norm_fused",
+        Mock(side_effect=AssertionError("unqualified device must not launch fused kernel")),
+    )
+
+    x = Mock(device=device, dtype=torch.bfloat16, shape=(1, 96, 4096), nbytes=1024**3)
+    x.dim.return_value = 3
+    x.is_contiguous.return_value = True
+    x.stride.return_value = (96 * 4096, 4096, 1)
+    x.data_ptr.return_value = 256
+    x.element_size.return_value = 2
+    gamma = Mock(device=device, dtype=torch.bfloat16, shape=(96,))
+    gamma.is_contiguous.return_value = True
+
+    assert rn.rms_norm_fused(x, gamma, 1.0, check_l2_threshold=False) is None
+    assert not rn._FUSED_NORM_EXACT_CACHE
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 @torch.no_grad()
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("channels", [64, 96, 160, 192, 256])
 @pytest.mark.parametrize("silu", [False, True])
 @pytest.mark.parametrize("probe_upcast", [False, True])
-@pytest.mark.parametrize("spatial_shard", [False, True])
-def test_rms_norm_fused_is_bitwise_exact(
+def test_rms_norm_fused_is_bitwise_exact_on_qualified_stack(
     dtype: torch.dtype,
     channels: int,
     silu: bool,
     probe_upcast: bool,
-    spatial_shard: bool,
 ) -> None:
+    if not current_omni_platform.is_cuda():
+        pytest.skip("CUDA platform required")
     device = torch.device(current_omni_platform.device_type)
+    if not rn.supports_fused_rms_norm(device):
+        pytest.skip("Qualified CUDA stack (SM120 + PyTorch 2.13) required")
+
     torch.manual_seed(0)
     x = torch.randn(2, channels, 4096, device=device, dtype=dtype)
     # Cover signed zeros, all-zero column (1e-12 clamp), single-channel NaN propagation, and Inf.
@@ -92,7 +164,6 @@ def test_rms_norm_fused_is_bitwise_exact(
         scale,
         silu=silu,
         probe_upcast=probe_upcast,
-        spatial_shard=spatial_shard,
         check_l2_threshold=False,
     )
     assert actual is not None
@@ -104,6 +175,7 @@ def test_rms_norm_fused_is_bitwise_exact(
     assert torch.equal(actual[:, :, 4:].view(torch.int16), expected[:, :, 4:].view(torch.int16))
 
 
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 @torch.no_grad()
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("layout", ["contiguous", "frame_major"])
@@ -116,7 +188,12 @@ def test_rms_norm_fastpath_dispatches_single_pass_when_spilling_l2(
     silu: bool,
     autocast: bool,
 ) -> None:
+    if not current_omni_platform.is_cuda():
+        pytest.skip("CUDA platform required")
     device = torch.device(current_omni_platform.device_type)
+    if not rn.supports_fused_rms_norm(device):
+        pytest.skip("Qualified CUDA stack (SM120 + PyTorch 2.13) required")
+
     torch.manual_seed(3)
     norm = _ChannelFirstRMSNorm(96, dtype, device)
     norm.gamma.normal_()
@@ -141,15 +218,49 @@ def test_rms_norm_fastpath_dispatches_single_pass_when_spilling_l2(
     assert _bits_equal(actual, expected)
 
 
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
 @torch.no_grad()
-def test_rms_norm_fused_declines_ineligible_inputs_and_capture(monkeypatch) -> None:
+def test_unqualified_and_spatial_decode_fall_back_to_two_pass(monkeypatch) -> None:
+    if not current_omni_platform.is_cuda():
+        pytest.skip("CUDA platform required")
+    device = torch.device(current_omni_platform.device_type)
+    torch.manual_seed(7)
+    norm = _ChannelFirstRMSNorm(96, torch.bfloat16, device)
+    norm.gamma.normal_()
+    x = torch.randn(1, 96, 2, 64, 64, device=device, dtype=torch.bfloat16)
+    expected = norm.reference(x, silu=True, upcast=True)
+
+    monkeypatch.setattr(rn, "_device_l2_bytes", lambda _dev: 1024)
+    monkeypatch.setattr(
+        rn,
+        "_launch_rms_norm_fused",
+        Mock(side_effect=AssertionError("fallback path must not launch fused kernel")),
+    )
+
+    # Unqualified capability must keep the existing two-pass lossless path.
+    monkeypatch.setattr(rn, "supports_fused_rms_norm", lambda _dev: False)
+    fallback_unqualified = vrn.rms_norm_fastpath(norm, x, silu=True, probe_reduction=True)
+    assert fallback_unqualified is not None
+    assert _bits_equal(fallback_unqualified, expected)
+
+    # Multi-rank spatial decode must also decline the single-pass kernel and fall back cleanly.
+    monkeypatch.setattr(rn, "supports_fused_rms_norm", lambda _dev: True)
+    monkeypatch.setattr(rn, "in_multi_gpu_spatial_decode", lambda: True)
+    fallback_spatial = vrn.rms_norm_fastpath(norm, x, silu=True, probe_reduction=True)
+    assert fallback_spatial is not None
+    assert _bits_equal(fallback_spatial, expected)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@torch.no_grad()
+def test_rms_norm_fused_guards_live_shape_cache_and_capture(monkeypatch) -> None:
+    if not current_omni_platform.is_cuda():
+        pytest.skip("CUDA platform required")
     device = torch.device(current_omni_platform.device_type)
     gamma96 = torch.ones(96, device=device, dtype=torch.bfloat16)
 
-    # Small tensor stays within L2 cache when threshold checking is active.
     small = torch.randn(1, 96, 1024, device=device, dtype=torch.bfloat16)
     assert rn.rms_norm_fused(small, gamma96, 1.0, check_l2_threshold=True) is None
-    assert rn.rms_norm_fused(small, gamma96, 1.0, check_l2_threshold=False) is not None
 
     # CPU, fp32, mismatched dtypes, non-contiguous, unsupported channel counts, odd spatial, and unaligned pointers.
     assert rn.rms_norm_fused(small.cpu(), gamma96.cpu(), 1.0, check_l2_threshold=False) is None
@@ -169,12 +280,37 @@ def test_rms_norm_fused_declines_ineligible_inputs_and_capture(monkeypatch) -> N
     unaligned = storage[1 : 1 + 96 * 1024].view(1, 96, 1024)
     assert rn.rms_norm_fused(unaligned, gamma96, 1.0, check_l2_threshold=False) is None
 
-    # During CUDA graph capture on a cold cache entry, probe declines without poisoning the cache.
-    monkeypatch.setattr(rn, "_FUSED_NORM_EXACT_CACHE", {})
+    if not rn.supports_fused_rms_norm(device):
+        pytest.skip("Qualified CUDA stack (SM120 + PyTorch 2.13) required for live probe cache checks")
+
+    assert rn.rms_norm_fused(small, gamma96, 1.0, check_l2_threshold=False) is not None
+
+    # During CUDA graph capture or insufficient free memory, probe declines without poisoning the cache.
+    cache: dict = {}
+    monkeypatch.setattr(rn, "_FUSED_NORM_EXACT_CACHE", cache)
     device_module = torch.get_device_module(device)
     monkeypatch.setattr(device_module, "is_current_stream_capturing", lambda: True)
-    assert rn.fused_rms_norm_is_exact(device, torch.bfloat16, 96) is False
-    assert not rn._FUSED_NORM_EXACT_CACHE
+    assert rn.fused_rms_norm_is_exact(small) is False
+    assert not cache
     monkeypatch.setattr(device_module, "is_current_stream_capturing", lambda: False)
-    assert rn.fused_rms_norm_is_exact(device, torch.bfloat16, 96) is True
-    assert rn._FUSED_NORM_EXACT_CACHE
+
+    monkeypatch.setattr(device_module, "mem_get_info", lambda _dev: (0, 1))
+    monkeypatch.setattr(device_module, "memory_reserved", lambda _dev: 0)
+    monkeypatch.setattr(device_module, "memory_allocated", lambda _dev: 0)
+    assert rn.fused_rms_norm_is_exact(small) is False
+    assert not cache
+    monkeypatch.undo()
+
+    # Probe cache keys include live shape and layout (contiguous vs frame-major 5D do not alias).
+    cache = {}
+    monkeypatch.setattr(rn, "_FUSED_NORM_EXACT_CACHE", cache)
+    x_cont = torch.randn(1, 96, 2, 32, 32, device=device, dtype=torch.bfloat16)
+    x_fm = x_cont.permute(0, 2, 1, 3, 4).contiguous().permute(0, 2, 1, 3, 4)
+    x_other = torch.randn(1, 96, 2, 32, 64, device=device, dtype=torch.bfloat16)
+    assert rn.fused_rms_norm_is_exact(x_cont, silu=True, probe_upcast=True) is True
+    assert rn.fused_rms_norm_is_exact(x_fm, silu=True, probe_upcast=True) is True
+    assert rn.fused_rms_norm_is_exact(x_other, silu=True, probe_upcast=True) is True
+    assert len(cache) == 3
+    assert (str(x_cont.device), torch.bfloat16, tuple(x_cont.shape), x_cont.stride(), True, True) in cache
+    assert (str(x_fm.device), torch.bfloat16, tuple(x_fm.shape), x_fm.stride(), True, True) in cache
+    assert (str(x_other.device), torch.bfloat16, tuple(x_other.shape), x_other.stride(), True, True) in cache

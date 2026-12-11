@@ -36,6 +36,8 @@ over all 65,536 bf16/fp16 values before callers enable it.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import torch
 import torch.nn.functional as F
 from vllm.triton_utils import HAS_TRITON, tl, tldevice, triton
@@ -63,13 +65,32 @@ _FUSED_NORM_DTYPES = (torch.float16, torch.bfloat16)
 _FUSED_MIN_CHANNELS = 64
 _FUSED_MAX_CHANNELS = 256
 _FUSED_CHANNEL_STEP = 16
-_FUSED_PROBE_SPATIAL = 4096
 _FUSED_NUM_WARPS = 4
 _FUSED_DEFAULT_L2_BYTES = 64 * 1024 * 1024
 _FUSED_PROBE_SEED = 0
+_MAX_FUSED_NORM_VERDICTS = 256
+_QUALIFIED_FUSED_CUDA_CAPABILITIES = frozenset({(12, 0)})
 
 _DEVICE_L2_BYTES_CACHE: dict[str, int] = {}
-_FUSED_NORM_EXACT_CACHE: dict[tuple[str, torch.dtype, int, bool, bool, bool], bool] = {}
+_FUSED_NORM_EXACT_CACHE: dict[tuple[str, torch.dtype, tuple[int, ...], tuple[int, ...], bool, bool], bool] = {}
+
+
+def supports_fused_rms_norm(device: torch.device) -> bool:
+    """Qualify the single-pass fused RMSNorm(+SiLU) kernel on the active CUDA stack.
+
+    Only SM120 with NVIDIA CUDA PyTorch 2.13 has end-to-end Wan VAE decode
+    parity and latency/memory evidence; other architectures and stacks keep
+    the existing two-pass lossless fallback.
+    """
+    if not HAS_TRITON or device.type != "cuda" or torch.version.hip is not None or torch.version.cuda is None:
+        return False
+    if not str(torch.__version__).startswith("2.13."):
+        return False
+    try:
+        capability = tuple(torch.get_device_module(device).get_device_capability(device))
+    except Exception:
+        return False
+    return capability in _QUALIFIED_FUSED_CUDA_CAPABILITIES
 
 
 def _device_l2_bytes(device: torch.device) -> int:
@@ -278,8 +299,6 @@ if HAS_TRITON:
                 v = div_rn(v32, 1.0 + tldevice.exp(-v32)).to(dtype)
             tl.store(out_ptr + off, v, mask=mask)
 
-    _spatial_rms_norm_fused_kernel = triton.jit(_rms_norm_fused_kernel.fn, do_not_specialize=["spatial"])
-
 
 def rms_norm_scale(
     x: torch.Tensor,
@@ -385,21 +404,41 @@ def silu_epilogue_is_exact(device: torch.device, dtype: torch.dtype, *, spatial_
     return result
 
 
+def _as_fused_rows(
+    x: torch.Tensor,
+) -> tuple[torch.Tensor, Callable[[torch.Tensor], torch.Tensor]] | None:
+    """View dense 3D/4D/5D ``x`` as contiguous ``(N, C, S)`` without copying, plus an output restorer."""
+    if x.dim() == 3 and x.is_contiguous():
+        return x, lambda out: out
+    if x.dim() == 4 and x.is_contiguous():
+        n, c, h, w = x.shape
+        return x.view(n, c, h * w), lambda out: out.view(n, c, h, w)
+    if x.dim() == 5:
+        b, c, t, h, w = x.shape
+        if x.is_contiguous():
+            return x.view(b, c, t * h * w), lambda out: out.view(b, c, t, h, w)
+        frame_major = x.permute(0, 2, 1, 3, 4)
+        if frame_major.is_contiguous():
+            return (
+                frame_major.view(b * t, c, h * w),
+                lambda out: out.view(b, t, c, h, w).permute(0, 2, 1, 3, 4),
+            )
+    return None
+
+
 def _launch_rms_norm_fused(
     x: torch.Tensor,
     gamma: torch.Tensor,
     scale: float,
     *,
     silu: bool,
-    spatial_shard: bool,
 ) -> torch.Tensor:
     batch, channels, spatial = x.shape
     block_s = 128 if channels <= 160 else 64
     out = torch.empty_like(x)
     grid = (triton.cdiv(spatial, block_s), batch)
-    with torch.get_device_module().device(x.device):
-        kernel = _spatial_rms_norm_fused_kernel if spatial_shard else _rms_norm_fused_kernel
-        kernel[grid](
+    with torch.get_device_module(x.device).device(x.device):
+        _rms_norm_fused_kernel[grid](
             x,
             gamma,
             out,
@@ -416,28 +455,39 @@ def _launch_rms_norm_fused(
 
 
 def fused_rms_norm_is_exact(
-    device: torch.device,
-    dtype: torch.dtype,
-    channels: int,
+    x: torch.Tensor,
     *,
     silu: bool = False,
     probe_upcast: bool = False,
-    spatial_shard: bool = False,
 ) -> bool:
-    """Verify the single-pass fused RMSNorm(+SiLU) kernel is bitwise ATen on ``device``.
+    """Verify the single-pass fused RMSNorm(+SiLU) kernel is bitwise ATen for ``x``'s live shape/layout.
 
-    Runs once on a small ``(1, channels, 4096)`` seeded tensor (including signed zeros
-    and an all-zero column) and caches the verdict. Declines without caching during
-    CUDA graph capture so a probe never triggers a host sync inside capture.
+    Runs once on seeded random data matching ``x``'s exact shape and strides
+    (including signed zeros) and caches the verdict per
+    ``(device, dtype, shape, strides, silu, probe_upcast)``. Declines without
+    caching during CUDA graph capture or when free device memory is insufficient.
     """
-    if not HAS_TRITON or device.type != "cuda" or dtype not in _FUSED_NORM_DTYPES:
+    device = x.device
+    dtype = x.dtype
+    if not supports_fused_rms_norm(device) or in_multi_gpu_spatial_decode() or dtype not in _FUSED_NORM_DTYPES:
+        return False
+    rows_restore = _as_fused_rows(x)
+    if rows_restore is None:
+        return False
+    x_rows, _ = rows_restore
+    batch, channels, spatial = x_rows.shape
+    if batch == 0 or spatial == 0 or batch > _MAX_GRID_Y:
         return False
     if channels < _FUSED_MIN_CHANNELS or channels > _FUSED_MAX_CHANNELS or channels % _FUSED_CHANNEL_STEP != 0:
         return False
-    key = (str(device), dtype, channels, silu, probe_upcast, spatial_shard)
+    if spatial % 4 != 0 or x_rows.data_ptr() % (4 * x_rows.element_size()) != 0:
+        return False
+
+    key = (str(device), dtype, tuple(x.shape), x.stride(), silu, probe_upcast)
     cached = _FUSED_NORM_EXACT_CACHE.get(key)
     if cached is not None:
         return cached
+
     try:
         device_module = torch.get_device_module(device)
         if getattr(device_module, "is_current_stream_capturing", lambda: False)():
@@ -445,31 +495,52 @@ def fused_rms_norm_is_exact(
     except Exception:
         return False
 
+    need = (4 if probe_upcast else 3) * x.nbytes + 2 * batch * spatial * 4
+    try:
+        free, _ = device_module.mem_get_info(device)
+        free += device_module.memory_reserved(device) - device_module.memory_allocated(device)
+    except Exception:
+        free = None
+    if free is not None and need > free:
+        return False
+
     result = False
     try:
         with torch.no_grad(), torch.autocast(device.type, enabled=False):
             generator = torch.Generator(device=device).manual_seed(_FUSED_PROBE_SEED)
-            probe = torch.empty((1, channels, _FUSED_PROBE_SPATIAL), dtype=dtype, device=device).normal_(
-                generator=generator
-            )
-            probe[:, :, 0] = 0.0
-            probe[:, :, 1] = -0.0
+            probe = torch.empty_strided(x.shape, x.stride(), dtype=dtype, device=device).normal_(generator=generator)
+            probe_rows_restore = _as_fused_rows(probe)
+            if probe_rows_restore is None:
+                return False
+            probe_rows, restore = probe_rows_restore
+            if probe_rows.data_ptr() % (4 * probe_rows.element_size()) != 0:
+                return False
+            probe_rows[:, :, 0] = 0.0
+            if spatial >= 2:
+                probe_rows[:, :, 1] = -0.0
             gamma = torch.empty((channels,), dtype=dtype, device=device).normal_(generator=generator)
             scale = float(channels**0.5)
+            gamma_view = gamma.view(1, channels, *([1] * (probe.dim() - 2)))
 
             if probe_upcast:
                 denom = probe.float().norm(2, 1, keepdim=True).clamp_min_(1e-12)
             else:
                 denom = torch.linalg.vector_norm(probe, dim=1, keepdim=True, dtype=torch.float32).clamp_min_(1e-12)
-            reference = (probe.float() / denom).to(dtype) * scale * gamma.view(1, channels, 1) + 0.0
+            normalized = torch.empty_like(probe)
+            torch.div(probe, denom, out=normalized)
+            reference = normalized * scale * gamma_view + 0.0
+            del normalized, denom
             if silu:
                 reference = F.silu(reference)
 
-            actual = _launch_rms_norm_fused(probe, gamma, scale, silu=silu, spatial_shard=spatial_shard)
+            actual = restore(_launch_rms_norm_fused(probe_rows, gamma, scale, silu=silu))
             result = _bitwise_equal_allow_nan(actual, reference)
     except (torch.OutOfMemoryError, RuntimeError):
         return False
+
     _FUSED_NORM_EXACT_CACHE[key] = result
+    if len(_FUSED_NORM_EXACT_CACHE) > _MAX_FUSED_NORM_VERDICTS:
+        del _FUSED_NORM_EXACT_CACHE[next(iter(_FUSED_NORM_EXACT_CACHE))]
     return result
 
 
@@ -480,43 +551,44 @@ def rms_norm_fused(
     *,
     silu: bool = False,
     probe_upcast: bool = False,
-    spatial_shard: bool | None = None,
     check_l2_threshold: bool = True,
 ) -> torch.Tensor | None:
-    """Single-pass bitwise ``WanRMS_norm`` (optionally + SiLU) for contiguous ``(N, C, S)``, or ``None``.
+    """Single-pass bitwise ``WanRMS_norm`` (optionally + SiLU) for dense 3D/4D/5D ``x``, or ``None``.
 
-    Activates on CUDA when input+output spills L2 cache so eliminating the second HBM
-    pass and ``denom`` materialization wins strictly, and only after
-    :func:`fused_rms_norm_is_exact` proves 0-ULP parity on the active device/toolkit.
+    Activates only on the qualified single-rank CUDA stack (:func:`supports_fused_rms_norm`)
+    when input+output spills L2 cache and :func:`fused_rms_norm_is_exact` proves 0-ULP
+    parity for ``x``'s exact live shape and strides. Returns output with ``x``'s layout,
+    or ``None`` so callers keep the existing two-pass lossless fallback.
     """
-    if not HAS_TRITON or x.device.type != "cuda" or torch.compiler.is_compiling():
+    if not supports_fused_rms_norm(x.device) or in_multi_gpu_spatial_decode() or torch.compiler.is_compiling():
         return None
-    if x.dim() != 3 or x.dtype not in _FUSED_NORM_DTYPES or gamma.dtype is not x.dtype:
+    if x.dtype not in _FUSED_NORM_DTYPES or gamma.dtype is not x.dtype:
         return None
-    if gamma.device != x.device or not (x.is_contiguous() and gamma.is_contiguous()):
+    if gamma.device != x.device or not gamma.is_contiguous():
         return None
-    batch, channels, spatial = x.shape
+    rows_restore = _as_fused_rows(x)
+    if rows_restore is None:
+        return None
+    x_rows, restore = rows_restore
+    batch, channels, spatial = x_rows.shape
     if gamma.shape != (channels,) or batch == 0 or spatial == 0 or batch > _MAX_GRID_Y:
         return None
     if channels < _FUSED_MIN_CHANNELS or channels > _FUSED_MAX_CHANNELS or channels % _FUSED_CHANNEL_STEP != 0:
         return None
     # ATen's vectorized BH=4 x VT0=4 reduction requires output_vec_size=4 alignment.
-    if spatial % 4 != 0 or x.data_ptr() % (4 * x.element_size()) != 0:
+    if spatial % 4 != 0 or x_rows.data_ptr() % (4 * x_rows.element_size()) != 0:
         return None
     if check_l2_threshold and 2 * x.nbytes <= _device_l2_bytes(x.device):
         return None
-    if spatial_shard is None:
-        spatial_shard = in_multi_gpu_spatial_decode()
-    if not fused_rms_norm_is_exact(
-        x.device,
-        x.dtype,
-        channels,
-        silu=silu,
-        probe_upcast=probe_upcast,
-        spatial_shard=spatial_shard,
-    ):
+    if not fused_rms_norm_is_exact(x, silu=silu, probe_upcast=probe_upcast):
         return None
-    return _launch_rms_norm_fused(x, gamma, scale, silu=silu, spatial_shard=spatial_shard)
+    return restore(_launch_rms_norm_fused(x_rows, gamma, scale, silu=silu))
 
 
-__all__ = ["fused_rms_norm_is_exact", "rms_norm_fused", "rms_norm_scale", "silu_epilogue_is_exact"]
+__all__ = [
+    "fused_rms_norm_is_exact",
+    "rms_norm_fused",
+    "rms_norm_scale",
+    "silu_epilogue_is_exact",
+    "supports_fused_rms_norm",
+]
