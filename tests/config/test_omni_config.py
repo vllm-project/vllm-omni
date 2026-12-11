@@ -149,6 +149,25 @@ def test_hunyuan_ar_platform_runner_defaults(platform, deploy_name, pipeline_key
     assert stages[0].yaml_engine_args["supports_native_mrv2_data_plane"] is True
 
 
+@pytest.mark.parametrize("platform", ["npu", "cuda", "xpu"])
+def test_hunyuan_ar_a2_graph_profile(platform):
+    base = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / "hunyuan_image3_ar.yaml"), platform)
+    graph = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / "hunyuan_image3_ar_a2_graph.yaml"), platform)
+    if platform != "npu":
+        assert graph.stages == base.stages
+        return
+    assert base.stages[0].enforce_eager is True
+    stage = graph.stages[0]
+    assert stage.enforce_eager is False
+    assert stage.tensor_parallel_size == 4
+    assert stage.compilation_config == {
+        "mode": "VLLM_COMPILE",
+        "cudagraph_mode": "FULL",
+        "cudagraph_capture_sizes": [1, 2, 4, 8],
+    }
+    assert all(value is False for value in stage.engine_extras["additional_config"]["ascend_compilation_config"].values())
+
+
 def test_higgs_default_profile_enables_mrv2_async_audio_payload() -> None:
     from vllm_omni.config.stage_config import resolve_stage_model_runner
     from vllm_omni.transformers_utils.configs import HiggsAudioV3Config

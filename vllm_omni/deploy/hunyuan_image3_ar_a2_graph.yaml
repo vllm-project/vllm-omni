@@ -1,0 +1,28 @@
+base_config: hunyuan_image3_ar.yaml
+
+platforms:
+  npu:
+    stages:
+      - stage_id: 0
+        devices: "0,1,2,3"
+        tensor_parallel_size: 4
+        max_num_seqs: 8
+        max_model_len: 4096
+        max_num_batched_tokens: 2048
+        gpu_memory_utilization: 0.90
+        limit_mm_per_prompt:
+          image: 0
+        skip_mm_profiling: true
+        enforce_eager: false
+        compilation_config:
+          mode: VLLM_COMPILE
+          cudagraph_mode: FULL
+          cudagraph_capture_sizes: [1, 2, 4, 8]
+        additional_config:
+          ascend_compilation_config:
+            enable_npugraph_ex: false
+            enable_static_kernel: false
+            enable_super_kernel: false
+            fuse_norm_quant: false
+            fuse_qknorm_rope: false
+            fuse_muls_add: false

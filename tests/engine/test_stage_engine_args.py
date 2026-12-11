@@ -16,7 +16,6 @@ from pydantic.fields import FieldInfo
 from transformers import Qwen3OmniMoeConfig
 from vllm.config import CacheConfig as VllmCacheConfig
 from vllm.config import CompilationConfig as VllmCompilationConfig
-from vllm.config import CompilationMode
 from vllm.config import LoadConfig as VllmLoadConfig
 from vllm.config import ParallelConfig as VllmParallelConfig
 from vllm.config import ProfilerConfig as VllmProfilerConfig
@@ -861,100 +860,6 @@ def test_build_engine_args_dict_preserves_legacy_api(tmp_path):
     )
 
     assert compatibility_args == explicitly_legacy_args
-
-
-def _finalize_stage_engine_args(engine_args, *, model, stage_type="llm"):
-    return stage_init_utils._finalize_engine_args_dict(
-        engine_args,
-        stage_type=stage_type,
-        stage_id=0,
-        model=model,
-        stage_connector_spec=None,
-        cli_tokenizer=None,
-        has_sampling_extra_args=False,
-    )
-
-
-def test_hunyuan_ar_decode_graph_respects_explicit_engine_args():
-    """Eager opt-in and user compilation keys survive Hunyuan AR finalization."""
-    model = "tencent/HunyuanImage-3.0-Instruct"
-
-    eager = _finalize_stage_engine_args(
-        {
-            "enforce_eager": True,
-            "compilation_config": {"backend": "eager", "mode": "NONE"},
-            "additional_config": {"ascend_compilation_config": {"fuse_muls_add": True}},
-        },
-        model=model,
-    )
-    assert eager["enforce_eager"] is True
-    assert eager["compilation_config"] == {"backend": "eager", "mode": "NONE"}
-    assert eager["additional_config"] == {"ascend_compilation_config": {"fuse_muls_add": True}}
-
-    default = _finalize_stage_engine_args({}, model=model)
-    assert default["enforce_eager"] is False
-    assert default["compilation_config"] == {
-        "mode": "VLLM_COMPILE",
-        "cudagraph_mode": "FULL",
-        "cudagraph_capture_sizes": [1, 2, 4, 8],
-    }
-    ascend = default["additional_config"]["ascend_compilation_config"]
-    assert ascend["enable_npugraph_ex"] is False
-    assert ascend["enable_static_kernel"] is False
-    assert ascend["enable_super_kernel"] is False
-    assert ascend["fuse_norm_quant"] is False
-    assert ascend["fuse_qknorm_rope"] is False
-    assert ascend["fuse_muls_add"] is False
-
-    merged = _finalize_stage_engine_args(
-        {
-            "enforce_eager": False,
-            "compilation_config": {
-                "backend": "inductor",
-                "cudagraph_mode": "PIECEWISE",
-                "cudagraph_capture_sizes": [1],
-            },
-            "additional_config": {
-                "other": 2,
-                "ascend_compilation_config": {"keep_me": 1, "fuse_muls_add": True},
-            },
-        },
-        model=model,
-    )
-    assert merged["compilation_config"] == {
-        "mode": "VLLM_COMPILE",
-        "cudagraph_mode": "PIECEWISE",
-        "cudagraph_capture_sizes": [1],
-        "backend": "inductor",
-    }
-    assert merged["additional_config"]["other"] == 2
-    assert merged["additional_config"]["ascend_compilation_config"]["keep_me"] == 1
-    # Explicit Ascend keys survive; only unset fusion flags get the defaults.
-    assert merged["additional_config"]["ascend_compilation_config"]["fuse_muls_add"] is True
-    assert merged["additional_config"]["ascend_compilation_config"]["enable_npugraph_ex"] is False
-
-    class _CompileConfig:
-        def __init__(self):
-            self.backend = "eager"
-            self.mode = None
-            self.cudagraph_mode = "PIECEWISE"
-            self.cudagraph_capture_sizes = None
-
-    compile_config = _CompileConfig()
-    with_object = _finalize_stage_engine_args({"compilation_config": compile_config}, model=model)
-    assert with_object["compilation_config"] is compile_config
-    assert compile_config.backend == "eager"
-    assert compile_config.cudagraph_mode == "PIECEWISE"
-    assert compile_config.cudagraph_capture_sizes == [1, 2, 4, 8]
-    assert compile_config.mode == CompilationMode.VLLM_COMPILE
-
-    untouched = _finalize_stage_engine_args({"enforce_eager": True}, model="Qwen/Qwen3-Omni")
-    assert untouched["enforce_eager"] is True
-    assert "compilation_config" not in untouched
-
-    diffusion = _finalize_stage_engine_args({}, model=model, stage_type="diffusion")
-    assert "enforce_eager" not in diffusion
-    assert "compilation_config" not in diffusion
 
 
 def test_legacy_engine_args_drop_none_tp_without_mutating_stage_config():

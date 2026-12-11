@@ -24,8 +24,7 @@ stages:
     devices: "0,1,2,3"
     tensor_parallel_size: 4
     enable_expert_parallel: false
-    # Opt into FULL decode capture for sizes 1/2/4/8 (filled by stage_init).
-    enforce_eager: false
+    enforce_eager: true
     enable_sleep_mode: false
     kv_cache_memory_bytes: 2147483648
     moe_backend: triton
