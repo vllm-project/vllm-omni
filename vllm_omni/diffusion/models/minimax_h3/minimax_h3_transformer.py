@@ -156,6 +156,15 @@ def _compact_reference_video_layout(
     return VideoTokenLayout(used_len=used_length, video_spans=tuple(targets))
 
 
+def _assert_finite_for_dtype(tensor: torch.Tensor, target_dtype: torch.dtype, name: str) -> None:
+    if not tensor.is_floating_point():
+        return
+    cast = target_dtype if target_dtype.is_floating_point and tensor.dtype != target_dtype else None
+    for chunk in tensor.split(4096, dim=0) if tensor.ndim >= 2 else (tensor,):
+        if not torch.isfinite(chunk if cast is None else chunk.to(dtype=cast)).all():
+            raise ValueError(f"{name}: offline weight is non-finite in {target_dtype}")
+
+
 def _reference_kv_video_layout(
     original: VideoTokenLayout,
     reference_positions: torch.Tensor,
@@ -897,6 +906,7 @@ class MiniMaxH3DiTModel(nn.Module):
         from .checkpoint_quantization import FastH3NVFP4Config
 
         self._serialized_weight_map = quant_config.weight_map if isinstance(quant_config, FastH3NVFP4Config) else {}
+        self._strict_offline_loading = False
         self._rope_theta = float(config_mapping.get("rope_theta", 10000.0))
         arch = MiniMaxH3DiTArchConfig.from_mapping(config_mapping)
         self.arch = arch
@@ -1254,12 +1264,15 @@ class MiniMaxH3DiTModel(nn.Module):
         diffusers_weights = getattr(self, "_diffusers_weights", False)
         qkv_parts: dict[str, set[str]] = {}
         source_names: set[str] = set()
+        strict_offline = getattr(self, "_strict_offline_loading", False)
         for name, loaded_weight in weights:
+            source_name = name
             layout = "plain"
-            if diffusers_weights:
+            if diffusers_weights or strict_offline:
                 if name in source_names:
-                    raise ValueError(f"duplicate Diffusers H3 weight: {name}")
+                    raise ValueError(f"duplicate {'Diffusers' if diffusers_weights else 'offline'} H3 weight: {name}")
                 source_names.add(name)
+            if diffusers_weights:
                 serialized_target = self._serialized_weight_map.get(name)
                 if serialized_target is not None:
                     param = params[serialized_target]
@@ -1270,17 +1283,32 @@ class MiniMaxH3DiTModel(nn.Module):
                 target = _resolve_native_target(module)
                 if target is None or kind not in {"weight", "bias", "weight_scale"}:
                     raise ValueError(f"unsupported Diffusers H3 weight: {name}")
-                if kind == "weight_scale":
-                    # FastVideo stores per-channel scales as [N, 1]; vLLM's
-                    # channel-scale parameter and TP loaders consume [N].
-                    loaded_weight = loaded_weight.squeeze(-1)
                 name, layout = f"{target[0]}.{kind}", target[1]
             param = params.get(name)
             if param is None:
-                if diffusers_weights:
-                    raise ValueError(f"Diffusers H3 weight has no model parameter: {name}")
+                if diffusers_weights or strict_offline:
+                    raise ValueError(f"H3 checkpoint weight has no model parameter: {name}")
                 logger.warning("Skipping MiniMax H3 weight not present in model: %s", name)
                 continue
+            if name.endswith(".weight_scale"):
+                if loaded_weight.ndim == 1 and param.ndim == 2 and param.shape[-1] == 1:
+                    loaded_weight = loaded_weight.unsqueeze(-1)
+                elif loaded_weight.ndim == 2 and loaded_weight.shape[-1] == 1 and param.ndim == 1:
+                    loaded_weight = loaded_weight.squeeze(-1)
+            if strict_offline:
+                if param.dtype == torch.int8 and loaded_weight.dtype != torch.int8:
+                    raise ValueError(
+                        f"{source_name}: offline integer requires int8 checkpoint weights, got {loaded_weight.dtype}"
+                    )
+                if loaded_weight.dtype == torch.int8 and param.dtype != torch.int8:
+                    raise ValueError(
+                        f"{source_name}: quantized weights target an unquantized layer; check ignored_layers"
+                    )
+                if name.endswith(".weight_scale") and (
+                    not torch.isfinite(loaded_weight).all() or torch.any(loaded_weight <= 0)
+                ):
+                    raise ValueError(f"{source_name}: offline weight scale must be finite and positive")
+                _assert_finite_for_dtype(loaded_weight, param.dtype, source_name)
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
             if layout in {"q", "k", "v"}:
                 # vLLM can load each projection directly into its packed QKV
@@ -1357,6 +1385,8 @@ class MiniMaxH3DiTModel(nn.Module):
             )
             default_weight_loader(params["rope.inv_freq"], rope)
             loaded.add("rope.inv_freq")
+        if strict_offline and (missing := params.keys() - loaded):
+            raise ValueError(f"offline H3 checkpoint is incomplete: {sorted(missing)[:8]}")
         return loaded
 
     @staticmethod

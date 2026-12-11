@@ -157,6 +157,24 @@ This prevents a model from interpreting serialized weights with an online
 loader or silently applying the wrong method to one transformer in a
 multi-transformer pipeline.
 
+MiniMax H3's `additional_config.offline_quantization` overrides component weight
+sources (`transformer`, `video_vae`, `audio_vae`) with ModelSlim MXFP8/MXFP4 or
+dynamic INT4/INT8 deliveries while keeping the original snapshot's architecture
+and non-overridden components (`dequantize` reconstructs on CPU; `native_mx` on
+Ascend A5 encodes once into plain ND uint8 bytes for native MX GEMM without
+floating fallback, compatible with DLO AllGather and bypassing direct mmap;
+`native_int` on Ascend A3 dispatches serialized `W4A4_DYNAMIC`/`W8A8_DYNAMIC`
+codes and FP32 per-channel scales from `H3NativeIntConfig` /
+`NativeIntLinearMethod` to Ascend NPU kernels in
+`vllm_omni/platforms/npu/quant/minimax_h3_int.py` with bounded INT4 FP16
+epilogue scaling; HSDP/HWR rejected). Offline native MX and INT VAE layers are installed on CPU before
+resident transfer or staging, storing `packed_weight` so floating
+activation-dtype helpers stay unchanged alongside instance-local audio QKV
+adapters; split `vae_decode` rejects offline VAE overrides. See the
+[MXFP8 guide](../../user_guide/quantization/mxfp8.md#minimax-h3-offline-mx-checkpoints)
+and
+[INT8 guide](../../user_guide/quantization/int8.md#minimax-h3-offline-int4int8-checkpoints).
+
 ## Model and layer integration
 
 Diffusion model constructors receive the resolved configuration and pass it to
@@ -300,7 +318,10 @@ passing factory tests alone does not establish production support.
 ## Design invariants
 
 - `quantization_config` is the single runtime source of truth after config
-  normalization.
+  normalization, except for MiniMax H3 offline transformer overrides where
+  `additional_config.offline_quantization` requires resolved transformer
+  `quantization_config=None` (and `native_mx` enables per-layer native methods
+  from delivery metadata).
 - A checkpoint method mismatch fails loudly instead of risking weight
   corruption.
 - Components without an explicit supported quantization path remain in their
