@@ -18,7 +18,9 @@
       "model": "Qwen/Qwen-Image-2.1-Turbo",
       "serve_args": {
         "max-num-seqs": 1,
-        "no-enable-cuda-graph-decode": true
+        "no-enable-cuda-graph-decode": true,
+        "vae-fast-path": "channels_last",
+        "diffusion-attention-backend": "FLASH_ATTN"
       }
     },
     "benchmark_params": [
