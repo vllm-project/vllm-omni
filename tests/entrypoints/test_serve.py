@@ -709,6 +709,7 @@ def test_run_multi_api_server_omni_starts_workers_after_shared_engine_launch(
     assert [listener.address for listener in manager_kwargs["output_listeners"]] == ["ipc://output-0", "ipc://output-1"]
     assert manager_kwargs["target_server_fn"] is serve_module.run_omni_api_server_worker_proc
     assert engine_launch.watched_frontend_processes == manager.processes
+    manager.shutdown.assert_called_once_with(timeout=6.0)
     runtime.shutdown.assert_called_once_with()
     socket.close.assert_called_once_with()
     assert not any(key in os.environ for key in marker_keys)

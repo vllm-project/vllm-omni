@@ -8,6 +8,7 @@ import time
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import fields, is_dataclass
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Literal
 
 import huggingface_hub
@@ -69,6 +70,14 @@ class OmniEngineDeadError(EngineDeadError):
         Exception.__init__(self, resolved_message)
         self.__suppress_context__ = suppress_context
         self.error_stage_id = error_stage_id
+
+
+class OmniServerShuttingDownError(OmniEngineDeadError, RetryableRequestError):
+    """Raised when a request arrives after or runs into server shutdown (HTTP 503)."""
+
+    def __init__(self, message: str = "server is shutting down") -> None:
+        OmniEngineDeadError.__init__(self, message)
+        self.status_code = HTTPStatus.SERVICE_UNAVAILABLE
 
 
 def _weak_shutdown_engine(engine: OmniEngineBase) -> None:

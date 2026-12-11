@@ -834,6 +834,13 @@ def test_from_pipeline_config_accepts_frontend_consumed_reasoning_parser():
     assert omni_config.stage_by_id(0) is not None
 
 
+@pytest.mark.parametrize("pipeline_key", ["moss_tts_realtime", "hunyuan_image3_dit"])
+def test_from_pipeline_config_accepts_server_shutdown_timeout(pipeline_key):
+    config = _from_pipeline_key(pipeline_key, cli_overrides={"shutdown_timeout": 60})
+    assert config.stage_configs
+    assert all(stage.runtime_config.shutdown_timeout == 60 for stage in config.stage_configs)
+
+
 @pytest.mark.parametrize(
     ("engine_extras", "unowned_field"),
     [

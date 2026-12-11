@@ -46,6 +46,7 @@ from vllm.multimodal.image import open_image
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.diffusion.models.interface import ReferenceVideoDecodeSpec
+from vllm_omni.entrypoints.omni_base import OmniServerShuttingDownError
 from vllm_omni.entrypoints.openai.app_state import Omnivideo
 from vllm_omni.entrypoints.openai.errors import InvalidInputReferenceError
 from vllm_omni.entrypoints.openai.protocol.videos import (
@@ -463,7 +464,10 @@ async def _run_video_generation_job(
 
         await VIDEO_STORE.update_fields(video_id, updated_fields)
     except (EngineGenerateError, EngineDeadError) as exc:
-        logger.exception("Video generation failed (engine error) for id=%s", video_id)
+        if isinstance(exc, OmniServerShuttingDownError):
+            logger.info("Video job %s ended during server shutdown: %s", video_id, exc)
+        else:
+            logger.exception("Video generation failed (engine error) for id=%s", video_id)
 
         await _cleanup_video(video_id)
         await VIDEO_STORE.update_fields(
@@ -477,7 +481,11 @@ async def _run_video_generation_job(
         )
         # Background tasks can't propagate exceptions to FastAPI handlers.
         # Actively signal shutdown when the engine is dead.
-        if app_state is not None and isinstance(exc, EngineDeadError):
+        if (
+            app_state is not None
+            and isinstance(exc, EngineDeadError)
+            and not isinstance(exc, OmniServerShuttingDownError)
+        ):
             terminate_if_errored(
                 server=app_state.server,
                 engine=app_state.engine_client,

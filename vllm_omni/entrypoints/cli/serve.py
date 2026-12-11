@@ -1633,7 +1633,6 @@ def run_multi_api_server_omni(args: TrackingNamespace) -> None:
             primary_addresses = engine_launch.resources[0].addresses
             if primary_addresses is None:
                 raise RuntimeError("Primary stage engine returned no addresses")
-            timeout = float(getattr(args, "shutdown_timeout", 5) or 5)
             api_server_manager = _start_api_server_process_manager(
                 listen_address=listen_address,
                 sock=sock,
@@ -1647,7 +1646,10 @@ def run_multi_api_server_omni(args: TrackingNamespace) -> None:
 
         _wait_for_multi_api_server_completion(api_server_manager, engine_launch)
     finally:
-        timeout = float(getattr(args, "shutdown_timeout", 5) or 5)
+        # Give each API child its full request-drain window plus grace to abort
+        # leftovers, close frontend IPC, and stop the HTTP server before SIGKILL.
+        request_timeout = float(getattr(args, "shutdown_timeout", 0) or 0)
+        timeout = request_timeout + 5.0
         try:
             if api_server_manager is not None:
                 api_server_manager.shutdown(timeout=timeout)

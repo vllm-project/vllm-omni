@@ -126,6 +126,7 @@ from vllm.tool_parsers.streaming import extract_required_tool_call_streaming
 from vllm.utils.collection_utils import as_list
 from vllm.v1.engine.exceptions import EngineDeadError
 
+from vllm_omni.entrypoints.omni_base import OmniServerShuttingDownError
 from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
 from vllm_omni.entrypoints.openai.image_api_utils import (
     encode_image_base64,
@@ -2599,16 +2600,19 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     )
 
         except EngineDeadError as e:
-            logger.error(
-                "EngineDeadError during streaming for request %s: %s",
-                request_id,
-                e,
-            )
+            if isinstance(e, OmniServerShuttingDownError):
+                logger.info("Streaming request %s interrupted by server shutdown: %s", request_id, e)
+            else:
+                logger.error(
+                    "EngineDeadError during streaming for request %s: %s",
+                    request_id,
+                    e,
+                )
             data = self.create_streaming_error_response(e)
             yield f"data: {data}\n\n"
             # Actively signal shutdown instead of waiting for the watchdog
             # (5s polling interval).
-            if raw_request is not None:
+            if raw_request is not None and not isinstance(e, OmniServerShuttingDownError):
                 terminate_if_errored(
                     server=raw_request.app.state.server,
                     engine=self.engine_client,
@@ -3904,10 +3908,15 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             if not emitted_image:
                 raise RuntimeError("Streaming image edit completed without a final image output.")
         except EngineDeadError as exc:
-            logger.error("EngineDeadError during streaming image edit: %s", exc)
+            if isinstance(exc, OmniServerShuttingDownError):
+                logger.info("Streaming image edit interrupted by server shutdown: %s", exc)
+            else:
+                logger.error("EngineDeadError during streaming image edit: %s", exc)
             data = self.create_streaming_error_response(exc)
             yield f"data: {data}\n\n"
-            if raw_request is not None:
+            if isinstance(exc, OmniServerShuttingDownError):
+                pass
+            elif raw_request is not None:
                 terminate_if_errored(
                     server=raw_request.app.state.server,
                     engine=self.engine_client,
