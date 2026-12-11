@@ -35,7 +35,6 @@ def load_longcat_checkpoint(
         raise ImportError("Install the pinned LongCat runtime using the Ascend A3 deployment recipe.") from exc
 
     class LongCatTransformers5(LongCatAudioDiT):
-        # Transformers 5 needs the alias and its source key for this tied embedding.
         _tied_weights_keys = {
             "text_encoder.encoder.embed_tokens.weight": "text_encoder.shared.weight",
         }
@@ -46,7 +45,6 @@ def load_longcat_checkpoint(
 
     with torch.device("cpu"):
         model = LongCatTransformers5.from_pretrained(path, config=config, dtype=torch.float32, local_files_only=True)
-        # The meta loader allocates non-persistent RoPE buffers without running their constructor.
         transformer = model.generator.transformer
         rotary = transformer.rotary_embed
         transformer.rotary_embed = type(rotary)(rotary.dim, rotary.max_position_embeddings, rotary.base, device="cpu")
@@ -68,7 +66,6 @@ class LongCatAudioDiT2Pipeline(nn.Module):
         self.device = get_local_device()
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
-        # Use the reference Transformers loader for the fused checkpoint and its tied parameters.
         self.model, self.tokenizer = load_longcat_checkpoint(self.checkpoint, self.device)
         return set(dict(self.named_parameters()))
 
@@ -96,7 +93,6 @@ class LongCatAudioDiT2Pipeline(nn.Module):
 
             seed = request.sampling_params.seed
             seed = 1024 if seed is None else seed
-            # The reference scopes CPU and CUDA RNG. Preserve the same per-request behavior on NPU.
             npu = self.device.type == "npu"
             rng_scope = torch.random.fork_rng(devices=[self.device.index], device_type="npu") if npu else nullcontext()
             with rng_scope:

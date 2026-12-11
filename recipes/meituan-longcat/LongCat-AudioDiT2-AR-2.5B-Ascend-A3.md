@@ -1,10 +1,25 @@
 # LongCat-AudioDiT2-AR-2.5B on Ascend A3
 
-LongCat-AudioDiT2 generates 24 kHz mono speech with a block-autoregressive sampler. This recipe uses one Ascend 910C Die in FP32 and serves either the DMDR or NFT checkpoint for non-streaming speech synthesis and reference voice cloning. [Model](https://huggingface.co/meituan-longcat/LongCat-AudioDiT2-AR-2.5B)
+## Summary
+
+Deploy either the DMDR or NFT checkpoint on one Ascend 910C Die (64 GiB) in eager FP32. LongCat-AudioDiT2 uses a block-autoregressive sampler to generate 24 kHz mono speech. [Model](https://huggingface.co/meituan-longcat/LongCat-AudioDiT2-AR-2.5B)
+
+## Supported model contract
+
+| Task | Request | Output |
+| --- | --- | --- |
+| Chinese or English speech synthesis | Text in `input` | Complete 24 kHz mono WAV |
+| Reference voice cloning | Text in `input` plus `ref_audio` and its exact transcript in `ref_text` | Complete 24 kHz mono WAV |
+
+Both tasks use `/v1/audio/speech` and accept a request `seed`. Choose the downloaded merged `dmdr/` or `nft/` directory at startup.
+
+## Software environment
+
+The A3 tests used the `quay.nju.edu.cn/atlas-ci/vllm-ascend:v0.35.0-a3` base image with a source install of vLLM-Omni. The environment used Linux aarch64, Python 3.12.13, vLLM 0.35.0, CANN 9.3.0.P253, PyTorch 2.13.0, torch-npu 2.13.0.post1, and Transformers 5.19.0. [NPU installation](../../docs/getting_started/installation/npu.md)
 
 ## Install the inference runtime
 
-Start from the matching vLLM-Ascend and vLLM-Omni NPU environment. Install the following model-specific dependencies in that environment. The pinned Meituan source declares Transformers 4. The `--no-deps` flag keeps the Ascend PyTorch and Transformers 5 versions supplied by vLLM-Omni. [NPU installation](../../docs/getting_started/installation/npu.md) | [Reference source](https://github.com/meituan-longcat/LongCat-AudioDiT2/tree/e806e7335794c295a3a88b4049ea09a881dc5638)
+Start from the matching vLLM-Ascend and vLLM-Omni NPU environment. The pinned Meituan source declares Transformers 4. The `--no-deps` flag keeps the Ascend PyTorch and Transformers 5 versions supplied by vLLM-Omni. The vLLM-Omni loader maps the tied text embeddings and rebuilds the non-persistent RoPE buffers after Transformers 5 materializes the checkpoint. It scopes the NPU random number generator to each synthesis request. [Reference source](https://github.com/meituan-longcat/LongCat-AudioDiT2/tree/e806e7335794c295a3a88b4049ea09a881dc5638)
 
 ```bash
 python -m pip install torchdiffeq==0.2.5 sentencepiece
@@ -43,3 +58,12 @@ Use the same checkpoint root to run the RoPE loading regression and online tests
 LONGCAT_MODEL_ROOT="$PWD/longcat-audiodit2" \
   python -m pytest -q tests/e2e/online_serving/test_longcat_audiodit2.py --run-level full_model
 ```
+
+## Supported features
+
+| Feature | A3 deployment |
+| --- | --- |
+| Precision and execution | FP32, eager execution |
+| Device topology and scheduling | One Die, one sequence per batch |
+| Audio response | Non-streaming WAV with synthesis and reference cloning |
+| Diffusion accelerators | See the [AudioGen support table](../../docs/user_guide/diffusion_features.md#audiogen) |
