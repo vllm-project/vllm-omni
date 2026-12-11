@@ -1,0 +1,200 @@
+# BAGEL-7B-MoT on Ascend NPU
+
+> Text-to-image and image-to-image with BAGEL-7B-MoT on Atlas 800I A2
+> (Ascend 910B3) — single NPU, 64 GB HBM
+
+## Summary
+
+- Vendor: ByteDance Seed
+- Model: [`ByteDance-Seed/BAGEL-7B-MoT`](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT)
+- Tasks: text-to-image, image-to-image (single-stage also carries the internal
+  LLM / ViT / VAE for understanding and text output)
+- Mode: offline inference (verified below); online NPU serving is **unverified**
+  (not exercised)
+- Hardware: Atlas 800I A2, 1x Ascend 910B3, 64 GB HBM
+- Maintainer: Community
+
+This recipe adapts [BAGEL-7B-MoT.md](BAGEL-7B-MoT.md) for Ascend NPU. The
+differences from the GPU path:
+
+- Runs on a CPU-only (aarch64) PyTorch build with `torch_npu`; no CUDA runtime
+  is present.
+- Diffusion attention defaults to `TORCH_SDPA` when MindIE-SD is absent; install
+  `mindiesd` to use the native Ascend `FLASH_ATTN` backend (see
+  [Attention backend](#attention-backend)).
+- The MoT fused GEMM kernel is CUDA-only. On NPU the layer automatically takes
+  the safe gather/scatter fallback (`_mot_fallback`); results are correct, but no
+  Ascend-tuned MoT kernel exists yet.
+- 64 GB HBM fits BAGEL comfortably in the **single-stage** topology. The default
+  two-stage `bagel.yaml` loads two models and is not recommended on one card.
+
+For the NPU toolchain, follow
+[NPU installation](../../docs/getting_started/installation/npu.md) and use the
+vLLM-Omni / vLLM-Ascend versions matching your checkout.
+
+## When to use this recipe
+
+Use this recipe to run BAGEL on Ascend NPU through the shared image examples.
+The generic examples format BAGEL text-to-image / image-to-image prompts, select
+the output modality, attach reference images, and forward BAGEL-specific
+generation parameters through the pipeline-declared `extra_args` contract, so no
+model-specific example client is needed.
+
+## Prerequisites
+
+### Checkpoint
+
+Download the weights once and pass the local path to the examples:
+
+```bash
+export MODEL=/path/to/BAGEL-7B-MoT
+hf download ByteDance-Seed/BAGEL-7B-MoT --local-dir "${MODEL}"
+```
+
+The checkpoint is ~29.6 GB: `ema.safetensors` (29.2 GB, the LLM / DiT / ViT
+weights) plus `ae.safetensors` (0.3 GB, the FLUX-style VAE). The
+`model.safetensors.index.json` maps both files.
+
+### Environment
+
+The numbers in this recipe were verified with a **source install pinned to the
+0.30.0 release line** on a CPU-only (aarch64) `torch` + `torch_npu` base. Use the
+same pins below, or the official vLLM-Omni NPU image for the same release line
+(A2 image tag), as described in the
+[NPU installation](../../docs/getting_started/installation/npu.md).
+
+| Component | Verified version |
+| --- | --- |
+| Hardware | Atlas 800I A2, 1x Ascend 910B3, 64 GB |
+| CANN / driver | 9.2.1 / 26.1.1 |
+| Python | 3.12 |
+| torch / torch_npu | 2.10.0+cpu / 2.10.0.post7 |
+| vLLM | 0.30.0 |
+| vLLM-Ascend | 0.30.0 |
+| vLLM-Omni | 0.30.0 (tag `v0.30.0`) |
+| transformers / diffusers | 5.14.1 / 0.40.0 |
+
+Verified install / checkout used for the commands and numbers in this recipe:
+
+```bash
+# vLLM-Omni checkout used for the measurements below
+git clone -b v0.30.0 https://github.com/vllm-project/vllm-omni.git
+cd vllm-omni
+
+# Run inside an environment that already has CANN 9.2.1, torch 2.10.0+cpu,
+# torch_npu 2.10.0.post7, vLLM 0.30.0 and vLLM-Ascend 0.30.0 installed:
+VLLM_OMNI_TARGET_DEVICE=npu python -m pip install -e . --no-build-isolation
+```
+
+> The [NPU installation guide](../../docs/getting_started/installation/npu.md)
+> currently selects the v0.34.0 A2 image. This recipe has **not** been verified
+> on the v0.34.0 stack; treat the commands and numbers here as unverified there
+> until an offline request is validated on it.
+
+Notes for a source install on NPU:
+
+- Keep `numpy==1.26.4` — `triton-ascend` is built against the numpy 1.x C-API.
+- `mindiesd==3.3.4` is optional; install it only if you want `FLASH_ATTN`.
+- Set `VLLM_WORKER_MULTIPROC_METHOD=spawn` as in the NPU installation guide.
+
+## Deploy topology
+
+Use `vllm_omni/deploy/bagel_single_stage.yaml`. Stage 0 contains the full
+`Qwen2-MoT` LLM, ViT, VAE and tokenizer, so a single stage serves text-to-image
+and image-to-image; the same stage also carries the LLM for text output, but
+text-to-text / image-to-text is **unverified** in this recipe.
+
+## Offline Commands
+
+Run text-to-image with the shared offline example from the repository root.
+Forward BAGEL generation parameters as a JSON object through `--extra-body`:
+
+```bash
+python examples/offline_inference/text_to_image/text_to_image.py \
+  --model "${MODEL}" \
+  --deploy-config vllm_omni/deploy/bagel_single_stage.yaml \
+  --prompt "A beautiful sunset over mountains" \
+  --height 1024 \
+  --width 1024 \
+  --num-inference-steps 50 \
+  --seed 42 \
+  --extra-body '{"timestep_shift": 3.0, "cfg_text_scale": 4.0, "cfg_interval": [0.4, 1.0], "cfg_renorm_type": "global", "cfg_renorm_min": 0.0}' \
+  --output /tmp/bagel_text2img_single.png
+```
+
+Run image-to-image with the shared image-to-image example:
+
+```bash
+python examples/offline_inference/image_to_image/image_edit.py \
+  --model "${MODEL}" \
+  --deploy-config vllm_omni/deploy/bagel_single_stage.yaml \
+  --prompt "Make the scene look like a watercolor painting" \
+  --image /tmp/bagel_text2img_single.png \
+  --height 512 \
+  --width 512 \
+  --num-inference-steps 10 \
+  --seed 42 \
+  --output /tmp/bagel_img2img.png
+```
+
+`--seed` makes generation reproducible. On the verified stack the same seed
+produces byte-identical PNGs across runs.
+
+## Attention backend
+
+The diffusion attention backend is resolved per platform:
+
+- Without `mindiesd`, NPU falls back to `TORCH_SDPA` (torch_npu SDPA).
+- With `mindiesd` installed, NPU defaults to the native `FLASH_ATTN` backend.
+
+Select explicitly for benchmarking or reproducibility:
+
+```bash
+export DIFFUSION_ATTENTION_BACKEND=TORCH_SDPA   # or FLASH_ATTN
+```
+
+Both backends agree closely: on 1024x1024 / 10 steps / seed 42 the two outputs
+have MAE 0.47/255 and a full-image correlation of 0.9999.
+
+## Benchmarks (Atlas 800I A2, 1x 910B3)
+
+Generation-only timings (denoise loop), batch size 1; model load is ~27.5 GiB
+and ~16 s. Single-stage topology, BF16, verified on the 0.30.0 pins above.
+
+| Task | Resolution | Steps | Backend | Generation time | s/step | Peak HBM |
+| --- | --- | --- | --- | --- | --- | --- |
+| T2I | 512x512 | 4 | SDPA | 1.13 s | 0.28 | 30.1 GB |
+| T2I | 1024x1024 | 10 | SDPA | 9.32 s | 0.93 | 32.4 GB |
+| T2I | 1024x1024 | 10 | FLASH_ATTN | 8.98 s | 0.90 | 32.4 GB |
+| T2I | 1024x1024 | 50 | SDPA | 55.7 s | 1.11 | 32.4 GB |
+| I2I | 512x512 | 10 | SDPA | 9.87 s | 0.99 | — |
+
+## Verification
+
+- Weight loading keeps 1467/1467 tensors (no shape mismatch).
+- Two runs with the same `--seed` produce byte-identical images (sha256 match).
+- `TORCH_SDPA` and `FLASH_ATTN` outputs match within attention-kernel noise
+  (MAE 0.47/255, correlation 0.9999).
+- Generated images contain no NaN/Inf and have expected size and value range.
+
+## Known limitations
+
+- Single 64 GB card: use the single-stage topology. 1024x1024 peaks at ~32.4 GB;
+  larger canvases or the two-stage config can exceed HBM.
+- The `NVML init failed, will use profiling fallback` warning is expected on NPU
+  and does not affect generation.
+- The MoT fused GEMM path is CUDA-only; NPU uses the gather/scatter fallback.
+  This is correct but leaves performance on the table for a future Ascend MoT
+  kernel.
+- No CUDA reference is available in this environment, so parity is asserted via
+  run-to-run determinism and cross-backend agreement rather than a reference
+  image comparison.
+- **Unverified in this recipe:** online NPU serving, text-to-text / image-to-text,
+  the two-stage `bagel.yaml` topology, and the v0.34.0 stack.
+
+## Additional resources
+
+- CUDA recipe: [BAGEL-7B-MoT.md](BAGEL-7B-MoT.md)
+- NPU installation: [../../docs/getting_started/installation/npu.md](../../docs/getting_started/installation/npu.md)
+- Another NPU diffusion recipe: [../MiniMaxAI/MiniMax-H3-NPU.md](../MiniMaxAI/MiniMax-H3-NPU.md)
+- Upstream model: [`ByteDance-Seed/BAGEL-7B-MoT`](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT)
