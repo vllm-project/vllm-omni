@@ -49,7 +49,7 @@ resolution and the condition-image count.
 Edit manifests contain 3–5 prompts; `N` counts requests, so the client cycles
 the prompts when `N` is larger than the manifest size.
 
-The prompts and condition images are under `/path/to/Qwen-Image-2.1/examples/`; the
+The prompts and condition images are under `/path/to/examples/Qwen-Image-2.1/`; the
 automation harness is internal and is not synced to the repository.
 
 ## References
@@ -164,12 +164,14 @@ Set the replay paths once:
 
 ```bash
 export QWEN21_MODEL=/path/to/Qwen-Image-2.1
-export ASSETS="$QWEN21_MODEL/examples/assets"
-export PROMPTS="$QWEN21_MODEL/examples/prompts"
+export QWEN21_EXAMPLES=/path/to/examples/Qwen-Image-2.1
+export ASSETS="$QWEN21_EXAMPLES/assets"
+export PROMPTS="$QWEN21_EXAMPLES/prompts"
 ```
 
-`QWEN21_MODEL/examples` is user-provided and must contain `assets/` and
-`prompts/`. Run the client commands from the repository root.
+`QWEN21_EXAMPLES` is user-provided and must contain `assets/` and `prompts/`.
+The parent of `examples/` is the repository root; run the client commands
+from that directory.
 
 ### Benchmark client
 
