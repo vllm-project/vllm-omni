@@ -11,7 +11,7 @@ name = "vllm-omni"
 dynamic = ["version", "dependencies"]
 description = "A framework for efficient model inference with omni-modality models"
 readme = "README.md"
-requires-python = ">=3.11,<3.14"
+requires-python = ">=3.11,<3.15"
 license = "Apache-2.0"
 authors = [
     {name = "vLLM-Omni Team"}
@@ -24,6 +24,7 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
@@ -50,6 +51,7 @@ watermarking = [
 ]
 
 dev = [
+    "silero-vad==6.2.3",
     "opentelemetry-sdk==1.45.2",
     "opentelemetry-instrumentation-fastapi>=0.49b0",
     "pytest==9.1.0",
@@ -149,7 +151,7 @@ quack = [
 # Optional Blackwell-native FlashAttention-4 backend. Keep this opt-in because
 # the CuTe/CUTLASS dependency is CUDA 13 and Blackwell specific.
 fa4 = [
-    "flash-attn-4[cu13]==4.0.0b18",
+    "flash-attn-4[cu13]==4.0.0b33",
 ]
 
 # FastVideo VSA kernels for the supported Linux/Python 3.12 wheel environment.
@@ -216,6 +218,7 @@ include = ["vllm_omni*"]
     "model_executor/models/step_audio2/assets/*.wav",
     "transformers_utils/chat_templates/*.jinja",
 ]
+"vllm_omni.diffusion.models.sam3d_body.sam_licensed" = ["LICENSE", "NOTICE"]
 "vllm_omni.model_executor.models.kimi_audio" = ["NOTICE"]
 "vllm_omni.model_executor.models.ming_flash_omni" = ["data/*.json", "LICENSE.Ming", "NOTICE"]
 

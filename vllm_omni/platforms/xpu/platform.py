@@ -8,11 +8,11 @@ from vllm.config import VllmConfig
 from vllm.config.kernel import IrOpPriorityConfig
 from vllm.logger import init_logger
 from vllm.platforms.xpu import XPUPlatform
-from vllm.utils.torch_utils import supports_xpu_graph
 
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
 from vllm_omni.platforms.interface import OmniPlatform, OmniPlatformEnum
 from vllm_omni.platforms.xpu.patch import apply_patches
+from vllm_omni.platforms.xpu.utils import supports_xpu_graph
 
 logger = init_logger(__name__)
 

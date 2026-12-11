@@ -616,6 +616,8 @@ class TestNPUInt8Smoke:
         assert real_layer.weight.dtype == torch.int8
         assert hasattr(real_layer, "weight_scale")
         assert real_layer.weight_scale.shape == (128,)
+        assert real_layer.weight_scale_fp32.dtype == torch.float32
+        torch.testing.assert_close(real_layer.weight_scale_fp32, real_layer.weight_scale.float())
 
     def test_real_npu_int8_apply_forward(self, quant_config):
         """Smoke test: forward pass with real npu_quant_matmul."""

@@ -21,8 +21,8 @@ from vllm.model_executor.layers.linear import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.bagel import BagelForConditionalGeneration
 from vllm.model_executor.models.interfaces import MultiModalEmbeddings
-from vllm.model_executor.models.qwen2 import Qwen2DecoderLayer, Qwen2MLP
-from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper
+from vllm.model_executor.models.qwen3 import Qwen3DecoderLayer, Qwen3MLP
+from vllm.model_executor.models.utils import AutoWeightsLoader, PPMissingLayer, WeightsMapper
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFieldConfig,
@@ -516,29 +516,40 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
         self._install_mot_modules(config)
 
     def _install_mot_modules(self, config):
-        """Add generation-mode (MoT) weight modules to each Qwen2 decoder layer.
+        """Add generation-mode (MoT) weight modules to each decoder layer.
 
         The single-stage DiT routes VAE latent tokens through separate
         ``qkv_proj_moe_gen / o_proj_moe_gen / mlp_moe_gen`` weight matrices
         (``mode="gen"``).  We replicate that structure here so the AR stage
         produces the same KV cache values.
+
+        The language model is upstream's ``Qwen3ForCausalLM`` built from the
+        Qwen2 child config, so attention dimensions are read from each layer's
+        ``Qwen3Attention`` rather than re-derived from the config.
         """
         llm_cfg = config.llm_config
-        hidden_size = llm_cfg.hidden_size
         intermediate_size = llm_cfg.intermediate_size
-        num_heads = llm_cfg.num_attention_heads
-        num_kv_heads = llm_cfg.num_key_value_heads
-        head_dim = hidden_size // num_heads
         rms_eps = llm_cfg.rms_norm_eps
 
-        qwen2_model = self.language_model.model  # Qwen2Model
+        qwen_model = self.language_model.model  # Qwen3Model
 
-        qwen2_model.norm_moe_gen = VllmRMSNorm(hidden_size, eps=rms_eps)
+        qwen_model.norm_moe_gen = VllmRMSNorm(llm_cfg.hidden_size, eps=rms_eps)
 
-        for layer in qwen2_model.layers:
-            if not isinstance(layer, Qwen2DecoderLayer):
+        for layer_idx, layer in enumerate(qwen_model.layers):
+            if isinstance(layer, PPMissingLayer):
                 continue
+            # Validated once here; _mot_forward only needs the PPMissingLayer
+            # check. Any other type would leave the MoT modules uninstalled.
+            if not isinstance(layer, Qwen3DecoderLayer):
+                raise TypeError(
+                    f"BAGEL MoT expects Qwen3DecoderLayer at language_model.model.layers[{layer_idx}], "
+                    f"got {type(layer).__module__}.{type(layer).__qualname__}"
+                )
             attn = layer.self_attn
+            hidden_size = attn.hidden_size
+            head_dim = attn.head_dim
+            num_heads = attn.total_num_heads
+            num_kv_heads = attn.total_num_kv_heads
 
             attn.qkv_proj_moe_gen = QKVParallelLinear(
                 hidden_size,
@@ -555,7 +566,7 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
             attn.q_norm_moe_gen = VllmRMSNorm(head_dim, eps=rms_eps)
             attn.k_norm_moe_gen = VllmRMSNorm(head_dim, eps=rms_eps)
 
-            layer.mlp_moe_gen = Qwen2MLP(
+            layer.mlp_moe_gen = Qwen3MLP(
                 hidden_size=hidden_size,
                 intermediate_size=intermediate_size,
                 hidden_act=llm_cfg.hidden_act,
@@ -864,20 +875,20 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
         while all other tokens (markers, ViT, separator, text) use the
         standard understanding-mode weights.
         """
-        qwen2_model = self.language_model.model  # Qwen2Model
+        qwen_model = self.language_model.model  # Qwen3Model
 
         if inputs_embeds is not None:
             hidden_states = inputs_embeds
         else:
-            hidden_states = qwen2_model.embed_input_ids(input_ids)
+            hidden_states = qwen_model.embed_input_ids(input_ids)
 
         residual = None
         vae_mask = self._vae_token_mask
         self._vae_token_mask = None  # consumed
 
-        for layer in qwen2_model.layers:
-            if not isinstance(layer, Qwen2DecoderLayer):
-                continue  # skip PPMissingLayer (pipeline parallelism)
+        for layer in qwen_model.layers:
+            if isinstance(layer, PPMissingLayer):
+                continue  # pipeline parallelism placeholder
             hidden_states, residual = self._mot_layer_forward(
                 layer,
                 positions,
@@ -893,17 +904,17 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
             out = torch.empty_like(hidden_states)
             non_vae = ~vae_mask
             if self._has_non_vae_tokens:
-                out[non_vae] = qwen2_model.norm(hidden_states[non_vae])
-            out[vae_mask] = qwen2_model.norm_moe_gen(hidden_states[vae_mask])
+                out[non_vae] = qwen_model.norm(hidden_states[non_vae])
+            out[vae_mask] = qwen_model.norm_moe_gen(hidden_states[vae_mask])
             hidden_states = out
         else:
-            hidden_states = qwen2_model.norm(hidden_states)
+            hidden_states = qwen_model.norm(hidden_states)
 
         return hidden_states
 
     def _mot_layer_forward(
         self,
-        layer: Qwen2DecoderLayer,
+        layer: Qwen3DecoderLayer,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
@@ -948,7 +959,7 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
 
     def _mot_attn_forward(
         self,
-        attn,  # Qwen2Attention
+        attn,  # Qwen3Attention
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         vae_mask: torch.Tensor,

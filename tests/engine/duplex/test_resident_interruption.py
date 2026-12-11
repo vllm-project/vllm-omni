@@ -7,6 +7,7 @@ import asyncio
 
 import pybase64 as base64
 import pytest
+import torch
 
 from tests.engine.duplex.test_minicpmo_input_clock import _speak_segment_end
 from tests.engine.duplex.test_session_runner import (
@@ -38,6 +39,7 @@ from tests.engine.test_duplex_orchestrator import (
     _stage0_request_id,
     _submit,
 )
+from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import _residual_unit_decided
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
 from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
@@ -690,6 +692,18 @@ async def test_followup_keeps_response_across_control_completion(h, input_kind, 
     if input_kind == "commit":
         final = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]
         assert final["final"] is True and final["payload"]["_native_explicit_reply"] is True
+        committed = find(h.events[start:], "input_audio_buffer.committed")
+        processed = await h.deliver_and_settle(
+            _speak_segment_end(request_id),
+            stage_id=0,
+            model_turn_id=interruptions,
+            segment_finished=True,
+            segment_output_metadata={
+                "meta.duplex_input_item_id_utf8": torch.tensor(list(committed.item_id.encode()), dtype=torch.uint8)
+            },
+        )
+        ack = find(processed, "duplex.input.processed").to_realtime()["event"]
+        assert (ack["model_turn_id"], ack["response_id"]) == (interruptions, precreated)
     events = await h.deliver_and_settle(tts_output(request_id, samples=48000, text="new answer", turn_id=interruptions))
     response_id = find(events, "response.output_audio.delta").response_id
     assert precreated is None or response_id == precreated
@@ -703,6 +717,47 @@ async def test_followup_keeps_response_across_control_completion(h, input_kind, 
     done = find(followup, "response.done")
     assert done.response_id == response_id and done.status == "completed"
     assert h.session.epoch == 0 and not h.port.aborts and not h.port.cleanups
+
+
+@pytest.mark.parametrize("h", [{"thinker_only": True, "stages": 1}], indirect=True)
+async def test_committed_reply_matches_processing_ack_after_interruption(h):
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    prefix = [SPEAK, A]
+    await h.deliver_and_settle(_stage0(request_id, prefix, "嗯，", stop=False), stage_id=0)
+    await h.run(commands.CancelResponse())
+    start = len(h.events)
+    await h.run(append_audio(samples=3200, is_speech=True))
+    events = await h.run(commands.Commit(create_response=True))
+    committed = find(events, "input_audio_buffer.committed")
+    assert committed.details["processing_required"] is True
+    created = find(events, "response.created")
+    response_id = created.response_id
+    assert "model_turn_id" not in created.to_realtime()["response"]["metadata"]["duplex_event"]
+
+    prefix.append(LISTEN)
+    await h.deliver_and_settle(_control(request_id, prefix), stage_id=0, segment_finished=True, model_turn_id=0)
+    assert h.session.active_response_id == response_id and h.session.active_response_turn_id == 1
+    tokens = [*prefix, SPEAK, B, TURN_EOS, CHUNK_EOS]
+    events = await h.deliver_and_settle(
+        _stage0(request_id, tokens, "好的", stop=True),
+        stage_id=0,
+        segment_finished=True,
+        model_turn_id=1,
+        segment_token_ids=tokens[-1:],
+        segment_output_metadata={
+            "meta.duplex_input_item_id_utf8": torch.tensor(list(committed.item_id.encode()), dtype=torch.uint8)
+        },
+    )
+    ack = find(events, "duplex.input.processed").to_realtime()["event"]
+    assert ack["model_listen"] is False and ack["model_turn_id"] == 1
+    done = find(events, "response.done")
+    assert done.status == "completed" and done.response_id == response_id
+    wire = [event.to_realtime() for event in h.events[start:]]
+    done_at = next(index for index, event in enumerate(wire) if event["type"] == "response.done")
+    assert not _residual_unit_decided(wire[:done_at], 0)
+    assert _residual_unit_decided(wire[: done_at + 1], 0)
+    assert ack["response_id"] == response_id
 
 
 async def test_text_queued_during_interruption_can_be_cancelled(h):

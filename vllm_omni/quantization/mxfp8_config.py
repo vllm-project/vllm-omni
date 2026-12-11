@@ -175,14 +175,20 @@ class DiffusionMXFP8Config(QuantizationConfig):
                 fused_mapping=self.packed_modules_mapping,
                 match_mode=self.ignored_layers_match_mode,
             ):
+                if current_omni_platform.is_npu():
+                    from vllm_ascend.ops.fused_moe.routed_experts import AscendUnquantizedFusedMoEMethod
+
+                    return AscendUnquantizedFusedMoEMethod(layer.moe_config)
                 return UnquantizedFusedMoEMethod(layer.moe_config)
             if current_omni_platform.is_xpu():
                 if self.is_checkpoint_mxfp8_serialized:
                     raise NotImplementedError(self._XPU_OFFLINE_UNSUPPORTED)
                 # vLLM's online MoE methods take the FusedMoEConfig as keyword-only `moe`.
                 return VllmMxfp8OnlineMoEMethod(moe=layer.moe_config)
-            # NPU has no MXFP8 MoE op yet; leave the experts in BF16 rather
-            # than failing the whole model load.
+            if current_omni_platform.is_npu() and not self.is_checkpoint_mxfp8_serialized:
+                from vllm_omni.platforms.npu.layers.moe.online_moe import AscendOnlineMoEMethod
+
+                return AscendOnlineMoEMethod("mxfp8", layer.moe_config)
             return None
         return None
 
