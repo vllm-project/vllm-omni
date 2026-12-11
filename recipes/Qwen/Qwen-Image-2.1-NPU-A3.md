@@ -169,8 +169,7 @@ export PROMPTS="$QWEN21_MODEL/examples/prompts"
 ```
 
 `QWEN21_MODEL/examples` is user-provided and must contain `assets/` and
-`prompts/`. The exact fixtures used here are in the evidence bundle under
-`replay/examples/Qwen-Image-2.1/`. Run the client commands from the repository root.
+`prompts/`. Run the client commands from the repository root.
 
 ### Benchmark client
 
@@ -199,7 +198,6 @@ python benchmarks/diffusion/diffusion_benchmark_serving.py \
   --output-file edit4_metrics.json
 ```
 
-The full matrix and derived speedup tables are in the evidence bundle
 (`raw/*.json`); this recipe keeps the latency and memory summaries.
 
 ## Verification
@@ -225,8 +223,7 @@ curl -sS -X POST http://127.0.0.1:8091/v1/images/edits \
 
 The edit images come from `$ASSETS`. Run this from the repository root.
 the repository root. Expected results: `out.png` and `edit.png` are non-empty
-PNG files, and the API returns `200` with `data[0].b64_json`. Representative
-outputs are in `evidence/sample_*.jpg` in the evidence bundle.
+PNG files, and the API returns `200` with `data[0].b64_json`.
 
 ## Reproducibility
 
@@ -243,40 +240,6 @@ outputs are in `evidence/sample_*.jpg` in the evidence bundle.
   `Qwen/Qwen-Image-2.1@b3179ad355be050328e483a9dfdd9e60cd62adfa` and
   `Qwen/Qwen-Image-2.1-Turbo@fc13ba1986fcb905854dc8de2f52eee395f49b5b`,
   alongside the image digest.
-- **Measurement definition**: one warmup request per workload (dropped; absorbs
-  first-use compilation), then N measured requests from the fixed-input table at
-  concurrency 1. The primary metric is the client-side end-to-end median, with
-  P95/P99 and QPS; engine-side `OmniTiming ... engine=` values are extracted
-  separately and never mixed with the client basis. Only fully successful
-  (`failed=0`) records are used.
-- **Evidence bundle**: the PR attaches a tar archive with:
-    - `raw/*.json` — full benchmark records (N=20/10/5), including the matrix
-      and derived speedups;
-    - `evidence/per_request_*.jsonl` — a 5-request probe per profile/workload,
-      with `i`, `status`, and `latency_s`;
-    - `evidence/npu_mem_*.json` — per-device `baseline_mb`, `peak_mb`, and
-      `delta_mb`;
-    - `evidence/omni_timing_*.txt` — server-side `OmniTiming` lines;
-    - `evidence/sample_*.jpg` — output previews at the original dimensions;
-    - `replay/examples/Qwen-Image-2.1/` — fixed prompts and condition images
-      (`t2i`, anchor, `edit1`–`edit4`, `ref1`–`ref4`);
-    - `replay/clean_checkout/` — clean-worktree edit replay: command,
-      log, metrics, and output image (`1/1` successful);
-    - `environment.json`, `image_digest.txt`, `model_base.txt`,
-      `model_turbo.txt`, and `SHA256SUMS`.
-
-- **How to check**: verify `sha256sum -c SHA256SUMS`; compare `image_digest.txt`
-  and the model revisions with the measured-environment table; for each table
-  cell, pick the newest `raw/*.json` entry with `failed_requests == 0` and compare
-  `result.latency_median`; for the probe, confirm each JSONL has five
-  `status=200` rows (its median is a spot check, not the table N); confirm
-  `delta_mb = peak_mb - baseline_mb`; check that sample dimensions match the
-  workload resolution. The replay inputs are under `$QWEN21_MODEL/examples/`.
-  to rerun any table cell with the exact prompts and condition images. The
-  `replay/clean_checkout/` log records the public CLI edit replay from a
-  detached worktree with no tracked changes.
-- **Without the bundle**: rerun the Command and Benchmark client with the same
-  image digest and inputs. Table values are comparable within the limits above.
 - **Scope**: only A3 was remeasured on v0.34.0; A2/A5 and the 910B1 numbers are
   historical and must not be read as measurements from this image.
 
@@ -306,8 +269,7 @@ that configuration.
    multi-image edit via `/v1/images/edits` (1–4 condition images);
 3. After one warmup per workload, measure N requests and write the raw result
    records;
-4. Record the latency and memory summaries; the full per-cell records and
-   derived speedups are kept in the evidence bundle.
+4. Record the latency and memory summaries.
 
 ### Measured environment
 
@@ -381,9 +343,6 @@ that configuration.
 | SP4 | turbo | Text-to-image | 1024x1024 | 4 | 4588 | 41240 | 36652 | 146608 |
 | SP4 | turbo | Text-to-image | 2048x2048 | 4 | 4078 | 58522 | 54444 | 217775 |
 
-The full per-cell records and derived speedup tables are in the evidence
-bundle (`raw/*.json`); the tables above are the latency and memory summaries.
-
 ## Notes
 
 - **TP2 observation**: on this A3 node TP2 is about 1.5× faster than TP1, which
@@ -396,7 +355,7 @@ bundle (`raw/*.json`); the tables above are the latency and memory summaries.
 - **Memory table**: values are averaged across the dies used by one test; `Devices` is the die count; `avg delta = avg peak − avg baseline`, and delta is the number to use on shared cards; Total delta is the sum across the dies of a test.
 - **Memory vs parallelism**: Ulysses (SP) shards the sequence/tokens, not the weights; every rank still holds the full text encoder/DiT/VAE. At batch 1 the activation share is small, so SP4's per-die delta is close to TP1, while TP2 is clearly lower because it shards weights. SP4 buys latency, not per-die memory; by total delta, SP2/SP4 are higher.
 - **2048² extreme tier**: run separately. SP4 remains the fastest tier at 2048²; memory is reported from `npu-smi` baseline/peak.
-- **Quality scope**: this evidence covers latency, speedup, and memory only;
+- **Quality scope**: this recipe covers latency, speedup, and memory only;
   no PSNR/LPIPS or paired input/output quality check is claimed.
 - **Limits**: single machine, single measurement session, shared host;
   differences below about 5% are noise, especially the 512² four-card cell.
