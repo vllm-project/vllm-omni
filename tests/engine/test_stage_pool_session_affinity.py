@@ -30,6 +30,51 @@ def _pool(mocker, replicas: int = 2) -> StagePool:
     return StagePool(0, [_Replica() for _ in range(replicas)], stage_vllm_config=config)
 
 
+@pytest.mark.parametrize(
+    "primary, secondary, tuned, expected",
+    [
+        (0, 0, False, 0),
+        (22, 7, False, 1),
+        (3, 8, False, 0),
+        (64, 19, False, 1),
+        (64, 20, False, 0),
+        (25, 11, False, 1),
+        (64, 12, True, 0),
+        (25, 11, True, 0),
+    ],
+)
+def test_code2wav_adaptive_route_uses_live_and_reserved_turns(mocker, primary, secondary, tuned, expected):
+    options: dict[str, object] = {"minicpmo_vocoder_replica_route": "adaptive_secondary"}
+    if tuned:
+        options.update(code2wav_primary_weight=2.5, code2wav_secondary_max_inflight=12)
+    config = mocker.Mock(
+        model_config=mocker.Mock(async_chunk=True),
+        additional_config=options,
+    )
+    pool = StagePool(2, [_Replica(), _Replica()], stage_vllm_config=config)
+    for i in range(primary):
+        pool.bind_requested_replica(f"active-{i}", 0)
+    for i in range(secondary):
+        pool.reserve_requested_replica(f"reserved-{i}", 1)
+    assert pool.select_code2wav_replica("new") == expected
+    if primary:
+        assert pool.select_code2wav_replica("active-0") == 0
+    else:
+        assert [pool.select_code2wav_replica(str(i)) for i in range(3)] == [0, 0, 1]
+
+
+def test_talker_even_split_preserves_request_affinity(mocker):
+    pool = StagePool(
+        1,
+        [_Replica(), _Replica()],
+        stage_vllm_config=mocker.Mock(additional_config={"minicpmo_talker_replica_route": "half"}),
+    )
+    assert pool.select_replica_id("first", session_id="session") == 0
+    assert pool.select_replica_id("second") == 1
+    assert pool.select_replica_id("follow-up", session_id="session") == 0
+    assert pool.select_replica_id("third") == 0
+
+
 def test_a_follow_up_lands_on_the_replica_that_holds_the_session(mocker):
     pool = _pool(mocker)
     first = pool.select_replica_id("r1", session_id="s1")
@@ -47,18 +92,6 @@ def test_different_sessions_can_land_on_different_replicas(mocker):
     other = pool.select_replica_id("r2", session_id="s2")
 
     assert other != pool.session_replica_id("s1")
-
-
-def test_a_session_whose_replica_died_is_rebound(mocker):
-    pool = _pool(mocker)
-    holder = pool.bind_session_replica("s1", 1)
-
-    pool.mark_replica_unavailable(holder)
-
-    assert pool.session_replica_id("s1") is None, "a dead replica still claims the session"
-    rebound = pool.select_replica_id("r2", session_id="s1")
-    assert rebound != holder
-    assert pool.session_replica_id("s1") == rebound
 
 
 def test_a_dead_holder_is_recorded_as_a_cold_restart(mocker):

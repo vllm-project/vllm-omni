@@ -12,7 +12,7 @@ import os
 import queue
 import threading
 import time
-from collections.abc import AsyncGenerator, Callable, Iterable
+from collections.abc import AsyncGenerator, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import Enum
 from types import AsyncGeneratorType
@@ -35,6 +35,7 @@ from vllm_omni.diffusion.data import (
     DiffusionRequestAbortedError,
     OmniDiffusionConfig,
     uses_diffusers_adapter,
+    uses_rank_local_dp_concurrency,
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode, is_scheduler_paged_kv_mode
 from vllm_omni.diffusion.diffusion_kv.initialization import initialize_diffusion_kv_control_plane
@@ -51,7 +52,6 @@ from vllm_omni.diffusion.mixfusion.setup import validate_mixfusion_config
 from vllm_omni.diffusion.models.interface import supports_step_execution
 from vllm_omni.diffusion.offloader.config import (
     OffloadStrategy,
-    any_selected_component_uses_allgather,
     resolve_offload_strategy,
 )
 from vllm_omni.diffusion.output_formatter import (
@@ -86,6 +86,8 @@ from vllm_omni.diffusion.utils.prompt_utils import pre_tokenized_prompt_keys
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput, RunnerOutput
 from vllm_omni.errors import OmniClientError, client_error_from_metadata, is_client_error_status
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
+from vllm_omni.metrics.definitions import SCHEDULER_QUEUE_WAIT_MS
+from vllm_omni.metrics.execution import EXECUTION_METRICS_KEY, engine_runtime, execution_facts, num_tensor_frames
 from vllm_omni.metrics.utils import (
     diffusion_scheduler_waiting_metrics,
     extract_diffusion_denoise_ms,
@@ -94,6 +96,7 @@ from vllm_omni.metrics.utils import (
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.mixfusion.scheduling import MixFusionCapability
+    from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
     from vllm_omni.outputs import OmniRequestOutput
 
 logger = init_logger(__name__)
@@ -186,12 +189,6 @@ def supports_request_cancellation(od_config: OmniDiffusionConfig) -> bool:
         )
         model_cls = DiffusionModelRegistry._try_load_model_cls(name)
     return getattr(model_cls, "supports_request_cancellation", False) is True
-
-
-def _uses_dlo_dp_concurrency(od_config: OmniDiffusionConfig) -> bool:
-    parallel_config = getattr(od_config, "parallel_config", None)
-    dp_size = getattr(parallel_config, "data_parallel_size", 1)
-    return dp_size > 1 and any_selected_component_uses_allgather(od_config)
 
 
 def _move_tensor_tree_to_cpu(value: object) -> object:
@@ -353,6 +350,9 @@ class DiffusionEngine:
             self._init_runtime_state()
             self._init_execute_fn()
             self._log_execution_mode(od_config)
+            self._execution_runtime = (
+                engine_runtime(od_config) if getattr(od_config, "enable_execution_summary", False) is True else None
+            )
         except Exception:
             # close() cannot be used because runtime synchronization state may not exist yet.
             scheduler_to_close = getattr(self, "scheduler", None)
@@ -382,6 +382,14 @@ class DiffusionEngine:
         self._post_process_accepts_sampling_params = _func_accepts_parameter(self.post_process_func, "sampling_params")
 
     def _resolve_execution_mode(self, od_config: OmniDiffusionConfig) -> DiffusionExecutionMode:
+        if getattr(getattr(od_config, "parallel_config", None), "hsdp_data_parallel", False) and getattr(
+            od_config, "model_class_name", None
+        ) in {"MiniMaxH3Pipeline", "MiniMaxH3ModularPipeline"}:
+            # H3 shares conditioning across WORLD and assumes one output owner.
+            raise ValueError(
+                "hsdp_data_parallel is unsupported for MiniMax-H3: "
+                "conditioning and output ownership are not request-local."
+            )
         mixfusion_needs_steps = validate_mixfusion_config(od_config, supported=supports_mixfusion)
 
         self.step_execution = bool(getattr(od_config, "step_execution", False))
@@ -407,11 +415,17 @@ class DiffusionEngine:
                 )
 
         if self.step_execution:
+            if getattr(getattr(od_config, "parallel_config", None), "hsdp_data_parallel", False):
+                raise ValueError("hsdp_data_parallel currently supports request execution only, not step execution")
             self.supports_request_batch = False
             return DiffusionExecutionMode.STEP_BATCH
 
         self.supports_request_batch = supports_request_batch(od_config)
-        if not self.supports_request_batch and _max_num_seqs(od_config) > 1 and not _uses_dlo_dp_concurrency(od_config):
+        if (
+            not self.supports_request_batch
+            and _max_num_seqs(od_config) > 1
+            and not uses_rank_local_dp_concurrency(od_config)
+        ):
             raise ValueError(
                 f"{getattr(od_config, 'model_class_name', None)!r} does not support request-level batching. "
                 "Use max_num_seqs=1 for serial request execution, or choose a pipeline with "
@@ -453,17 +467,21 @@ class DiffusionEngine:
             )
 
     def _init_runtime_state(self) -> None:
-        # DP multi-concurrency: allow batching dp_size requests so each
-        # worker processes a different request in parallel.  Only enabled
-        # for distributed layerwise offload (which shards weights and
-        # needs all ranks active simultaneously).  Ordinary DP with a
-        # non-batch pipeline should not schedule multiple requests.
+        # Rank-local DP concurrency: allow batching dp_size compatible
+        # requests so each worker processes a different request while all
+        # ranks follow the same sharded-weight collective schedule.
         dp_size = getattr(getattr(self.od_config, "parallel_config", None), "data_parallel_size", 1)
-        if _uses_dlo_dp_concurrency(self.od_config):
+        if uses_rank_local_dp_concurrency(self.od_config):
             self.scheduler.max_num_running_reqs = dp_size
             self.dp_concurrent = True
+            mode = (
+                "HSDP rank-local requests"
+                if getattr(getattr(self.od_config, "parallel_config", None), "hsdp_data_parallel", False)
+                else "distributed layerwise offload"
+            )
             logger.info(
-                "dp_concurrent: max_num_running_reqs=%d, batch_wait=%sms",
+                "Rank-local DP concurrency enabled (%s): max_num_running_reqs=%d, batch_wait=%sms",
+                mode,
                 dp_size,
                 self.od_config.request_batch_max_wait_ms,
             )
@@ -556,6 +574,8 @@ class DiffusionEngine:
         exec_start_time = time.perf_counter()
         request_id = self._add_prepared_request(request)
         generator = self.get_output_stream(request_id)
+        log_execution = getattr(getattr(self, "od_config", None), "enable_execution_summary", False) is True
+        num_streamed_frames = 0
         async for output in generator:
             output_ready_wait_time = output.output_ready_wait_time
             # The stream now materializes async outputs before yielding. Keep
@@ -570,6 +590,11 @@ class DiffusionEngine:
                 # abort/error paths, which do not produce formatted outputs.
                 setattr(exc, "diffusion_metrics", scheduler_metrics)
                 raise
+            execution = None
+            if log_execution:
+                execution, num_streamed_frames = self._execution_facts(
+                    request, output, formatted_outputs, num_streamed_frames
+                )
             postprocess_time = time.perf_counter() - postprocess_start_time
             step_total_ms = (time.perf_counter() - diffusion_engine_start_time) * 1000
             logger.debug(
@@ -583,7 +608,7 @@ class DiffusionEngine:
                 step_total_ms,
             )
             for request_output in formatted_outputs:
-                metrics_update = {
+                metrics_update: dict[str, float | dict[str, Any]] = {
                     "preprocess_time_ms": preprocess_time * 1000,
                     "diffusion_engine_exec_time_ms": exec_total_time * 1000,
                     "output_ready_wait_time_ms": output_ready_wait_time * 1000,
@@ -591,7 +616,7 @@ class DiffusionEngine:
                     **scheduler_metrics,
                 }
                 if request.scheduler_queue_wait_ms is not None:
-                    metrics_update["scheduler_queue_wait_ms"] = request.scheduler_queue_wait_ms
+                    metrics_update[SCHEDULER_QUEUE_WAIT_MS] = request.scheduler_queue_wait_ms
                 vae_decode_ms = extract_diffusion_vae_decode_ms(output)
                 if vae_decode_ms is not None:
                     metrics_update["vae_decode_time_ms"] = vae_decode_ms
@@ -601,8 +626,29 @@ class DiffusionEngine:
                 kv_recv_ms = getattr(output, "kv_recv_ms", 0.0)
                 if kv_recv_ms > 0:
                     metrics_update["kv_recv_time_ms"] = kv_recv_ms
+                if execution is not None:
+                    metrics_update[EXECUTION_METRICS_KEY] = execution
                 request_output.metrics.update(metrics_update)
             yield formatted_outputs
+
+    def _execution_facts(
+        self,
+        request: OmniDiffusionRequest,
+        output: DiffusionOutput,
+        formatted_outputs: list[OmniRequestOutput],
+        num_streamed_frames: int,
+    ) -> tuple[dict[str, Any] | None, int]:
+        """Execution summary facts of the final output; never fails the request."""
+        try:
+            if not output.finished:
+                return None, num_streamed_frames + num_tensor_frames(output)
+            clip_frames = num_streamed_frames + num_tensor_frames(output) if num_streamed_frames else None
+            runtime = getattr(self, "_execution_runtime", None)
+            facts = execution_facts(request, output, formatted_outputs, self.od_config, runtime, clip_frames)
+            return facts, num_streamed_frames
+        except Exception:
+            logger.warning("Failed to build the execution summary for %s", request.request_id, exc_info=True)
+            return None, num_streamed_frames
 
     async def step(self, request: OmniDiffusionRequest) -> list[OmniRequestOutput]:
         """Deprecated compatibility wrapper over ``step_streaming()``.
@@ -1515,8 +1561,11 @@ class DiffusionEngine:
         Returns:
             The ``DiffusionEngine`` (sub)class to instantiate.
         """
-        backend = getattr(config, "engine_backend", "default") or "default"
+        return DiffusionEngine._resolve_engine_backend(getattr(config, "engine_backend", "default"))
 
+    @staticmethod
+    def _resolve_engine_backend(backend: str | type | None) -> type[DiffusionEngine]:
+        backend = backend or "default"
         if isinstance(backend, type):
             if not issubclass(backend, DiffusionEngine):
                 raise TypeError(f"engine_backend must be a DiffusionEngine subclass. Got {backend}.")
@@ -1534,6 +1583,28 @@ class DiffusionEngine:
                 raise TypeError(f"engine_backend must resolve to a DiffusionEngine subclass. Got {engine_class}.")
             return engine_class
         raise ValueError(f"Unknown engine_backend: {backend!r}")
+
+    @staticmethod
+    def resolve_model_runner_class(
+        *, engine_backend: str | type | None, diffusion_model_runner_cls: str | None
+    ) -> type[DiffusionModelRunner]:
+        """Select the runner from the explicit override, engine default, or platform."""
+        from vllm_omni.platforms import current_omni_platform
+
+        # Guard against non-string values such as unconfigured test mocks.
+        if isinstance(diffusion_model_runner_cls, str) and diffusion_model_runner_cls:
+            return resolve_obj_by_qualname(diffusion_model_runner_cls)
+
+        try:
+            engine_class = DiffusionEngine._resolve_engine_backend(engine_backend)
+        except (ImportError, AttributeError, TypeError, ValueError):
+            logger.warning("engine_backend resolution failed; using platform diffusion runner", exc_info=True)
+        else:
+            engine_runner = engine_class.default_diffusion_model_runner_cls
+            if isinstance(engine_runner, str) and engine_runner:
+                return resolve_obj_by_qualname(engine_runner)
+
+        return resolve_obj_by_qualname(current_omni_platform.get_diffusion_model_runner_cls())
 
     @staticmethod
     def make_engine(
@@ -1913,6 +1984,20 @@ class DiffusionEngine:
             self.close()
             raise
 
+        additional_config = getattr(self.od_config, "additional_config", None) or {}
+        profiles = additional_config.get("helios_vae_warmup_profiles")
+        if profiles is None or (
+            isinstance(profiles, Sequence) and not isinstance(profiles, (str, bytes, Mapping)) and not profiles
+        ):
+            return
+
+        try:
+            self.collective_rpc(method="run_helios_vae_warmup")
+        except Exception as e:
+            logger.error(f"Helios VAE warmup failed: {e}")
+            self.close()
+            raise
+
     def _make_dummy_request(
         self,
         *,
@@ -2011,10 +2096,11 @@ class DiffusionEngine:
             max(kv_request.seq_len for kv_request in kv_requests),
             max(kv_request.target_len for kv_request in kv_requests),
         )
-        dlo_dp_request_mode = self.execution_mode is DiffusionExecutionMode.REQUEST_BATCH and _uses_dlo_dp_concurrency(
-            self.od_config
+        rank_local_dp_request_mode = (
+            self.execution_mode is DiffusionExecutionMode.REQUEST_BATCH
+            and uses_rank_local_dp_concurrency(self.od_config)
         )
-        profile_batch_size = 1 if dlo_dp_request_mode else _max_num_seqs(self.od_config)
+        profile_batch_size = 1 if rank_local_dp_request_mode else _max_num_seqs(self.od_config)
         profile_requests: list[OmniDiffusionRequest] = []
         for index in range(profile_batch_size):
             profile_request = copy.copy(request)
@@ -2027,6 +2113,23 @@ class DiffusionEngine:
             profile_request.diffusion_kv_requests = None
             profile_requests.append(profile_request)
         return profile_requests
+
+    def warmup_attention_strategy(self, requests):
+        """Warm every layout using representative requests before admitting traffic.
+
+        Warmup covers the supplied request shapes and every reachable layout.
+        Call while no other generation requests are being submitted.
+        """
+        self.collective_rpc(method="attention_strategy_warmup", args=(True,))
+        try:
+            for request in requests:
+                output = self.add_req_and_wait_for_response(request)
+                if output.error:
+                    raise RuntimeError(f"Attention strategy warmup failed: {output.error}")
+        finally:
+            status = self.collective_rpc(method="attention_strategy_warmup", args=(False,))
+        logger.info("Attention strategy warmup evidence: %s", status)
+        return status
 
     def _dummy_run(self):
         """A dummy run to warm up the model."""
@@ -2044,9 +2147,12 @@ class DiffusionEngine:
             logger.info("Skipping dummy warmup run (num_frames=0)")
             return
         logger.info("dummy run to warm up the model")
-        output = self.add_req_and_wait_for_response(req)
-        if output.error:
-            raise RuntimeError(f"Dummy run failed: {output.error}")
+        if getattr(getattr(self.od_config, "diffusion_attention_config", None), "strategy", None) is not None:
+            self.warmup_attention_strategy([req])
+        else:
+            output = self.add_req_and_wait_for_response(req)
+            if output.error:
+                raise RuntimeError(f"Dummy run failed: {output.error}")
 
     def _submit_rpc(
         self,

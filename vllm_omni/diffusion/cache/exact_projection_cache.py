@@ -53,12 +53,13 @@ class ExactProjectionCache:
         self._input = None
         self._key = None
 
-    def prepare(self, embedding: torch.Tensor) -> None:
+    def prepare(self, embedding: torch.Tensor, *, digest: str | None = None) -> None:
+        """Bind an immutable embedding, optionally with its already computed digest."""
         self._input = None
         self._key = None
         if not self.max_bytes or torch.is_grad_enabled() or torch.compiler.is_compiling():
             return
-        self._key = tensor_digest(embedding)
+        self._key = tensor_digest(embedding) if digest is None else digest
         self._input = weakref.ref(embedding)
 
     @staticmethod
@@ -146,8 +147,18 @@ class ExactProjectionCache:
         )
         if value is None:
             value = compute()
-        if cached is not None:
-            self._bytes -= self._entries.pop(key)[2]
+        self._store(key, signature, value)
+        return value
+
+    def _store(
+        self,
+        key: tuple[str, str, tuple[Any, ...]],
+        signature: tuple[Any, ...] | None,
+        value: torch.Tensor,
+    ) -> None:
+        previous = self._entries.pop(key, None)
+        if previous is not None:
+            self._bytes -= previous[2]
         size = value.numel() * value.element_size()
         if signature is not None and self._bytes + size <= self.max_bytes:
             # Retain a reusable subset when a long denoising schedule exceeds
@@ -156,7 +167,6 @@ class ExactProjectionCache:
             # Own the cached storage even if a provider returns workspace views.
             self._entries[key] = (signature, value.detach().clone(), size)
             self._bytes += size
-        return value
 
     def _lookup_precomputed(self, name: str, embedding: torch.Tensor, signature: Any) -> torch.Tensor | None:
         """Return a validated TP1 projection, or None to execute the original.

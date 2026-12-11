@@ -1,6 +1,5 @@
 # VoxCPM2 deploy: single-stage AR pipeline with per-request state batching.
-# CUDA defaults to MRV2 with incremental VAE decoding.
-# Other platforms retain their existing runner and audio settings.
+# CUDA uses incremental VAE decoding.
 # Runs on large (H20 141GB) and small (24GB L4) cards alike: the KV cache is
 # pinned to a right-sized budget instead of ballooning to fill the card.
 #
@@ -11,6 +10,8 @@ dtype: bfloat16
 stages:
   - stage_id: 0
     max_num_seqs: 8
+    # Keep the latency-oriented default. For opt-in higher concurrency and its
+    # streaming-latency tradeoff, see recipes/OpenBMB/VoxCPM2.md.
     gpu_memory_utilization: 0.9
     # Right-size the KV cache instead of letting it fill gpu_memory_utilization.
     # max_num_seqs(8) * max_model_len(4096) ~= 32k tokens; 6 GiB leaves headroom
@@ -18,10 +19,11 @@ stages:
     # enough to avoid the high ITL observed with large admission caps.
     # The remaining VRAM stays free for the VoxCPM2 diffusion side-path
     # (LocDiT / AudioVAE / code2wav + batch CUDA-graph pools), which allocates
-    # outside vLLM's KV accounting during inference. Keeps peak ~13 GiB on any
-    # card and avoids per-rebase OOM tuning on small CI GPUs.
-    # Assumes prefix caching off and typical live decode concurrency <= ~8;
-    # raise this cap if either grows or enable_prefix_caching is turned on.
+    # outside vLLM's KV accounting during inference. Peak memory depends on
+    # the workload, runtime settings, and hardware; validate it when tuning.
+    # Assumes prefix caching off and typical live decode concurrency <= ~8.
+    # Re-evaluate kv_cache_memory_bytes if concurrency or context length grows,
+    # or enable_prefix_caching is turned on; KV capacity is not a latency guarantee.
     kv_cache_memory_bytes: 6442450944  # 6 GiB
     enforce_eager: true
     trust_remote_code: true
@@ -65,7 +67,6 @@ stages:
 
 platforms:
   cuda:
-    model_runner: v2
     stages:
       - stage_id: 0
         engine_extras:
@@ -77,5 +78,3 @@ platforms:
               enable_exact_patch_batch: false
               # Incremental unified graphs batch VAE internally.
               enable_batched_vae_decode: false
-  npu:
-    model_runner: v2
