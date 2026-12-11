@@ -75,9 +75,16 @@ the same figure.
 
 That bounds the whole item: a ~1 ms saving per prefill step, against a
 per-step cost in the tens of milliseconds. It is real, it is measurable, and it
-is not where duplex latency lives. Port it for throughput, not for TTFT, and
-expect the accuracy question (per-token int8 activations on an 8B MoE) to cost
-more review than the change is worth unless prefill dominates a workload.
+is not where duplex latency lives.
+
+Put against the served numbers this PR actually reports (duplex C1 RTF 0.148 at
+3.96 s of audio, so ~586 ms of generation per request), 0.95 ms is **0.2%**:
+C1 would move 0.1480 -> 0.1478 and C8 0.2360 -> 0.2358, both inside run-to-run
+spread. Adopting it would add a per-token int8 activation path on an 8B MoE —
+the accuracy review alone outgrows the change.
+
+Verdict: **not adopted.** It is worth revisiting only for a prefill-dominated
+workload (long prompts, few output tokens), not for duplex latency.
 
 ## 3. Whisper paged KV + fused attention + graph replay — blocked on correctness
 
@@ -109,15 +116,21 @@ work on this device, so the *mechanism* is fine; the *payoff* is not there.
 | item | device support | measured ceiling | verdict |
 | --- | --- | --- | --- |
 | Cube resize | `interpolate` 0.11 ms, transfers 1.9–4.2 ms | 3.9–8.6 ms per slice net; batching is negative | **reject** — transfer eats the win |
-| Thinker W8A8 | quant matmul APIs present | 0.95 ms per prefill step | port only for throughput |
+| Thinker W8A8 | quant matmul APIs present | 0.95 ms per prefill step = **0.2% of C1** | **reject** — below noise |
 | Whisper paged KV | paged backend present | 32.55 → 6.68 ms component | **blocked** — 0/242 embeddings equal |
 | SigLIP grouped QKV | bf16/quant matmul present | 0.31 ms/frame (1.3%) | reject — payoff vs hazard |
 
-All four were measured, and none is worth adopting as reconciliation currently
-stands. The pattern behind the two rejections is the same one the CPU paths
-already encode: on this device the arithmetic is nearly free and the data
-movement is not, so an optimisation that adds a device round trip has to beat
-its own transfer cost before it can beat the CPU.
+All four were measured on the device and none is worth adopting. The pattern
+behind three of the rejections is the same one the existing CPU paths already
+encode: on this device the arithmetic is nearly free and the data movement is
+not, so an optimisation that adds a round trip has to beat its own transfer cost
+before it can beat the CPU. W8A8 is the opposite case — no transfer, real
+arithmetic saving — and it is still 0.2% of a request, because duplex latency
+sits in per-frame scheduling and the vocoder, not in prefill FLOPs.
 
-The one item that survives contact with a real workload is W8A8, and only where
-prefill throughput is the goal rather than latency.
+The honest summary of the backlog: after measuring all twelve items, the ones
+that moved duplex RTF were **deployment topology** (one device per stage, 0.62 ->
+0.38) and **vocoder step count** (5 -> 3, 0.38 -> 0.24). The kernel-level items
+did not, and the two that were adopted alongside them (JPEG direct decode,
+Talker graph reuse across batch widths) are both about removing work rather than
+adding a faster unit.
