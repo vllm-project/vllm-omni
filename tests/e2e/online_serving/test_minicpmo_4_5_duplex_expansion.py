@@ -52,10 +52,10 @@ def _cached_server_vad_artifact() -> None:
 
 
 @hardware_test(res={"cuda": ["H100", "B200"], "npu": "A3", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
-def test_duplex_admission_and_expiry_reaper(omni_server, tmp_path: Path) -> None:
+@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_admission_and_expiry_reaper(minicpmo_4_5_omni_server, tmp_path: Path) -> None:
     args = multi_session_args(
-        omni_server=omni_server,
+        omni_server=minicpmo_4_5_omni_server,
         input_wav=validated_input_wav(),
         ref_audio=resolve_ref_audio(),
         output_dir=tmp_path / "admission_expiry",
@@ -80,14 +80,14 @@ def test_duplex_admission_and_expiry_reaper(omni_server, tmp_path: Path) -> None
 # throughput. The current NPU stack runs several times slower than real time,
 # so it never reaches a mid-stream decision point.
 @hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
-def test_duplex_soft_interrupt(omni_server, tmp_path: Path) -> None:
+@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_soft_interrupt(minicpmo_4_5_omni_server, tmp_path: Path) -> None:
     input_wav = validated_soft_interrupt_wav()
     result = asyncio.run(
         run_soft_interrupt(
             SimpleNamespace(
-                url=realtime_url(omni_server),
-                model=omni_server.model,
+                url=realtime_url(minicpmo_4_5_omni_server),
+                model=minicpmo_4_5_omni_server.model,
                 input_wav=str(input_wav),
                 ref_audio=str(resolve_ref_audio()),
                 output_dir=str(tmp_path / "soft_interrupt"),
@@ -113,13 +113,13 @@ def test_duplex_soft_interrupt(omni_server, tmp_path: Path) -> None:
 
 
 @hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=1)
-@pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
-def test_duplex_server_vad_hard_interrupt(_cached_server_vad_artifact, omni_server) -> None:
+@pytest.mark.parametrize("minicpmo_4_5_omni_server", SERVER_PARAMS, indirect=True)
+def test_duplex_server_vad_hard_interrupt(_cached_server_vad_artifact, minicpmo_4_5_omni_server) -> None:
     result = asyncio.run(
         run_server_vad_interrupt(
             SimpleNamespace(
-                url=realtime_url(omni_server),
-                model=omni_server.model,
+                url=realtime_url(minicpmo_4_5_omni_server),
+                model=minicpmo_4_5_omni_server.model,
                 input_wav=str(validated_input_wav()),
                 interrupt_wav=str(validated_soft_interrupt_wav()),
                 ref_audio=str(resolve_ref_audio()),
