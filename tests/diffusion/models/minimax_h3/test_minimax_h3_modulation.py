@@ -14,8 +14,10 @@ from tests.helpers.mark import hardware_marks, hardware_test
 from vllm_omni.diffusion.layers.indexed_modulation import (
     _MAX_1D_GRID_SIZE,
     _indexed_gate_impl,
+    _indexed_gate_rms_norm_scale_shift_impl,
     _iter_row_chunks,
     _launch_row_chunks,
+    _rms_norm_indexed_scale_shift_impl,
     indexed_gate,
     indexed_gate_rms_norm_scale_shift,
     indexed_scale_shift_,
@@ -87,6 +89,34 @@ def test_indexed_gate_empty_input_skips_mindiesd(monkeypatch):
     assert output.dtype == x.dtype
     assert output.device == x.device
     sdk_gate.assert_not_called()
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("fused_gate", [False, True], ids=["standalone", "fused"])
+def test_rms_norm_empty_input_skips_mindiesd(monkeypatch, fused_gate):
+    monkeypatch.setattr(current_omni_platform, "is_npu", Mock(return_value=True))
+    monkeypatch.setattr(current_omni_platform, "get_device_name", Mock(return_value="Ascend910B"))
+    x = torch.empty((0, 5376), device="meta", dtype=torch.bfloat16)
+    table = x.new_empty((1, x.shape[1]))
+    weight = x.new_empty((x.shape[1],))
+    indices = x.new_empty((0,), dtype=torch.int64)
+
+    if fused_gate:
+        sdk = Mock(return_value=(x, x))
+        monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", SimpleNamespace(eagle_indexed_gate_norm_modulate=sdk))
+        residual, modulated = _indexed_gate_rms_norm_scale_shift_impl(x, table, x, weight, table, table, indices, 1e-5)
+        outputs = (residual, modulated)
+    else:
+        sdk = Mock(return_value=x)
+        monkeypatch.setitem(
+            sys.modules, "mindiesd.layers.index_modulation", SimpleNamespace(rms_norm_indexed_scale_shift=sdk)
+        )
+        outputs = (_rms_norm_indexed_scale_shift_impl(x, weight, table, table, indices, 1e-5),)
+
+    sdk.assert_not_called()
+    for output in outputs:
+        assert output is not x
+        assert (output.shape, output.dtype, output.device) == (x.shape, x.dtype, x.device)
 
 
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="requires Ascend NPU")

@@ -535,6 +535,8 @@ def _rms_norm_indexed_scale_shift_impl(
         normalized = (weight.float() * normalized).to(input_dtype)
         return (normalized * (1.0 + scale.index_select(0, indices)) + shift.index_select(0, indices)).to(input_dtype)
     if current_omni_platform.is_npu():
+        if x.shape[0] == 0:
+            return torch.empty_like(x)
         try:
             from mindiesd.layers.index_modulation import rms_norm_indexed_scale_shift as mindiesd_rms_norm
         except ImportError:
@@ -589,6 +591,8 @@ def _indexed_gate_rms_norm_scale_shift_impl(
         )
         return residual_out, modulated_out
     if _supports_eagle_indexed_gate_norm_modulate(residual.device):
+        if residual.shape[0] == 0:
+            return torch.empty_like(residual), torch.empty_like(residual)
         try:
             from mindiesd.fused_ops import eagle_indexed_gate_norm_modulate
         except ImportError:
