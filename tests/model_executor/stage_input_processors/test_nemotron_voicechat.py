@@ -118,6 +118,40 @@ def test_full_payload_reads_prompt_len_from_cpu_info() -> None:
     assert torch.equal(payload.codes.audio, codes[prompt_len - 1 :])
 
 
+def test_full_payload_reads_prompt_len_from_multimodal_output_meta() -> None:
+    """The chunk adapter passes the production talker wake via multimodal_output."""
+    prompt_len, frames, q = 4, 10, 31
+    codes = torch.arange(frames * q, dtype=torch.long).reshape(frames, q) % 1024
+    payload = talker2code2wav_full_payload(
+        request=SimpleNamespace(additional_information=None, additional_information_cpu=None),
+        multimodal_output={
+            "codes": {"audio": codes},
+            "meta": {"nvc_logical_prompt_len": torch.tensor([prompt_len], dtype=torch.long)},
+        },
+        is_finished=True,
+    )
+    assert payload.codes.audio.shape == (frames - (prompt_len - 1), q)
+    assert torch.equal(payload.codes.audio, codes[prompt_len - 1 :])
+
+
+def test_full_payload_reads_prompt_len_from_intermediate_buffer() -> None:
+    """model_intermediate_buffer is the last request-info source consulted."""
+    prompt_len, frames, q = 4, 10, 31
+    codes = torch.arange(frames * q, dtype=torch.long).reshape(frames, q) % 1024
+    request = SimpleNamespace(
+        additional_information=None,
+        additional_information_cpu=None,
+        model_intermediate_buffer={"meta": {"nvc_logical_prompt_len": prompt_len}},
+    )
+    payload = talker2code2wav_full_payload(
+        request=request,
+        multimodal_output={"codes.audio": codes},
+        is_finished=True,
+    )
+    assert payload.codes.audio.shape == (frames - (prompt_len - 1), q)
+    assert torch.equal(payload.codes.audio, codes[prompt_len - 1 :])
+
+
 def test_full_payload_decodes_serialized_prompt_len() -> None:
     """The offline transport can deliver request info as a serialized payload."""
     from vllm_omni.engine import AdditionalInformationEntry, AdditionalInformationPayload

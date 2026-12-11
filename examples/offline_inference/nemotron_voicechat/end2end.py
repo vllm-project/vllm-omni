@@ -72,6 +72,15 @@ def main() -> None:
         help="Seconds to wait for each stage to become ready. The 300 s "
         "default is too short for a cold start that still compiles kernels.",
     )
+    parser.add_argument(
+        "--init-timeout",
+        type=int,
+        default=None,
+        help="Total seconds to wait for the orchestrator and every stage. "
+        "Defaults to at least twice --stage-init-timeout (minimum 1800 s), "
+        "because the engine's overall startup budget is independent of each "
+        "stage's readiness deadline.",
+    )
     parser.add_argument("--system-prompt", default=DEFAULT_SYSTEM_PROMPT)
     parser.add_argument(
         "--deploy-config",
@@ -143,10 +152,12 @@ def main() -> None:
     omni_kwargs: dict = {}
     if args.deploy_config:
         omni_kwargs["deploy_config"] = args.deploy_config
+    init_timeout = args.init_timeout if args.init_timeout is not None else max(args.stage_init_timeout * 2, 1800)
     omni = Omni(
         model=str(ckpt),
         trust_remote_code=True,
         stage_init_timeout=args.stage_init_timeout,
+        init_timeout=init_timeout,
         **omni_kwargs,
     )
     outputs = omni.generate(inputs, sampling_params_list)

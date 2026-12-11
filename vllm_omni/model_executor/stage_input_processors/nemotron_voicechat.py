@@ -19,6 +19,7 @@ so the streaming producer must delta it before feeding code2wav's causal cache.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
 import torch
@@ -75,12 +76,16 @@ def _request_info(request: Any) -> dict[str, Any]:
     return {}
 
 
-def _request_info_sources(request: Any):
+def _request_info_sources(request: Any) -> Iterator[dict[str, Any]]:
     """Yield request-info sources in the full-payload prompt lookup order.
 
     Unlike ``_request_info``, this does not stop at the first dict: an earlier
     source can contain unrelated fields while a later source carries the key a
-    caller needs.
+    caller needs.  The order also deliberately preserves the full-payload
+    producer's original ``additional_information`` before
+    ``additional_information_cpu`` lookup; ``model_intermediate_buffer`` is
+    checked last so widening the source list does not change which of the two
+    legacy fields wins.
     """
     for name in (
         "additional_information",
@@ -565,8 +570,10 @@ def talker2code2wav_full_payload(
         # Explicit failure, never a silent trim=0 (untrimmed prompt-region codes
         # would ship to the codec). The connector layer logs producer errors.
         raise ValueError(
-            "NemotronVoiceChat talker request is missing 'nvc_logical_prompt_len' in its "
-            "additional_information; cannot trim the prompt-region codes for code2wav."
+            "NemotronVoiceChat talker request is missing 'nvc_logical_prompt_len' in any "
+            "request-info source (additional_information, additional_information_cpu, "
+            "model_intermediate_buffer — dict or serialized) or in the talker output meta; "
+            "cannot trim the prompt-region codes for code2wav."
         )
     audio = audio[max(int(prompt_len) - 1, 0) :]
     if audio.shape[0] == 0:
