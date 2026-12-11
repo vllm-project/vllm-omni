@@ -54,7 +54,11 @@ def check_strategy_capture_and_reuse(
     graphs = []
 
     def backend(graph, example_inputs):
-        compiled = torch._inductor.compile(graph, example_inputs) if compiler_backend == "inductor" else graph.forward
+        compiled = (
+            torch._inductor.compile(graph, example_inputs, options=model._attention_strategy_inductor_options)
+            if compiler_backend == "inductor"
+            else graph.forward
+        )
         # Inductor may request that Dynamo restart tracing with specialized
         # dimensions. Count completed compilations, not abandoned attempts.
         graphs.append(graph)

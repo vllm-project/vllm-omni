@@ -385,6 +385,7 @@ class AttentionStrategyRunner:
                 raise ValueError("Ulysses attention strategies require regional compilation or eager execution")
         if type(recompile_limit) is not int or recompile_limit < 1:
             raise ValueError("Attention strategy recompile_limit must be a positive integer")
+        options = getattr(self._model, "_attention_strategy_inductor_options", None) if backend == "inductor" else None
         if granularity == "regional":
             from vllm_omni.diffusion.compile import regionally_compile
 
@@ -394,6 +395,7 @@ class AttentionStrategyRunner:
             regionally_compile(
                 self._model,
                 backend=backend,
+                options=options,
                 dynamic=dynamic,
                 fullgraph=False,
                 recompile_limit=recompile_limit,
@@ -406,6 +408,7 @@ class AttentionStrategyRunner:
                 torch.compile(
                     forward,
                     backend=backend,
+                    options=options,
                     fullgraph=False,
                     dynamic=dynamic,
                     recompile_limit=recompile_limit,

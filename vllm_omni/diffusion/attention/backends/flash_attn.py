@@ -319,6 +319,58 @@ if not hasattr(torch.ops.vllm_omni, "varlen_dense_attention"):
 _varlen_dense_attention_op = torch.ops.vllm_omni.varlen_dense_attention
 
 
+def _run_varlen_packed_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    max_seqlen_q: int,
+    max_seqlen_k: int,
+    softmax_scale: float,
+    causal: bool,
+) -> torch.Tensor:
+    from vllm_omni.diffusion.attention.backends.utils.fa import (
+        flash_attn_varlen_func,
+        vllm_varlen_version_kwargs,
+    )
+
+    if flash_attn_varlen_func is None:
+        raise ImportError("Packed variable-length attention requires flash_attn_varlen_func")
+    if query.shape[0] != 1 or key.shape[0] != 1 or value.shape[0] != 1:
+        raise ValueError("Packed variable-length attention currently requires batch size 1")
+
+    out = flash_attn_varlen_func(
+        q=query.flatten(0, 1),
+        k=key.flatten(0, 1),
+        v=value.flatten(0, 1),
+        cu_seqlens_q=cu_seqlens_q,
+        cu_seqlens_k=cu_seqlens_k,
+        max_seqlen_q=max_seqlen_q,
+        max_seqlen_k=max_seqlen_k,
+        causal=causal,
+        softmax_scale=softmax_scale,
+        **vllm_varlen_version_kwargs(flash_attn_varlen_func),
+    )
+    out = out[0] if isinstance(out, tuple) else out
+    return out.reshape_as(query)
+
+
+if not hasattr(torch.ops.vllm_omni, "varlen_packed_attention"):
+    _varlen_packed_attention_op = torch.library.custom_op(
+        "vllm_omni::varlen_packed_attention", _run_varlen_packed_attention, mutates_args=()
+    )
+
+    @_varlen_packed_attention_op.register_fake
+    def _varlen_packed_attention_fake(
+        query, key, value, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, softmax_scale, causal
+    ):
+        return torch.empty_like(query, memory_format=torch.contiguous_format)
+
+
+_varlen_packed_attention_op = torch.ops.vllm_omni.varlen_packed_attention
+
+
 _PACKED_KEYS = ("cu_seqlens_q", "cu_seqlens_k", "max_seqlen_q", "max_seqlen_k")
 
 
@@ -795,30 +847,12 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         boundaries. Reusing those boundaries avoids rebuilding boolean masks
         and gathering/scattering Q/K/V in every attention layer.
         """
-        from vllm_omni.diffusion.attention.backends.utils.fa import (
-            flash_attn_varlen_func,
-            vllm_varlen_version_kwargs,
+        attention = _run_varlen_packed_attention
+        if torch.compiler.is_compiling() and current_omni_platform.is_cuda() and not torch.is_grad_enabled():
+            attention = _varlen_packed_attention_op
+        return attention(
+            query, key, value, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, self.softmax_scale, self.causal
         )
-
-        if flash_attn_varlen_func is None:
-            raise ImportError("Packed variable-length attention requires flash_attn_varlen_func")
-        if query.shape[0] != 1 or key.shape[0] != 1 or value.shape[0] != 1:
-            raise ValueError("Packed variable-length attention currently requires batch size 1")
-
-        out = flash_attn_varlen_func(
-            q=query.flatten(0, 1),
-            k=key.flatten(0, 1),
-            v=value.flatten(0, 1),
-            cu_seqlens_q=cu_seqlens_q,
-            cu_seqlens_k=cu_seqlens_k,
-            max_seqlen_q=max_seqlen_q,
-            max_seqlen_k=max_seqlen_k,
-            causal=self.causal,
-            softmax_scale=self.softmax_scale,
-            **vllm_varlen_version_kwargs(flash_attn_varlen_func),
-        )
-        out = self._unwrap_flash_output(out)
-        return out.reshape_as(query)
 
     def _forward_varlen_dense(
         self,

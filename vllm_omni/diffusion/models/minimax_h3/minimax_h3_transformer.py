@@ -534,7 +534,7 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
         num_requests: int = 1,
         attention_layout: int | None = None,
     ) -> torch.Tensor:
-        x = x + self.attn(
+        attn_out = self.attn(
             self.norm1(x),
             rope_table=None,
             cu_seqlens=cu_seqlens,
@@ -542,8 +542,16 @@ class MiniMaxH3TokenRefinerBlock(nn.Module):
             num_requests=num_requests,
             attention_layout=attention_layout,
         )
-        x = x + self.mlp(self.norm2(x))
-        return x
+        x = self._add_residual(x, attn_out)
+        mlp_out = self.mlp(self.norm2(x))
+        return self._add_residual(x, mlp_out)
+
+    @staticmethod
+    def _add_residual(x: torch.Tensor, update: torch.Tensor) -> torch.Tensor:
+        if torch.compiler.is_compiling() and x.dtype == update.dtype == torch.bfloat16:
+            # Preserve the projection's BF16 rounding before Inductor fuses mm and add.
+            return (x.float() + update.float()).to(x.dtype)
+        return x + update
 
 
 class MiniMaxH3TokenRefiner(nn.Module):
@@ -786,6 +794,7 @@ class MiniMaxH3DiTModel(nn.Module):
         has_separate_cfg=False,
         check_forward_pattern=False,
     )
+    _attention_strategy_inductor_options = {"emulate_precision_casts": True}
     _repeated_blocks = ["MiniMaxH3DiTBlock"]
     _layerwise_offload_blocks_attrs = ["blocks"]
     # Set by enable_vdn for a VDN-H3 checkpoint.
