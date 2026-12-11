@@ -22,6 +22,7 @@ from transformers.dynamic_module_utils import get_class_from_dynamic_module
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import set_default_torch_dtype
 
+from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import (
     DistributedVaeMixin,
 )
@@ -38,6 +39,7 @@ from .ops import install_h3_vae_optimizations
 from .packed_tokens import minimax_h3_patchify_video_latent
 from .vae_mxfp8 import install_h3_vae_mxfp8, resolve_h3_vae_mxfp8
 from .vae_temporal import install_temporal_stream_patches
+from .winvae import WinVAEConfig, install_h3_winvae, resolve_winvae_config
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
@@ -48,6 +50,7 @@ MINIMAX_H3_AUDIO_CHANNELS = 2
 
 # Escape hatch back to the checkpoint's whole-video numpy preparation path.
 _VAE_ENCODE_LEGACY_PREP_ENV = "VLLM_OMNI_VAE_ENCODE_LEGACY_PREP"
+_WINVAE_CONFIG_UNSET = object()
 
 
 logger = init_logger(__name__)
@@ -84,6 +87,13 @@ def _minimax_h3_keyframe_encode_context(
 def _legacy_encode_prep_enabled() -> bool:
     value = os.environ.get(_VAE_ENCODE_LEGACY_PREP_ENV, "0")
     return value.strip().lower() not in ("", "0", "false", "off")
+
+
+def _resolve_winvae_config() -> WinVAEConfig | None:
+    """Resolve opt-in WinVAE decoder settings from ``additional_config``."""
+    diff_cfg = get_current_diffusion_config_or_none()
+    additional = diff_cfg.additional_config if diff_cfg is not None else None
+    return resolve_winvae_config(additional, key_prefix="video_vae_winvae", default_grid_stride=12)
 
 
 def _load_component_config(component_path: str) -> dict[str, Any]:
@@ -374,6 +384,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         trust_remote_code: bool = False,
         decoder_source: str | Mapping[str, str] | None = None,
         lightvae_decoder_path: str | None = None,
+        winvae_config: WinVAEConfig | None | object = _WINVAE_CONFIG_UNSET,
         quantization_config: QuantizationConfig | None = None,
         allow_decoder_compile: bool = False,
         stack_decode_tiles: bool = True,
@@ -442,6 +453,27 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if decoder_quant is not None:
             install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
             self.remote.to(device=initial_device)
+        if self.encode_only:
+            winvae_cfg = None
+        elif winvae_config is _WINVAE_CONFIG_UNSET:
+            winvae_cfg = _resolve_winvae_config()
+        else:
+            winvae_cfg = winvae_config if isinstance(winvae_config, WinVAEConfig) else None
+        if winvae_cfg is not None and decoder is not None:
+            if decoder_path is not None or decoder_quant is not None or lightvae_decoder_path is not None:
+                logger.warning(
+                    "Skipping MiniMax-H3 WinVAE decoder because a custom or quantized decoder is active "
+                    "(decoder_path=%s, decoder_quant=%s, lightvae=%s)",
+                    decoder_path is not None,
+                    decoder_quant is not None,
+                    lightvae_decoder_path is not None,
+                )
+            else:
+                install_h3_winvae(
+                    self.remote.model,
+                    device=device,
+                    config=winvae_cfg,
+                )
         install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
         # The three decoder fast paths below are XPU-only: they were written
         # against the XPU kernels/compile stack and validated there. CUDA and
@@ -558,7 +590,16 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             # or is fully CPU-resident): fall back to whole-module placement.
             self.remote.to(self._device_target)
 
+    def _clear_winvae_cache(self) -> None:
+        remote = getattr(self, "remote", None)
+        model = getattr(remote, "model", None)
+        runner = getattr(model, "_omni_winvae_runner", None)
+        if runner is not None and hasattr(runner, "clear_cache"):
+            runner.clear_cache()
+
     def _offload_part_to_cpu(self, part: str) -> None:
+        if part == "decoder":
+            self._clear_winvae_cache()
         stager = self._part_stager(part)
         if stager is not None:
             stager.offload()
@@ -592,6 +633,7 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 stager.set_cache_retention(cache)
 
     def offload_to_cpu(self) -> None:
+        self._clear_winvae_cache()
         if self._encoder_stager is not None:
             self._encoder_stager.offload()
             self._decoder_stager.offload()
