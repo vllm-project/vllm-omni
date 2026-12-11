@@ -53,6 +53,12 @@ If either partition then resolves a checkpoint quantization policy, startup
 rejects the conflict before constructing either DiT. With no runtime
 configuration, checkpoint auto-detection remains enabled. Training-only fake
 quantization metadata on floating weights can still leave the baseline dense.
+
+ControlNet requires dense DiT weights. This gate is checked again after resolving
+the final checkpoint quantization policy, including serialized NVFP4 weights,
+even without a runtime quantization override, before constructing either DiT or
+the encoder/VAE components. Native FL2VA and Ref2VA ControlNet startup regressions
+cover disk-detected C7 and NVFP4 rejection and the unchanged dense initialization.
 Runtime LoRA is rejected for that serialized path, including dynamically
 loaded adapters, to avoid applying an adapter to already quantized weights.
 The same offline-merge requirement applies to H3 fake MXFP4 and native C7.

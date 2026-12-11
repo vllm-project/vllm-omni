@@ -1525,6 +1525,8 @@ class MiniMaxH3Pipeline(
                     allow_patterns_overrides=["nvfp4_weights.safetensors"],
                 ),
             )
+        if control_path and (transformer_quant_config is not None or ref_quant_config is not None):
+            raise ValueError("H3 control requires dense weights; checkpoint quantization is not supported")
         transformer_cls = type(self)._transformer_cls or MiniMaxH3DiTModel
         with torch.device("meta") if file_backed else nullcontext():
             self.transformer = transformer_cls(

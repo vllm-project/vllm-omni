@@ -154,6 +154,63 @@ def test_pipeline_checkpoint_c7_offload_admission_before_model_construction(
     assert pipeline.text_encoder is encoder.return_value
 
 
+@pytest.mark.parametrize("task_type,partition", [("fl2va", "FL2VA"), ("ref2va", "Ref2VA")])
+@pytest.mark.parametrize(
+    "checkpoint_quantization", [None, "c7", "nvfp4"], ids=["dense", "checkpoint-c7", "checkpoint-nvfp4"]
+)
+def test_pipeline_controlnet_checks_checkpoint_quantization_before_model_construction(
+    tmp_path, mocker, task_type, partition, checkpoint_quantization
+):
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline_module
+
+    model_path = tmp_path / partition
+    (model_path / "transformer").mkdir(parents=True)
+    (model_path / "model_index.json").write_text(
+        json.dumps({"_minimax_h3": {"partition": task_type, "tasks": [task_type]}})
+    )
+    metadata = (
+        {"quantization_config": {"quant_method": "mxfp4", "mxfp4_recipe": "mxfp4_c7"}}
+        if checkpoint_quantization == "c7"
+        else {}
+    )
+    (model_path / "transformer" / "config.json").write_text(json.dumps(metadata))
+    control_path = tmp_path / "control.safetensors"
+    control_path.touch()
+    if checkpoint_quantization == "nvfp4":
+        from vllm_omni.diffusion.models.minimax_h3.checkpoint_quantization import FastH3NVFP4Config
+
+        (model_path / "transformer" / "nvfp4_weights.safetensors").touch()
+        mocker.patch("vllm_omni.diffusion.models.minimax_h3.vae_nvfp4.require_nvfp4_linear")
+        mocker.patch("vllm.distributed.get_tensor_model_parallel_rank", return_value=0)
+        mocker.patch.object(FastH3NVFP4Config, "from_dit", return_value=FastH3NVFP4Config({}, rank=0))
+
+    mocker.patch.object(pipeline_module, "get_local_device", return_value=torch.device("cpu"))
+    dit = mocker.patch.object(pipeline_module, "MiniMaxH3DiTModel", return_value=nn.Module())
+    encoder = mocker.patch.object(pipeline_module, "MiniMaxH3Qwen3VLEncoder", return_value=nn.Module())
+    video_vae = mocker.patch.object(pipeline_module, "MiniMaxH3VideoVAE", return_value=nn.Module())
+    audio_vae = mocker.patch.object(pipeline_module, "MiniMaxH3AudioVAE", return_value=nn.Module())
+    tokenizer = mocker.patch.object(pipeline_module.Qwen2TokenizerFast, "from_pretrained")
+    processor = mocker.patch.object(pipeline_module.Qwen3VLProcessor, "from_pretrained")
+    config = OmniDiffusionConfig(
+        model=str(model_path),
+        task_type=task_type,
+        controlnet_model_path=str(control_path),
+        parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
+    )
+    assert config.quantization_config is None
+    if checkpoint_quantization is not None:
+        with pytest.raises(ValueError, match="H3 control requires dense weights"):
+            pipeline_module.MiniMaxH3Pipeline(od_config=config)
+        for factory in (dit, encoder, video_vae, audio_vae, tokenizer, processor):
+            factory.assert_not_called()
+    else:
+        pipeline_module.MiniMaxH3Pipeline(od_config=config)
+        for factory in (dit, encoder, video_vae, audio_vae, tokenizer, processor):
+            factory.assert_called_once()
+        assert dit.call_args.kwargs["quant_config"] is None
+
+
 _WeightCall = tuple[str, torch.Tensor, tuple[int, ...]]
 
 
