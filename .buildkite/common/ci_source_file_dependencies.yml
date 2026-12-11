@@ -487,6 +487,16 @@ x-sparse-fa4: &sparse_fa4
   - pyproject.toml
   - docker/Dockerfile.ci
 
+x-nemotron-voicechat: &nemotron_voicechat
+  - vllm_omni/model_executor/models/nemotron_voicechat/
+  - vllm_omni/model_executor/stage_input_processors/nemotron_voicechat.py
+  - vllm_omni/deploy/nemotron_labs_voicechat_duplex.yaml
+  - vllm_omni/deploy/nemotron_labs_voicechat_streaming.yaml
+  - vllm_omni/worker_v2/
+  - vllm_omni/engine/duplex/
+  - vllm_omni/engine/stage_pool.py
+  - vllm_omni/entrypoints/openai/realtime/
+  - examples/offline_inference/nemotron_voicechat/
 
 source_file_dependencies:
   lingbot_world_perf:
@@ -1010,6 +1020,17 @@ source_file_dependencies:
   omni_minicpmo_4_5_npu_function:
     - *omni_minicpmo_4_5_function
     - vllm_omni/platforms/npu/models/minicpmo_4_5_code2wav.py
+
+  omni_nemotron_voicechat_function:
+    - *nemotron_voicechat
+    - tests/e2e/online_serving/test_nemotron_voicechat_duplex.py
+    - tests/e2e/online_serving/nemotron_voicechat_realtime_duplex.py
+    - tests/helpers/mark.py
+    - tests/helpers/runtime.py
+    - tests/helpers/stage_config.py
+    - tests/engine/duplex/test_session_runner_nemotron_voicechat.py
+    - tests/model_executor/models/nemotron_voicechat/
+    - tests/model_executor/stage_input_processors/test_nemotron_voicechat.py
 
   omni_minicpmo_4_5_reliability:
     - *minicpmo_4_5
