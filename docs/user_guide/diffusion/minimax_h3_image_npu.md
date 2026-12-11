@@ -120,3 +120,24 @@ For a same-layout control, set `npu_vae_tile_graph=false` and
 same parallelism, AdaLN offload and deterministic settings. Measure complete
 HTTP response receipt, with the same warmup and repetition policy, separately
 from profiling. No cross-hardware performance or quality guarantee is implied.
+
+## DiT modulation kernel
+
+The DiT block fuses the gated residual, the following RMSNorm and the AdaLN affine
+into one op. On Ascend 910C (A3) that op runs a dedicated kernel when the hidden size is
+three 1792-column tiles, which is the MiniMax-H3 DiT hidden size of 5376; every other
+hidden size, every other Ascend part and every other platform keep the whole-row kernel.
+The kernel applies by default and needs no option.
+
+The dedicated kernel takes the variance with the same whole-row reduction as the
+whole-row kernel. On Ascend 910C with vLLM 0.34.0 both outputs were bit-identical to the
+whole-row kernel at every measured shape, and the Ascend A3 test asserts it for 1, 777
+and 3000 rows. It is enabled exactly where that parity was measured: bfloat16 inputs on a device
+whose lower-cased name starts with `ascend910_9382`. Every other device name, an unreadable
+device name and every other dtype keep the whole-row kernel until their parity is measured.
+No cross-hardware guarantee is implied.
+
+For one `[15120, 5376]` call on one 910C die, after 5 warm-up calls and 7 rounds of 50
+calls, the whole-row kernel took 1.245 ms and the dedicated kernel 0.768 ms (minimum;
+medians 1.246 ms and 0.768 ms). Measure complete HTTP response receipt separately from
+profiling, as described above.
