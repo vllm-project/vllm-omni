@@ -115,7 +115,9 @@ def _normalize_stage_engine_fields(stage: StageDeployConfig) -> None:
                 )
 
 
-def pipeline_cfg_resolver(config_type: type[PretrainedConfig]):
+def pipeline_cfg_resolver(
+    config_type: type[PretrainedConfig] | tuple[type[PretrainedConfig], ...],
+):
     """Wraps a resolver such that we return None if a hf_config of the wrong type is provided."""
 
     def resolver_builder(func):
@@ -650,7 +652,8 @@ class StageDeployConfig:
     # Parallelism, scheduler, and memory-capacity controls.
     tensor_parallel_size: int | None = None
     enable_expert_parallel: bool | None = None
-    gpu_memory_utilization: float | None = None
+    # A deploy mapping selects a platform default before engine args are built.
+    gpu_memory_utilization: float | dict[str, float] | None = None
     max_num_seqs: int | None = None
     max_num_batched_tokens: int | None = None
     max_model_len: int | None = None
@@ -789,7 +792,24 @@ class StageDeployConfig:
     engine_extras: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        _validate_gpu_memory_utilization_mapping(self.gpu_memory_utilization, stage_id=self.stage_id)
         _normalize_stage_engine_fields(self)
+
+
+def _validate_gpu_memory_utilization_mapping(utilization: Any, *, stage_id: int) -> None:
+    """Validate all platform budgets before selecting one."""
+    if not isinstance(utilization, dict):
+        return
+    field_name = f"stage {stage_id}: gpu_memory_utilization"
+    if not utilization:
+        raise ValueError(f"{field_name} mapping must not be empty")
+    for platform, budget in utilization.items():
+        if not isinstance(platform, str) or not platform.strip() or platform != platform.strip():
+            raise ValueError(
+                f"{field_name} mapping keys must be non-empty strings without surrounding whitespace, got {platform!r}"
+            )
+        if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not 0 < budget <= 1:
+            raise ValueError(f"{field_name}[{platform!r}] must be a number in (0, 1], got {budget!r}")
 
 
 @dataclass(frozen=True)
@@ -1448,6 +1468,7 @@ def _apply_platform_overrides(
         if base is None:
             continue
         po = _extract_platform_overrides(ps)
+        _validate_gpu_memory_utilization_mapping(po.overrides.get("gpu_memory_utilization"), stage_id=base.stage_id)
         resolved_defaults = _resolve_platform_engine_defaults(base.engine_extras, po.overrides)
         if po.devices is not None:
             base.devices = po.devices
@@ -1485,6 +1506,12 @@ def _apply_platform_overrides(
         # Platform overlays run after construction and can reintroduce nested
         # backend extras. Reapply normalization and first-class precedence.
         _normalize_stage_engine_fields(base)
+
+    # Resolve per-platform memory defaults after explicit platform overrides.
+    for stage in deploy.stages:
+        utilization = stage.gpu_memory_utilization
+        if isinstance(utilization, dict):
+            stage.gpu_memory_utilization = utilization.get(platform or "default", utilization.get("default"))
 
     return deploy
 
@@ -1570,6 +1597,7 @@ def _build_engine_args(
     """
     engine_args: dict[str, Any] = {"model_arch": ps.model_arch or pipeline.model_arch or None}
     engine_args["retains_state_across_chunks"] = ps.retains_state_across_chunks
+    engine_args["has_downstream_stages"] = any(ps.stage_id in other.input_sources for other in pipeline.stages)
     if ps.supports_pending_generation:
         engine_args["supports_pending_generation"] = True
     if ps.execution_type == StageExecutionType.DIFFUSION and ps.model_arch:

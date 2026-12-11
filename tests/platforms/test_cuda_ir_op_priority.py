@@ -34,6 +34,10 @@ def test_cuda_default_ir_op_priority_prefers_vllm_c_when_inductor_backend(mode: 
     priority = CudaOmniPlatform.get_default_ir_op_priority(_vllm_config(mode=mode))
     assert priority.rms_norm == ["vllm_c", "native"]
     assert priority.fused_add_rms_norm == ["vllm_c", "native"]
+    # Rotary priorities ported from upstream #58838: omni's default is always
+    # vllm_c-first, so both `uses_rope_kernel()` outcomes yield the same list.
+    assert priority.rotary_embedding == ["vllm_c", "native"]
+    assert priority.rotary_embedding_query_only == ["vllm_c", "native"]
 
 
 def test_cuda_default_ir_op_priority_with_oink(monkeypatch: pytest.MonkeyPatch) -> None:
