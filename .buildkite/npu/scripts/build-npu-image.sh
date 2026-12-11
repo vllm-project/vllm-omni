@@ -30,6 +30,10 @@ if [[ -n "${device_suffix}" ]]; then
   build_args+=(--opt "build-arg:VLLM_ASCEND_DEVICE_SUFFIX=${device_suffix}")
 fi
 
+if [[ "$device_suffix" == "-a3" ]]; then
+  build_args+=(--opt "build-arg:TORCH_USE_RTLD_GLOBAL=1")
+fi
+
 export DOCKER_CONFIG=/home/user/.docker
 buildctl \
   --addr="${buildkitd_addr}" \
