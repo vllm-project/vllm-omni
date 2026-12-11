@@ -37,6 +37,10 @@ from diffusers.video_processor import VideoProcessor
 from PIL import Image
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.mh_moe_head_groups import (
+    enable_cross_card_experts,
+    prepare_cross_card_context,
+)
 from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import (
@@ -667,6 +671,7 @@ class Magi2Pipeline(
         if current_omni_platform.is_npu():
             group = get_magi2_replica_group(1) if mmap_dlo else self._parallel_group
             model_config = replace(model_config, npu=_npu_options(od_config, group, self.device_str))
+        prepare_cross_card_context(od_config, MAGI2_PREVIEW_CONFIG.moe.num_heads, MAGI2_PREVIEW_CONFIG.moe.num_experts)
         if mmap_dlo:
             # AllGather DLO binds checkpoint tensors as mmap views and copies
             # only this rank's orthogonal DP shard.  Constructing the 212-GiB
@@ -686,6 +691,7 @@ class Magi2Pipeline(
             install_magi2_preload_cpu_guard(self.transformer)
         else:
             self.transformer = Magi2PreviewTransformer(model_config)
+        enable_cross_card_experts(od_config, self.transformer)
         self.data_proxy = Magi2DataProxy()
         self.sampler = Magi2PreviewSampler(
             self.transformer,

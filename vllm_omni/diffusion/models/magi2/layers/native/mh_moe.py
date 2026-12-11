@@ -15,7 +15,19 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from ...parallel import Magi2ParallelGroup, ep_dispatch, ep_undispatch, get_magi2_ep_group
+from vllm_omni.diffusion.distributed.mh_moe_head_groups import (
+    MoEParallelGroup,
+    get_head_group_layout,
+    get_moe_ep_group,
+)
+
+from ...parallel import (
+    Magi2ParallelGroup,
+    ep_dispatch,
+    ep_undispatch,
+    get_magi2_ep_group,
+    get_magi2_ulysses_group,
+)
 
 RoutingScore = Literal["softmax", "sigmoid"]
 
@@ -170,7 +182,7 @@ class Magi2MultiHeadMoE(nn.Module):
         self,
         config: Magi2MultiHeadMoEConfig,
         *,
-        ep_group: Magi2ParallelGroup | None = None,
+        ep_group: Magi2ParallelGroup | MoEParallelGroup | None = None,
     ) -> None:
         super().__init__()
         if config.hidden_size % config.num_heads:
@@ -181,7 +193,24 @@ class Magi2MultiHeadMoE(nn.Module):
         self.top_k = config.top_k
         self.d_head = config.hidden_size // config.num_heads
         self.d_expert = config.expert_intermediate_size
-        self.ep_group = ep_group or get_magi2_ep_group()
+        head_group_layout = get_head_group_layout()
+        self.head_group_layout = head_group_layout
+
+        if head_group_layout is not None:
+            # Cross-card experts: read the token-exchange group from the
+            # module-level deployment state (set by the pipeline before model
+            # construction, same pattern as parallel_state._TP / _SP).
+            moe_ep_group = get_moe_ep_group()
+            if moe_ep_group is None or moe_ep_group.world_size != head_group_layout.head_group_size:
+                raise ValueError(
+                    "Cross-card experts require the pipeline to set_head_group_context "
+                    f"with a token-exchange group of world_size == head_group_size "
+                    f"({head_group_layout.head_group_size})"
+                )
+            self.ep_group = moe_ep_group
+        else:
+            self.ep_group = ep_group or get_magi2_ep_group()
+
         self.padded_num_heads = math.ceil(self.num_heads / self.ep_group.world_size) * self.ep_group.world_size
         self.local_num_heads = self.padded_num_heads // self.ep_group.world_size
         self.local_flatten_num_experts = self.local_num_heads * self.num_experts
@@ -189,27 +218,36 @@ class Magi2MultiHeadMoE(nn.Module):
         self.local_head_start = self.ep_group.rank * self.local_num_heads
         self.has_real_moe_heads = self.local_head_start < self.num_heads
 
-        self.gate = nn.Parameter(torch.empty(self.local_flatten_num_experts, self.d_head, dtype=torch.float32))
-        self.W_gate = nn.Parameter(
-            torch.empty(self.local_flatten_num_experts, self.d_head, self.d_expert, dtype=config.params_dtype)
-        )
-        self.W_up = nn.Parameter(
-            torch.empty(self.local_flatten_num_experts, self.d_head, self.d_expert, dtype=config.params_dtype)
-        )
-        self.W_down = nn.Parameter(
-            torch.empty(self.local_flatten_num_experts, self.d_expert, self.d_head, dtype=config.params_dtype)
-        )
+        if head_group_layout is not None:
+            # Position-based expert range for weight loading (differs from the
+            # native head-aligned ep_slice: the cut crosses head boundaries).
+            rank = get_magi2_ulysses_group().rank
+            head_group = head_group_layout.head_group_of_rank(rank)
+            position = head_group_layout.position_of_rank(rank)
+            start = head_group * head_group_layout.experts_per_group + position * head_group_layout.experts_per_card
+            self.expert_range = (start, start + head_group_layout.experts_per_card)
+            stored_experts = head_group_layout.experts_per_card
+            weight_transform = self.head_group_slice
+        else:
+            self.expert_range = None
+            stored_experts = self.local_flatten_num_experts
+            weight_transform = self.ep_slice
+
+        self.gate = nn.Parameter(torch.empty(stored_experts, self.d_head, dtype=torch.float32))
+        self.W_gate = nn.Parameter(torch.empty(stored_experts, self.d_head, self.d_expert, dtype=config.params_dtype))
+        self.W_up = nn.Parameter(torch.empty(stored_experts, self.d_head, self.d_expert, dtype=config.params_dtype))
+        self.W_down = nn.Parameter(torch.empty(stored_experts, self.d_expert, self.d_head, dtype=config.params_dtype))
         self.router = nn.Module()
         # Both tensors are released checkpoint entries.  Non-trainable
         # Parameters let the DLO mmap path bind them on a meta-constructed
         # model; persistent buffers are intentionally not mmap-loaded by the
         # generic backend.
         self.router.expert_bias = nn.Parameter(
-            torch.zeros(self.local_flatten_num_experts, dtype=torch.float32),
+            torch.zeros(stored_experts, dtype=torch.float32),
             requires_grad=False,
         )
         self.router.expert_bias_ema = nn.Parameter(
-            torch.zeros(self.local_flatten_num_experts, dtype=torch.float32),
+            torch.zeros(stored_experts, dtype=torch.float32),
             requires_grad=False,
         )
 
@@ -219,14 +257,13 @@ class Magi2MultiHeadMoE(nn.Module):
             for part in parts[:-1]:
                 target = getattr(target, part)
             parameter = getattr(target, parts[-1])
-            parameter.mmap_weight_transform = self.ep_slice
+            parameter.mmap_weight_transform = weight_transform
 
     def prepare_bf16_weights(self) -> None:
         """No derived weight layout is required by the native or NPU backend."""
 
     def ep_slice(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
         """Slice flattened ``(head,expert)`` checkpoint rows for this rank."""
-
         if checkpoint_tensor.shape[0] == self.local_flatten_num_experts:
             return checkpoint_tensor
         start = self.local_head_start * self.num_experts
@@ -248,6 +285,20 @@ class Magi2MultiHeadMoE(nn.Module):
             )
             local = torch.cat((local, padding), dim=0)
         return local
+
+    def head_group_slice(self, checkpoint_tensor: torch.Tensor) -> torch.Tensor:
+        """Extract this card's experts from the checkpoint tensor.
+
+        ``expert_range`` holds ``(start, end)`` — the range of expert indices
+        (in the checkpoint's flat head-major numbering) that this card stores.
+        The range is a contiguous block within one head group and may cross
+        head boundaries.  The gather scheduler reassembles the group's
+        complete expert set every layer, so no zero padding is needed.
+        """
+        start, end = self.expert_range
+        if checkpoint_tensor.shape[0] == end - start:
+            return checkpoint_tensor
+        return checkpoint_tensor.narrow(0, start, end - start)
 
     def _route(self, x_heads: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         gate = self.gate.view(self.local_num_heads, self.num_experts, self.d_head).float()
