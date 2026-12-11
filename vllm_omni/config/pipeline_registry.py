@@ -42,6 +42,7 @@ from vllm_omni.diffusion.models.physis.wan.pipeline_config import PHYSIS_WAN_PIP
 from vllm_omni.diffusion.models.pi0_pipeline_config import PI0_PIPELINE
 from vllm_omni.diffusion.models.pi05_pipeline_config import PI05_PIPELINE
 from vllm_omni.model_executor.models.abot_world.pipeline import ABOT_WORLD_PIPELINE
+from vllm_omni.model_executor.models.alpamayo2_edge.pipeline import ALPAMAYO2_EDGE_PIPELINE
 from vllm_omni.model_executor.models.alpamayo2_super.pipeline import ALPAMAYO2_SUPER_PIPELINE
 from vllm_omni.model_executor.models.audex.pipeline import (
     AUDEX_S2S_PIPELINE,
@@ -68,6 +69,7 @@ from vllm_omni.model_executor.models.cosmos3.pipeline import (
     COSMOS3_OMNI_DEPLOY_PIPELINE,
     COSMOS3_POLICY_PIPELINE,
 )
+from vllm_omni.model_executor.models.cosmos3_nano_sim_auto.pipeline import COSMOS3_NANO_SIM_AUTO_PIPELINE
 from vllm_omni.model_executor.models.cosmos3_nano_sim_bimanual.pipeline import COSMOS3_NANO_SIM_BIMANUAL_PIPELINE
 from vllm_omni.model_executor.models.cosyvoice3.pipeline import resolve_cosyvoice3_pipeline
 from vllm_omni.model_executor.models.covo_audio.pipeline import COVO_AUDIO_PIPELINE
@@ -128,6 +130,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import (
 )
 from vllm_omni.model_executor.models.minimax_h3.pipeline import MINIMAX_H3_DECODE_PIPELINE, MINIMAX_H3_PIPELINE
 from vllm_omni.model_executor.models.minimax_music3.pipeline import MINIMAX_MUSIC3_PIPELINE
+from vllm_omni.model_executor.models.miso_tts.pipeline import MISO_TTS_PIPELINE
 from vllm_omni.model_executor.models.moss_tts.pipeline import (
     MOSS_TTS_LOCAL_PIPELINE,
     MOSS_TTS_PIPELINE,
@@ -175,6 +178,7 @@ PipelineResolverFunc: TypeAlias = Callable[[PretrainedConfig | None], PipelineCo
 # --- Multi-stage omni pipelines (LLM-centric; audio / video I/O) ---
 OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "abot_world": ABOT_WORLD_PIPELINE,
+    "alpamayo2_edge": ALPAMAYO2_EDGE_PIPELINE,
     "alpamayo2_super": ALPAMAYO2_SUPER_PIPELINE,
     "arktts": AUDIO8_TTS_PIPELINE,
     "audex_s2s": AUDEX_S2S_PIPELINE,
@@ -196,6 +200,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "chatterbox_turbo": CHATTERBOX_TURBO_PIPELINE,
     "confucius4": CONFUCIUS4_TTS_PIPELINE,
     "confucius4_tts": CONFUCIUS4_TTS_PIPELINE,
+    "cosmos3_nano_sim_auto": COSMOS3_NANO_SIM_AUTO_PIPELINE,
     "cosmos3_nano_sim_bimanual": COSMOS3_NANO_SIM_BIMANUAL_PIPELINE,
     # Cosmos3 policy / omni-deploy topologies share HF metadata with video
     # Cosmos3 checkpoints (which stay on the single-stage diffusion fallback),
@@ -251,6 +256,7 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "minimax_h3_disaggregated": MINIMAX_H3_PIPELINE,
     "minimax_h3_disaggregated_decode": MINIMAX_H3_DECODE_PIPELINE,
     "minimax_music3": MINIMAX_MUSIC3_PIPELINE,
+    "miso_tts": MISO_TTS_PIPELINE,
     "moss_image": MOSS_IMAGE_PIPELINE,
     "moss_tts_delay": MOSS_TTS_PIPELINE,
     "moss_tts_local": MOSS_TTS_LOCAL_PIPELINE,
@@ -274,9 +280,14 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "pi0": PI0_PIPELINE,
     "pi05": PI05_PIPELINE,
     "qwen2_5_omni": QWEN2_5_OMNI_PIPELINE,
+    # Upstream get_config unwraps thinker-nested checkpoints, so the same
+    # checkpoint now infers `qwen2_5_omni_thinker`; alias the full pipeline.
+    "qwen2_5_omni_thinker": QWEN2_5_OMNI_PIPELINE,
     "qwen2_5_omni_thinker_only": QWEN2_5_OMNI_THINKER_ONLY_PIPELINE,
     "qwen3_omni_moe": resolve_qwen3_omni_pipeline,
     "qwen3_omni_moe_resumable": QWEN3_OMNI_RESUMABLE_PIPELINE,
+    # Same upstream thinker unwrap applies to Qwen3-Omni-MoE checkpoints.
+    "qwen3_omni_moe_thinker": resolve_qwen3_omni_pipeline,
     "qwen3_omni_moe_thinker_only": QWEN3_OMNI_THINKER_ONLY_PIPELINE,
     "qwen3_tts": QWEN3_TTS_PIPELINE,
     "qwen3_tts_fused": QWEN3_TTS_FUSED_PIPELINE,

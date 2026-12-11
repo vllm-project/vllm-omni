@@ -3,8 +3,9 @@
 The default `minicpmo_4_5.yaml` uses the native runner for all three stages.
 CUDA selects FlashAttention for the Talker. All
 three duplex stages keep `async_chunk: true`. CUDA turn serving sends the
-completed Thinker payload to the Talker. Turn profiles inherit Thinker ngram
-speculation and disabled prefix caching. XPU and MUSA remain unqualified. The Thinker can restore cached outputs when an
+completed Thinker payload to the Talker. The CUDA Turn profile enables
+Thinker Ngram and native KV prefix caching. XPU and MUSA remain unqualified.
+The Thinker can restore cached outputs when an
 overlay disables speculation and enables caching. MRv2 restores `latent`,
 `latent_input_ids` and `latent_positions` together. Duplex profiles keep
 caching disabled for their mutable KV window.
@@ -197,7 +198,7 @@ To disable Thinker Ngram, set `speculative_config: null` for stage 0 under
 `platforms.npu.stages` in a deploy overlay. Use `async_scheduling: true` there
 to restore asynchronous scheduling for ordinary decoding.
 
-The Ascend `minicpmo_4_5_2gpu.yaml` profile puts Thinker on the second
+The Ascend `minicpmo_4_5_2device.yaml` profile puts Thinker on the second
 visible NPU and one replica of Talker and Code2Wav on each NPU. It inherits
 the common stage settings from `minicpmo_4_5.yaml`. The
 [Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
@@ -363,7 +364,7 @@ in the current output, never on `turn_end` alone.
 
 ### Duplex allocation bounds and attention visibility
 
-The duplex KV spec derives from `SlidingWindowSpec` to bound admission,
+The duplex KV group uses a sliding-window manager config to bound admission,
 while its manager owns eviction, sink retention and position reanchoring.
 The attention kernel must see the manager's complete dense block table,
 including when the client selects windowing `off`.
@@ -376,7 +377,7 @@ the following decode at 8,200 replaced the first five 16-token blocks with
 zero. This discarded live instructions/context and caused later scene loss.
 V1 did not apply this worker-side mask.
 
-`MiniCPMO45DuplexWindowSpec.num_retained_tokens` returns zero, MRv2's sentinel
+`MiniCPMO45DuplexWindowManager.sliding_window_reach` returns zero, MRv2's sentinel
 for disabling this mask. Admission sizing remains unchanged; only the duplex
 manager may remove history. Ordinary sliding-window specs retain their mask.
 The CUDA block-table regression covers both cache groups past the bound and
@@ -628,6 +629,31 @@ Override `token2wav_runtime_prompt_cache_size` in connector `extra` to trade
 retention memory and temporary-file space for reuse. The backend default remains
 four; the CUDA deployment sets it to 16 in connector `extra`.
 
+On CUDA, the reference encoder can replay a startup graph when the prompt
+width, device, precision and position tables match. A partial batch occupies
+the first rows. Copying S3's int32 indices into the graph's int64 input
+preserves every index. Each request owns its returned tensors before the next
+replay can overwrite static graph storage.
+
+Each secondary CFM workspace owns one captured shape, its CUDA stream and its
+graph memory pool. The primary workspace processes other shapes. Concurrent
+micro-batches use the original request order when copying their mel and
+successor caches. The total graph count includes the secondary workspaces.
+Override `cfm_max_companions` in connector `extra` (default 3; `0` disables
+secondary workspaces for serial replay) to cap secondary CFM workspaces per
+replica.
+Only the immutable prompt prefix can be shared: a continuation that outlives
+a replay must own its generated frames. HiFT follows the same lifetime rule
+for its waveform and source tails.
+
+For contiguous NVIDIA FP32 rows of 6,562 codec scores and k up to 32, the
+Talker builds the full-width sorted distribution from the native top-k values
+and the number of ties at the kth value. PyTorch computes the same full-width
+softmax and cumulative sum. A prefix count over vocabulary IDs resolves ties
+at the nucleus boundary in the stable CUDA sort order. Only discarded logits
+are overwritten. Rows with an undefined softmax keep the native top-k mask.
+The sampler uses the existing per-request random draws.
+
 ## Warm-reference retention validation
 
 Compared `4dc28a45f8` with only `token2wav_runtime_prompt_cache_size` changed
@@ -668,16 +694,43 @@ and the CFM setup-cache capacity are unchanged.
 
 ## Seed-TTS experimental optimization bundle
 
-`vllm_omni/deploy/minicpmo_4_5.yaml` reproduces the latest
-CUDA development configuration: Thinker ngram speculation, 16-frame Talker
-K-step, two Code2Wav replicas on one GPU, grouped reference setup of four,
-HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
-The turn and H200 deployments explicitly select four Code2Wav replicas.
-The shared duplex deployment uses two to reduce replicated weights, graphs and
-runtime allocations. This capacity split is not a hardware qualification or a
-guarantee of the same throughput on different GPUs. Connector tuning is scoped
-to `platforms.cuda.connectors` in the existing YAML; other platforms retain their
-shared defaults, including FP32 Flow for NPU cross-reference CFM batching.
+The CUDA Async Duplex nightly inherits the Talker step size. The first
+nightly containing [#11850](https://github.com/vllm-project/vllm-omni/pull/11850)
+starts the K25 series. Earlier runs used K16. Account for this change when
+comparing results across the two series.
+
+The measured CUDA Seed-TTS configuration used Thinker ngram speculation, 16-frame
+Talker K-step, two Code2Wav replicas on one GPU, grouped reference setup of
+four, HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
+
+The vocoder stage selects its replica policy through `additional_config.replica_routing_policy`.
+Omitting the policy keeps normal routing. The two-card NPU profile uses
+`adaptive_secondary` for asymmetric capacity. The shared CUDA profile uses
+`reference` for eligible local stateless requests.
+Within each YAML layer, `minicpmo_vocoder_replica_route` is read only when the new key
+is absent or null. The layers are merged after normalization, so an explicit
+legacy null in a child overlay clears an inherited policy.
+
+The single-GPU CUDA Turn and shared duplex deployments use two Code2Wav
+replicas to limit memory used by replicated weights, graphs and runtime
+allocations. The turn profile prefers the worker that last received the same
+reference waveform when that worker has at most two more outstanding requests
+than the least loaded worker. The digest only affects placement. Each worker
+still validates its own cache.
+
+CUDA MRv2 advances one codec frame per attention query. Turn inherits the
+25-frame Talker step from the shared CUDA profile. The audio chunk size and
+CFM step count are unchanged. NPU retains its 16-frame Talker step.
+Realtime-Venus inherits the CUDA step size. Sage-Interaction keeps K16 and
+prefix caching disabled. A short repetition occurred with K16 as well.
+The long repetition appeared only in the K25 screen with prefix caching enabled.
+The H200 duplex profile selects four Code2Wav replicas.
+
+The shared duplex deployment admits 16 live sessions. This capacity split is not
+a hardware qualification or a guarantee of the same throughput on different GPUs.
+Connector tuning is scoped to `platforms.cuda.connectors` in the existing YAML;
+other platforms retain their shared defaults, including FP32 Flow for NPU
+cross-reference CFM batching.
 Speaker replay also checks the selected backend, so CPU ONNX Runtime and
 TensorRT overrides remain usable. The development runs used private CUDA MPS
 on one L20X; the CUDA tuning is not qualified for other platforms.

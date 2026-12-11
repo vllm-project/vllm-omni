@@ -25,6 +25,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.delegation import (
     delegate_speech_boundary,
     filter_delegate_condition,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.duplex_prompt_snapshot import unpack_duplex_prompt_ids
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexPolicy
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import (
     SPEECH_FLUSH_KEY,
@@ -165,14 +166,6 @@ def _coerce_token_id_list(value):
         except (TypeError, ValueError):
             return None
     return out
-
-
-def _to_transport_list(value):
-    if hasattr(value, "detach"):
-        value = value.detach().cpu()
-    if isinstance(value, torch.Tensor):
-        return value.tolist()
-    return value
 
 
 def _coerce_int(value):
@@ -1039,7 +1032,7 @@ def llm2tts(
             mm_output = {}
         special_token_ids = _special_token_ids_from_mm_output(mm_output)
         prompt_token_ids = (
-            _coerce_token_id_list(mm_output.get("duplex_prompt_token_ids"))
+            _coerce_token_id_list(unpack_duplex_prompt_ids(mm_output.get("duplex_prompt_token_ids")))
             or _coerce_token_id_list(mm_output.get("ids.prompt"))
             or list(llm_output.prompt_token_ids)
         )
@@ -1062,8 +1055,9 @@ def llm2tts(
         # buffer overflows.
         llm_output_ids = list(llm_output_ids)
         thinker_text = getattr(output, "text", "") or ""
+        is_native_duplex_handoff = _has_native_duplex_prompt_metadata(mm_output)
         native_turn_start = False
-        if _has_native_duplex_prompt_metadata(mm_output):
+        if is_native_duplex_handoff:
             # The thinker's resumable duplex request reports cumulative
             # output ids/text, but earlier segments are already folded into
             # the prompt by the scheduler session update, and the forwarded
@@ -1079,9 +1073,11 @@ def llm2tts(
                 request_id=str(llm_output.request_id),
                 special_token_ids=special_token_ids,
             )
+        else:
+            cumulative_text = getattr(output, "cumulative_text", None)
+            if isinstance(cumulative_text, str):
+                thinker_text = cumulative_text
         prompt_token_ids_len = len(prompt_token_ids)
-
-        is_native_duplex_handoff = _has_native_duplex_prompt_metadata(mm_output)
 
         latent = mm_output.get("latent", None)
         if latent is None:
@@ -1255,7 +1251,15 @@ def llm2tts(
                         thinker_text = ""
         handoff_ids = _coerce_token_id_list(tts_token_ids_slice) if tts_token_ids_slice is not None else None
         native_turn_end_handoff = bool(
-            is_native_duplex_handoff and handoff_ids and handoff_ids[-1] == special_token_ids.get("turn_eos_token_id")
+            is_native_duplex_handoff
+            and handoff_ids
+            and (
+                handoff_ids[-1] == special_token_ids.get("turn_eos_token_id")
+                or (
+                    llm_output_ids[-1] == special_token_ids.get("listen_token_id")
+                    and _coerce_int(mm_output.get("duplex_speech_yield")) == 1
+                )
+            )
         )
         speech_flush = speech_restart = skip_speech = False
         spoken_text = None
@@ -1345,12 +1349,7 @@ def llm2tts(
             )
         if ref_audio is not None:
             ref_waveform, ref_sr = ref_audio
-            set_ref_audio(
-                model_intermediate_buffer,
-                _to_transport_list(ref_waveform) if is_native_duplex_handoff else pack_handoff_tensor(ref_waveform),
-                ref_sr,
-            )
-        handoff_hidden = _to_transport_list(tts_hidden_slice) if is_native_duplex_handoff else tts_hidden_slice
+            set_ref_audio(model_intermediate_buffer, pack_handoff_tensor(ref_waveform), ref_sr)
         turn_text_ends_sentence = False
         if is_native_duplex_handoff:
             if handoff_ids is None:
@@ -1358,7 +1357,7 @@ def llm2tts(
         set_tts_handoff(
             model_intermediate_buffer,
             handoff_ids,
-            pack_handoff_tensor(handoff_hidden) if isinstance(handoff_hidden, torch.Tensor) else handoff_hidden,
+            pack_handoff_tensor(tts_hidden_slice) if isinstance(tts_hidden_slice, torch.Tensor) else tts_hidden_slice,
         )
         if is_native_duplex_handoff:
             # Always write the flag: the connector merges per-request meta across
@@ -1376,7 +1375,7 @@ def llm2tts(
 
         condition_sequence_state = None
         condition_sequence_value = None
-        if handoff_ids is not None and handoff_hidden is not None:
+        if handoff_ids is not None and tts_hidden_slice is not None:
             # The condition ends with <audio_bos>; offline and closed turn-end
             # conditions put <text_eos> before it.
             if speech_flush:
@@ -1387,7 +1386,7 @@ def llm2tts(
             else:
                 # Empty conditions use Talker's two boundary embeddings.
                 condition_suffix_length = 2
-            condition_length = max(len(handoff_ids), len(handoff_hidden)) + condition_suffix_length
+            condition_length = max(len(handoff_ids), len(tts_hidden_slice)) + condition_suffix_length
             # Dummy ids only reserve scheduler slots; prefill overwrites the
             # embeddings. Talker.sample() blanks the whole prompt out of the
             # repetition penalty, so codec id 0 is not taxed from step one.

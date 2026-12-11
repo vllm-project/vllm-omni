@@ -57,7 +57,7 @@ from vllm_omni.diffusion.sched.interface import (
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 from vllm_omni.diffusion.worker.input_batch import InputBatch
-from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput, StepRequestState
+from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput, StepRequestState, StepWait
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import (
     OmniDiffusionSamplingParams,
@@ -157,6 +157,23 @@ class _ThreeStepChunkPipeline(_ChunkedStepPipeline):
         state.timesteps = [torch.tensor(10), torch.tensor(5), torch.tensor(1)] * 2
         state.chunk_num_steps = 3
         return state
+
+
+class _HoldingChunkPipeline(_ThreeStepChunkPipeline):
+    """Holds after every clean chunk; records when each resume runs relative to denoise."""
+
+    def __init__(self):
+        super().__init__()
+        self.waits = []
+        self.resumes = []
+
+    def ar_diffusion_step_wait(self, state):
+        self.waits.append(state.chunk_index)
+        return StepWait(timeout_seconds=5.0)
+
+    def ar_diffusion_resume_step(self, state, reason):
+        del state
+        self.resumes.append((reason, self.denoise_calls))
 
 
 class _InteractiveChunkedStepPipeline(_ThreeStepChunkPipeline):
@@ -1276,6 +1293,93 @@ class TestRunner:
 
         assert first.get_request_output("req-1").result is None
         assert runner.pipeline.denoise_calls == 2
+
+    @pytest.mark.parametrize("reason", ["interaction", "timeout"])
+    def test_main_runner_resumes_before_batching_and_waits_after_a_clean_chunk(self, monkeypatch, reason):
+        """Wait/resume dispatch belongs to the main runner, not to a runner subclass."""
+        runner = _make_runner()
+        runner.od_config.streaming_output = True
+        runner.pipeline = _HoldingChunkPipeline()
+        monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+
+        outputs = [runner.execute_stepwise(_make_scheduler_output(_make_step_request(4)))]
+        outputs += [runner.execute_stepwise(_make_cached_scheduler_output(step_id=step)) for step in (1, 2)]
+        members = [output.get_request_output("req-1") for output in outputs]
+        assert [member.wait_for_interaction for member in members[:2]] == [None, None]
+        assert members[2].result is not None and members[2].wait_for_interaction == StepWait(timeout_seconds=5.0)
+        assert runner.pipeline.waits == [1]
+
+        woken = _make_cached_scheduler_output(step_id=3)
+        woken.step_resumes["req-1"] = reason
+        runner.execute_stepwise(woken)
+        assert runner.pipeline.resumes == [(reason, 3)]
+
+        runner.execute_stepwise(_make_cached_scheduler_output(step_id=4))
+        final = runner.execute_stepwise(_make_cached_scheduler_output(step_id=5)).get_request_output("req-1")
+        assert final.finished and final.wait_for_interaction is None
+        assert runner.pipeline.waits == [1] and runner.pipeline.resumes == [(reason, 3)]
+
+    def test_grouped_chunk_resumes_once_and_waits_only_at_the_chunk_boundary(self, monkeypatch):
+        """A grouped continuation never replays the wake, and only the boundary output waits."""
+
+        class _OptInRunner(DiffusionModelRunner):
+            _chunk_step_grouping = True
+
+        runner = _make_runner(runner_cls=_OptInRunner)
+        runner.od_config.streaming_output = True
+        runner.pipeline = _HoldingChunkPipeline()
+        runner.pipeline.supports_chunk_step_grouping = True
+        monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+
+        first = runner.execute_stepwise(_make_scheduler_output(_make_step_request(4)))
+        assert first.get_request_output("req-1").wait_for_interaction is None
+        boundary = runner.execute_stepwise(_make_cached_scheduler_output(step_id=1))
+        assert boundary.get_request_output("req-1").wait_for_interaction == StepWait(timeout_seconds=5.0)
+
+        woken = _make_cached_scheduler_output(step_id=2)
+        woken.step_resumes["req-1"] = "interaction"
+        grouped = runner.execute_stepwise(woken)
+
+        assert runner.pipeline.resumes == [("interaction", 3)]
+        assert runner.pipeline.denoise_calls == 5
+        assert grouped.get_request_output("req-1").wait_for_interaction is None
+
+    def test_step_resume_without_a_hook_fails_and_releases_the_request(self, monkeypatch):
+        runner = _make_runner()
+        runner.od_config.streaming_output = True
+        runner.pipeline = _ThreeStepChunkPipeline()
+        monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+        runner.execute_stepwise(_make_scheduler_output(_make_step_request(4)))
+
+        woken = _make_cached_scheduler_output(step_id=1)
+        woken.step_resumes["req-1"] = "timeout"
+        with pytest.raises(RuntimeError, match="without a resume hook"):
+            runner.execute_stepwise(woken)
+
+        assert "req-1" not in runner.state_cache
+        assert runner.pipeline.denoise_calls == 1
+
+    def test_step_wait_requires_a_clean_nonterminal_output(self):
+        """An errored or finished chunk may not install a wait."""
+        runner = _make_runner()
+        waits: list[object] = []
+        state = object()
+        runner.state_cache = {"req-1": state}
+        runner.pipeline = SimpleNamespace(
+            ar_diffusion_step_wait=lambda request_state: waits.append(request_state) or StepWait()
+        )
+        scheduled = _make_cached_scheduler_output(step_id=1)
+
+        def apply(result: DiffusionOutput | None, *, finished: bool = False) -> RunnerOutput:
+            output = BatchRunnerOutput.from_list([RunnerOutput("req-1", finished=finished, result=result)])
+            runner._apply_step_wait(scheduled, output)
+            return output.get_request_output("req-1")
+
+        assert apply(DiffusionOutput(error="boom")).wait_for_interaction is None
+        assert apply(DiffusionOutput(), finished=True).wait_for_interaction is None
+        assert waits == []
+        assert apply(DiffusionOutput()).wait_for_interaction == StepWait()
+        assert waits == [state]
 
     def test_stepwise_output_includes_stage_and_peak_metrics(self, monkeypatch):
         runner = _make_runner()
