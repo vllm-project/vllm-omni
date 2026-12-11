@@ -591,7 +591,8 @@ Current source-level validation includes:
   transforms without parameter-side flags;
 - read-only registration preflight, direct source-to-device copies, safe
   fallback, partial rollback, retryable unregistration, and lease ordering;
-- resident-layer requests requiring no-AllGather;
+- stage-scoped AllGather residency, including allocation-failure agreement
+  across the diffusion world's CPU group before denoising, rollback, and retry;
 - DP request-wave validation for denoising-step compatibility;
 - bounded component allocator-cache retention, conservative/forced release,
   OOM retry, and immutable encoder non-block staging;

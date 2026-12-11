@@ -1344,7 +1344,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self.copy_stream = current_omni_platform.Stream()
         self.comm_stream = current_omni_platform.Stream()
         self.dp_group: torch.distributed.ProcessGroup | None = None
-        self._dp_cpu_group: torch.distributed.ProcessGroup | None = None
+        self._resident_cpu_group: torch.distributed.ProcessGroup | None = None
         self.dp_size = config.dp_size
         self.rank = 0
         self._blocks: list[list[nn.Module]] = []
@@ -1401,18 +1401,18 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             self._resident_layer_group.offload()
 
     def _allocate_allgather_residents(self) -> None:
-        """Agree on allocation failure before any rank starts AllGather.
+        """Agree across the diffusion world before any rank starts denoising.
 
         Rollback drops partial allocations without device synchronization:
         this stage has not submitted any transfer into those buffers yet.
         """
         if all(hook._resident_weights is not None for hook in self._allgather_resident_hooks):
             return
-        if self._dp_cpu_group is None:
-            raise RuntimeError("AllGather resident layers require the weight-sharding CPU group")
+        if self._resident_cpu_group is None:
+            raise RuntimeError("AllGather resident layers require the diffusion-world CPU group")
         status = torch.empty((), dtype=torch.int32, device="cpu")
         try:
-            with sync_stage_errors("AllGather resident DiT allocation", self._dp_cpu_group, status):
+            with sync_stage_errors("AllGather resident DiT allocation", self._resident_cpu_group, status):
                 for hook in self._allgather_resident_hooks:
                     hook._resident_weights = {
                         dtype: torch.empty(numel, dtype=dtype, device=self.device)
@@ -1811,6 +1811,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         from vllm_omni.diffusion.distributed.parallel_state import (
             get_data_parallel_world_size,
             get_dp_group,
+            get_world_group,
         )
 
         # Determine which parallel group to use for sharding.
@@ -1830,7 +1831,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             )
 
         self.dp_group = coord.device_group
-        self._dp_cpu_group = coord.cpu_group
+        self._resident_cpu_group = get_world_group().cpu_group
         self.rank = coord.rank_in_group
         self.dp_size = coord.world_size
 

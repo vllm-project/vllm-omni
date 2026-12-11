@@ -439,7 +439,9 @@ modes can resolve the same `None` value to different schedules.
   weights. The buffers are released before VAE decode and populated again
   for the next request. Choose the count from measured device-memory
   headroom; zero preserves the two-slot streaming policy. The same count
-  must be configured on every member of the DLO group.
+  must be configured on every diffusion worker. Allocation failures are
+  propagated across the diffusion world before denoising, including peers
+  in other TP, SP, or CFG groups, so every worker releases its partial allocation.
 - DP concurrency requires an explicit, identical inference-step count.
 
 Sharing quantized or otherwise unvalidated transformed layouts through a
