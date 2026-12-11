@@ -1309,6 +1309,25 @@ readily. A value of zero disables RACE. Supported parallel layouts are SP1
 (with optional tensor parallelism) and pure Ulysses SP with TP1. With DiT
 layerwise offload, keep at least the first block resident for the gate.
 
+### Measuring RACE on the same input
+
+For a paired comparison, start one server at a time on the same devices.
+Use `--cache-backend none` for both. Set `VLLM_OMNI_MINIMAX_H3_RACE=0` for
+the baseline and `1` for RACE. Keep the task, dtype, offload, parallelism,
+prompt, seed, resolution and frame count identical. Warm each server before
+timing. Swap the launch order across pairs and retain both latencies for each
+pair. Calculate the aggregate speedup as the sum of baseline times divided by
+the sum of RACE times. Use the same timing boundary for every request; HTTP
+latency includes encoding and transfer.
+
+MiniMax H3's native Euler path takes the **number of updates** in
+`num_inference_steps`: use `49` to compare with a reference sampler
+that specifies 50 sigma points including both endpoints. The RACE log reports
+`full_steps` and zero-based `refresh_steps`. Compare the actual step indices
+as well as the speedup. For cross-runtime fidelity measurements, also check
+the initial audio/video noise tensors and text encoder features; each
+runtime's seed alone does not identify those tensors.
+
 ## Cache-DiT and TaylorSeer
 
 A server-level Cache-DiT profile is selected with `--cache-backend cache_dit`

@@ -196,6 +196,58 @@ def test_step_execution_matches_request_mode_denoise_loop(num_steps, mocker):
     torch.testing.assert_close(state.extra[mod._STEP_AUDIO_ROWS], reference_audio)
 
 
+def test_request_mode_race_applies_audio_and_video_corrections(monkeypatch):
+    """Drive a real gate through two refreshes, two extrapolations and a corrected refresh."""
+    from vllm_omni.diffusion.models.minimax_h3 import race
+    from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denoise_loop
+
+    branch, video, audio = _make_branch(text_len=2, latent_t=1, latent_h=2, latent_w=2, audio_t=2, seed=0)
+    monkeypatch.setattr(race, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
+    states = []
+    full_steps = []
+
+    def probe(cache, forward_kwargs):
+        # A constant spatial feature has only a DC component. Its relative
+        # change exceeds 0.30 at step one and is zero on the next two steps.
+        return torch.full((*cache.grid, 1), 1.0 if not states else 2.0)
+
+    monkeypatch.setattr(race.MiniMaxH3RACE, "probe", probe)
+
+    def model(**kwargs):
+        step = len(states)
+        full_steps.append(step)
+        velocity_video, velocity_audio = {0: (2, 2), 1: (4, 3), 4: (16, 10)}[step]
+        return torch.full_like(video, velocity_video), torch.full_like(audio, velocity_audio)
+
+    def record(step, video_rows, audio_rows):
+        states.append((video_rows.clone(), audio_rows.clone()))
+
+    minimax_h3_denoise_loop(
+        model=model,
+        positive=branch,
+        initial_video_rows=torch.zeros_like(video),
+        initial_audio_rows=torch.zeros_like(audio),
+        keyframe_cond_rows=None,
+        sigmas_video=[1.0, 0.75, 0.5, 0.375, 0.25, 0.0],
+        sigmas_audio=[1.0, 0.875, 0.75, 0.5, 0.25, 0.0],
+        device=torch.device("cpu"),
+        on_step=record,
+        race_enabled=True,
+        race_threshold=0.3,
+    )
+
+    assert full_steps == [0, 1, 4]
+    # The first two anchors give v(x) = 2 + 4*x for both modalities.
+    # At the last refresh both states are 4, so the predicted velocity is 18.
+    # Apply endpoint errors -2 and -8 with RAIC weights 5/32 and 1/5
+    # after each modality's own Euler step.
+    expected_video = [0.5, 1.5, 2.5, 4.0, 7.6875]
+    expected_audio = [0.25, 0.625, 1.75, 4.0, 4.9]
+    for (v, a), v_expected, a_expected in zip(states, expected_video, expected_audio, strict=True):
+        torch.testing.assert_close(v, torch.full_like(v, v_expected))
+        torch.testing.assert_close(a, torch.full_like(a, a_expected))
+
+
 def test_request_mode_cancellation_stops_before_next_denoise_step(monkeypatch):
     from vllm_omni.diffusion.cancellation import RequestCancellationRegistry, request_cancellation_scope
     from vllm_omni.diffusion.data import DiffusionRequestAbortedError
