@@ -30,7 +30,7 @@ _ALL_FORMATS = frozenset(
 _SUPPORTED_LAYOUTS = frozenset({"BSND", "BSHD"})
 
 
-class AiterQuantBackend(AttentionBackend):
+class AiterMhaV4Backend(AttentionBackend):
     supported_platforms = ("rocm",)
     supports_piecewise_spans: bool = True
     supports_prefix_kv_slicing: bool = True
@@ -57,11 +57,11 @@ class AiterQuantBackend(AttentionBackend):
 
     @staticmethod
     def get_name() -> str:
-        return "AITER_QUANT_ATTN"
+        return "AITER_MHA_V4"
 
     @staticmethod
-    def get_impl_cls() -> type["AiterQuantImpl"]:
-        return AiterQuantImpl
+    def get_impl_cls() -> type["AiterMhaV4Impl"]:
+        return AiterMhaV4Impl
 
     @staticmethod
     def get_metadata_cls() -> type[AttentionMetadata]:
@@ -69,10 +69,10 @@ class AiterQuantBackend(AttentionBackend):
 
     @staticmethod
     def get_builder_cls():
-        raise NotImplementedError("AITER_QUANT_ATTN does not use a metadata builder.")
+        raise NotImplementedError("AITER_MHA_V4 does not use a metadata builder.")
 
 
-class AiterQuantImpl(AttentionImpl):
+class AiterMhaV4Impl(AttentionImpl):
     def __init__(
         self,
         num_heads: int,
@@ -96,7 +96,7 @@ class AiterQuantImpl(AttentionImpl):
             qkv_layout=qkv_layout,
         )
 
-        AiterQuantBackend.validate_available()
+        AiterMhaV4Backend.validate_available()
 
         self.format = format_name
         self.qkv_layout = qkv_layout
@@ -121,32 +121,28 @@ class AiterQuantImpl(AttentionImpl):
         gfx_arch = current_omni_platform.get_gfx_arch()
         supported_formats = _FORMATS_BY_ARCH.get(gfx_arch) if gfx_arch is not None else None
         if supported_formats is None:
-            raise RuntimeError(
-                f"AITER_QUANT_ATTN requires a gfx942 or gfx950 ROCm GPU; detected {gfx_arch or 'unknown'}."
-            )
+            raise RuntimeError(f"AITER_MHA_V4 requires a gfx942 or gfx950 ROCm GPU; detected {gfx_arch or 'unknown'}.")
         if format_name not in supported_formats:
             raise RuntimeError(
-                f"AITER_QUANT_ATTN format={format_name!r} is not available on {gfx_arch}; "
+                f"AITER_MHA_V4 format={format_name!r} is not available on {gfx_arch}; "
                 f"use one of {sorted(supported_formats)}."
             )
         if head_size != _REQUIRED_HEAD_DIM:
-            raise NotImplementedError(f"AITER_QUANT_ATTN requires head_dim={_REQUIRED_HEAD_DIM}; got {head_size}.")
+            raise NotImplementedError(f"AITER_MHA_V4 requires head_dim={_REQUIRED_HEAD_DIM}; got {head_size}.")
         kv_heads = num_kv_heads if num_kv_heads is not None else num_heads
         if num_heads % kv_heads != 0:
             raise ValueError(
-                "AITER_QUANT_ATTN requires query heads to be divisible by KV heads; "
+                "AITER_MHA_V4 requires query heads to be divisible by KV heads; "
                 f"got num_heads={num_heads}, num_kv_heads={kv_heads}."
             )
         gqa_ratio = num_heads // kv_heads
         if gqa_ratio not in (1, 2, 4, 8, 16):
-            raise ValueError(f"AITER_QUANT_ATTN supports GQA ratios 1, 2, 4, 8, and 16; got ratio={gqa_ratio}.")
+            raise ValueError(f"AITER_MHA_V4 supports GQA ratios 1, 2, 4, 8, and 16; got ratio={gqa_ratio}.")
         if qkv_layout is not None and qkv_layout.upper() not in _SUPPORTED_LAYOUTS:
-            raise ValueError(
-                f"AITER_QUANT_ATTN expects [B, S, H, D] tensors (BSND/BSHD), not qkv_layout={qkv_layout!r}."
-            )
+            raise ValueError(f"AITER_MHA_V4 expects [B, S, H, D] tensors (BSND/BSHD), not qkv_layout={qkv_layout!r}.")
         config = get_current_diffusion_config_or_none()
         if config is not None and config.dtype is not torch.bfloat16:
-            raise TypeError(f"AITER_QUANT_ATTN requires bfloat16 model inputs; got dtype={config.dtype}.")
+            raise TypeError(f"AITER_MHA_V4 requires bfloat16 model inputs; got dtype={config.dtype}.")
 
     def forward_hip(
         self,

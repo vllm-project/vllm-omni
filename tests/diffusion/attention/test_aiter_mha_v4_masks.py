@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from tests.helpers.mark import hardware_test
-from vllm_omni.diffusion.attention.backends import aiter_quant
+from vllm_omni.diffusion.attention.backends import aiter_mha_v4
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.platforms import current_omni_platform
 
@@ -23,9 +23,9 @@ def _format_and_tolerance() -> tuple[str, float]:
     return "fp8", 1.5e-1
 
 
-def _impl(causal: bool = False) -> aiter_quant.AiterQuantImpl:
+def _impl(causal: bool = False) -> aiter_mha_v4.AiterMhaV4Impl:
     format_name, _ = _format_and_tolerance()
-    return aiter_quant.AiterQuantImpl(
+    return aiter_mha_v4.AiterMhaV4Impl(
         num_heads=_HEADS,
         head_size=_HEAD_DIM,
         softmax_scale=_HEAD_DIM**-0.5,

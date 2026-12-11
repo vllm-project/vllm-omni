@@ -46,7 +46,7 @@ def check_aiter_mha_v4_available() -> None:
     """Raise ``RuntimeError`` if the installed AITER lacks the ``mha_v4`` API used in this module."""
     if _MHA_V4_IMPORT_ERROR is not None:
         raise RuntimeError(
-            "AITER_QUANT_ATTN requires an AITER build providing aiter.ops.mha_v4 "
+            "AITER_MHA_V4 requires an AITER build providing aiter.ops.mha_v4 "
             f"(AttentionFormat, AttentionScaleMode, mha_v4, native_fp8_format): {_MHA_V4_IMPORT_ERROR}. "
             "Please install or upgrade aiter."
         ) from _MHA_V4_IMPORT_ERROR
@@ -54,7 +54,7 @@ def check_aiter_mha_v4_available() -> None:
     missing = [name for name in _MHA_V4_REQUIRED_KWARGS if name not in accepted]
     if missing:
         raise RuntimeError(
-            f"AITER_QUANT_ATTN requires a newer AITER: mha_v4 does not accept {missing}. Please upgrade aiter."
+            f"AITER_MHA_V4 requires a newer AITER: mha_v4 does not accept {missing}. Please upgrade aiter."
         )
 
 
@@ -90,10 +90,10 @@ def _aiter_mixed_attn_call(
             raise RuntimeError(f"kv_splits={kv_splits!r} needs an AITER whose mha_v4 accepts kv_splits.")
 
     if causal:
-        raise NotImplementedError("Causal attention runs outside MHA v4; see AiterQuantImpl._attend.")
+        raise NotImplementedError("Causal attention runs outside MHA v4; see AiterMhaV4Impl._attend.")
     if seqlens_k is not None:
         if not _mha_v4_accepts("seqlens_k"):
-            raise RuntimeError("Key-length AITER_QUANT_ATTN needs an AITER whose mha_v4 accepts seqlens_k.")
+            raise RuntimeError("Key-length AITER_MHA_V4 needs an AITER whose mha_v4 accepts seqlens_k.")
         scale_kwargs["seqlens_k"] = seqlens_k
 
     query = query.contiguous()

@@ -89,7 +89,7 @@ unstructured keyword dictionaries:
 
 - `quant` is consumed by FlashInfer, TRTLLM and FLASH_ATTN with backend-specific
   value validation;
-- `aiter_quant` is consumed by AITER MHA v4 and selects an
+- `aiter_mha_v4` is consumed by AITER MHA v4 and selects an
   architecture-compatible operand format;
 - `skip_softmax` is consumed by TRTLLM; and
 - `block_sparse` is consumed by block-sparse backends such as RainFusion; and

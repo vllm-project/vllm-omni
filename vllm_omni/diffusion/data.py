@@ -2594,7 +2594,7 @@ class SpargeAttnSpec:
 
 
 @dataclass
-class AiterQuantSpec:
+class AiterMhaV4Spec:
     """Typed configuration for the ROCm AITER quantized attention backend."""
 
     format: str = "fp8"
@@ -2606,11 +2606,13 @@ class AiterQuantSpec:
         self.format = str(self.format).lower()
         if self.kv_splits is not None and self.kv_splits != "auto":
             if isinstance(self.kv_splits, bool) or int(self.kv_splits) < 1:
-                raise ValueError(f"aiter_quant.kv_splits must be 'auto' or a positive integer, got {self.kv_splits!r}.")
+                raise ValueError(
+                    f"aiter_mha_v4.kv_splits must be 'auto' or a positive integer, got {self.kv_splits!r}."
+                )
             self.kv_splits = int(self.kv_splits)
         if self.format not in self._VALID_FORMATS:
             raise ValueError(
-                f"aiter_quant.format={self.format!r} unsupported; use one of {sorted(self._VALID_FORMATS)}."
+                f"aiter_mha_v4.format={self.format!r} unsupported; use one of {sorted(self._VALID_FORMATS)}."
             )
 
 
@@ -2713,7 +2715,7 @@ class AttentionSpec:
     backend: str
     skip_softmax: SkipSoftmaxSpec | None = None
     quant: AttnQuantSpec | None = None
-    aiter_quant: AiterQuantSpec | None = None
+    aiter_mha_v4: AiterMhaV4Spec | None = None
     fastvideo_vsa_topk: int | None = None
     fastvideo_vsa_provider: str = "auto"
     fastvideo_vsa_precision: str = "bf16"
@@ -2727,7 +2729,7 @@ class AttentionSpec:
         self.skip_softmax = self._coerce(self.skip_softmax, SkipSoftmaxSpec, "skip_softmax")
         self.quant = self._coerce(self.quant, AttnQuantSpec, "quant")
         self.sparge = self._coerce(self.sparge, SpargeAttnSpec, "sparge")
-        self.aiter_quant = self._coerce(self.aiter_quant, AiterQuantSpec, "aiter_quant")
+        self.aiter_mha_v4 = self._coerce(self.aiter_mha_v4, AiterMhaV4Spec, "aiter_mha_v4")
         self.block_sparse = self._coerce(self.block_sparse, BlockSparseSpec, "block_sparse")
         if self.skip_softmax is not None and self.backend.upper() != "TRTLLM_ATTN":
             raise ValueError(
@@ -2769,11 +2771,11 @@ class AttentionSpec:
             self.fastvideo_vsa_provider not in ("auto", "fastvideo") or self.fastvideo_vsa_precision != "bf16"
         ):
             raise ValueError("VSA provider/precision require the FASTVIDEO_VSA backend")
-        if self.backend.upper() == "AITER_QUANT_ATTN":
-            self.aiter_quant = self.aiter_quant or AiterQuantSpec()
-        elif self.aiter_quant is not None:
+        if self.backend.upper() == "AITER_MHA_V4":
+            self.aiter_mha_v4 = self.aiter_mha_v4 or AiterMhaV4Spec()
+        elif self.aiter_mha_v4 is not None:
             raise ValueError(
-                f"aiter_quant is only supported by the AITER_QUANT_ATTN backend, but backend={self.backend!r}."
+                f"aiter_mha_v4 is only supported by the AITER_MHA_V4 backend, but backend={self.backend!r}."
             )
         if self.fastvideo_vsa_topk is not None:
             if self.backend.upper() != "FASTVIDEO_VSA":
@@ -2836,10 +2838,10 @@ class AttentionSpec:
             if quant_kw:
                 kw["quant"] = quant_kw
             kw["quant"] = quant_kw
-        if self.aiter_quant is not None:
-            kw["format"] = self.aiter_quant.format
-            if self.aiter_quant.kv_splits is not None:
-                kw["kv_splits"] = self.aiter_quant.kv_splits
+        if self.aiter_mha_v4 is not None:
+            kw["format"] = self.aiter_mha_v4.format
+            if self.aiter_mha_v4.kv_splits is not None:
+                kw["kv_splits"] = self.aiter_mha_v4.kv_splits
         if self.fastvideo_vsa_topk is not None:
             kw["topk"] = self.fastvideo_vsa_topk
         if self.sparge is not None:
@@ -3050,7 +3052,7 @@ class AttentionConfig:
             "block_sparse",
             "name",
             "config",
-            "aiter_quant",
+            "aiter_mha_v4",
         }
         node_dict = dict(node)
         node_keys = set(node_dict)

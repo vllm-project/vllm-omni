@@ -1,6 +1,6 @@
-# AITER Quantized Attention
+# AITER MHA v4
 
-`AITER_QUANT_ATTN` runs AITER MHA v4 low-precision attention kernels on
+`AITER_MHA_V4` runs AITER MHA v4 attention kernels, in BF16 or low precision, on
 supported AMD Instinct GPUs. See the
 [AITER MHA v4 documentation](https://github.com/ROCm/aiter/blob/main/aiter/ops/mha_v4.md)
 for details about the upstream kernels and quantization recipes.
@@ -10,7 +10,7 @@ For common selection and per-role configuration, see the
 
 ## Requirements
 
-Selecting `AITER_QUANT_ATTN` requires:
+Selecting `AITER_MHA_V4` requires:
 
 - a ROCm environment;
 - a gfx942 or gfx950 GPU;
@@ -34,11 +34,11 @@ The default format is `fp8`.
 
 ## Configuration
 
-Omitting `aiter_quant` selects the default FP8 recipe:
+Omitting `aiter_mha_v4` selects the default FP8 recipe:
 
 ```bash
 vllm-omni serve <model> \
-  --diffusion-attention-backend AITER_QUANT_ATTN
+  --diffusion-attention-backend AITER_MHA_V4
 ```
 
 Choose a format with structured attention configuration:
@@ -47,14 +47,14 @@ Choose a format with structured attention configuration:
 vllm-omni serve Wan-AI/Wan2.2-T2V-A14B-Diffusers \
   --omni \
   --diffusion-attention-config \
-  '{"default":{"backend":"AITER_QUANT_ATTN","aiter_quant":{"format":"mxfp4"}}}'
+  '{"default":{"backend":"AITER_MHA_V4","aiter_mha_v4":{"format":"mxfp4"}}}'
 ```
 
 The same configuration is available through the Python API:
 
 ```python
 from vllm_omni.diffusion.data import (
-    AiterQuantSpec,
+    AiterMhaV4Spec,
     AttentionConfig,
     AttentionSpec,
     OmniDiffusionConfig,
@@ -63,8 +63,8 @@ from vllm_omni.diffusion.data import (
 config = OmniDiffusionConfig(
     diffusion_attention_config=AttentionConfig(
         default=AttentionSpec(
-            backend="AITER_QUANT_ATTN",
-            aiter_quant=AiterQuantSpec(format="mxfp4"),
+            backend="AITER_MHA_V4",
+            aiter_mha_v4=AiterMhaV4Spec(format="mxfp4"),
         ),
     ),
     ...,
@@ -85,7 +85,7 @@ backend for masked or causal attention.
 
 Ulysses sequence parallelism is supported because its Q/K/V exchange completes
 before the selected local attention backend runs. Ring attention uses a
-separate ring kernel and does not execute `AITER_QUANT_ATTN`.
+separate ring kernel and does not execute `AITER_MHA_V4`.
 
 ## Quality considerations
 

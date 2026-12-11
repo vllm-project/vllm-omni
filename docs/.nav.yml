@@ -106,6 +106,7 @@ nav:
       - Attention Backends:
         - Overview: user_guide/diffusion/attention_backends.md
         - Dense Backends: user_guide/diffusion/attention_backends/dense_backends.md
+        - AITER MHA v4: user_guide/diffusion/attention_backends/aiter_mha_v4.md
         - TRTLLM: user_guide/diffusion/attention_backends/trtllm.md
         - SageAttention: user_guide/diffusion/attention_backends/sage.md
         - FastVideo VSA: user_guide/diffusion/attention_backends/fastvideo_vsa.md
