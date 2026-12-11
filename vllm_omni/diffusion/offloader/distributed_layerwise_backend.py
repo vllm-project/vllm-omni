@@ -65,6 +65,7 @@ from .tensor_utils import (
     OffloadTensorInventory,
     clear_block_storage,
     clear_tensor_storage,
+    copy_into_physical_storage,
     describe_tensor_storage,
     flatten_physical_storage,
     group_named_tensors_by_dtype,
@@ -693,11 +694,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                 if source.is_contiguous():
                     physical_storage.copy_(source.flatten())
                 else:
-                    torch.as_strided(
-                        physical_storage,
-                        size=source.shape,
-                        stride=source.stride(),
-                    ).copy_(source)
+                    copy_into_physical_storage(physical_storage, source)
             staged[dtype] = destination
         return staged
 
@@ -739,11 +736,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                 if source.is_contiguous():
                     physical_storage.copy_(source.flatten(), non_blocking=async_copy)
                 else:
-                    torch.as_strided(
-                        physical_storage,
-                        size=source.shape,
-                        stride=source.stride(),
-                    ).copy_(source, non_blocking=async_copy)
+                    copy_into_physical_storage(physical_storage, source, non_blocking=async_copy)
 
     @torch.compiler.disable
     def prefetch_layer(self, slot: int, non_blocking: bool = True) -> None:

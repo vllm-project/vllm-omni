@@ -28,11 +28,13 @@ def test_chunk_roundtrip_preserves_scalars_strides_and_padding(mocker, world_siz
     backing = torch.arange(100, dtype=torch.float32)
     sliced = backing[3:63:3].reshape(4, 5)
     weight = torch.arange(48, dtype=torch.float32).reshape(6, 8).t().to(torch.float8_e4m3fn)
+    broadcast = torch.arange(5, dtype=torch.float32).unsqueeze(0).expand(4, 5)
     specs = [
         ("weight", weight, False),
         ("weight_scale", nn.Parameter(torch.tensor(0.25), requires_grad=False), False),
         ("input_scale", torch.tensor(0.5), True),
         ("strided_buffer", sliced, True),
+        ("broadcast_buffer", broadcast, True),
         ("empty_buffer", torch.empty(0), True),
     ]
     manifests = [
@@ -80,6 +82,8 @@ def test_chunk_roundtrip_preserves_scalars_strides_and_padding(mocker, world_siz
                 physical = full[meta.offset : meta.offset + meta.numel]
                 assert torch.count_nonzero(physical[1::3]) == 0
                 assert torch.count_nonzero(physical[2::3]) == 0
+            elif meta.name == "broadcast_buffer":
+                assert meta.numel == 5
 
     for name, expected, _ in specs:
         actual = restored[name]
@@ -145,6 +149,79 @@ def test_physical_storage_helpers_handle_broadcast_stride_zero():
     assert target_scalar.shape == (3, 4)
     assert target_scalar.stride() == (0, 0)
     assert torch.equal(target_scalar, scalar_expanded)
+
+    # Middle-dimension broadcast: shape == (2, 3, 4), stride == (4, 0, 1)
+    mid_expanded = torch.arange(8, dtype=torch.float32).reshape(2, 1, 4).expand(2, 3, 4)
+    assert mid_expanded.stride() == (4, 0, 1)
+    flat_mid = flatten_physical_storage(mid_expanded)
+    assert flat_mid.numel() == physical_storage_numel(mid_expanded) == 8
+    target_mid = torch.empty(0, dtype=torch.float32)
+    restore_tensor_storage(target_mid, mid_expanded, device="cpu")
+    assert target_mid.shape == (2, 3, 4)
+    assert target_mid.stride() == (4, 0, 1)
+    assert target_mid.data_ptr() != mid_expanded.data_ptr()
+    assert torch.equal(target_mid, mid_expanded)
+
+    # Empty expanded tensor and non-broadcast strided slice keep working
+    empty_expanded = torch.empty((1, 0), dtype=torch.float32).expand(4, 0)
+    assert flatten_physical_storage(empty_expanded).numel() == 0
+    target_empty = torch.empty(0, dtype=torch.float32)
+    restore_tensor_storage(target_empty, empty_expanded, device="cpu")
+    assert target_empty.shape == (4, 0)
+    assert target_empty.stride() == empty_expanded.stride()
+
+    strided_slice = torch.arange(12, dtype=torch.float32)[1:10:2]
+    target_slice = torch.empty(0, dtype=torch.float32)
+    restore_tensor_storage(target_slice, strided_slice, device="cpu")
+    assert target_slice.shape == strided_slice.shape
+    assert target_slice.stride() == strided_slice.stride()
+    assert target_slice.data_ptr() != strided_slice.data_ptr()
+    assert torch.equal(target_slice, strided_slice)
+
+
+def test_mmap_pack_and_copy_handle_broadcast_stride_zero():
+    expanded = torch.arange(8, dtype=torch.bfloat16).unsqueeze(0).expand(4, 8)
+    scalar_expanded = torch.tensor(3.5, dtype=torch.float32).expand(3, 4)
+    cpu_sources, metadata = dist_backend.DistributedLayerwiseOffloadHook._collect_mmap_sources(
+        {},
+        {"expanded": expanded, "scalar_expanded": scalar_expanded},
+        None,
+        None,
+    )
+    assert metadata[torch.bfloat16][0]["numel"] == 8
+    assert metadata[torch.bfloat16][0]["stride"] == (0, 1)
+    assert metadata[torch.float32][0]["numel"] == 1
+    assert metadata[torch.float32][0]["stride"] == (0, 0)
+
+    slot_buffers = {
+        dtype: torch.zeros(sum(meta["numel"] for meta in metas), dtype=dtype) for dtype, metas in metadata.items()
+    }
+    staged = dist_backend.DistributedLayerwiseOffloadHook._pack_mmap_sources(cpu_sources, metadata, slot_buffers)
+    for expected, dtype in ((expanded, torch.bfloat16), (scalar_expanded, torch.float32)):
+        meta = metadata[dtype][0]
+        reconstructed = torch.as_strided(
+            staged[dtype][meta["offset"] : meta["offset"] + meta["numel"]],
+            size=meta["shape"],
+            stride=meta["stride"],
+        )
+        assert reconstructed.stride() == expected.stride()
+        assert torch.equal(reconstructed, expected)
+
+    device_buffers = {
+        dtype: torch.zeros(sum(meta["numel"] for meta in metas), dtype=dtype) for dtype, metas in metadata.items()
+    }
+    dist_backend.DistributedLayerwiseOffloadHook._copy_mmap_sources_to_device(
+        cpu_sources, metadata, device_buffers, non_blocking=False
+    )
+    for expected, dtype in ((expanded, torch.bfloat16), (scalar_expanded, torch.float32)):
+        meta = metadata[dtype][0]
+        reconstructed = torch.as_strided(
+            device_buffers[dtype][meta["offset"] : meta["offset"] + meta["numel"]],
+            size=meta["shape"],
+            stride=meta["stride"],
+        )
+        assert reconstructed.stride() == expected.stride()
+        assert torch.equal(reconstructed, expected)
 
 
 @pytest.mark.parametrize("kind", ["parameter", "buffer"])
