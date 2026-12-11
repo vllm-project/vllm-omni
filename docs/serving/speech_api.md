@@ -704,7 +704,8 @@ the same sampling override validation, precedence, and normalization as REST.
 | `seeded_isolation` | bool | false | Explicit opt-in to scheduler isolation for a seeded session: the request waits for the engine to drain and runs alone, which makes its output byte-reproducible under concurrency but lowers throughput while it runs. Requires a seed. A seed alone keeps normal continuous batching. |
 
 ASCII punctuation and the Urdu full stop `۔` only end a unit when whitespace or
-`input.done` follows them, and decimals (`3.14`), thousands separators
+`input.done` follows them (`۔` also ends a unit when another terminator such as
+`؟` or `…` follows it directly), and decimals (`3.14`), thousands separators
 (`1,000`), abbreviations (`Dr.`, `e.g.`), initials (`J. R.`) and unspaced `۔`
 inside initialisms or numbers (`ایم۔اے`, `3۔5`) are not treated as boundaries.
 A punctuation run and any closing quote or bracket stay with the unit they

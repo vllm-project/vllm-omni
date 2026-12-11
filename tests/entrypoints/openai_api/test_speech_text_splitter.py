@@ -112,6 +112,12 @@ class TestSpeechTextSplitter:
         splitter = SpeechTextSplitter("sentence")
         assert splitter.feed("وہ ایم۔اے پاس ہے، قیمت 3۔5 روپے ہے۔ ٹھیک") == ["وہ ایم۔اے پاس ہے، قیمت 3۔5 روپے ہے۔"]
 
+    def test_urdu_full_stop_before_space_splits_even_in_initialism(self):
+        # Unlike ASCII initials (`J. R.`), a spaced Urdu initialism is not
+        # recognized as an abbreviation, so it splits after `۔`.
+        splitter = SpeechTextSplitter("sentence")
+        assert splitter.feed("ایم۔ اے") == ["ایم۔"]
+
     @pytest.mark.parametrize("granularity", ["sentence", "clause"])
     @pytest.mark.parametrize("terminator", ["؟", "…"])
     def test_urdu_full_stop_preserves_adjacent_terminator(self, granularity, terminator):

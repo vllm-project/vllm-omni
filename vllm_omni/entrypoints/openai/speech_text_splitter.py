@@ -16,7 +16,9 @@ from __future__ import annotations
 # ASCII punctuation is ambiguous (abbreviations, decimals, thousands
 # separators), so it only closes a unit when whitespace or a flush follows.
 # Script-specific marks below are unambiguous and close a unit as soon as the
-# character after them is known.
+# character after them is known, except the Urdu full stop, which is gated like
+# ASCII punctuation because it also appears inside initialisms (`ایم۔اے`) and
+# numbers (`3۔5`).
 _ASCII_SENTENCE_TERMINATORS = frozenset(".!?")
 _ASCII_CLAUSE_TERMINATORS = _ASCII_SENTENCE_TERMINATORS | frozenset(",;")
 _SCRIPT_SENTENCE_TERMINATORS = frozenset(
