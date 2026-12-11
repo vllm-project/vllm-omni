@@ -120,7 +120,7 @@ steps:
           RUN_ADVANCED
 
     # Mirrors the CUDA MERGE "Entrypoint Test with H100" selection: the advanced
-    # Qwen3-Omni duplex-playback and /v1/realtime cases (22 + 9). CUDA runs them
+    # Qwen3-Omni duplex-playback and /v1/realtime cases (23 + 9). CUDA runs them
     # in about 31 minutes on H100; MI300 also pays cold AITER compilation.
     # Blocking after 23 consecutive green main runs.
     - label: "MERGE · Qwen3-Omni Realtime and Duplex Entrypoints · 2-GPU"
@@ -138,7 +138,7 @@ steps:
         - mkdir -p "$$ROCM_MERGE_ARTIFACT_DIR"
         - |
           set -euo pipefail
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 31 \
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 32 \
             tests/entrypoints/openai_api/test_qwen3_omni_duplex_playback.py \
             tests/entrypoints/openai_api/test_qwen3_omni_realtime_websocket.py \
             -m 'advanced_model and omni and rocm and MI325 and cards_2 and not nvidia_only' \
@@ -168,8 +168,8 @@ steps:
           skipped = sum(int(suite.attrib.get("skipped", "0")) for suite in suites)
           failures = sum(int(suite.attrib.get("failures", "0")) for suite in suites)
           errors = sum(int(suite.attrib.get("errors", "0")) for suite in suites)
-          if tests != 31 or skipped != 0 or failures != 0 or errors != 0:
-              print("Expected exactly 31 executed Qwen3-Omni realtime and duplex entrypoint tests; "
+          if tests != 32 or skipped != 0 or failures != 0 or errors != 0:
+              print("Expected exactly 32 executed Qwen3-Omni realtime and duplex entrypoint tests; "
                     f"tests={tests}, skipped={skipped}, failures={failures}, errors={errors}", file=sys.stderr)
               raise SystemExit(5)
           ' "$$ROCM_MERGE_ARTIFACT_DIR/pytest.xml"; then
@@ -790,6 +790,26 @@ steps:
           tests/e2e/online_serving/test_qwen3_omni.py
           -m 'advanced_model and rocm and MI325 and not nvidia_only'
           --run-level 'advanced_model'
+
+    # CUDA MERGE "Omni · Qwen3-Omni Test" Thinking cases. Long-audio analysis
+    # returns no text on MI300 and stays CUDA-only for now.
+    - label: "MERGE · Qwen3-Omni Thinking · 2-GPU"
+      agent_pool: mi300_2
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: Blocking
+      timeout_in_minutes: 70
+      env:
+        ROCM_DIFFUSION_RUN_LEVEL: advanced_model
+        VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Thinking"
+      artifact_paths:
+        - "artifacts/rocm-qwen3-omni-thinking-merge/**/*"
+      commands:
+        - >-
+          bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+          2 4 60m rocm-qwen3-omni-thinking-merge
+          tests/e2e/online_serving/test_qwen3_omni_thinking.py
+          -m 'advanced_model and rocm and MI325 and cards_2 and not nvidia_only'
 
     - label: "Qwen3-Omni SHM Leak Test"
       agent_pool: mi300_2
