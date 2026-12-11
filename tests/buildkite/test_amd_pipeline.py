@@ -1566,7 +1566,6 @@ def test_tts_additions_restore_aiter_mha_and_cap_cpu_threads() -> None:
         assert step["env"][var] == "4"
 
 
-_QUANTIZATION_MARKER = "-m 'full_model and diffusion and rocm and MI325 and cards_1 and not nvidia_only'"
 _QUANTIZATION_LTX2_NODES = (
     "tests/diffusion/quantization/test_quantization_fp8.py::test_single_stage_ltx2_fp8_uses_less_memory",
     '"tests/diffusion/quantization/test_quantization_quality.py::test_quantization_quality[fp8_ltx2]"',
@@ -1576,9 +1575,8 @@ _QUANTIZATION_LTX2_NODES = (
 @pytest.mark.parametrize(
     ("label", "expected", "gguf"),
     [
-        ("Diffusion · Quantization · 1-GPU", "1 17 165m rocm-diffusion-quantization", False),
+        ("Diffusion · Quantization · 1-GPU", "1 15 165m rocm-diffusion-quantization", False),
         ("Diffusion · Quantization · GGUF · 1-GPU", "1 2 75m rocm-diffusion-quantization-gguf", True),
-        ("Diffusion · Quantization · LTX-2 FP8 · 1-GPU", "1 2 105m rocm-diffusion-quantization-ltx2", False),
     ],
 )
 def test_diffusion_quantization_nightly_jobs_mirror_cuda_scopes(label: str, expected: str, gguf: bool) -> None:
@@ -1593,7 +1591,15 @@ def test_diffusion_quantization_nightly_jobs_mirror_cuda_scopes(label: str, expe
     deps = [d for d in step["source_file_dependencies"] if d != "rocm_hf_offline"]
     assert deps == ["diffusion_quantization", "rocm_diffusion_nightly_runner"]
     assert f"run-rocm-diffusion-nightly.sh {expected}" in " ".join(command.split())
-    assert command.count(_QUANTIZATION_MARKER) == 1
+    if label == "Diffusion · Quantization · 1-GPU":
+        assert (
+            command.count(
+                "-m '(core_model or full_model or slow) and diffusion and rocm and MI325 and cards_1 and not nvidia_only'"
+            )
+            == 1
+        )
+    elif label == "Diffusion · Quantization · GGUF · 1-GPU":
+        assert command.count("-m 'slow and diffusion and rocm and MI325 and cards_1 and not nvidia_only'") == 1
     # The GGUF plugin replaces DiffusersPipelineLoader.load_weights; keep it
     # away from the online-quant CPU-offload cases.
     assert ('pip install "vllm-gguf-plugin==0.0.4"' in commands) is gguf
@@ -1604,8 +1610,6 @@ def test_diffusion_quantization_nightly_jobs_mirror_cuda_scopes(label: str, expe
         # BAGEL's masked AITER module is built after the cache sets AITER_JIT_DIR.
         warm_at = next(index for index, item in enumerate(commands) if "flash_attn_func(q, q, q, causal=True)" in item)
         assert commands.index(AITER_MHA_CACHE_PREPARE) < warm_at < len(commands) - 1
-    elif label.endswith("LTX-2 FP8 · 1-GPU"):
-        assert all(node in command for node in _QUANTIZATION_LTX2_NODES)
 
 
 @pytest.mark.parametrize(
@@ -4552,7 +4556,7 @@ def test_hunyuanvideo15_accuracy_is_one_blocking_nightly_job() -> None:
     assert step["mirror_hardwares"] == ["amdproduction"]
     assert step["timeout_in_minutes"] == 180
     commands = "\n".join(step["commands"])
-    assert "full_model and diffusion and rocm and MI325 and cards_1" in commands
+    assert "slow and diffusion and rocm and MI325 and cards_1" in commands
     assert "--run-level full_model" in commands
     assert "--collect-only" in commands
     assert "exit 5" in commands
