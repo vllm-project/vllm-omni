@@ -537,7 +537,7 @@ steps:
         source_file_dependencies:
           - diffusion_minimax_h3_perf
           - diffusion_offloader
-        timeout_in_minutes: 180
+        timeout_in_minutes: 240
         depends_on: image-build-a5
         mirror_hardwares: a5_npu_4
         env:
