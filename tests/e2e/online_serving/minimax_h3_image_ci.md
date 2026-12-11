@@ -40,7 +40,8 @@ have no device-specific performance thresholds.
 
 | CI device | Deployment | Pytest device count |
 | --- | --- | ---: |
-| H100 or MI325, 1 card | DiT and text-encoder layer offload | 1 |
+| H100, 1 card | DiT and text-encoder layer offload | 1 |
+| MI325, 1 card | Resident model (layer offload exceeds the 150 GiB CI pod) | 1 |
 | H100 or MI325, 4 cards | Resident DiT TP4 and text-encoder TP4 | 4 |
 | Atlas 800T A3, 1 card | Ulysses SP2, text-encoder TP2, DiT layer offload with AllGather | 2 |
 | Atlas 800T A3, 4 cards | Resident DiT TP8 and text-encoder TP8 | 8 |
