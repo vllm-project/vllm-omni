@@ -697,12 +697,13 @@ and the CFM setup-cache capacity are unchanged.
 The measured CUDA Seed-TTS configuration used Thinker ngram speculation, 16-frame
 Talker K-step, two Code2Wav replicas on one GPU, grouped reference setup of
 four, HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
-The turn and H200 deployments explicitly select four Code2Wav replicas.
-The shared duplex deployment admits 16 live sessions and uses two replicas
-to reduce replicated weights, graphs and runtime allocations. This capacity split is not a hardware qualification or a
-guarantee of the same throughput on different GPUs. Connector tuning is scoped
-to `platforms.cuda.connectors` in the existing YAML; other platforms retain their
-shared defaults, including FP32 Flow for NPU cross-reference CFM batching.
+The single-GPU CUDA Turn and shared duplex deployments use two Code2Wav
+replicas to limit memory used by replicated weights, graphs and runtime
+allocations. The shared duplex deployment admits 16 live sessions. The H200
+duplex profile selects four replicas. Capacity and throughput depend on the GPU.
+Connector tuning is scoped to `platforms.cuda.connectors` in the existing YAML.
+Other platforms retain their shared defaults, including FP32 Flow for NPU
+cross-reference CFM batching.
 Speaker replay also checks the selected backend, so CPU ONNX Runtime and
 TensorRT overrides remain usable. The development runs used private CUDA MPS
 on one L20X; the CUDA tuning is not qualified for other platforms.
