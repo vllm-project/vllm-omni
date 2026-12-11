@@ -99,10 +99,10 @@ variants:
         extra_args: ["--num-gpus", "8", "--tensor-parallel-size", "4", "--cfg-parallel-size", "2", "--vae-patch-parallel-size", "8", "--vae-parallel-mode", "tile", "--stage-overrides", '{"0": {"model_config": {"offload_guardrail_models": true}}}']
       rtx_pro_6000:
         extra_args: ["--vae-use-tiling", "--enable-distributed-layerwise-offload", "--dlo-no-use-allgather", "--dlo-resident-layers", "48", "--stage-overrides", '{"0": {"model_config": {"offload_guardrail_models": true}}}']
-        extra_env: {VLLM_OMNI_VIDEO_SYNC_TIMEOUT: "14400", VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "14400"}
+        extra_env: {VLLM_OMNI_VIDEO_SYNC_TIMEOUT: "14400", VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "14400", VLLM_OMNI_EXECUTE_MODEL_TIMEOUT: "14400"}
       rtx_pro_6000_2x:
         extra_args: ["--num-gpus", "2", "--tensor-parallel-size", "2", "--vae-patch-parallel-size", "2", "--vae-parallel-mode", "tile"]
-        extra_env: {VLLM_OMNI_VIDEO_SYNC_TIMEOUT: "14400", VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "14400"}
+        extra_env: {VLLM_OMNI_VIDEO_SYNC_TIMEOUT: "14400", VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "14400", VLLM_OMNI_EXECUTE_MODEL_TIMEOUT: "14400"}
       l40s:
         extra_args: ["--vae-use-tiling", "--enable-distributed-layerwise-offload", "--dlo-no-use-allgather", "--dlo-resident-layers", "10", "--enforce-eager", "--stage-overrides", '{"0": {"model_config": {"offload_guardrail_models": true}}}']
 

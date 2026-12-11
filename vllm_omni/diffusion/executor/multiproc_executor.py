@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import concurrent.futures
-import math
 import multiprocessing as mp
 import multiprocessing.connection
 import os
@@ -33,6 +32,9 @@ from vllm_omni.diffusion.data import (
 )
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.executor.async_output_cache import AsyncOutputFutureMixin
+from vllm_omni.diffusion.executor.timeout_utils import (
+    positive_timeout_seconds as _positive_timeout_seconds,
+)
 from vllm_omni.diffusion.ipc import DIFFUSION_RPC_RESULT_ENVELOPE, unpack_diffusion_output_shm
 from vllm_omni.diffusion.sched.request_scheduler import (
     build_rank_local_dp_extra_args_signature,
@@ -52,27 +54,6 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _DEQUEUE_TIMEOUT_S = 5.0
-
-
-def _positive_timeout_seconds(env_name: str, default: float) -> float:
-    """Parse a deadline budget from the environment.
-
-    Zero, negative, NaN and infinite values all defeat the deadline arithmetic in
-    ``collective_rpc``: zero expires before any reply can arrive, while NaN and
-    infinity never expire and leave a live-but-stuck rank hanging forever. Reject
-    them at import so a bad setting fails loudly instead of silently disabling
-    worker recovery.
-    """
-    raw = os.environ.get(env_name)
-    if raw is None:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        value = float("nan")
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{env_name} must be a finite positive number of seconds, got {raw!r}")
-    return value
 
 
 _DLO_DP_WAVE_TIMEOUT_S = _positive_timeout_seconds("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", 600.0)

@@ -40,8 +40,10 @@ from vllm_omni.diffusion.data import (
 )
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.executor.async_output_cache import AsyncOutputFutureMixin
+from vllm_omni.diffusion.executor.timeout_utils import (
+    positive_timeout_seconds as _positive_timeout_seconds,
+)
 from vllm_omni.diffusion.media import DiffusionMediaOutput
-from vllm_omni.diffusion.offloader.config import any_selected_component_uses_allgather
 from vllm_omni.diffusion.request_streaming import request_chunk_transport
 from vllm_omni.diffusion.sched.request_scheduler import (
     build_rank_local_dp_extra_args_signature,
@@ -68,7 +70,11 @@ _WORKER_INIT_TIMEOUT_S = 7200
 _HEALTH_CHECK_TIMEOUT_S = 10
 # Must stay below StageDiffusionClient's wait for the Ray subprocess to exit.
 _WORKER_SHUTDOWN_TIMEOUT_S = 5.0
-_DLO_DP_WAVE_TIMEOUT_S = float(os.environ.get("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", 600.0))
+_DLO_DP_WAVE_TIMEOUT_S = _positive_timeout_seconds("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", 600.0)
+# execute_model runs the whole denoise loop, so it gets the same
+# step-count-scaled budget as the multiproc executor instead of the DLO wave
+# cadence. Keep the env name aligned across executors.
+_EXECUTE_MODEL_TIMEOUT_S = _positive_timeout_seconds("VLLM_OMNI_EXECUTE_MODEL_TIMEOUT", 3600.0)
 _CHUNK_BARRIER_TIMEOUT_S = 30.0
 _CHUNK_PUMP_JOIN_TIMEOUT_S = 2.0
 _REQUEST_CHUNK_EXECUTE_METHODS = frozenset({"execute_model", "execute_model_batch"})
@@ -856,7 +862,7 @@ class RayDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             try:
                 results = self.collective_rpc(
                     "execute_model",
-                    timeout=_DLO_DP_WAVE_TIMEOUT_S,
+                    timeout=_EXECUTE_MODEL_TIMEOUT_S,
                     args=(new_reqs, self.od_config, scheduler_output.kv_prefetch_job),
                     unique_reply_rank=None,
                     exec_all_ranks=True,
@@ -897,15 +903,12 @@ class RayDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             if new_req.diffusion_kv_metadata is not None:
                 args += (new_req.diffusion_kv_metadata,)
             try:
-                timeout_options: dict[str, Any] = {}
-                if any_selected_component_uses_allgather(self.od_config):
-                    timeout_options["timeout"] = _DLO_DP_WAVE_TIMEOUT_S
                 result = self.collective_rpc(
                     "execute_model",
                     args=args,
                     unique_reply_rank=0,
                     exec_all_ranks=True,
-                    **timeout_options,
+                    timeout=_EXECUTE_MODEL_TIMEOUT_S,
                 )
                 if not isinstance(result, DiffusionOutput):
                     raise RuntimeError(f"Unexpected response type: {type(result)!r}")
