@@ -945,3 +945,100 @@ def test_denoise_clears_forward_context_progress_on_error():
             None,
             None,
         )
+
+
+def _init_image_pipeline_with_stub_components(tmp_path, monkeypatch, quantization_config: Any) -> dict[str, Any]:
+    from types import SimpleNamespace
+
+    (tmp_path / "model_index.json").write_text(
+        json.dumps(
+            {
+                "_class_name": "MiniMaxH3ImagePipeline",
+                "_minimax_h3": {
+                    "partition": "image",
+                    "tasks": ["t2i", "edit"],
+                    "pdd_fused_heads": "pdd_fused_heads.safetensors",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "pdd_config.json").write_text(json.dumps(_RELEASE_PDD), encoding="utf-8")
+
+    captured: dict[str, Any] = {}
+
+    class _StubDiT(torch.nn.Module):
+        def __init__(self, od_config: OmniDiffusionConfig, quant_config: Any = None) -> None:
+            super().__init__()
+            del od_config
+            self.arch = SimpleNamespace(audio_enabled=False)
+            self.adaln_cache = SimpleNamespace(online_checkpoint=False)
+            captured["transformer"] = quant_config
+
+        def independently_managed_offload_paths(self) -> tuple[str, ...]:
+            return ()
+
+    class _StubEncoder(torch.nn.Module):
+        def __init__(
+            self,
+            model_path: str,
+            *,
+            device: torch.device,
+            load_model: bool,
+            encoder_group: Any,
+            quant_config: Any = None,
+        ) -> None:
+            super().__init__()
+            del model_path, device, load_model, encoder_group
+            captured["text_encoder"] = quant_config
+
+    monkeypatch.setattr(h3i, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(h3i, "MiniMaxH3DiTModel", _StubDiT)
+    monkeypatch.setattr(h3i, "MiniMaxH3Qwen3VLEncoder", _StubEncoder)
+    monkeypatch.setattr(h3i, "Qwen2TokenizerFast", SimpleNamespace(from_pretrained=lambda *a, **k: object()))
+    monkeypatch.setattr(h3i, "Qwen3VLProcessor", SimpleNamespace(from_pretrained=lambda *a, **k: object()))
+    monkeypatch.setattr(h3i, "MiniMaxH3ImageVAE", SimpleNamespace(from_pretrained=lambda *a, **k: torch.nn.Module()))
+    monkeypatch.setattr(h3i, "_dit_rank_world", lambda: (None, 0, 1))
+    monkeypatch.setattr(h3i.MiniMaxH3ImagePipeline, "_build_text_encoder_group", lambda self, tp: None)
+
+    config = OmniDiffusionConfig(model=str(tmp_path), quantization_config=quantization_config)
+    h3i.MiniMaxH3ImagePipeline(od_config=config)
+    return captured
+
+
+@pytest.mark.parametrize(
+    ("quant_spec", "expected_dit_name", "expected_encoder_name"),
+    [
+        (None, None, None),
+        ("fp8", "fp8", "fp8"),
+        ({"transformer": {"method": "fp8"}}, "fp8", None),
+        ({"text_encoder": {"method": "fp8"}}, None, "fp8"),
+    ],
+)
+def test_init_forwards_resolved_text_encoder_quant_config(
+    tmp_path,
+    monkeypatch,
+    quant_spec,
+    expected_dit_name,
+    expected_encoder_name,
+):
+    captured = _init_image_pipeline_with_stub_components(tmp_path, monkeypatch, quant_spec)
+
+    dit_qc = captured["transformer"]
+    enc_qc = captured["text_encoder"]
+    assert (None if dit_qc is None else dit_qc.get_name()) == expected_dit_name
+    assert (None if enc_qc is None else enc_qc.get_name()) == expected_encoder_name
+
+
+def test_init_skips_pre_quantized_text_encoder_config(tmp_path, monkeypatch):
+    from unittest.mock import create_autospec
+
+    from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+
+    pre_quant = create_autospec(QuantizationConfig, instance=True)
+    pre_quant.get_name.return_value = "modelopt"
+
+    captured = _init_image_pipeline_with_stub_components(tmp_path, monkeypatch, pre_quant)
+
+    assert captured["transformer"] is pre_quant
+    assert captured["text_encoder"] is None
