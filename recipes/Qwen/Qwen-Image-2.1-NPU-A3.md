@@ -46,8 +46,8 @@ resolution and the condition-image count.
 | Multi-image edit, 3 images | `edit3.jsonl` (3) | 2334–2336 | 10 | 1 |
 | Multi-image edit, 4 images | `edit4.jsonl` (3) | 2234–2236 | 10 | 1 |
 
-The fixed prompts and condition images are included in the evidence bundle attached
-to the PR; the automation harness is internal.
+The prompts and condition images are downloaded in Command step 3; the
+automation harness is internal and is not synced to the repository.
 
 ## References
 
@@ -62,16 +62,17 @@ to the PR; the automation harness is internal.
 | Item | A3 |
 | - | - |
 | Accelerator | Ascend A3 |
-| HBM per device | 64 GB |
-| Devices | 16 (the test uses a set of free cards) |
+| Physical cards | 16 |
+| HBM per die | 64 GB |
+| Visible dies per profile | 1 (TP1), 2 (TP2/SP2), 4 (SP4) |
 | Interconnect | HCCS |
-| Qualification scope | Single node, exclusive selected cards; align `npu-smi` before/after on shared hosts |
+| Qualification scope | Single node; exclusive selected dies; align `npu-smi` before/after on shared hosts |
 
 ## Software environment
 
 | Item | Value |
 | - | - |
-| Image | `quay.io/ascend/vllm-omni:v0.34.0-a3` (digest in the measured environment) |
+| Image | `quay.io/ascend/vllm-omni:v0.34.0-a3` (digest `sha256:584e105786b352505427ef81b9080b90267e12114462221f3db41b7988eb044b`) |
 | OS | Ubuntu from the image |
 | vLLM / vLLM-Ascend | 0.34.0 (in the image) |
 | vLLM-Omni | v0.34.0 (upstream `vllm-project/vllm-omni` tag `v0.34.0`, commit `06a28821a`) |
@@ -81,101 +82,81 @@ to the PR; the automation harness is internal.
 
 ## Command
 
-```bash
-export IMAGE=quay.io/ascend/vllm-omni:v0.34.0-a3
-export CARDS="<free-card-ids>"   # replace with the ids of the free devices
-DEVICE_ARGS=()
-for d in $CARDS; do DEVICE_ARGS+=(--device "/dev/davinci$d"); done
+Required tools: `git`, `docker`, `curl`, `tar`, `jq`, `base64`, `python3`.
 
+### 1. Start the container (TP1 example)
+
+```bash
 docker run --rm --name vllm-omni-npu --shm-size=64g \
-  "${DEVICE_ARGS[@]}" --device /dev/davinci_manager \
+  --device /dev/davinci0 --device /dev/davinci_manager \
   --device /dev/devmm_svm --device /dev/hisi_hdc \
   -v /usr/local/dcmi:/usr/local/dcmi -v /usr/local/bin/npu-smi:/usr/local/bin/npu-smi \
   -v /usr/local/Ascend/driver/lib64/:/usr/local/Ascend/driver/lib64/ \
   -v /usr/local/Ascend/driver/version.info:/usr/local/Ascend/driver/version.info \
   -v /etc/ascend_install.info:/etc/ascend_install.info \
-  -v /data:/data -p 8091:8091 -it "$IMAGE" bash
-
-# Inside the container: install vLLM-Omni v0.34.0
-git clone -b v0.34.0 https://github.com/vllm-project/vllm-omni.git /data/vllm-omni
-cd /data/vllm-omni && VLLM_OMNI_TARGET_DEVICE=npu pip install -v -e . --no-build-isolation
+  -v /data:/data -p 8091:8091 -it quay.io/ascend/vllm-omni:v0.34.0-a3 bash
 ```
 
-Set `CARDS` to the free devices on the host before starting the container.
+This is the single-die TP1 example. For TP2/SP2/SP4, add the matching
+`--device /dev/davinciN` flags; see the profile table below.
 
-The in-repo benchmark client also needs a few Python packages:
+### 2. Install vLLM-Omni and client dependencies
 
 ```bash
+git clone -b v0.34.0 https://github.com/vllm-project/vllm-omni.git /data/vllm-omni
+cd /data/vllm-omni
+VLLM_OMNI_TARGET_DEVICE=npu pip install -v -e . --no-build-isolation
 pip install pandas pillow aiohttp tqdm requests
 ```
 
+### 3. Download the replay fixtures
+
+```bash
+curl -L -o /tmp/qwen21-evidence.tar.gz \
+  https://github.com/HowYoung0202/vllm-omni/releases/download/qwen21-a3-evidence-20261208-r3/qwen21_a3_evidence_20261208_r3.tar.gz
+
+mkdir -p /tmp/qwen21-evidence
+tar -xzf /tmp/qwen21-evidence.tar.gz -C /tmp/qwen21-evidence
+
+mkdir -p tests
+cp -r "/tmp/qwen21-evidence/replay/tests/qwen2.1 temp" tests/
+```
+
+Run every client command below from `/data/vllm-omni` (the repository root).
+The manifests are `tests/qwen2.1 temp/prompts/...`; edit `image_paths` are
+repo-root-relative.
+
+### 4. Start the server (TP1)
+
+```bash
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
+export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
+export ASCEND_RT_VISIBLE_DEVICES=0
+
+vllm serve Qwen/Qwen-Image-2.1-Turbo --omni --host 0.0.0.0 --port 8091 \
+  --served-model-name Qwen/Qwen-Image-2.1-Turbo \
+  --num-gpus 1 --enforce-eager --trust-remote-code
+```
+
+`Qwen/Qwen-Image-2.1-Turbo` is the public model ID. To serve the base model,
+use `Qwen/Qwen-Image-2.1` and set 20 steps per request.
+
 ### Serve profiles
 
-| Profile | Devices | Key flags |
-| - | - | - |
-| TP1 | 1 | `--num-gpus 1` |
-| TP2 | 2 | `--num-gpus 2 --tensor-parallel-size 2` |
-| SP2 | 2 | `--num-gpus 2 --ulysses-degree 2 --ulysses-mode strict` |
-| SP4 | 4 | `--num-gpus 4 --ulysses-degree 4 --ulysses-mode strict` |
+| Profile | Example visible dies | `--num-gpus` | Additional flags |
+| - | - | -: | - |
+| TP1 | `0` | 1 | — |
+| TP2 | `0,1` | 2 | `--tensor-parallel-size 2` |
+| SP2 | `0,1` | 2 | `--ulysses-degree 2 --ulysses-mode strict` |
+| SP4 | `0-3` | 4 | `--ulysses-degree 4 --ulysses-mode strict` |
 
-Common flags: `--enforce-eager --trust-remote-code`. Before each command, select
-the free devices with `ASCEND_RT_VISIBLE_DEVICES`; `--num-gpus` is their count.
-
-```bash
-export ASCEND_RT_VISIBLE_DEVICES="<free-card-ids>"   # replace
-
-# TP1 (single card)
-vllm serve /data/models/Qwen-Image-2.1-Turbo --omni --host 0.0.0.0 --port 8091 \
-  --served-model-name Qwen/Qwen-Image-2.1-Turbo \
-  --num-gpus 1 --enforce-eager --trust-remote-code
-
-# TP2 (2-card tensor parallel)
-vllm serve /data/models/Qwen-Image-2.1-Turbo --omni --host 0.0.0.0 --port 8091 \
-  --served-model-name Qwen/Qwen-Image-2.1-Turbo \
-  --num-gpus 2 --tensor-parallel-size 2 \
-  --enforce-eager --trust-remote-code
-
-# SP2 (2-card Ulysses)
-vllm serve /data/models/Qwen-Image-2.1-Turbo --omni --host 0.0.0.0 --port 8091 \
-  --served-model-name Qwen/Qwen-Image-2.1-Turbo \
-  --num-gpus 2 --ulysses-degree 2 --ulysses-mode strict \
-  --enforce-eager --trust-remote-code
-
-# SP4 (4-card Ulysses)
-vllm serve /data/models/Qwen-Image-2.1-Turbo --omni --host 0.0.0.0 --port 8091 \
-  --served-model-name Qwen/Qwen-Image-2.1-Turbo \
-  --num-gpus 4 --ulysses-degree 4 --ulysses-mode strict \
-  --enforce-eager --trust-remote-code
-```
-
-For the base model, change the checkpoint path and `--served-model-name
-Qwen/Qwen-Image-2.1`, and set `num_inference_steps` per request (20 or 50).
-
-```bash
-vllm serve /data/models/Qwen-Image-2.1 --omni --host 0.0.0.0 --port 8091 \
-  --served-model-name Qwen/Qwen-Image-2.1 \
-  --num-gpus 1 --enforce-eager --trust-remote-code
-```
-
-Replace `/data/models/...` with the local checkpoint path or the Hugging Face
-repository id (`Qwen/Qwen-Image-2.1-Turbo`).
+The die ids above are examples. Use `npu-smi` to pick free dies, set
+`ASCEND_RT_VISIBLE_DEVICES` to those visible dies, and add the matching
+`--device /dev/davinciN` flags to `docker run`.
 
 ### Benchmark client
 
-The client reads one request per JSONL line. A minimal text-to-image file:
-
-```jsonl
-{"prompt": "A ceramic teapot on a wooden table", "seed": 42, "true_cfg_scale": 1.0}
-```
-
-For edits add `image_paths`; paths are resolved from `<repo>/tests` (the
-perf runner's working directory), so use repo-relative paths or absolute paths:
-
-```jsonl
-{"prompt": "Picture 1 is the subject, Picture 2 is the background. Combine them.", "seed": 42, "image_paths": ["/abs/path/ref1.png", "/abs/path/ref2.png"]}
-```
-
-Measure 1024² text-to-image (20 prompts, one warmup discarded):
+Text-to-image (20 prompts, one warmup discarded):
 
 ```bash
 python benchmarks/diffusion/diffusion_benchmark_serving.py \
@@ -187,7 +168,7 @@ python benchmarks/diffusion/diffusion_benchmark_serving.py \
   --output-file t2i_1024_metrics.json
 ```
 
-Measure 4-image edit (10 prompts, one warmup discarded):
+Multi-image edit (10 prompts, one warmup discarded):
 
 ```bash
 python benchmarks/diffusion/diffusion_benchmark_serving.py \
@@ -200,21 +181,8 @@ python benchmarks/diffusion/diffusion_benchmark_serving.py \
   --output-file edit4_metrics.json
 ```
 
-Run the commands from the repository root. The replay edit manifests use
-repo-root-relative `image_paths` (`tests/qwen2.1 temp/assets/...`).
-
-The exact replay inputs are in the evidence bundle:
-
-| Workload | Manifest | Condition images |
-| - | - | - |
-| Text-to-image | `replay/tests/qwen2.1 temp/prompts/t2i.jsonl` | — |
-| Teapot anchor | `replay/tests/qwen2.1 temp/prompts/anchor_teapot.jsonl` | — |
-| Multi-image edit 1–4 | `replay/tests/qwen2.1 temp/prompts/edit1.jsonl` … `edit4.jsonl` | `replay/tests/qwen2.1 temp/assets/ref1.png` … `ref4.png` |
-
-Copy `replay/tests/qwen2.1 temp/` into `<repo>/tests/` before running.
-Both `--dataset-path` and the replay `image_paths` are resolved from the
-repository root. Without these exact inputs, the commands reproduce the
-method but not the table numbers.
+The full matrix and derived speedup tables are in the evidence bundle
+(`raw/*.json`); this recipe keeps the latency and memory summaries.
 
 ## Verification
 
@@ -233,13 +201,14 @@ curl -sS -X POST http://127.0.0.1:8091/v1/images/generations \
 curl -sS -X POST http://127.0.0.1:8091/v1/images/edits \
   -F model=Qwen/Qwen-Image-2.1-Turbo \
   -F 'prompt=Picture 1 is the subject, Picture 2 is the background. Combine them into one coherent image.' \
-  -F image=@ref1.png -F image=@ref2.png -F seed=42 \
+  -F image=@"tests/qwen2.1 temp/assets/ref1.png" -F image=@"tests/qwen2.1 temp/assets/ref2.png" -F seed=42 \
   | jq -r '.data[0].b64_json' | base64 -d > edit.png
 ```
 
-Replace `ref1.png`/`ref2.png` with any two local images. Expected results:
-`out.png` and `edit.png` are non-empty PNG files (`test -s out.png`), and
-the API returns `200` with `data[0].b64_json`.
+The edit images come from the replay fixtures downloaded in step 3. Run this from
+the repository root. Expected results: `out.png` and `edit.png` are non-empty
+PNG files, and the API returns `200` with `data[0].b64_json`. Representative
+outputs are in `evidence/sample_*.jpg` in the evidence bundle.
 
 ## Reproducibility
 
@@ -259,8 +228,8 @@ the API returns `200` with `data[0].b64_json`.
   separately and never mixed with the client basis. Only fully successful
   (`failed=0`) records are used.
 - **Evidence bundle**: the PR attaches a tar archive with:
-    - `raw/*.json` — benchmark-client records behind the latency, speedup, and
-      detail tables (N=20/10/5);
+    - `raw/*.json` — full benchmark records (N=20/10/5), including the matrix
+      and derived speedups;
     - `evidence/per_request_*.jsonl` — a 5-request probe per profile/workload,
       with `i`, `status`, and `latency_s`;
     - `evidence/npu_mem_*.json` — per-device `baseline_mb`, `peak_mb`, and
@@ -291,9 +260,9 @@ the API returns `200` with `data[0].b64_json`.
 
 ## Benchmarks (measured)
 
-This section reports measured online-serving performance on one A3 node (16 Ascend
-NPUs; the test uses a subset of free cards) for Qwen-Image-2.1 (20 steps) and Qwen-Image-2.1-Turbo (fixed 8-step
-distilled schedule).
+This section reports measured online-serving performance on one A3 node with 16
+physical cards; each profile uses 1, 2, or 4 visible dies. It covers
+Qwen-Image-2.1 (20 steps) and Qwen-Image-2.1-Turbo (fixed 8-step schedule).
 
 **Purpose**: quantify text-to-image and multi-image edit latency and speedups
 across TP1, TP2, SP2, and SP4, verify the Turbo-versus-base gain, and show how
@@ -315,14 +284,14 @@ that configuration.
    multi-image edit via `/v1/images/edits` (1–4 condition images);
 3. After one warmup per workload, measure N requests and write the raw result
    records;
-4. Aggregate into the latency, speedup, and detail tables; only fully successful
-   (`failed=0`) records are used, and failed requests are excluded.
+4. Record the latency and memory summaries; the full per-cell records and
+   derived speedups are kept in the evidence bundle.
 
 ### Measured environment
 
 | Hardware | Image | digest | vllm-omni tag | commit | CANN | torch_npu | Measured at |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 910 | quay.io/ascend/vllm-omni:v0.34.0-a3 | sha256:584e105786b3 | v0.34.0 | 06a28821a7f7 | CANN 9.3.0 | 2.10.0.post7 | 2026-12-07 |
+| 910 | quay.io/ascend/vllm-omni:v0.34.0-a3 | sha256:584e105786b352505427ef81b9080b90267e12114462221f3db41b7988eb044b | v0.34.0 | 06a28821a7f7 | CANN 9.3.0 | 2.10.0.post7 | 2026-12-07 |
 
 ### Text-to-image latency (s, median)
 
@@ -352,43 +321,6 @@ that configuration.
 | turbo | 1024x1024, 2 img | 8 | 10 | 4.93 | 3.38 | 3.71 | 2.93 |
 | turbo | 1024x1024, 3 img | 8 | 10 | 6.17 | 4.39 | 4.76 | 3.78 |
 | turbo | 1024x1024, 4 img | 8 | 10 | 7.50 | 5.30 | 5.90 | 4.58 |
-
-### base/turbo speedup (base median ÷ turbo median; >1 means turbo is faster)
-
-| Workload | Task | TP1 speedup | TP2 speedup | SP2 speedup | SP4 speedup |
-| --- | --- | --- | --- | --- | --- |
-| 512x512 | Text-to-image | 2.28× | 2.05× | 1.95× | 1.80× |
-| 1024x1024 | Text-to-image | 2.34× | 2.16× | 2.14× | 1.97× |
-| 1280x704 | Text-to-image | 2.33× | 2.09× | 2.09× | 2.00× |
-| 1536x1536 | Text-to-image | 2.36× | 2.24× | 2.23× | 2.04× |
-| 2048x2048 | Text-to-image | 2.39× | 2.29× | 2.28× | 2.15× |
-| 1024x1024, 1 img | Multi-image edit | 2.16× | 1.96× | 1.81× | 1.69× |
-| 1024x1024, 2 img | Multi-image edit | 2.05× | 1.89× | 1.74× | 2.10× |
-| 1024x1024, 3 img | Multi-image edit | 1.97× | 1.76× | 1.66× | 1.88× |
-| 1024x1024, 4 img | Multi-image edit | 1.90× | 1.71× | 1.60× | 1.92× |
-
-### TP1 ÷ TP2/SP speedup (>1 means multi-card is faster)
-
-| Model | Task | Workload | TP2 speedup | SP2 speedup | SP4 speedup |
-| --- | --- | --- | --- | --- | --- |
-| base | Text-to-image | 512x512 | 1.30× | 1.28× | 1.25× |
-| base | Text-to-image | 1024x1024 | 1.56× | 1.57× | 2.51× |
-| base | Text-to-image | 1280x704 | 1.51× | 1.54× | 2.39× |
-| base | Text-to-image | 1536x1536 | 1.72× | 1.76× | 3.24× |
-| base | Text-to-image | 2048x2048 | 1.77× | 1.84× | 3.40× |
-| base | Multi-image edit | 1024x1024, 1 img | 1.56× | 1.56× | 2.30× |
-| base | Multi-image edit | 1024x1024, 2 img | 1.58× | 1.56× | 1.64× |
-| base | Multi-image edit | 1024x1024, 3 img | 1.57× | 1.53× | 1.71× |
-| base | Multi-image edit | 1024x1024, 4 img | 1.58× | 1.50× | 1.62× |
-| turbo | Text-to-image | 512x512 | 1.16× | 1.09× | 0.98× |
-| turbo | Text-to-image | 1024x1024 | 1.44× | 1.44× | 2.12× |
-| turbo | Text-to-image | 1280x704 | 1.35× | 1.37× | 2.05× |
-| turbo | Text-to-image | 1536x1536 | 1.63× | 1.65× | 2.79× |
-| turbo | Text-to-image | 2048x2048 | 1.70× | 1.75× | 3.08× |
-| turbo | Multi-image edit | 1024x1024, 1 img | 1.42× | 1.31× | 1.79× |
-| turbo | Multi-image edit | 1024x1024, 2 img | 1.46× | 1.33× | 1.68× |
-| turbo | Multi-image edit | 1024x1024, 3 img | 1.41× | 1.30× | 1.63× |
-| turbo | Multi-image edit | 1024x1024, 4 img | 1.42× | 1.27× | 1.64× |
 
 ### Memory usage (npu-smi baseline/peak)
 
@@ -427,94 +359,8 @@ that configuration.
 | SP4 | turbo | Text-to-image | 1024x1024 | 4 | 4588 | 41240 | 36652 | 146608 |
 | SP4 | turbo | Text-to-image | 2048x2048 | 4 | 4078 | 58522 | 54444 | 217775 |
 
-### Detail (all completed cells)
-
-| Model | Par. | Task | Workload | N | Median (s) | Mean (s) | P95 (s) | P99 (s) | QPS | Peak mem (MB) | Completed | Failed |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| base | sp2 | Text-to-image | 1024x1024 | 5 | 3.98 | 4.00 | 4.07 | 4.08 | 0.250 | 0 | 5 | 0 |
-| base | sp2 | Text-to-image | 1024x1024 | 5 | 9.39 | 9.40 | 9.42 | 9.42 | 0.106 | 0 | 5 | 0 |
-| base | sp2 | Multi-image edit | 1024x1024, 1 img | 10 | 5.21 | 5.21 | 5.25 | 5.25 | 0.192 | 0 | 10 | 0 |
-| base | sp2 | Multi-image edit | 1024x1024, 2 img | 10 | 6.46 | 6.47 | 6.53 | 6.55 | 0.155 | 0 | 10 | 0 |
-| base | sp2 | Multi-image edit | 1024x1024, 3 img | 10 | 7.93 | 7.91 | 8.06 | 8.10 | 0.126 | 0 | 10 | 0 |
-| base | sp2 | Multi-image edit | 1024x1024, 4 img | 10 | 9.47 | 9.46 | 9.56 | 9.58 | 0.106 | 0 | 10 | 0 |
-| base | sp2 | Text-to-image | 1024x1024 | 20 | 4.04 | 4.04 | 4.14 | 4.15 | 0.247 | 0 | 20 | 0 |
-| base | sp2 | Text-to-image | 1280x704 | 20 | 3.49 | 3.48 | 3.52 | 3.55 | 0.287 | 0 | 20 | 0 |
-| base | sp2 | Text-to-image | 1536x1536 | 20 | 9.80 | 9.80 | 9.89 | 9.91 | 0.102 | 0 | 20 | 0 |
-| base | sp2 | Text-to-image | 2048x2048 | 5 | 21.28 | 21.28 | 21.37 | 21.38 | 0.047 | 0 | 5 | 0 |
-| base | sp2 | Text-to-image | 512x512 | 20 | 1.37 | 1.38 | 1.46 | 1.51 | 0.727 | 0 | 20 | 0 |
-| base | sp4 | Text-to-image | 1024x1024 | 5 | 2.47 | 2.48 | 2.54 | 2.56 | 0.403 | 0 | 5 | 0 |
-| base | sp4 | Text-to-image | 1024x1024 | 5 | 5.62 | 5.62 | 5.68 | 5.69 | 0.178 | 0 | 5 | 0 |
-| base | sp4 | Multi-image edit | 1024x1024, 1 img | 10 | 3.55 | 3.52 | 3.73 | 3.74 | 0.284 | 0 | 10 | 0 |
-| base | sp4 | Multi-image edit | 1024x1024, 2 img | 10 | 6.16 | 5.84 | 6.64 | 6.67 | 0.171 | 0 | 10 | 0 |
-| base | sp4 | Multi-image edit | 1024x1024, 3 img | 10 | 7.11 | 6.94 | 8.32 | 8.52 | 0.144 | 0 | 10 | 0 |
-| base | sp4 | Multi-image edit | 1024x1024, 4 img | 10 | 8.79 | 8.79 | 9.85 | 9.88 | 0.114 | 0 | 10 | 0 |
-| base | sp4 | Text-to-image | 1024x1024 | 20 | 2.52 | 2.53 | 2.58 | 2.58 | 0.396 | 0 | 20 | 0 |
-| base | sp4 | Text-to-image | 1280x704 | 20 | 2.24 | 2.25 | 2.31 | 2.31 | 0.445 | 0 | 20 | 0 |
-| base | sp4 | Text-to-image | 1536x1536 | 20 | 5.31 | 5.32 | 5.39 | 5.42 | 0.188 | 0 | 20 | 0 |
-| base | sp4 | Text-to-image | 2048x2048 | 5 | 11.47 | 11.46 | 11.56 | 11.57 | 0.087 | 0 | 5 | 0 |
-| base | sp4 | Text-to-image | 512x512 | 20 | 1.40 | 1.40 | 1.50 | 1.50 | 0.714 | 0 | 20 | 0 |
-| base | tp1 | Text-to-image | 1024x1024 | 5 | 6.29 | 6.29 | 6.29 | 6.29 | 0.159 | 0 | 5 | 0 |
-| base | tp1 | Text-to-image | 1024x1024 | 5 | 15.35 | 15.35 | 15.35 | 15.35 | 0.065 | 0 | 5 | 0 |
-| base | tp1 | Multi-image edit | 1024x1024, 1 img | 10 | 8.14 | 8.15 | 8.15 | 8.15 | 0.123 | 0 | 10 | 0 |
-| base | tp1 | Multi-image edit | 1024x1024, 2 img | 10 | 10.09 | 10.09 | 10.10 | 10.10 | 0.099 | 0 | 10 | 0 |
-| base | tp1 | Multi-image edit | 1024x1024, 3 img | 10 | 12.13 | 12.13 | 12.14 | 12.14 | 0.082 | 0 | 10 | 0 |
-| base | tp1 | Multi-image edit | 1024x1024, 4 img | 10 | 14.23 | 14.23 | 14.24 | 14.24 | 0.070 | 0 | 10 | 0 |
-| base | tp1 | Text-to-image | 1024x1024 | 20 | 6.34 | 6.34 | 6.34 | 6.34 | 0.158 | 0 | 20 | 0 |
-| base | tp1 | Text-to-image | 1280x704 | 20 | 5.35 | 5.35 | 5.36 | 5.36 | 0.187 | 0 | 20 | 0 |
-| base | tp1 | Text-to-image | 1536x1536 | 20 | 17.19 | 17.18 | 17.20 | 17.20 | 0.058 | 0 | 20 | 0 |
-| base | tp1 | Text-to-image | 2048x2048 | 5 | 39.06 | 39.06 | 39.07 | 39.07 | 0.026 | 0 | 5 | 0 |
-| base | tp1 | Text-to-image | 512x512 | 20 | 1.75 | 1.75 | 1.75 | 1.75 | 0.572 | 0 | 20 | 0 |
-| base | tp2 | Text-to-image | 1024x1024 | 5 | 4.00 | 4.02 | 4.08 | 4.08 | 0.249 | 0 | 5 | 0 |
-| base | tp2 | Text-to-image | 1024x1024 | 5 | 9.37 | 9.38 | 9.40 | 9.41 | 0.107 | 0 | 5 | 0 |
-| base | tp2 | Multi-image edit | 1024x1024, 1 img | 10 | 5.21 | 5.21 | 5.28 | 5.30 | 0.192 | 0 | 10 | 0 |
-| base | tp2 | Multi-image edit | 1024x1024, 2 img | 10 | 6.39 | 6.39 | 6.51 | 6.52 | 0.156 | 0 | 10 | 0 |
-| base | tp2 | Multi-image edit | 1024x1024, 3 img | 10 | 7.74 | 7.73 | 7.81 | 7.82 | 0.129 | 0 | 10 | 0 |
-| base | tp2 | Multi-image edit | 1024x1024, 4 img | 10 | 9.03 | 9.01 | 9.15 | 9.15 | 0.111 | 0 | 10 | 0 |
-| base | tp2 | Text-to-image | 1024x1024 | 20 | 4.06 | 4.06 | 4.13 | 4.17 | 0.247 | 0 | 20 | 0 |
-| base | tp2 | Text-to-image | 1280x704 | 20 | 3.55 | 3.56 | 3.63 | 3.64 | 0.281 | 0 | 20 | 0 |
-| base | tp2 | Text-to-image | 1536x1536 | 20 | 9.99 | 9.99 | 10.09 | 10.09 | 0.100 | 0 | 20 | 0 |
-| base | tp2 | Text-to-image | 2048x2048 | 5 | 22.09 | 22.05 | 22.13 | 22.14 | 0.045 | 0 | 5 | 0 |
-| base | tp2 | Text-to-image | 512x512 | 20 | 1.35 | 1.36 | 1.44 | 1.45 | 0.735 | 0 | 20 | 0 |
-| turbo | sp2 | Text-to-image | 1024x1024 | 5 | 1.84 | 1.84 | 1.89 | 1.89 | 0.543 | 0 | 5 | 0 |
-| turbo | sp2 | Multi-image edit | 1024x1024, 1 img | 10 | 2.88 | 2.87 | 2.91 | 2.92 | 0.349 | 0 | 10 | 0 |
-| turbo | sp2 | Multi-image edit | 1024x1024, 2 img | 10 | 3.71 | 3.70 | 3.79 | 3.80 | 0.271 | 0 | 10 | 0 |
-| turbo | sp2 | Multi-image edit | 1024x1024, 3 img | 10 | 4.76 | 4.75 | 4.87 | 4.89 | 0.210 | 0 | 10 | 0 |
-| turbo | sp2 | Multi-image edit | 1024x1024, 4 img | 10 | 5.90 | 6.13 | 7.00 | 7.06 | 0.163 | 0 | 10 | 0 |
-| turbo | sp2 | Text-to-image | 1024x1024 | 20 | 1.89 | 1.89 | 1.96 | 1.97 | 0.530 | 0 | 20 | 0 |
-| turbo | sp2 | Text-to-image | 1280x704 | 20 | 1.67 | 1.67 | 1.71 | 1.71 | 0.600 | 0 | 20 | 0 |
-| turbo | sp2 | Text-to-image | 1536x1536 | 20 | 4.40 | 4.40 | 4.50 | 4.51 | 0.227 | 0 | 20 | 0 |
-| turbo | sp2 | Text-to-image | 2048x2048 | 5 | 9.35 | 9.35 | 9.46 | 9.48 | 0.107 | 0 | 5 | 0 |
-| turbo | sp2 | Text-to-image | 512x512 | 20 | 0.70 | 0.71 | 0.79 | 0.79 | 1.410 | 0 | 20 | 0 |
-| turbo | sp4 | Text-to-image | 1024x1024 | 5 | 1.22 | 1.22 | 1.24 | 1.24 | 0.817 | 0 | 5 | 0 |
-| turbo | sp4 | Multi-image edit | 1024x1024, 1 img | 10 | 2.10 | 2.10 | 2.17 | 2.18 | 0.477 | 0 | 10 | 0 |
-| turbo | sp4 | Multi-image edit | 1024x1024, 2 img | 10 | 2.93 | 2.96 | 3.14 | 3.19 | 0.338 | 0 | 10 | 0 |
-| turbo | sp4 | Multi-image edit | 1024x1024, 3 img | 10 | 3.78 | 3.78 | 3.90 | 3.90 | 0.265 | 0 | 10 | 0 |
-| turbo | sp4 | Multi-image edit | 1024x1024, 4 img | 10 | 4.58 | 4.62 | 4.82 | 4.83 | 0.216 | 0 | 10 | 0 |
-| turbo | sp4 | Text-to-image | 1024x1024 | 20 | 1.28 | 1.29 | 1.36 | 1.38 | 0.777 | 0 | 20 | 0 |
-| turbo | sp4 | Text-to-image | 1280x704 | 20 | 1.12 | 1.12 | 1.17 | 1.18 | 0.893 | 0 | 20 | 0 |
-| turbo | sp4 | Text-to-image | 1536x1536 | 20 | 2.60 | 2.60 | 2.65 | 2.65 | 0.385 | 0 | 20 | 0 |
-| turbo | sp4 | Text-to-image | 2048x2048 | 5 | 5.32 | 5.40 | 5.64 | 5.67 | 0.185 | 0 | 5 | 0 |
-| turbo | sp4 | Text-to-image | 512x512 | 20 | 0.78 | 0.78 | 0.88 | 0.90 | 1.285 | 0 | 20 | 0 |
-| turbo | tp1 | Text-to-image | 1024x1024 | 5 | 2.67 | 2.67 | 2.67 | 2.67 | 0.375 | 0 | 5 | 0 |
-| turbo | tp1 | Multi-image edit | 1024x1024, 1 img | 10 | 3.77 | 3.77 | 3.77 | 3.77 | 0.265 | 0 | 10 | 0 |
-| turbo | tp1 | Multi-image edit | 1024x1024, 2 img | 10 | 4.93 | 4.93 | 4.94 | 4.94 | 0.203 | 0 | 10 | 0 |
-| turbo | tp1 | Multi-image edit | 1024x1024, 3 img | 10 | 6.17 | 6.17 | 6.18 | 6.19 | 0.162 | 0 | 10 | 0 |
-| turbo | tp1 | Multi-image edit | 1024x1024, 4 img | 10 | 7.50 | 7.50 | 7.51 | 7.51 | 0.133 | 0 | 10 | 0 |
-| turbo | tp1 | Text-to-image | 1024x1024 | 20 | 2.71 | 2.71 | 2.72 | 2.72 | 0.369 | 0 | 20 | 0 |
-| turbo | tp1 | Text-to-image | 1280x704 | 20 | 2.29 | 2.29 | 2.30 | 2.30 | 0.436 | 0 | 20 | 0 |
-| turbo | tp1 | Text-to-image | 1536x1536 | 20 | 7.27 | 7.27 | 7.28 | 7.28 | 0.138 | 0 | 20 | 0 |
-| turbo | tp1 | Text-to-image | 2048x2048 | 5 | 16.37 | 16.36 | 16.38 | 16.38 | 0.061 | 0 | 5 | 0 |
-| turbo | tp1 | Text-to-image | 512x512 | 20 | 0.77 | 0.77 | 0.77 | 0.77 | 1.306 | 0 | 20 | 0 |
-| turbo | tp2 | Text-to-image | 1024x1024 | 5 | 1.87 | 1.87 | 1.88 | 1.88 | 0.536 | 0 | 5 | 0 |
-| turbo | tp2 | Multi-image edit | 1024x1024, 1 img | 10 | 2.66 | 2.65 | 2.70 | 2.72 | 0.377 | 0 | 10 | 0 |
-| turbo | tp2 | Multi-image edit | 1024x1024, 2 img | 10 | 3.38 | 3.40 | 3.50 | 3.51 | 0.294 | 0 | 10 | 0 |
-| turbo | tp2 | Multi-image edit | 1024x1024, 3 img | 10 | 4.39 | 4.40 | 4.61 | 4.65 | 0.227 | 0 | 10 | 0 |
-| turbo | tp2 | Multi-image edit | 1024x1024, 4 img | 10 | 5.30 | 5.24 | 5.42 | 5.43 | 0.191 | 0 | 10 | 0 |
-| turbo | tp2 | Text-to-image | 1024x1024 | 20 | 1.88 | 1.88 | 1.92 | 1.92 | 0.533 | 0 | 20 | 0 |
-| turbo | tp2 | Text-to-image | 1280x704 | 20 | 1.70 | 1.69 | 1.76 | 1.77 | 0.593 | 0 | 20 | 0 |
-| turbo | tp2 | Text-to-image | 1536x1536 | 20 | 4.47 | 4.46 | 4.50 | 4.52 | 0.224 | 0 | 20 | 0 |
-| turbo | tp2 | Text-to-image | 2048x2048 | 5 | 9.65 | 9.61 | 9.74 | 9.75 | 0.104 | 0 | 5 | 0 |
-| turbo | tp2 | Text-to-image | 512x512 | 20 | 0.66 | 0.67 | 0.72 | 0.75 | 1.501 | 0 | 20 | 0 |
+The full per-cell records and derived speedup tables are in the evidence
+bundle (`raw/*.json`); the tables above are the latency and memory summaries.
 
 ## Notes
 
