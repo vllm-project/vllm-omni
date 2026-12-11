@@ -2139,7 +2139,10 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
             pytestconfig=pytestconfig,
         )
         overrides = config["server_params"].get("stage_overrides")
-        assert (overrides is not None) == (deploy == stepwise)
+        # The stepwise topologies and the 2x H100 optimized case launch with stage_overrides.
+        assert (overrides is not None) == (
+            deploy == stepwise or config["test_name"] == "test_lingbot_world_realtime_cuda"
+        )
         assert calls[-1]["record_fields"] == {
             "dataset_name": "test_lingbot_world_realtime.json",
             "physical_model_cards": cards,
@@ -2163,6 +2166,7 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
 @pytest.mark.parametrize(
     ("test_name", "eager", "multithread_load", "kv_fraction", "kv_warmup_cudagraph"),
     [
+        ("test_lingbot_world_realtime_cuda", False, True, 0.6, True),
         ("test_lingbot_world_realtime_cuda_usp4", False, True, 0.6, True),
         ("test_lingbot_world_realtime_npu_a2_usp8", True, False, 0.1, False),
     ],
@@ -2203,13 +2207,15 @@ def test_lingbot_override_cases_launch_the_recorded_topology(
     assert stage.model_config.enforce_eager is record["enforce_eager"] is eager
     assert stage.model_config.enable_multithread_weight_load is multithread_load
     model_config = stage.diffusion_config.model_config
-    assert model_config["lingbot_vae_spatial_sharding"] is record["lingbot_vae_spatial_sharding"] is True
+    # usp2_compiled.yaml omits the key; the pipeline default (True) applies, as checked by
+    # test_lingbot_record_default_matches_pipeline_default.
+    assert model_config.get("lingbot_vae_spatial_sharding", True) is record["lingbot_vae_spatial_sharding"] is True
     assert (model_config["ar_diffusion_height"], model_config["ar_diffusion_width"]) == (480, 832)
     assert model_config["ar_diffusion_kv_config"]["gpu_memory_fraction"] == kv_fraction
     assert model_config["ar_diffusion_kv_config"]["warmup_cudagraph"] is kv_warmup_cudagraph
     quantization = stage.diffusion_config.quantization_config
-    if test_name == "test_lingbot_world_realtime_cuda_usp4":
-        # The H100 case enables the four opt-in, output-changing LingBot options.
+    if test_name in {"test_lingbot_world_realtime_cuda", "test_lingbot_world_realtime_cuda_usp4"}:
+        # Both H100 cases enable the four opt-in, output-changing LingBot options.
         assert model_config["lingbot_reuse_last_step_kv"] is True
         assert model_config["lingbot_vae_decode_fast_path"] == "fused"
         assert model_config["ar_diffusion_kv_config"]["superpage_tokens"] == 160
@@ -2481,6 +2487,8 @@ def test_lingbot_record_fields_merge_with_each_case_metadata():
         assert {"sequence_parallel_size", "deploy_config"} <= measured.keys() & fields.keys()
         merged = apply_result_record_fields(measured, fields)
         assert merged["sequence_parallel_size"] == fields["usp"]
+        # The record carries exactly the stage_overrides the case launches with.
+        assert merged.get("stage_overrides") == case["server_params"].get("stage_overrides")
 
 
 @pytest.mark.parametrize("failure", ["warmup", "session", "finalization", "missing_scalar", "nonfinite"])
