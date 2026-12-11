@@ -1511,13 +1511,6 @@ class MiniMaxH3Pipeline(
             if self._vdn is None and self._regenerate is None
             else None
         )
-        if self._fasth3 is not None and self._fasth3.requires_vsa:
-            # The artifact assigns a compression gate per DiT block, so those
-            # modules have to exist before load_weights streams them in. Only
-            # the ``transformer.`` stream is fused, and ``check_task`` admits
-            # T2VA only, so the Ref2VA DiT would carry 50 gates that nothing
-            # ever fills or reads.
-            self.transformer.enable_vsa_gates()
         if self._fasth3 is not None:
             self._fasth3.check_serving_contract(
                 partition=self.partition,
@@ -1525,6 +1518,13 @@ class MiniMaxH3Pipeline(
                 video_shift=self.default_video_shift,
                 audio_shift=self.default_audio_shift,
             )
+        if self._fasth3 is not None and self._fasth3.requires_vsa:
+            # The artifact assigns a compression gate per DiT block, so those
+            # modules have to exist before load_weights streams them in. Only
+            # the ``transformer.`` stream is fused, and ``check_task`` admits
+            # T2VA only, so the Ref2VA DiT would carry 50 gates that nothing
+            # ever fills or reads.
+            self.transformer.enable_vsa_gates()
 
         self._configure_adaln_sidecar(
             self.transformer,

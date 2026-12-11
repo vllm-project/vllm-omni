@@ -19,7 +19,12 @@ from vllm_omni.diffusion.sched.sigma_schedule import DMD2SigmaSchedule
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 
-from .fasth3 import FASTH3_BASE_MODEL, _resolve_dit_attention_backend, _resolve_dit_attention_spec
+from .fasth3 import (
+    FASTH3_BASE_MODEL,
+    _resolve_dit_attention_backend,
+    _resolve_dit_attention_spec,
+    check_fasth3_vsa_strategy,
+)
 from .variant import FASTH3_OMNI, FASTH3_V2, H3Variant
 
 if TYPE_CHECKING:
@@ -178,6 +183,7 @@ class FastH3CheckpointSpec:
             raise ValueError(f"{self.name} requires --task-type {self.partition}")
         if getattr(od_config, "lora_path", None):
             raise ValueError(f"{self.name} is a full checkpoint; additional LoRA adapters are unsupported")
+        check_fasth3_vsa_strategy(od_config)
         attention = _resolve_dit_attention_spec(od_config)
         if _resolve_dit_attention_backend(od_config) != "FASTVIDEO_VSA":
             raise ValueError(f"{self.name} requires --diffusion-attention-backend FASTVIDEO_VSA")
