@@ -107,7 +107,7 @@ omni = Omni(
 | `diffusion_offload_config.mode` | `module` or `layer` granularity | required |
 | `diffusion_offload_config.components` | Non-empty list containing `dit`, `text_encoder`, or both | required |
 | `layer_options.NAME.weight_transfer` | `rank-local` or `allgather` | `rank-local` |
-| `layer_options.dit.resident_layers` | Leading main-DiT blocks kept on device; requires `rank-local` and model-declared resident paths | `0` |
+| `layer_options.dit.resident_layers` | Leading main-DiT blocks kept on device during denoising; requires model-declared resident paths | `0` |
 | `diffusion_offload_config.pin_memory` | Pin streamed host memory for faster H2D copies | `true` |
 | `--data-parallel-size N` | DP ranks; DP is the DLO group when greater than one, otherwise SP is used | `1` |
 | `--host-weight-runtime-mode {disabled,preferred,required}` | HWR policy: no interaction, populate on a miss, or require an exact hit | `disabled` |
@@ -433,8 +433,13 @@ modes can resolve the same `None` value to different schedules.
   shards on the ordinary path, so they are allowed under `allgather` too.
   Other online quantization methods require rank-local transfer for the
   affected component until their runtime layouts are validated.
-- Resident leading layers require DiT `rank-local` transfer and a model
-  `OffloadPlan` that declares eligible `resident_dit_paths`.
+- Resident leading layers require a model `OffloadPlan` that declares eligible
+  `resident_dit_paths`. With multi-rank DiT `allgather`, the first prefetch
+  reconstructs each selected block and later denoise steps reuse its full
+  weights. The buffers are released before VAE decode and populated again
+  for the next request. Choose the count from measured device-memory
+  headroom; zero preserves the two-slot streaming policy. The same count
+  must be configured on every member of the DLO group.
 - DP concurrency requires an explicit, identical inference-step count.
 
 Sharing quantized or otherwise unvalidated transformed layouts through a

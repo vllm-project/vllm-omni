@@ -32,7 +32,7 @@ Legend: ✅ supported, ⚠️ compatibility path or limited validation, ❌ unsu
 | **Online MXFP4 linears (vLLM XPU kernel)** | ✅ Ordinary loader finalizes the packed fp4 weight and e8m0 block scale before DLO sharding. | ✅ Ordinary loader retains complete rank-local tensors. |
 | **Other online quantization methods** | ❌ Rejected until runtime packing and scale layouts are validated. | ⚠️ Allowed through the ordinary loader; validation is method-specific. |
 | **Model-level or standard layerwise CPU offload** | ❌ Disabled because DLO takes priority. | ❌ Disabled because DLO takes priority. |
-| **Resident leading layers** | ❌ Rejected. | ✅ Requires eligible resident paths in the model's `OffloadPlan`. |
+| **Resident leading layers** | ✅ Stage-scoped full buffers; requires eligible resident paths in the model's `OffloadPlan`. | ✅ Requires eligible resident paths in the model's `OffloadPlan`. |
 
 See [Parallelism compatibility](#parallelism-compatibility) and
 [Request and loading constraints](#request-and-loading-constraints) for the
@@ -233,6 +233,32 @@ and hashes each group with its original dtype and shape.
 The prefill preserves each group's projection shape and uses the existing cache
 checks for effective weights and numerical settings. Uncached outputs can still
 use the original projection path. The TP2 path stages on demand.
+
+### AllGather residents during denoising
+
+With multi-rank DiT AllGather, `resident_layers=N` retains the first `N`
+model-declared blocks in addition to the two streaming buffers. The complete
+circular hook ring remains installed, including when only one block streams
+or all blocks are resident. The hook that owns a block's host shards also
+owns its private device buffer and readiness event.
+
+At stage entry, each rank allocates the full buffers and agrees on success
+over the weight-sharding group's CPU process group before submitting device
+collectives. A peer allocation failure releases the partial allocations on
+all ranks. The first ordinary prefetch fills each buffer through the existing
+chunked H2D/AllGather protocol. Subsequent denoise steps bind the same bytes
+and wait on the recorded event, without another weight transfer. This does
+not cache activations or change the compute operators, weight dtype, chunk
+ordering, or tensor identities.
+
+Stage exit drains device work, detaches views, invalidates slot ownership,
+and releases the private buffers before VAE decode. A failed drain retains
+the owners for a cleanup retry. The next request reconstructs weights from
+the host shards again. An interrupted prefetch cannot be reused as ready.
+The memory bound is two streaming slots plus the configured leading blocks;
+the default count is zero. Single-rank transfer retains the existing pinned
+resident group. Cross-request resident-core storage below remains a separate
+rank-local feature.
 
 ### Resident-core device storage
 
