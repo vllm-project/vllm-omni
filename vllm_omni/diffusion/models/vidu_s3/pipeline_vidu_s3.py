@@ -52,6 +52,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar
 
+import numpy as np
 import pybase64
 import torch
 import torch.nn.functional as F
@@ -72,7 +73,7 @@ from vllm_omni.diffusion.models.interface import (
     SupportImageInput,
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
-from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder
+from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder, mux_video_audio_bytes
 from vllm_omni.diffusion.worker.input_batch import InputBatch
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.diffusion.worker.utils import StepRequestState
@@ -725,68 +726,79 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self.backbone = None
             self.release()
 
-        sample_rate = AUDIO_SAMPLE_RATE if self.task == "avatar" else None
-        encoder = None
-        if self.ascend_avatar_fast and rollout.output_rank:
-            w, h = canvas_size(float(RESOLUTION_PRESETS[payload["resolution"]]), payload["aspect"])
-            assert rollout.soundtrack is not None
-            encoder = ChunkedMP4Encoder(
-                width=2 * w,
-                height=2 * h,
-                fps=VIDEO_FPS,
-                crf="18",
-                audio_waveform=rollout.soundtrack.cpu().float().numpy(),
-                audio_sample_rate=AUDIO_SAMPLE_RATE,
-            )
+        mp4_bytes = self.refine_to_mp4(windows=windows, rollout=rollout)
+        if mp4_bytes is None:
+            return None, None
+        return mp4_bytes, AUDIO_SAMPLE_RATE if self.task == "avatar" else None
+
+    def refine_to_mp4(self, *, windows: list[torch.Tensor], rollout: _ViduS3Rollout) -> bytes | None:
+        """Refine every backbone window and return the output rank's MP4, ``None`` elsewhere.
+
+        The output rank encodes each window while later ones are refined. Ascend
+        keeps muxing once after the last window, except on the accelerated Avatar
+        path, until the streaming encoder is validated there. An encoder that
+        fails to start is raised only after the last window, like a failure
+        while encoding, so the output rank stays in every collective.
+        """
+        encoder: ChunkedMP4Encoder | BufferedMP4Encoder | None = None
+        setup_error: Exception | None = None
+        if rollout.output_rank:
+            soundtrack = rollout.soundtrack
+            settings = {
+                "fps": VIDEO_FPS,
+                "crf": "18",
+                "audio_waveform": None if soundtrack is None else soundtrack.cpu().float().numpy(),
+                "audio_sample_rate": None if soundtrack is None else AUDIO_SAMPLE_RATE,
+            }
+            try:
+                if self.device.type != "npu" or self.ascend_avatar_fast:
+                    height, width = (2 * 16 * n for n in rollout.cond.shape[-2:])
+                    encoder = ChunkedMP4Encoder(width=width, height=height, **settings)
+                else:
+                    encoder = BufferedMP4Encoder(**settings)
+            except Exception as error:
+                setup_error = error
         try:
-            video_frames = self.refine_and_decode(windows=windows, rollout=rollout, encoder=encoder)
-            if encoder is not None:
-                return encoder.finish(), sample_rate
+            self.refine_and_decode(windows=windows, rollout=rollout, encoder=encoder)
+            if setup_error is not None:
+                raise setup_error
+            return None if encoder is None else encoder.finish()
         finally:
             if encoder is not None:
                 encoder.abort()
-        if not rollout.output_rank:
-            return None, None
-
-        return (
-            encode_mp4(
-                torch.cat(video_frames, dim=2),
-                fps=VIDEO_FPS,
-                audio=rollout.soundtrack,
-                audio_sample_rate=sample_rate,
-            ),
-            sample_rate,
-        )
 
     def refine_and_decode(
         self,
         *,
         windows: list[torch.Tensor],
         rollout: _ViduS3Rollout,
-        encoder: ChunkedMP4Encoder | None = None,
-    ) -> list[torch.Tensor]:
+        encoder: ChunkedMP4Encoder | BufferedMP4Encoder | None,
+    ) -> None:
         """Refine and causally decode every backbone window.
 
-        Returns the watermarked frames on the output rank and nothing elsewhere.
+        The output rank hands the watermarked frames of each window to
+        *encoder*, which encodes them while later windows are refined; the
+        other ranks pass ``None``. An encoder failure is raised only after the
+        last window, so the output rank stays in every collective of the loop.
         The refiner and the VAE load inside the guarded region, so a failure
         while loading either still releases whatever is already resident.
         """
-        video_frames: list[torch.Tensor] = []
+        encode_error: Exception | None = None
         try:
             self.refiner = self.stage_model("refiner")
             self.vae = self.stage_model("vae")
             for index, lr in enumerate(windows):
                 frames = self._refine_window(rollout, lr, index, last=index + 1 == len(windows))
-                if rollout.output_rank and frames.size(2):
-                    if encoder is None:
-                        video_frames.append(frames.cpu())
-                    else:
-                        rgb = frames[0].permute(1, 2, 3, 0).clamp(-1, 1).mul(127.5).add(127.5).byte().cpu().numpy()
-                        encoder.push(rgb)
+                if encoder is not None and encode_error is None and frames.size(2):
+                    try:
+                        encoder.push(rgb24_frames(frames).cpu().numpy())
+                    except Exception as error:
+                        encode_error = error
         finally:
             self.refiner = self.vae = None
             self.release()
-        return video_frames
+        if encode_error is not None:
+            raise encode_error
 
     def run_backbone(self, *, rollout: _ViduS3Rollout) -> list[torch.Tensor]:
         self.backbone.reset()
@@ -1325,26 +1337,29 @@ def encode_prompts(
     return embeds, masks
 
 
-def encode_mp4(
-    video: torch.Tensor,
-    fps: int = 24,
-    audio: torch.Tensor | None = None,
-    audio_sample_rate: int | None = None,
-) -> bytes:
-    """Encode ``[1, 3, F, H, W]`` float32 ``[-1, 1]`` video to MP4 bytes.
+class BufferedMP4Encoder:
+    """Collect the refined windows and mux them into one MP4 after the last.
 
-    Reuses :func:`vllm_omni.diffusion.utils.media_utils.mux_video_audio_bytes`,
-    the shared H.264 muxer used by the OpenAI video endpoints.  When ``audio``
-    is given (Avatar output) the AAC track is muxed into the same container.
+    The interface of ``ChunkedMP4Encoder``, with the output of muxing all frames
+    at once through ``mux_video_audio_bytes``.
     """
-    from vllm_omni.diffusion.utils.media_utils import mux_video_audio_bytes
 
-    frames = video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().cpu().numpy()
-    waveform = audio.cpu().float().numpy() if audio is not None else None
-    return mux_video_audio_bytes(
-        frames,
-        waveform,
-        fps=fps,
-        audio_sample_rate=audio_sample_rate or 48_000,
-        crf="18",
-    )
+    def __init__(self, *, fps: int, crf: str, audio_waveform: np.ndarray | None, audio_sample_rate: int | None) -> None:
+        self.settings = {"fps": fps, "crf": crf, "audio_sample_rate": audio_sample_rate or AUDIO_SAMPLE_RATE}
+        self.audio_waveform = audio_waveform
+        self.frames: list[np.ndarray] = []
+
+    def push(self, frames: np.ndarray) -> None:
+        """Keep ``[F, H, W, 3]`` uint8 frames."""
+        self.frames.append(frames)
+
+    def finish(self) -> bytes:
+        return mux_video_audio_bytes(np.concatenate(self.frames), self.audio_waveform, **self.settings)
+
+    def abort(self) -> None:
+        self.frames.clear()
+
+
+def rgb24_frames(video: torch.Tensor) -> torch.Tensor:
+    """Convert ``[1, 3, F, H, W]`` float32 ``[-1, 1]`` video to ``[F, H, W, 3]`` uint8 on its device."""
+    return video[0].permute(1, 2, 3, 0).clamp(-1.0, 1.0).mul(127.5).add(127.5).byte().contiguous()

@@ -162,11 +162,16 @@ def apply_max_new_tokens(
 
 
 class TTSGenerationError(RuntimeError):
-    """A completed TTS generation that must not be returned as valid audio."""
+    """A completed TTS generation that must not be returned as valid audio.
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    ``retryable`` allows an internal seed retry; ``suppress_client_retry``
+    requests an HTTP hint against repeating a deterministic failure.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = False, suppress_client_retry: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.suppress_client_retry = suppress_client_retry
 
 
 @dataclass
