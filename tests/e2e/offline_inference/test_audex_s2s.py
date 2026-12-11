@@ -62,10 +62,14 @@ CHAT_SEEDS = (0, 1, 2)
 
 _audex_deployment = get_deploy_config_path("audex_s2s.yaml")
 _audex_model = os.environ.get(MODEL_DIR_ENV) or MODEL
+_SKIP_ISSUE_10980 = pytest.mark.skip(
+    reason="https://github.com/vllm-project/vllm-omni/issues/10980",
+)
 _OMNI_RUNNER_PARAMS = [
     pytest.param(
         (_audex_model, _audex_deployment, {"async_chunk": True}),
         id="s2s_full",
+        marks=_SKIP_ISSUE_10980,
     ),
 ]
 # 30B-A3B variant: opt-in (pulls ~60 GB); enable with AUDEX_E2E_30B=1.

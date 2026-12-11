@@ -31,8 +31,6 @@
 # The ``l4_*`` presets run on the EKS ``l4-k8s`` queue (agent-stack-k8s),
 # packed onto g6.12xlarge L4 nodes (``vllm.ci/gpu-pool=l4x4``). GPU / CPU /
 # memory / shm requests scale with card count (1 GPU = 10 CPU / 40Gi / 24Gi shm).
-# Shared hardware retry covers a lost or stopped agent, not pytest or OOM
-# (exit 1 / 137).
 
 x-npu-k8s-plugins: &npu_k8s_plugins
   - kubernetes:
@@ -40,10 +38,6 @@ x-npu-k8s-plugins: &npu_k8s_plugins
         imagePullSecrets:
           - name: swr-secret
 
-# Manual Retry stays available after a green job. Automatic rules rerun once
-# when the agent is lost or stopped. Omit exit 1 (pytest failed) and 137
-# (cgroup OOM / SIGKILL of the test process). ci-infra ``K8S_RETRY`` still
-# retries exit 1. L4, H100, B200, and NPU presets all use this.
 # A step that sets its own ``retry`` replaces this block entirely, so an
 # automatic-only step retry drops ``manual.permit_on_passed``.
 x-hardware-retry: &hardware_retry
@@ -54,6 +48,8 @@ x-hardware-retry: &hardware_retry
       limit: 1
     - exit_status: 128
       limit: 1
+    - exit_status: 42
+      limit: 2
     - signal_reason: agent_stop
       limit: 1
     - signal_reason: agent_refused

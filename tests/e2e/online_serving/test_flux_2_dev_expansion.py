@@ -31,6 +31,10 @@ PROMPT = "A cinematic mountain landscape at sunrise, dramatic clouds, ultra-deta
 NEGATIVE_PROMPT = "low quality, blurry, distorted, deformed, watermark"
 FLUX_2_DEV_INIT_TIMEOUT_S = 1800
 
+_SKIP_ISSUE_11732 = pytest.mark.skip(
+    reason="https://github.com/vllm-project/vllm-omni/issues/11732",
+)
+
 SINGLE_CARD_FEATURE_MARKS = hardware_marks(res={"cuda": "H100", "rocm": "MI325"})
 PARALLEL_FEATURE_MARKS = hardware_marks(res={"cuda": "H100", "rocm": "MI325"}, num_cards=2)
 
@@ -119,6 +123,7 @@ def _get_flux_2_dev_feature_cases(model: str):
     ]
 
 
+@_SKIP_ISSUE_11732
 @pytest.mark.parametrize(
     "omni_server",
     _get_flux_2_dev_feature_cases(MODEL),
@@ -148,6 +153,7 @@ def test_flux_2_dev(
     online_client.send_diffusion_request(request_config)
 
 
+@_SKIP_ISSUE_11732
 @pytest.mark.parametrize(
     "omni_server",
     _get_flux_2_dev_feature_cases(MODEL),

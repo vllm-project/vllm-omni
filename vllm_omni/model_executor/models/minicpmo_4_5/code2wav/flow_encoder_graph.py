@@ -19,11 +19,15 @@ from __future__ import annotations
 
 import contextlib
 import math
+import weakref
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Sequence
+from threading import Lock
 from typing import Any
 
 import torch
+from torch import nn
+from torch.nn import functional as F
 from vllm.logger import init_logger
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 
@@ -59,6 +63,93 @@ def _precision_state() -> tuple[object, ...]:
         bool(torch.backends.cudnn.allow_tf32),
         torch.get_float32_matmul_precision(),
     )
+
+
+def _capture_on_side_stream(device: torch.device, amp: tuple[bool, torch.dtype], fn: Callable[[], Any]):
+    caller = torch.cuda.current_stream(device)
+    stream = create_cuda_stream(device)
+    stream.wait_stream(caller)
+    try:
+        with torch.cuda.stream(stream), torch.autocast("cuda", enabled=amp[0], dtype=amp[1], cache_enabled=False):
+            for _ in range(2):
+                fn()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                outputs = fn()
+    finally:
+        caller.wait_stream(stream)
+    return caller, stream, graph, outputs
+
+
+class TerminalFlowGraph:
+    """One masked encoder graph for final chunks. Only the valid hidden frames leave the graph."""
+
+    def __init__(self, body, *, cnn, att, split, rows, width, history, position_tables):
+        device = att.device
+        self.rows, self.width, self.history = rows, width, history
+        self.split = split
+        self.position_tables = position_tables
+        self.amp = (torch.is_autocast_enabled("cuda"), torch.get_autocast_dtype("cuda"))
+        self.precision = _precision_state()
+        self.tokens = torch.zeros((rows, width), device=device, dtype=torch.long)
+        self.cnn = cnn.new_zeros((rows, *cnn.shape[1:]))
+        self.low = att.new_zeros((split, rows, att.shape[2], history // 2, att.shape[4]))
+        self.high = att.new_zeros((att.shape[0] - split, rows, att.shape[2], history, att.shape[4]))
+        self.lengths = self.tokens.new_full((rows,), width)
+        self.offsets = self.tokens.new_zeros(rows)
+        args = (self.tokens, self.cnn, self.low, self.high, self.lengths, self.lengths, self.offsets)
+        self.caller, self.stream, self.graph, self.hidden = _capture_on_side_stream(
+            device, self.amp, lambda: body(*args, terminal_only=True)
+        )
+        self.held = tuple(position_tables())
+
+    def compatible(self):
+        return (
+            torch.cuda.current_stream(self.tokens.device) == self.caller
+            and self.amp == (torch.is_autocast_enabled("cuda"), torch.get_autocast_dtype("cuda"))
+            and self.precision == _precision_state()
+            and not torch.cuda.is_current_stream_capturing()
+            and tuple(map(id, self.position_tables())) == tuple(map(id, self.held))
+        )
+
+    def accepts(self, token, state):
+        cache = state.flow_cache["conformer_att_cache"]
+        cnn = state.flow_cache["conformer_cnn_cache"]
+        n = cache.shape[3]
+        return (
+            token.device == self.tokens.device
+            and token.dtype == self.tokens.dtype
+            and token.ndim == 1
+            and 0 < token.numel() <= self.width
+            and 0 < n <= self.history
+            and n % 2 == 0
+            and cache.shape == (self.low.shape[0] + self.high.shape[0], 1, self.low.shape[2], n, self.low.shape[4])
+            and cache.dtype == self.low.dtype
+            and cache.device == self.low.device
+            and cnn.shape == (1, *self.cnn.shape[1:])
+            and cnn.device == self.cnn.device
+            and cnn.dtype == self.cnn.dtype
+        )
+
+    def run(self, tokens, states, rows):
+        from vllm_omni.utils.device_copy import index_to_device
+
+        lengths, offsets = [], []
+        for dst, idx in enumerate(rows):
+            token = tokens[idx]
+            cache = states[idx].flow_cache["conformer_att_cache"]
+            n = cache.shape[3]
+            self.tokens[dst, : token.numel()].copy_(token)
+            self.cnn[dst].copy_(states[idx].flow_cache["conformer_cnn_cache"][0])
+            self.low[:, dst, :, (self.history - n) // 2 :].copy_(cache[: self.split, 0, :, : n // 2])
+            self.high[:, dst, :, self.history - n :].copy_(cache[self.split :, 0])
+            lengths.append(token.numel())
+            offsets.append(self.history - n)
+        count = len(rows)
+        self.lengths[:count].copy_(index_to_device(lengths, self.tokens.device))
+        self.offsets[:count].copy_(index_to_device(offsets, self.tokens.device))
+        self.graph.replay()
+        return [self.hidden[i : i + 1, : 2 * n].clone() for i, n in enumerate(lengths)]
 
 
 class FlowEncoderGraphs:
@@ -123,6 +214,9 @@ class FlowEncoderGraphs:
         self.capture_after_precapture = bool(capture_after_precapture)
         self.capture_on_request = True
         self.exact_graphs = {}
+        self._prompt_capture_key = None
+        self._prompt_replay_stream = None
+        self._prompt_replay_lock = Lock()
         self.seen = OrderedDict()
         # Exact-shape fallback entries own their pools and capture streams.
         self._slots = []
@@ -411,6 +505,10 @@ class FlowEncoderGraphs:
         dtype = torch.get_autocast_dtype("cuda")
         key = self._exact_key(inputs, last_chunk, amp, dtype, position_tables)
         entry = self.exact_graphs.get(key)
+        if self._prompt_capture_key is not None and not last_chunk and cnn_cache is None and att_cache is None:
+            prompt_output = self._replay_prompt(tokens, key)
+            if prompt_output is not None:
+                return prompt_output
         captured = entry is None
         if entry is None:
             if not self.capture_on_request or len(self.exact_graphs) >= self.max_graphs:
@@ -573,6 +671,70 @@ class FlowEncoderGraphs:
             tuple((id(x), x.data_ptr(), x.shape, x.dtype, x.device) for x in position_tables),
         )
 
+    def _replay_prompt(self, tokens, key):
+        capture_key = self._prompt_capture_key
+        if key[1:5] != capture_key[1:5] or key[-1] != capture_key[-1]:
+            return None
+        entry = self.exact_graphs.get(capture_key)
+        if entry is None:
+            return None
+        graph, (static, _, _), outputs, _tables = entry
+        rows = tokens.shape[0]
+        if (
+            tokens.device != static.device
+            or tokens.ndim != 2
+            or not 0 < rows <= static.shape[0]
+            or tokens.shape[1] != static.shape[1]
+            or not (tokens.dtype == static.dtype or (tokens.dtype == torch.int32 and static.dtype == torch.int64))
+        ):
+            return None
+
+        caller = torch.cuda.current_stream(tokens.device)
+        replay_stream = self._prompt_replay_stream
+        with self._prompt_replay_lock:
+            replay_stream.wait_stream(caller)
+            tokens.record_stream(replay_stream)
+            with torch.cuda.stream(replay_stream):
+                static[:rows].copy_(tokens)
+                graph.replay()
+                result = tuple(
+                    value.narrow(axis, 0, rows).clone() for value, axis in zip(outputs, (0, 0, 1), strict=True)
+                )
+            caller.wait_stream(replay_stream)
+            for value in result:
+                value.record_stream(caller)
+        self.stats["hits"] += 1
+        self.stats["prompt_hits"] += 1
+        if rows < static.shape[0]:
+            self.stats["partial_prompt_hits"] += 1
+        if self.stats["prompt_hits"] == 1:
+            logger.info("Replayed the MiniCPM-o reference encoder graph for %d rows of %s indices", rows, tokens.dtype)
+        self._log_stats()
+        return result
+
+    def capture_prompt(self, tokens: torch.Tensor, position_tables) -> bool:
+        """Capture one exact empty-history prompt shape in a reserved startup slot."""
+        if self.capture_after_precapture or (
+            self.eager_min_batch is not None and tokens.shape[0] >= self.eager_min_batch
+        ):
+            return False
+        inputs = (tokens, None, None)
+        amp = torch.is_autocast_enabled("cuda")
+        dtype = torch.get_autocast_dtype("cuda")
+        key = self._exact_key(inputs, False, amp, dtype, position_tables)
+        _, stream, graph, outputs = _capture_on_side_stream(
+            tokens.device,
+            (amp, dtype),
+            lambda: self.forward(tokens, last_chunk=False, cnn_cache=None, att_cache=None),
+        )
+        replay_stream = torch.cuda.Stream(device=tokens.device)
+        graph._capture_stream_owner = stream
+        self._prompt_replay_stream = replay_stream
+        self.exact_graphs[key] = (graph, inputs, outputs, tuple(position_tables))
+        self._prompt_capture_key = key
+        self.stats["captures"] += 1
+        return True
+
     def _install_capture(self, key, inputs, last_chunk, amp, dtype, position_tables):
         slot = len(self._slots)
         self._slots.append(None)
@@ -629,3 +791,72 @@ class FlowEncoderGraphs:
                 outputs = compute()
         torch.cuda.current_stream(device).wait_stream(stream)
         return graph, static, outputs, tuple(position_tables)
+
+
+class FlowPositionLinear(nn.Linear):
+    """Keep one centered projection per layer, shared by shorter centered slices."""
+
+    def __init__(self, linear: nn.Linear, encoding: nn.Module):
+        super().__init__(linear.in_features, linear.out_features, bias=False, device="meta")
+        self.weight = linear.weight
+        self._encoding = weakref.ref(encoding)
+        self._projected = None
+        self._source = None
+        self._policy = None
+        self.train(linear.training)
+
+    def forward(self, positions: torch.Tensor) -> torch.Tensor:
+        encoding = self._encoding()
+        table = getattr(encoding, "pe", None)
+        if (
+            self.training
+            or torch.is_grad_enabled()
+            or not positions.is_cuda
+            or table is None
+            or positions.ndim != 3
+            or positions.shape[0] != 1
+            or table.device != positions.device
+            or table.dtype != positions.dtype
+            or table.shape[-1] != positions.shape[-1]
+            or not positions.is_contiguous()
+            or not table.is_contiguous()
+        ):
+            return F.linear(positions, self.weight)
+        width = positions.shape[1]
+        start = (table.shape[1] - width) // 2
+        if start < 0 or positions.data_ptr() != table.data_ptr() + start * table.stride(1) * table.element_size():
+            return F.linear(positions, self.weight)
+
+        policy = (
+            self.weight.data_ptr(),
+            None if self.weight.is_inference() else self.weight._version,
+            None if table.is_inference() else table._version,
+            torch.get_autocast_dtype("cuda") if torch.is_autocast_enabled("cuda") else None,
+            torch.backends.cuda.matmul.allow_tf32,
+            torch.get_float32_matmul_precision(),
+        )
+        cached = self._projected
+        if cached is None:
+            if torch.cuda.is_current_stream_capturing():
+                return F.linear(positions, self.weight)
+            size = min(table.shape[1], 2047)
+            low = (table.shape[1] - size) // 2
+            self._projected = cached = F.linear(table[:, low : low + size], self.weight)
+            self._source = table
+            self._policy = policy
+        if table is not self._source or self._policy != policy or width > cached.shape[1]:
+            return F.linear(positions, self.weight)
+        low = (cached.shape[1] - width) // 2
+        return cached[:, low : low + width]
+
+
+def prepare_flow_positions(encoder: nn.Module) -> None:
+    encoding = getattr(getattr(encoder, "embed", None), "pos_enc", None)
+    if encoding is None:
+        return
+    for layers in (getattr(encoder, "encoders", ()), getattr(encoder, "up_encoders", ())):
+        for layer in layers:
+            attention = getattr(layer, "self_attn", None)
+            linear = getattr(attention, "linear_pos", None)
+            if type(linear) is nn.Linear and linear.bias is None:
+                attention.linear_pos = FlowPositionLinear(linear, encoding)

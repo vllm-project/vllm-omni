@@ -338,6 +338,7 @@ class SageInteractionDuplexPlugin(MiniCPMO45DuplexPlugin):
     ) -> dict[str, object]:
         self.validate_client_extra_body(config.extra_body)
         effective_config = deepcopy(config)
+        effective_config.extra_body.pop("allow_speech_interruption", None)
         if not (isinstance(effective_config.instructions, str) and effective_config.instructions.strip()):
             current_instructions = current.get("instructions")
             if isinstance(current_instructions, str) and current_instructions:

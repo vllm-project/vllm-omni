@@ -8,6 +8,10 @@ import pytest
 import torch
 
 from vllm_omni.engine.orchestrator import StreamingInputState
+from vllm_omni.model_executor.models.minicpmo_4_5 import (
+    MINICPMO45_DUPLEX_CODEC_TOKENS_PER_CHUNK,
+    MINICPMO45_DUPLEX_TURN_END_CODEC_TOKENS,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import unpack_handoff_tensor
 from vllm_omni.model_executor.stage_input_processors.minicpmo_4_5_omni import (
     _extract_first_audio_ref,
@@ -561,6 +565,79 @@ def test_native_duplex_turn_eos_row_is_handed_to_talker() -> None:
     assert info["ids"]["tts"] == [21, 9310, 77]
     assert torch.equal(torch.as_tensor(unpack_handoff_tensor(info["hidden_states"]["tts"])), latent[3:6])
     assert info["meta"]["turn_end"] is False
+
+
+@pytest.mark.parametrize(
+    ("terminator", "yielded", "resumed_text", "ends_turn"),
+    [
+        (9303, False, "done.", False),
+        (9303, True, "more", True),
+        (9303, True, "done.", True),
+        (9308, True, "done.", False),
+    ],
+    ids=["listen_unflagged", "listen_yield_mid_sentence", "listen_yield_sentence", "chunk_eos_flagged"],
+)
+def test_native_duplex_speech_yield_after_a_mid_unit_turn_eos_ends_the_turn(
+    terminator, yielded, resumed_text, ends_turn
+) -> None:
+    """Speech resumed after <|turn_eos|> and closed by a kept <|listen|> reaches the Talker whole.
+
+    The flagged yield, and only it, gives that handoff the turn end and the Talker's
+    multi-unit drain budget; the sentence-end rule still decides how the Talker drains.
+    """
+    source, latent = _native_source(
+        prompt_ids=[101, 102],
+        output_ids=[9304, 21, 9310, 22, terminator],
+        row_ids=[101, 102, 9304, 21, 9310, 22],
+    )
+    source.outputs[0].multimodal_output["duplex_speech_yield"] = int(yielded)
+    token_text = {21: "Sure", 22: resumed_text}
+    context = StreamingInputState(
+        bridge_states={"duplex": {"epoch": 3, "model_turn_id": 7}},
+        source_token_decoder=lambda ids, **_: "".join(token_text.get(int(i), "") for i in ids),
+    )
+
+    info = llm2tts([source], prompt=[{}], _streaming_context=context)[0]["model_intermediate_buffer"]
+
+    assert info["ids"]["tts"] == [21, 9310, 22]
+    assert torch.equal(torch.as_tensor(unpack_handoff_tensor(info["hidden_states"]["tts"])), latent[3:6])
+    assert info["meta"]["turn_end"] is ends_turn
+    closes_sentence = ends_turn and resumed_text == "done."
+    assert info["meta"]["turn_text_ends_sentence"] is closes_sentence
+    assert ("segment_end" in info["meta"]) is (terminator == 9308)
+    assert info["meta"]["next_stage_prompt_len"] == 3 + (2 if closes_sentence else 1)
+    assert info["meta"]["next_stage_generation_tokens"] == (
+        MINICPMO45_DUPLEX_TURN_END_CODEC_TOKENS if ends_turn else MINICPMO45_DUPLEX_CODEC_TOKENS_PER_CHUNK
+    )
+    assert context.bridge_states["duplex"]["model_turn_id"] == 7 + int(ends_turn)
+
+
+@pytest.mark.parametrize("yielded", [True, False], ids=["flagged", "unflagged"])
+def test_native_duplex_speech_yield_without_turn_eos_hands_the_speech_to_the_talker(yielded) -> None:
+    """`[SPEAK, text, LISTEN]` with no `<|turn_eos|>`: the kept listen closes the Talker's condition, and only the flag gives that handoff the turn end."""
+    source, latent = _native_source(
+        prompt_ids=[101, 102],
+        output_ids=[9304, 21, 9303],
+        row_ids=[101, 102, 9304, 21],
+    )
+    source.outputs[0].multimodal_output["duplex_speech_yield"] = int(yielded)
+    context = StreamingInputState(
+        bridge_states={"duplex": {"epoch": 3, "model_turn_id": 7}},
+        source_token_decoder=lambda ids, **_: "".join({21: "Sure"}.get(int(i), "") for i in ids),
+    )
+
+    info = llm2tts([source], prompt=[{}], _streaming_context=context)[0]["model_intermediate_buffer"]
+
+    assert info["ids"]["tts"] == [21]
+    assert torch.equal(torch.as_tensor(unpack_handoff_tensor(info["hidden_states"]["tts"])), latent[3:4])
+    assert info["meta"]["turn_end"] is yielded
+    assert info["meta"]["turn_text_ends_sentence"] is False
+    assert "segment_end" not in info["meta"]
+    assert info["meta"]["next_stage_prompt_len"] == 2
+    assert info["meta"]["next_stage_generation_tokens"] == (
+        MINICPMO45_DUPLEX_TURN_END_CODEC_TOKENS if yielded else MINICPMO45_DUPLEX_CODEC_TOKENS_PER_CHUNK
+    )
+    assert context.bridge_states["duplex"]["model_turn_id"] == 7 + int(yielded)
 
 
 @pytest.mark.parametrize("previous_units", [[9303, 9303], [9303, 9308], [9308, 9309]])

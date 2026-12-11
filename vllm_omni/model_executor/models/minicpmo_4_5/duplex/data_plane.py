@@ -340,14 +340,16 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                     if turn_id is None or (output_turn_id is not None and turn_id <= output_turn_id):
                         turn_state.pending_audio_without_text.clear()
             explicit_reply = coerce_int(mm_output.get("duplex_explicit_reply")) == 1
+            speech_yield = coerce_int(mm_output.get("duplex_speech_yield")) == 1
+            end_of_turn = explicit_reply or speech_yield
             listen_result = runtime_result(
                 stage_role="llm",
                 is_listen=True,
                 model_listen=mm_output.get("model_listen") is not False,
                 listen_source=mm_output.get("listen_source") or "model_listen",
                 data_plane_request_id=request_id,
-                end_of_turn=explicit_reply,
-                continue_with_partial_input=text_input and not explicit_reply,
+                end_of_turn=end_of_turn,
+                continue_with_partial_input=text_input and not end_of_turn,
                 interruption_completed=interruption,
             )
             if output_turn_id is not None:
@@ -720,6 +722,7 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
             )
             if token_id is not None
         }
+        speech_yield = coerce_int(mm_output.get("duplex_speech_yield")) == 1
         unit_start = 0
         if request_state.stage0_skip_open_unit:
             terminator = next((i for i, token_id in enumerate(new_token_ids) if token_id in terminators), None)
@@ -749,7 +752,7 @@ class MiniCPMO45DataPlaneSession(DuplexDataPlane):
                     is_listen=True,
                     model_listen=True,
                     listen_source="model_listen",
-                    end_of_turn=False,
+                    end_of_turn=speech_yield and index == len(new_token_ids) - 1,
                     model_turn_id=turn_id,
                 )
             else:

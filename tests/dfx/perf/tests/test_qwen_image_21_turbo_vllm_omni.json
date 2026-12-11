@@ -17,8 +17,8 @@
     "server_params": {
       "model": "Qwen/Qwen-Image-2.1-Turbo",
       "serve_args": {
-        "step-execution": true,
-        "max-num-seqs": 8,
+        "max-num-seqs": 1,
+        "no-enable-cuda-graph-decode": true,
         "vae-use-tiling": true,
         "enable-diffusion-pipeline-profiler": true
       }

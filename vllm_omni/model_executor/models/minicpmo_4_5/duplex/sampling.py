@@ -16,10 +16,6 @@ from vllm_omni.utils.device_copy import index_to_device
 from vllm_omni.worker_v2.omni_sampler import OmniSampler
 
 
-def _keep_thinker_payload(payload: dict[str, Any], num_sampled: list[int]) -> dict[str, Any]:
-    return payload
-
-
 def _sampling_context(input_batch: Any, infos: dict[str, Any]) -> SimpleNamespace:
     """Present request parameters and intermediate payloads to DuplexSamplingHelper."""
     params = [
@@ -137,11 +133,21 @@ class MiniCPMO45DuplexSampler(OmniSampler):
         # its latent row ledger is inter-stage only. The full-payload fallback
         # mirrors it into multimodal_output too, so every llm2tts row would be
         # accumulated twice and the per-unit ledger lookup would fail.
-        output = replace(
-            super().sample_step(hidden_states, input_batch, req_states, grammar_output, standard_sample),
-            include_hidden_states=False,
-            finalize_multimodal=_keep_thinker_payload,
-        )
+        output = super().sample_step(hidden_states, input_batch, req_states, grammar_output, standard_sample)
+        request_sessions = getattr(self.model, "_minicpmo45_duplex_request_sessions", None) or {}
+        helper = getattr(self.model, "_minicpmo45_duplex_data_plane_helper", None)
+        sessions = getattr(helper, "sessions", None) or {}
+        speech_yield = []
+        for request_id in input_batch.req_ids:
+            state = sessions.get(request_sessions.get(str(request_id)))
+            speech_yield.append(int(state is not None and state.keep_listen_this_step))
+            if state is not None:
+                state.keep_listen_this_step = False
+
+        def finalize(payload: dict[str, Any], num_sampled: list[int]) -> dict[str, Any]:
+            return {**payload, "duplex_speech_yield": speech_yield}
+
+        output = replace(output, include_hidden_states=False, finalize_multimodal=finalize)
         # The step's capture payloads ride the dedicated field, never multimodal_outputs.
         producer = getattr(self.model, "_action_capture_producer", None)
         entries = producer.take_step() if producer is not None else {}

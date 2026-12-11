@@ -21,6 +21,10 @@ from vllm_omni.model_executor.models.glm_tts.glm_tts import build_glm_tts_prefil
 
 pytestmark = [pytest.mark.slow, pytest.mark.tts]
 
+_SKIP_ISSUE_10979 = pytest.mark.skip(
+    reason="https://github.com/vllm-project/vllm-omni/issues/10979",
+)
+
 MODEL = os.environ.get("GLM_TTS_MODEL_PATH", "zai-org/GLM-TTS")
 REF_TEXT = "他当时还跟线下其他的站姐吵架，然后，打架进局子了。"
 TRANSCRIPT_LANGUAGE = "zh"
@@ -83,6 +87,7 @@ def _get_deploy_config(*, async_chunk: bool) -> str:
     )
 
 
+@_SKIP_ISSUE_10979
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("async_chunk", ASYNC_CHUNK_MODES)
 def test_offline_voice_clone_zh(async_chunk: bool) -> None:

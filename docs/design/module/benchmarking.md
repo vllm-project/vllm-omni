@@ -117,19 +117,10 @@ matching baseline. Existing `--assert-baseline` callers retain their warning and
 skip behavior for missing calibration. Baselines are selected by runtime device
 labels; a pytest selection marker does not establish physical hardware identity.
 
-An opt-in baseline confirmation repeats only the configured request-rate or
-max-concurrency sweep point and metrics. Repeated attempts are internal
-evidence, not independent report rows:
-the runner replaces the first attempt's JSON with one canonical result whose
-configured metrics contain the confirmed median and whose
-`baseline_confirmation_result` records every attempt value, applied tolerance,
-and verdict. Retry
-JSON files are removed after consolidation, so nightly collection observes one
-result for one sweep point. Non-confirmed baseline metrics remain hard failures
-on every attempt at the standard tolerance. A confirmation policy may provide a
-scalar `tolerance` or one value per sweep point; that tolerance applies only to
-the configured metrics after their repeated values have been reduced to the
-confirmed median.
+In Buildkite, a DFX pytest run exits with status 42 when all reported failures
+are performance metrics exceeding baseline thresholds. Hardware steps using
+the shared retry policy and opted-in AMD nightly steps rerun the job up to twice
+for that status. Benchmark sweeps evaluate each point once per job.
 
 ## Qwen3-Omni dataset accuracy and performance
 

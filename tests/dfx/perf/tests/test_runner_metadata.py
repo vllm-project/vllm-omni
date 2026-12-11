@@ -876,7 +876,8 @@ def test_num_warmups_resolves_each_sweep_point():
     ] == [1, 8, 16]
 
 
-def test_perf_sweep_collects_all_baseline_regressions(monkeypatch, pytestconfig):
+@pytest.mark.parametrize("invalid_metric", [False, True])
+def test_perf_sweep_collects_all_baseline_regressions(monkeypatch, pytestconfig, invalid_metric):
     from tests.dfx.conftest import PerformanceBaselineRegressionError
     from tests.dfx.perf.scripts import run_benchmark
 
@@ -892,7 +893,12 @@ def test_perf_sweep_collects_all_baseline_regressions(monkeypatch, pytestconfig)
         return {"completed": kwargs["num_prompt"], "flow": kwargs["flow"]}
 
     def assert_regression(result, _params, _num_prompt, *, check_baseline=False, require_baseline=False):
-        raise PerformanceBaselineRegressionError(f"performance baseline regression:\nflow={result['flow']}")
+        metrics = {"mean_audio_rtf"}
+        raise PerformanceBaselineRegressionError(
+            f"performance baseline regression:\nflow={result['flow']}",
+            failed_metrics=metrics,
+            threshold_metrics=set() if invalid_metric and result["flow"] == 4 else metrics,
+        )
 
     monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [config])
     monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
@@ -910,292 +916,11 @@ def test_perf_sweep_collects_all_baseline_regressions(monkeypatch, pytestconfig)
         )
 
     assert calls == [1, 4]
+    assert exc_info.value.is_threshold_regression == (not invalid_metric)
     message = str(exc_info.value)
     assert "across 2 sweep(s)" in message
     assert "max_concurrency=1 num_prompts=2" in message
     assert "max_concurrency=4 num_prompts=4" in message
-
-
-@pytest.mark.parametrize(
-    "ttfp_values,passes",
-    [
-        ([167.096, 141.569, 151.8997], True),
-        ([167.096, 155.2, 156.0], False),
-    ],
-)
-@pytest.mark.parametrize(
-    "sweep_name,sweep_value",
-    [("max_concurrency", 64), ("request_rate", 0.5)],
-)
-def test_perf_sweep_confirms_h100_ttfp_with_median(monkeypatch, tmp_path, ttfp_values, passes, sweep_name, sweep_value):
-    from tests.dfx.conftest import BENCHMARK_RESULT_PATH_KEY, PerformanceBaselineRegressionError
-    from tests.dfx.perf.scripts import run_benchmark
-
-    config = {
-        "test_name": "test_confirm_h100_ttfp",
-        "server_params": {"model": "test-model"},
-        "benchmark_params": [],
-    }
-    calls = []
-    results = [
-        {
-            "completed": 4,
-            "Hardware": "H100",
-            "median_audio_ttfp_ms": value,
-            "mean_audio_ttfp_ms": value,
-            "request_throughput": 1.0,
-            "baseline": {
-                "H100": {
-                    "median_audio_ttfp_ms": 129.2319,
-                    "mean_audio_ttfp_ms": 129.2319,
-                    "request_throughput": 1.0,
-                }
-            },
-        }
-        for value in ttfp_values
-    ]
-
-    def benchmark(**kwargs):
-        calls.append(kwargs)
-        result = dict(results[len(calls) - 1])
-        result_path = tmp_path / f"attempt-{len(calls)}.json"
-        result_path.write_text(json.dumps(result), encoding="utf-8")
-        result[BENCHMARK_RESULT_PATH_KEY] = str(result_path)
-        return result
-
-    monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [config])
-    monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
-    case = {
-        "test_name": config["test_name"],
-        "params": {
-            "num_prompts": [4],
-            sweep_name: [sweep_value],
-            "baseline_confirmation": {
-                "H100": {
-                    "metrics": ["median_audio_ttfp_ms", "mean_audio_ttfp_ms"],
-                    "attempts": 3,
-                    "tolerance": 0.20,
-                }
-            },
-            "baseline": {
-                "H100": {
-                    "median_audio_ttfp_ms": [129.2319],
-                    "mean_audio_ttfp_ms": [129.2319],
-                    "request_throughput": [1.0],
-                }
-            },
-        },
-    }
-    pytestconfig = PytestOptions()
-
-    if passes:
-        run_benchmark.test_performance_benchmark(ServerEndpoint(model="test-model"), case, pytestconfig=pytestconfig)
-    else:
-        with pytest.raises(PerformanceBaselineRegressionError, match="confirmed_median_of=3"):
-            run_benchmark.test_performance_benchmark(
-                ServerEndpoint(model="test-model"), case, pytestconfig=pytestconfig
-            )
-
-    assert len(calls) == 3
-    assert [call["flow"] for call in calls] == [sweep_value] * 3
-    assert all("--baseline-confirmation" not in call["args"] for call in calls)
-    assert [call.get("result_filename_suffix") for call in calls] == [None, "confirmation-2", "confirmation-3"]
-    result_paths = list(tmp_path.glob("attempt-*.json"))
-    assert result_paths == [tmp_path / "attempt-1.json"]
-    persisted = json.loads(result_paths[0].read_text(encoding="utf-8"))
-    assert BENCHMARK_RESULT_PATH_KEY not in persisted
-    assert persisted["median_audio_ttfp_ms"] == sorted(ttfp_values)[1]
-    assert persisted["mean_audio_ttfp_ms"] == sorted(ttfp_values)[1]
-    assert persisted["baseline_confirmation_result"] == {
-        "status": "passed" if passes else "failed",
-        "attempts_completed": 3,
-        "attempts_configured": 3,
-        "tolerance": 0.20,
-        "metrics": {
-            "mean_audio_ttfp_ms": {"values": ttfp_values, "median": sorted(ttfp_values)[1]},
-            "median_audio_ttfp_ms": {"values": ttfp_values, "median": sorted(ttfp_values)[1]},
-        },
-    }
-
-
-def test_h100_confirmation_tolerance_resolves_per_sweep():
-    from tests.dfx.conftest import PerformanceBaselineRegressionError
-    from tests.dfx.perf.scripts.run_benchmark import _baseline_confirmation_policy
-
-    params = {
-        "baseline_confirmation": {
-            "H100": {
-                "metrics": ["median_audio_ttfp_ms", "mean_audio_ttfp_ms"],
-                "attempts": 3,
-                "tolerance": [0.10, 0.10, 0.20],
-            }
-        }
-    }
-    result = {"Hardware": "H100"}
-    regression = PerformanceBaselineRegressionError(
-        "TTFP regression",
-        failed_metrics={"median_audio_ttfp_ms"},
-        threshold_metrics={"median_audio_ttfp_ms"},
-    )
-
-    policies = [
-        _baseline_confirmation_policy(params, result, regression, sweep_index=index, sweep_size=3) for index in range(3)
-    ]
-
-    assert [policy[2] for policy in policies if policy is not None] == [0.10, 0.10, 0.20]
-
-
-def test_perf_sweep_does_not_retry_a_hard_throughput_regression(monkeypatch):
-    from tests.dfx.conftest import PerformanceBaselineRegressionError
-    from tests.dfx.perf.scripts import run_benchmark
-
-    config = {
-        "test_name": "test_hard_h100_regression",
-        "server_params": {"model": "test-model"},
-        "benchmark_params": [],
-    }
-    calls = []
-
-    def benchmark(**kwargs):
-        calls.append(kwargs)
-        return {
-            "completed": 4,
-            "Hardware": "H100",
-            "median_audio_ttfp_ms": 120.0,
-            "mean_audio_ttfp_ms": 120.0,
-            "request_throughput": 0.8,
-            "baseline": {
-                "H100": {
-                    "median_audio_ttfp_ms": 100.0,
-                    "mean_audio_ttfp_ms": 100.0,
-                    "request_throughput": 1.0,
-                }
-            },
-        }
-
-    monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [config])
-    monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
-    case = {
-        "test_name": config["test_name"],
-        "params": {
-            "num_prompts": [4],
-            "max_concurrency": [64],
-            "baseline_confirmation": {
-                "H100": {
-                    "metrics": ["median_audio_ttfp_ms", "mean_audio_ttfp_ms"],
-                    "attempts": 3,
-                    "tolerance": 0.20,
-                }
-            },
-            "baseline": {
-                "H100": {
-                    "median_audio_ttfp_ms": [100.0],
-                    "mean_audio_ttfp_ms": [100.0],
-                    "request_throughput": [1.0],
-                }
-            },
-        },
-    }
-    pytestconfig = PytestOptions()
-
-    with pytest.raises(PerformanceBaselineRegressionError, match="request_throughput"):
-        run_benchmark.test_performance_benchmark(ServerEndpoint(model="test-model"), case, pytestconfig=pytestconfig)
-
-    assert len(calls) == 1
-
-
-def test_perf_sweep_consolidates_confirmation_aborted_by_hard_retry(monkeypatch, tmp_path):
-    from tests.dfx.conftest import BENCHMARK_RESULT_PATH_KEY, PerformanceBaselineRegressionError
-    from tests.dfx.perf.scripts import run_benchmark
-
-    config = {
-        "test_name": "test_confirmation_hard_retry_regression",
-        "server_params": {"model": "test-model"},
-        "benchmark_params": [],
-    }
-    calls = []
-    results = [
-        {
-            "completed": 4,
-            "Hardware": "H100",
-            "median_audio_ttfp_ms": 120.0,
-            "mean_audio_ttfp_ms": 120.0,
-            "request_throughput": 1.0,
-            "baseline": {
-                "H100": {
-                    "median_audio_ttfp_ms": 100.0,
-                    "mean_audio_ttfp_ms": 100.0,
-                    "request_throughput": 1.0,
-                }
-            },
-        },
-        {
-            "completed": 4,
-            "Hardware": "H100",
-            "median_audio_ttfp_ms": 105.0,
-            "mean_audio_ttfp_ms": 105.0,
-            "request_throughput": 0.8,
-            "baseline": {
-                "H100": {
-                    "median_audio_ttfp_ms": 100.0,
-                    "mean_audio_ttfp_ms": 100.0,
-                    "request_throughput": 1.0,
-                }
-            },
-        },
-    ]
-
-    def benchmark(**kwargs):
-        calls.append(kwargs)
-        result = dict(results[len(calls) - 1])
-        result_path = tmp_path / f"attempt-{len(calls)}.json"
-        result_path.write_text(json.dumps(result), encoding="utf-8")
-        result[BENCHMARK_RESULT_PATH_KEY] = str(result_path)
-        return result
-
-    monkeypatch.setattr(run_benchmark, "BENCHMARK_CONFIGS", [config])
-    monkeypatch.setattr(run_benchmark, "run_benchmark", benchmark)
-    case = {
-        "test_name": config["test_name"],
-        "params": {
-            "num_prompts": [4],
-            "max_concurrency": [64],
-            "baseline_confirmation": {
-                "H100": {
-                    "metrics": ["median_audio_ttfp_ms", "mean_audio_ttfp_ms"],
-                    "attempts": 3,
-                    "tolerance": 0.20,
-                }
-            },
-            "baseline": {
-                "H100": {
-                    "median_audio_ttfp_ms": [100.0],
-                    "mean_audio_ttfp_ms": [100.0],
-                    "request_throughput": [1.0],
-                }
-            },
-        },
-    }
-    pytestconfig = PytestOptions()
-
-    with pytest.raises(PerformanceBaselineRegressionError, match="request_throughput"):
-        run_benchmark.test_performance_benchmark(ServerEndpoint(model="test-model"), case, pytestconfig=pytestconfig)
-
-    assert [call.get("result_filename_suffix") for call in calls] == [None, "confirmation-2"]
-    result_paths = list(tmp_path.glob("attempt-*.json"))
-    assert result_paths == [tmp_path / "attempt-1.json"]
-    persisted = json.loads(result_paths[0].read_text(encoding="utf-8"))
-    assert persisted["request_throughput"] == 0.8
-    assert persisted["baseline_confirmation_result"] == {
-        "status": "aborted_hard_regression",
-        "attempts_completed": 2,
-        "attempts_configured": 3,
-        "tolerance": 0.20,
-        "metrics": {
-            "mean_audio_ttfp_ms": {"values": [120.0, 105.0], "median": 112.5},
-            "median_audio_ttfp_ms": {"values": [120.0, 105.0], "median": 112.5},
-        },
-    }
 
 
 @pytest.mark.parametrize(
@@ -1888,6 +1613,187 @@ def test_omniinteract_run_benchmark_writes_result_acc(tmp_path, monkeypatch):
     assert result["omniinteract"]["accuracy"]["summary"]["IA_QTF1"] == 0.25
 
 
+def _stub_run_benchmark_payload(monkeypatch, payload: dict[str, object]) -> None:
+    import io
+
+    from tests.dfx import conftest as dfx
+
+    class BenchmarkProcess:
+        def __class_getitem__(cls, item):
+            return cls
+
+        def __init__(self, command, **_kwargs):
+            self.stdout = io.StringIO("")
+            self.stderr = io.StringIO("")
+            path = Path(command[command.index("--result-dir") + 1]) / command[command.index("--result-filename") + 1]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(payload))
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(dfx.subprocess, "Popen", BenchmarkProcess)
+
+
+def test_daily_omni_run_benchmark_writes_result_acc_when_acc_dir_set(tmp_path, monkeypatch):
+    from tests.dfx import conftest as dfx
+
+    perf_dir = tmp_path / "perf"
+    acc_dir = tmp_path / "acc"
+    perf_dir.mkdir()
+    acc_dir.mkdir()
+    monkeypatch.setenv("BENCHMARK_DIR", str(perf_dir))
+    monkeypatch.setenv("ACC_BENCH_RESULT_DIR", str(acc_dir))
+    monkeypatch.setenv("BUILDKITE_BRANCH", "acc-branch")
+    _stub_run_benchmark_payload(
+        monkeypatch,
+        {
+            "date": "20261027-120000",
+            "model_id": "openbmb/MiniCPM-o-4_5",
+            "completed": 8,
+            "failed": 0,
+            "daily_omni_accuracy": 0.8,
+            "daily_omni_evaluated_ok": 8,
+        },
+    )
+    result = dfx.run_benchmark(
+        ["--model", "openbmb/MiniCPM-o-4_5", "--dataset-path", "liarliar/Daily-Omni", "--max-concurrency", "8"],
+        test_name="test_minicpmo_4_5_async_prefix_daily_omni",
+        flow=8,
+        dataset_name="daily-omni",
+        num_prompt=8,
+        resource_label="H100",
+        accuracy_baseline={"min_daily_omni_accuracy": 0.77},
+    )
+    acc_paths = list(acc_dir.glob("result_acc_*.json"))
+    assert len(acc_paths) == 1
+    assert "daily_omni" in acc_paths[0].name
+    saved = json.loads(acc_paths[0].read_text())
+    assert saved["dataset"] == "daily_omni"
+    assert saved["test_name"] == "test_minicpmo_4_5_async_prefix_daily_omni"
+    assert saved["accuracy"]["daily_omni_accuracy"] == 0.8
+    assert saved["baseline"] == {"min_daily_omni_accuracy": 0.77}
+    assert saved["branch"] == "acc-branch"
+    assert not list(perf_dir.glob("result_acc_*.json"))
+    perf_saved = json.loads(next(perf_dir.glob("result_*.json")).read_text())
+    assert "daily_omni_accuracy" not in perf_saved
+    assert "daily_omni_evaluated_ok" not in perf_saved
+    assert perf_saved["completed"] == 8
+    assert result["daily_omni_accuracy"] == 0.8
+
+
+def test_daily_omni_run_benchmark_skips_result_acc_without_acc_dir(tmp_path, monkeypatch):
+    from tests.dfx import conftest as dfx
+
+    perf_dir = tmp_path / "perf"
+    perf_dir.mkdir()
+    monkeypatch.setenv("BENCHMARK_DIR", str(perf_dir))
+    monkeypatch.delenv("ACC_BENCH_RESULT_DIR", raising=False)
+    _stub_run_benchmark_payload(
+        monkeypatch,
+        {
+            "date": "20261027-120000",
+            "model_id": "openbmb/MiniCPM-o-4_5",
+            "completed": 8,
+            "failed": 0,
+            "daily_omni_accuracy": 0.8,
+        },
+    )
+    dfx.run_benchmark(
+        ["--model", "openbmb/MiniCPM-o-4_5", "--dataset-path", "liarliar/Daily-Omni"],
+        test_name="test_minicpmo_4_5_async_prefix_daily_omni",
+        flow=8,
+        dataset_name="daily-omni",
+        num_prompt=8,
+        resource_label="H100",
+    )
+    assert not list(perf_dir.glob("result_acc_*.json"))
+    assert json.loads(next(perf_dir.glob("result_*.json")).read_text())["daily_omni_accuracy"] == 0.8
+
+
+def test_seed_tts_run_benchmark_writes_result_acc_when_eval_and_acc_dir_set(tmp_path, monkeypatch):
+    from tests.dfx import conftest as dfx
+
+    perf_dir = tmp_path / "perf"
+    acc_dir = tmp_path / "acc"
+    perf_dir.mkdir()
+    acc_dir.mkdir()
+    monkeypatch.setenv("BENCHMARK_DIR", str(perf_dir))
+    monkeypatch.setenv("ACC_BENCH_RESULT_DIR", str(acc_dir))
+    _stub_run_benchmark_payload(
+        monkeypatch,
+        {
+            "date": "20261027-120000",
+            "model_id": "openbmb/MiniCPM-o-4_5",
+            "completed": 32,
+            "failed": 0,
+            "seed_tts_content_error_mean": 0.02,
+            "seed_tts_sim_mean": 0.85,
+        },
+    )
+    result = dfx.run_benchmark(
+        [
+            "--model",
+            "openbmb/MiniCPM-o-4_5",
+            "--dataset-path",
+            "zhaochenyang20/seed-tts-eval",
+            "--seed-tts-wer-eval",
+            "--max-concurrency",
+            "64",
+        ],
+        test_name="test_minicpmo_4_5_default",
+        flow=64,
+        dataset_name="seed-tts",
+        num_prompt=32,
+        resource_label="H100",
+        accuracy_baseline={"max_seed_tts_mean_wer": 0.05, "min_seed_tts_mean_sim": 0.8},
+    )
+    acc_paths = list(acc_dir.glob("result_acc_*.json"))
+    assert len(acc_paths) == 1
+    assert "seed_tts" in acc_paths[0].name
+    saved = json.loads(acc_paths[0].read_text())
+    assert saved["dataset"] == "seed_tts"
+    assert saved["accuracy"]["seed_tts_content_error_mean"] == 0.02
+    assert saved["accuracy"]["seed_tts_sim_mean"] == 0.85
+    assert saved["baseline"] == {"max_seed_tts_mean_wer": 0.05, "min_seed_tts_mean_sim": 0.8}
+    assert not list(perf_dir.glob("result_acc_*.json"))
+    perf_saved = json.loads(next(perf_dir.glob("result_*.json")).read_text())
+    assert "seed_tts_content_error_mean" not in perf_saved
+    assert "seed_tts_sim_mean" not in perf_saved
+    assert perf_saved["completed"] == 32
+    assert result["seed_tts_content_error_mean"] == 0.02
+
+
+def test_seed_tts_run_benchmark_skips_result_acc_without_wer_eval(tmp_path, monkeypatch):
+    from tests.dfx import conftest as dfx
+
+    perf_dir = tmp_path / "perf"
+    acc_dir = tmp_path / "acc"
+    perf_dir.mkdir()
+    acc_dir.mkdir()
+    monkeypatch.setenv("BENCHMARK_DIR", str(perf_dir))
+    monkeypatch.setenv("ACC_BENCH_RESULT_DIR", str(acc_dir))
+    _stub_run_benchmark_payload(
+        monkeypatch,
+        {
+            "date": "20261027-120000",
+            "model_id": "openbmb/MiniCPM-o-4_5",
+            "completed": 32,
+            "failed": 0,
+        },
+    )
+    dfx.run_benchmark(
+        ["--model", "openbmb/MiniCPM-o-4_5", "--dataset-path", "zhaochenyang20/seed-tts-eval"],
+        test_name="test_minicpmo_4_5_async_prefix",
+        flow=1,
+        dataset_name="seed-tts",
+        num_prompt=32,
+        resource_label="H100",
+    )
+    assert list(acc_dir.glob("result_acc_*.json")) == []
+    assert not list(perf_dir.glob("result_acc_*.json"))
+
+
 def test_omniinteract_ephemeral_artifacts_override_output_dir(tmp_path, monkeypatch, pytestconfig):
     from tests.dfx.perf.scripts import run_benchmark
 
@@ -2528,6 +2434,7 @@ def test_minicpmo_omniinteract_local_config_uses_c8_and_ephemeral_artifacts():
     assert params["omniinteract_subsets"] == "1q1a_math"
     assert params["num_prompts"] == [60]
     assert params["omniinteract_evaluate"] is True
+    assert params["benchmark_env"]["ACC_BENCH_RESULT_DIR"] == "tests/e2e/accuracy/omniinteract/results"
     assert "omniinteract_min_ia_qtf1" not in params
     assert all(update["duplex_session.max_sessions"] >= concurrency for concurrency in params["max_concurrency"])
     assert params["omniinteract_persist_artifacts"] is False

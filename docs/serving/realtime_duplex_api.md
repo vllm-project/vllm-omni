@@ -665,6 +665,13 @@ The `"context"` mode instead retains `context_max_units` (24) recent units
 plus up to `context_previous_max_tokens` (500) tokens of earlier model text.
 The window configuration is fixed when the session is created.
 
+Pass `extra_body={"allow_speech_interruption": true}` (default `false`) to let a
+sampled listen on a unit that carries the user's speech end the model's turn
+instead of being rewritten to `tts_bos` and, with `auto_response`, close the
+active response after any speech the unit still carries has drained, whether or
+not the unit also holds an earlier `<|turn_eos|>`; it is fixed
+when the session is created.
+
 In automatic MiniCPM duplex sessions (`extra_body.auto_response=true`),
 `response.cancel`, `output_audio_buffer.clear`, and explicit or speech-overlap
 barge-in end the current response while keeping the original Thinker request,

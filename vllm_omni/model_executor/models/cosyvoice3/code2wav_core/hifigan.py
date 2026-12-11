@@ -667,6 +667,27 @@ class HiFTGenerator(nn.Module):
         )
         self.f0_predictor = f0_predictor
 
+    def enable_parallel_cuda_resblocks(self, device: torch.device) -> None:
+        """Create side streams before capturing MiniCPM's inference graphs."""
+        self._resblock_streams = tuple(torch.cuda.Stream(device=device) for _ in range(self.num_kernels - 1))
+
+    def _parallel_resblocks(self, stage: int, x: torch.Tensor, streams) -> torch.Tensor:
+        main = torch.cuda.current_stream(x.device)
+        offset = stage * self.num_kernels
+        branches = []
+        for j, stream in enumerate(streams, 1):
+            stream.wait_stream(main)
+            with torch.cuda.stream(stream):
+                branch = self.resblocks[offset + j](x)
+                x.record_stream(stream)
+            branch.record_stream(main)
+            branches.append(branch)
+        total = self.resblocks[offset](x)
+        for branch, stream in zip(branches, streams, strict=True):
+            main.wait_stream(stream)
+            total += branch
+        return total / self.num_kernels
+
     def enable_cached_istft(self) -> None:
         """Opt into CUDA ISTFT with a cached overlap envelope."""
         self._use_cached_istft = True
@@ -840,6 +861,7 @@ class HiFTGenerator(nn.Module):
         s_stft_real, s_stft_imag = self._stft(s.squeeze(1))
         s_stft = torch.cat([s_stft_real, s_stft_imag], dim=1)
 
+        streams = getattr(self, "_resblock_streams", ()) if x.is_cuda and x.shape[0] <= 8 and not self.training else ()
         x = self.conv_pre(x)
         for i in range(self.num_upsamples):
             x = F.leaky_relu(x, self.lrelu_slope)
@@ -853,6 +875,9 @@ class HiFTGenerator(nn.Module):
             si = self.source_resblocks[i](si)
             x = x + si
 
+            if streams:
+                x = self._parallel_resblocks(i, x, streams)
+                continue
             xs = None
             for j in range(self.num_kernels):
                 if xs is None:
