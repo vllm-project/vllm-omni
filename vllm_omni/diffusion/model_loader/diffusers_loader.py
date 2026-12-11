@@ -947,6 +947,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                     self.host_weight_plan = cast(HostWeightPlan | None, hwr_state.get("plan"))
                 plan_result = None
                 encoder_mmap_modules: tuple[tuple[str, nn.Module], ...] = ()
+                quantized_encoders: list[str] = []
                 if (
                     distributed_offload
                     and not hwr_active
@@ -1056,6 +1057,18 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                             sources=ordinary_sources,
                             planned_weights=host_weight_plan.bindings,
                         )
+                        if quantized_encoders:
+                            # The plan-active path skips quantization
+                            # finalization entirely, but an online-quantized
+                            # component the plan dropped (for example an FP8
+                            # text encoder beside a planned DiT) went through
+                            # the ordinary loader and still needs its quant
+                            # methods finalized. Scoped to the dropped
+                            # components: a model-wide pass would also drag the
+                            # mmap-planned components onto the target device.
+                            self._process_weights_after_loading(
+                                model, target_device, only_modules=frozenset(quantized_encoders)
+                            )
                 else:
                     if distributed_offload and plan_result is not None:
                         logger.info(
@@ -1335,6 +1348,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         target_device: torch.device,
         *,
         preprocessed_module_names: frozenset[str] = frozenset(),
+        only_modules: frozenset[str] = frozenset(),
     ) -> None:
         """Process weights after loading for quantization methods.
 
@@ -1342,6 +1356,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         after loading (e.g., FP8 online quantization from BF16/FP16 weights).
         Shared modules must pass the preprocessed-weight capability check before
         import; they initialize local kernels without transforming shared tensors.
+
+        ``only_modules`` scopes the pass to the named component roots and
+        everything under them. The plan-active load path must finalize a
+        component it kept on the ordinary loader without touching the
+        mmap-planned components: a model-wide pass would move those onto the
+        target device, which defeats streaming (and raises on the file-backed
+        meta reservations).
         """
         if preprocessed_module_names:
             from vllm.model_executor.utils import weights_already_processed
@@ -1371,6 +1392,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             finalize_layerwise_processing(model, model_config=None)
 
         for module_name, module in model.named_modules():
+            if only_modules and not any(
+                module_name == root or module_name.startswith(f"{root}.") for root in only_modules
+            ):
+                continue
             quant_method = getattr(module, "quant_method", None)
             if quant_method is None or not isinstance(quant_method, QuantizeMethodBase):
                 continue
