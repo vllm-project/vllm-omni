@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+import torch
 
 from vllm_omni.distributed.omni_coordinator import ReplicaInfo, ReplicaList, ReplicaStatus
 from vllm_omni.engine.stage_pool import StagePool, session_id_of, session_reset_requested
@@ -44,7 +45,7 @@ def _pool(mocker, replicas: int = 2) -> StagePool:
     ],
 )
 def test_code2wav_adaptive_route_uses_live_and_reserved_turns(mocker, primary, secondary, tuned, expected):
-    options: dict[str, object] = {"minicpmo_vocoder_replica_route": "adaptive_secondary"}
+    options: dict[str, object] = {"replica_routing_policy": "adaptive_secondary"}
     if tuned:
         options.update(code2wav_primary_weight=2.5, code2wav_secondary_max_inflight=12)
     config = mocker.Mock(
@@ -61,6 +62,36 @@ def test_code2wav_adaptive_route_uses_live_and_reserved_turns(mocker, primary, s
         assert pool.select_code2wav_replica("active-0") == 0
     else:
         assert [pool.select_code2wav_replica(str(i)) for i in range(3)] == [0, 0, 1]
+
+
+@pytest.mark.parametrize("policy", [{}, {"replica_routing_policy": None}])
+def test_vocoder_route_legacy_fallback_and_explicit_override(mocker, policy):
+    options = {"minicpmo_vocoder_replica_route": "adaptive_secondary", **policy}
+    config = mocker.Mock(model_config=mocker.Mock(async_chunk=True), additional_config=options)
+    pool = StagePool(2, [_Replica(), _Replica()], stage_vllm_config=config)
+    assert pool.select_code2wav_replica("legacy") == 0
+    options["replica_routing_policy"] = "reference"
+    pool = StagePool(2, [_Replica(), _Replica()], stage_vllm_config=config)
+    assert pool.route_by_reference
+    assert pool.select_code2wav_replica("override") is None
+    assert not StagePool(1, [_Replica(), _Replica()], stage_vllm_config=config).route_by_reference
+
+
+def test_child_legacy_route_null_disables_inherited_adaptive_secondary(mocker):
+    """The legacy spelling is normalized per YAML layer, before any merge."""
+    from vllm_omni.config.stage_config import _overlay_platform_settings
+
+    parent = {"minicpmo_vocoder_replica_route": "adaptive_secondary", "generation_max_wait_ms": 8}
+    resolved = _overlay_platform_settings(parent, {"minicpmo_vocoder_replica_route": None})
+    assert resolved == {"generation_max_wait_ms": 8, "replica_routing_policy": None}
+    assert _overlay_platform_settings(
+        None, {"minicpmo_vocoder_replica_route": "adaptive_secondary", "replica_routing_policy": "reference"}
+    ) == {"replica_routing_policy": "reference"}
+
+    config = mocker.Mock(model_config=mocker.Mock(async_chunk=True), additional_config=resolved)
+    pool = StagePool(2, [_Replica(), _Replica()], stage_vllm_config=config)
+    assert not pool._route_code2wav_by_load
+    assert not pool.route_by_reference
 
 
 def test_talker_even_split_preserves_request_affinity(mocker):
@@ -481,5 +512,63 @@ def test_distributed_session_lookup_refuses_an_attached_but_down_holder(mocker):
     with pytest.raises(StageUnavailableError, match="cannot be served from its history"):
         pool.session_replica_id("s1", allow_cold=False)
 
+    assert pool.select_reference_replica("new", torch.zeros(1)) is None
     assert pool.session_replica_id("s1", allow_cold=True) is None
     assert pool.is_session_stale("s1") is True
+
+
+def test_reference_route_respects_load_and_explicit_placement(mocker):
+    pool = _pool(mocker)
+    ref = torch.arange(12, dtype=torch.float32)
+    assert pool.select_reference_replica("first", ref) == 0
+    pool.bind_requested_replica("first", 0)
+    assert pool.select_reference_replica("repeat", ref.clone()) == 0
+    assert pool.select_reference_replica("different", ref + 1) == 1
+    pool.reserve_requested_replica("reserved", 0)
+    pool.bind_requested_replica("another", 0)
+    assert pool.select_reference_replica("spill", ref) == 1
+    assert pool.select_reference_replica("reserved", ref) is None
+    assert pool.select_reference_replica("first", ref) is None
+
+
+def test_oversized_reference_skips_the_digest_and_falls_back_to_load(mocker):
+    """A large prewarm waveform is never copied or hashed on the event loop."""
+    pool = _pool(mocker)
+    pool.bind_requested_replica("busy", 0)
+    oversized = torch.empty(pool._MAX_REFERENCE_HASH_BYTES // 4 + 1, dtype=torch.float32)
+
+    def _fail(*args, **kwargs):
+        raise AssertionError("hashlib must not hash an over-limit reference")
+
+    digest = mocker.patch("vllm_omni.engine.stage_pool.hashlib.blake2b", side_effect=_fail)
+    assert pool.select_reference_replica("large", oversized) == 1
+    digest.assert_not_called()
+    mocker.stop(digest)
+    assert pool._reference_replicas == {}
+
+    assert pool.select_reference_replica("small", torch.zeros(4)) is not None
+    assert len(pool._reference_replicas) == 1
+
+
+def test_serial_repeated_reference_visits_idle_workers_then_reuses_last(mocker):
+    pool = _pool(mocker, replicas=4)
+    ref = torch.zeros(1)
+    for i, expected in enumerate((0, 1, 2, 3, 3)):
+        request = str(i)
+        assert pool.select_reference_replica(request, ref) == expected
+        pool.bind_requested_replica(request, expected)
+        pool.release_binding(request)
+    assert pool.select_reference_replica("new", ref + 1) == 0
+
+
+def test_serial_cold_references_rotate_across_idle_replicas(mocker):
+    pool = _pool(mocker, replicas=4)
+    placements = []
+    for i in range(32):
+        request = str(i)
+        replica = pool.select_reference_replica(request, torch.tensor([float(i)]))
+        pool.bind_requested_replica(request, replica)
+        placements.append(replica)
+        pool.release_binding(request)
+    assert placements == [0, 1, 2, 3] * 8
+    assert pool.select_reference_replica("repeat", torch.tensor([31.0])) == 3

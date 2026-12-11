@@ -105,6 +105,8 @@ window. A new connection then completed a 37-frame session.
 | `backbone_resolution` | `512` | Sets the input canvas area. The refiner doubles both axes. Presets above `512` (`480p` = 1600, `540p` = 2025, `768` = 2304, `720p` = 3600 grid tokens) require raising `ar_diffusion_max_grid_tokens` accordingly. |
 | `model_config.ar_diffusion_max_grid_tokens` | `1152` | Bounds the canvas at one token per 16 × 16 pixels (covers up to `backbone_resolution: "512"` after 16-pixel rounding). Increasing it reserves more GPU memory before serving. |
 | `model_config.stage_residency` | `auto` | Keeps both stages resident on GPUs with at least 64 GiB. `cpu_offload` moves the backbone and refiner between CPU and GPU and requires room for the active stage and AR KV together. |
+| `model_config.avatar_cuda_graph` | `false` | Enables reusable static KV buffers and `GraphedForward` capture for `avatar-mini` backbone conditioning and denoising steps (requires resident stages). |
+| `model_config.refiner_cuda_graph` | `false` | Captures and replays the refiner transformer blocks with `GraphedForward` (requires resident stages; works with realtime serving and resident offline reuse). |
 
 The [Pro realtime configuration](../../vllm_omni/deploy/vidu_s3_pro_realtime.yaml)
 uses TP4 (`tensor_parallel_size: 4`) across four devices and was validated at
