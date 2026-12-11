@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping
+from math import isfinite
 
 from vllm.logger import init_logger
 
@@ -15,6 +16,53 @@ from vllm_omni.inputs.data import (
 )
 
 logger = init_logger(__name__)
+
+_INT64_MIN = -(2**63)
+_INT64_MAX = 2**63 - 1
+
+# Bounds shared with ImageGenerationRequest / VideoGenerationRequest, so the
+# chat-completions diffusion path rejects the same out-of-range values.
+_INT_FIELD_BOUNDS: dict[str, tuple[int, int]] = {
+    "num_outputs_per_prompt": (1, 10),
+    "num_inference_steps": (1, 200),
+    "num_frames": (1, _INT64_MAX),
+    "width": (1, _INT64_MAX),
+    "height": (1, _INT64_MAX),
+    "seed": (_INT64_MIN, _INT64_MAX),
+}
+_FLOAT_FIELD_BOUNDS: dict[str, tuple[float, float]] = {
+    "guidance_scale": (0.0, 20.0),
+    "true_cfg_scale": (0.0, 20.0),
+    "guidance_scale_2": (0.0, 20.0),
+}
+
+
+def _short_repr(value: object) -> str:
+    # A huge int from JSON must not blow up formatting the error itself.
+    if isinstance(value, int) and value.bit_length() > 128:
+        return "<integer out of range>"
+    return repr(value)
+
+
+def _validate_diffusion_field_bounds(args: Mapping[str, object]) -> None:
+    for name, (low, high) in _INT_FIELD_BOUNDS.items():
+        value = args.get(name)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{name} must be an integer between {low} and {high}, got {_short_repr(value)}")
+        if isinstance(value, float) and not (isfinite(value) and value.is_integer()):
+            raise ValueError(f"{name} must be an integer between {low} and {high}, got {_short_repr(value)}")
+        if not low <= value <= high:
+            raise ValueError(f"{name} must be between {low} and {high}, got {_short_repr(value)}")
+    for name, (low, high) in _FLOAT_FIELD_BOUNDS.items():
+        value = args.get(name)
+        if value is None:
+            continue
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value):
+            raise ValueError(f"{name} must be a number between {low} and {high}, got {_short_repr(value)}")
+        if not low <= value <= high:
+            raise ValueError(f"{name} must be between {low} and {high}, got {_short_repr(value)}")
 
 
 def _request_mapping(name: str, value: object | None) -> dict[str, object]:
@@ -98,6 +146,10 @@ def normalize_diffusion_request_args(
     quality = request_args.get("quality")
     if quality is not None and quality not in DIFFUSION_QUALITY_LEVELS:
         raise ValueError(f"quality must be one of {list(DIFFUSION_QUALITY_LEVELS)}, got {quality!r}")
+    # Common fields can also arrive via extra_args/extra_params, where they
+    # land in normalized_extra_args instead of request_args; bound both.
+    _validate_diffusion_field_bounds(request_args)
+    _validate_diffusion_field_bounds(normalized_extra_args)
     return normalized_extra_args, request_args
 
 
