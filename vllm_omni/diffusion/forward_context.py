@@ -452,11 +452,11 @@ def set_forward_context_denoise_step_idx(
             paged_kv_runtime = getattr(_forward_context, "paged_kv_runtime", None)
             ensure_active = getattr(paged_kv_runtime, "ensure_active", None)
             if callable(ensure_active):
-                ensure_active(
-                    paged_step_idx if paged_step_idx is not None else step_idx,
-                    request_ids=request_ids,
-                    row_keys=paged_row_keys,
-                )
+                active_step = paged_step_idx if paged_step_idx is not None else step_idx
+                if request_ids is None and paged_row_keys is None:
+                    ensure_active(active_step)
+                else:
+                    ensure_active(active_step, request_ids=request_ids, row_keys=paged_row_keys)
 
 
 def begin_scheduled_denoise(total_steps: int) -> int | None:
