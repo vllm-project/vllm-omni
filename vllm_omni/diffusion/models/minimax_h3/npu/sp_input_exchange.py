@@ -35,7 +35,6 @@ def supports_input_exchange(
         and parallel.ulysses_degree in (2, 4)
         and parallel.ring_degree == parallel.allgather_degree == 1
         and parallel.tensor_parallel_size in (1, 2)
-        # Seven heads per rank gave a slower projection on A3.
         and parallel.tensor_parallel_size * parallel.ulysses_degree <= 4
         and parallel.ulysses_mode == "strict"
         and not parallel.use_hsdp
@@ -61,6 +60,23 @@ class InputExchange:
     def __init__(self, rope: torch.Tensor):
         self.local_rope = rope
         self.full_rope: torch.Tensor | None = None
+
+    @classmethod
+    def for_request(
+        cls,
+        rope: torch.Tensor | None,
+        *,
+        packed_total: int,
+        num_requests: int,
+        has_reference: bool,
+        has_control: bool,
+        has_vdn: bool,
+    ) -> InputExchange | None:
+        if rope is None or num_requests != 1 or has_reference or has_control or has_vdn:
+            return None
+        if not 4096 <= packed_total <= 37760:
+            return None
+        return cls(rope)
 
     def project(
         self, layer: MiniMaxH3Attention, x: torch.Tensor
@@ -115,7 +131,6 @@ class InputExchange:
         rank = dist.get_rank(group)
         heads = layer.num_heads
         width = layer.head_dim
-        # Materialize from the current parameter. Reloaded weights never reuse stale slices.
         weight = rank_head_slice(proj.weight, heads, rank, size, width)
         scale = rank_head_slice(proj.weight_scale, heads, rank, size, width)
         quantized, token_scale = torch_npu.npu_dynamic_quant(x)

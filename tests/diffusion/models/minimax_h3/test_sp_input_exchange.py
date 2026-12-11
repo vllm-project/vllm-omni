@@ -121,3 +121,30 @@ def _check_sp_exchange(rank, init_method):
 @pytest.mark.skipif(not dist.is_gloo_available(), reason="requires the Gloo CPU backend")
 def test_token_scales_and_inverse_exchange_across_two_ranks(tmp_path):
     torch.multiprocessing.spawn(_check_sp_exchange, ((tmp_path / "init").as_uri(),), nprocs=2)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "enabled"),
+    [
+        ({"packed_total": 4095}, False),
+        ({"packed_total": 4096}, True),
+        ({"packed_total": 37760}, True),
+        ({"packed_total": 37761}, False),
+        ({"num_requests": 2}, False),
+        ({"has_reference": True}, False),
+        ({"has_control": True}, False),
+        ({"has_vdn": True}, False),
+        ({"rope": None}, False),
+    ],
+)
+def test_request_dispatch_boundaries(overrides, enabled):
+    options = dict(
+        rope=torch.empty(1),
+        packed_total=8192,
+        num_requests=1,
+        has_reference=False,
+        has_control=False,
+        has_vdn=False,
+    )
+    exchange = InputExchange.for_request(**(options | overrides))
+    assert (exchange is not None) is enabled

@@ -1954,19 +1954,17 @@ class MiniMaxH3DiTModel(nn.Module):
 
         last_block = len(self.blocks) - 1
         exchange = None
-        if (
-            getattr(self, "_use_input_exchange", False)
-            and 4096 <= block_packed_total <= 37760
-            and block_rope is not None
-            and num_requests == 1
-            and reference_kv_state is None
-            and reference_isolation is None
-            and vdn_window is None
-            and control_rows is None
-        ):
+        if getattr(self, "_use_input_exchange", False):
             from .npu.sp_input_exchange import InputExchange
 
-            exchange = InputExchange(block_rope)
+            exchange = InputExchange.for_request(
+                block_rope,
+                packed_total=block_packed_total,
+                num_requests=num_requests,
+                has_reference=reference_kv_state is not None or reference_isolation is not None,
+                has_control=control_rows is not None,
+                has_vdn=vdn_window is not None,
+            )
         handover = {}
         for block_index, block in enumerate(self.blocks):
             defer_gate = block_index < last_block and block_index not in hints
