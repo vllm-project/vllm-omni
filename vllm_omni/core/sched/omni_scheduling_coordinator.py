@@ -132,6 +132,12 @@ class OmniSchedulingCoordinator:
         self.finished_requests.update(chunk_finished_req_ids)
         self.pending_chunk_registrations = []
 
+        # A chunk can arrive while its request is parked in this coordinator's
+        # deque, where the queue walks below cannot see it. Remember readiness
+        # so the next walk flips the request once it is restored to a queue;
+        # _clear_chunk_ready discards the entry when it is actually scheduled.
+        self.requests_with_ready_chunks.update(chunk_ready_req_ids)
+
         self._process_chunk_queue(
             waiting_queue,
             self._waiting_for_chunk_waiting,

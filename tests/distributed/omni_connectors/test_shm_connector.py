@@ -741,6 +741,39 @@ def test_separate_config_loads_share_one_deployment_scope():
         sender.close()
 
 
+def test_default_connector_spec_carries_deployment_scope():
+    """Stages without an explicit connectors section fall back to the default
+    SharedMemoryConnector. That default must carry the deployment's wakeup
+    scope: the connector's per-process fallback (parent pid) differs between
+    stage engine processes, so every inter-stage put would be refused."""
+    from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
+    from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
+
+    # A deploy YAML whose stages declare neither connectors nor
+    # engine_input_source: no edge is auto-configured.
+    config = {"stages": [{"stage_id": 0}, {"stage_id": 1}]}
+    transfer = load_omni_transfer_config(config_dict=config)
+    assert transfer is not None
+    assert not transfer.connectors
+    assert transfer.wakeup_scope
+
+    specs = {
+        stage: get_stage_connector_spec(omni_transfer_config=transfer, stage_id=stage, async_chunk=True)
+        for stage in (0, 1)
+    }
+    for stage, spec in specs.items():
+        assert spec["name"] == "SharedMemoryConnector", stage
+        assert spec["extra"]["wakeup_scope"] == transfer.wakeup_scope, stage
+
+    # Connectors built from the two stage specs share one visibility namespace.
+    connectors = {stage: SharedMemoryConnector({"stage_id": stage, **spec["extra"]}) for stage, spec in specs.items()}
+    try:
+        assert connectors[0]._peer_visible("1") is True
+    finally:
+        for connector in connectors.values():
+            connector.close()
+
+
 def test_closing_one_receiver_keeps_the_other_visible():
     base = 60000 + (os.getpid() % 1000)
     scope = f"live-{uuid.uuid4().hex}"

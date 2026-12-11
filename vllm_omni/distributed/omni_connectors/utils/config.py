@@ -82,6 +82,10 @@ class OmniTransferConfig:
     # Direct mapping: (from_stage, to_stage) -> connector
     connectors: dict[tuple[str, str], ConnectorSpec] = field(default_factory=dict)
     default_connector: ConnectorSpec | None = None
+    # Scope shared by every SharedMemoryConnector of this deployment. Stages
+    # that fall back to the default connector (no explicit ``connectors:``
+    # section) still need one visibility namespace across engine processes.
+    wakeup_scope: str | None = None
 
     def get_connector_for_edge(self, from_stage: str, to_stage: str) -> ConnectorSpec | None:
         """Get connector spec for a specific edge."""
