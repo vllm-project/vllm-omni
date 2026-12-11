@@ -5,7 +5,7 @@ DreamZero is the robot-policy serving example for the OpenPI-compatible `/v1/rea
 ## Supported checkpoints
 
 | Model | HuggingFace repo |
-|---|---|
+| --- | --- |
 | DreamZero-DROID | `GEAR-Dreams/DreamZero-DROID` |
 
 ## Quick start
@@ -45,7 +45,7 @@ If you run the DROID client on Python < 3.12, also install `typing-extensions`.
 The bundled DreamZero configs intentionally keep only:
 
 | Config | Purpose |
-|---|---|
+| --- | --- |
 | `vllm_omni/deploy/dreamzero.yaml` | Default TP=1, CFG parallel disabled |
 | `vllm_omni/deploy/dreamzero_tp1_cfg2.yaml` | TP=1, CFG parallel size=2 |
 
@@ -110,14 +110,22 @@ This launches Isaac Lab / sim-evals and runs the DROID benchmark loop against th
 
 ### Export comparison videos offline
 
+DreamZero has no per-model export script; use the shared robot-policy example instead.
+It runs local `Omni` inference, not the websocket server:
+
 ```bash
-python examples/offline_inference/dreamzero/export_prediction_video.py \
-    --deploy-config vllm_omni/deploy/dreamzero_tp1_cfg2.yaml \
-    --save-input-video \
-    --save-gif
+python examples/offline_inference/robot_policy/robot_policy.py \
+    --model GEAR-Dreams/DreamZero-DROID \
+    --deploy-config vllm_omni/deploy/dreamzero.yaml \
+    --data-dir outputs/dreamzero/assets \
+    --task "Move the pan forward and use the brush in the middle of the plates to brush the inside of the pan" \
+    --extra-body '{"session_id": "dreamzero_example", "num_chunks": 15, "repeat_chunk_observations": false}'
 ```
 
-The export script uses local `Omni` inference, not the websocket server. It writes the input rollout video and the predicted output video artifacts for side-by-side inspection.
+It writes the predicted actions to `robot_policy_output.npz` and the predicted video
+rollout to `robot_policy_output.mp4`. For side-by-side inspection, play the rollout next
+to the camera MP4 files in `outputs/dreamzero/assets`. See
+`docs/user_guide/examples/offline_inference/dreamzero.md` for the rollout knobs.
 
 ### MolmoSpace demo
 
