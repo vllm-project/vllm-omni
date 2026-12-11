@@ -38,6 +38,67 @@ _SIDE_STREAMS: dict = {}
 _OVERLAP_VALIDATED: set = set()
 _OVERLAP_BAD_LAYOUTS: set = set()
 
+# CCU scheduling (Ascend 950): the overlapped pre all-to-all otherwise runs as an
+# ``AivKernel`` on the AIV core and preempts the concurrent QKV ``Slice`` copies.
+# ``hccl_op_expansion_mode=5`` (CCU_SCHED) moves it onto the CCU. Opt in with
+# ``MAGI2_EP_CCU_SCHED=1``; override with ``MAGI2_EP_HCCL_EXPANSION_MODE`` (default 5).
+_CCU_SCHED_ENV = "MAGI2_EP_CCU_SCHED"
+_CCU_EXPANSION_MODE_ENV = "MAGI2_EP_HCCL_EXPANSION_MODE"
+_CCU_GROUPS: dict[tuple[int, ...], dist.ProcessGroup] = {}
+_CCU_DISABLED = False
+_CCU_SUBGROUP_WARNED = False
+
+
+def _ccu_alltoall_group(group: Magi2ParallelGroup) -> dist.ProcessGroup:
+    """Return a CCU-scheduled HCCL group for the overlapped pre exchange.
+
+    Falls back to ``group.group`` when disabled, unsupported, capturing a graph, or
+    when the subgroup is not the full world (``dist.new_group`` is WORLD-wide).
+    """
+
+    global _CCU_DISABLED, _CCU_SUBGROUP_WARNED
+    if _CCU_DISABLED or os.environ.get(_CCU_SCHED_ENV, "").strip().lower() not in ("1", "true", "yes", "on"):
+        return group.group
+    if group.group is None or group.world_size <= 1 or not (dist.is_available() and dist.is_initialized()):
+        return group.group
+    if torch.npu.is_current_stream_capturing():
+        # Never construct a process group while capturing a graph.
+        return group.group
+    try:
+        from torch_npu._C._distributed_c10d import ProcessGroupHCCL
+    except Exception:
+        logger.warning("%s set but torch_npu ProcessGroupHCCL is unavailable; using default group.", _CCU_SCHED_ENV)
+        _CCU_DISABLED = True
+        return group.group
+    world = dist.get_world_size()
+    ranks = tuple(dist.get_process_group_ranks(group.group))
+    if set(ranks) != set(range(world)):
+        if not _CCU_SUBGROUP_WARNED:
+            logger.warning(
+                "%s ignored: group ranks %s are not the full world of %d (needs TP=1, DP=1, CFG=1).",
+                _CCU_SCHED_ENV,
+                ranks,
+                world,
+            )
+            _CCU_SUBGROUP_WARNED = True
+        return group.group
+    cached = _CCU_GROUPS.get(ranks)
+    if cached is None:
+        try:
+            try:
+                mode = int(os.environ.get(_CCU_EXPANSION_MODE_ENV, "5").strip())
+            except ValueError:
+                mode = 5
+            options = ProcessGroupHCCL.Options()
+            options.hccl_config = {**options.hccl_config, "hccl_op_expansion_mode": mode}
+            cached = dist.new_group(ranks=list(ranks), backend="hccl", pg_options=options)
+        except Exception as exc:
+            logger.warning("%s group creation failed (%s); using default group.", _CCU_SCHED_ENV, exc)
+            _CCU_DISABLED = True
+            return group.group
+        _CCU_GROUPS[ranks] = cached
+    return cached
+
 
 @dataclass(frozen=True)
 class VarlenHandler:
@@ -211,6 +272,9 @@ def _ulysses_packed_attention_overlap(
     side = _get_side_stream(device)
     # Inputs were produced on the compute stream; make the side stream observe them.
     side.wait_stream(compute)
+    # Optionally move the collective off the AIV core (CCU scheduling). Resolve
+    # before entering the side stream so any process-group creation stays off it.
+    comm_group = _ccu_alltoall_group(group)
 
     outs = [torch.empty((s_total, fused_hc, head_dim), dtype=q.dtype, device=device) for _ in range(chunks)]
     works: list = []
@@ -238,7 +302,7 @@ def _ulysses_packed_attention_overlap(
                     fused,
                     output_split_sizes=split_sizes,
                     input_split_sizes=[s_rank] * world,
-                    group=group.group,
+                    group=comm_group,
                     async_op=True,
                 )
             )
