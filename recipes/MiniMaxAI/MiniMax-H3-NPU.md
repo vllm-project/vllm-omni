@@ -666,7 +666,9 @@ Re-measured on vLLM-Omni 0.34.0 (`quay.io/ascend/vllm-omni:v0.34.0-a3`),
 memory is the per-die absolute process memory sampled at ~2 s, no baseline
 subtraction. The raw per-request timings and playable T2VA/Ref2VA samples
 behind this table are in the
-[measurement record](https://github.com/DarkMatter9527/vllm-omni/releases/download/evidence-h3-video-a3-v0340/minimax-h3-video-a3-v0340-evidence.zip).
+[measurement record](https://github.com/DarkMatter9527/vllm-omni/releases/download/evidence-h3-video-a3-v0340-v2/minimax-h3-video-a3-v0340-evidence.zip),
+which also keeps a 5 s lossless Ref2VA clip and a summary CSV that tags the
+early failed attempts as `status=failed`.
 
 | Task | Resolution | Frames | Duration (s) | Config | E2E (s) | DiT total (s) | DiT per-step (s) | DiT steps | Text encode (s) | Ref video encode (s) | Ref audio encode (s) | VAE decode (s) | Ref preprocess (s) | Post-process (s) | CPU MP4 (s) | Resident weights (GB) | Peak memory (GiB/die) |
 | ---- | ---- | ---- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
