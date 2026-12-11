@@ -858,7 +858,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
         "Diffusion · Model Test",
         AMD_READY_PIPELINE,
         "Blocking",
-        128,
+        215,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
     ),
@@ -1434,6 +1434,7 @@ def test_z_image_merge_timeout_covers_cold_aiter_compile() -> None:
     [
         ("Custom Pipeline Test", "tests/e2e/features/custom_pipeline/"),
         ("Diffusion · Batch Test", "tests/diffusion/batching"),
+        ("Diffusion · Model AITER MHA Test", "tests/diffusion/models/flux3/test_flux3_transformer.py"),
     ],
 )
 def test_ready_jobs_restore_bf16_aiter_module_without_publishing(label: str, pytest_marker: str) -> None:
