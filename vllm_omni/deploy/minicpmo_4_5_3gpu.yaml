@@ -1,6 +1,17 @@
 # One GPU per stage on devices 0, 1, and 2.
 base_config: minicpmo_4_5.yaml
 
+connectors:
+  connector_of_shared_memory:
+    extra:
+      # Three Euler steps instead of five. Measured on one L20X with this
+      # layout: duplex C1 and C8 are unchanged (0.139 / 0.337 either way, the
+      # vocoder is not the critical path once each stage owns a device), C16
+      # improves 0.701 -> 0.666 where it does bind, and WER stays at 0.0208
+      # (five steps: 0.0322). The five-step default was tuned when all three
+      # stages shared one device.
+      token2wav_n_timesteps: 3
+
 stages:
   - stage_id: 0
     gpu_memory_utilization: 0.9
