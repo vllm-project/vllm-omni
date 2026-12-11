@@ -9,8 +9,6 @@ KV stack on CPU (block bookkeeping only, no GPU tensors).
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import KVCacheSpecKind, get_kv_cache_spec_kind
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
 from vllm.v1.request import RequestStatus
 
 from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionKVBranchSpec
@@ -45,18 +43,22 @@ def make_spec(*, chunk_size=BLOCK, window_chunks=2, sink_chunks=0, reset_at_boun
     )
 
 
-# --- ChunkWindowSpec registration -------------------------------------------
+# --- ChunkWindowSpec group ---------------------------------------------------
 
 
-def test_spec_registration_resolves_to_chunk_window_manager():
-    # Without explicit registration the MRO walk would fall back to the parent
-    # SlidingWindowManager; assert the subclass manager wins.
-    spec = make_spec()
-    assert KVCacheSpecRegistry.get_manager_class(spec) is ChunkWindowManager
-
-
-def test_spec_kind_is_sliding_window():
-    assert get_kv_cache_spec_kind(make_spec()) == KVCacheSpecKind.SLIDING_WINDOW
+def test_group_uses_chunk_window_manager_with_spec_window_admission():
+    mgr = build_kv_manager(make_spec(), ["layer0", "layer1"], num_blocks=16, max_model_len=1024)
+    (group,) = mgr.kv_cache_config.kv_cache_groups
+    assert group.manager_cls is ChunkWindowManager
+    assert group.layer_names == ["layer0", "layer1"]
+    assert group.manager_config.params == ChunkWindowManager.Params(sliding_window=2 * BLOCK)
+    assert group.sliding_window_reach == 2 * BLOCK - 1
+    # cdiv(min(window - 1 + in_flight, max_model_len), block) + 1, as the spec sized it before 0.35.
+    assert [group.manager_cls.max_admission_blocks(group.manager_config, BLOCK, n, 1024) for n in (0, 16, 2048)] == [
+        3,
+        4,
+        65,
+    ]
 
 
 def test_spec_rejects_inconsistent_window():
@@ -184,7 +186,7 @@ def test_key_and_value_caches_do_not_share_storage():
         dtype=torch.float32,
         device=torch.device("cpu"),
     )
-    seen = set()
+    seen: set[int] = set()
     for layer, (key_cache, value_cache) in enumerate(kv_pools):
         k_storage = key_cache.untyped_storage().data_ptr()
         v_storage = value_cache.untyped_storage().data_ptr()

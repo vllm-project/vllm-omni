@@ -241,10 +241,14 @@
         ],
         "baseline": {
           "H100": {
-            "mean_duplex_busy_rtf": [1.6439]
+            "mean_duplex_busy_rtf": [
+              1.5813
+            ]
           },
           "A3": {
-            "mean_duplex_busy_rtf": [2.2420]
+            "mean_duplex_busy_rtf": [
+              2.1136
+            ]
           }
         }
       }
