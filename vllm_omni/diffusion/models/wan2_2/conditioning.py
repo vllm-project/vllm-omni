@@ -8,10 +8,26 @@ also emitted for TI2V requests *without* an image, making dropped conditioning
 detectable rather than silently turning an image request into T2V.
 """
 
+import importlib.util
+import sys
+from pathlib import Path
 from typing import Any
 
 import PIL.Image
 import torch
+
+# Load latent_stats by file, like the standalone CPU test loads this module:
+# any absolute ``vllm_omni.*`` import would run the root package initializer,
+# which needs vLLM (via ``vllm_omni.config.lora``).  The file-based load keeps
+# this module usable in torch/Pillow/diffusers-only environments.
+_LATENT_STATS_PATH = Path(__file__).resolve().parents[1] / "latent_stats.py"
+_LATENT_STATS_SPEC = importlib.util.spec_from_file_location(
+    "vllm_omni_diffusion_models_latent_stats", _LATENT_STATS_PATH
+)
+latent_stats = importlib.util.module_from_spec(_LATENT_STATS_SPEC)
+sys.modules[_LATENT_STATS_SPEC.name] = latent_stats
+_LATENT_STATS_SPEC.loader.exec_module(latent_stats)
+normalize_latents = latent_stats.normalize_latents
 
 
 def validate_wan_batch_settings(settings: list[dict[str, Any]], *, stage: str) -> None:
@@ -100,9 +116,7 @@ def encode_wan_image_condition(vae: Any, image_tensor: torch.Tensor, device: tor
         latent_condition = encoded.latents
     else:
         raise AttributeError("Could not access latents of provided encoder_output")
-    mean = torch.tensor(vae.config.latents_mean).view(1, vae.config.z_dim, 1, 1, 1).to(latent_condition)
-    inv_std = 1.0 / torch.tensor(vae.config.latents_std).view(1, vae.config.z_dim, 1, 1, 1).to(latent_condition)
-    return ((latent_condition - mean) * inv_std).to(torch.float32)
+    return normalize_latents(latent_condition, vae.config).to(torch.float32)
 
 
 def validate_wan_conditioning(
