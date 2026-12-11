@@ -75,6 +75,69 @@ def _validate_fail_fast_on_timeout(args: argparse.Namespace) -> None:
         )
 
 
+_DIFFUSION_ENDPOINTS = frozenset(
+    {
+        "/v1/images/generations",
+        "/v1/images/edits",
+        "/v1/videos",
+    }
+)
+
+_DIFFUSION_BACKENDS = frozenset(
+    {
+        "openai-image-edits-omni",
+    }
+)
+
+_IMAGE_EDIT_BACKENDS = frozenset(
+    {
+        "/v1/images/edits",
+        "openai-image-edits-omni",
+    }
+)
+
+
+def is_diffusion_benchmark(args) -> bool:
+    """Return True when the benchmark targets a diffusion/image/video endpoint."""
+    endpoint = _normalize_endpoint(getattr(args, "endpoint", None)) or ""
+    backend = getattr(args, "backend", None) or ""
+    # Endpoint paths double as backend spellings (they are registered as
+    # request adapters in ASYNC_REQUEST_FUNCS), so match both.
+    return endpoint in _DIFFUSION_ENDPOINTS or backend in _DIFFUSION_ENDPOINTS or backend in _DIFFUSION_BACKENDS
+
+
+def _is_image_edit_benchmark(args) -> bool:
+    """Return True when the benchmark targets the image-edit endpoint/backend.
+
+    Image edits keep the existing dataset path (e.g. ``random-mm``), whose
+    sampling requires a real tokenizer, so the tokenizer bypass must not apply.
+    """
+    endpoint = _normalize_endpoint(getattr(args, "endpoint", None)) or ""
+    backend = getattr(args, "backend", None) or ""
+    return endpoint == "/v1/images/edits" or backend in _IMAGE_EDIT_BACKENDS
+
+
+# Datasets whose samplers tolerate a ``None`` tokenizer (upstream's
+# ``CustomDataset`` and its image/audio variants fall back to unit prompt
+# lengths).  Every other sampler — ``random`` (the CLI default) included —
+# dereferences the tokenizer unconditionally, so for those the tokenizer
+# is auto-derived from the model instead of being skipped.
+_TOKENIZER_TOLERANT_DATASETS = frozenset({"custom", "custom_image", "custom_audio"})
+
+
+def _prepare_diffusion_args(args: argparse.Namespace) -> None:
+    """Set ``skip_tokenizer_init`` when no explicit tokenizer was requested.
+
+    The bypass applies only to tokenizer-tolerant datasets; with any other
+    dataset a missing ``--tokenizer`` keeps the upstream behavior of
+    deriving the tokenizer from the model.
+    """
+    tokenizer = getattr(args, "tokenizer", None)
+    dataset_name = getattr(args, "dataset_name", None)
+    if tokenizer is None and dataset_name in _TOKENIZER_TOLERANT_DATASETS:
+        args.skip_tokenizer_init = True
+
+
 async def main_async(args: argparse.Namespace) -> dict[str, Any]:
     """Run the common serving lifecycle from async protocol/CI callers too."""
     if getattr(args, "realtime_video_evaluate", None):
@@ -104,6 +167,12 @@ async def main_async(args: argparse.Namespace) -> dict[str, Any]:
         getattr(args, "extra_body", None),
         enabled=should_request_stage_metrics(args),
     )
+
+    # Only the diffusion loader supports tokenizer-less sampling; image edits
+    # keep the existing dataset path, which requires a real tokenizer.
+    if is_diffusion_benchmark(args) and not _is_image_edit_benchmark(args):
+        _prepare_diffusion_args(args)
+
     lock = (
         omniinteract_output_lock(Path(args.omniinteract_output_dir))
         if getattr(args, "dataset_name", None) == "omniinteract"
