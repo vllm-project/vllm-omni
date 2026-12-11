@@ -13,9 +13,11 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.outputs import CompletionOutput, RequestOutput
 
 from vllm_omni.model_executor.stage_input_processors.qwen2_5_omni import (
     thinker2talker_full_payload,
+    thinker2talker_token_only,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -133,6 +135,44 @@ def test_cached_request_state_without_status_reconciles_length_cap():
     assert payload is not None
     assert payload["ids"]["output"] == output[:-1]
     assert payload["hidden_states"]["output"].shape[0] == len(output) - 1
+
+
+def _thinker_output(finish_reason: str, stop_reason: int | str | None) -> RequestOutput:
+    completion = CompletionOutput(
+        index=0,
+        text="Hello! How can I ",
+        token_ids=[10, 11, 12],
+        cumulative_logprob=None,
+        logprobs=None,
+        finish_reason=finish_reason,
+        stop_reason=stop_reason,
+    )
+    return RequestOutput(
+        request_id="r1",
+        prompt=None,
+        prompt_token_ids=[1, 2, 3],
+        prompt_logprobs=None,
+        outputs=[completion],
+        finished=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("finish_reason", "stop_reason", "has_talker_input"),
+    [
+        ("stop", None, True),
+        ("stop", 13, True),
+        ("length", None, True),
+        ("repetition", "repetition_detected", True),
+        ("stop", "assist", False),
+    ],
+    ids=["eos", "stop-token", "length", "repetition", "stop-string"],
+)
+def test_stop_string_reply_has_no_talker_handoff(finish_reason, stop_reason, has_talker_input):
+    """Only a stop-string match, which aborts the Thinker request, skips the Talker."""
+    talker_inputs = thinker2talker_token_only([_thinker_output(finish_reason, stop_reason)], prompt=[{}])
+
+    assert len(talker_inputs) == int(has_talker_input)
 
 
 def test_missing_hidden_returns_none():

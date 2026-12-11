@@ -91,6 +91,8 @@ In the preliminary implementation, there is no preprocessing or postprocessing d
 
 After the first inference call, we can pipe the output directly back into `/v1/run` to run the second stage. Currently, the output is encoded since it is the raw yielded payload, so we provide a helper to unpack the raw message. Sampling params currently must be set on the stage 0 call and are rejected on direct calls to downstream stages. You can see the full flow below.
 
+A call can also finish the request early and return `output` instead of `stage_id` and `stage_input`, for example when a Qwen2.5-Omni Thinker reply ends on a stop string. Check for `output` before forwarding a response. That `output` is the final stage's empty result; it does not carry the text of the earlier stage.
+
 ```python
 import argparse
 import json
@@ -152,6 +154,8 @@ def main() -> None:
 
     # Stage 1 (code2wav) returns the final output.
     stage1_body = stage1_request.json()
+    if stage1_body.get("output") is not None:
+        raise SystemExit("the request finished at stage 0; there is no stage 1 input to forward")
 
     # Example for picking a code2wav replica by ID the same way.
     # stage1_body["replica_id"] = 0

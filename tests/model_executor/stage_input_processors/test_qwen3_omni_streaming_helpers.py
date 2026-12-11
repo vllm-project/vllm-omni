@@ -1030,6 +1030,8 @@ def test_ming_flash_omni_thinker2talker_token_only_smoke() -> None:
 
 def test_qwen2_5_omni_thinker2talker_token_only_smoke() -> None:
     """Smoke: qwen2_5_omni thinker token-only allocates prompt slots; bulk payload ships via connector."""
+    from vllm.outputs import CompletionOutput, RequestOutput
+
     from vllm_omni.model_executor.stage_input_processors.qwen2_5_omni import (
         TALKER_CODEC_END_TOKEN_ID,
         TALKER_CODEC_PAD_TOKEN_ID,
@@ -1037,16 +1039,21 @@ def test_qwen2_5_omni_thinker2talker_token_only_smoke() -> None:
         thinker2talker_token_only,
     )
 
-    class _Wrap:
-        def __init__(self, prompt_tids, rid):
-            self.outputs = [object()]
-            self.prompt_token_ids = prompt_tids
-            self.request_id = rid
-
     class _Prompt(dict):
         pass
 
-    src = [_Wrap(prompt_tids=[1, 2, 3, 4, 5], rid="r-1")]
+    completion = CompletionOutput(index=0, text="", token_ids=[6, 7], cumulative_logprob=None, logprobs=None)
+    completion.cumulative_token_ids = [6, 7]
+    src = [
+        RequestOutput(
+            request_id="r-1",
+            prompt=None,
+            prompt_token_ids=[1, 2, 3, 4, 5],
+            prompt_logprobs=None,
+            outputs=[completion],
+            finished=True,
+        )
+    ]
     prompt = [_Prompt(multi_modal_data=None)]
     out = thinker2talker_token_only(src, prompt=prompt)
     assert len(out) == 1
