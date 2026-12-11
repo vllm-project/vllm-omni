@@ -212,6 +212,8 @@ Constraints on the packed path:
 
 ### Incompatibilities
 
+- **HyperFlow H3 Flash** rejects `--cache-backend tea_cache`. Its denoising steps use both the current and the endpoint timestep. The loader expands the INT8 checkpoint to BF16 weights for execution.
+
 - **TeaCache + Cache-DiT**: These two cache methods cannot be used together. Only one cache backend can be active at a time. Attempting to enable both will result in an error.
 
 ### Partial Support
