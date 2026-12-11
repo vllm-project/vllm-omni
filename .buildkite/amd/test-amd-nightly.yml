@@ -1556,10 +1556,11 @@ steps:
             import sys
             from pathlib import Path
 
-            results = list(Path(sys.argv[1]).glob("*/metrics.json"))
+            results = list(Path(sys.argv[1]).glob("*/*/metrics.json"))
             if len(results) != 1:
                 sys.exit(f"Expected one completed calibration from this attempt, found {len(results)}")
             metrics_path = results[0]
+            assert metrics_path.parent.name == "default-dlo", f"Unexpected calibration profile: {metrics_path}"
             metrics = json.loads(metrics_path.read_text())
             assert set(metrics) == {"t2i", "edit"}, f"Missing calibration cases in {metrics_path}"
             for case, scores in metrics.items():
