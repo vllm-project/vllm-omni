@@ -284,6 +284,7 @@ def _run_rank_local_setup_failure(rank: int, rendezvous_path: str) -> None:
             patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
             patch.setattr(torch.cuda, "Event", event)
             patch.setattr(torch.accelerator, "synchronize", lambda _device: None)
+            patch.setattr(torch.accelerator, "empty_cache", lambda: None)
             patch.setattr(ce_transport, "_copy_stream", lambda _device: stream)
             patch.setattr(
                 ce_transport.symm_mem,
