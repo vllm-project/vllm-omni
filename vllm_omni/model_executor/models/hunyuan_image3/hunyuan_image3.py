@@ -1235,7 +1235,6 @@ def _hunyuan_image3_topk(
     gates = torch.softmax(gating_output, dim=-1, dtype=torch.float32)
     weights, indices = torch.topk(gates, topk, dim=-1)
     weights = weights / weights.sum(dim=-1, keepdim=True).clamp(min=1e-8)
-    # HF rounds to the activation dtype before combining. FusedMoE expects FP32.
     return weights.to(hidden_states.dtype).float(), indices.to(torch.int32)
 
 
@@ -1347,7 +1346,6 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
         else:
             self.shared_mlp = None
 
-        # The custom router applies the HF normalization before FusedMoE dispatch.
         self.experts = SharedFusedMoE(
             shared_experts=self.shared_mlp,
             num_experts=self.n_routed_experts,
