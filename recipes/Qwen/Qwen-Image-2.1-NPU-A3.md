@@ -46,6 +46,9 @@ resolution and the condition-image count.
 | Multi-image edit, 3 images | `edit3.jsonl` (3) | 2334–2336 | 10 | 1 |
 | Multi-image edit, 4 images | `edit4.jsonl` (3) | 2234–2236 | 10 | 1 |
 
+Edit manifests contain 3–5 prompts; `N` counts requests, so the client cycles
+the prompts when `N` is larger than the manifest size.
+
 The prompts and condition images are downloaded in Command step 3; the
 automation harness is internal and is not synced to the repository.
 
@@ -168,7 +171,7 @@ python benchmarks/diffusion/diffusion_benchmark_serving.py \
   --output-file t2i_1024_metrics.json
 ```
 
-Multi-image edit (10 prompts, one warmup discarded):
+Multi-image edit (10 requests over 3 prompts, one warmup discarded):
 
 ```bash
 python benchmarks/diffusion/diffusion_benchmark_serving.py \
@@ -221,6 +224,10 @@ outputs are in `evidence/sample_*.jpg` in the evidence bundle.
     --format '{{.Id}} {{index .RepoDigests 0}}'
   ```
 
+- **Model revisions**: the quickstart uses public IDs. Exact replay pins
+  `Qwen/Qwen-Image-2.1@b3179ad355be050328e483a9dfdd9e60cd62adfa` and
+  `Qwen/Qwen-Image-2.1-Turbo@fc13ba1986fcb905854dc8de2f52eee395f49b5b`,
+  alongside the image digest.
 - **Measurement definition**: one warmup request per workload (dropped; absorbs
   first-use compilation), then N measured requests from the fixed-input table at
   concurrency 1. The primary metric is the client-side end-to-end median, with
