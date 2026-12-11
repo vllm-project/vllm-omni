@@ -127,6 +127,26 @@ vllm serve Qwen/Qwen-Image-2.1-Turbo --omni --host 0.0.0.0 --port 8091 \
 `Qwen/Qwen-Image-2.1-Turbo` is the public model ID. To serve the base model,
 use `Qwen/Qwen-Image-2.1` and set 20 steps per request.
 
+To pre-download the exact checkpoints used here:
+
+```bash
+pip install -U huggingface_hub
+
+export QWEN21_MODEL=/path/to/Qwen-Image-2.1
+export QWEN21_TURBO=/path/to/Qwen-Image-2.1-Turbo
+
+hf download Qwen/Qwen-Image-2.1 \
+  --revision b3179ad355be050328e483a9dfdd9e60cd62adfa \
+  --local-dir "$QWEN21_MODEL"
+
+hf download Qwen/Qwen-Image-2.1-Turbo \
+  --revision fc13ba1986fcb905854dc8de2f52eee395f49b5b \
+  --local-dir "$QWEN21_TURBO"
+```
+
+If you use the local checkpoints, replace `Qwen/Qwen-Image-2.1-Turbo` in the
+serve command with `"$QWEN21_TURBO"` and keep `--served-model-name`.
+
 ### Serve profiles
 
 | Profile | Example visible dies | `--num-gpus` | Additional flags |
