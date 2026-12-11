@@ -36,7 +36,7 @@ class LongCatAudioDiT2Adapter(DiffusionTTSAdapter):
     async def build(
         self, request: "OpenAICreateSpeechRequest", sampling_params_list: list, has_inline_ref_audio: bool
     ) -> PreparedRequest:
-        prompt = {"input": request.input}
+        prompt: dict[str, object] = {"input": request.input}
         if request.ref_audio:
             samples, sample_rate, _ = await self.ctx.server._resolve_ref_audio_array(request.ref_audio)
             prompt["ref_audio"] = (np.ascontiguousarray(samples, dtype=np.float32), sample_rate)
