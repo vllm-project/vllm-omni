@@ -47,7 +47,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from PIL import Image
-from vllm.multimodal.inputs import MultiModalKwargsItems
+from vllm.multimodal.inputs import MultiModalKwargsItems, PlaceholderRange
 from vllm.multimodal.parse import MultiModalDataItems
 
 from vllm_omni.diffusion.models.sensenova_vision.tokenization_sensenova_vision import (
@@ -64,6 +64,32 @@ from vllm_omni.model_executor.models.sensenova_vision.sensenova_vision import (
 )
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model, pytest.mark.cpu]
+
+
+def test_img2img_caption_decode_continues_compressed_positions():
+    model = object.__new__(OmniSenseNovaVisionForConditionalGeneration)
+    model._img2img_token_id = 2
+    model._image_token_id = 1
+    model._ropes_pending = []
+    # Text prefix, three VAE positions, separator, three ViT positions, text.
+    tokens = [3] + [2] * 7 + [4, 5]
+    placeholder = PlaceholderRange(
+        offset=1,
+        length=7,
+        is_embed=torch.tensor([True, True, True, False, True, True, True]),
+    )
+    feature = SimpleNamespace(modality="img2img", mm_position=placeholder)
+
+    positions, delta = model.get_mrope_input_positions(tokens, [feature])
+    assert positions.tolist() == [[0, 1, 1, 1, 1, 2, 2, 2, 3, 4]]
+    next_position = len(tokens) + delta
+    assert next_position == positions[0, -1] + 1 == 5
+
+    adjusted = model._adjust_positions_for_img2img(positions[0], torch.tensor(tokens), [len(tokens)], [(3, 3, 64, 48)])
+    assert torch.equal(adjusted, positions[0])
+    assert model._vae_token_mask.nonzero().flatten().tolist() == [2]
+    assert model._ropes_pending == [{"ropes": [next_position], "image_shape": [64, 48], "prefill_position_count": 10}]
+
 
 # --- Checkpoint-derived constants (SenseNova-Vision-7B-MoT) -----------------
 VIT_MAX_NUM_PATCH_PER_SIDE = 70  # -> 70^2 = 4900 image_pad placeholders/item
