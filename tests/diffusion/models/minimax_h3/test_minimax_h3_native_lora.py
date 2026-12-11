@@ -15,6 +15,7 @@ from vllm.lora.lora_weights import PackedLoRALayerWeights
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.lora.manager import DiffusionLoRAManager
+from vllm_omni.diffusion.models.minimax_h3.lora import parse_pika_turbo_filename, parse_turbo_filename
 from vllm_omni.diffusion.models.minimax_h3.npu import lora as lora_module
 from vllm_omni.diffusion.models.minimax_h3.npu.lora import load_minimax_h3_native_distilled_lora
 from vllm_omni.diffusion.sched.sigma_schedule import DMD2SigmaSchedule
@@ -246,8 +247,8 @@ def test_startup_merge_with_pinned_schedule(tmp_path, mocker, adapter, pinned_pa
 @pytest.mark.parametrize(
     ("filename", "parse_spec"),
     [
-        ("minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors", lora_module.parse_turbo_filename),
-        ("pika_h3_flex_turbo_8step_fl2va.safetensors", lora_module.parse_pika_turbo_filename),
+        ("minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors", parse_turbo_filename),
+        ("pika_h3_flex_turbo_8step_fl2va.safetensors", parse_pika_turbo_filename),
     ],
     ids=["lightx2v", "pika"],
 )
