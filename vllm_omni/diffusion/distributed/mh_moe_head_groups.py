@@ -456,9 +456,7 @@ class GatherScheduler:
                     for name, (shape, dtype) in self._expected_parameters.items()
                 }
             )
-            total_bytes = sum(
-                tensor.numel() * tensor.element_size() for tensor in self.slot.buffers.values()
-            )
+            total_bytes = sum(tensor.numel() * tensor.element_size() for tensor in self.slot.buffers.values())
             logger.info(
                 "Cross-card experts: allocated shared gather slot on %s (%d parameters, %.2f GiB)",
                 device,
