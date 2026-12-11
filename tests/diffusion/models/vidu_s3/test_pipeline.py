@@ -549,10 +549,56 @@ def test_editing_encodes_media_at_backbone_area(tmp_path, monkeypatch):
         task="editing",
         extra_overrides={"reference_image_paths": [str(portrait)], "backbone_resolution": "384"},
     )
-    pipeline.run(build_payload(batch, "editing"), _Group(0, {}))
+    pipeline.run(build_payload(batch, "editing", cache=pipeline.conditioning), _Group(0, {}))
 
     assert encoded["source"] == [(1, 3, 9, 288, 512)]
     assert encoded["reference"] == [(1, 3, 1, 432, 320)]
+
+    pipeline.run(build_payload(batch, "editing", cache=pipeline.conditioning), _Group(0, {}))
+    assert len(encoded["source"]) == 1 and len(encoded["reference"]) == 1
+
+    probes = []
+    probe = pipeline_vidu_s3.probe_editing_source
+
+    def counted_probe(*args):
+        probes.append(args)
+        return probe(*args)
+
+    monkeypatch.setattr(pipeline_vidu_s3, "probe_editing_source", counted_probe)
+    build_payload(batch, "editing", cache=pipeline.conditioning)
+    assert probes == []
+
+
+def test_a_repeated_avatar_request_encodes_its_prompt_portrait_and_soundtrack_once(tmp_path, monkeypatch):
+    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, "avatar-mini"))
+    pipeline.device = torch.device("cpu")
+    encoded = {"text": 0, "audio": 0, "portrait": 0}
+
+    def count(kind: str, result):
+        def encode(*args, **kwargs):
+            encoded[kind] += 1
+            return result
+
+        return encode
+
+    monkeypatch.setattr(pipeline_vidu_s3, "encode_portrait", count("portrait", (None, None)))
+    monkeypatch.setattr(pipeline_vidu_s3, "encode_prompts", count("text", (None, None)))
+    monkeypatch.setattr(pipeline_vidu_s3, "build_avatar_audio", count("audio", torch.zeros(1, 128, 25)))
+    monkeypatch.setattr(pipeline, "load_vae", object)
+    monkeypatch.setattr(pipeline, "load_backbone", lambda: None)
+    monkeypatch.setattr(pipeline, "run_backbone", lambda **kwargs: [])
+    monkeypatch.setattr(pipeline, "refine_to_mp4", lambda **kwargs: b"mp4")
+
+    speech = tmp_path / "speech.wav"
+    with wave.open(str(speech), "wb") as file:
+        file.setnchannels(1)
+        file.setsampwidth(2)
+        file.setframerate(48_000)
+        file.writeframes(bytes(2 * 72_000))
+    batch = _batch(tmp_path, task="avatar", extra_overrides={"audio_path": str(speech)})
+    for _ in range(2):
+        pipeline.run(build_payload(batch, "avatar", cache=pipeline.conditioning), _Group(0, {}))
+    assert encoded == {"text": 1, "audio": 1, "portrait": 1}
 
 
 @dataclass(frozen=True)
@@ -1082,6 +1128,113 @@ def test_an_encoder_that_fails_to_start_waits_for_the_last_collective(tmp_path, 
         assert encoders[0].calls == ["push", "push", "push", "finish", "abort"]
     else:
         assert str(errors[0]) == "can't start new thread"
+
+
+def test_conditioning_cache_keeps_recent_results_per_kind():
+    cache = pipeline_vidu_s3.ConditioningCache(capacity=2)
+    calls: list[tuple] = []
+
+    def build(key):
+        calls.append(key)
+        return "/".join(key)
+
+    def get(*key):
+        return cache.get(key[0], lambda: key[1:], lambda: build(key))
+
+    assert get("text", "a") == "text/a"
+    assert get("text", "b") == "text/b"
+    assert get("audio", "a") == "audio/a"
+    assert get("audio", "b") == "audio/b"
+    assert get("text", "a") == "text/a"
+    assert get("text", "c") == "text/c"
+    assert get("text", "b") == "text/b"
+    assert calls == [("text", "a"), ("text", "b"), ("audio", "a"), ("audio", "b"), ("text", "c"), ("text", "b")]
+
+
+def test_conditioning_cache_of_size_zero_keeps_nothing():
+    cache = pipeline_vidu_s3.ConditioningCache(capacity=0)
+    calls: list[str] = []
+
+    def key():
+        calls.append("key")
+        return ("a",)
+
+    def build():
+        calls.append("build")
+        return "a"
+
+    assert cache.get("text", key, build) == "a"
+    assert cache.get("text", key, build) == "a"
+    assert calls == ["build", "build"]
+    assert cache.entries == {}
+
+
+@pytest.mark.parametrize(
+    ("variant", "parallel", "capacity"),
+    [
+        ("avatar-mini", None, 4),
+        ("avatar-pro", DiffusionParallelConfig(tensor_parallel_size=4), 0),
+    ],
+)
+def test_conditioning_cache_size_default_follows_the_variant(tmp_path, variant, parallel, capacity):
+    pipeline = ViduS3Pipeline(od_config=_config_for(tmp_path, variant, parallel))
+    assert pipeline.conditioning.capacity == capacity
+
+
+@pytest.mark.parametrize("value", [-1, True, "4"])
+def test_pipeline_rejects_an_invalid_conditioning_cache_size(od_config, value):
+    od_config.model_config["conditioning_cache_size"] = value
+    with pytest.raises(ValueError, match="conditioning_cache_size must be a non-negative integer"):
+        ViduS3Pipeline(od_config=od_config)
+
+
+def test_payload_carries_one_digest_per_media_input(tmp_path, monkeypatch):
+    hashed: list[str] = []
+    probed: list[tuple] = []
+
+    def digest(media) -> str:
+        name = f"{media.size}" if isinstance(media, Image.Image) else Path(media).name
+        hashed.append(name)
+        return f"sha-{name}"
+
+    def probe(path, frame_limit, *, max_frames=None):
+        probed.append((Path(path).name, frame_limit))
+        return 640, 360, 8
+
+    monkeypatch.setattr(pipeline_vidu_s3, "media_digest", digest)
+    monkeypatch.setattr(pipeline_vidu_s3, "probe_editing_source", probe)
+    cache = pipeline_vidu_s3.ConditioningCache(4)
+
+    avatar = build_payload(_batch(tmp_path, task="avatar"), "avatar", cache=cache)
+    assert avatar["digests"] == {"portrait": f"sha-{Path(avatar['image_path']).name}"}
+
+    batch = _batch(tmp_path, task="editing")
+    hashed.clear()
+    editing = build_payload(batch, "editing", cache=cache)
+    names = [Path(path).name for path in (editing["video_path"], *editing["reference_image_paths"])]
+    assert hashed == names
+    assert editing["digests"] == {"source": f"sha-{names[0]}", "references": [f"sha-{name}" for name in names[1:]]}
+    assert build_payload(batch, "editing", cache=cache)["num_frames"] == 8
+    assert len(probed) == 1
+
+    hashed.clear()
+    assert build_payload(batch, "editing")["digests"] == {}
+    assert hashed == [] and len(probed) == 2
+
+    inline = _batch(
+        tmp_path, task="editing", prompt={"prompt": "edit", "multi_modal_data": {"image": [Image.new("RGB", (8, 6))]}}
+    )
+    inline.sampling_params.extra_args.pop("reference_image_paths")
+    assert build_payload(inline, "editing", cache=cache)["digests"]["references"] == ["sha-(8, 6)"]
+
+
+def test_an_inline_image_digest_follows_its_pixels():
+    image = Image.new("RGB", (4, 2), "white")
+    same = pipeline_vidu_s3.media_digest(image.copy())
+    assert pipeline_vidu_s3.media_digest(image) == same
+    image.putpixel((0, 0), (0, 0, 0))
+    assert pipeline_vidu_s3.media_digest(image) != same
+    assert pipeline_vidu_s3.media_digest(Image.new("RGB", (2, 4), "white")) != same
 
 
 @pytest.mark.parametrize(
