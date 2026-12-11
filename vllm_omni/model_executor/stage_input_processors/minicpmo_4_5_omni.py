@@ -1055,8 +1055,9 @@ def llm2tts(
         # buffer overflows.
         llm_output_ids = list(llm_output_ids)
         thinker_text = getattr(output, "text", "") or ""
+        is_native_duplex_handoff = _has_native_duplex_prompt_metadata(mm_output)
         native_turn_start = False
-        if _has_native_duplex_prompt_metadata(mm_output):
+        if is_native_duplex_handoff:
             # The thinker's resumable duplex request reports cumulative
             # output ids/text, but earlier segments are already folded into
             # the prompt by the scheduler session update, and the forwarded
@@ -1072,9 +1073,11 @@ def llm2tts(
                 request_id=str(llm_output.request_id),
                 special_token_ids=special_token_ids,
             )
+        else:
+            cumulative_text = getattr(output, "cumulative_text", None)
+            if isinstance(cumulative_text, str):
+                thinker_text = cumulative_text
         prompt_token_ids_len = len(prompt_token_ids)
-
-        is_native_duplex_handoff = _has_native_duplex_prompt_metadata(mm_output)
 
         latent = mm_output.get("latent", None)
         if latent is None:
@@ -1248,7 +1251,15 @@ def llm2tts(
                         thinker_text = ""
         handoff_ids = _coerce_token_id_list(tts_token_ids_slice) if tts_token_ids_slice is not None else None
         native_turn_end_handoff = bool(
-            is_native_duplex_handoff and handoff_ids and handoff_ids[-1] == special_token_ids.get("turn_eos_token_id")
+            is_native_duplex_handoff
+            and handoff_ids
+            and (
+                handoff_ids[-1] == special_token_ids.get("turn_eos_token_id")
+                or (
+                    llm_output_ids[-1] == special_token_ids.get("listen_token_id")
+                    and _coerce_int(mm_output.get("duplex_speech_yield")) == 1
+                )
+            )
         )
         speech_flush = speech_restart = skip_speech = False
         spoken_text = None

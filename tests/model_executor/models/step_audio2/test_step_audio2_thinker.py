@@ -31,6 +31,43 @@ def test_processor_loads_correctly():
     assert StepAudio2Processor is not None
 
 
+def test_load_weights_consumes_checkpoint_incrementally():
+    from vllm_omni.model_executor.models.step_audio2.step_audio2_thinker import (
+        StepAudio2ThinkerForConditionalGeneration,
+    )
+
+    thinker = StepAudio2ThinkerForConditionalGeneration.__new__(StepAudio2ThinkerForConditionalGeneration)
+    torch.nn.Module.__init__(thinker)
+    thinker.encoder = torch.nn.Module()
+    thinker.encoder.conv1 = torch.nn.Linear(1, 1, bias=False)
+    thinker.adapter = torch.nn.Module()
+    thinker.adapter.linear1 = torch.nn.Linear(1, 1, bias=False)
+    thinker.language_model = torch.nn.Module()
+    thinker.language_model.model = torch.nn.Module()
+    thinker.language_model.model.embed_tokens = torch.nn.Embedding(1, 1)
+    thinker.language_model.lm_head = torch.nn.Linear(1, 1, bias=False)
+
+    def checkpoint_weights():
+        yield "encoder.conv1.weight", torch.full((1, 1), 1.0)
+        yield "adapter.linear1.weight", torch.full((1, 1), 2.0)
+        # The loader may look one tensor ahead to group names by prefix.
+        assert thinker.encoder.conv1.weight.item() == 1.0
+        yield "model.embed_tokens.weight", torch.full((1, 1), 3.0)
+        yield "lm_head.weight", torch.full((1, 1), 4.0)
+
+    loaded = thinker.load_weights(checkpoint_weights())
+
+    assert loaded == {
+        "encoder.conv1.weight",
+        "adapter.linear1.weight",
+        "language_model.model.embed_tokens.weight",
+        "language_model.lm_head.weight",
+    }
+    assert thinker.adapter.linear1.weight.item() == 2.0
+    assert thinker.language_model.model.embed_tokens.weight.item() == 3.0
+    assert thinker.language_model.lm_head.weight.item() == 4.0
+
+
 def test_audio_preprocessing():
     """Test that audio preprocessing produces correct tensor shapes."""
     from vllm_omni.model_executor.models.step_audio2.step_audio2_thinker import (

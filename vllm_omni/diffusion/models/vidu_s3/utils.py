@@ -19,7 +19,9 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Literal
 
@@ -32,6 +34,7 @@ from torch import Tensor
 from vllm_omni.platforms import current_omni_platform
 
 _GPU_DEVICE_TYPES = frozenset({"cuda", "musa"})
+_ASCEND_AVATAR_ACCELERATION = ContextVar("vidu_ascend_avatar_acceleration", default=False)
 
 
 def resolve_gpu_device(
@@ -53,6 +56,20 @@ def resolve_gpu_device(
             return current_omni_platform.get_torch_device()
         return torch.device("cuda")
     return torch.device(device)
+
+
+@contextmanager
+def ascend_avatar_acceleration() -> Iterator[None]:
+    """Select the accelerated Ascend kernels for the current Avatar request."""
+    token = _ASCEND_AVATAR_ACCELERATION.set(True)
+    try:
+        yield
+    finally:
+        _ASCEND_AVATAR_ACCELERATION.reset(token)
+
+
+def ascend_fast_mode(device: torch.device) -> bool:
+    return device.type == "npu" and _ASCEND_AVATAR_ACCELERATION.get()
 
 
 def is_gpu_device(device: torch.device) -> bool:

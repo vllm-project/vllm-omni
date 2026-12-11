@@ -1466,6 +1466,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         frames = talker_kstep_frames(
             getattr(model_cfg, "model_stage", None),
             getattr(vllm_config, "speculative_config", None),
+            model_config=model_cfg,
         )
         if frames > 0:
             logger.info("[minicpmo] Talker multi-frame decode armed: %d codec frames per step", frames)
@@ -2034,12 +2035,11 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if self._mrv2_turn_drafts():
             return talker_sampler, MiniCPMO45TalkerRejectionSampler(sampler, spec_config, self)
         if self._k_step_frames > 0:
-            if self._mrv2_duplex_session() or current_omni_platform.is_cuda():
+            if self._mrv2_duplex_session() or current_omni_platform.is_cuda() or current_omni_platform.is_npu():
                 return talker_sampler, None
             raise NotImplementedError(
-                "MiniCPM-o 4.5 Talker K-step frames require "
-                "session_mode: duplex; remove the stage-1 speculative_config "
-                "from turn sessions"
+                "MiniCPM-o 4.5 Talker K-step frames in turn sessions require CUDA or Ascend; "
+                "remove the stage-1 speculative_config on this platform"
             )
         # Any other stage-1 draft method would verify draft rows without the
         # Talker's codec-window penalty and forced EOS: fail closed.

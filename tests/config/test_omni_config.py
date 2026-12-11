@@ -1114,10 +1114,30 @@ def test_minicpmo_two_card_npu_routing_reaches_engine_args(monkeypatch):
 
     monkeypatch.setattr(current_omni_platform, "device_name", "npu")
     monkeypatch.setattr(stage_init_utils, "resolve_worker_cls", lambda engine_args: None)
-    stage = _from_pipeline_key("minicpmo_4_5", deploy_config_path="minicpmo_4_5_2gpu").stage_by_id(2)
+    stage = _from_pipeline_key("minicpmo_4_5", deploy_config_path="minicpmo_4_5_2device").stage_by_id(2)
     engine_args = build_engine_args_dict_from_omni_stage_config(stage, model="test-model")
     assert engine_args["additional_config"] == stage.runtime_config.additional_config
-    assert engine_args["additional_config"]["minicpmo_vocoder_replica_route"] == "adaptive_secondary"
+    assert engine_args["additional_config"]["replica_routing_policy"] == "adaptive_secondary"
+
+
+def test_minicpmo_two_card_npu_cli_legacy_null_disables_routing(tmp_path, monkeypatch):
+    from vllm_omni.config.resolver import resolve_omni_config
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    (tmp_path / "config.json").write_text('{"model_type":"minicpmo_4_5"}', encoding="utf-8")
+    resolution = resolve_omni_config(
+        str(tmp_path),
+        trust_remote_code=False,
+        deploy_config_path=str(_DEPLOY_DIR / "minicpmo_4_5_2device.yaml"),
+        cli_overrides=None,
+        stage_overrides={"2": {"additional_config": {"minicpmo_vocoder_replica_route": None}}},
+        strategy_config_path=None,
+    )
+    options = resolution.stage_by_id(2).runtime_config.additional_config
+    assert options["replica_routing_policy"] is None
+    assert "minicpmo_vocoder_replica_route" not in options
+    assert options["generation_max_regular_batch"] == 16
 
 
 def test_diffusion_additional_config_keeps_diffusion_owner():
@@ -1618,7 +1638,8 @@ def test_qwen3_omni_default_cuda_projects_one_replica_per_stage(monkeypatch):
     assert extra["codec_time_major_conv"] is True
     assert extra["talker_text_projection_cache"] is True
     assert extra["code_predictor_fused_seeded_uniforms"] is True
-    assert thinker_args["gpu_memory_utilization"] == 0.90
+    # dev/vllm-align raises the CUDA Thinker budget to 0.92 (default stays 0.9).
+    assert thinker_args["gpu_memory_utilization"] == 0.92
 
 
 def test_qwen3_omni_cuda_connector_overlay(tmp_path):
@@ -2207,8 +2228,10 @@ def test_sub_config_fields_match_structured_scopes():
         "hf_overrides",
         "limit_mm_per_prompt",
         "interleave_mm_strings",
+        "renderer_num_workers",
         "media_io_kwargs",
         "final_output",
+        "has_downstream_stages",
         "supports_running_prefix_cache_reset",
         "supports_pending_generation",
         "recompute_preemption",

@@ -85,10 +85,16 @@ def _make_state(max_num_reqs=4, has_preprocess=False, has_postprocess=False, hav
     model.postprocess_requires_multimodal_outputs = False
     state.model = model
     state.scheduler_config = SimpleNamespace(max_num_seqs=max_num_reqs)
-    state.vllm_config = SimpleNamespace(model_config=SimpleNamespace(subtalker_sampling_params={}))
+    # kv_transfer_config=None: the parent's P/D probe sees a non-disaggregated worker.
+    state.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(subtalker_sampling_params={}), kv_transfer_config=None
+    )
     state.has_preprocess = has_preprocess
     state.has_postprocess = has_postprocess
     state.have_multimodal_outputs = have_multimodal_outputs
+    # __init__ is bypassed; upstream DefaultModelState reads mm_prefix_ranges
+    # (None: disabled, the fake has no prefix-LM config).
+    state.mm_prefix_ranges = None
 
     from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
 
@@ -1185,6 +1191,50 @@ def test_precomputed_rope_uses_request_target_size(image_to_image):
         assert target.shape == (3, width * width + 1)  # target grid + EOS
         np.testing.assert_array_equal(target[:, width] - target[:, 0], [0, 1, 0])
         rope.prefill_positions.reset_mock()
+
+
+_ROPE_TABLE = [[0, 1, 2, 3, 4], [0, 2, 4, 6, 8], [5, 5, 3, 1, 7]]
+_ROPE_MODEL_DELTA = 9
+
+
+@pytest.mark.parametrize(
+    "has_media,position_delta,max_model_len,expected_rows,expected_delta",
+    [
+        pytest.param(False, -3, 16, [[0, 0, 0, 0, 1], [0, 0, 1, 3, 5], [2, 2, 0, 0, 4]], -3, id="shift-clamps"),
+        pytest.param(False, -3, 3, [[0, 0, 0], [0, 0, 1], [2, 2, 0]], -3, id="shift-clamps-truncated"),
+        pytest.param(False, 0, 16, _ROPE_TABLE, 0, id="zero-override"),
+        # Locally computed media positions ignore the transferred shift.
+        pytest.param(True, -3, 16, _ROPE_TABLE, _ROPE_MODEL_DELTA, id="local-media-keeps-model-delta"),
+    ],
+)
+def test_precomputed_rope_applies_transferred_position_delta(
+    has_media, position_delta, max_model_len, expected_rows, expected_delta
+):
+    from vllm_omni.worker_v2.model_states.precomputed_rope import PrecomputedDecodeRopeState
+
+    positions = torch.tensor(_ROPE_TABLE)
+    model = MagicMock()
+    model.get_mrope_input_positions.return_value = (positions, _ROPE_MODEL_DELTA)
+    rope = object.__new__(PrecomputedDecodeRopeState)
+    rope.max_model_len = max_model_len
+    rope.num_dims = 3
+    rope.table_lens = SimpleNamespace(np=np.zeros(1, dtype=np.int32))
+    rope.prefill_delta = SimpleNamespace(np=np.zeros(1, dtype=np.int32))
+    rope.prefill_positions = MagicMock()
+    tokens = [11, 22, 33, 44, 55]
+    features = [object()] if has_media else []
+
+    rope.init_prefill_positions(0, model, tokens, features, position_delta=position_delta)
+
+    model.get_mrope_input_positions.assert_called_once_with(tokens, features)
+    writes = rope.prefill_positions.stage_write.call_args_list
+    assert [(*call.args[:2], call.args[2].tolist()) for call in writes] == [
+        (dim, 0, row) for dim, row in enumerate(expected_rows)
+    ]
+    assert rope.table_lens.np[0] == len(expected_rows[0])
+    assert rope.prefill_delta.np[0] == expected_delta
+    # The model's own positions are never modified in place.
+    assert positions.tolist() == _ROPE_TABLE
 
 
 @pytest.mark.parametrize("output_key", [None, ("only_one",)])

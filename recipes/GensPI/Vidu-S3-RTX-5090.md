@@ -7,8 +7,7 @@
 - Vendor: Shengshu Technology (Vidu)
 - Model: [`GensPI/Vidu-S3`](https://huggingface.co/GensPI/Vidu-S3)
 - Runtime: Native vLLM-Omni pipeline; no Vidu runtime import
-- Modes: Offline inference through `Omni`; one request at a time
-- Online serving: Not supported. The pipeline expects local media paths in request `extra_args`.
+- Mode: Offline inference through `Omni`; one request at a time
 - Hardware: NVIDIA GeForce RTX 5090 32 GiB
 - Recommended deployment: Mini on one GPU with the text encoder on a second GPU or the host; Pro on four GPUs with `tensor_parallel_size=4`
 - Maintainer: Community
@@ -37,9 +36,9 @@ component: without a local copy the pipeline resolves it from
 
 | Category | Specification |
 | --- | --- |
-| Container | H.264 MP4 at 24 fps with the required `AI-generated` watermark |
+| Container | H.264 MP4 at 24 fps with the required `AI-generated` watermark. The MP4 is written while later windows are refined, with the AAC packets before the H.264 packets, so its bytes differ from a file muxed after the last window; the decoded frames and audio do not |
 | Duration | Avatar `num_frames = 1 + 12*N`, 25..1441 (1–60 s); Editing follows the source |
-| Geometry | `backbone_resolution` sets the backbone area, `512` (the default) is 512² pixels, at the source or portrait aspect ratio, rounded to 16; the refiner doubles both axes. Editing references and the source are resized bilinearly to that area |
+| Geometry | `backbone_resolution` sets the backbone area. `512` selects 512² pixels at the source or portrait aspect ratio. Avatar rounds to the nearest 16 pixels and Editing rounds down. The refiner doubles both axes. Editing uses bilinear resizing and composites transparent references over white |
 | Audio | Avatar muxes the driving audio as a 48 kHz AAC track; Editing exports video only |
 | Audio alignment | Avatar prepends one video frame of silence (1/24 s) so the first frame matches the portrait |
 | Frames returned | Exactly the requested count; VAE grid padding is cropped |
@@ -143,13 +142,21 @@ The snapshot ships the agreement and the release's own notices.
 | Accelerator | NVIDIA GeForce RTX 5090 |
 | Per-device memory | 32,607 MiB (about 31.8 GiB) |
 | Device count | 1 to 4, one per rank |
-| Host memory | About 12.7 MB per 1376x768 decoded frame stays resident until the MP4 is written, and roughly four copies of that list are live while it is encoded |
+| Host memory | Decoded windows leave the device as 8-bit RGB, about 3.2 MB per 1376x768 frame, and are encoded while later windows are refined; at most two windows wait for the encoder |
 
 The video stack does not fit resident: a Mini backbone is 26.3 GB, an Avatar
 refiner 16.7 GB, an Editing refiner 8.5 GB, and the Wan2.2 encoder plus LightVAE
 decoder of the codec about 3 GB. The pipeline therefore loads the VAE, releases
 it, loads the backbone, releases it, then loads the refiner beside the VAE, so a
 request peaks at its largest stage.
+When every rank's card has room for all three beside the conditioning encoders
+(their weights plus 16 GiB free), Mini keeps them resident across stages and
+requests instead; the ranks decide together, because one rank that reloads each
+stage sets the pace for all. `keep_models_resident` overrides the choice.
+A request that runs out of device memory fails, and a rank on the default then
+returns to one stage at a time. This fallback is best-effort: it is local to
+the rank, an explicit `keep_models_resident=true` is kept, and an out-of-memory
+error inside a collective can still leave the other ranks waiting.
 The Mini text encoder is a separate 17 GiB encoder half and is not released
 between requests: it does not fit beside the Mini backbone on one 32 GiB card,
 which is why the single-GPU profile places it on a second GPU or the host.
@@ -250,6 +257,13 @@ omni = Omni(
 )
 ```
 
+## Realtime WebSocket
+
+See the [H200 realtime recipe](Vidu-S3-H200.md) for the validated single-H200
+Mini profiles. The default realtime command loads the Mini backbone and
+T5Gemma together on the GPU during startup and exceeds single-card RTX 5090
+memory.
+
 ## Request fields
 
 Startup configuration uses `model_config`:
@@ -259,6 +273,8 @@ Startup configuration uses `model_config`:
 | `model_variant` | Required backbone and task selection |
 | `text_encoder_device` | Non-TP text encoder placement; omit under TP4 |
 | `task_type` | Optional startup check matching the variant task |
+| `keep_models_resident` | Offline only: keep the VAE, backbone and refiner loaded between stages and requests; Mini defaults to whether every rank's card has room (CUDA only), Pro to `false`; an explicit `true` is kept after an out-of-memory error |
+| `conditioning_cache_size` | Offline only: recent prompts, soundtracks, portraits, Editing sources and reference images whose conditioning is kept, per kind, so a request repeating one skips its encoder; `0` keeps none; default `4` for Mini, `0` for Pro. Pro's sharded text encoder is never cached, so there the option covers media only |
 
 `OmniDiffusionSamplingParams` carries request sampling values:
 
@@ -300,7 +316,8 @@ the Vidu S3-specific status and topology.
 | Text-encoder placement | One copy on rank 0 without TP (CUDA or host); sharded over the TP ranks with TP | — |
 | VAE parallelism | Not wired to `vae_patch_parallel_size`; Pro's codec shards encode and decode spatially over the TP ranks | [VAE parallelism](../../docs/user_guide/diffusion/parallelism/vae_parallelism.md) |
 | CFG parallel, pipeline parallel, HSDP | Not supported; rejected at construction | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
-| Batching, step execution, streaming, CUDA graphs | Not supported; one request at a time and eager execution only | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
-| Online serving | Not supported; uploaded HTTP media is not converted into local request paths | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
-| Cache acceleration, LoRA, offload | Not supported | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
+| Batching and CUDA graphs | One request at a time, eager execution only | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
+| Online serving | Realtime Mini profiles validated on H200 | [H200 realtime recipe](Vidu-S3-H200.md) |
+| Stage residency | Optional whole-stage CPU offload for realtime profiles | [H200 deployment parameters](Vidu-S3-H200.md#deployment-parameters) |
+| Cache acceleration and LoRA | Not supported | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
 | Quantization | Shipped pre-quantized (Mini INT8, Pro W4A8); online quantization knobs do not apply | [Quantization](../../docs/user_guide/diffusion_features.md#quantization-methods) |
