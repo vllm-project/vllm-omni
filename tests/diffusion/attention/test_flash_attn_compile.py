@@ -308,6 +308,7 @@ def test_real_fa4_custom_op_unequal_value_dimension_schema(noncontiguous):
     )
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("kv_heads", [1, 2, 4])
 @pytest.mark.parametrize("head_size", [64, 128])
