@@ -1130,10 +1130,6 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
     def cleanup_receiver(self, request_id: str) -> None:
         """Reclaim receiver-side per-request state (keyed by internal id).
 
-        Scheduler thread only: the scheduler iterates and rebuilds the
-        chunk-parking deques without a lock. The save thread reclaims sender
-        state with ``cleanup_sender`` instead.
-
         Safe to call from the scheduler while ``connector.get()`` is in
         flight: cleanup and the post-get state commit are serialized, and a
         cancelled request cannot publish the late chunk.
