@@ -26,8 +26,6 @@ stages:
     async_scheduling: false
     enable_prefix_caching: true
     enable_chunked_prefill: true
-    engine_extras:
-      mamba_cache_mode: align
     compilation_config:
       cudagraph_mode: FULL_AND_PIECEWISE
     default_sampling_params:

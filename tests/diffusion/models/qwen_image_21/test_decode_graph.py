@@ -3,6 +3,7 @@
 
 import gc
 import weakref
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -12,6 +13,7 @@ from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
 from vllm_omni.diffusion.models.qwen_image_21 import decode_graph
+from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import QwenImage21Pipeline
 from vllm_omni.diffusion.models.qwen_image_21.qwen_image_21_transformer import QwenImage21Transformer2DModel
 from vllm_omni.diffusion.offloader.sequential_backend import SequentialOffloadHook
 
@@ -315,6 +317,27 @@ def test_top_level_offload_hook_without_staging_disables_decode_graphs():
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("global_dtype", "has_spec_quantization", "eligible"),
+    [(None, False, True), ("fp8", False, False), (None, True, False)],
+    ids=["unquantized", "global-fp8", "spec-quantization"],
+)
+def test_attention_quantization_disables_decode_graphs(monkeypatch, global_dtype, has_spec_quantization, eligible):
+    model = DecodeModel()
+    attn_layer = SimpleNamespace(
+        _kv_cache_dtype=global_dtype,
+        _has_spec_quantization=has_spec_quantization,
+        _kv_cache_skip_steps={0, 1},
+    )
+    model.transformer_blocks = [SimpleNamespace(attn=SimpleNamespace(attn=attn_layer))]
+    monkeypatch.setattr(model, "parameters", lambda: iter([SimpleNamespace(device=torch.device("cuda"))]))
+    monkeypatch.setattr("vllm.distributed.get_tensor_model_parallel_world_size", lambda: 1)
+    manager = decode_graph.QwenImage21DecodeGraphManager(model)
+
+    assert manager.eligible() is eligible
+
+
+@pytest.mark.cpu
 def test_persistent_staging_makes_model_level_offload_graph_eligible():
     model = DecodeModel()
     manager = decode_graph.QwenImage21DecodeGraphManager(model, model_level_offload=True)
@@ -383,6 +406,28 @@ def test_registration_preserves_request_cache_and_separates_layouts(graph_case):
     assert len(manager.entries) == 2
     entries = list(manager.entries.values())
     assert not torch.equal(entries[0].freqs, entries[1].freqs)
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+def test_pil_output_is_on_cpu_before_next_decode_capture():
+    pipe = QwenImage21Pipeline.__new__(QwenImage21Pipeline)
+    torch.nn.Module.__init__(pipe)
+    pipe.vae_scale_factor = 1
+    pipe.vae = SimpleNamespace(
+        dtype=torch.float32,
+        config=SimpleNamespace(z_dim=3, latents_mean=[0.0] * 3, latents_std=[1.0] * 3),
+        decode=lambda x, return_dict: (x,),
+    )
+    pipe.transformer = SimpleNamespace(enable_cuda_graph_decode=True)
+    latents = torch.arange(24, device="cuda", dtype=torch.float32).reshape(2, 4, 3)
+    expected = latents.transpose(1, 2).reshape(2, 3, 2, 2)
+
+    image = pipe._decode_latents(latents, height=2, width=2).output
+    torch.testing.assert_close(image, expected.cpu())
+    assert pipe._decode_latents(latents, 2, 2, output_type="latent").output is latents
+
+    pipe.transformer.enable_cuda_graph_decode = False
+    torch.testing.assert_close(pipe._decode_latents(latents, 2, 2).output, expected)
 
 
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)

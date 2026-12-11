@@ -15,7 +15,7 @@ run_level=${ROCM_DIFFUSION_RUN_LEVEL:-full_model}
 [[ "$expected_tests" =~ ^[1-9][0-9]*$ ]]
 [[ "$run_timeout" =~ ^[1-9][0-9]*m$ ]]
 [[ "$artifact_name" =~ ^[a-z0-9-]+$ ]]
-[[ "$run_level" == core_model || "$run_level" == full_model ]]
+[[ "$run_level" == core_model || "$run_level" == advanced_model || "$run_level" == full_model ]]
 (( $# > 0 ))
 artifact_dir="${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/${artifact_name}"
 mkdir -p "$artifact_dir"
