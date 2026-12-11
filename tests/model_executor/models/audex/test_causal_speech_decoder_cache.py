@@ -71,7 +71,9 @@ def test_cache_grows_geometrically_and_keeps_values() -> None:
     assert used_after == 18
     # Only the used prefix is exposed, and it matches the concatenation.
     returned_k, returned_v = cache.update(0, torch.zeros(1, 2, 0, 4), torch.zeros(1, 2, 0, 4))
-    assert returned_k.size(2) == used == returned_v.size(2)
+    # ``used_after``, not ``used``: the two appends above moved the live prefix
+    # to 18, and an empty chunk must expose exactly that.
+    assert returned_k.size(2) == used_after == returned_v.size(2)
     assert torch.allclose(returned_k[:, :, :16], torch.cat(keys, dim=2))
 
 
