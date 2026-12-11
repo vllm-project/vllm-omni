@@ -10,8 +10,6 @@ References:
 
 from __future__ import annotations
 
-import importlib.util
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -39,8 +37,6 @@ from vllm_omni.errors import OmniClientError
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
-# Official upstream clone used during RFC work (optional).
-_UPSTREAM = Path("/dataset/home/z00897794/hyperflow-h3-flash/src")
 
 
 def test_hsdp_excludes_both_fp32_time_embedders():
@@ -49,19 +45,8 @@ def test_hsdp_excludes_both_fp32_time_embedders():
     assert set(MiniMaxH3DiTModel._hsdp_ignored_modules) <= set(HyperFlowH3FlashDiTModel._hsdp_ignored_modules)
 
 
-def _load_upstream_schedule():
-    path = _UPSTREAM / "hyperflow_h3_flash" / "schedule.py"
-    if not path.is_file():
-        pytest.skip("official hyperflow-h3-flash source not available")
-    spec = importlib.util.spec_from_file_location("hyperflow_upstream_schedule", path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def test_sigma_grids_match_official_upstream():
-    upstream = _load_upstream_schedule()
+    upstream = pytest.importorskip("hyperflow_h3_flash.schedule")
     assert SIGMA_GRIDS == upstream.SIGMA_GRIDS
     assert DEFAULT_STEPS == upstream.DEFAULT_STEPS
     assert VIDEO_SHIFT == upstream.VIDEO_SHIFT
