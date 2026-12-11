@@ -176,6 +176,25 @@ steps:
             --test-config-file tests/dfx/perf/tests/test_qwen_image_21_vllm_omni.json --assert-baseline
             -m 'full_model and diffusion and rocm and MI325 and cards_1'
 
+      - label: "Diffusion X2I · Perf · MiniMax-H3-Image · 4-GPU"
+        agent_pool: mi300_4
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 180
+        source_file_dependencies: [diffusion_minimax_h3_image_perf, rocm_diffusion_nightly_runner]
+        artifact_paths:
+          - artifacts/rocm-perf-minimax-h3-image-4gpu/**/*
+        commands:
+          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-minimax-h3-image-4gpu/benchmark-results"
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            4 2 165m rocm-perf-minimax-h3-image-4gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_minimax_h3_image_vllm_omni.json
+            -m 'full_model and diffusion and rocm and MI325 and cards_4'
+
       - label: "Diffusion X2V · Perf · Wan2.2 I2V · 1-GPU"
         agent_pool: mi300_1
         depends_on: amd-build
@@ -241,7 +260,13 @@ steps:
         mirror_hardwares: [amdproduction]
         grade: Blocking
         timeout_in_minutes: 180
-        source_file_dependencies: [diffusion_quantization, rocm_diffusion_nightly_runner]
+        source_file_dependencies: [diffusion_quantization, rocm_diffusion_nightly_runner, rocm_hf_offline]
+        # Nightly #18301 failed both Z-Image tests on a Hub file-list request
+        # during a DNS outage, with the model cached. Run offline when it can.
+        env:
+          VLLM_CI_HF_OFFLINE_MODELS: >-
+            Tongyi-MAI/Z-Image-Turbo black-forest-labs/FLUX.1-dev ByteDance-Seed/BAGEL-7B-MoT
+            feizhai123/hunyuan-image3-modelopt-fp8
         artifact_paths:
           - artifacts/rocm-diffusion-quantization/**/*
         commands:
@@ -263,6 +288,24 @@ steps:
             --deselect tests/diffusion/quantization/test_quantization_fp8.py::test_single_stage_ltx2_fp8_uses_less_memory
             --deselect "tests/diffusion/quantization/test_quantization_quality.py::test_quantization_quality[fp8_ltx2]"
             -m 'full_model and diffusion and rocm and MI325 and cards_1 and not nvidia_only'
+
+      - label: "Diffusion · MiniMax-H3 FP8 Quality · 2-GPU"
+        agent_pool: mi300_2
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 120
+        source_file_dependencies: [diffusion_minimax_h3_function, diffusion_quantization]
+        env:
+          DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
+        artifact_paths:
+          - artifacts/rocm-minimax-h3-fp8-quality/**/*
+        commands:
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            2 1 105m rocm-minimax-h3-fp8-quality
+            "tests/diffusion/models/minimax_h3/test_minimax_h3_quantization_quality.py::test_minimax_h3_quantization_quality[fp8_minimax_h3_fl2va]"
+            -m 'full_model and diffusion and rocm and MI325 and cards_2'
 
       # vllm-gguf-plugin replaces DiffusersPipelineLoader.load_weights with a
       # narrower signature, breaking online-quant CPU streaming; CUDA likewise
@@ -338,6 +381,7 @@ steps:
         timeout_in_minutes: 180
         source_file_dependencies: omni_qwen3_omni_function
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
           VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
           PYTHONFAULTHANDLER: "1"
           QWEN3_OMNI_ARTIFACT_DIR: "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-qwen3-omni-function-expansion"
@@ -360,6 +404,8 @@ steps:
         grade: Blocking
         timeout_in_minutes: 180
         source_file_dependencies: [omni_qwen3_omni_accuracy, ci_rocm]
+        env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
         artifact_paths:
           - artifacts/rocm-qwen3-omni-accuracy/**/*
           - tests/e2e/accuracy/qwen3_omni/results/qwen_omni_acc/*.json
@@ -444,6 +490,7 @@ steps:
         artifact_paths:
           - artifacts/rocm-qwen3-omni-aiter-smoke/**/*
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
           QWEN3_OMNI_EXPECT_AITER_MM_ENCODER: "1"
         commands:
           - export VLLM_ROCM_USE_AITER=1
@@ -510,7 +557,12 @@ steps:
         grade: NonBlocking
         timeout_in_minutes: 180
         source_file_dependencies: [omni_qwen3_omni_perf, ci_rocm]
+        retry:
+          automatic:
+            - exit_status: 42
+              limit: 2
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
           MIOPEN_FIND_MODE: "FAST"
           OMP_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
@@ -745,9 +797,9 @@ steps:
         artifact_paths:
           - artifacts/rocm-lingbot-nightly/**/*
         commands:
-          - pytest --collect-only -q tests/e2e/online_serving/test_lingbot_video_expansion.py::test_cfg_off -m "full_model and diffusion and rocm and MI325 and cards_1" --run-level full_model
+          - pytest --collect-only -q tests/e2e/online_serving/test_lingbot_video.py::test_cfg_off -m "slow and diffusion and rocm and MI325 and cards_1" --run-level full_model
           - |
-            pytest -s -v tests/e2e/online_serving/test_lingbot_video_expansion.py::test_cfg_off -m "full_model and diffusion and rocm and MI325 and cards_1" --run-level full_model --junitxml=/tmp/lingbot-pytest.xml
+            pytest -s -v tests/e2e/online_serving/test_lingbot_video.py::test_cfg_off -m "slow and diffusion and rocm and MI325 and cards_1" --run-level full_model --junitxml=/tmp/lingbot-pytest.xml
             python -c 'import sys, xml.etree.ElementTree as ET
             root = ET.parse(sys.argv[1]).getroot()
             if root.tag not in {"testsuite", "testsuites"}:
@@ -779,8 +831,8 @@ steps:
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
             1 1 75m rocm-lingbot-dense-batch-cfg
-            tests/e2e/online_serving/test_lingbot_video_expansion.py::test_batch_cfg_extra_params
-            -m "full_model and diffusion and rocm and MI325 and cards_1"
+            tests/e2e/online_serving/test_lingbot_video.py::test_batch_cfg_extra_params
+            -m "slow and diffusion and rocm and MI325 and cards_1"
 
       # Keep the full-resident MoE boot separate from dense and offload cases
       # so startup, memory and cleanup qualification have independent artifacts.
@@ -798,7 +850,7 @@ steps:
             1 2 75m rocm-lingbot-moe-modes
             tests/e2e/online_serving/test_lingbot_video_moe.py::test_text_to_image_moe
             tests/e2e/online_serving/test_lingbot_video_moe.py::test_video_generation_modes_moe
-            -m "full_model and diffusion and rocm and MI325 and cards_1"
+            -m "slow and diffusion and rocm and MI325 and cards_1"
 
       - label: "LingBot-Video MoE Layerwise and CPU Offload"
         agent_pool: mi300_1
@@ -814,7 +866,7 @@ steps:
             1 2 75m rocm-lingbot-moe-offload
             tests/e2e/online_serving/test_lingbot_video_offload.py::test_text_to_video_moe_layerwise_offload
             tests/e2e/online_serving/test_lingbot_video_offload.py::test_text_to_video_moe_cpu_offload
-            -m "full_model and diffusion and rocm and MI325 and cards_1"
+            -m "slow and diffusion and rocm and MI325 and cards_1"
 
   - group: ":full_moon: HunyuanVideo-1.5 MI300 Nightly"
     steps:
@@ -837,7 +889,7 @@ steps:
             1 2 70m rocm-hunyuanvideo15-nightly
             'tests/e2e/online_serving/test_hunyuan_video_15_expansion.py::test_hunyuan_video_15_t2v_default[default]'
             'tests/e2e/online_serving/test_hunyuan_video_15_expansion.py::test_hunyuan_video_15_t2v_features[single_card_cachedit_layerwise]'
-            -m "full_model and diffusion and rocm and MI325 and cards_1"
+            -m "slow and diffusion and rocm and MI325 and cards_1"
 
       - label: "HunyuanVideo-1.5 T2V CacheDiT TP2 VAE2"
         agent_pool: mi300_2
@@ -856,7 +908,7 @@ steps:
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
             2 1 70m rocm-hunyuanvideo15-cachedit-tp2-vae2
             'tests/e2e/online_serving/test_hunyuan_video_15_expansion.py::test_hunyuan_video_15_t2v_features[parallel_cachedit_tp2_vae2]'
-            -m "full_model and diffusion and rocm and MI325 and cards_2"
+            -m "slow and diffusion and rocm and MI325 and cards_2"
 
   - group: ":full_moon: MiniMax-H3 MI300 Nightly"
     steps:
@@ -1200,6 +1252,7 @@ steps:
         timeout_in_minutes: 180
         source_file_dependencies: omni_minicpmo_4_5_accuracy
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "openbmb/MiniCPM-o-4_5"
           ROCM_E2E_TIMEOUT_MINUTES: "165"
           ACC_BENCH_RESULT_DIR: "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-minicpmo-daily-omni-accuracy/results"
         artifact_paths:
@@ -1234,6 +1287,7 @@ steps:
         timeout_in_minutes: 180
         source_file_dependencies: omni_minicpmo_4_5_accuracy
         env:
+          VLLM_CI_PREWARM_HF_MODELS: "openbmb/MiniCPM-o-4_5"
           ROCM_E2E_TIMEOUT_MINUTES: "165"
           SEED_TTS_WER_EVAL: "1"
           SEED_TTS_SIM_EVAL: "1"
@@ -1474,6 +1528,45 @@ steps:
             fi
             exit "$$status"
 
+  - group: ":full_moon: MiniMax-H3-Image Accuracy MI300 Nightly"
+    steps:
+      - label: "MiniMax-H3-Image · Diffusers Accuracy Calibration"
+        agent_pool: mi300_1
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 90
+        source_file_dependencies: diffusion_minimax_h3_image_diffusers_accuracy
+        env:
+          H3_IMAGE_CALIBRATE: "1"
+        artifact_paths:
+          - artifacts/rocm-minimax-h3-image-calibration/**/*
+        commands:
+          - |
+            set -euo pipefail
+            root="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-minimax-h3-image-calibration"
+            mkdir -p "$$root"
+            H3_IMAGE_ARTIFACT_DIR=$$(mktemp -d "$$root/attempt.XXXXXXXX")
+            export H3_IMAGE_ARTIFACT_DIR
+            source tests/e2e/accuracy/minimax_h3_image/setup_reference.sh
+            pytest -sv -rs tests/e2e/accuracy/minimax_h3_image/test_diffusers_similarity.py::test_diffusers_similarity \
+              -m 'full_model and diffusion and rocm and MI325 and cards_1' --run-level full_model \
+              --junitxml="$$H3_IMAGE_ARTIFACT_DIR/pytest.xml"
+            python - "$$H3_IMAGE_ARTIFACT_DIR" <<'PY'
+            import json
+            import sys
+            from pathlib import Path
+
+            results = list(Path(sys.argv[1]).glob("*/metrics.json"))
+            if len(results) != 1:
+                sys.exit(f"Expected one completed calibration from this attempt, found {len(results)}")
+            metrics_path = results[0]
+            metrics = json.loads(metrics_path.read_text())
+            assert set(metrics) == {"t2i", "edit"}, f"Missing calibration cases in {metrics_path}"
+            for case, scores in metrics.items():
+                assert -1 <= scores["ssim"] <= 1, f"Invalid {case} SSIM: {scores}"
+                assert float(scores["psnr_db"]) >= 0, f"Invalid {case} PSNR: {scores}"
+            PY
+
   - group: ":full_moon: MiniMax-H3 Accuracy MI300 Nightly"
     steps:
       - label: "MiniMax-H3 Timeline Guide Accuracy"
@@ -1657,6 +1750,10 @@ steps:
         grade: NonBlocking
         timeout_in_minutes: 180
         source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner]
+        retry: &tts_perf_retry
+          automatic:
+            - exit_status: 42
+              limit: 2
         env:
           # Use cached/immediate solvers instead of searching during decoding.
           MIOPEN_FIND_MODE: "FAST"
@@ -1682,6 +1779,7 @@ steps:
         grade: NonBlocking
         timeout_in_minutes: 180
         source_file_dependencies: [tts_qwen3_tts_perf, rocm_tts_perf_runner]
+        retry: *tts_perf_retry
         env:
           # Use cached/immediate solvers instead of searching during decoding.
           MIOPEN_FIND_MODE: "FAST"
@@ -2058,6 +2156,8 @@ steps:
         grade: Blocking
         timeout_in_minutes: 180
         source_file_dependencies: omni_qwen3_omni_duplex_playback_function
+        env:
+          VLLM_CI_PREWARM_HF_MODELS: "Qwen/Qwen3-Omni-30B-A3B-Instruct"
         artifact_paths:
           - artifacts/rocm-qwen3-omni-duplex-playback/**/*
         commands:

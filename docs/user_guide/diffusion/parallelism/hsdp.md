@@ -147,6 +147,7 @@ In `DiffusionParallelConfig`:
 | `use_hsdp` | bool | False | Enable HSDP |
 | `hsdp_shard_size` | int | -1 | Number of GPUs to shard weights across. `-1` = auto (requires other parallelism > 1) |
 | `hsdp_replicate_size` | int | 1 | Number of replica groups. Each group holds a full sharded copy |
+| `hsdp_shard_layers` | int | -1 | Number of leading DiT blocks to shard. `-1` = shard every block; `N` > 0 keeps blocks `N` and above resident (MiniMax-H3 only) |
 
 **Constraints:**
 

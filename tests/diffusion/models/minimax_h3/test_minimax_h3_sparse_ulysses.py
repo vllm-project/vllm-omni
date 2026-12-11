@@ -329,7 +329,7 @@ def test_minimax_sparse_recipe_constructs_model_and_dispatches(monkeypatch, sche
             "rope_inv_freq_len": 16,
         },
         diffusion_attention_config=AttentionConfig(**recipe),
-        parallel_config=SimpleNamespace(ring_degree=1, ulysses_degree=1),
+        parallel_config=SimpleNamespace(ring_degree=1, ulysses_degree=1, use_hsdp=False, hsdp_shard_layers=-1),
         dtype=torch.bfloat16,
         diffusion_kv_cache_dtype=None,
         diffusion_kv_cache_skip_step_indices=None,

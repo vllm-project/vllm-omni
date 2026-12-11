@@ -3,8 +3,9 @@
 The default `minicpmo_4_5.yaml` uses the native runner for all three stages.
 CUDA selects FlashAttention for the Talker. All
 three duplex stages keep `async_chunk: true`. CUDA turn serving sends the
-completed Thinker payload to the Talker. Turn profiles inherit Thinker ngram
-speculation and disabled prefix caching. XPU and MUSA remain unqualified. The Thinker can restore cached outputs when an
+completed Thinker payload to the Talker. The CUDA Turn profile enables
+Thinker Ngram and native KV prefix caching. XPU and MUSA remain unqualified.
+The Thinker can restore cached outputs when an
 overlay disables speculation and enables caching. MRv2 restores `latent`,
 `latent_input_ids` and `latent_positions` together. Duplex profiles keep
 caching disabled for their mutable KV window.
@@ -18,8 +19,8 @@ caching on (see "Thinker prefix cache with drafts" below).
 Turn mode uses the stage-level MRv2 contracts from #8184. Thinker emits live
 latent metadata outside graph replay; Talker keeps codec history and EOS
 control on device. Code2Wav reuses mainline Whole-Euler Flow graphs and shared
-prompt state. The previous experimental block compilation, tiled attention,
-channels-last and merged-CFM implementations are removed.
+prompt state. Eligible CUDA CFM shapes use tiled attention in the fused DiT
+body; unsupported shapes retain the existing attention fallback.
 
 ## Ascend two-card profile
 
@@ -62,6 +63,8 @@ ordinary TF32 for CFM DiT GEMMs within Code2Wav forward/capture only
 The previous process matmul policy is restored afterwards. cuDNN's TF32 policy
 is independent. HiFT stays IEEE FP32. TF32 changes rounding.
 The CUDA duplex profile uses MRv2 on all three stages.
+The H200 profile inherits matching FP16 Flow and attention caches. Forcing
+BF16 storage caches disables fused CFM and its dependent slot pool.
 
 The shared Code2Wav backend defaults to the fused CFM body on CUDA and NPU,
 and on ROCm when FP16 CFM or full-flow precision is selected, subject to
@@ -100,6 +103,13 @@ On CUDA, disabling TF32 with `token2wav_allow_tf32: false` or
 `cfm_fused_body: true` overrides that choice and may use TF32 attention.
 Slot pooling and its `cfm_row_offset_merge` option remain opt-in. Fusion changes
 floating-point rounding and does not promise identical waveforms.
+
+On NVIDIA CUDA, the fused body gathers both causal convolution histories
+directly into the caller's CNN cache instead of materializing intermediate
+gathers. Other backends retain their existing cache updates. The CFM
+step-graph path keeps the
+cache returned by replay, which can own storage distinct from the supplied
+output buffer.
 
 ## Optional CFM precision and speaker replay
 
@@ -188,7 +198,7 @@ To disable Thinker Ngram, set `speculative_config: null` for stage 0 under
 `platforms.npu.stages` in a deploy overlay. Use `async_scheduling: true` there
 to restore asynchronous scheduling for ordinary decoding.
 
-The Ascend `minicpmo_4_5_2gpu.yaml` profile puts Thinker on the second
+The Ascend `minicpmo_4_5_2device.yaml` profile puts Thinker on the second
 visible NPU and one replica of Talker and Code2Wav on each NPU. It inherits
 the common stage settings from `minicpmo_4_5.yaml`. The
 [Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
@@ -253,7 +263,7 @@ load.
 ### CUDA MRv2 Talker K-step
 
 Use `minicpmo_4_5_turn.yaml` for CUDA turn serving. It inherits FlashAttention,
-synchronous scheduling, seven continuation drafts and the control stop ID from
+synchronous scheduling, fifteen continuation drafts and the control stop ID from
 `minicpmo_4_5.yaml`. The MRv2 Talker uses one FlashAttention query per codec
 frame, advances the position and KV slot, and re-embeds the confirmed codec.
 For a single-frame control, override CUDA stage 1 with
@@ -263,6 +273,24 @@ Mixed prefill and decode steps use the single-frame codec path. A K-step batch
 replays a CUDA graph when its sampling settings are supported, and falls back
 to the same per-frame attention view for other settings. The connector receives
 only valid codec frames, including the final short batch at EOS.
+
+For the batched-noise CUDA sampler, the Talker captures one frame and replays
+it sequentially K times after one graph-cache lookup. A device cursor selects
+each frame's position, KV slot, sequence length and pregenerated noise, and
+stores its outputs in the original row/frame order. Attention layers sharing
+metadata retain that aliasing; independent groups retain separate buffers.
+Capture warmup and failure rollback restore the request state, KV and RNG.
+Other sampling paths retain the full-K graph callback and eager fallback.
+Ordinary HTTP chat can use this fast path through either the default duplex
+deployment or the turn engine. Requests marked `native_duplex` decline the
+fused workspace and retain the per-frame fallback for their chunk budgets and
+turn-end drain. HTTP throughput does not establish realtime duplex throughput.
+
+When optional prefill admission batching is enabled, admission is decided once
+per scheduler step. The draft guard and
+waiting-queue isolation share that decision, including when the maximum wait
+deadline passes during scheduling. Deferring a fresh prefill preserves K-step
+drafts only while the running requests still have uniform decode spans.
 
 The profile enables CUDA MPS for the colocated stages. CUDA Graphs are captured
 on demand for the batch sizes seen by the Talker. To prewarm a newly started
@@ -336,7 +364,7 @@ in the current output, never on `turn_end` alone.
 
 ### Duplex allocation bounds and attention visibility
 
-The duplex KV spec derives from `SlidingWindowSpec` to bound admission,
+The duplex KV group uses a sliding-window manager config to bound admission,
 while its manager owns eviction, sink retention and position reanchoring.
 The attention kernel must see the manager's complete dense block table,
 including when the client selects windowing `off`.
@@ -349,7 +377,7 @@ the following decode at 8,200 replaced the first five 16-token blocks with
 zero. This discarded live instructions/context and caused later scene loss.
 V1 did not apply this worker-side mask.
 
-`MiniCPMO45DuplexWindowSpec.num_retained_tokens` returns zero, MRv2's sentinel
+`MiniCPMO45DuplexWindowManager.sliding_window_reach` returns zero, MRv2's sentinel
 for disabling this mask. Admission sizing remains unchanged; only the duplex
 manager may remove history. Ordinary sliding-window specs retain their mask.
 The CUDA block-table regression covers both cache groups past the bound and
@@ -489,11 +517,10 @@ features does not imply warming the CFM setup or achieving lower TTFP.
 
 `token2wav_spk_cpu_reference: true` in connector `extra` selects a CUDA
 TensorRT speaker backend compatible with the CPU ONNX reference graph.
-`minicpmo_4_5.yaml` sets it by default, so a CUDA host with TensorRT installed
-uses this speaker. If `tensorrt` cannot be imported, startup logs a warning and
-keeps the Torch speaker, so CI images without TensorRT still load this profile.
-Set the flag to `false` in an overlay to keep Torch even when TensorRT is
-installed. Other platforms ignore the flag. An
+The CUDA deployment sets this flag to `false` and uses the Torch speaker.
+Set it to `true` in connector `extra` to select the CPU-reference-compatible
+TensorRT speaker. If `tensorrt` cannot be imported, startup logs a warning and
+keeps the Torch speaker. Other platforms ignore the flag. An
 explicit `token2wav_trt: true` or `token2wav_device_spk: false` keeps the full
 DiT TensorRT path or the CPU onnxruntime fallback and drops this flag.
 
@@ -561,10 +588,9 @@ startup separately from steady-state serving. Source model files are not
 modified. Revalidate speaker similarity and generated speech quality when
 changing backend versions; floating-point waveform identity is not promised.
 
-`minicpmo_4_5.yaml` enables both `token2wav_spk_cpu_reference` and
-`platforms.cuda.cuda_mps`. Profiles that inherit it, including
-`minicpmo_4_5_turn.yaml`, inherit both. Set either key to `false` in an
-overlay to disable that part.
+Profiles that inherit `minicpmo_4_5.yaml`, including
+`minicpmo_4_5_turn.yaml`, inherit its CUDA Torch speaker selection and MPS
+setting. These remain independently configurable.
 
 ## MRv2 Talker seeded sampling
 
@@ -588,8 +614,8 @@ generators; seeded requests still require an admitted request id.
 ## Reference reuse across concurrent bursts
 
 The Code2Wav backend keeps a runtime reference cache of 4 unless a deployment
-sets `token2wav_runtime_prompt_cache_size`. The default `minicpmo_4_5.yaml` does
-not raise that target. Each retained entry keeps its
+sets `token2wav_runtime_prompt_cache_size`. The CUDA deployment raises that
+target to 16. Each retained entry keeps its
 temporary reference WAV and cached speech tokens, speaker embedding and mel
 features. Unowned, unpinned entries are evicted when the total exceeds the
 target. Active requests and prefetch pins keep their existing ownership rules
@@ -601,14 +627,38 @@ cannot retain the full warmed set. Fresh references still require extraction;
 a warm-reference speedup does not establish cold-reference performance.
 Override `token2wav_runtime_prompt_cache_size` in connector `extra` to trade
 retention memory and temporary-file space for reuse. The backend default remains
-four. A deployment overlay can raise it in connector `extra`.
+four; the CUDA deployment sets it to 16 in connector `extra`.
+
+On CUDA, the reference encoder can replay a startup graph when the prompt
+width, device, precision and position tables match. A partial batch occupies
+the first rows. Copying S3's int32 indices into the graph's int64 input
+preserves every index. Each request owns its returned tensors before the next
+replay can overwrite static graph storage.
+
+Each secondary CFM workspace owns one captured shape, its CUDA stream and its
+graph memory pool. The primary workspace processes other shapes. Concurrent
+micro-batches use the original request order when copying their mel and
+successor caches. The total graph count includes the secondary workspaces.
+Override `cfm_max_companions` in connector `extra` (default 3; `0` disables
+secondary workspaces for serial replay) to cap secondary CFM workspaces per
+replica.
+Only the immutable prompt prefix can be shared: a continuation that outlives
+a replay must own its generated frames. HiFT follows the same lifetime rule
+for its waveform and source tails.
+
+For contiguous NVIDIA FP32 rows of 6,562 codec scores and k up to 32, the
+Talker builds the full-width sorted distribution from the native top-k values
+and the number of ties at the kth value. PyTorch computes the same full-width
+softmax and cumulative sum. A prefix count over vocabulary IDs resolves ties
+at the nucleus boundary in the stable CUDA sort order. Only discarded logits
+are overwritten. Rows with an undefined softmax keep the native top-k mask.
+The sampler uses the existing per-request random draws.
 
 ## Warm-reference retention validation
 
 Compared `4dc28a45f8` with only `token2wav_runtime_prompt_cache_size` changed
 from 4 to 16. Same reserved NVIDIA L20X GPU 1, vLLM 0.32.0, Torch 2.13.0+cu130,
-MPS and Torch speaker backend; all three stages stay on MRv2. The default
-deployment YAML keeps the backend default of 4; this measurement used an overlay.
+MPS and Torch speaker backend; all three stages stay on MRv2. This historical measurement used an overlay; the CUDA deployment now sets 16.
 
 Fixed English SeedTTS order, C16/N16, 16 warmup requests per startup, five
 measured rounds per startup, two independent starts per configuration.
@@ -644,16 +694,78 @@ and the CFM setup-cache capacity are unchanged.
 
 ## Seed-TTS experimental optimization bundle
 
-`vllm_omni/deploy/minicpmo_4_5.yaml` reproduces the latest
-CUDA development configuration: Thinker ngram speculation, 16-frame Talker
-K-step, two Code2Wav replicas on one GPU, grouped reference setup of four,
-HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
-The existing turn deployment inherits these defaults. Connector tuning is scoped
-to `platforms.cuda.connectors` in the existing YAML; other platforms retain their
-shared defaults, including FP32 Flow for NPU cross-reference CFM batching.
+The CUDA Async Duplex nightly inherits the Talker step size. The first
+nightly containing [#11850](https://github.com/vllm-project/vllm-omni/pull/11850)
+starts the K25 series. Earlier runs used K16. Account for this change when
+comparing results across the two series.
+
+The measured CUDA Seed-TTS configuration used Thinker ngram speculation, 16-frame
+Talker K-step, two Code2Wav replicas on one GPU, grouped reference setup of
+four, HiFT continuation shapes 3/43, speaker/S3 graph replay, and Flow FP16.
+
+The vocoder stage selects its replica policy through `additional_config.replica_routing_policy`.
+Omitting the policy keeps normal routing. The two-card NPU profile uses
+`adaptive_secondary` for asymmetric capacity. The shared CUDA profile uses
+`reference` for eligible local stateless requests.
+Within each YAML layer, `minicpmo_vocoder_replica_route` is read only when the new key
+is absent or null. The layers are merged after normalization, so an explicit
+legacy null in a child overlay clears an inherited policy.
+
+The single-GPU CUDA Turn and shared duplex deployments use two Code2Wav
+replicas to limit memory used by replicated weights, graphs and runtime
+allocations. The turn profile prefers the worker that last received the same
+reference waveform when that worker has at most two more outstanding requests
+than the least loaded worker. The digest only affects placement. Each worker
+still validates its own cache.
+
+CUDA MRv2 advances one codec frame per attention query. Turn inherits the
+25-frame Talker step from the shared CUDA profile. The audio chunk size and
+CFM step count are unchanged. NPU retains its 16-frame Talker step.
+Realtime-Venus inherits the CUDA step size. Sage-Interaction keeps K16 and
+prefix caching disabled. A short repetition occurred with K16 as well.
+The long repetition appeared only in the K25 screen with prefix caching enabled.
+The H200 duplex profile selects four Code2Wav replicas.
+
+The shared duplex deployment admits 16 live sessions. This capacity split is not
+a hardware qualification or a guarantee of the same throughput on different GPUs.
+Connector tuning is scoped to `platforms.cuda.connectors` in the existing YAML;
+other platforms retain their shared defaults, including FP32 Flow for NPU
+cross-reference CFM batching.
 Speaker replay also checks the selected backend, so CPU ONNX Runtime and
 TensorRT overrides remain usable. The development runs used private CUDA MPS
 on one L20X; the CUDA tuning is not qualified for other platforms.
+
+CUDA stages admit up to 64 sequences each. Talker admits fresh prefills in
+groups of four, waiting at most 100 ms while another request is running.
+Code2Wav waits up to 25 ms for four ready requests without an additional
+regular-batch cap; sequence and token budgets still apply.
+Refill coalescing keeps its disabled backend default. These existing controls
+remain workload-specific: disabling all policies met the C64 target and lowered
+C4 first-audio latency, but had a higher C64 mean RTF and native stall ratio in
+the screen. The throughput-oriented CUDA defaults retain admission and Code2Wav
+batching; latency-focused deployments can disable admission waiting. This is a
+latency/throughput tradeoff, rather than a universally optimal scheduler setting.
+Refill coalescing only considers near-full K-step batches with one or two free
+slots and at least eight running requests. C16 cannot exercise this guard with
+a 64-request Talker capacity; a capacity-16 comparison must confirm that it fires.
+Each replica retains up to 16 idle reference features; CPU background reference
+extraction remains off. These settings are shared by
+automatic deployment selection and the turn YAML, without a tuning overlay.
+The realtime session admission limit remains 16, independently of the HTTP
+stage queues. HTTP Seed-TTS RTF and realtime duplex busy RTF measure different
+workloads and must be validated separately.
+Unless an explicit `duplex_audio_encoder_cuda_graph_batch_sizes` list is set,
+streaming-audio encoder graph batches follow the realtime session cap, up to
+the default maximum batch of 32. This avoids the unused batch-32 arena when
+only 16 sessions can be admitted. Explicit lists take precedence, including
+larger device-specific buckets.
+
+An earlier four-replica automatic deployment on L20X had a sampled whole-device serving
+peak of 82,378 MiB (80.447 GiB), covering startup through generation and
+excluding subsequent quality scoring. The streaming-audio graph arena fell
+from 3.59 to 2.06 GiB; this does not establish a matching whole-device peak
+reduction. These samples do not define a universal memory minimum or qualify
+deployment on an 80GB GPU.
 
 The CUDA deployment sets `cfm_drop_upstream_att_buffer: true` to remove the
 unused upstream CFM/DiT chunk attention buffers before device placement.

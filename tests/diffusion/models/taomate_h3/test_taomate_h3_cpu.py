@@ -351,6 +351,104 @@ def test_attention_preserves_upstream_vdn_argument_on_base_path(monkeypatch, vdn
     assert base_forward.call_args.kwargs["vdn_window"] is window
 
 
+def _streaming_rows(query_rows: int, kv_rows: int, *, heads: int = 2, head_dim: int = 8):
+    generator = torch.Generator().manual_seed(8301)
+    query = torch.randn(query_rows, 3, heads, head_dim, generator=generator).unbind(1)[0]
+    key = torch.randn(kv_rows, heads, head_dim, generator=generator)
+    value = torch.randn(kv_rows, heads, head_dim, generator=generator)
+    return query, key, value
+
+
+@pytest.mark.parametrize(("query_rows", "kv_rows"), [(7, 7), (5, 11)], ids=["condition", "media"])
+def test_platform_attention_runs_one_tnd_document_through_the_ascend_backend(monkeypatch, query_rows, kv_rows):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.attention import layer as layer_mod
+    from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+    from vllm_omni.diffusion.models.taomate_h3 import attention as streaming
+    from vllm_omni.platforms import current_omni_platform
+
+    heads, head_dim = 2, 8
+    scale = head_dim**-0.5
+    query, key, value = _streaming_rows(query_rows, kv_rows, heads=heads, head_dim=head_dim)
+    assert not query.is_contiguous()
+    expected = streaming._dense_attention(query, key, value, scale=scale, flash_attn_func=None)
+
+    def varlen_kernel(q, k, v, cu_seqlens_q, cu_seqlens_k, *, softmax_scale):
+        assert q.is_contiguous() and k.is_contiguous() and v.is_contiguous()
+        assert (cu_seqlens_q, cu_seqlens_k) == ([0, query_rows], [0, kv_rows])
+        return streaming._dense_attention(q, k, v, scale=softmax_scale, flash_attn_func=None)
+
+    kernel = Mock(side_effect=varlen_kernel)
+    dense = Mock()
+    monkeypatch.delenv("MINDIE_SD_FA_TYPE", raising=False)
+    monkeypatch.setitem(
+        sys.modules, "mindiesd", SimpleNamespace(attention_forward=dense, attention_forward_varlen=kernel)
+    )
+    monkeypatch.setattr(layer_mod, "get_attn_backend_for_role", lambda **_: (FlashAttentionBackend, None))
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+
+    attention = streaming._build_platform_attention(
+        num_heads=heads, head_dim=head_dim, softmax_scale=scale, prefix="blocks.0.attn.stream"
+    )
+    actual = streaming._platform_dense_attention(attention, query, key, value)
+
+    assert (attention.role, attention.role_category) == ("taomate_h3.stream", "self")
+    assert attention.skip_sequence_parallel
+    torch.testing.assert_close(actual, expected)
+    kernel.assert_called_once()
+    assert kernel.call_args.kwargs == {"softmax_scale": scale}
+    dense.assert_not_called()
+
+
+def test_dense_attention_keeps_cpu_rows_off_the_platform_layer():
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.taomate_h3.attention import _dense_attention
+
+    query, key, value = (rows.to(torch.bfloat16) for rows in _streaming_rows(5, 11))
+    platform_attention = Mock()
+    expected = _dense_attention(query, key, value, scale=0.5, flash_attn_func=None)
+
+    actual = _dense_attention(query, key, value, scale=0.5, flash_attn_func=None, platform_attention=platform_attention)
+
+    platform_attention.assert_not_called()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("is_npu", [False, True], ids=["other", "npu"])
+def test_streaming_attention_builds_the_platform_layer_only_on_npu(monkeypatch, is_npu):
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.taomate_h3 import attention as streaming
+    from vllm_omni.platforms import current_omni_platform
+
+    def base_init(self, *, prefix):
+        nn.Module.__init__(self)
+        self.num_heads, self.head_dim, self.softmax_scale, self._prefix = 8, 4, 0.5, prefix
+
+    platform_attention = nn.Identity()
+    build = Mock(return_value=platform_attention)
+    monkeypatch.setattr(streaming.MiniMaxH3Attention, "__init__", base_init)
+    monkeypatch.setattr(streaming, "_ulysses_state", lambda: (4, 0, None))
+    monkeypatch.setattr(streaming, "_resolve_flash_attention", lambda: None)
+    monkeypatch.setattr(streaming, "_build_platform_attention", build)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: is_npu)
+
+    attention = streaming.TaoMateH3StreamingAttention(prefix="blocks.3.attn")
+
+    if is_npu:
+        assert attention.platform_attention is platform_attention
+        build.assert_called_once_with(num_heads=2, head_dim=4, softmax_scale=0.5, prefix="blocks.3.attn.stream")
+    else:
+        assert attention.platform_attention is None
+        build.assert_not_called()
+
+
 def test_streaming_attention_rejects_vdn_before_running_kernels(vdn_window):
     from unittest.mock import Mock
 
