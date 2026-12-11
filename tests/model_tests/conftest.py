@@ -81,7 +81,7 @@ def diffusion_master_port(monkeypatch: pytest.MonkeyPatch) -> Iterator[int]:
     owner = getattr(os, "getuid", lambda: 0)()
     for _ in range(128):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
-            probe.bind(("", 0))
+            probe.bind(("127.0.0.1", 0))
             port = probe.getsockname()[1]
             lock = FileLock(Path(tempfile.gettempdir()) / f"vllm-omni-test-port-{owner}-{port}.lock")
             try:
