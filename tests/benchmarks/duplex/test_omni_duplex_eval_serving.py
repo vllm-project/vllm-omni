@@ -691,6 +691,7 @@ async def test_missing_token_timing_is_not_invented(tmp_path, prepared, monkeypa
 async def test_cancelled_request_propagates_and_cleans_up(tmp_path, prepared, monkeypatch):
     sample = _samples(tmp_path)[0]
     entered, cleaned = asyncio.Event(), asyncio.Event()
+    session_limit = asyncio.Semaphore(1)
 
     async def generate(*args, **kwargs):
         entered.set()
@@ -700,12 +701,18 @@ async def test_cancelled_request_propagates_and_cleans_up(tmp_path, prepared, mo
             cleaned.set()
 
     monkeypatch.setattr(runner, "generate_sample", generate)
-    task = asyncio.create_task(patch.async_request_openai_realtime_duplex(_request(sample), session=None))
+    task = asyncio.create_task(
+        patch.async_request_openai_realtime_duplex(
+            _request(sample), session=None, duplex_eval_session_limit=session_limit
+        )
+    )
     await entered.wait()
+    assert session_limit.locked()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert cleaned.is_set() and not _result(sample).output.exists()
+    assert not session_limit.locked()
 
 
 @pytest.mark.asyncio
@@ -1447,6 +1454,10 @@ async def test_benchmark_bounds_decoded_media_and_shares_reference(tmp_path, pre
     references = []
     reference_reads = 0
     original_read = Path.read_bytes
+    loop = asyncio.get_running_loop()
+    prefetched = asyncio.Event()
+    sessions_full = asyncio.Event()
+    active_sessions = peak_sessions = 0
 
     def read_bytes(path):
         nonlocal reference_reads
@@ -1458,7 +1469,9 @@ async def test_benchmark_bounds_decoded_media_and_shares_reference(tmp_path, pre
         value = replace(prepared)
         refs.append(weakref.ref(value))
         references.append(kwargs["ref_audio"])
-        assert sum(ref() is not None for ref in refs) <= concurrency
+        assert sum(ref() is not None for ref in refs) <= concurrency + 1
+        if len(refs) == concurrency + 1:
+            loop.call_soon_threadsafe(prefetched.set)
         return value
 
     monkeypatch.setattr(Path, "read_bytes", read_bytes)
@@ -1472,10 +1485,20 @@ async def test_benchmark_bounds_decoded_media_and_shares_reference(tmp_path, pre
     assert not refs and reference_reads == 1
 
     async def generate(sample, **kwargs):
-        await asyncio.sleep(0.01)
-        if sample.id == "2":
-            raise RuntimeError("synthetic session failure")
-        return _result(next(request for request in samples if request.sample.id == sample.id))
+        nonlocal active_sessions, peak_sessions
+        active_sessions += 1
+        peak_sessions = max(peak_sessions, active_sessions)
+        if active_sessions == concurrency:
+            sessions_full.set()
+        try:
+            # The first sessions can finish only after the lookahead is prepared.
+            await asyncio.wait_for(prefetched.wait(), timeout=3)
+            await asyncio.wait_for(sessions_full.wait(), timeout=3)
+            if sample.id == "2":
+                raise RuntimeError("synthetic session failure")
+            return _result(next(request for request in samples if request.sample.id == sample.id))
+        finally:
+            active_sessions -= 1
 
     monkeypatch.setattr(runner, "generate_sample", generate)
     result = await patch.benchmark(
@@ -1504,6 +1527,7 @@ async def test_benchmark_bounds_decoded_media_and_shares_reference(tmp_path, pre
         ready_check_timeout_sec=0,
     )
     assert result["completed"] == 5 and result["omni_duplex_eval"]["published"] == 5
+    assert peak_sessions == concurrency
     assert len(refs) == 6 and all(ref() is None for ref in refs)
     assert reference_reads == 1 and all(reference is samples[0].ref_audio for reference in references)
 
