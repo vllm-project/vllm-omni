@@ -164,6 +164,9 @@ def test_venus_deploy_inherits_minicpm_settings(mode, suffix, platform):
         for stage in (talker, vocoder):
             stage.engine_extras["additional_config"] = {}
         expected.connectors["connector_of_shared_memory"]["extra"]["token2wav_runtime_prompt_cache_size"] = 4
+        if mode == "turn":
+            thinker.engine_extras["speculative_config"]["num_speculative_tokens"] = 7
+            expected.connectors["connector_of_shared_memory"]["extra"]["micro_batch_size"] = 4
     # Compare the applied settings; inheritance can add empty platform stage lists.
     config.platforms = expected.platforms = None
     assert config == expected
