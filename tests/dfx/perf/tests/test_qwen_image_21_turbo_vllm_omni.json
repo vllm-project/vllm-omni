@@ -18,9 +18,7 @@
       "model": "Qwen/Qwen-Image-2.1-Turbo",
       "serve_args": {
         "max-num-seqs": 1,
-        "no-enable-cuda-graph-decode": true,
-        "vae-use-tiling": true,
-        "enable-diffusion-pipeline-profiler": true
+        "no-enable-cuda-graph-decode": true
       }
     },
     "benchmark_params": [
