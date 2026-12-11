@@ -1047,14 +1047,13 @@ class DiffusionWorker:
         assert self.model_runner is not None, "Model runner not initialized"
         return self.model_runner.remove_diffusion_kv_requests(request_ids)
 
-    @_leases_vae_tile_submission
     def prepare_kv_for_forward(self, scheduler_output: DiffusionSchedulerOutput):
-        runner = self.model_runner
-        assert runner is not None, "Model runner not initialized"
-        return _run_and_gather_rank_values(
-            "Diffusion KV receive",
-            lambda: runner.prepare_kv_for_forward(scheduler_output),
-        )
+        def prepare_local():
+            with _vae_tile_runtime_of(self).submission():
+                assert self.model_runner is not None, "Model runner not initialized"
+                return self.model_runner.prepare_kv_for_forward(scheduler_output)
+
+        return _run_and_gather_rank_values("Diffusion KV receive", prepare_local)
 
     def init_lora_manager(self) -> None:
         """Initialize the LoRA manager for this worker."""

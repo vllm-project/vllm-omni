@@ -216,8 +216,12 @@ def test_weight_window_blocks_lora_activation_and_kv_prefetch(mocker: MockerFixt
     worker = _worker(mocker)
     worker.lora_manager = mocker.Mock()
     runtime = _vae_tile_runtime_of(worker)
+    gather = mocker.spy(worker_module, "_all_gather_rank_values")
     with runtime.weight_mutation("weight_update"):
-        with pytest.raises(VaeTileGateClosedError):
+        with pytest.raises(RuntimeError, match="closed for 'weight_update'"):
             getattr(worker, entry)(*[mocker.Mock()] * arg_count)
     worker.lora_manager.set_request_adapters.assert_not_called()
     worker.model_runner.prepare_kv_for_forward.assert_not_called()
+    if entry == "prepare_kv_for_forward":
+        gather.assert_called_once()
+        assert gather.call_args.args[0][0] is False
