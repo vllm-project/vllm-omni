@@ -28,11 +28,14 @@ steps:
     depends_on: upload-ready-pipeline
     steps:
       # One sweep. Split when measured durations exceed timeout_in_minutes.
+      # In-shard xdist: 4 workers and --dist loadgroup. cpu tests are one
+      # xdist_group per file (tests/helpers/fixtures/pytest_collection.py).
+      # Nightly Simple · CPU Coverage uses the same flags, plus --cov.
       - label: "Simple Test"
         timeout_in_minutes: 25
         automatic_shard: true
         commands:
-          - "pytest -sv tests/ -m 'core_model and cpu'"
+          - "pytest -sv tests/ -m 'core_model and cpu' -n 4 --dist loadgroup"
         mirror_hardwares: l4_1
 
       # AMD READY R2-01 is non-blocking, so fail the change that moves its
@@ -56,89 +59,35 @@ steps:
           - pytest -s -v tests/diffusion/attention/ tests/diffusion/utils/test_chunked_transfer.py -m 'core_model and cuda and L4 and cards_1' --run-level "core_model"
         mirror_hardwares: l4_1
 
-      - label: "Diffusion · Sparse FA4 · Hopper"
+      - label: "Diffusion · Sparse FA4, FlashInfer and cuDNN · Hopper"
         timeout_in_minutes: 45
-        source_file_dependencies:
-          - .buildkite/
-          - requirements/
-          - pyproject.toml
-          - setup.py
-          - docker/Dockerfile.ci
-          - tests/conftest.py
-          - tests/helpers/
-          - tests/diffusion/attention/
-          - vllm_omni/diffusion/
-          - vllm_omni/platforms/
+        source_file_dependencies: diffusion_sparse_fa4
         commands:
           - "python -c \"from importlib.metadata import version; print(chr(10).join(f'{p}=={version(p)}' for p in ('torch', 'triton', 'vllm')))\" > /tmp/sparse-ci-constraints.txt"
-          - "uv pip install --system --constraint /tmp/sparse-ci-constraints.txt -e '.[fa4]'"
+          - "uv pip install --system --constraint /tmp/sparse-ci-constraints.txt -e '.[fa4,cudnn-bsa]'"
           - "python -c \"from flash_attn.cute.interface import flash_attn_func; assert callable(flash_attn_func)\""
+          - python -c 'from cudnn.torch import block_sparse_attention_forward; assert callable(block_sparse_attention_forward)'
+          - "python -c \"from flashinfer.sparse import VariableBlockSparseAttentionWrapper; assert callable(VariableBlockSparseAttentionWrapper)\""
           - "python -c \"import torch; assert torch.cuda.get_device_capability() == (9, 0)\""
           - "python .buildkite/cuda/scripts/check_vllm_runtime.py"
-          - "timeout 30m pytest -sv tests/diffusion/attention/test_block_sparse.py tests/diffusion/attention/test_block_sparse_adapters.py tests/diffusion/attention/test_flash_attn_compile.py -m 'core_model and cuda and H100 and cards_1' --run-level=core_model"
+          - "timeout 30m pytest -sv tests/diffusion/attention/test_cudnn_sparse_adapter.py tests/diffusion/attention/test_block_sparse.py tests/diffusion/attention/test_block_sparse_adapters.py tests/diffusion/attention/test_flash_attn_compile.py tests/diffusion/attention/test_flashinfer_sparse_adapter.py tests/diffusion/attention/test_flashinfer_attn_compile.py::test_flashinfer_strategy_switches_compiled_kernels -m 'core_model and cuda and H100 and cards_1' --run-level=core_model"
         mirror_hardwares: h100_1
-
-      - label: "Diffusion · Sparse FA4 · Blackwell"
-        timeout_in_minutes: 45
-        source_file_dependencies:
-          - .buildkite/
-          - requirements/
-          - pyproject.toml
-          - setup.py
-          - docker/Dockerfile.ci
-          - tests/conftest.py
-          - tests/helpers/
-          - tests/diffusion/attention/
-          - vllm_omni/diffusion/
-          - vllm_omni/platforms/
-        commands:
-          - "python -c \"from importlib.metadata import version; print(chr(10).join(f'{p}=={version(p)}' for p in ('torch', 'triton', 'vllm')))\" > /tmp/sparse-ci-constraints.txt"
-          - "uv pip install --system --constraint /tmp/sparse-ci-constraints.txt -e '.[fa4]'"
-          - "python -c \"from flash_attn.cute.interface import flash_attn_func; assert callable(flash_attn_func)\""
-          - "python -c \"import torch; assert torch.cuda.get_device_capability() in ((10, 0), (10, 3))\""
-          - "python .buildkite/cuda/scripts/check_vllm_runtime.py"
-          - "timeout 30m pytest -sv tests/diffusion/attention/test_block_selection.py tests/diffusion/attention/test_block_sparse_adapters.py -m 'core_model and cuda and B200 and cards_1' --run-level=core_model"
-        mirror_hardwares: b200_1
 
       - label: "Diffusion · Sparse Models · 1-GPU"
         timeout_in_minutes: 45
-        source_file_dependencies:
-          - .buildkite/
-          - requirements/
-          - pyproject.toml
-          - setup.py
-          - docker/Dockerfile.ci
-          - tests/conftest.py
-          - tests/helpers/
-          - tests/diffusion/attention/
-          - vllm_omni/diffusion/
-          - vllm_omni/platforms/
-          - tests/diffusion/models/cosmos3/
-          - tests/diffusion/models/minimax_h3/
+        source_file_dependencies: [diffusion_sparse_models, diffusion_attention_recipes]
         commands:
           - "python -c \"from importlib.metadata import version; print(chr(10).join(f'{p}=={version(p)}' for p in ('torch', 'triton', 'vllm')))\" > /tmp/sparse-ci-constraints.txt"
           - "uv pip install --system --constraint /tmp/sparse-ci-constraints.txt -e '.[fa4]'"
           - "python -c \"from flash_attn.cute.interface import flash_attn_func; assert callable(flash_attn_func)\""
           - "python -c \"import torch; assert torch.cuda.device_count() >= 1; assert torch.cuda.get_device_capability() == (9, 0)\""
           - "python .buildkite/cuda/scripts/check_vllm_runtime.py"
-          - "timeout 30m pytest -sv tests/diffusion/models/cosmos3/test_cosmos3_sparse_ulysses.py tests/diffusion/models/minimax_h3/test_minimax_h3_sparse_ulysses.py -m 'core_model and cuda and H100 and cards_1' --run-level=core_model"
+          - "timeout 30m pytest -sv tests/diffusion/models/cosmos3/test_cosmos3_sparse_ulysses.py tests/diffusion/models/minimax_h3/test_minimax_h3_sparse_ulysses.py tests/diffusion/attention/test_cosmos3_action_strategy.py tests/diffusion/models/cosmos3/test_cosmos3_attention_strategy.py tests/diffusion/models/cosmos3/test_cosmos3_strategy_offload.py -m 'core_model and cuda and H100 and cards_1' --run-level=core_model"
         mirror_hardwares: h100_1
 
       - label: "Diffusion · Sparse Models · 2-GPU"
         timeout_in_minutes: 45
-        source_file_dependencies:
-          - .buildkite/
-          - requirements/
-          - pyproject.toml
-          - setup.py
-          - docker/Dockerfile.ci
-          - tests/conftest.py
-          - tests/helpers/
-          - tests/diffusion/attention/
-          - vllm_omni/diffusion/
-          - vllm_omni/platforms/
-          - tests/diffusion/models/cosmos3/
-          - tests/diffusion/models/minimax_h3/
+        source_file_dependencies: diffusion_sparse_models
         commands:
           - "python -c \"from importlib.metadata import version; print(chr(10).join(f'{p}=={version(p)}' for p in ('torch', 'triton', 'vllm')))\" > /tmp/sparse-ci-constraints.txt"
           - "uv pip install --system --constraint /tmp/sparse-ci-constraints.txt -e '.[fa4]'"
@@ -148,25 +97,17 @@ steps:
           - "timeout 30m pytest -sv tests/diffusion/models/cosmos3/test_cosmos3_sparse_ulysses.py tests/diffusion/models/minimax_h3/test_minimax_h3_sparse_ulysses.py -m 'core_model and cuda and H100 and cards_2' --run-level=core_model"
         mirror_hardwares: h100_2
 
-      - label: "Diffusion · FA4 Ring Compilation · B200 · 4-GPU"
-        timeout_in_minutes: 30
-        source_file_dependencies:
-          - tests/diffusion/attention/test_fa4_ring_compile.py
-          - vllm_omni/diffusion/attention/
-          - vllm_omni/diffusion/distributed/
+      - label: "Diffusion · cosmos3 Strategy · 2-GPU"
+        timeout_in_minutes: 45
+        source_file_dependencies: diffusion_sparse_models
         commands:
-          - uv pip install --system -e '.[fa4]'
-          - python .buildkite/cuda/scripts/check_vllm_runtime.py
-          # The pinned vLLM CUDA runtime provides PyTorch 2.14 for native P2P coverage.
-          - timeout 20m pytest -sv tests/diffusion/attention/test_fa4_ring_compile.py -m 'core_model and cuda and B200 and (cards_1 or cards_4)' --run-level "core_model" -rs
-
-      - label: "Diffusion · FlashInfer cute-dsl · B200"
-        timeout_in_minutes: 20
-        source_file_dependencies:
-          - tests/diffusion/attention/test_flashinfer_attn.py
-          - vllm_omni/diffusion/attention/
-        commands:
-          - timeout 15m pytest -sv tests/diffusion/attention/test_flashinfer_attn.py -m 'core_model and cuda and B200 and cards_1' --run-level "core_model" -rs
+          - "python -c \"from importlib.metadata import version; print(chr(10).join(f'{p}=={version(p)}' for p in ('torch', 'triton', 'vllm')))\" > /tmp/sparse-ci-constraints.txt"
+          - "uv pip install --system --constraint /tmp/sparse-ci-constraints.txt -e '.[fa4]'"
+          - "python -c \"from flash_attn.cute.interface import flash_attn_func; assert callable(flash_attn_func)\""
+          - "python -c \"import torch; assert torch.cuda.device_count() >= 2; assert torch.cuda.get_device_capability() == (9, 0)\""
+          - "python .buildkite/cuda/scripts/check_vllm_runtime.py"
+          - "timeout 30m pytest -sv tests/diffusion/models/cosmos3/test_cosmos3_strategy_ulysses.py -m 'core_model and cuda and H100 and cards_2' --run-level=core_model"
+        mirror_hardwares: h100_2
 
       - label: "Diffusion · Offloader Test"
         timeout_in_minutes: 15
@@ -216,12 +157,41 @@ steps:
           - pytest -sv tests/diffusion/attention/test_ulysses_uaa.py -m 'core_model and cuda and L4 and cards_4' --run-level "core_model"
         mirror_hardwares: l4_4
 
+      - label: "Diffusion · Ring Copy Engine · 4-GPU"
+        timeout_in_minutes: 20
+        source_file_dependencies: diffusion_ring_ce
+        commands:
+          - >-
+            python -c 'import torch; assert torch.cuda.device_count() >= 4 and
+            all(torch.cuda.can_device_access_peer(i, j) for i in range(4) for j in range(4) if i != j),
+            "Ring CE tests require four GPUs with all-pairs peer access"'
+          - >-
+            pytest -sv tests/diffusion/attention/test_ring_ce_transport.py
+            -m 'core_model and cuda and (H100 or B200) and (cards_2 or cards_4)'
+            --run-level core_model
+
       - label: "Diffusion · Model Test"
         timeout_in_minutes: 15
         automatic_shard: true
         commands:
-          - pytest -sv tests/diffusion/models/ --ignore=tests/diffusion/models/cosmos3/test_cosmos3_sparse_ulysses.py --ignore=tests/diffusion/models/minimax_h3/test_minimax_h3_sparse_ulysses.py -m 'core_model and cuda' --run-level "core_model"
+          - pytest -sv tests/diffusion/models/ --ignore=tests/diffusion/models/cosmos3/test_cosmos3_strategy_offload.py --ignore=tests/diffusion/models/cosmos3/test_cosmos3_attention_strategy.py --ignore=tests/diffusion/models/cosmos3/test_cosmos3_strategy_ulysses.py --ignore=tests/diffusion/models/cosmos3/test_cosmos3_sparse_ulysses.py --ignore=tests/diffusion/models/minimax_h3/test_minimax_h3_sparse_ulysses.py -m 'core_model and cuda' --run-level "core_model"
         mirror_hardwares: l4_1
+
+      - label: "Diffusion · Hy-Nomas PixelUMM FP8"
+        timeout_in_minutes: 15
+        source_file_dependencies:
+          - requirements/
+          - docker/Dockerfile.ci
+          - tests/diffusion/models/hy_nomas/
+          - vllm_omni/diffusion/model_loader/
+          - vllm_omni/diffusion/models/hy_nomas/
+          - vllm_omni/diffusion/vllm_config.py
+          - vllm_omni/platforms/cuda/
+          - vllm_omni/quantization/
+        commands:
+          - "python -c \"import torch; assert torch.cuda.get_device_capability() == (9, 0)\""
+          - pytest -sv tests/diffusion/models/hy_nomas/test_decoder_fp8_cuda.py -m 'core_model and cuda and H100 and cards_1' --run-level core_model
+        mirror_hardwares: h100_1
 
       - label: "Diffusion · Other Test"
         timeout_in_minutes: 15
@@ -236,9 +206,9 @@ steps:
       - label: "Tiny Model Tests · Diffusion (base)"
         timeout_in_minutes: 15
         commands:
-          # All workers share one L4; four concurrent models can exhaust its VRAM.
+          # Workers share one L4; requeue a test once on CUDA OOM instead of lowering -n.
           # Capture worker output so server logs are attached to failed cases.
-          - pytest -v -n 2 tests/model_tests/diffusion -m 'core_model and cuda' --run-level "core_model"
+          - pytest -v -n 4 -o pythonpath=. -p tests.helpers.fixtures.cuda_oom_queue tests/model_tests/diffusion -m 'core_model and cuda' --run-level "core_model"
         mirror_hardwares: l4_1
 
   - group: ":card_index_dividers: Engine&Model Executor&Work Test"
@@ -332,19 +302,19 @@ steps:
           - pytest -s -v tests/e2e/online_serving/test_minicpmo_4_5.py -m 'core_model' --run-level 'core_model'
         mirror_hardwares: h100_1
 
-      # CUDA defaults to MRv2. The live client checks the protocol lifecycle;
+      # The live client checks the protocol lifecycle;
       # keep 1/4-session overlap, staggered sessions, image chat and recognition.
       # Omit the standalone handshake smoke and intermediate 2-session overlap
       # to avoid duplicate coverage and another module-scoped model startup.
       - label: "Omni · MiniCPM-o 4.5 Duplex Test"
         source_file_dependencies:
           - omni_minicpmo_4_5_duplex_function
-          - omni_minicpmo_4_5_duplex_mrv2_function
+          - omni_minicpmo_4_5_duplex_concurrency
         timeout_in_minutes: 60
         artifact_paths:
           - tests/e2e/online_serving/results/minicpmo_duplex_recognition/**/*
           - tests/e2e/online_serving/results/minicpmo_duplex/junit.xml
-          - tests/e2e/online_serving/results/minicpmo_duplex/tmp/test_mrv2_duplex_immediate*/*
+          - tests/e2e/online_serving/results/minicpmo_duplex/tmp/test_duplex_immediate*/*
           - tests/e2e/online_serving/results/minicpmo_duplex/tmp/test_thinker_only_recall*/*
         commands:
           - |
@@ -352,13 +322,13 @@ steps:
             mkdir -p tests/e2e/online_serving/results/minicpmo_duplex
             timeout 55m pytest -s -v \
               tests/e2e/online_serving/test_duplex_client_live.py \
-              'tests/e2e/online_serving/test_minicpmo_4_5_duplex_mrv2.py::test_mrv2_duplex_overlapping_turns[1-mrv2-real-weights]' \
-              'tests/e2e/online_serving/test_minicpmo_4_5_duplex_mrv2.py::test_mrv2_duplex_overlapping_turns[4-mrv2-real-weights]' \
-              tests/e2e/online_serving/test_minicpmo_4_5_duplex_mrv2.py::test_mrv2_duplex_new_session_during_long_response \
-              tests/e2e/online_serving/test_minicpmo_4_5_duplex_mrv2.py::test_mrv2_duplex_immediate_recall_after_interrupt \
-              tests/e2e/online_serving/test_minicpmo_4_5_duplex_mrv2.py::test_mrv2_duplex_server_answers_image_chat_from_the_image \
+              'tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py::test_duplex_overlapping_turns[1-real-weights]' \
+              'tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py::test_duplex_overlapping_turns[4-real-weights]' \
+              tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py::test_duplex_new_session_during_long_response \
+              tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py::test_duplex_immediate_recall_after_interrupt \
+              tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py::test_duplex_server_answers_image_chat_from_the_image \
               tests/e2e/online_serving/test_minicpmo_4_5_duplex_recognition.py \
-              tests/e2e/online_serving/test_minicpmo_4_5_duplex_mrv2.py::test_thinker_only_recall_after_interrupted_continuation \
+              tests/e2e/online_serving/test_minicpmo_4_5_duplex_concurrency.py::test_thinker_only_recall_after_interrupted_continuation \
               -m '(core_model or advanced_model) and cuda' --run-level advanced_model \
               --basetemp=tests/e2e/online_serving/results/minicpmo_duplex/tmp \
               --junitxml=tests/e2e/online_serving/results/minicpmo_duplex/junit.xml
@@ -387,7 +357,7 @@ steps:
       - label: "TTS · CosyVoice3 DSpark Test"
         source_file_dependencies:
           - tts_cosyvoice3_function
-          - omni_v2_runtime
+          - omni_worker_runtime
         timeout_in_minutes: 30
         commands:
           - timeout 25m pytest -s -v tests/e2e/online_serving/test_cosyvoice3_dspark.py -m 'advanced_model and cuda' --run-level advanced_model
@@ -423,19 +393,3 @@ steps:
           - export VLLM_IMAGE_FETCH_TIMEOUT=60
           - pytest -s -v tests/e2e/online_serving/test_minimax_h3_dlo_dp2_t2va.py -m 'core_model and cuda and diffusion' --run-level 'core_model'
         mirror_hardwares: h100_2
-
-      - label: "Diffusion · HunyuanVideo-1.5 Test"
-        source_file_dependencies: diffusion_hunyuan_video_function
-        timeout_in_minutes: 40
-        commands:
-          - export VLLM_IMAGE_FETCH_TIMEOUT=60
-          - pytest -s -v tests/e2e/online_serving/test_hunyuan_video_15_expansion.py -m 'core_model and diffusion' --run-level 'core_model'
-        mirror_hardwares: h100_1
-
-      - label: "Diffusion · LingBot-Video Test"
-        source_file_dependencies: diffusion_lingbot_function
-        timeout_in_minutes: 40
-        commands:
-          - export VLLM_IMAGE_FETCH_TIMEOUT=60
-          - pytest -s -v tests/e2e/online_serving/test_lingbot_video.py -m 'core_model and cuda' --run-level 'core_model'
-        mirror_hardwares: h100_1

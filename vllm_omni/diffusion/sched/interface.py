@@ -301,6 +301,10 @@ class DiffusionSchedulerOutput:
     # without waiting. Transfer IDs above are submitted only once.
     kv_required_request_ids: set[str] | None = None
     kv_poll_only: bool = False
+    # Read by vLLM's ActiveKVConnector.pre_forward: receives the Scheduler has
+    # registered but not yet seen acknowledged by every rank, including
+    # prefetches and drains. Always False without a Scheduler connector.
+    has_pending_kv_transfers: bool = False
     # Keep background transfers out of the current request's Mooncake batch.
     kv_prefetch_connector_metadata: KVConnectorMetadata | None = None
     kv_prefetch_request_ids: set[str] = field(default_factory=set)

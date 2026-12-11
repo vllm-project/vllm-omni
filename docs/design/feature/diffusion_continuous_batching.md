@@ -293,10 +293,23 @@ Attention backend capability does **not** restrict heterogeneous scheduling.
 The packed layout can execute through any of the existing attention routes:
 
 - Native multi-document varlen uses `cu_seqlens` to isolate requests.
-- A mask-capable dense backend groups equal image lengths and pads/masks
-  request-level text within each group.
+- A mask-capable dense backend groups documents by image length. Text is
+  padded and masked within each group. When all image lengths match, it
+  reshapes the chunk stream directly into batch rows and concatenates streams
+  without per-document gather/scatter. The key mask is built on first use of
+  this route and cached with the layout. Padded request-stream Q/K/V is zeroed
+  before attention, and padded outputs remain zero. Per-request RoPE and
+  conditioning still run through the packed model boundaries.
+  Outputs from every stream are contiguous before model projections, including
+  request streams whose equal lengths need no mask. This preserves the grouped
+  route's layout across both CFG branches.
 - Other dense paths group exact joint text-plus-image lengths without masks.
   Effective KV quantization policy is included in the varlen capability check.
+
+These routes are selected by backend capability, not accelerator vendor.
+CUDA backends with mask support but no native multi-document varlen support
+also use the dense route. CUDA FlashAttention stays on the native varlen
+route when that capability is available.
 
 Capability probes use the layer's effective backend and spec, including a
 scheduled candidate when one is active. The runner binds the batch's attention

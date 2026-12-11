@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
-import gc
 import hashlib
 import math
 import typing
@@ -101,6 +100,7 @@ from vllm_omni.model_executor.models.hunyuan_image3._hunyuan_v1_vendored import 
 )
 from vllm_omni.model_executor.models.hunyuan_image3.autoencoder_kl_3d import AutoencoderKLConv3D
 from vllm_omni.model_executor.models.hunyuan_image3.siglip2 import LightProjector, Siglip2VisionTransformer
+from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.sample.sampler import Sampler as MRv2Sampler
@@ -1441,7 +1441,7 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
             hidden_size=config.hidden_size,
             intermediate_size=intermediate_size,
             renormalize=False,
-            quant_config=quant_config,
+            quant_config=current_omni_platform.resolve_expert_quant_config(quant_config, f"{prefix}.experts"),
             prefix=f"{prefix}.experts",
             enable_eplb=self.enable_eplb,
             num_redundant_experts=self.n_redundant_experts,
@@ -1635,7 +1635,9 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
         super().__init__()
 
         config = vllm_config.model_config.hf_config
-        quant_config = vllm_config.quant_config
+        quant_config = current_omni_platform.prepare_model_quant_config(
+            vllm_config.quant_config, model_config=vllm_config.model_config
+        )
 
         # Use mRoPE to preserve 2D positional encoding for image tokens.
         if isinstance(config.rope_parameters, dict):
@@ -1650,7 +1652,12 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
         self.config = config
         self.quant_config = quant_config
         self.vllm_config = vllm_config
-        self.model = HunyuanModel(vllm_config=vllm_config, prefix="model")
+        self.model = HunyuanModel(
+            vllm_config=vllm_config,
+            prefix="model",
+            moe_block_cls=HunyuanImage3SparseMoeBlock,
+            quant_config=quant_config,
+        )
         if get_pp_group().is_last_rank:
             self.unpadded_vocab_size = config.vocab_size
             self.lm_head = ParallelLMHead(
@@ -1786,75 +1793,6 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
         self._eos_token_id: int = tokenizer.eos_token_id
 
         self._replace_rotary_embeddings()
-        self._patch_moe_blocks()
-
-    def _patch_moe_blocks(self):
-        """Replace stock ``HunYuanSparseMoeBlock`` instances with
-        :class:`HunyuanImage3SparseMoeBlock`, which routes in fp32 to match
-        the HF reference (``modeling_hunyuan_image_3.HunyuanMoE``).
-
-        Stock vLLM builds the router gate as a default-dtype (bf16)
-        ``ReplicatedLinear`` and lets ``SharedFusedMoE``'s ``topk_softmax``
-        kernel consume bf16 logits, which is the largest deterministic
-        precision gap remaining vs HF after the prompt/preprocessing
-        alignment fixes. See ``HunyuanImage3SparseMoeBlock`` docstring for
-        the full rationale.
-
-        Must run before weight loading (still inside ``__init__``) so the
-        replacement gate's fp32 ``params_dtype`` is honored when the
-        checkpoint is loaded.
-        """
-        if not _is_moe(self.config):
-            return
-        enable_eplb = getattr(self.vllm_config.parallel_config, "enable_eplb", False)
-        ccfg = self.vllm_config.compilation_config
-        replaced = 0
-        for layer_id, layer in enumerate(self.model.layers):
-            mlp = getattr(layer, "mlp", None)
-            if isinstance(mlp, HunYuanSparseMoeBlock) and not isinstance(mlp, HunyuanImage3SparseMoeBlock):
-                # Pop the OLD experts' registration from
-                # ``static_forward_context`` first — otherwise the new
-                # ``SharedFusedMoE`` built inside
-                # :class:`HunyuanImage3SparseMoeBlock` will trip
-                # ``ValueError: Duplicate layer name`` (see
-                # vllm/model_executor/layers/fused_moe/layer.py:327).
-                old_prefix = f"model.layers.{layer_id}.mlp.experts"
-                ccfg.static_forward_context.pop(old_prefix, None)
-                if old_prefix in ccfg.static_all_moe_layers:
-                    ccfg.static_all_moe_layers.remove(old_prefix)
-
-                # Free the OLD MoE block's GPU buffers BEFORE allocating
-                # the replacement. The parent ``SharedFusedMoE`` pre-
-                # allocates the full ``[num_experts, ...]`` expert weight
-                # tensors at ``__init__`` (~750 MiB per layer per worker
-                # on this 80B model with TP=2), so without this drop we
-                # transiently double the MoE footprint and OOM near the
-                # gpu_memory_utilization cap.
-                layer.mlp = None
-                del mlp
-                gc.collect()
-                torch.accelerator.empty_cache()
-
-                layer.mlp = HunyuanImage3SparseMoeBlock(
-                    config=self.config,
-                    quant_config=self.quant_config,
-                    layer_id=layer_id,
-                    prefix=f"model.layers.{layer_id}.mlp",
-                    enable_eplb=enable_eplb,
-                )
-                replaced += 1
-        logger.info(
-            "Replaced %d HunYuanSparseMoeBlock layers with "
-            "HunyuanImage3SparseMoeBlock (fp32 router matching HF reference)",
-            replaced,
-        )
-        if replaced == 0:
-            logger.warning(
-                "HunyuanImage3: _patch_moe_blocks replaced 0 layers. "
-                "Routing will run in bf16 instead of fp32 — output will "
-                "diverge from the HF reference more than necessary. "
-                "Check that model.layers[*].mlp is HunYuanSparseMoeBlock."
-            )
 
     def _replace_rotary_embeddings(self):
         """Replace vLLM's standard MRotaryEmbedding with the custom

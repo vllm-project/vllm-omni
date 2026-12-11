@@ -18,6 +18,7 @@ import pytest
 import torch
 from comfyui_vllm_omni.utils.api_client import MINIMAX_H3_CONTROL_VIDEO_ENCODING
 from comfyui_vllm_omni.utils.format import video_to_bytes
+from numpy.typing import NDArray
 
 pytestmark = [pytest.mark.local_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -157,6 +158,35 @@ def test_real_comfyui_structure_hint_survives_the_client_encode(monkeypatch: pyt
     assert np.array_equal(decoded, (images.numpy() * 255).astype(np.uint8))
 
 
+@pytest.mark.parametrize("color_channel", [0, 1, 2])
+@pytest.mark.parametrize("line_width", [1, 2])
+def test_real_comfyui_colored_hints_retain_color_and_timing(
+    monkeypatch: pytest.MonkeyPatch, color_channel: int, line_width: int
+) -> None:
+    """YUV420 preserves identifiable colored hints without promising RGB pixel equality."""
+    video_cls, _, components_cls, _, _ = _load_real_video_types(monkeypatch, _find_comfyui_source())
+    images = torch.zeros((4, 64, 64, 3), dtype=torch.float32)
+    for index in range(images.shape[0]):
+        column = 16 + 4 * index
+        images[index, :, column : column + line_width, color_channel] = 1.0
+    video = video_cls(components_cls(images=images, frame_rate=Fraction(24, 1)))
+
+    encoded = video_to_bytes(video, "colored-control.mp4", **MINIMAX_H3_CONTROL_VIDEO_ENCODING)
+
+    with av.open(encoded) as container:
+        stream = container.streams.video[0]
+        assert stream.average_rate == 24
+        frames = list(container.decode(stream))
+    decoded = np.stack([frame.to_ndarray(format="rgb24") for frame in frames])
+    assert decoded.shape == tuple(images.shape)
+    for index, frame in enumerate(frames):
+        assert frame.pts is not None and frame.time_base is not None
+        assert frame.pts * frame.time_base == Fraction(index, 24)
+        center = decoded[index, 32, 16 + 4 * index]
+        assert all(center[color_channel] > center[other] for other in range(3) if other != color_channel)
+        assert center[color_channel] > decoded[index, 32, 0, color_channel]
+
+
 def test_real_comfyui_non_mp4_source_is_uploaded_as_the_declared_mp4(monkeypatch: pytest.MonkeyPatch) -> None:
     """Without pinned options ComfyUI reuses the source container, contradicting the declared upload type."""
     _, file_video_cls, _, _, _ = _load_real_video_types(monkeypatch, _find_comfyui_source())
@@ -165,7 +195,7 @@ def test_real_comfyui_non_mp4_source_is_uploaded_as_the_declared_mp4(monkeypatch
         stream = container.add_stream("ffv1", rate=Fraction(24, 1))
         stream.width, stream.height, stream.pix_fmt = 64, 64, "gray"
         for index in range(4):
-            frame = np.zeros((64, 64), dtype=np.uint8)
+            frame: NDArray[np.uint8] = np.zeros((64, 64), dtype=np.uint8)
             frame[:, 10 + index] = 255
             for packet in stream.encode(av.VideoFrame.from_ndarray(frame, format="gray")):
                 container.mux(packet)
