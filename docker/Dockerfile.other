@@ -1,9 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # Resolve these from the same weekly SGLang-Omni checkout before building.
 ARG SGLANG_BASE_IMAGE
-# Layers in this stage do not include the vllm-omni checkout. The weekly
-# registry cache exports only this stage, so a new runner commit does not
-# upload the post-COPY client venv again.
 FROM ${SGLANG_BASE_IMAGE} AS comparison-deps
 
 ARG APP_DIR=/opt/vllm-omni
@@ -78,9 +75,11 @@ RUN uv pip install --python /opt/sglang/bin/python3 --no-build-isolation --prere
     uv pip install --python /opt/sglang/bin/python3 --no-deps --reinstall -r /tmp/sglang-flashinfer.txt && \
     rm -rf /tmp/sglang-omni /tmp/sglang-overrides.txt /tmp/sglang-flashinfer.txt
 
-FROM comparison-deps AS runtime
-# Stage ARGs are not inherited. Copy does not use the client pins.
-COPY . .
+FROM comparison-deps AS comparison-client-deps
+COPY pyproject.toml setup.py README.md ./
+COPY requirements/ requirements/
+COPY tools/build_gradio_pillow13.py tools/prepare_ci_telemetry.py tools/
+COPY tools/gradio_pillow13/ tools/gradio_pillow13/
 
 # Keep the common benchmark client aligned with docker/Dockerfile.ci.
 # These pins are stable across weekly upstream SHA changes. Declare them at
@@ -88,7 +87,8 @@ COPY . .
 ARG VLLM_VERSION=0.34.0
 ARG VLLM_PRECOMPILED_WHEEL_COMMIT=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
 
-RUN uv venv --python /opt/sglang/bin/python3 "${VLLM_OMNI_VENV}" && \
+RUN mkdir -p vllm_omni && \
+    uv venv --python /opt/sglang/bin/python3 "${VLLM_OMNI_VENV}" && \
     "${VLLM_OMNI_VENV}/bin/python" tools/build_gradio_pillow13.py --output-dir /tmp/gradio-pillow13 && \
     UV_OVERRIDE="" VLLM_OMNI_TARGET_DEVICE=cuda uv pip install --python "${VLLM_OMNI_VENV}/bin/python" \
       -r requirements/cuda-runtime.txt --override requirements/cuda-telemetry-overrides.txt \
@@ -97,6 +97,11 @@ RUN uv venv --python /opt/sglang/bin/python3 "${VLLM_OMNI_VENV}" && \
       "vllm==${VLLM_VERSION}" -e ".[dev]" && \
     "${VLLM_OMNI_VENV}/bin/python" tools/prepare_ci_telemetry.py --check-runtime --repair-cusparselt && \
     rm -rf /tmp/gradio-pillow13
+
+FROM comparison-client-deps AS runtime
+COPY . .
+RUN UV_OVERRIDE="" VLLM_OMNI_TARGET_DEVICE=cuda uv pip install --python "${VLLM_OMNI_VENV}/bin/python" \
+      --no-deps --reinstall-package vllm-omni -e .
 
 # Exercise client imports and test collection on the CPU builder. The vLLM
 # inference gate and cuDNN overlay do not apply to this isolated client venv.

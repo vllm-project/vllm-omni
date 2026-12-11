@@ -193,7 +193,7 @@ def test_build_records_packages_and_digest_and_checks_installed_commit(producer,
     assert "push=true" not in evidence[evidence.index("--output") + 1]
     assert pushed[pushed.index("--target") + 1] == "runtime"
     assert pushed[pushed.index("--output") + 1] == f"type=image,name={source['image_tag']},push=true"
-    assert cached[cached.index("--target") + 1] == "comparison-deps"
+    assert cached[cached.index("--target") + 1] == "comparison-client-deps"
     assert cached[cached.index("--output") + 1] == "type=cacheonly"
     for build in builds:
         assert "--load" not in build
@@ -329,6 +329,7 @@ def test_weekly_pins_are_declared_at_first_use():
     other = (ROOT / "docker/Dockerfile.other").read_text()
     stages = _stages(other)
     deps = stages["comparison-deps"]
+    client_deps = stages["comparison-client-deps"]
     runtime = stages["runtime"]
     apt = next(i for i, (op, body) in enumerate(deps) if op == "RUN" and "apt-get install" in body)
     ucx = next(i for i, (op, body) in enumerate(deps) if op == "RUN" and "openucx/ucx.git" in body)
@@ -346,14 +347,17 @@ def test_weekly_pins_are_declared_at_first_use():
     assert not any(op == "ARG" and body.startswith("VLLM_") for op, body in deps)
     assert any(
         op == "ARG" and body == "VLLM_PRECOMPILED_WHEEL_COMMIT=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
-        for op, body in runtime
+        for op, body in client_deps
     )
-    client = next(i for i, (op, body) in enumerate(runtime) if op == "RUN" and "vllm==${VLLM_VERSION}" in body)
+    client = next(i for i, (op, body) in enumerate(client_deps) if op == "RUN" and "vllm==${VLLM_VERSION}" in body)
     evidence = next(i for i, (op, body) in enumerate(runtime) if op == "RUN" and "emit_comparison_evidence.py" in body)
-    assert client < evidence
+    assert ("COPY", ". .") not in client_deps
+    checkout_copy = runtime.index(("COPY", ". ."))
+    reinstall = next(i for i, (op, body) in enumerate(runtime) if op == "RUN" and "--no-deps" in body)
+    assert checkout_copy < reinstall < evidence
     assert _run_indexes_seeing(runtime, "SGLANG_OMNI_COMMIT") == [evidence]
-    assert _run_indexes_seeing(runtime, "VLLM_VERSION") == [
-        i for i, (op, _) in enumerate(runtime) if op == "RUN" and i >= client
+    assert _run_indexes_seeing(client_deps, "VLLM_VERSION") == [
+        i for i, (op, _) in enumerate(client_deps) if op == "RUN" and i >= client
     ]
     # Pins in the other comparison images. The diffusion client installs the bench extra.
     diffusion = (ROOT / "docker/Dockerfile.sglang-diffusion").read_text()

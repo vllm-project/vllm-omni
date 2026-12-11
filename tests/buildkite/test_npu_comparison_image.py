@@ -166,7 +166,7 @@ def test_append_layer_installs_formal_client_packages():
     installed = text.index("python -I /run/comparison/comparison_image.py --installed")
     server_install = text.index("python -m pip install --upgrade-strategy only-if-needed")
     client_install = text.index('"${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed')
-    assert installed < server_install < client_install
+    assert server_install < client_install < installed
     assert "VLLM_OMNI_VENV=/opt/vllm-omni-benchmark" in text
     assert 'python -m venv "${VLLM_OMNI_VENV}"' in text
     assert "--system-site-packages" not in text
@@ -201,13 +201,15 @@ def test_append_layer_installs_formal_client_packages():
     official = "vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl"
     renamed = "vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl"
     venv_create = text.index('python -m venv "${VLLM_OMNI_VENV}"')
-    server_pip = text[server_install:venv_create]
+    server_pip = text[server_install : text.index("COPY --from=vllm-omni")]
     assert "vllm" not in server_pip
     assert official not in server_pip
     assert renamed not in server_pip
     rename = f"mv /tmp/{official} /tmp/{renamed}"
     assert "urlretrieve" not in text
-    assert text.index("COPY --from=vllm-omni . /opt/vllm-omni") < text.index("docker/scripts/resume_download.py")
+    checkout_copy = text.index("COPY --from=vllm-omni . /opt/vllm-omni")
+    assert text.index("docker/scripts/resume_download.py") < client_install < checkout_copy
+    assert checkout_copy < text.index("--no-deps --force-reinstall -e /opt/vllm-omni") < installed
     assert "--sha256 2621c0e1f231b09bd225f316447ad87ad9a857e582c08ed7f5cf735a3084225d" in text
     assert "--size 78561625" in text
     assert text.index(official) < text.index(rename) < client_install

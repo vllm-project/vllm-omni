@@ -56,6 +56,12 @@ SHA in `BACKEND_COMPARISON_COMMIT`; both image and benchmark jobs verify their
 checkout against it before executing work. Weekly image tags contain the
 Buildkite build ID, runner SHA and upstream SHA; benchmark jobs pull by digest.
 
+The CUDA and A3 SGLang-Omni images install benchmark dependencies before copying
+the full runner checkout. Their registry caches can reuse that install when
+only a workload or adapter changes. The image still installs the current
+checkout and runs the client checks. Manual CUDA builds use their own cache
+reference, while weekly CUDA builds export the shared dependency stage.
+
 The comparison file contains `image-build-sglang-omni` and the issue 192 CUDA
 rows that already have a matching source JSON. Each job calls
 `resolve_comparison_config --adapter` and takes its machine from

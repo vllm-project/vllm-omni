@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 WORKDIR /
-RUN --mount=from=comparison-evidence,target=/run/comparison \
-    python -I /run/comparison/comparison_image.py --installed
 
 # Keep the sglang server interpreter and the benchmark client apart, matching
 # docker/Dockerfile.other. The A3 base ships NumPy 2.x with SciPy 1.18. A
@@ -36,7 +34,6 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 ENV LD_PRELOAD=libjemalloc.so.2
 ENV VLLM_OMNI_VENV=/opt/vllm-omni-benchmark
-COPY --from=vllm-omni . /opt/vllm-omni
 RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
     && python -m pip install --upgrade-strategy only-if-needed \
         --constraint /tmp/comparison-npu-floor.txt \
@@ -45,9 +42,13 @@ RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
         "onnx>=1.16.0" \
         "audioread>=3.1.0" \
     && python -c "import onnx" \
-    && python -c "import audioread" \
+    && python -c "import audioread"
+COPY --from=vllm-omni /pyproject.toml /setup.py /README.md /opt/vllm-omni/
+COPY --from=vllm-omni /requirements/ /opt/vllm-omni/requirements/
+COPY --from=vllm-omni /docker/scripts/resume_download.py /tmp/resume_download.py
+RUN mkdir -p /opt/vllm-omni/vllm_omni \
     && python -m venv "${VLLM_OMNI_VENV}" \
-    && python /opt/vllm-omni/docker/scripts/resume_download.py \
+    && python /tmp/resume_download.py \
         --url https://github.com/vllm-project/vllm/releases/download/v0.34.0/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl \
         --output /tmp/vllm-0.34.0+cpu-cp38-abi3-manylinux_2_39_aarch64.whl \
         --sha256 2621c0e1f231b09bd225f316447ad87ad9a857e582c08ed7f5cf735a3084225d \
@@ -72,9 +73,15 @@ RUN printf '%s\n' 'numpy>=2' 'scipy>=1.18' > /tmp/comparison-npu-floor.txt \
         --index-url https://download.pytorch.org/whl/cpu \
         "torchvision==0.29.0+cpu" \
         "torchaudio==2.11.0+cpu" \
-    && "${VLLM_OMNI_VENV}/bin/vllm" bench serve --omni --help \
     && rm -f /tmp/comparison-npu-floor.txt /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl
-ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"
 
-RUN python -m pip install "datasets==3.3.0" \
-    && python -c "import av; from datasets import load_dataset"
+RUN "${VLLM_OMNI_VENV}/bin/python" -m pip install "datasets==3.3.0" \
+    && "${VLLM_OMNI_VENV}/bin/python" -c "import av; from datasets import load_dataset"
+
+COPY --from=vllm-omni . /opt/vllm-omni
+RUN VLLM_OMNI_TARGET_DEVICE=cpu VLLM_OMNI_VERSION_OVERRIDE=0.0.0 \
+    "${VLLM_OMNI_VENV}/bin/python" -m pip install --no-deps --force-reinstall -e /opt/vllm-omni \
+    && "${VLLM_OMNI_VENV}/bin/vllm" bench serve --omni --help
+RUN --mount=from=comparison-evidence,target=/run/comparison \
+    python -I /run/comparison/comparison_image.py --installed
+ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"

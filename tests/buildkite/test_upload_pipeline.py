@@ -414,6 +414,8 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
     omni_command = "\n".join(build["commands"])
     assert "sha256:5fc09edb6a0bb1d5b6992b543723c66d08f86d7a507e951e87e0d05db4ac766e" in omni_command
     assert "Dockerfile.other" in omni_command
+    assert "docker buildx build" in omni_command
+    assert "--cache-from" in omni_command and "--cache-to" in omni_command
     assert "nightly-sglang-omni-qwen3-omni" not in by_key
     assert "nightly-sglang-omni-qwen3-tts" not in by_key
     for key, (adapter, preset) in expected.items():
@@ -492,9 +494,16 @@ def test_backend_comparison_client_matches_cuda_runtime_pin() -> None:
     assert "tests/dfx/perf/tests/test_tts.json" in comparison
     assert "test_qwen3_tts_sglang.json" not in comparison
     copy_at = comparison.index("\nCOPY . .\n")
-    for earlier in ("apt-get install", "sglang-omni.git", "openucx/ucx.git", "qwen-tts==0.1.1", "sglang-flashinfer.txt"):
+    for earlier in (
+        "apt-get install",
+        "sglang-omni.git",
+        "openucx/ucx.git",
+        "qwen-tts==0.1.1",
+        "sglang-flashinfer.txt",
+        "build_gradio_pillow13.py",
+    ):
         assert comparison.index(earlier) < copy_at
-    for later in ("build_gradio_pillow13.py", "--collect-only", "apply_comparison_patches.py"):
+    for later in ("--reinstall-package vllm-omni", "--collect-only", "apply_comparison_patches.py"):
         assert copy_at < comparison.index(later)
     assert "ENV LD_PRELOAD" not in comparison
     assert "ENV LD_LIBRARY_PATH" not in comparison

@@ -146,9 +146,6 @@ def _image_build_command(
         f"type=registry,ref={cache}",
     ]
     if export_cache:
-        # mode=min on comparison-deps records that stage's image layers only.
-        # The runtime image's post-COPY client venv is not part of this stage,
-        # so it is pushed with the image and not written again as registry cache.
         command.extend(
             [
                 "--cache-to",
@@ -218,7 +215,7 @@ def build_environment(source: dict) -> dict:
             *_image_build_command(
                 source,
                 output_spec="type=cacheonly",
-                target="comparison-deps",
+                target="comparison-client-deps",
                 metadata_file=None,
                 export_cache=True,
             )
