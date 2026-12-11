@@ -46,10 +46,10 @@ These are the BF16 commands of the [CUDA recipe](./SenseNova-U1.5.md#1x-a800-80g
 that were run on the MI325X, from the repository root. Online FP8 was not
 evaluated on ROCm.
 
-Download the pinned checkpoint and the distilled LoRA:
+Download the pinned checkpoint and the distilled LoRA, and launch from the downloaded snapshot so a later change on the Hub does not swap the weights:
 
 ```bash
-hf download sensenova/SenseNova-U1.5-8B-MoT --revision 4bc5fb9bcaebd7d47985c65c1312fd83f674966f
+MODEL=$(hf download sensenova/SenseNova-U1.5-8B-MoT --revision 4bc5fb9bcaebd7d47985c65c1312fd83f674966f --quiet)
 LORA=$(hf download sensenova/SenseNova-U1.5-8B-MoT-LoRAs SenseNova-U1.5-8B-MoT-LoRA-8step.safetensors \
     --revision ff23360313d9e9b7f290ec4be4fa22863e96c7e3 --quiet)
 ```
@@ -59,7 +59,7 @@ below:
 
 ```bash
 python examples/offline_inference/text_to_image/text_to_image.py \
-    --model sensenova/SenseNova-U1.5-8B-MoT \
+    --model "$MODEL" \
     --prompt "Close portrait of an elderly woman by a farmhouse window, warm natural light." \
     --width 1024 --height 1024 \
     --seed 42 --num-inference-steps 50 --cfg-scale 4.0 \
@@ -71,7 +71,7 @@ Image editing:
 
 ```bash
 python examples/offline_inference/image_to_image/image_edit.py \
-    --model sensenova/SenseNova-U1.5-8B-MoT \
+    --model "$MODEL" \
     --prompt "Turn this into an oil painting" \
     --image sensenova_u15_t2i.png --resolution 1024 \
     --seed 42 --num-inference-steps 25 --cfg-scale 4.0 \
@@ -84,7 +84,7 @@ python examples/offline_inference/image_to_image/image_edit.py \
 ```bash
 PYTORCH_HIP_ALLOC_CONF=expandable_segments:True \
 python examples/offline_inference/text_to_image/text_to_image.py \
-    --model sensenova/SenseNova-U1.5-8B-MoT \
+    --model "$MODEL" \
     --lora-path "$LORA" --lora-backend distill \
     --prompt "Close portrait of an elderly woman by a farmhouse window, warm natural light." \
     --width 1024 --height 1024 \
@@ -96,7 +96,7 @@ python examples/offline_inference/text_to_image/text_to_image.py \
 Online understanding:
 
 ```bash
-vllm serve sensenova/SenseNova-U1.5-8B-MoT --omni --port 8091
+vllm serve "$MODEL" --omni --port 8091
 
 python examples/online_serving/sensenova_u1/openai_chat_client.py \
     -s http://127.0.0.1:8091 -m img2text -i sensenova_u15_t2i.png -p "Describe this image."
