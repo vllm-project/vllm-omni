@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -15,7 +15,6 @@ from vllm.model_executor.models.bailing_moe import BailingMoeModel
 from vllm.model_executor.models.qwen3 import Qwen3Model, use_qwen2_attention
 from vllm.model_executor.models.utils import AutoWeightsLoader, WeightsMapper, maybe_prefix
 from vllm.sequence import IntermediateTensors
-from vllm.v1.outputs import SamplerOutput
 
 from vllm_omni.model_executor.models.common.ming.aggregator import Aggregator
 from vllm_omni.model_executor.models.common.ming.cfm_cudagraph import (
@@ -53,9 +52,6 @@ from .patch_emission import (
     _resolve_runtime_int,
     _validate_ming_decode_window,
 )
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -403,7 +399,7 @@ class MingLLMModel(nn.Module):
             self._request_generators.pop(request_id, None)
             self._pending_postprocess_updates.pop(request_id, None)
 
-    def compute_logits(self, hidden_states: torch.Tensor, sampling_metadata: SamplingMetadata) -> torch.Tensor | None:
+    def compute_logits(self, hidden_states: torch.Tensor, sampling_metadata: Any) -> torch.Tensor | None:
         del sampling_metadata
         if self._last_text_mode:
             return (
@@ -440,17 +436,6 @@ class MingLLMModel(nn.Module):
         for i, next_token_id in enumerate(next_token_ids):
             logits[i, int(next_token_id)] = 0.0
         return logits
-
-    def sample(self, logits, sampling_metadata):
-        if logits is None:
-            return None
-        if self._last_text_mode:
-            return self.model.sample(logits, sampling_metadata)
-        del sampling_metadata
-        return SamplerOutput(
-            sampled_token_ids=logits.argmax(dim=-1, keepdim=True).to(dtype=torch.int32),
-            logprobs_tensors=None,
-        )
 
     def _init_cfm_graph_state(self) -> None:
         compilation_config = self.vllm_config.compilation_config

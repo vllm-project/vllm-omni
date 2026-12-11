@@ -1043,13 +1043,6 @@ class MingFlashOmniThinkerForConditionalGeneration(
     def compute_logits(self, hidden_states: torch.Tensor, sampling_metadata) -> torch.Tensor | None:
         return self.language_model.compute_logits(hidden_states, sampling_metadata)
 
-    def sample(self, logits: torch.Tensor, sampling_metadata):
-        return self.language_model.sample(logits, sampling_metadata)
-
-    @property
-    def sampler(self):
-        return self.language_model.sampler
-
     def iter_mm_features(
         self,
         mm_features: list[MultiModalFeatureSpec],

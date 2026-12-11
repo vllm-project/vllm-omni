@@ -13,7 +13,7 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from functools import partial
 from types import MethodType
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import numpy as np
 import torch
@@ -48,11 +48,9 @@ from vllm.multimodal.processing import (
     PromptUpdate,
 )
 from vllm.sequence import IntermediateTensors
-from vllm.v1.outputs import SamplerOutput
 from vllm.v1.worker.gpu.sample.sampler import Sampler as MRv2Sampler
 
 from vllm_omni.inputs.mm_processor import OmniDummyInputsBuilder, OmniMultiModalProcessor
-from vllm_omni.model_executor.models.common.nucleus_ras_sampling import ras_sample_one as _ras_sample_one
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.configs.glm_tts import GLMTTSConfig
@@ -66,28 +64,10 @@ from .voice_clone import (
     load_voice_clone_frontend,
 )
 
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
-
 logger = init_logger(__name__)
 
 _GLM_TTS_TOKENIZER_SUBDIR = "vq32k-phoneme-tokenizer"
 _GLM_TTS_MAX_PROMPT_SPEECH_TOKENS = 1024
-
-
-def _tensor_param_values(
-    param: torch.Tensor | None,
-    count: int,
-    default: float,
-) -> list[float]:
-    if param is None or param.numel() == 0:
-        return [default] * count
-    values = param.reshape(-1).detach().cpu().tolist()
-    if not values:
-        return [default] * count
-    if len(values) < count:
-        values.extend([values[-1]] * (count - len(values)))
-    return [float(value) for value in values[:count]]
 
 
 def _glm_tts_allowed_token_ids(
@@ -1281,149 +1261,6 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
             return None
 
         return logits
-
-    def _glm_tts_ras_enabled(self, sampling_metadata: SamplingMetadata) -> bool:
-        if self.model_stage != "glm_tts":
-            return False
-        if sampling_metadata.max_num_logprobs is not None:
-            return False
-        if sampling_metadata.temperature is None:
-            return False
-        if bool(sampling_metadata.bad_words_token_ids):
-            return False
-        if torch.any(sampling_metadata.frequency_penalties != 0):
-            return False
-        if torch.any(sampling_metadata.presence_penalties != 0):
-            return False
-        return True
-
-    def _apply_allowed_mask(self, logits: torch.Tensor) -> torch.Tensor:
-        """Restrict logits to valid audio tokens [ATS..ATE] ∪ {EOA}."""
-        allowed_mask = getattr(self, "_ar_allowed_mask", None)
-        if allowed_mask is None or allowed_mask.device != logits.device or allowed_mask.shape[0] != logits.shape[-1]:
-            allowed_mask = torch.full((logits.shape[-1],), float("-inf"), device=logits.device)
-            allowed_mask[self._ats : self._ate + 1] = 0.0
-            allowed_mask[self._eoa] = 0.0
-            self._ar_allowed_mask = allowed_mask
-        return logits + allowed_mask
-
-    def _select_allowed_audio_logits(self, logits: torch.Tensor) -> torch.Tensor:
-        """Return compact logits for [audio tokens] plus EOA.
-
-        The RAS path samples only from GLM-TTS audio tokens and EOA.  Keeping a
-        compact view avoids top-k/logsumexp over the full LLM vocabulary on
-        every AR step; this is equivalent to sampling after ``_apply_allowed_mask``.
-        """
-        audio_logits = logits[:, self._ats : self._ate + 1]
-        if self._ats <= self._eoa <= self._ate:
-            return audio_logits
-        return torch.cat((audio_logits, logits[:, self._eoa : self._eoa + 1]), dim=-1)
-
-    def _allowed_local_to_token_id(self, local_id: int) -> int:
-        audio_vocab = self._ate - self._ats + 1
-        return self._ats + local_id if local_id < audio_vocab else self._eoa
-
-    def _recent_allowed_local_ids(self, decoded_tokens: Sequence[int], win_size: int) -> list[int]:
-        if win_size <= 0 or not decoded_tokens:
-            return []
-        audio_vocab = self._ate - self._ats + 1
-        recent: list[int] = []
-        for token in decoded_tokens[-win_size:]:
-            token_id = int(token)
-            if self._ats <= token_id <= self._ate:
-                recent.append(token_id - self._ats)
-            elif token_id == self._eoa:
-                recent.append(audio_vocab)
-            else:
-                recent.append(-1)
-        return recent
-
-    def sample(
-        self,
-        logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-    ) -> SamplerOutput | None:
-        """RAS sampler following CosyVoice3 pattern.
-
-        Uses vLLM Sampler for logits processing (logit_bias_state handles
-        min_tokens/max_tokens/stop_token_ids).  When RAS is enabled, applies
-        per-request nucleus+repetition-aware sampling; otherwise falls back
-        to standard vLLM sampling.
-        """
-        from vllm.v1.sample.sampler import Sampler
-
-        if logits is None or logits.numel() == 0:
-            return None
-        if self.model_stage != "glm_tts":
-            return None
-
-        sampler = getattr(self, "_ar_sampler", None)
-        if sampler is None:
-            sampler = Sampler()
-            self._ar_sampler = sampler
-
-        if not self._glm_tts_ras_enabled(sampling_metadata):
-            logits = self._apply_allowed_mask(logits)
-            return sampler(logits=logits, sampling_metadata=sampling_metadata)
-
-        logits = logits.to(torch.float32)
-        sampling_for_processors = replace(sampling_metadata, no_penalties=True)
-        logits = sampler.apply_logits_processors(logits, sampling_for_processors, predict_bonus_token=False)
-        allowed_logits = self._select_allowed_audio_logits(logits)
-
-        default_top_p = self._ras_top_p
-        default_top_k = self._ras_top_k
-        ws = self._ras_win_size
-        tr = self._ras_tau_r
-
-        num_reqs = int(allowed_logits.shape[0])
-        t_data = sampling_metadata.temperature
-        tp_data = sampling_metadata.top_p
-        tk_data = sampling_metadata.top_k
-        cache_key = (
-            t_data.data_ptr() if t_data is not None else 0,
-            tp_data.data_ptr() if tp_data is not None else 0,
-            tk_data.data_ptr() if tk_data is not None else 0,
-            num_reqs,
-        )
-        _sp_cache = getattr(self, "_sampling_param_cache", None)
-        if _sp_cache is not None and _sp_cache[0] == cache_key:
-            temperatures, top_ps, top_ks = _sp_cache[1]
-        else:
-            temperatures = _tensor_param_values(t_data, num_reqs, 1.0)
-            top_ps = _tensor_param_values(tp_data, num_reqs, default_top_p)
-            top_ks = _tensor_param_values(tk_data, num_reqs, default_top_k)
-            self._sampling_param_cache = (cache_key, (temperatures, top_ps, top_ks))
-
-        sampled_ids: list[int] = []
-        for req_idx in range(num_reqs):
-            row_logits = allowed_logits[req_idx]
-            temperature = temperatures[req_idx]
-            if temperature < self._sampling_eps:
-                local_id = int(torch.argmax(row_logits).item())
-                sampled_ids.append(self._allowed_local_to_token_id(local_id))
-                continue
-
-            top_p = top_ps[req_idx]
-            top_k = int(top_ks[req_idx])
-            generator = sampling_metadata.generators.get(req_idx)
-            weighted_scores = row_logits / max(temperature, self._sampling_eps)
-            decoded_tokens = (
-                sampling_metadata.output_token_ids[req_idx] if req_idx < len(sampling_metadata.output_token_ids) else []
-            )
-            local_id = _ras_sample_one(
-                weighted_scores,
-                self._recent_allowed_local_ids(decoded_tokens, ws),
-                top_p=top_p,
-                top_k=top_k,
-                win_size=ws,
-                tau_r=tr,
-                generator=generator,
-            )
-            sampled_ids.append(self._allowed_local_to_token_id(local_id))
-
-        sampled = torch.tensor(sampled_ids, device=logits.device, dtype=torch.int32)
-        return SamplerOutput(sampled_token_ids=sampled.unsqueeze(-1), logprobs_tensors=None)
 
     def mrv2_custom_sampler(self, sampler: MRv2Sampler) -> tuple[MRv2Sampler, None] | None:
         """Install GLM-TTS's official audio-only RAS policy on MRv2."""

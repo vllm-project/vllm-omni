@@ -8,7 +8,6 @@ import os
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
-from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -30,9 +29,6 @@ from vllm_omni.model_executor.models.ming_tts.audio_prep import (
     _normalize_prompt_waveform,
     _take_scalar,
     pad_prompt_waveform,
-)
-from vllm_omni.model_executor.models.ming_tts.ming_tts import (
-    _ModelSampleAdapter,
 )
 from vllm_omni.model_executor.models.ming_tts.prompt_encoder import _load_prompt_encoder, _resolve_prompt_latents
 from vllm_omni.utils.device_copy import to_device_nonblocking
@@ -164,16 +160,6 @@ class Ming3TTSForConditionalGeneration(
     def get_mamba_state_copy_func(cls):
         return BailingMoeV3ForCausalLM.get_mamba_state_copy_func()
 
-    @cached_property
-    def sampler(self):
-        from vllm.v1.sample.sampler import Sampler
-
-        if hasattr(self.model, "sample"):
-            return _ModelSampleAdapter(self.model)
-        if hasattr(self.model, "sampler"):
-            return self.model.sampler
-        return Sampler()
-
     def embed_input_ids(self, input_ids: torch.Tensor, **kwargs: Any):
         return self.model.embed_input_ids(input_ids=input_ids, **kwargs)
 
@@ -192,9 +178,6 @@ class Ming3TTSForConditionalGeneration(
 
     def compute_logits(self, hidden_states, sampling_metadata=None):
         return self.model.compute_logits(hidden_states, sampling_metadata=sampling_metadata)
-
-    def sample(self, logits, sampling_metadata):
-        return self.model.sample(logits, sampling_metadata)
 
     def on_requests_finished(self, finished_req_ids: set[str] | list[str]) -> None:
         state_ids = set(finished_req_ids)

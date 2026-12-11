@@ -9,7 +9,7 @@ import os
 import time
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 import torchaudio
@@ -19,16 +19,12 @@ from transformers import AutoTokenizer, Qwen2Config
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sequence import IntermediateTensors
-from vllm.v1.outputs import SamplerOutput
 
 from vllm_omni.model_executor.models.mimo_audio.config_mimo_audio import TALKER_CODEC_PAD_TOKEN_ID, MiMoAudioConfig
 from vllm_omni.model_executor.models.mimo_audio.cuda_graph_decoder_wrapper import CUDAGraphMiMoDecoderWrapper
 from vllm_omni.model_executor.models.mimo_audio.modeling_audio_tokenizer import MiMoAudioTokenizer
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -1017,24 +1013,3 @@ class MiMoAudioToken2WavForConditionalGenerationVLLM(nn.Module):
             device=self.device,
         )
         return dummy_logits
-
-    def sample(
-        self,
-        logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-    ) -> SamplerOutput | None:
-        # code2wav stage does not need sampling, but needs to return a valid SamplerOutput to avoid CUDA errors
-        # Use Sampler to handle sampling, even though the result will not be used
-        from vllm.v1.sample.sampler import Sampler
-
-        if logits is None or logits.numel() == 0:
-            return None
-
-        # Use Sampler for sampling (although the result will not be used)
-        # This ensures the sampling process can complete normally and avoids CUDA errors
-        sampler = Sampler()
-        sampler_output = sampler(
-            logits=logits,
-            sampling_metadata=sampling_metadata,
-        )
-        return sampler_output

@@ -24,7 +24,6 @@ try:
 except ImportError:
     from torch.nn.utils import weight_norm
 
-from typing import TYPE_CHECKING
 
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
@@ -33,7 +32,6 @@ from vllm.model_executor.models.utils import WeightsMapper
 from vllm.multimodal.audio import AudioResampler
 from vllm.multimodal.media.audio import load_audio
 from vllm.sequence import IntermediateTensors
-from vllm.v1.outputs import SamplerOutput
 
 from vllm_omni.model_executor.models.cosyvoice3.code2wav_core.hifigan import HiFTGenerator
 from vllm_omni.model_executor.models.cosyvoice3.utils import mel_spectrogram
@@ -44,9 +42,6 @@ from vllm_omni.model_executor.models.step_audio2.step_audio2_constants import (
     STEP_AUDIO2_DEFAULT_PROMPT_WAV,
     STREAM_SOURCE_CACHE_LEN,
 )
-
-if TYPE_CHECKING:
-    from vllm.v1.sample.metadata import SamplingMetadata
 
 logger = init_logger(__name__)
 
@@ -858,12 +853,6 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
         # embed_input_ids() on this adapter instead of the bare core model.
         return self
 
-    @property
-    def sampler(self):
-        from vllm.v1.sample.sampler import Sampler
-
-        return Sampler()
-
     def embed_input_ids(
         self,
         input_ids: torch.Tensor,
@@ -1050,13 +1039,6 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return hidden_states
-
-    def sample(
-        self,
-        logits: torch.Tensor,
-        sampling_metadata: SamplingMetadata,
-    ) -> SamplerOutput | None:
-        return None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         loaded_params = set()
