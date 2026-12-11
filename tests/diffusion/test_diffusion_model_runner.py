@@ -282,7 +282,6 @@ def _make_runner(cache_backend, cache_backend_name: str | None, enable_cache_dit
         od_config=runner.od_config,
         device=runner.device,
     )
-    runner._diffusion_kv_metadata_by_request = {}
     runner.input_batch = None
     runner.kv_transfer_manager = SimpleNamespace(
         receive_kv_cache=lambda req, target_device=None: None,
@@ -521,6 +520,7 @@ def test_stepwise_core_activates_paged_runtime_from_installed_metadata(monkeypat
             ),
         ),
     )
+    runner.diffusion_kv_backend.get_diffusion_kv_metadata = Mock(return_value=metadata)
     captured = {}
 
     @contextmanager

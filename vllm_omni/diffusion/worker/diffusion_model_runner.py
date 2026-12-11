@@ -271,11 +271,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             od_config=od_config,
             device=device,
         )
-        # Scheduler allocations stay installed across stepwise waves. The
-        # request-mode path rebuilds paged metadata from the current wave's
-        # DiffusionKVMetadata list; the step path looks the same objects up
-        # here after the first admission.
-        self._diffusion_kv_metadata_by_request: dict[str, DiffusionKVMetadata] = {}
         # Compatibility view for callers that inspect the installed config;
         # physical ownership remains in ``diffusion_kv_backend``.
         self.kv_cache_config: KVCacheConfig | None = None
@@ -723,13 +718,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         return wait_for_kv_load(self._kv_connector, scheduler_output, timeout)
 
     def install_diffusion_kv_metadata(self, metadata: DiffusionKVMetadata) -> bool:
-        installed = self.diffusion_kv_backend.install_diffusion_kv_metadata(metadata)
-        store = getattr(self, "_diffusion_kv_metadata_by_request", None)
-        if store is None:
-            store = {}
-            self._diffusion_kv_metadata_by_request = store
-        store[metadata.request_id] = metadata
-        return installed
+        return self.diffusion_kv_backend.install_diffusion_kv_metadata(metadata)
 
     def get_diffusion_kv_row(
         self,
@@ -740,10 +729,6 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         return self.diffusion_kv_backend.get_diffusion_kv_row(request_id, sequence_id, context_id)
 
     def remove_diffusion_kv_requests(self, request_ids: Sequence[str | tuple[str, int]]) -> int:
-        store = getattr(self, "_diffusion_kv_metadata_by_request", None)
-        if store is not None:
-            for request_id in request_ids:
-                store.pop(request_id[0] if isinstance(request_id, tuple) else request_id, None)
         return self.diffusion_kv_backend.remove_diffusion_kv_requests(request_ids)
 
     def refresh_diffusion_kv_block_table_layout(self) -> None:
@@ -1885,16 +1870,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 and kv_backend is not None
                 and getattr(kv_backend, "paged_attention_adapter", None) is not None
             ):
-                store = getattr(self, "_diffusion_kv_metadata_by_request", None) or {}
-                metadatas = []
-                for state in states:
-                    metadata = store.get(state.request_id)
-                    if metadata is None:
-                        raise ValueError(
-                            f"paged_scheduler step request {state.request_id!r} "
-                            "requires installed Diffusion KV metadata"
-                        )
-                    metadatas.append(metadata)
+                metadatas = [kv_backend.get_diffusion_kv_metadata(state.request_id) for state in states]
                 paged_metadata = self._build_paged_attention_metadata(metadatas)
                 paged_kv_runtime, paged_kv_context = kv_backend.activate_paged_attention_metadata(paged_metadata)
             with (
