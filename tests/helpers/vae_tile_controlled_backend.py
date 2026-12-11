@@ -42,7 +42,7 @@ class ControlledBackend:
         self.synchronizations = 0
         self.max_in_flight = 0
         self.discarded = 0
-        self._in_flight: dict[int, int] = {}  # handle id -> slot
+        self._in_flight: dict[int, int] = {}
         self._next_handle = 0
         self._submits = 0
         self._lock = threading.Lock()

@@ -27,7 +27,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from vllm_omni.diffusion.vae_tile_admission import AdmissionReport, VaeTileAdmissionError, VaeTileBudget
+from vllm_omni.diffusion.vae_tile_admission import VaeTileAdmissionError, VaeTileBudget
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
@@ -270,18 +270,26 @@ class VaeTileRuntime:
         stays unprepared and is reported; the caller chooses to fail or to use a
         validated non-optimized path.
         """
-        if self.budget is None:
+        budget = self.budget
+        if budget is None:
             raise RuntimeError("VaeTileRuntime budget is not set; the Worker must assign a per-device budget first")
         with self._lock:
             entries = dict(self._entries)
         prepared: dict[str, dict[str, Any]] = {}
         failed: dict[str, dict[str, Any]] = {}
         with self.gate.authorize_capture("vae_tile_prepare", timeout=timeout, drain_hooks=self._drain_hooks) as auth:
+            reservations = {
+                name: report.predicted_peak_bytes
+                for name, entry in entries.items()
+                if (report := entry.runner.prepared_report) is not None
+            }
             for name, entry in entries.items():
+                reservations.pop(name, None)
+                available = max(0, budget.limit_bytes - sum(reservations.values()))
                 try:
-                    report: AdmissionReport = entry.runner.prepare(
+                    report = entry.runner.prepare(
                         entry.examples(),
-                        self.budget,
+                        VaeTileBudget(available, budget.peak_headroom_bytes),
                         auth,
                         margin_ratio=self.margin_ratio,
                         margin_bytes=self.margin_bytes,
@@ -289,6 +297,7 @@ class VaeTileRuntime:
                 except VaeTileAdmissionError as exc:
                     failed[name] = {"error": str(exc), "report": None if exc.report is None else exc.report.as_dict()}
                 else:
+                    reservations[name] = report.predicted_peak_bytes
                     prepared[name] = report.as_dict()
         self.last_prepare = {"generation": self.generation, "prepared": prepared, "failed": failed}
         return self.last_prepare
@@ -327,7 +336,7 @@ class VaeTileRuntime:
             for entry in entries:
                 try:
                     entry.runner.invalidate(reason, self.generation)
-                except BaseException as exc:  # keep invalidating the rest
+                except BaseException as exc:
                     errors.append(exc)
             if errors:
                 raise errors[0]

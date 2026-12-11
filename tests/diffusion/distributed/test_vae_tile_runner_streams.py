@@ -175,7 +175,7 @@ def test_failure_mid_run_discards_in_flight_and_runner_stays_usable():
     assert _prepare(runner, [tasks], limit=10**9).selected_n == 4
     with pytest.raises(RuntimeError, match="controlled submit failure"):
         runner.run(tasks)
-    assert backend.discarded == 2  # the two units submitted before the failure
+    assert backend.discarded == 2
     assert backend.synchronizations >= 1
     assert backend._in_flight == {}
     _assert_outputs(tasks, runner.run(tasks))

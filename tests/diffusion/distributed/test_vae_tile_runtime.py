@@ -167,7 +167,7 @@ def test_nested_lease_is_allowed_while_draining():
         with gate.lease():
             started.set()
             proceed.wait(5)
-            with gate.lease():  # nested while a closure is draining
+            with gate.lease():
                 result.append("nested_ok")
 
     def closer_fn():
@@ -383,10 +383,10 @@ def test_reprepare_after_generation_change_needs_a_new_authorized_window():
     assert runner.selected_n == 4
     with runtime.weight_mutation("wake_up"):
         pass
-    assert runner.selected_n == 1  # replay eligibility removed
+    assert runner.selected_n == 1
     runner.run(_tiles(4))
     assert runner.last_run["fallback_reason"] == "unprepared"
-    assert backend.measure_calls == 1  # serving never re-profiles
+    assert backend.measure_calls == 1
     runtime.prepare()
     assert runner.selected_n == 4
     assert backend.measure_calls == 2
@@ -401,4 +401,44 @@ def test_unregister_closes_the_runner():
     assert not runtime.has_runners
     assert backend.releases[-1] == "close"
     with pytest.raises(RuntimeError, match="closed"):
+        runner.run(_tiles(1))
+
+
+def test_live_runners_share_one_budget_across_repeated_preparation():
+    runtime = VaeTileRuntime(margin_ratio=0.0, margin_bytes=0)
+    for name in ("first", "second"):
+        backend = ControlledBackend(shared_bytes=700, replica_cost=lambda _: SignatureCost(0, 0))
+        runtime.register(_runner(backend, identity=name), lambda: [_tiles(1)])
+    runtime.set_budget(VaeTileBudget(1000))
+    for _ in range(2):
+        report = runtime.prepare()
+        assert set(report["prepared"]) == {"first"}
+        assert report["failed"]["second"]["report"]["limit_bytes"] == 300
+    runtime.set_budget(VaeTileBudget(1500))
+    assert set(runtime.prepare()["prepared"]) == {"first", "second"}
+    runtime.set_budget(VaeTileBudget(1000))
+    report = runtime.prepare()
+    assert set(report["prepared"]) == {"second"}
+    assert report["failed"]["first"]["report"]["limit_bytes"] == 300
+
+
+@pytest.mark.parametrize("method", ["synchronize", "release"])
+def test_failed_invalidation_permanently_rejects_stale_work(monkeypatch, method):
+    runtime = VaeTileRuntime(margin_ratio=0.0, margin_bytes=0)
+    backend = ControlledBackend()
+    runner = _runner(backend)
+    runtime.register(runner, lambda: [_tiles(1)])
+    runtime.set_budget(VaeTileBudget(10**9))
+    runtime.prepare()
+
+    def fail(*args):
+        raise RuntimeError("device cleanup failed")
+
+    monkeypatch.setattr(backend, method, fail)
+    with pytest.raises(RuntimeError, match="device cleanup failed"):
+        with runtime.weight_mutation("replace"):
+            pass
+    assert runner.prepared_report is None
+    assert runner.generation == runtime.generation
+    with pytest.raises(RuntimeError, match="unavailable"):
         runner.run(_tiles(1))

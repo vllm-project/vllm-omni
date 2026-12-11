@@ -129,7 +129,7 @@ def test_failed_start_and_abort_close_the_mutation(mocker: MockerFixture):
     assert runtime.mutation_open
     assert worker.abort_weight_update() is True
     assert not runtime.mutation_open
-    assert runtime.generation == 2  # failed start advanced once, abort once more
+    assert runtime.generation == 2
     assert len(runner.run(_tiles(2))) == 2
 
 
