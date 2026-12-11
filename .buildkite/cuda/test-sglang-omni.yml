@@ -192,6 +192,14 @@ steps:
       - export BENCHMARK_DIR=tests/dfx/perf/results
       - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minimax-h3-t2va-h100-4/resolved.json --run-level full_model
 
+  - <<: *diffusion_case
+    label: ":film_frames: SGLang Diffusion · Wan2.2 TI2V-5B · 1 H100 · C1"
+    key: perf-sglang-wan22-ti2v-5b-h100
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - export BENCHMARK_DIR=tests/dfx/perf/results
+      - python3 -m pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_wan22_ti2v_5b_h100_sglang.json --run-level full_model
+
   # Issue 192 DuplexEval: MiniCPM and Qwen3-Omni on H100 at C1 and C8, and MiniCPM on A3 at C1 and C8.
 
   # A3 SGLang-Omni comparison image for MiniCPM Seed-TTS and Qwen3-TTS.
@@ -343,4 +351,18 @@ steps:
         python3 -m tests.dfx.perf.scripts.resolve_comparison_config --adapter tests/dfx/perf/adapters/minimax_h3_t2va_npu_4.json --output-dir tests/dfx/perf/results/generated/minimax-h3-t2va-npu-4
         export BENCHMARK_DIR=tests/dfx/perf/results
         python3 -m pytest -o addopts= -s -v --confcutdir=tests/dfx -p tests.helpers.fixtures.pytest_run_args tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/results/generated/minimax-h3-t2va-npu-4/resolved.json --run-level full_model
+        BACKEND_NPU
+
+  - <<: *npu_case
+    label: ":film_frames: SGLang Diffusion · Wan2.2 T2V-A14B W8A8 · 2 A3 · C1"
+    key: perf-sglang-npu-wan22-t2v-a14b-w8a8
+    depends_on: image-build-sglang-diffusion-npu
+    commands:
+      - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
+      - |
+        bash -e <<'BACKEND_NPU'
+        source /usr/local/Ascend/ascend-toolkit/set_env.sh
+        set -euo pipefail
+        export BENCHMARK_DIR=tests/dfx/perf/results
+        python3 -m pytest -o addopts= -s -v --confcutdir=tests/dfx -p tests.helpers.fixtures.pytest_run_args tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_wan22_t2v_a14b_w8a8_npu_sglang.json --run-level full_model
         BACKEND_NPU

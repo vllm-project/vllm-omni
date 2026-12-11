@@ -204,8 +204,15 @@ resident DiT) are scheduled on A3 as `perf-sglang-npu-minimax-h3-t2va-4` in
 `image-build-sglang-diffusion-npu` and `a3_npu_4`. This H100 job stays on the
 CUDA diffusion image.
 
+Two standalone Wan2.2 performance candidates use the SGLang Diffusion images and
+the `random-mm` dataset at C1. The single-H100 TI2V-5B job requests one
+input image and 121 frames at 1280?704 with 50 denoising steps. The two-A3
+T2V-A14B W8A8 job uses text-only prompts and requests 24 frames at 1280?720
+with 40 steps. Both request 24 FPS and run one warmup and three measured
+requests. Baseline comparisons require matching vLLM-Omni workloads.
+
 Rows without a matching source stay off this schedule: Qwen3-TTS 1-card C1,
-the older Qwen-Image rows, Wan2.2, and lingbot
+the older Qwen-Image rows, and lingbot
 4-card USP4. `qwen3_omni_seed_tts_replica2.json` is not a job. The old weekly
 SGLang JSON files for Qwen3-Omni QPS, Qwen3-TTS
 20-prompt C1, Qwen-Image, MiniCPM, MiniMax, and Wan are deleted.

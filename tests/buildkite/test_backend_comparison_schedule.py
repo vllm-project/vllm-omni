@@ -275,8 +275,15 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
     assert "build-comparison-diffusion-image.sh --image-only" in npu_diffusion["command"]
     assert "build-comparison-image.sh" not in npu_diffusion["command"]
     npu_diffusion_cases = [step for step in steps if step.get("depends_on") == "image-build-sglang-diffusion-npu"]
-    assert [step["key"] for step in npu_diffusion_cases] == ["perf-sglang-npu-minimax-h3-t2va-4"]
-    minimax = npu_diffusion_cases[0]
+    assert {step["key"] for step in npu_diffusion_cases} == {
+        "perf-sglang-npu-minimax-h3-t2va-4",
+        "perf-sglang-npu-wan22-t2v-a14b-w8a8",
+    }
+    wan = next(step for step in npu_diffusion_cases if step["key"] == "perf-sglang-npu-wan22-t2v-a14b-w8a8")
+    assert wan["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2"}
+    assert wan["image"].endswith("sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3-sglang-diffusion")
+    assert "test_wan22_t2v_a14b_w8a8_npu_sglang.json" in wan["command"]
+    minimax = next(step for step in npu_diffusion_cases if step["key"] == "perf-sglang-npu-minimax-h3-t2va-4")
     assert minimax["agents"] == {"queue": "ascend-a3", "resource_class": "npu-4"}
     assert minimax["image"].endswith("sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3-sglang-diffusion")
     assert "minimax_h3_t2va_npu_4.json" in minimax["command"]
@@ -296,6 +303,7 @@ def test_schedule_first_uploads_cuda_image_and_npu_cases(comparison_runner, tmp_
         "perf-sglang-minimax-h3-image-h100-1",
         "perf-sglang-minimax-h3-image-h100-4",
         "perf-sglang-minimax-h3-t2va-h100-4",
+        "perf-sglang-wan22-ti2v-5b-h100",
     ]
     assert "perf-sglang-hunyuan-image3-ar-dit" not in by_key
     assert "perf-sglang-hunyuan-image3-dit-sp4" not in by_key
@@ -607,8 +615,10 @@ DIFFUSION_FIRST_UPLOAD = {
     "perf-sglang-minimax-h3-image-h100-1",
     "perf-sglang-minimax-h3-image-h100-4",
     "perf-sglang-minimax-h3-t2va-h100-4",
+    "perf-sglang-wan22-ti2v-5b-h100",
     "image-build-sglang-diffusion-npu",
     "perf-sglang-npu-minimax-h3-t2va-4",
+    "perf-sglang-npu-wan22-t2v-a14b-w8a8",
 }
 
 

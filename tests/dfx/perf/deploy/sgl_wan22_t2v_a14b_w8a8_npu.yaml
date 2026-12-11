@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+model_path: Eco-Tech/Wan2.2-T2V-A14B-Diffusers-w8a8
+serve_args:
+  model-type: diffusion
+  num-gpus: 2
+  tp-size: 1
+  sp-degree: 2
+  ulysses-degree: 2
+  ring-degree: 1

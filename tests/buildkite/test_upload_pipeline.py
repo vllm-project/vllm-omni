@@ -103,6 +103,18 @@ def _render(changed_files: list[str]) -> str:
         ),
         (
             CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda perf-sglang-wan22-ti2v-5b-h100",
+            "perf-sglang-wan22-ti2v-5b-h100",
+            "image-build-sglang-diffusion",
+        ),
+        (
+            CUDA_BOOTSTRAP_STEPS,
+            "/ci-cuda perf-sglang-npu-wan22-t2v-a14b-w8a8",
+            "perf-sglang-npu-wan22-t2v-a14b-w8a8",
+            "image-build-sglang-diffusion-npu",
+        ),
+        (
+            CUDA_BOOTSTRAP_STEPS,
             "/ci-cuda perf-sglang-npu-minicpm-o-seed-tts",
             "perf-sglang-npu-minicpm-o-seed-tts",
             "image-build-sglang-omni-npu",
@@ -195,9 +207,11 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
                 "swr.cn-southwest-2.myhuaweicloud.com/modelfoundry/"
                 "sglang-omni-comparison-npu:${BUILDKITE_COMMIT}-a3-sglang-diffusion"
             )
-            assert job["agents"] == {"queue": "ascend-a3", "resource_class": "npu-4"}
+            is_wan = expected == "perf-sglang-npu-wan22-t2v-a14b-w8a8"
+            assert job["agents"] == {"queue": "ascend-a3", "resource_class": "npu-2" if is_wan else "npu-4"}
             assert "build-comparison-diffusion-image.sh --image-only" in image["command"]
-            assert "minimax_h3_t2va_npu_4.json" in command
+            config = "test_wan22_t2v_a14b_w8a8_npu_sglang.json" if is_wan else "minimax_h3_t2va_npu_4.json"
+            assert config in command
             assert "run_benchmark.py" in command
         else:
             plugin = next(iter(job["plugins"][0].values()))

@@ -2419,6 +2419,21 @@ def test_image_and_inline_video_use_combined_reference_fields(mocker: MockerFixt
     assert json.loads(video_payload) == {"video_url": "data:video/mp4;base64,AAAA"}
 
 
+def test_single_inline_image_can_use_native_video_file_upload(mocker: MockerFixture) -> None:
+    import aiohttp
+
+    form = aiohttp.FormData()
+    add_field = mocker.spy(form, "add_field")
+    content = [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AAEC"}}]
+    extra_body = {"upload_inline_image": True}
+    _add_video_extra_body_to_form(form, extra_body, extra_body)
+    _add_combined_video_form_references(form, content, extra_body)
+
+    add_field.assert_called_once_with(
+        "input_reference", b"\x00\x01\x02", filename="benchmark-reference.png", content_type="image/png"
+    )
+
+
 def test_image_url_and_bare_data_video_string_use_json_fields(mocker: MockerFixture) -> None:
     """Image URL plus a bare data:video string must not upload input_references."""
     import aiohttp

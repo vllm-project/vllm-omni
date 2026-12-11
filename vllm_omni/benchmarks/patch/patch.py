@@ -2060,7 +2060,24 @@ def _add_combined_video_form_references(
         return
 
     if image_refs:
-        _add_video_reference_to_form(form, image_refs[0])
+        reference = image_refs[0]
+        if extra_body.get("upload_inline_image"):
+            image_reference = _image_reference_json_value(reference)
+            image_url = image_reference.get("image_url") if isinstance(image_reference, Mapping) else None
+            if not isinstance(image_url, str):
+                raise ValueError("upload_inline_image requires a single image reference")
+            header, separator, payload = image_url.partition(",")
+            if not separator or not header.startswith("data:image/") or not header.endswith(";base64"):
+                raise ValueError("upload_inline_image requires a base64 image data URL")
+            content_type = header.removeprefix("data:").removesuffix(";base64")
+            form.add_field(
+                "input_reference",
+                base64.b64decode(payload, validate=True),
+                filename=f"benchmark-reference.{content_type.split('/', 1)[1]}",
+                content_type=content_type,
+            )
+        else:
+            _add_video_reference_to_form(form, reference)
     if video_refs:
         _add_video_reference_to_form(form, video_refs[0])
 
@@ -2087,6 +2104,7 @@ def _add_video_extra_body_to_form(
         "height",
         "poll_interval_s",
         "poll_timeout_s",
+        "upload_inline_image",
         # Handled only by _add_video_reference_to_form (upload / JSON image_url / video_url).
         "image_reference",
         "video_reference",
