@@ -215,6 +215,16 @@ def resolve_layout(
         )
 
     heads_per_group = num_moe_heads // head_group_size
+    logger.info(
+        "Cross-card experts: resolved layout (head_group_size=%d, cards_per_group=%d, "
+        "heads_per_group=%d, experts_per_group=%d, experts_per_card=%d, world_size=%d)",
+        head_group_size,
+        world_size // head_group_size,
+        heads_per_group,
+        heads_per_group * experts_per_head,
+        heads_per_group * experts_per_head // (world_size // head_group_size),
+        world_size,
+    )
     return MHMoEHeadGroupLayout(
         num_moe_heads=num_moe_heads,
         experts_per_head=experts_per_head,
@@ -272,6 +282,15 @@ def create_head_group_processes(
         group = dist.new_group(ranks=global_ranks(layout.exchange_group_ranks(candidate)))
         if candidate == position:
             exchange_group = group
+    logger.info(
+        "Cross-card experts: created process groups (rank=%d, head_group=%d, position=%d, "
+        "gather_group=%s, exchange_group=%s)",
+        rank,
+        head_group,
+        position,
+        layout.gather_group_ranks(head_group),
+        layout.exchange_group_ranks(position),
+    )
     return HeadGroupProcesses(gather_group=gather_group, exchange_group=exchange_group)
 
 
@@ -391,6 +410,11 @@ class GatherScheduler:
                 f"No blocks with a multi-head MoE signature {SHARDED_MOE_PARAMETER_NAMES} "
                 f"were found on {type(model).__name__}"
             )
+        logger.info(
+            "Cross-card experts: GatherScheduler installed on %d MoE blocks of %s",
+            len(installed),
+            type(model).__name__,
+        )
         return installed
 
     def remove(self, installed: list[tuple[nn.Module, nn.Module]]) -> None:
@@ -432,6 +456,15 @@ class GatherScheduler:
                     for name, (shape, dtype) in self._expected_parameters.items()
                 }
             )
+            total_bytes = sum(
+                tensor.numel() * tensor.element_size() for tensor in self.slot.buffers.values()
+            )
+            logger.info(
+                "Cross-card experts: allocated shared gather slot on %s (%d parameters, %.2f GiB)",
+                device,
+                len(self.slot.buffers),
+                total_bytes / 1024**3,
+            )
         return self.slot
 
     @torch.compiler.disable
@@ -458,6 +491,10 @@ class GatherScheduler:
             slot.done_event = current_omni_platform.Event()
             slot.done_event.record(self.comm_stream)
         slot.state = "ready"
+        logger.debug(
+            "Cross-card experts: issued weight gather for %s on the comm stream",
+            type(moe_module).__name__,
+        )
 
     def _restore_current_refs(self, slot: GatherSlot) -> None:
         """Restore the bound module's shard references and release the slot."""
@@ -481,11 +518,19 @@ class GatherScheduler:
             refs[name] = parameter.data
             set_tensor_storage(parameter, slot.buffers[name])
         self._current_refs = refs
+        logger.debug(
+            "Cross-card experts: bound unsharded weights to %s",
+            type(moe_module).__name__,
+        )
 
     @torch.compiler.disable
     def restore_weights(self, moe_module: nn.Module) -> None:
         """Restore the shard references and release the slot."""
         self._restore_current_refs(self._ensure_slot(moe_module))
+        logger.debug(
+            "Cross-card experts: restored shard references on %s",
+            type(moe_module).__name__,
+        )
 
 
 def prepare_cross_card_context(od_config: Any, num_moe_heads: int, experts_per_head: int) -> None:
