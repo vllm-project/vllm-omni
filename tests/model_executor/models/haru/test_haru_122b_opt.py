@@ -537,7 +537,7 @@ def test_omni_model_runner_decode_graph_eligible_preserves_max_query_len() -> No
     assert mql_eligible == 1
 
 
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 def test_gpu_dry_pool_matches_cpu_reference() -> None:
     from vllm_omni.model_executor.models.haru.dry_triton import GpuDryPool
