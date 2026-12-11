@@ -18,7 +18,7 @@ from typing_extensions import Self
 from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
-    tensor_model_parallel_all_reduce,
+    get_tp_group,
 )
 from vllm.model_executor.layers.conv import Conv3dLayer
 from vllm.model_executor.layers.linear import ColumnParallelLinear, QKVParallelLinear, RowParallelLinear
@@ -29,7 +29,7 @@ from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.distributed.comm import SeqAllToAll4D, all_to_all_4D, all_to_all_5D
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
 from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelInput, SequenceParallelOutput
-from vllm_omni.diffusion.layers.norm import LayerNorm
+from vllm_omni.diffusion.layers.norm import LayerNorm, RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbeddingWan
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged_attention import (
     ARDiffusionPagedLayerContext,
@@ -97,42 +97,32 @@ def allocate_lingbot_cache(
     )
 
 
-class _LingBotRMSNorm(nn.Module):
-    """RMSNorm over a tensor-parallel sharded projection."""
+def _load_projection_norm_weight(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
+    if param.shape == loaded_weight.shape:
+        param.data.copy_(loaded_weight)
+        return
 
-    def __init__(self, hidden_size: int, eps: float) -> None:
-        super().__init__()
-        self.eps = eps
-        self.weight = nn.Parameter(torch.ones(hidden_size))
-        set_weight_attrs(self.weight, {"weight_loader": self.weight_loader})
+    tp_size = get_tensor_model_parallel_world_size()
+    if loaded_weight.shape[0] % tp_size != 0:
+        raise ValueError(f"Cannot shard RMSNorm weight of shape {tuple(loaded_weight.shape)} across tp_size={tp_size}.")
+    shard_size = loaded_weight.shape[0] // tp_size
+    shard_start = get_tensor_model_parallel_rank() * shard_size
+    shard = loaded_weight.narrow(0, shard_start, shard_size)
+    if param.shape != shard.shape:
+        raise ValueError(f"RMSNorm shard shape mismatch: param={tuple(param.shape)}, shard={tuple(shard.shape)}.")
+    param.data.copy_(shard)
 
-    def weight_loader(self, param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
-        if param.shape == loaded_weight.shape:
-            param.data.copy_(loaded_weight)
-            return
 
-        tp_size = get_tensor_model_parallel_world_size()
-        if loaded_weight.shape[0] % tp_size != 0:
-            raise ValueError(
-                f"Cannot shard RMSNorm weight of shape {tuple(loaded_weight.shape)} across tp_size={tp_size}."
-            )
-        shard_size = loaded_weight.shape[0] // tp_size
-        shard_start = get_tensor_model_parallel_rank() * shard_size
-        shard = loaded_weight.narrow(0, shard_start, shard_size)
-        if param.shape != shard.shape:
-            raise ValueError(f"RMSNorm shard shape mismatch: param={tuple(param.shape)}, shard={tuple(shard.shape)}.")
-        param.data.copy_(shard)
-
-    def forward(self, value: torch.Tensor) -> torch.Tensor:
-        tp_size = get_tensor_model_parallel_world_size()
-        value_float = value.float()
-        sum_of_squares = value_float.pow(2).sum(dim=-1, keepdim=True)
-        element_count = value.shape[-1]
-        if tp_size > 1:
-            sum_of_squares = tensor_model_parallel_all_reduce(sum_of_squares)
-            element_count *= tp_size
-        rms = torch.sqrt(sum_of_squares / element_count + self.eps)
-        return (value_float / rms * self.weight.float()).to(value.dtype)
+def _projection_rmsnorm(hidden_size: int, eps: float, *, tp_size: int, use_fused_kernel: bool) -> RMSNorm:
+    norm = RMSNorm(
+        hidden_size,
+        eps=eps,
+        use_fused_kernel=use_fused_kernel,
+        native_mode="projection",
+        tp_group=get_tp_group() if tp_size > 1 else None,
+    )
+    set_weight_attrs(norm.weight, {"weight_loader": _load_projection_norm_weight})
+    return norm
 
 
 def _projection_prefix(prefix: str, name: str) -> str:
@@ -181,6 +171,7 @@ class LingBotSelfAttention(nn.Module):
         eps: float = 1e-6,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        npu_fused_rmsnorm: bool = False,
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -219,8 +210,8 @@ class LingBotSelfAttention(nn.Module):
             quant_config=quant_config,
             prefix=_projection_prefix(prefix, "o"),
         )
-        self.norm_q = _LingBotRMSNorm(self.tp_inner_dim, eps)
-        self.norm_k = _LingBotRMSNorm(self.tp_inner_dim, eps)
+        self.norm_q = _projection_rmsnorm(self.tp_inner_dim, eps, tp_size=tp_size, use_fused_kernel=npu_fused_rmsnorm)
+        self.norm_k = _projection_rmsnorm(self.tp_inner_dim, eps, tp_size=tp_size, use_fused_kernel=npu_fused_rmsnorm)
         self.rotary_embedding = RotaryEmbeddingWan(is_neox_style=False, half_head_dim=True)
         self.attn = Attention(
             num_heads=self.num_sp_heads,
@@ -445,6 +436,7 @@ class LingBotCrossAttention(nn.Module):
         eps: float = 1e-6,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        npu_fused_rmsnorm: bool = False,
     ) -> None:
         super().__init__()
         if dim % num_heads != 0:
@@ -501,8 +493,8 @@ class LingBotCrossAttention(nn.Module):
             quant_config=quant_config,
             prefix=_projection_prefix(prefix, "o"),
         )
-        self.norm_q = _LingBotRMSNorm(self.tp_inner_dim, eps)
-        self.norm_k = _LingBotRMSNorm(self.tp_inner_dim, eps)
+        self.norm_q = _projection_rmsnorm(self.tp_inner_dim, eps, tp_size=tp_size, use_fused_kernel=npu_fused_rmsnorm)
+        self.norm_k = _projection_rmsnorm(self.tp_inner_dim, eps, tp_size=tp_size, use_fused_kernel=npu_fused_rmsnorm)
         self.attn = Attention(
             num_heads=self.num_local_heads,
             head_size=self.head_dim,
@@ -564,6 +556,7 @@ class LingBotAttentionBlock(nn.Module):
         eps: float = 1e-6,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        npu_fused_rmsnorm: bool = False,
     ) -> None:
         super().__init__()
         ffn_dim = ffn_dim or dim * 4
@@ -575,6 +568,7 @@ class LingBotAttentionBlock(nn.Module):
             eps=eps,
             quant_config=quant_config,
             prefix=_projection_prefix(prefix, "self_attn"),
+            npu_fused_rmsnorm=npu_fused_rmsnorm,
         )
         self.cross_attn = LingBotCrossAttention(
             dim,
@@ -582,6 +576,7 @@ class LingBotAttentionBlock(nn.Module):
             eps=eps,
             quant_config=quant_config,
             prefix=_projection_prefix(prefix, "cross_attn"),
+            npu_fused_rmsnorm=npu_fused_rmsnorm,
         )
         self.norm2 = LayerNorm(dim, eps=eps, elementwise_affine=False)
         self.norm3 = LayerNorm(dim, eps=eps) if cross_attn_norm else nn.Identity()
@@ -883,6 +878,7 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         local_attn_size: int = -1,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        npu_fused_rmsnorm: bool = False,
     ) -> None:
         super().__init__()
         if len(patch_size) != 3 or any(size <= 0 for size in patch_size):
@@ -987,6 +983,7 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                     eps=eps,
                     quant_config=quant_config,
                     prefix=_projection_prefix(prefix, f"blocks.{index}"),
+                    npu_fused_rmsnorm=npu_fused_rmsnorm,
                 )
                 for index in range(num_layers)
             ]
@@ -1034,6 +1031,7 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         *,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
+        npu_fused_rmsnorm: bool = False,
     ) -> Self:
         checkpoint_contract = {
             "patch_size": (1, 2, 2),
@@ -1069,7 +1067,7 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             actual = kwargs.get(name, expected)
             if actual != expected:
                 raise ValueError(f"LingBot checkpoint config {name} must be {expected!r}, got {actual!r}.")
-        return cls(**kwargs, quant_config=quant_config, prefix=prefix)
+        return cls(**kwargs, quant_config=quant_config, prefix=prefix, npu_fused_rmsnorm=npu_fused_rmsnorm)
 
     def allocate_cache(
         self,

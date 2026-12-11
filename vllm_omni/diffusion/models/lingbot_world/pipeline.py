@@ -637,6 +637,9 @@ class LingBotWorldCausalDMDPipeline(
         parallel_config = getattr(od_config, "parallel_config", None)
         self.od_config = od_config
         model_config = getattr(od_config, "model_config", None) or {}
+        npu_fused_rmsnorm = model_config.get("lingbot_npu_fused_rmsnorm", False)
+        if not isinstance(npu_fused_rmsnorm, bool):
+            raise ValueError("lingbot_npu_fused_rmsnorm must be a bool.")
         from vllm_omni.diffusion.models.lingbot_world.pixel_output import validate_mode
 
         self._lingbot_pixel_output_mode = validate_mode(model_config.get("lingbot_npu_pixel_output_mode", "native"))
@@ -723,6 +726,7 @@ class LingBotWorldCausalDMDPipeline(
             transformer_config,
             quant_config=getattr(od_config, "quantization_config", None),
             prefix="transformer",
+            npu_fused_rmsnorm=npu_fused_rmsnorm,
         )
 
         from vllm_omni.experimental.ar_diffusion.worldkv import WorldKVConfig

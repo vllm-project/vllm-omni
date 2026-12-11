@@ -451,8 +451,8 @@ def test_lingbot_rms_norm_uses_global_tp_square_mean(monkeypatch) -> None:
         reduced_values.append(value.detach().clone())
         return value * 2
 
-    monkeypatch.setattr(module, "tensor_model_parallel_all_reduce", all_reduce)
-    norm = module._LingBotRMSNorm(hidden_size=2, eps=0.0)
+    monkeypatch.setattr(module, "get_tp_group", lambda: SimpleNamespace(world_size=2, all_reduce=all_reduce))
+    norm = module._projection_rmsnorm(2, eps=0.0, tp_size=2, use_fused_kernel=True)
     value = torch.tensor([[3.0, 4.0]])
 
     output = norm(value)

@@ -14,6 +14,8 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from vllm_omni.diffusion.layers.norm import RMSNorm
+
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
 _MODULE_PATH = Path(__file__).parents[4] / "vllm_omni/diffusion/models/lingbot_world/transformer.py"
@@ -60,7 +62,7 @@ def _install_vllm_stubs() -> None:
     distributed = sys.modules["vllm.distributed"]
     distributed.get_tensor_model_parallel_rank = lambda: 0
     distributed.get_tensor_model_parallel_world_size = lambda: 1
-    distributed.tensor_model_parallel_all_reduce = lambda value: value
+    distributed.get_tp_group = lambda: SimpleNamespace(world_size=1, all_reduce=lambda value: value)
 
     class _SeqAllToAll4D:
         @staticmethod
@@ -219,6 +221,7 @@ def _install_vllm_stubs() -> None:
             super().__init__(dim, eps=eps, elementwise_affine=elementwise_affine)
 
     sys.modules["vllm_omni.diffusion.layers.norm"].LayerNorm = _LayerNorm
+    sys.modules["vllm_omni.diffusion.layers.norm"].RMSNorm = RMSNorm
 
     class _Attention(nn.Module):
         def __init__(self, *args, softmax_scale: float, **kwargs) -> None:
@@ -610,7 +613,7 @@ def test_tp_rmsnorm_weight_loader_selects_rank_shard(monkeypatch: pytest.MonkeyP
     module = _load_module()
     monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 2)
     monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 1)
-    norm = module._LingBotRMSNorm(2, eps=1e-6)
+    norm = module._projection_rmsnorm(2, eps=1e-6, tp_size=2, use_fused_kernel=False)
 
     norm.weight.weight_loader(norm.weight, torch.tensor([10.0, 20.0, 30.0, 40.0]))
 

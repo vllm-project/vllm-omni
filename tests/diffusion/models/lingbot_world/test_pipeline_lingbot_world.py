@@ -105,9 +105,11 @@ class _FakeTransformerFactory:
     last_call: tuple[object, object, str]
 
     @classmethod
-    def from_config(cls, config, *, quant_config=None, prefix=""):
+    def from_config(cls, config, *, quant_config=None, prefix="", npu_fused_rmsnorm=False):
         cls.last_call = (config, quant_config, prefix)
-        return _RecordingTransformer()
+        transformer = _RecordingTransformer()
+        transformer.npu_fused_rmsnorm = npu_fused_rmsnorm
+        return transformer
 
 
 class _Cache:
@@ -1513,6 +1515,25 @@ def test_first_frame_condition_and_camera_fold_match_transformer_contract() -> N
     torch.testing.assert_close(expected_camera, reference_camera)
     torch.testing.assert_close(transformer.calls[0]["camera_hidden_states"], expected_camera)
     assert expected_camera.shape == (1, 384, 3, 2, 2)
+
+
+@pytest.mark.parametrize(
+    "config_value", [{}, {"lingbot_npu_fused_rmsnorm": False}, {"lingbot_npu_fused_rmsnorm": True}]
+)
+def test_pipeline_configures_npu_qk_rmsnorm(config_value: dict) -> None:
+    config = _od_config()
+    config.model_config.update(config_value)
+    pipeline = _pipeline(_load_pipeline_module(), od_config=config)
+
+    assert pipeline.transformer.npu_fused_rmsnorm is config_value.get("lingbot_npu_fused_rmsnorm", False)
+
+
+@pytest.mark.parametrize("value", ["true", 1, 0, None])
+def test_pipeline_rejects_non_boolean_npu_qk_rmsnorm_config(value: object) -> None:
+    config = _od_config()
+    config.model_config["lingbot_npu_fused_rmsnorm"] = value
+    with pytest.raises(ValueError, match="lingbot_npu_fused_rmsnorm must be a bool"):
+        _pipeline(_load_pipeline_module(), od_config=config)
 
 
 @pytest.mark.parametrize("value", ["true", "false", 1, 0, None])
