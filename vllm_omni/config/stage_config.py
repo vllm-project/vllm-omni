@@ -9,7 +9,7 @@ import math
 import re
 import warnings
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any, Literal, NamedTuple
@@ -406,6 +406,83 @@ def _scheduler_path(cls: type[VLLMScheduler] | None) -> str | None:
     return f"{cls.__module__}.{cls.__qualname__}"
 
 
+class _LazyNoDefault:
+    """Sentinel distinguishing "no default given" from ``default=None``."""
+
+
+_NO_DEFAULT = _LazyNoDefault()
+
+
+@dataclass(frozen=True)
+class LazyCfgValue:
+    """A stage-config value resolved from the model's HF config at finalization.
+
+    Pipeline configs are static per model family, but some values vary per
+    checkpoint of the same architecture (e.g. the stop token: Fish Speech S2
+    Pro stops on 151645, Fish Omni on 248046). Wrap the checkpoint-owned value
+    in this marker and ``finalize_pipeline_config`` fills it in from the loaded
+    ``hf_config`` when the pipeline is resolved for a concrete model:
+
+        sampling_constraints={
+            "detokenize": False,
+            "stop_token_ids": [LazyCfgValue("eos_token_id")],
+        }
+
+    ``path`` is a dot-path evaluated against the root HF config: plain
+    ``"eos_token_id"`` reads the top level, nested sub-configs work as
+    ``"text_config.eos_token_id"``. A marker inside a list/tuple resolves to
+    its value; if that value is itself a list or tuple it is spliced in one
+    level, so both ``eos_token_id: 151645`` and
+    ``eos_token_id: [151643, 151671]`` produce a flat stop-token list.
+
+    Resolution is loud by design (INFERENG-12000): a missing attribute, a
+    ``null`` value, or a missing HF config raises instead of silently using a
+    wrong value. ``default`` opts a marker into an explicit fallback for
+    genuinely optional fields; it is never implied.
+    """
+
+    path: str
+    default: Any = _NO_DEFAULT
+
+    def resolve(self, hf_config: PretrainedConfig | None) -> Any:
+        """Return the value this marker pulls from ``hf_config``."""
+        if hf_config is None:
+            if self.default is not _NO_DEFAULT:
+                return self.default
+            raise ValueError(
+                f"LazyCfgValue({self.path!r}) cannot resolve: no HF config was "
+                "loaded for this model (config load failure or untrusted "
+                "remote code). Give the marker an explicit ``default=`` if "
+                "this field is genuinely optional."
+            )
+        value: Any = hf_config
+        walked: list[str] = []
+        for hop in self.path.split("."):
+            walked.append(hop)
+            if not hasattr(value, hop):
+                if self.default is not _NO_DEFAULT:
+                    return self.default
+                raise ValueError(
+                    f"LazyCfgValue({self.path!r}) cannot resolve: attribute "
+                    f"{'.'.join(walked)!r} is missing from the HF config "
+                    f"({type(hf_config).__name__})."
+                )
+            value = getattr(value, hop)
+        if value is None:
+            # A null in the checkpoint config means "unset"; falling through
+            # would splice e.g. ``None`` into a stop-token list and break
+            # generation silently — the bug class this marker exists to kill.
+            if self.default is not _NO_DEFAULT:
+                return self.default
+            raise ValueError(
+                f"LazyCfgValue({self.path!r}) resolved to None in the HF config "
+                f"({type(hf_config).__name__}); refusing to use a null value. "
+                "Give the marker an explicit ``default=`` if a null is "
+                "acceptable here."
+            )
+        return value
+
+
 @dataclass(frozen=True)
 class StagePipelineConfig:
     """Fixed topology for one stage (frozen, not user-configurable)."""
@@ -616,6 +693,123 @@ class PipelineConfig:
         if not any(s.final_output for s in self.stages):
             errors.append("No terminal stage (stage with final_output=True)")
         return errors
+
+
+def _resolve_lazy_value(value: Any, hf_config: PretrainedConfig | None) -> tuple[Any, bool]:
+    """Resolve markers inside one field value; returns ``(resolved, changed)``.
+
+    Walks lists/tuples/dicts so a marker can appear anywhere a stage-config
+    value does. Only a marker that itself resolves to a list/tuple is spliced
+    into its enclosing container (one level); a nested plain container is
+    preserved as a container.
+    """
+    if isinstance(value, LazyCfgValue):
+        return value.resolve(hf_config), True
+    if isinstance(value, list):
+        out: list[Any] = []
+        changed = False
+        for item in value:
+            if isinstance(item, LazyCfgValue):
+                resolved = item.resolve(hf_config)
+                changed = True
+                if isinstance(resolved, (list, tuple)):
+                    out.extend(resolved)
+                else:
+                    out.append(resolved)
+            else:
+                resolved, item_changed = _resolve_lazy_value(item, hf_config)
+                changed = changed or item_changed
+                out.append(resolved)
+        return out, changed
+    if isinstance(value, tuple):
+        resolved, changed = _resolve_lazy_value(list(value), hf_config)
+        return tuple(resolved), changed
+    if isinstance(value, dict):
+        out_dict: dict[Any, Any] = {}
+        changed = False
+        for key, item in value.items():
+            resolved, item_changed = _resolve_lazy_value(item, hf_config)
+            changed = changed or item_changed
+            out_dict[key] = resolved
+        return out_dict, changed
+    return value, False
+
+
+def finalize_pipeline_config(
+    pipeline: PipelineConfig,
+    hf_config: PretrainedConfig | None,
+) -> PipelineConfig:
+    """Fill every :class:`LazyCfgValue` in ``pipeline`` from ``hf_config``.
+
+    Runs after a pipeline is *selected* (registry lookup, deploy-config
+    override, or architecture fallback) and before any consumer builds engine
+    args, so downstream code only ever sees plain values. Stages without
+    markers are reused as-is and the registered static ``PipelineConfig`` is
+    never mutated (rebuilt via ``replace``), so one class-level definition can
+    serve many checkpoints. Returns the input object unchanged when it holds
+    no markers.
+    """
+    new_stages: list[StagePipelineConfig] = []
+    changed = False
+    for stage in pipeline.stages:
+        updates: dict[str, Any] = {}
+        for f in fields(stage):
+            try:
+                resolved, field_changed = _resolve_lazy_value(getattr(stage, f.name), hf_config)
+            except ValueError as e:
+                raise ValueError(
+                    f"Failed to finalize pipeline {pipeline.model_type!r} "
+                    f"(stage {stage.stage_id} {stage.model_stage!r}, field {f.name!r}): {e}"
+                ) from e
+            if field_changed:
+                updates[f.name] = resolved
+                changed = True
+        new_stages.append(replace(stage, **updates) if updates else stage)
+    if not changed:
+        return pipeline
+    return replace(pipeline, stages=tuple(new_stages))
+
+
+def _contains_lazy_value(value: Any) -> bool:
+    if isinstance(value, LazyCfgValue):
+        return True
+    if isinstance(value, (list, tuple)):
+        return any(_contains_lazy_value(v) for v in value)
+    if isinstance(value, dict):
+        return any(_contains_lazy_value(v) for v in value.values())
+    return False
+
+
+def _first_lazy_field(pipeline: PipelineConfig) -> tuple[StagePipelineConfig, str] | None:
+    """Return ``(stage, field_name)`` of the first unresolved marker, if any."""
+    for stage in pipeline.stages:
+        for f in fields(stage):
+            if _contains_lazy_value(getattr(stage, f.name)):
+                return stage, f.name
+    return None
+
+
+def pipeline_has_lazy_values(pipeline: PipelineConfig) -> bool:
+    """True if any stage field still holds an unresolved ``LazyCfgValue``."""
+    return _first_lazy_field(pipeline) is not None
+
+
+def assert_finalized(pipeline: PipelineConfig) -> None:
+    """Raise if any ``LazyCfgValue`` survived past finalization.
+
+    Belt-and-braces guard for config construction: if a marker reaches this
+    point, a selection path skipped ``finalize_pipeline_config`` and the value
+    would silently be the marker object instead of the intended number/string.
+    """
+    hit = _first_lazy_field(pipeline)
+    if hit is not None:
+        stage, field_name = hit
+        raise ValueError(
+            f"Pipeline {pipeline.model_type!r} stage {stage.stage_id} "
+            f"({stage.model_stage!r}) field {field_name!r} still contains "
+            "an unresolved LazyCfgValue; finalize_pipeline_config was "
+            "skipped on this selection path."
+        )
 
 
 @dataclass
