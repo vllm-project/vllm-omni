@@ -450,6 +450,11 @@ _DIFFUSION_MODELS = {
         "pipeline_omnivoice",
         "OmniVoicePipeline",
     ),
+    "LongCatAudioDiT": (
+        "longcat_audiodit2",
+        "pipeline_longcat_audiodit2",
+        "LongCatAudioDiT2Pipeline",
+    ),
     "Cosmos3OmniDiffusersPipeline": (
         "cosmos3",
         "pipeline_cosmos3",
