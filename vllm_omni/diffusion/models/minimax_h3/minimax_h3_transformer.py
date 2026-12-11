@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from cache_dit import ForwardPattern
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
+from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -908,6 +909,14 @@ class MiniMaxH3DiTModel(nn.Module):
         )
         if type(enabled) is not bool:
             raise ValueError("minimax_h3_adaln_cache must be a boolean")
+        cache_mb = (
+            cache_config.get("minimax_h3_adaln_cache_mb", 256)
+            if isinstance(cache_config, Mapping)
+            else getattr(cache_config, "minimax_h3_adaln_cache_mb", 256)
+        )
+        if type(cache_mb) is not int or cache_mb < 0:
+            raise ValueError("minimax_h3_adaln_cache_mb must be a nonnegative integer")
+        cache_active = enabled and cache_mb > 0
         offload = resolve_offload(od_config)
         file_backed = (getattr(od_config, "additional_config", None) or {}).get("minimax_h3_file_backed_offload")
         conflicting_offload = (
@@ -919,7 +928,7 @@ class MiniMaxH3DiTModel(nn.Module):
         # Other pipelines/platforms keep resident weights unless opted in.
         # Use the worker's current device, not logical device zero.
         default_offload_adaln = (
-            enabled
+            cache_active
             and quant_config is None
             and not conflicting_offload
             and (
@@ -952,7 +961,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 and getattr(od_config, "model_class_name", None) == "MiniMaxH3ImagePipeline"
                 and not self._diffusers_weights
                 and not arch.audio_enabled
-                and enabled
+                and cache_active
                 and offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
                 and offload.offloads(DIT_COMPONENT)
                 and not offload.any_allgather
@@ -971,7 +980,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 )
             logger.info("MiniMax H3 AdaLN weights remain on CPU; projections stage on cache misses only")
         self.adaln_cache = MiniMaxH3RuntimeAdalnCache(
-            max_bytes=256 * 1024**2 if enabled else 0, offload_weights=offload_adaln
+            max_bytes=cache_mb * 1024**2 if enabled else 0, offload_weights=offload_adaln
         )
         self.od_config = od_config
         if reference_isolation_enabled(od_config) or getattr(od_config, "kv_offload_config", None) is not None:
@@ -1411,6 +1420,33 @@ class MiniMaxH3DiTModel(nn.Module):
             text_pos[text_mask] - local_start,
             torch.nonzero(text_mask, as_tuple=False).view(-1),
         )
+
+    def _adaln_cache_key(self, unique_timesteps: torch.Tensor, t_emb: torch.Tensor) -> Any | None:
+        """Name the step's timestep values instead of hashing its embedding.
+
+        The key must change whenever ``t_emb`` would: it carries the exact
+        timestep values and the time-embedder weight signature. A precomputed
+        AdaLN sidecar indexes its payload by the embedding digest, so the host
+        key stays off while one is attached. A forward hook, or LoRA state on a
+        child module that the top-level signature does not see, can change
+        ``t_emb`` without changing the timesteps or the weights, so the key
+        stays off in both cases.
+        """
+        cache = self.adaln_cache
+        if not getattr(cache, "max_bytes", 0):
+            return None
+        host_key = getattr(unique_timesteps, "_h3_host_key", None)
+        if host_key is None or getattr(cache, "sidecar", None) is not None:
+            return None
+        if cache._has_forward_hooks(self.time_embedder):
+            return None
+        if any(isinstance(submodule, BaseLayerWithLoRA) for submodule in self.time_embedder.modules()):
+            return None
+        try:
+            signature = cache._signature(self.time_embedder)
+        except RuntimeError:
+            return None
+        return (host_key, t_emb.dtype, tuple(t_emb.shape), signature)
 
     def _embed(
         self,
@@ -1871,7 +1907,8 @@ class MiniMaxH3DiTModel(nn.Module):
                 num_requests=num_requests,
             )
         if getattr(self, "adaln_cache", None) is not None:
-            self.adaln_cache.prepare(t_emb, digest=adaln_step.digest if adaln_step is not None else None)
+            key = adaln_step.digest if adaln_step is not None else self._adaln_cache_key(unique_timesteps, t_emb)
+            self.adaln_cache.prepare(t_emb, key=key)
 
         last_block = len(self.blocks) - 1
         handover = {}

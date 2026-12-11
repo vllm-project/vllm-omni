@@ -1230,6 +1230,54 @@ def _get_recursively_merged_dict(original: dict, update: dict) -> dict:
     return merged
 
 
+_LEGACY_REPLICA_ROUTE_KEY = "minicpmo_vocoder_replica_route"
+_REPLICA_ROUTE_KEY = "replica_routing_policy"
+
+
+def _normalize_replica_route_aliases(settings: dict | None) -> dict | None:
+    """Fold the legacy vocoder route key into its canonical spelling.
+
+    Each layer is normalized on its own, *before* any merge, so a child
+    ``minicpmo_vocoder_replica_route: null`` still clears an inherited
+    ``adaptive_secondary`` instead of hiding behind the other key. Within one
+    layer a populated canonical value wins; an absent or null canonical value
+    defers to the legacy key, matching StagePool's raw lookup order.
+    """
+    if not isinstance(settings, dict) or _LEGACY_REPLICA_ROUTE_KEY not in settings:
+        return settings
+    normalized = dict(settings)
+    legacy = normalized.pop(_LEGACY_REPLICA_ROUTE_KEY)
+    if normalized.get(_REPLICA_ROUTE_KEY) is None:
+        normalized[_REPLICA_ROUTE_KEY] = legacy
+    return normalized
+
+
+_ROUTE_ALIAS_SETTINGS_KEYS = ("additional_config", "additional_config_defaults")
+_ROUTE_ALIAS_NESTED_KEYS = ("engine_extras", "engine_args")
+
+
+def _normalize_stage_route_aliases(stage: dict) -> dict:
+    """Normalize both spellings of a stage's additional_config in place-copy.
+
+    Every ``additional_config`` / ``additional_config_defaults`` layer -- the
+    stage top level and the same keys nested in ``engine_extras`` or
+    ``engine_args`` -- is normalized on its own, so each layer is clean before
+    inheritance merges it into another.
+    """
+    stage = dict(stage)
+    for settings_key in _ROUTE_ALIAS_SETTINGS_KEYS:
+        if settings_key in stage:
+            stage[settings_key] = _normalize_replica_route_aliases(stage[settings_key])
+        for key in _ROUTE_ALIAS_NESTED_KEYS:
+            nested = stage.get(key)
+            if isinstance(nested, dict) and settings_key in nested:
+                stage[key] = {
+                    **nested,
+                    settings_key: _normalize_replica_route_aliases(nested[settings_key]),
+                }
+    return stage
+
+
 def _merge_stage_lists(
     base_stages: list[dict[str, Any]] | None,
     overlay_stages: list[dict[str, Any]] | None,
@@ -1237,8 +1285,9 @@ def _merge_stage_lists(
     merge_stage: Callable[[dict, dict], dict] = _deep_merge_stage,
 ) -> list[dict[str, Any]]:
     """Merge two ``stages:`` lists by ``stage_id`` (overlay wins per field)."""
-    by_id: dict[int, dict[str, Any]] = {s["stage_id"]: s for s in (base_stages or [])}
+    by_id: dict[int, dict[str, Any]] = {s["stage_id"]: _normalize_stage_route_aliases(s) for s in (base_stages or [])}
     for overlay_stage in overlay_stages or []:
+        overlay_stage = _normalize_stage_route_aliases(overlay_stage)
         sid = overlay_stage["stage_id"]
         if sid in by_id:
             by_id[sid] = merge_stage(by_id[sid], overlay_stage)
@@ -1470,6 +1519,8 @@ def get_unsupported_mrv2_sampling_params(
 
 def _overlay_platform_settings(inherited: dict | None, explicit: dict | None) -> dict | None:
     """A populated scheduler map overrides individual settings. An empty map clears them."""
+    inherited = _normalize_replica_route_aliases(inherited)
+    explicit = _normalize_replica_route_aliases(explicit)
     if isinstance(inherited, dict) and explicit:
         return _get_recursively_merged_dict(inherited, explicit)
     return explicit
@@ -1500,7 +1551,10 @@ def _resolve_platform_engine_defaults(shared: dict, overrides: dict) -> dict:
         or "additional_config" in duplicate_keys
         or any(layer.get("additional_config") == {} for layer in layers)
     ):
-        settings: dict | None = _get_recursively_merged_dict(defaults or {}, shared.get("additional_config") or {})
+        settings: dict | None = _get_recursively_merged_dict(
+            _normalize_replica_route_aliases(defaults) or {},
+            _normalize_replica_route_aliases(shared.get("additional_config")) or {},
+        )
         for layer in layers:
             if "additional_config" in layer:
                 settings = _overlay_platform_settings(settings, layer["additional_config"])

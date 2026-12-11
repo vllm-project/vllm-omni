@@ -674,6 +674,7 @@ source_file_dependencies:
     - vllm_omni/diffusion/offloader/
 
   diffusion_quantization:
+    - benchmarks/diffusion/quantization_quality.py
     - tests/diffusion/quantization/
     - vllm_omni/diffusion/quantization/
 
@@ -719,6 +720,8 @@ source_file_dependencies:
 
   omni_qwen3_omni_function:
     - *qwen3_omni
+    - tests/helpers/backend_logs.py
+    - tests/helpers/tests/test_backend_logs.py
     - tests/helpers/assertions.py
     - vllm_omni/lora/
     - tests/e2e/features/rlhf_test/test_qwen3_omni_merged_lora.py
