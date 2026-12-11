@@ -1676,7 +1676,23 @@ class MiniMaxH3Pipeline(
             default_path=self._regenerate.upscaler_path if self._regenerate is not None else None,
         )
 
-        self._init_component_cache(od_config, legacy_manual_components=legacy_manual_components)
+        self._dlo_component_cache = None
+        offloads_text_encoder = should_offload_component(od_config, TEXT_ENCODER_COMPONENT)
+        needs_component_cache = legacy_manual_components or offloads_text_encoder
+        if (
+            resolve_offload_strategy(od_config) in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE)
+            and needs_component_cache
+        ):
+            self._dlo_component_cache = BoundedAllocatorCache(self.device)
+            if legacy_manual_components:
+                _register_dlo_component_cache(
+                    self._dlo_component_cache,
+                    self.text_encoder,
+                    self.video_vae,
+                    self.audio_vae,
+                )
+            elif offloads_text_encoder:
+                _register_dlo_component_cache(self._dlo_component_cache, self.text_encoder)
 
         self._quality_policy = MiniMaxH3QualityPolicy(od_config)
         self._cache_dit_runtime = RequestScopedCacheDiTRuntime(self)
@@ -2267,25 +2283,6 @@ class MiniMaxH3Pipeline(
             return
         remove_sequential_offload(modules)
         self._model_cpu_offload_modules = []
-
-    def _init_component_cache(self, od_config: OmniDiffusionConfig, *, legacy_manual_components: bool) -> None:
-        offloads_text_encoder = should_offload_component(od_config, TEXT_ENCODER_COMPONENT)
-        needs_component_cache = legacy_manual_components or offloads_text_encoder
-        self._dlo_component_cache = None
-        if (
-            resolve_offload_strategy(od_config) in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE)
-            and needs_component_cache
-        ):
-            self._dlo_component_cache = BoundedAllocatorCache(self.device)
-            if legacy_manual_components:
-                _register_dlo_component_cache(
-                    self._dlo_component_cache,
-                    self.text_encoder,
-                    self.video_vae,
-                    self.audio_vae,
-                )
-            elif offloads_text_encoder:
-                _register_dlo_component_cache(self._dlo_component_cache, self.text_encoder)
 
     @contextmanager
     def _component_on_device(self, component: nn.Module):

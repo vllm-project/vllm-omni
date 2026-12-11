@@ -1325,20 +1325,18 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         if self.text_model.block_offloader is not None:
             self.text_model.block_offloader.activate()
             return
-        stager = getattr(self, "_omni_non_block_stager", None)
-        if stager is not None:
-            stager.load()
-            return
         if getattr(self, "_omni_layerwise_enabled", False):
-            hooks = getattr(self, "_omni_layerwise_hooks", ())
-            pin_memory = bool(getattr(hooks[0], "pin_memory", True)) if hooks else True
-            stager = PinnedModuleStager(
-                self._omni_non_block_modules(),
-                self.device_target,
-                pin_memory=pin_memory,
-                cache_retention=getattr(self, "_omni_component_cache", None),
-            )
-            self._omni_non_block_stager = stager
+            stager = getattr(self, "_omni_non_block_stager", None)
+            if stager is None:
+                hooks = getattr(self, "_omni_layerwise_hooks", ())
+                pin_memory = bool(getattr(hooks[0], "pin_memory", True)) if hooks else True
+                stager = PinnedModuleStager(
+                    self._omni_non_block_modules(),
+                    self.device_target,
+                    pin_memory=pin_memory,
+                    cache_retention=getattr(self, "_omni_component_cache", None),
+                )
+                self._omni_non_block_stager = stager
             stager.load()
             return
         self.vision.to(self.device_target)
@@ -1363,10 +1361,6 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
                 for child in self._omni_non_block_modules():
                     child.to("cpu")
                 self._release_omni_component_cache()
-            return
-        stager = getattr(self, "_omni_non_block_stager", None)
-        if stager is not None:
-            stager.offload()
             return
         self.vision.to("cpu")
         self.text_model.to("cpu")
