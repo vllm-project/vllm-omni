@@ -15,7 +15,8 @@ setting is required.
 
 ## Environment
 
-The runs used the vLLM-Omni AMD CI image with this checkout of vLLM-Omni.
+The runs used the vLLM-Omni AMD CI image with vLLM-Omni at commit
+`d4b49868fb56011b7a7281b8d8d09d314d472900`.
 
 | Component | Version |
 | --- | --- |
@@ -25,6 +26,7 @@ The runs used the vLLM-Omni AMD CI image with this checkout of vLLM-Omni.
 | PyTorch | `2.13.0+rocm10.0.0` |
 | Transformers | `5.22.0` |
 | Python | `3.12.16` |
+| `lerobot/pi05_base` revision | `22c30e5b34f9e7ab738b1b34fc2fc5ecfe2d28f0` |
 
 The image does not ship the OpenPI client. Install it without dependencies so
 the image's packages stay untouched:
@@ -56,7 +58,9 @@ observation format, camera keys and `sampling_params` are described in the
 
 The OpenPI websocket e2e test is pinned to H100. Its client helpers run against
 the server above from the repository root and check the handshake metadata and
-the `[50, 32]` action chunks:
+the `[50, 32]` action chunks. This is a quick smoke check with two denoising
+steps; the measurements below are reproduced with the scripts in
+[Reproduce](#reproduce).
 
 ```python
 from tests.helpers.runtime import pi0_openpi_run_policy_session, pi0_openpi_validate_session_result
@@ -90,13 +94,58 @@ websocket connection (msgpack pack, send, engine, denoise, unpack), eager,
 batch 1, 10 denoising steps, synthetic 224×224 frames, p50 of 30 round trips
 after 3 warmup. Device memory was sampled with `rocm-smi` every 0.5 s.
 
-| GPU | dtype | Client E2E p50 (ms), 1 / 2 / 3 cameras | Device peak while serving (GiB) |
-| --- | --- | ---: | ---: |
-| MI325X 256 GB (gfx942) | float32 | 208 / 220 / 240 | 16.5 |
-| MI325X 256 GB (gfx942) | bfloat16 | 195 / 212 / 235 | 10.1 |
+| GPU | dtype | Client E2E p50 (ms), 1 / 2 / 3 cameras | p90 (ms), 1 / 2 / 3 cameras | Device peak while serving (GiB) |
+| --- | --- | ---: | ---: | ---: |
+| MI325X 256 GB (gfx942) | float32 | 208 / 220 / 240 | 226 / 235 / 271 | 16.5 |
+| MI325X 256 GB (gfx942) | bfloat16 | 195 / 212 / 235 | 211 / 230 / 250 | 10.1 |
 
 With `dtype: bfloat16` the device briefly reaches 14.6 GiB while the weights
 load, then settles at 9.2 GiB before the first request.
 
 These numbers come from one bounded run per precision on a single MI325X.
 Closed-loop task success, concurrency above 1, MEM and RTC were not evaluated.
+
+### Reproduce
+
+The scripts and raw records are in the
+[`pi05-rocm-evidence` release](https://github.com/ZJLi2013/vllm-omni/releases/tag/pi05-rocm-evidence):
+the reference and vLLM-Omni action tensors of every parity case with their
+inputs and fixed noise, `parity.json`, the OpenPI session results of both
+precisions, the 30 raw round-trip samples per camera count, the `rocm-smi`
+memory samples, the server logs and `SHA256SUMS`. Run the commands below from
+the repository root at the commit above, with `lerobot/pi05_base` in the
+Hugging Face cache.
+
+Parity. The LeRobot side runs in a virtual environment on top of the image's
+packages, so PyTorch stays the image's ROCm build (LeRobot 0.6.1 pins an older
+PyTorch, hence `--no-deps`); the vLLM-Omni side runs in the image itself:
+
+```bash
+python -m venv --system-site-packages lerobot-venv
+pip list --format=freeze | grep -i -E "^(torch|torchvision|numpy)==" > constraints.txt
+lerobot-venv/bin/pip install --no-deps lerobot==0.6.1
+lerobot-venv/bin/pip install -c constraints.txt "transformers==5.5.4" "draccus>=0.11.6,<0.12" \
+  "einops>=0.8,<0.9" "gymnasium>=1.1.1,<2" "scipy>=1.14,<2" "termcolor>=2.4,<4" "kernels>=0.12,<0.13"
+
+export PI05_PARITY_MODEL_PATH=<snapshot directory of lerobot/pi05_base>
+# The image's OpenBLAS supports at most 96 threads; the CPU reference corrupts its heap beyond that.
+export OPENBLAS_NUM_THREADS=32 OMP_NUM_THREADS=32
+TEST=tests/diffusion/models/pi05/test_pi05_parity.py
+lerobot-venv/bin/python parity_split.py ref $TEST parity_out   # LeRobot float32 CPU/GPU, bfloat16 GPU
+PYTHONPATH=. python parity_split.py omni $TEST parity_out      # vLLM-Omni, compares and writes parity.json
+```
+
+`parity_split.py` reuses the model constructors, dummy batch, fixed noise and
+tolerances of `test_pi05_parity.py`.
+
+Round trip and memory, per precision, with the server of [Serve](#serve)
+running on port 8000:
+
+```bash
+while true; do rocm-smi -d <gpu> --showmeminfo vram --json | tail -n 1 >> vram_float32.jsonl; sleep 0.5; done &
+PYTHONPATH=. python bench_client.py 8000 bench_float32.json float32
+```
+
+`bench_client.py` opens one websocket, sends synthetic 224×224 frames for the
+first 1, 2 and 3 camera keys of `tests/helpers/runtime.py`, and records 3 warmup
+then 30 timed round trips per camera count.
