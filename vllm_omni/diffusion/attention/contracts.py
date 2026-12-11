@@ -39,6 +39,7 @@ class StrategyModelSupport:
 
     prepares_inputs: bool = False
     ulysses: bool = False
+    ring: bool = False
 
 
 @dataclass(frozen=True)
@@ -48,11 +49,12 @@ class AttentionExecutionEnvironment:
     strategy_enabled: bool = False
     host_prepared: bool = False
     ulysses_degree: int = 1
+    ring_degree: int = 1
 
     @property
     def single_device_strategy(self) -> bool:
         """Whether strategy execution bypasses sequence-parallel coordination."""
-        return self.strategy_enabled and self.ulysses_degree == 1
+        return self.strategy_enabled and self.ulysses_degree == self.ring_degree == 1
 
     @classmethod
     def for_model(cls, config, support):
@@ -60,11 +62,16 @@ class AttentionExecutionEnvironment:
         degree = getattr(getattr(config, "parallel_config", None), "ulysses_degree", 1)
         if degree > 1 and not support.ulysses:
             raise ValueError("This model does not declare Ulysses attention strategy support")
-        return cls(strategy_enabled=True, host_prepared=support.prepares_inputs, ulysses_degree=degree)
+        ring = getattr(getattr(config, "parallel_config", None), "ring_degree", 1)
+        if ring > 1 and not support.ring:
+            raise ValueError("This model does not declare Ring attention strategy support")
+        return cls(
+            strategy_enabled=True, host_prepared=support.prepares_inputs, ulysses_degree=degree, ring_degree=ring
+        )
 
 
 def validate_strategy_parallel(config):
-    """Admit single-device or strict Ulysses execution, optionally per CFG branch.
+    """Admit single-device, strict Ulysses, or pure Ring execution, optionally per CFG branch.
 
     CFG-parallel ranks each run one complete guidance branch with the same
     denoising schedule and exchange only the final noise predictions. Layout
@@ -76,15 +83,17 @@ def validate_strategy_parallel(config):
 
     parallel = getattr(config, "parallel_config", None)
     degree = getattr(parallel, "ulysses_degree", 1) or 1
-    world = degree * (getattr(parallel, "cfg_parallel_size", 1) or 1)
+    ring = getattr(parallel, "ring_degree", 1) or 1
+    sp = degree * ring
+    world = sp * (getattr(parallel, "cfg_parallel_size", 1) or 1)
     if (
-        getattr(config, "num_gpus", world) != world
+        (degree > 1 and ring > 1)
+        or getattr(config, "num_gpus", world) != world
         or (getattr(parallel, "world_size", world) or world) != world
-        or (getattr(parallel, "sequence_parallel_size", degree) or degree) != degree
+        or (getattr(parallel, "sequence_parallel_size", sp) or sp) != sp
         or any(
             (getattr(parallel, name, 1) or 1) != 1
             for name in (
-                "ring_degree",
                 "allgather_degree",
                 "tensor_parallel_size",
                 "pipeline_parallel_size",
@@ -95,7 +104,7 @@ def validate_strategy_parallel(config):
         or resolve_offload_strategy(config) is OffloadStrategy.DISTRIBUTED_LAYER_WISE
     ):
         raise ValueError(
-            "Attention strategies require single-device or strict Ulysses execution, optionally per CFG branch"
+            "Attention strategies require single-device, pure Ring, or strict Ulysses, optionally per CFG branch"
         )
     if degree > 1:
         if getattr(parallel, "ulysses_mode", "strict") != "strict":
