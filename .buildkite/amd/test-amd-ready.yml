@@ -1643,6 +1643,27 @@ steps:
           fi
           (exit "$$status")
 
+    # CUDA READY runs the VeRL-Omni AR rollout, teacher scoring, hidden-state
+    # and sleep/wake cases on L4. Kept apart from the generate smoke above,
+    # whose budget is spent on cold AITER compilation.
+    - label: "ROCm · VeRL-Omni AR E2E GPU Test"
+      agent_pool: mi300_1
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: Blocking
+      timeout_in_minutes: 30
+      env:
+        ROCM_DIFFUSION_RUN_LEVEL: core_model
+        DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
+      artifact_paths:
+        - "artifacts/rocm-verl-ar/**/*"
+      commands:
+        - >-
+          bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+          1 4 20m rocm-verl-ar
+          tests/e2e/features/rlhf_test/test_verl_omni_ar_e2e.py
+          -m 'core_model and rocm and MI325 and cards_1'
+
 # TODO: Bagel test on ROCm is very unstable. @tjtanaa
 # Need to debug before reneable numerical changes across large PRs
 # - label: "Bagel Text2Img Model Test"
