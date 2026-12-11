@@ -43,6 +43,16 @@ def test_minimax_recipe_schedule_and_dense_refiner():
     assert ForwardStrategyPlan.from_strategy(restored.strategy) == ForwardStrategyPlan.from_strategy(strategy)
 
 
+def test_strategy_attention_disables_reference_kv_compaction(mocker):
+    from vllm_omni.diffusion.attention.layer import StrategyAttention
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import _supports_reference_kv_compaction
+
+    block = torch.nn.Module()
+    block.attn = torch.nn.Module()
+    block.attn.attention = mocker.Mock(spec=StrategyAttention)
+    assert not _supports_reference_kv_compaction(torch.nn.ModuleList([block]))
+
+
 def test_minimax_exception_clears_strategy_progress():
     from tests.diffusion.models.minimax_h3.test_minimax_h3_step_execution import _make_branch
     from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denoise_loop

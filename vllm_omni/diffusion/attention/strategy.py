@@ -211,6 +211,10 @@ def validate_strategy_runtime(config):
         unsupported.append(f"KV mode {config.diffusion_kv_mode.value}")
     if config.diffusion_kv_cache_dtype not in (None, "auto", "float"):
         unsupported.append(f"KV quantization ({config.diffusion_kv_cache_dtype})")
+    if getattr(config, "kv_isolate", False):
+        unsupported.append("reference KV isolation (--kv-isolate)")
+    if getattr(config, "kv_offload_config", None) is not None:
+        unsupported.append("reference KV offload (--kv-offload-config)")
     if unsupported:
         raise ValueError("Attention strategies do not support: " + ", ".join(unsupported))
 

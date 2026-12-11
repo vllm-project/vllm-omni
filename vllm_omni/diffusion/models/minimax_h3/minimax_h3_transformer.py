@@ -102,11 +102,12 @@ class MiniMaxH3AdalnStep:
 
 def _supports_reference_kv_compaction(blocks: nn.ModuleList) -> bool:
     """Whether every attention path can restore cached reference K/V."""
+    from vllm_omni.diffusion.attention.layer import StrategyAttention
     from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache_dit import iter_minimax_h3_blocks
 
     for block in iter_minimax_h3_blocks(blocks):
         attention_layer = block.attn.attention
-        if _ring_sequence_parallel_is_active(attention_layer):
+        if isinstance(attention_layer, StrategyAttention) or _ring_sequence_parallel_is_active(attention_layer):
             return False
         # Only no-SP and pure Ulysses consume compacted reference K/V. The
         # AllGather variants would gather target K/V without the cached rows.
