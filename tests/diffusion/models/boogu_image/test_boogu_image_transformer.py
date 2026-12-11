@@ -2,12 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import logging
-import os
 from types import SimpleNamespace
 
 import pytest
 import torch
+from vllm.utils.network_utils import get_file_store_init_method
 
+from tests.helpers.device import DEVICE_MODULE, DEVICE_TYPE
 from tests.helpers.mark import hardware_test
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
@@ -40,17 +41,18 @@ def _init_distributed(request):
         initialize_model_parallel,
     )
 
-    os.environ.setdefault("MASTER_ADDR", "localhost")
-    os.environ.setdefault("MASTER_PORT", "29512")
     init_distributed_environment(
         world_size=1,
         rank=0,
         local_rank=0,
-        distributed_init_method="env://",
+        distributed_init_method=get_file_store_init_method(),
+        backend="gloo",
     )
-    initialize_model_parallel()
-    yield
-    cleanup_dist_env_and_memory()
+    try:
+        initialize_model_parallel(backend="gloo")
+        yield
+    finally:
+        cleanup_dist_env_and_memory()
 
 
 @pytest.fixture(autouse=True)
@@ -847,7 +849,7 @@ _FUSED_EPS = 1e-5
 
 
 def _fused_rotary_pair(tokens: int):
-    theta = torch.randn(1, tokens, _FUSED_HEAD_DIM // 2, device="cuda", dtype=torch.float32)
+    theta = torch.randn(1, tokens, _FUSED_HEAD_DIM // 2, device=DEVICE_TYPE, dtype=torch.float32)
     return (
         torch.cos(theta).repeat_interleave(2, dim=-1),
         torch.sin(theta).repeat_interleave(2, dim=-1),
@@ -859,8 +861,8 @@ def _fused_norms():
     from vllm.model_executor.layers.layernorm import RMSNorm
 
     with set_current_vllm_config(VllmConfig()):
-        norm_q = RMSNorm(_FUSED_HEAD_DIM, eps=_FUSED_EPS).cuda().to(torch.bfloat16)
-        norm_k = RMSNorm(_FUSED_HEAD_DIM, eps=_FUSED_EPS).cuda().to(torch.bfloat16)
+        norm_q = RMSNorm(_FUSED_HEAD_DIM, eps=_FUSED_EPS).to(DEVICE_TYPE).to(torch.bfloat16)
+        norm_k = RMSNorm(_FUSED_HEAD_DIM, eps=_FUSED_EPS).to(DEVICE_TYPE).to(torch.bfloat16)
     with torch.no_grad():
         norm_q.weight.copy_(torch.randn(_FUSED_HEAD_DIM))
         norm_k.weight.copy_(torch.randn(_FUSED_HEAD_DIM))
@@ -879,8 +881,8 @@ def _operand_ulp_bound(x, weight, cos, sin):
     return 2.0**-6 * torch.stack((even_mag, odd_mag), dim=-1).flatten(-2) + 1e-6
 
 
-@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@hardware_test(res={"cuda": "L4", "rocm": "MI325", "xpu": "B60"}, num_cards=1)
+@pytest.mark.skipif(not DEVICE_MODULE.is_available(), reason="GPU required")
 def test_packed_rope_table_layout(monkeypatch):
     from vllm_omni.diffusion.models.boogu_image.boogu_image_transformer import (
         _with_packed_rope_table,
@@ -925,8 +927,8 @@ def test_fused_qk_norm_rope_matches_eager_chain():
 
     torch.manual_seed(0)
     norm_q, norm_k = _fused_norms()
-    q = torch.randn(1, 4139, _FUSED_Q_HEADS, _FUSED_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(1, 4139, _FUSED_KV_HEADS, _FUSED_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(1, 4139, _FUSED_Q_HEADS, _FUSED_HEAD_DIM, device=DEVICE_TYPE, dtype=torch.bfloat16)
+    k = torch.randn(1, 4139, _FUSED_KV_HEADS, _FUSED_HEAD_DIM, device=DEVICE_TYPE, dtype=torch.bfloat16)
     cos, sin = _fused_rotary_pair(4139)
     with_table = _with_packed_rope_table((cos, sin))
 
@@ -949,8 +951,8 @@ def test_fallback_with_no_packed_table():
 
     torch.manual_seed(0)
     norm_q, norm_k = _fused_norms()
-    q = torch.randn(1, 64, _FUSED_Q_HEADS, _FUSED_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
-    k = torch.randn(1, 64, _FUSED_KV_HEADS, _FUSED_HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(1, 64, _FUSED_Q_HEADS, _FUSED_HEAD_DIM, device=DEVICE_TYPE, dtype=torch.bfloat16)
+    k = torch.randn(1, 64, _FUSED_KV_HEADS, _FUSED_HEAD_DIM, device=DEVICE_TYPE, dtype=torch.bfloat16)
     cos, sin = _fused_rotary_pair(64)
 
     out_q, out_k = _qk_norm_rope(q, k, norm_q, norm_k, (cos, sin), torch.bfloat16)

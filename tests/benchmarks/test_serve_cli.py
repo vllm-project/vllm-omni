@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import argparse
+import io
 import json
 import os
 import subprocess
@@ -9,7 +10,13 @@ import textwrap
 import time
 from pathlib import Path
 
+import av
+import pybase64
 import pytest
+from tokenizers import Tokenizer
+from tokenizers.models import WordLevel
+from tokenizers.pre_tokenizers import Whitespace
+from transformers import PreTrainedTokenizerFast
 from vllm.benchmarks import serve as vllm_benchmark_serve
 
 import vllm_omni.benchmarks.patch.patch  # noqa: F401
@@ -22,6 +29,52 @@ from vllm_omni.entrypoints.cli.benchmark.cli_args import (
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.benchmark]
+
+
+@pytest.mark.parametrize("fps", [None, 7.5], ids=["legacy-default", "explicit-fps"])
+def test_random_mm_video_sampling_honors_encode_fps(fps):
+    from vllm_omni.benchmarks.patch import patch
+    from vllm_omni.entrypoints.cli.benchmark.serve import OmniBenchmarkServingSubcommand
+
+    parser = argparse.ArgumentParser()
+    OmniBenchmarkServingSubcommand.add_cli_args(parser)
+    cli_args = [
+        "--model",
+        "test-model",
+        "--dataset-name",
+        "random-mm",
+        "--num-prompts",
+        "1",
+        "--random-input-len",
+        "4",
+        "--random-output-len",
+        "4",
+        "--random-mm-limit-mm-per-prompt",
+        '{"video": 1}',
+        "--random-mm-bucket-config",
+        '{"(16, 32, 3)": 1.0}',
+    ]
+    if fps is not None:
+        cli_args.extend(["--random-mm-video-encode-fps", str(fps)])
+    args = parser.parse_args(cli_args)
+    if fps is None:
+        vars(args).pop("random_mm_video_encode_fps", None)
+
+    backend = Tokenizer(WordLevel({"<unk>": 0, "word": 1}, unk_token="<unk>"))
+    backend.pre_tokenizer = Whitespace()
+    tokenizer = PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="<unk>")
+
+    (request,) = patch.get_samples(args, tokenizer)
+    (video,) = request.multi_modal_data
+    assert video["type"] == "video_url"
+    header, encoded = video["video_url"]["url"].split(",", 1)
+    assert header == "data:video/mp4;base64"
+    with av.open(io.BytesIO(pybase64.b64decode(encoded))) as container:
+        stream = container.streams.video[0]
+        assert stream.average_rate == (30 if fps is None else fps)
+        assert stream.codec_context.name == "h264"
+        assert (stream.width, stream.height) == (32, 16)
+        assert len(list(container.decode(stream))) == 3
 
 
 def test_it2i_dataset_uses_upstream_warmups(monkeypatch, tmp_path):
@@ -602,7 +655,7 @@ def test_fail_fast_on_timeout_accepts_immediate_chat_omni_dispatch() -> None:
 def test_fail_fast_on_timeout_rejects_finite_rate_before_dispatch(mocker) -> None:
     from vllm_omni.benchmarks import serve
 
-    run_benchmark = mocker.patch.object(serve, "main_async")
+    run_benchmark = mocker.patch.object(serve, "vllm_main_async")
     enable_fail_fast = mocker.patch.object(serve, "set_fail_fast_on_timeout")
     args = argparse.Namespace(
         omni_fail_fast_on_timeout=True,

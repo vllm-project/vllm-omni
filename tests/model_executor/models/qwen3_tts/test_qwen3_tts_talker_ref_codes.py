@@ -17,8 +17,8 @@ import pytest
 import torch
 
 from vllm_omni.model_executor.models.qwen3_tts.qwen3_tts_talker import (
+    _QWEN3_TTS_GPU_RESIDENT_BUFFER_KEYS,
     Qwen3TTSTalkerForConditionalGeneration,
-    _qwen3_tts_gpu_resident_buffer_keys,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -26,16 +26,10 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 _NUM_CODE_GROUPS = 16
 
 
-def test_large_tts_prefill_artifacts_stay_gpu_resident_only_on_mrv2() -> None:
-    v1_keys = _qwen3_tts_gpu_resident_buffer_keys(False)
-    v2_keys = _qwen3_tts_gpu_resident_buffer_keys(True)
-
-    assert ("embed", "prefill") not in v1_keys
-    assert ("codes", "ref") not in v1_keys
-    assert ("meta", "codec_frame_valid") not in v1_keys
-    assert ("embed", "prefill") in v2_keys
-    assert ("codes", "ref") in v2_keys
-    assert ("meta", "codec_frame_valid") in v2_keys
+def test_large_tts_prefill_artifacts_stay_gpu_resident() -> None:
+    assert ("embed", "prefill") in _QWEN3_TTS_GPU_RESIDENT_BUFFER_KEYS
+    assert ("codes", "ref") in _QWEN3_TTS_GPU_RESIDENT_BUFFER_KEYS
+    assert ("meta", "codec_frame_valid") in _QWEN3_TTS_GPU_RESIDENT_BUFFER_KEYS
 
 
 def _make_talker() -> Qwen3TTSTalkerForConditionalGeneration:

@@ -9,6 +9,7 @@ import logging
 import queue
 import threading
 import time
+from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -27,14 +28,17 @@ from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, EngineCoreReques
 from vllm.v1.engine.exceptions import EngineDeadError
 from vllm.v1.metrics.stats import IterationStats
 
+from tests.helpers.stage_metadata import make_stage_metadata, stage_metadata_for_client
 from vllm_omni.data_entry_keys import returns_stage_payload
+from vllm_omni.distributed.omni_connectors.utils.kv_utils import PER_SAMPLE_KV_COUNT_KEY
 from vllm_omni.distributed.omni_coordinator import (
     ReplicaInfo,
     ReplicaList,
     ReplicaStatus,
     RoundRobinBalancer,
 )
-from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs
+from vllm_omni.distributed.weight_sharing.runtime import SharingRuntime
+from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs, OmniEngineCoreRequest
 from vllm_omni.engine.errors import NativeKVHandoffError
 from vllm_omni.engine.messages import (
     AbortRequestMessage,
@@ -56,7 +60,9 @@ from vllm_omni.engine.orchestrator import (
     StreamingSegmentState,
     _build_terminal_empty_output,
 )
+from vllm_omni.engine.orchestrator_monitor import OrchestratorMonitorBase
 from vllm_omni.engine.serialization import deserialize_additional_information, serialize_additional_information
+from vllm_omni.engine.stage_init_utils import StageMetadata
 from vllm_omni.engine.stage_pool import StagePool, StageUnavailableError
 from vllm_omni.entrypoints.client_request_state import ClientRequestState
 from vllm_omni.errors import OmniClientError
@@ -98,6 +104,7 @@ async def test_engine_dead_broadcasts_fatal_to_rpc_waiters(monkeypatch: pytest.M
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=rpc_queue,
         stage_pools=[],
+        stage_metadata=[],
     )
 
     async def wait_for_requests() -> None:
@@ -148,6 +155,7 @@ class FakeStageClient:
         is_comprehension: bool = False,
         model_stage: str | None = None,
         kv_sender_info: dict[str, Any] | None = None,
+        custom_process_input_func: Callable[..., list[dict]] | None = None,
     ) -> None:
         self.stage_id = 0
         self.replica_id = 0
@@ -161,7 +169,9 @@ class FakeStageClient:
         self.is_comprehension = is_comprehension
         self.model_stage = model_stage
         self.next_inputs = list(next_inputs or [])
-        self.custom_process_input_func = None
+        if custom_process_input_func is None and stage_type != "diffusion":
+            custom_process_input_func = self._return_next_inputs
+        self.custom_process_input_func = custom_process_input_func
         self._kv_sender_info = dict(kv_sender_info) if kv_sender_info is not None else None
         self.add_request_calls: list[tuple] = []
         self.abort_calls: list[list[str]] = []
@@ -189,7 +199,7 @@ class FakeStageClient:
     def set_engine_outputs(self, outputs) -> None:
         return None
 
-    def process_engine_inputs(self, source_outputs, prompt=None, streaming_context=None):
+    def _return_next_inputs(self, *_args, **_kwargs) -> list[dict]:
         return list(self.next_inputs)
 
     async def abort_requests_async(self, request_ids: list[str]) -> None:
@@ -463,11 +473,15 @@ def _build_harness(
     async_chunk: bool = False,
     log_stats: bool = False,
     stage_pools: list[StagePool] | None = None,
+    stage_metadata: list[StageMetadata] | None = None,
+    weight_sharing: SharingRuntime | None = None,
+    dit_load_aware_config: list[dict[str, Any]] | None = None,
 ) -> OrchestratorFixture:
     """Build an Orchestrator test harness.
 
     Accepts either pre-built ``stage_pools`` or flat lists of single-replica
-    clients/processors.
+    clients/processors. ``dit_load_aware_config`` enables the DTPS pair
+    wiring at construction time (same path as production startup).
     """
     if stage_pools is None:
         # Wrap flat lists into per-stage single-replica lists.
@@ -496,9 +510,15 @@ def _build_harness(
                 output_async_queue=output_queue.async_q,
                 rpc_async_queue=rpc_queue.async_q,
                 stage_pools=stage_pools,
+                stage_metadata=stage_metadata
+                or [
+                    stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(stage_pools)
+                ],
                 async_chunk=async_chunk,
                 log_stats=log_stats,
+                dit_load_aware_config=dit_load_aware_config,
             )
+            orchestrator.weight_sharing = weight_sharing
             ready_future.set_result((orchestrator, request_queue, output_queue, rpc_queue))
             await orchestrator.run()
 
@@ -629,6 +649,7 @@ async def _enqueue_add_request(
     yield_stage_id: int | None = None,
     entry_stage_id: int = 0,
     lora_request: LoRARequest | None = None,
+    request_artifact_dirs: list[str] | None = None,
 ) -> None:
     orchestrator_fixture.request_sync_q.put_nowait(
         StageSubmissionMessage(
@@ -646,6 +667,7 @@ async def _enqueue_add_request(
             enqueue_ts=time.perf_counter(),
             entry_stage_id=entry_stage_id,
             lora_request=lora_request,
+            request_artifact_dirs=request_artifact_dirs,
         )
     )
 
@@ -712,7 +734,9 @@ async def test_run_two_stage_llm(orchestrator_factory) -> None:
         await _wait_for(lambda: len(stage1.add_request_calls) == 1)
         stage1_request = stage1.add_request_calls[0][0]
         assert stage1_request.request_id == "req-llm"
-        assert stage1_request.prompt_token_ids == [7, 8, 9]
+        # v0.34 packs prompt token ids as an int32 ndarray (see
+        # build_engine_core_request_from_tokens); compare in list space.
+        assert stage1_request.prompt_token_ids.tolist() == [7, 8, 9]
 
         stage1.push_engine_core_outputs(_engine_core_outputs("stage1-raw", 2.0))
 
@@ -829,7 +853,7 @@ async def test_run_chain_yields_at_each_stage_until_final_output(orchestrator_fa
             await _wait_for(lambda: len(stage.add_request_calls) == 1)
             submitted = stage.add_request_calls[0][0]
             assert submitted.request_id == request_id
-            assert submitted.prompt_token_ids == list(input_token_ids)
+            assert submitted.prompt_token_ids.tolist() == list(input_token_ids)
             assert submitted.sampling_params.max_tokens == sampling_params_list[stage_id].max_tokens
             assert returns_stage_payload(submitted.additional_information) is returns_payload
 
@@ -841,6 +865,43 @@ async def test_run_chain_yields_at_each_stage_until_final_output(orchestrator_fa
         assert msg.engine_outputs.outputs[0].token_ids == list(_STAGE2_OUTPUT_TOKEN_IDS)
         assert msg.finished is True
         assert _CALL3_REQUEST_ID not in request_states
+    finally:
+        await _shutdown_orchestrator(orchestrator_fixture)
+
+
+@pytest.mark.asyncio
+async def test_run_yields_to_stage_without_replicas(orchestrator_factory) -> None:
+    """Ensure a run call yields the next stage input when that stage has no replicas here."""
+    stage0 = FakeStageClient(stage_type="llm", final_output=False)
+    stage0_processor = FakeOutputProcessor(request_outputs=_finished_outputs(_CALL1_REQUEST_ID))
+    (stage0_pool,) = _build_stage_pools([[stage0]], output_processors=[stage0_processor])
+    # Stage 1 runs on another server, so its pool has no clients.
+    stage1_pool = StagePool(
+        1,
+        clients=[],
+        output_processor=FakeOutputProcessor(),
+        stage_vllm_config=SimpleNamespace(model_config=SimpleNamespace(max_model_len=64)),
+    )
+    assert not stage1_pool.live_replica_ids()
+    stage1_metadata = make_stage_metadata(
+        stage_id=1,
+        final_output=True,
+        custom_process_input_func=lambda *_args, **_kwargs: [{"prompt_token_ids": list(_STAGE1_INPUT_TOKEN_IDS)}],
+    )
+    orchestrator_fixture = orchestrator_factory(
+        [],
+        stage_pools=[stage0_pool, stage1_pool],
+        stage_metadata=[stage_metadata_for_client(0, stage0), stage1_metadata],
+    )
+
+    try:
+        await _enqueue_run_request(orchestrator_fixture)
+        await _wait_for(lambda: len(stage0.add_request_calls) == 1)
+        stage0.push_engine_core_outputs(_engine_core_outputs("stage0-raw", 1.0))
+
+        msg = _get_messages_until_response(orchestrator_fixture)[-1]
+        assert isinstance(msg, NextStageInputMessage)
+        assert msg.receiver_stage_id == 1
     finally:
         await _shutdown_orchestrator(orchestrator_fixture)
 
@@ -1067,13 +1128,17 @@ def _processed_request(request_id: str, params) -> EngineCoreRequest:
 
 
 @pytest.mark.parametrize("metadata_kind", ["dict", "serialized", "none"])
-def test_processed_stage_request_preserves_metadata_forms(metadata_kind):
+@pytest.mark.parametrize("buffer", [None, {"duplex": {"perf_chunk": [0, 1]}}])
+def test_processed_stage_request_preserves_metadata_forms(metadata_kind, buffer):
     orchestrator = object.__new__(Orchestrator)
     info = {"tts_language": "English"} if metadata_kind != "none" else None
     raw_info = serialize_additional_information(info) if metadata_kind == "serialized" else info
     request = _processed_request("metadata-forms", _sampling_params())
-    upgraded = orchestrator._upgrade_processed_stage_request(request, {"additional_information": raw_info})
+    upgraded = orchestrator._upgrade_processed_stage_request(
+        request, {"additional_information": raw_info, "model_intermediate_buffer": buffer}
+    )
     assert deserialize_additional_information(getattr(upgraded, "additional_information", None)) == (info or {})
+    assert getattr(upgraded, "model_intermediate_buffer", None) == buffer
 
 
 @pytest.mark.asyncio
@@ -1540,7 +1605,8 @@ async def test_run_async_chunk(orchestrator_factory) -> None:
         await _wait_for(lambda: len(stage1.add_request_calls) == 1)
         prewarmed_request = stage1.add_request_calls[0][0]
         assert prewarmed_request.request_id == "req-async"
-        assert prewarmed_request.prompt_token_ids
+        # ndarray prompt token ids are falsy when the single placeholder is 0.
+        assert len(prewarmed_request.prompt_token_ids) > 0
         assert all(token_id == 0 for token_id in prewarmed_request.prompt_token_ids)
 
         stage1.push_engine_core_outputs(_engine_core_outputs("stage1-final", 3.0))
@@ -1593,6 +1659,15 @@ async def test_async_chunk_raw_terminal_without_processed_output_finishes_reques
         assert output_msg.finished is True
         assert output_msg.engine_outputs.finished is True
         assert output_msg.engine_outputs.outputs[0].multimodal_output["audio"].numel() == 0
+        assert output_msg.metrics is not None
+        if orchestrator_fixture.orchestrator._event_driven_orch:
+            assert output_msg.metrics.orchestrator_dispatch_batches == 1
+            assert output_msg.metrics.orchestrator_dispatch_wait_ms >= 0.0
+            assert output_msg.metrics.orchestrator_dispatch_wait_max_ms >= 0.0
+        else:
+            assert output_msg.metrics.orchestrator_dispatch_batches is None
+            assert output_msg.metrics.orchestrator_dispatch_wait_ms is None
+            assert output_msg.metrics.orchestrator_dispatch_wait_max_ms is None
         await _wait_for(lambda: request.request_id not in orchestrator_fixture.orchestrator.request_states)
     finally:
         await _shutdown_orchestrator(orchestrator_fixture)
@@ -2026,6 +2101,7 @@ async def test_abort_marks_only_last_final_stage_output_finished() -> None:
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
     )
     orchestrator.request_states["req-two"] = OrchestratorRequestState(
         request_id="req-two",
@@ -2047,6 +2123,7 @@ async def test_handle_abort_emits_error_result_on_failure() -> None:
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=rpc_queue,
         stage_pools=[],
+        stage_metadata=[],
     )
 
     async def boom(_request_ids, *, abort=False):
@@ -2451,10 +2528,70 @@ async def test_stage_pool_requested_replica_down_race_does_not_fallback() -> Non
     assert all(not client.add_request_calls for client in clients)
 
 
+def test_stage_pool_pinned_binding_accepts_a_replica_the_hub_reports_up() -> None:
+    pool, clients, _ = _distributed_routing_pool()
+
+    assert pool.bind_request_to_replica("pinned", 1) == 1
+    assert pool.get_bound_replica_id("pinned") == 1
+    assert all(not client.add_request_calls for client in clients)
+
+
+def test_stage_pool_pinned_binding_rejects_a_replica_the_hub_reports_down() -> None:
+    pool, _, _ = _distributed_routing_pool((ReplicaStatus.UP, ReplicaStatus.DOWN))
+
+    with pytest.raises(StageUnavailableError, match="pinned replica 1 is unavailable"):
+        pool.bind_request_to_replica("pinned", 1)
+
+    assert pool.get_bound_replica_id("pinned") is None
+
+
 @pytest.mark.asyncio
-async def test_explicit_run_request_detached_before_admission_returns_client_error() -> None:
+async def test_distributed_pin_down_after_binding_does_not_fallback() -> None:
+    pool, clients, hub = _distributed_routing_pool()
+    assert pool.bind_request_to_replica("pinned", 1) == 1
+    hub.replicas[1].status = ReplicaStatus.DOWN
+    pool.invalidate_addr("tcp://replica-1")
+
+    with pytest.raises(OmniClientError, match="replica_id 1 does not exist or is not available"):
+        pool.preselect_replica_id("pinned")
+
+    state = OrchestratorRequestState(request_id="pinned", sampling_params_list=[_sampling_params()], final_stage_id=0)
+    request = FakePromptRequest(request_id="pinned", prompt_token_ids=[1])
+    with pytest.raises(StageUnavailableError, match="pinned replica 1 is unavailable"):
+        await pool.submit_initial("pinned", state, request, pinned_replica_id=1)
+
+    assert all(not client.add_request_calls for client in clients)
+
+
+def test_invalidate_addr_returns_pinned_requests_too() -> None:
+    pool, _, _ = _distributed_routing_pool()
+    assert pool.bind_request_to_replica("pinned", 1) == 1
+
+    # Pins share the distributed affinity ledger with explicit routes.
+    assert pool.invalidate_addr("tcp://replica-1") == ["pinned"]
+
+    assert pool.get_bound_replica_id("pinned") is None
+    pool.release_binding("pinned")
+    assert pool.get_bound_replica_id("pinned") is None
+
+
+@pytest.mark.asyncio
+async def test_stage_pool_pinned_submit_in_distributed_mode_uses_that_replica() -> None:
+    pool, clients, _ = _distributed_routing_pool()
+    state = OrchestratorRequestState(request_id="pinned", sampling_params_list=[_sampling_params()], final_stage_id=0)
+    request = FakePromptRequest(request_id="pinned", prompt_token_ids=[1])
+
+    assert await pool.submit_initial("pinned", state, request, pinned_replica_id=1) == 1
+    assert len(clients[1].add_request_calls) == 1
+    assert not clients[0].add_request_calls
+
+
+@pytest.mark.asyncio
+async def test_explicit_run_request_detached_before_admission_returns_client_error(tmp_path) -> None:
     pool, clients, hub = _distributed_routing_pool()
     request_id = "requested"
+    artifact_dir = tmp_path / "request-artifacts"
+    artifact_dir.mkdir()
 
     hub.replicas[1].status = ReplicaStatus.DOWN
     pool.remove_client("tcp://replica-1")
@@ -2464,6 +2601,7 @@ async def test_explicit_run_request_detached_before_admission_returns_client_err
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
     )
     await orchestrator._handle_add_request(
         StageSubmissionMessage(
@@ -2478,6 +2616,7 @@ async def test_explicit_run_request_detached_before_admission_returns_client_err
             preprocess_ms=0,
             request_timestamp=0,
             enqueue_ts=0,
+            request_artifact_dirs=[str(artifact_dir)],
             requested_replica_id=1,
         )
     )
@@ -2489,18 +2628,22 @@ async def test_explicit_run_request_detached_before_admission_returns_client_err
     assert error.error == "stage 0 replica_id 1 does not exist or is not available"
     assert pool._requested_replica_ids == {}
     assert all(not client.add_request_calls for client in clients)
+    assert not artifact_dir.exists()
 
 
 @pytest.mark.asyncio
-async def test_explicit_run_rejected_before_admission_releases_reservation() -> None:
+async def test_explicit_run_rejected_before_admission_releases_reservation(tmp_path) -> None:
     pool, clients, _ = _distributed_routing_pool()
     request_id = "requested"
+    artifact_dir = tmp_path / "request-artifacts"
+    artifact_dir.mkdir()
     output_queue: asyncio.Queue = asyncio.Queue()
     orchestrator = Orchestrator(
         request_async_queue=asyncio.Queue(),
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
         async_chunk=True,
     )
 
@@ -2517,6 +2660,7 @@ async def test_explicit_run_rejected_before_admission_releases_reservation() -> 
             preprocess_ms=0,
             request_timestamp=0,
             enqueue_ts=0,
+            request_artifact_dirs=[str(artifact_dir)],
             requested_replica_id=1,
         )
     )
@@ -2529,6 +2673,7 @@ async def test_explicit_run_rejected_before_admission_releases_reservation() -> 
     assert pool._requested_replica_ids == {}
     assert pool.get_bound_replica_id(request_id) is None
     assert all(not client.add_request_calls for client in clients)
+    assert not artifact_dir.exists()
 
 
 @pytest.mark.asyncio
@@ -2552,6 +2697,10 @@ async def test_explicit_entry_stage_replica_down_before_preselection_returns_cli
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[stage0_pool, stage1_pool],
+        stage_metadata=[
+            stage_metadata_for_client(0, stage0_pool.stage_client),
+            stage_metadata_for_client(1, stage1_pool.stage_client),
+        ],
     )
     # Input-cache rollback has dedicated coverage; this test isolates the
     # preselection error mapping and reservation cleanup.
@@ -2603,6 +2752,7 @@ async def test_explicit_replica_cfg_companion_inherits_parent_affinity() -> None
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
     )
 
     await orchestrator._handle_add_request(
@@ -2789,17 +2939,6 @@ async def test_stage_pool_pinned_submit_rejects_mismatched_cache_replica(monkeyp
     assert all(not client.add_request_calls for client in clients)
 
 
-@pytest.mark.parametrize("distributed_hook", ["_hub", "_lb"])
-def test_stage_pool_pinned_binding_rejects_distributed_mode(distributed_hook: str) -> None:
-    pool = StagePool(0, [FakeStageClient(), FakeStageClient()])
-    setattr(pool, distributed_hook, object())
-
-    with pytest.raises(StageUnavailableError, match="only supported for local stage pools"):
-        pool.bind_request_to_replica("pinned", 1)
-
-    assert pool.get_bound_replica_id("pinned") is None
-
-
 @pytest.mark.asyncio
 async def test_stage_pool_failed_replica_releases_distributed_affinity_and_stops_polling() -> None:
     stage0 = FakeStageClient(stage_type="llm", final_output=False)
@@ -2956,6 +3095,10 @@ async def test_add_request_attaches_native_kv_ticket_before_dispatch(mocker, nat
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[source, target],
+        stage_metadata=[
+            stage_metadata_for_client(0, source.stage_client),
+            stage_metadata_for_client(1, target.stage_client),
+        ],
     )
 
     async def check_dispatch(request_id, req_state, request, **kwargs):
@@ -3078,8 +3221,8 @@ async def test_handle_streaming_update_passes_prompt_text_to_stage_pool() -> Non
 
 
 @pytest.mark.asyncio
-async def test_resumable_segment_boundary_builds_stage_metrics() -> None:
-    built_metrics = SimpleNamespace(pipeline_timings={})
+async def test_resumable_segment_boundary_builds_stage_metrics(mocker: MockerFixture) -> None:
+    built_metrics = SimpleNamespace(pipeline_timings={}, scheduler_queue_wait_ms=None)
 
     class RecordingPool:
         def __init__(self) -> None:
@@ -3101,6 +3244,9 @@ async def test_resumable_segment_boundary_builds_stage_metrics() -> None:
     req_state.stage_submit_ts[0] = time.time()
     orchestrator.request_states = {"req-stream": req_state}
     orchestrator.stage_pools = [pool]
+    monitor = mocker.Mock(spec=OrchestratorMonitorBase)
+    monitor.snapshot.return_value = {"dispatch_queue_high_water": 4}
+    orchestrator._orch_monitor = monitor
     routed: list[Any] = []
 
     async def record_route(_stage_id, _replica_id, _output, _req_state, stage_metrics):
@@ -3108,11 +3254,156 @@ async def test_resumable_segment_boundary_builds_stage_metrics() -> None:
 
     orchestrator._route_output = record_route
     output = SimpleNamespace(request_id="req-stream", error=None, finished=False)
+    orchestrator._record_dispatch_residence(0, [output, output], 2.5)
 
     await orchestrator._handle_processed_outputs(0, 0, [output])
 
     assert pool.calls == [[output]]
     assert routed == [built_metrics]
+    assert built_metrics.orchestrator_dispatch_wait_ms == pytest.approx(2.5)
+    assert built_metrics.orchestrator_dispatch_wait_max_ms == pytest.approx(2.5)
+    assert built_metrics.orchestrator_dispatch_batches == 1
+    assert built_metrics.orchestrator_snapshot == {"dispatch_queue_high_water": 4}
+    monitor.snapshot.assert_called_once_with()
+    assert req_state.dispatch_wait_total_ms == {}
+    assert req_state.dispatch_wait_max_ms == {}
+    assert req_state.dispatch_batches == {}
+
+
+@pytest.mark.asyncio
+async def test_submit_to_stage_stamps_before_submit_initial() -> None:
+    """Scheduler wait starts at enqueue; stage_submit_ts must precede submit_initial."""
+    seen_at_submit: list[float] = []
+
+    class RecordingPool:
+        stage_type = "diffusion"
+
+        async def submit_initial(self, request_id, req_state, request, **_kwargs):
+            seen_at_submit.append(req_state.stage_submit_ts.get(1, -1.0))
+            return 0
+
+    orchestrator = object.__new__(Orchestrator)
+    orchestrator.stage_pools = [None, RecordingPool()]
+    orchestrator._transfer_emitter = None
+    req_state = OrchestratorRequestState(
+        request_id="req-clock",
+        sampling_params_list=[None, None],
+        final_stage_id=1,
+    )
+    req_state.yield_stage_id = None
+
+    await orchestrator._submit_to_stage(
+        "req-clock",
+        req_state,
+        [SimpleNamespace()],
+        source_stage_id=0,
+        source_replica_id=0,
+        receiver_stage_id=1,
+        already_submitted=False,
+        t_submit_start=time.perf_counter(),
+    )
+
+    assert seen_at_submit, "submit_initial was not called"
+    assert seen_at_submit[0] > 0
+    assert req_state.stage_submit_ts[1] == pytest.approx(seen_at_submit[0])
+
+
+@pytest.mark.asyncio
+async def test_submit_to_stage_refreshes_clocks_for_the_next_segment(monkeypatch) -> None:
+    """A later segment on the same request id starts its own wall and monotonic clocks."""
+    clock = {"wall": 1_000.0, "perf": 10.0}
+    monkeypatch.setattr("vllm_omni.engine.orchestrator._time.time", lambda: clock["wall"])
+    monkeypatch.setattr("vllm_omni.engine.orchestrator._time.perf_counter", lambda: clock["perf"])
+
+    class RecordingPool:
+        stage_type = "llm"
+
+        async def submit_initial(self, request_id, req_state, request, **_kwargs):
+            return 0
+
+        async def submit_update(self, request_id, req_state, request, **_kwargs):
+            return 0
+
+    orchestrator = object.__new__(Orchestrator)
+    orchestrator.stage_pools = [None, RecordingPool()]
+    orchestrator._transfer_emitter = None
+    req_state = OrchestratorRequestState(
+        request_id="req-clock",
+        sampling_params_list=[None, None],
+        final_stage_id=1,
+    )
+    req_state.yield_stage_id = None
+
+    await orchestrator._submit_to_stage(
+        "req-clock",
+        req_state,
+        [SimpleNamespace()],
+        source_stage_id=0,
+        source_replica_id=0,
+        receiver_stage_id=1,
+        already_submitted=False,
+        t_submit_start=time.perf_counter(),
+    )
+    assert req_state.stage_submit_ts[1] == pytest.approx(1_000.0)
+    assert req_state.stage_submit_perf[1] == pytest.approx(10.0)
+
+    clock["wall"] = 6_000.0
+    clock["perf"] = 20.0
+    await orchestrator._submit_to_stage(
+        "req-clock",
+        req_state,
+        [SimpleNamespace()],
+        source_stage_id=0,
+        source_replica_id=0,
+        receiver_stage_id=1,
+        already_submitted=True,
+        t_submit_start=time.perf_counter(),
+    )
+    assert req_state.stage_submit_ts[1] == pytest.approx(6_000.0)
+    assert req_state.stage_submit_perf[1] == pytest.approx(20.0)
+
+
+@pytest.mark.asyncio
+async def test_submit_to_stage_excludes_llm_replica_wait(monkeypatch) -> None:
+    """Unpinned LLM submit_initial can wait for a replica; that wait is not generation."""
+    clock = {"wall": 1_000.0, "perf": 10.0}
+    monkeypatch.setattr("vllm_omni.engine.orchestrator._time.time", lambda: clock["wall"])
+    monkeypatch.setattr("vllm_omni.engine.orchestrator._time.perf_counter", lambda: clock["perf"])
+    seen_at_submit: list[float] = []
+
+    class DelayedLLMPool:
+        stage_type = "llm"
+
+        async def submit_initial(self, request_id, req_state, request, **_kwargs):
+            seen_at_submit.append(req_state.stage_submit_ts.get(1, -1.0))
+            clock["wall"] = 2_000.0
+            clock["perf"] = 11.0
+            return 0
+
+    orchestrator = object.__new__(Orchestrator)
+    orchestrator.stage_pools = [None, DelayedLLMPool()]
+    orchestrator._transfer_emitter = None
+    req_state = OrchestratorRequestState(
+        request_id="req-clock",
+        sampling_params_list=[None, None],
+        final_stage_id=1,
+    )
+    req_state.yield_stage_id = None
+
+    await orchestrator._submit_to_stage(
+        "req-clock",
+        req_state,
+        [object()],
+        source_stage_id=0,
+        source_replica_id=0,
+        receiver_stage_id=1,
+        already_submitted=False,
+        t_submit_start=time.perf_counter(),
+    )
+
+    assert seen_at_submit == [-1.0]
+    assert req_state.stage_submit_ts[1] == pytest.approx(2_000.0)
+    assert req_state.stage_submit_perf[1] == pytest.approx(11.0)
 
 
 @pytest.mark.asyncio
@@ -3172,6 +3463,7 @@ async def test_disabled_stage_metrics_drain_native_cache_on_completion(mocker) -
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
         log_stats=False,
         collect_stage_metrics=False,
     )
@@ -3252,6 +3544,7 @@ def test_disabled_stage_metrics_preserve_native_usage_and_finish_reason(mocker) 
     assert metrics.stage_stats.total_token == 191
     assert metrics.stage_stats.total_gen_time_ms == 1000.0
     assert metrics.inter_output_latencies_ms is None
+    assert metrics.scheduler_queue_wait_ms is None
     processor.pop_native_text_metrics.assert_called_once_with("req-no-metrics")
 
     next_metrics = pool.build_stage_metrics([output], submit_ts=1.0, request_timestamp=1.0, replica_id=0)
@@ -3261,6 +3554,57 @@ def test_disabled_stage_metrics_preserve_native_usage_and_finish_reason(mocker) 
     assert next_metrics.stage_stats.total_token == 382
     assert next_metrics.stage_stats.total_gen_time_ms == 3000.0
     assert metrics.stage_stats.total_token == 191
+
+
+def test_build_stage_metrics_subtracts_scheduler_queue_wait(mocker) -> None:
+    processor = mocker.Mock(spec=MultimodalOutputProcessor)
+    processor.pop_native_text_metrics.return_value = {}
+    pool = StagePool(
+        0,
+        [FakeStageClient(stage_type="diffusion", final_output=True, final_output_type="image")],
+        output_processor=processor,
+    )
+    pool.collect_stage_metrics = False
+    mocker.patch("vllm_omni.engine.stage_pool._time.time", return_value=2.0)
+    output = SimpleNamespace(
+        request_id="req-wait",
+        metrics={"scheduler_queue_wait_ms": 400.0},
+        outputs=[],
+    )
+
+    metrics = pool.build_stage_metrics([output], submit_ts=1.0, request_timestamp=1.0, replica_id=0)
+
+    assert metrics.stage_gen_time_ms == pytest.approx(600.0)
+    assert metrics.scheduler_queue_wait_ms == pytest.approx(400.0)
+
+
+def test_stage_gen_ignores_backward_wall_clock(mocker) -> None:
+    """Queue wait is a perf_counter duration, so a wall-clock step must not make gen negative."""
+    processor = mocker.Mock(spec=MultimodalOutputProcessor)
+    processor.pop_native_text_metrics.return_value = {}
+    pool = StagePool(
+        0,
+        [FakeStageClient(stage_type="diffusion", final_output=True, final_output_type="image")],
+        output_processor=processor,
+    )
+    pool.collect_stage_metrics = False
+    mocker.patch("vllm_omni.engine.stage_pool._time.time", return_value=999.9)
+    mocker.patch("vllm_omni.engine.stage_pool._time.perf_counter", return_value=15.02)
+    output = SimpleNamespace(
+        request_id="req-step",
+        metrics={"scheduler_queue_wait_ms": 5_000.0},
+        outputs=[],
+    )
+
+    metrics = pool.build_stage_metrics(
+        [output],
+        submit_ts=1_000.0,
+        submit_perf=10.0,
+        request_timestamp=1_000.0,
+        replica_id=0,
+    )
+
+    assert metrics.stage_gen_time_ms == pytest.approx(20.0)
 
 
 def test_stage_pool_does_not_track_output_timestamps_when_metrics_disabled() -> None:
@@ -3278,6 +3622,44 @@ def test_stage_pool_does_not_track_output_timestamps_when_metrics_disabled() -> 
     assert pool._audio_frames_by_request == {}
 
 
+def test_stage_pool_tracks_scalar_pooling_output_timestamp() -> None:
+    stage = FakeStageClient(stage_type="llm", final_output_type="latent")
+    pool = StagePool(2, [stage])
+    output = SimpleNamespace(
+        request_id="req-pooling",
+        outputs=SimpleNamespace(data=SimpleNamespace(shape=(2, 2))),
+    )
+
+    pool.record_output_timestamps([output], output_ts=123.0)
+
+    assert pool._output_timestamps_by_request == {"req-pooling": [123.0]}
+    assert pool._non_empty_first_output_timestamps_by_request == {"req-pooling": 123.0}
+
+
+def test_stage_pool_builds_metrics_for_scalar_pooling_output(mocker) -> None:
+    processor = mocker.Mock(spec=MultimodalOutputProcessor)
+    processor.pop_native_text_metrics.return_value = {}
+    stage = FakeStageClient(stage_type="llm", final_output_type="latent")
+    pool = StagePool(2, [stage], output_processor=processor)
+    pool.collect_stage_metrics = False
+    mocker.patch("vllm_omni.engine.stage_pool._time.time", return_value=2.0)
+    output = SimpleNamespace(
+        request_id="req-pooling",
+        outputs=SimpleNamespace(data=SimpleNamespace(shape=(2, 2))),
+    )
+
+    metrics = pool.build_stage_metrics(
+        [output],
+        submit_ts=1.0,
+        request_timestamp=1.0,
+        replica_id=0,
+    )
+
+    assert metrics.finish_reason is None
+    assert metrics.num_tokens_out == 0
+    processor.pop_native_text_metrics.assert_called_once_with("req-pooling")
+
+
 def test_orchestrator_rejects_logging_without_stage_metrics() -> None:
     with pytest.raises(ValueError, match="log_stats=True requires collect_stage_metrics=True"):
         Orchestrator(
@@ -3285,6 +3667,7 @@ def test_orchestrator_rejects_logging_without_stage_metrics() -> None:
             output_async_queue=None,
             rpc_async_queue=None,
             stage_pools=[],
+            stage_metadata=[],
             log_stats=True,
             collect_stage_metrics=False,
         )
@@ -3571,6 +3954,7 @@ async def test_submit_and_abort_engine_death_evicts_replica_and_fails_request_on
         output_async_queue=output,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
         running_counter=counter,
     )
 
@@ -3659,6 +4043,109 @@ async def test_stage_pool_abort_requests_logs_when_binding_is_missing(caplog) ->
 
     assert not stage0.abort_calls
     assert "abort: no live binding for req=missing-req in stage-0" in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("weight_method", ["reload_weights", "reset_weights"])
+@pytest.mark.parametrize(
+    ("targets", "codec_stage_id", "ack", "expected"),
+    [
+        ([2], 2, [True], [(1, "prepare"), (2, "mutate")]),
+        ([1], 2, [True], [(1, "prepare"), (1, "mutate")]),
+        (None, 2, [True], [(1, "prepare"), (0, "mutate"), (1, "mutate"), (2, "mutate")]),
+        ([0], 2, [True], [(0, "mutate")]),
+        ([0, 2], 2, {"supported": False, "error": "timeout"}, [(1, "prepare")]),
+        ([2], None, None, [(2, "mutate")]),
+    ],
+)
+async def test_weight_change_retires_first_frame_before_mutating_either_stage(
+    orchestrator_factory, targets, codec_stage_id, ack, expected, weight_method
+) -> None:
+    expected_kwargs = {"weights_path": "/next"} if weight_method == "reload_weights" else {}
+    calls = []
+
+    class Client(FakeCollectiveRpcStageClient):
+        async def collective_rpc_async(self, *, method, timeout=None, args=(), kwargs=None):
+            if method == "prepare_first_frame_weight_change":
+                assert args == (False,)
+                calls.append((self.stage_id, "prepare"))
+                return ack
+            assert method == weight_method
+            assert kwargs == expected_kwargs
+            calls.append((self.stage_id, "mutate"))
+            return [None]
+
+    clients = [Client() for _ in range(3)]
+    for stage_id, client in enumerate(clients):
+        client.stage_id = stage_id
+    pools = _build_stage_pools([[client] for client in clients])
+    pools[1].first_frame_codec_stage_id = codec_stage_id
+    fixture = orchestrator_factory([], stage_pools=pools)
+    try:
+        fixture.request_sync_q.put_nowait(
+            CollectiveRPCRequestMessage(
+                rpc_id="weights", method=weight_method, args=(), kwargs=expected_kwargs, stage_ids=targets
+            )
+        )
+        msg = await _get_rpc_message(fixture)
+        assert calls == expected
+        assert msg.stage_ids == (list(range(3)) if targets is None else targets)
+        if isinstance(ack, dict):
+            assert all(result["supported"] is False and "timeout" in result["error"] for result in msg.results)
+    finally:
+        await _shutdown_orchestrator(fixture)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("weight_method", ["reload_weights", "reset_weights"])
+@pytest.mark.parametrize("targets", [[1], [2], None])
+async def test_shared_talker_rejects_weight_change_from_idle_frontend(targets, mocker, weight_method):
+    from vllm_omni.worker.mixins import OmniWorkerMixin
+
+    decoder = SimpleNamespace(release=Mock())
+    model = SimpleNamespace(first_frame_decoder=decoder)
+    worker = SimpleNamespace(
+        parallel_config=SimpleNamespace(_api_process_count=2),
+        model_runner=SimpleNamespace(get_model=lambda: model),
+    )
+    clients = [FakeCollectiveRpcStageClient(rpc_result=[None]) for _ in range(3)]
+
+    def talker_rpc(*, method, args, **kwargs):
+        if method == "prepare_first_frame_weight_change":
+            return [OmniWorkerMixin.prepare_first_frame_weight_change(worker, *args)]
+        return [None]
+
+    talker_calls = mocker.patch.object(clients[1], "collective_rpc_async", side_effect=talker_rpc)
+
+    def frontend():
+        pools = _build_stage_pools([[client] for client in clients])
+        pools[1].first_frame_codec_stage_id = 2
+        return Orchestrator(
+            asyncio.Queue(),
+            asyncio.Queue(),
+            asyncio.Queue(),
+            pools,
+            async_chunk=True,
+            stage_metadata=[
+                stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)
+            ],
+        )
+
+    busy, idle = frontend(), frontend()
+    busy.request_states["stream"] = OrchestratorRequestState("stream", final_stage_id=2, upstream_first_audio=True)
+    await idle._handle_collective_rpc(
+        CollectiveRPCRequestMessage(rpc_id="weights", method=weight_method, stage_ids=targets, args=(), kwargs={})
+    )
+
+    result = await idle.rpc_async_queue.get()
+    assert result.stage_ids == (list(range(3)) if targets is None else targets)
+    assert all(isinstance(r, dict) and r["supported"] is False and "multiple API" in r["error"] for r in result.results)
+    talker_calls.assert_awaited_once_with(
+        method="prepare_first_frame_weight_change", timeout=None, args=(False,), kwargs={}
+    )
+    assert not clients[0].collective_rpc_calls and not clients[2].collective_rpc_calls
+    assert model.first_frame_decoder is decoder
+    decoder.release.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -4073,6 +4560,7 @@ async def test_raw_stage_error_reaches_caller_before_normal_terminal_routing(moc
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
+        stage_metadata=[],
     )
     orchestrator.stage_pools = pools
     orchestrator.request_states["stuck"] = OrchestratorRequestState(request_id="stuck", final_stage_id=1)
@@ -4115,6 +4603,7 @@ async def test_duplex_session_request_error_finish_is_delivered_as_request_error
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
+        stage_metadata=[],
     )
     duplex_state = OrchestratorRequestState(request_id="duplex-req", session_owned=True)
     plain_state = OrchestratorRequestState(request_id="plain-req")
@@ -4164,6 +4653,76 @@ _PAUSE_MESSAGE = "Generation is paused. Please retry after it resumes."
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("session_owned", "stage_id"), [(True, 0), (False, 0), (True, 1)])
+async def test_input_identity_survives_speaking_unit_decode_but_not_next_segment(mocker, session_owned, stage_id):
+    pools = _build_stage_pools([[FakeStageClient()] for _ in range(stage_id + 1)])
+    mocker.patch.object(pools[stage_id], "process_llm_raw_outputs", new_callable=mocker.AsyncMock, return_value=[])
+    orchestrator = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=asyncio.Queue(),
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=[],
+        stage_metadata=[stage_metadata_for_client(i, pool.stage_client) for i, pool in enumerate(pools)],
+    )
+    orchestrator.stage_pools = pools
+    state = OrchestratorRequestState(request_id="speaking", session_owned=session_owned)
+    state.streaming.enabled = True
+    orchestrator.request_states[state.request_id] = state
+    mocker.patch.object(orchestrator, "_handle_kv_ready_raw_outputs", new_callable=mocker.AsyncMock)
+    mocker.patch.object(
+        orchestrator, "_apply_raw_terminal_stage_finish", new_callable=mocker.AsyncMock, return_value=False
+    )
+    key = "meta.duplex_input_item_id_utf8"
+    identity = torch.tensor(list(b"committed-input"), dtype=torch.uint8)
+
+    async def deliver(metadata, *, finished=False, pooling=None, generation_tokens=None):
+        raw = EngineCoreOutputs(
+            outputs=[
+                OmniEngineCoreOutput(
+                    request_id=state.request_id,
+                    new_token_ids=[1],
+                    multimodal_output=metadata,
+                    pooling_output=pooling,
+                    is_segment_finished=finished,
+                    num_generation_tokens=generation_tokens,
+                )
+            ]
+        )
+        await orchestrator._process_llm_stage_outputs(stage_id, 0, raw, set())
+        return state.streaming.segment(stage_id).output_metadata
+
+    prefill = await deliver({key: identity, "latent": torch.ones(16, 8)})
+    if not session_owned or stage_id != 0:
+        assert prefill == {}
+        assert await deliver({"ordinary": 1}, finished=True, generation_tokens=7) == {"ordinary": 1}
+        return
+    assert set(prefill) == {key}  # Do not retain the model's activation buffer.
+    assert (await deliver({}))[key] is identity
+    finished = await deliver({}, finished=True, generation_tokens=7)
+    assert finished[key] is identity
+    assert finished["segment_output_token_count"] == 7
+    assert await deliver({}, finished=True, generation_tokens=1) == {"segment_output_token_count": 1}
+
+    # A batched step republishes this decoding row's buffer payload, which
+    # may be empty or describe a later append; the unit keeps its identity.
+    await deliver({key: identity})
+    cleared = torch.empty(0, dtype=torch.uint8)
+    later = torch.tensor(list(b"later-input"), dtype=torch.uint8)
+    assert (await deliver({key: cleared}))[key] is identity
+    assert (await deliver({key: later}, finished=True))[key] is identity
+    # The next unit starts a new segment and may clear the identity.
+    assert (await deliver({key: cleared}, finished=True))[key] is cleared
+
+    # A placeholder can arrive before the new unit's actual prefill.
+    await deliver({key: cleared})
+    assert (await deliver(None, pooling={key: later}))[key] is later
+    assert (await deliver({key: identity}, finished=True))[key] is later
+
+    # An empty client-side value can also coincide with a valid MRv2 pooling ID.
+    assert (await deliver({key: cleared}, pooling={key: later}, finished=True))[key] is later
+
+
+@pytest.mark.asyncio
 async def test_raw_stage_error_prefers_request_error_message(mocker):
     pools = _build_stage_pools([[FakeStageClient()], [FakeStageClient()]])
     for pool in pools:
@@ -4174,6 +4733,7 @@ async def test_raw_stage_error_prefers_request_error_message(mocker):
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
     )
     orchestrator.stage_pools = pools
     orchestrator.request_states["stuck"] = OrchestratorRequestState(request_id="stuck", final_stage_id=1)
@@ -4211,6 +4771,7 @@ async def test_duplex_session_error_is_not_emitted_twice(mocker):
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
     )
     orchestrator.stage_pools = pools
     orchestrator.request_states["duplex-req"] = OrchestratorRequestState(
@@ -4247,6 +4808,7 @@ async def test_interaction_wait_does_not_block_playback_or_abort(monkeypatch: py
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
+        stage_metadata=[],
     )
     entered = asyncio.Event()
     release = asyncio.Event()
@@ -4304,6 +4866,7 @@ async def test_interaction_worker_shutdown_cancels_inflight_rpc(monkeypatch: pyt
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
+        stage_metadata=[],
     )
     entered = asyncio.Event()
     cancelled = asyncio.Event()
@@ -4336,6 +4899,7 @@ async def test_interaction_backlog_is_bounded_without_blocking_dispatch() -> Non
         output_async_queue=errors,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[],
+        stage_metadata=[],
     )
     for index in range(65):
         await orchestrator._dispatch_message(
@@ -4343,7 +4907,8 @@ async def test_interaction_backlog_is_bounded_without_blocking_dispatch() -> Non
         )
     error = errors.get_nowait()
     assert error.request_id == "video"
-    assert error.event_id == "64"
+    # Request-scoped, not event-scoped, so the overloaded stream still ends.
+    assert error.event_id is None
     assert error.fatal is False
     assert error.error == "Too many pending interactions"
 
@@ -4439,6 +5004,28 @@ async def test_stage_pool_fans_out_parallel_samples(n: int) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("per_sample_kv", "expected"),
+    [(True, ["req-sample0", "req-sample1", "req-sample2"]), (False, ["req", "req", "req"])],
+)
+async def test_stage_pool_gives_each_sample_its_own_global_id(per_sample_kv: bool, expected: list[str]) -> None:
+    client = FakeStageClient()
+    stage_config = SimpleNamespace(model_config=SimpleNamespace(omni_kv_config={"per_sample_kv": per_sample_kv}))
+    pool = StagePool(0, client, output_processor=FakeOutputProcessor(), stage_vllm_config=stage_config)
+    parent_info = serialize_additional_information({"global_request_id": ["req"], "omni_final_stage_id": 1})
+    request = OmniEngineCoreRequest.from_request(_parallel_sample_request(3), additional_information=parent_info)
+    state = OrchestratorRequestState(request_id="req", sampling_params_list=[request.sampling_params], final_stage_id=1)
+
+    await pool.submit_initial("req", state, request)
+
+    # The AR runner sends each sample's KV under the sample's global request id.
+    sent = [deserialize_additional_information(args[0].additional_information) for args in client.add_request_calls]
+    assert [info["global_request_id"] for info in sent] == [[sample_id] for sample_id in expected]
+    assert all(info["omni_final_stage_id"] == 1 for info in sent)
+    assert deserialize_additional_information(request.additional_information)["global_request_id"] == ["req"]
+
+
+@pytest.mark.asyncio
 async def test_stage_pool_aborts_parent_when_a_sample_fails_to_submit(mocker) -> None:
     class FailingSecondSendClient(FakeStageClient):
         async def add_request_async(self, *args, **kwargs) -> None:
@@ -4483,6 +5070,7 @@ async def test_failed_parallel_sample_fails_its_parent_once(cache_miss: bool) ->
         output_async_queue=output_queue,
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
     )
     request = _parallel_sample_request(2)
     request.sampling_params.detokenize = False
@@ -4527,6 +5115,8 @@ async def test_failed_parallel_sample_fails_its_parent_once(cache_miss: bool) ->
         (1, ["llm", "llm"], 1, False, True),
         (2, ["llm", "llm"], 1, False, False),
         (2, ["llm", "diffusion"], 1, False, False),
+        (2, ["llm", "per-sample-kv diffusion"], 1, False, True),
+        (2, ["llm", "per-sample-kv llm"], 1, False, False),
         (1, ["llm"], 0, True, True),
         (2, ["llm"], 0, True, False),
     ],
@@ -4534,12 +5124,18 @@ async def test_failed_parallel_sample_fails_its_parent_once(cache_miss: bool) ->
 async def test_add_request_rejects_parallel_samples_beyond_the_entry_stage(
     mocker, n: int, stages: list[str], final_stage_id: int, resumable: bool, accepted: bool
 ) -> None:
-    pools = [StagePool(index, FakeStageClient(stage_type=kind)) for index, kind in enumerate(stages)]
+    # "per-sample-kv <type>": the entry stage sends one KV per sample to that stage.
+    pools = [StagePool(index, FakeStageClient(stage_type=kind.split()[-1])) for index, kind in enumerate(stages)]
+    if any(kind.startswith("per-sample-kv") for kind in stages):
+        pools[0]._stage_vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(omni_kv_config={"per_sample_kv": True})
+        )
     orchestrator = Orchestrator(
         request_async_queue=asyncio.Queue(),
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
     )
     fail = mocker.patch.object(orchestrator, "_fail_request_client_error", new_callable=mocker.AsyncMock)
     dispatch = mocker.patch.object(pools[0], "submit_initial", new_callable=mocker.AsyncMock, return_value=0)
@@ -4571,17 +5167,222 @@ async def test_add_request_rejects_parallel_samples_beyond_the_entry_stage(
         assert "req" not in orchestrator.request_states
 
 
+@pytest.mark.parametrize(("async_chunk", "feeds"), [(False, True), (True, False)])
+def test_per_sample_kv_is_not_used_with_async_chunk(async_chunk: bool, feeds: bool) -> None:
+    pools = [StagePool(0, FakeStageClient(stage_type="llm")), StagePool(1, FakeStageClient(stage_type="diffusion"))]
+    pools[0]._stage_vllm_config = SimpleNamespace(model_config=SimpleNamespace(omni_kv_config={"per_sample_kv": True}))
+    orchestrator = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=asyncio.Queue(),
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
+    )
+    # Async-chunk prewarm submits the diffusion stage before the sample count is set.
+    orchestrator.async_chunk = async_chunk
+    assert orchestrator._feeds_per_sample_kv_stage(0, 1) is feeds
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("n", "accepted"), [(6, True), (7, False)])
+async def test_add_request_bounds_per_sample_n_by_max_num_seqs(mocker, n: int, accepted: bool) -> None:
+    # The diffusion stage holds every sample's KV prefix at once.
+    pools = [StagePool(0, FakeStageClient(stage_type="llm")), StagePool(1, FakeStageClient(stage_type="diffusion"))]
+    pools[0]._stage_vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(omni_kv_config={"per_sample_kv": True}),
+        scheduler_config=SimpleNamespace(max_num_seqs=6),
+    )
+    orchestrator = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=asyncio.Queue(),
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
+    )
+    fail = mocker.patch.object(orchestrator, "_fail_request_client_error", new_callable=mocker.AsyncMock)
+    dispatch = mocker.patch.object(pools[0], "submit_initial", new_callable=mocker.AsyncMock, return_value=0)
+
+    await orchestrator._handle_add_request(
+        StageSubmissionMessage(
+            type="add_request",
+            request_id="req",
+            prompt=SimpleNamespace(sampling_params=SamplingParams(n=n), resumable=False),
+            original_prompt={},
+            output_prompt_text=None,
+            sampling_params_list=[SamplingParams(n=n), OmniDiffusionSamplingParams()],
+            final_stage_id=1,
+            preprocess_ms=0,
+            request_timestamp=0,
+            enqueue_ts=0,
+        )
+    )
+
+    if accepted:
+        fail.assert_not_awaited()
+        dispatch.assert_awaited_once()
+    else:
+        dispatch.assert_not_awaited()
+        assert "n=7 exceeds stage 0's max_num_seqs=6" in fail.await_args.args[2]
+
+
+@pytest.mark.asyncio
+async def test_add_request_drops_a_client_per_sample_kv_count(mocker) -> None:
+    pools = [StagePool(0, FakeStageClient(stage_type="llm")), StagePool(1, FakeStageClient(stage_type="diffusion"))]
+    orchestrator = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=asyncio.Queue(),
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
+    )
+    dispatch = mocker.patch.object(pools[0], "submit_initial", new_callable=mocker.AsyncMock, return_value=0)
+    request = _parallel_sample_request(1)
+    client_params = OmniDiffusionSamplingParams(extra_args={PER_SAMPLE_KV_COUNT_KEY: 4, "user": 1})
+
+    await orchestrator._handle_add_request(
+        StageSubmissionMessage(
+            type="add_request",
+            request_id="req",
+            prompt=request,
+            original_prompt={},
+            output_prompt_text=None,
+            sampling_params_list=[request.sampling_params, client_params],
+            final_stage_id=1,
+            preprocess_ms=0,
+            request_timestamp=0,
+            enqueue_ts=0,
+        )
+    )
+
+    dispatch.assert_awaited_once()
+    assert orchestrator.request_states["req"].sampling_params_list[1].extra_args == {"user": 1}
+
+
+@pytest.mark.parametrize(("n", "per_sample_kv", "count"), [(3, True, 3), (1, True, None), (3, False, None)])
+def test_diffusion_params_carry_the_sample_count(n: int, per_sample_kv: bool, count: int | None) -> None:
+    pools = [StagePool(0, FakeStageClient(stage_type="llm")), StagePool(1, FakeStageClient(stage_type="diffusion"))]
+    pools[0]._stage_vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(omni_kv_config={"per_sample_kv": per_sample_kv})
+    )
+    orchestrator = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=asyncio.Queue(),
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
+    )
+    params = OmniDiffusionSamplingParams(extra_args={PER_SAMPLE_KV_COUNT_KEY: 9})  # a client-supplied count
+    state = OrchestratorRequestState(request_id="req", sampling_params_list=[SamplingParams(n=n), params])
+
+    sent = orchestrator._diffusion_params_for_samples(state, 0, params)
+
+    assert sent.extra_args.get(PER_SAMPLE_KV_COUNT_KEY) == count
+    assert params.extra_args == {PER_SAMPLE_KV_COUNT_KEY: 9}  # the request's params are not mutated
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("resumable", "model_type", "method", "final_stage_id", "async_chunk", "runner", "accepted"),
+    [
+        (True, "qwen3_omni_moe", "dflash", 1, False, "v1", False),
+        (True, "qwen3_omni_moe", "dflash", 1, True, "v1", True),
+        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-scheduler", True),
+        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-native", True),
+        (True, "qwen3_omni_moe", "dflash", 1, True, "v2-mixed", False),
+        (True, "qwen3_omni_moe", "dflash", 0, False, "v1", True),
+        (False, "qwen3_omni_moe", "dflash", 1, False, "v1", True),
+        (True, "qwen3_omni_moe", None, 1, False, "v1", True),
+        (True, "qwen3_omni_moe", "mtp", 1, False, "v1", True),
+        (True, "other_model", "dflash", 1, False, "v1", True),
+    ],
+)
+async def test_qwen3_omni_dflash_resumable_admission(
+    mocker,
+    tmp_path,
+    resumable: bool,
+    model_type: str,
+    method: str | None,
+    final_stage_id: int,
+    async_chunk: bool,
+    runner: str,
+    accepted: bool,
+) -> None:
+    artifact_dir = tmp_path / "request-artifacts"
+    artifact_dir.mkdir()
+    pool = StagePool(
+        0,
+        FakeStageClient(),
+        stage_vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type=model_type),
+                use_v2_model_runner=runner.startswith("v2"),
+                supports_native_mrv2_data_plane=runner in {"v2-native", "v2-mixed"},
+                async_chunk=async_chunk,
+            ),
+            speculative_config=SimpleNamespace(method=method) if method else None,
+        ),
+    )
+    downstream_config = (
+        SimpleNamespace(model_config=pool.stage_vllm_config.model_config) if runner == "v2-native" else None
+    )
+    output_queue: asyncio.Queue = asyncio.Queue()
+    pools = [pool, StagePool(1, FakeStageClient(), stage_vllm_config=downstream_config)]
+    orchestrator = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=output_queue,
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
+        async_chunk=async_chunk,
+    )
+    mocker.patch.object(orchestrator, "_prewarm_async_chunk_stages", new_callable=mocker.AsyncMock)
+    dispatch = mocker.patch.object(pool, "submit_initial", new_callable=mocker.AsyncMock, return_value=0)
+    await orchestrator._handle_add_request(
+        StageSubmissionMessage(
+            type="add_request",
+            request_id="req",
+            prompt=SimpleNamespace(sampling_params=SamplingParams(), resumable=resumable),
+            original_prompt={},
+            output_prompt_text=None,
+            sampling_params_list=[SamplingParams(), SamplingParams()],
+            final_stage_id=final_stage_id,
+            preprocess_ms=0,
+            request_timestamp=0,
+            enqueue_ts=0,
+            request_artifact_dirs=[str(artifact_dir)],
+        )
+    )
+    if accepted:
+        assert output_queue.empty(), output_queue.get_nowait()
+        dispatch.assert_awaited_once()
+        assert output_queue.empty()
+        assert artifact_dir.exists()
+        assert orchestrator.request_states["req"].request_artifact_dirs == {str(artifact_dir)}
+    else:
+        dispatch.assert_not_awaited()
+        error = output_queue.get_nowait()
+        assert isinstance(error, ErrorMessage)
+        assert error.status_code == 400 and error.fatal is False
+        assert "streaming (resumable) input is not supported with Qwen3-Omni DFlash" in error.error
+        assert "req" not in orchestrator.request_states
+        assert pool.get_bound_replica_id("req") is None
+        assert not artifact_dir.exists()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("watermarking", "accepted"), [(None, False), (False, True)])
 async def test_add_request_rejects_parallel_samples_on_a_watermarking_stage(
-    mocker, watermarking: bool | None, accepted: bool
+    mocker, tmp_path, watermarking: bool | None, accepted: bool
 ) -> None:
+    artifact_dir = tmp_path / "request-artifacts"
+    artifact_dir.mkdir()
     pool = _audio_stage_pool(_audio_stage_client("llm"))
     orchestrator = Orchestrator(
         request_async_queue=asyncio.Queue(),
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=[pool],
+        stage_metadata=[stage_metadata_for_client(0, pool.stage_client)],
     )
     fail = mocker.patch.object(orchestrator, "_fail_request_client_error", new_callable=mocker.AsyncMock)
     dispatch = mocker.patch.object(pool, "submit_initial", new_callable=mocker.AsyncMock, return_value=0)
@@ -4599,15 +5400,19 @@ async def test_add_request_rejects_parallel_samples_on_a_watermarking_stage(
             preprocess_ms=0,
             request_timestamp=0,
             enqueue_ts=0,
+            request_artifact_dirs=[str(artifact_dir)],
         )
     )
 
     if accepted:
         fail.assert_not_awaited()
         dispatch.assert_awaited_once()
+        assert artifact_dir.exists()
+        assert orchestrator.request_states["req"].request_artifact_dirs == {str(artifact_dir)}
     else:
         dispatch.assert_not_awaited()
         fail.assert_awaited_once_with("req", 0, "n > 1 is not supported with output watermarking on stage 0")
+        assert not artifact_dir.exists()
 
 
 @pytest.mark.asyncio
@@ -4621,8 +5426,10 @@ async def test_add_request_rejects_parallel_samples_on_a_watermarking_stage(
     ids=["middle-stage-n2", "watermarked-final-stage-n2", "n1-everywhere"],
 )
 async def test_add_request_rejects_parallel_samples_on_a_later_stage_before_submission(
-    mocker, stage_n: list[int], watermark_final: bool, rejected_stage: int | None
+    mocker, tmp_path, stage_n: list[int], watermark_final: bool, rejected_stage: int | None
 ) -> None:
+    artifact_dir = tmp_path / "request-artifacts"
+    artifact_dir.mkdir()
     pools = [StagePool(0, FakeStageClient()), StagePool(1, FakeStageClient())]
     pools.append(_audio_stage_pool(_audio_stage_client("llm")) if watermark_final else StagePool(2, FakeStageClient()))
     assert pools[2].will_watermark(SamplingParams(n=2)) is watermark_final
@@ -4631,6 +5438,7 @@ async def test_add_request_rejects_parallel_samples_on_a_later_stage_before_subm
         output_async_queue=asyncio.Queue(),
         rpc_async_queue=asyncio.Queue(),
         stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
     )
     fail = mocker.patch.object(orchestrator, "_fail_request_client_error", new_callable=mocker.AsyncMock)
     submits = [
@@ -4649,12 +5457,15 @@ async def test_add_request_rejects_parallel_samples_on_a_later_stage_before_subm
             preprocess_ms=0,
             request_timestamp=0,
             enqueue_ts=0,
+            request_artifact_dirs=[str(artifact_dir)],
         )
     )
 
     if rejected_stage is None:
         fail.assert_not_awaited()
         submits[0].assert_awaited_once()
+        assert artifact_dir.exists()
+        assert orchestrator.request_states["req"].request_artifact_dirs == {str(artifact_dir)}
     else:
         fail.assert_awaited_once_with(
             "req", 0, f"n > 1 is supported only on the entry stage 0; stage {rejected_stage} has n=2"
@@ -4662,3 +5473,184 @@ async def test_add_request_rejects_parallel_samples_on_a_later_stage_before_subm
         for submit in submits:
             submit.assert_not_awaited()
         assert "req" not in orchestrator.request_states
+        assert not artifact_dir.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [False, True])
+async def test_complete_requests_are_serial_only_with_shared_weights(orchestrator_factory, mocker, shared):
+    """A second AR request waits for DiT1 only when the shared group is enabled."""
+    ar = FakeStageClient()
+    dit = FakeStageClient(
+        stage_type="diffusion", final_output=True, final_output_type="image", next_inputs=[{"prompt": "draw a cat"}]
+    )
+    processor = FakeOutputProcessor()
+    group = mocker.Mock(spec=SharingRuntime, state="READY")
+    group.monitor = AsyncMock(side_effect=lambda stop: stop.wait())
+
+    # An async callback must await the stop event, not return its coroutine.
+    async def monitor(stop):
+        await stop.wait()
+
+    group.monitor = AsyncMock(side_effect=monitor)
+    group.close = AsyncMock()
+    group.drain_requests = AsyncMock()
+    harness = orchestrator_factory(
+        [ar, dit], output_processors=[processor, FakeOutputProcessor()], weight_sharing=group if shared else None
+    )
+    try:
+        for rid in ("one", "two"):
+            await _enqueue_add_request(
+                harness,
+                request_id=rid,
+                prompt=_processed_request(rid, _sampling_params()),
+                original_prompt={"prompt": "cat"},
+                sampling_params_list=[_sampling_params(), OmniDiffusionSamplingParams()],
+                final_stage_id=1,
+            )
+        await _wait_for(lambda: len(ar.add_request_calls) >= 1)
+        if shared:
+            await _wait_for(lambda: "two" in harness.orchestrator._shared_requests.pending)
+            assert len(ar.add_request_calls) == 1
+        else:
+            await _wait_for(lambda: len(ar.add_request_calls) == 2)
+            assert harness.orchestrator._shared_requests is None
+
+        processor.request_outputs = [_build_request_output("one", token_ids=[4], finished=True)]
+        ar.push_engine_core_outputs(_engine_core_outputs("one", 1.0))
+        await _wait_for(lambda: len(dit.add_request_calls) == 1)
+        assert len(ar.add_request_calls) == (1 if shared else 2)
+        dit.push_diffusion_output(OmniRequestOutput(request_id="one", finished=True, images=["image-one"]))
+        await _wait_for(lambda: len(ar.add_request_calls) == 2)
+        processor.request_outputs = [_build_request_output("two", token_ids=[5], finished=True)]
+        ar.push_engine_core_outputs(_engine_core_outputs("two", 2.0))
+        await _wait_for(lambda: len(dit.add_request_calls) == 2)
+        dit.push_diffusion_output(OmniRequestOutput(request_id="two", finished=True, images=["image-two"]))
+        await _wait_for(lambda: not harness.orchestrator.request_states)
+        group.drain_requests.assert_not_called()
+    finally:
+        await _shutdown_orchestrator(harness)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_stage", [0, 1])
+async def test_shared_cancel_drains_active_work_and_removes_queued_request(orchestrator_factory, mocker, cancel_stage):
+    ar = FakeStageClient()
+    dit = FakeStageClient(stage_type="diffusion", final_output=True, final_output_type="image")
+    processor = FakeOutputProcessor()
+    group = mocker.Mock(spec=SharingRuntime, state="READY")
+
+    async def monitor(stop):
+        await stop.wait()
+
+    drain_entered, drain_done = threading.Event(), threading.Event()
+
+    async def drain():
+        drain_entered.set()
+        assert await asyncio.to_thread(drain_done.wait, 5)
+
+    group.monitor = AsyncMock(side_effect=monitor)
+    group.close = AsyncMock()
+    group.drain_requests = AsyncMock(side_effect=drain)
+    harness = orchestrator_factory(
+        [ar, dit], output_processors=[processor, FakeOutputProcessor()], weight_sharing=group
+    )
+    try:
+        for rid in ("one", "two", "three"):
+            await _enqueue_add_request(
+                harness,
+                request_id=rid,
+                prompt=_processed_request(rid, _sampling_params()),
+                original_prompt={"prompt": "cat"},
+                sampling_params_list=[_sampling_params(), OmniDiffusionSamplingParams()],
+                final_stage_id=1,
+            )
+        await _wait_for(
+            lambda: len(ar.add_request_calls) == 1 and len(harness.orchestrator._shared_requests.pending) == 2
+        )
+        await _enqueue_abort_request(harness, ["two"])
+        await _wait_for(lambda: "two" not in harness.orchestrator._shared_requests.pending)
+        assert len(ar.add_request_calls) == 1
+        group.drain_requests.assert_not_called()
+        if cancel_stage == 1:
+            processor.request_outputs = [_build_request_output("one", token_ids=[4], finished=True)]
+            ar.push_engine_core_outputs(_engine_core_outputs("one", 1.0))
+            await _wait_for(lambda: len(dit.add_request_calls) == 1)
+        await _enqueue_abort_request(harness, ["one"])
+        await _wait_for(drain_entered.is_set)
+        assert len(ar.add_request_calls) == 1
+        drain_done.set()
+        await _wait_for(lambda: len(ar.add_request_calls) == 2)
+        assert ar.add_request_calls[-1][0].request_id == "three"
+        assert all(call[0].request_id != "two" for call in ar.add_request_calls)
+    finally:
+        drain_done.set()
+        await _shutdown_orchestrator(harness)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("shared", [False, True])
+async def test_shared_kv_ready_waits_for_ar_terminal_output(mocker, shared):
+    orch = object.__new__(Orchestrator)
+    orch.async_chunk = False
+    orch.weight_sharing = mocker.Mock(spec=SharingRuntime) if shared else None
+    orch.request_states = {
+        "one": OrchestratorRequestState(request_id="one", prompt="cat", sampling_params_list=[], final_stage_id=1)
+    }
+    orch._cfg_tracker = mocker.Mock()
+    orch._cfg_tracker.is_companion.return_value = False
+    orch._cfg_tracker.has_companions.return_value = False
+    forward = mocker.patch.object(orch, "_forward_to_next_stage", new_callable=AsyncMock)
+    raw = OmniEngineCoreOutput(request_id="one", new_token_ids=[], kv_transfer_params={"kv_ready": True})
+    await orch._handle_kv_ready_raw_outputs(0, OmniEngineCoreOutputs(outputs=[raw]))
+    assert forward.await_count == (0 if shared else 1)
+    raw.finish_reason = FinishReason.STOP
+    await orch._handle_kv_ready_raw_outputs(0, OmniEngineCoreOutputs(outputs=[raw]))
+    assert forward.await_count == (1 if shared else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prewarmed", [True, False])
+async def test_empty_next_input_aborts_only_prewarmed_downstream(prewarmed: bool) -> None:
+    """A non-judged pipeline whose bridge yields no input ends the request with an empty output.
+
+    Stages that async-chunk prewarm already submitted can never receive input
+    now, so they are aborted; without a prewarm nothing is aborted (unchanged).
+    """
+    clients = [FakeStageClient(final_output=index == 4) for index in range(5)]
+    pools = _build_stage_pools(
+        [[client] for client in clients],
+        output_processors=[FakeOutputProcessor() for _ in clients],
+        stage_vllm_configs=[SimpleNamespace(model_config=SimpleNamespace(max_model_len=64)) for _ in clients],
+    )
+    output_queue: asyncio.Queue = asyncio.Queue()
+    orchestrator = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=output_queue,
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=pools,
+        stage_metadata=[stage_metadata_for_client(stage_id, pool.stage_client) for stage_id, pool in enumerate(pools)],
+    )
+    req_state = OrchestratorRequestState(
+        request_id="req-empty-bridge",
+        sampling_params_list=[_sampling_params() for _ in clients],
+        final_stage_id=4,
+    )
+    submitted = [0, 1, 4] if prewarmed else [0, 1]
+    for stage_id in submitted:
+        # Bind the request where it actually ran (and where async-chunk prewarmed it).
+        await pools[stage_id].submit_initial(
+            "req-empty-bridge", req_state, SimpleNamespace(request_id="req-empty-bridge", prompt_token_ids=[1])
+        )
+        req_state.stage_submit_ts[stage_id] = float(stage_id)
+    orchestrator.request_states["req-empty-bridge"] = req_state
+    stage_output = SimpleNamespace(request_id="req-empty-bridge", finished=True, outputs=[])
+
+    await orchestrator._forward_to_next_stage("req-empty-bridge", 1, stage_output, req_state)
+
+    message = output_queue.get_nowait()
+    assert message.finished and message.stage_id == 4
+    assert "req-empty-bridge" not in orchestrator.request_states
+    aborted = [index for index, client in enumerate(clients) if client.abort_calls]
+    assert aborted == ([0, 1, 4] if prewarmed else [])
+    assert clients[2].add_request_calls == []

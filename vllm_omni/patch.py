@@ -11,7 +11,6 @@ from functools import cached_property
 import torch
 from aenum import extend_enum
 from vllm.config import ModelConfig as _OriginalModelConfig
-from vllm.config import VllmConfig as _OriginalVllmConfig
 from vllm.inputs import TokensPrompt as _OriginalTokensPrompt
 from vllm.model_executor.layers.rotary_embedding import (
     MRotaryEmbedding as _OriginalMRotaryEmbedding,
@@ -24,45 +23,21 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.request import StreamingUpdate as _OriginalStreamingUpdate
 
 import vllm_omni.logger  # noqa: F401
-from vllm_omni.cudagraph.moe_routing_batch_descriptor import (
-    patch_batch_descriptor_moe_routing_key,
-)
-from vllm_omni.cudagraph.moe_routing_dispatcher import patch_cudagraph_dispatcher_moe_routing
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreOutputs, OmniEngineCoreRequest
 from vllm_omni.inputs.audio import apply_soundfile_first_audio_decode_patch
 from vllm_omni.inputs.data import OmniTokensPrompt
+from vllm_omni.inputs.video import apply_opencv_capture_reuse_patch
 from vllm_omni.model_executor.layers.rotary_embedding import OmniMRotaryEmbedding
 from vllm_omni.request import OmniRequest, OmniStreamingUpdate
 from vllm_omni.utils.mm_prefix import apply_img2img_mm_prefix_patch
 
 _PATCH_LOGGER = logging.getLogger("vllm_omni.patch")
 
-# #9865: BatchDescriptor.moe_routing_key + CudagraphDispatcher expansion.
-# Must run before runners import BatchDescriptor into local names.
-patch_batch_descriptor_moe_routing_key()
-patch_cudagraph_dispatcher_moe_routing()
-
 # Decoder rounding is visible to audio encoders and can change mixed-media
 # answers. Preserve Omni's existing default while retaining explicit choices.
 apply_soundfile_first_audio_decode_patch()
+apply_opencv_capture_reuse_patch()
 apply_img2img_mm_prefix_patch()
-
-# Omni's deploy config selects a runner per stage. vLLM 0.31's config property
-# otherwise defaults to v2 independently of the runner selected by our workers,
-# making shared consumers such as InputProcessor choose the wrong API.
-_runner_property = _OriginalVllmConfig.use_v2_model_runner
-if not getattr(_runner_property.fget, "_omni_stage_runner", False):
-
-    def _patched_use_v2_model_runner(self, _upstream=_runner_property.fget):
-        # Lazy import keeps the package's patch/config initialization acyclic.
-        from vllm_omni.config.model import OmniModelConfig
-
-        if isinstance(self.model_config, OmniModelConfig):
-            return self.model_config.use_v2_model_runner
-        return _upstream(self)
-
-    setattr(_patched_use_v2_model_runner, "_omni_stage_runner", True)
-    _OriginalVllmConfig.use_v2_model_runner = property(_patched_use_v2_model_runner)
 
 # =============================================================================
 # Patch ModelConfig.is_mm_prefix_lm to support omni-specific models
@@ -629,7 +604,31 @@ _patch_inductor_factorable_divisibility()
 # its empty-chunk-list path).
 #
 # FRAGILITY: Relies on ``_python_free_callback`` being a regular method and on
-# ``use_memory_pool()`` resolving ``unmap_and_release`` from the module globals.
+# the unmap helper being reachable through ``CuMemAllocator._unmap_and_release``
+# (a module global before upstream #66518; the staticmethod the pool sweep
+# ``_trim`` and the sleep path call on ``self`` afterwards).
+
+
+def _cumem_allocator_helpers(cumem_module):
+    """Resolve the CuMemAllocator helper trio.
+
+    Upstream #66518 moved the module-level helpers to ``CuMemAllocator``
+    staticmethods; module globals win when present.
+    """
+    from vllm.device_allocator.cumem import CuMemAllocator
+
+    unmap_and_release = getattr(cumem_module, "unmap_and_release", None)
+    create_and_map = getattr(cumem_module, "create_and_map", None)
+    release_backup = getattr(cumem_module, "release_cpu_backup", None)
+    if unmap_and_release is None:
+        unmap_and_release = CuMemAllocator._unmap_and_release
+    if create_and_map is None:
+        create_and_map = CuMemAllocator._create_and_map
+    if release_backup is None:
+        release_backup = getattr(CuMemAllocator, "_release_cpu_backup", None)
+    return unmap_and_release, create_and_map, release_backup
+
+
 def _cumem_platform_is_rocm() -> bool:
     from vllm.platforms import current_platform
 
@@ -653,13 +652,23 @@ def release_cumem_allocations_for_shutdown(allocator) -> int:
     """
     from vllm.device_allocator import cumem as cumem_module
 
+    # Since the v0.34 pin, sleep backups are mmap'd + cudaHostRegister'd by
+    # create_cpu_backup() and must be unregistered (release_cpu_backup, the
+    # pin's own release-then-null order) before the last reference is dropped;
+    # a stale registration poisons later host mappings in this process.
+    unmap_and_release, _, release_backup = _cumem_allocator_helpers(cumem_module)
+    if release_backup is None:
+        _PATCH_LOGGER.debug("[cumem-cuda] release_cpu_backup unavailable; backup drop keeps legacy semantics")
+
     swept_handles = allocator.__dict__.setdefault("_omni_swept_handles", {})
     retired_bytes = 0
     for ptr, data in list(allocator.pointer_to_data.items()):
         if not data.is_asleep:
             # Keep the entry visible until the physical unmap succeeds. If it
             # fails, get_current_usage() must continue to report the leak.
-            cumem_module.unmap_and_release(data.handle)
+            unmap_and_release(data.handle)
+        if data.cpu_backup_tensor is not None and release_backup is not None:
+            release_backup(data.cpu_backup_tensor)
         data.cpu_backup_tensor = None
         removed = allocator.pointer_to_data.pop(ptr, None)
         if removed is not data:
@@ -683,7 +692,16 @@ def _patch_cumem_free_callback_cuda() -> None:
     if getattr(CuMemAllocator._python_free_callback, "_omni_cumem_cuda_patched", False):
         return
 
-    original_unmap_and_release = cumem_module.unmap_and_release
+    # Resolve before overwriting anything: the tracking closure must wrap the
+    # pristine helper, never itself. At the #66518+ pins the class staticmethod
+    # is the binding the pool sweep (_trim) and the sleep path actually call.
+    original_unmap_and_release, create_and_map, release_backup = _cumem_allocator_helpers(cumem_module)
+
+    # v0.34-pin backups are cudaHostRegister'd; unregister them exactly like
+    # the pin's own _python_free_callback does (release, then null) instead of
+    # dropping the last reference to a still-registered mmap.
+    if release_backup is None:
+        _PATCH_LOGGER.debug("[cumem-cuda] release_cpu_backup unavailable; backup drop keeps legacy semantics")
 
     def _tracking_unmap_and_release(allocation_handle) -> None:
         original_unmap_and_release(allocation_handle)
@@ -698,7 +716,7 @@ def _patch_cumem_free_callback_cuda() -> None:
         if _cumem_platform_is_rocm():
             device, size, d_mem, _ = allocation_handle
             return (device, size, d_mem, [])
-        cumem_module.create_and_map(allocation_handle)
+        create_and_map(allocation_handle)
         return allocation_handle
 
     def _patched_free_callback(self, ptr: int) -> tuple:
@@ -709,6 +727,8 @@ def _patch_cumem_free_callback_cuda() -> None:
                 raise KeyError(ptr)
             return _releasable_handle(swept)
         if data.cpu_backup_tensor is not None:
+            if release_backup is not None:
+                release_backup(data.cpu_backup_tensor)
             data.cpu_backup_tensor = None
         if data.is_asleep:
             return _releasable_handle(data.handle)
@@ -718,7 +738,12 @@ def _patch_cumem_free_callback_cuda() -> None:
 
     setattr(_patched_free_callback, "_omni_cumem_cuda_patched", True)
     CuMemAllocator._python_free_callback = _patched_free_callback
-    cumem_module.unmap_and_release = _tracking_unmap_and_release
+    if hasattr(cumem_module, "unmap_and_release"):
+        cumem_module.unmap_and_release = _tracking_unmap_and_release
+    else:
+        # #66518 pins resolve the sweep through the class staticmethod; patch
+        # that binding instead of the (removed) module global.
+        CuMemAllocator._unmap_and_release = staticmethod(_tracking_unmap_and_release)
     _PATCH_LOGGER.info("[cumem-cuda] CuMemAllocator free path patched: swept and asleep blocks are released safely.")
 
 
@@ -832,3 +857,64 @@ def _patch_mrv2_stop_token_capacity() -> None:
 
 
 _patch_mrv2_stop_token_capacity()
+
+
+def _patch_ascend_ngram() -> None:
+    # Runner selection happens here. Both speculator factory bindings are
+    # handled in platforms/npu/worker/npu_omni_model_runner.py.
+    from vllm_omni.worker_v2.ngram_adapter import allow_ascend_scheduler_ngram
+
+    allow_ascend_scheduler_ngram()
+
+
+_patch_ascend_ngram()
+
+
+def _patch_weak_ref_tensors_dict_payloads() -> None:
+    """Let cudagraph weak-ref traversal pass through Omni payload dicts.
+
+    vLLM 0.34's ``weak_ref_tensors`` recurses into nested containers and
+    raises ``ValueError`` on plain dicts (and Nones). Omni stage models return
+    ``OmniOutput`` NamedTuples whose ``multimodal_outputs`` field is a dict of
+    tensors; CUDAGraphWrapper weak-references exactly that output at capture
+    and replay (vllm/compilation/cuda_graph.py), so a dict payload would kill
+    every graphed stage step. Baseline applied the storage-alias primitive per
+    tuple element, which passed dicts through untouched. The patch adds a dict
+    branch (recursing over values) — every non-dict input keeps the original
+    code path, and dicts previously raised, so no upstream caller can regress.
+    Bound names are rebound in the two modules that from-import the helper.
+    """
+    from vllm.utils import torch_utils
+
+    original = torch_utils.weak_ref_tensors
+    if getattr(original, "_omni_dict_payloads", False):
+        return
+
+    def weak_ref_tensors_with_dicts(tensors):
+        # Baseline dispatched the storage-alias primitive per tuple element,
+        # so dicts and Nones (OmniOutput's optional fields) passed through
+        # untouched — the primitive returns non-tensors as-is. vLLM 0.34
+        # recurses containers instead and raises on both.
+        if isinstance(tensors, dict):
+            return tensors
+        if tensors is None:
+            return None
+        return original(tensors)
+
+    weak_ref_tensors_with_dicts._omni_dict_payloads = True  # type: ignore[attr-defined]
+    weak_ref_tensors_with_dicts.__wrapped__ = original  # type: ignore[attr-defined]
+    torch_utils.weak_ref_tensors = weak_ref_tensors_with_dicts
+    # Rebind early from-imports so the production cudagraph path sees the patch.
+    for module_name in (
+        "vllm.compilation.cuda_graph",
+        "vllm.compilation.breakable_cudagraph",
+    ):
+        try:
+            module = importlib.import_module(module_name)
+        except ImportError:
+            continue
+        if getattr(module, "weak_ref_tensors", None) is original:
+            module.weak_ref_tensors = weak_ref_tensors_with_dicts
+
+
+_patch_weak_ref_tensors_dict_payloads()

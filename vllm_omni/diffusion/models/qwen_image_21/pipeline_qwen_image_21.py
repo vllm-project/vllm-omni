@@ -28,6 +28,7 @@ from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_qwenimage21 import (
     DistributedAutoencoderKLQwenImage21,
 )
+from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
     get_forward_context,
@@ -381,8 +382,14 @@ class QwenImage21Pipeline(
                 subfolder="text_encoder",
                 prefetch_list=qwen_subfolders,
                 local_files_only=local_files_only,
-            ).to(self.device)
+            )
+            # Shard on CPU (no-op unless text_encoder_tp_size > 1) before moving to device.
+            self.text_encoder = maybe_shard_text_encoder(self.text_encoder, od_config).to(self.device)
         else:
+            if od_config.parallel_config.text_encoder_tp_size > 1:
+                raise ValueError(
+                    "Qwen-Image-2.1: --text-encoder-tp-size > 1 is not supported with a quantized text encoder"
+                )
             # Quantized path: build the HF model on meta, swap its nn.Linear
             # modules for vLLM quantizable linears, and stream the weights
             # through the pipeline loader (same integration as Z-Image). The
@@ -1117,7 +1124,7 @@ class QwenImage21Pipeline(
         width: int,
         output_type: str = "pil",
     ) -> DiffusionOutput:
-        """Unpack, denormalize, and VAE-decode latents into a DiffusionOutput."""
+        """Decode latents, completing PIL's device transfer before the next CUDA graph capture."""
         if output_type == "latent":
             return DiffusionOutput(
                 output=latents,
@@ -1138,6 +1145,8 @@ class QwenImage21Pipeline(
         )
         latents = latents * latents_std + latents_mean
         image = self.vae.decode(latents, return_dict=False)[0][:, :, 0]
+        if output_type == "pil" and image.is_cuda and self.transformer.enable_cuda_graph_decode:
+            image = image.cpu()
         return DiffusionOutput(
             output=image,
             stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
@@ -1299,7 +1308,12 @@ class QwenImage21Pipeline(
         return "decode" if any("key" in branch for branch in first.values()) else "prefill"
 
     def _release_idle_decode_graphs(self) -> None:
-        """Free finished requests' static prefix copies before the next prefill allocates."""
+        """Reclaim finished requests' static prefix copies before the next prefill allocates.
+
+        With opt-in persistent retention (cuda_graph_persistent_decode) idle
+        entries are kept for re-adoption instead of dropped; only failure
+        markers are cleared.
+        """
         manager = getattr(self.transformer, "_decode_graph_manager", None)
         if manager is None:
             return
@@ -1309,7 +1323,8 @@ class QwenImage21Pipeline(
         """Drop this request's prefix KV and geometry when the runner retires it.
 
         The graph table is left alone here. The owner weakref dies with this
-        cache, and the next prefill drops that dead entry before it allocates.
+        cache; the next prefill drops that dead entry (default) or re-adopts
+        it (opt-in persistent retention) before it allocates.
         """
         extra = getattr(state, "extra", None)
         if isinstance(extra, dict):

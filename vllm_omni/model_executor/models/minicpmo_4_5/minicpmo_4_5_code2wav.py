@@ -17,6 +17,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+import numpy as np
 import soundfile as sf
 import torch
 import torch.nn as nn
@@ -26,16 +27,17 @@ from vllm.logger import init_logger
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.utils.device_copy import to_device_nonblocking
 
-from .batched_token2wav import (
+from .code2wav.graphs import ResidentAttCache, _format_memory_delta, _memory_snapshot
+from .code2wav.token2wav import (
     BatchedToken2Wav,
     BatchedToken2WavState,
     PromptFeatures,
     row_offset_signature,
     state_shape_signature,
 )
-from .code2wav_watchdog import Code2WavWatchdog
-from .config_flags import read_bool_flag
-from .cuda_graph_wrapper import ResidentAttCache, _format_memory_delta, _memory_snapshot
+from .code2wav.watchdog import Code2WavWatchdog
+from .config import read_bool_flag, resolve_token2wav_trt_config, stage_connector_extra
+from .handoff import TEXT_WITHOUT_AUDIO_KEY
 
 if TYPE_CHECKING:
     from vllm_omni.core.sched.output import OmniRequestPrewarm
@@ -44,6 +46,11 @@ logger = init_logger(__name__)
 
 
 _DEFAULT_PROMPT_WAV = Path("assets") / "HT_ref_audio.wav"
+_FALLBACK_PROMPT_WAVS = (
+    _DEFAULT_PROMPT_WAV,
+    Path("system_ref_audio.wav"),
+    Path("assets") / "system_ref_audio.wav",
+)
 
 
 @lru_cache(maxsize=8)
@@ -124,8 +131,13 @@ def _stage_matmul_policy(tf32_mode: str) -> Iterator[None]:
 
 
 def default_prompt_wav(model_path: str) -> str:
-    """Return the model-bundled MiniCPM prompt WAV path."""
-    return str(Path(model_path) / _DEFAULT_PROMPT_WAV)
+    """Return the model-bundled MiniCPM / Sage-Interaction prompt WAV path."""
+    base = Path(model_path)
+    for rel in _FALLBACK_PROMPT_WAVS:
+        candidate = base / rel
+        if candidate.is_file():
+            return str(candidate)
+    return str(base / _DEFAULT_PROMPT_WAV)
 
 
 def _batch_error(reason: str, **details: Any) -> RuntimeError:
@@ -358,6 +370,7 @@ class _WorkItem:
     segment_end: bool
     turn_end: bool
     has_payload: bool = True
+    text_without_audio: bool = False
 
 
 def _slot_resident(item: _WorkItem) -> bool:
@@ -424,6 +437,9 @@ class MiniCPMO45Code2Wav(nn.Module):
         # competes with the thinker's decode on a shared GPU.
         self._ref_prefetch_enabled = read_bool_flag(extra, "token2wav_ref_prefetch", True)
         self._ref_prefetch_setup = read_bool_flag(extra, "token2wav_ref_prefetch_setup", False)
+        self._ref_cpu_prefetch_workers = int(extra.get("token2wav_ref_cpu_prefetch_workers", 0))
+        if self._ref_cpu_prefetch_workers < 0:
+            raise ValueError("token2wav_ref_cpu_prefetch_workers must be >= 0")
         self._ref_prefetch_max_waiters = int(extra.get("token2wav_ref_prefetch_max_waiters", 1))
         if self._ref_prefetch_max_waiters < 1:
             raise ValueError("token2wav_ref_prefetch_max_waiters must be >= 1")
@@ -475,13 +491,26 @@ class MiniCPMO45Code2Wav(nn.Module):
             encoder_rows = list(range(1, int(encoder_rows) + 1))
         if not encoder_rows or any(row < 1 for row in encoder_rows):
             raise ValueError("MiniCPM-o code2wav_encoder_graph_rows must be positive")
+        padded_history = int(extra.get("code2wav_encoder_padded_flow_history", 0))
+        if padded_history < 0 or padded_history % 2:
+            raise ValueError("code2wav_encoder_padded_flow_history must be zero or a positive even number")
         self._chunk_encoder_graph_config = {
+            "padded_flow_history": padded_history,
+            "padded_flow_continuations": os.getenv("VLLM_OMNI_REPLICA_ID", "0") == "0"
+            and read_bool_flag(extra, "code2wav_encoder_padded_flow_continuations", False),
             "enabled": read_bool_flag(extra, "enable_code2wav_encoder_graph", False),
             "max_graphs": int(extra.get("code2wav_encoder_max_graphs", 8)),
             "capture_after": int(extra.get("code2wav_encoder_capture_after", 2)),
             "capture_after_precapture": read_bool_flag(extra, "code2wav_encoder_capture_after_precapture", False),
+            "precapture_tails": read_bool_flag(extra, "code2wav_encoder_tail_precapture", False),
             "rows": [row for row in encoder_rows if not max_num_seqs or row <= int(max_num_seqs)],
         }
+        max_companions_raw = extra.get("cfm_max_companions")
+        if max_companions_raw is None:
+            max_companions_raw = extra.get("max_companions")
+        max_companions = 3 if max_companions_raw is None else int(max_companions_raw)
+        if max_companions < 0:
+            raise ValueError("MiniCPM-o cfm_max_companions must be >= 0")
         self._cfm_graph_config = {
             "enabled": read_bool_flag(extra, "enable_cfm_graph", False),
             "max_graphs": int(extra.get("cfm_max_graphs", 32)),
@@ -492,15 +521,22 @@ class MiniCPMO45Code2Wav(nn.Module):
             "max_serial_batch": max_serial_batch,
             "max_graph_batch": max_graph_batch,
             "micro_batch_size": micro_batch_size,
+            "max_companions": max_companions,
             "pad_max_rows": extra.get("whole_euler_pad_max_rows"),
-            # Default on for CUDA and NPU. CUDA uses tiled TF32 attention on
-            # SM80+ and SDPA otherwise, so it respects the TF32 opt-out; NPU
-            # uses packed QKV, in-place KV and ACLNN AddLayerNorm, independent
-            # of TF32. An explicit ``cfm_fused_body`` overrides either default.
+            # CUDA FP32 fusion respects the TF32 opt-out. CUDA/ROCm FP16 CFM
+            # and NPU fusion do not depend on TF32. An explicit
+            # ``cfm_fused_body`` overrides these defaults.
             "fused_body": read_bool_flag(
                 extra,
                 "cfm_fused_body",
-                (current_omni_platform.is_cuda() and self._tf32_mode != "off") or current_omni_platform.is_npu(),
+                (current_omni_platform.is_cuda() and self._tf32_mode != "off")
+                or (
+                    (current_omni_platform.is_cuda() or current_omni_platform.is_rocm())
+                    and (
+                        read_bool_flag(extra, "token2wav_float16", False) or read_bool_flag(extra, "cfm_float16", False)
+                    )
+                )
+                or current_omni_platform.is_npu(),
             ),
             "slot_pool": read_bool_flag(extra, "cfm_slot_pool", False),
             "row_offset_merge": read_bool_flag(extra, "cfm_row_offset_merge", False),
@@ -522,6 +558,9 @@ class MiniCPMO45Code2Wav(nn.Module):
         self._min_batch_size = int(extra.get("code2wav_min_batch_size", 1))
         if self._min_batch_size < 1:
             raise ValueError("MiniCPM-o Code2Wav code2wav_min_batch_size must be >= 1")
+        self._ref_setup_batch_size = int(extra.get("ref_setup_batch_size", 1))
+        if self._ref_setup_batch_size < 1:
+            raise ValueError("ref_setup_batch_size must be positive")
         self._initial_batch_size = int(extra.get("code2wav_initial_batch_size", 0))
         if self._initial_batch_size < 0:
             raise ValueError("MiniCPM-o Code2Wav code2wav_initial_batch_size must be >= 0")
@@ -529,6 +568,7 @@ class MiniCPMO45Code2Wav(nn.Module):
             raise ValueError("MiniCPM-o Code2Wav code2wav_initial_batch_size must be 0 or >= code2wav_min_batch_size")
         self._default_prompt_id = str(extra.get("prompt_cache_id", "HT_ref_audio"))
         self._prompt_wav_override = extra.get("prompt_wav")
+        self._default_prompt_missing = False
         self._default_prompt_normalized: tuple[str, str] | None = None
         self._onset_merge = read_bool_flag(extra, "cfm_onset_merge", False)
         self._cross_turn_buckets = read_bool_flag(extra, "cfm_cross_turn_buckets", False)
@@ -594,13 +634,12 @@ class MiniCPMO45Code2Wav(nn.Module):
         return self._default_prompt_normalized
 
     def _extra_config(self) -> dict[str, Any]:
-        model_config = getattr(self.vllm_config, "model_config", None)
-        connector = getattr(model_config, "stage_connector_config", None)
-        if isinstance(connector, Mapping):
-            extra = connector.get("extra", connector)
-        else:
-            extra = getattr(connector, "extra", None)
-        return dict(extra) if isinstance(extra, Mapping) else {}
+        result = stage_connector_extra(self.vllm_config)
+        if os.getenv("MINICPMO_CODE2WAV_SECONDARY_TIGHT_MEMORY") == "1" and os.getenv("VLLM_OMNI_REPLICA_ID") == "1":
+            result["token2wav_setup_cache_size"] = 2
+            result["token2wav_setup_host_cache_size"] = 64
+            result["micro_batch_size"] = int(result.get("secondary_vocoder_micro_batch_size", 2))
+        return result
 
     def embed_input_ids(self, input_ids: torch.Tensor, **_: Any) -> torch.Tensor:
         return torch.zeros((input_ids.numel(), 1), device=input_ids.device, dtype=torch.float32)
@@ -623,11 +662,12 @@ class MiniCPMO45Code2Wav(nn.Module):
         )
         if waveform.numel() == 0:
             raise _batch_error("empty_ref_audio")
-        if not bool(torch.isfinite(waveform).all().item()):
+        samples = np.ascontiguousarray(waveform.numpy())
+        if not np.isfinite(samples).all():
             raise _batch_error("non_finite_ref_audio")
 
         digest = sha256()
-        digest.update(waveform.numpy().tobytes())
+        digest.update(samples)
         digest.update(str(sample_rate_hz).encode())
         cache_key = digest.hexdigest()
         cache_id = f"runtime-ref-{cache_key[:24]}-{sample_rate_hz}"
@@ -648,12 +688,14 @@ class MiniCPMO45Code2Wav(nn.Module):
             ) as handle:
                 temporary_path = Path(handle.name)
             try:
-                sf.write(
-                    temporary_path,
-                    waveform.numpy(),
-                    sample_rate_hz,
-                    format="WAV",
-                )
+                if isinstance(getattr(self, "backend", None), BatchedToken2Wav) and self.backend.speech_window.is_cuda:
+                    from vllm_omni.utils.audio import float32_to_pcm16_bytes
+                    from vllm_omni.utils.pcm_wave import mono_pcm16_header
+
+                    pcm = float32_to_pcm16_bytes(samples)
+                    temporary_path.write_bytes(mono_pcm16_header(sample_rate_hz, len(pcm)) + pcm)
+                else:
+                    sf.write(temporary_path, samples, sample_rate_hz, format="WAV")
                 os.replace(temporary_path, prompt_path)
             finally:
                 temporary_path.unlink(missing_ok=True)
@@ -689,9 +731,17 @@ class MiniCPMO45Code2Wav(nn.Module):
             return entry.cache_id, entry.path, cache_key
 
         default_wav, default_cache_id = self._normalized_default_prompt()
+        meta_prompt_wav = _scalar(meta.get("prompt_wav"))
+        meta_prompt_cache_id = _scalar(meta.get("prompt_cache_id"))
+        if getattr(self, "_default_prompt_missing", False) and meta_prompt_wav is None and meta_prompt_cache_id is None:
+            raise _batch_error(
+                "missing_ref_audio",
+                request_id=state_id,
+                prompt_wav=default_wav,
+            )
         return (
-            str(_scalar(meta.get("prompt_cache_id"), default_cache_id)),
-            str(_scalar(meta.get("prompt_wav"), default_wav)),
+            str(default_cache_id if meta_prompt_cache_id is None else meta_prompt_cache_id),
+            str(default_wav if meta_prompt_wav is None else meta_prompt_wav),
             None,
         )
 
@@ -890,6 +940,7 @@ class MiniCPMO45Code2Wav(nn.Module):
             tts_is_last_chunk=tts_is_last_chunk,
             segment_end=bool(_scalar(meta.get("segment_end"), False)),
             turn_end=bool(_scalar(meta.get("turn_end"), False)),
+            text_without_audio=bool(_scalar(meta.get(TEXT_WITHOUT_AUDIO_KEY), False)),
         )
 
     @staticmethod
@@ -1025,6 +1076,10 @@ class MiniCPMO45Code2Wav(nn.Module):
         fresh: dict[tuple[str, str], list[int]] = {}
         states = [item.previous.token2wav if item.previous is not None else None for item in items]
         features: list[PromptFeatures] = []
+        if type(self.backend) is BatchedToken2Wav and self._ref_setup_batch_size > 1:
+            self.backend.prepare_prompt_batch(
+                [(item.prompt_cache_id, item.prompt_wav) for item in items], self._ref_setup_batch_size
+            )
         for row, item in enumerate(items):
             key = (item.prompt_cache_id, item.prompt_wav)
             if key not in prompts:
@@ -1043,6 +1098,13 @@ class MiniCPMO45Code2Wav(nn.Module):
             features.append(prompts[key])
             if states[row] is None:
                 fresh.setdefault(key, []).append(row)
+        if self._ref_setup_batch_size > 1 and fresh:
+            keys = list(fresh)
+            initial = self.backend.setup_prompts([prompts[key] for key in keys], self._ref_setup_batch_size)
+            for key, state in zip(keys, initial, strict=True):
+                for row in fresh[key]:
+                    states[row] = state
+            fresh = {}
         for key, rows in fresh.items():
             self._watchdog.phase(
                 "setup/cfm",
@@ -1109,6 +1171,26 @@ class MiniCPMO45Code2Wav(nn.Module):
             or len({int(t.numel()) for t in tokens}) > 1
             or len(set(last_chunks)) > 1
         ):
+            if type(self.backend) is BatchedToken2Wav and tokens[0].is_cuda:
+                wrapper = self.backend._whole_euler_graph_wrapper
+                if self.backend._whole_euler_ragged_active() and len(items) > wrapper.max_graph_batch > 0:
+                    audios, next_states = [], []
+                    for start in range(0, len(items), wrapper.max_graph_batch):
+                        end = start + wrapper.max_graph_batch
+                        selected_features = features[start:end] if isinstance(features, list) else features
+                        chunk, new_states = self.backend.decode_ragged_batch(
+                            tokens[start:end],
+                            selected_features,
+                            states[start:end],
+                            last_chunks=last_chunks[start:end],
+                            discard_final=True,
+                        )
+                        audios.extend(chunk)
+                        next_states.extend(new_states)
+                    return audios, next_states
+                return self.backend.decode_ragged_batch(
+                    tokens, features, states, last_chunks=last_chunks, discard_final=True
+                )
             return self.backend.decode_ragged_batch(tokens, features, states, last_chunks=last_chunks)
         return self.backend.decode_batch(torch.stack(tokens, dim=0), features, states, last_chunk=last_chunks[0])
 
@@ -1561,21 +1643,31 @@ class MiniCPMO45Code2Wav(nn.Module):
                 self._states.pop(request_id, None)
             else:
                 self._states[request_id] = state
-        sample_rate_tensor = torch.as_tensor(sample_rate, dtype=torch.int32)
+
+        def metadata(values, dtype):
+            if ids.is_cuda and len(items) > 1:
+                return torch.tensor(values, dtype=dtype, device="cpu")
+            return [torch.tensor(value, dtype=dtype) for value in values]
+
+        rates = (
+            sample_rate.repeat(len(outputs))
+            if ids.is_cuda and len(items) > 1
+            else [sample_rate.clone() for _ in outputs]
+        )
         return OmniOutput(
             text_hidden_states=None,
             multimodal_outputs={
                 "model_outputs": outputs,
-                "sr": [sample_rate_tensor.clone() for _ in outputs],
-                # Generation runner wire payloads are flat and tensor-only.
-                # Dotted metadata keys are unflattened again by the output
-                # processor before the full-duplex data plane consumes them.
-                "meta.duplex_epoch": [torch.tensor(item.duplex_epoch, dtype=torch.int32) for item in items],
-                "meta.duplex_turn_id": [torch.tensor(item.duplex_turn_id, dtype=torch.int32) for item in items],
+                "sr": rates,
+                "meta.duplex_epoch": metadata([item.duplex_epoch for item in items], torch.int32),
+                "meta.duplex_turn_id": metadata([item.duplex_turn_id for item in items], torch.int32),
                 "meta.llm_output_text_utf8": [item.segment_text_utf8 for item in items],
-                "meta.tts_is_last_chunk": [torch.tensor(item.tts_is_last_chunk, dtype=torch.bool) for item in items],
-                "meta.segment_end": [torch.tensor(item.segment_end, dtype=torch.bool) for item in items],
-                "meta.turn_end": [torch.tensor(item.turn_end, dtype=torch.bool) for item in items],
+                "meta.tts_is_last_chunk": metadata([item.tts_is_last_chunk for item in items], torch.bool),
+                "meta.duplex_audio_cache_epoch": metadata([item.cache_epoch for item in items], torch.int64),
+                "meta.duplex_audio_chunk_seq": metadata([item.chunk_seq for item in items], torch.int64),
+                "meta.segment_end": metadata([item.segment_end for item in items], torch.bool),
+                "meta.turn_end": metadata([item.turn_end for item in items], torch.bool),
+                f"meta.{TEXT_WITHOUT_AUDIO_KEY}": metadata([item.text_without_audio for item in items], torch.bool),
             },
         )
 
@@ -1589,10 +1681,11 @@ class MiniCPMO45Code2Wav(nn.Module):
     def on_requests_added(self, prewarms: list[OmniRequestPrewarm]) -> None:
         """Queue reference prefetches for new async-chunk placeholders.
 
-        Only validates and enqueues; :meth:`run_idle_prefetch` does the work
-        (the prompt, plus the setup with ``token2wav_ref_prefetch_setup``).
-        A bad payload is logged and skipped, never raised. The V1 GPU, MRv2
-        GPU and NPU generation runners call this hook and
+        By default only validates and enqueues; :meth:`run_idle_prefetch` does
+        the work (plus setup with ``token2wav_ref_prefetch_setup``). Optional
+        CPU workers materialize and pin references within the same pin budget.
+        A bad payload is logged and skipped, never raised. The MRv2 GPU
+        and NPU generation runners call this hook and
         :meth:`run_idle_prefetch`; runners without these optional hooks prepare
         the reference inline at chunk 0.
         """
@@ -1633,6 +1726,21 @@ class MiniCPMO45Code2Wav(nn.Module):
                 )
                 continue
             self._prefetch_queue[state_id] = _RefPrefetch(ref_audio=ref_audio, sample_rate=sample_rate)
+            workers = getattr(self, "_ref_cpu_prefetch_workers", 0)
+            if workers and ref_audio.device.type == "cpu":
+                if not self._prefetch_pin_available(state_id):
+                    continue
+                try:
+                    cache_key, entry = self._materialize_runtime_prompt(ref_audio, sample_rate)
+                    entry.pins.add(state_id)
+                    self._prefetch_pins[state_id] = cache_key
+                    if not self.backend.prefetch_prompt_cpu(entry.cache_id, entry.path, workers):
+                        self._drop_prefetch(state_id)
+                        continue
+                    self._trim_runtime_prompts()
+                except Exception:
+                    logger.exception("MiniCPM-o CPU reference prefetch failed for %s", state_id)
+                    self._drop_prefetch(state_id)
 
     @torch.inference_mode()
     def run_idle_prefetch(self) -> bool:
@@ -1680,6 +1788,11 @@ class MiniCPMO45Code2Wav(nn.Module):
         ):
             return self._run_prefetch_phase(state_id, record)
 
+    def _prefetch_pin_available(self, state_id: str) -> bool:
+        # An accepted CPU job already holds this request's pin. Its later idle
+        # phase may reuse that pin even when the budget is full.
+        return state_id in self._prefetch_pins or len(self._prefetch_pins) < max(1, self._runtime_prompt_cache_size)
+
     def _run_prefetch_phase(self, state_id: str, record: _RefPrefetch) -> bool:
         """Run the next phase of ``record``; see ``run_idle_prefetch``."""
         entry = record.entry
@@ -1689,7 +1802,7 @@ class MiniCPMO45Code2Wav(nn.Module):
                 # pinned entries are never trimmed. The record waits at the
                 # head until a pin is released; its own chunk 0 or finish
                 # still drops it as usual.
-                if len(self._prefetch_pins) >= max(1, self._runtime_prompt_cache_size):
+                if not self._prefetch_pin_available(state_id):
                     return False
                 # Phase A. The pin keeps the entry (and with it the backend's
                 # prompt features) alive until chunk 0 or finish releases it.
@@ -1788,7 +1901,7 @@ class MiniCPMO45Code2Wav(nn.Module):
         # that package's hard-coded `.cuda()` calls, and auto-applies the
         # Ascend fixes (HiFT linear downsample, DiT mask expand, MATH SDPA)
         # on NPU.
-        from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_token2wav import (
+        from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
             MiniCPMO45Token2wav as Token2wav,
         )
         from vllm_omni.platforms import current_omni_platform
@@ -1799,8 +1912,15 @@ class MiniCPMO45Code2Wav(nn.Module):
         # paths and must not trigger a hub download (#5442).
         self.model_path = _resolve_model_dir(self.model_path, self._model_revision)
         prompt_path = Path(self._default_prompt_wav)
-        if not prompt_path.is_file():
-            raise FileNotFoundError(f"MiniCPM-o Code2Wav prompt audio not found: {prompt_path}")
+        self._default_prompt_missing = not prompt_path.is_file()
+        if self._default_prompt_missing:
+            if self._prompt_wav_override is not None:
+                raise FileNotFoundError(f"MiniCPM-o Code2Wav prompt audio not found: {prompt_path}")
+            logger.warning(
+                "MiniCPM-o Code2Wav: bundled default prompt audio not found at %s; "
+                "sessions must provide per-request ref_audio",
+                prompt_path,
+            )
         token2wav_path = Path(self.model_path) / "assets" / "token2wav"
         if not token2wav_path.is_dir():
             raise FileNotFoundError(f"MiniCPM-o Code2Wav assets not found: {token2wav_path}")
@@ -1832,8 +1952,14 @@ class MiniCPMO45Code2Wav(nn.Module):
         # Parsed before the platform branches: a typo in a shared stage config
         # must fail at startup on every platform, not only where the toggle is
         # consumed (CUDA for TensorRT, NPU for the device speaker embedding).
-        device_spk = read_bool_flag(extra, "token2wav_device_spk", True)
-        use_trt = read_bool_flag(extra, "token2wav_trt", False) or (os.environ.get("MINICPMO_TOKEN2WAV_TRT", "") == "1")
+        device_spk = read_bool_flag(
+            extra, "token2wav_device_spk", current_omni_platform.is_cuda() or current_omni_platform.is_npu()
+        )
+        # An explicit stage key wins over its legacy MINICPMO_TOKEN2WAV_TRT* env
+        # var (#6232). Keys are validated on every platform; the env vars are
+        # read (and warn) only where they take effect.
+        trt_config = resolve_token2wav_trt_config(extra, cuda=current_omni_platform.is_cuda())
+        use_trt = trt_config.enabled
         cpu_reference_spk = read_bool_flag(extra, "token2wav_spk_cpu_reference", False)
         # The flag selects a CUDA speaker-only engine. Keep the previous path
         # when it cannot apply, including explicit overrides that predate it:
@@ -1866,10 +1992,8 @@ class MiniCPMO45Code2Wav(nn.Module):
         if use_trt and current_omni_platform.is_cuda():
             from vllm_omni.model_executor.models.step_audio2.step_audio2_dit_trt import build_dit_trt_stepper
 
-            dtype_name = str(
-                extra.get("token2wav_trt_dtype", os.environ.get("MINICPMO_TOKEN2WAV_TRT_DTYPE", "fp16"))
-            ).lower()
-            trt_dtype = torch.float32 if dtype_name in ("fp32", "float32") else torch.float16
+            dtype_name = trt_config.dtype
+            trt_dtype = torch.float32 if dtype_name == "fp32" else torch.float16
             max_batch = int(extra.get("token2wav_trt_max_batch", 16))
             device = next(token2wav.flow.parameters()).device
             trt_stepper = build_dit_trt_stepper(
@@ -1877,6 +2001,7 @@ class MiniCPMO45Code2Wav(nn.Module):
                 device=device,
                 dtype=trt_dtype,
                 max_batch=max_batch,
+                cache_dir=trt_config.cache_dir,
             )
             logger.info("MiniCPM-o Code2Wav: DiT estimator running on TensorRT (%s)", dtype_name)
             token2wav.enable_trt_spk_embedding()
@@ -1893,23 +2018,39 @@ class MiniCPMO45Code2Wav(nn.Module):
                 )
             token2wav.enable_trt_spk_embedding(cpu_reference=True)
             logger.info("MiniCPM-o Code2Wav: CPU-reference campplus speaker embedding on TensorRT")
-        elif current_omni_platform.is_cuda() or current_omni_platform.is_npu():
+        elif device_spk:
             # CAM++ speaker embedding on device via torch (weights loaded from
             # the same campplus.onnx) — replaces the per-request CPU
             # onnxruntime run that blocks the host ~120-155ms per request.
             # "token2wav_device_spk": false in the stage extra config falls
             # back to the CPU onnxruntime path (accuracy triage).
-            if device_spk:
+            flow_parameter = next(token2wav.flow.parameters(), None)
+            if flow_parameter is not None and flow_parameter.device.type != "cpu":
                 token2wav.enable_device_spk_embedding(use_trt=False)
                 logger.info("MiniCPM-o Code2Wav: campplus speaker embedding running on device (torch)")
             else:
-                logger.info(
-                    "MiniCPM-o Code2Wav: campplus speaker embedding falling back to CPU onnxruntime "
-                    "(token2wav_device_spk=false)"
+                logger.warning(
+                    "MiniCPM-o Code2Wav: token2wav_device_spk=true but %s; using CPU onnxruntime",
+                    "flow has no parameters" if flow_parameter is None else "flow is on CPU",
                 )
+        else:
+            logger.info(
+                "MiniCPM-o Code2Wav: campplus speaker embedding falling back to CPU onnxruntime "
+                "(token2wav_device_spk=false)"
+            )
         if read_bool_flag(extra, "token2wav_spk_cuda_graph", False):
-            token2wav.enable_speaker_cuda_graph(self.vllm_config)
-            logger.info("MiniCPM-o Code2Wav: exact-shape Torch speaker CUDA graphs enabled")
+            if token2wav.enable_speaker_cuda_graph(self.vllm_config):
+                logger.info("MiniCPM-o Code2Wav: exact-shape Torch speaker CUDA graphs enabled")
+        if read_bool_flag(extra, "token2wav_s3_cuda_graph", False):
+            if token2wav.enable_s3_cuda_graph(self.vllm_config):
+                logger.info("MiniCPM-o Code2Wav: exact-shape S3 CUDA graphs enabled")
+        if int(extra.get("token2wav_setup_host_cache_size", 0)):
+            logger.info(
+                "Code2Wav reference cache: host=%d device=%d replica=%s",
+                int(extra["token2wav_setup_host_cache_size"]),
+                self._setup_cache_size,
+                os.getenv("VLLM_OMNI_REPLICA_ID", "0"),
+            )
         self.backend = BatchedToken2Wav(
             token2wav,
             trt_stepper=trt_stepper,
@@ -1919,6 +2060,7 @@ class MiniCPMO45Code2Wav(nn.Module):
             chunk_encoder_graph_config=self._chunk_encoder_graph_config,
             bfloat16_attention_cache=read_bool_flag(extra, "code2wav_bfloat16_attention_cache", False),
             setup_cache_size=self._setup_cache_size,
+            setup_host_cache_size=int(extra.get("token2wav_setup_host_cache_size", 0)),
             cfm_tf32=tf32_mode != "off",
             encoder_graph_config=self._encoder_graph_config,
             cfm_float16=read_bool_flag(extra, "cfm_float16", False),
@@ -1944,12 +2086,9 @@ class MiniCPMO45Code2Wav(nn.Module):
 
         ``OmniGPUWorkerBase.compile_or_warm_up_model`` calls this right after the
         runner's own init work, i.e. weights loaded, profiling done, nothing
-        served yet. Runners that capture their own graphs (CUDA V1) already run a
-        dummy forward at that point, which fires the deferred sweep first and
-        leaves this a no-op; runners that do not (MRv2, NPU) would otherwise
-        defer the sweep to the first real request, where a C8 duplex replay
-        stalls every in-flight stream for ~1-2 s per graph while its first-wave
-        sessions time out.
+        served yet. If a dummy forward already fired the deferred sweep, this
+        is a no-op. Otherwise, warmup avoids deferring the sweep to the first
+        real request, which would stall every in-flight stream during capture.
 
         Capturing here rather than in ``load_weights`` also keeps the allocator
         layout the runner already uses: a sweep at weight-load time raises the
@@ -1957,11 +2096,11 @@ class MiniCPMO45Code2Wav(nn.Module):
         at concurrency 8.
 
         ``cfm_graph_precapture_at_init`` can turn it off. It stays on by default
-        because this is where CUDA V1 already swept: the runner's own warmup has
-        run by now, so the capture reuses the allocator it warmed instead of
+        because the runner's own warmup has run by now, so capture reuses the
+        allocator it warmed instead of
         raising the reserved footprint the way a weight-load-time sweep does.
         """
-        if self._extra_config().get("cfm_graph_precapture_after_load") is not None:
+        if stage_connector_extra(self.vllm_config).get("cfm_graph_precapture_after_load") is not None:
             logger.warning_once(
                 "MiniCPM-o Code2Wav: cfm_graph_precapture_after_load is ignored; "
                 "the startup sweep is controlled by cfm_graph_precapture_at_init"
@@ -1977,7 +2116,7 @@ class MiniCPMO45Code2Wav(nn.Module):
         runners without a warmup forward (Model Runner V2, Ascend) paid for the
         capture on their first real request. Only an explicit ``false`` opts out.
         """
-        return read_bool_flag(self._extra_config(), "cfm_graph_precapture_at_init", True)
+        return read_bool_flag(stage_connector_extra(self.vllm_config), "cfm_graph_precapture_at_init", True)
 
     def _precapture_before_serve(self) -> None:
         """Run the precapture sweep once, under the context ``forward`` uses.
@@ -2043,6 +2182,12 @@ class MiniCPMO45Code2Wav(nn.Module):
             delta = _format_memory_delta(before, _memory_snapshot(device))
             logger.info("MiniCPM-o Code2Wav: emptied the allocator cache after precapture%s", delta)
 
+    def close(self) -> None:
+        backend = getattr(self, "backend", None)
+        close = getattr(backend, "close", None)
+        if callable(close):
+            close()
+
     def _precapture_default_prompt(self) -> None:
         """Capture the HiFT, default-voice Whole-Euler and flow-encoder graphs before serving.
 
@@ -2066,6 +2211,7 @@ class MiniCPMO45Code2Wav(nn.Module):
                     for attr in (
                         "_encoder_graphs",
                         "_chunk_encoder_graph",
+                        "_tail_encoder_graph",
                         "hift_graph_wrapper",
                         "_cfm_graph_wrapper",
                         "_whole_euler_graph_wrapper",
@@ -2080,6 +2226,11 @@ class MiniCPMO45Code2Wav(nn.Module):
             return True
 
         precapture("HiFT", backend.precapture_hift)
+        if getattr(self, "_default_prompt_missing", False):
+            logger.info(
+                "MiniCPM-o Code2Wav: no bundled default prompt audio; skipping default-voice graph precapture",
+            )
+            return
         prompt_wav, prompt_cache_id = self._normalized_default_prompt()
         try:
             features = backend.prepare_prompt(prompt_cache_id, prompt_wav)

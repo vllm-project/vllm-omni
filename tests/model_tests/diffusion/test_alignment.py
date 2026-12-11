@@ -25,9 +25,6 @@ pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
 # for adding a new tiny model builder and corresponding entry in DIFFUSION_TEST_SETTINGS.
 EXCLUDED_MODELS = [
     "QwenImageLayeredPipeline",
-    # Uses a custom multi-image editing contract; covered by the dedicated
-    # JoyImage tiny-pipeline tests and real-checkpoint E2E accuracy test.
-    "JoyImageEditPipeline",
     # Dedicated CPU/unit coverage in tests/diffusion/models/qwen_image_21/.
     # Tiny-model offline suite is not wired yet (2.1 transformer/VAE configs).
     "QwenImage21Pipeline",
@@ -35,16 +32,14 @@ EXCLUDED_MODELS = [
     # Covered by tests/diffusion/test_mossimage_*.py and
     # test_mossimage_registry.py.
     "MOSSImagePipeline",
+    # Motubrain uses a robot observation and has its own tiny native reference-parity test.
+    "Motubrain2Pipeline",
     "GlmImagePipeline",
     "ZImagePipeline",
     "OvisImagePipeline",
     # Requires upstream AR hidden states and token boundaries; covered by
     # dedicated MammothModa2 bridge/pipeline tests and real-checkpoint E2E.
     "MammothModa2DiTPipeline",
-    # Action expert that needs the reasoning stage's KV prefix; covered by
-    # tests/diffusion/models/alpamayo2_super and the full-model E2E test.
-    "Alpamayo2SuperPipeline",
-    "WanPipeline",
     # Uses a full checkpoint and video input; covered by its checkpoint-gated E2E test.
     "SeedVR2Pipeline",
     "WanDMDPipeline",
@@ -61,6 +56,9 @@ EXCLUDED_MODELS = [
     "PhysisWanPipeline",
     "MiniMaxH3Pipeline",
     "MiniMaxH3ModularPipeline",
+    # Needs the full MiniMax-H3-Image checkpoint (126 GiB); covered by
+    # tests/diffusion/models/minimax_h3/test_minimax_h3_image*.py.
+    "MiniMaxH3ImagePipeline",
     # Decoder-only stage consumes upstream latents; covered by H3 decoder
     # handoff tests and real-checkpoint disaggregated E2E validation.
     "MiniMaxH3DecoderPipeline",
@@ -109,6 +107,9 @@ EXCLUDED_MODELS = [
     # The 270+ GiB multimodal checkpoint needs 4/8-way native sequence/head
     # parallel execution; covered by focused native contract and GPU tests.
     "Magi2Pipeline",
+    # Native checkpoint (no Diffusers layout) loaded from three Hub repos; covered by
+    # tests/diffusion/models/kyutai_aura and the reference parity run in the recipe.
+    "KyutaiAuraPipeline",
     # Pro DiT is ~56 GiB bf16 and the Hub checkpoint is gated. Covered by
     # tests/diffusion/models/kandinsky6 and the real-checkpoint E2E smoke.
     "Kandinsky6TI2VAPipeline",
@@ -116,13 +117,28 @@ EXCLUDED_MODELS = [
     "OmniVoice",
     "Cosmos3OmniDiffusersPipeline",
     "Cosmos3OmniPipeline",
+    # Multi-camera AV variant of Cosmos3; covered by the dedicated
+    # tests/diffusion/models/cosmos3 multiview tests instead of a tiny model.
+    "Cosmos3MultiviewPipeline",
+    # Causal AR bimanual sim model requiring action/camera assets and
+    # persistent AR state; covered by tests/diffusion/models/cosmos3_nano_sim_bimanual.
+    "Cosmos3NanoSimBimanualPipeline",
+    # Causal rolling multiview AV model; needs a converted checkpoint with an
+    # embedded cosmos3_nano_sim_auto manifest and persistent AR state; covered
+    # by tests/diffusion/models/cosmos3_nano_sim_auto.
+    "Cosmos3NanoSimAutoPipeline",
     "DiffusersAdapterPipeline",
     "HiDreamO1ImagePipeline",
     "DreamZeroPipeline",
+    # Robot observations require local policy/VAE/text weights; dedicated CPU
+    # contracts and the checkpoint-gated GPU E2E cover this integration.
+    "Praxis1Pipeline",
     # Experimental Noisy PP / cell path; covered by tests/diffusion/models/causvid_wan
     # and tests/diffusion/ar_diffusion instead of the tiny-model offline suite.
     "CausVidWanPipeline",
     "Gr00tN1d7Pipeline",
+    "Alpamayo2EdgePipeline",
+    "Alpamayo2SuperPipeline",
     "Pi0Pipeline",
     "Pi05Pipeline",
     "SanaWmPipeline",
@@ -139,6 +155,8 @@ EXCLUDED_MODELS = [
     # tests/diffusion/models/video_depth_anything and the /v1/videos/depth
     # endpoint tests.
     "VideoDepthAnythingPipeline",
+    "DepthAnything3Pipeline",
+    "Sam3DBodyPipeline",
     # Covered by the dedicated e2e harnesses
     # tests/e2e/offline_inference/test_flux3.py and
     # tests/e2e/online_serving/test_flux3.py (FLUX3_MODEL_PATH) instead of the
@@ -147,6 +165,10 @@ EXCLUDED_MODELS = [
     # Modular Diffusers checkpoint; covered by tests/e2e/offline_inference/test_pan2.py
     # with a tiny modular checkpoint. Real-checkpoint parity is checked after merge.
     "PAN2ModularPipeline",
+    # Ships only pre-quantized INT8/W4A8 checkpoints that run on CUDA Triton
+    # kernels, so there is no tiny builder; covered by the CPU contract tests
+    # in tests/diffusion/models/vidu_s3.
+    "ViduS3Pipeline",
 ]
 
 

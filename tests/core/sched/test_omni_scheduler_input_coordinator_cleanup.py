@@ -97,6 +97,7 @@ def test_finish_requests_cleans_input_coordinator_for_finished_ids(
 def test_ar_free_request_cleans_input_coordinator_on_normal_free() -> None:
     coordinator = FakeInputCoordinator()
     scheduler = OmniARScheduler.__new__(OmniARScheduler)
+    scheduler._model_input_streams = {}
     scheduler.input_coordinator = coordinator
     scheduler.chunk_transfer_adapter = None
     scheduler._omits_kv_transfer_cache = {"req-free": (1, True, False)}
@@ -177,6 +178,11 @@ def test_native_oversized_chunk_uses_real_finish_cleanup_and_emits_one_error(
     scheduler.aux_output_connector = None
     scheduler.ec_connector = None
     scheduler.defer_block_free = False
+    # vLLM 0.34 Scheduler state reached via the inherited upstream cleanup /
+    # requeue paths; __new__ bypasses the __init__ that creates them.
+    scheduler.async_kv_waiting = create_request_queue(SchedulingPolicy.FCFS)
+    scheduler._parked_reservations = {}
+    scheduler._parked_reserved_blocks = 0
     kv_cache = mocker.Mock(spec=KVCacheManager)
     kv_cache.take_events.return_value = []
     kv_cache.estimate_cached_tokens.return_value = 0
@@ -187,11 +193,13 @@ def test_native_oversized_chunk_uses_real_finish_cleanup_and_emits_one_error(
     scheduler._pending_chunk_error_outputs = []
     scheduler._pending_finish_reqs = []
     scheduler._pooling_output_decoder = None
-    scheduler.log_stats = False
+    scheduler.collect_stats = False
     # Match vLLM 0.32 initialization with KV-fetch tracking disabled.
     scheduler._kv_fetch_stages = None
     # Scheduler.__init__ creates this map; finish pops it. Empty is the real default.
     scheduler._pending_encoder_input_ids = {}
+    # Likewise this set: upstream _free_blocks discards the freed id from it.
+    scheduler._kv_transfer_req_ids = set()
     scheduler.perf_metrics = None
     scheduler._last_stats_time = time.monotonic()
 
@@ -216,7 +224,6 @@ def test_native_oversized_chunk_uses_real_finish_cleanup_and_emits_one_error(
         previous_step.total_num_scheduled_tokens = in_flight_tokens
         previous_output = OmniModelRunnerOutput(
             req_ids=[request.request_id],
-            req_id_to_index={request.request_id: 0},
             sampled_token_ids=[[]],
             pooler_output=[],
             multimodal_outputs=[audio_payload],
@@ -262,7 +269,6 @@ def test_native_oversized_chunk_uses_real_finish_cleanup_and_emits_one_error(
     assert len(scheduler._pending_chunk_error_outputs) == 1
     runner_output = OmniModelRunnerOutput(
         req_ids=[],
-        req_id_to_index={},
         sampled_token_ids=[],
         pooler_output=[],
     )

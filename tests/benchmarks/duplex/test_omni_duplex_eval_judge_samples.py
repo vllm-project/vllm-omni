@@ -109,7 +109,7 @@ def _rtd(tmp_path, monkeypatch, sentences):
     response.write_text(json.dumps(sentences), encoding="utf-8")
     response.with_name("sample.meta.json").write_text(json.dumps({"clock": "media"}), encoding="utf-8")
     monkeypatch.setattr(evaluator, "materialize_media", lambda *args: tmp_path / "video.mp4")
-    monkeypatch.setattr(evaluator, "_extract_frames", lambda *args: [b"\xff\xd8jpeg"])
+    monkeypatch.setattr(evaluator, "_extract_frames", lambda path, timestamps, *, max_side: [b"\xff\xd8jpeg"])
     sample = DuplexSample(
         id="sample", split="RTD_OCR", family="rtd", task_type=None, video="video.mp4", video_duration=20
     )
