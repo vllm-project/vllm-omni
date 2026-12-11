@@ -256,6 +256,47 @@ steps:
           tests/diffusion/models/mammoth_moda2/test_dit_attention_cuda.py
           --run-level "core_model"
 
+    # MI300 owner, with AITER off, for the CUDA READY "Diffusion · FlashAttention
+    # Test" block-selection, SDPA contract/compile and backend-fallback cases,
+    # plus the "Diffusion · Distributed Test · Single-GPU" SP-plan cases. The
+    # AITER coverage step above also runs the attention files with AITER on,
+    # non-blocking. The AITER custom-op schema cases call the unmasked BF16
+    # AITER MHA module directly; a cold compile takes about 20 minutes, so
+    # restore it from that step like Batch Test does.
+    - label: "Diffusion · Attention GPU Test"
+      agent_pool: mi300_1
+      depends_on: amd-fa-aiter
+      env:
+        VLLM_OMNI_AITER_MHA_SAME_BUILD_STEP: amd-fa-aiter
+      mirror_hardwares: [amdproduction]
+      grade: Blocking
+      timeout_in_minutes: 45
+      commands:
+        - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
+        - export VLLM_ROCM_USE_AITER=0
+        - >-
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 162
+          tests/diffusion/attention/test_block_selection.py
+          tests/diffusion/attention/test_flash_attn_compile.py
+          tests/diffusion/attention/test_flashinfer_attn.py
+          tests/diffusion/attention/test_flashinfer_attn_compile.py
+          tests/diffusion/attention/test_sdpa_compile.py
+          tests/diffusion/attention/test_sdpa_contract_cuda.py
+          tests/diffusion/distributed/test_sp_plan_hooks.py
+          -m 'core_model and rocm and MI325 and not nvidia_only and cards_1'
+          --run-level "core_model"
+        - >-
+          timeout 40m pytest -sv
+          tests/diffusion/attention/test_block_selection.py
+          tests/diffusion/attention/test_flash_attn_compile.py
+          tests/diffusion/attention/test_flashinfer_attn.py
+          tests/diffusion/attention/test_flashinfer_attn_compile.py
+          tests/diffusion/attention/test_sdpa_compile.py
+          tests/diffusion/attention/test_sdpa_contract_cuda.py
+          tests/diffusion/distributed/test_sp_plan_hooks.py
+          -m 'core_model and rocm and MI325 and not nvidia_only and cards_1'
+          --run-level "core_model"
+
     # AR paged attention is real GPU work, including cold AITER compilation.
     # Keep its complete numerical matrix out of the CPU-marked Simple shards.
     - label: "ROCm · AR Diffusion Paged Attention GPU Test"
@@ -315,6 +356,12 @@ steps:
         - export VLLM_LOGGING_LEVEL=DEBUG
         - export VLLM_WORKER_MULTIPROC_METHOD=spawn
         - pytest -sv tests/diffusion/cache -m 'core_model and rocm and MI325 and cards_1' --run-level "core_model"
+        # The AMD CPU shards ignore this module: its extractors build vLLM linear
+        # layers, whose ROCm path needs a GPU. CUDA runs these cases in Simple.
+        - >-
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 30
+          tests/diffusion/cache/test_teacache_extractors.py -m 'core_model and cpu'
+        - pytest -sv tests/diffusion/cache/test_teacache_extractors.py -m 'core_model and cpu'
 
     - label: "Diffusion · LTX DiffVAE Triton NA"
       agent_pool: mi300_1

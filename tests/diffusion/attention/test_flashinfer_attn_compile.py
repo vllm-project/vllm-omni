@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from typing import Any
+
 import pytest
 import torch
 import torch.nn as nn
@@ -286,7 +288,7 @@ def test_partial_mask_rejections_are_preserved(monkeypatch, backend, causal):
         impl.forward_cuda(query, query, query, metadata)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_auto_sdpa_fallback_layout_survives_inductor_fullgraph(monkeypatch):
     # The boundary op's fake promises a contiguous [B, Q, H, Dv] output, but
     # SDPAImpl returns a permuted (noncontiguous) tensor with the SDPA math
@@ -453,7 +455,9 @@ def test_flashinfer_strategy_switches_compiled_kernels(monkeypatch):
         pytest.skip("Requires Hopper or datacenter Blackwell")
     second = "fa3" if major == 9 else "cute-dsl"
     variants = ("fa2", second)
-    presets = {v: {"backend": "FLASHINFER_ATTN", "quant": {"flashinfer_backend": v}} for v in variants}
+    presets: dict[str, dict[str, Any]] = {
+        v: {"backend": "FLASHINFER_ATTN", "quant": {"flashinfer_backend": v}} for v in variants
+    }
     if second == "cute-dsl":
         presets[second]["quant"].update(dtype_qk="bfloat16", dtype_vo="fp8_e4m3")
     config = OmniDiffusionConfig(
