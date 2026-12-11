@@ -21,6 +21,7 @@ import torch.nn.functional as F
 from cache_dit import ForwardPattern
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
+from vllm.lora.layers import BaseLayerWithLoRA
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     RowParallelLinear,
@@ -33,6 +34,8 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 )
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
 from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig
+from vllm_omni.diffusion.cache.exact_projection_cache import tensor_digest
+from vllm_omni.diffusion.cancellation import check_request_cancellation
 from vllm_omni.diffusion.distributed.sp_plan import (
     SequenceParallelInput,
     SequenceParallelOutput,
@@ -43,7 +46,7 @@ from vllm_omni.diffusion.models.host_weight_contract import FinalLayoutModelCont
 from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy, resolve_offload
 from vllm_omni.platforms import current_omni_platform
 
-from .adaln_cache import MiniMaxH3RuntimeAdalnCache
+from .adaln_cache import MiniMaxH3RuntimeAdalnCache, projection_names
 from .controlnet import MiniMaxH3ControlNet
 from .fasth3 import _resolve_native_target
 from .minimax_h3_blocks import (
@@ -77,6 +80,14 @@ class MiniMaxH3RefinedText:
     """Full refined text rows owned by one image denoise invocation."""
 
     rows: torch.Tensor | None = field(default=None, init=False)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class MiniMaxH3AdalnStep:
+    """One step's immutable timestep embedding and its exact cache digest."""
+
+    embedding: torch.Tensor
+    digest: str
 
 
 # Packed multi-request forwards require the attention backend to actually
@@ -636,6 +647,8 @@ class MiniMaxH3FinalLayer(nn.Module):
             heads = {key: handle.get_tensor(key) for key in handle.keys()}
         steps = self.check_fused_pdd_heads(heads)
         device = self.video_out.weight.device
+        if device.type == "meta":
+            device = torch.device("cpu")
         self.fused_pdd_heads = {key: value.to(device=device, dtype=_FP32_DTYPE) for key, value in heads.items()}
         return steps
 
@@ -676,6 +689,8 @@ class MiniMaxH3FinalLayer(nn.Module):
         if self.pdd_steps is not None:
             raise ValueError("fused PDD heads cannot replace the FastH3 pdd_steps heads")
         device = self.video_out.weight.device
+        if device.type == "meta":
+            device = torch.device("cpu")
         self.fused_pdd_heads = {key: value.to(device=device, dtype=_FP32_DTYPE) for key, value in heads.items()}
 
     def _fused_pdd_project(self, h: torch.Tensor, name: str, step: int | None) -> torch.Tensor:
@@ -764,6 +779,35 @@ class MiniMaxH3DiTModel(nn.Module):
         del module
         parts = name.split(".")
         return len(parts) == 2 and parts[0] == "blocks" and parts[1].isdigit()
+
+    def _is_sharded_block(self, name: str, module: nn.Module) -> bool:
+        """Shard only the leading blocks selected by ``hsdp_shard_layers``."""
+        if not self._is_transformer_block(name, module):
+            return False
+        return int(name.split(".")[1]) < self._shard_layer_limit
+
+    @staticmethod
+    def _check_shard_layers(shard_layers: int, num_blocks: int) -> None:
+        """Reject a layer count this checkpoint cannot honour.
+
+        The value range and the ``use_hsdp`` requirement are validated on the
+        parallel config, which every diffusion model builds.
+        """
+        if shard_layers > num_blocks:
+            raise ValueError(f"hsdp_shard_layers={shard_layers} exceeds the {num_blocks} DiT blocks in this checkpoint")
+
+    def _apply_partial_hsdp(self, shard_layers: int) -> None:
+        """Shard the leading blocks and keep the rest resident.
+
+        ``shard_layers`` equal to the block count leaves no resident tail, which is
+        plain full sharding with the layout still recorded for the loader's check.
+        """
+        self._shard_layer_limit = shard_layers
+        self._hsdp_shard_conditions = [self._is_sharded_block]
+        self._hsdp_ignored_modules = [
+            *type(self)._hsdp_ignored_modules,
+            *(f"blocks.{i}" for i in range(shard_layers, len(self.blocks))),
+        ]
 
     _hsdp_shard_conditions = [_is_transformer_block]
     _hsdp_ignored_modules = [
@@ -869,6 +913,14 @@ class MiniMaxH3DiTModel(nn.Module):
         )
         if type(enabled) is not bool:
             raise ValueError("minimax_h3_adaln_cache must be a boolean")
+        cache_mb = (
+            cache_config.get("minimax_h3_adaln_cache_mb", 256)
+            if isinstance(cache_config, Mapping)
+            else getattr(cache_config, "minimax_h3_adaln_cache_mb", 256)
+        )
+        if type(cache_mb) is not int or cache_mb < 0:
+            raise ValueError("minimax_h3_adaln_cache_mb must be a nonnegative integer")
+        cache_active = enabled and cache_mb > 0
         offload = resolve_offload(od_config)
         file_backed = (getattr(od_config, "additional_config", None) or {}).get("minimax_h3_file_backed_offload")
         conflicting_offload = (
@@ -880,7 +932,7 @@ class MiniMaxH3DiTModel(nn.Module):
         # Other pipelines/platforms keep resident weights unless opted in.
         # Use the worker's current device, not logical device zero.
         default_offload_adaln = (
-            enabled
+            cache_active
             and quant_config is None
             and not conflicting_offload
             and (
@@ -894,13 +946,31 @@ class MiniMaxH3DiTModel(nn.Module):
                 )
             )
         )
-        offload_adaln = (
-            cache_config.get("minimax_h3_adaln_offload", default_offload_adaln)
+        additional_cfg = getattr(od_config, "additional_config", None) or {}
+        online_adaln = additional_cfg.get("minimax_h3_adaln_online", False)
+        if type(online_adaln) is not bool:
+            raise ValueError("minimax_h3_adaln_online must be a boolean")
+        _unset = object()
+        raw_offload_adaln = (
+            cache_config.get("minimax_h3_adaln_offload", _unset)
             if isinstance(cache_config, Mapping)
-            else getattr(cache_config, "minimax_h3_adaln_offload", default_offload_adaln)
+            else getattr(cache_config, "minimax_h3_adaln_offload", _unset)
         )
-        if type(offload_adaln) is not bool:
+        if raw_offload_adaln is not _unset and type(raw_offload_adaln) is not bool:
             raise ValueError("minimax_h3_adaln_offload must be a boolean")
+        if online_adaln:
+            if raw_offload_adaln is True:
+                raise ValueError("minimax_h3_adaln_online cannot be combined with minimax_h3_adaln_offload=True")
+            if quant_config is not None:
+                raise ValueError("MiniMax H3 online AdaLN requires unquantized BF16 weights")
+            if self._diffusers_weights or arch.audio_enabled:
+                raise ValueError("MiniMax H3 online AdaLN requires native audio-free H3-Image weights")
+            if not cache_active:
+                raise ValueError("MiniMax H3 online AdaLN requires minimax_h3_adaln_cache=True with positive cache_mb")
+            offload_adaln = False
+            logger.info("MiniMax H3 online AdaLN enabled: projection weights omitted and streamed from checkpoint")
+        else:
+            offload_adaln = default_offload_adaln if raw_offload_adaln is _unset else raw_offload_adaln
         if offload_adaln:
             if not (current_omni_platform.is_cuda() or current_omni_platform.is_npu()):
                 raise ValueError("MiniMax H3 AdaLN offload requires CUDA or NPU")
@@ -913,12 +983,12 @@ class MiniMaxH3DiTModel(nn.Module):
                 and getattr(od_config, "model_class_name", None) == "MiniMaxH3ImagePipeline"
                 and not self._diffusers_weights
                 and not arch.audio_enabled
-                and enabled
+                and cache_active
                 and offload.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE
                 and offload.offloads(DIT_COMPONENT)
                 and not offload.any_allgather
                 and not getattr(parallel, "use_hsdp", False)
-                and get_tensor_model_parallel_world_size() == 2
+                and get_tensor_model_parallel_world_size() in (1, 2)
                 and getattr(parallel, "sequence_parallel_size", 1) == 1
                 and getattr(parallel, "data_parallel_size", 1) == 1
                 and hwr_mode == "disabled"
@@ -926,13 +996,15 @@ class MiniMaxH3DiTModel(nn.Module):
             if conflicting_offload and not compatible_dlo:
                 raise ValueError(
                     "MiniMax H3 AdaLN offload cannot be combined with DiT offload "
-                    "or HSDP outside native H3-Image CUDA TP2 rank-local DLO "
+                    "or HSDP outside native H3-Image CUDA TP1/TP2 rank-local DLO "
                     "with exact caching "
                     "and host_weight_runtime_mode='disabled'"
                 )
             logger.info("MiniMax H3 AdaLN weights remain on CPU; projections stage on cache misses only")
         self.adaln_cache = MiniMaxH3RuntimeAdalnCache(
-            max_bytes=256 * 1024**2 if enabled else 0, offload_weights=offload_adaln
+            max_bytes=cache_mb * 1024**2 if enabled else 0,
+            offload_weights=offload_adaln,
+            online_checkpoint=online_adaln,
         )
         self.od_config = od_config
         if reference_isolation_enabled(od_config) or getattr(od_config, "kv_offload_config", None) is not None:
@@ -1022,6 +1094,17 @@ class MiniMaxH3DiTModel(nn.Module):
         self.local_sp_prepare = MiniMaxH3SPPrepare()
         self.sp_gather = MiniMaxH3SPGather()
         self.vsa_gates_enabled = False
+        parallel_config = od_config.parallel_config
+        shard_layers = parallel_config.hsdp_shard_layers
+        self._check_shard_layers(shard_layers, len(self.blocks))
+        if parallel_config.use_hsdp and 0 < shard_layers <= len(self.blocks):
+            self._apply_partial_hsdp(shard_layers)
+            logger.info(
+                "MiniMax-H3 partial HSDP: sharding the first %d of %d blocks, keeping %d resident",
+                shard_layers,
+                len(self.blocks),
+                len(self.blocks) - shard_layers,
+            )
         self.final_layer = MiniMaxH3FinalLayer(
             arch,
             quant_config,
@@ -1057,6 +1140,35 @@ class MiniMaxH3DiTModel(nn.Module):
                 for parameter in block.attn.to_gate_compress.parameters():
                     parameter.missing_param_init = "error"
         self.vsa_gates_enabled = True
+
+    def prefill_adaln_projections(self, timestep_groups: Iterable[torch.Tensor]) -> tuple[MiniMaxH3AdalnStep, ...]:
+        """Fill missing projections and prepare exact cache inputs for an image request."""
+        if (
+            self.training
+            or not self.adaln_cache.max_bytes
+            or torch.is_grad_enabled()
+            or torch.compiler.is_compiling()
+            or self.adaln_cache._has_forward_hooks(self.time_embedder)
+        ):
+            return ()
+
+        step_embeddings = [self.time_embedder(timesteps) for timesteps in timestep_groups]
+        if not step_embeddings:
+            return ()
+        host_values = torch.cat([embedding.flatten() for embedding in step_embeddings]).cpu()
+        host_embeddings = host_values.split([embedding.numel() for embedding in step_embeddings])
+        steps = tuple(
+            MiniMaxH3AdalnStep(embedding, tensor_digest(host.reshape(embedding.shape)))
+            for embedding, host in zip(step_embeddings, host_embeddings, strict=True)
+        )
+        embeddings = {step.digest: step.embedding for step in steps}
+        if self.adaln_cache.online_checkpoint:
+            self.adaln_cache.prefill_online_plans(embeddings)
+            return steps
+        for layer in (*self.blocks, self.final_layer):
+            check_request_cancellation()
+            layer.adaln_proj.prefill_projections(embeddings)
+        return steps
 
     def independently_managed_offload_paths(self) -> frozenset[str]:
         """Declare CPU projections that retain their own staging under DLO."""
@@ -1170,14 +1282,20 @@ class MiniMaxH3DiTModel(nn.Module):
         weights: Iterable[tuple[str, torch.Tensor]],
     ) -> set[str]:
         """Load native or Diffusers H3 weights with the existing TP-aware loaders."""
-        if getattr(self, "adaln_cache", None) is not None:
-            self.adaln_cache.clear()
+        adaln_cache = getattr(self, "adaln_cache", None)
+        if adaln_cache is not None:
+            adaln_cache.clear()
         params = dict(self.named_parameters())
         params.update(dict(self.named_buffers()))
         loaded: set[str] = set()
         diffusers_weights = getattr(self, "_diffusers_weights", False)
         qkv_parts: dict[str, set[str]] = {}
         source_names: set[str] = set()
+        skipped_adaln = (
+            projection_names(self.arch.num_layers)
+            if adaln_cache is not None and adaln_cache.online_checkpoint
+            else frozenset()
+        )
         for name, loaded_weight in weights:
             layout = "plain"
             if diffusers_weights:
@@ -1203,6 +1321,8 @@ class MiniMaxH3DiTModel(nn.Module):
             if param is None:
                 if diffusers_weights:
                     raise ValueError(f"Diffusers H3 weight has no model parameter: {name}")
+                if name in skipped_adaln:
+                    continue
                 logger.warning("Skipping MiniMax H3 weight not present in model: %s", name)
                 continue
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
@@ -1336,6 +1456,33 @@ class MiniMaxH3DiTModel(nn.Module):
             torch.nonzero(text_mask, as_tuple=False).view(-1),
         )
 
+    def _adaln_cache_key(self, unique_timesteps: torch.Tensor, t_emb: torch.Tensor) -> Any | None:
+        """Name the step's timestep values instead of hashing its embedding.
+
+        The key must change whenever ``t_emb`` would: it carries the exact
+        timestep values and the time-embedder weight signature. A precomputed
+        AdaLN sidecar indexes its payload by the embedding digest, so the host
+        key stays off while one is attached. A forward hook, or LoRA state on a
+        child module that the top-level signature does not see, can change
+        ``t_emb`` without changing the timesteps or the weights, so the key
+        stays off in both cases.
+        """
+        cache = self.adaln_cache
+        if not getattr(cache, "max_bytes", 0):
+            return None
+        host_key = getattr(unique_timesteps, "_h3_host_key", None)
+        if host_key is None or getattr(cache, "sidecar", None) is not None:
+            return None
+        if cache._has_forward_hooks(self.time_embedder):
+            return None
+        if any(isinstance(submodule, BaseLayerWithLoRA) for submodule in self.time_embedder.modules()):
+            return None
+        try:
+            signature = cache._signature(self.time_embedder)
+        except RuntimeError:
+            return None
+        return (host_key, t_emb.dtype, tuple(t_emb.shape), signature)
+
     def _embed(
         self,
         *,
@@ -1354,6 +1501,7 @@ class MiniMaxH3DiTModel(nn.Module):
         num_requests: int = 1,
         global_positions: torch.Tensor | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
+        timestep_embedding: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Build this rank's packed multimodal embedding rows.
 
@@ -1446,7 +1594,7 @@ class MiniMaxH3DiTModel(nn.Module):
             audio_embed.to(_BF16_DTYPE)[: audio_local_pos.shape[0]],
         )
 
-        t_emb = self.time_embedder(unique_timesteps)
+        t_emb = self.time_embedder(unique_timesteps) if timestep_embedding is None else timestep_embedding
         return embeddings, t_emb
 
     def create_reference_kv_state(
@@ -1495,6 +1643,7 @@ class MiniMaxH3DiTModel(nn.Module):
         *,
         pdd_step: int | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
+        adaln_step: MiniMaxH3AdalnStep | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Packed inference forward.
@@ -1522,6 +1671,9 @@ class MiniMaxH3DiTModel(nn.Module):
         token_tags = _required_kwarg(kwargs, "token_tags").view(-1).to(torch.long)
         skip_mask_out_condition = bool(kwargs.get("skip_mask_out_condition", False))
         text_selected = _required_kwarg(kwargs, "prompt_embeds")
+        control_rows = kwargs.get("control_rows")
+        if control_rows is not None:
+            adaln_step = None
 
         img_pos = self._pos_ids(_required_kwarg(kwargs, "img_pos_info"), "img_pos_info")
         audio_pos = self._pos_ids(_required_kwarg(kwargs, "audio_pos_info"), "audio_pos_info")
@@ -1690,6 +1842,7 @@ class MiniMaxH3DiTModel(nn.Module):
             local_span=local_span,
             global_positions=(compact_local_positions if compact_reference and local_len != seq_len else None),
             refined_text=refined_text,
+            timestep_embedding=adaln_step.embedding if adaln_step is not None else None,
         )
 
         combined_indices = (inverse_indices * MINIMAX_H3_ADALN_MODALITY_NUM + token_tags.clamp(min=0)).to(device)
@@ -1753,7 +1906,6 @@ class MiniMaxH3DiTModel(nn.Module):
                     )
                 block_video_layout = reference_kv_state._compact_video_layout
 
-        control_rows = kwargs.get("control_rows")
         control_scale = float(kwargs.get("control_context_scale", 1.0))
         if not math.isfinite(control_scale) or control_scale < 0:
             raise ValueError("control_context_scale must be finite and nonnegative")
@@ -1790,7 +1942,8 @@ class MiniMaxH3DiTModel(nn.Module):
                 num_requests=num_requests,
             )
         if getattr(self, "adaln_cache", None) is not None:
-            self.adaln_cache.prepare(t_emb)
+            key = adaln_step.digest if adaln_step is not None else self._adaln_cache_key(unique_timesteps, t_emb)
+            self.adaln_cache.prepare(t_emb, key=key)
 
         last_block = len(self.blocks) - 1
         handover = {}

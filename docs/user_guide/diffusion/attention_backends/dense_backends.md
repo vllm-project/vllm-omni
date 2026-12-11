@@ -84,6 +84,38 @@ The CUDA Docker and CI images configure that runtime at process startup.
 vllm-omni serve <model> --diffusion-attention-backend CUDNN_ATTN
 ```
 
+### Selected-block attention
+
+Install the optional frontend with `uv pip install -e '.[cudnn-bsa]'`.
+The cuDNN adapter executes the
+[shared block selection](../../../design/feature/fa4_subblock_poc.md)
+with equal query and KV block sizes and `implementation: auto`.
+
+- **Hopper (SM90, including H100):** Supports MHA, MQA, and GQA with per-query-head
+  selection. With the default 64×64 blocks, the query length must be a multiple
+  of 64. For example, 128 query tokens are valid and 129 fail at the first
+  forward. The final KV block may be partial.
+- **Datacenter Blackwell (SM100/SM103):** With 64×64 blocks, cuDNN requires
+  BF16 MHA with Q/K and V head dimensions of 128. This configuration was
+  validated on GB300 (SM103) in eager and compiled execution.
+
+See the [cuDNN frontend constraints](https://github.com/NVIDIA/cudnn-frontend/blob/v1.31.0/python/cudnn/block_sparse_attention/api.py#L203-L230)
+for other block sizes and GPU architectures. For Cosmos3, check the query token
+count for your request geometry before selecting this backend. Pass the
+following configuration to `--diffusion-attention-config`:
+
+```json
+{
+  "default": {"backend": "FLASH_ATTN"},
+  "per_role": {
+    "cosmos3.gen": {
+      "name": "block_sparse",
+      "config": {"backend": {"require": "CUDNN_ATTN", "implementation": "auto"}}
+    }
+  }
+}
+```
+
 ### LTX-2.0 limitation
 
 LTX-2 audio attention has a symbolic head dimension during `torch.compile`
@@ -114,6 +146,28 @@ where those kernels exist, or choose a mask-capable backend.
 
 ```bash
 vllm-omni serve <model> --diffusion-attention-backend FLASHINFER_ATTN
+```
+
+### FlashInfer selected-block attention
+
+FlashInfer can execute the [shared block selection](../../../design/feature/fa4_subblock_poc.md)
+for MHA with equal Q/K/V head dimensions. GQA and MQA are unsupported.
+The sparse adapter passes `implementation` to FlashInfer's
+`VariableBlockSparseAttentionWrapper` and allocates a 128 MiB workspace per call.
+
+For MiniMax H3, pass this JSON to `--diffusion-attention-config` to select
+FlashInfer for the DiT and keep token refinement dense:
+
+```json
+{
+  "default": {"backend": "FLASH_ATTN"},
+  "per_role": {
+    "minimax_h3.dit": {
+      "name": "block_sparse",
+      "config": {"backend": {"require": "FLASHINFER_ATTN", "implementation": "auto"}}
+    }
+  }
+}
 ```
 
 ### FlashInfer quantized attention
