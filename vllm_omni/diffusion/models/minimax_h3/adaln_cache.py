@@ -219,12 +219,18 @@ class MiniMaxH3RuntimeAdalnCache(ExactProjectionCache):
         self._sidecar_signatures = signatures
 
     @torch.compiler.disable
-    def prepare(self, embedding: torch.Tensor, *, digest: str | None = None) -> None:
+    def prepare(
+        self,
+        embedding: torch.Tensor,
+        *,
+        key: Any | None = None,
+        digest: str | None = None,
+    ) -> None:
         # Hashing and cache bookkeeping stay outside compiled tensor compute.
         # Regional compilation already calls this from the model's outer loop;
         # this boundary also preserves reuse under full-model compilation.
         self._sidecar_plan = None
-        super().prepare(embedding, digest=digest)
+        super().prepare(embedding, key=key, digest=digest)
         if self._key is None or self.sidecar is None:
             return
         if math_identity(embedding.device) != self.sidecar.manifest["math"]:

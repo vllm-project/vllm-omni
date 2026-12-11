@@ -767,9 +767,11 @@ class MiniMaxH3AdalnProj(nn.Module):
         if self._online_checkpoint:
             assert self._adaln_cache is not None
             return self._adaln_cache.lookup_online(self._cache_name, t_emb)
-        self._prepare_weight_stager(t_emb.device)
+        if self._offload_weights and self._weight_stager is None:
+            self._prepare_weight_stager(t_emb.device)
 
         def project() -> torch.Tensor:
+            self._prepare_weight_stager(t_emb.device)
             return self._project_many((t_emb,))[0]
 
         return (
