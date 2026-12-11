@@ -285,7 +285,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         # Cheap metadata read (no tensor load) so task/variant are available
         # without touching checkpoint files.
-        self.checkpoint = ViduS3Checkpoint.from_snapshot(self.model_root, variant_str, validate=False)
+        self.checkpoint = ViduS3Checkpoint.from_snapshot(
+            self.model_root,
+            variant_str,
+            backbone_precision=cfg.get("backbone_precision"),
+            refiner_precision=cfg.get("refiner_precision", "int8"),
+            validate=False,
+        )
         self.task = self.checkpoint.task  # "avatar" | "editing"
         self.variant = self.checkpoint.variant  # "pro" | "mini"
         validate_parallelism(od_config, self.variant)
@@ -510,6 +516,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         with set_current_diffusion_config(self.od_config):
             backbone = ViduS3DenseBackbone(
                 path=self.checkpoint.backbone,
+                gemm_backend=self.checkpoint.backbone_precision,
                 device=self.device,
                 task=self.task,
                 cp_group=cp_group,
@@ -527,6 +534,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         with set_current_diffusion_config(self.od_config):
             refiner = ViduS3DenseRefiner(
                 path=self.checkpoint.refiner,
+                gemm_backend=self.checkpoint.refiner_precision,
                 device=self.device,
                 task=self.task,
                 cp_group=get_world_group().device_group,

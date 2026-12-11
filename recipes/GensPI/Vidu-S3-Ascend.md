@@ -1,10 +1,10 @@
-# Vidu S3 on Ascend 910B4
+# Vidu S3 on Ascend
 
 ## Summary
 
 [`GensPI/Vidu-S3`](https://modelscope.cn/models/GensPI/Vidu-S3) provides
 Avatar for audio-driven character video and Editing for reference-guided
-editing of a source video. The profiles below use four Ascend 910B4 devices
+editing of a source video. The offline profiles below use four Ascend 910B4 devices
 with 32 GiB each and run one offline request at a time through `Omni`.
 
 | Variants | Backbone | Parallelism | T5Gemma text encoder |
@@ -125,7 +125,7 @@ ffprobe -v error -count_frames \
 ffmpeg -v error -xerror -i editing.mp4 -f null -
 ```
 
-## Validated output
+## Validated 910B4 offline output
 
 The Mini and Pro smoke tests used real quantized checkpoints, the `384`
 backbone preset, and seed `42`. Each run produced a decodable MP4 with 25
@@ -177,3 +177,49 @@ audio, and prompt. Set `num_frames=241`, `seed=42`, and
 `backbone_resolution="512"`. Time `omni.generate` after engine startup and
 validate the completed MP4 with both commands above. The resulting
 768 × 1376 video has 241 frames at 24 fps and 48 kHz AAC.
+
+## Streaming on Ascend 950DT (A5)
+
+Mini uses one 950DT. Pro uses four 950DT devices with tensor parallelism.
+Both Avatar and Editing use the released quantized weights. The A5 path uses
+`npu_quant_matmul` for INT8 dot products with INT32 accumulation. Mini and
+the shared refiners apply the checkpoint scales in A5-specific K-group tiles.
+The Pro backbone unpacks its W4A8 weights before the dense and routed expert
+projections.
+
+To load a BF16 backbone, set `stages[0].model_config.backbone_precision` to
+`bf16` in a copy of the deployment YAML. Offline callers can pass the same
+field in `Omni(model_config=...)`. This selects `<variant>/backbone/bf16/`.
+The refiner defaults to the released INT8 checkpoint. Set
+`model_config.refiner_precision` to `bf16` only with a complete BF16 export
+in `refiner/<task>/bf16/`.
+
+For Avatar Mini, start the service from the repository root:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0 vllm serve /path/to/Vidu-S3 --omni \
+  --deploy-config vllm_omni/deploy/vidu_s3_mini_realtime.yaml \
+  --allowed-local-media-path /media
+```
+
+For Avatar Pro, use the four-device deploy config:
+
+```bash
+ASCEND_RT_VISIBLE_DEVICES=0,1,2,3 \
+  vllm serve /path/to/Vidu-S3 --omni \
+  --deploy-config vllm_omni/deploy/vidu_s3_pro_realtime.yaml \
+  --allowed-local-media-path /media
+```
+
+For Editing, copy the corresponding YAML and change
+`stages[0].model_config.model_variant` to `editing-mini` or `editing-pro`.
+The server needs FFmpeg on its executable search path to read the source video.
+Place the sample inputs under the configured local media directory.
+Use the [WebSocket request examples](Vidu-S3-H200.md#avatar-mini)
+to supply the task's media and request a frame count.
+
+In the original 950DT validation at `3a7b8f1`, with CANN 9.3.0,
+PyTorch 2.10.0 and TorchNPU 2.10.0.post7, all four variants completed a
+37-frame WebSocket request with seed 42 and backbone
+preset 512. Full decoding produced 768 × 1376 H.264 video with 48 kHz AAC
+for Avatar and 832 × 1248 H.264 video for Editing, both at 24 fps.
