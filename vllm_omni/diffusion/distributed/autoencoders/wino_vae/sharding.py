@@ -44,6 +44,9 @@ class WinoVaeSharding:
     A call can be captured as a CUDA graph on every rank once it has run with the same input shape; the ranks then
     agree that every capture succeeded before any of them replays (the votes inside a call are rank-local during a
     capture, see :func:`~.wino_vae_shard.all_ranks_agree`). A first call of a shape is refused inside a capture.
+    The graphs read the communication buffers by address: destroy them on every rank before :meth:`free_buffers`
+    and before a call with another input shape, which frees the buffers of the previous one (see also
+    :class:`~.wino_vae.WinoVae`).
     """
 
     def __init__(self, model: WinoVae, group: dist.ProcessGroup, split_dim: str, *, _halo: str = "auto") -> None:

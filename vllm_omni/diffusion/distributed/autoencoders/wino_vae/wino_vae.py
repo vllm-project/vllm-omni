@@ -1922,6 +1922,12 @@ class WinoVae(WanVAE):
 
     The model and its inputs must be bf16 on CUDA (the fused kernels read and write bf16;
     ``encode`` / ``decode`` raise ``TypeError`` otherwise).
+
+    An ``encode`` / ``decode`` call can be captured as a CUDA graph once the same call (same input shape) has run
+    eagerly: the first call of a shape times the cuDNN plans on the host. A replay writes into the tensor the
+    captured call returned. The graph reads, by address, tensors this model and the cuDNN plan cache own: destroy
+    it before :meth:`release_caches` / :meth:`drop_derived`, before ``cudnn_conv.clear_plans``, and before calls
+    with enough other shapes to evict its plans from that cache.
     """
 
     _encoder_cls = WinoVaeEncoder3d
