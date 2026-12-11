@@ -966,6 +966,48 @@ def test_process_weights_skips_completed_online_quant_layer(monkeypatch):
     assert model.layer.to_calls == []
 
 
+def test_process_weights_scopes_to_the_requested_components(monkeypatch):
+    """``only_modules`` must not drag mmap-planned components into the sweep.
+
+    The plan-active load path finalizes a component it kept on the ordinary
+    loader; a model-wide pass would move the mmap-planned components onto the
+    target device, which defeats streaming (and raises on file-backed meta
+    reservations).
+    """
+    from unittest.mock import Mock
+
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    model = nn.Module()
+    model.text_encoder = nn.Module()
+    model.text_encoder.q = nn.Linear(2, 2, bias=False)
+    model.transformer = nn.Module()
+    model.transformer.proj = nn.Linear(2, 2, bias=False)
+
+    encoder_quant = Mock(spec=QuantizeMethodBase)
+    encoder_quant.uses_meta_device = True
+    model.text_encoder.quant_method = encoder_quant
+    encoder_layer_quant = Mock(spec=QuantizeMethodBase)
+    encoder_layer_quant.uses_meta_device = True
+    model.text_encoder.q.quant_method = encoder_layer_quant
+    dit_quant = Mock(spec=QuantizeMethodBase)
+    dit_quant.uses_meta_device = True
+    model.transformer.proj.quant_method = dit_quant
+    finalize = Mock()
+    monkeypatch.setattr(layerwise, "finalize_layerwise_processing", finalize)
+
+    loader = _make_loader_with_weights([])
+    loader._process_weights_after_loading(model, torch.device("cpu"), only_modules={"text_encoder"})
+
+    encoder_quant.process_weights_after_loading.assert_called_once()
+    encoder_layer_quant.process_weights_after_loading.assert_called_once()
+    dit_quant.process_weights_after_loading.assert_not_called()
+    # The model-wide straggler sweep still runs; modules without layerwise
+    # reload state are skipped inside it.
+    finalize.assert_called_once_with(model, model_config=None)
+
+
 class _ConfigAwareModel(nn.Module):
     def __init__(self, *, od_config):
         super().__init__()
@@ -3231,11 +3273,18 @@ def test_online_quantized_encoder_keeps_the_dit_mmap_plan(monkeypatch, tmp_path:
     loader.load_weights = lambda _model, sources=(), **_: loaded_sources.extend(  # type: ignore[method-assign]
         source.prefix for source in sources
     )
+    finalized_scopes: list[frozenset[str]] = []
+    loader._process_weights_after_loading = lambda _model, _device, **kwargs: finalized_scopes.append(  # type: ignore[method-assign]
+        kwargs.get("only_modules", frozenset())
+    )
     loader._apply_skip_softmax_calibration = lambda _model: None  # type: ignore[method-assign]
     monkeypatch.setattr(loader_mod, "build_checkpoint_mmap_plan", fake_plan)
 
     assert loader.load_model(load_device="cpu") is model
     assert planned_encoders == []
     assert loaded_sources == ["text_encoder."]
+    # The dropped encoder went through the ordinary loader, so the loader must
+    # finalize it — scoped to it, never as a model-wide pass.
+    assert finalized_scopes == [frozenset({"text_encoder"})]
     plan = loader.take_host_weight_plan()
     assert plan is not None and plan.planned_source_prefixes == frozenset({"transformer."})
