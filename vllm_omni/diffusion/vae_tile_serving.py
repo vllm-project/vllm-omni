@@ -118,8 +118,9 @@ def setup_hunyuan_vae_tile_runner(worker: Any) -> dict[str, Any] | None:
     """Attach, register and prepare a Hunyuan decode runner when CLI opts in.
 
     Returns the prepare report dict, or ``None`` when the runner is not requested
-    / not applicable. Raises on admission failure so misconfigured budgets fail
-    at startup rather than silently falling back mid-serve.
+    / not applicable. If admission fails under the current memory budget, the
+    runner is detached and unregistered so serving falls back to native tiled
+    decode instead of failing startup.
     """
     od_config = getattr(worker, "od_config", None)
     if od_config is None or not vae_tile_runner_requested(od_config):
@@ -141,8 +142,7 @@ def setup_hunyuan_vae_tile_runner(worker: Any) -> dict[str, Any] | None:
     batch_size = max(1, int(getattr(od_config, "vae_tile_batch_size", 1) or 1))
     enable_graph = bool(getattr(od_config, "vae_tile_graph", False))
     if enable_graph and bool(getattr(od_config, "enforce_eager", False)):
-        logger.warning("vae_tile_graph ignored because enforce_eager=True")
-        enable_graph = False
+        logger.info("Honoring explicit vae_tile_graph=True for VAE tile decode while stage enforce_eager=True")
 
     # NPU: K>1 combined with N>1 is not combination-qualified by default.
     concurrent_safe = True
@@ -186,6 +186,23 @@ def setup_hunyuan_vae_tile_runner(worker: Any) -> dict[str, Any] | None:
     worker.register_vae_tile_runner(runner, examples)
     limit_bytes, peak_headroom = derive_vae_tile_budget(device)
     report = worker.prepare_vae_tile_runners(limit_bytes=limit_bytes, peak_headroom_bytes=peak_headroom)
+    if report.get("failed"):
+        logger.warning(
+            "Hunyuan VaeTileRunner admission failed (limit_bytes=%d headroom=%d); "
+            "detaching runner and falling back to native tiled decode: %s",
+            limit_bytes,
+            peak_headroom,
+            report["failed"],
+        )
+        vae.attach_vae_tile_runner(None)
+        unregister = getattr(worker, "unregister_vae_tile_runner", None)
+        if callable(unregister):
+            unregister(runner.decoder_identity)
+        else:
+            from vllm_omni.diffusion.worker.diffusion_worker import _vae_tile_runtime_of
+
+            _vae_tile_runtime_of(worker).unregister(runner.decoder_identity)
+        return report
     logger.info(
         "Hunyuan VaeTileRunner prepared: K=%d graph=%s selected_n=%s limit_bytes=%d headroom=%d report=%s",
         batch_size,
