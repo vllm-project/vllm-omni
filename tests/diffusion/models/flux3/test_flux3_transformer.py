@@ -34,7 +34,7 @@ require_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.diffusion,
-    *hardware_marks(res={"cuda": ["L4", "H100", "B200"]}, num_cards=1),
+    *hardware_marks(res={"cuda": ["L4", "H100", "B200"], "rocm": "MI325"}, num_cards=1),
 ]
 
 DEVICE = torch.device("cuda")

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.core.sched.output import NewRequestData
 
 
 def is_thinker_ngram(config: VllmConfig) -> bool:
@@ -24,11 +25,7 @@ def is_thinker_ngram(config: VllmConfig) -> bool:
 
 
 def use_scheduler_ngram(config: VllmConfig) -> bool:
-    if (
-        not is_thinker_ngram(config)
-        or config.device_config.device_type != "npu"
-        or not getattr(config.model_config, "use_v2_model_runner", False)
-    ):
+    if not is_thinker_ngram(config) or config.device_config.device_type != "npu":
         return False
     spec = config.speculative_config
     assert spec is not None
@@ -62,7 +59,10 @@ class _SchedulerNgramSpeculator:
     num_extra_query_per_req = 0
 
     # The scheduler tracks request state and context limits for this proposer.
-    def add_request(self, req_index: int) -> None:
+    def add_request(self, req_index: int, new_req_data: NewRequestData | None = None) -> None:
+        pass
+
+    def shutdown(self) -> None:
         pass
 
     def on_requests_finished(self, finished_req_ids: set[str]) -> None:

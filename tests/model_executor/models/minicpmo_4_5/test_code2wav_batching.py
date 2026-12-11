@@ -16,6 +16,7 @@ import torch.nn as nn
 import vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav as token2wav_module
 from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import (
     AttSlotPool,
+    WholeEulerCFMGraphWrapper,
     WholeEulerExecutionArena,
     _pack_att_cache,
 )
@@ -73,6 +74,31 @@ def _eager_blocks_forward_chunk(
         att_out[:, 1] = value
         return output
     return estimator.blocks_forward_chunk(inputs, time_embedding, mask, cnn_cache, packed_in, cnn_out, att_out)
+
+
+def test_npu_clone_oom_allows_lazy_whole_euler_capture():
+    graph = SimpleNamespace(device=SimpleNamespace(type="npu"), enabled=True)
+    x = Mock()
+    x.clone.side_effect = torch.OutOfMemoryError("clone")
+
+    def capture(features):
+        return WholeEulerCFMGraphWrapper._record(
+            graph, (), SimpleNamespace(x=x), None, None, graph_batch=1, where="prompt"
+        )
+
+    backend = SimpleNamespace(
+        _whole_euler_graph_wrapper=graph,
+        precapture_hift=lambda: 0,
+        prepare_prompt=lambda *args: object(),
+        precapture_whole_euler=capture,
+        precapture_flow_encoder=Mock(return_value=0),
+        precapture_chunk_encoder=lambda features: 0,
+    )
+    model = SimpleNamespace(backend=backend, _normalized_default_prompt=lambda: (None, "prompt"))
+    MiniCPMO45Code2Wav._precapture_default_prompt(model)
+    x.clone.assert_called_once()
+    backend.precapture_flow_encoder.assert_called_once()
+    assert graph.enabled and not getattr(graph, "_failed", False)
 
 
 def test_encoder_precapture_failure_is_not_reported_as_lazy_fallback():
@@ -2816,3 +2842,44 @@ def test_grouped_reference_setup_preserves_order_and_ownership(capacity):
     before = result[2].flow_cache["estimator_att_cache"].clone()
     result[0].flow_cache["estimator_att_cache"].fill_(123)
     torch.testing.assert_close(result[2].flow_cache["estimator_att_cache"], before, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA prompt history")
+def test_active_prompt_setup_expires_with_the_last_request_prefix():
+    import gc
+    import weakref
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import PromptBackedAttCache
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2WavState
+
+    adapter = BatchedToken2Wav(_FakeToken2Wav(), setup_cache_size=1)
+    prompt = torch.ones(1, 1, 1, 1, 1, 4, 1, device="cuda")
+    base = BatchedToken2WavState({"estimator_att_cache": prompt}, {})
+    key = (("voice-a", "/a.wav"), 0)
+    adapter._remember_setup(key, base, prompt.device)
+    history = PromptBackedAttCache.prepend(prompt, prompt[..., :1, :])
+    request = BatchedToken2WavState({"estimator_att_cache": history}, {}, base.origin_for_history(history))
+    other = BatchedToken2WavState({"estimator_att_cache": prompt.clone()}, {})
+    adapter._remember_setup((("voice-b", "/b.wav"), 0), other, prompt.device)
+    assert len(adapter._setup_cache) == 1 and key not in adapter._setup_cache
+    assert adapter._ready_setup(key) is base
+    assert request.origin_for_history(history) is base
+    assert request.origin_for_history(other.flow_cache["estimator_att_cache"]) is None
+    assert adapter._ready_setup((key[0], 16)) is None
+    held = weakref.ref(base)
+    del base, request
+    gc.collect()
+    assert held() is None and adapter._ready_setup(key) is None
+    assert len(adapter._setup_cache) == 1
+
+
+@pytest.mark.parametrize("lengths", [(5, 5, 5), (5, 2, 4)])
+def test_pad_hidden_rows_preserves_request_order_and_owns_output(lengths):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import _pad_hidden_rows
+
+    rows = [torch.full((1, length, 8), float(index + 1)) for index, length in enumerate(lengths)]
+    out = _pad_hidden_rows(rows, list(lengths))
+    expected = torch.nn.utils.rnn.pad_sequence([row[0] for row in rows], batch_first=True)
+    for row in rows:
+        row.zero_()
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)

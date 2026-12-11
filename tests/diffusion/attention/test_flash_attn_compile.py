@@ -97,7 +97,7 @@ def fake_fa4(monkeypatch, tmp_path):
     )
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("noncontiguous", [False, True])
 def test_fa4_dense_dispatch_is_opaque_to_dynamic_torch_compile(fake_fa4, noncontiguous):
     """Fast Dynamo/custom-op regression; Inductor coverage is separate."""
@@ -149,7 +149,7 @@ def test_fa4_dense_dispatch_is_opaque_to_dynamic_torch_compile(fake_fa4, noncont
     assert compile_count == 1
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_fa4_production_attention_entry_compiles_with_inductor(
     monkeypatch,
     fake_fa4,
