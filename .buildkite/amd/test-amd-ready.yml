@@ -1073,6 +1073,9 @@ steps:
   timeout_in_minutes: 30
   env:
     VLLM_WORKER_MULTIPROC_METHOD: spawn
+    # The startup benchmark times a cold diffusion server. With the default
+    # ROCm backend that includes a cold AITER MHA compile (>10 min).
+    DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
   artifact_paths:
     - "artifacts/rocm-r2-02/**/*"
   commands:
