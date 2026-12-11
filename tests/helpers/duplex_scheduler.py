@@ -42,11 +42,12 @@ def make_engine_duplex_scheduler(
     *,
     max_model_len: int = DUPLEX_MAX_MODEL_LEN,
     sliding_window: int = DUPLEX_MAX_MODEL_LEN,
+    max_num_seqs: int = DUPLEX_MAX_NUM_SEQS,
 ) -> OmniARScheduler:
     """A Stage-0 duplex scheduler built from real vLLM configs with a real KV
     cache manager, so admission, chunked prefill, the resumable stop and the
     streaming update all run production code. The KV spec mirrors Helium's
-    per-layer sliding window; the pool holds ``DUPLEX_MAX_NUM_SEQS`` full contexts."""
+    per-layer sliding window; the pool holds ``max_num_seqs`` full contexts."""
     LlamaConfig(
         hidden_size=64,
         intermediate_size=128,
@@ -63,7 +64,7 @@ def make_engine_duplex_scheduler(
         model_config=OmniModelConfig.from_vllm_model_config(model_config, stage_id=0, session_mode="duplex"),
         # PersonaPlex Stage 0: synchronous scheduling, 512-token budget.
         scheduler_config=SchedulerConfig(
-            max_num_seqs=DUPLEX_MAX_NUM_SEQS,
+            max_num_seqs=max_num_seqs,
             max_num_batched_tokens=512,
             max_model_len=max_model_len,
             enable_chunked_prefill=True,
@@ -72,7 +73,7 @@ def make_engine_duplex_scheduler(
         ),
         cache_config=CacheConfig(block_size=DUPLEX_BLOCK_SIZE, enable_prefix_caching=False),
     )
-    num_blocks = DUPLEX_MAX_NUM_SEQS * (max_model_len // DUPLEX_BLOCK_SIZE + 2)
+    num_blocks = max_num_seqs * (max_model_len // DUPLEX_BLOCK_SIZE + 2)
     vllm_config.cache_config.num_gpu_blocks = num_blocks
     spec = AttentionSpec(
         block_size=DUPLEX_BLOCK_SIZE,

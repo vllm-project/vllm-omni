@@ -297,6 +297,19 @@ with the session id and both counts, and the close proceeds either way: the
 seal is `truncated_close`, with the tail units present when they landed. A
 close while listening seals the open listening set as `truncated_close` too.
 
+### Parked stage-0 sessions
+
+A stage-0 request that stops on a unit terminator parks until its next input
+arrives, and vLLM counts it against `max_num_seqs` because it keeps its
+model-runner row. On duplex stage 0 the park instead lists the request in the
+next step's `preempted_req_ids`: the runner frees the row before its next add,
+the scheduler keeps the KV blocks, and the next input re-adds the request
+through `scheduled_new_reqs` as a resumed one. That `schedule()` call admits
+while fewer than `max_num_seqs` requests are running — the parked count is
+headroom, running requests still fill the cap, and the cap is restored after
+the call — so a joining wave is bounded by the session capacity, not
+`max_num_seqs`.
+
 ## Log-probability measure
 
 The recorded `logprob` of a sampled action is its log-probability under the
