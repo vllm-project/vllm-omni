@@ -5965,6 +5965,12 @@ _QWEN3_TTS_READY_NODES = (
     "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_default_cuda_graph_startup[async_chunk]",
     "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_text_to_audio_001[async_chunk]",
     "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_text_to_audio_002[async_chunk]",
+    "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_run_stage_chain_returns_speech[omni_server0]",
+    "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::"
+    "test_run_rejects_edited_stage_input_and_keeps_serving[edit0-omni_server0]",
+    "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::"
+    "test_run_rejects_edited_stage_input_and_keeps_serving[edit1-omni_server0]",
+    "tests/e2e/online_serving/test_qwen3_tts_customvoice.py::test_run_stage_chain_across_single_stage_servers",
 )
 _QWEN3_TTS_CUSTOMVOICE = Path("tests/e2e/online_serving/test_qwen3_tts_customvoice.py")
 
@@ -5976,7 +5982,7 @@ def test_qwen3_tts_ready_pins_selected_customvoice_core_nodes() -> None:
     source = _QWEN3_TTS_CUSTOMVOICE.read_text(encoding="utf-8")
 
     assert step["grade"] == "Blocking"
-    assert "timeout 30m" in command
+    assert "timeout 50m" in command
     assert _marker_expressions(step) == [
         _QWEN3_TTS_READY_MARKER,
         _QWEN3_TTS_READY_MARKER,
@@ -5986,7 +5992,7 @@ def test_qwen3_tts_ready_pins_selected_customvoice_core_nodes() -> None:
     for node in _QWEN3_TTS_READY_NODES:
         assert command.count(node) == 1
     assert "diff -u /tmp/qwen3-tts-ready-expected.txt" in command
-    assert source.count('"rocm": "MI325"') == 4
+    assert source.count('"rocm": "MI325"') == 7
 
 
 _CUSTOMVOICE_MERGE_LABEL = "Qwen3-TTS CustomVoice E2E Test · Shard %N/%t"
