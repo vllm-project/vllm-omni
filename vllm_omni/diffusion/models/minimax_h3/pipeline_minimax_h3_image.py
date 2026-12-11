@@ -50,8 +50,8 @@ from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
-from vllm_omni.diffusion.offloader import OffloadPlan
-from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT
+from vllm_omni.diffusion.offloader import OffloadConfig, OffloadPlan, OffloadStrategy
+from vllm_omni.diffusion.offloader.config import TEXT_ENCODER_COMPONENT, resolve_offload
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
@@ -444,8 +444,6 @@ class MiniMaxH3ImagePipeline(
         independent = self.transformer.independently_managed_offload_paths()
         self._prefill_adaln = bool(independent) and get_tensor_model_parallel_world_size() == 1
         if retain:
-            from vllm_omni.diffusion.offloader.config import resolve_offload
-
             if not independent or resolve_offload(od_config).resident_layers <= 0:
                 raise ValueError("Retained cores need CPU AdaLN and resident DLO")
         if independent:
@@ -483,11 +481,16 @@ class MiniMaxH3ImagePipeline(
         self.text_encoder_tp_size = tp_size
         self.text_encoder_group = self._build_text_encoder_group(tp_size)
         encoder_root = self._resolve_text_encoder_root(model_index, root)
+        offload = OffloadConfig.from_od_config(od_config)
+        offloads_text = offload.strategy is not OffloadStrategy.NONE and offload.should_offload_encoder(
+            "text_encoder", self._offload_plan
+        )
         self.text_encoder = MiniMaxH3Qwen3VLEncoder(
             os.path.join(encoder_root, "text_encoder"),
             device=self.device,
             load_model=rank < tp_size,
             encoder_group=self.text_encoder_group,
+            text_model_init_device=torch.device("cpu") if offloads_text else None,
         )
         if rank >= tp_size:
             # Ranks outside the text-encoder TP group hold no encoder weights.
