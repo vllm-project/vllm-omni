@@ -492,6 +492,81 @@ def test_cat_pad_5d_assembles_channels_last_output_from_channels_first_input(
 
 
 @torch.no_grad()
+@pytest.mark.parametrize("dtype", ALL_DTYPES)
+@pytest.mark.parametrize(
+    "case",
+    [
+        "cl_x_cf_cache",
+        "cf_x_cl_cache",
+        "t1_noncanonical_cl_no_cache",
+        "t1_noncanonical_cl_cf_cache",
+    ],
+)
+@pytest.mark.parametrize(
+    "channels,frames,height,width,cache_frames",
+    [
+        (96, 4, 10, 14, 2),
+        (12, 3, 7, 9, 1),
+        (3, 2, 5, 7, 2),
+        (8, 2, 3, 1300, 2),
+        (192, 4, 8, 128, 2),
+    ],
+)
+def test_cat_pad_and_cat_time_5d_transpose_channels_last_inputs_to_channels_first(
+    dtype, case, channels, frames, height, width, cache_frames
+) -> None:
+    """Mixed/non-canonical NDHWC inputs targeting NCDHW output stay bit- and layout-exact."""
+    torch.manual_seed(0)
+    if case.startswith("t1_noncanonical_cl"):
+        frames = 1
+        x_cl = _dense_5d((1, channels, 1, height, width), dtype, channels_last=True)
+        # Reproduce the exact T=1 stride emitted by WanResample/WanAttentionBlock:
+        # (C, 1, C, W*C, C), where stride(2) < stride(3) so suggests_channels_last is False.
+        x = torch.as_strided(
+            x_cl,
+            (1, channels, 1, height, width),
+            (channels, 1, channels, width * channels, channels),
+        )
+        cache = (
+            None
+            if case == "t1_noncanonical_cl_no_cache"
+            else _dense_5d((1, channels, cache_frames, height, width), dtype, channels_last=False)
+        )
+    elif case == "cl_x_cf_cache":
+        x = _dense_5d((1, channels, frames, height, width), dtype, channels_last=True)
+        cache = _dense_5d((1, channels, cache_frames, height, width), dtype, channels_last=False)
+    else:
+        x = _dense_5d((1, channels, frames, height, width), dtype, channels_last=False)
+        cache = _dense_5d((1, channels, cache_frames, height, width), dtype, channels_last=True)
+
+    actual_cache_frames = 0 if cache is None else cache_frames
+    keep_frames = min(CACHE_T, actual_cache_frames + frames)
+
+    # 1. cat_pad_5d with spatial padding
+    padding = (1, 1, 1, 1, 2, 0)
+    reference = _reference_cat_pad(x, cache, padding)
+    pair = dm.cat_pad_5d(x, cache, padding, keep_cache_frames=CACHE_T)
+    assert pair is not None
+    out, next_cache = pair
+    assert out.stride() == reference.stride()
+    assert torch.equal(out, reference)
+    expected_cache = reference[:, :, -keep_frames:, 1 : 1 + height, 1 : 1 + width]
+    assert next_cache.is_contiguous()
+    assert torch.equal(next_cache, expected_cache)
+
+    # 2. cat_time_5d without spatial padding (used when spatial pad stays in conv3d)
+    ref_time = _reference_cat_pad(x, cache, (0, 0, 0, 0, 2, 0))
+    pair_time = dm.cat_time_5d(x, cache, pad_front=2, keep_cache_frames=CACHE_T)
+    assert pair_time is not None
+    out_time, next_cache_time = pair_time
+    assert out_time.stride() == ref_time.stride()
+    assert torch.equal(out_time, ref_time)
+    expected_cache_time = ref_time[:, :, -keep_frames:]
+    assert next_cache_time.is_contiguous()
+    assert torch.equal(next_cache_time, expected_cache_time)
+
+
+@torch.no_grad()
 @pytest.mark.parametrize("layout", ["contiguous", "frame_major"])
 def test_conv_out_channels_last_verdict_is_recorded_and_exact(layout: str) -> None:
     torch.manual_seed(0)

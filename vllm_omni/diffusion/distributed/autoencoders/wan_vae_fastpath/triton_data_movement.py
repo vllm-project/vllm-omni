@@ -236,6 +236,161 @@ if HAS_TRITON:
     )
 
     @triton.jit(do_not_specialize=["height", "out_height"])
+    def _cat_pad_cl_to_cf_kernel(
+        x_ptr,
+        cache_ptr,
+        out_ptr,
+        keep_ptr,
+        channels,
+        frames,
+        height,
+        width,
+        cache_frames,
+        out_frames,
+        out_height,
+        out_width,
+        zero_front_frames,
+        pad_height,
+        pad_width,
+        keep_start,
+        keep_frames,
+        width_blocks,
+        channel_blocks,
+        stride_x_batch,
+        stride_x_channel,
+        stride_x_frame,
+        stride_x_height,
+        stride_x_width,
+        stride_cache_batch,
+        stride_cache_channel,
+        stride_cache_frame,
+        stride_cache_height,
+        stride_cache_width,
+        has_cache: tl.constexpr,
+        has_keep: tl.constexpr,
+        x_channels_inner: tl.constexpr,
+        cache_channels_inner: tl.constexpr,
+        has_spatial_pad: tl.constexpr,
+        BLOCK_W: tl.constexpr,
+        BLOCK_C: tl.constexpr,
+    ):
+        """Transpose-tiled channels-last/mixed -> channels-first cat+pad+cache kernel.
+
+        When ``out`` is channels-first (``NCDHW``) but ``x`` and/or ``cache_x`` is
+        channels-last (``NDHWC``, ``stride_w == channels``), the row-oriented kernel
+        performs stride-C uncoalesced reads. Each program handles one
+        ``[BLOCK_W, BLOCK_C]`` tile: channels-last sources are loaded coalesced
+        along ``C`` and transposed in registers via ``tl.trans``, while
+        channels-first sources are loaded coalesced along ``W``, and both ``out``
+        and ``keep`` are stored coalesced along ``W``.
+        """
+        pid = tl.program_id(0).to(tl.int64)
+        c_blk = pid % channel_blocks
+        rest = pid // channel_blocks
+        w_blk = rest % width_blocks
+        rest = rest // width_blocks
+        out_row = rest % out_height
+        rest = rest // out_height
+        frame = rest % out_frames
+        batch = rest // out_frames
+
+        cols = w_blk * BLOCK_W + tl.arange(0, BLOCK_W)
+        chans = c_blk * BLOCK_C + tl.arange(0, BLOCK_C)
+        col_mask = cols < out_width
+        chan_mask = chans < channels
+
+        if has_spatial_pad:
+            in_row = out_row - pad_height
+            row_valid = (in_row >= 0) & (in_row < height)
+            in_cols = cols - pad_width
+            in_col_valid = col_mask & (in_cols >= 0) & (in_cols < width)
+        else:
+            in_row = out_row
+            row_valid = True
+            in_cols = cols
+            in_col_valid = col_mask
+
+        source_frame = frame - zero_front_frames
+        tile_cw = tl.zeros([BLOCK_C, BLOCK_W], dtype=x_ptr.dtype.element_ty)
+
+        if source_frame >= cache_frames:
+            x_base = (
+                x_ptr
+                + batch * stride_x_batch
+                + (source_frame - cache_frames) * stride_x_frame
+                + in_row * stride_x_height
+            )
+            if x_channels_inner:
+                load_mask_wc = (row_valid & in_col_valid)[:, None] & chan_mask[None, :]
+                tile_wc = tl.load(
+                    x_base + in_cols[:, None] * stride_x_width + chans[None, :] * stride_x_channel,
+                    mask=load_mask_wc,
+                    other=0,
+                )
+                tile_cw = tl.trans(tile_wc)
+            else:
+                load_mask_cw = chan_mask[:, None] & (row_valid & in_col_valid)[None, :]
+                tile_cw = tl.load(
+                    x_base + chans[:, None] * stride_x_channel + in_cols[None, :] * stride_x_width,
+                    mask=load_mask_cw,
+                    other=0,
+                )
+        else:
+            if has_cache:
+                if source_frame >= 0:
+                    c_base = (
+                        cache_ptr
+                        + batch * stride_cache_batch
+                        + source_frame * stride_cache_frame
+                        + in_row * stride_cache_height
+                    )
+                    if cache_channels_inner:
+                        load_mask_wc = (row_valid & in_col_valid)[:, None] & chan_mask[None, :]
+                        tile_wc = tl.load(
+                            c_base + in_cols[:, None] * stride_cache_width + chans[None, :] * stride_cache_channel,
+                            mask=load_mask_wc,
+                            other=0,
+                        )
+                        tile_cw = tl.trans(tile_wc)
+                    else:
+                        load_mask_cw = chan_mask[:, None] & (row_valid & in_col_valid)[None, :]
+                        tile_cw = tl.load(
+                            c_base + chans[:, None] * stride_cache_channel + in_cols[None, :] * stride_cache_width,
+                            mask=load_mask_cw,
+                            other=0,
+                        )
+
+        store_mask = chan_mask[:, None] & col_mask[None, :]
+        out_planes = (batch * channels + chans) * out_frames + frame
+        out_offsets = (out_planes * out_height + out_row) * out_width
+        tl.store(out_ptr + out_offsets[:, None] + cols[None, :], tile_cw, mask=store_mask)
+        if has_keep:
+            if frame >= keep_start:
+                keep_mask = chan_mask[:, None] & (row_valid & in_col_valid)[None, :]
+                keep_planes = (batch * channels + chans) * keep_frames + (frame - keep_start)
+                keep_offsets = (keep_planes * height + in_row) * width
+                tl.store(keep_ptr + keep_offsets[:, None] + in_cols[None, :], tile_cw, mask=keep_mask)
+
+    _spatial_cat_pad_cl_to_cf_kernel = triton.jit(
+        _cat_pad_cl_to_cf_kernel.fn,
+        do_not_specialize=[
+            "frames",
+            "height",
+            "width",
+            "cache_frames",
+            "out_frames",
+            "out_height",
+            "out_width",
+            "zero_front_frames",
+            "keep_start",
+            "keep_frames",
+            "width_blocks",
+            "channel_blocks",
+        ]
+        + _stride_args(("x", "cache"), ("batch", "channel", "frame", "height", "width")),
+    )
+
+    @triton.jit(do_not_specialize=["height", "out_height"])
     def _cat_pad_pixels_kernel(
         x_ptr,
         cache_ptr,
@@ -723,6 +878,38 @@ def cat_pad_5d(
                 BLOCK_C=block_c,
                 num_warps=_NUM_WARPS,
             )
+        elif _pixels_layout(x) or (cache_x is not None and _pixels_layout(cache_x)):
+            # Transposing tile for channels-last (or mixed) inputs written into
+            # channels-first output (e.g. WanResample/WanAttentionBlock T=1 or
+            # mixed-layout feature caches): keeps both loads and stores coalesced
+            # instead of stride-C reads in _cat_pad_rows_kernel.
+            has_spatial_pad = pad_height_top > 0 or pad_width_left > 0
+            block_w = max(16, min(_next_power_of_2(out_width), _TRANSPOSE_BLOCK))
+            block_c_cap = _TRANSPOSE_BLOCK // 2 if has_spatial_pad else _TRANSPOSE_BLOCK
+            block_c = max(16, min(_next_power_of_2(channels), block_c_cap))
+            width_blocks = triton.cdiv(out_width, block_w)
+            channel_blocks = triton.cdiv(channels, block_c)
+            grid = (batch * out_frames * out_height * width_blocks * channel_blocks,)
+            kernel = _spatial_cat_pad_cl_to_cf_kernel if in_multi_gpu_spatial_decode() else _cat_pad_cl_to_cf_kernel
+            kernel[grid](
+                x,
+                cache_arg,
+                out,
+                keep_arg,
+                *common,
+                width_blocks,
+                channel_blocks,
+                *x.stride(),
+                *cache_strides,
+                has_cache=cache_x is not None,
+                has_keep=keep_frames > 0,
+                x_channels_inner=_pixels_layout(x),
+                cache_channels_inner=cache_x is not None and _pixels_layout(cache_x),
+                has_spatial_pad=has_spatial_pad,
+                BLOCK_W=block_w,
+                BLOCK_C=block_c,
+                num_warps=_NUM_WARPS,
+            )
         else:
             spatial = in_multi_gpu_spatial_decode()
             block_w = ROW_TILE_WIDTH if spatial else min(_next_power_of_2(out_width), _ROWS_BLOCK_W)
@@ -792,13 +979,13 @@ def cat_time_5d(
     channels_outer, plane_size, x_channel_stride = layout
     channels_last = channels_outer == 1
 
+    out_channels_last = suggests_channels_last(x) and (cache_x is None or suggests_channels_last(cache_x))
     cache_frames = 0
     cache_strides = (0, 0, 0)
     if cache_x is not None:
         cache_layout = _plane_layout(cache_x) if cache_x.dim() == 5 else None
         if (
-            cache_layout is None
-            or cache_layout[:2] != (channels_outer, plane_size)
+            cache_x.dim() != 5
             or cache_x.dtype != x.dtype
             or cache_x.device != x.device
             or cache_x.shape[0] != x.shape[0]
@@ -806,10 +993,19 @@ def cat_time_5d(
             or cache_x.shape[3:] != x.shape[3:]
         ):
             return None
+        if cache_layout is None or cache_layout[:2] != (channels_outer, plane_size):
+            # Mixed channels-last / channels-first inputs always produce a
+            # channels-first ``torch.cat`` output; fuse the transpose into the
+            # temporal concat kernel instead of falling back to spatial padding.
+            if not out_channels_last and (_pixels_layout(x) or _pixels_layout(cache_x)):
+                return cat_pad_5d(x, cache_x, (0, 0, 0, 0, pad_front, 0), keep_cache_frames=keep_cache_frames)
+            return None
         cache_frames = cache_x.shape[2]
         cache_strides = (cache_x.stride(0), cache_layout[2], cache_x.stride(2))
     # The output layout must be the one upstream's ``torch.cat`` would allocate.
-    if channels_last != (suggests_channels_last(x) and (cache_x is None or suggests_channels_last(cache_x))):
+    if channels_last != out_channels_last:
+        if not out_channels_last and (_pixels_layout(x) or (cache_x is not None and _pixels_layout(cache_x))):
+            return cat_pad_5d(x, cache_x, (0, 0, 0, 0, pad_front, 0), keep_cache_frames=keep_cache_frames)
         return None
     zero_front_frames = pad_front - cache_frames
     if zero_front_frames < 0:
