@@ -538,6 +538,7 @@ steps:
           - diffusion_minimax_h3_perf
           - diffusion_offloader
         timeout_in_minutes: 180
+        depends_on: image-build-a5
         mirror_hardwares: a5_npu_4
         env:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
