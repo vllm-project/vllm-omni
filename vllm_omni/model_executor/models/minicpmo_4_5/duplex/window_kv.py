@@ -708,15 +708,16 @@ def _aligned_span_gaps(
 ) -> list[tuple[int, int]]:
     """Keep the dual span selection, but start the recent tail on a whole unit.
 
-    The shipped dual planner ends its last gap at the token where the low
-    watermark first fits, which can split the unit that lands there.  This
-    variant keeps the same earlier spans, capped to ``BUDGET`` tokens, and moves
-    the tail start to the whole-unit boundary nearest the basic plan's
-    ``moved_from``, so every dropped interval ends where a unit does and the
-    scheduler and worker ledgers stay exact without a partial-unit cut.
+    ``choose_gaps`` ends its last gap at the first unit start that satisfies the
+    remaining drop, which lands the tail later than the basic planner does and
+    makes every trim move more KV rows than needed.  This variant keeps the same
+    earlier spans, capped to ``BUDGET`` tokens, and moves the tail start to the
+    whole-unit boundary nearest the basic plan's ``moved_from``, so every
+    dropped interval ends where a unit does and the scheduler and worker
+    ledgers stay exact without a partial-unit cut.
 
     Returns the gap list, or an empty list when the plan cannot be expressed as
-    whole units, in which case the caller falls back to the shipped planner.
+    whole units, in which case the caller falls back to ``choose_gaps``.
     """
     from .dual_span import BUDGET, choose_gaps
     from .window_plan import align_up, cdiv
@@ -927,17 +928,15 @@ class MiniCPMO45SchedulerWindowPolicy:
             ):
                 score_unit(session, closed)
                 everything = [*units, dict(closed, length=length)]
-                gaps = []
-                if window.get("basic_dual_span_align_tail"):
-                    gaps = _aligned_span_gaps(
-                        plan,
-                        everything,
-                        prefix=prefix,
-                        computed=session.num_computed_tokens,
-                        projected=projected,
-                        low=window["basic_window_low_tokens"],
-                        block_size=block_size,
-                    )
+                gaps = _aligned_span_gaps(
+                    plan,
+                    everything,
+                    prefix=prefix,
+                    computed=session.num_computed_tokens,
+                    projected=projected,
+                    low=window["basic_window_low_tokens"],
+                    block_size=block_size,
+                )
                 if not gaps:
                     gaps = choose_gaps(
                         everything,

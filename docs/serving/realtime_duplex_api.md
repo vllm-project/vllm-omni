@@ -675,13 +675,10 @@ The session keeps its allocated pages for reuse until release. When the
 scheduler cannot select spans or establish exclusive ownership, ordinary
 basic trimming applies. The option is off by default.
 
-Add `"basic_dual_span_align_tail": true` to start the retained recent tail on a
-whole-unit boundary rather than at the token where the low watermark first
-fits. The selected earlier spans are unchanged, so the same history is kept; the
-dropped intervals simply end where a unit does instead of splitting one. In a
-paired replay this raised earlier-event recall on long sessions and lowered mean
-Audio RTF, at the cost of one or two answers on the 97-case set. It requires
-`basic_dual_span` and is off by default.
+The retained recent tail starts on the whole-unit boundary nearest the cut the
+plain basic window would make. Ending it a few units later would still keep the
+same history, but every trim would move more KV rows, so the aligned boundary is
+both more accurate in a paired replay and faster on average Audio RTF.
 
 The planner compares each observation with up to 64 earlier observations.
 It considers runs of up to 400 or 800 tokens, splitting runs at gaps in

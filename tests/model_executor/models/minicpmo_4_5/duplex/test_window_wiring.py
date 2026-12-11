@@ -1593,7 +1593,10 @@ def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch)
     command = duplex["stage0_reanchor"]
     assert isinstance(command, dict)
     assert len(command["span_gaps"]) == 3
-    assert session.num_computed_tokens + 50 <= 6000
+    # The tail starts on the whole-unit boundary nearest the basic plan's
+    # moved_from, not on the later unit the raw span planner would pick.
+    assert command["span_gaps"][-1][1] == 2416
+    assert session.num_computed_tokens + 50 <= 6600
     assert session.prompt_token_ids == session._all_token_ids
     assert session.prompt_token_ids[:prefix] == list(range(prefix))
     state = SimpleNamespace(
@@ -1607,6 +1610,11 @@ def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch)
     tail_start = command["span_gaps"][-1][1]
     assert sum(i < tail_start for i in ids) == 800
     assert ids[800:] == list(range(tail_start, size))
+    # Aligning the tail moves fewer KV rows than ending on the raw span plan.
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.dual_span import choose_gaps
+
+    raw = choose_gaps(list(session._minicpmo45_window_units), prefix, size - 2, size - 2 + 50, 6000)
+    assert sum(b - a for a, b in raw) > sum(b - a for a, b in command["span_gaps"])
 
 
 def test_dual_span_is_opt_in_and_respects_media_discontinuities():
