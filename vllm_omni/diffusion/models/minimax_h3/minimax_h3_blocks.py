@@ -4,8 +4,6 @@
 
 from __future__ import annotations
 
-import os
-
 from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -30,6 +28,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
 )
 from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
+from vllm_omni.diffusion.attention.fasth3_ascend import resolve_fasth3_ascend_attention
 from vllm_omni.diffusion.attention.layer import Attention, ScheduleCandidate
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION
@@ -43,6 +42,7 @@ from vllm_omni.diffusion.layers.indexed_modulation import (
 from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbedding
 from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache, PinnedModuleStager
+from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
 from .ops.fc1_swiglu import fc1_swiglu, fc1_swiglu_supported
@@ -291,7 +291,7 @@ class MiniMaxH3Attention(nn.Module):
             self.total_num_heads * self.head_dim,
             bias=False,
             params_dtype=_BF16_DTYPE,
-            quant_config=None if os.environ.get('FASTH3_ASCEND_EXPERIMENT') else self._gate_quant_config,
+            quant_config=None if current_omni_platform.is_npu() else self._gate_quant_config,
             prefix=self._gate_prefix,
         )
         if hasattr(self.to_gate_compress, "weight"):
@@ -447,7 +447,7 @@ class MiniMaxH3Attention(nn.Module):
         }
         if gate_compress is not None:
             extra["gate_compress"] = gate_compress.unsqueeze(0)
-        ascend_vsa = os.environ.get("FASTH3_ASCEND_EXPERIMENT") and self.vsa_tile_size in (64, 128)
+        ascend_vsa = current_omni_platform.is_npu() and self.vsa_sparsity is not None
         if (gate_compress is not None or ascend_vsa) and video_layout is not None and video_layout.video_spans:
             extra["vsa_h3_prefix_segments"] = vsa_prefix_segments
         if reference_isolation is not None and reference_isolation.reference_rows:
@@ -563,7 +563,9 @@ class MiniMaxH3Attention(nn.Module):
         # reshards it alongside Q/K/V in UlyssesParallelAttention so each VSA
         # rank receives the full sequence for its local head shard.
         gate_compress = None
-        if self.to_gate_compress is not None and os.environ.get("FASTH3_ASCEND_EXPERIMENT") not in ("bsa08", "bsa09", "dense"):
+        if self.to_gate_compress is not None and (
+            not current_omni_platform.is_npu() or resolve_fasth3_ascend_attention()[0] == "vsa"
+        ):
             gate_result = self.to_gate_compress(x)
             gate_compress = gate_result[0] if isinstance(gate_result, tuple) else gate_result
             gate_compress = gate_compress.view(total, self.num_heads, self.head_dim)

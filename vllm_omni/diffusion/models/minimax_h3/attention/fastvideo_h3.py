@@ -17,6 +17,7 @@ from vllm_omni.diffusion.attention.backends.fastvideo_vsa import (
     FastVideoVSAImpl,
     _get_gate_compress,
 )
+from vllm_omni.diffusion.attention.fasth3_ascend import resolve_fasth3_ascend_attention
 from vllm_omni.diffusion.attention.ops.block_sparse import (
     block_sparse_attn_bshd,
     build_prefix_dense_block_map,
@@ -190,8 +191,14 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         sparsity = attn_metadata.extra.get("vsa_h3_sparsity")
         if block_size == 128 and attn_metadata.extra.get("vsa_h3_ref_policy") != "p2_multi_region":
             raise ValueError("FastH3 Omni tile 128 requires p2_multi_region routing")
-        if provider in ("vsa", "vsa09", "bsa08", "bsa09", "dense"):
+        if provider in ("vsa", "bsa", "dense"):
+            _, override_sparsity = resolve_fasth3_ascend_attention()
             from mindiesd import vsa_attention
+
+            if provider == "dense":
+                sparsity = None
+            elif override_sparsity is not None:
+                sparsity = override_sparsity
 
             if block_size == 64:
                 regions = ((target_start, video_shape),)
@@ -206,11 +213,11 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
                 prefix_segments=prefix_segments,
                 video_regions=regions,
                 tile_shape=(4, 4, 4) if block_size == 64 else (4, 4, 8),
-                mode="vsa" if provider == "vsa09" else provider,
+                mode=provider,
                 precision=os.environ.get("FASTH3_ASCEND_PRECISION", "mix"),
                 bsa_backend=os.environ.get("FASTH3_ASCEND_BSA_BACKEND", "cann"),
                 scale=self.softmax_scale,
-                sparsity=0.9 if provider == "vsa09" else sparsity,
+                sparsity=sparsity,
                 reference_keep_rate=attn_metadata.extra.get("vsa_h3_ref_keep_rate"),
                 gate_compress=gate,
             )
@@ -360,8 +367,7 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         self, query: torch.Tensor, key: torch.Tensor, value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        mode = os.environ.get("FASTH3_ASCEND_EXPERIMENT")
-        if not mode or attn_metadata is None or attn_metadata.extra.get("vsa_h3_tile_size") not in (64, 128):
+        if attn_metadata is None or attn_metadata.extra.get("vsa_h3_tile_size") not in (64, 128):
             return super().forward_npu(query, key, value, attn_metadata)
         if (
             attn_metadata.extra.get("vsa_h3_tile_size") == 64
@@ -369,8 +375,7 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
             and _get_gate_compress(attn_metadata) is None
         ):
             return super().forward_npu(query, key, value, attn_metadata)
-        if mode not in ("vsa", "vsa09", "bsa08", "bsa09", "dense"):
-            raise ValueError(f"Unknown FastH3 Ascend mode: {mode}")
+        mode, _ = resolve_fasth3_ascend_attention()
         return self._forward_h3_device(
             query, key, value, attn_metadata, fallback=super().forward_npu, provider_override=mode,
         )

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import importlib.util
 import math
-import os
 from collections.abc import Callable, Mapping
 from typing import Any
 
@@ -120,7 +119,7 @@ class FastVideoVSABackend(AttentionBackend):
         # FastVideo accepts variable-sized edge blocks. This lets packed
         # [real, pad] inputs run on their valid prefix without materializing an
         # attention mask; the implementation restores the ignored pad rows.
-        if current_omni_platform.is_npu() and os.environ.get("FASTH3_ASCEND_EXPERIMENT"):
+        if current_omni_platform.is_npu():
             return True
         if current_omni_platform.is_xpu():
             from vllm_omni.diffusion.attention.ops.ark_block_sparse import supports_ark_sparse
@@ -130,7 +129,7 @@ class FastVideoVSABackend(AttentionBackend):
 
     @classmethod
     def validate_available(cls) -> None:
-        if current_omni_platform.is_npu() and os.environ.get("FASTH3_ASCEND_EXPERIMENT"):
+        if current_omni_platform.is_npu():
             from mindiesd import vsa_attention
 
             if not callable(vsa_attention):

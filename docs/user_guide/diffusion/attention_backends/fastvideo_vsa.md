@@ -99,6 +99,21 @@ stages:
 
 </details>
 
+### FastH3 on Ascend
+
+With `FASTVIDEO_VSA` selected, set these environment variables before starting
+the server to choose how FastH3 video attention runs.
+
+| Mode | Startup environment |
+| --- | --- |
+| Dense (default) | Leave both variables unset, or set `FASTH3_ASCEND_EXPERIMENT=dense`. |
+| VSA with trained gate | `FASTH3_ASCEND_EXPERIMENT=vsa FASTH3_ASCEND_SPARSITY=0.9` |
+| BSA | `FASTH3_ASCEND_EXPERIMENT=bsa FASTH3_ASCEND_SPARSITY=0.8` |
+
+Sparsity is in `[0, 1)`. BSA requires an explicit value. VSA uses the
+checkpoint's target sparsity if omitted. Dense takes no sparsity value. The
+existing precision and BSA backend settings apply across modes.
+
 ## Choose top-k
 
 The four-step FastH3 adapter uses 64-token video blocks and keeps all prefix

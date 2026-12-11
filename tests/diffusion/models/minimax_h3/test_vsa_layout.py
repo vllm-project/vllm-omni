@@ -618,6 +618,23 @@ def test_ascend_vsa_routes_checkpoint_geometry(monkeypatch, size, rate, precisio
     _h3_impl().forward_npu(x, x, x, metadata)
     assert calls["sparsity"] == 0.9
 
+    monkeypatch.setenv("FASTH3_ASCEND_EXPERIMENT", "bsa")
+    monkeypatch.setenv("FASTH3_ASCEND_SPARSITY", "0.85")
+    _h3_impl().forward_npu(x, x, x, metadata)
+    assert calls["mode"] == "bsa"
+    assert calls["sparsity"] == 0.85
+
+    monkeypatch.setenv("FASTH3_ASCEND_EXPERIMENT", "vsa")
+    _h3_impl().forward_npu(x, x, x, metadata)
+    assert calls["mode"] == "vsa"
+    assert calls["sparsity"] == 0.85
+
+    monkeypatch.delenv("FASTH3_ASCEND_EXPERIMENT")
+    monkeypatch.delenv("FASTH3_ASCEND_SPARSITY")
+    _h3_impl().forward_npu(x, x, x, metadata)
+    assert calls["mode"] == "dense"
+    assert calls["sparsity"] is None
+
 
 def test_ascend_token_refiner_uses_sdpa_without_video_layout(monkeypatch):
     monkeypatch.setenv("FASTH3_ASCEND_EXPERIMENT", "vsa")
