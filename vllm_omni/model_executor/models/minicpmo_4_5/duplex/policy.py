@@ -96,6 +96,10 @@ class MiniCPMO45DuplexWindowConfig:
     context_previous_max_tokens: int = 500
     context_max_units: int = 24
     basic_dual_span: bool = False
+    #: Start the retained recent tail on a whole-unit boundary instead of the
+    #: token where the low watermark first fits. Only meaningful together with
+    #: ``basic_dual_span``. Off by default so the shipped plan is unchanged.
+    basic_dual_span_align_tail: bool = False
 
     @classmethod
     def from_mapping(cls, value: object) -> MiniCPMO45DuplexWindowConfig:
@@ -119,8 +123,14 @@ class MiniCPMO45DuplexWindowConfig:
         dual = source.get("basic_dual_span", False)
         if not isinstance(dual, bool) or (dual and mode != "basic"):
             raise ValueError("basic_dual_span requires a boolean and basic mode")
+        align_tail = source.get("basic_dual_span_align_tail", False)
+        if not isinstance(align_tail, bool):
+            raise ValueError("basic_dual_span_align_tail must be a boolean")
+        if align_tail and not dual:
+            raise ValueError("basic_dual_span_align_tail requires basic_dual_span")
         config = cls(
             basic_dual_span=dual,
+            basic_dual_span_align_tail=align_tail,
             sliding_window_mode=str(mode),
             basic_window_high_tokens=integer("basic_window_high_tokens", 8000),
             basic_window_low_tokens=integer("basic_window_low_tokens", 6000),
@@ -134,6 +144,7 @@ class MiniCPMO45DuplexWindowConfig:
     def as_dict(self) -> dict[str, int | str]:
         return {
             **({"basic_dual_span": True} if self.basic_dual_span else {}),
+            **({"basic_dual_span_align_tail": True} if self.basic_dual_span_align_tail else {}),
             "sliding_window_mode": self.sliding_window_mode,
             "basic_window_high_tokens": self.basic_window_high_tokens,
             "basic_window_low_tokens": self.basic_window_low_tokens,

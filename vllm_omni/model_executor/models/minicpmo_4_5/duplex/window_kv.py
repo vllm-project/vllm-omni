@@ -628,6 +628,131 @@ def rotate_cached_keys(
     return int(positions.numel())
 
 
+def _kept_intervals(
+    gaps: list[tuple[int, int]],
+    prefix: int,
+    end: int,
+) -> list[tuple[int, int]]:
+    """Intervals of ``[prefix, end)`` that survive ``gaps``, in order."""
+    kept: list[tuple[int, int]] = []
+    cursor = int(prefix)
+    for a, b in gaps:
+        if a > cursor:
+            kept.append((cursor, int(a)))
+        cursor = int(b)
+    if cursor < int(end):
+        kept.append((cursor, int(end)))
+    return kept
+
+
+def _gaps_from_kept(kept: list[tuple[int, int]], prefix: int, tail: int) -> list[tuple[int, int]]:
+    """Drop intervals left over once ``kept`` is held and the tail runs to ``tail``.
+
+    The inverse of :func:`_kept_intervals`, so a plan expressed as kept spans
+    is turned into the same gap list the basic planner yields.
+    """
+    spans = sorted((max(int(a), int(prefix)), min(int(b), int(tail))) for a, b in kept)
+    spans = [(a, b) for a, b in spans if b > a]
+    gaps: list[tuple[int, int]] = []
+    cursor = int(prefix)
+    for a, b in spans:
+        if b <= cursor:
+            continue
+        if a > cursor:
+            gaps.append((cursor, a))
+        cursor = max(cursor, b)
+    if cursor < int(tail):
+        gaps.append((cursor, int(tail)))
+    return gaps
+
+
+def _fit_spans(
+    keep: list[tuple[int, int]],
+    budget: int,
+    head: tuple[int, int] | None = None,
+) -> list[tuple[int, int]]:
+    """Keep whole spans in order while the running total stays within ``budget``.
+
+    A span that would push the total past the budget is skipped rather than
+    truncated, so every retained interval still ends on a unit boundary.
+    """
+    floor = head[1] if head is not None else None
+    clipped: list[tuple[int, int]] = []
+    for a, b in keep:
+        a, b = int(a), int(b)
+        if floor is not None:
+            a = max(a, floor)
+        if b > a:
+            clipped.append((a, b))
+    out: list[tuple[int, int]] = []
+    used = 0
+    if head is not None:
+        used = head[1] - head[0]
+        out.append(head)
+    for a, b in clipped:
+        if used + (b - a) <= int(budget):
+            out.append((a, b))
+            used += b - a
+    return sorted(out)
+
+
+def _aligned_span_gaps(
+    basic_plan: PositionReanchor | None,
+    units: list[dict[str, Any]],
+    *,
+    prefix: int,
+    computed: int,
+    projected: int,
+    low: int,
+    block_size: int,
+) -> list[tuple[int, int]]:
+    """Keep the dual span selection, but start the recent tail on a whole unit.
+
+    The shipped dual planner ends its last gap at the token where the low
+    watermark first fits, which can split the unit that lands there.  This
+    variant keeps the same earlier spans, capped to ``BUDGET`` tokens, and moves
+    the tail start to the whole-unit boundary nearest the basic plan's
+    ``moved_from``, so every dropped interval ends where a unit does and the
+    scheduler and worker ledgers stay exact without a partial-unit cut.
+
+    Returns the gap list, or an empty list when the plan cannot be expressed as
+    whole units, in which case the caller falls back to the shipped planner.
+    """
+    from .dual_span import BUDGET, choose_gaps
+    from .window_plan import align_up, cdiv
+
+    starts = [int(prefix)]
+    for unit in units:
+        starts.append(starts[-1] + max(0, int(unit.get("length", 0))))
+    if len(starts) < 3:
+        return []
+
+    block = max(1, int(block_size))
+    sink_end = cdiv(int(prefix), block) * block
+    drop_needed = int(projected) - int(low)
+    if drop_needed <= 0:
+        return []
+    moved_from = (
+        basic_plan.moved_from if basic_plan is not None else sink_end + align_up(drop_needed, block)
+    )
+    if moved_from >= int(projected):
+        return []
+
+    # Whole-unit tail nearest the basic plan's moved_from.
+    tail = int(prefix)
+    for index in range(1, len(starts) - 1):
+        if abs(starts[index] - moved_from) < abs(tail - moved_from) and starts[index] < int(computed):
+            tail = starts[index]
+    if tail <= int(prefix):
+        return []
+
+    dual = choose_gaps(list(units), int(prefix), int(computed), int(projected), int(low))
+    end = dual[-1][1] if dual else tail
+    spans = [(a, min(b, tail)) for a, b in _kept_intervals(dual, int(prefix), end) if a < tail]
+    kept = _fit_spans(spans, BUDGET)
+    return _gaps_from_kept(kept, int(prefix), tail)
+
+
 class MiniCPMO45DuplexWindowPolicy:
     """Model-side retention policy and watermark geometry calculation."""
 
@@ -801,13 +926,26 @@ class MiniCPMO45SchedulerWindowPolicy:
                 and prefix + sum(u["length"] for u in units) + length == boundary
             ):
                 score_unit(session, closed)
-                gaps = choose_gaps(
-                    [*units, dict(closed, length=length)],
-                    prefix,
-                    session.num_computed_tokens,
-                    projected,
-                    window["basic_window_low_tokens"],
-                )
+                everything = [*units, dict(closed, length=length)]
+                gaps = []
+                if window.get("basic_dual_span_align_tail"):
+                    gaps = _aligned_span_gaps(
+                        plan,
+                        everything,
+                        prefix=prefix,
+                        computed=session.num_computed_tokens,
+                        projected=projected,
+                        low=window["basic_window_low_tokens"],
+                        block_size=block_size,
+                    )
+                if not gaps:
+                    gaps = choose_gaps(
+                        everything,
+                        prefix,
+                        session.num_computed_tokens,
+                        projected,
+                        window["basic_window_low_tokens"],
+                    )
         if gaps:
             plan = PositionReanchor(sum(b - a for a, b in gaps), gaps[-1][1], 0)
         if plan is None:

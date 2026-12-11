@@ -631,8 +631,24 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 done, _ = await asyncio.wait((release,), timeout=pool.RELEASE_RPC_TIMEOUT_S)
                 if owners.get(session_id) is owner:
                     if not done:
-                        raise TimeoutError(f"Timed out releasing the Stage-0 window for {session_id}")
-                    release.result()
+                        # The Stage-0 worker can be inside a long KV relocation when the
+                        # session ends, so this RPC queues behind that work. The window is
+                        # reclaimed when the engine shuts down either way; failing the
+                        # session here would turn a slow release into a lost answer.
+                        logger.warning(
+                            "Stage-0 window release for %s exceeded %.1fs; continuing",
+                            session_id,
+                            pool.RELEASE_RPC_TIMEOUT_S,
+                        )
+                    else:
+                        try:
+                            release.result()
+                        except Exception:
+                            logger.warning(
+                                "Stage-0 window release for %s failed; continuing",
+                                session_id,
+                                exc_info=True,
+                            )
             finally:
                 if release.done() and self._window_releases.get(session_id) is release:
                     self._window_releases.pop(session_id)
