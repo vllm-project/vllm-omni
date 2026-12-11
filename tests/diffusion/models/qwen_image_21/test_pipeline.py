@@ -14,6 +14,7 @@ from torch import nn
 from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
 from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import (
     QwenImage21Pipeline,
+    _resolve_text_encoder_quant_config,
     _with_quantization_config,
     get_qwen_image_21_post_process_func,
 )
@@ -423,6 +424,21 @@ def test_encoder_quant_config_survives_a_pre_quantized_transformer():
     assert od_config.quantization_config is checkpoint.quant_config
 
 
+@pytest.mark.parametrize("requested", [None, "fp8"])
+def test_text_encoder_does_not_inherit_a_serialized_fp8_transformer_config(requested):
+    """Propagation puts the transformer's serialized Fp8Config on od_config; the BF16 encoder has no scales for it."""
+    checkpoint = TransformerConfig.from_dict(
+        {"quantization_config": {"quant_method": "fp8", "is_checkpoint_fp8_serialized": True}}
+    )
+    od_config = OmniDiffusionConfig(model="test-model", tf_model_config=checkpoint, quantization_config=requested)
+    assert od_config.quantization_config is checkpoint.quant_config
+
+    assert _resolve_text_encoder_quant_config(od_config.quantization_config) is None
+    # Control: an online FP8 request without a serialized checkpoint still reaches the encoder.
+    online = OmniDiffusionConfig(model="test-model", quantization_config="fp8").quantization_config
+    assert _resolve_text_encoder_quant_config(online) is online
+
+
 def test_load_weights_skips_the_text_encoder_lm_head():
     """The pipeline replaces the unused lm_head with Identity, so checkpoint keys for it are dropped."""
     pipeline = QwenImage21Pipeline.__new__(QwenImage21Pipeline)
@@ -448,7 +464,6 @@ def test_online_fp8_ignored_layers_become_name_patterns() -> None:
     from vllm_omni.diffusion.models.qwen_image_21.qwen_image_21_transformer import (
         _enable_pattern_ignored_layers,
     )
-    from vllm_omni.quantization import build_quant_config
 
     dit_config = build_quant_config("fp8", ignored_layers=["img_mlp"])
     assert _enable_pattern_ignored_layers(dit_config) is dit_config

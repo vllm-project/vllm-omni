@@ -120,8 +120,11 @@ def _resolve_text_encoder_quant_config(
     tensors the BF16 text-encoder checkpoint does not ship, so they are stripped
     and the encoder stays in checkpoint precision.
     """
-    resolved = resolve_component_quant_config(quant_config, "text_encoder")
-    return resolve_encoder_quant_config(resolved)
+    resolved = resolve_encoder_quant_config(resolve_component_quant_config(quant_config, "text_encoder"))
+    # Propagation from an FP8-serialized transformer checkpoint puts its Fp8Config here, even over a generic "fp8".
+    if getattr(resolved, "is_checkpoint_fp8_serialized", False):
+        return None
+    return resolved
 
 
 # Subtrees of the HF Qwen3-VL text encoder that must stay in checkpoint
