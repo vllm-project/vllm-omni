@@ -39,14 +39,14 @@ Deployment profile: 1x MI325X, BF16, TP=1, eager, batch 1.
 
 ## Supported features
 
-| Feature | Status on MI325X |
-| --- | --- |
-| BF16 | Tested |
-| 8-step distilled LoRA (`distill` backend) | Tested |
-| Think mode | Tested in image editing |
-| Paged K/V decode | Not available: falls back to the regular cache |
-| Online FP8 | Not tested |
-| Multi-GPU (TP/SP/CFG parallel) | Not tested |
+| Feature | Status on MI325X | Guide |
+| --- | --- | --- |
+| BF16 | Tested | |
+| 8-step distilled LoRA (`distill` backend) | Tested | [LoRA](../../docs/user_guide/diffusion/lora.md) |
+| Think mode | Tested in image editing | |
+| Paged K/V decode | Not available: falls back to the regular cache | |
+| Online FP8 | Not tested | [ROCm online FP8](../../docs/user_guide/quantization/rocm_online_fp8.md) |
+| Multi-GPU (TP/SP/CFG parallel) | Not tested | [Parallelism](../../docs/user_guide/diffusion/parallelism/overview.md) |
 
 ## Environment
 
@@ -149,10 +149,11 @@ is gated to NVIDIA and XPU (it passes on the MI325X with the gate removed).
 | Online `img2text`, `Describe this image.` | 5.82 s (5.74-5.92) | 35.2 | describes the woman, the log wall and the red house outside; cut at the default 512 output tokens, inside the thinking section |
 | Online `text2text`, capital of France | 1.37 s (1.36-1.38) | 35.2 | `Paris` |
 
-The commands above are the benchmark: no separate harness is needed to
-reproduce the table. Offline latency is the example's `Total generation time`,
-online latency the client wall time. Device memory was sampled with `rocm-smi` every second, as
-the peak of each run above its idle reading; the online rows share one server.
+Each row runs the command above for its case. Offline latency is the example's
+`Total generation time`, online latency the client wall time. Device memory is
+the peak of each run above its idle `rocm-smi` reading, sampled every second;
+the online rows share one server. The timing and sampling wrapper is `bench.sh`
+in the release (see Reproduce).
 The LoRA row covers runs with the default allocator and with
 `PYTORCH_HIP_ALLOC_CONF=expandable_segments:True`, which give the same peak and
 a bitwise-identical image. The generated images are bitwise identical across
