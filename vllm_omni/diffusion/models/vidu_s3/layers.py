@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
+from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from .utils import ascend_fast_mode
 
@@ -36,6 +39,59 @@ def vidu_attention(query: Tensor, key: Tensor, value: Tensor) -> Tensor:
 
         return vidu_s3.fused_attention_bnsd(query, key, value, fast=ascend_fast_mode(query.device))
     return F.scaled_dot_product_attention(query, key, value)
+
+
+class ViduOnlineLinear(ReplicatedLinear):
+    def forward(self, x: Tensor) -> Tensor:
+        if x.numel() == 0:
+            return x.new_empty((*x.shape[:-1], self.output_size))
+        return super().forward(x)
+
+
+@dataclass(frozen=True)
+class ViduProjections:
+    """Construct projections for one checkpoint prefix, using rank-local dimensions."""
+
+    config: QuantizationConfig | None = None
+    device: torch.device = torch.device("cpu")
+    prefix: str = ""
+
+    def child(self, name: str) -> ViduProjections:
+        return replace(self, prefix=f"{self.prefix}.{name}")
+
+    def linear(
+        self, name: str, native: type[nn.Module], inputs: int, outputs: int, *, dtype: torch.dtype | None
+    ) -> nn.Module:
+        if self.config is None:
+            return native(inputs, outputs, bias=False, dtype=dtype)
+        # The backbone is built on meta. Omni captures the actual load device
+        # here and materializes this local matrix when its weight loader runs.
+        with torch.device(self.device):
+            return ViduOnlineLinear(
+                inputs,
+                outputs,
+                bias=False,
+                params_dtype=dtype,
+                quant_config=self.config,
+                prefix=f"{self.prefix}.{name}",
+                disable_tp=True,
+                return_bias=False,
+            )
+
+    def grouped(self, name: str, native: type[nn.Module], experts: int, inputs: int, outputs: int) -> nn.Module:
+        if self.config is not None:
+            from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
+
+            from vllm_omni.platforms.npu.models.vidu_s3 import ViduGroupedMXFP8Linear
+
+            if not is_layer_skipped(
+                prefix=f"{self.prefix}.{name}",
+                ignored_layers=self.config.ignored_layers,
+                fused_mapping=self.config.packed_modules_mapping,
+                match_mode=self.config.ignored_layers_match_mode,
+            ):
+                return ViduGroupedMXFP8Linear(experts, inputs, outputs, self.device)
+        return native(experts, inputs, outputs)
 
 
 class ViduS3BackboneBlock(nn.Module):
@@ -93,6 +149,7 @@ class GatedMLP(nn.Module):
         ffn_hidden_size: int,
         *,
         quantized: bool = False,
+        projections: ViduProjections = ViduProjections(),
         tp_group=None,
         dtype: torch.dtype | None = None,
     ):
@@ -115,8 +172,8 @@ class GatedMLP(nn.Module):
             self.linear_fc1 = Int8Linear(hidden_size, 2 * ffn_hidden_size, group_size=128)
             self.linear_fc2 = Int8Linear(ffn_hidden_size, hidden_size, group_size=64)
         else:
-            self.linear_fc1 = nn.Linear(hidden_size, 2 * ffn_hidden_size, bias=False, dtype=dtype)
-            self.linear_fc2 = nn.Linear(ffn_hidden_size, hidden_size, bias=False, dtype=dtype)
+            self.linear_fc1 = projections.linear("linear_fc1", nn.Linear, hidden_size, 2 * ffn_hidden_size, dtype=dtype)
+            self.linear_fc2 = projections.linear("linear_fc2", nn.Linear, ffn_hidden_size, hidden_size, dtype=dtype)
         if tp_group is not None:
             self.linear_fc1.checkpoint_slices = {"weight": (0, 2, full_width, start)}
             self.linear_fc2.checkpoint_slices = {"weight": (1, 1, full_width, start)}
