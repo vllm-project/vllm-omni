@@ -145,3 +145,25 @@ def test_exec_many_hook_matches_per_tile_loop():
     assert [tile_id for tile_id, _ in via_hook] == [tile_id for tile_id, _ in via_loop]
     for (_, left), (_, right) in zip(via_hook, via_loop):
         assert torch.equal(left, right)
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_run_completes_owned_copies_before_return(monkeypatch):
+    runner = _runner(batch_size=2)
+    events = []
+    unpack = runner._unpack
+
+    def unpack_and_record(raw, packed):
+        values = unpack(raw, packed)
+        events.append("copy")
+        return values
+
+    monkeypatch.setattr(runner, "_unpack", unpack_and_record)
+    monkeypatch.setattr(runner, "_synchronize", lambda: events.append("sync"))
+    with torch.inference_mode():
+        outputs = runner.run(_tiles(3))
+    assert events[-1] == "sync"
+    assert events.count("copy") == 2
+    for _, tile in outputs:
+        assert not tile.is_inference()

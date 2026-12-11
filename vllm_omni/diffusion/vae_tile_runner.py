@@ -146,10 +146,8 @@ class VaeTileRunner:
 
     def _unpack(self, output: torch.Tensor, packed: _PackedBatch) -> list[torch.Tensor]:
         if len(packed.tile_batch_extents) == 1:
-            # Independently owned storage even for K=1.
             return [output.detach().clone()]
         parts = output.split(list(packed.tile_batch_extents), dim=self.batch_axis)
-        # Clone so later batches cannot alias previously returned tiles.
         return [part.detach().clone() for part in parts]
 
     def _group_tasks(self, tasks: list[TileTask]) -> OrderedDict[Hashable, list[TileTask]]:
@@ -165,7 +163,6 @@ class VaeTileRunner:
         full, tail = divmod(len(group), k)
         batches = [self._pack(group[i * k : (i + 1) * k]) for i in range(full)]
         if tail:
-            # Actual tail shape; do not pad.
             batches.append(self._pack(group[full * k :]))
         return batches
 
@@ -197,37 +194,28 @@ class VaeTileRunner:
             if len({task.tile_id for task in tasks}) != len(tasks):
                 raise ValueError("Duplicate tile IDs")
 
-            pending: list[_PackedBatch] = []
-            raw_outputs: list[torch.Tensor] = []
+            outputs: dict[int, torch.Tensor] = {}
             full_batches = 0
             tail_batches = 0
             eager_batches = 0
             try:
-                with torch.inference_mode():
-                    for group in self._group_tasks(tasks).values():
-                        batches = self._batches_for_group(group)
-                        for packed in batches:
-                            raw_outputs.append(self._decode_batch(packed))
-                            pending.append(packed)
-                            eager_batches += 1
-                            if len(packed.tasks) == self.limits.batch_size:
-                                full_batches += 1
-                            elif self.limits.batch_size > 1:
-                                tail_batches += 1
+                for group in self._group_tasks(tasks).values():
+                    for packed in self._batches_for_group(group):
+                        with torch.inference_mode():
+                            raw = self._decode_batch(packed)
+                        with torch.inference_mode(False):
+                            values = self._unpack(raw, packed)
+                        if len(values) != len(packed.tasks):
+                            raise RuntimeError("Unpack produced the wrong number of tiles")
+                        for task, value in zip(packed.tasks, values):
+                            outputs[task.tile_id] = value
+                        eager_batches += 1
+                        if len(packed.tasks) == self.limits.batch_size:
+                            full_batches += 1
+                        elif self.limits.batch_size > 1:
+                            tail_batches += 1
             finally:
-                # Drain runner-owned work before materializing owned outputs and
-                # before the executor's error-agreement / gather path.
                 self._synchronize()
-
-            # Clone outside InferenceMode so callers (e.g. Hunyuan blend_h/v)
-            # may safely perform in-place updates on returned storage.
-            outputs: dict[int, torch.Tensor] = {}
-            for packed, raw in zip(pending, raw_outputs):
-                values = self._unpack(raw, packed)
-                if len(values) != len(packed.tasks):
-                    raise RuntimeError("Unpack produced the wrong number of tiles")
-                for task, value in zip(packed.tasks, values):
-                    outputs[task.tile_id] = value
 
             ordered = [(task.tile_id, outputs[task.tile_id]) for task in tasks]
             self.last_run = {

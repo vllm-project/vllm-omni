@@ -32,8 +32,6 @@ class _ComponentHunyuanVAE(DistributedAutoencoderKLHunyuan):
 
 
 def _tiny_hunyuan_vae(device: torch.device) -> _ComponentHunyuanVAE:
-    # GroupNorm in ResnetBlock uses 32 groups, so channel widths must be
-    # multiples of 32. Keep ffactor/spatial tiles small for a fast component test.
     vae = _ComponentHunyuanVAE.from_config(
         {
             "in_channels": 3,
@@ -127,8 +125,6 @@ def test_hunyuan_eager_runner_matches_native_tiles_and_merge(batch_size: int):
 
     device = torch.device("cuda", torch.accelerator.current_device_index())
     torch.manual_seed(0)
-    # 8x8 latent with tile_latent_min_size=4 and 25% overlap produces edge tiles
-    # shorter than the nominal tile size (compatible groups plus tails).
     z = torch.randn(1, 16, 1, 8, 8, device=device, dtype=torch.float32)
 
     vae = _tiny_hunyuan_vae(device)
@@ -150,7 +146,6 @@ def test_hunyuan_eager_runner_matches_native_tiles_and_merge(batch_size: int):
     for tile_id, oracle_tile in oracle_outputs.items():
         assert torch.equal(runner_outputs[tile_id], oracle_tile)
 
-    # Native per-tile merge reference (geometry / blending ownership stays with the adapter).
     native_tasks = _clone_tasks(tasks)
     native_tile_map = {task.tile_id: vae.tile_exec(task).detach().clone() for task in native_tasks}
     native_merged = vae.tile_merge(
@@ -164,14 +159,10 @@ def test_hunyuan_eager_runner_matches_native_tiles_and_merge(batch_size: int):
     if batch_size == 1:
         assert torch.equal(runner_merged, native_merged)
     else:
-        # Batched vs sequential decode can change rounding; shapes and blend path
-        # must still agree, and edges/tails must remain finite.
-        assert runner_merged.shape == native_merged.shape
-        assert torch.isfinite(runner_merged).all()
+        torch.testing.assert_close(runner_merged, native_merged, rtol=1e-4, atol=1e-5)
 
     optimized_merged = vae.spatial_tiled_decode(z.detach().clone())
-    assert optimized_merged.shape == native_merged.shape
-    assert torch.isfinite(optimized_merged).all()
+    torch.testing.assert_close(optimized_merged, native_merged, rtol=1e-4, atol=1e-5)
     if batch_size == 1:
         assert runner.last_run["tail_batches"] == 0
         assert torch.equal(optimized_merged, native_merged)
