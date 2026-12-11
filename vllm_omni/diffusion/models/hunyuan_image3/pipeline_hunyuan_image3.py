@@ -2845,22 +2845,15 @@ class HunyuanImage3Pipeline(
     def _request_group_key(self, request: OmniDiffusionRequest) -> tuple[Any, ...]:
         sampling = request.sampling_params
         layout = request_layout_utils.get_hunyuan_prepared_layout(request)
+        if layout is None:
+            return (request.request_id,)
         guidance_scale = request_layout_utils.resolve_hunyuan_guidance_scale(sampling)
         has_ar_kv = bool(self._extract_ar_kv_from_request(request))
-        if layout is None:
-            seq_lens: tuple[int, ...] = ()
-            num_image_tokens = 0
-            branch_spans: tuple[tuple[tuple[int, int], ...], ...] = ()
-            cfg_factor = 1 + int(guidance_scale > 1.0)
-            token_width = 0
-        else:
-            seq_lens = tuple(int(row[-1].item()) for row in layout.tokenizer_output.real_pos)
-            num_image_tokens = request_layout_utils.hunyuan_num_image_tokens(layout.generated_image_info)
-            branch_spans = tuple(
-                tuple(self._layout_branch_spans(layout, branch)) for branch in range(layout.num_branches)
-            )
-            cfg_factor = request_layout_utils.hunyuan_cfg_factor(layout.generated_image_info, guidance_scale)
-            token_width = int(layout.tokenizer_output.tokens.shape[1])
+        seq_lens = tuple(int(row[-1].item()) for row in layout.tokenizer_output.real_pos)
+        num_image_tokens = request_layout_utils.hunyuan_num_image_tokens(layout.generated_image_info)
+        branch_spans = tuple(tuple(self._layout_branch_spans(layout, branch)) for branch in range(layout.num_branches))
+        cfg_factor = request_layout_utils.hunyuan_cfg_factor(layout.generated_image_info, guidance_scale)
+        token_width = int(layout.tokenizer_output.tokens.shape[1])
         cached_prefix = self._request_cached_prefix_len(request)
         if self._uses_scheduler_paged_kv():
             remaining_query = tuple(max(seq_len - cached_prefix, 0) for seq_len in seq_lens)

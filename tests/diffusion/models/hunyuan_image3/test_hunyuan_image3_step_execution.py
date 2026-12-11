@@ -43,9 +43,11 @@ from vllm_omni.diffusion.models.hunyuan_image3.pipeline_hunyuan_image3 import (
     HunyuanImage3Pipeline,
 )
 from vllm_omni.diffusion.models.hunyuan_image3.request_layout import HunyuanPreparedLayout
+from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.input_batch import InputBatch
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.diffusion.worker.utils import StepRequestState
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -1327,6 +1329,32 @@ def _i2i_layout_rows(token_row: list[int], ref_span: tuple[int, int], image_star
             image_token_length=16,
         ),
     )
+
+
+def test_request_batch_preserves_system_prompt_without_prepared_layout(monkeypatch):
+    pipeline = _pipeline()
+    requests = [
+        OmniDiffusionRequest(
+            prompt={"prompt": f"image-{idx}", "system_prompt": instruction, "bot_task": "image"},
+            sampling_params=OmniDiffusionSamplingParams(height=512, width=512, seed=42, num_inference_steps=2),
+            request_id=f"req-{idx}",
+        )
+        for idx, instruction in enumerate(("use bright reds", "use cool blues"))
+    ]
+    inputs = []
+
+    def prepare(**kwargs):
+        inputs.append((kwargs["prompt"], kwargs["system_prompt"]))
+        return {}
+
+    monkeypatch.setattr(pipeline, "prepare_model_inputs", prepare)
+    monkeypatch.setattr(
+        pipeline, "_generate", lambda **kwargs: torch.zeros(len(kwargs["paged_request_ids"]), 3, 16, 16)
+    )
+    outputs = pipeline.forward(DiffusionRequestBatch(requests=requests))
+
+    assert len(outputs) == 2
+    assert inputs == [(["image-0"], "use bright reds"), (["image-1"], "use cool blues")]
 
 
 def test_request_groups_pack_same_structure_different_seq_len():
