@@ -10,8 +10,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 @pytest.mark.parametrize("tokens", [1, 13])
 @pytest.mark.parametrize("query_dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("mixed_dtype", [False, True])
-def test_packed_rotary_matches_separate_query_and_key(tokens, query_dtype, mixed_dtype):
+@pytest.mark.parametrize("factor_mode", ["raw", "prepared", "mixed"])
+def test_packed_rotary_matches_separate_query_and_key(tokens, query_dtype, factor_mode):
     head_dim = 128
     query_width, kv_width = 8 * head_dim, 2 * head_dim
     rope = HunyuanImage3RotaryEmbedding(head_dim)
@@ -21,8 +21,11 @@ def test_packed_rotary_matches_separate_query_and_key(tokens, query_dtype, mixed
     qkv = torch.randn(tokens, query_width + 2 * kv_width, generator=generator).to(query_dtype)
     q, k, v = qkv.split((query_width, kv_width, kv_width), dim=-1)
     expected_q, expected_k = rope(positions, q, k)
-    hidden_dtype = torch.float16 if mixed_dtype else query_dtype
-    factors = rope.prepare_factors(positions, hidden_dtype)
+    hidden_dtype = torch.float16 if factor_mode == "mixed" else query_dtype
+    factors = positions if factor_mode == "raw" else rope.prepare_factors(positions, hidden_dtype)
+    plain_q, plain_k = rope(factors, q, k)
+    torch.testing.assert_close(plain_q, expected_q, rtol=0, atol=0)
+    torch.testing.assert_close(plain_k, expected_k, rtol=0, atol=0)
     actual_q, actual_k, actual_v = rope.apply_packed(factors, qkv, query_width, kv_width)
 
     for actual, expected in ((actual_q, expected_q), (actual_k, expected_k)):

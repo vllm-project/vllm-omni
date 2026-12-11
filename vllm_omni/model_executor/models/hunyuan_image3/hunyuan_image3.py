@@ -7,7 +7,7 @@ import hashlib
 import math
 import typing
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias
 
 import msgspec
 import numpy as np
@@ -1416,6 +1416,16 @@ class HunyuanImage3SparseMoeBlock(HunYuanSparseMoeBlock):
         return final_hidden_states.view(orig_shape)
 
 
+class PreparedRotaryFactors(NamedTuple):
+    positions: torch.Tensor
+    cos: torch.Tensor
+    sin: torch.Tensor
+    signed_sin: torch.Tensor
+
+
+RotaryInput: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor] | PreparedRotaryFactors
+
+
 class HunyuanImage3RotaryEmbedding(nn.Module):
     """Custom interleaved 2D Rotary Embedding for HunyuanImage3.
 
@@ -1442,6 +1452,7 @@ class HunyuanImage3RotaryEmbedding(nn.Module):
         self.register_buffer("inv_freq", inv_freq, persistent=False)
 
     def cos_sin(self, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return FP32 cosine and sine factors of shape (num_tokens, 1, head_dim)."""
         if positions.dim() == 2 and positions.shape[0] == 3:
             y_pos = positions[1].float()
             x_pos = positions[2].float()
@@ -1467,25 +1478,28 @@ class HunyuanImage3RotaryEmbedding(nn.Module):
         sin = freqs.sin()
         return torch.cat((cos, cos), dim=-1).unsqueeze(1), torch.cat((sin, sin), dim=-1).unsqueeze(1)
 
-    def prepare_factors(self, positions: torch.Tensor, dtype: torch.dtype) -> tuple[torch.Tensor, ...]:
+    def prepare_factors(self, positions: torch.Tensor, dtype: torch.dtype) -> PreparedRotaryFactors:
         cos, sin = self.cos_sin(positions)
         typed_cos, typed_sin = cos.to(dtype), sin.to(dtype)
         lower, upper = typed_sin.chunk(2, dim=-1)
         signed_sin = torch.cat((-lower, upper), dim=-1)
-        return cos, sin, typed_cos, typed_sin, signed_sin
+        return PreparedRotaryFactors(positions, typed_cos, typed_sin, signed_sin)
 
-    def _query_factors(self, positions, dtype):
-        factors = positions if isinstance(positions, tuple) else self.cos_sin(positions)
-        if len(factors) >= 4 and factors[2].dtype == dtype:
-            return factors[2], factors[3]
-        return factors[0].to(dtype), factors[1].to(dtype)
+    def _query_factors(self, positions: RotaryInput, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(positions, PreparedRotaryFactors):
+            if positions.cos.dtype == dtype:
+                return positions.cos, positions.sin
+            positions = positions.positions
+        cos, sin = positions if isinstance(positions, tuple) else self.cos_sin(positions)
+        return cos.to(dtype), sin.to(dtype)
 
-    def apply_packed(self, positions, qkv, q_size, kv_size):
-        # Projected Q and K are adjacent along the last dimension.
+    def apply_packed(
+        self, positions: RotaryInput, qkv: torch.Tensor, q_size: int, kv_size: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         qk = qkv[..., : q_size + kv_size].view(qkv.shape[0], -1, self.head_dim)
         cos, sin = self._query_factors(positions, qkv.dtype)
-        if isinstance(positions, tuple) and len(positions) == 5 and positions[4].dtype == qkv.dtype:
-            signed_sin = positions[4]
+        if isinstance(positions, PreparedRotaryFactors) and positions.cos.dtype == qkv.dtype:
+            signed_sin = positions.signed_sin
         else:
             lower, upper = sin.chunk(2, dim=-1)
             signed_sin = torch.cat((-lower, upper), dim=-1)
@@ -1496,7 +1510,7 @@ class HunyuanImage3RotaryEmbedding(nn.Module):
 
     def forward(
         self,
-        positions: torch.Tensor | tuple[torch.Tensor, ...],
+        positions: RotaryInput,
         query: torch.Tensor,
         key: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -1837,8 +1851,6 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
             if hasattr(layer, "self_attn") and hasattr(layer.self_attn, "rotary_emb"):
                 layer.self_attn.rotary_emb = custom_rope
                 replaced += 1
-        if replaced:
-            self.model.shared_rotary_emb = custom_rope
         logger.info(
             "Replaced %d rotary embeddings with HunyuanImage3RotaryEmbedding "
             "(interleaved 2D RoPE, head_dim=%d, rope_theta=%.1f)",
@@ -1852,6 +1864,7 @@ class HunyuanImage3ForConditionalGeneration(nn.Module, SupportsMultiModal, Suppo
                 "The custom interleaved 2D mRoPE is not active — model outputs "
                 "will be incorrect. Check that model.layers[*].self_attn.rotary_emb exists."
             )
+        self.model.shared_rotary_emb = custom_rope
 
     def _parse_and_validate_image_input(
         self,
