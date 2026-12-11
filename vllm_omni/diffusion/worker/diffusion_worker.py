@@ -68,6 +68,7 @@ from vllm_omni.diffusion.distributed.parallel_state import (
     init_distributed_environment,
     initialize_model_parallel,
     model_parallel_is_initialized,
+    validate_hccl_overlap_config,
 )
 from vllm_omni.diffusion.forward_context import set_forward_context
 from vllm_omni.diffusion.ipc import (
@@ -86,7 +87,7 @@ from vllm_omni.diffusion.sched.interface import (
     validate_new_request_data_identity,
 )
 from vllm_omni.diffusion.vae_tile_admission import VaeTileBudget
-from vllm_omni.diffusion.vae_tile_runtime import VaeTileRuntime
+from vllm_omni.diffusion.vae_tile_runtime import VaeTileDrainTimeoutError, VaeTileRuntime
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config, resolve_diffusion_moe_lora_token_capacity
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput
@@ -448,11 +449,19 @@ def _vae_tile_runtime_of(worker: Any) -> VaeTileRuntime:
     runtime = state.get("_vae_tile_runtime")
     if runtime is None:
         runtime = VaeTileRuntime()
-        # Asynchronous output / D2H copies hold no lease; drain them after the
-        # gate closes so a preparation window starts with an idle device.
-        runtime.add_drain_hook(lambda: worker.synchronize_device())
+        runtime.add_drain_hook(lambda timeout: worker._drain_vae_tile_outputs(timeout))
+        runtime.add_drain_hook(lambda timeout: worker.synchronize_device(timeout=timeout))
         state["_vae_tile_runtime"] = runtime
     return runtime
+
+
+def _leases_vae_tile_submission(fn: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(fn)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with _vae_tile_runtime_of(self).submission():
+            return fn(self, *args, **kwargs)
+
+    return wrapper
 
 
 def _guards_vae_tile_generation(reason: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
@@ -496,6 +505,8 @@ class DiffusionWorker:
     delegated to DiffusionModelRunner.
     """
 
+    _async_output_drain: Callable[[float | None], bool] | None = None
+
     def weight_sharing_control(self, operation: str, messages: tuple[bytes, ...] = ()) -> dict[str, object]:
         from vllm_omni.distributed.weight_sharing.worker_session import control_runner
 
@@ -533,33 +544,12 @@ class DiffusionWorker:
         self._weight_update_active = False
         self.init_device()
         try:
-            # Create model runner — one decision chain, in precedence order:
-            #   1. explicit od_config.diffusion_model_runner_cls (user override),
-            #   2. the runner declared by the engine class that engine_backend
-            #      selects (e.g. ARDiffusionEngine -> ARDiffusionModelRunner),
-            #   3. the platform default.
-            # Routing policy therefore lives on the engine class / config surface;
-            # engines never mutate od_config. Overrides must be import-path
-            # strings — guard with isinstance so a non-string (e.g. a Mock
-            # od_config in tests) doesn't shadow the platform hook.
-            runner_override = getattr(self.od_config, "diffusion_model_runner_cls", None)
-            engine_runner = None
-            if not (isinstance(runner_override, str) and runner_override):
-                try:
-                    from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+            from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 
-                    engine_cls = DiffusionEngine.resolve_engine_class(self.od_config)
-                    engine_runner = getattr(engine_cls, "default_diffusion_model_runner_cls", None)
-                except Exception:
-                    logger.warning("Worker %s: engine_backend resolution failed; using platform runner", self.rank)
-                    engine_runner = None
-            if isinstance(runner_override, str) and runner_override:
-                model_runner_cls_path = runner_override
-            elif isinstance(engine_runner, str) and engine_runner:
-                model_runner_cls_path = engine_runner
-            else:
-                model_runner_cls_path = current_omni_platform.get_diffusion_model_runner_cls()
-            model_runner_cls = resolve_obj_by_qualname(model_runner_cls_path)
+            model_runner_cls = DiffusionEngine.resolve_model_runner_class(
+                engine_backend=getattr(self.od_config, "engine_backend", None),
+                diffusion_model_runner_cls=getattr(self.od_config, "diffusion_model_runner_cls", None),
+            )
             self.model_runner = model_runner_cls(
                 vllm_config=self.vllm_config,
                 od_config=self.od_config,
@@ -631,6 +621,10 @@ class DiffusionWorker:
         self.device = current_omni_platform.get_torch_device(self.local_rank)
         current_omni_platform.set_device(self.device)
 
+        hccl_mode = (getattr(self.od_config, "additional_config", None) or {}).get("hccl_expansion_mode")
+        if hccl_mode is not None:
+            validate_hccl_overlap_config(hccl_mode, self.od_config.parallel_config.ulysses_overlap_chunks, self.device)
+
         # Create vllm_config for parallel configuration. Pass explicit device_config
         # so DeviceConfig does not rely on current_platform in worker subprocesses.
         vllm_config = create_diffusion_vllm_config(self.device, self.od_config)
@@ -664,6 +658,7 @@ class DiffusionWorker:
                 ulysses_degree=parallel_config.ulysses_degree,
                 ring_degree=parallel_config.ring_degree,
                 allgather_degree=parallel_config.allgather_degree,
+                hccl_expansion_mode=hccl_mode,
                 tensor_parallel_size=parallel_config.tensor_parallel_size,
                 pipeline_parallel_size=parallel_config.pipeline_parallel_size,
                 fully_shard_degree=parallel_config.hsdp_shard_size if parallel_config.use_hsdp else 1,
@@ -1052,6 +1047,7 @@ class DiffusionWorker:
         assert self.model_runner is not None, "Model runner not initialized"
         return self.model_runner.remove_diffusion_kv_requests(request_ids)
 
+    @_leases_vae_tile_submission
     def prepare_kv_for_forward(self, scheduler_output: DiffusionSchedulerOutput):
         runner = self.model_runner
         assert runner is not None, "Model runner not initialized"
@@ -1180,6 +1176,15 @@ class DiffusionWorker:
         """Close runner-owned AR state through the collective RPC boundary."""
         return self._run_ar_diffusion_session_lifecycle("close_session", session_id)
 
+    def undo_last_ar_diffusion_segment(self, session_id: str, expected_chunk_index: int) -> dict[str, int | None]:
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise ValueError("session_id must be a non-empty string.")
+        if type(expected_chunk_index) is not int or expected_chunk_index < 0:
+            raise ValueError("expected_chunk_index must be a non-negative integer.")
+        assert self.model_runner is not None, "Model runner not initialized"
+        undo = getattr(self.model_runner, "undo_last_segment", None)
+        return {"frame_start": undo(session_id, expected_chunk_index) if callable(undo) else None}
+
     def _get_weight_transfer_engine(self) -> WeightTransferEngine:
         """Return the initialized weight transfer engine, or raise if unset."""
         if self.weight_transfer_engine is None:
@@ -1196,7 +1201,9 @@ class DiffusionWorker:
         typed_init_info = engine.parse_init_info(init_info)
         engine.init_transfer_engine(typed_init_info)
 
-    # ---- VAE tile runner lifecycle (RFC #10537) ---------------------------
+    def _drain_vae_tile_outputs(self, timeout: float | None) -> None:
+        if self._async_output_drain is not None and not self._async_output_drain(timeout):
+            raise VaeTileDrainTimeoutError("Diffusion async outputs did not drain before the VAE tile window")
 
     def register_vae_tile_runner(self, runner: Any, examples: Callable[[], Any]) -> None:
         """Register a ``VaeTileRunner`` with the bounded examples used to prepare it."""
@@ -1237,7 +1244,6 @@ class DiffusionWorker:
             )
         if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
             raise ValueError("update_id must be a non-empty string")
-        # Block admission and drain active tile leases before any weight write.
         self._begin_vae_tile_weight_mutation("weight_update")
         try:
             if update_id is not None:
@@ -1345,6 +1351,27 @@ class DiffusionWorker:
             self._end_vae_tile_weight_mutation()
         return True
 
+    def _attention_strategy_runners(self):
+        from vllm_omni.diffusion.attention.strategy import iter_attention_strategy_runners
+
+        assert self.model_runner is not None
+        return (
+            (name, runner)
+            for name, runner in iter_attention_strategy_runners(self.model_runner.pipeline)
+            if runner is not None
+        )
+
+    def attention_strategy_status(self):
+        """Read-only evidence; compiled activation alone is not warmup readiness."""
+        return {name: runner.warmup_status() for name, runner in self._attention_strategy_runners()}
+
+    def attention_strategy_warmup(self, active: bool):
+        """Serialized worker RPC, called before admitting serving requests."""
+        for _, runner in self._attention_strategy_runners():
+            runner.set_warmup(active)
+        return self.attention_strategy_status()
+
+    @_leases_vae_tile_submission
     def execute_model(
         self,
         req: OmniDiffusionRequest | list[NewRequestData],
@@ -1392,7 +1419,7 @@ class DiffusionWorker:
                 logger.warning("LoRA activation skipped: %s", exc)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward") if profiler else nullcontext()
-        with _vae_tile_runtime_of(self).submission(), ctx, self._flashinfer_autotune_context([request]):
+        with ctx, self._flashinfer_autotune_context([request]):
             kwargs: dict[str, Any] = {"kv_prefetch_job": kv_prefetch_job}
             if diffusion_kv_metadata is not None:
                 kwargs["diffusion_kv_metadata"] = diffusion_kv_metadata
@@ -1409,6 +1436,7 @@ class DiffusionWorker:
             return {"dp_rank": get_data_parallel_rank(), "output": output}
         return output
 
+    @_leases_vae_tile_submission
     def execute_model_batch(
         self, scheduler_output: DiffusionSchedulerOutput, od_config: OmniDiffusionConfig
     ) -> BatchRunnerOutput:
@@ -1426,12 +1454,13 @@ class DiffusionWorker:
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward_batch") if profiler else nullcontext()
         batch_requests = [new_req.req for new_req in scheduler_output.scheduled_new_reqs]
-        with _vae_tile_runtime_of(self).submission(), ctx, self._flashinfer_autotune_context(batch_requests):
+        with ctx, self._flashinfer_autotune_context(batch_requests):
             output = self.model_runner.execute_model_batch(scheduler_output, od_config)
         if profiler:
             profiler.step()
         return output
 
+    @_leases_vae_tile_submission
     def execute_stepwise(self, scheduler_output: DiffusionSchedulerOutput) -> BaseRunnerOutput:
         """Execute one diffusion step by delegating to the model runner."""
         assert self.model_runner is not None, "Model runner not initialized"
@@ -1445,7 +1474,7 @@ class DiffusionWorker:
                 request_ids=list(scheduler_output.scheduled_request_ids),
                 new_request_ids=[new_req.req.request_id for new_req in new_reqs],
             )
-            with _vae_tile_runtime_of(self).submission(), ctx, tune_ctx:
+            with ctx, tune_ctx:
                 output = self.model_runner.execute_stepwise(scheduler_output)
         except Exception:
             # The engine terminates every scheduled request when execution raises.
@@ -1888,7 +1917,12 @@ class CustomPipelineWorkerExtension:
             raise RuntimeError("Cannot replace the pipeline during an active weight update.")
         # Release the engine's reference to the old pipeline before replacing it.
         if worker.weight_transfer_engine is not None:
+            # Upstream shutdown drops the packed consumer without closing it; release
+            # an in-flight transfer's IPC mapping here because this worker stays alive.
+            packed_consumer = getattr(worker.weight_transfer_engine, "_packed_consumer", None)
             worker.weight_transfer_engine.shutdown()
+            if packed_consumer is not None:
+                packed_consumer.close()
             worker.weight_transfer_engine = None
 
         # Clean up old pipeline
@@ -1962,6 +1996,7 @@ class WorkerProc:
         # unsynchronized writers can target the same block and drop a message.
         self._result_mq_lock = threading.Lock()
         if not self.od_config.step_execution:
+            self.worker.worker._async_output_drain = self.drain_async_outputs
             self._async_output_queue = queue.Queue()
             self._async_output_thread = threading.Thread(
                 target=self._async_output_loop,

@@ -8,15 +8,24 @@ weight-lifecycle boundary around sleep/wake and weight-update sessions when one 
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 import torch
 from pytest_mock import MockerFixture
 
 from tests.helpers.vae_tile_controlled_backend import ControlledBackend
+from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import TileTask
 from vllm_omni.diffusion.vae_tile_runner import VaeTileContract, VaeTileLimits, VaeTileRunner
-from vllm_omni.diffusion.vae_tile_runtime import VaeTileGateClosedError
-from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker, _vae_tile_runtime_of
+from vllm_omni.diffusion.vae_tile_runtime import VaeTileDrainTimeoutError, VaeTileGateClosedError
+from vllm_omni.diffusion.worker import diffusion_worker as worker_module
+from vllm_omni.diffusion.worker.diffusion_worker import (
+    DiffusionWorker,
+    WorkerProc,
+    WorkerWrapperBase,
+    _vae_tile_runtime_of,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 
@@ -147,3 +156,68 @@ def test_sleep_and_wake_up_invalidate_registered_runners(mocker: MockerFixture):
     assert runtime.generation == 2
     assert runner.generation == 2
     assert runtime.gate.closed_reason is None
+
+
+@pytest.mark.parametrize("window", ["prepare", "weight_update"])
+@pytest.mark.parametrize("chunk", [False, True], ids=["final_output", "chunk"])
+def test_exclusive_window_drains_queued_output_before_device_sync(mocker: MockerFixture, window, chunk):
+    worker = _worker(mocker)
+    worker.device = torch.device("cpu")
+    wrapper = WorkerWrapperBase.__new__(WorkerWrapperBase)
+    wrapper.worker = worker
+    mocker.patch.object(WorkerProc, "_create_worker", return_value=wrapper)
+    mocker.patch.object(worker_module, "MessageQueue")
+    mocker.patch.object(worker_module.zmq, "Context")
+    mocker.patch.object(worker_module.current_omni_platform, "record_device_event", return_value=None)
+    pack = mocker.patch.object(worker_module, "pack_diffusion_output_shm")
+    mocker.patch.object(worker_module.torch, "Stream")
+    start_thread = mocker.patch.object(threading.Thread, "start")
+    proc = WorkerProc(mocker.Mock(step_execution=False), 0, mocker.Mock(), mocker.Mock())
+    mocker.stop(start_thread)
+
+    runner = _runner()
+    worker.register_vae_tile_runner(runner, lambda: [_tiles(2)])
+    runtime = _vae_tile_runtime_of(worker)
+    output = DiffusionOutput(finished=not chunk)
+    if chunk:
+        proc._make_emit_chunk("req")(output)
+    else:
+        proc._return_result(output, rpc_id="req")
+
+    def enter_window():
+        if window == "prepare":
+            worker.prepare_vae_tile_runners(limit_bytes=10**9, timeout=0)
+        else:
+            with runtime.weight_mutation("weight_update", timeout=0):
+                pass
+
+    with pytest.raises(VaeTileDrainTimeoutError, match="async outputs"):
+        enter_window()
+    pack.assert_not_called()
+    worker_module.current_omni_platform.synchronize.assert_not_called()
+    assert runtime.gate.closed_reason is None
+    assert runtime.generation == 0
+    assert runner.prepared_report is None
+
+    proc._async_output_queue.put(None)
+    proc._async_output_loop()
+    pack.assert_called_once()
+    enter_window()
+    worker_module.current_omni_platform.synchronize.assert_called_once()
+    assert runtime.generation == (1 if window == "weight_update" else 0)
+    assert (runner.prepared_report is not None) == (window == "prepare")
+
+
+@pytest.mark.parametrize(
+    ("entry", "arg_count"),
+    [("execute_model", 2), ("execute_model_batch", 2), ("execute_stepwise", 1), ("prepare_kv_for_forward", 1)],
+)
+def test_weight_window_blocks_lora_activation_and_kv_prefetch(mocker: MockerFixture, entry, arg_count):
+    worker = _worker(mocker)
+    worker.lora_manager = mocker.Mock()
+    runtime = _vae_tile_runtime_of(worker)
+    with runtime.weight_mutation("weight_update"):
+        with pytest.raises(VaeTileGateClosedError):
+            getattr(worker, entry)(*[mocker.Mock()] * arg_count)
+    worker.lora_manager.set_request_adapters.assert_not_called()
+    worker.model_runner.prepare_kv_for_forward.assert_not_called()

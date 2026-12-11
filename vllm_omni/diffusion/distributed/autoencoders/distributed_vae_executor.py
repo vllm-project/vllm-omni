@@ -39,8 +39,6 @@ class DistributedOperator:
     split: Callable[[torch.Tensor], tuple[list[TileTask], GridSpec]]
     exec: Callable[[TileTask], torch.Tensor]
     merge: Callable[[dict[tuple[int, ...], torch.Tensor], GridSpec], torch.Tensor]
-    # Optional local-batch hook (RFC #10537). When set, the executor delegates
-    # the rank-local task list once instead of looping operator.exec per tile.
     exec_many: Callable[[list[TileTask]], list[tuple[int, torch.Tensor]]] | None = None
 
 

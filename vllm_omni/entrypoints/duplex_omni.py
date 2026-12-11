@@ -50,6 +50,7 @@ from vllm_omni.engine.duplex.process_engine import ProcessDuplexEngineClient
 from vllm_omni.engine.duplex_omni_engine import DuplexOmniEngine
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.outputs import OmniRequestOutput
+from vllm_omni.protocol.duplex.action_records import DuplexActionRecordSet
 
 logger = init_logger(__name__)
 
@@ -417,6 +418,37 @@ class DuplexOmni(AsyncOmni):
 
     def active_session_count(self) -> int:
         return sum(1 for handle in self._handles.values() if not handle.closed)
+
+    def collect_action_records(
+        self,
+        session_id: str,
+        response_id: str | None = None,
+        *,
+        timeout: float | None = _DEFAULT_CONTROL_TIMEOUT_S,
+    ) -> DuplexActionRecordSet:
+        """Pop one sealed record set of a closed session, most recent first.
+
+        Args:
+            session_id: The closed session.
+            response_id: Select one response's set; ``None`` takes the most recent.
+            timeout: Control-RPC timeout in seconds.
+
+        Returns:
+            The sealed ``DuplexActionRecordSet``.
+
+        Raises:
+            DuplexSessionError: ``action_capture_not_retained`` once nothing is
+                retained (drain until then); ``action_capture_unsupported`` on
+                the process duplex backend, which serves the wire frontend and
+                exposes no in-process retrieval.
+        """
+        if isinstance(self.engine, ProcessDuplexEngineClient):
+            raise DuplexSessionError(
+                "collect_action_records is an in-process surface; the process duplex backend does not expose it",
+                code="action_capture_unsupported",
+                session_id=session_id,
+            )
+        return self.engine.collect_terminal_action_records(session_id, response_id, timeout=timeout)
 
     # ---- session lifecycle ----
 

@@ -212,10 +212,14 @@ class CommittedInputContinuation:
 
 @dataclass(frozen=True, slots=True)
 class StageOutput:
-    """One stage result, queued for the session that owns the request."""
+    """One stage result, queued for the session that owns the request.
+
+    A capture step (``capture_only``) carries a step's action-capture payload
+    and nothing else: no output, no decision, no projection.
+    """
 
     stage_id: int
-    output: RequestOutput
+    output: RequestOutput | None
     metrics: StageRequestStats | None
     request_id: str
     context: DuplexOutputContext
@@ -223,3 +227,4 @@ class StageOutput:
     input_transcript: str | None = None
     input_item_id: str | None = None
     project_output: bool = True
+    capture_only: bool = False

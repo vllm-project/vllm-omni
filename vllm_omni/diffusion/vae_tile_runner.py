@@ -153,7 +153,6 @@ class EagerTileBackend:
             torch.npu.current_stream(self.device).synchronize()
 
     def finish(self, handle: torch.Tensor) -> torch.Tensor:
-        # Work was submitted on the current stream; wait before anyone clones.
         self.synchronize()
         return handle
 
@@ -238,8 +237,6 @@ class VaeTileRunner:
         if contract.capture_safe and not getattr(self.backend, "enable_graph", False):
             raise ValueError("capture_safe requires backend.enable_graph=True")
 
-    # ---- plumbing --------------------------------------------------------
-
     def attach_gate(self, gate: DeviceSubmissionGate) -> None:
         """Route ``run()`` through the Worker's submission gate (see ``VaeTileRuntime``)."""
         self._gate = gate
@@ -265,8 +262,6 @@ class VaeTileRunner:
     def selected_n(self) -> int:
         """Prepared stream count; 1 until an authorized preparation admitted more."""
         return 1 if self._prepared is None else self._prepared.selected_n
-
-    # ---- planning and packing -------------------------------------------
 
     @staticmethod
     def batch_key(task: TileTask) -> Hashable:
@@ -318,10 +313,8 @@ class VaeTileRunner:
 
     def _unpack(self, output: torch.Tensor, packed: _PackedBatch) -> list[torch.Tensor]:
         if len(packed.tile_batch_extents) == 1:
-            # Independently owned storage even for K=1.
             return [output.detach().clone()]
         parts = output.split(list(packed.tile_batch_extents), dim=self.batch_axis)
-        # Clone so later batches cannot alias previously returned tiles.
         return [part.detach().clone() for part in parts]
 
     def _decode_tensor(self, tensor: torch.Tensor) -> torch.Tensor:
@@ -333,8 +326,6 @@ class VaeTileRunner:
         if not isinstance(output, torch.Tensor):
             raise TypeError("decode_fn must return a torch.Tensor")
         return output
-
-    # ---- preparation -----------------------------------------------------
 
     def _derive_work(self, examples: Sequence[Sequence[TileTask]]) -> tuple[WorkShape, dict[Hashable, torch.Tensor]]:
         """Largest per-signature unit counts over bounded deployment examples."""
@@ -411,8 +402,6 @@ class VaeTileRunner:
             )
             return report
 
-    # ---- execution -------------------------------------------------------
-
     def run(self, tasks: list[TileTask]) -> list[tuple[int, torch.Tensor]]:
         """Execute local tile tasks and return owned ``(tile_id, tensor)`` pairs.
 
@@ -434,7 +423,6 @@ class VaeTileRunner:
         if prepared.selected_n == 1:
             return 1, {}, None
         if any(unit.signature not in prepared.replicas for unit in units):
-            # A signature miss selects the validated serial path before any unit starts.
             return 1, {}, "signature_miss"
         ready = len(units)
         compatible = sum(prepared.replicas.values())
@@ -458,9 +446,8 @@ class VaeTileRunner:
             except BaseException:
                 self.backend.discard(handle)
                 raise
-            # Unpack outside InferenceMode so callers (e.g. Hunyuan blend_h/v)
-            # may update returned storage in place; finish() waited for the device.
-            values = self._unpack(raw, packed)
+            with torch.inference_mode(False):
+                values = self._unpack(raw, packed)
             if len(values) != len(packed.tasks):
                 raise RuntimeError("Unpack produced the wrong number of tiles")
             for task, value in zip(packed.tasks, values):
@@ -487,8 +474,6 @@ class VaeTileRunner:
             while in_flight:
                 retire_oldest()
         finally:
-            # Unfinished units are discarded; everything the runner submitted is
-            # drained before returning, before error agreement and gather.
             try:
                 for _, handle, _, _ in in_flight:
                     self.backend.discard(handle)
@@ -512,8 +497,6 @@ class VaeTileRunner:
             "capture_peak_bytes": getattr(self.backend, "last_capture_peak_bytes", None),
         }
         return [(task.tile_id, outputs[task.tile_id]) for task in tasks]
-
-    # ---- weight lifecycle ------------------------------------------------
 
     def invalidate(self, reason: str = "manual", generation: int | None = None) -> None:
         """Advance to a new weight generation and drop prepared state.
