@@ -13,9 +13,9 @@ Deferred features (H100):
 Enabled two-GPU features (2× H100):
   - cfg_parallel   — CFG batch split across 2 GPUs (--cfg-parallel-size 2)
   - tp_2           — Tensor parallelism across 2 GPUs (--tensor-parallel-size 2)
+  - usp_2          — Ulysses sequence parallelism across 2 GPUs (--usp 2)
 
 Deferred (not yet supported):
-  - usp / ring     — sequence parallelism (_sp_plan = {})
   - vae_patch      — VAE patch parallelism (2.3 deferred)
 
 All tests skip when FLUX3_MODEL_PATH is unset.
@@ -79,6 +79,11 @@ def _feature_cases():
         pytest.param(
             OmniServerParams(model=MODEL, server_args=["--tensor-parallel-size", "2"]),
             id="tp_2",
+            marks=H100_2CARD,
+        ),
+        pytest.param(
+            OmniServerParams(model=MODEL, server_args=["--usp", "2"]),
+            id="usp_2",
             marks=H100_2CARD,
         ),
         pytest.param(

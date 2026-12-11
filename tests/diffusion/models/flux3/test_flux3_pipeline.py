@@ -805,7 +805,7 @@ class TestTextConditioning:
 
         pipe = object.__new__(Flux3Pipeline)
         nn.Module.__init__(pipe)
-        pipe.od_config = SimpleNamespace(dtype=torch.bfloat16)
+        pipe.od_config = SimpleNamespace(dtype=torch.bfloat16, parallel_config=DiffusionParallelConfig())
         pipe.batch_cfg = True
         fake_transformer = FakeTransformer()
         pipe.transformer = fake_transformer
@@ -871,7 +871,7 @@ class TestTextConditioning:
 
         pipe = object.__new__(Flux3Pipeline)
         nn.Module.__init__(pipe)
-        pipe.od_config = SimpleNamespace(dtype=torch.bfloat16)
+        pipe.od_config = SimpleNamespace(dtype=torch.bfloat16, parallel_config=DiffusionParallelConfig())
         pipe.batch_cfg = True
         fake_transformer = FakeTransformer()
         fake_transformer._is_cached = True
@@ -892,6 +892,57 @@ class TestTextConditioning:
         assert torch.equal(out, latents)
         # Cache-DiT has no per-sample attention lengths: two B=1 forwards as before.
         assert fake_transformer.precompute_ctx_shapes == [(1, 8, self.CTX_DIM), (1, 16, self.CTX_DIM)]
+        assert fake_transformer.forward_ctx_shapes == [(1, 16, self.CTX_DIM), (1, 8, self.CTX_DIM)]
+
+    def test_diffuse_keeps_separate_forwards_under_sequence_parallelism(self):
+        import torch.nn as nn
+
+        from vllm_omni.diffusion.models.flux3.pipeline_flux3 import Flux3Pipeline
+
+        class FakeTransformer(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.forward_ctx_shapes = []
+
+            def precompute_static_conditioning(self, ctx, ctx_ids, vector, timesteps_ctx, **_kwargs):
+                return {}
+
+            def forward(self, **kwargs):
+                self.forward_ctx_shapes.append(tuple(kwargs["ctx"].shape))
+                return {"x_image": torch.zeros_like(kwargs["x_image"])}
+
+        @contextmanager
+        def progress_bar(*, total):
+            yield SimpleNamespace(update=lambda: None)
+
+        def branch(length):
+            return (
+                torch.zeros(1, length, self.CTX_DIM, dtype=torch.bfloat16),
+                torch.zeros(1, length, 4),
+                torch.zeros(1, self.VEC_DIM, dtype=torch.bfloat16),
+                torch.zeros(1, length, dtype=torch.bfloat16),
+            )
+
+        pipe = object.__new__(Flux3Pipeline)
+        nn.Module.__init__(pipe)
+        pipe.od_config = SimpleNamespace(
+            dtype=torch.bfloat16, parallel_config=DiffusionParallelConfig(ulysses_degree=2)
+        )
+        pipe.batch_cfg = True
+        fake_transformer = FakeTransformer()
+        pipe.transformer = fake_transformer
+        pipe.progress_bar = progress_bar
+
+        latents = torch.ones(1, 2, 128, dtype=torch.bfloat16)
+        out = pipe.diffuse(
+            latents,
+            torch.zeros(1, 2, 4),
+            timesteps=torch.tensor([1.0, 0.0], dtype=torch.bfloat16),
+            text_conditioning=(branch(8), branch(16)),
+            guidance_scale=3.5,
+        )
+
+        assert torch.equal(out, latents)
         assert fake_transformer.forward_ctx_shapes == [(1, 16, self.CTX_DIM), (1, 8, self.CTX_DIM)]
 
     def test_flow_map_diffuse_passes_next_timestep_without_cfg(self):
