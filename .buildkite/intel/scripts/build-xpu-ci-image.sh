@@ -5,6 +5,8 @@
 set -euo pipefail
 
 COMMIT="${BUILDKITE_COMMIT:?BUILDKITE_COMMIT must be set}"
+VLLM_VERSION="${VLLM_VERSION:?VLLM_VERSION must be set}"
+VLLM_COMMIT="${VLLM_COMMIT:?VLLM_COMMIT must be set}"
 ECR_NAMESPACE="public.ecr.aws/q9t5s3a7"
 IMAGE_REPO="${ECR_NAMESPACE}/vllm-ci-test-repo"
 IMAGE_TAG="${COMMIT}-intel-xpu-ready"
@@ -19,6 +21,7 @@ docker buildx use "${BUILDER_NAME}"
 
 docker buildx build --push --progress=plain \
   --target vllm-omni-openai \
-  --build-arg "VLLM_VERSION=${VLLM_VERSION:-v0.33.0}" \
+  --build-arg "VLLM_VERSION=${VLLM_VERSION}" \
+  --build-arg "VLLM_COMMIT=${VLLM_COMMIT}" \
   --file docker/Dockerfile.xpu \
   --tag "${IMAGE_REPO}:${IMAGE_TAG}" .

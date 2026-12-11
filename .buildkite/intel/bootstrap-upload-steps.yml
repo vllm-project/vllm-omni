@@ -1,7 +1,8 @@
 # Uploaded by upload_pipeline.py --upload when INTEL_XPU_READY=1.
 # This shared image step can be reused by future Intel Ready/Merge/Weekly uploads.
 env:
-  VLLM_VERSION: "v0.33.0"
+  VLLM_VERSION: "v0.35.0"
+  VLLM_COMMIT: "4cc0dd4cb95e7cbe783e2532778520cfda95b914"
 
 steps:
   - label: "Intel XPU: Build shared CI image"

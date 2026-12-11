@@ -12,12 +12,14 @@ steps:
     steps:
       - label: "Intel XPU: Core model · 1 card"
         source_file_dependencies:
+          - intel_xpu_ci
           - intel_xpu_diffusion_function
           - diffusion_distributed_attention
           - intel_xpu_omni_tts_function
           - diffusion_quantization
           - intel_xpu_platform_function
-        timeout_in_minutes: 60
+          - intel_xpu_shared_runtime
+        timeout_in_minutes: 120
         commands:
           - bash /vllm-omni/.buildkite/intel/scripts/run-xpu-test-k8s.sh core_model 1
         agents:
@@ -79,7 +81,9 @@ steps:
                       type: DirectoryOrCreate
 
       - label: "Intel XPU: MXFP8 quantization · 1 card"
-        source_file_dependencies: diffusion_quantization
+        source_file_dependencies:
+          - diffusion_quantization
+          - intel_xpu_ci
         timeout_in_minutes: 30
         commands:
           - bash /vllm-omni/.buildkite/intel/scripts/run-xpu-test-k8s.sh quantization 1
@@ -89,12 +93,14 @@ steps:
 
       - label: "Intel XPU: Advanced model · 1 card"
         source_file_dependencies:
+          - intel_xpu_ci
           - intel_xpu_diffusion_function
           - diffusion_distributed_attention
           - intel_xpu_omni_tts_function
           - diffusion_quantization
           - intel_xpu_platform_function
-        timeout_in_minutes: 60
+          - intel_xpu_shared_runtime
+        timeout_in_minutes: 90
         commands:
           - bash /vllm-omni/.buildkite/intel/scripts/run-xpu-test-k8s.sh advanced_model 1
         agents:
@@ -102,8 +108,11 @@ steps:
         plugins: *intel-xpu-k8s-plugins
 
       - label: "Intel XPU: Omni · 1 card"
-        source_file_dependencies: intel_xpu_omni_tts_function
-        timeout_in_minutes: 60
+        source_file_dependencies:
+          - intel_xpu_ci
+          - intel_xpu_omni_tts_function
+          - intel_xpu_shared_runtime
+        timeout_in_minutes: 75
         commands:
           - bash /vllm-omni/.buildkite/intel/scripts/run-xpu-test-k8s.sh omni 1
         agents:
@@ -112,11 +121,13 @@ steps:
 
       - label: "Intel XPU: Core model · 2 cards"
         source_file_dependencies:
+          - intel_xpu_ci
           - intel_xpu_diffusion_function
           - diffusion_distributed_attention
           - intel_xpu_omni_tts_function
           - diffusion_quantization
           - intel_xpu_platform_function
+          - intel_xpu_shared_runtime
         timeout_in_minutes: 35
         commands:
           - bash /vllm-omni/.buildkite/intel/scripts/run-xpu-test-k8s.sh core_model 2

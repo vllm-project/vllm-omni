@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-# This script build the XPU docker image and run the offline inference inside the container.
+# Local Docker runner; Buildkite's default Intel lane uses run-xpu-test-k8s.sh.
 set -ex
 
 omni_source_dir=$(git rev-parse --show-toplevel)
@@ -20,12 +20,7 @@ local_base_image="xpu/vllm-omni-ci-base:${VLLM_VERSION}"
 # The job id in the tag keeps the 1-card and 2-card jobs of one commit from
 # deleting each other's image when they land on the same host.
 commit="${BUILDKITE_COMMIT:?BUILDKITE_COMMIT must be set}"
-test_suite="${1:-all}"
-image_name="${VLLM_OMNI_IMAGE:-xpu/vllm-omni-ci:${commit}-${BUILDKITE_JOB_ID:-local}}"
-case "${test_suite}" in
-    all|core_model|advanced_model|omni|quantization) ;;
-    *) echo "Unknown XPU_TEST_SUITE: ${test_suite}" >&2; exit 2 ;;
-esac
+image_name="xpu/vllm-omni-ci:${commit}-${BUILDKITE_JOB_ID:-local}"
 container_name="xpu_${BUILDKITE_COMMIT}_$(
     tr -dc A-Za-z0-9 </dev/urandom | head -c 10
     echo
@@ -98,18 +93,14 @@ resolve_vllm_base() {
     fi
 }
 
-if [ -n "${VLLM_OMNI_IMAGE:-}" ]; then
-    docker pull "${image_name}"
-else
-    resolve_vllm_base
+resolve_vllm_base
 
-    # The Dockerfile checks that the base's vLLM matches VLLM_VERSION and
-    # VLLM_COMMIT.
-    docker_build "${image_name}" \
-        --build-arg "VLLM_BASE=${base_image_name}" \
-        --build-arg "VLLM_VERSION=${VLLM_VERSION}" \
-        --build-arg "VLLM_COMMIT=${VLLM_COMMIT}"
-fi
+# The Dockerfile checks that the base's vLLM matches VLLM_VERSION and
+# VLLM_COMMIT.
+docker_build "${image_name}" \
+    --build-arg "VLLM_BASE=${base_image_name}" \
+    --build-arg "VLLM_VERSION=${VLLM_VERSION}" \
+    --build-arg "VLLM_COMMIT=${VLLM_COMMIT}"
 
 # Setup cleanup
 remove_docker_container() {
@@ -166,7 +157,6 @@ time timeout -k 30 "${XPU_TEST_BUDGET}" docker run \
     -e XPU_REQUIRE_CARDS \
     -e XPU_CPU_WORKERS \
     -e ZE_AFFINITY_MASK \
-    -e XPU_TEST_SUITE="${test_suite}" \
     --name "${container_name}" \
     "${image_name}" \
     bash -c '
@@ -223,7 +213,7 @@ time timeout -k 30 "${XPU_TEST_BUDGET}" docker run \
     # job here with the repo named, not six minutes into the omni stage.
     # huggingface_hub locks per file, so two agents sharing one cache can
     # fetch the same repo at once.
-    if [ "${run_1card}" = 1 ] && { [ "${XPU_TEST_SUITE}" = all ] || [ "${XPU_TEST_SUITE}" = core_model ] || [ "${XPU_TEST_SUITE}" = omni ]; }; then
+    if [ "${run_1card}" = 1 ]; then
         python - <<PY || exit 1
 import time
 from huggingface_hub import snapshot_download
@@ -311,7 +301,7 @@ PY
     # independent and the CUDA and ROCm lanes already run it. Note --ignore does
     # not apply to files named explicitly, which is why the exclusions live in
     # the list itself. See the header of both files for the measurements.
-    if [ "${run_1card}" = 1 ] && { [ "${XPU_TEST_SUITE}" = all ] || [ "${XPU_TEST_SUITE}" = core_model ]; }; then
+    if [ "${run_1card}" = 1 ]; then
         # Upstream deletes test files; one stale path aborts the whole
         # collection, so drop missing ones loudly instead of failing on them.
         xpu_path=()
@@ -334,27 +324,21 @@ PY
         # The omni models go first and in their own process. They want the most
         # device memory of anything here - Qwen2.5-Omni colocates three stages
         # on one card at utils 0.45/0.25/0.15 - so they run on a clean card.
-        if [ "${XPU_TEST_SUITE}" = all ] || [ "${XPU_TEST_SUITE}" = omni ]; then
-            stage "omni · 1 card" 13m "${one_card}" "${paths[@]}" "${ignore[@]}" \
-                -m "omni and xpu and B60 and cards_1" --run-level core_model
-        fi
+        stage "omni · 1 card" 13m "${one_card}" "${paths[@]}" "${ignore[@]}" \
+            -m "omni and xpu and B60 and cards_1" --run-level core_model
 
         # core_model excludes omni: the async-omni tests carry both markers and
         # would otherwise run twice.
-        if [ "${XPU_TEST_SUITE}" = all ] || [ "${XPU_TEST_SUITE}" = core_model ]; then
-            stage "core_model · 1 card" 28m "${one_card}" "${paths[@]}" "${ignore[@]}" \
-                -m "core_model and not omni and xpu and B60 and cards_1" --run-level core_model
-        fi
-        if [ "${XPU_TEST_SUITE}" = all ] || [ "${XPU_TEST_SUITE}" = quantization ]; then
-            stage "mxfp8 config" 2m "${one_card}" tests/diffusion/quantization/test_mxfp8_config.py
-        fi
+        stage "core_model · 1 card" 28m "${one_card}" "${paths[@]}" "${ignore[@]}" \
+            -m "core_model and not omni and xpu and B60 and cards_1" --run-level core_model
+        stage "mxfp8 config" 2m "${one_card}" tests/diffusion/quantization/test_mxfp8_config.py
 
         # advanced_model loads the larger checkpoints (Qwen3-TTS, Z-Image,
         # Wan2.1, Voxtral) with real weights - --run-level advanced_model, not
         # core_model, which swaps in tiny checkpoints and dummy weights - so it
         # waits for the nightly or a manual build. full_model stays out of both
         # until the cache is seeded.
-        if [ "${XPU_TEST_SUITE}" = advanced_model ] || { [ "${XPU_TEST_SUITE}" = all ] && [ "${XPU_TEST_SCOPE:-pr}" = broad ]; }; then
+        if [ "${XPU_TEST_SCOPE:-pr}" = "broad" ]; then
             stage "advanced_model · 1 card" 20m "${one_card}" "${paths[@]}" "${ignore[@]}" \
                 -m "advanced_model and not full_model and xpu and B60 and cards_1" --run-level advanced_model
         fi
@@ -368,19 +352,11 @@ PY
         # "or omni" picks up the Qwen2.5-Omni expansion, which carries the omni
         # marker and no level; "not advanced_model" keeps the sleep/wake cases
         # (omni + advanced_model, and BAGEL-7B-MoT) in the broad stage below.
-        case "${XPU_TEST_SUITE}" in
-            all) two_card_marker="(core_model or omni)" ;;
-            core_model) two_card_marker="core_model and not omni" ;;
-            omni) two_card_marker="omni" ;;
-            *) two_card_marker="" ;;
-        esac
-        if [ -n "${two_card_marker}" ]; then
-            stage "core_model · 2 cards" 10m "${two_cards}" "${paths[@]}" "${ignore[@]}" \
-                -m "${two_card_marker} and not advanced_model and not full_model and xpu and (B60 or B70) and cards_2" \
-                --run-level core_model
-        fi
+        stage "core_model · 2 cards" 10m "${two_cards}" "${paths[@]}" "${ignore[@]}" \
+            -m "(core_model or omni) and not advanced_model and not full_model and xpu and (B60 or B70) and cards_2" \
+            --run-level core_model
 
-        if [ "${XPU_TEST_SUITE}" = advanced_model ] || { [ "${XPU_TEST_SUITE}" = all ] && [ "${XPU_TEST_SCOPE:-pr}" = broad ]; }; then
+        if [ "${XPU_TEST_SCOPE:-pr}" = "broad" ]; then
             # Z-Image-Turbo on two cards and tensor parallel TP=2.
             stage "advanced_model · 2 cards" 15m "${two_cards}" "${paths[@]}" "${ignore[@]}" \
                 --ignore tests/entrypoints/test_omni_sleep_mode_xpu.py \
