@@ -22,6 +22,34 @@ control on device. Code2Wav reuses mainline Whole-Euler Flow graphs and shared
 prompt state. Eligible CUDA CFM shapes use tiled attention in the fused DiT
 body; unsupported shapes retain the existing attention fallback.
 
+## Duplex stage placement
+
+Duplex RTF is dominated by where the three stages run, not by any single
+stage's kernel time. All three colocated on one device saturates that device's
+SMs with three different compute shapes at once; giving each stage its own
+device roughly halves the audio RTF.
+
+Measured on one 8×L20X host, Seed-TTS EN, one request per point at C1 and 32 at
+C8, input-clocked duplex with no simulated capture time:
+
+| profile | C1 RTF | C8 RTF |
+| --- | ---: | ---: |
+| `minicpmo_4_5.yaml` (all stages on device 0) | 0.251 | 0.619 |
+| `minicpmo_4_5_3gpu.yaml` (one stage per device) | **0.101** | 0.378 |
+
+With one device per stage the duplex curve is C1 0.101, C2 0.137, C4 0.205,
+C8 0.378, C16 0.733, i.e. under 0.5 up to C8 and throughput rising 236 → 500
+audio frames/s. The colocated shape stays under 0.5 only at C1–C4.
+
+Two follow-ups worth knowing when sizing a host:
+
+- Stage 2 tolerates two replicas on its own device (C8 0.544 vs 0.619 when the
+  whole job is colocated), but four replicas over two devices measured better
+  still (0.544) and six was worse (0.571) — the second device helps only when
+  it is not shared with stages 0 and 1.
+- C16 stays above 0.5 at every layout measured here, so the target range is
+  C1–C8.
+
 ## Ascend two-card profile
 
 The [Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
