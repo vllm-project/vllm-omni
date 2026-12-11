@@ -765,6 +765,31 @@ class TestStreamingVideoOutputWebSocket:
             assert len(audio_paths) == 1
             assert not audio_paths[0].exists()
 
+    def test_live_audio_skips_close_when_request_preparation_fails(self, mocker: MockerFixture):
+        app, handler, engine = _build_test_app(mocker=mocker, streaming_chunks=[], mock_generate=MagicMock())
+        engine.get_diffusion_od_config = lambda: SimpleNamespace(model_class_name="KyutaiAuraPipeline")
+        rpc = mocker.AsyncMock()
+        engine._engine_core_rpc = rpc
+        image = generate_synthetic_image(4, 4)
+        with TestClient(app) as client:
+            with client.websocket_connect("/v1/realtime/video") as ws:
+                ws.send_json(
+                    {
+                        "type": "session.start",
+                        "prompt": "Speak.",
+                        "fps": 24,
+                        "image_reference": {"image_url": f"data:image/jpeg;base64,{image['base64']}"},
+                        "extra_params": {"live_audio": True},
+                    }
+                )
+                assert ws.receive_json()["type"] == "video.start"
+                error = ws.receive_json()
+                assert error["type"] == "error"
+                assert "16 fps" in error["message"]
+
+        rpc.assert_not_called()
+        assert not handler._pending_live_audio_cleanup
+
     @pytest.mark.parametrize("close_fails", [False, True])
     def test_live_audio_delivers_video_before_audio_done(self, mocker: MockerFixture, close_fails: bool):
         async def no_full_request(**_kwargs):

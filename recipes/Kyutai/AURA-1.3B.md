@@ -122,8 +122,9 @@ allocator, a shorter smoke request failed during VAE decoding with CUDA OOM.
 
 Use [`WS /v1/realtime/video`](https://github.com/vllm-project/vllm-omni/blob/main/docs/serving/streaming_video_output_api.md) to
 receive fragmented MP4 (fMP4) with audio as the model generates it. Send the
-portrait and the complete audio clip together in `session.start`. AURA encodes
-the full audio clip before generating the first video chunk. AURA requires
+portrait in `session.start` and choose whole-clip or live PCM input. For whole-clip
+input, also send the complete audio clip in `session.start`. AURA encodes it
+before generating the first video chunk. AURA requires
 streaming output and the multiprocessing (`mp`) diffusion executor for
 intermediate video delivery, including on a single GPU.
 
@@ -193,6 +194,16 @@ The shared demo's **Prompt Updates** table schedules mid-generation
 `session.interaction` events; AURA does not support changing the prompt during
 generation. Turn off **Enable Prompt Updates** when using AURA.
 
+### Live PCM input
+
+Send the portrait in `session.start` with `"extra_params": {"live_audio": true}`
+and omit `audio_reference`. After `video.start`, send
+`input_audio_buffer.append` messages with an `audio` field containing base64-encoded
+24 kHz mono PCM16 (little-endian), up to one second per packet. Send
+`{"type": "input_audio_buffer.done"}` when input ends and continue reading fMP4
+fragments until `session.done`. In the Gradio demo, **Use microphone (AURA)**
+selects this mode.
+
 ## Validation
 
 Measured on 1x H100 80GB HBM3 against Kyutai's reference implementation ([kyutai-labs/aura](https://github.com/kyutai-labs/aura) @ `c06aa7d`, run in its own environment) on the sample of the model card (frame 0 and the 9.08 s speech of `assets/sample_1.mp4`), seed 42, 10 chunks (157 frames), with the reference's own default description passed as the prompt:
@@ -210,7 +221,7 @@ The pass line sits 1 dB under the floor (every frame at or above 27.93 dB, the m
 ## Current limitations
 
 - AURA-5B (wav2vec2 features, Wan2.2 VAE, 720p at 25 fps) is not supported yet.
-- The speech is read as a whole file before generation starts; live speech input while the video streams is not supported.
+- Live PCM input uses the realtime video WebSocket and requires a single-GPU diffusion replica.
 - One request at a time (`max_num_seqs=1`); no tensor or sequence parallelism. CPU offload is limited to module-level `text_encoder` offload; DiT offload and HSDP are not supported.
 
 ## References
