@@ -3,8 +3,8 @@
 """One single-host MiniCPM-o duplex E worker and its combined P/D consumer.
 
 Only the parent and its exec'd child hold the anonymous control socket. Encoder
-outputs travel through vLLM's ECExampleConnector. A unique cache ID denotes one
-invocation, since identical audio features can have different streaming history.
+outputs share a same-device CUDA IPC buffer when available. The tmpfs EC
+connector handles larger batches and systems without CUDA IPC.
 """
 
 from __future__ import annotations
@@ -19,7 +19,9 @@ import tempfile
 import threading
 import traceback
 import weakref
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from math import prod
 from multiprocessing.connection import Connection
 from pathlib import Path
 from types import SimpleNamespace
@@ -83,37 +85,95 @@ def _receive(channel):
     return _decoder.decode(channel.recv_bytes())
 
 
-def _publish(connector, output):
+_IPC_BUFFER_BYTES = 16 * 1024 * 1024
+
+
+@contextmanager
+def _cuda_ipc_buffer(device, *, handle=None):
+    """Own or map a dedicated allocation; only the synchronous RPC may access it."""
+    from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary, cudaIpcMemHandle_t
+
+    lib = CudaRTLibrary()
+    with ExitStack() as resources:
+        try:
+            if handle is None:
+                ptr = lib.cudaMalloc(_IPC_BUFFER_BYTES)
+                resources.callback(lib.cudaFree, ptr)
+                handle = bytes(lib.cudaIpcGetMemHandle(ptr))
+            else:
+                ptr = lib.cudaIpcOpenMemHandle(cudaIpcMemHandle_t.from_buffer_copy(handle))
+                resources.callback(lib.cudaIpcCloseMemHandle, ptr)
+            array = SimpleNamespace(
+                __cuda_array_interface__={
+                    "version": 3,
+                    "shape": (_IPC_BUFFER_BYTES,),
+                    "typestr": "|u1",
+                    "data": (ptr.value, False),
+                }
+            )
+            buffer = torch.as_tensor(array, device=device)
+        except (RuntimeError, OSError) as exc:
+            lib.cudaGetLastError()
+            resources.close()
+            logger.warning("MiniCPM-o encoder using tmpfs EC after CUDA IPC setup failure: %s", exc)
+            buffer, handle = None, None
+        yield buffer, handle
+
+
+def _publish(connector, output, ipc_buffer=None):
     leaves, layout = tree_flatten(output)
     layout = treespec_dumps(layout)
     tensors = [t for t in leaves if t is not None]
     if not tensors:
         return None, layout, [None] * len(leaves)
     rows = [None if t is None else t.shape[0] for t in leaves]
+    first = tensors[0]
+    if (
+        ipc_buffer is not None
+        and (nbytes := sum(t.nbytes for t in tensors)) <= ipc_buffer.numel()
+        and all(t.dtype == first.dtype and t.device == ipc_buffer.device for t in tensors)
+    ):
+        shape = (sum(t.shape[0] for t in tensors), *first.shape[1:])
+        packed = ipc_buffer[:nbytes].view(first.dtype).view(shape)
+        torch.cat(tensors, out=packed)
+        torch.accelerator.current_stream(ipc_buffer.device).synchronize()
+        return {"dtype": str(first.dtype).removeprefix("torch."), "shape": shape}, layout, rows
     key = uuid4().hex
     connector.save_caches({key: torch.cat(tensors).contiguous()}, key)
     return key, layout, rows
 
 
-def _consume(connector, directory, descriptor):
-    key, layout, rows = descriptor
+def _consume(connector, directory, descriptor, ipc_buffer=None):
+    location, layout, rows = descriptor
     layout = treespec_loads(layout)
-    if key is None:
+    if location is None:
         return tree_unflatten(rows, layout)
+    if isinstance(location, dict):
+        dtype = getattr(torch, location["dtype"])
+        shape = location["shape"]
+        count = prod(shape)
+        packed = ipc_buffer.view(dtype)[:count].view(shape).clone()
+        torch.accelerator.current_stream(ipc_buffer.device).synchronize()
+    else:
+        packed = _load_ec_batch(connector, directory, location, rows)
+    pieces = iter(packed.split([r for r in rows if r is not None]))
+    return tree_unflatten([None if r is None else next(pieces) for r in rows], layout)
+
+
+def _load_ec_batch(connector, directory, key, rows):
     metadata = ECExampleConnectorMetadata()
     metadata.add_mm_data(MMMeta.make_meta(key, sum(r for r in rows if r is not None)))
     cache = {}
     connector.bind_connector_metadata(metadata)
     try:
         connector.start_load_caches(cache)
-        pieces = iter(cache[key].split([r for r in rows if r is not None]))
-        return tree_unflatten([None if r is None else next(pieces) for r in rows], layout)
+        return cache[key]
     finally:
         connector.clear_connector_metadata()
         shutil.rmtree(Path(directory) / key)
 
 
-def _close_worker(channel, process, storage):
+def _close_worker(channel, process, resources):
     channel.close()
     try:
         process.wait(timeout=5)
@@ -121,7 +181,7 @@ def _close_worker(channel, process, storage):
         process.kill()
         process.wait()
     finally:
-        storage.cleanup()
+        resources.close()
 
 
 class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
@@ -130,15 +190,17 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
 
         super().__init__(stage_model, **kwargs)
         self._lock = threading.Lock()
-        self._storage = tempfile.TemporaryDirectory(prefix="minicpmo-ec-", dir="/dev/shm")
-        self._consumer = _connector(self._storage.name, "ec_consumer")
+        resources = ExitStack()
+        self._directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="minicpmo-ec-", dir="/dev/shm"))
+        self._consumer = _connector(self._directory, "ec_consumer")
+        self._ipc_buffer = None
         parent, child = socket.socketpair()
         self._channel = Connection(parent.detach())
         with child:
             self._process = subprocess.Popen(
                 [sys.executable, "-m", __name__, str(child.fileno())], pass_fds=(child.fileno(),)
             )
-        self.close = weakref.finalize(self, _close_worker, self._channel, self._process, self._storage)
+        self.close = weakref.finalize(self, _close_worker, self._channel, self._process, resources)
         try:
             mc = stage_model.vllm_config.model_config
             device_index = current_platform.current_device()
@@ -149,7 +211,7 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
                     model_path=self.model_path,
                     revision=mc.revision,
                     cache_dir=stage_model.vllm_config.load_config.download_dir,
-                    storage=self._storage.name,
+                    storage=self._directory,
                     hf_config=config.to_dict(),
                     vision_attention=getattr(mc, "_attn_implementation", None)
                     or config.vision_config._attn_implementation,
@@ -166,6 +228,15 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
             gpu = str(cuda_get_device_properties(device_index, ("uuid",), init_cuda=True)[0])
             if gpu != producer_gpu:
                 raise RuntimeError(f"MiniCPM-o encoder and PD must share a GPU: {producer_gpu} vs {gpu}")
+            ipc_resources = resources.enter_context(ExitStack())
+            ipc_buffer, handle = ipc_resources.enter_context(_cuda_ipc_buffer(torch.device("cuda", device_index)))
+            if ipc_buffer is not None:
+                _send(self._channel, ("open_ipc", handle))
+                if self._reply():
+                    self._ipc_buffer = ipc_buffer
+                    logger.info("MiniCPM-o encoder using CUDA IPC for embedding batches")
+                else:
+                    ipc_resources.close()
             logger.info(
                 "MiniCPM-o EC consumer pid=%d connected to encoder producer pid=%d GPU=%s",
                 os.getpid(),
@@ -191,7 +262,7 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
             result = self._reply()
             if operation == "release":
                 return None
-            return _consume(self._consumer, self._storage.name, result)
+            return _consume(self._consumer, self._directory, result, self._ipc_buffer)
 
     def build_audio_cuda_graph(self):
         return self._audio_graph
@@ -321,18 +392,23 @@ def _serve(channel, *, device=None):
         else None
     )
     _send(channel, (True, (runtime.batches_audio_encoder(), graph, gpu)))
-    seen = set()
-    while True:
-        operation, payload = _receive(channel)
-        if operation == "release":
-            runtime.sessions.pop(payload, None)
-            result = None
-        else:
-            if operation not in seen:
-                logger.info("MiniCPM-o EC producer pid=%d serving %s", os.getpid(), operation)
-                seen.add(operation)
-            result = _publish(connector, runtime.dispatch(operation, payload))
-        _send(channel, (True, result))
+    with ExitStack() as resources:
+        ipc_buffer = None
+        seen = set()
+        while True:
+            operation, payload = _receive(channel)
+            if operation == "open_ipc":
+                ipc_buffer, _ = resources.enter_context(_cuda_ipc_buffer(device, handle=payload))
+                result = ipc_buffer is not None
+            elif operation == "release":
+                runtime.sessions.pop(payload, None)
+                result = None
+            else:
+                if operation not in seen:
+                    logger.info("MiniCPM-o EC producer pid=%d serving %s", os.getpid(), operation)
+                    seen.add(operation)
+                result = _publish(connector, runtime.dispatch(operation, payload), ipc_buffer)
+            _send(channel, (True, result))
 
 
 if __name__ == "__main__":
