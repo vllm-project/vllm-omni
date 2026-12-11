@@ -10,7 +10,7 @@ import json
 import math
 import os
 import weakref
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import fields, replace
@@ -229,7 +229,7 @@ from .vae import (
     MiniMaxH3AudioVAE,
     MiniMaxH3VideoVAE,
     _load_component_config,
-    _VideoVAEPartProxy,
+    _VAEPartProxy,
     vae_compile_allowed,
 )
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
@@ -2262,7 +2262,7 @@ class MiniMaxH3Pipeline(
             # has no half-residency benefit anyway. The check is a type check, not
             # getattr: Mock components auto-create any attribute, which would
             # unwrap them to a child mock and break scope tracking.
-            if isinstance(component, _VideoVAEPartProxy):
+            if isinstance(component, _VAEPartProxy):
                 component = component.sequential_offload_target
             with sequential_offload_component(component):
                 yield
@@ -3545,6 +3545,13 @@ class MiniMaxH3Pipeline(
             tensors[name] = _broadcast_tensor(source, dtype=dtype, device=self.device) if dtype is not None else None
         return MiniMaxH3EncoderMediaConditioning(**metadata, **tensors)
 
+    @contextmanager
+    def _audio_encoding_component_on_device(self, component: nn.Module) -> Iterator[None]:
+        if component is self.audio_vae and isinstance(component, MiniMaxH3AudioVAE):
+            component = component.encoder_component
+        with self._component_on_device(component):
+            yield
+
     def _encode_local_media(self, media: MiniMaxH3EncoderMediaInput | None) -> MiniMaxH3EncoderMediaConditioning:
         # The error-status gather moves Python objects, so it has to travel
         # host-side over the gloo group like every other object collective
@@ -3563,7 +3570,7 @@ class MiniMaxH3Pipeline(
                     video_vae=self.video_vae,
                     audio_vae=self.audio_vae,
                     emit_conditioning=rank == 0,
-                    component_scope=self._component_on_device,
+                    component_scope=self._audio_encoding_component_on_device,
                 )
         except ValueError as exc:
             error = OmniClientError(str(exc))
@@ -4511,7 +4518,7 @@ class MiniMaxH3Pipeline(
         if cached is not None and cached[0] == key:
             return cached[1]
         samples = round(num_frames / MINIMAX_H3_FPS * MINIMAX_H3_AUDIO_SAMPLE_RATE)
-        with self._component_on_device(self.audio_vae):
+        with self._audio_encoding_component_on_device(self.audio_vae):
             rows, encoded_t = self.audio_vae.encode_waveform(torch.zeros(2, samples), MINIMAX_H3_AUDIO_SAMPLE_RATE)
         if encoded_t != audio_t:
             raise RuntimeError(f"encoded silence has {encoded_t} audio latents, the canvas {audio_t}")

@@ -681,6 +681,13 @@ logs. A successful HTTP response alone does not prove the cache was used.
 - The lossy configuration (RainFusion + INT8) is validated for T2VA and
   Ref2VA; use the lossless configuration for FL2VA or re-validate first.
 
+## Reference-audio encoder residency
+
+With manual component offload and the full audio VAE, reference-audio and
+silence encoding stage the encoder group while the decoder stays on the host.
+The file-backed encode-only phase and unrecognized checkpoint layouts stage
+the whole available audio VAE.
+
 ## Additional resources
 
 - [MiniMax-H3.md](MiniMax-H3.md) — full GPU guide
