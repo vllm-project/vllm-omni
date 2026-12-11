@@ -174,6 +174,37 @@ def test_failed_submit_annotation_does_not_label_the_next_unit() -> None:
     assert kept != failed
 
 
+def test_capture_account_counts_open_units_and_the_current_epochs_notes() -> None:
+    """A submitted note stays outstanding until a unit claims it; a stale epoch's never clear."""
+    ledger = SessionActionLedger(session_id="s1")
+    assert ledger.capture_account(0) == (0, 0)
+    ledger.note_input_unit(0, 1, modality="audio", origin="client", commit_ns=1)
+    ledger.note_input_unit(0, 2, modality="audio", origin="client", commit_ns=2)
+    assert ledger.capture_account(0) == (0, 2)
+    assert ledger.capture_account(1) == (0, 0)
+    ledger.ingest(_payload(seq=1, unit_index=0), epoch=0, turn_id=1, response_id=None, stage_id=0, input_modality="")
+    assert ledger.capture_account(0) == (1, 1)
+    ledger.ingest(_payload(seq=2, unit_index=1), epoch=0, turn_id=1, response_id=None, stage_id=0, input_modality="")
+    assert ledger.capture_account(0) == (2, 0)
+    ledger.seal_for_close()
+    assert ledger.capture_account(0) == (2, 0)
+
+
+def test_capture_account_forgets_a_dropped_stragglers_note() -> None:
+    """A straggler of a spilled scope takes its note with it: a close drain does not wait for what landed."""
+    ledger = SessionActionLedger(session_id="s1")
+    ledger.bind_response("r1", epoch=0, turn_id=1, response_index=1)
+    ledger.note_input_unit(0, 1, modality="audio", origin="client", commit_ns=1)
+    ledger.seal_for_cancel()
+    assert ledger.pop_oldest_sealed() is not None
+    ledger.bind_response("r2", epoch=0, turn_id=2, response_index=2)
+    assert ledger.capture_account(0) == (0, 1)
+    late = _payload(seq=1, seed=capture_seed(7, 0, 1), response_index=1, token_ids=(12,))
+    assert ledger.ingest(late, epoch=0, turn_id=2, response_id="r2", stage_id=0, input_modality="") == -1
+    assert ledger.capture_account(0) == (0, 0)
+    assert ledger.dropped_stragglers == 1
+
+
 def test_commit_flush_origin_is_engine() -> None:
     from vllm_omni.engine.duplex.session.model_channel import capture_input_origin
     from vllm_omni.protocol.duplex.action_records import ORIGIN_CLIENT, ORIGIN_ENGINE

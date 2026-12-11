@@ -15,7 +15,8 @@ that set, a response cancelled before its first payload still claiming that
 payload; validation failure closes the session; retention
 spills into the terminal cache so a multi-turn episode never overflows; the
 terminating funnel owns the seal status; close mid-response returns the partial
-set sealed.
+set sealed; a client close waits (bounded) for submitted audio to reach the
+ledger before it seals.
 """
 
 from __future__ import annotations
@@ -41,8 +42,15 @@ from tests.engine.duplex.test_session_runner import (
     types,
 )
 from vllm_omni.engine.duplex import commands
+from vllm_omni.engine.duplex.events import DuplexEvent
 from vllm_omni.engine.duplex.messages import CloseDuplexSessionMessage, CollectActionRecordsMessage, DuplexSessionError
+from vllm_omni.engine.duplex.session import runner as runner_module
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
+from vllm_omni.engine.duplex.session.runner import (
+    GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S,
+    GRACEFUL_CLOSE_FLUSH_TIMEOUT_S,
+    capture_flush_status,
+)
 from vllm_omni.model_executor.duplex_action_capture import capture_seed
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
 from vllm_omni.protocol.duplex.action_records import (
@@ -164,6 +172,16 @@ async def drain_after_close(h: Harness) -> list[DuplexActionRecordSet]:
     while (set_ := h.manager.take_terminal_action_records(SESSION_ID)) is not None:
         drained.append(set_)
     return drained
+
+
+async def settle_closed(h: Harness, *, timeout_s: float = 3.0) -> list[DuplexEvent]:
+    """Settle until the manager has released the session: a close drain runs off the worker."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    events = await h.settle(timeout_s=timeout_s)
+    while h.manager.active_count() and loop.time() < deadline:
+        events += await h.settle(timeout_s=timeout_s)
+    return events
 
 
 async def open_response_scope_with_units(h: Harness) -> str:
@@ -1145,6 +1163,136 @@ async def test_client_close_mid_response_seals_truncated_close_via_terminal_cach
         assert (drained[1].response_id, drained[1].status) == (None, "completed")
     finally:
         await close_harness(h)
+
+
+async def commit_with_unit_in_flight(h: Harness) -> str:
+    """Commit the appended audio as a response whose Stage-0 unit is submitted but not delivered."""
+    await h.run(append_audio())
+    events = await h.run(commands.Commit(event_id="evt-commit", create_response=True))
+    assert "error" not in types(events), events
+    assert h.session.actions.capture_account(h.session.epoch) == (0, 1)
+    return h.session.active_response_id
+
+
+@pytest.mark.asyncio
+async def test_client_close_waits_for_the_submitted_unit_before_sealing(caplog: pytest.LogCaptureFixture) -> None:
+    """A unit submitted but not yet delivered lands during the close drain and is sealed with its response."""
+    h = await open_capture_harness(auto_response=False)
+    try:
+        response_id = await commit_with_unit_in_flight(h)
+        request_id = h.stage0_request_id()
+
+        async def deliver_once_draining() -> None:
+            while not h.runner.run.draining:
+                await asyncio.sleep(0.005)
+            h.deliver(
+                _speak_output(request_id, token_id=20),
+                stage_id=0,
+                segment_finished=False,
+                capture_payload=_drawn_payload(h, seq=1, token_ids=(20,)),
+            )
+
+        with caplog.at_level(logging.ERROR):
+            deliverer = asyncio.create_task(deliver_once_draining())
+            events = await h.run(commands.CloseSession(reason="client_close"))
+            events += await settle_closed(h)
+            await asyncio.wait_for(deliverer, timeout=2.0)
+        assert "session.closed" in types(events), events
+        assert "action_capture_incomplete" not in caplog.text, caplog.records
+        assert h.session.actions.capture_account(h.session.epoch) == (0, 0)
+        sets = await drain_after_close(h)
+        assert [(set_.response_id, set_.status, set_.num_units()) for set_ in sets] == [
+            (response_id, "truncated_close", 1)
+        ]
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_client_close_gives_up_on_a_unit_that_never_lands_at_the_first_unit_bound(
+    monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Nothing recorded by ``GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S``: one error line, then the seal at that bound."""
+    monkeypatch.setattr(runner_module, "GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S", 0.2)
+    h = await open_capture_harness(auto_response=False)
+    try:
+        response_id = await commit_with_unit_in_flight(h)
+        with caplog.at_level(logging.ERROR):
+            started = asyncio.get_running_loop().time()
+            events = await h.run(commands.CloseSession(reason="client_close"))
+            events += await settle_closed(h)
+            elapsed = asyncio.get_running_loop().time() - started
+        assert "session.closed" in types(events), events
+        assert 0.2 <= elapsed < GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S
+        incomplete = [record for record in caplog.records if "action_capture_incomplete" in record.getMessage()]
+        assert [(record.levelno, record.getMessage()) for record in incomplete] == [
+            (
+                logging.ERROR,
+                f"action_capture_incomplete session={SESSION_ID}: 0 unit(s) recorded, 1 submitted unit(s) unrecorded",
+            )
+        ]
+        sets = await drain_after_close(h)
+        assert [(set_.response_id, set_.status, set_.num_units()) for set_ in sets] == [
+            (response_id, "truncated_close", 0)
+        ]
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_client_close_while_listening_seals_the_listening_set_as_truncated_close() -> None:
+    """A client close ends a listening scope like a response: the set is truncated by the close, not by an interruption."""
+    h = await open_capture_harness()
+    try:
+        await h.run(append_audio())
+        request_id = h.stage0_request_id()
+        events = await h.deliver_and_settle(
+            listen_output(request_id),
+            stage_id=0,
+            segment_finished=True,
+            capture_payload=_drawn_payload(h, seq=1),
+        )
+        events += await h.run(commands.CloseSession(reason="client_close"))
+        events += await settle_closed(h)
+        assert "error" not in types(events), events
+        sets = await drain_after_close(h)
+        assert [(set_.response_id, set_.status, set_.num_units()) for set_ in sets] == [(None, "truncated_close", 1)]
+    finally:
+        await close_harness(h)
+
+
+async def test_capture_off_close_drains_nothing() -> None:
+    """Without capture the wire close tears down at once: no drain flag, no wait."""
+    h = await open_harness()
+    try:
+        await h.run(append_audio())
+        assert h.session.actions is None
+        started = asyncio.get_running_loop().time()
+        events = await h.run(commands.CloseSession(reason="client_close"))
+        events += await settle_closed(h, timeout_s=1.0)
+        elapsed = asyncio.get_running_loop().time() - started
+        assert "session.closed" in types(events), events
+        assert h.runner.run.draining is False
+        assert elapsed < GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.parametrize(
+    ("recorded", "unclaimed", "elapsed", "expected"),
+    [
+        (0, 0, 0.0, "ready"),
+        (3, 0, 0.0, "ready"),
+        (0, 1, 0.0, "wait"),
+        (2, 1, GRACEFUL_CLOSE_FLUSH_TIMEOUT_S / 2, "wait"),
+        (0, 1, GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S, "incomplete"),
+        (2, 1, GRACEFUL_CLOSE_FLUSH_TIMEOUT_S, "ready"),
+        (2, 2, GRACEFUL_CLOSE_FLUSH_TIMEOUT_S, "incomplete"),
+        (0, 1, GRACEFUL_CLOSE_FLUSH_TIMEOUT_S, "incomplete"),
+    ],
+)
+def test_capture_flush_status_table(recorded: int, unclaimed: int, elapsed: float, expected: str) -> None:
+    assert capture_flush_status(recorded, unclaimed, elapsed=elapsed) == expected
 
 
 # --------------------------------------------------------------------------- #

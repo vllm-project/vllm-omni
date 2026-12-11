@@ -1005,6 +1005,8 @@ class DuplexSessionManager:
         wait briefly for the reaper to release the slot.
         """
         session = runner.session
+        if kind == "close":
+            await runner.flush_capture_before_close()
         submitted = tuple(session.resource_request_ids(submitted=True))
         reserved = tuple(session.resource_request_ids(submitted=False))
         session.begin_close(reason=reason)
