@@ -433,9 +433,11 @@ steps:
         # H3 VAE ops assume NVIDIA CUDA; ROCm sets torch.version.hip.
         # MAGI-2 NPU modules import torch_npu before marker selection.
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 276
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 215
           tests/diffusion/models/
           --ignore=tests/diffusion/models/auk/test_auk_vae_fastpath.py
+          --ignore=tests/diffusion/models/flux3/test_flux3_transformer.py
+          --ignore=tests/diffusion/models/vidu_s3/test_cuda_kernels.py
           --ignore=tests/diffusion/models/magi2/test_npu_attention.py
           --ignore=tests/diffusion/models/magi2/test_npu_layers.py
           --ignore=tests/diffusion/models/magi2/test_npu_moe.py
@@ -447,6 +449,8 @@ steps:
         - >-
           timeout 15m pytest -sv tests/diffusion/models/
           --ignore=tests/diffusion/models/auk/test_auk_vae_fastpath.py
+          --ignore=tests/diffusion/models/flux3/test_flux3_transformer.py
+          --ignore=tests/diffusion/models/vidu_s3/test_cuda_kernels.py
           --ignore=tests/diffusion/models/magi2/test_npu_attention.py
           --ignore=tests/diffusion/models/magi2/test_npu_layers.py
           --ignore=tests/diffusion/models/magi2/test_npu_moe.py
@@ -461,6 +465,34 @@ steps:
           timeout 10m env DIFFUSION_ATTENTION_BACKEND=TORCH_SDPA
           pytest -sv
           tests/diffusion/models/mammoth_moda2/test_dit_attention_cuda.py
+          --run-level "core_model"
+
+    # FLUX.3 and Vidu S3 build their DiTs without an OmniDiffusionConfig, so
+    # DIFFUSION_ATTENTION_BACKEND does not reach them and their forwards use
+    # the unmasked BF16 AITER MHA module. Restore it like Batch Test does.
+    - label: "Diffusion · Model AITER MHA Test"
+      agent_pool: mi300_1
+      depends_on: amd-fa-aiter
+      env:
+        VLLM_OMNI_AITER_MHA_SAME_BUILD_STEP: amd-fa-aiter
+      mirror_hardwares: [amdproduction]
+      grade: Blocking
+      timeout_in_minutes: 40
+      commands:
+        - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
+        - >-
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 61
+          tests/diffusion/models/flux3/test_flux3_transformer.py
+          tests/diffusion/models/vidu_s3/test_cuda_kernels.py
+          -m 'core_model and rocm and MI325 and cards_1 and not nvidia_only'
+          --run-level "core_model"
+        # A cache miss still compiles the module here.
+        - >-
+          timeout --signal=TERM --kill-after=2m 30m
+          pytest -sv
+          tests/diffusion/models/flux3/test_flux3_transformer.py
+          tests/diffusion/models/vidu_s3/test_cuda_kernels.py
+          -m 'core_model and rocm and MI325 and cards_1 and not nvidia_only'
           --run-level "core_model"
 
     - label: "Diffusion · Wan22 Test"
