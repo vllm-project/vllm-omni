@@ -316,7 +316,7 @@ the Vidu S3-specific status and topology.
 | Text-encoder placement | One copy on rank 0 without TP (CUDA or host); sharded over the TP ranks with TP | — |
 | VAE parallelism | Not wired to `vae_patch_parallel_size`; Pro's codec shards encode and decode spatially over the TP ranks | [VAE parallelism](../../docs/user_guide/diffusion/parallelism/vae_parallelism.md) |
 | CFG parallel, pipeline parallel, HSDP | Not supported; rejected at construction | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
-| Batching and CUDA graphs | One request at a time, eager execution only | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
+| Batching and CUDA graphs | One request at a time; opt-in CUDA graphs via `model_config.avatar_cuda_graph`, `model_config.pro_cuda_graph`, and `model_config.refiner_cuda_graph` | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
 | Online serving | Realtime Mini profiles validated on H200 | [H200 realtime recipe](Vidu-S3-H200.md) |
 | Stage residency | Optional whole-stage CPU offload for realtime profiles | [H200 deployment parameters](Vidu-S3-H200.md#deployment-parameters) |
 | Cache acceleration and LoRA | Not supported | [Feature matrix](../../docs/user_guide/diffusion_features.md) |
