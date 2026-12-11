@@ -357,6 +357,7 @@ class StagePool:
         # Invoked whenever the replica set changes, so the event-driven loop can
         # re-bind its readers without waiting for a tick. Must be thread-safe.
         self.membership_listener: Callable[[], None] | None = None
+        self.membership_generation = 0
         self._replica_metrics: list[_ReplicaMetrics] = [_ReplicaMetrics() for _ in self.clients]
         self._output_timestamps_by_request: dict[str, list[float]] = {}
         self._non_empty_first_output_timestamps_by_request: dict[str, float] = {}
@@ -487,6 +488,7 @@ class StagePool:
         return None
 
     def _notify_membership_changed(self) -> None:
+        self.membership_generation += 1
         listener = self.membership_listener
         if listener is not None:
             listener()

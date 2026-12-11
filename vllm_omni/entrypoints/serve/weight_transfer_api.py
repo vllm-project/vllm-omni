@@ -21,6 +21,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse
 from vllm.logger import init_logger
 
+from vllm_omni.errors import OmniClientError
+
 logger = init_logger(__name__)
 
 router = APIRouter()
@@ -72,40 +74,40 @@ async def init_weight_transfer_engine(request: Request):
         )
 
 
+async def _read_update_body(request: Request) -> dict:
+    raw = await request.body()
+    try:
+        body = json.loads(raw) if raw.strip() else {}
+    except (json.JSONDecodeError, UnicodeDecodeError) as err:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, detail="Invalid JSON format") from err
+    if not isinstance(body, dict):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, detail="Request body must be a JSON object")
+    return body
+
+
+def _update_id(body: dict, *, required: bool = False) -> str | None:
+    update_id = body.get("update_id")
+    if update_id is None and not required:
+        return None
+    if not isinstance(update_id, str) or not update_id.strip():
+        raise HTTPException(HTTPStatus.BAD_REQUEST, detail="'update_id' must be a non-empty string")
+    return update_id
+
+
 @router.post("/start_weight_update")
 async def start_weight_update(request: Request):
-    """Start a new weight update session across all stages.
-
-    Accepts either an empty body (standard upstream ``HTTPVLLMWeightSyncClient``)
-    or a JSON object ``{"update_id": "<token>"}`` for session-scoped abort recovery.
-    """
-    update_id: str | None = None
-    raw_body = await request.body()
-    if raw_body and raw_body.strip():
-        try:
-            body = json.loads(raw_body)
-        except json.JSONDecodeError as e:
-            raise HTTPException(
-                status_code=HTTPStatus.BAD_REQUEST,
-                detail="Invalid JSON format",
-            ) from e
-        if not isinstance(body, dict):
-            raise HTTPException(
-                status_code=HTTPStatus.BAD_REQUEST,
-                detail="Request body must be a JSON object",
-            )
-        raw_update_id = body.get("update_id")
-        if raw_update_id is not None:
-            if not isinstance(raw_update_id, str) or not raw_update_id.strip():
-                raise HTTPException(
-                    status_code=HTTPStatus.BAD_REQUEST,
-                    detail="'update_id' must be a non-empty string",
-                )
-            update_id = raw_update_id
+    """Start an update, optionally tagging it for scoped abort and finish."""
+    body = await _read_update_body(request)
+    require_update_id_on_finish = body.get("require_update_id_on_finish", False)
+    if not isinstance(require_update_id_on_finish, bool):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, detail="'require_update_id_on_finish' must be a boolean")
+    update_id = _update_id(body, required=require_update_id_on_finish)
 
     try:
         engine = _get_engine_client(request)
-        if update_id is not None:
+        if require_update_id_on_finish:
+            await engine.start_weight_update(update_id=update_id, require_update_id_on_finish=True)
+        elif update_id is not None:
             await engine.start_weight_update(update_id=update_id)
         else:
             await engine.start_weight_update()
@@ -163,13 +165,46 @@ async def update_weights(request: Request):
 @router.post("/finish_weight_update")
 async def finish_weight_update(request: Request):
     """Finish the current weight update session across all stages."""
+    body = await _read_update_body(request)
+    version = body.get("weight_version")
+    update_id = _update_id(body)
+    if version is not None and (not isinstance(version, str) or not version.strip()):
+        raise HTTPException(HTTPStatus.BAD_REQUEST, detail="'weight_version' must be a non-empty string")
+    if version is None and update_id is not None:
+        raise HTTPException(HTTPStatus.BAD_REQUEST, detail="Finishing by update_id requires weight_version")
+
     try:
         engine = _get_engine_client(request)
-        await engine.finish_weight_update()
-        return JSONResponse(content={"message": "Weight update finished"})
-    except Exception as err:
+        response = {"message": "Weight update finished"}
+        if version is None:
+            await engine.finish_weight_update()
+        elif update_id is None:
+            await engine.finish_weight_update(weight_version=version)
+        else:
+            await engine.finish_weight_update(weight_version=version, update_id=update_id)
+            response["weight_version"] = version
+        return JSONResponse(content=response)
+    except OmniClientError as err:
+        raise HTTPException(err.status_code, detail=err.message) from err
+    except Exception:
         logger.exception("Failed to finish weight update")
         return JSONResponse(
-            content={"error": f"Failed to finish weight update: {err}"},
+            content={"error": "Failed to finish weight update"},
+            status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
+        )
+
+
+@router.post("/abort_weight_update")
+async def abort_weight_update(request: Request):
+    """Abort the matching weight update on each configured stage."""
+    update_id = _update_id(await _read_update_body(request), required=True)
+    try:
+        engine = _get_engine_client(request)
+        aborted = await engine.abort_weight_update(update_id=update_id)
+        return JSONResponse(content={"aborted": aborted})
+    except Exception:
+        logger.exception("Failed to abort weight update")
+        return JSONResponse(
+            content={"error": "Failed to abort weight update"},
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR,
         )

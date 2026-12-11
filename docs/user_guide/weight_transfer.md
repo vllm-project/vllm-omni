@@ -73,16 +73,44 @@ In the upstream trainer API, `trainer_init` performs the HTTP init handshake (e.
 
 ### HTTP API (what the server exposes)
 
-The four endpoints mirror upstream vLLM's RLHF dev routes and are **mounted only when weight transfer is enabled** (with a security warning in the server log):
+The four upstream lifecycle routes and Omni's abort route are **mounted only when weight transfer is enabled** (with a security warning in the server log):
 
 ```text
 POST /init_weight_transfer_engine   {"init_info": <backend handshake>}
 POST /start_weight_update
 POST /update_weights                {"update_info": <backend payload>}
 POST /finish_weight_update
+POST /abort_weight_update           {"update_id": "<same ID as start>"}
 ```
 
 The `init_info` / `update_info` bodies are opaque to the HTTP layer; their schema is defined by the chosen backend (see `IPCWeightTransferInitInfo` / `IPCWeightTransferUpdateInfo` in upstream vLLM for the IPC shapes). Use the trainer-side engines above to produce them.
+
+For a finish receipt protected against delayed retries, start each update with
+a fresh ID and opt in to requiring it at finish, e.g.
+`{"update_id": "B", "require_update_id_on_finish": true}`. Then send
+`{"update_id": "B", "weight_version": "v2"}` to
+`POST /finish_weight_update`. The response includes `"weight_version": "v2"`
+after every participating replica finishes. An empty finish or a stale ID returns HTTP 409 for that session.
+A worker failure or a change in
+replica membership returns an error. Sessions started without the opt-in still
+accept an empty finish, including sessions tagged for abort recovery.
+Upstream vLLM clients can also finish an untagged
+update with just `{"weight_version": "v2"}` and receive the same message-only
+response. Sending that payload during a tagged update returns HTTP 409.
+
+To enable abort recovery, send `{"update_id": "<unique ID>"}` to
+`/start_weight_update`. Use a fresh, non-empty string for each session. To abort,
+send the same ID to `/abort_weight_update`. A successful response contains
+`{"aborted": true}` if any worker closed that session, or `{"aborted": false}`
+if none matched. You can retry with the original ID after a lost response.
+If start loses its reply or finish fails after a replica detaches, abort with
+the original ID to release sessions on the surviving workers. Retry the abort
+if a detached worker reconnects with the old session still active.
+
+For a failed dense transfer, keep generation paused. Abort releases session
+state but cannot restore weights already copied. Stop the affected rollout,
+recreate it from the last known-good checkpoint, and reinitialize the
+weight-transfer engine before resuming generation.
 
 ### Python API (orchestrator level)
 

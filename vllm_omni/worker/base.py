@@ -167,7 +167,7 @@ class OmniGPUWorkerBase(GPUWorker):
             gc.collect()
             return res
 
-    def start_weight_update_with_id(self, update_id: str) -> None:
+    def start_weight_update_with_id(self, update_id: str, require_update_id_on_finish: bool = False) -> None:
         """Start an AR weight update session tagged with a caller-supplied ``update_id``."""
         if not isinstance(update_id, str) or not update_id.strip():
             raise ValueError("update_id must be a non-empty string")
@@ -180,6 +180,7 @@ class OmniGPUWorkerBase(GPUWorker):
             engine = getattr(self, "weight_transfer_engine", None)
             if isinstance(engine, MergedLoRAIPCWeightTransferEngine):
                 engine._update_id = update_id
+        self._required_finish_id = update_id if require_update_id_on_finish else None
 
     def _start_weight_update(self, is_draft: bool = False, update_id: str | None = None) -> None:
         was_active = getattr(self, "_weight_update_active", False)
@@ -228,12 +229,19 @@ class OmniGPUWorkerBase(GPUWorker):
         else:
             self._merged_lora_prior_incomplete = None
 
-    def finish_weight_update(self) -> None:
+    def finish_weight_update(self, *, update_id: str | None = None) -> None:
         """End failed merged sessions so the trainer can publish a new adapter.
 
         Keep this cleanup on the public worker/engine lifecycle: the vLLM
         version pinned by vLLM-Omni does not provide ``_end_weight_update``.
         """
+        required_id = getattr(self, "_required_finish_id", None)
+        if (
+            required_id is not None
+            and required_id == getattr(self, "_weight_update_id", None)
+            and update_id != required_id
+        ):
+            raise ValueError("Finishing this update requires its update_id")
         try:
             super().finish_weight_update()
             self._weight_update_id = None
@@ -250,6 +258,13 @@ class OmniGPUWorkerBase(GPUWorker):
                         exc_info=True,
                     )
             raise
+
+    def finish_weight_update_with_version(self, weight_version: str, update_id: str) -> str:
+        """Acknowledge the trainer's version only after the worker finishes."""
+        if update_id is None or getattr(self, "_weight_update_id", None) != update_id:
+            raise ValueError("No active update matches this update_id")
+        self.finish_weight_update(update_id=update_id)
+        return weight_version
 
     def abort_weight_update(self, update_id: str | None = None) -> bool:
         """Abort an active merged-LoRA update session without committing."""
