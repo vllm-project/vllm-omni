@@ -2446,15 +2446,41 @@ def test_run_benchmark_persists_record_dataset_label_and_keeps_backend(tmp_path,
 def test_apply_result_record_fields_rejects_overwriting_measured_fields():
     from tests.dfx.conftest import apply_result_record_fields
 
-    measured = {"dataset_name": "realtime-video", "completed": 3, "usp": 4}
-    # Equal values and the dataset_name rename are allowed.
-    merged = apply_result_record_fields(dict(measured), {"dataset_name": "suite.json", "usp": 4, "platform": "cuda"})
-    assert merged == {**measured, "dataset_name": "suite.json", "dataset_backend": "realtime-video", "platform": "cuda"}
+    measured = {"dataset_name": "realtime-video", "completed": 3, "usp": 4, "sequence_parallel_size": "4"}
+    # Equal values, the dataset_name rename and typed copies of --metadata strings are allowed.
+    merged = apply_result_record_fields(
+        dict(measured), {"dataset_name": "suite.json", "usp": 4, "sequence_parallel_size": 4, "platform": "cuda"}
+    )
+    assert merged == {
+        **measured,
+        "dataset_name": "suite.json",
+        "dataset_backend": "realtime-video",
+        "sequence_parallel_size": 4,
+        "platform": "cuda",
+    }
     # Any other differing measured field is rejected and the result is left untouched.
     result = dict(measured)
     with pytest.raises(ValueError, match=r"cannot overwrite measured result fields \['completed', 'usp'\]"):
         apply_result_record_fields(result, {"dataset_name": "suite.json", "completed": 0, "usp": 8})
     assert result == measured
+
+
+def test_lingbot_record_fields_merge_with_each_case_metadata():
+    """Every LingBot case's --metadata strings agree with its typed record fields."""
+    from pathlib import Path
+
+    from tests.dfx.conftest import apply_result_record_fields, build_result_record_fields, load_benchmark_configs
+
+    for case in load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json"))):
+        params = case["benchmark_params"][0]
+        metadata = params["metadata"]
+        entries = metadata if isinstance(metadata, list) else str(metadata).split()
+        # The benchmark CLI copies --metadata key=value pairs into the result as strings.
+        measured = {"dataset_name": "realtime-video", **dict(entry.split("=", 1) for entry in entries)}
+        fields = build_result_record_fields(case, params)
+        assert {"sequence_parallel_size", "deploy_config"} <= measured.keys() & fields.keys()
+        merged = apply_result_record_fields(measured, fields)
+        assert merged["sequence_parallel_size"] == fields["usp"]
 
 
 @pytest.mark.parametrize("failure", ["warmup", "session", "finalization", "missing_scalar", "nonfinite"])

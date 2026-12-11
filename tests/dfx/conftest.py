@@ -1230,12 +1230,21 @@ def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[s
 def apply_result_record_fields(result: dict[str, Any], fields: Mapping[str, Any]) -> dict[str, Any]:
     """Merge :func:`build_result_record_fields` output into a benchmark result in place.
 
-    A differing measured ``dataset_name`` is kept as ``dataset_backend``; any other
-    field that would overwrite a different measured value is rejected, as
-    :func:`annotate_dataset_result` does for ``result_metadata``.
+    A differing measured ``dataset_name`` is kept as ``dataset_backend``. A measured
+    string that spells the same scalar (``--metadata sequence_parallel_size=4``) is
+    replaced by the typed value; any other field that would overwrite a different
+    measured value is rejected, as :func:`annotate_dataset_result` does for
+    ``result_metadata``.
     """
+
+    def same(measured: Any, value: Any) -> bool:
+        if measured == value:
+            return True
+        scalar = value is None or isinstance(value, (bool, int, float, str))
+        return scalar and isinstance(measured, str) and measured in {str(value), json.dumps(value)}
+
     collisions = sorted(
-        key for key, value in fields.items() if key != "dataset_name" and key in result and result[key] != value
+        key for key, value in fields.items() if key != "dataset_name" and key in result and not same(result[key], value)
     )
     if collisions:
         raise ValueError(f"result_record cannot overwrite measured result fields {collisions}")
