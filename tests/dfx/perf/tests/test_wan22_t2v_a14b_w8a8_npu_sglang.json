@@ -18,6 +18,9 @@
       "model": "Eco-Tech/Wan2.2-T2V-A14B-Diffusers-w8a8",
       "serve_args": {
         "config": "tests/dfx/perf/deploy/sgl_wan22_t2v_a14b_w8a8_npu.yaml"
+      },
+      "env": {
+        "SGLANG_USE_MODELSCOPE": "true"
       }
     },
     "benchmark_params": [

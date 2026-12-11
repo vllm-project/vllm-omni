@@ -81,8 +81,6 @@ RUN command -v sglang >/dev/null \
 # CPU index. vllm._C may warn that this base lacks CXXABI_1.3.15; bench help
 # still runs. requirements/npu.txt pins torchaudio==2.10.0, which cannot sit
 # next to torch 2.14, so the editable install uses the CPU requirement set.
-# The dev extra is omitted. The attentions wheel below is the only install
-# into the official sglang interpreter.
 # The case image is the Buildkite job image. Its trust store must verify the
 # artifact upload, and the NPU runtime expects libjemalloc.so.2 to preload.
 RUN apt-get update && \
@@ -154,4 +152,6 @@ RUN python -m venv "${VLLM_OMNI_VENV}" \
     && "${VLLM_OMNI_VENV}/bin/vllm" bench serve --omni --help \
     && "${VLLM_OMNI_VENV}/bin/python" -c "import pandas; from vllm.benchmarks.datasets import CustomDataset" \
     && rm -f /tmp/comparison-npu-floor.txt /tmp/vllm-0.34.0+cpu-cp38-abi3-linux_aarch64.whl
+RUN python3 -m pip install --no-deps modelscope==1.35.3 \
+    && python3 -c "from modelscope import snapshot_download"
 ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"
