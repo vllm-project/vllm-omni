@@ -60,7 +60,6 @@ def test_contiguous_kv_cache_layout_v2(monkeypatch: pytest.MonkeyPatch, padded: 
     vllm_config.quant_config = None
     monkeypatch.setattr(attn_utils, "get_current_vllm_config", lambda: vllm_config)
     monkeypatch.setattr(attn_utils.KVPPConfig, "from_vllm_config", lambda config: SimpleNamespace(size=1))
-    monkeypatch.setattr(attn_utils, "_is_dsv4_model", lambda config: False)
     monkeypatch.setattr(attn_utils, "enable_sfa", lambda config: False)
     monkeypatch.setattr(attn_utils, "enable_fa_quant", lambda config: False)
     monkeypatch.setattr(attn_utils, "get_layers_from_vllm_config", lambda *args: {})
