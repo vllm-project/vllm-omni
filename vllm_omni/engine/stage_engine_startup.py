@@ -1646,6 +1646,7 @@ def launch_headless_diffusion_replicas(
         config_path,
         deployment_scope=expected_deployment_id,
     )
+    stage_init_utils.validate_diffusion_stage_payload_topology([stage_cfg], omni_transfer_config)
     omni_conn_cfg, omni_from, omni_to = initialization.resolve_omni_kv_config_for_stage(
         omni_transfer_config,
         stage_id,
