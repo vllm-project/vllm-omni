@@ -10,16 +10,10 @@ and the MI325X evidence. MI300X shares the `gfx942` code path; the runs below
 were not repeated on it.
 
 Text-to-image, image editing, the 8-step distilled LoRA and online image and
-text understanding all run unmodified in BF16. Two things differ from CUDA:
-
-- The paged K/V decode path needs vLLM's bundled FlashAttention extension,
-  which is CUDA-only. On ROCm the pipeline falls back to the regular cache on
-  its own; `VLLM_OMNI_SENSENOVA_PAGED_DECODE` has no effect.
-- With the distilled LoRA, set
-  `PYTORCH_HIP_ALLOC_CONF=expandable_segments:True`. Fusing the LoRA at load
-  time fragments the default allocator, which then holds about 141 GiB of
-  device memory; with expandable segments the run peaks at 35 GiB, as without
-  the LoRA, and the image is bitwise identical.
+text understanding all run unmodified in BF16. One thing differs from CUDA:
+the paged K/V decode path needs vLLM's bundled FlashAttention extension,
+which is CUDA-only. On ROCm the pipeline falls back to the regular cache on
+its own; `VLLM_OMNI_SENSENOVA_PAGED_DECODE` has no effect.
 
 ## Environment
 
@@ -79,10 +73,9 @@ python examples/offline_inference/image_to_image/image_edit.py \
     --output sensenova_u15_edit.png
 ```
 
-8-step distilled LoRA, with the allocator setting:
+8-step distilled LoRA:
 
 ```bash
-PYTORCH_HIP_ALLOC_CONF=expandable_segments:True \
 python examples/offline_inference/text_to_image/text_to_image.py \
     --model "$MODEL" \
     --lora-path "$LORA" --lora-backend distill \
@@ -106,28 +99,34 @@ python examples/online_serving/sensenova_u1/openai_chat_client.py \
 
 ## Qualification evidence
 
-Each command above ran once on one MI325X, BF16, TP=1, eager, batch 1, so the
-whole chain starts from the same seed. The model tests `tests/diffusion/models/sensenova_u1/`
+Each command above ran on one MI325X, BF16, TP=1, eager, batch 1: one warm-up
+run, then three measured runs. Every offline run is a fresh process; the online
+requests go to one server, one warm-up request then three timed requests per
+kind. The model tests `tests/diffusion/models/sensenova_u1/`
 gave 134 passed and 5 skipped: four paged-decode tests need the CUDA-only
 FlashAttention extension, and `test_cached_vision_grid_has_no_device_scalar_reads`
 is gated to NVIDIA and XPU (it passes on the MI325X with the gate removed).
 
-| Case | Latency | Device peak (GiB) | Output |
+| Case | Latency, mean (min-max) | Device peak (GiB) | Output |
 | --- | ---: | ---: | --- |
-| Text-to-image, 1024x1024, 50 steps, cfg 4.0, think off | 4.40 s | 35.1 | portrait as prompted |
-| Image editing, 25 steps, cfg 4.0, think on | 18.95 s | 38.8 | same subject and layout, oil-painting style, 2048x2048 |
-| 8-step distilled LoRA, 1024x1024, cfg 1.0 | 0.82 s | 35.0 | sharp, not blown out |
-| Online `img2text`, `Describe this image.` | 5.92 s | 35.1 | describes the woman, the log wall and the red house outside |
-| Online `text2text`, capital of France | 1.52 s | 35.1 | `Paris` |
+| Text-to-image, 1024x1024, 50 steps, cfg 4.0, think off | 4.53 s (4.52-4.55) | 35.1 | portrait as prompted |
+| Image editing, 25 steps, cfg 4.0, think on | 19.14 s (19.10-19.23) | 38.8-39.3 | same subject and layout, oil-painting style, 2048x2048 |
+| 8-step distilled LoRA, 1024x1024, cfg 1.0 | 0.86 s (0.82-0.87) | 34.9-35.6 | sharp, not blown out |
+| Online `img2text`, `Describe this image.` | 5.82 s (5.74-5.92) | 35.2 | describes the woman, the log wall and the red house outside; cut at the default 512 output tokens, inside the thinking section |
+| Online `text2text`, capital of France | 1.37 s (1.36-1.38) | 35.2 | `Paris` |
 
 Offline latency is the example's `Total generation time`, online latency the
-client wall time. Device memory was sampled with `rocm-smi` every second; the
-LoRA row uses `expandable_segments`. The image-editing command passes
+client wall time. Device memory was sampled with `rocm-smi` every second, as
+the peak of each run above its idle reading; the online rows share one server.
+The LoRA row covers runs with the default allocator and with
+`PYTORCH_HIP_ALLOC_CONF=expandable_segments:True`, which give the same peak and
+a bitwise-identical image. The generated images are bitwise identical across
+the measured runs. The image-editing command passes
 `--resolution 1024`, which the SenseNova pipeline does not read: without
 `height` and `width` in the request it uses its default 2048x2048 on every
 platform.
 
-These numbers come from one bounded run per case on a single MI325X. Pixel
+These numbers come from three measured runs per case on a single MI325X. Pixel
 accuracy against a reference, FP8, multi-GPU and think-on long generations were
 not evaluated.
 
@@ -136,9 +135,10 @@ not evaluated.
 The scripts and raw records are in the
 [`sensenova-u15-rocm-evidence` release](https://github.com/ZJLi2013/vllm-omni/releases/tag/sensenova-u15-rocm-evidence):
 the generated images, the two understanding answers, the model test log, the
-example and server logs, the `rocm-smi` samples, `metrics.json` and
-`SHA256SUMS`. `run.sh <gpu>` runs the model tests, the three offline commands
-and the online requests with paged decode on and off; `measure.sh <gpu>` reruns
-them with memory sampling and the vision-grid test with its gate removed;
-`lora_mem.sh <gpu>` repeats the LoRA run with `expandable_segments`. Node paths
+example and server logs and `SHA256SUMS`. `run.sh <gpu>` runs the model tests,
+the three offline commands and the online requests with paged decode on and
+off; `measure.sh <gpu>` runs the vision-grid test with its gate removed;
+`bench.sh <gpu>` produces the table above (warm-up plus three measured runs per
+case, its logs, images and `rocm-smi` samples prefixed `e2_`), and
+`e2_stats.py` reduces them to `e2_stats.json`. Node paths
 in the release are replaced by `<workdir>`, `<HF_HOME>` and `<data>`.
