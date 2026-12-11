@@ -789,13 +789,33 @@ def fused_qk_norm_rope_available(
     return head_dim == _FUSED_HEAD_DIM and rotary_dim == _FUSED_ROTARY_DIM
 
 
-def _fused_xpu_half_split_supported(q: torch.Tensor, k: torch.Tensor) -> bool:
+def _half_split_device_type() -> str | None:
+    """Device type the half-split Triton kernels run on, or None when disabled."""
+    if current_platform.is_cuda() or _on_rocm_rdna4():
+        return "cuda"
+    # MACA uses the CUDA dispatch key. Keep its compiled path visible to Inductor.
+    if current_platform.device_name == "maca":
+        return None if torch.compiler.is_compiling() else "cuda"
+    if current_platform.is_xpu():
+        return "xpu"
+    return None
+
+
+def _fused_half_split_supported(q: torch.Tensor, k: torch.Tensor, head_dim: int, rotary_dim: int) -> bool:
+    """Whether the half-split Triton kernels run on these activations.
+
+    The kernels are plain Triton; they are enabled on the platforms they are
+    validated on (CUDA, RDNA4 ROCm, MACA, XPU) for bf16 activations on that platform's device.
+    """
+    device_type = _half_split_device_type()
     return (
         HAS_TRITON
-        and q.device.type == "xpu"
-        and k.device.type == "xpu"
+        and device_type is not None
+        and q.device.type == device_type
+        and k.device.type == device_type
         and q.dtype == k.dtype == torch.bfloat16
-        and current_omni_platform.is_xpu()
+        and head_dim == _FUSED_HEAD_DIM
+        and rotary_dim == _FUSED_ROTARY_DIM
     )
 
 
@@ -806,31 +826,17 @@ def _fused_cuda_supported(
     rotary_dim: int,
     interleaved: bool = False,
 ) -> bool:
-    """Whether the fused Triton path serves q/k: CUDA or RDNA4 ROCm
-    (gfx1200/gfx1201), matching dtypes, and the per-mode geometry contract
-    (interleaved: any even ``rotary_dim <= head_dim <= 256``; half-split:
-    the MiniMax-H3 ``head_dim == 128`` / ``rotary_dim == 96`` geometry)."""
-    if not interleaved and _fused_xpu_half_split_supported(q, k):
-        return head_dim == _FUSED_HEAD_DIM and rotary_dim == _FUSED_ROTARY_DIM
+    """Whether the fused Triton path serves q/k: matching dtypes and the
+    per-mode contract. Interleaved runs on CUDA and RDNA4 ROCm (gfx1200/gfx1201)
+    for any even ``rotary_dim <= head_dim <= 256``; half-split runs where
+    ``_half_split_device_type`` allows it on the MiniMax-H3 ``head_dim == 128`` /
+    ``rotary_dim == 96`` geometry."""
+    if not interleaved:
+        # Half-split traffic keeps the exact MiniMax-H3 geometry contract.
+        return _fused_half_split_supported(q, k, head_dim, rotary_dim)
     if not (q.is_cuda and k.is_cuda and q.dtype == k.dtype):
         return False
-    if interleaved:
-        return fused_qk_norm_rope_available(q.device, q.dtype, head_dim, rotary_dim, interleaved=True)
-    # MACA uses the CUDA dispatch key. Keep its compiled path visible to Inductor.
-    if not (
-        HAS_TRITON
-        and q.dtype == torch.bfloat16
-        and (
-            current_platform.is_cuda()
-            or _on_rocm_rdna4()
-            or (current_platform.device_name == "maca" and not torch.compiler.is_compiling())
-        )
-    ):
-        return False
-    # Half-split traffic keeps the pre-existing per-tensor kernel and its
-    # exact MiniMax-H3 geometry contract (that kernel is untouched by the
-    # interleaved extension).
-    return head_dim == _FUSED_HEAD_DIM and rotary_dim == _FUSED_ROTARY_DIM
+    return fused_qk_norm_rope_available(q.device, q.dtype, head_dim, rotary_dim, interleaved=True)
 
 
 def _fused_npu_supported(
