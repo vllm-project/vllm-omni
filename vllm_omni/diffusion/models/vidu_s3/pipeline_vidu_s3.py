@@ -61,6 +61,7 @@ from torch import nn
 from transformers import AutoConfig, AutoTokenizer
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.config import set_current_diffusion_config
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
@@ -277,6 +278,16 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         validate_parallelism(od_config, self.variant)
 
         self.device = get_local_device()
+        attn_cfg = od_config.diffusion_attention_config
+        if (
+            (self.device.type == "npu" or current_omni_platform.is_npu())
+            and attn_cfg is not None
+            and (attn_cfg.default is not None or attn_cfg.per_role)
+        ):
+            raise ValueError(
+                "ViduS3Pipeline on Ascend NPU uses native Ascend attention and does not support custom "
+                "diffusion_attention_config"
+            )
         self.ascend_avatar_fast = False
         if self.task == "avatar" and self.device.type == "npu" and not od_config.step_execution:
             from vllm_omni.platforms.npu.models.vidu_s3 import supports_avatar_acceleration
@@ -296,6 +307,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.stage_residency = cfg.get("stage_residency", "auto")
         if od_config.step_execution and self.stage_residency not in ("auto", "resident", "cpu_offload"):
             raise ValueError("Vidu S3 realtime stage_residency must be auto, resident or cpu_offload")
+        self.avatar_cuda_graph = cfg.get("avatar_cuda_graph", False)
+        if type(self.avatar_cuda_graph) is not bool:
+            raise ValueError("model_config.avatar_cuda_graph must be a boolean")
+        if self.avatar_cuda_graph:
+            if self.variant != "mini" or self.task != "avatar":
+                raise ValueError("model_config.avatar_cuda_graph is only supported for avatar-mini")
+            if self.stage_residency == "cpu_offload":
+                raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
         self._offloaded_stage_bytes = 0
         self._active_session: str | None = None
         self._bound_ar_kv: ARDiffusionSegmentedKVState | None = None
@@ -420,7 +439,15 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if self.device.type != "cuda":
             return False
         try:
-            fits = models_fit_resident(self.checkpoint, self.device, self.wan_vae_path())
+            if self.avatar_cuda_graph:
+                fits = models_fit_resident(
+                    self.checkpoint,
+                    self.device,
+                    self.wan_vae_path(),
+                    extra_working_bytes=AVATAR_GRAPH_POOL_BYTES,
+                )
+            else:
+                fits = models_fit_resident(self.checkpoint, self.device, self.wan_vae_path())
         except Exception:
             logger.warning("Vidu S3 could not measure room for resident stage models on %s", self.device, exc_info=True)
             fits = False
@@ -442,22 +469,29 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if self.variant == "pro":
             from .moe_backbone import ViduS3MoEBackbone
 
-            return ViduS3MoEBackbone(
-                path=self.checkpoint.backbone,
-                device=self.device,
-                task=self.task,
-                tp_group=get_world_group().device_group,
-            )
+            with set_current_diffusion_config(self.od_config):
+                return ViduS3MoEBackbone(
+                    path=self.checkpoint.backbone,
+                    device=self.device,
+                    task=self.task,
+                    tp_group=get_world_group().device_group,
+                )
         from .dense_backbone import ViduS3DenseBackbone
 
         sp_group = get_sp_group()
         cp_group = sp_group.device_group if sp_group.world_size > 1 else None
-        return ViduS3DenseBackbone(
-            path=self.checkpoint.backbone,
-            device=self.device,
-            task=self.task,
-            cp_group=cp_group,
-        )
+        if getattr(self, "avatar_cuda_graph", False) and getattr(self, "stage_residency", "auto") == "cpu_offload":
+            raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
+        with set_current_diffusion_config(self.od_config):
+            backbone = ViduS3DenseBackbone(
+                path=self.checkpoint.backbone,
+                device=self.device,
+                task=self.task,
+                cp_group=cp_group,
+            )
+        if getattr(self, "avatar_cuda_graph", False):
+            backbone.enable_avatar_graph()
+        return backbone
 
     def load_refiner(self) -> nn.Module:
         from .dense_refiner import ViduS3DenseRefiner
@@ -465,12 +499,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         # A full Dense INT8 model (6.5-12.9 B) per rank does not fit beside a
         # Pro backbone shard, so the refiner always shards its token sequence
         # over the whole world.
-        return ViduS3DenseRefiner(
-            path=self.checkpoint.refiner,
-            device=self.device,
-            task=self.task,
-            cp_group=get_world_group().device_group,
-        )
+        with set_current_diffusion_config(self.od_config):
+            return ViduS3DenseRefiner(
+                path=self.checkpoint.refiner,
+                device=self.device,
+                task=self.task,
+                cp_group=get_world_group().device_group,
+            )
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Trigger lazy loading and drain the (empty) weight iterator."""
@@ -481,6 +516,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             if self.stage_residency == "auto":
                 _, total_bytes = current_omni_platform.get_device_memory(self.device)
                 self.stage_residency = "resident" if total_bytes >= 64 * 1024**3 else "cpu_offload"
+            if self.avatar_cuda_graph and self.stage_residency == "cpu_offload":
+                raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
             self.vae = self.load_vae()
             self.backbone = self.load_backbone()
             if self.stage_residency == "cpu_offload":
@@ -516,6 +553,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         static_tokens = MAX_TEXT_TOKENS + (0 if avatar else 2 * self.ar_grid_tokens)
         condition_bytes = 4 * layers * heads * head_size * static_tokens
         media_bytes = self.ar_grid_tokens * (2 * 1024**2 + 4 * 48 * ((MAX_REALTIME_FRAMES + 3) // 4))
+        graph_kv_bytes = 0
+        if getattr(self, "avatar_cuda_graph", False):
+            static_kv_tokens = (limit + frames) * self.ar_grid_tokens + BODY_AUDIO + MAX_TEXT_TOKENS
+            cond_kv_tokens = HEAD_AUDIO + segments * BODY_AUDIO + MAX_TEXT_TOKENS
+            graph_kv_bytes = (
+                4 * layers * heads * head_size * (static_kv_tokens + cond_kv_tokens) + AVATAR_GRAPH_POOL_BYTES
+            )
         return ARDiffusionKVCacheSpec(
             num_layers=layers,
             num_kv_heads=heads,
@@ -526,7 +570,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             sink_frames=sink,
             kv_branches=(ARDiffusionKVBranchSpec(AR_KV_BRANCH, 0),),
             session_capacity=1,
-            model_owned_state_bytes_per_session=condition_bytes + media_bytes + self._offloaded_stage_bytes,
+            model_owned_state_bytes_per_session=(
+                condition_bytes + media_bytes + self._offloaded_stage_bytes + graph_kv_bytes
+            ),
             segmented=ARDiffusionSegmentedKVSpec(
                 block_size=128,
                 max_retained_tokens=retained,
@@ -1017,6 +1063,7 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
 
 
 RESIDENT_WORKING_BYTES = 16 << 30
+AVATAR_GRAPH_POOL_BYTES = 12 << 30
 
 
 def out_of_memory(error: BaseException) -> bool:
@@ -1024,7 +1071,13 @@ def out_of_memory(error: BaseException) -> bool:
     return isinstance(error, torch.OutOfMemoryError) or "out of memory" in str(error).lower()
 
 
-def models_fit_resident(checkpoint: ViduS3Checkpoint, device: torch.device, wan_vae: Path) -> bool:
+def models_fit_resident(
+    checkpoint: ViduS3Checkpoint,
+    device: torch.device,
+    wan_vae: Path,
+    *,
+    extra_working_bytes: int = 0,
+) -> bool:
     """Whether *device* can hold this rank's VAE, backbone and refiner at once.
 
     Measured after the conditioning encoders are loaded, so their share of the
@@ -1037,7 +1090,7 @@ def models_fit_resident(checkpoint: ViduS3Checkpoint, device: torch.device, wan_
     for directory in (checkpoint.backbone, checkpoint.refiner):
         manifest = json.loads((directory / "export_manifest.json").read_text())
         weights += sum((directory / name).stat().st_size for name in export_shards(directory, manifest))
-    return current_omni_platform.get_free_memory(device) >= weights + RESIDENT_WORKING_BYTES
+    return current_omni_platform.get_free_memory(device) >= weights + RESIDENT_WORKING_BYTES + extra_working_bytes
 
 
 def resolve_model_root(model: str, revision: str | None, model_variant: str) -> Path:
