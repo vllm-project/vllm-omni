@@ -38,6 +38,7 @@ def test_broadcast_object_list_honours_explicit_group(monkeypatch):
         return obj_list
 
     monkeypatch.setattr(torch.distributed, "broadcast_object_list", fake_broadcast)
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: list(coordinator.ranks))
 
     payload = [{"step": 1}]
     result = coordinator.broadcast_object_list(payload, src=1, group=explicit_group)
@@ -78,6 +79,7 @@ def test_broadcast_tensor_dict_honours_explicit_groups(monkeypatch):
         return SimpleNamespace(wait=lambda: None)
 
     monkeypatch.setattr(torch.distributed, "broadcast", fake_broadcast)
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: list(coordinator.ranks))
 
     result = coordinator.broadcast_tensor_dict(
         {"payload": torch.zeros((2,)), "hidden": torch.empty((2,), device="meta")},
@@ -97,6 +99,7 @@ def test_broadcast_tensor_dict_metadata_only_uses_host_path(monkeypatch):
     seen = {}
 
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: list(coordinator.ranks))
 
     def fake_broadcast_object(value, src):
         seen["src"] = src
@@ -138,6 +141,7 @@ def test_broadcast_tensor_dict_uses_group_for_device_tensors(monkeypatch):
         return SimpleNamespace(wait=lambda: None)
 
     monkeypatch.setattr(torch.distributed, "broadcast", fake_broadcast)
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: list(coordinator.ranks))
 
     coordinator.broadcast_tensor_dict(
         None,
@@ -147,3 +151,93 @@ def test_broadcast_tensor_dict_uses_group_for_device_tensors(monkeypatch):
     )
 
     assert seen_groups == [explicit_group, explicit_metadata_group]
+
+
+def test_broadcast_object_list_rejects_mismatched_group(monkeypatch):
+    coordinator = _make_coordinator()
+    collective_calls = []
+
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: [1, 4])
+    monkeypatch.setattr(
+        torch.distributed,
+        "broadcast_object_list",
+        lambda *args, **kwargs: collective_calls.append(1),
+    )
+
+    with pytest.raises(ValueError, match="must match coordinator ranks"):
+        coordinator.broadcast_object_list([{"step": 1}], src=0, group=object())
+
+    assert collective_calls == []
+
+
+def test_broadcast_tensor_dict_rejects_mismatched_group(monkeypatch):
+    coordinator = _make_coordinator()
+    collective_calls = []
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: [1, 4])
+    monkeypatch.setattr(
+        torch.distributed,
+        "broadcast",
+        lambda *args, **kwargs: collective_calls.append(1),
+    )
+
+    with pytest.raises(ValueError, match="group ranks"):
+        coordinator.broadcast_tensor_dict({"payload": torch.zeros((2,))}, src=0, group=object())
+
+    assert collective_calls == []
+
+
+def test_broadcast_tensor_dict_rejects_mismatched_metadata_group(monkeypatch):
+    coordinator = _make_coordinator()
+    collective_calls = []
+
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_process_group_ranks", lambda group: [1, 4])
+    monkeypatch.setattr(coordinator, "broadcast_object", lambda value, src: pytest.fail("metadata must not be sent"))
+    monkeypatch.setattr(
+        torch.distributed,
+        "broadcast",
+        lambda *args, **kwargs: collective_calls.append(1),
+    )
+
+    with pytest.raises(ValueError, match="metadata_group ranks"):
+        coordinator.broadcast_tensor_dict({"payload": torch.zeros((2,))}, src=0, metadata_group=object())
+
+    assert collective_calls == []
+
+
+def test_broadcast_object_list_rejects_negative_src(monkeypatch):
+    coordinator = _make_coordinator()
+    collective_calls = []
+
+    monkeypatch.setattr(
+        torch.distributed,
+        "broadcast_object_list",
+        lambda *args, **kwargs: collective_calls.append(1),
+    )
+
+    with pytest.raises(AssertionError, match="Invalid src rank"):
+        coordinator.broadcast_object_list([{"step": 1}], src=-1)
+
+    assert collective_calls == []
+
+
+def test_broadcast_object_list_single_rank_is_noop(monkeypatch):
+    coordinator = _make_coordinator()
+    coordinator.rank = 1
+    coordinator.ranks = [1]
+    coordinator.rank_in_group = 0
+    coordinator.world_size = 1
+
+    monkeypatch.setattr(
+        torch.distributed,
+        "broadcast_object_list",
+        lambda *args, **kwargs: pytest.fail("single-rank path must not issue a collective"),
+    )
+
+    payload = [{"step": 1}]
+    assert coordinator.broadcast_object_list(payload, src=0) is payload
+
+    with pytest.raises(AssertionError, match="Invalid src rank"):
+        coordinator.broadcast_object_list(payload, src=-1)
