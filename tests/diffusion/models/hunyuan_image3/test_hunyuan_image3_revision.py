@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Checkpoint reads must use the same revision as the model weights."""
+"""Pipeline initialization preserves checkpoint revision and CUDA VAE policy."""
 
 import pytest
 import torch
@@ -24,6 +24,7 @@ def checkpoint(request, mocker):
     # Pipeline startup resolves the default attention schedule (subscripts its
     # entries); an unset optional config must be None, not an auto-created Mock.
     config.diffusion_attention_schedule = None
+    config.additional_config = {}
     hf_config = PretrainedConfig(vae_downsample_factor=[8, 8], patch_size=2, vae={})
     get_config = mocker.patch.object(pipeline, "get_config", return_value=hf_config)
     generation = mocker.patch.object(pipeline.GenerationConfig, "from_pretrained")
@@ -46,8 +47,17 @@ def test_preprocessor_uses_checkpoint_revision(checkpoint, mocker):
     assert_checkpoint_reads(config, get_config, generation, tokenizer)
 
 
-def test_pipeline_uses_checkpoint_revision(checkpoint, mocker):
+@pytest.mark.parametrize("additional_config", [{}, {"vae_cudnn_benchmark": False}, {"vae_cudnn_benchmark": True}])
+@pytest.mark.parametrize("is_cuda", [False, True])
+def test_pipeline_uses_checkpoint_revision(checkpoint, mocker, additional_config, is_cuda):
+    from vllm_omni.diffusion.models.hunyuan_image3.layers.nvidia.autoencoder_blocks import ResnetBlock
+
     config, get_config, generation, tokenizer = checkpoint
+    config.additional_config = additional_config
+    block = ResnetBlock(32, 32)
+    block.cudnn_benchmark = True
+    vae = torch.nn.Sequential(block, torch.nn.Identity())
+    mocker.patch.object(pipeline.current_omni_platform, "is_cuda", return_value=is_cuda)
 
     # Stop after all checkpoint reads; no GPU model or VAE is constructed.
     class CheckpointReadsCompleteError(Exception):
@@ -62,14 +72,27 @@ def test_pipeline_uses_checkpoint_revision(checkpoint, mocker):
     mocker.patch(
         "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_hunyuan."
         "DistributedAutoencoderKLHunyuan.from_config",
-        return_value=torch.nn.Identity(),
+        return_value=vae,
     )
     mocker.patch.object(pipeline, "HunyuanImage3ImageProcessor", side_effect=CheckpointReadsCompleteError)
     model = pipeline.HunyuanImage3Pipeline.__new__(pipeline.HunyuanImage3Pipeline)
     with pytest.raises(CheckpointReadsCompleteError):
         model.__init__(config)
     assert model.weights_sources[0].revision == config.revision
+    assert block.cudnn_benchmark is (additional_config.get("vae_cudnn_benchmark", False) if is_cuda else True)
     assert_checkpoint_reads(config, get_config, generation, tokenizer)
+
+
+@pytest.mark.parametrize("value", [None, 0, 1, "false", "true", [], {}])
+def test_pipeline_rejects_invalid_vae_benchmark_before_checkpoint_load(checkpoint, value):
+    config, get_config, generation, tokenizer = checkpoint
+    config.additional_config = {"vae_cudnn_benchmark": value}
+    model = pipeline.HunyuanImage3Pipeline.__new__(pipeline.HunyuanImage3Pipeline)
+    with pytest.raises(ValueError, match="vae_cudnn_benchmark must be a boolean"):
+        model.__init__(config)
+    get_config.assert_not_called()
+    generation.assert_not_called()
+    tokenizer.assert_not_called()
 
 
 def test_tokenizer_object_does_not_reload(mocker):

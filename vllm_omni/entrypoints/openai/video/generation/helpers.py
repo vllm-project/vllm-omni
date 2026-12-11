@@ -56,6 +56,7 @@ from vllm_omni.entrypoints.openai.protocol.videos import (
     VideoGenerationRequest,
     VideoGenerationStatus,
     VideoLidarArtifact,
+    VideoParams,
     VideoResponse,
 )
 from vllm_omni.entrypoints.openai.serving_video import (
@@ -84,6 +85,8 @@ from vllm_omni.model_extras.cosmos3 import admit_multiview_uploads, has_multivie
 logger = init_logger(__name__)
 
 
+# These are model-specific upload limits and intentionally do not follow the
+# process-wide vLLM remote-media configuration.
 MINIMAX_H3_MAX_REFERENCE_IMAGE_BYTES = 30 * 1024 * 1024
 
 MINIMAX_H3_MAX_REFERENCE_VIDEO_BYTES = 50 * 1024 * 1024
@@ -292,8 +295,9 @@ def _reference_video_decode_spec(
     return ReferenceVideoDecodeSpec(max_frames=video_params.num_frames, keep="first")
 
 
-def video_response_from_request(model_name: str, req: VideoGenerationRequest) -> VideoResponse:
-    video_params = req.resolve_video_params()
+def video_response_from_request(
+    model_name: str, req: VideoGenerationRequest, video_params: VideoParams
+) -> VideoResponse:
     duration_s = None
     if req.seconds is not None:
         duration_s = float(req.seconds)
@@ -810,8 +814,8 @@ def _validate_h3_control_uploads(
         reject("control_type=inpaint requires mask_reference.")
     if has_references:
         reject(
-            "MiniMax H3 control cannot be combined with input/image/video/audio references, "
-            "keyframes, or latent-mask editing."
+            "MiniMax H3 control cannot be combined with keyframes or latent-mask editing, "
+            "or with input/image/video/audio references outside task=ref2va."
         )
     config = extras.get(selected, {})
     if not isinstance(config, Mapping):
@@ -1145,7 +1149,7 @@ async def _parse_video_form(
     guidance_scale: float | None = Form(default=None),
     guidance_scale_2: float | None = Form(default=None),
     boundary_ratio: float | None = Form(default=None),
-    flow_shift: float | None = Form(default=None),
+    flow_shift: float | None = Form(default=None, gt=0, allow_inf_nan=False),
     true_cfg_scale: float | None = Form(default=None),
     seed: int | None = Form(default=None),
     generate_sound: bool | None = Form(default=None),
@@ -1288,6 +1292,18 @@ async def _parse_video_form(
             detail=f"Video generation setup failed: {str(e)}",
         )
 
+    stage_configs = (
+        handler.stage_configs
+        or app_stage_configs
+        or getattr(getattr(handler, "_engine_client", None), "stage_configs", None)
+    )
+    for stage in stage_configs or ():
+        if _stage_diffusion_model_class_name(stage) == "ViduS3Pipeline":
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST.value,
+                detail="Vidu S3 does not support HTTP /v1/videos; use /v1/realtime/video or offline Omni.",
+            )
+
     resources = VideoRequestResources()
     parsed_timeline_guides = _parse_timeline_guides(handler, timeline_guides, guide_files or [])
 
@@ -1333,14 +1349,21 @@ async def _parse_video_form(
                 control_type,
                 source_reference,
                 mask_reference,
-                has_references=bool(input_references)
-                or any(
-                    item is not None
-                    for item in (
-                        input_reference,
-                        parsed_image_reference,
-                        parsed_video_reference,
-                        parsed_audio_reference,
+                # Ref2VA references may accompany control; the pipeline checks the task its
+                # checkpoint takes control with (Ref2VA only on FastH3 Omni, T2VA otherwise).
+                has_references=(
+                    str((request.extra_params or {}).get("task", "")).lower() != "ref2va"
+                    and (
+                        bool(input_references)
+                        or any(
+                            item is not None
+                            for item in (
+                                input_reference,
+                                parsed_image_reference,
+                                parsed_video_reference,
+                                parsed_audio_reference,
+                            )
+                        )
                     )
                 )
                 or has_latent_edit,
@@ -1371,11 +1394,6 @@ async def _parse_video_form(
 
         decode_spec = ReferenceVideoDecodeSpec()
         if not input_references and (parsed_video_reference is not None or input_reference_bytes is not None):
-            stage_configs = (
-                handler.stage_configs
-                or app_stage_configs
-                or getattr(getattr(handler, "_engine_client", None), "stage_configs", None)
-            )
             decode_spec = _reference_video_decode_spec(request, stage_configs)
         reference_image = None
         reference_video = None

@@ -266,6 +266,12 @@ def add_multi_stage_cli_args(parser: argparse.ArgumentParser) -> None:
     """Add CLI arguments for vLLM-Omni multi-stage benchmarks."""
     group = parser.add_argument_group("vLLM-Omni Multi-stage Benchmark Options")
     group.add_argument(
+        "--omni-isolate-prefix-cache",
+        action="store_true",
+        help="Give measured chat requests a shared, fresh prefix-cache salt per run. "
+        "Ready checks and warmups keep independent salts. Does not isolate multimodal processor caches.",
+    )
+    group.add_argument(
         "--print-stage",
         action="store_true",
         default=False,
@@ -542,6 +548,7 @@ _OMNI_BENCH_DATASET_CHOICES = (
     "ttsd",
     "sound-effect",
     "videomme",
+    "mixed-omni",
 )
 
 
@@ -583,6 +590,8 @@ def update_omni_help(parser: argparse.ArgumentParser) -> None:
                 'stage metrics. "tpop" also requests text TPOT/TPOP globally and per stage, and internal '
                 'stream TPOP. "ttfc", "tpoc", and "icl" only affect internal stream stage metrics. '
                 'Audio metrics include "audio_ttfp", "audio_rtf", "audio_duration", and "audio_underrun". '
+                '"audio_icl" reports client-side gaps in milliseconds between successive non-empty audio chunks '
+                "from successful openai-chat-omni requests. "
                 'Realtime video supports "e2el", "video_ttfc", "video_fps", "video_rtf", and '
                 '"video_steady_interval"; all are selected by default for that backend.'
             )
@@ -734,6 +743,13 @@ def add_omni_args(parser: argparse.ArgumentParser) -> None:
     add_multi_stage_cli_args(parser)
     add_diffusion_cli_args(parser)
     add_realtime_video_cli_args(parser)
+    group = parser.add_argument_group("Mixed-Omni Benchmark Options")
+    group.add_argument(
+        "--mixed-omni-config",
+        default=None,
+        help='JSON config for mixed-omni dataset, e.g. \'{"i2t":14,"t2i":3,"it2i":3,"seed":1}\'. '
+        "Used with --dataset-name mixed-omni --backend openai-chat-omni.",
+    )
 
 
 def preprocess_serve_args(args: argparse.Namespace) -> None:
@@ -750,7 +766,7 @@ def preprocess_serve_args(args: argparse.Namespace) -> None:
             raise ValueError("Omni-DuplexEval requires --backend openai-realtime-duplex --endpoint /v1/realtime")
         if args.duplex_eval_evaluate and not args.duplex_eval_judge_model:
             raise ValueError("Omni-DuplexEval evaluation requires --duplex-eval-judge-model")
-        for name in ("ignore_eos", "profile", "skip_tokenizer_init", "probe_request_rate"):
+        for name in ("ignore_eos", "skip_tokenizer_init", "probe_request_rate"):
             if getattr(args, name, False):
                 raise ValueError(f"Omni-DuplexEval does not support --{name.replace('_', '-')}")
         if "num_prompts" not in getattr(args, "explicit_keys", ()):
