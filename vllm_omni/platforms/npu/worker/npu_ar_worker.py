@@ -25,9 +25,6 @@ class NPUARWorker(OmniWorkerMixin, OmniNPUWorkerBase):
 
     model_runner_cls = NPUOmniARModelRunner
 
-    def get_stage_post_warmup_memory_stats(self) -> None:
-        return OmniNPUWorkerBase.get_stage_post_warmup_memory_stats(self)
-
     def init_device(self):
         self.device = self._init_device()
         install_minicpmo_shared_kv(self.vllm_config)

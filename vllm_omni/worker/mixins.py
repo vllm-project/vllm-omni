@@ -14,14 +14,16 @@ logger = init_logger(__name__)
 
 
 class OmniWorkerMixin:
-    """Shared Omni plugin, KV connector, and warmup memory stats setup for workers."""
+    """Shared Omni plugin and native KV connector setup for workers."""
 
     model_runner: Any
     parallel_config: ParallelConfig
     rank: int
 
     def get_stage_post_warmup_memory_stats(self) -> dict[str, int] | None:
-        """Return post-warmup memory stats from rank 0's model, if available."""
+        super_probe = getattr(super(), "get_stage_post_warmup_memory_stats", None)
+        if callable(super_probe):
+            return super_probe()
         if self.rank != 0:
             return None
         model = self.model_runner.get_model()

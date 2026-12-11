@@ -73,6 +73,23 @@ def test_non_gpu_mixin_subclass_omits_nonzero_rank():
     assert worker.get_stage_post_warmup_memory_stats() is None
 
 
+def test_mixin_delegates_to_super_memory_probe_when_base_defines_it():
+    class _FailingRunner:
+        def get_model(self) -> object:
+            return pytest.fail("base probe override must short-circuit model lookup")
+
+    class _BaseWithProbe:
+        def get_stage_post_warmup_memory_stats(self) -> dict[str, int] | None:
+            return None
+
+    class _DerivedWorker(OmniWorkerMixin, _BaseWithProbe):
+        def __init__(self) -> None:
+            self.rank = 0
+            self.model_runner = _FailingRunner()
+
+    assert _DerivedWorker().get_stage_post_warmup_memory_stats() is None
+
+
 @pytest.mark.parametrize(
     "flag, padded_len, unpadded, expected",
     [
