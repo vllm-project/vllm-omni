@@ -116,18 +116,22 @@ pip install pandas pillow aiohttp tqdm requests
 
 ```bash
 curl -L -o /tmp/qwen21-evidence.tar.gz \
-  https://github.com/HowYoung0202/vllm-omni/releases/download/qwen21-a3-evidence-20261208-r3/qwen21_a3_evidence_20261208_r3.tar.gz
+  https://github.com/HowYoung0202/vllm-omni/releases/download/qwen21-a3-evidence-20261208-r3/qwen21_a3_evidence_20261208_r4.tar.gz
 
 mkdir -p /tmp/qwen21-evidence
 tar -xzf /tmp/qwen21-evidence.tar.gz -C /tmp/qwen21-evidence
 
-mkdir -p tests
-cp -r "/tmp/qwen21-evidence/replay/tests/qwen2.1 temp" tests/
+export REPO_ROOT="$(pwd)"
+export QWEN21_ROOT="$REPO_ROOT/examples/Qwen-Image-2.1"
+export ASSETS="$QWEN21_ROOT/assets"
+export PROMPTS="$QWEN21_ROOT/prompts"
+
+mkdir -p examples
+cp -r "/tmp/qwen21-evidence/replay/examples/Qwen-Image-2.1" examples/
 ```
 
 Run every client command below from `/data/vllm-omni` (the repository root).
-The manifests are `tests/qwen2.1 temp/prompts/...`; edit `image_paths` are
-repo-root-relative.
+The manifests are under `$PROMPTS`; edit `image_paths` are repo-root-relative.
 
 ### 4. Start the server (TP1)
 
@@ -165,7 +169,7 @@ Text-to-image (20 prompts, one warmup discarded):
 python benchmarks/diffusion/diffusion_benchmark_serving.py \
   --host 127.0.0.1 --port 8091 --model Qwen/Qwen-Image-2.1-Turbo \
   --endpoint /v1/images/generations --task t2i \
-  --dataset custom --dataset-path "tests/qwen2.1 temp/prompts/t2i.jsonl" \
+  --dataset custom --dataset-path "$PROMPTS/t2i.jsonl" \
   --num-prompts 20 --warmup-requests 1 \
   --width 1024 --height 1024 --num-inference-steps 8 --seed 42 \
   --output-file t2i_1024_metrics.json
@@ -178,7 +182,7 @@ python benchmarks/diffusion/diffusion_benchmark_serving.py \
   --host 127.0.0.1 --port 8091 --model Qwen/Qwen-Image-2.1-Turbo \
   --endpoint /v1/images/edits --task i2i \
   --dataset custom \
-  --dataset-path "tests/qwen2.1 temp/prompts/edit4.jsonl" \
+  --dataset-path "$PROMPTS/edit4.jsonl" \
   --num-prompts 10 --warmup-requests 1 \
   --width 1024 --height 1024 --num-inference-steps 8 --seed 42 \
   --output-file edit4_metrics.json
@@ -204,7 +208,7 @@ curl -sS -X POST http://127.0.0.1:8091/v1/images/generations \
 curl -sS -X POST http://127.0.0.1:8091/v1/images/edits \
   -F model=Qwen/Qwen-Image-2.1-Turbo \
   -F 'prompt=Picture 1 is the subject, Picture 2 is the background. Combine them into one coherent image.' \
-  -F image=@"tests/qwen2.1 temp/assets/ref1.png" -F image=@"tests/qwen2.1 temp/assets/ref2.png" -F seed=42 \
+  -F image=@"$ASSETS/ref1.png" -F image=@"$ASSETS/ref2.png" -F seed=42 \
   | jq -r '.data[0].b64_json' | base64 -d > edit.png
 ```
 
@@ -243,7 +247,7 @@ outputs are in `evidence/sample_*.jpg` in the evidence bundle.
       `delta_mb`;
     - `evidence/omni_timing_*.txt` — server-side `OmniTiming` lines;
     - `evidence/sample_*.jpg` — output previews at the original dimensions;
-    - `replay/tests/qwen2.1 temp/` — fixed prompts and condition images
+    - `replay/examples/Qwen-Image-2.1/` — fixed prompts and condition images
       (`t2i`, anchor, `edit1`–`edit4`, `ref1`–`ref4`);
     - `replay/clean_checkout/` — clean-worktree edit replay: command,
       log, metrics, and output image (`1/1` successful);
@@ -256,7 +260,7 @@ outputs are in `evidence/sample_*.jpg` in the evidence bundle.
   `result.latency_median`; for the probe, confirm each JSONL has five
   `status=200` rows (its median is a spot check, not the table N); confirm
   `delta_mb = peak_mb - baseline_mb`; check that sample dimensions match the
-  workload resolution; and copy `replay/tests/qwen2.1 temp/` into `<repo>/tests/`
+  workload resolution; and copy `replay/examples/Qwen-Image-2.1/` into `<repo>/examples/`
   to rerun any table cell with the exact prompts and condition images. The
   `replay/clean_checkout/` log records the public CLI edit replay from a
   detached worktree with no tracked changes.
