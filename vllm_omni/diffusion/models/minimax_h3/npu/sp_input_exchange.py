@@ -18,17 +18,25 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.offloader.config import ResolvedOffload
 
 
-def supports_input_exchange(config: OmniDiffusionConfig, offload: ResolvedOffload) -> bool:
+def supports_input_exchange(
+    config: OmniDiffusionConfig, offload: ResolvedOffload, quant_method: str | None, soc: str
+) -> bool:
     from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy
 
     parallel = config.parallel_config
     return (
-        config.model_class_name == "MiniMaxH3Pipeline"
+        soc.lower() == "ascend910_9392"
+        and quant_method == "int8"
+        and config.model_class_name == "MiniMaxH3Pipeline"
+        and not config.lora_path
         and config.enforce_eager
-        and (config.additional_config or {}).get("minimax_h3_sp_input_exchange", True)
+        and (config.additional_config or {}).get("minimax_h3_sp_input_exchange", True) is True
+        and not (config.additional_config or {}).get("minimax_h3_file_backed_offload", False)
         and parallel.ulysses_degree in (2, 4)
         and parallel.ring_degree == parallel.allgather_degree == 1
         and parallel.tensor_parallel_size in (1, 2)
+        # Seven heads per rank gave a slower projection on A3.
+        and parallel.tensor_parallel_size * parallel.ulysses_degree <= 4
         and parallel.ulysses_mode == "strict"
         and not parallel.use_hsdp
         and (offload.strategy is OffloadStrategy.NONE or not offload.offloads(DIT_COMPONENT))
@@ -79,6 +87,7 @@ class InputExchange:
             or proj.weight_scale.shape != (proj.weight.shape[1],)
             or layer.to_gate_compress is not None
             or layer.vdn is not None
+            or attention._has_custom_attention
             or attention._scheduler_paged_kv
             or attention.is_paged_kv_active()
             or attention._effective_kv_cache_dtype() is not None
@@ -87,7 +96,14 @@ class InputExchange:
         ):
             return None
         strategy = attention._get_active_parallel_strategy()
-        if strategy.name != "ulysses" or strategy.ce_overlap_chunks or strategy._ulysses_a2a_permute:
+        if (
+            strategy.name != "ulysses"
+            or strategy.ce_overlap_chunks
+            or strategy._ulysses_a2a_permute
+            or strategy._packed_qkv
+            or strategy._use_sync
+            or (strategy._scatter_idx, strategy._gather_idx) != (2, 1)
+        ):
             return None
         group = strategy._ulysses_pg
         size = dist.get_world_size(group)

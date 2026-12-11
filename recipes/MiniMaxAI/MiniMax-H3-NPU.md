@@ -28,6 +28,21 @@ split-domain Atlas 150 host, see
 [MiniMax-H3-NPU-950PR.md](MiniMax-H3-NPU-950PR.md). This page remains the
 Atlas 800I A2 / A3 route.
 
+## Resident W8A8 sequence parallelism on A3
+
+On Ascend910_9392, eager dense MiniMax-H3 video attention can exchange
+quantized input rows before QKV projection. Each Ulysses rank gathers INT8
+hidden states and their FP32 per-token scales, projects its own heads, and
+returns the attention output to the original token owners. Weights stay
+resident in the DiT. Layerwise text encoder offload is supported.
+
+The default applies to single-request packed sequences of 4,096 to 37,760
+tokens, with TP1/SP2, TP1/SP4 or TP2/SP2 and strict Ulysses. Other shapes,
+BF16 projections, DiT offload, LoRA, reference cache/isolation and alternative
+attention strategies use the existing exchange. For an A/B run on an eligible
+configuration, add `--additional-config '{"minimax_h3_sp_input_exchange":false}'`
+to select the original BF16 QKV AllToAll.
+
 ## Prerequisites
 
 ### Checkpoint

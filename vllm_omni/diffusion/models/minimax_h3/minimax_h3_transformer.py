@@ -1008,10 +1008,12 @@ class MiniMaxH3DiTModel(nn.Module):
         )
         self.od_config = od_config
         self._use_input_exchange = False
-        if current_omni_platform.is_npu() and quant_config is not None and quant_config.get_name() == "int8":
+        if current_omni_platform.is_npu() and quant_config is not None:
             from .npu.sp_input_exchange import supports_input_exchange
 
-            self._use_input_exchange = supports_input_exchange(od_config, offload)
+            self._use_input_exchange = supports_input_exchange(
+                od_config, offload, quant_config.get_name(), torch.npu.get_device_name(torch.npu.current_device())
+            )
         if reference_isolation_enabled(od_config) or getattr(od_config, "kv_offload_config", None) is not None:
             from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache_dit import MiniMaxH3CachedAdapter
 
@@ -1954,6 +1956,8 @@ class MiniMaxH3DiTModel(nn.Module):
         exchange = None
         if (
             getattr(self, "_use_input_exchange", False)
+            and 4096 <= block_packed_total <= 37760
+            and block_rope is not None
             and num_requests == 1
             and reference_kv_state is None
             and reference_isolation is None
