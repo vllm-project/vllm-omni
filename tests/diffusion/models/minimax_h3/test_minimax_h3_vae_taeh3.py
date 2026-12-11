@@ -271,6 +271,28 @@ def test_adapter_replaces_the_decode_half_with_the_tiny_decoder(monkeypatch, che
     assert low <= float(video.min()) and float(video.max()) <= high
 
 
+def test_adapter_skips_the_streaming_patch_it_could_never_call(monkeypatch, checkpoint_path):
+    # Both decode entrypoints return through the tiny-decoder branch before
+    # reaching the checkpoint decoder, so installing the uint8 streaming patch
+    # would leave dead code behind and log a success that misleads triage.
+    remote = _patch_checkpoint(monkeypatch)
+    monkeypatch.setattr(vae_module, "install_h3_vae_optimizations", Mock())
+    install = Mock()
+    monkeypatch.setattr(vae_module, "install_temporal_stream_patches", install)
+
+    vae = MiniMaxH3VideoVAE("unused", device=CPU, trust_remote_code=True, tae_decoder_path=str(checkpoint_path))
+
+    assert isinstance(vae.tae_decoder, TAEH3Decoder)
+    install.assert_not_called()
+
+    # Without the option the patch is still installed on the checkpoint model.
+    install.reset_mock()
+    native = MiniMaxH3VideoVAE("unused", device=CPU, trust_remote_code=True)
+    assert native.tae_decoder is None
+    install.assert_called_once()
+    assert install.call_args.args[0] is remote.model
+
+
 def test_adapter_without_the_option_keeps_the_checkpoint_decoder(monkeypatch):
     remote = _patch_checkpoint(monkeypatch)
     monkeypatch.setattr(vae_module, "install_h3_vae_optimizations", Mock())

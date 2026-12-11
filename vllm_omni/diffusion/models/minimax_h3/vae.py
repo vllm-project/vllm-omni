@@ -463,7 +463,12 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if decoder_quant is not None:
             install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
             self.remote.to(device=initial_device)
-        install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
+        if self.tae_decoder is None:
+            # Both decode entrypoints return through the tiny-decoder branch
+            # before reaching the checkpoint decoder, so with TAEH3 selected
+            # this patch is unreachable and only its success log would show up
+            # in triage.
+            install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
         # The three decoder fast paths below are XPU-only: they were written
         # against the XPU kernels/compile stack and validated there. CUDA keeps
         # its own fused-operator path (install_h3_vae_optimizations above); on
@@ -1392,9 +1397,16 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         in distributed VAE execution must invoke this method with a callback so
         the temporal collectives stay in lockstep; ``on_chunk`` is called only
         on the rank that owns output. Chunks arrive as ``[B, C, T, H, W]``
-        float frames, normalized through the checkpoint's processor to match
-        the complete decode path. After a callback failure, the remaining
-        chunks are decoded and discarded before the exception is re-raised.
+        float frames, matching the complete decode path; the native path
+        normalizes them through the checkpoint's processor, while the tiny
+        decoder consumes model-space latents and applies no such scaling.
+
+        On the native path a callback failure drains the remaining chunks --
+        decoded and discarded -- before the exception is re-raised. With
+        ``tae_decoder_path`` set the decode stops at the first failure
+        instead: the tiny decoder runs no collectives, so there is nothing to
+        keep in lockstep, and the peers learn the outcome from the failure
+        broadcast rather than from a drained loop.
         """
         if getattr(self, "encode_only", False):
             raise RuntimeError("MiniMax H3 encode-only video VAE cannot decode latents")

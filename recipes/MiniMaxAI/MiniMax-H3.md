@@ -31,7 +31,7 @@ reference media is still encoded locally.
 
 The generated MP4 contains H.264 video and synchronized stereo audio.
 
-## Optional LiteVAE video decoder
+## Optional alternative video decoders
 
 To use the standard non-INT8 H3 Lite decoder, add:
 

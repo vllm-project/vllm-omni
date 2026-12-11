@@ -55,9 +55,13 @@ DecodedChunkConsumer = Callable[["torch.Tensor"], None]
 class SupportsChunkedVAEDecode(Protocol):
     """Optional capability for VAEs that stream decoded temporal chunks.
 
-    Implementations must drain decoding before surfacing callback errors. In a
-    distributed VAE, every rank invokes the method so collectives stay in
-    lockstep, while ``on_chunk`` is called only on the rank that owns output.
+    A callback error must reach every participating rank, so that none is left
+    waiting on a collective its peers will never make: an implementation whose
+    decode performs collectives per chunk achieves this by draining the
+    remaining chunks before re-raising, while one that performs none may stop
+    at the first failure and signal the peers directly. In a distributed VAE,
+    every rank invokes the method so collectives stay in lockstep, while
+    ``on_chunk`` is called only on the rank that owns output.
 
     ``chunk_value_range`` is the closed interval the delivered floats occupy,
     which differs per checkpoint: a Wan VAE emits ``(-1.0, 1.0)`` while a
