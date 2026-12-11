@@ -1649,14 +1649,6 @@ def test_distributed_ready_jobs_mirror_cuda_scopes(label: str, pool: str, expect
             "NonBlocking",
         ),
         (
-            "Diffusion X2I · Perf · MiniMax-H3-Image · 1-GPU",
-            "mi300_1",
-            "1 2 165m rocm-perf-minimax-h3-image-1gpu",
-            "test_minimax_h3_image_vllm_omni",
-            1,
-            "Blocking",
-        ),
-        (
             "Diffusion X2I · Perf · MiniMax-H3-Image · 4-GPU",
             "mi300_4",
             "4 2 165m rocm-perf-minimax-h3-image-4gpu",
