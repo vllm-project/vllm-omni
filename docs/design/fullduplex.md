@@ -1892,6 +1892,20 @@ returned value is stronger than checking a generic phrase such as "random
 number"; event correlation alone still does not establish semantic correctness
 when later user questions overlap the pending result.
 
+`tests/e2e/online_serving/test_nvidia_nemotronlabs_voicechat.py::test_delayed_tool_result_preserves_overlapping_user_input`
+boots the native MRv2 deployment and streams the checkpoint's `tool_call.wav`
+at its 80 ms cadence. Its two cases delay the random-number result by 10 seconds
+or the weather result by 25 seconds while later speech continues. The test
+requires actual speech overlapping the pending tool, completed audible replies
+grounded in the returned values (31 and 8 degrees), and a distinct later clothing
+answer grounded in the weather. Wrong tool arguments and random-number leakage
+into the temperature fail the test. Set `NEMOTRON_VOICECHAT_MODEL_PATH` to a local
+checkpoint containing that recording and `NEMOTRON_VOICECHAT_LLM_PATH` to the local
+LLM, then run `pytest tests/e2e/online_serving/test_nvidia_nemotronlabs_voicechat.py`.
+Each case retains wire events, output audio, workload settings and response timing
+under pytest's temporary directory. Client E2E timing is explicitly measured
+from `response.created` to `response.done`; it is not user end-of-speech latency.
+
 Nemotron can leave its text channel on PAD after a spoken answer without
 emitting EOS. Its data plane therefore also ends an automatic response when a
 sentence has finished, rendered speech has been observed, audio has covered
