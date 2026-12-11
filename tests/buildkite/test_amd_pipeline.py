@@ -1909,11 +1909,11 @@ def test_weekly_reliability_is_distinct_from_nightly() -> None:
         "Reliability Test · Invalid parameters · MI300 · Single-GPU": {
             "artifact_path": "artifacts/rocm-invalid-parameters-single/**/*",
             "artifact_env": "ROCM_INVALID_PARAMETERS_SINGLE_ARTIFACT_DIR",
-            "expected_nodes": 37,
+            "expected_nodes": 38,
             "expected_skipped": 5,
             "timeout": "75m",
-            "collection_message": "Expected exactly 37 single-GPU invalid-parameter nodes",
-            "junit_message": "Expected exactly 37 single-GPU invalid-parameter tests with 5 known skips",
+            "collection_message": "Expected exactly 38 single-GPU invalid-parameter nodes",
+            "junit_message": "Expected exactly 38 single-GPU invalid-parameter tests with 5 known skips",
         },
         "Reliability Test · Invalid parameters · MI300 · 2-GPU": {
             "artifact_path": "artifacts/rocm-invalid-parameters-reliability/**/*",
@@ -2079,9 +2079,9 @@ def test_weekly_invalid_parameter_single_gpu_jobs_use_sdpa() -> None:
             "Reliability Test · Invalid parameters · MI300 · Single-GPU",
             "ROCM_INVALID_PARAMETERS_SINGLE_ARTIFACT_DIR",
             "invalid-parameters-single-reliability-guard",
-            37,
+            38,
             5,
-            "Expected exactly 37 single-GPU invalid-parameter tests with 5 known skips",
+            "Expected exactly 38 single-GPU invalid-parameter tests with 5 known skips",
         ),
         (
             "Reliability Test · Invalid parameters · MI300 · 2-GPU",
@@ -4216,18 +4216,24 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
     group = _find_group("TTS E2E Weekly", AMD_WEEKLY_PIPELINE)
     labels = [step["label"] for step in group["steps"]]
 
+    # The V1-only Audex and YuE2 owners left this group with ModelRunner V1.
+    # Their MRV2 online cases run in "Speech and Omni Parity · 1-GPU".
     assert "Audex TTS/TTA/S2S · 1-GPU" not in labels
+    assert "YuE2 online · 1-GPU" not in labels
+    parity = _find_step("Speech and Omni Parity · 1-GPU", AMD_WEEKLY_PIPELINE)
+    for path in (
+        "tests/e2e/online_serving/test_audex_tta.py",
+        "tests/e2e/online_serving/test_audex_tts.py",
+        "tests/e2e/online_serving/test_yue2.py",
+    ):
+        assert _steps_selecting_node(AMD_WEEKLY_PIPELINE, path) == [parity]
     for path in (
         "tests/e2e/offline_inference/test_audex_tts.py",
         "tests/e2e/offline_inference/test_audex_s2s.py",
         "tests/e2e/offline_inference/test_audex_s2t.py",
         "tests/e2e/offline_inference/test_audex_tta.py",
-        "tests/e2e/online_serving/test_audex_tta.py",
-        "tests/e2e/online_serving/test_audex_tts.py",
     ):
         assert _steps_selecting_node(AMD_WEEKLY_PIPELINE, path) == []
-    assert "YuE2 online · 1-GPU" not in labels
-    assert _steps_selecting_node(AMD_WEEKLY_PIPELINE, "tests/e2e/online_serving/test_yue2.py") == []
     assert set(jobs) < set(labels)
     for label, expected in jobs.items():
         step = _find_step(label, AMD_WEEKLY_PIPELINE)
@@ -6772,7 +6778,7 @@ def test_weekly_final_diffusion_parity_qualifiers_are_blocking() -> None:
         "Bagel online · 2-GPU",
         "Bagel multi-replica · 4-GPU",
     }
-    assert len(steps) == 74
+    assert len(steps) == 75
     assert len(promoted_labels) == 13
     assert {step["label"] for step in steps if step["label"] in promoted_labels} == promoted_labels
     assert all(step["grade"] == "Blocking" for step in steps)
