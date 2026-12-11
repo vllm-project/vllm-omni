@@ -10,13 +10,19 @@ call, so every such request ended in a ``TypeError`` error event (issue #10666).
 
 from __future__ import annotations
 
+from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
+import jinja2
 import pytest
 from vllm.entrypoints.generate.base.protocol import DeltaMessage
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.outputs import CompletionOutput, RequestOutput
+from vllm.sampling_params import SamplingParams
+from vllm.tool_parsers import ToolParser
+from vllm.tool_parsers.hermes_tool_parser import Hermes2ProToolParser
 
 from tests.helpers.serving_chat import (
     build_serving_chat,
@@ -24,9 +30,19 @@ from tests.helpers.serving_chat import (
     make_text_omni_output,
     parse_sse_chunks,
 )
+from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+from vllm_omni.entrypoints.openai.stage_params import to_sampling_params_list
 from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+_QWEN3_OMNI_THINKING_TEMPLATE = (
+    Path(__file__).resolve().parents[3]
+    / "vllm_omni"
+    / "transformers_utils"
+    / "chat_templates"
+    / "qwen3_omni_thinking.jinja"
+)
 
 
 def _tool(name: str) -> dict:
@@ -45,6 +61,7 @@ def _request(
     modalities: list[str] | None = None,
     tool_choice: Literal["none", "auto", "required"] | None = "required",
     include_tools: bool = True,
+    include_reasoning: bool = True,
 ) -> ChatCompletionRequest:
     request = ChatCompletionRequest(
         model="test-model",
@@ -53,6 +70,7 @@ def _request(
         tool_choice=tool_choice,
         stream=True,
         n=n,
+        include_reasoning=include_reasoning,
     )
     request.modalities = modalities if modalities is not None else ["text"]  # type: ignore[attr-defined]
     return request
@@ -65,7 +83,7 @@ def _kimi_engine_client() -> MagicMock:
     return engine_client
 
 
-def _audio_output(index: int = 0) -> OmniRequestOutput:
+def _audio_output(index: int = 0, *, finish_reason: str = "stop") -> OmniRequestOutput:
     res = RequestOutput(
         request_id="test-req",
         prompt="test",
@@ -78,7 +96,7 @@ def _audio_output(index: int = 0) -> OmniRequestOutput:
                 token_ids=[],
                 cumulative_logprob=0.0,
                 logprobs=None,
-                finish_reason="stop",
+                finish_reason=finish_reason,
                 stop_reason=None,
             )
         ],
@@ -100,15 +118,31 @@ async def _stream(
     modalities: list[str] | None = None,
     tool_choice: Literal["none", "auto", "required"] | None = "required",
     include_tools: bool = True,
+    include_reasoning: bool = True,
     engine_client=None,
+    parser_cls=None,
+    enable_auto_tools: bool = False,
 ) -> list[dict]:
     async def result_generator():
         for output in outputs:
             yield output
 
+    serving = build_serving_chat(engine_client=engine_client, enable_auto_tools=enable_auto_tools)
+    if parser_cls is not None:
+        serving.parser_cls = parser_cls
+    # Use the real _create_audio_choice so audio outputs carry their own
+    # finish_reason (e.g. "stop" vs "length") instead of the helper's fixed "stop".
+    serving._create_audio_choice = OmniOpenAIServingChat._create_audio_choice.__get__(serving, OmniOpenAIServingChat)
+
     raw_lines = await collect_stream(
-        build_serving_chat(engine_client=engine_client).chat_completion_stream_generator(
-            request=_request(n, modalities=modalities, tool_choice=tool_choice, include_tools=include_tools),
+        serving.chat_completion_stream_generator(
+            request=_request(
+                n,
+                modalities=modalities,
+                tool_choice=tool_choice,
+                include_tools=include_tools,
+                include_reasoning=include_reasoning,
+            ),
             result_generator=result_generator(),
             request_id="test-req",
             model_name="test-model",
@@ -123,13 +157,13 @@ async def _stream(
     return chunks
 
 
-def _text_outputs(deltas: list[str], index: int = 0) -> list:
+def _text_outputs(deltas: list[str], index: int = 0, *, final_finish_reason: str = "stop") -> list:
     last = len(deltas) - 1
     return [
         make_text_omni_output(
             text=delta,
             token_ids=[100 + position],
-            finish_reason="stop" if position == last else None,
+            finish_reason=final_finish_reason if position == last else None,
             index=index,
         )
         for position, delta in enumerate(deltas)
@@ -242,6 +276,41 @@ class _ThinkReasoningParser:
         return DeltaMessage(reasoning=reasoning or None, content=content or None)
 
 
+class _StatefulThinkReasoningParser:
+    """Stateful reasoning parser modeling ``Qwen3ParserReasoningAdapter``.
+
+    Once an instance observes ``</think>``, ``self._ended`` latches to ``True``
+    and any subsequent call on the *same* instance emits ``content`` instead of
+    ``reasoning`` — exposing cross-choice state sharing under ``n > 1``.
+    """
+
+    END = "</think>"
+    engine_based_streaming = True
+
+    def __init__(self, tokenizer=None, **kwargs):
+        self.model_tokenizer = tokenizer
+        self._parser_engine_kwargs = kwargs
+        self._ended = False
+
+    def is_reasoning_end(self, input_ids) -> bool:
+        return 0 in input_ids
+
+    def has_engine_confirmed_reasoning_end(self) -> bool:
+        return self._ended
+
+    def finish_streaming(self) -> DeltaMessage | None:
+        return None
+
+    def extract_reasoning_streaming(self, previous_text, current_text, delta_text, *_token_ids) -> DeltaMessage:
+        if self._ended:
+            return DeltaMessage(content=delta_text)
+        if self.END not in delta_text:
+            return DeltaMessage(reasoning=delta_text)
+        self._ended = True
+        reasoning, content = delta_text.split(self.END, 1)
+        return DeltaMessage(reasoning=reasoning or None, content=content or None)
+
+
 @pytest.mark.asyncio
 async def test_required_tool_choice_after_reasoning_keeps_text_from_the_closing_delta():
     # The delta that closes reasoning also carries the start of the tool-call
@@ -263,10 +332,12 @@ async def test_required_tool_choice_after_reasoning_keeps_text_from_the_closing_
 
 
 @pytest.mark.asyncio
-async def test_required_tool_choice_reasoning_closing_final_chunk_emits_tool_calls():
+@pytest.mark.parametrize("include_reasoning", [True, False])
+async def test_required_tool_choice_reasoning_closing_final_chunk_emits_tool_calls(include_reasoning: bool):
     # When reasoning closes and the complete tool-call array arrives on the
-    # final chunk (e.g. RequestOutputKind.FINAL_ONLY or batched deltas), both
-    # the trailing reasoning and the tool call must be emitted before finish.
+    # final chunk (e.g. RequestOutputKind.FINAL_ONLY or batched deltas), the
+    # tool call must be emitted before finish, and reasoning must respect
+    # request.include_reasoning.
     outputs = [
         make_text_omni_output(
             text='check weather</think>[{"name": "get_weather", "parameters": {"city": "Paris"}}]',
@@ -275,14 +346,85 @@ async def test_required_tool_choice_reasoning_closing_final_chunk_emits_tool_cal
             num_prompt_tokens=0,
         ),
     ]
-    chunks = await _stream(outputs, reasoning_parser=_ThinkReasoningParser())
+    chunks = await _stream(
+        outputs,
+        reasoning_parser=_ThinkReasoningParser(),
+        include_reasoning=include_reasoning,
+    )
 
     (call,) = _assemble_tool_calls(chunks)
     assert call["names"] == ["get_weather"]
     assert call["arguments"] == '{"city": "Paris"}'
-    reasoning = "".join(choice["delta"].get("reasoning") or "" for choice in _choices(chunks))
-    assert reasoning == "check weather"
+    reasoning_parts = [choice["delta"].get("reasoning") for choice in _choices(chunks)]
+    if include_reasoning:
+        assert "".join(part or "" for part in reasoning_parts) == "check weather"
+    else:
+        assert all("reasoning" not in choice["delta"] for choice in _choices(chunks))
     assert _finish_reasons(chunks) == ["tool_calls"]
+
+
+@pytest.mark.asyncio
+async def test_required_tool_choice_include_reasoning_false_suppresses_pure_and_mixed_chunks():
+    outputs = [
+        make_text_omni_output(text="first thought ", token_ids=[7], num_prompt_tokens=0),
+        make_text_omni_output(text='last thought</think>[{"name": "get_', token_ids=[0], num_prompt_tokens=0),
+        make_text_omni_output(
+            text='weather", "parameters": {"city": "Paris"}}]',
+            token_ids=[8],
+            finish_reason="stop",
+            num_prompt_tokens=0,
+        ),
+    ]
+    chunks = await _stream(
+        outputs,
+        reasoning_parser=_ThinkReasoningParser(),
+        include_reasoning=False,
+    )
+
+    (call,) = _assemble_tool_calls(chunks)
+    assert call["names"] == ["get_weather"]
+    assert call["arguments"] == '{"city": "Paris"}'
+    assert all("reasoning" not in choice["delta"] for choice in _choices(chunks))
+    assert _finish_reasons(chunks) == ["tool_calls"]
+
+
+@pytest.mark.asyncio
+async def test_required_tool_choice_n2_keeps_stateful_reasoning_parser_per_choice():
+    # Choice 0 finishes reasoning first; choice 1's subsequent reasoning chunk
+    # must still land in delta.reasoning rather than leaking as delta.content.
+    outputs = [
+        make_text_omni_output(text="c0 think</think>", token_ids=[0], index=0, num_prompt_tokens=0),
+        make_text_omni_output(text="c1 still thinking ", token_ids=[7], index=1, num_prompt_tokens=0),
+        make_text_omni_output(
+            text='[{"name": "get_weather", "parameters": {"city": "Paris"}}]',
+            token_ids=[8],
+            finish_reason="stop",
+            index=0,
+            num_prompt_tokens=0,
+        ),
+        make_text_omni_output(
+            text='more</think>[{"name": "get_time", "parameters": {"city": "Rome"}}]',
+            token_ids=[0, 9],
+            finish_reason="stop",
+            index=1,
+            num_prompt_tokens=0,
+        ),
+    ]
+    chunks = await _stream(outputs, n=2, reasoning_parser=_StatefulThinkReasoningParser(MagicMock()))
+
+    (weather,) = _assemble_tool_calls(chunks, index=0)
+    (time_,) = _assemble_tool_calls(chunks, index=1)
+    assert (weather["names"], weather["arguments"]) == (["get_weather"], '{"city": "Paris"}')
+    assert (time_["names"], time_["arguments"]) == (["get_time"], '{"city": "Rome"}')
+
+    c0_reasoning = "".join(choice["delta"].get("reasoning") or "" for choice in _choices(chunks, index=0))
+    c1_reasoning = "".join(choice["delta"].get("reasoning") or "" for choice in _choices(chunks, index=1))
+    c1_content = "".join(choice["delta"].get("content") or "" for choice in _choices(chunks, index=1))
+    assert c0_reasoning == "c0 think"
+    assert c1_reasoning == "c1 still thinking more"
+    assert c1_content == ""
+    assert _finish_reasons(chunks, index=0) == ["tool_calls"]
+    assert _finish_reasons(chunks, index=1) == ["tool_calls"]
 
 
 @pytest.mark.asyncio
@@ -317,18 +459,182 @@ async def test_required_tool_choice_ignores_trailing_text_after_closed_array():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("emit_audio", [True, False])
-async def test_required_tool_choice_preserves_finish_reason_with_audio_modality(emit_audio: bool):
+@pytest.mark.parametrize("modalities", [["text"], ["text", "audio"]])
+async def test_required_tool_choice_preserves_length_when_tool_args_truncated(modalities: list[str]):
+    # Once the scanner has emitted the call id, hitting max_tokens mid-arguments
+    # must still report finish_reason="length" so clients do not execute a
+    # truncated tool call.
+    outputs = _text_outputs(
+        ['[{"name": "get_weather", "parameters": {"city": "Par'],
+        final_finish_reason="length",
+    )
+    if "audio" in modalities:
+        outputs.append(_audio_output(index=0, finish_reason="stop"))
+
+    chunks = await _stream(outputs, modalities=modalities)
+
+    (call,) = _assemble_tool_calls(chunks)
+    assert call["names"] == ["get_weather"]
+    assert call["arguments"] == '{"city": "Par'
+    assert _finish_reasons(chunks) == ["length"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("emit_audio", "audio_finish_reason", "expected_finish_reason"),
+    [
+        (True, "stop", "tool_calls"),
+        (True, "length", "length"),
+        (False, "stop", "tool_calls"),
+    ],
+)
+async def test_required_tool_choice_preserves_finish_reason_with_audio_modality(
+    emit_audio: bool,
+    audio_finish_reason: str,
+    expected_finish_reason: str,
+):
     outputs = _text_outputs(['[{"name": "get_weather", "parameters": {"city": "Par', 'is"}}]'])
     if emit_audio:
-        outputs.append(_audio_output(index=0))
+        outputs.append(_audio_output(index=0, finish_reason=audio_finish_reason))
 
     chunks = await _stream(outputs, modalities=["text", "audio"])
 
     (call,) = _assemble_tool_calls(chunks)
     assert call["names"] == ["get_weather"]
     assert call["arguments"] == '{"city": "Paris"}'
+    assert _finish_reasons(chunks) == [expected_finish_reason]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("single_chunk", [False, True])
+async def test_required_tool_choice_routes_qwen3_omni_hermes_format_via_tool_parser(single_chunk: bool):
+    # Qwen3-Omni Thinking's bundled template instructs the model to emit
+    # <tool_call>\n{"name": ..., "arguments": ...}\n</tool_call>, and
+    # Hermes2ProToolParser sets supports_required_and_named=False under default
+    # strict tool calling. Verify the template contract and streaming routing.
+    template = jinja2.Template(_QWEN3_OMNI_THINKING_TEMPLATE.read_text(encoding="utf-8"))
+    rendered_assistant = template.render(
+        tools=[_tool("get_weather")],
+        messages=[
+            {"role": "user", "content": "weather in Paris?"},
+            {
+                "role": "assistant",
+                "reasoning_content": "check weather",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}},
+                ],
+            },
+        ],
+        add_generation_prompt=False,
+    )
+    assistant_turn = rendered_assistant.split("<|im_start|>assistant\n<think>\n", 1)[1].split("<|im_end|>", 1)[0]
+    assert "<tool_call>" in assistant_turn and "</tool_call>" in assistant_turn
+    assert Hermes2ProToolParser.supports_required_and_named is False
+
+    if single_chunk:
+        outputs = [
+            make_text_omni_output(
+                text=assistant_turn,
+                token_ids=[7, 0, 8],
+                finish_reason="stop",
+                num_prompt_tokens=0,
+            ),
+        ]
+    else:
+        think_part, tool_part = assistant_turn.split("</think>", 1)
+        mid = len(tool_part) // 2
+        outputs = [
+            make_text_omni_output(text=think_part, token_ids=[7], num_prompt_tokens=0),
+            make_text_omni_output(text="</think>" + tool_part[:mid], token_ids=[0, 8], num_prompt_tokens=0),
+            make_text_omni_output(
+                text=tool_part[mid:],
+                token_ids=[9],
+                finish_reason="stop",
+                num_prompt_tokens=0,
+            ),
+        ]
+
+    parser_cls = SimpleNamespace(tool_parser_cls=Hermes2ProToolParser, reasoning_parser_cls=None)
+    chunks = await _stream(
+        outputs,
+        reasoning_parser=_StatefulThinkReasoningParser(MagicMock()),
+        parser_cls=parser_cls,
+        enable_auto_tools=False,
+    )
+
+    (call,) = _assemble_tool_calls(chunks)
+    assert call["names"] == ["get_weather"]
+    assert call["arguments"] == '{"city": "Paris"}'
     assert _finish_reasons(chunks) == ["tool_calls"]
+
+
+@pytest.mark.asyncio
+async def test_required_tool_choice_propagates_structured_outputs_to_comprehension_stage():
+    class _JsonRequiredToolParser(ToolParser):
+        supports_required_and_named = True
+
+        def extract_tool_calls(self, model_output, request):
+            raise NotImplementedError
+
+        def extract_tool_calls_streaming(self, *args, **kwargs):
+            raise NotImplementedError
+
+    comprehension_stage = SimpleNamespace(
+        stage_type="llm",
+        is_comprehension=True,
+        model_config=SimpleNamespace(default_sampling_params={"temperature": 0.4, "max_tokens": 512}),
+    )
+    talker_stage = SimpleNamespace(
+        stage_type="llm",
+        is_comprehension=False,
+        model_config=SimpleNamespace(default_sampling_params={"temperature": 0.9, "max_tokens": 1024}),
+    )
+    engine_client = MagicMock()
+    engine_client.errored = False
+    engine_client.output_modalities = ["text", "audio"]
+    engine_client.resolve_entry_stage_id.return_value = 0
+    engine_client.stage_configs = [comprehension_stage, talker_stage]
+    engine_client.default_sampling_params_list = [
+        SamplingParams(temperature=0.4, max_tokens=512),
+        SamplingParams(temperature=0.9, max_tokens=1024),
+    ]
+    serving = build_serving_chat(engine_client=engine_client)
+    serving.parser_cls = SimpleNamespace(tool_parser_cls=_JsonRequiredToolParser, reasoning_parser_cls=None)
+    serving._check_model = AsyncMock(return_value=None)
+    serving._maybe_get_adapters = MagicMock(return_value=None)
+    serving.online_renderer.validate_chat_template.return_value = None
+    serving.renderer = MagicMock()
+    serving.renderer.tokenizer = MagicMock()
+    serving.renderer.get_tokenizer.return_value = MagicMock()
+    serving.renderer.render_chat_async = AsyncMock(return_value=([[]], [{"prompt": "rendered"}]))
+    serving._needs_multistage_multimodal_split = MagicMock(return_value=False)
+
+    # End-to-end entrypoint check: _create_chat_completion -> _preprocess_chat
+    # (tool_parser.adjust_request) -> engine_client.generate(sampling_params_list=...).
+    request = _request()
+    await serving._create_chat_completion(request)
+
+    assert request.structured_outputs is not None
+    assert request.structured_outputs.json is not None
+    engine_params = engine_client.generate.call_args.kwargs["sampling_params_list"]
+    assert engine_params[0].structured_outputs == request.structured_outputs
+    assert engine_params[1].structured_outputs is None
+
+    overridden = to_sampling_params_list(
+        engine_client,
+        [{}, {}],
+        request_overrides=serving._request_sampling_overrides(request),
+    )
+    assert overridden[0].structured_outputs == request.structured_outputs
+    assert overridden[1].structured_outputs is None
+
+    hermes_req = _request()
+    hermes_adjusted = Hermes2ProToolParser(MagicMock()).adjust_request(hermes_req)
+    assert isinstance(hermes_adjusted, ChatCompletionRequest)
+    assert hermes_adjusted.skip_special_tokens is False
+    hermes_built = serving._build_sampling_params_list_from_request(hermes_adjusted)
+    assert hermes_built[0].skip_special_tokens is False
 
 
 @pytest.mark.asyncio

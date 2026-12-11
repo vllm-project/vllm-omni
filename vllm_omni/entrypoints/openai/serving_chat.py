@@ -3,6 +3,7 @@
 
 import asyncio
 import base64
+import copy
 import json
 import time
 import uuid
@@ -99,7 +100,10 @@ from vllm.entrypoints.serve.engine.protocol import (
 )
 from vllm.entrypoints.serve.engine.typing import ChatLikeRequest
 from vllm.entrypoints.serve.utils.api_utils import should_include_usage
-from vllm.entrypoints.serve.utils.tool_calls_utils import maybe_filter_parallel_tool_calls
+from vllm.entrypoints.serve.utils.tool_calls_utils import (
+    maybe_filter_parallel_tool_calls,
+    resolve_finish_reason,
+)
 from vllm.inputs import PromptType
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
@@ -238,21 +242,37 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         except Exception:
             return "random"
 
+    def _tool_parser_supports_required_and_named(self) -> bool:
+        """Whether the configured tool parser uses standard JSON parsing for
+        ``tool_choice="required"`` / named function calls.
+
+        Parsers whose format relies on XML/structural tags (such as ``hermes``
+        under ``VLLM_ENFORCE_STRICT_TOOL_CALLING=True``) set
+        ``supports_required_and_named = False`` and extract required tool calls
+        through ``extract_tool_calls`` / ``extract_tool_calls_streaming``.
+        """
+        tp_cls = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
+        if tp_cls is None:
+            return True
+        return bool(getattr(tp_cls, "supports_required_and_named", True))
+
     def _should_stream_with_auto_tool_parsing(self, request: ChatCompletionRequest) -> bool:
         """Check if streamed tokens should go through the tool-call parser.
 
-        We only want to do this IF user-provided tools are set, a tool parser
-        is configured, "auto" tool choice is enabled, and the request's tool
-        choice field indicates that "auto" tool choice should be used.
-
-        This method existed in upstream vLLM commit 91df0fad4 (OpenAIServingChat)
-        but was removed in the Harmony refactoring (PR #45171, #45104).  Omni's
-        independently-maintained ``chat_completion_stream_generator`` still calls
-        it, so we keep a local copy.
+        Returns True when user-provided tools and a tool parser are configured,
+        either for ``"auto"`` tool choice (when ``enable_auto_tools`` is set) or
+        as the upstream fallback for ``tool_choice="required"`` when the
+        configured parser has ``supports_required_and_named = False``.
         """
         # parser_cls may be None (no tool parser configured); guard accordingly
         tp_cls = self.parser_cls.tool_parser_cls if self.parser_cls is not None else None
-        return request.tools and tp_cls is not None and self.enable_auto_tools and request.tool_choice in ["auto", None]
+        if not request.tools or tp_cls is None:
+            return False
+        if request.tool_choice in ["auto", None]:
+            return bool(self.enable_auto_tools)
+        if request.tool_choice == "required" and not self._tool_parser_supports_required_and_named():
+            return True
+        return False
 
     @staticmethod
     def _stage_get(obj: Any, key: str, default: Any = None) -> Any:
@@ -1549,6 +1569,15 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if "max_completion_tokens" in explicit_fields and request.max_completion_tokens is not None:
             overrides["max_tokens"] = request.max_completion_tokens
 
+        if "skip_special_tokens" in explicit_fields and request.skip_special_tokens is not None:
+            overrides["skip_special_tokens"] = request.skip_special_tokens
+
+        if {"structured_outputs", "response_format"} & explicit_fields:
+            extract_so = getattr(request, "extract_structured_outputs", None)
+            structured_outputs = extract_so() if callable(extract_so) else getattr(request, "structured_outputs", None)
+            if structured_outputs is not None:
+                overrides["structured_outputs"] = structured_outputs
+
         return overrides
 
     @staticmethod
@@ -1572,7 +1601,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         """
         return (
             output.finish_reason is not None
-            and self.enable_auto_tools
+            and (self.enable_auto_tools or not self._tool_parser_supports_required_and_named())
             and self.parser_cls is not None
             and self.parser_cls.tool_parser_cls is not None
             and delta_message is not None
@@ -1663,6 +1692,54 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             lora_request=lora_request,
         )
 
+    def _make_choice_reasoning_parsers(
+        self,
+        reasoning_parser: ReasoningParser | None,
+        num_choices: int,
+        tokenizer: AnyTokenizer,
+        request: ChatCompletionRequest,
+    ) -> list[ReasoningParser | None]:
+        """Return one independent reasoning parser per choice.
+
+        Engine-backed parsers (e.g. ``Qwen3ParserReasoningAdapter``) carry
+        internal streaming state, so sharing one instance across ``n > 1``
+        choices leaks reasoning transitions from one choice into another.
+        """
+        if reasoning_parser is None:
+            return [None] * num_choices
+        if num_choices == 1:
+            return [reasoning_parser]
+
+        parsers: list[ReasoningParser | None] = [reasoning_parser]
+        rp_cls = (
+            self.parser_cls.reasoning_parser_cls
+            if self.parser_cls is not None and getattr(self.parser_cls, "reasoning_parser_cls", None) is not None
+            else None
+        )
+        chat_template_kwargs: dict[str, Any] | None = None
+        if rp_cls is not None and isinstance(reasoning_parser, rp_cls):
+            chat_template_kwargs = self._effective_chat_template_kwargs(request)
+
+        for _ in range(1, num_choices):
+            if rp_cls is not None and isinstance(reasoning_parser, rp_cls):
+                parsers.append(
+                    rp_cls(
+                        tokenizer,
+                        chat_template_kwargs=chat_template_kwargs,  # type: ignore[call-arg]
+                    )
+                )
+                continue
+            parser_tok = getattr(reasoning_parser, "model_tokenizer", tokenizer)
+            parser_kwargs = getattr(reasoning_parser, "_parser_engine_kwargs", None)
+            try:
+                if isinstance(parser_kwargs, dict):
+                    parsers.append(type(reasoning_parser)(parser_tok, **parser_kwargs))  # type: ignore[call-arg]
+                else:
+                    parsers.append(copy.deepcopy(reasoning_parser))
+            except Exception:
+                parsers.append(copy.deepcopy(reasoning_parser))
+        return parsers
+
     async def chat_completion_stream_generator(
         self,
         request: ChatCompletionRequest,
@@ -1708,27 +1785,35 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         else:
             tool_choice_function_name = None
 
-        # Determine whether tools are in use with "auto" tool choice
+        # Determine whether tools are streamed via the configured ToolParser
+        # ("auto" or required fallback when supports_required_and_named=False)
+        # versus the JSON-array RequiredToolCallScanner.
+        required_uses_json_scanner = (
+            request.tool_choice == "required" and self._tool_parser_supports_required_and_named()
+        )
         tool_choice_auto = not tool_choice_function_name and self._should_stream_with_auto_tool_parsing(request)
+        reasoning_parsers = self._make_choice_reasoning_parsers(reasoning_parser, num_choices, tokenizer, request)
+        has_reasoning_parser = any(rp is not None for rp in reasoning_parsers)
 
         all_previous_token_ids: list[list[int]] | None
         function_name_returned = [False] * num_choices
         # Each scanner retains the text it has consumed for that choice
         # (O(output length * n) memory), so only allocate when needed.
         required_tool_call_scanners: list[RequiredToolCallScanner] | None = (
-            [RequiredToolCallScanner() for _ in range(num_choices)] if request.tool_choice == "required" else None
+            [RequiredToolCallScanner() for _ in range(num_choices)] if required_uses_json_scanner else None
         )
         base_tool_call_cnt = get_history_tool_calls_cnt(conversation) if self.tool_call_id_type == "kimi_k2" else 0
         history_tool_call_cnts = [base_tool_call_cnt] * num_choices
+        prompt_reasoning_checked = [False] * num_choices
 
         # Always track previous_texts for comprehensive output logging
         previous_texts = [""] * num_choices
 
         # Only one of these will be used, thus previous_texts and
         # all_previous_token_ids will not be used twice in the same iteration.
-        if tool_choice_auto or reasoning_parser:
-            # These are only required in "auto" tool choice case
-            all_previous_token_ids = [[]] * num_choices
+        if tool_choice_auto or has_reasoning_parser:
+            # These are only required in "auto" tool choice or reasoning case
+            all_previous_token_ids = [[] for _ in range(num_choices)]
             # For reasoning parser and tool call all enabled
             added_content_delta_arr = [False] * num_choices
             reasoning_end_arr = [False] * num_choices
@@ -1905,9 +1990,10 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             continue
 
                         delta_message: DeltaMessage | None
+                        choice_reasoning_parser = reasoning_parsers[i]
 
                         # just update previous_texts and previous_token_ids
-                        if tool_choice_auto or reasoning_parser:
+                        if tool_choice_auto or choice_reasoning_parser is not None:
                             assert previous_texts is not None
                             assert all_previous_token_ids is not None
                             previous_text = previous_texts[i]
@@ -1918,6 +2004,18 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 current_token_ids = previous_token_ids + as_list(output.token_ids)
                             else:
                                 current_token_ids = as_list(output.token_ids)
+
+                        if choice_reasoning_parser is not None and not prompt_reasoning_checked[i]:
+                            if res.prompt_token_ids is not None:
+                                prompt_reasoning_checked[i] = True
+                                if hasattr(choice_reasoning_parser, "set_prompt_token_ids"):
+                                    choice_reasoning_parser.set_prompt_token_ids(res.prompt_token_ids)
+                                if res.prompt_token_ids and choice_reasoning_parser.is_reasoning_end(
+                                    res.prompt_token_ids
+                                ):
+                                    reasoning_end_arr[i] = True
+                                elif hasattr(choice_reasoning_parser, "adjust_initial_state_from_prompt"):
+                                    choice_reasoning_parser.adjust_initial_state_from_prompt(res.prompt_token_ids)
 
                         if self.use_harmony:
                             if cur_channel == "final":
@@ -1974,12 +2072,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         # handle streaming deltas for tools with named tool_choice
                         elif tool_choice_function_name:
                             if (
-                                reasoning_parser
+                                choice_reasoning_parser is not None
                                 and not reasoning_end_arr[i]
-                                and not reasoning_parser.is_reasoning_end(previous_token_ids)
+                                and not choice_reasoning_parser.is_reasoning_end(previous_token_ids)
                             ):
-                                assert reasoning_parser is not None
-                                delta_message = reasoning_parser.extract_reasoning_streaming(
+                                delta_message = choice_reasoning_parser.extract_reasoning_streaming(
                                     previous_text,
                                     current_text,
                                     delta_text,
@@ -1992,19 +2089,34 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 # i.e {"enable_thinking": False},
                                 # set reasoning status to end.
                                 # Only keep 'content', remove 'reasoning'.
-                                if reasoning_parser.is_reasoning_end(as_list(output.token_ids)) or (
-                                    res.prompt_token_ids and reasoning_parser.is_reasoning_end(res.prompt_token_ids)
+                                is_engine_rp = getattr(choice_reasoning_parser, "engine_based_streaming", False) is True
+                                ended_now = (
+                                    choice_reasoning_parser.has_engine_confirmed_reasoning_end()
+                                    if is_engine_rp
+                                    and hasattr(choice_reasoning_parser, "has_engine_confirmed_reasoning_end")
+                                    else choice_reasoning_parser.is_reasoning_end(as_list(output.token_ids))
+                                )
+                                if ended_now or (
+                                    res.prompt_token_ids
+                                    and choice_reasoning_parser.is_reasoning_end(res.prompt_token_ids)
                                 ):
                                     reasoning_end_arr[i] = True
-                                    if delta_message and delta_message.content:
-                                        # This need to be added to next `delta_text`
-                                        current_text = delta_message.content
+                                    flush_delta = (
+                                        choice_reasoning_parser.finish_streaming()
+                                        if ended_now
+                                        and is_engine_rp
+                                        and hasattr(choice_reasoning_parser, "finish_streaming")
+                                        else None
+                                    )
+                                    carried = ((delta_message.content if delta_message else None) or "") + (
+                                        (flush_delta.content if flush_delta else None) or ""
+                                    )
+                                    current_text = carried
+                                    if delta_message:
                                         delta_message.content = None
-                                    else:
-                                        current_text = ""
                             else:
                                 # Just to add remaining `content`
-                                if reasoning_parser:
+                                if choice_reasoning_parser is not None:
                                     delta_text = previous_text + delta_text
                                     current_text = ""
 
@@ -2032,25 +2144,18 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 )
                                 tools_streamed[i] = True
 
-                        elif request.tool_choice == "required":
-                            assert previous_texts is not None
-                            assert required_tool_call_scanners is not None
-                            previous_text = previous_texts[i]
-                            current_text = previous_text + delta_text
-                            output_token_ids = as_list(output.token_ids)
-
-                            if (
-                                reasoning_parser is not None
-                                and not reasoning_end_arr[i]
-                                and res.prompt_token_ids
-                                and reasoning_parser.is_reasoning_end(res.prompt_token_ids)
-                            ):
-                                reasoning_end_arr[i] = True
+                        elif required_uses_json_scanner:
+                            scanners = required_tool_call_scanners
+                            if scanners is None:
+                                raise RuntimeError(
+                                    "RequiredToolCallScanner list was not initialized for required tool_choice"
+                                )
 
                             reasoning_from_this_batch: str | None = None
                             scanner_delta_text = delta_text
-                            if reasoning_parser and not reasoning_end_arr[i]:
-                                delta_message = reasoning_parser.extract_reasoning_streaming(
+                            if choice_reasoning_parser is not None and not reasoning_end_arr[i]:
+                                output_token_ids = as_list(output.token_ids)
+                                delta_message = choice_reasoning_parser.extract_reasoning_streaming(
                                     previous_text,
                                     current_text,
                                     delta_text,
@@ -2058,25 +2163,39 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                     current_token_ids,
                                     output_token_ids,
                                 )
-                                if reasoning_parser.is_reasoning_end(output_token_ids):
+                                is_engine_rp = getattr(choice_reasoning_parser, "engine_based_streaming", False) is True
+                                ended_now = (
+                                    choice_reasoning_parser.has_engine_confirmed_reasoning_end()
+                                    if is_engine_rp
+                                    and hasattr(choice_reasoning_parser, "has_engine_confirmed_reasoning_end")
+                                    else choice_reasoning_parser.is_reasoning_end(output_token_ids)
+                                )
+                                if ended_now:
                                     reasoning_end_arr[i] = True
-                                    if delta_message and delta_message.reasoning:
-                                        reasoning_from_this_batch = delta_message.reasoning
-                                    if delta_message and delta_message.content:
-                                        current_text = delta_message.content
+                                    flush_delta = (
+                                        choice_reasoning_parser.finish_streaming()
+                                        if is_engine_rp and hasattr(choice_reasoning_parser, "finish_streaming")
+                                        else None
+                                    )
+                                    combined_reasoning = (
+                                        (delta_message.reasoning if delta_message else None) or ""
+                                    ) + ((flush_delta.reasoning if flush_delta else None) or "")
+                                    if combined_reasoning:
+                                        reasoning_from_this_batch = combined_reasoning
+                                    current_text = ((delta_message.content if delta_message else None) or "") + (
+                                        (flush_delta.content if flush_delta else None) or ""
+                                    )
+                                    if delta_message:
                                         delta_message.content = None
-                                    else:
-                                        # reasoning ended
-                                        current_text = ""
                                     scanner_delta_text = current_text
 
-                            if not reasoning_parser or reasoning_end_arr[i]:
+                            if choice_reasoning_parser is None or reasoning_end_arr[i]:
                                 # Either finished reasoning (including on this delta)
                                 # or no reasoning parser is active. Feed the scanner
                                 # only this step's post-reasoning text so closing
                                 # reasoning and terminating in the same delta still
-                                # emits tool calls.
-                                scanner = required_tool_call_scanners[i]
+                                # emits tool calls without O(n^2) re-concatenation.
+                                scanner = scanners[i]
                                 tool_delta, _ = extract_required_tool_call_streaming(
                                     delta_text=scanner_delta_text,
                                     scanner=scanner,
@@ -2100,16 +2219,17 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 else:
                                     delta_message = tool_delta
 
-                        # handle streaming deltas for tools with "auto" tool choice
+                        # handle streaming deltas for tools with ToolParser
+                        # ("auto", or "required" when supports_required_and_named=False)
                         # and reasoning parser
-                        elif tool_choice_auto and reasoning_parser:
+                        elif tool_choice_auto and choice_reasoning_parser is not None:
                             assert tool_parser is not None
-                            assert reasoning_parser is not None
                             assert added_content_delta_arr is not None
                             assert reasoning_end_arr is not None
                             output_token_ids = as_list(output.token_ids)
+                            reasoning_from_this_batch = None
                             if not reasoning_end_arr[i]:
-                                delta_message = reasoning_parser.extract_reasoning_streaming(
+                                delta_message = choice_reasoning_parser.extract_reasoning_streaming(
                                     previous_text,
                                     current_text,
                                     delta_text,
@@ -2117,34 +2237,38 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                     current_token_ids,
                                     output_token_ids,
                                 )
-                                # When encountering think end id in prompt_token_ids
-                                # i.e {"enable_thinking": False},
-                                # set reasoning status to end.
-                                # Remove the text and token ids related
-                                # to 'reasoning'.
-                                if res.prompt_token_ids and reasoning_parser.is_reasoning_end(res.prompt_token_ids):
+                                is_engine_rp = getattr(choice_reasoning_parser, "engine_based_streaming", False) is True
+                                ended_now = (
+                                    choice_reasoning_parser.has_engine_confirmed_reasoning_end()
+                                    if is_engine_rp
+                                    and hasattr(choice_reasoning_parser, "has_engine_confirmed_reasoning_end")
+                                    else choice_reasoning_parser.is_reasoning_end(output_token_ids)
+                                )
+                                if ended_now:
                                     reasoning_end_arr[i] = True
-                                    current_token_ids = output_token_ids
-                                    if delta_message and delta_message.content:
-                                        current_text = delta_message.content
+                                    current_token_ids = (
+                                        choice_reasoning_parser.extract_content_ids(output_token_ids)
+                                        if hasattr(choice_reasoning_parser, "extract_content_ids")
+                                        else output_token_ids
+                                    )
+                                    flush_delta = (
+                                        choice_reasoning_parser.finish_streaming()
+                                        if is_engine_rp and hasattr(choice_reasoning_parser, "finish_streaming")
+                                        else None
+                                    )
+                                    combined_reasoning = (
+                                        (delta_message.reasoning if delta_message else None) or ""
+                                    ) + ((flush_delta.reasoning if flush_delta else None) or "")
+                                    if combined_reasoning:
+                                        reasoning_from_this_batch = combined_reasoning
+                                    current_text = ((delta_message.content if delta_message else None) or "") + (
+                                        (flush_delta.content if flush_delta else None) or ""
+                                    )
+                                    if delta_message:
                                         delta_message.content = None
-                                    else:
-                                        current_text = ""
-                                # When encountering think end id in delta_token_ids,
-                                # set reasoning status to end.
-                                # Remove the text and token ids related
-                                # to 'reasoning'.
-                                if reasoning_parser.is_reasoning_end(output_token_ids):
-                                    reasoning_end_arr[i] = True
-                                    current_token_ids = reasoning_parser.extract_content_ids(output_token_ids)
-                                    if delta_message and delta_message.content:
-                                        current_text = delta_message.content
-                                        delta_message.content = None
-                                    else:
-                                        current_text = ""
 
-                            # handle tool calls only after reasoning is done,
-                            else:
+                            # handle tool calls once reasoning is done (including on the closing delta)
+                            if reasoning_end_arr[i]:
                                 delta_token_ids = output_token_ids
                                 # First time to tool call,
                                 # add the remaining text and token ids
@@ -2156,7 +2280,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                     delta_text = current_text
                                     delta_token_ids = current_token_ids
 
-                                delta_message = tool_parser.extract_tool_calls_streaming(
+                                tool_delta = tool_parser.extract_tool_calls_streaming(
                                     previous_text=previous_text,
                                     current_text=current_text,
                                     delta_text=delta_text,
@@ -2165,8 +2289,18 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                     delta_token_ids=delta_token_ids,
                                     request=request,
                                 )
-                                if delta_message and delta_message.tool_calls:
+                                if tool_delta and tool_delta.tool_calls:
                                     tools_streamed[i] = True
+
+                                if reasoning_from_this_batch is not None:
+                                    if tool_delta is None:
+                                        delta_message = DeltaMessage(reasoning=reasoning_from_this_batch)
+                                    else:
+                                        if not tool_delta.reasoning:
+                                            tool_delta.reasoning = reasoning_from_this_batch
+                                        delta_message = tool_delta
+                                else:
+                                    delta_message = tool_delta
                         # when only tool calls
                         elif tool_choice_auto:
                             assert tool_parser is not None
@@ -2183,21 +2317,45 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 tools_streamed[i] = True
 
                         # when only reasoning
-                        elif reasoning_parser:
-                            delta_message = reasoning_parser.extract_reasoning_streaming(
-                                previous_text,
-                                current_text,
-                                delta_text,
-                                previous_token_ids,
-                                current_token_ids,
-                                output.token_ids,
-                            )
+                        elif choice_reasoning_parser is not None:
+                            if (
+                                reasoning_end_arr[i]
+                                and getattr(choice_reasoning_parser, "engine_based_streaming", False) is not True
+                            ):
+                                delta_message = DeltaMessage(content=delta_text)
+                            else:
+                                delta_message = choice_reasoning_parser.extract_reasoning_streaming(
+                                    previous_text,
+                                    current_text,
+                                    delta_text,
+                                    previous_token_ids,
+                                    current_token_ids,
+                                    output.token_ids,
+                                )
+                                if (
+                                    output.finish_reason is not None
+                                    and getattr(choice_reasoning_parser, "engine_based_streaming", False) is True
+                                    and hasattr(choice_reasoning_parser, "finish_streaming")
+                                ):
+                                    flush_delta = choice_reasoning_parser.finish_streaming()
+                                    if flush_delta is not None:
+                                        if delta_message is None:
+                                            delta_message = flush_delta
+                                        else:
+                                            if flush_delta.reasoning:
+                                                delta_message.reasoning = (
+                                                    delta_message.reasoning or ""
+                                                ) + flush_delta.reasoning
+                                            if flush_delta.content:
+                                                delta_message.content = (
+                                                    delta_message.content or ""
+                                                ) + flush_delta.content
                         # handle streaming just a content delta
                         else:
                             delta_message = DeltaMessage(content=delta_text)
 
                         # update the previous values for the next iteration
-                        if (tool_choice_auto or reasoning_parser) and not self.use_harmony:
+                        if (tool_choice_auto or choice_reasoning_parser is not None) and not self.use_harmony:
                             assert previous_texts is not None
                             assert all_previous_token_ids is not None
                             previous_texts[i] = current_text
@@ -2209,6 +2367,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
                         # set the previous values for the next iteration
                         previous_num_tokens[i] += len(output.token_ids)
+
+                        # Suppress reasoning deltas when opted out, while
+                        # preserving content/tool_calls emitted in the same delta.
+                        if delta_message is not None and not request.include_reasoning:
+                            delta_message.reasoning = None
+                            delta_message.model_fields_set.discard("reasoning")
+                            if delta_message.content is None and not delta_message.tool_calls:
+                                delta_message = None
 
                         # if the message delta is None (e.g. because it was a
                         # "control token" for tool calls or the parser otherwise
@@ -2265,66 +2431,46 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                                 index = 0
 
                             if self._should_check_for_unstreamed_tool_arg_tokens(delta_message, output) and tool_parser:
-                                latest_delta_len = 0
-                                if (
-                                    isinstance(
-                                        delta_message.tool_calls[0].function,
-                                        DeltaFunctionCall,
-                                    )
-                                ) and isinstance(delta_message.tool_calls[0].function.arguments, str):
-                                    latest_delta_len = len(delta_message.tool_calls[0].function.arguments)
-
-                                # get the expected call based on partial JSON
-                                # parsing which "autocompletes" the JSON.
-                                # Tool parsers (e.g. Qwen3Coder) store
-                                # arguments as a JSON string in
-                                # prev_tool_call_arr. Calling json.dumps()
-                                # on an already-serialized string would
-                                # double-serialize it (e.g. '{"k":1}' becomes
-                                # '"{\\"k\\":1}"'), which then causes the
-                                # replace() below to fail and append the
-                                # entire double-serialized string as a
-                                # spurious final delta.
-                                args = tool_parser.prev_tool_call_arr[index].get("arguments", {})
-                                if isinstance(args, str):
-                                    expected_call = args
+                                get_remaining = getattr(tool_parser, "get_remaining_unstreamed_args", None)
+                                if callable(get_remaining):
+                                    remaining_call = get_remaining()
                                 else:
-                                    expected_call = json.dumps(args, ensure_ascii=False)
+                                    args = tool_parser.prev_tool_call_arr[index].get("arguments", {})
+                                    expected_call = (
+                                        args if isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+                                    )
+                                    actual_call = (
+                                        tool_parser.streamed_args_for_tool[index]
+                                        if index < len(tool_parser.streamed_args_for_tool)
+                                        else ""
+                                    )
+                                    remaining_call = (
+                                        expected_call[len(actual_call) :]
+                                        if expected_call.startswith(actual_call)
+                                        else ""
+                                    )
+                                if remaining_call and delta_message.tool_calls:
+                                    last_tc = delta_message.tool_calls[-1]
+                                    if isinstance(last_tc.function, DeltaFunctionCall):
+                                        last_tc.function.arguments = (last_tc.function.arguments or "") + remaining_call
+                                    elif isinstance(last_tc.function, dict):
+                                        last_tc.function["arguments"] = (
+                                            last_tc.function.get("arguments") or ""
+                                        ) + remaining_call
 
-                                # get what we've streamed so far for arguments
-                                # for the current tool
-                                actual_call = tool_parser.streamed_args_for_tool[index]
-                                if latest_delta_len > 0:
-                                    actual_call = actual_call[:-latest_delta_len]
-
-                                # check to see if there's anything left to stream
-                                remaining_call = expected_call.replace(actual_call, "", 1)
-                                # set that as a delta message
-                                delta_message = DeltaMessage(
-                                    tool_calls=[
-                                        DeltaToolCall(
-                                            index=index,
-                                            function=DeltaFunctionCall(arguments=remaining_call).model_dump(
-                                                exclude_none=True
-                                            ),
-                                        )
-                                    ]
-                                )
-
-                            # Send the finish response for each request.n only once
-                            # In OpenAI's API, when a tool is called, the
-                            # finish_reason is:
-                            # "tool_calls" for "auto" or "required" tool calls,
-                            # and "stop" for named tool calls.
-                            finish_reason_: str | None
-                            if (
+                            # Send the finish response for each request.n only once.
+                            # Keep an engine truncation ("length") visible even when
+                            # a tool call has already started streaming.
+                            tool_calls_made = bool(
                                 auto_tools_called
-                                or (tools_streamed[i] and not tool_choice_function_name)
+                                or tools_streamed[i]
                                 or (self.use_harmony and harmony_tools_streamed[i])
-                            ):
-                                finish_reason_ = "tool_calls"
-                            else:
-                                finish_reason_ = output.finish_reason if output.finish_reason else "stop"
+                            )
+                            finish_reason_: str | None = resolve_finish_reason(
+                                output.finish_reason,
+                                request,
+                                tool_calls_made,
+                            )
                             text_finish_reason[i] = finish_reason_
                             # Only emit finish_reason on the last modality to
                             # comply with OpenAI streaming spec: exactly one
@@ -2431,8 +2577,13 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             choice.finish_reason = None
                         else:
                             stop_reason_emitted[choice.index] = True
-                            if text_finish_reason[choice.index] in ("length", "tool_calls"):
-                                choice.finish_reason = text_finish_reason[choice.index]
+                            if text_finish_reason[choice.index] == "length":
+                                choice.finish_reason = "length"
+                            elif text_finish_reason[choice.index] == "tool_calls" and choice.finish_reason in (
+                                None,
+                                "stop",
+                            ):
+                                choice.finish_reason = "tool_calls"
                     # Record per-chunk PCM byte count + arrival timestamp for
                     # audio_underrun_s / audio_continuity_ok_total at finalize.
                     if req_state is not None and req_state.request_arrival_ts > 0:
@@ -2482,8 +2633,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                             stream_choice.finish_reason = None
                         else:
                             stop_reason_emitted[stream_choice.index] = True
-                            if text_finish_reason[stream_choice.index] in ("length", "tool_calls"):
-                                stream_choice.finish_reason = text_finish_reason[stream_choice.index]
+                            if text_finish_reason[stream_choice.index] == "length":
+                                stream_choice.finish_reason = "length"
+                            elif text_finish_reason[
+                                stream_choice.index
+                            ] == "tool_calls" and stream_choice.finish_reason in (None, "stop"):
+                                stream_choice.finish_reason = "tool_calls"
                         choices_data.append(stream_choice)
                     chunk = OmniChatCompletionStreamResponse(
                         id=request_id,
@@ -2916,7 +3071,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     ],
                 )
 
-            elif request.tool_choice and request.tool_choice == "required":
+            elif request.tool_choice == "required" and self._tool_parser_supports_required_and_named():
                 tool_call_class = MistralToolCall if isinstance(tokenizer, MistralTokenizer) else ToolCall
 
                 # the fields of FunctionDefinition are a superset of the
@@ -2954,11 +3109,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             elif not request.tool_choice or request.tool_choice == "none":
                 message = ChatMessage(role=role, reasoning=reasoning, content=content)
 
-            # handle when there are tools and tool choice is auto
+            # handle when there are tools and tool choice uses ToolParser
+            # ("auto", or "required" fallback when supports_required_and_named=False)
             elif (
                 request.tools
-                and (request.tool_choice == "auto" or request.tool_choice is None)
-                and self.enable_auto_tools
+                and (
+                    ((request.tool_choice == "auto" or request.tool_choice is None) and self.enable_auto_tools)
+                    or (request.tool_choice == "required" and not self._tool_parser_supports_required_and_named())
+                )
                 and self.parser_cls is not None
                 and self.parser_cls.tool_parser_cls is not None
             ):
