@@ -667,6 +667,7 @@ source_file_dependencies:
     - benchmarks/diffusion/quantization_quality.py
     - tests/diffusion/quantization/
     - vllm_omni/diffusion/quantization/
+    - vllm_omni/quantization/
 
   diffusion_sparse_fa4:
     - *sparse_fa4
