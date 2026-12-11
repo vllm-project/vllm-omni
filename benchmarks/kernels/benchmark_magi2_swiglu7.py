@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Compare native and fused MAGI-2 SwiGLU7 operators on CUDA or MUSA.
+"""Compare native and fused MAGI-2 SwiGLU7 operators on NVIDIA CUDA.
 
-Run from the checkout root in an environment with PyTorch and the selected
-backend dependencies.  torchada is loaded automatically only on MUSA::
+Run from the checkout root::
 
     python -m benchmarks.kernels.benchmark_magi2_swiglu7 \
         --tokens 1 4 16 64 129 4096 --intermediate-size 1280 --num-tests 30
@@ -13,17 +12,17 @@ are a synthetic sweep; pass per-rank sizes from the target trace for production
 comparisons. Input is contiguous interleaved gate/up [tokens, 2 * intermediate].
 Both paths evaluate FP32 arithmetic with one cast to the requested output dtype.
 This measures eager operator latency, not compiled serving performance.
-No CUDA/MUSA device (or no PyTorch) produces a JSON skip record and exit status zero.
+No NVIDIA CUDA device (or no PyTorch) produces a JSON skip record and exit status zero.
 """
 
 import argparse
 from functools import partial
 
-from benchmarks.kernels._magi2_musa_bench import (
+from benchmarks.kernels._magi2_gpu_bench import (
     add_arguments,
     check_pair,
     emit,
-    load_musa,
+    load_cuda,
     measure_pair,
     report_environment,
 )
@@ -37,7 +36,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.intermediate_size <= 0:
         parser.error("intermediate-size must be positive")
-    torch = load_musa(args, parser)
+    torch = load_cuda(args, parser)
     if torch is None:
         return
     cuda = getattr(torch, "cuda")

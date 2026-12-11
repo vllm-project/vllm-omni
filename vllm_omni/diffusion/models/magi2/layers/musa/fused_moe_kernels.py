@@ -3,12 +3,11 @@
 # Copyright (c) 2025-2026 SandAI. All Rights Reserved.
 # ruff: noqa: N803
 
-"""CUDA/MUSA BF16 routed GEMMs for the MAGI-2 fast path.
+"""MUSA BF16 routed GEMMs for the MAGI-2 fast path.
 
 The BF16 grouped GEMM is adapted from SGLang's Apache-2.0 implementation at
 ``d533d3bf464d280f180e18d4d396e613a5998502``. This module implements only
 MAGI-2's interleaved gate/up GEMM with SwiGLU7 and routed down GEMM.
-CUDA and MUSA share these kernels, with launch settings owned by each backend.
 The SandAI-derived Triton reference kernel supports resource-aware tile selection.
 The pure-Torch reference implementation is owned by the native backend.
 """

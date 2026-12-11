@@ -15,10 +15,8 @@ import copy
 import pytest
 import torch
 
-from tests.diffusion.models.magi2.test_bf16_moe_wiring import _gpu_device
-from tests.helpers.mark import hardware_marks
-from vllm_omni.diffusion.models.magi2.layers.cuda import mh_moe
-from vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe import (
+from vllm_omni.diffusion.models.magi2.layers.musa import mh_moe
+from vllm_omni.diffusion.models.magi2.layers.musa.mh_moe import (
     Magi2MultiHeadMoE,
     Magi2MultiHeadMoEConfig,
 )
@@ -257,41 +255,3 @@ def test_owned_bank_forward_matches_the_unowned_module():
     x = torch.randn(9, module.local_num_heads, module.d_head, generator=generator).to(torch.bfloat16)
     with torch.inference_mode():
         torch.testing.assert_close(module._local_forward(x), reference._local_forward(x), rtol=0, atol=0)
-
-
-@pytest.mark.parametrize(
-    "device_type",
-    [
-        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
-        pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
-    ],
-)
-@pytest.mark.parametrize("deterministic", ["0", "1"])
-def test_owned_bank_forward_matches_the_unowned_module_on_device(monkeypatch, device_type, deterministic):
-    """The fused path and the deterministic Triton kernel read the strided gate/up views exactly like the contiguous banks."""
-
-    from vllm_omni.diffusion.models.magi2.layers import Magi2MultiHeadMoE
-
-    device = _gpu_device(device_type)
-    monkeypatch.setenv("MAGI2_DETERMINISTIC", deterministic)
-    with torch.device("cpu"):
-        reference = Magi2MultiHeadMoE(
-            # d_expert 96 is a multiple of the reference kernel's 32-wide tile, so
-            # MAGI2_DETERMINISTIC=1 runs the Triton kernel rather than the Torch fallback.
-            Magi2MultiHeadMoEConfig(128, 2, 4, 2, 96, torch.bfloat16),
-            ep_group=Magi2ParallelGroup(None, 1, 0),
-        )
-    with torch.no_grad():
-        for parameter in reference.parameters():
-            parameter.uniform_(-0.5, 0.5)
-    owned = copy.deepcopy(reference).to(device)
-    reference = reference.to(device)
-    owned.prepare_bf16_weights()
-    assert owned._get_owned_w13() is not None and reference._get_owned_w13() is None
-    # 4100 tokens also take the fused path on CUDA, which starts at 4096.
-    generator = torch.Generator().manual_seed(7)
-    x = (torch.randn(4100, 2, 64, generator=generator) * 0.5).to(device=device, dtype=torch.bfloat16)
-    with torch.inference_mode():
-        expected = reference._local_forward(x)
-        actual = owned._local_forward(x)
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)

@@ -31,25 +31,26 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--seed", type=int, default=42)
 
 
-def load_musa(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
+def load_cuda(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
     if min(*args.tokens, args.num_tests) <= 0 or args.warmup < 0:
         parser.error("tokens and num-tests must be positive; warmup must be nonnegative")
     logging.basicConfig(level=logging.INFO, format="%(message)s", stream=sys.stdout)
-    torch = importlib.import_module("torch")
+    try:
+        torch = importlib.import_module("torch")
+    except ModuleNotFoundError as error:
+        if error.name != "torch":
+            raise
+        emit(status="skip", reason="PyTorch is unavailable")
+        return None
     cuda = getattr(torch, "cuda")
-    # torchada is needed only on MUSA; after it is loaded, use torch.cuda for
-    # both CUDA and MUSA as documented by torchada.
-    if hasattr(torch.version, "musa") and torch.version.musa is not None:
-        try:
-            importlib.import_module("torchada")
-        except ModuleNotFoundError as error:
-            if error.name != "torchada":
-                raise
-    has_gpu = cuda.is_available() or (
-        hasattr(torch.version, "musa") and torch.version.musa is not None and torch.musa.is_available()
-    )
-    if not has_gpu:
-        emit(status="skip", reason="CUDA/MUSA device is unavailable", torch=torch.__version__)
+    if not cuda.is_available():
+        emit(status="skip", reason="No visible NVIDIA CUDA device", torch=torch.__version__)
+        return None
+
+    from vllm_omni.platforms import current_omni_platform
+
+    if not current_omni_platform.is_cuda():
+        emit(status="skip", reason="Benchmark requires NVIDIA CUDA", torch=torch.__version__)
         return None
     torch.manual_seed(args.seed)
     cuda.manual_seed_all(args.seed)
@@ -59,7 +60,7 @@ def load_musa(args: argparse.Namespace, parser: argparse.ArgumentParser) -> Any:
 def report_environment(torch: Any, args: argparse.Namespace, module: ModuleType) -> None:
     root = Path(__file__).resolve().parents[2]
     packages = {}
-    for name in ("torch", "torch_musa", "torchada", "triton", "vllm", "vllm-omni"):
+    for name in ("torch", "triton", "vllm", "vllm-omni"):
         try:
             packages[name] = importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
@@ -82,7 +83,7 @@ def report_environment(torch: Any, args: argparse.Namespace, module: ModuleType)
         device=cuda.get_device_name(cuda.current_device()),
         sm_count=getattr(properties, "multi_processor_count", None),
         packages=packages,
-        env={name: os.environ.get(name) for name in ("MUSA_VISIBLE_DEVICES", "TORCHDYNAMO_DISABLE")},
+        env={name: os.environ.get(name) for name in ("CUDA_VISIBLE_DEVICES", "TORCHDYNAMO_DISABLE")},
         config=vars(args),
         mode="eager operator diagnostic; no compile or graph capture",
         comparison="forward_native versus the default CustomOp dispatch",

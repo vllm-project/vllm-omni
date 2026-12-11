@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Compare native and fused MAGI-2 mHC post-processing on CUDA or MUSA.
+"""Compare native and fused MAGI-2 mHC post-processing on NVIDIA CUDA.
 
-Run from the checkout root with PyTorch and the selected backend dependencies.
-torchada is loaded automatically only on MUSA::
+Run from the checkout root::
 
     python -m benchmarks.kernels.benchmark_magi2_mhc \
         --tokens 1 4 16 64 129 4096 --hidden-size 3072 --num-tests 30
@@ -18,7 +17,7 @@ The three comparisons cover coefficient preparation, stream mixing, and their
 combined pipeline (including intermediate allocations, excluding projection,
 normalization and apply_pre). This is an eager operator diagnostic, without
 compile or graph capture. It does not measure full model performance.
-No CUDA/MUSA device (or no PyTorch) produces a JSON skip record and exit status zero.
+No NVIDIA CUDA device (or no PyTorch) produces a JSON skip record and exit status zero.
 """
 
 import argparse
@@ -30,7 +29,7 @@ from benchmarks.kernels._magi2_gpu_bench import (
     add_arguments,
     check_pair,
     emit,
-    load_musa,
+    load_cuda,
     measure_pair,
     report_environment,
 )
@@ -73,9 +72,6 @@ def benchmark_shape(torch: Any, mhc: Any, args: argparse.Namespace, tokens: int)
     for name, (reference, fused, kernels) in cases.items():
         if args.op != "all" and args.op != name:
             continue
-        # BF16 MUSA custom ops can quantize values near zero to the adjacent
-        # representable value; retain the strict relative gate while allowing
-        # one BF16 ulp in the absolute comparison.
         atol = (
             (1e-2 if dtype == torch.bfloat16 else 1e-6)
             if name == "post_residual"
@@ -124,7 +120,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.hidden_size <= 0 or not 0 <= args.sinkhorn_iterations <= 64:
         parser.error("hidden-size must be positive; sinkhorn-iterations must be in [0, 64]")
-    torch = load_musa(args, parser)
+    torch = load_cuda(args, parser)
     if torch is None:
         return
     cuda = getattr(torch, "cuda")

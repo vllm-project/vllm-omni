@@ -7,12 +7,8 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-import vllm_omni.diffusion.models.magi2.layers.cuda.mh_moe as moe
-import vllm_omni.diffusion.models.magi2.layers.musa.mh_moe as musa_moe
-from tests.helpers.mark import hardware_marks
-from vllm_omni.diffusion.models.magi2.layers.cuda import fused_moe_kernels
+import vllm_omni.diffusion.models.magi2.layers.musa.mh_moe as moe
 from vllm_omni.diffusion.models.magi2.parallel import Magi2ParallelGroup
-from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model]
 
@@ -131,34 +127,6 @@ def test_align_bf16_routes_preserves_routes_and_pads_expert_blocks(route_ids):
         assert torch.all(block_routes[block_routes >= ids.numel()] == ids.numel())
 
 
-@pytest.mark.parametrize(
-    "device_type",
-    [
-        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
-        pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
-    ],
-)
-def test_align_bf16_routes_on_device_matches_host(device_type):
-    device = _gpu_device(device_type)
-    # One SP4 rank at 272p: 3 local heads x 256 experts, top-6 routes for 14,601 tokens per head.
-    num_experts = 3 * 256
-    ids = torch.randint(0, num_experts, (14_601 * 3 * 6,), generator=torch.Generator().manual_seed(5))
-    expected = moe._align_bf16_routes(ids, num_experts=num_experts, block_size=128)
-    actual = moe._align_bf16_routes(ids.to(device), num_experts=num_experts, block_size=128)
-    live_blocks = int(expected[2].item()) // 128
-    assert actual[2].cpu().tolist() == expected[2].tolist()
-    assert torch.equal(actual[1][:live_blocks].cpu(), expected[1][:live_blocks])
-
-    def routes_by_expert(sorted_ids, expert_ids):
-        # argsort may order ties differently per device, so compare each expert's route set.
-        routes = sorted_ids[: live_blocks * 128].cpu().view(live_blocks, 128)
-        experts = expert_ids[:live_blocks].cpu().repeat_interleave(128)
-        keys = experts.long() * (ids.numel() + 1) + routes.reshape(-1).long()
-        return torch.sort(keys).values
-
-    assert torch.equal(routes_by_expert(*actual[:2]), routes_by_expert(*expected[:2]))
-
-
 @pytest.mark.cpu
 @pytest.mark.parametrize(("num_tokens", "num_heads"), [(0, 3), (1, 1), (5, 2), (7, 3)])
 def test_bf16_forward_head_offsets_and_interleaved_weights(monkeypatch, num_tokens, num_heads):
@@ -183,8 +151,7 @@ def test_bf16_forward_head_offsets_and_interleaved_weights(monkeypatch, num_toke
 
 
 @pytest.mark.cpu
-@pytest.mark.parametrize("is_musa", [False, True])
-def test_bf16_forward_selects_the_k_tile_per_platform(monkeypatch, is_musa):
+def test_musa_bf16_forward_uses_64_wide_k_tile(monkeypatch):
     tiles = []
 
     def invoke(*args, **kwargs):
@@ -192,26 +159,21 @@ def test_bf16_forward_selects_the_k_tile_per_platform(monkeypatch, is_musa):
         return _torch_invoke(*args, **kwargs)
 
     monkeypatch.setattr(moe, "invoke_fused_moe_bf16", invoke)
-    backend = musa_moe if is_musa else moe
     x, probabilities, indices, gate, up, down = _moe_inputs(5, 2)
     moe._bf16_fused_moe_forward(
-        x, probabilities, indices, moe._pack_bf16_w13(gate, up), down, config=backend._BF16_MOE_CONFIG
+        x, probabilities, indices, moe._pack_bf16_w13(gate, up), down, config=moe._BF16_MOE_CONFIG
     )
-    k_tile = 64 if is_musa else 32
+    k_tile = 64
     assert tiles == [(True, k_tile), (False, k_tile)]
 
 
 @pytest.mark.cpu
 @pytest.mark.parametrize(
-    ("device_type", "dtype", "deterministic", "num_tokens", "is_musa", "expected_path"),
+    ("device_type", "dtype", "deterministic", "num_tokens", "expected_path"),
     [
-        ("cuda", torch.bfloat16, None, 1, False, "triton"),
-        ("cuda", torch.bfloat16, "0", 4096, False, "bf16"),
-        ("cuda", torch.bfloat16, "1", 4096, False, "triton"),
-        ("cuda", torch.float16, None, 4096, False, "triton"),
-        ("cuda", torch.float32, None, 4096, False, "triton"),
-        ("musa", torch.bfloat16, "0", 1, True, "bf16"),
-        ("cpu", torch.bfloat16, None, 1, False, "torch"),
+        ("musa", torch.bfloat16, "1", 1, "triton"),
+        ("musa", torch.bfloat16, "0", 1, "bf16"),
+        ("cpu", torch.bfloat16, None, 1, "torch"),
     ],
 )
 def test_local_forward_dispatch_contract(
@@ -220,10 +182,8 @@ def test_local_forward_dispatch_contract(
     dtype,
     deterministic,
     num_tokens,
-    is_musa,
     expected_path,
 ):
-    backend = musa_moe if is_musa else moe
     config = moe.Magi2MultiHeadMoEConfig(
         hidden_size=4,
         num_heads=1,
@@ -232,7 +192,7 @@ def test_local_forward_dispatch_contract(
         expert_intermediate_size=4,
         params_dtype=torch.bfloat16,
     )
-    layer = backend.Magi2MultiHeadMoE(config, ep_group=Magi2ParallelGroup(None, 1, 0))
+    layer = moe.Magi2MultiHeadMoE(config, ep_group=Magi2ParallelGroup(None, 1, 0))
     if device_type == "cpu":
         x_heads = torch.randn(num_tokens, 1, 4, dtype=dtype)
     else:
@@ -253,11 +213,11 @@ def test_local_forward_dispatch_contract(
     torch_kernel = Mock(return_value="torch-output")
     triton_kernel = Mock(return_value="triton-output")
     monkeypatch.setattr(layer, "_route", route)
-    monkeypatch.setattr(backend, "global_sort_routes", sort)
-    monkeypatch.setattr(backend, "_bf16_fused_moe_forward", fast)
+    monkeypatch.setattr(moe, "global_sort_routes", sort)
+    monkeypatch.setattr(moe, "_bf16_fused_moe_forward", fast)
     monkeypatch.setattr(layer, "_get_bf16_route_buffers", Mock(return_value=route_buffers))
-    monkeypatch.setattr(backend, "torch_mh_moe_forward", torch_kernel)
-    monkeypatch.setattr(backend, "triton_mh_moe_forward", triton_kernel)
+    monkeypatch.setattr(moe, "torch_mh_moe_forward", torch_kernel)
+    monkeypatch.setattr(moe, "triton_mh_moe_forward", triton_kernel)
     if deterministic is None:
         monkeypatch.delenv("MAGI2_DETERMINISTIC", raising=False)
     else:
@@ -279,7 +239,7 @@ def test_local_forward_dispatch_contract(
             layer.W_down,
             route_buffers,
         )
-        assert fast.call_args.kwargs == {"config": backend._BF16_MOE_CONFIG}
+        assert fast.call_args.kwargs == {"config": moe._BF16_MOE_CONFIG}
         sort.assert_not_called()
         torch_kernel.assert_not_called()
         triton_kernel.assert_not_called()
@@ -332,7 +292,7 @@ def test_local_forward_fast_path_propagates_kernel_failure(monkeypatch):
     )
     layer = moe.Magi2MultiHeadMoE(config, ep_group=Magi2ParallelGroup(None, 1, 0))
     x_heads = SimpleNamespace(
-        device=SimpleNamespace(type="cuda"),
+        device=SimpleNamespace(type="musa"),
         dtype=torch.bfloat16,
         is_cuda=True,
         # The fused route is selected for CUDA/MUSA only once the token count
@@ -390,168 +350,3 @@ def test_bf16_weight_and_route_caches_are_reused_and_invalidated():
     buffers = layer._get_bf16_route_buffers(8, layer.W_gate.device)
     assert layer._get_bf16_route_buffers(8, layer.W_gate.device) is buffers
     assert layer._get_bf16_route_buffers(257, layer.W_gate.device) is not buffers
-
-
-def _gpu_device(device_type: str) -> torch.device:
-    if device_type == "musa":
-        if getattr(torch.version, "musa", None) is None or not hasattr(torch, "musa") or not torch.musa.is_available():
-            pytest.skip("MUSA runtime and device required")
-    elif not current_omni_platform.is_cuda() or current_omni_platform.get_device_count() == 0:
-        pytest.skip("CUDA runtime and device required")
-    return torch.device(device_type)
-
-
-@pytest.mark.parametrize(
-    "device_type",
-    [
-        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
-        pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
-    ],
-)
-@pytest.mark.parametrize(
-    ("num_tokens", "num_heads", "hidden_size", "intermediate_size", "top_k", "num_experts"),
-    [
-        (1, 1, 64, 80, 2, 4),
-        (17, 3, 64, 80, 2, 4),
-        (137, 2, 64, 80, 2, 4),
-        (2, 3, 256, 1280, 6, 8),
-        (129, 1, 256, 1280, 6, 8),
-    ],
-)
-def test_bf16_forward_real_kernel_parity(
-    device_type, num_tokens, num_heads, hidden_size, intermediate_size, top_k, num_experts
-):
-    device = _gpu_device(device_type)
-    backend = musa_moe if device_type == "musa" else moe
-    inputs = _moe_inputs(
-        num_tokens,
-        num_heads,
-        hidden_size=hidden_size,
-        intermediate_size=intermediate_size,
-        top_k=top_k,
-        num_experts=num_experts,
-    )
-    expected = _reference_forward(*inputs)
-    x, probabilities, indices, gate, up, down = (tensor.to(device) for tensor in inputs)
-    actual = moe._bf16_fused_moe_forward(
-        x, probabilities, indices, moe._pack_bf16_w13(gate, up), down, config=backend._BF16_MOE_CONFIG
-    ).cpu()
-    assert torch.isfinite(actual).all()
-    # BF16 activation/output rounding and cancellation across routes amplify
-    # small arithmetic differences. Bound both individual and aggregate error;
-    # retain the tighter absolute tolerance for the small masked-tile cases.
-    atol = 5e-1 if intermediate_size == 1280 else 4e-2
-    torch.testing.assert_close(actual, expected, rtol=2e-2, atol=atol)
-    relative_l2 = (actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-6)
-    assert relative_l2 < 1e-3
-
-
-@pytest.mark.parametrize(
-    "device_type",
-    [
-        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
-        pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
-    ],
-)
-@pytest.mark.parametrize("seed", [419, 420])
-@pytest.mark.parametrize(
-    ("num_tokens", "num_heads", "hidden_size", "intermediate_size", "top_k", "num_experts"),
-    [
-        (1, 1, 64, 96, 2, 4),
-        (17, 3, 64, 96, 2, 4),
-        (137, 2, 64, 96, 2, 4),
-        (2, 3, 256, 1280, 6, 8),
-        (129, 1, 256, 1280, 6, 8),
-    ],
-)
-def test_bf16_forward_matches_reference_routes_and_fp32_reduction(
-    monkeypatch, device_type, seed, num_tokens, num_heads, hidden_size, intermediate_size, top_k, num_experts
-):
-    """Compare expert math and FP32 reduction, not BF16 scatter accumulation."""
-    device = _gpu_device(device_type)
-    backend = musa_moe if device_type == "musa" else moe
-    inputs = _moe_inputs(
-        num_tokens,
-        num_heads,
-        hidden_size=hidden_size,
-        intermediate_size=intermediate_size,
-        top_k=top_k,
-        num_experts=num_experts,
-        seed=seed,
-    )
-    x, probabilities, indices, gate, up, down = (tensor.to(device) for tensor in inputs)
-    gather_ids, sorted_probs, offsets = moe.global_sort_routes(probabilities, indices, num_experts)
-    reference_routes, new_routes = [], []
-    original_scatter = fused_moe_kernels._deterministic_scatter
-    original_invoke = moe.invoke_fused_moe_bf16
-
-    def capture_reference(sorted_output, *args):
-        reference_routes.append(sorted_output.detach().cpu())
-        return original_scatter(sorted_output, *args)
-
-    def capture_new(*args, **kwargs):
-        result = original_invoke(*args, **kwargs)
-        if not kwargs.get("fuse_swiglu", False):
-            new_routes.append(args[2].detach().cpu().reshape(-1, hidden_size))
-        return result
-
-    monkeypatch.setattr(fused_moe_kernels, "_deterministic_scatter", capture_reference)
-    monkeypatch.setattr(moe, "invoke_fused_moe_bf16", capture_new)
-    # Capture before BF16 scatter; this path intentionally reduces in FP32.
-    moe.triton_mh_moe_forward(x, gather_ids, sorted_probs, offsets, gate, up, down, deterministic=True)
-    actual = moe._bf16_fused_moe_forward(
-        x, probabilities, indices, moe._pack_bf16_w13(gate, up), down, config=backend._BF16_MOE_CONFIG
-    ).cpu()
-    assert len(reference_routes) == len(new_routes) == 1
-    # The fused path stores its routes token-major.
-    flat_experts = (inputs[2] + torch.arange(num_heads).view(-1, 1, 1) * num_experts).transpose(0, 1).reshape(-1)
-    order = flat_experts.argsort(stable=True)
-    new_sorted = new_routes[0].index_select(0, order)
-    scatter_ids = gather_ids.cpu().long() * num_heads + flat_experts[order] // num_experts
-    expected_fp32 = torch.zeros(num_tokens * num_heads, hidden_size, dtype=torch.float32)
-    expected_fp32.index_add_(0, scatter_ids, reference_routes[0].float())
-    expected = expected_fp32.to(x.dtype).view(num_tokens, num_heads, hidden_size)
-    atol = 5e-1 if intermediate_size == 1280 else 4e-2
-    for result, reference in ((new_sorted, reference_routes[0]), (actual, expected)):
-        assert torch.isfinite(result).all() and torch.isfinite(reference).all()
-        torch.testing.assert_close(result, reference, rtol=2e-2, atol=atol)
-        relative_l2 = (result.float() - reference.float()).norm() / reference.float().norm().clamp_min(1e-6)
-        assert relative_l2 < 1e-3
-
-
-@pytest.mark.parametrize(
-    "device_type",
-    [
-        pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1)),
-        pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1)),
-    ],
-)
-def test_bf16_reference_atomic_add_capability(device_type):
-    """The non-deterministic BF16 reference path must compile on each GPU.
-
-    This is intentionally separate from candidate parity: it exercises the
-    ``deterministic=False`` branch and therefore the ``tl.atomic_add`` used by
-    the original MAGI-2 reference path.  An unsupported backend must fail the
-    test with its compiler error instead of being silently treated as a skip.
-    """
-
-    device = _gpu_device(device_type)
-    if device_type == "musa":
-        version = tuple(int(part) for part in fused_moe_kernels.triton.__version__.split(".")[:2])
-        if version < (3, 6):
-            pytest.skip("Triton-MUSA < 3.6 does not support BF16 atomic_add")
-    inputs = _moe_inputs(
-        num_tokens=2,
-        num_heads=1,
-        hidden_size=64,
-        intermediate_size=96,
-        top_k=2,
-        num_experts=4,
-        seed=419,
-    )
-    x, probabilities, indices, gate, up, down = (tensor.to(device) for tensor in inputs)
-    gather_ids, sorted_probs, offsets = moe.global_sort_routes(probabilities, indices, 4)
-    actual = moe.triton_mh_moe_forward(x, gather_ids, sorted_probs, offsets, gate, up, down, deterministic=False)
-    deterministic = moe.triton_mh_moe_forward(x, gather_ids, sorted_probs, offsets, gate, up, down, deterministic=True)
-    assert torch.isfinite(actual).all()
-    torch.testing.assert_close(actual, deterministic, rtol=2e-2, atol=4e-2)

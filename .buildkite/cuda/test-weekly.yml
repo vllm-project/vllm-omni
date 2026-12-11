@@ -756,7 +756,16 @@ steps:
       - label: "Diffusion · MAGI-2 Preview Serving Smoke · H100 · 4-GPU"
         timeout_in_minutes: 180
         commands:
-          - pytest -s -v tests/e2e/online_serving/test_magi2.py -m "slow and diffusion and cuda and H100 and cards_4" --run-level "full_model"
+          - |
+            set -eu
+            fi_src=$$(mktemp -d)
+            trap 'rm -rf -- "$$fi_src"' EXIT
+            git -C "$$fi_src" init -q
+            git -C "$$fi_src" fetch --depth 1 https://github.com/flashinfer-ai/flashinfer.git 5d3c1b99c23dce52b07428a7726c743048c6257b
+            git -C "$$fi_src" checkout -q --detach FETCH_HEAD
+            export PYTHONPATH="$$fi_src$${PYTHONPATH:+:$$PYTHONPATH}"
+            python3 -c 'from flashinfer.fused_moe import multi_head_latent_moe, prepare_multi_head_latent_moe_weights'
+            pytest -s -v tests/e2e/online_serving/test_magi2.py -m "slow and diffusion and cuda and H100 and cards_4" --run-level "full_model"
         mirror_hardwares: h100_4
 
       # Qwen-Image functional cases moved out of CUDA ready/merge/nightly.
