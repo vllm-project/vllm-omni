@@ -48,6 +48,7 @@ def test_installed_wheel_check_covers_sophon_runtime_files():
     spec = importlib.util.spec_from_file_location(
         "check_wheel_package_data", ROOT / "tools/check_wheel_package_data.py"
     )
+    assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     expected = {p.as_posix() for p in mod.runtime_data_files(ROOT)}
@@ -70,7 +71,12 @@ def test_missing_warmup_clip_is_logged_not_silent(monkeypatch):
 
     called, warnings = [], []
     monkeypatch.setattr(turn_check, "WARMUP_CLIP", "/nonexistent/warmup.wav")
-    monkeypatch.setattr(turn_check, "_warm_realtime", lambda *a, **k: called.append(1) or True)
+
+    def warm_realtime(*a, **k):
+        called.append(1)
+        return True
+
+    monkeypatch.setattr(turn_check, "_warm_realtime", warm_realtime)
     monkeypatch.setattr(turn_check.logger, "warning", lambda msg, *a, **k: warnings.append(msg % a))
     turn_check._warm(_Checker())
     assert not called

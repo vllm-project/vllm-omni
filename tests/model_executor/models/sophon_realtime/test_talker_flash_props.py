@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """The Flash talker asks for output token ids through a read-only property, as its Qwen3-TTS parent defines it."""
 
 import pytest

@@ -155,7 +155,7 @@ def test_onset_count_restarts_after_a_clear(plugin):
 
 def test_clear_drops_the_speculative_reply(plugin):
     _, buf = _session(plugin, "s")
-    dropped = []
+    dropped: list[str] = []
     buf.owner_drop = dropped.append
     buf.spec_id = "spec-1"
     buf.pending_reply = True
@@ -172,6 +172,8 @@ class _Server(http.server.ThreadingHTTPServer):
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
+    server: _Server
+
     def log_message(self, *a):
         pass
 
@@ -244,7 +246,7 @@ def test_api_key_comes_from_the_serve_command_line(monkeypatch):
 def test_realtime_warmup_connects_with_the_api_key(monkeypatch):
     import websockets
 
-    calls = {}
+    calls: dict[str, object] = {}
 
     def connect(uri, *, max_size=None, additional_headers=None):
         calls.update(uri=uri, headers=additional_headers)
