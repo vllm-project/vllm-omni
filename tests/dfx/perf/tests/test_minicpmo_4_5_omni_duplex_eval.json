@@ -82,7 +82,6 @@
         "required_duplex_metrics": [
           "duplex_client_rtf",
           "duplex_client_ttfp_ms",
-          "duplex_client_ttft_ms",
           "duplex_busy_rtf",
           "duplex_stall_ratio"
         ]
@@ -235,7 +234,6 @@
         "required_duplex_metrics": [
           "duplex_client_rtf",
           "duplex_client_ttfp_ms",
-          "duplex_client_ttft_ms",
           "duplex_busy_rtf",
           "duplex_stall_ratio"
         ],

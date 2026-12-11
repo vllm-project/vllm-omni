@@ -29,15 +29,6 @@ _REQUEST_MEASUREMENT_ORIGIN = {
     "tpot": "Stage-0 engine mean time per output token",
     "rtf": "response.created client receive to last audio packet divided by emitted audio duration",
 }
-_CLIENT_MEASUREMENT_ORIGIN = {
-    "client_ttft": (
-        "response.created client receive to first non-empty text delta; includes server prompt preparation "
-        "and engine submission when they follow response creation, as in Qwen3-Omni"
-    ),
-}
-_TEXT_DELTA_TYPES = frozenset(
-    {"response.output_audio_transcript.delta", "response.output_text.delta", "response.text.delta"}
-)
 
 #: Per-response latencies exported as flat ``mean_/median_/p99_<name>`` keys,
 #: the shape perf baselines read (like ``mean_ttft_ms``). Every response
@@ -46,7 +37,6 @@ _TEXT_DELTA_TYPES = frozenset(
 DUPLEX_RESPONSE_LATENCY_FIELDS = (
     ("ttft_ms", "duplex_response_ttft_ms", "server TTFT", 3, "ms"),
     ("ttfp_ms", "duplex_response_ttfp_ms", "server TTFP", 3, "ms"),
-    ("client_ttft_ms", "duplex_client_ttft_ms", "client TTFT", 3, "ms"),
     ("client_ttfp_ms", "duplex_client_ttfp_ms", "client append TTFP", 3, "ms"),
     ("client_rtf", "duplex_client_rtf", "client append RTF", 6, ""),
     ("busy_rtf", "duplex_busy_rtf", "busy RTF", 6, ""),
@@ -221,34 +211,6 @@ def apply_session_stats_to_request_metrics(
         )
 
 
-def _client_response_latencies(
-    collector: EventCollector,
-    response_id: str,
-    *,
-    after_s: float,
-) -> float | None:
-    """Client-observed ``response.created`` to first non-empty text, in ms.
-
-    This timer starts when the client learns a response exists. Qwen3-Omni
-    creates the response before prompt preparation and engine submission, so
-    that work is included. Model-native duplex may create the response only
-    with the first output; its earlier preparation is then excluded.
-    """
-    created_at_s: float | None = None
-    first_text_at_s: float | None = None
-    for event, received_at_s in zip(collector.events, collector.event_received_at_s, strict=True):
-        if received_at_s < after_s or collector.response_id(event) != response_id:
-            continue
-        event_type = event.get("type")
-        if event_type == "response.created":
-            created_at_s = received_at_s if created_at_s is None else created_at_s
-        elif event_type in _TEXT_DELTA_TYPES and isinstance(event.get("delta"), str) and event["delta"]:
-            first_text_at_s = received_at_s if first_text_at_s is None else first_text_at_s
-    if created_at_s is None or first_text_at_s is None:
-        return None
-    return round(max(0.0, first_text_at_s - created_at_s) * 1000.0, 3)
-
-
 def collect_duplex_session_metrics(
     collector: EventCollector,
     *,
@@ -290,12 +252,6 @@ def collect_duplex_session_metrics(
         if isinstance(raw_metric, dict):
             metric.update(raw_metric)
             metric["rtf"] = audio_rtf_from_raw_metric(raw_metric)
-            metric["client_ttft_ms"] = _client_response_latencies(collector, response_id, after_s=stream_start)
-            origin = metric.get("measurement_origin")
-            metric["measurement_origin"] = {
-                **(origin if isinstance(origin, dict) else {}),
-                "client_ttft": _CLIENT_MEASUREMENT_ORIGIN["client_ttft"],
-            }
             client_rtf = audio_rtf_from_raw_metric(
                 {
                     "audio_generation_ms": raw_metric.get("client_audio_generation_ms"),
@@ -329,9 +285,8 @@ def collect_duplex_session_metrics(
     )
     from vllm_omni.clients.duplex import distribution_summary
 
-    for field in ("client_ttft_ms", "client_ttfp_ms"):
-        if (summary := distribution_summary(_finite_nonnegative(request_metrics, field))) is not None:
-            session_metrics[field] = summary
+    if (summary := distribution_summary(_finite_nonnegative(request_metrics, "client_ttfp_ms"))) is not None:
+        session_metrics["client_ttfp_ms"] = summary
     stream_metrics = collector.global_timing_summary(
         after_s=stream_start,
         window_started_at_s=stream_start,
