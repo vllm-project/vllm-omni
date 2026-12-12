@@ -3,6 +3,7 @@
 """QK RMSNorm/RoPE matching ATen's CUDA head128 reduction and BF16 roundings."""
 
 import torch
+from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON, tl, tldevice, triton
 
 from vllm_omni.diffusion.layers.exact_bf16_pointwise import (
@@ -11,6 +12,8 @@ from vllm_omni.diffusion.layers.exact_bf16_pointwise import (
     _is_cuda_graph_capturing,
     resolve_exact_rope_mode,
 )
+
+logger = init_logger(__name__)
 
 _QK_ROTARY_MODE_CACHE: dict[int, tuple[bool, bool] | None] = {}
 
@@ -137,42 +140,46 @@ def _probe_exact_qk_rotary_mode(device: torch.device, mode: tuple[bool, bool]) -
         packed = torch.randn(1, 64, 3, 8, 128, generator=gen, device=device, dtype=torch.bfloat16)
         exponents = torch.randint(-8, 8, packed.shape, generator=gen, device=device).float()
         packed.mul_(torch.exp2(exponents).to(torch.bfloat16))
-        q, k = packed[:, :, 0], packed[:, :, 1]
+        q_packed, k_packed = packed[:, :, 0], packed[:, :, 1]
+        q_cont = q_packed.contiguous()
+        k_cont = k_packed.contiguous()
         wq = torch.randn(128, generator=gen, device=device, dtype=torch.bfloat16)
         wk = torch.randn(128, generator=gen, device=device, dtype=torch.bfloat16)
         angles = torch.randn(64, 64, generator=gen, device=device, dtype=torch.float32)
         freqs = torch.complex(angles.cos(), angles.sin())
-
-        ref_q, ref_k = _eager_qk_rotary(q, k, wq, wk, freqs, 1e-6)
-        oq = torch.empty(q.shape, device=device, dtype=q.dtype)
-        ok = torch.empty_like(oq)
         ff = torch.view_as_real(freqs)
-        rows = q.numel() // 128
-        _full[(triton.cdiv(rows, 4), 2)](
-            q,
-            k,
-            wq,
-            wk,
-            ff,
-            oq,
-            ok,
-            rows,
-            q.shape[1],
-            q.shape[2],
-            *q.stride()[:3],
-            *k.stride()[:3],
-            *ff.stride()[:2],
-            1e-6,
-            fuse_real_cos=fuse_real_cos,
-            fuse_real_sin=fuse_real_sin,
-            rows_per_block=4,
-            enable_fp_fusion=False,
-        )
-        if torch.equal(oq.view(torch.int16), ref_q.view(torch.int16)) and torch.equal(
-            ok.view(torch.int16), ref_k.view(torch.int16)
-        ):
-            return mode
-        return None
+        oq = torch.empty(q_packed.shape, device=device, dtype=q_packed.dtype)
+        ok = torch.empty_like(oq)
+        rows = q_packed.numel() // 128
+
+        for q, k in ((q_packed, k_packed), (q_cont, k_cont)):
+            ref_q, ref_k = _eager_qk_rotary(q, k, wq, wk, freqs, 1e-6)
+            _full[(triton.cdiv(rows, 4), 2)](
+                q,
+                k,
+                wq,
+                wk,
+                ff,
+                oq,
+                ok,
+                rows,
+                q.shape[1],
+                q.shape[2],
+                *q.stride()[:3],
+                *k.stride()[:3],
+                *ff.stride()[:2],
+                1e-6,
+                fuse_real_cos=fuse_real_cos,
+                fuse_real_sin=fuse_real_sin,
+                rows_per_block=4,
+                enable_fp_fusion=False,
+            )
+            if not (
+                torch.equal(oq.view(torch.int16), ref_q.view(torch.int16))
+                and torch.equal(ok.view(torch.int16), ref_k.view(torch.int16))
+            ):
+                return None
+        return mode
 
 
 def _resolve_exact_qk_rotary_mode(device: torch.device) -> tuple[bool, bool] | None:
@@ -187,8 +194,14 @@ def _resolve_exact_qk_rotary_mode(device: torch.device) -> tuple[bool, bool] | N
         return None
     try:
         verified = _probe_exact_qk_rotary_mode(device, mode)
-    except Exception:
-        verified = None
+    except Exception as exc:
+        logger.warning_once(
+            "Exact BF16 QK-RoPE probe failed on %s (%s: %s); falling back to ATen.",
+            str(device),
+            type(exc).__name__,
+            str(exc),
+        )
+        return None
     _QK_ROTARY_MODE_CACHE[dev_idx] = verified
     return verified
 

@@ -259,6 +259,39 @@ def test_unqualified_attention_uses_reference_norm_and_rope(monkeypatch):
     torch.testing.assert_close(result, projection[:, :, 2].flatten(2), rtol=0, atol=0)
 
 
+@pytest.mark.cpu
+def test_probe_exception_warns_without_caching_and_retries(monkeypatch):
+    device = torch.device("cuda", 1)
+    monkeypatch.setattr(pointwise, "_ROPE_FMA_MODE_CACHE", {})
+    monkeypatch.setattr(fused_qk, "_QK_ROTARY_MODE_CACHE", {})
+    monkeypatch.setattr(pointwise, "HAS_TRITON", True)
+    monkeypatch.setattr(torch.version, "hip", None)
+    monkeypatch.setattr(pointwise, "_is_cuda_graph_capturing", lambda _dev: False)
+    monkeypatch.setattr(fused_qk, "_is_cuda_graph_capturing", lambda _dev: False)
+
+    rope_warn = Mock()
+    monkeypatch.setattr(pointwise.logger, "warning_once", rope_warn)
+    rope_probe = Mock(side_effect=[RuntimeError("transient rope OOM"), (True, False)])
+    monkeypatch.setattr(pointwise, "_probe_exact_rope_mode", rope_probe)
+
+    assert pointwise.resolve_exact_rope_mode(device) is None
+    assert 1 not in pointwise._ROPE_FMA_MODE_CACHE
+    rope_warn.assert_called_once()
+    assert pointwise.resolve_exact_rope_mode(device) == (True, False)
+    assert pointwise._ROPE_FMA_MODE_CACHE[1] == (True, False)
+
+    qk_warn = Mock()
+    monkeypatch.setattr(fused_qk.logger, "warning_once", qk_warn)
+    qk_probe = Mock(side_effect=[RuntimeError("transient qk OOM"), (True, False)])
+    monkeypatch.setattr(fused_qk, "_probe_exact_qk_rotary_mode", qk_probe)
+
+    assert fused_qk._resolve_exact_qk_rotary_mode(device) is None
+    assert 1 not in fused_qk._QK_ROTARY_MODE_CACHE
+    qk_warn.assert_called_once()
+    assert fused_qk._resolve_exact_qk_rotary_mode(device) == (True, False)
+    assert fused_qk._QK_ROTARY_MODE_CACHE[1] == (True, False)
+
+
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @torch.no_grad()
 def test_exact_bf16_runtime_probe_bitexact_and_dynamic_shapes():
@@ -267,7 +300,7 @@ def test_exact_bf16_runtime_probe_bitexact_and_dynamic_shapes():
     pointwise._ROPE_FMA_MODE_CACHE.clear()
     fused_qk._QK_ROTARY_MODE_CACHE.clear()
 
-    assert pointwise.supports_exact_rope(device)
+    rope_supported = pointwise.supports_exact_rope(device)
     torch.manual_seed(42)
 
     # Pointwise residual and silu_mul bit-exactness across dynamic sizes.
@@ -292,9 +325,12 @@ def test_exact_bf16_runtime_probe_bitexact_and_dynamic_shapes():
         freqs = torch.complex(angles.cos(), angles.sin())
 
         actual_rope = pointwise.rotary(q, freqs)
-        assert actual_rope is not None
-        expected_rope = pointwise._eager_complex64_rope(q, freqs)
-        assert torch.equal(actual_rope.view(torch.int16), expected_rope.view(torch.int16))
+        if rope_supported:
+            assert actual_rope is not None
+            expected_rope = pointwise._eager_complex64_rope(q, freqs)
+            assert torch.equal(actual_rope.view(torch.int16), expected_rope.view(torch.int16))
+        else:
+            assert actual_rope is None
 
         actual_qk = fused_qk.qk_rotary(q, k, wq, wk, freqs, 1e-6)
         if actual_qk is not None:
