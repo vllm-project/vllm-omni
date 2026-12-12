@@ -55,9 +55,9 @@ select the Soprano pipeline. Do not edit `config.json` to imitate another model.
 | OS | Ubuntu 26.04 under WSL2, Linux `6.18.33.2-microsoft-standard-WSL2` |
 | Python | 3.12.15 |
 | NVIDIA driver | 610.47 |
-| PyTorch / runtime | 2.13.0+cu130 / CUDA 13.0; driver capability is not the PyTorch runtime version |
-| vLLM / Transformers | 0.32.0 / 5.19.0 |
-| Runtime implementation | Post-integration runtime validated at `888671bd744ac7e0d2482b306035b1259307712f`; the qualification-only documentation update preserves its runtime, benchmark and test trees |
+| PyTorch / runtime | 2.14.0+cu132 / CUDA 13.2 |
+| vLLM / Transformers | 0.35.0 / 5.22.0 |
+| Runtime implementation | Native Model Runner V2, on the revision linked in the PR validation record |
 | Checkpoint revision | `27b5a5f5f541a1db3a51d6fd1b0fc7147b92cd01` |
 
 ## Setup
@@ -224,36 +224,18 @@ saved audio after stopping services, avoiding ASR GPU contention.
 | --- | --- |
 | Native eager FP32, offline and Speech API | Locally executed with the pinned checkpoint |
 | [Async chunk streaming](../../docs/design/feature/async_chunk.md) | PCM/SSE deltas, chunk 4; complete WAV also supported on this profile |
-| Concurrent HTTP | Historical C1/C2/C4/C8 measurements; integrated runner rechecked for cancellation with a peer; still one sequence per stage, not GPU batch 8 |
-| Continuous playback | Not guaranteed: the pre-integration matched-55W experiment had 4/3000 requests with >100 ms deficits, maximum 362 ms; not remeasured on the integrated runner |
+| Concurrent HTTP | Cancellation with a peer and reuse of the same single sequence slot were tested |
+| Continuous playback | Playback continuity under load needs separate qualification |
 | [Quantization](../../docs/user_guide/quantization/overview.md), BF16 AR | Unqualified; no INT8/INT4/FP8 or BF16 combination tested here |
 | Multiple GPUs, TP>1, DP/PP, GPU batching>1 | Not qualified; no provided multi-device profile |
 | CUDA graphs / speculative multi-token decoding | Streaming explicitly rejects these combinations; complete-response combinations are unqualified |
 | Prefix caching / chunked prefill | Disabled; unqualified combinations |
 | Other hardware/platforms | CPU-only inference, desktop 4090, L4/H100, AMD/ROCm, Ascend, Intel, macOS/MPS and native Windows not qualified by this recipe |
-| Quality | Historical English ASR and manual-review checklist; fresh online content assertions; human listening/MOS pending, no cloning SIM acceptance |
+| Quality | The online integration checks the transcript and signal quality on fixed English inputs; human listening and MOS remain unqualified |
 
-The post-integration command replay at `888671bd744ac7e0d2482b306035b1259307712f` produced 98304 samples
-(3.072 seconds) per fixed-text WAV at 32000 Hz mono. The streaming profile's
-WAV, raw PCM and 12 SSE audio deltas were sample-identical; the SSE terminal
-event was present. The documented benchmark smoke completed 20/20 requests,
-zero failures, and 77.056 actual audio seconds. These are structural/functional
-qualification results, not subjective quality or a speedup claim. Playback
-returned exit code zero; human listening remains pending. Sample counts are
-observations for these settings, not guaranteed across engines or precision modes.
-
-The earlier, pre-integration 100-unit performance experiment separately disabled PyTorch matmul
-and cuDNN TF32 in both real workers, and used three interleaved backend pairs
-per C at an observed 55W limit. Those additional startup controls are not applied
-by the quick-start commands above; its performance figures are not reproduced
-by this smoke or established for the subsequently integrated upstream runner.
-The power limit was observed, not software-locked. Its continuity
-failures remain visible in the feature table. Transformers was a complete-response
-reference, and LMDeploy was not run because the optional package was absent.
-
-Raw commands, environments, WAVs, JSONL, worker traces, rejected precision/power
-runs and failure lists are retained locally under
-`.local-soprano/artifacts/11-experiments/`; this documentation's command replay
-is under `.local-soprano/artifacts/12-docs/`. These ignored local files are not
-shipped with the repository. Without those artifacts, the numbers above are a
-reported local qualification, not independently reproduced evidence.
+The streaming regression compares the raw PCM and decoded SSE samples against
+the complete WAV produced by the same streaming profile. It requires an SSE
+terminal event and checks partial-block flush and cancellation. See the
+[native implementation notes](../../docs/models/soprano.md#tests-and-ci-collection)
+for the applicable tests and hardware selector. Earlier benchmark measurements
+are recorded in [PR #9735](https://github.com/vllm-project/vllm-omni/pull/9735).
