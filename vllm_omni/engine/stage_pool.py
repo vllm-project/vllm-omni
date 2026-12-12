@@ -25,7 +25,10 @@ from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import IterationStats
 
 from vllm_omni.config.watermarking import ALGORITHM_KEY, WatermarkConfig
-from vllm_omni.core.sched.omni_scheduling_coordinator import uses_full_payload_input_coordinator
+from vllm_omni.core.sched.omni_scheduling_coordinator import (
+    uses_full_payload_input_coordinator,
+    uses_native_mrv2_data_plane,
+)
 from vllm_omni.data_entry_keys import flatten_payload
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import PER_SAMPLE_KV_CONFIG_KEY, per_sample_kv_request_id
 from vllm_omni.distributed.omni_coordinator import (
@@ -295,8 +298,16 @@ class StagePool:
         self._output_processor = output_processor
         self._stage_vllm_config = stage_vllm_config
         self.collect_stage_metrics = True
-        self._has_chunk_transfer_adapter = bool(
-            getattr(getattr(stage_vllm_config, "model_config", None), "async_chunk", False)
+        model_config = getattr(stage_vllm_config, "model_config", None)
+        self._has_chunk_transfer_adapter = bool(getattr(model_config, "async_chunk", False))
+        # The MRv2 native data plane also publishes inter-stage payloads
+        # through shared memory without async chunk (e.g. the Thinker's full
+        # payload for the Talker), so those stages hold transfer resources
+        # that need the same release RPC. Reuse the scheduler's predicate so
+        # the two gates cannot drift apart.
+        self._has_native_mrv2_data_plane = uses_native_mrv2_data_plane(
+            model_config,
+            use_v2_model_runner=bool(getattr(model_config, "use_v2_model_runner", False)),
         )
         # Per-replica release batching: ids waiting for the replica's next RPC
         # and the task sending them (also the strong reference keeping it alive).
@@ -2278,7 +2289,7 @@ class StagePool:
         hung replica delays only its own batches (bounded by
         ``RELEASE_RPC_TIMEOUT_S`` per RPC).
         """
-        if not request_ids or not self._has_chunk_transfer_adapter:
+        if not request_ids or not (self._has_chunk_transfer_adapter or self._has_native_mrv2_data_plane):
             return
         try:
             loop = asyncio.get_running_loop()
