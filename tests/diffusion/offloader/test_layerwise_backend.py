@@ -1117,26 +1117,22 @@ class TestEncoderPartialResidencyLayerwiseBackend:
             text_layers = pipeline.text_encoder.text_model.layers
             vision_blocks = pipeline.text_encoder.vision.blocks
 
-            # Leading 4 text layers stay resident with zero hooks and full storage.
             for layer in text_layers[:4]:
                 assert getattr(layer, "_hook_registry", None) is None
                 assert layer.linear.weight.numel() == 16
                 assert layer.linear.weight.untyped_storage().size() > 0
 
-            # Tail 2 text layers and 2 vision blocks are hooked and initially offloaded.
             for block in (*vision_blocks, *text_layers[4:]):
                 registry = getattr(block, "_hook_registry", None)
                 assert registry is not None
                 assert LayerwiseOffloadHook._HOOK_NAME in registry._hooks
                 assert block.linear.weight.untyped_storage().size() == 0
 
-            # Multi-prompt forward passes remain bit-exact after on_demand offload cycles.
             for _ in range(2):
                 pipeline.text_encoder.load_to_device()
                 actual = pipeline.text_encoder.forward_text(x)
                 assert torch.equal(actual, expected)
                 pipeline.text_encoder.offload_to_cpu()
-                # Resident head stays materialized even after offload_to_cpu().
                 for layer in text_layers[:4]:
                     assert layer.linear.weight.untyped_storage().size() > 0
                 for layer in text_layers[4:]:
@@ -1144,7 +1140,6 @@ class TestEncoderPartialResidencyLayerwiseBackend:
         finally:
             backend.disable()
 
-        # After disable(), all hooks are removed and tail weights are restored.
         for block in (*pipeline.text_encoder.vision.blocks, *pipeline.text_encoder.text_model.layers):
             registry = getattr(block, "_hook_registry", None)
             assert registry is None or LayerwiseOffloadHook._HOOK_NAME not in registry._hooks
@@ -1169,7 +1164,6 @@ class TestEncoderPartialResidencyLayerwiseBackend:
             for layer in pipeline.text_encoder.text_model.layers:
                 assert getattr(layer, "_hook_registry", None) is None
                 assert layer.linear.weight.untyped_storage().size() > 0
-            # Vision blocks remain streamed because resident_encoder_block_attrs scopes to text_model.layers.
             for block in pipeline.text_encoder.vision.blocks:
                 assert LayerwiseOffloadHook._HOOK_NAME in block._hook_registry._hooks
 

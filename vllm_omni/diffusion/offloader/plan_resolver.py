@@ -42,10 +42,11 @@ logger = init_logger(__name__)
 class BlockStack:
     """One ring of repeated blocks that a backend streams together.
 
-    ``attrs`` names the owner attributes that contributed blocks; backends use
-    it to skip those children when they place the non-streamed remainder. It is
-    filled for DiT stacks only — encoder stacks are hooked as whole stacks and
-    their remainder is placed by tensor identity.
+    ``attrs`` names the owner attribute paths that contributed blocks. DiT
+    backends use it to skip those children when placing the non-streamed
+    remainder; encoder stacks record their dotted block attribute path for
+    ``resident_encoder_block_attrs`` matching, while their remainder is still
+    placed by tensor identity.
     """
 
     blocks: tuple[nn.Module, ...]
