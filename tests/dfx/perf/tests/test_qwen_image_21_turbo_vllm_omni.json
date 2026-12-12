@@ -19,8 +19,8 @@
       "serve_args": {
         "max-num-seqs": 1,
         "no-enable-cuda-graph-decode": true,
-        "vae-use-tiling": true,
-        "enable-diffusion-pipeline-profiler": true
+        "vae-fast-path": "channels_last",
+        "diffusion-attention-backend": "FLASH_ATTN"
       }
     },
     "benchmark_params": [
