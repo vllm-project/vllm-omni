@@ -2720,3 +2720,27 @@ def test_failed_installation_keeps_earlier_wrappers_at_their_rank(monkeypatch):
     assert pipeline.transformer.b is layers["b"]
     # The buffers were rebuilt at the previous rank, so nothing is uploaded any more.
     assert manager._active_adapter_id is None
+
+
+@pytest.mark.parametrize("tensor_request", [False, True])
+def test_optional_load_validator_precedes_parsing_and_cache_eviction(monkeypatch, tensor_request):
+    from vllm_omni.lora.request import TensorLoRARequest
+
+    pipeline = _DummyPipeline()
+    manager = DiffusionLoRAManager(pipeline, torch.device("cpu"), torch.bfloat16)
+    previous = object()
+    manager._registered_adapters[7] = previous
+    parser = Mock(side_effect=AssertionError("adapter parsing must not run"))
+    monkeypatch.setattr("vllm_omni.lora.manager.get_adapter_absolute_path", parser)
+
+    def reject_load():
+        raise ValueError("model disallows this adapter")
+
+    pipeline._validate_diffusion_lora_load = reject_load
+    request_type = TensorLoRARequest if tensor_request else LoRARequest
+    with pytest.raises(ValueError, match="model disallows this adapter"):
+        manager.add_adapter(request_type("rejected", 8, "/unused"))
+    assert manager._registered_adapters == {7: previous}
+    assert manager._active_adapter_id is None
+    assert not manager._lora_modules
+    parser.assert_not_called()

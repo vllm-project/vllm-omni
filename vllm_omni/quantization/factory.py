@@ -157,6 +157,12 @@ def _build_mxfp4(**kw: Any) -> QuantizationConfig:
     return DiffusionMXFP4Config(**kw)
 
 
+def _build_mxfp4_fake(**kw: Any) -> QuantizationConfig:
+    from .mxfp4_fake_config import DiffusionMXFP4FakeConfig
+
+    return DiffusionMXFP4FakeConfig(**kw)
+
+
 def _build_mxfp4_dualscale(**kw: Any) -> QuantizationConfig:
     """Lazy import for MXFP4 DualScale + BF16 mixed diffusion config (NPU only).
 
@@ -223,6 +229,7 @@ _OVERRIDES: dict[str, Callable[..., QuantizationConfig]] = {
     "bitsandbytes": _build_bitsandbytes,
     "mxfp8": _build_mxfp8,
     "mxfp4": _build_mxfp4,
+    "mxfp4_fake": _build_mxfp4_fake,
     "mxfp4_dualscale": _build_mxfp4_dualscale,
     "svdquant": _build_svdquant,
     "inc": _build_inc,
@@ -594,6 +601,15 @@ def resolve_quant_config_from_disk(
     for policy in ("w4a8_fallback_steps", "w4a8_fallback_layers"):
         if hasattr(quant_config, policy):
             qc_kwargs[policy] = list(getattr(quant_config, policy))
+    if active_method == "mxfp4" and hasattr(quant_config, "mxfp4_recipe"):
+        recipe = quant_config.mxfp4_recipe
+        disk_recipe = qc_kwargs.get("mxfp4_recipe", recipe)
+        if disk_recipe != recipe:
+            raise ValueError(
+                f"Checkpoint mxfp4_recipe={disk_recipe!r} conflicts with the active mxfp4_recipe={recipe!r}. "
+                "Use a matching recipe or omit the runtime configuration for auto-detection."
+            )
+        qc_kwargs["mxfp4_recipe"] = recipe
     if hasattr(quant_config, "mxfp4_scale_alg"):
         # Runtime activation policy is independent of how offline W4 was made.
         qc_kwargs["mxfp4_scale_alg"] = quant_config.mxfp4_scale_alg

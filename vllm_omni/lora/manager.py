@@ -826,6 +826,9 @@ class LoRAManager:
         self,
         lora_request: LoRARequest,
     ) -> tuple[LoRAModel, PEFTHelper]:
+        load_validator = getattr(self.pipeline, "_validate_diffusion_lora_load", None)
+        if callable(load_validator):
+            load_validator()
         if not self._expected_lora_modules:
             raise ValueError("No supported LoRA modules found in the pipeline.")
 

@@ -404,3 +404,22 @@ def test_anchored_regex_target_matches_packed_sublayer_via_namespace_alias(monke
         expected0[:dim] += b.float() @ a.float()
         torch.testing.assert_close(blocks[0].attn.to_qkv.weight, expected0.bfloat16(), rtol=0, atol=0)
         torch.testing.assert_close(blocks[1].attn.to_qkv.weight, base1, rtol=0, atol=0)
+
+
+def test_tensor_load_validator_preserves_active_merged_policy(pipeline):
+    model, _, _ = pipeline
+    manager = DiffusionLoRAManager(model, torch.device("cpu"), torch.bfloat16, lora_application="merged")
+    manager.merge_adapter(_request(1))
+    layer = model.transformer.gate_up
+    previous = layer.weight.detach().clone()
+    pointer = layer.weight.data_ptr()
+
+    def reject_load():
+        raise ValueError("model disallows this adapter")
+
+    model._validate_diffusion_lora_load = reject_load
+    with pytest.raises(ValueError, match="model disallows this adapter"):
+        manager.merge_adapter(_request(2))
+    assert manager.list_adapters() == [1]
+    assert layer.weight.data_ptr() == pointer
+    torch.testing.assert_close(layer.weight, previous, rtol=0, atol=0)
