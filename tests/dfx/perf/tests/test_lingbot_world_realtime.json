@@ -56,6 +56,12 @@
           "attention_warmup_chunks=6",
           "sequence_parallel_size=2"
         ],
+        "result_record": {
+          "dataset_name": "test_lingbot_world_realtime.json",
+          "model_config_fields": {
+            "lingbot_vae_spatial_sharding": true
+          }
+        },
         "baseline": {
           "H100": {
             "request_throughput": 0.0182,
@@ -90,7 +96,7 @@
     "server_params": {
       "model": "robbyant/lingbot-world-v2-14b-causal-fast-diffusers",
       "serve_args": {
-        "deploy-config": "tests/e2e/accuracy/lingbot_world/configs/npu_usp4_offload.yaml",
+        "deploy-config": "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml",
         "revision": "59cccf49f2d2dd27418ae7a04b82b10868d455c2"
       }
     },
@@ -120,7 +126,7 @@
         "metadata": [
           "recipe=boardwalk42_832x480_chunks40",
           "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2",
-          "deploy_config=tests/e2e/accuracy/lingbot_world/configs/npu_usp4_offload.yaml",
+          "deploy_config=vllm_omni/deploy/lingbot_world_v2_stepwise.yaml",
           "workload_image=https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
           "workload_seed=42",
           "workload_geometry=832x480",
@@ -129,6 +135,12 @@
           "attention_warmup_chunks=6",
           "sequence_parallel_size=4"
         ],
+        "result_record": {
+          "dataset_name": "test_lingbot_world_realtime.json",
+          "model_config_fields": {
+            "lingbot_vae_spatial_sharding": true
+          }
+        },
         "baseline": {
           "A2": {
             "request_throughput": 0.0081,
@@ -142,6 +154,275 @@
         },
         "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",
         "metric_percentiles": "50,95,99"
+      }
+    ]
+  },
+  {
+    "test_name": "test_lingbot_world_realtime_cuda_usp4_fast_clean_kv",
+    "description": "4x H100 SM90 fast path with three latents per block, full clean KV and no last-step reuse. The H100 baseline uses Buildkite build 22406 at 757fb6855, one 8-chunk warmup followed by three 40-chunk sessions. Values are direct measurements rounded to six decimals. The runner applies its 10% tolerance once.",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "cuda": "H100"
+          },
+          "num_cards": 4
+        }
+      },
+      "full_model",
+      "diffusion"
+    ],
+    "server_params": {
+      "model": "robbyant/lingbot-world-v2-14b-causal-fast-diffusers",
+      "serve_args": {
+        "deploy-config": "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml",
+        "revision": "59cccf49f2d2dd27418ae7a04b82b10868d455c2"
+      },
+      "stage_overrides": {
+        "0": {
+          "devices": "0,1,2,3",
+          "parallel_config": {
+            "sequence_parallel_size": 4,
+            "ulysses_degree": 4
+          }
+        }
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "boardwalk42_832x480_chunks40_usp4_fast_clean_kv",
+        "dataset_name": "realtime-video",
+        "backend": "realtime-video",
+        "endpoint": "/v1/realtime/video",
+        "num_prompts": 3,
+        "max_concurrency": 1,
+        "num_warmups": 1,
+        "realtime_video_num_chunks": 40,
+        "realtime_video_warmup_num_chunks": 8,
+        "realtime_video_warmup_chunks": 6,
+        "realtime_video_width": 832,
+        "realtime_video_height": 480,
+        "realtime_video_fps": 16,
+        "realtime_video_target_fps": 12,
+        "realtime_video_seed": 42,
+        "realtime_video_camera_pattern": "forward",
+        "realtime_video_prompt": "The camera moves through a wooden boardwalk in a green wetland.",
+        "realtime_video_first_chunk_timeout": 900,
+        "realtime_video_chunk_timeout": 120,
+        "realtime_video_image": "https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
+        "realtime_video_flow_shift": 5.0,
+        "metadata": [
+          "recipe=boardwalk42_832x480_chunks40_usp4_fast_clean_kv",
+          "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2",
+          "deploy_config=vllm_omni/deploy/lingbot_world_v2_stepwise.yaml",
+          "workload_image=https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
+          "workload_seed=42",
+          "workload_geometry=832x480",
+          "measured_chunks=40",
+          "session_warmup_chunks=8",
+          "attention_warmup_chunks=6",
+          "sequence_parallel_size=4"
+        ],
+        "result_record": {
+          "dataset_name": "test_lingbot_world_realtime.json",
+          "model_config_fields": {
+            "lingbot_vae_spatial_sharding": true,
+            "lingbot_sp_fast_path": false,
+            "lingbot_reuse_last_step_kv": false
+          }
+        },
+        "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",
+        "metric_percentiles": "50,95,99",
+        "baseline": {
+          "H100": {
+            "request_throughput": 0.045952,
+            "mean_e2el_ms": 21761.556699,
+            "mean_video_ttfc_ms": 1526.973085,
+            "min_video_fps": 21.835784,
+            "mean_video_rtf": 0.547404,
+            "mean_video_steady_interval_ms": 521.035477,
+            "p95_video_steady_interval_ms": 528.214587
+          }
+        }
+      }
+    ]
+  },
+  {
+    "test_name": "test_lingbot_world_realtime_npu_a2_usp8",
+    "description": "Recorded-data recipe on 8 Ascend 910B (A2) devices (Ulysses SP-8, spatially sharded VAE decode, eager, resident weights): three 40-chunk boardwalk-42 measured rollouts after one separate 8-chunk warmup. A2 baseline references vllm-omni-npu-ci Buildkite build 13872 (commit 90551671b, 8x Ascend 910B3, recorded request_throughput 0.0136, mean_e2el_ms 73736.3906, mean_video_ttfc_ms 4645.6393, min_video_fps 6.4570, mean_video_rtf 1.8549, mean_video_steady_interval_ms 1754.0216, p95_video_steady_interval_ms 2530.2886): request_throughput and min_video_fps are measured x 0.90, latency, interval and RTF are measured x 1.10, rounded to 4 decimals. mean_video_ttfc_ms is the exception: per-session TTFC ranged from 4266 to 5099 ms within the single run, so its limit is the measured mean x 1.25. p95_video_steady_interval_ms is a second exception: a retry of the same job recorded 2682.2415 ms (mean TTFC 5054.0884 ms, mean interval 1756.0113 ms), so its limit is that worst observed value x 1.25. These two runs are reference measurements, not validation of later revisions.",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "npu": "A2"
+          },
+          "num_cards": 8
+        }
+      },
+      "full_model",
+      "diffusion"
+    ],
+    "server_params": {
+      "model": "robbyant/lingbot-world-v2-14b-causal-fast-diffusers",
+      "serve_args": {
+        "deploy-config": "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml",
+        "revision": "59cccf49f2d2dd27418ae7a04b82b10868d455c2",
+        "stage-init-timeout": 1200,
+        "init-timeout": 1800
+      },
+      "stage_overrides": {
+        "0": {
+          "devices": "0,1,2,3,4,5,6,7",
+          "enable_multithread_weight_load": false,
+          "diffusion_offload_config": null,
+          "parallel_config": {
+            "sequence_parallel_size": 8,
+            "ulysses_degree": 8
+          },
+          "model_config": {
+            "ar_diffusion_kv_config": {
+              "gpu_memory_fraction": 0.1,
+              "warmup_cudagraph": false
+            }
+          }
+        }
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "boardwalk42_832x480_chunks40",
+        "dataset_name": "realtime-video",
+        "backend": "realtime-video",
+        "endpoint": "/v1/realtime/video",
+        "num_prompts": 3,
+        "max_concurrency": 1,
+        "num_warmups": 1,
+        "realtime_video_num_chunks": 40,
+        "realtime_video_warmup_num_chunks": 8,
+        "realtime_video_warmup_chunks": 6,
+        "realtime_video_width": 832,
+        "realtime_video_height": 480,
+        "realtime_video_fps": 16,
+        "realtime_video_target_fps": 12,
+        "realtime_video_seed": 42,
+        "realtime_video_camera_pattern": "forward",
+        "realtime_video_prompt": "The camera moves through a wooden boardwalk in a green wetland.",
+        "realtime_video_first_chunk_timeout": 900,
+        "realtime_video_chunk_timeout": 120,
+        "realtime_video_image": "https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
+        "realtime_video_flow_shift": 5.0,
+        "metadata": [
+          "recipe=boardwalk42_832x480_chunks40",
+          "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2",
+          "deploy_config=vllm_omni/deploy/lingbot_world_v2_stepwise.yaml",
+          "workload_image=https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
+          "workload_seed=42",
+          "workload_geometry=832x480",
+          "measured_chunks=40",
+          "session_warmup_chunks=8",
+          "attention_warmup_chunks=6",
+          "sequence_parallel_size=8"
+        ],
+        "result_record": {
+          "dataset_name": "test_lingbot_world_realtime.json",
+          "model_config_fields": {
+            "lingbot_vae_spatial_sharding": true
+          }
+        },
+        "baseline": {
+          "A2": {
+            "request_throughput": 0.0122,
+            "mean_e2el_ms": 81110.0297,
+            "mean_video_ttfc_ms": 5807.0491,
+            "min_video_fps": 5.8113,
+            "mean_video_rtf": 2.0404,
+            "mean_video_steady_interval_ms": 1929.4237,
+            "p95_video_steady_interval_ms": 3352.8019
+          }
+        },
+        "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",
+        "metric_percentiles": "50,95,99"
+      }
+    ]
+  },
+  {
+    "test_name": "test_lingbot_world_realtime_cuda_usp2_fast_clean_kv",
+    "description": "2x H100 SM90 fast path with three latents per block, full clean KV and no last-step reuse. The H100 baseline uses Buildkite build 22405 at 757fb6855, one 8-chunk warmup followed by three 40-chunk sessions. Values are direct measurements rounded to six decimals. The runner applies its 10% tolerance once.",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "cuda": "H100"
+          },
+          "num_cards": 2
+        }
+      },
+      "full_model",
+      "diffusion"
+    ],
+    "server_params": {
+      "model": "robbyant/lingbot-world-v2-14b-causal-fast-diffusers",
+      "serve_args": {
+        "deploy-config": "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml",
+        "revision": "59cccf49f2d2dd27418ae7a04b82b10868d455c2"
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "boardwalk42_832x480_chunks40_usp2_fast_clean_kv",
+        "dataset_name": "realtime-video",
+        "backend": "realtime-video",
+        "endpoint": "/v1/realtime/video",
+        "num_prompts": 3,
+        "max_concurrency": 1,
+        "num_warmups": 1,
+        "realtime_video_num_chunks": 40,
+        "realtime_video_warmup_num_chunks": 8,
+        "realtime_video_warmup_chunks": 6,
+        "realtime_video_width": 832,
+        "realtime_video_height": 480,
+        "realtime_video_fps": 16,
+        "realtime_video_target_fps": 12,
+        "realtime_video_seed": 42,
+        "realtime_video_camera_pattern": "forward",
+        "realtime_video_prompt": "The camera moves through a wooden boardwalk in a green wetland.",
+        "realtime_video_first_chunk_timeout": 900,
+        "realtime_video_chunk_timeout": 120,
+        "realtime_video_image": "https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
+        "realtime_video_flow_shift": 5.0,
+        "metadata": [
+          "recipe=boardwalk42_832x480_chunks40_usp2_fast_clean_kv",
+          "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2",
+          "deploy_config=vllm_omni/deploy/lingbot_world_v2_stepwise.yaml",
+          "workload_image=https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
+          "workload_seed=42",
+          "workload_geometry=832x480",
+          "measured_chunks=40",
+          "session_warmup_chunks=8",
+          "attention_warmup_chunks=6",
+          "sequence_parallel_size=2"
+        ],
+        "result_record": {
+          "dataset_name": "test_lingbot_world_realtime.json",
+          "model_config_fields": {
+            "lingbot_vae_spatial_sharding": true,
+            "lingbot_sp_fast_path": false,
+            "lingbot_reuse_last_step_kv": false
+          }
+        },
+        "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",
+        "metric_percentiles": "50,95,99",
+        "baseline": {
+          "H100": {
+            "request_throughput": 0.027007,
+            "mean_e2el_ms": 37027.639928,
+            "mean_video_ttfc_ms": 1660.752963,
+            "min_video_fps": 12.874918,
+            "mean_video_rtf": 0.931463,
+            "mean_video_steady_interval_ms": 916.410595,
+            "p95_video_steady_interval_ms": 925.738686
+          }
+        }
       }
     ]
   }

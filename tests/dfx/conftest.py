@@ -443,7 +443,7 @@ def load_benchmark_configs(
         return configs
     if config_dir is None:
         raise ValueError("load_benchmark_configs requires config_path or config_dir")
-    configs: list[dict[str, Any]] = []
+    configs = []
     for path in sorted(config_dir.glob("*.json")):
         loaded = load_configs(str(path))
         _reject_retired_perf_schema(loaded, str(path.resolve()))
@@ -1099,6 +1099,176 @@ def annotate_dataset_result(
     return helpers._json_safe_metric_value(annotated)
 
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_RESULT_RECORD_KEYS = frozenset({"dataset_name", "model_config_fields"})
+
+
+def _positive_int(value: Any, name: str) -> int:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ValueError(f"{name} must be a positive int, got {value!r}")
+    return value
+
+
+def _deep_merge_override(base: Any, override: Any) -> Any:
+    """Overlay ``override`` on ``base`` the way ``--stage-overrides`` does: mappings merge, anything else replaces."""
+    if not isinstance(base, Mapping) or not isinstance(override, Mapping):
+        return override
+    merged = dict(base)
+    for key, value in override.items():
+        merged[key] = _deep_merge_override(base.get(key), value)
+    return merged
+
+
+def _apply_record_stage_overrides(stages: list[Mapping[str, Any]], stage_overrides: Any) -> list[Mapping[str, Any]]:
+    """Return the deploy stages with ``server_params.stage_overrides`` applied, as the server sees them."""
+    if not stage_overrides:
+        return stages
+    if not isinstance(stage_overrides, Mapping):
+        raise ValueError("server_params.stage_overrides must be an object")
+    by_id = {str(stage.get("stage_id", index)): index for index, stage in enumerate(stages)}
+    effective = list(stages)
+    for stage_id, overrides in stage_overrides.items():
+        key = str(stage_id).lstrip("0") or "0"
+        if key not in by_id:
+            raise ValueError(f"server_params.stage_overrides targets unknown stage {stage_id!r}")
+        if not isinstance(overrides, Mapping):
+            raise ValueError(f"server_params.stage_overrides[{stage_id!r}] must be an object")
+        effective[by_id[key]] = _deep_merge_override(effective[by_id[key]], overrides)
+    return effective
+
+
+def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[str, Any]) -> dict[str, Any]:
+    """Typed record fields requested by a benchmark's optional ``result_record`` object.
+
+    ``result_record`` is opt-in per ``benchmark_params`` entry and never reaches the
+    benchmark CLI. When present, the persisted result gains:
+
+    * ``dataset_name``: the record-level dataset label, if ``result_record.dataset_name``
+      is set. The benchmark still runs with ``params["dataset_name"]`` (the backend
+      selector); :func:`apply_result_record_fields` keeps that value as ``dataset_backend``.
+    * ``physical_model_cards``: the case's ``hardware_marks.num_cards``; ``platform``: its
+      single ``hardware_marks.res`` key (``cuda``, ``npu``, ...).
+    * From the case's ``deploy-config`` YAML: ``deploy_config``, ``stage_count``,
+      ``dtype`` and, for a single-stage deployment, ``tensor_parallel_size``,
+      ``sequence_parallel_size`` (also as ``usp``), ``ulysses_degree``, ``ring_degree``,
+      ``enforce_eager`` (``None`` when the stage omits it) and, when the stage sets it,
+      ``default_sampling_params.num_inference_steps``.
+      ``server_params.stage_overrides`` is applied to the YAML stages first, so these
+      fields describe the launched topology rather than the base file; the overrides
+      themselves are recorded as ``stage_overrides``.
+    * ``result_record.model_config_fields`` maps stage ``model_config`` keys to the
+      pipeline default used when the YAML omits the key; the effective value is recorded.
+    """
+    record = params.get("result_record")
+    if record is None:
+        return {}
+    if not isinstance(record, Mapping):
+        raise ValueError("result_record must be an object")
+    if unknown := set(record) - _RESULT_RECORD_KEYS:
+        raise ValueError(f"result_record has unknown keys: {sorted(unknown)}")
+    fields: dict[str, Any] = {}
+    if "dataset_name" in record:
+        label = record["dataset_name"]
+        if not isinstance(label, str) or not label.strip():
+            raise ValueError("result_record.dataset_name must be a non-empty string")
+        fields["dataset_name"] = label
+
+    for item in case_config.get("mark") or []:
+        if isinstance(item, Mapping) and isinstance(item.get("hardware_marks"), Mapping):
+            hardware = item["hardware_marks"]
+            fields["physical_model_cards"] = _positive_int(hardware.get("num_cards", 1), "hardware_marks.num_cards")
+            res = hardware.get("res")
+            if isinstance(res, Mapping) and len(res) == 1:
+                fields["platform"] = str(next(iter(res)))
+
+    server_params = case_config.get("server_params") or {}
+    stage_overrides = server_params.get("stage_overrides")
+    serve_args = server_params.get("serve_args") or {}
+    deploy_path = (
+        serve_args.get("deploy-config", serve_args.get("deploy_config")) if isinstance(serve_args, dict) else None
+    )
+    model_config_fields = record.get("model_config_fields", {})
+    if not isinstance(model_config_fields, Mapping):
+        raise ValueError("result_record.model_config_fields must be an object")
+    if deploy_path is None:
+        if model_config_fields:
+            raise ValueError("result_record.model_config_fields requires a deploy-config server argument")
+        return fields
+
+    import yaml
+
+    path = Path(str(deploy_path))
+    with open(path if path.is_absolute() else _REPO_ROOT / path, encoding="utf-8") as f:
+        deploy = yaml.safe_load(f)
+    if not isinstance(deploy, Mapping):
+        raise ValueError(f"deploy config {deploy_path} must be a mapping")
+    stages = deploy.get("stages")
+    if not isinstance(stages, list) or not stages or not all(isinstance(stage, Mapping) for stage in stages):
+        raise ValueError(f"deploy config {deploy_path} must define a non-empty stages list")
+    if deploy.get("platforms") and "platform" in fields:
+        from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
+
+        effective = _apply_platform_overrides(load_deploy_config(_REPO_ROOT / path), platform=fields["platform"])
+        stages = [
+            {
+                **stage.engine_extras,
+                "stage_id": stage.stage_id,
+                "enforce_eager": stage.enforce_eager,
+                "default_sampling_params": stage.default_sampling_params,
+            }
+            for stage in effective.stages
+        ]
+    stages = _apply_record_stage_overrides(stages, stage_overrides)
+    fields["deploy_config"] = str(deploy_path)
+    if stage_overrides:
+        fields["stage_overrides"] = stage_overrides
+    fields["stage_count"] = len(stages)
+    dtypes = {stage.get("dtype", deploy.get("dtype")) for stage in stages}
+    fields["dtype"] = dtypes.pop() if len(dtypes) == 1 else None
+    if len(stages) == 1:
+        parallel = stages[0].get("parallel_config") or {}
+        for key in ("tensor_parallel_size", "sequence_parallel_size", "ulysses_degree", "ring_degree"):
+            fields[key] = _positive_int(parallel.get(key, 1), f"parallel_config.{key}")
+        fields["usp"] = fields["sequence_parallel_size"]
+        fields["enforce_eager"] = stages[0].get("enforce_eager")
+        steps = (stages[0].get("default_sampling_params") or {}).get("num_inference_steps")
+        if steps is not None:
+            fields["num_inference_steps"] = _positive_int(steps, "default_sampling_params.num_inference_steps")
+    elif model_config_fields:
+        raise ValueError("result_record.model_config_fields supports single-stage deployments only")
+    model_config = stages[0].get("model_config") or {}
+    for key, default in model_config_fields.items():
+        fields[str(key)] = model_config.get(key, default)
+    return fields
+
+
+def apply_result_record_fields(result: dict[str, Any], fields: Mapping[str, Any]) -> dict[str, Any]:
+    """Merge :func:`build_result_record_fields` output into a benchmark result in place.
+
+    A differing measured ``dataset_name`` is kept as ``dataset_backend``. A measured
+    string that spells the same scalar (``--metadata sequence_parallel_size=4``) is
+    replaced by the typed value; any other field that would overwrite a different
+    measured value is rejected, as :func:`annotate_dataset_result` does for
+    ``result_metadata``.
+    """
+
+    def same(measured: Any, value: Any) -> bool:
+        if measured == value:
+            return True
+        scalar = value is None or isinstance(value, (bool, int, float, str))
+        return scalar and isinstance(measured, str) and measured in {str(value), json.dumps(value)}
+
+    collisions = sorted(
+        key for key, value in fields.items() if key != "dataset_name" and key in result and not same(result[key], value)
+    )
+    if collisions:
+        raise ValueError(f"result_record cannot overwrite measured result fields {collisions}")
+    if "dataset_name" in fields and "dataset_name" in result and result["dataset_name"] != fields["dataset_name"]:
+        result["dataset_backend"] = result["dataset_name"]
+    result.update(fields)
+    return result
+
+
 def run_benchmark(
     args: list[str],
     test_name: str,
@@ -1116,6 +1286,7 @@ def run_benchmark(
     accuracy_baseline: dict[str, Any] | None = None,
     check_duplex_eval_exit_code: bool = True,
     result_transform: Callable[[dict[str, Any], int], dict[str, Any]] | None = None,
+    record_fields: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run one ``vllm bench serve --omni`` iteration and return parsed metrics.
 
@@ -1128,7 +1299,8 @@ def run_benchmark(
     ``benchmark_params_name`` (the ``name`` field from ``benchmark_params``) is
     persisted in the result JSON and filename so multiple generation configs
     under one ``test_name`` stay distinguishable (e.g. Wan USP2 832x480 vs
-    1280x720).
+    1280x720). ``record_fields`` (see :func:`build_result_record_fields`) is merged
+    into the persisted record; the CLI still runs with ``dataset_name``.
     """
     started_at = datetime.now()
     current_dt = started_at.strftime("%Y%m%d-%H%M%S")
@@ -1233,10 +1405,12 @@ def run_benchmark(
         result["name"] = benchmark_params_name
     if result_transform is not None:
         result = result_transform(result, returncode)
+    if record_fields:
+        apply_result_record_fields(result, record_fields)
     # OmniInteract accuracy is published only in ``result_acc_*.json`` below;
     # its perf result must not carry a second copy. ``result`` keeps it in memory so the
     # caller's IA-QTF1 floor assertions still see it.
-    persisted = result
+    persisted: Mapping[str, object] = result
     if isinstance(omniinteract_summary := result.get("omniinteract"), dict) and "accuracy" in omniinteract_summary:
         persisted = {
             **result,

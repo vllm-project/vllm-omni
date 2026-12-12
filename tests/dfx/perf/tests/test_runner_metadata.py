@@ -4,10 +4,11 @@
 """Tests for DFX runner metadata field exclusion."""
 
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -2090,8 +2091,13 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
     from tests.dfx.perf.scripts import run_benchmark as runner
     from vllm_omni.benchmarks.realtime_video.serving import build_serve_args
 
+    npu_profile = Path(__file__).parents[3] / "e2e/accuracy/lingbot_world/configs/npu.json"
+    npu_deploy = Path(json.loads(npu_profile.read_text())["deploy_config"]).name
+    expected = [("cuda", "H100", 2, "usp2_compiled.yaml"), ("npu", "A2", 4, npu_deploy)]
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
-    assert len(configs) == 2
+    stepwise = "lingbot_world_v2_stepwise.yaml"
+    expected.extend([("cuda", "H100", 4, stepwise), ("npu", "A2", 8, stepwise), ("cuda", "H100", 2, stepwise)])
+    assert len(configs) == 5
     monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
     calls = []
 
@@ -2101,22 +2107,32 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         assert (args.num_prompts, args.max_concurrency, args.num_warmups) == (3, 1, 1)
         assert args.realtime_video_num_chunks == 40 and args.realtime_video_warmup_num_chunks == 8
         assert args.realtime_video_warmup_chunks == 6 and args.ready_check_timeout_sec == 0
+        assert (args.realtime_video_width, args.realtime_video_height, args.realtime_video_seed) == (832, 480, 42)
         assert args.realtime_video_image == (
             "https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/"
             "2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg"
         )
         assert f"workload_image={args.realtime_video_image}" in args.metadata
         assert "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2" in args.metadata
-        assert kwargs["baseline_config"] == configs[len(calls) - 1]["benchmark_params"][0]["baseline"]
+        assert kwargs["baseline_config"] == configs[len(calls) - 1]["benchmark_params"][0].get("baseline")
         assert args.backend == args.dataset_name == "realtime-video"
+        assert not any("result" in arg and "record" in arg for arg in kwargs["args"])
         return _realtime_video_perf_record()
 
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
-    expected = [("cuda", "H100", 2, "usp2_compiled.yaml"), ("npu", "A2", 4, "npu_usp4_offload.yaml")]
     for config, (platform, resource, cards, deploy) in zip(configs, expected, strict=True):
         assert config["mark"][0]["hardware_marks"] == {"res": {platform: resource}, "num_cards": cards}
         assert config["server_params"]["serve_args"]["deploy-config"].endswith(deploy)
+        deploy = config["server_params"]["serve_args"]["deploy-config"]
+        usp, eager = cards, platform == "npu"
         params = config["benchmark_params"][0]
+        assert f"deploy_config={deploy}" in params["metadata"]
+        assert f"sequence_parallel_size={usp}" in params["metadata"]
+        clean_kv = config["test_name"].endswith("_clean_kv")
+        if clean_kv:
+            assert config["test_name"] == f"test_lingbot_world_realtime_cuda_usp{cards}_fast_clean_kv"
+            assert params["name"] == f"boardwalk42_832x480_chunks40_usp{cards}_fast_clean_kv"
+            assert f"recipe={params['name']}" in params["metadata"]
         assert set(params["baseline"]) == {resource}
         monkeypatch.setattr(runner, "get_runtime_resource_label", lambda resource=resource: resource)
         runner.test_performance_benchmark(
@@ -2124,7 +2140,453 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
             {"test_name": config["test_name"], "params": params},
             pytestconfig=pytestconfig,
         )
-    assert len(calls) == 2  # One candidate recipe per hardware, with no reference loop.
+        overrides = config["server_params"].get("stage_overrides")
+        assert (overrides is not None) == ((clean_kv and cards == 4) or (platform, cards) == ("npu", 8))
+        assert calls[-1]["record_fields"] == {
+            "dataset_name": "test_lingbot_world_realtime.json",
+            "physical_model_cards": cards,
+            "platform": platform,
+            "num_inference_steps": 4,
+            "deploy_config": deploy,
+            **({"stage_overrides": overrides} if overrides else {}),
+            "stage_count": 1,
+            "dtype": "bfloat16",
+            "tensor_parallel_size": 1,
+            "sequence_parallel_size": usp,
+            "ulysses_degree": usp,
+            "ring_degree": 1,
+            "usp": usp,
+            "enforce_eager": eager,
+            "lingbot_vae_spatial_sharding": True,
+            **({"lingbot_sp_fast_path": True, "lingbot_reuse_last_step_kv": False} if clean_kv else {}),
+        }
+    assert len(calls) == 5
+
+
+def test_lingbot_clean_kv_cases_match_outside_topology():
+    from tests.dfx.conftest import load_benchmark_configs
+
+    configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
+    clean_kv = {case["test_name"]: case for case in configs if case["test_name"].endswith("_clean_kv")}
+    assert set(clean_kv) == {f"test_lingbot_world_realtime_cuda_usp{cards}_fast_clean_kv" for cards in (2, 4)}
+    baselines = []
+    for case in clean_kv.values():
+        cards = case["mark"][0]["hardware_marks"].pop("num_cards")
+        overrides = case["server_params"].pop("stage_overrides", None)
+        if cards == 2:
+            assert overrides is None
+        else:
+            assert overrides == {
+                "0": {"devices": "0,1,2,3", "parallel_config": {"sequence_parallel_size": 4, "ulysses_degree": 4}}
+            }
+        (params,) = case["benchmark_params"]
+        baselines.append(params.pop("baseline"))
+        params["metadata"].remove(f"recipe={params.pop('name')}")
+        params["metadata"].remove(f"sequence_parallel_size={cards}")
+        del case["description"], case["test_name"]
+    assert baselines[0]["H100"] != baselines[1]["H100"]
+    first, second = clean_kv.values()
+    assert first == second
+
+
+@pytest.mark.parametrize(
+    ("test_name", "eager", "multithread_load", "kv_fraction", "kv_warmup_cudagraph"),
+    [
+        ("test_lingbot_world_realtime_cuda", False, True, 0.6, True),
+        ("test_lingbot_world_realtime_npu", True, False, 0.1, False),
+        ("test_lingbot_world_realtime_cuda_usp4_fast_clean_kv", False, True, 0.6, True),
+        ("test_lingbot_world_realtime_cuda_usp2_fast_clean_kv", False, True, 0.6, True),
+        ("test_lingbot_world_realtime_npu_a2_usp8", True, False, 0.1, False),
+    ],
+)
+def test_lingbot_cases_launch_the_recorded_topology(
+    monkeypatch, test_name, eager, multithread_load, kv_fraction, kv_warmup_cudagraph
+):
+    """The server-side resolver and the result record agree on the base + stage_overrides topology."""
+    from pathlib import Path
+
+    from tests.dfx.conftest import build_result_record_fields, load_benchmark_configs
+    from vllm_omni.config.resolver import resolve_omni_config
+    from vllm_omni.entrypoints.utils import parse_stage_overrides
+    from vllm_omni.platforms import current_omni_platform
+
+    case = next(
+        row
+        for row in load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
+        if row["test_name"] == test_name
+    )
+    server_params = case["server_params"]
+    record = build_result_record_fields(case, case["benchmark_params"][0])
+    monkeypatch.setattr(current_omni_platform, "device_name", record["platform"])
+    stage_overrides = server_params.get("stage_overrides")
+    resolution = resolve_omni_config(
+        server_params["model"],
+        trust_remote_code=None,
+        deploy_config_path=str(Path(__file__).resolve().parents[4] / server_params["serve_args"]["deploy-config"]),
+        cli_overrides={},
+        stage_overrides=parse_stage_overrides(json.dumps(stage_overrides)) if stage_overrides else None,
+        strategy_config_path=None,
+    )
+    (stage,) = resolution.stage_configs
+    cards = record["physical_model_cards"]
+    assert stage.runtime_config.devices == ",".join(map(str, range(cards)))
+    parallel = stage.parallel_config
+    assert parallel.sequence_parallel_size == parallel.ulysses_degree == record["usp"] == cards
+    assert (parallel.tensor_parallel_size, parallel.ring_degree) == (1, 1)
+    assert (record["tensor_parallel_size"], record["ring_degree"]) == (1, 1)
+    assert stage.model_config.enforce_eager is record["enforce_eager"] is eager
+    assert stage.model_config.enable_multithread_weight_load is multithread_load
+    model_config = stage.diffusion_config.model_config
+    assert model_config.get("lingbot_vae_spatial_sharding", True) is record["lingbot_vae_spatial_sharding"] is True
+    assert (model_config["ar_diffusion_height"], model_config["ar_diffusion_width"]) == (480, 832)
+    assert model_config["ar_diffusion_kv_config"]["gpu_memory_fraction"] == kv_fraction
+    assert model_config["ar_diffusion_kv_config"]["warmup_cudagraph"] is kv_warmup_cudagraph
+    offload = stage.diffusion_config.diffusion_offload_config
+    if test_name == "test_lingbot_world_realtime_npu":
+        assert offload == {"mode": "module", "components": ["text_encoder"], "pin_memory": False}
+    else:
+        assert offload is None
+    assert model_config.get("lingbot_sp_fast_path", False) is test_name.endswith("_clean_kv")
+    quantization = stage.diffusion_config.quantization_config
+    if test_name.endswith("_clean_kv"):
+        assert model_config["lingbot_reuse_last_step_kv"] is False
+        assert model_config["lingbot_vae_decode_fast_path"] == "fused"
+        assert model_config["ar_diffusion_kv_config"]["superpage_tokens"] == 160
+        assert quantization["method"] == "fp8"
+        camera_layers = [f"transformer.blocks.{i}.cam_injector_layer{j}" for i in range(40) for j in (1, 2)]
+        assert quantization["ignored_layers"] == [
+            *camera_layers,
+            "transformer.c2ws_hidden_states_layer1",
+            "transformer.c2ws_hidden_states_layer2",
+        ]
+    else:
+        assert quantization is None
+        assert not {"lingbot_reuse_last_step_kv", "lingbot_vae_decode_fast_path"} & set(model_config)
+        assert "superpage_tokens" not in model_config["ar_diffusion_kv_config"]
+
+
+def test_result_record_applies_platform_before_stage_overrides(tmp_path):
+    from tests.dfx.conftest import build_result_record_fields
+
+    deploy = tmp_path / "platform.yaml"
+    deploy.write_text(
+        """dtype: bfloat16
+stages:
+  - stage_id: 0
+    enforce_eager: false
+    parallel_config: {sequence_parallel_size: 2}
+    model_config: {fast_path: true}
+platforms:
+  npu:
+    stages:
+      - stage_id: 0
+        enforce_eager: true
+        parallel_config: {sequence_parallel_size: 4}
+        model_config: {fast_path: false}
+"""
+    )
+    server: dict[str, Any] = {"serve_args": {"deploy-config": str(deploy)}}
+    case = {"mark": [{"hardware_marks": {"res": {"npu": "A2"}, "num_cards": 4}}], "server_params": server}
+    params = {"result_record": {"model_config_fields": {"fast_path": True}}}
+    fields = build_result_record_fields(case, params)
+    assert fields["usp"] == 4 and fields["enforce_eager"] is True and fields["fast_path"] is False
+    server["stage_overrides"] = {"0": {"parallel_config": {"sequence_parallel_size": 8}}}
+    assert build_result_record_fields(case, params)["usp"] == 8
+
+
+def test_result_record_applies_stage_overrides_to_the_base_topology(tmp_path):
+    from tests.dfx.conftest import build_result_record_fields
+
+    deploy = tmp_path / "deploy.yaml"
+    deploy.write_text(
+        "dtype: bfloat16\n"
+        "stages:\n"
+        "  - stage_id: 0\n"
+        "    devices: '0'\n"
+        "    default_sampling_params: {num_inference_steps: 4}\n"
+        "    model_config: {flag: true, nested: {keep: 1, change: 2}}\n",
+        encoding="utf-8",
+    )
+    overrides = {
+        "0": {
+            "devices": "0,1,2,3",
+            "enforce_eager": False,
+            "parallel_config": {"sequence_parallel_size": 4, "ulysses_degree": 4},
+            "model_config": {"flag": False, "nested": {"change": 3}},
+        }
+    }
+    case: dict[str, Any] = {
+        "mark": [{"hardware_marks": {"res": {"cuda": "H100"}, "num_cards": 4}}],
+        "server_params": {"serve_args": {"deploy-config": str(deploy)}, "stage_overrides": overrides},
+    }
+    fields = build_result_record_fields(case, {"result_record": {"model_config_fields": {"flag": True, "nested": {}}}})
+    assert fields == {
+        "physical_model_cards": 4,
+        "platform": "cuda",
+        "deploy_config": str(deploy),
+        "stage_overrides": overrides,
+        "stage_count": 1,
+        "dtype": "bfloat16",
+        "tensor_parallel_size": 1,
+        "sequence_parallel_size": 4,
+        "ulysses_degree": 4,
+        "ring_degree": 1,
+        "usp": 4,
+        "enforce_eager": False,
+        "num_inference_steps": 4,
+        "flag": False,
+        "nested": {"keep": 1, "change": 3},
+    }
+    case["server_params"]["stage_overrides"] = {"1": {"devices": "1"}}
+    with pytest.raises(ValueError, match="unknown stage"):
+        build_result_record_fields(case, {"result_record": {}})
+
+
+@pytest.mark.parametrize("cards", [2, 4])
+@pytest.mark.parametrize("outcome", ["valid", "regression", "missing_baseline", "missing_hardware", "wrong_hardware"])
+def test_lingbot_clean_kv_requires_matching_h100_baseline(monkeypatch, cards, outcome):
+    from tests.dfx.conftest import (
+        PerformanceBaselineRegressionError,
+        load_benchmark_configs,
+        resolve_baseline_for_sweep,
+    )
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
+    monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
+    by_name = {case["test_name"]: case for case in configs}
+    test_name = f"test_lingbot_world_realtime_cuda_usp{cards}_fast_clean_kv"
+    (configured_params,) = by_name[test_name]["benchmark_params"]
+    params = dict(configured_params)
+    baseline = params["baseline"]
+    (bf16_params,) = by_name["test_lingbot_world_realtime_cuda"]["benchmark_params"]
+    assert set(baseline) == {"H100"}
+    assert len(baseline["H100"]) == 7
+    assert baseline["H100"].keys() == bf16_params["baseline"]["H100"].keys()
+    assert baseline["H100"] != bf16_params["baseline"]["H100"]
+
+    hardware = {"missing_hardware": None, "wrong_hardware": "H200"}.get(outcome, "H100")
+    if outcome == "missing_baseline":
+        del params["baseline"]
+
+    def benchmark(**kwargs):
+        assert kwargs["test_name"] == test_name
+        assert kwargs["baseline_config"] == params.get("baseline")
+        result = {**_realtime_video_perf_record(), **baseline["H100"], "Hardware": hardware}
+        result["baseline"] = resolve_baseline_for_sweep(kwargs["baseline_config"], sweep_index=kwargs["sweep_index"])
+        if outcome == "regression":
+            result["mean_video_rtf"] *= 2
+        return result
+
+    monkeypatch.setattr(runner, "run_benchmark", benchmark)
+    monkeypatch.setattr(runner, "get_runtime_resource_label", lambda: hardware or "H100")
+    expected = {
+        "valid": nullcontext(),
+        "regression": pytest.raises(PerformanceBaselineRegressionError, match="mean_video_rtf"),
+        "missing_baseline": pytest.raises(AssertionError, match="No matching baseline for hardware 'H100'"),
+        "missing_hardware": pytest.raises(AssertionError, match="No matching baseline for hardware None"),
+        "wrong_hardware": pytest.raises(AssertionError, match="No matching baseline for hardware 'H200'"),
+    }
+    with expected[outcome]:
+        runner.test_performance_benchmark(
+            SimpleNamespace(host="localhost", port=8000, model="fixture-model"),
+            {"test_name": test_name, "params": params},
+            pytestconfig=PytestOptions(assert_baseline=False, require_baseline=True),
+        )
+
+
+def test_lingbot_npu_usp8_gates_on_a2_baseline(monkeypatch):
+    from tests.dfx.conftest import load_benchmark_configs, resolve_baseline_for_sweep
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
+    monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
+    test_name = "test_lingbot_world_realtime_npu_a2_usp8"
+    case = next(row for row in configs if row["test_name"] == test_name)
+    (params,) = case["benchmark_params"]
+
+    def benchmark(**kwargs):
+        result = {**_realtime_video_perf_record(), "Hardware": kwargs["resource_label"]}
+        baseline = kwargs["baseline_config"]
+        assert baseline == params["baseline"]
+        assert set(baseline) == {"A2"}
+        result.update(params["baseline"]["A2"])
+        result["baseline"] = resolve_baseline_for_sweep(baseline, sweep_index=kwargs["sweep_index"])
+        return result
+
+    monkeypatch.setattr(runner, "run_benchmark", benchmark)
+    monkeypatch.setattr(runner, "get_runtime_resource_label", lambda: "910B")
+    runner.test_performance_benchmark(
+        SimpleNamespace(host="localhost", port=8000, model="fixture-model"),
+        {"test_name": test_name, "params": params},
+        pytestconfig=PytestOptions(),
+    )
+
+
+def test_result_record_is_opt_in_and_derives_typed_fields(tmp_path):
+    from tests.dfx.conftest import build_result_record_fields
+
+    deploy = tmp_path / "deploy.yaml"
+    deploy.write_text(
+        "dtype: bfloat16\n"
+        "stages:\n"
+        "  - stage_id: 0\n"
+        "    parallel_config: {sequence_parallel_size: 8, ulysses_degree: 8}\n"
+        "    default_sampling_params: {num_inference_steps: 4}\n"
+        "    model_config: {explicit_flag: false}\n",
+        encoding="utf-8",
+    )
+    case = {
+        "mark": [{"hardware_marks": {"res": {"npu": "A2"}, "num_cards": 8}}, "full_model"],
+        "server_params": {"serve_args": {"deploy-config": str(deploy)}},
+    }
+    assert build_result_record_fields(case, {"dataset_name": "random"}) == {}
+    fields = build_result_record_fields(
+        case,
+        {
+            "dataset_name": "realtime-video",
+            "result_record": {
+                "dataset_name": "suite.json",
+                "model_config_fields": {"explicit_flag": True, "omitted_flag": True},
+            },
+        },
+    )
+    assert fields == {
+        "dataset_name": "suite.json",
+        "physical_model_cards": 8,
+        "platform": "npu",
+        "num_inference_steps": 4,
+        "deploy_config": str(deploy),
+        "stage_count": 1,
+        "dtype": "bfloat16",
+        "tensor_parallel_size": 1,
+        "sequence_parallel_size": 8,
+        "ulysses_degree": 8,
+        "ring_degree": 1,
+        "usp": 8,
+        "enforce_eager": None,
+        "explicit_flag": False,
+        "omitted_flag": True,
+    }
+    with pytest.raises(ValueError, match="unknown keys"):
+        build_result_record_fields(case, {"result_record": {"dataset": "x"}})
+    with pytest.raises(ValueError, match="non-empty string"):
+        build_result_record_fields(case, {"result_record": {"dataset_name": ""}})
+
+
+def test_result_record_multi_stage_records_count_without_per_stage_parallelism(tmp_path):
+    from tests.dfx.conftest import build_result_record_fields
+
+    deploy = tmp_path / "deploy.yaml"
+    deploy.write_text("stages:\n  - {stage_id: 0, dtype: float16}\n  - {stage_id: 1, dtype: float16}\n")
+    case = {
+        "mark": [{"hardware_marks": {"res": {"cuda": "H100"}, "num_cards": 2}}],
+        "server_params": {"serve_args": {"deploy_config": str(deploy)}},
+    }
+    fields = build_result_record_fields(case, {"result_record": {}})
+    assert fields == {
+        "physical_model_cards": 2,
+        "platform": "cuda",
+        "deploy_config": str(deploy),
+        "stage_count": 2,
+        "dtype": "float16",
+    }
+    with pytest.raises(ValueError, match="single-stage"):
+        build_result_record_fields(case, {"result_record": {"model_config_fields": {"flag": True}}})
+
+
+def test_lingbot_record_default_matches_pipeline_default():
+    import re
+    from pathlib import Path
+
+    from tests.dfx.conftest import load_benchmark_configs
+
+    source = (Path(__file__).resolve().parents[4] / "vllm_omni/diffusion/models/lingbot_world/pipeline.py").read_text(
+        encoding="utf-8"
+    )
+    match = re.search(r'model_config\.get\("lingbot_vae_spatial_sharding", (True|False)\)', source)
+    assert match, "pipeline default for lingbot_vae_spatial_sharding not found"
+    for row in load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json"))):
+        declared = row["benchmark_params"][0]["result_record"]["model_config_fields"]
+        expected = {"lingbot_vae_spatial_sharding": match.group(1) == "True"}
+        if row["test_name"].endswith("_fast_clean_kv"):
+            expected.update(lingbot_sp_fast_path=False, lingbot_reuse_last_step_kv=False)
+        assert declared == expected
+
+
+def test_run_benchmark_persists_record_dataset_label_and_keeps_backend(tmp_path, monkeypatch):
+    import io
+
+    from tests.dfx import conftest as dfx_conftest
+
+    monkeypatch.setenv("BENCHMARK_DIR", str(tmp_path))
+
+    class _FakePopen:
+        def __init__(self, command, **kwargs):
+            self.stdout = io.StringIO("")
+            self.stderr = io.StringIO("")
+            out = Path(command[command.index("--result-dir") + 1]) / command[command.index("--result-filename") + 1]
+            out.write_text(json.dumps({"completed": 3, "dataset_name": "realtime-video"}), encoding="utf-8")
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(dfx_conftest.subprocess, "Popen", _FakePopen)
+    record_fields = {"dataset_name": "test_lingbot_world_realtime.json", "physical_model_cards": 4, "usp": 4}
+    result = dfx_conftest.run_benchmark(
+        args=["--dataset-name", "realtime-video"],
+        test_name="test_lingbot_world_realtime_cuda_usp4_fast_clean_kv",
+        flow=1,
+        dataset_name="realtime-video",
+        num_prompt=3,
+        resource_label="H100",
+        record_fields=record_fields,
+    )
+    (result_path,) = tmp_path.rglob("*.json")
+    persisted = json.loads(result_path.read_text(encoding="utf-8"))
+    for record in (result, persisted):
+        assert record["dataset_name"] == "test_lingbot_world_realtime.json"
+        assert record["dataset_backend"] == "realtime-video"
+        assert record["physical_model_cards"] == 4 and record["usp"] == 4
+    assert "_realtime-video_" in result_path.name
+
+
+def test_apply_result_record_fields_rejects_overwriting_measured_fields():
+    from tests.dfx.conftest import apply_result_record_fields
+
+    measured = {"dataset_name": "realtime-video", "completed": 3, "usp": 4, "sequence_parallel_size": "4"}
+    merged = apply_result_record_fields(
+        dict(measured), {"dataset_name": "suite.json", "usp": 4, "sequence_parallel_size": 4, "platform": "cuda"}
+    )
+    assert merged == {
+        **measured,
+        "dataset_name": "suite.json",
+        "dataset_backend": "realtime-video",
+        "sequence_parallel_size": 4,
+        "platform": "cuda",
+    }
+    result = dict(measured)
+    with pytest.raises(ValueError, match=r"cannot overwrite measured result fields \['completed', 'usp'\]"):
+        apply_result_record_fields(result, {"dataset_name": "suite.json", "completed": 0, "usp": 8})
+    assert result == measured
+
+
+def test_lingbot_record_fields_merge_with_each_case_metadata():
+    """Every LingBot case's --metadata strings agree with its typed record fields."""
+    from pathlib import Path
+
+    from tests.dfx.conftest import apply_result_record_fields, build_result_record_fields, load_benchmark_configs
+
+    for case in load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json"))):
+        params = case["benchmark_params"][0]
+        metadata = params["metadata"]
+        entries = metadata if isinstance(metadata, list) else str(metadata).split()
+        measured = {"dataset_name": "realtime-video", **dict(entry.split("=", 1) for entry in entries)}
+        fields = build_result_record_fields(case, params)
+        assert {"sequence_parallel_size", "deploy_config"} <= measured.keys() & fields.keys()
+        merged = apply_result_record_fields(measured, fields)
+        assert merged["sequence_parallel_size"] == fields["usp"]
+        assert merged.get("stage_overrides") == case["server_params"].get("stage_overrides")
 
 
 @pytest.mark.parametrize("failure", ["warmup", "session", "finalization", "missing_scalar", "nonfinite"])
