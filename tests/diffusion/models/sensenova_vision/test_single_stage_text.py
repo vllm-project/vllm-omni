@@ -84,6 +84,42 @@ def test_request_mode_conflict():
         _pipeline()._apply_mode_defaults(req)
 
 
+@pytest.mark.parametrize("source", ["relative", "absolute", "remote"])
+@pytest.mark.parametrize("preprocessor", [False, True])
+def test_checkpoint_root(tmp_path, monkeypatch, mocker, source, preprocessor):
+    from dataclasses import dataclass
+
+    from vllm_omni.diffusion.models.sensenova_vision import pipeline_sensenova_vision as module
+
+    @dataclass
+    class Config:
+        model: str
+        revision: str = "pinned"
+
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / "snapshot"
+    root.mkdir()
+    (root / "config.json").write_text("{}")
+    if preprocessor:
+        (root / "preprocessor_config.json").write_text("{}")
+    before = list(root.iterdir())
+    model = {"relative": root.name, "absolute": str(root), "remote": "org/model"}[source]
+    config = Config(model)
+    download = mocker.patch.object(module, "download_weights_from_hf_specific", return_value=str(root))
+    tokenizer = mocker.patch.object(module.VLLMSenseNovaVisionTokenizer, "from_pretrained")
+    base = mocker.patch.object(BagelPipeline, "__init__", return_value=None)
+    mocker.patch.object(SenseNovaVisionPipeline, "_apply_sensenova_vision_defaults")
+    SenseNovaVisionPipeline(od_config=config)
+    tokenizer.assert_called_once_with(str(root), local_files_only=True, trust_remote_code=True)
+    assert base.call_args.kwargs["od_config"] == Config(str(root))
+    assert base.call_args.kwargs["tokenizer"] is tokenizer.return_value
+    assert config.model == model and list(root.iterdir()) == before
+    if source == "remote":
+        download.assert_called_once_with(model, "pinned", ["*"])
+    else:
+        download.assert_not_called()
+
+
 def _contexts() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], tuple[int, int]]:
     cache = SimpleNamespace(seq_lens=[8])
     context = {"kv_lens": [8], "ropes": [8], "past_key_values": cache}
