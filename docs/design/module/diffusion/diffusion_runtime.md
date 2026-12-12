@@ -214,6 +214,12 @@ sequenceDiagram
     Engine-->>Caller: chunk or final output
 ```
 
+When a stage uses [Torch Tweak](../../../user_guide/diffusion/torch_tweak.md),
+the busy loop also calls the worker method `tune_torch_tweak` once the
+scheduler, the RPC queue, and the abort queue have stayed empty for
+`idle_seconds`. Each call tunes one shape and cannot be interrupted, so a
+request that arrives during it waits for that shape.
+
 The engine catches request execution errors and turns them into per-request
 error outputs. A dead worker group is different: the executor marks itself
 failed, health checks raise `EngineDeadError`, and the owning stage client

@@ -44,6 +44,7 @@ class StableDiffusionXLPipeline(
     nn.Module, CFGParallelMixin, DiffusionPipelineProfilerMixin, SupportsComponentDiscovery
 ):
     _dit_modules: list[str] = ["unet"]
+    _torch_tweak_modules: tuple[str, ...] = ("unet",)
     _encoder_modules: list[str] = ["text_encoder", "text_encoder_2"]
     _vae_modules: list[str] = ["vae"]
     _resident_modules: list[str] = []

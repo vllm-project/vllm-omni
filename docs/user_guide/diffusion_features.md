@@ -345,6 +345,7 @@ The Diffusion Acceleration navigation groups the remaining guides as follows:
 | Attention | [Attention Backends](diffusion/attention_backends.md) |
 | Compilation | [Regional Compilation](diffusion/regional_compilation.md) |
 | Device graphs | [Denoise Step Graphs](diffusion/denoise_graph.md) |
+| Intel GPU backends | [Torch Tweak on Intel GPUs](diffusion/torch_tweak.md) |
 | VAE decode | [Wan VAE Decoder Fast Path](diffusion/vae_fast_path.md) |
 | Video extension | [Frame Interpolation](diffusion/frame_interpolation.md) |
 | Startup | [Startup and Loading](diffusion/startup_and_loading.md) |
