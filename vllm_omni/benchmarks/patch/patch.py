@@ -60,6 +60,7 @@ from vllm_omni.benchmarks.data_modules.mixed_omni_dataset import (
 )
 from vllm_omni.benchmarks.data_modules.omniinteract_dataset import (
     DEFAULT_OMNIINTERACT_REPO,
+    OmniInteractCase,
     OmniInteractDataset,
     OmniInteractEvaluationOptions,
     OmniInteractPreparedInput,
@@ -73,6 +74,7 @@ from vllm_omni.benchmarks.data_modules.seed_tts_dataset import (
     SeedTTSDesignDataset,
     SeedTTSSampleRequest,
     SeedTTSTextDataset,
+    SeedTTSTurn,
 )
 from vllm_omni.benchmarks.data_modules.sound_effect_dataset import SoundEffectDataset
 from vllm_omni.benchmarks.data_modules.ttsd_dataset import TTSDDataset
@@ -1112,6 +1114,9 @@ def get_samples(args, tokenizer, **kwargs):
     # Handle random-mm dataset (Omni's synthetic multimodal dataset)
     if args.dataset_name == "random-mm":
         dataset = OmniRandomMultiModalDataset(random_seed=args.seed, dataset_path=args.dataset_path)
+        video_options = {}
+        if (video_encode_fps := getattr(args, "random_mm_video_encode_fps", None)) is not None:
+            video_options["video_encode_fps"] = video_encode_fps
         input_requests = dataset.sample(
             tokenizer=tokenizer,
             num_requests=args.num_prompts,
@@ -1125,6 +1130,7 @@ def get_samples(args, tokenizer, **kwargs):
             bucket_config=args.random_mm_bucket_config,
             request_id_prefix=args.request_id_prefix,
             no_oversample=args.no_oversample,
+            **video_options,
         )
         return input_requests
     else:
@@ -1145,6 +1151,27 @@ class AudioStreamDetails(TypedDict):
     chunk_arrival_times_s: list[float]
     chunk_sizes_bytes: list[int]
     response_end_s: float | None
+
+
+@dataclass
+class MixRequestFuncInput(RequestFuncInput):
+    """Non-slots request input carrying vLLM-Omni per-request metadata.
+
+    ``video_sample`` and ``measured`` stay undeclared: tests branch on ``hasattr``.
+    """
+
+    omni_chat_messages: list[dict[str, Any]] | None = None
+    mm_position: Literal["first", "last"] | None = None
+    seed_tts_row: bool = False
+    seed_tts_system_prompt: str | None = None
+    seed_tts_speech_extra: dict[str, Any] | None = None
+    seed_tts_turns: tuple[SeedTTSTurn, ...] = ()
+    seed_tts_utterance_id: str | None = None
+    seed_tts_input_audio: str | None = None
+    omniinteract_case: OmniInteractCase | None = None
+    omniinteract_options: OmniInteractSessionOptions | None = None
+    omniinteract_prepared_input: OmniInteractPreparedInput | None = None
+    duplex_eval_sample: OmniDuplexEvalSampleRequest | None = None
 
 
 @dataclass
@@ -3337,7 +3364,9 @@ async def _async_request_omniinteract(
     return output
 
 
-async def _async_request_duplex_eval(request: RequestFuncInput, *, pbar: tqdm | None) -> MixRequestFuncOutput:
+async def _async_request_duplex_eval(
+    request: RequestFuncInput, *, pbar: tqdm | None, backend: str = "openai-realtime-duplex"
+) -> MixRequestFuncOutput:
     from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import AdmissionMetrics, generate_sample
     from vllm_omni.clients.duplex import DuplexProtocolError, metric_mean
 
@@ -3379,6 +3408,7 @@ async def _async_request_duplex_eval(request: RequestFuncInput, *, pbar: tqdm | 
                         instructions=sample.instructions,
                         additional_headers=headers or None,
                         extra_body=dict(request.extra_body or {}),
+                        backend=backend,
                     ),
                     timeout=deadline,
                 )
@@ -3458,7 +3488,7 @@ async def _async_request_duplex_eval(request: RequestFuncInput, *, pbar: tqdm | 
         logger.error("Omni-DuplexEval Realtime request failed: %s", output.error)
     except Exception:
         output.error = traceback.format_exc()
-        logger.error("Omni-DuplexEval Realtime request failed: %s", output.error)
+        logger.error("Omni-DuplexEval %s request failed: %s", backend, output.error)
     output.duplex_admission_retries = admission.retry_count
     output.duplex_admission_wait_ms = admission.wait_ms
     output.latency = time.perf_counter() - output.start_time
@@ -3856,6 +3886,23 @@ async def async_request_openai_realtime_duplex(
     return output
 
 
+async def async_request_openai_live(
+    request_func_input: RequestFuncInput,
+    session: aiohttp.ClientSession,
+    pbar: tqdm | None = None,
+) -> MixRequestFuncOutput:
+    """OpenAI Live ``/v1/live/sessions`` sessions; Omni-DuplexEval samples only."""
+    del session
+    if getattr(request_func_input, "duplex_eval_sample", None) is not None:
+        return await _async_request_duplex_eval(request_func_input, pbar=pbar, backend="openai-live")
+    output = MixRequestFuncOutput()
+    output.prompt_len = request_func_input.prompt_len
+    output.error = "--backend openai-live requires --dataset-name omni-duplex-eval"
+    if pbar:
+        pbar.update(1)
+    return output
+
+
 async def async_request_openai_realtime_chat(
     request_func_input: RequestFuncInput,
     session: aiohttp.ClientSession,
@@ -3914,6 +3961,9 @@ if "openai-audio-speech" not in OPENAI_COMPATIBLE_BACKENDS:
 ASYNC_REQUEST_FUNCS["openai-realtime-duplex"] = async_request_openai_realtime_duplex
 if "openai-realtime-duplex" not in OPENAI_COMPATIBLE_BACKENDS:
     OPENAI_COMPATIBLE_BACKENDS.append("openai-realtime-duplex")
+ASYNC_REQUEST_FUNCS["openai-live"] = async_request_openai_live
+if "openai-live" not in OPENAI_COMPATIBLE_BACKENDS:
+    OPENAI_COMPATIBLE_BACKENDS.append("openai-live")
 ASYNC_REQUEST_FUNCS["openai-realtime-tts"] = async_request_openai_realtime_duplex
 if "openai-realtime-tts" not in OPENAI_COMPATIBLE_BACKENDS:
     OPENAI_COMPATIBLE_BACKENDS.append("openai-realtime-tts")
@@ -4197,7 +4247,7 @@ async def benchmark(
         or isinstance(test_mm_content, dict)
         or (isinstance(test_mm_content, list) and all(isinstance(item, dict) for item in test_mm_content))
     ), "multi_modal_data must be a dict or list[dict]"
-    test_input = RequestFuncInput(
+    test_input: RequestFuncInput = MixRequestFuncInput(
         model=model_id,
         model_name=model_name,
         prompt=test_prompt,
@@ -4399,7 +4449,7 @@ async def benchmark(
                     req_lora_module = next(lora_iter)
                     req_model_id, req_model_name = req_lora_module, req_lora_module
 
-                request_func_input = RequestFuncInput(
+                request_func_input = MixRequestFuncInput(
                     model=req_model_id,
                     model_name=req_model_name,
                     prompt=prompt,
@@ -4649,24 +4699,9 @@ async def benchmark(
     ]
     if duplex_session_metrics:
         result["duplex_session_metrics"] = duplex_session_metrics
-        from vllm_omni.clients.duplex import distribution_summary
+        from vllm_omni.benchmarks.duplex_session_metrics import duplex_stream_metrics
 
-        for session_key, result_key, digits in (
-            ("stream_ttft_ms", "duplex_stream_ttft_ms", 3),
-            ("stream_ttfp_ms", "duplex_stream_ttfp_ms", 3),
-            ("stream_rtf", "duplex_stream_rtf", 6),
-        ):
-            values = [
-                float(value)
-                for metric in duplex_session_metrics
-                if isinstance((value := metric.get(session_key)), int | float)
-                and not isinstance(value, bool)
-                and np.isfinite(value)
-                and value >= 0
-            ]
-            summary = distribution_summary(values, digits=digits)
-            if summary is not None:
-                result[result_key] = summary
+        result.update(duplex_stream_metrics(duplex_session_metrics))
     if omniinteract_summary is not None:
         result["omniinteract"] = omniinteract_summary
     if duplex_eval_summary is not None:

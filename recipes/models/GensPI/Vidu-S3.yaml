@@ -166,6 +166,8 @@ guide: |
   | `model_variant` | required | `model_config` value selecting the task and backbone |
   | `text_encoder_device` | rank 0's device | `model_config` value for non-TP text encoder placement; omit under TP4 |
   | `task_type` | — | Optional `Omni` startup check matching the variant task |
+  | `keep_models_resident` | Mini: whether every rank's card has room (CUDA only); Pro: `false` | Offline `model_config` value keeping the VAE, backbone and refiner loaded between stages and requests; realtime uses `stage_residency` |
+  | `conditioning_cache_size` | Mini: `4`; Pro: `0` | Offline `model_config` value: recent prompts and media whose conditioning is kept, per kind; `0` keeps none; media only on Pro |
   | `num_frames` | 1 at the framework boundary | Avatar treats 1 as omitted and uses 25; Editing treats 1 as whole source |
   | `backbone_resolution` | `512` | Backbone area preset: `384`, `512`, `768`, `360p`, `480p`, `540p`, `720p`, `1080p` |
   | `image_path`, `audio_path` | — | Avatar portrait and driving audio |
@@ -176,7 +178,5 @@ guide: |
 
   - [Model card](https://huggingface.co/GensPI/Vidu-S3)
   - [Technical report](https://arxiv.org/abs/2612.05429)
-  - [Recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md)
-
-  Online serving and uploaded HTTP media are not supported. Use the offline
-  `Omni` entrypoint with local media paths in `extra_args`.
+  - [RTX 5090 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md)
+  - [H200 realtime WebSocket recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-H200.md)

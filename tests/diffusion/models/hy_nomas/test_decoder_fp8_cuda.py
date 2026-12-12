@@ -35,6 +35,7 @@ def runtime_config(tmp_path):
         yield options
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1)
 @pytest.mark.parametrize("load_device", ["cuda", "cpu"], ids=["resident", "cpu-offload"])
 @torch.inference_mode()

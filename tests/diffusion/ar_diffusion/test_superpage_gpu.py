@@ -140,6 +140,7 @@ def test_superpage_visible_multiset_and_dense_order(frame, sink, heads):
     ss.close()
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1)
 @torch.inference_mode()
 def test_superpage_compiled_graph_changes_layers_and_current_kv():
@@ -175,6 +176,7 @@ def test_superpage_compiled_graph_changes_layers_and_current_kv():
         state.close()
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1)
 @torch.inference_mode()
 def test_superpage_action_and_capacity_errors(monkeypatch):

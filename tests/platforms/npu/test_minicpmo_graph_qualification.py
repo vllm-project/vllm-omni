@@ -208,20 +208,21 @@ def test_compact_projection_uses_wide_frame_positions(rows, frame):
 
 
 @pytest.mark.parametrize(
-    ("rows", "wide_capacity", "near_full_enabled", "mismatch"),
+    ("rows", "wide_capacity", "replica_route", "session_mode", "mismatch"),
     [
-        (2, 512, False, None),
-        (8, 256, False, None),
-        (12, 256, True, None),
-        (13, 256, True, None),
-        (14, 256, False, None),
-        (14, 256, True, None),
-        (16, 512, False, None),
-        (8, 256, False, "hidden"),
-        (16, 256, False, "kv"),
+        (2, 512, None, "turn", None),
+        (8, 256, None, "turn", None),
+        (12, 256, "half", "turn", None),
+        (13, 256, "half", "turn", None),
+        (14, 256, None, "turn", None),
+        (14, 256, "half", "duplex", None),
+        (14, 256, "half", "turn", None),
+        (16, 512, None, "turn", None),
+        (8, 256, None, "turn", "hidden"),
+        (16, 256, None, "turn", "kv"),
     ],
 )
-def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity, near_full_enabled, mismatch):
+def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity, replica_route, session_mode, mismatch):
     monkeypatch.setattr(torch.npu, "Stream", lambda: None)
     monkeypatch.setattr(torch.npu, "graph_pool_handle", lambda: None)
     tokens = rows * 16
@@ -235,10 +236,10 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
         cache_config=Mock(block_size=128),
         additional_config={
             "minicpmo_talker_wide_graph_capacity": wide_capacity,
-            "minicpmo_talker_compact_near_full": near_full_enabled,
+            "minicpmo_talker_replica_route": replica_route,
         },
     )
-    runner.model_config = Mock(max_model_len=512)
+    runner.model_config = Mock(max_model_len=512, session_mode=session_mode)
     runner.model_state = Mock(attn_metadata={"layer": metadata})
     runner.model_state._request_token_spans.return_value = [(i, i + 16) for i in range(0, tokens, 16)]
     batch = Mock(num_reqs=rows, has_prefill=False, seq_lens_np=np.full(rows, 32))
@@ -248,7 +249,7 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
         "positions": torch.arange(tokens),
     }
 
-    if rows == 12 or (13 <= rows <= 14 and not near_full_enabled):
+    if rows == 12 or (13 <= rows <= 14 and (replica_route, session_mode) != ("half", "turn")):
         assert talker_batched_decode.prepare(runner, None, inputs, batch, 16) is None
         return
     if rows > 8 and wide_capacity == 256:

@@ -63,8 +63,8 @@ def _render(changed_files: list[str]) -> str:
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda :email: Nightly Collection & Email", None, None),
         (
             CUDA_BOOTSTRAP_STEPS,
-            "/ci-cuda nightly-omni-minicpmo-4-5-default-seed-tts",
-            "nightly-omni-minicpmo-4-5-default-seed-tts",
+            "/ci-cuda nightly-omni-minicpmo-4-5-async-seed-tts",
+            "nightly-omni-minicpmo-4-5-async-seed-tts",
             "image-build",
         ),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda unknown-job", None, None),
@@ -96,7 +96,7 @@ def test_comment_job_upload(monkeypatch, capsys, bootstrap, body, expected, imag
         assert args == ["buildkite-agent", "meta-data", "get", "buildkite:webhook"]
         return json.dumps({"action": "created", "comment": {"body": body}})
 
-    uploads = []
+    uploads: list[str] = []
     artifact_uploads = []
     monkeypatch.setattr(upload_pipeline, "_upload_shard_file_lists", lambda: artifact_uploads.append(len(uploads)))
     monkeypatch.setattr(runtime_shard, "_write_file_shards", lambda root, slug, bins: None)
@@ -139,7 +139,7 @@ def test_label_event_uses_regular_bootstrap(monkeypatch, bootstrap):
     monkeypatch.setenv("BUILDKITE_GITHUB_ACTION", "labeled")
     monkeypatch.setenv("BUILDKITE_PULL_REQUEST_LABELS", "ready")
     monkeypatch.setattr(sys, "argv", ["upload_pipeline.py", "--upload", str(bootstrap)])
-    uploads = []
+    uploads: list[str] = []
 
     def render_pipeline(path, *, force_all, e2e_only):
         assert path == upload_pipeline.ROOT / bootstrap
@@ -306,15 +306,7 @@ def test_mirror_hardwares_l4_1_expands_to_agents_and_plugins(monkeypatch: pytest
     step = rendered["steps"][0]
     assert "mirror_hardwares" not in step
     assert step["agents"]["queue"] == "l4-k8s"
-    assert step["retry"] == {
-        "manual": {"permit_on_passed": True},
-        "automatic": [
-            {"exit_status": -1, "limit": 1},
-            {"exit_status": 128, "limit": 1},
-            {"signal_reason": "agent_stop", "limit": 1},
-            {"signal_reason": "agent_refused", "limit": 1},
-        ],
-    }
+    assert step["retry"] == _load_mirror_hardwares()["l4_1"]["retry"]
     container = step["plugins"][0]["kubernetes"]["podSpec"]["containers"][0]
     assert container["image"].endswith("$BUILDKITE_COMMIT")
     assert container["resources"]["limits"]["nvidia.com/gpu"] == 1
@@ -323,6 +315,7 @@ def test_mirror_hardwares_l4_1_expands_to_agents_and_plugins(monkeypatch: pytest
     assert "HF_TOKEN" not in env_names
     assert step["commands"] == [
         CUDA_HF_TOKEN_EXPORT,
+        ". .buildkite/cuda/scripts/setup_cuda_compat.sh",
         "python3 .buildkite/cuda/scripts/check_vllm_runtime.py",
         "pytest -sv tests/example",
     ]
@@ -336,6 +329,7 @@ def test_every_hardware_preset_uses_shared_retry() -> None:
         assert preset["retry"]["automatic"] == [
             {"exit_status": -1, "limit": 1},
             {"exit_status": 128, "limit": 1},
+            {"exit_status": 42, "limit": 2},
             {"signal_reason": "agent_stop", "limit": 1},
             {"signal_reason": "agent_refused", "limit": 1},
         ]
@@ -423,6 +417,7 @@ def test_cuda_mirror_hardwares_scope_hf_tokens() -> None:
         assert "HF_TOKEN" not in env_names
         assert step["commands"][0] == CUDA_HF_TOKEN_EXPORT
         assert step["commands"][1:] == [
+            ". .buildkite/cuda/scripts/setup_cuda_compat.sh",
             "python3 .buildkite/cuda/scripts/check_vllm_runtime.py",
             "pytest -sv tests/example",
         ]
@@ -1147,3 +1142,42 @@ def test_lingbot_recording_commands_preserve_independent_checks_and_failure_stat
             assert "each test will validate its required inputs" in result.stdout
     else:
         assert len(calls) == 1
+
+
+def _step_commands(step: dict) -> list[str]:
+    raw = step.get("commands", step.get("command")) or []
+    if isinstance(raw, str):
+        return [raw]
+    return [str(item) for item in raw]
+
+
+def _commands_are_subsequence(needle: list[str], haystack: list[str]) -> bool:
+    remaining = iter(haystack)
+    return all(command in remaining for command in needle)
+
+
+def test_dockerfile_ci_only_retains_jobs_that_depend_on_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Dockerfile.ci-only change must keep every Ready job whose dependencies include it."""
+    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
+    monkeypatch.setattr("upload_pipeline._plan_automatic_shard", lambda step: step)
+    doc = yaml.safe_load(CUDA_READY_YAML.read_text(encoding="utf-8"))
+    changed_files = ["docker/Dockerfile.ci"]
+    expected = []
+    for step in _leaf_steps(doc.get("steps") or []):
+        deps = _resolve_source_file_dependencies(step)
+        if deps is not None and upload_pipeline._match_source_file(changed_files, deps):
+            expected.append(_step_commands(step))
+    assert expected, "no Ready job lists docker/Dockerfile.ci in source_file_dependencies"
+
+    rendered = _render_test_pipeline(
+        doc,
+        changed_files=changed_files,
+        pipeline_path=CUDA_READY_YAML,
+    )
+    rendered_commands = [_step_commands(step) for step in _leaf_steps(rendered.get("steps") or [])]
+    missing = [
+        commands
+        for commands in expected
+        if not any(_commands_are_subsequence(commands, rendered_cmd) for rendered_cmd in rendered_commands)
+    ]
+    assert not missing

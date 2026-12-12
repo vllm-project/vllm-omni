@@ -293,7 +293,7 @@ class MiniMaxH3DenoiseBranch:
         audio_x = self.audio_x_base.clone()
         audio_x[0].index_copy_(0, self.audio_pos_dev, audio_rows)
         if video_target_timesteps is None and audio_target_timesteps is None:
-            unique_timesteps, inverse_indices = self._unique_step_timesteps(
+            unique_timesteps, inverse_indices = self.unique_step_timesteps(
                 t_video=t_video,
                 t_audio=t_audio,
                 imgvid_cond_timestep=imgvid_cond_timestep,
@@ -319,7 +319,7 @@ class MiniMaxH3DenoiseBranch:
             "inverse_indices": inverse_indices,
         }
 
-    def _unique_step_timesteps(
+    def unique_step_timesteps(
         self,
         *,
         t_video: float,
@@ -327,7 +327,11 @@ class MiniMaxH3DenoiseBranch:
         imgvid_cond_timestep: float,
         audio_ref_cond_timestep: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Sorted unique timesteps and inverse indices of fill_timesteps' rows, without a host sync."""
+        """Sorted unique timesteps and inverse indices of fill_timesteps' rows, without a host sync.
+
+        The unique tensor carries ``_h3_host_key`` so the AdaLN projection cache
+        can name the step without hashing the embedding on the host.
+        """
         audio_timestep = t_audio if self.locked_audio_rows is None else 1.0
         sources = (t_video, t_video, imgvid_cond_timestep, audio_timestep, audio_ref_cond_timestep)
         values = torch.tensor([float(value) for value in sources], dtype=torch.float32).tolist()
@@ -335,6 +339,7 @@ class MiniMaxH3DenoiseBranch:
         lookup = [unique.index(value) if value in unique else 0 for value in values]
         unique_dev = self._upload(torch.tensor(unique, dtype=torch.float32))
         lookup_dev = self._upload(torch.tensor(lookup, dtype=torch.long))
+        setattr(unique_dev, "_h3_host_key", repr(unique))
         return unique_dev, lookup_dev[self.timestep_group_dev]
 
     def _upload(self, host: torch.Tensor) -> torch.Tensor:

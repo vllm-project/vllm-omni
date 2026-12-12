@@ -38,6 +38,7 @@ def _encoder() -> torch.nn.Module:
     return AudioVAE(config, build_decoder=False).eval().encoder
 
 
+@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_packed_prompt_encoder_matches_transformers():
@@ -59,6 +60,7 @@ def test_packed_prompt_encoder_matches_transformers():
     assert (packed - reference).abs().max().item() <= tolerance
 
 
+@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("graphs", [False, True])

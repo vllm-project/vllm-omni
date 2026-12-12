@@ -220,10 +220,12 @@ class StageEngineCoreClientBase(StageClientBase):
         try:
             # Concrete clients place AsyncMPClient next in the cooperative MRO;
             # the mixin's declared base exposes only object.__init__ to mypy.
+            # vLLM v0.35 renamed the upstream parameter to ``collect_stats``;
+            # Omni's own ``log_stats`` name is translated at this call.
             super().__init__(  # type: ignore[call-arg]
                 vllm_config,
                 executor_class,
-                log_stats=log_stats,
+                collect_stats=log_stats,
                 client_addresses=client_addresses,
                 client_count=client_count,
                 client_index=client_index,

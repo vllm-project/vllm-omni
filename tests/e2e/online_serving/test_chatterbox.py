@@ -35,7 +35,7 @@ SERVERS = [
 @pytest.mark.core_model
 @pytest.mark.slow
 @pytest.mark.tts
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", SERVERS, indirect=True)
 def test_text_to_audio_001(omni_server, online_client):
     """The built-in voice works without reference encoders or a transcript."""

@@ -19,6 +19,7 @@ from vllm_omni.engine.duplex.contracts import (
     duplex_resource_request_belongs_to_session,
 )
 from vllm_omni.engine.duplex.plugin import DuplexDataPlane, EncodeAudio
+from vllm_omni.model_executor.models.nemotron_voicechat.runtime_info import FAST_PATH_CALL, FAST_PATH_RESPONSE
 from vllm_omni.outputs.duplex import (
     get_duplex_output_decision,
 )
@@ -257,7 +258,8 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
                 state.text_frames += 1
                 # Bind suppression to the originating acoustic frame, not to
                 # the session's current call state when the codec catches up.
-                if _coerce_ints(metadata.get("nvc_function_fast_path"))[-1:] == [1]:
+                fast_path = _coerce_ints(metadata.get("nvc_function_fast_path"))[-1:]
+                if fast_path in ([FAST_PATH_CALL], [FAST_PATH_RESPONSE]):
                     state.suppressed_audio_frames.add(state.text_frames)
                 if token_id == ids["eos"]:
                     if state.audio_frames >= state.text_frames:
