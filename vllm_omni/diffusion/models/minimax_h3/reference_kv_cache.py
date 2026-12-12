@@ -5,14 +5,13 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import torch
 from torch.profiler import record_function
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.kv_offload_config import ReferenceKVConfig
-from vllm_omni.platforms import current_omni_platform
+from vllm_omni.diffusion.offloader.layerwise_kv_offloader import LayerwiseKVOffloader
 
 _log = init_logger(__name__)
 
@@ -64,11 +63,8 @@ class _MiniMaxH3ReferenceKVBase:
         if host_quantization not in {"none", "fp8", "int8"}:
             raise ValueError(f"host_quantization must be one of none, fp8, int8, got {host_quantization!r}")
         self.host_quantization = host_quantization
-        self.effective_host_quantization = host_quantization
         self.stats = MiniMaxH3ReferenceKVStats()
 
-        self._host_pool: torch.Tensor | None = None
-        self._host_scale_pool: torch.Tensor | None = None
         self._local_sequence_rows: int | None = None
         self._global_sequence_rows: int | None = None
         self._global_non_reference_positions: torch.Tensor | None = None
@@ -80,13 +76,8 @@ class _MiniMaxH3ReferenceKVBase:
         self._layers_seen: set[int] = set()
 
     @property
-    def host_bytes(self) -> int:
-        total = 0
-        if self._host_pool is not None:
-            total += self._host_pool.numel() * self._host_pool.element_size()
-        if self._host_scale_pool is not None:
-            total += self._host_scale_pool.numel() * self._host_scale_pool.element_size()
-        return total
+    def _has_host_pool(self) -> bool:
+        return False
 
     @property
     def current_step(self) -> int | None:
@@ -206,13 +197,13 @@ class _MiniMaxH3ReferenceKVBase:
         self.stats.projection_total_rows += total_rows
 
     def _is_refresh_step(self, step: int) -> bool:
-        if self._host_pool is None:
+        if not self._has_host_pool:
             return True
         return self.refresh_interval > 0 and step % self.refresh_interval == 0
 
 
 class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
-    """Layerwise asynchronous H2D staging backed by a small device ring.
+    """Layerwise asynchronous H2D staging backed by :class:`LayerwiseKVOffloader`.
 
     Refresh steps capture the balanced K/V head shard after Ulysses All-to-All.
     Reuse steps prefetch one layer at a time from the pinned host pool. Layer
@@ -246,6 +237,8 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
             global_reference_rows=global_reference_rows,
             device=device,
             refresh_interval=config.kv_refresh_interval,
+            ring_size=config.ring_size,
+            pin_memory=config.pin_memory,
             host_quantization=config.kv_host_quantization,
         )
         _log.info(
@@ -283,163 +276,41 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
             host_quantization=host_quantization,
         )
         self.ring_size = int(ring_size)
-        self.stats = MiniMaxH3ReferenceKVStats()
-        self._device_ring: torch.Tensor | None = None
-        self._device_scale_ring: torch.Tensor | None = None
-        self._copy_stream: Any | None = None
-        self._slot_layers: list[int | None] = [None] * self.ring_size
-        self._ready_events: list[Any | None] = [None] * self.ring_size
-        self._consumed_events: list[Any | None] = [None] * self.ring_size
+        self._offloader = LayerwiseKVOffloader(
+            num_layers=self.num_layers,
+            device=self.device,
+            ring_size=self.ring_size,
+            pin_memory=self.pin_memory,
+            host_quantization=self.host_quantization,
+            head_axis=-2,
+            profile_prefix="minimax_h3.ref_kv_tier2",
+            log_prefix="MiniMax-H3 reference-KV Tier2",
+        )
+
+    @property
+    def _has_host_pool(self) -> bool:
+        return self._offloader.has_host_pool
+
+    @property
+    def effective_host_quantization(self) -> str:
+        return self._offloader.effective_host_quantization
+
+    @property
+    def host_bytes(self) -> int:
+        return self._offloader.host_bytes
 
     @property
     def device_staging_bytes(self) -> int:
-        total = 0
-        if self._device_ring is not None:
-            total += self._device_ring.numel() * self._device_ring.element_size()
-        if self._device_scale_ring is not None:
-            total += self._device_scale_ring.numel() * self._device_scale_ring.element_size()
-        return total
+        return self._offloader.device_staging_bytes
 
-    def _fall_back_to_int8(self, reason: Exception | str) -> None:
-        if self.effective_host_quantization == "int8":
-            return
-        requested = self.effective_host_quantization
-        self.effective_host_quantization = "int8"
-        self.stats.quantization_fallbacks += 1
-        _log.warning(
-            "MiniMax-H3 reference-KV Tier2 %s host quantization is unavailable; falling back to INT8: %s",
-            requested,
-            reason,
-        )
-
-    def _fall_back_to_none(self, reason: Exception | str) -> None:
-        if self.effective_host_quantization == "none":
-            return
-        requested = self.effective_host_quantization
-        self.effective_host_quantization = "none"
-        self.stats.quantization_fallbacks += 1
-        _log.warning(
-            "MiniMax-H3 reference-KV Tier2 %s host quantization is unavailable; "
-            "falling back to unquantized host storage: %s",
-            requested,
-            reason,
-        )
-
-    def _probe_quantization(self, like: torch.Tensor) -> None:
-        if self.effective_host_quantization == "fp8":
-            fp8_dtype = getattr(torch, "float8_e4m3fn", None)
-            if fp8_dtype is None:
-                self._fall_back_to_int8("torch.float8_e4m3fn is unavailable")
-            else:
-                try:
-                    probe = like.reshape(-1)[: min(16, like.numel())].to(fp8_dtype)
-                    host_probe = probe.to(device="cpu")
-                    device_probe = torch.empty(
-                        host_probe.shape,
-                        dtype=fp8_dtype,
-                        device=self.device,
-                    )
-                    device_probe.copy_(host_probe, non_blocking=False)
-                    device_probe.to(dtype=like.dtype)
-                except Exception as exc:
-                    self._fall_back_to_int8(exc)
-
-        if self.effective_host_quantization != "int8":
-            return
-        try:
-            sample = like[: min(2, like.shape[0])]
-            pair = torch.stack((sample, sample), dim=0)
-            absmax = pair.abs().amax(dim=(1, 3)).to(dtype=torch.float32)
-            scales = (absmax / 127.0).clamp_min(torch.finfo(torch.float32).tiny)
-            encoded = (
-                torch.round(pair / scales.to(dtype=pair.dtype)[:, None, :, None]).clamp_(-127, 127).to(dtype=torch.int8)
-            )
-            host_probe = encoded.to(device="cpu")
-            device_probe = torch.empty(
-                host_probe.shape,
-                dtype=torch.int8,
-                device=self.device,
-            )
-            device_probe.copy_(host_probe, non_blocking=False)
-            device_probe.to(dtype=like.dtype) * scales.to(dtype=like.dtype)[:, None, :, None]
-        except Exception as exc:
-            self._fall_back_to_none(exc)
-
-    @staticmethod
-    def _empty_host_tensor(
-        shape: tuple[int, ...],
-        *,
-        dtype: torch.dtype,
-        pin_memory: bool,
-        device_type: str,
-    ) -> torch.Tensor:
-        kwargs = {"size": shape, "dtype": dtype, "device": "cpu"}
-        try:
-            return torch.empty(**kwargs, pin_memory=pin_memory)
-        except RuntimeError:
-            if device_type != "cpu" or not pin_memory:
-                raise
-            return torch.empty(**kwargs)
-
-    def _allocate_post_ulysses_host_pool(self, reference_k: torch.Tensor) -> None:
-        self._probe_quantization(reference_k)
-        mode = self.effective_host_quantization
-        if mode == "none":
-            storage_dtype = reference_k.dtype
-        elif mode == "int8":
-            storage_dtype = torch.int8
-        else:
-            storage_dtype = torch.float8_e4m3fn
-
-        # Keep each layer's K/V contiguous for the layerwise H2D copy.
-        shape = (self.num_layers, 2, *reference_k.shape)
-        self._host_pool = self._empty_host_tensor(
-            shape,
-            dtype=storage_dtype,
-            pin_memory=self.pin_memory,
-            device_type=self.device.type,
-        )
-        if mode == "int8":
-            scale_shape = (self.num_layers, 2, int(reference_k.shape[-2]))
-            self._host_scale_pool = self._empty_host_tensor(
-                scale_shape,
-                dtype=torch.float32,
-                pin_memory=self.pin_memory,
-                device_type=self.device.type,
-            )
-        _log.info(
-            "MiniMax-H3 reference-KV Tier2 post-Ulysses host pool populated: "
-            "shape=%s, source_dtype=%s, storage_dtype=%s, quantization=%s, "
-            "pinned=%s, bytes=%d",
-            tuple(self._host_pool.shape),
-            reference_k.dtype,
-            self._host_pool.dtype,
-            mode,
-            self._host_pool.is_pinned(),
-            self.host_bytes,
-        )
-
-    def _encode_reference_pair(
-        self,
-        reference_k: torch.Tensor,
-        reference_v: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        pair = torch.stack((reference_k, reference_v), dim=0)
-        mode = self.effective_host_quantization
-        if mode == "none":
-            return pair, None
-        if mode == "fp8":
-            fp8_limit = torch.finfo(torch.float8_e4m3fn).max
-            return pair.clamp(-fp8_limit, fp8_limit).to(dtype=torch.float8_e4m3fn), None
-
-        # One symmetric scale per (K/V, head). This keeps scale metadata tiny
-        # while preserving independent dynamic ranges across attention heads.
-        absmax = pair.abs().amax(dim=(1, 3)).to(dtype=torch.float32)
-        scales = (absmax / 127.0).clamp_min(torch.finfo(torch.float32).tiny)
-        encoded = (
-            torch.round(pair / scales.to(dtype=pair.dtype)[:, None, :, None]).clamp_(-127, 127).to(dtype=torch.int8)
-        )
-        return encoded, scales
+    def _sync_offloader_stats(self) -> None:
+        off = self._offloader.stats
+        self.stats.h2d_bytes = off.h2d_bytes
+        self.stats.prefetched_layers = off.prefetched_layers
+        self.stats.ready_wait_layers = off.ready_wait_layers
+        self.stats.max_device_staging_bytes = off.max_device_staging_bytes
+        self.stats.dequantized_layers = off.dequantized_layers
+        self.stats.quantization_fallbacks = off.quantization_fallbacks
 
     def _capture_post_ulysses_layer(
         self,
@@ -456,21 +327,9 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
         positions = self.global_reference_positions
         reference_k = key[0].index_select(0, positions)
         reference_v = value[0].index_select(0, positions)
-        if self._host_pool is None:
-            self._allocate_post_ulysses_host_pool(reference_k)
-        assert self._host_pool is not None
-        expected = tuple(self._host_pool.shape[2:])
-        if tuple(reference_k.shape) != expected:
-            raise ValueError(
-                f"post-Ulysses reference K/V shape changed: expected {expected}, got {tuple(reference_k.shape)}"
-            )
-        encoded, scales = self._encode_reference_pair(reference_k, reference_v)
         with record_function("minimax_h3.ref_kv_tier2.populate_post_ulysses"):
-            self._host_pool[layer_index].copy_(encoded, non_blocking=False)
-            if scales is not None:
-                if self._host_scale_pool is None:
-                    raise RuntimeError("INT8 host scale pool is missing")
-                self._host_scale_pool[layer_index].copy_(scales, non_blocking=False)
+            self._offloader.write_layer(layer_index, reference_k, reference_v)
+        self._sync_offloader_stats()
         self.stats.captured_layers += 1
         self._layers_seen.add(layer_index)
 
@@ -516,114 +375,6 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
             torch.cat((cached_v.unsqueeze(0), value), dim=1),
         )
 
-    def _ensure_device_ring(self) -> None:
-        if self._device_ring is not None:
-            return
-        if self._host_pool is None:
-            raise RuntimeError("Tier2 ring allocation requested before populate")
-        shape = (self.ring_size, 2, *self._host_pool.shape[2:])
-        self._device_ring = torch.empty(
-            shape,
-            dtype=self._host_pool.dtype,
-            device=self.device,
-        )
-        if self._host_scale_pool is not None:
-            scale_shape = (
-                self.ring_size,
-                self._host_scale_pool.shape[1],
-                *self._host_scale_pool.shape[2:],
-            )
-            self._device_scale_ring = torch.empty(
-                scale_shape,
-                dtype=self._host_scale_pool.dtype,
-                device=self.device,
-            )
-        if self.device.type != "cpu":
-            try:
-                self._copy_stream = current_omni_platform.Stream()
-            except Exception as exc:
-                _log.warning(
-                    "MiniMax-H3 reference-KV Tier2 could not create an "
-                    "asynchronous copy stream; falling back to synchronous "
-                    "layerwise H2D: %s",
-                    exc,
-                )
-                self._copy_stream = None
-        self.stats.max_device_staging_bytes = max(
-            self.stats.max_device_staging_bytes,
-            self.device_staging_bytes,
-        )
-        _log.info(
-            "MiniMax-H3 reference-KV Tier2 device ring allocated: shape=%s, bytes=%d, ring_size=%d, quantization=%s",
-            tuple(self._device_ring.shape),
-            self.device_staging_bytes,
-            self.ring_size,
-            self.effective_host_quantization,
-        )
-
-    def _prefetch_layer(self, layer_index: int) -> None:
-        if self._host_pool is None or self._device_ring is None:
-            raise RuntimeError("Tier2 prefetch requested before pool allocation")
-        slot = layer_index % self.ring_size
-        consumed = self._consumed_events[slot]
-        host_layer = self._host_pool[layer_index]
-        device_slot = self._device_ring[slot]
-        host_scales = self._host_scale_pool[layer_index] if self._host_scale_pool is not None else None
-        device_scales = self._device_scale_ring[slot] if self._device_scale_ring is not None else None
-
-        with record_function("minimax_h3.ref_kv_tier2.prefetch"):
-            if self._copy_stream is None:
-                device_slot.copy_(host_layer, non_blocking=False)
-                if host_scales is not None:
-                    assert device_scales is not None
-                    device_scales.copy_(host_scales, non_blocking=False)
-                ready = None
-            else:
-                try:
-                    if consumed is not None:
-                        self._copy_stream.wait_event(consumed)
-                    ready = current_omni_platform.Event()
-                    with current_omni_platform.stream(self._copy_stream):
-                        device_slot.copy_(
-                            host_layer,
-                            non_blocking=host_layer.is_pinned(),
-                        )
-                        if host_scales is not None:
-                            assert device_scales is not None
-                            device_scales.copy_(
-                                host_scales,
-                                non_blocking=host_scales.is_pinned(),
-                            )
-                        ready.record(self._copy_stream)
-                except Exception as exc:
-                    _log.warning(
-                        "MiniMax-H3 reference-KV Tier2 asynchronous prefetch "
-                        "failed at layer %d; falling back to synchronous "
-                        "layerwise H2D: %s",
-                        layer_index,
-                        exc,
-                    )
-                    try:
-                        self._copy_stream.synchronize()
-                    except Exception as sync_exc:
-                        raise RuntimeError(
-                            "Tier2 async prefetch failed and the copy stream could not be synchronized safely"
-                        ) from sync_exc
-                    self._copy_stream = None
-                    device_slot.copy_(host_layer, non_blocking=False)
-                    if host_scales is not None:
-                        assert device_scales is not None
-                        device_scales.copy_(host_scales, non_blocking=False)
-                    ready = None
-
-        self._slot_layers[slot] = layer_index
-        self._ready_events[slot] = ready
-        self.stats.prefetched_layers += 1
-        copied = host_layer.numel() * host_layer.element_size()
-        if host_scales is not None:
-            copied += host_scales.numel() * host_scales.element_size()
-        self.stats.h2d_bytes += copied
-
     def begin_step(self, step: int, *, sigma: float | None = None) -> None:
         del sigma
         if self._step is not None:
@@ -635,27 +386,24 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
         if self._refresh:
             self.stats.refresh_steps += 1
             return
-        if self._host_pool is None:
+        if not self._offloader.has_host_pool:
             raise RuntimeError("reference-KV Tier2 reuse requested before populate")
 
-        self._ensure_device_ring()
+        self._offloader.begin_pass()
+        self._sync_offloader_stats()
         self.stats.h2d_steps += 1
-        self._prefetch_layer(0)
         _log.info(
             "MiniMax-H3 reference-KV Tier2 layerwise H2D: step=%d, layer_bytes=%d, layers=%d, ring_size=%d",
             step,
-            self.host_bytes // self.num_layers,
+            self._offloader.layer_bytes,
             self.num_layers,
             self.ring_size,
         )
 
     def mark_block_cache_skipped(self, layer_indices: list[int]) -> None:
         super().mark_block_cache_skipped(layer_indices)
-        next_layer = len(self._layers_seen)
-        if next_layer < self.num_layers:
-            slot = next_layer % self.ring_size
-            if self._slot_layers[slot] != next_layer:
-                self._prefetch_layer(next_layer)
+        self._offloader.skip_layers(layer_indices)
+        self._sync_offloader_stats()
 
     def take_cached_reference_layer(
         self,
@@ -673,48 +421,11 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
                 "Tier2 layerwise prefetch requires sequential layer execution: "
                 f"expected {len(self._layers_seen)}, got {layer_index}"
             )
-        if self._device_ring is None:
-            raise RuntimeError("Tier2 device ring is missing on a reuse step")
-
-        slot = layer_index % self.ring_size
-        if self._slot_layers[slot] != layer_index:
-            raise RuntimeError(f"Tier2 slot {slot} contains layer {self._slot_layers[slot]}, expected {layer_index}")
-        ready = self._ready_events[slot]
-        compute_stream = None
-        if ready is not None:
-            compute_stream = current_omni_platform.current_stream()
-            with record_function("minimax_h3.ref_kv_tier2.wait"):
-                compute_stream.wait_event(ready)
-            self.stats.ready_wait_layers += 1
-
-        # The ring slot is reused two or three layers later. Clone its
-        # reference-only payload before the copy stream advances the ring.
-        with record_function("minimax_h3.ref_kv_tier2.take_cached"):
-            cached = self._device_ring[slot].clone()
-            mode = self.effective_host_quantization
-            if mode == "fp8":
-                cached = cached.to(dtype=like.dtype)
-                self.stats.dequantized_layers += 1
-            elif mode == "int8":
-                if self._device_scale_ring is None:
-                    raise RuntimeError("INT8 device scale ring is missing")
-                scales = self._device_scale_ring[slot].clone()
-                cached = cached.to(dtype=like.dtype) * scales.to(dtype=like.dtype)[:, None, :, None]
-                self.stats.dequantized_layers += 1
+        cached_k, cached_v = self._offloader.read_layer(layer_index, dtype=like.dtype)
+        self._sync_offloader_stats()
         self.stats.substituted_layers += 1
         self._layers_seen.add(layer_index)
-
-        if compute_stream is not None:
-            consumed = current_omni_platform.Event()
-            consumed.record(compute_stream)
-            self._consumed_events[slot] = consumed
-        else:
-            self._consumed_events[slot] = None
-
-        next_layer = layer_index + 1
-        if next_layer < self.num_layers:
-            self._prefetch_layer(next_layer)
-        return cached[0], cached[1]
+        return cached_k, cached_v
 
     def end_step(self) -> None:
         if self._step is None:
@@ -724,32 +435,21 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
                 "MiniMax-H3 reference-KV Tier2 saw "
                 f"{len(self._layers_seen)}/{self.num_layers} layers in step {self._step}"
             )
+        if not self._refresh and self._offloader.is_pass_active:
+            self._offloader.end_pass()
         self._step = None
         self._layers_seen.clear()
 
     def abort_step(self) -> None:
-        if self._copy_stream is not None:
-            try:
-                self._copy_stream.synchronize()
-            except Exception:
-                _log.debug("Tier2 copy-stream cleanup failed", exc_info=True)
-        self._device_ring = None
-        self._device_scale_ring = None
-        self._copy_stream = None
-        self._slot_layers = [None] * self.ring_size
-        self._ready_events = [None] * self.ring_size
-        self._consumed_events = [None] * self.ring_size
+        self._offloader.abort_pass()
+        self._sync_offloader_stats()
         self._step = None
         self._layers_seen.clear()
 
     def close(self) -> None:
         if self._step is not None:
             self.abort_step()
-        elif self._copy_stream is not None:
-            try:
-                self._copy_stream.synchronize()
-            except Exception:
-                _log.debug("Tier2 copy-stream close failed", exc_info=True)
+        self._sync_offloader_stats()
         _log.info(
             "MiniMax-H3 reference-KV Tier2 summary: host_bytes=%d, "
             "device_staging_bytes=%d, refresh_steps=%d, h2d_steps=%d, "
@@ -777,14 +477,7 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
             self.stats.dequantized_layers,
             self.stats.quantization_fallbacks,
         )
-        self._device_ring = None
-        self._device_scale_ring = None
-        self._copy_stream = None
-        self._slot_layers = [None] * self.ring_size
-        self._ready_events = [None] * self.ring_size
-        self._consumed_events = [None] * self.ring_size
-        self._host_pool = None
-        self._host_scale_pool = None
+        self._offloader.close()
         self._local_sequence_rows = None
         self._global_non_reference_positions = None
         self._global_reference_positions = None
