@@ -94,11 +94,13 @@ class TestCreateAudio:
         if forbidden_prefix is not None:
             assert not response.audio_data.startswith(forbidden_prefix)
 
+    @pytest.mark.parametrize("channels", [1, 2])
     @pytest.mark.parametrize("sample_rate", [22050, 44100])
-    def test_opus_resamples_unsupported_rates(self, mixin, sample_rate):
+    def test_opus_resamples_unsupported_rates(self, mixin, sample_rate, channels):
+        tone = (0.3 * np.sin(2 * np.pi * 440 * np.arange(sample_rate) / sample_rate)).astype(np.float32)
         response = mixin.create_audio(
             CreateAudio(
-                audio_tensor=np.zeros(sample_rate, dtype=np.float32),
+                audio_tensor=tone if channels == 1 else np.stack((tone, tone)),
                 sample_rate=sample_rate,
                 response_format="opus",
                 speed=1.0,
@@ -110,10 +112,15 @@ class TestCreateAudio:
         assert response.audio_metadata is not None
         assert response.audio_metadata.sample_rate_hz == 48000
         assert response.audio_metadata.frame_count == 48000
+        assert response.audio_metadata.channels == channels
         with soundfile.SoundFile(BytesIO(response.audio_data)) as audio_file:
             assert audio_file.subtype == "OPUS"
             assert audio_file.samplerate == 48000
-            assert audio_file.frames == pytest.approx(48000, abs=960)
+            decoded = audio_file.read(dtype="float32", always_2d=True)
+        assert decoded.shape[1] == channels
+        assert decoded.shape[0] == pytest.approx(48000, abs=960)
+        spectrum = np.abs(np.fft.rfft(decoded[:, 0]))
+        assert np.argmax(spectrum) * 48000 / decoded.shape[0] == pytest.approx(440, abs=5)
 
     def test_unsupported_format_falls_back_to_default(self, mixin, audio_tensor):
         audio_obj = CreateAudio(
