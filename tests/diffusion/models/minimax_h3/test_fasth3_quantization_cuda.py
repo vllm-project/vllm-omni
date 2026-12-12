@@ -8,7 +8,12 @@ import torch
 from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.models.minimax_h3.checkpoint_quantization import NVFP4Projection, _Projection
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": ["B200", "RTX5090"]})]
+pytestmark = [
+    pytest.mark.core_model,
+    pytest.mark.diffusion,
+    *hardware_marks(res={"cuda": ["B200", "RTX5090"]}),
+    pytest.mark.nvidia_only,
+]
 
 
 @pytest.mark.parametrize("axis,swap", [(0, False), (0, True), (1, False)])

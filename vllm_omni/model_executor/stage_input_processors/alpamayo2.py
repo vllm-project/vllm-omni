@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Stage input processor for Alpamayo 2 Super."""
+"""Stage input processor for the Alpamayo 2 policies."""
 
 from __future__ import annotations
 

@@ -332,6 +332,9 @@ def _req(*, computed: int, prompt: int, spec: list[int], total: int | None = Non
         # predict how many rows this request will schedule this step.
         num_tokens=prompt if total is None else total,
         spec_token_ids=list(spec),
+        # Real disabled default of upstream Request.has_encoder_inputs
+        # (num_encoder_inputs == 0); these requests carry no encoder inputs.
+        has_encoder_inputs=False,
     )
 
 

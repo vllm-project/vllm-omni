@@ -43,7 +43,10 @@ stages:
   - stage_id: 0
     max_num_batched_tokens: 32768
     max_num_seqs: 64
-    gpu_memory_utilization: 0.9
+    # Leave room for a full-context KV cache after MoE warmup on 80 GiB H100.
+    gpu_memory_utilization:
+      default: 0.9
+      cuda: 0.92
     moe_backend: triton
     trust_remote_code: true
     # Hits reuse KV and the cached hidden rows the Talker consumes. This does
@@ -116,6 +119,7 @@ platforms:
           code_predictor_fused_sampling: true
           code_predictor_fused_seeded_uniforms: true
           codec_cudnn_benchmark: true
+          codec_time_major_conv: true
           codec_state_slots: 32
           talker_text_projection_cache: true
           talker_text_projection_verify_hits: 64

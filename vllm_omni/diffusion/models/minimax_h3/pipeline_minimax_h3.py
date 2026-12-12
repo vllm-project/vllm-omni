@@ -1639,6 +1639,7 @@ class MiniMaxH3Pipeline(
                 load_device=component_load_device,
                 decode_only=not self.load_vae_encoder,
                 trust_remote_code=od_config.trust_remote_code,
+                additional_config=od_config.additional_config,
             )
             if file_backed:
                 self._file_backed_vae_factories = (video_vae_factory, audio_vae_factory)
@@ -2067,6 +2068,10 @@ class MiniMaxH3Pipeline(
         if text_encoder_tp_size == 1:
             return _SingleRankEncoderGroup(rank=self._dit_rank)
         ranks = list(range(text_encoder_tp_size))
+        if self._dit_rank >= text_encoder_tp_size:
+            torch.distributed.new_group(ranks, backend=current_omni_platform.dist_backend)
+            torch.distributed.new_group(ranks, backend="gloo")
+            return _SingleRankEncoderGroup(rank=self._dit_rank)
         return init_world_group(
             ranks=ranks,
             local_rank=envs.LOCAL_RANK,

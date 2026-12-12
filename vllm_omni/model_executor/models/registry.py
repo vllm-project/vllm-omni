@@ -9,6 +9,7 @@ from vllm.model_executor.models.registry import (
 )
 
 _OMNI_MODELS = {
+    "Alpamayo2EdgePolicy": ("alpamayo2_edge", "alpamayo2_edge", "Alpamayo2EdgePolicyForConditionalGeneration"),
     "Alpamayo2SuperPolicy": ("alpamayo2_super", "alpamayo2_super", "Alpamayo2SuperPolicyForConditionalGeneration"),
     "Lfm3OmniForConditionalGeneration": ("lfm3_omni", "model", "Lfm3OmniForConditionalGeneration"),
     "Lfm3OmniCode2Wav": ("lfm3_omni", "code2wav", "Lfm3OmniCode2Wav"),
@@ -442,6 +443,22 @@ _OMNI_MODELS = {
         "moss_tts_nano",
         "modeling_moss_tts_nano",
         "MossTTSNanoForGeneration",
+    ),
+    ## Miso TTS (MisoLabs/MisoTTS, Sesame-style CSM + Mimi)
+    "MisoTTSTalkerForConditionalGeneration": (
+        "miso_tts",
+        "miso_tts_talker",
+        "MisoTTSTalkerForConditionalGeneration",
+    ),
+    "MisoTTSMimiDecoder": (
+        "miso_tts",
+        "miso_tts_mimi",
+        "MisoTTSMimiDecoder",
+    ),
+    "MisoTTSForCausalLM": (
+        "miso_tts",
+        "miso_tts_talker",
+        "MisoTTSTalkerForConditionalGeneration",
     ),
     ## MOSS-TTS (full variants: Delay + Realtime)
     # MossTTSDelayModel: MOSS-TTS (8B), MOSS-TTSD (8B), MOSS-SoundEffect (8B), MOSS-VoiceGenerator (1.7B)
