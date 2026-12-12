@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Whole-turn selection using the cost of the final rendered Qwen prompt."""
 
+from bisect import bisect_right
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
@@ -142,13 +143,31 @@ def select_history(
         cost = count(flatten(selected), summary)
         if cost is not None and cost <= available:
             accepted_summary, tokens = summary, cost
-    for i in optional:
-        if accepted_summary is not None and covered_turn(i):
-            continue
-        trial = selected | {i}
-        cost = count(flatten(trial), accepted_summary)
-        if cost is None or cost > available:
-            break
-        selected, tokens = trial, cost
+    candidates = [i for i in optional if accepted_summary is None or not covered_turn(i)]
+    if candidates:
+        best_len, best_selected, best_tokens = 0, selected, tokens
+
+        def fits(prefix_len: int) -> bool:
+            nonlocal best_len, best_selected, best_tokens
+            trial = selected | set(candidates[:prefix_len])
+            cost = count(flatten(trial), accepted_summary)
+            if cost is not None and cost <= available:
+                if prefix_len > best_len:
+                    best_len, best_selected, best_tokens = prefix_len, trial, cost
+                return True
+            return False
+
+        lo, hi, step = 0, len(candidates), 1
+        while lo < hi:
+            probe = min(lo + step, hi)
+            if fits(probe):
+                lo = probe
+                step *= 2
+            else:
+                hi = probe - 1
+                break
+        if lo < hi:
+            bisect_right(range(lo + 1, hi + 1), False, key=lambda n: not fits(n))
+        selected, tokens = best_selected, best_tokens
     chosen = flatten(selected)
     return BudgetSelection(chosen, accepted_summary, tokens, omitted_sources(chosen))

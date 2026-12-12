@@ -101,3 +101,33 @@ def test_full_verbatim_history_wins_when_it_fits():
     selected = select_history(messages, limit=100, generation_tokens=20, count=_cost, summary=summary)
     assert selected.messages == messages
     assert selected.summary is None
+
+
+def test_overflow_selection_uses_sublinear_processor_probes():
+    messages = _messages(*(["user", "assistant"] * 64), "user")
+    calls = 0
+
+    def counting_cost(candidate, summary):
+        nonlocal calls
+        calls += 1
+        return _cost(candidate, summary)
+
+    # Mandatory current user (10) + newest optional turn (20) + 39 more turns (780) = 810.
+    selected = select_history(messages, limit=830, generation_tokens=20, count=counting_cost)
+    assert selected.prompt_tokens == 810
+    assert selected.messages == messages[-(1 + 40 * 2) :]
+    # Mandatory + all-turns fast path + newest optional + exponential/binary search.
+    assert calls <= 15
+
+
+def test_overflow_selection_handles_media_limit_cutoff_during_binary_search():
+    messages = _messages(*(["user", "assistant"] * 12), "user")
+
+    def media_capped_cost(candidate, summary):
+        if len(candidate) > 9:
+            return None
+        return _cost(candidate, summary)
+
+    selected = select_history(messages, limit=500, generation_tokens=20, count=media_capped_cost)
+    assert selected.messages == messages[-9:]
+    assert selected.prompt_tokens == 90
