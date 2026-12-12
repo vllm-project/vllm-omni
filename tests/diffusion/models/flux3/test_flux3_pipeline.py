@@ -179,6 +179,7 @@ def _make_pipeline_stub_with_vaes(device: torch.device) -> Any:
     pipe.batch_cfg = False
     pipe.od_config = OmniDiffusionConfig(flow_shift=6.93)
     pipe._scheduler_key = None
+    pipe._flow_map = False
     pipe._default_num_inference_steps = 50
     pipe._default_guidance_scale = 3.5
     pipe._default_flow_shift = 6.93
@@ -975,12 +976,14 @@ class TestForwardContract:
                 )
             )
 
-    def test_rejects_multiple_outputs_per_prompt(self):
+    def test_passes_multiple_outputs_per_prompt(self):
         pipe = self._pipe()
+        pipe.generate = mock.Mock(return_value={"image": torch.zeros(2, 3, 64, 64)})
         req = self._request({})
         req.sampling_params.num_outputs_per_prompt = 2
-        with pytest.raises(ValueError, match="num_outputs_per_prompt"):
-            pipe.forward(req)
+        result = pipe.forward(req)
+        assert pipe.generate.call_args.kwargs["num_outputs"] == 2
+        assert result.output["image"].shape[0] == 2
 
     def test_rejects_misaligned_image_size(self):
         pipe = self._pipe()
@@ -1175,6 +1178,22 @@ class TestForwardE2E:
         for k, v in out.items():
             assert isinstance(v, torch.Tensor) and v.ndim == 4, f"{mode}/{k}: bad tensor {type(v)}"
             assert torch.isfinite(v.float()).all(), f"{mode}/{k}: non-finite output"
+
+    @pytest.mark.parametrize("mode", ["t2i", "i2i"])
+    def test_multiple_outputs_match_single_seeded_requests(self, full_pipe, mode):
+        request = self._request(mode, seed=7)
+        request.sampling_params.num_outputs_per_prompt = 2
+        with torch.no_grad():
+            batched = full_pipe.forward(request).output["image"]
+            request.sampling_params.num_outputs_per_prompt = 1
+            singles = []
+            for seed in (7, 8):
+                request.sampling_params.seed = seed
+                singles.append(full_pipe.forward(request).output["image"])
+        expected = torch.cat(singles, dim=0)
+        assert batched.shape == expected.shape
+        assert batched.shape[0] == 2
+        torch.testing.assert_close(batched.float(), expected.float(), rtol=0.05, atol=0.05)
 
     def test_forward_deterministic(self, full_pipe):
         # Same seed -> identical output (RNG seeded up front; text stub is seed-driven).

@@ -1192,6 +1192,12 @@ class Flux3Transformer2DModel(nn.Module, SupportsQuant):
             for kwarg_name in active_content
         }
 
+        pe_by_mod = {
+            name: pe.expand(ctx.shape[0], -1, -1).contiguous() if pe.shape[0] == 1 and ctx.shape[0] > 1 else pe
+            for name, pe in pe_by_mod.items()
+        }
+        if pe_ctx.shape[0] == 1 and ctx.shape[0] > 1:
+            pe_ctx = pe_ctx.expand(ctx.shape[0], -1, -1).contiguous()
         return content_by_mod, ctx_emb, vec_by_mod, vec_ctx, pe_by_mod, pe_ctx, mod_ctx
 
     @torch.cuda.nvtx.range("flux3/phase1")
