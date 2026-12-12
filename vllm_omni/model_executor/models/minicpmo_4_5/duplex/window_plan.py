@@ -456,6 +456,23 @@ def plan_tail_rollback(
     )
 
 
+def basic_window_eviction(
+    units: list[dict[str, Any]], projected_len: int, window: dict[str, Any]
+) -> tuple[int, int] | None:
+    """Count whole units and tokens to evict. Both watermarks include the prefix."""
+    try:
+        high = int(window.get("basic_window_high_tokens", 8000))
+        low = int(window.get("basic_window_low_tokens", 6000))
+    except (TypeError, ValueError):
+        return None
+    drop_count = dropped_len = 0
+    if projected_len > high:
+        while drop_count < len(units) and projected_len - dropped_len > low:
+            dropped_len += int(units[drop_count]["length"])
+            drop_count += 1
+    return drop_count, dropped_len
+
+
 def prepare_stage0_window(
     session: Request,
     update: StreamingUpdate,
@@ -565,17 +582,10 @@ def prepare_stage0_window(
     dropped_len = 0
 
     if mode == "basic":
-        try:
-            high = int(window.get("basic_window_high_tokens", 8000))
-            low = int(window.get("basic_window_low_tokens", 6000))
-        except (TypeError, ValueError):
+        eviction = basic_window_eviction(units, projected_len, window)
+        if eviction is None:
             return False
-        if projected_len > high:
-            while units and projected_len - dropped_len > low:
-                dropped_len += int(units[drop_count]["length"])
-                drop_count += 1
-                if drop_count >= len(units):
-                    break
+        drop_count, dropped_len = eviction
     elif mode == "context":
         try:
             max_units = int(window.get("context_max_units", 24))

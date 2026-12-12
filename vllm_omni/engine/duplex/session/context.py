@@ -51,7 +51,6 @@ class SubmittedUnitAudioSpan:
     stage0_decided: str | None = None
     audio_start_ms: int | None = None
     audio_completed: bool = False
-    listened_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +100,6 @@ class DuplexRunState:
     fast_path_config_generation: int | None = None
     #: Client frames dropped because the model was on the fast path.
     fast_path_dropped_frames: int = 0
-    unvoiced_silence_units: int = 0
     unmatched_tts_speak_units: int = 0
     submitted_unit_ledger: list[SubmittedUnitAudioSpan] = field(default_factory=list)
 

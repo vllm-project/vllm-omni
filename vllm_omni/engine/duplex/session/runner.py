@@ -2901,7 +2901,6 @@ class DuplexSessionRunner:
             # Commit timing state once the runtime accepts the append.
             model_state.last_native_submit_monotonic = submit_time
             if not fast_path:
-                self.model.sync_unvoiced_silence_units()
                 # If the submission is more than one chunk period past the
                 # planned deadline, the schedule is stale: restart from the
                 # actual submission. Small delays keep the planned cadence so
@@ -3253,7 +3252,6 @@ class DuplexSessionRunner:
     ) -> bool:
         session = self.session
         self._playback_deferred_silence = None
-        self.run.unvoiced_silence_units = 0
         has_running_task = active_task is not None and not active_task.done()
         old_request_id = session.active_request_id
         draining_ids = [

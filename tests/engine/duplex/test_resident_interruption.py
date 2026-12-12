@@ -807,6 +807,8 @@ async def test_silence_continuation_pauses_at_playback_lead_limit_and_resumes_on
     duplex_env = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]
     assert duplex_env.get("silence_continuation") is True
     assert h.runner._playback_deferred_silence is None
+    # The ACK covered all sent PCM. The new silent unit alone now fills the lead budget.
+    assert h.runner.model.silence_continuation_playback_backpressured()
 
 
 @pytest.mark.asyncio
@@ -847,7 +849,7 @@ async def test_interrupt_attaches_playback_ack_rollback_seq_and_updates_unit_led
 
     ledger = h.runner.run.submitted_unit_ledger
     assert [u.seq for u in ledger] == [1, 3]
-    assert ledger[1].listened_only is True
+    assert ledger[1].stage0_decided == "listen"
 
 
 @pytest.mark.asyncio
@@ -945,7 +947,6 @@ async def test_thinker_only_text_deployment_skips_audio_backpressure_and_tail_ro
         segment_finished=True,
     )
     assert len(h.port.submissions) == 2
-    assert h.runner.run.unvoiced_silence_units == 0
 
     await h.run(commands.CancelResponse())
     ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
@@ -977,11 +978,10 @@ async def test_pipelined_stage0_speak_then_fast_listen_and_completed_turn_listen
         stage_id=2,
     )
     ledger = h.runner.run.submitted_unit_ledger
-    assert [(u.seq, u.stage0_decided, u.listened_only, u.audio_start_ms, u.audio_completed) for u in ledger] == [
-        (1, "speak", False, 0, True),
-        (2, "listen", True, None, False),
+    assert [(u.seq, u.stage0_decided, u.audio_start_ms, u.audio_completed) for u in ledger] == [
+        (1, "speak", 0, True),
+        (2, "listen", None, False),
     ]
-    assert h.runner.run.unvoiced_silence_units == 0
 
 
 @pytest.mark.asyncio
@@ -999,9 +999,9 @@ async def test_interrupt_before_first_tts_chunk_rolls_back_speaking_unit_precedi
         model_turn_id=0,
     )
     ledger = h.runner.run.submitted_unit_ledger
-    assert [(u.seq, u.stage0_decided, u.listened_only) for u in ledger] == [
-        (1, "speak", False),
-        (2, "listen", True),
+    assert [(u.seq, u.stage0_decided) for u in ledger] == [
+        (1, "speak"),
+        (2, "listen"),
     ]
 
     await h.run(commands.AckPlayback(played_ms=0))
@@ -1009,7 +1009,7 @@ async def test_interrupt_before_first_tts_chunk_rolls_back_speaking_unit_precedi
     ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
     assert ctrl[INTERRUPTION_KEY] is True
     assert ctrl["rollback_after_seq"] == 0
-    assert [(u.seq, u.listened_only) for u in h.runner.run.submitted_unit_ledger] == [(1, True), (2, True)]
+    assert [(u.seq, u.stage0_decided) for u in h.runner.run.submitted_unit_ledger] == [(1, "listen"), (2, "listen")]
 
 
 @pytest.mark.asyncio
@@ -1105,7 +1105,6 @@ async def test_interrupt_rolls_back_inflight_append_resolved_in_wire_order(h, mo
     assert ctrl[INTERRUPTION_KEY] is True
     assert ctrl["rollback_after_seq"] == 1
     assert [u.seq for u in h.runner.run.submitted_unit_ledger] == [1]
-    assert h.runner.run.unvoiced_silence_units == 0
 
 
 @pytest.mark.asyncio

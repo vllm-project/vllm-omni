@@ -140,6 +140,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import (
     PositionReanchor,
     TailRollbackPlan,
     align_up,
+    basic_window_eviction,
     cdiv,
     closed_unit_record,
     plan_position_reanchor,
@@ -1220,16 +1221,10 @@ class MiniCPMO45SchedulerWindowPolicy:
         drop_units = 0
         post_rb_len = plan.new_open_start + 1
         if mode == "basic":
-            try:
-                high = int(window.get("basic_window_high_tokens", 8000))
-                low = int(window.get("basic_window_low_tokens", 6000))
-            except (TypeError, ValueError):
+            eviction = basic_window_eviction(resulting_units, post_rb_len, window)
+            if eviction is None:
                 return False, None
-            if post_rb_len > preserve_len + high:
-                dropped_len = 0
-                while drop_units < len(resulting_units) and post_rb_len - dropped_len > preserve_len + low:
-                    dropped_len += int(resulting_units[drop_units]["length"])
-                    drop_units += 1
+            drop_units, _ = eviction
         elif mode == "context":
             try:
                 max_units = int(window.get("context_max_units", 24))

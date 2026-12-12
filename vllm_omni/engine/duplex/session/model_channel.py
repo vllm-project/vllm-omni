@@ -2518,7 +2518,6 @@ class ModelChannel:
             )
         )
         self.prune_submitted_unit_ledger()
-        self.sync_unvoiced_silence_units()
 
     def prune_submitted_unit_ledger(self) -> None:
         """Evict only settled/acknowledged prefix entries past 128 units."""
@@ -2544,7 +2543,7 @@ class ModelChannel:
         acked_ms = max(playback.played_ms, playback.committed_ms)
         while len(ledger) > 128:
             head = ledger[0]
-            if head.epoch != session.epoch or head.turn_id < min_keep_turn or head.listened_only:
+            if head.epoch != session.epoch or head.turn_id < min_keep_turn or head.stage0_decided == "listen":
                 ledger.pop(0)
                 continue
             if (
@@ -2564,7 +2563,7 @@ class ModelChannel:
                     for idx, u in enumerate(ledger)
                     if u.epoch == session.epoch
                     and u.turn_id >= min_keep_turn
-                    and not u.listened_only
+                    and u.stage0_decided != "listen"
                     and (
                         not session.playback_ack_received
                         or u.turn_id != playback_owner_turn
@@ -2577,6 +2576,21 @@ class ModelChannel:
             keep_tail_start = max(first_unconfirmed_idx + 1, len(ledger) - 4095)
             if keep_tail_start > first_unconfirmed_idx + 1:
                 del ledger[first_unconfirmed_idx + 1 : keep_tail_start]
+
+    def _pending_output_unit(
+        self, turn_id: int | None, *, decision: str | None = None
+    ) -> SubmittedUnitAudioSpan | None:
+        """Prefer the model turn when it matches a submitted unit, otherwise use submission order."""
+        epoch = self._ctx.session.epoch
+        oldest = None
+        for unit in self._ctx.run.submitted_unit_ledger:
+            if unit.epoch != epoch or unit.stage0_decided != decision or unit.audio_completed:
+                continue
+            if turn_id is None or unit.turn_id == turn_id:
+                return unit
+            if oldest is None:
+                oldest = unit
+        return oldest
 
     def record_unit_stage0_forwarded(self, *, epoch: int, model_turn_id: int | None = None) -> None:
         """Mark the oldest undecided Stage-0 unit as forwarded to TTS (speaking)."""
@@ -2596,33 +2610,7 @@ class ModelChannel:
             and model_turn_id <= interrupted[1]
         ):
             return
-        ledger = run.submitted_unit_ledger
-        target = next(
-            (
-                u
-                for u in ledger
-                if u.epoch == epoch
-                and (model_turn_id is None or u.turn_id == model_turn_id)
-                and u.stage0_decided is None
-                and not u.listened_only
-                and not u.audio_completed
-                and u.audio_start_ms is None
-            ),
-            None,
-        )
-        if target is None and model_turn_id is not None:
-            target = next(
-                (
-                    u
-                    for u in ledger
-                    if u.epoch == epoch
-                    and u.stage0_decided is None
-                    and not u.listened_only
-                    and not u.audio_completed
-                    and u.audio_start_ms is None
-                ),
-                None,
-            )
+        target = self._pending_output_unit(model_turn_id)
         if target is not None:
             target.stage0_decided = "speak"
 
@@ -2631,16 +2619,9 @@ class ModelChannel:
         ledger = self._ctx.run.submitted_unit_ledger
         for idx in range(len(ledger) - 1, -1, -1):
             u = ledger[idx]
-            if (
-                u.epoch == epoch
-                and u.stage0_decided is None
-                and not u.listened_only
-                and not u.audio_completed
-                and u.audio_start_ms is None
-            ):
+            if u.epoch == epoch and u.stage0_decided is None:
                 del ledger[idx]
                 break
-        self.sync_unvoiced_silence_units()
 
     def _record_unit_listened(
         self,
@@ -2659,38 +2640,9 @@ class ModelChannel:
                     segment_ended=True,
                 )
             return
-        epoch = self._ctx.session.epoch
-        ledger = self._ctx.run.submitted_unit_ledger
-        target = next(
-            (
-                u
-                for u in ledger
-                if u.epoch == epoch
-                and (model_turn_id is None or u.turn_id == model_turn_id)
-                and u.stage0_decided != "speak"
-                and not u.listened_only
-                and not u.audio_completed
-                and u.audio_start_ms is None
-            ),
-            None,
-        )
-        if target is None and model_turn_id is not None:
-            target = next(
-                (
-                    u
-                    for u in ledger
-                    if u.epoch == epoch
-                    and u.stage0_decided != "speak"
-                    and not u.listened_only
-                    and not u.audio_completed
-                    and u.audio_start_ms is None
-                ),
-                None,
-            )
+        target = self._pending_output_unit(model_turn_id)
         if target is not None:
             target.stage0_decided = "listen"
-            target.listened_only = True
-            self.sync_unvoiced_silence_units()
 
     def _record_unit_audio_progress(
         self,
@@ -2702,59 +2654,14 @@ class ModelChannel:
         has_audio: bool = False,
     ) -> None:
         session = self._ctx.session
-        epoch = session.epoch
         resolved_turn = (
             turn_id
             if turn_id is not None
             else (session.active_response_turn_id if session.active_response_turn_id is not None else session.turn_id)
         )
-        ledger = self._ctx.run.submitted_unit_ledger
-        target = next(
-            (
-                u
-                for u in ledger
-                if u.epoch == epoch
-                and u.turn_id == resolved_turn
-                and u.stage0_decided == "speak"
-                and not u.listened_only
-                and not u.audio_completed
-            ),
-            None,
-        )
+        target = self._pending_output_unit(resolved_turn, decision="speak")
         if target is None:
-            target = next(
-                (
-                    u
-                    for u in ledger
-                    if u.epoch == epoch
-                    and u.stage0_decided == "speak"
-                    and not u.listened_only
-                    and not u.audio_completed
-                ),
-                None,
-            )
-        if target is None:
-            target = next(
-                (
-                    u
-                    for u in ledger
-                    if u.epoch == epoch
-                    and u.turn_id == resolved_turn
-                    and u.stage0_decided is None
-                    and not u.listened_only
-                    and not u.audio_completed
-                ),
-                None,
-            )
-        if target is None:
-            target = next(
-                (
-                    u
-                    for u in ledger
-                    if u.epoch == epoch and u.stage0_decided is None and not u.listened_only and not u.audio_completed
-                ),
-                None,
-            )
+            target = self._pending_output_unit(resolved_turn)
         if target is None:
             return
         if target.stage0_decided is None:
@@ -2770,33 +2677,6 @@ class ModelChannel:
             target.audio_start_ms = prev_ms
         if segment_ended:
             target.audio_completed = True
-        self.sync_unvoiced_silence_units()
-
-    def sync_unvoiced_silence_units(self) -> int:
-        """Recompute active-turn unvoiced silence units directly from the ledger."""
-        session = self._ctx.session
-        playback = session.playback
-        if not session.capabilities.emits_audio or (
-            max(playback.sent_ms, playback.generated_ms) <= 0
-            and "audio" not in session.response_config.resolved_modalities
-        ):
-            self._ctx.run.unvoiced_silence_units = 0
-            return 0
-        active_turn = (
-            session.active_response_turn_id if session.active_response_turn_id is not None else session.turn_id
-        )
-        count = sum(
-            1
-            for u in self._ctx.run.submitted_unit_ledger
-            if u.epoch == session.epoch
-            and u.turn_id >= active_turn
-            and u.silence_continuation
-            and not u.listened_only
-            and not u.audio_completed
-            and u.audio_start_ms is None
-        )
-        self._ctx.run.unvoiced_silence_units = count
-        return count
 
     def silence_continuation_playback_backpressured(self) -> bool:
         """Whether silence continuation should pause until ``playback.ack`` catches up."""
@@ -2818,10 +2698,20 @@ class ModelChannel:
             effective_max_lead = max_lead
         chunk_period_ms = max(1, int(session.capabilities.chunk_period_ms or 1000))
         acked_ms = max(playback.played_ms, playback.committed_ms)
-        unvoiced_ms = max(0, self.sync_unvoiced_silence_units()) * chunk_period_ms
-        if audio_ms <= 0 and unvoiced_ms <= 0:
-            return False
-        return max(0, audio_ms - acked_ms) + unvoiced_ms >= effective_max_lead * chunk_period_ms
+        active_turn = (
+            session.active_response_turn_id if session.active_response_turn_id is not None else session.turn_id
+        )
+        unvoiced_units = sum(
+            1
+            for u in self._ctx.run.submitted_unit_ledger
+            if u.epoch == session.epoch
+            and u.turn_id >= active_turn
+            and u.silence_continuation
+            and u.stage0_decided != "listen"
+            and not u.audio_completed
+            and u.audio_start_ms is None
+        )
+        return max(0, audio_ms - acked_ms) + unvoiced_units * chunk_period_ms >= effective_max_lead * chunk_period_ms
 
     def capture_interruption_playback_snapshot(self) -> InterruptionPlaybackSnapshot | None:
         """Capture active playback state before response cancellation clears the cursor."""
@@ -2862,18 +2752,11 @@ class ModelChannel:
         if not ledger:
             return None
         for u in ledger:
-            if u.turn_id < snapshot.active_turn or u.listened_only:
+            if u.turn_id < snapshot.active_turn or u.stage0_decided == "listen":
                 continue
             if u.audio_start_ms is None or (snapshot.ack_received and u.audio_start_ms >= snapshot.acked_ms):
                 return max(0, u.seq - 1)
         return None
-
-    def compute_interruption_rollback_seq(self) -> int | None:
-        """Return the highest ``seq`` whose speech was heard before an interruption, or ``None``."""
-        snapshot = self.capture_interruption_playback_snapshot()
-        if snapshot is None:
-            return None
-        return self.resolve_interruption_rollback_seq(snapshot)
 
     def apply_interruption_rollback_ledger(self, keep_seq: int) -> None:
         """Prune rolled-back silence units and convert retained media units to listen-only."""
@@ -2886,10 +2769,8 @@ class ModelChannel:
                 u.stage0_decided = "listen"
                 u.audio_start_ms = None
                 u.audio_completed = False
-                u.listened_only = True
                 kept.append(u)
         self._ctx.run.submitted_unit_ledger = kept
-        self._ctx.run.unvoiced_silence_units = 0
         self._ctx.run.unmatched_tts_speak_units = 0
 
     def silence_continuation_is_stale(

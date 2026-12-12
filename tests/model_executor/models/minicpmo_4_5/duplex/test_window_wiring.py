@@ -16,7 +16,6 @@ Covers:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from types import SimpleNamespace
 
 import numpy as np
@@ -1570,17 +1569,59 @@ def test_truncate_tail_blocks_frees_unplayed_pages_and_clamps_cached_count():
     assert mgr.num_cached_block["req-tail"] == 2
 
 
+def _rollback_scheduler(duplex_manager, *, max_model_len=40960):
+    cache_manager = (
+        SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=[duplex_manager]))
+        if duplex_manager is not None
+        else None
+    )
+    return SimpleNamespace(
+        cache_config=SimpleNamespace(block_size=16),
+        model_config=SimpleNamespace(max_model_len=max_model_len),
+        kv_cache_manager=cache_manager,
+    )
+
+
+def _rollback_update(runtime_config):
+    return SimpleNamespace(
+        prompt_token_ids=[0] * 4,
+        model_intermediate_buffer={
+            "duplex": {
+                "data_plane": True,
+                "seq": 4,
+                "payload": {"type": "text", "force_listen": True, "duplex_interruption": True, "rollback_after_seq": 1},
+                "runtime_config": runtime_config,
+            }
+        },
+    )
+
+
+@pytest.fixture
+def rollback_runtime():
+    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+    runtime.unit_token_id = 151683
+    runtime.unit_end_token_id = 151684
+    runtime.listen_token_id = 151705
+    runtime.turn_eos_token_id = 151717
+    runtime.chunk_eos_token_id = 151718
+    runtime.chunk_tts_eos_token_id = 151721
+    runtime._embed_token = lambda tok: torch.full((1, 8), float(tok % 97))
+    return runtime
+
+
 @pytest.mark.parametrize("in_place", [True, False])
 @pytest.mark.parametrize(
     "invalid_cache", [None, "missing_unit", "short_ids", "short_embeds", "short_closed_embeds", "input_len", "history"]
 )
 def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_worker(
-    in_place: bool, invalid_cache: str | None, mocker
+    in_place: bool, invalid_cache: str | None, mocker, rollback_runtime
 ):
     """Scheduler tail rollback and Stage-0 worker build identical layouts, keeping real media as listen."""
     prefix_tokens = 20
-    unit_id, unit_end_id = 151683, 151684
-    listen_id, turn_eos_id, chunk_eos_id = 151705, 151717, 151718
+    unit_id, unit_end_id = rollback_runtime.unit_token_id, rollback_runtime.unit_end_token_id
+    listen_id = rollback_runtime.listen_token_id
+    turn_eos_id = rollback_runtime.turn_eos_token_id
+    chunk_eos_id = rollback_runtime.chunk_eos_token_id
 
     u1_in_embeds = torch.full((11, 8), 1.5)
     u1_in_ids = [unit_id, *([11] * 10)]
@@ -1617,69 +1658,8 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
         },
     ]
 
-    @dataclass
-    class _CacheCfgStub:
-        block_size: int = 16
-
-    @dataclass
-    class _ModelCfgStub:
-        max_model_len: int = 40960
-
-    @dataclass
-    class _CoordinatorStub:
-        single_type_managers: list[object]
-
-    @dataclass
-    class _KVCacheMgrStub:
-        coordinator: _CoordinatorStub
-
-    @dataclass
-    class _SchedulerStub:
-        cache_config: _CacheCfgStub
-        model_config: _ModelCfgStub
-        kv_cache_manager: _KVCacheMgrStub | None
-
-    @dataclass
-    class _SessionStub:
-        request_id: str
-        prompt_token_ids: list[int]
-        _all_token_ids: list[int]
-        _output_token_ids: list[int]
-        num_prompt_tokens: int
-        num_computed_tokens: int
-        block_hashes: list[int]
-        _minicpmo45_window_open_start: int
-        _minicpmo45_window_units: list[dict[str, object]]
-        model_intermediate_buffer: dict[str, object]
-        _minicpmo45_settled: dict[str, object] | None = None
-
-    @dataclass
-    class _SchedulerOutputStub:
-        num_scheduled_tokens: dict[str, int]
-
-    @dataclass
-    class _UpdateStub:
-        prompt_token_ids: list[int]
-        model_intermediate_buffer: dict[str, object]
-
-    @dataclass
-    class _ReqStateStub:
-        mrope_positions: torch.Tensor
-        _last_applied_stage0_rollback_id: str | None = None
-
-    @dataclass
-    class _InputBatchStub:
-        req_ids: list[str]
-        num_reqs: int
-
-    @dataclass
-    class _RunnerStub:
-        input_batch: _InputBatchStub
-        model_intermediate_buffer: dict[str, object]
-        requests: dict[str, _ReqStateStub]
-
     all_ids = [0] * 64 + u3_gen_ids + [chunk_eos_id]
-    session = _SessionStub(
+    session = SimpleNamespace(
         request_id="duplex-s.dGVzdA.e.0.r.stage0",
         prompt_token_ids=[0] * 64,
         _all_token_ids=list(all_ids),
@@ -1700,6 +1680,7 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
         _minicpmo45_settled={"seq": 3},
     )
 
+    duplex_mgr = None
     if in_place:
         duplex_mgr = MiniCPMO45DuplexWindowManager.__new__(MiniCPMO45DuplexWindowManager)
         duplex_mgr.enable_caching = False
@@ -1708,17 +1689,7 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
         duplex_mgr.req_to_blocks = {session.request_id: [0, 1, 2, 3, 4]}
         duplex_mgr.block_pool = mocker.Mock()
         duplex_mgr.num_cached_block = {session.request_id: 4}
-        scheduler = _SchedulerStub(
-            cache_config=_CacheCfgStub(block_size=16),
-            model_config=_ModelCfgStub(max_model_len=40960),
-            kv_cache_manager=_KVCacheMgrStub(coordinator=_CoordinatorStub(single_type_managers=[duplex_mgr])),
-        )
-    else:
-        scheduler = _SchedulerStub(
-            cache_config=_CacheCfgStub(block_size=16),
-            model_config=_ModelCfgStub(max_model_len=40960),
-            kv_cache_manager=None,
-        )
+    scheduler = _rollback_scheduler(duplex_mgr)
 
     runtime_cfg = {
         "duplex_first_append_context_tokens": prefix_tokens,
@@ -1734,22 +1705,7 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
             "basic_window_low_tokens": 6000,
         },
     }
-    update = _UpdateStub(
-        prompt_token_ids=[0] * 4,
-        model_intermediate_buffer={
-            "duplex": {
-                "data_plane": True,
-                "seq": 4,
-                "payload": {
-                    "type": "text",
-                    "force_listen": True,
-                    "duplex_interruption": True,
-                    "rollback_after_seq": 1,
-                },
-                "runtime_config": runtime_cfg,
-            }
-        },
-    )
+    update = _rollback_update(runtime_cfg)
 
     policy = MiniCPMO45SchedulerWindowPolicy()
     replacement_len = policy.prepare_append(
@@ -1760,22 +1716,6 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
         completed_terminator=chunk_eos_id,
     )
 
-    helper = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    helper.unit_token_id = unit_id
-    helper.unit_end_token_id = unit_end_id
-    helper.listen_token_id = listen_id
-    helper.turn_eos_token_id = turn_eos_id
-    helper.chunk_eos_token_id = chunk_eos_id
-    helper.chunk_tts_eos_token_id = 151721
-    helper._embed_token = lambda tok: torch.full((1, 8), float(tok % 97))
-    helper._special_token_ids = lambda: {
-        "unit_token_id": unit_id,
-        "unit_end_token_id": unit_end_id,
-        "listen_token_id": listen_id,
-        "turn_eos_token_id": turn_eos_id,
-        "chunk_eos_token_id": chunk_eos_id,
-    }
-
     worker_state = _MiniCPMO45Stage0SessionState(
         session_id="sess-rb",
         window_enabled=True,
@@ -1784,14 +1724,14 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
         context_token_ids=[1] * prefix_tokens,
         window_units=[
             _MiniCPMO45WindowUnit(
-                embeds=[u1_in_embeds, *[helper._embed_token(t) for t in [*u1_gen_ids, *u1_close_ids]]],
+                embeds=[u1_in_embeds, *[rollback_runtime._embed_token(t) for t in [*u1_gen_ids, *u1_close_ids]]],
                 token_ids=[*u1_in_ids, *u1_gen_ids, *u1_close_ids],
                 seq=1,
                 input_len=11,
                 history_before=[],
             ),
             _MiniCPMO45WindowUnit(
-                embeds=[u2_in_embeds, *[helper._embed_token(t) for t in [*u2_gen_ids, *u2_close_ids]]],
+                embeds=[u2_in_embeds, *[rollback_runtime._embed_token(t) for t in [*u2_gen_ids, *u2_close_ids]]],
                 token_ids=[*u2_in_ids, *u2_gen_ids, *u2_close_ids],
                 seq=2,
                 input_len=11,
@@ -1829,9 +1769,9 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
             worker_state.window_units[1].input_len = 10
         else:
             worker_state.window_units[1].history_before = None
-        helper._configure_streaming_processor = lambda state: None
-        helper._require_special_token_ids = lambda: None
-        result = helper._stage_prefill_embeddings_only(
+        rollback_runtime._configure_streaming_processor = lambda state: None
+        rollback_runtime._require_special_token_ids = lambda: None
+        result = rollback_runtime._stage_prefill_embeddings_only(
             worker_state, None, seq=4, interruption=True, force_listen=True, stage0_window=stage0_window
         )
         assert result["success"] is False
@@ -1841,7 +1781,7 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
         assert [unit.seq for unit in worker_state.window_units] == [1, 2]
         return
 
-    result = helper._build_tail_rollback_prefill(
+    result = rollback_runtime._build_tail_rollback_prefill(
         worker_state,
         tail_rb,
         seq=4,
@@ -1859,13 +1799,14 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
         assert replacement_len is None
         assert session.num_computed_tokens == 34
         assert session.num_prompt_tokens == 34
+        assert duplex_mgr is not None
         assert duplex_mgr.req_to_blocks[session.request_id] == [0, 1, 2]
         assert len(update.prompt_token_ids) == 17
         assert result["stage0_window_replaced"] is False
 
-        req_state = _ReqStateStub(mrope_positions=torch.arange(66 * 3).view(3, 66))
-        runner = _RunnerStub(
-            input_batch=_InputBatchStub(req_ids=[session.request_id], num_reqs=1),
+        req_state = SimpleNamespace(mrope_positions=torch.arange(66 * 3).view(3, 66))
+        runner = SimpleNamespace(
+            input_batch=SimpleNamespace(req_ids=[session.request_id], num_reqs=1),
             model_intermediate_buffer={session.request_id: update.model_intermediate_buffer},
             requests={session.request_id: req_state},
         )
@@ -1892,16 +1833,20 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
     assert worker_state.pending_speech_context is True
 
     policy.before_book(
-        {session.request_id: session}, _SchedulerOutputStub({session.request_id: len(update.prompt_token_ids)})
+        {session.request_id: session},
+        SimpleNamespace(num_scheduled_tokens={session.request_id: len(update.prompt_token_ids)}),
     )
     assert session._minicpmo45_settled is None
 
 
-def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserves_speech_latch():
+def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserves_speech_latch(rollback_runtime):
     """Tail rollback restores history_before across repetition cap, evicts head over watermark, and keeps speech latch."""
     prefix_tokens = 16
-    unit_id, unit_end_id = 151683, 151684
-    listen_id, turn_eos_id, chunk_eos_id, chunk_tts_eos_id = 151705, 151717, 151718, 151721
+    unit_id, unit_end_id = rollback_runtime.unit_token_id, rollback_runtime.unit_end_token_id
+    listen_id = rollback_runtime.listen_token_id
+    turn_eos_id = rollback_runtime.turn_eos_token_id
+    chunk_eos_id = rollback_runtime.chunk_eos_token_id
+    chunk_tts_eos_id = rollback_runtime.chunk_tts_eos_token_id
 
     u1_in_embeds = torch.full((11, 8), 1.0)
     u1_in_ids = [unit_id, *([11] * 10)]
@@ -1942,49 +1887,6 @@ def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserve
         },
     ]
 
-    @dataclass
-    class _CacheCfgStub:
-        block_size: int = 16
-
-    @dataclass
-    class _ModelCfgStub:
-        max_model_len: int = 40960
-
-    @dataclass
-    class _CoordinatorStub:
-        single_type_managers: list[object]
-
-    @dataclass
-    class _KVCacheMgrStub:
-        coordinator: _CoordinatorStub
-
-    @dataclass
-    class _SchedulerStub:
-        cache_config: _CacheCfgStub
-        model_config: _ModelCfgStub
-        kv_cache_manager: _KVCacheMgrStub
-
-    @dataclass
-    class _SessionStub:
-        request_id: str
-        prompt_token_ids: list[int]
-        _all_token_ids: list[int]
-        _output_token_ids: list[int]
-        num_prompt_tokens: int
-        num_computed_tokens: int
-        num_in_flight_tokens: int
-        num_tokens: int
-        block_hashes: list[int]
-        _minicpmo45_window_open_start: int
-        _minicpmo45_window_units: list[dict[str, object]]
-        model_intermediate_buffer: dict[str, object]
-        _minicpmo45_settled: dict[str, object] | None = None
-
-    @dataclass
-    class _UpdateStub:
-        prompt_token_ids: list[int]
-        model_intermediate_buffer: dict[str, object]
-
     duplex_mgr = MiniCPMO45DuplexWindowManager.__new__(MiniCPMO45DuplexWindowManager)
     duplex_mgr.enable_caching = False
     duplex_mgr.block_size = 16
@@ -1992,13 +1894,7 @@ def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserve
     duplex_mgr.req_to_blocks = {"duplex-s.dGVzdA.e.0.r.stage0": [0, 1, 2, 3, 4]}
     duplex_mgr.num_cached_block = {"duplex-s.dGVzdA.e.0.r.stage0": 4}
 
-    scheduler = _SchedulerStub(
-        cache_config=_CacheCfgStub(block_size=16),
-        model_config=_ModelCfgStub(max_model_len=40960),
-        kv_cache_manager=_KVCacheMgrStub(coordinator=_CoordinatorStub(single_type_managers=[duplex_mgr])),
-    )
-
-    session = _SessionStub(
+    session = SimpleNamespace(
         request_id="duplex-s.dGVzdA.e.0.r.stage0",
         prompt_token_ids=[0] * 59,
         _all_token_ids=[*([0] * 59), *u3_gen_ids, chunk_eos_id],
@@ -2047,49 +1943,29 @@ def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserve
             "basic_window_low_tokens": 30,
         },
     }
-    update = _UpdateStub(
-        prompt_token_ids=[0] * 4,
-        model_intermediate_buffer={
-            "duplex": {
-                "data_plane": True,
-                "seq": 4,
-                "payload": {
-                    "type": "text",
-                    "force_listen": True,
-                    "duplex_interruption": True,
-                    "rollback_after_seq": 1,
-                },
-                "runtime_config": runtime_cfg,
-            }
-        },
-    )
+    update = _rollback_update(runtime_cfg)
 
-    tight_scheduler = _SchedulerStub(
-        cache_config=_CacheCfgStub(block_size=16),
-        model_config=_ModelCfgStub(max_model_len=40),
-        kv_cache_manager=scheduler.kv_cache_manager,
-    )
     policy = MiniCPMO45SchedulerWindowPolicy()
     overflow_len = policy.prepare_append(
-        tight_scheduler,
+        _rollback_scheduler(duplex_mgr, max_model_len=30),
         session,
         update,
         segment_output_ids=u3_gen_ids,
         completed_terminator=chunk_eos_id,
     )
-    assert overflow_len == 43
+    assert overflow_len == 30
     assert duplex_mgr.req_to_blocks[session.request_id] == [0, 1, 2, 3, 4]
     assert [u["seq"] for u in session._minicpmo45_window_units] == [1, 2]
 
     replacement_len = policy.prepare_append(
-        scheduler,
+        _rollback_scheduler(duplex_mgr, max_model_len=40),
         session,
         update,
         segment_output_ids=u3_gen_ids,
         completed_terminator=chunk_eos_id,
     )
-    assert replacement_len == 43
-    assert [u["seq"] for u in session._minicpmo45_window_units] == [2, 3]
+    assert replacement_len == 30
+    assert [u["seq"] for u in session._minicpmo45_window_units] == [3]
     duplex_buf = update.model_intermediate_buffer["duplex"]
     assert isinstance(duplex_buf, dict)
     stage0_win = duplex_buf["stage0_window"]
@@ -2097,24 +1973,8 @@ def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserve
     tail_rb = stage0_win["tail_rollback"]
     assert isinstance(tail_rb, dict)
     assert tail_rb["in_place"] is False
-    assert tail_rb["drop_units"] == 1
+    assert tail_rb["drop_units"] == 2
     assert tail_rb["replayed_has_speech_context"] is True
-
-    helper = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    helper.unit_token_id = unit_id
-    helper.unit_end_token_id = unit_end_id
-    helper.listen_token_id = listen_id
-    helper.turn_eos_token_id = turn_eos_id
-    helper.chunk_eos_token_id = chunk_eos_id
-    helper.chunk_tts_eos_token_id = chunk_tts_eos_id
-    helper._embed_token = lambda tok: torch.full((1, 8), float(tok % 97))
-    helper._special_token_ids = lambda: {
-        "unit_token_id": unit_id,
-        "unit_end_token_id": unit_end_id,
-        "listen_token_id": listen_id,
-        "turn_eos_token_id": turn_eos_id,
-        "chunk_eos_token_id": chunk_eos_id,
-    }
 
     worker_state = _MiniCPMO45Stage0SessionState(
         session_id="sess-rb-wm",
@@ -2124,14 +1984,14 @@ def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserve
         context_token_ids=[1] * prefix_tokens,
         window_units=[
             _MiniCPMO45WindowUnit(
-                embeds=[u1_in_embeds, *[helper._embed_token(t) for t in [*u1_gen_ids, *u1_close_ids]]],
+                embeds=[u1_in_embeds, *[rollback_runtime._embed_token(t) for t in [*u1_gen_ids, *u1_close_ids]]],
                 token_ids=[*u1_in_ids, *u1_gen_ids, *u1_close_ids],
                 seq=1,
                 input_len=11,
                 history_before=exact_history_before_u2[:-3],
             ),
             _MiniCPMO45WindowUnit(
-                embeds=[u2_in_embeds, *[helper._embed_token(t) for t in [*u2_gen_ids, *u2_close_ids]]],
+                embeds=[u2_in_embeds, *[rollback_runtime._embed_token(t) for t in [*u2_gen_ids, *u2_close_ids]]],
                 token_ids=[*u2_in_ids, *u2_gen_ids, *u2_close_ids],
                 seq=2,
                 input_len=11,
@@ -2148,7 +2008,7 @@ def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserve
         generated_tokens=list(capped_current_history),
     )
 
-    result = helper._build_tail_rollback_prefill(
+    result = rollback_runtime._build_tail_rollback_prefill(
         worker_state,
         tail_rb,
         seq=4,
@@ -2158,8 +2018,8 @@ def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserve
     )
     inputs_embeds = result["inputs_embeds"]
     assert isinstance(inputs_embeds, torch.Tensor)
-    assert inputs_embeds.shape[0] == replacement_len == 43
-    assert [u.seq for u in worker_state.window_units] == [2, 3]
+    assert inputs_embeds.shape[0] == replacement_len == 30
+    assert [u.seq for u in worker_state.window_units] == [3]
     assert worker_state.generated_tokens == exact_history_before_u2
     assert worker_state.pending_speech_context is True
 
