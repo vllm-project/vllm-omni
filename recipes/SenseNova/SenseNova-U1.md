@@ -29,8 +29,8 @@ text-to-text chat.
 - Online serving:
   [`examples/online_serving/sensenova_u1/`](../../examples/online_serving/sensenova_u1/)
 - E2E tests:
-  [`tests/e2e/offline_inference/test_sensenova_u1_text2img.py`](../../tests/e2e/offline_inference/test_sensenova_u1_text2img.py),
-  [`tests/e2e/offline_inference/test_sensenova_u1_img2img.py`](../../tests/e2e/offline_inference/test_sensenova_u1_img2img.py)
+  [`tests/e2e/offline_inference/test_sensenova_u1_text2img_expansion.py`](../../tests/e2e/offline_inference/test_sensenova_u1_text2img_expansion.py),
+  [`tests/e2e/offline_inference/test_sensenova_u1_img2img_expansion.py`](../../tests/e2e/offline_inference/test_sensenova_u1_img2img_expansion.py)
 - HuggingFace model page:
   [SenseNova/SenseNova-U1-8B-MoT](https://huggingface.co/SenseNova/SenseNova-U1-8B-MoT)
 
@@ -183,7 +183,7 @@ python examples/offline_inference/text_to_image/text_to_image.py \
 #### Verification
 
 ```bash
-pytest -s -v tests/e2e/offline_inference/test_sensenova_u1_text2img.py \
+pytest -s -v tests/e2e/offline_inference/test_sensenova_u1_text2img_expansion.py \
     -m "advanced_model" --run-level "advanced_model"
 ```
 

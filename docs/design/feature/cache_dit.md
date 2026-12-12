@@ -50,7 +50,7 @@ package-level API: `vllm_omni.diffusion.cache.cachedit`.
 | `ForwardPattern` | Defines block forward signature patterns: `Pattern_0`, `Pattern_1`, `Pattern_2` |
 | `ParamsModifier` | Per-transformer or per-block-list cache configuration customization |
 | `DBCacheConfig` | Configuration for DBCache parameters (warmup steps, cached steps, thresholds) |
-| `refresh_context()` | Update cache context | Called at every generation boundary |
+| `refresh_context()` | Update cache context; called at every generation boundary. |
 
 ---
 
