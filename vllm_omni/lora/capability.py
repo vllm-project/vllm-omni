@@ -424,6 +424,9 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "TaoMateH3Pipeline": _runtime_only(
         "uses diffusion_lora_fixed_adapter, diffusion_lora_scale_in_epilogue, and custom loader"
     ),
+    "TaoMateR1Pipeline": _runtime_only(
+        "pins the cold and warm banks through diffusion_lora_fixed_banks and uses the TaoMate-H3 loader"
+    ),
     "Flux3Pipeline": _runtime_only("uses custom _load_diffusion_lora_adapter and binding validator"),
     "MiniMaxH3Pipeline": _runtime_only("uses custom _load_diffusion_lora_adapter and MoE routing"),
     "MiniMaxH3ModularPipeline": _runtime_only("uses custom _load_diffusion_lora_adapter and MoE routing"),

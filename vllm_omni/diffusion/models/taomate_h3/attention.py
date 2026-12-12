@@ -13,6 +13,8 @@ document of the current chunk:
 * condition (text) rows attend to the text rows only;
 * media (audio + video) rows attend to ``[text K/V | persistent clean AV K/V | current chunk K/V]``;
 * alignment-padding rows produce zeros;
+* with ``condition_staged`` the document holds media rows only and the text
+  K/V were written into the staged condition rows before the forward;
 * in clean-commit mode the layer additionally stages its post-all-to-all
   K/V rows of the current chunk into the engine-owned segmented KV pool.
 
@@ -70,6 +72,12 @@ class StreamContext:
     # the gathers.
     condition_span: tuple[int, int] | None = None
     media_span: tuple[int, int] | None = None
+    # The document holds media rows only: the condition K/V of every layer
+    # already sit in the cache's staged condition rows (``condition_views``).
+    condition_staged: bool = False
+    # Called with the layer index before a staged-condition layer reads its
+    # condition rows, e.g. to wait for an asynchronous host-to-device restore.
+    before_condition_read: Callable[[int], None] | None = None
 
 
 _STREAM_CONTEXT: ContextVar[StreamContext | None] = ContextVar("taomate_h3_stream_context", default=None)
@@ -291,6 +299,9 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
                 f"{self.layer_name}: streaming attention saw {seq_len} rows, the phase document has {context.seq_len}"
             )
         scale = float(self.softmax_scale)
+        assert self.layer_index is not None
+        if context.condition_staged:
+            return self._staged_condition_attention(q, k, v, context, scale)
         condition_rows = context.condition_rows
         media_rows = context.media_rows
         c_span, m_span = context.condition_span, context.media_span
@@ -321,7 +332,6 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
         # One contiguous [history | media | condition] view per layer: the live
         # rows are copied into the cache's scratch rows; no per-layer
         # concatenation of the history.
-        assert self.layer_index is not None
         keys, values = context.cache.assemble(self.layer_index, k_condition, v_condition, k_media, v_media)
         media_out = _dense_attention(
             q_media,
@@ -342,6 +352,47 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
             out.index_copy_(0, media_rows, media_out)
         if context.mode is StreamMode.CLEAN_COMMIT:
             # The clean media rows already sit right after the history.
+            context.cache.stage(self.layer_index)
+        return out
+
+    def _staged_condition_attention(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        context: StreamContext,
+        scale: float,
+    ) -> torch.Tensor:
+        """Media rows over ``[history | media | staged condition]``; the document has no condition rows."""
+        assert self.layer_index is not None
+        media_rows = context.media_rows
+        m_span = context.media_span
+        if m_span is not None:
+            q_media = q[m_span[0] : m_span[0] + m_span[1]]
+            k_media = k[m_span[0] : m_span[0] + m_span[1]]
+            v_media = v[m_span[0] : m_span[0] + m_span[1]]
+        else:
+            q_media = q.index_select(0, media_rows)
+            k_media = k.index_select(0, media_rows)
+            v_media = v.index_select(0, media_rows)
+        if context.before_condition_read is not None:
+            context.before_condition_read(self.layer_index)
+        keys, values = context.cache.assemble(self.layer_index, None, None, k_media, v_media)
+        media_out = _dense_attention(
+            q_media,
+            keys,
+            values,
+            scale=scale,
+            flash_attn_func=self._flash_attn_func,
+            platform_attention=self.platform_attention,
+        )
+        # Alignment-padding rows stay zero.
+        out = torch.zeros_like(q)
+        if m_span is not None:
+            out[m_span[0] : m_span[0] + m_span[1]] = media_out
+        else:
+            out.index_copy_(0, media_rows, media_out)
+        if context.mode is StreamMode.CLEAN_COMMIT:
             context.cache.stage(self.layer_index)
         return out
 

@@ -1568,7 +1568,10 @@ class MiniMaxH3DiTModel(nn.Module):
             audio_embed, _ = self.audio_patch_proj(audio_rows)
 
         text_embed = None if refined_text is None else refined_text.rows
-        if text_embed is None:
+        if text_embed is None and text_embeddings_selected.shape[0] == 0:
+            # A document without text rows: its condition K/V come from a cache.
+            text_embed = torch.empty((0, self.hidden_size), device=device, dtype=_BF16_DTYPE)
+        elif text_embed is None:
             text_rows = text_embeddings_selected.to(device=device, dtype=_BF16_DTYPE)
             text_embed, _ = self.condition_proj(text_rows)
             text_embed = self.token_refiner(
