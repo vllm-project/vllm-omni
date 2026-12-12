@@ -63,7 +63,12 @@ and stores gate rows followed by up rows in B. Each projection is split for TP
 after the loader resolves its global rows.
 
 For PEFT, pass an adapter directory or a local A/B `.safetensors` file with a
-matching `adapter_config.json`. For either original
+matching `adapter_config.json`. Split directories with engine-native names use
+the shared PEFT loader. The Qwen-Image-2.1 loader handles packed directories
+and local files. It also handles split directories that need `attn.to_out.0`
+mapped to `attn.to_out` or a `diffusion_model.` prefix mapped to `transformer.`.
+
+For either original
 [Doodle-in-LoRA checkpoint](https://huggingface.co/ML-Intern-lab/Qwen-Image-2.1-doodle-in-LoRA/tree/cd3fe4d2d568d7224e18d06a732c3b49e55defad),
 keep the author's `config.yaml` alongside the file. Its plain AI Toolkit LoRA
 recipe supplies rank and alpha when the directory has no PEFT config.

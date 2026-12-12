@@ -28,11 +28,9 @@ def _training_config(path: Path) -> PEFTHelper:
     """Read the AI Toolkit recipe accompanying an author's local adapter file."""
     from vllm.lora.peft_helper import PEFTHelper
 
-    if not path.is_file():
-        raise ValueError(f"Missing LoRA rank and alpha: provide adapter_config.json or the author's {path.name}")
-    with path.open() as f:
-        recipe = yaml.safe_load(f)
     try:
+        with path.open() as f:
+            recipe = yaml.safe_load(f)
         (process,) = recipe["config"]["process"]
         network = process["network"]
         rank, alpha = network["linear"], network["linear_alpha"]
@@ -42,7 +40,11 @@ def _training_config(path: Path) -> PEFTHelper:
             raise ValueError("expected plain linear LoRA network options")
         if type(rank) is not int or rank <= 0 or type(alpha) not in (int, float) or not math.isfinite(alpha):
             raise ValueError("invalid linear rank or alpha")
-    except (KeyError, TypeError, ValueError) as exc:
+    except FileNotFoundError as exc:
+        raise ValueError(
+            f"Missing LoRA rank and alpha: provide adapter_config.json or the author's {path.name}"
+        ) from exc
+    except (OSError, yaml.YAMLError, KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"Invalid Qwen-Image-2.1 LoRA training config {path}: {exc}") from exc
     # The recipe does not declare PEFT target_modules. Bind every supplied pair.
     return PEFTHelper.from_dict({"r": rank, "lora_alpha": alpha, "target_modules": ".*"})

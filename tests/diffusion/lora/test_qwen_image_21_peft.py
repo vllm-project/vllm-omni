@@ -6,6 +6,7 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.lora.lora_model import LoRAModel
 from vllm.model_executor import parameter
 from vllm.model_executor.layers import linear
 
@@ -89,8 +90,13 @@ def _write_adapter(directory, *, packed=True, bare=False, invalid=None):
         for name, tensor in list(weights.items()):
             weights[name.removeprefix("base_model.model.")] = tensor.clone()
     if bare:
-        if invalid != "missing-config":
-            (directory / "config.yaml").write_text(
+        config = directory / "config.yaml"
+        if invalid == "malformed-config":
+            config.write_text("config: [")
+        elif invalid == "unreadable-config":
+            config.mkdir()
+        elif invalid != "missing-config":
+            config.write_text(
                 "config:\n  process:\n    - model:\n        arch: qwen_image_2\n"
                 "      network:\n        type: lora\n        linear: 2\n        linear_alpha: 3\n"
             )
@@ -143,6 +149,52 @@ def test_qwen21_packed_and_split_runtime(tmp_path, build_pipeline, tp_size, tp_r
     check(0.25)
     manager.set_request_adapter(_request(packed, loaded_at_startup), 0.75)
     check(0.75)
+
+
+@pytest.mark.parametrize(
+    ("canonical", "alias"),
+    [(".attn.to_out.", ".attn.to_out.0."), ("base_model.model.transformer.", "base_model.model.diffusion_model.")],
+)
+def test_qwen21_split_directory_aliases_match_shared_loader(tmp_path, build_pipeline, mocker, canonical, alias):
+    pipe = build_pipeline()
+    block = pipe.transformer.transformer_blocks[0]
+    block.attn = torch.nn.Module()
+    block.attn.to_out = linear.RowParallelLinear(4, 4, bias=False, return_bias=False, reduce_results=False)
+    block.attn.to_out.weight.zero_()
+    x = torch.arange(1, 9, dtype=torch.float32).reshape(2, 4)
+
+    def outputs():
+        return block.img_mlp.gate_layer(x), block.img_mlp.proj(x), block.attn.to_out(x)
+
+    stem = "base_model.model.transformer.transformer_blocks.0"
+    weights = {
+        f"{stem}.img_mlp.gate_layer.lora_A.weight": _A,
+        f"{stem}.img_mlp.gate_layer.lora_B.weight": _GATE_B,
+        f"{stem}.img_mlp.proj.lora_A.weight": _A + 1,
+        f"{stem}.img_mlp.proj.lora_B.weight": _UP_B,
+        f"{stem}.attn.to_out.lora_A.weight": _A + 2,
+        f"{stem}.attn.to_out.lora_B.weight": _OUT_B,
+    }
+    config = dict(r=2, lora_alpha=3, target_modules=["gate_layer", "proj", "to_out"])
+    reference, exported = tmp_path / "reference", tmp_path / "exported"
+    for directory in (reference, exported):
+        directory.mkdir()
+        (directory / "adapter_config.json").write_text(json.dumps(config))
+    save_file(weights, reference / "adapter_model.safetensors")
+    save_file({k.replace(canonical, alias): v for k, v in weights.items()}, exported / "adapter_model.safetensors")
+
+    shared = mocker.spy(LoRAModel, "from_local_checkpoint")
+    manager = DiffusionLoRAManager(pipe, torch.device("cpu"), torch.float32, max_cached_adapters=2)
+    base = outputs()
+    manager.set_request_adapter(_request(reference, 1), 0.5)
+    shared.assert_called_once()
+    expected = outputs()
+    assert all(torch.count_nonzero(y - b) for y, b in zip(expected, base))
+    manager.set_request_adapter(None)
+    torch.testing.assert_close(outputs(), base, atol=0, rtol=0)
+    manager.set_request_adapter(_request(exported, 2), 0.5)
+    shared.assert_called_once()
+    torch.testing.assert_close(outputs(), expected, atol=0, rtol=0)
 
 
 def test_qwen21_packed_rank_pattern(tmp_path, build_pipeline):
@@ -236,13 +288,15 @@ def test_qwen21_adapter_aliases_with_attention(tmp_path, build_pipeline, bare):
         ("unknown", "missing_layer"),
         ("unbound", "phantom"),
         ("missing-config", "rank and alpha.*config.yaml"),
+        ("malformed-config", r"Invalid Qwen-Image-2\.1 LoRA training config .*config\.yaml"),
+        ("unreadable-config", r"Invalid Qwen-Image-2\.1 LoRA training config .*config\.yaml"),
         ("duplicate-source", "[Cc]onflict"),
         ("excluded-out", "out.*target_modules"),
     ],
 )
 def test_qwen21_invalid_adapter_recovers_base_and_previous_adapter(tmp_path, build_pipeline, invalid, message):
     valid = _write_adapter(tmp_path / "valid", packed=False)
-    bad = _write_adapter(tmp_path / "invalid", invalid=invalid, bare=invalid == "missing-config")
+    bad = _write_adapter(tmp_path / "invalid", invalid=invalid, bare=invalid.endswith("-config"))
     pipe = build_pipeline()
     mlp = pipe.transformer.transformer_blocks[0].img_mlp
     x = torch.ones(1, 4)
