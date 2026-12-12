@@ -50,13 +50,18 @@ def test_crop_grid_minimises_the_largest_crop(height, width, ranks, grid):
     assert DistributedAutoencoderKLWan._crop_grid(height, width, ranks, 2) == grid
 
 
-@pytest.mark.parametrize(("height", "width", "ranks"), [(90, 160, 8), (60, 104, 4), (61, 105, 4), (60, 104, 2)])
+@pytest.mark.parametrize(
+    ("height", "width", "ranks"),
+    # (16, 49, 16) selects a 2 x 8 grid; a ceil-divided stride of 7 would emit only 7 columns.
+    [(90, 160, 8), (60, 104, 4), (61, 105, 4), (60, 104, 2), (16, 49, 16), (16, 50, 16)],
+)
 def test_per_rank_tile_split_makes_one_tile_per_rank(height, width, ranks):
     vae = _vae(ranks)
     tasks, grid_spec = vae.tile_split(_latent(height, width))
 
     rows, cols = grid_spec.grid_shape
     assert len(tasks) == rows * cols == ranks
+    assert sorted(t.grid_coord for t in tasks) == [(i, j) for i in range(rows) for j in range(cols)]
     assert (vae.tile_sample_min_height, vae.tile_sample_stride_height) == (256, 192)
     assert (vae.tile_sample_min_width, vae.tile_sample_stride_width) == (256, 192)
     assert grid_spec.tile_spec["blend_height"] == grid_spec.tile_spec["blend_width"] == 64
@@ -73,7 +78,7 @@ def test_fixed_tiles_when_per_rank_is_off():
 
 
 @pytest.mark.parametrize("per_rank", [True, False])
-@pytest.mark.parametrize(("height", "width", "ranks"), [(60, 104, 4), (61, 105, 4), (30, 52, 8)])
+@pytest.mark.parametrize(("height", "width", "ranks"), [(60, 104, 4), (61, 105, 4), (30, 52, 8), (16, 49, 16), (16, 50, 16)])
 def test_tile_split_and_merge_reassemble_the_frame(per_rank, height, width, ranks):
     vae = _vae(ranks, per_rank=per_rank)
     z = _latent(height, width)
