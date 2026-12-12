@@ -70,7 +70,7 @@ def device():
     return current_omni_platform.get_torch_device(0)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_reused_slots_preserve_in_flight_weights(tmp_path, device, monkeypatch):
     offloader, model = _make_offloader(tmp_path, device)
     outputs = []
@@ -114,7 +114,7 @@ def test_reused_slots_preserve_in_flight_weights(tmp_path, device, monkeypatch):
     assert not offloader.cpu_slots and not offloader.gpu_slots
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_reuses_copy_stream_across_activations(tmp_path, device):
     offloader, model = _make_offloader(tmp_path, device)
     inputs = torch.ones((1, 8), device=device, dtype=torch.bfloat16)
@@ -139,7 +139,7 @@ def test_reuses_copy_stream_across_activations(tmp_path, device):
     assert stream_ids[0] == stream_ids[1]
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_read_failure_releases_staging_even_with_traceback(tmp_path, device):
     offloader, model = _make_offloader(tmp_path, device)
     original_weights = [layer.weight for layer in model.blocks]
@@ -244,7 +244,7 @@ def test_minimax_h3_rejects_cache_dit_with_file_backed_offload():
     pipeline.diffuse.assert_not_called()
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("checkpoint_name", ["blocks.0.weight", "unrelated.weight"])
 def test_minimax_h3_prepares_deferred_weights_for_standard_loader(tmp_path, device, checkpoint_name):
     import json

@@ -59,8 +59,10 @@ from vllm_omni.config.stage_config import (
     _resolve_scheduler,
     _scheduler_path,
     _select_processor_funcs,
+    add_live_session_logits_processor,
     build_stage_runtime_overrides,
     derive_dtps_config,
+    live_session_capacity,
     load_deploy_config,
     merge_pipeline_deploy,
     normalize_pipeline_cli_overrides,
@@ -68,6 +70,7 @@ from vllm_omni.config.stage_config import (
     resolve_stage_async_chunk,
     resolve_stage_runner_args,
     resolve_stage_sampling_defaults,
+    streaming_session_capacity,
     update_deploy_config_async_chunk_enabled,
     validate_stage_runner_overrides,
 )
@@ -224,6 +227,10 @@ class _ModelEngineOverrides(TypedDict, total=False):
     media_io_kwargs: dict[str, Any]
     final_output: bool
     active_stream_window: int
+    use_v2_model_runner: bool
+    supports_native_mrv2_data_plane: bool
+    supports_duplex_mrv2: bool
+    supports_live_sessions: bool
     enable_sleep_mode: bool
     subtalker_sampling_params: dict[str, Any]
     silence_ban_frames: int
@@ -678,6 +685,8 @@ class OmniStageModelConfig(_TrackExplicitConfigFields):
     duplex_max_sessions: int = Field(default=1, ge=1)
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
+    supports_duplex_mrv2: bool = False
+    supports_live_sessions: bool = False
     enable_sleep_mode: bool = False
     default_sampling_params: dict[str, Any] | None = None
     subtalker_sampling_params: dict[str, Any] | None = None
@@ -1891,8 +1900,13 @@ def _stage_engine_values(
     stage_deploy: StageDeployConfig | None,
     topology: StagePipelineConfig,
     stage_cli_overrides: Mapping[str, Any] | None = None,
+    *,
+    pipeline: PipelineConfig | None = None,
+    deploy: DeployConfig | None = None,
 ) -> _StageEngineValues:
     engine = _stage_engine_overrides(stage_deploy)
+    if pipeline is not None and deploy is not None:
+        add_live_session_logits_processor(engine, topology.stage_id, pipeline, deploy)
     # Preserve legacy ordering: topology-owned KV roles override deploy
     # extras, while an explicit CLI override remains highest priority.
     if topology.omni_kv_config:
@@ -2182,9 +2196,7 @@ def _build_common_stage_config_kwargs(
                 topology,
                 stage_deploy,
                 engine.model,
-                duplex_max_sessions=(
-                    deploy.duplex_session.worker_max_sessions if deploy.session_mode == "duplex" else 1
-                ),
+                duplex_max_sessions=streaming_session_capacity(deploy),
                 model=model,
             ),
             "load_config": _build_load_config(topology, engine.load),
@@ -2414,6 +2426,8 @@ def _build_model_config(
     if "custom_voice_dir" not in kwargs and deploy.custom_voice_dir is not None:
         kwargs["custom_voice_dir"] = _copy_value(deploy.custom_voice_dir)
     kwargs.update(resolve_stage_runner_args(deploy, topology))
+    kwargs.setdefault("supports_duplex_mrv2", topology.supports_duplex_mrv2)
+    kwargs.setdefault("supports_live_sessions", live_session_capacity(deploy) is not None)
     if "has_sampling_extra_args" not in kwargs:
         kwargs["has_sampling_extra_args"] = bool((default_sampling_params or {}).get("extra_args"))
     if "model_subdir" not in kwargs and topology.model_subdir is not None:
@@ -2793,6 +2807,8 @@ class VllmOmniConfig:
                         execution_type=topology.execution_type,
                         stage_scoped_lora=len(pipeline_cfg.stages) > 1,
                     ),
+                    pipeline=pipeline_cfg,
+                    deploy=deploy,
                 ),
                 model=model,
             )
