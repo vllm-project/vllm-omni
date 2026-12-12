@@ -1638,6 +1638,9 @@ class StageRuntime:
                     replica_clients,
                     output_processor=output_processor,
                     stage_vllm_config=stage_vllm_config,
+                    release_diffusion_stage_payloads=bool(plan.metadata.stage_output_payload_keys)
+                    and bool(plan.replicas)
+                    and (plan.replicas[0].omni_kv_connector[0] or {}).get("type") == "SharedMemoryConnector",
                     watermarkers=watermarkers,
                     # Attached API frontends can resolve a moving ref again. Use the
                     # dependency confirmed by the process that spawned the workers.

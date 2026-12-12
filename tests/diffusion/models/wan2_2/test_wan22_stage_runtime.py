@@ -397,7 +397,9 @@ def test_generation_accepts_effective_defaults_rounding_and_request_local_values
         batch.requests[1].sampling_params.max_sequence_length = 256  # G consumes embeddings, not this setting.
     if role == DiffusionStageRole.DENOISE:
         batch.requests[1].sampling_params.output_type = "np"  # D, not G, consumes this.
-    assert len(pipeline.run_stage(batch)) == 2
+    outputs = pipeline.run_stage(batch)
+    assert len(outputs) == 2
+    assert all(output.execution_facts == {"flow_shift": 5.0} for output in outputs)
 
 
 def test_dmd_batch_ignores_request_step_count_solver_and_shift():

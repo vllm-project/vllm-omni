@@ -33,8 +33,11 @@ def _request_batch(*, num_requests=1, encoded=True, latents=False) -> DiffusionR
 
 
 class _RequestOperations:
+    vae: object
+
     def __init__(self, stage_role: DiffusionStageRole | str):
         self.stage_role = stage_role
+        self.stage_durations: dict[str, float] = {}
         self.calls: list[str] = []
         self.inputs: dict[str, DiffusionRequestBatch] = {}
         self.outputs: dict[str, list[DiffusionOutput]] = {}
@@ -174,6 +177,20 @@ def test_native_forward_remains_the_pipeline_implementation():
 
     assert pipeline.forward(_request_batch())[0].output == "forward"
     assert pipeline.calls == ["forward"]
+
+
+def test_run_stage_normalizes_single_native_output():
+    class SingleOutputPipeline(DiffusionStageMixin):
+        def forward(self, batch):
+            return DiffusionOutput(output=batch.prompts[0])
+
+    pipeline = object.__new__(SingleOutputPipeline)
+    pipeline.stage_role = DiffusionStageRole.FULL
+    batch = _request_batch()
+
+    [output] = pipeline.run_stage(batch)
+
+    assert output.output is batch.prompts[0]
 
 
 @pytest.mark.parametrize("operator", [DiffusionStageOperator.ENCODE, DiffusionStageOperator.DIFFUSE])

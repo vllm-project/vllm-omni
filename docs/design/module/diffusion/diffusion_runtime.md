@@ -263,9 +263,13 @@ worker rank then picks one envelope from the wave:
 computing different requests.
 
 **Step mode** keeps `StepRequestState` in the runner. New requests run
-`prepare_encode()` once; every tick runs `denoise_step()` and
-`step_scheduler()`; completed requests run `post_decode()`. The scheduler keeps
-only lifecycle and progress metadata—it does not hold model tensors.
+`prepare_encode()` once. Each tick runs `denoise_step()`, followed by
+`step_scheduler()` when the sampler uses a separate state update. Pipelines
+implementing `SupportsSamplingStep` with `denoise_step_updates_state=True`
+advance the latents and step index in `denoise_step()`. Completed requests run
+`post_decode()`. For MiniMax H3 this either decodes locally or packages the
+video and audio latents for the downstream VAE. The scheduler keeps lifecycle
+and progress metadata.
 
 By default each runner call advances one denoise step. A runner subclass may
 opt in to chunk-step grouping; the AR runner does. It then advances a lone
@@ -298,7 +302,7 @@ step execution, initialization fails.
 
 ### Stage roles and operators
 
-Wan 2.2 uses `DiffusionStageMixin.run_stage()` for request batches. The role
+Wan 2.2 and MiniMax H3 use `DiffusionStageMixin.run_stage()` for diffusion request batches. The role
 determines which components are loaded and which operators may run. Omitting
 the operator selects the existing operation for that deployment.
 
@@ -310,10 +314,12 @@ the operator selects the existing operation for that deployment.
 | `DENOISE_DECODE` | `DIFFUSE_DECODE` | Decoded output from upstream conditioning |
 | `DECODE` | `DECODE` | Decoded output from upstream latents |
 
-A caller can select an explicit operator when the role has all the required
+A caller can select an implemented operator when the role has all the required
 components. For example, `DIFFUSE` returns latents on a `FULL` stage.
 `DIFFUSE_DECODE` consumes upstream conditioning and uses Wan's native
 generation and decode path, including worker-side MP4 encoding.
+MiniMax H3 runs its encoder in the LLM-AR engine. Its diffusion stages
+use the shared operators for DiT generation and video/audio VAE decoding.
 
 ## Request state and identity
 
