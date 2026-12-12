@@ -1544,6 +1544,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         "temperature",
         "top_p",
         "top_k",
+        "min_p",
+        "repetition_penalty",
         "max_tokens",
         "min_tokens",
         "seed",
