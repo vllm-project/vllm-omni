@@ -28,8 +28,9 @@ FastVideo framework and provider environment variables are not required.
 
 `FASTVIDEO_VSA` selects the attention algorithm. H3 automatically selects the
 tile64 provider using the input device, dtype, and installed kernels. BF16
-inputs on SM120/SM121 use FlashInfer when its tile64 API is available;
-otherwise H3 uses FastVideo. The `vsa` extra installs
+inputs on SM120/SM121 use FlashInfer when its tile64 API is available,
+with a [ClusterVSA fast path](#clustervsa-on-sm120) on SM120.
+Otherwise H3 uses FastVideo. The `vsa` extra installs
 `fastvideo-kernel==0.3.4` for that path. Wan's tile256 route keeps FastVideo.
 The default precision remains BF16; auto selection never enables Sage itself.
 
@@ -206,11 +207,40 @@ softmax. Startup fails with an actionable error when the installed ARK build
 cannot mask those tails, because the padded keys would otherwise change the
 attention weights.
 
+## ClusterVSA on SM120
+
+For MiniMax-H3 with BF16 and head dimension 128, `auto` can select
+ClusterVSA after resolving FlashInfer. This applies to eager execution on
+SM120 with batch size 1, 56 local heads, 256–512 logical tile64 blocks,
+1–8 dense prefix blocks and at most 64 video blocks kept per query.
+Other shapes, graph capture, compilation with `torch.compile`, and SM121
+keep the original automatic selection. To pin FlashInfer, use
+`fastvideo_vsa_provider: flashinfer`.
+
+To request ClusterVSA explicitly for tile64 or tile128, use:
+
+```yaml
+diffusion-attention-config:
+  default:
+    backend: FASTVIDEO_VSA
+    fastvideo_vsa_provider: clustervsa
+```
+
+Keep the usual VSA installation. The first use builds the packaged CUDA
+source with PyTorch, Ninja, a C++ compiler and a CUDA toolkit supporting
+`sm_120a` (tested with CUDA 13.1). Allow time for the initial compilation.
+If the build is unavailable, `auto` keeps FlashInfer. An explicit request
+fails instead. ClusterVSA preserves logical selection and learned compression.
+Different reduction orders can change BF16 rounding. To compare local
+forward latency, peak memory and numerical error without model weights, run
+`python -m tests.diffusion.attention.bench_cluster_vsa` from the checkout.
+
 ## Automatic provider selection
 
 MiniMax-H3 defaults to `fastvideo_vsa_provider=auto`: supported BF16 inputs
-use FlashInfer on SM120/SM121 when its kernels are installed, otherwise
-FastVideo. Wan continues to use FastVideo. Existing video API requests do not
+use FlashInfer on SM120/SM121 when its kernels are installed, subject to
+the [SM120 fast path](#clustervsa-on-sm120), otherwise FastVideo.
+Wan continues to use FastVideo. Existing video API requests do not
 need to change.
 
 FastH3 Omni requires BF16 with logical tile128 routing. On SM8x and SM103, automatic
@@ -265,7 +295,7 @@ either `diffusion_attention_config.default` or a `per_role` entry alongside
 [H3 AdaLN offload](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3.md#default-adaln-weight-offload)
 for its separate SM120 default and overrides.
 
-Set `fastvideo_vsa_provider` to `fastvideo`, `flashinfer`, `cudnn`, `triton`,
+Set `fastvideo_vsa_provider` to `fastvideo`, `flashinfer`, `clustervsa`, `cudnn`, `triton`,
 or `xpu` to choose a fixed provider. Explicit FlashInfer selection requires
 compatible hardware and installed kernels. Logs show the selected provider and
 precision. GPU testing covers SM120; the B70 ARK BF16 kernel and synthetic H3

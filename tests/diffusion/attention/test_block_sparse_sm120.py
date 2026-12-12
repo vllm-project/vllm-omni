@@ -4,12 +4,14 @@
 
 import math
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
 
 from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.attention.ops.block_sparse import block_sparse_attn_bshd
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": "RTX5090"})]
 
@@ -113,3 +115,38 @@ def test_flashinfer_sm120_cuda_graph_reloads_queries_routing_and_partial_sizes()
     expected = _reference(q, k, v, block_map, sizes, 5)
     torch.testing.assert_close(actual.float(), expected, atol=0.01, rtol=0.01)
     assert not torch.equal(actual, before)
+
+
+@torch.inference_mode()
+def test_h3_auto_cluster_vsa_keeps_flashinfer_override():
+    from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, VideoTokenLayout, VideoTokenSpan
+    from vllm_omni.diffusion.attention.ops import cluster_vsa
+    from vllm_omni.diffusion.models.minimax_h3.attention.fastvideo_h3 import MiniMaxH3VSAImpl
+
+    if current_omni_platform.get_device_capability() != (12, 0):
+        pytest.skip("requires SM120")
+    torch.manual_seed(7415)
+    grid = (16, 28, 36)
+    prefix = 213
+    length = prefix + math.prod(grid)
+    metadata = AttentionMetadata(
+        extra={"vsa_h3_prefix_segments": (prefix,), "vsa_h3_sparsity": 0.8},
+        video_layout=VideoTokenLayout(
+            used_len=length, video_spans=(VideoTokenSpan(start=prefix, latent_grid=grid, role="target"),)
+        ),
+    )
+    q, k, v = [torch.randn(1, length, 56, 128, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+
+    def run(provider):
+        impl = MiniMaxH3VSAImpl(
+            num_heads=56, head_size=128, softmax_scale=128**-0.5, backend_kwargs={"provider": provider}
+        )
+        return impl.forward_cuda(q, k, v, metadata)
+
+    with patch.object(cluster_vsa, "cluster_vsa", wraps=cluster_vsa.cluster_vsa) as kernel:
+        expected = run("flashinfer")
+        kernel.assert_not_called()
+        actual = run("auto")
+        kernel.assert_called_once()
+        assert kernel.call_args.args[-2:] == (64, 4)
+    torch.testing.assert_close(actual.float(), expected.float(), atol=0.01, rtol=0.01)

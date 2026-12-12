@@ -189,6 +189,13 @@ def resolve_block_sparse_provider(
             raise ValueError("XPU VSA requires BF16 precision")
         require_ark_sparse(device, dtype, head_size, block_size)
         return provider
+    if provider == "clustervsa":
+        from .cluster_vsa import require_cluster_vsa
+
+        if precision != "bf16" or dtype != torch.bfloat16 or head_size != 128:
+            raise ValueError("ClusterVSA requires BF16 with head dimension 128")
+        require_cluster_vsa(device)
+        return provider
     if provider == "triton":
         from .triton_block_sparse import require_triton_sparse
 
@@ -312,16 +319,26 @@ def block_sparse_attn_bshd(
     provider: str = "fastvideo",
     precision: str = "bf16",
     block_size: int = 64,
+    prefix_blocks: int = 0,
 ) -> torch.Tensor:
     """Dispatch explicit tile64/tile128 attention without model-specific metadata.
 
     FlashInfer accepts rectangular/ragged BSHD inputs. FastVideo accepts
     equally shaped tensors padded to full tiles, FP16/BF16 and the standard
     attention scale. Its optional paired-CTA padding belongs to this adapter,
-    so callers always receive exactly their logical query rows.
+    so callers always receive exactly their logical query rows. ClusterVSA
+    can split the first ``prefix_blocks`` logical rows across CTA clusters.
     """
     if block_size not in (64, 128):
         raise ValueError("block_size must be 64 or 128")
+    if provider == "clustervsa":
+        from .cluster_vsa import cluster_vsa
+
+        if precision != "bf16" or not math.isclose(softmax_scale, 128**-0.5, rel_tol=0, abs_tol=1e-6):
+            raise ValueError("ClusterVSA requires BF16 with head_size**-0.5 scaling")
+        if block_sizes is None:
+            raise ValueError("ClusterVSA requires one valid-token count per KV tile")
+        return cluster_vsa(query, key, value, block_map, block_sizes, block_size, prefix_blocks)
     if provider == "xpu":
         from .ark_block_sparse import ark_block_sparse_attention
 
