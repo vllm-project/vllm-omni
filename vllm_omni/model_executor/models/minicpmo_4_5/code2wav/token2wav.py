@@ -977,6 +977,29 @@ class BatchedToken2Wav(nn.Module):
         self._store_batched_references(keys, codes, embeddings, prompt, core.flow.up_rate)
         return True
 
+    @torch.inference_mode()
+    def warm_reference_tokenizer(self, *, samples: int, max_rows: int) -> None:
+        """Capture S3 on its persistent feature stream for normalized runtime references."""
+        device = self.speech_window.device
+        if device.type != "cuda" or torch.version.hip is not None or max_rows < 2 or not 1920 <= samples <= 30 * 24000:
+            return
+        from .reference_audio_graph import SpeakerCudaGraph
+        from .reference_dsp import reference_dsp_24k
+
+        core = self._token2wav._core
+        tokenizer = core._s3_cuda_graph
+        if tokenizer is None or not isinstance(core._spk_model, SpeakerCudaGraph):
+            return
+        waveform = torch.zeros(samples, device="cpu", dtype=torch.float32)
+        with _autocast_disabled(device):
+            for rows in (1, max_rows):
+                mels, lengths, _, _ = reference_dsp_24k([waveform] * rows, device)
+                for _ in range(tokenizer.graph.min_capture_calls):
+                    _, _, stream = tokenizer.submit(mels, lengths)
+                    if stream is not None:
+                        torch.cuda.current_stream(device).wait_stream(stream)
+        logger.info("MiniCPM-o reference tokenizer warmup: %s", tokenizer.graph.get_cumulative_stats())
+
     def prepare_prompt_batch(self, keys: list[tuple[str, str]], maximum: int) -> None:
         """Populate the existing prompt cache using equal-shape CUDA reference batches."""
         from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import _S3_MAX_FRAMES, _h2d_async

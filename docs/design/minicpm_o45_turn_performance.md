@@ -143,6 +143,12 @@ returns an owned embedding. The backend option is off by default; the shipped
 CUDA deployment enables it. It does not expand the reference-audio cache or
 batch reference extraction.
 
+The CUDA deployment enables `token2wav_precapture_reference_tokenizer`.
+During worker startup, it submits silent waveforms of the normalized
+reference duration to S3 on its feature stream, using one row and the
+configured reference setup batch size. This primes the two graph shapes
+before the first request. The worker discards the synthetic token outputs.
+
 `token2wav_s3_cuda_graph: true` opts CUDA Code2Wav into exact-shape replay
 of the S3 reference tokenizer. Non-CUDA tokenizers skip this option. CUDA replay
 requires the S3 `AudioEncoderV2` and keeps

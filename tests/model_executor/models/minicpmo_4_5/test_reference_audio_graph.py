@@ -274,3 +274,30 @@ def test_batch_retries_an_unavailable_prefetched_reference(mocker):
     assert set(backend._prompt_features) == set(keys)
     assert core._prepare_prompt.call_args_list[1].kwargs["cpu_features"] is large
     backend._reference_frontend_workers.shutdown()
+
+
+@pytest.mark.cpu
+def test_warm_reference_tokenizer_submits_both_shapes_on_feature_stream(mocker):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import reference_dsp
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
+
+    device = torch.device("cuda")
+    feature_stream = object()
+    tokenizer = mocker.Mock()
+    tokenizer.graph.min_capture_calls = 2
+    tokenizer.submit.return_value = (None, None, feature_stream)
+    core = SimpleNamespace(_s3_cuda_graph=tokenizer, _spk_model=mocker.Mock(spec=SpeakerCudaGraph))
+    backend = SimpleNamespace(speech_window=SimpleNamespace(device=device), _token2wav=SimpleNamespace(_core=core))
+    caller = mocker.patch.object(torch.cuda, "current_stream").return_value
+    shapes = []
+
+    def extract(waves, target):
+        assert target == device and all(wave.shape == (144000,) and wave.device.type == "cpu" for wave in waves)
+        shapes.append(len(waves))
+        return len(waves), len(waves), None, None
+
+    mocker.patch.object(reference_dsp, "reference_dsp_24k", side_effect=extract)
+    BatchedToken2Wav.warm_reference_tokenizer(backend, samples=144000, max_rows=4)
+    assert shapes == [1, 4]
+    assert tokenizer.submit.call_args_list == [mocker.call(1, 1)] * 2 + [mocker.call(4, 4)] * 2
+    assert caller.wait_stream.call_args_list == [mocker.call(feature_stream)] * 4

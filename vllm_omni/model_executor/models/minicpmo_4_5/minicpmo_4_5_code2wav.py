@@ -558,6 +558,7 @@ class MiniCPMO45Code2Wav(nn.Module):
         self._min_batch_size = int(extra.get("code2wav_min_batch_size", 1))
         if self._min_batch_size < 1:
             raise ValueError("MiniCPM-o Code2Wav code2wav_min_batch_size must be >= 1")
+        self._warm_reference_tokenizer = read_bool_flag(extra, "token2wav_precapture_reference_tokenizer", False)
         self._ref_setup_batch_size = int(extra.get("ref_setup_batch_size", 1))
         if self._ref_setup_batch_size < 1:
             raise ValueError("ref_setup_batch_size must be positive")
@@ -2244,3 +2245,8 @@ class MiniCPMO45Code2Wav(nn.Module):
         if precapture("Whole-Euler", warm_cfm):
             precapture("flow encoder", partial(backend.precapture_flow_encoder, features))
         precapture("chunk encoder", partial(backend.precapture_chunk_encoder, features))
+        if getattr(self, "_warm_reference_tokenizer", False):
+            backend.warm_reference_tokenizer(
+                samples=max(1, int(self._ref_max_seconds * _REF_TARGET_SAMPLE_RATE)),
+                max_rows=self._ref_setup_batch_size,
+            )
