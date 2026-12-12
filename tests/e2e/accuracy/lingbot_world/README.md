@@ -98,16 +98,20 @@ model and workload are separate from the CUDA evaluator hardware.
 Capture records the installed vLLM and PyTorch versions in `model.json` and
 `generation.json`. NPU capture also records `torch-npu` and `vllm-ascend`.
 
-CUDA performance and accuracy runs share
-`vllm_omni/deploy/lingbot_world_v2_stepwise.yaml` on two H100 GPUs
-with Ulysses SP=2. The serving workers require SageAttention built for
+CUDA and NPU performance and accuracy runs use
+`vllm_omni/deploy/lingbot_world_v2_stepwise.yaml`. CUDA uses two H100 GPUs
+with Ulysses SP=2. The CUDA serving workers require SageAttention built for
 SM90 with the `_fused` and `_qattn_sm90` extensions, plus Triton with Gluon.
 Both CUDA nightly jobs run `bash .buildkite/cuda/scripts/install_lingbot_sage.sh`
 to build the pinned extensions against the installed PyTorch and CUDA toolkit.
 The single-device Wan VAE probe checks the deployment geometry and BF16
 dtype against the fixed-latent baseline.
-NPU uses the four-device A2 configuration, followed by the same scorers on a
-CUDA worker.
+
+On Ascend, `platforms.npu` selects four A2 devices with BF16, Ulysses SP=4,
+eager execution and text encoder offload. The NPU workers use the standard
+width-sharded decoder. A CUDA worker scores the captured videos against
+the NPU floors.
+
 Evaluator dependencies, source revisions and weight checksums remain pinned.
 `requirements/video-quality.in` and `requirements/video-quality.txt` describe
 the independent WBench/VBench evaluator environment. They are not model

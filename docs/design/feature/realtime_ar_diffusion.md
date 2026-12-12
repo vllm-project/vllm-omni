@@ -270,7 +270,7 @@ remain unsupported for this model.
 
 ### LingBot SM90 two-rank profile
 
-The stepwise YAML enables `lingbot_sp2_fast_path` by default on its two
+On CUDA, the stepwise YAML enables `lingbot_sp2_fast_path` on its two
 configured ranks. It exchanges quantized hidden tokens before
 projecting each rank's QKV heads. The cache manager still owns the original
 BF16 pages and selects the full visible window. The compiled attention operator

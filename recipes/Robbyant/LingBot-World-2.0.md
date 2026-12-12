@@ -68,7 +68,7 @@ requests and interactive ticks.
 ## Experimental two-GPU SM90 serving
 
 The [stepwise deployment](../../vllm_omni/deploy/lingbot_world_v2_stepwise.yaml)
-defaults to a single 480×832 causal-fast stream on two SM90 GPUs. It
+on CUDA defaults to a single 480×832 causal-fast stream on two SM90 GPUs. It
 enables `lingbot_sp2_fast_path` and sets `lingbot_reuse_last_step_kv`
 to `false`. Each three-latent block has four denoising probes followed
 by a full clean writeback. Enabling last-step reuse with this path is an error.
@@ -95,6 +95,15 @@ The four-entry camera history adds about 5.45 GiB per session per rank.
 Use regional block compilation or eager execution. Full-transformer compilation
 is unsupported. Validate quality and memory on the intended trajectories and
 session lengths before deployment.
+
+## Ascend A2 stepwise serving
+
+Use the same `--deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml`
+on four A2 devices. The `platforms.npu` section selects BF16 Ulysses SP4
+and eager execution. It offloads the text encoder before denoising and
+reserves a smaller KV budget to leave space for VAE activations. Each block
+retains three latent frames and a full clean KV writeback. The standard
+width-sharded decoder runs without the CUDA SP2 optimizations.
 
 ## Experimental KV writeback reuse
 
@@ -415,10 +424,11 @@ tested commit.
   routing across replicas is not implemented.
 - Tick mode generates one AR block per request. Stepwise mode generates many
   AR blocks in one request. `max_num_seqs` must be one in both cases.
-- The bundled deployment uses Ulysses SP2 and width-sharded streaming VAE decode.
+- The stepwise deployment uses width-sharded streaming VAE decode with
+  Ulysses SP2 on CUDA and SP4 on Ascend A2.
   Other parallel layouts, pipeline/CFG parallelism, HSDP, quantization methods other than online FP8,
   Cache-DiT, TeaCache, causal-pretrain, and the 1.3B checkpoint are not claimed.
-- No AMD GPU, Ascend NPU, or Intel GPU support is claimed.
+- The Ascend A2 configuration is experimental. No AMD or Intel GPU support is claimed.
 
 ## References
 

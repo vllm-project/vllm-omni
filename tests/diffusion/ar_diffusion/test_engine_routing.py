@@ -150,8 +150,30 @@ def test_shipped_deploy_resolves_default_engine_with_explicit_ar_runner(resolve_
     assert engine._resolve_execution_mode(config) is expected_mode
 
 
-def test_lingbot_stepwise_deploy_resolves_ar_engine_and_runner(resolve_deploy):
+@pytest.mark.parametrize("platform", ["cuda", "npu"])
+def test_lingbot_stepwise_deploy_resolves_ar_engine_and_runner(resolve_deploy, monkeypatch, platform):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", platform)
     config = resolve_deploy(get_deploy_config_path("lingbot_world_v2_stepwise.yaml"))
+    npu = platform == "npu"
+    assert config.parallel_config.ulysses_degree == config.parallel_config.sequence_parallel_size == (4 if npu else 2)
+    assert config.enforce_eager is npu
+    assert config.enable_multithread_weight_load is (not npu)
+    assert (config.quantization_config is None) is npu
+    assert config.model_config.get("lingbot_sp2_fast_path", False) is (not npu)
+    assert config.model_config.get("lingbot_reuse_last_step_kv", False) is False
+    if npu:
+        assert not config.model_config.get("lingbot_vae_decode_fast_path")
+        assert config.model_config["ar_diffusion_kv_config"] == {"gpu_memory_fraction": 0.1, "warmup_cudagraph": False}
+        assert config.diffusion_offload_config == {
+            "mode": "module",
+            "components": ["text_encoder"],
+            "pin_memory": False,
+        }
+    else:
+        assert config.diffusion_offload_config is None
+        assert config.model_config["lingbot_vae_decode_fast_path"] == "fused"
     engine_cls = DiffusionEngine.resolve_engine_class(config)
     assert engine_cls is ARDiffusionEngine
     assert config.diffusion_model_runner_cls is None

@@ -2115,11 +2115,9 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         return _realtime_video_perf_record()
 
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
-    expected = [
-        ("cuda", "H100", 2, "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml"),
-        ("npu", "A2", 4, "tests/e2e/accuracy/lingbot_world/configs/npu_usp4_offload.yaml"),
-    ]
-    for config, (platform, resource, cards, deploy) in zip(configs, expected, strict=True):
+    deploy = "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml"
+    expected = [("cuda", "H100", 2), ("npu", "A2", 4)]
+    for config, (platform, resource, cards) in zip(configs, expected, strict=True):
         assert config["mark"][0]["hardware_marks"] == {"res": {platform: resource}, "num_cards": cards}
         assert config["server_params"]["serve_args"]["deploy-config"] == deploy
         params = config["benchmark_params"][0]

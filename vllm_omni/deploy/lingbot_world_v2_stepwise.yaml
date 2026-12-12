@@ -117,3 +117,27 @@ stages:
         gpu_memory_fraction: 0.6
         warmup_cudagraph: true
         superpage_tokens: 160
+
+platforms:
+  npu:
+    stages:
+      - stage_id: 0
+        devices: "0,1,2,3"
+        enforce_eager: true
+        enable_multithread_weight_load: false
+        diffusion_offload_config:
+          mode: module
+          components: [text_encoder]
+          pin_memory: false
+        parallel_config:
+          tensor_parallel_size: 1
+          sequence_parallel_size: 4
+          ulysses_degree: 4
+          ring_degree: 1
+        quantization_config: null
+        model_config:
+          ar_diffusion_height: 480
+          ar_diffusion_width: 832
+          ar_diffusion_kv_config:
+            gpu_memory_fraction: 0.1
+            warmup_cudagraph: false
