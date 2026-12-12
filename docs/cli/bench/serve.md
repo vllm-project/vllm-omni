@@ -4,7 +4,7 @@ The vllm bench command launches the vLLM-Omni benchmark to evaluate the performa
 
 ## Notes
 
-vLLM-Omni registers the `openai-chat-omni`, `openai-audio-speech`, `openai-image-edits-omni`, `daily-omni`, `openai-realtime-duplex`, `openai-realtime-tts`, and `openai-realtime-chat` serving benchmark backends. It also adds the `omniinteract` dataset.
+vLLM-Omni registers the `openai-chat-omni`, `openai-audio-speech`, `music`, `openai-image-edits-omni`, `daily-omni`, `openai-realtime-duplex`, `openai-realtime-tts`, and `openai-realtime-chat` serving benchmark backends. It also adds the `omniinteract` dataset.
 
 `openai-chat-omni` retries explicit `ServiceUnavailableError` responses with
 code 503 up to three times, provided no text, reasoning, tool, audio, or image
@@ -21,7 +21,7 @@ You can use `vllm bench serve --omni --help=all` to get descriptions of all para
   Enable Omni (multimodal) mode, supporting multimodal inputs and outputs such as images, videos, and audio.
 
 - `--backend`
-  Specify the backend adapter. vLLM-Omni adds `openai-chat-omni`, `openai-audio-speech`, `openai-image-edits-omni`, `daily-omni`, `openai-realtime-duplex`, `openai-realtime-tts`, and `openai-realtime-chat` to the upstream vLLM backend choices.
+  Specify the backend adapter. vLLM-Omni adds `openai-chat-omni`, `openai-audio-speech`, `music`, `openai-image-edits-omni`, `daily-omni`, `openai-realtime-duplex`, `openai-realtime-tts`, and `openai-realtime-chat` to the upstream vLLM backend choices.
 
   The three WebSocket backends all talk to `/v1/realtime`, but they drive different turn shapes:
 
@@ -39,12 +39,12 @@ You can use `vllm bench serve --omni --help=all` to get descriptions of all para
   The API endpoint exposed externally, to which clients send their requests.
 
 - `--dataset-name`
-  The name of the dataset used; `random-mm` generates random multimodal inputs (images, videos, audio),
-  `omniinteract` replays official OmniInteract videos, and `videomme` loads Video-MME MCQ videos
-  (`lmms-eval/Video-MME`, MiniCPM OmniEvalKit packing).
+  The name of the dataset used; `random-mm` generates random multimodal inputs (images, videos, audio), `omniinteract` replays official OmniInteract videos, `wildsongbench` loads WildSongBench music prompts, and `videomme` loads Video-MME MCQ videos (`lmms-eval/Video-MME`, MiniCPM OmniEvalKit packing).
 
 - `--num-prompts`
-  The total number of requests to send, an integer.
+  The number of requests to send. For WildSongBench, this counts source prompts
+  before candidate expansion. The measured request count is the number of
+  source prompts multiplied by `--candidates-per-prompt`.
 
 - `--max-concurrency`
   "Maximum number of concurrent requests. This can be used "
@@ -179,6 +179,33 @@ Specify to save benchmark results to a json file
   Only the random-mm mode supports this parameter
 
 ## Usage Examples
+
+### WildSongBench music generation
+
+With `--per-eval`, both Chinese and English are transcribed by a separate
+`Qwen/Qwen3-ASR-1.7B` service at `http://127.0.0.1:8092/v1/audio/transcriptions`
+by default. Pass `--asr-url` to override the transcription URL and set
+`WILDSONG_ASR_MODEL` to override the served model name.
+Each transcription request sets `temperature=0` and lets the ASR server detect the audio language.
+PER scoring chooses phoneme rules based on the reference lyrics.
+Other decoding parameters, including the output token limit, use the ASR server defaults.
+
+Use the shared serving benchmark directly for YuE2 or another model accepting the same music speech contract:
+
+```sh
+vllm bench serve --omni \
+  --backend music --endpoint /v1/audio/speech \
+  --model m-a-p/YuE2-3B --dataset-name wildsongbench \
+  --dataset-path /path/to/wildsong.json \
+  --save-result --result-dir runs/yue2 --result-filename benchmark.json \
+  --percentile-metrics e2el,audio_duration,audio_rtf --metric-percentiles 50,95 \
+  --candidates-per-prompt 2 \
+  --per-eval --asr-repeats 4
+```
+
+WildSongBench requests use `input` for lyrics, `instructions` for the style caption, and the current music-generation non-streaming WAV response mode. Candidate expansion and YuE2's lowest-PER ASR selection are performed by the shared benchmark finalize step. RTF is end-to-end response latency divided by WAV duration. For YuE2, when `cot` is set to `melody` or `full`, ABC planning can add latency without increasing the WAV duration, and the same seed can produce different ABC token lengths. Keep ABC settings and workload fixed when comparing YuE2 RTF.
+
+PER uses English phonemes and tone-marked pinyin for Chinese. Evaluator checkpoints and dependencies are part of the measurement configuration. See the [music benchmark README](https://github.com/vllm-project/vllm-omni/blob/main/benchmarks/music/README.md) for the integration baseline and evaluator setup. `benchmarks/music/bench_music.py` is a convenience wrapper for the same configuration.
 
 ### Online Benchmark
 

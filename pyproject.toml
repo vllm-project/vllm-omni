@@ -83,6 +83,8 @@ dev = [
     "torchmetrics==1.9.0", # for accuracy similarity metrics
     "ray[default]==2.56.1", # for RL test
     "jiwer==3.0.5",
+    "g2p-en==2.1.0",
+    "pypinyin==0.55.0",
     "zhon==2.1.1",
     "zhconv==1.4.3",
     "funasr==1.3.29",

@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import mimetypes
@@ -84,6 +85,7 @@ from vllm_omni.benchmarks.data_modules.videomme_dataset import (
     VideoMMESampleRequest,
     resolve_videomme_local_root,
 )
+from vllm_omni.benchmarks.data_modules.wildsong_dataset import WildSongBenchDataset, WildSongSampleRequest
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_serving import (
     OmniDuplexEvalSampleRequest,
     attach_duplex_eval,
@@ -499,6 +501,12 @@ def _attach_seed_tts_to_request_func_input(sample: SampleRequest, rfi: RequestFu
     rfi.extra_body = base
 
 
+def _attach_wildsong_to_request_func_input(sample: SampleRequest, rfi: RequestFuncInput) -> None:
+    if not isinstance(sample, WildSongSampleRequest):
+        return
+    setattr(rfi, "wildsong_sample", sample)
+
+
 def _attach_omniinteract_to_request_func_input(sample: SampleRequest, rfi: RequestFuncInput) -> None:
     if not isinstance(sample, OmniInteractSampleRequest):
         return
@@ -768,6 +776,7 @@ def get_samples(args, tokenizer, **kwargs):
     is_videomme = args.dataset_name == "videomme" or (
         args.dataset_name == "hf" and _videomme_repo_from_args(args) is not None
     )
+    is_wildsong = args.dataset_name == "wildsongbench"
     is_seed_tts = args.dataset_name in (
         "seed-tts",
         "seed-tts-text",
@@ -783,6 +792,7 @@ def get_samples(args, tokenizer, **kwargs):
     is_omni_backend = args.backend in [
         "openai-chat-omni",
         "openai-audio-speech",
+        "music",
         "openai-realtime-duplex",
         "daily-omni",
     ]
@@ -790,6 +800,7 @@ def get_samples(args, tokenizer, **kwargs):
         is_daily_omni
         or is_videomme
         or is_seed_tts
+        or is_wildsong
         or is_omniinteract
         or args.dataset_name in ("random-mm", "mixed-omni")
     )
@@ -797,6 +808,8 @@ def get_samples(args, tokenizer, **kwargs):
     if not is_omni_backend and not is_omni_dataset:
         # Not an omni-related request, delegate to original implementation
         return get_samples_old(args, tokenizer, **kwargs)
+
+    dataset: Any
 
     # Mixed-Omni: generate i2t + t2i + it2i mixed samples for DTPS evaluation.
     if args.dataset_name == "mixed-omni":
@@ -1109,6 +1122,37 @@ def get_samples(args, tokenizer, **kwargs):
             no_oversample=args.no_oversample,
             turns_per_session=turns_per_session,
             reference_as_input=reference_as_input,
+        )
+
+    if is_wildsong:
+        if args.backend != "music":
+            raise ValueError("WildSongBench requires --backend music")
+        dataset = WildSongBenchDataset(
+            dataset_path=getattr(args, "dataset_path", None),
+            dataset_revision=getattr(args, "wildsong_dataset_revision", None),
+            candidates_per_prompt=getattr(args, "candidates_per_prompt", 1),
+            asr_repeats=getattr(args, "asr_repeats", 1),
+            asr_url=getattr(args, "asr_url", None),
+            per_eval=getattr(args, "per_eval", False),
+            workload_metadata={
+                "model": args.model,
+                "dataset": str(getattr(args, "dataset_path", None) or "m-a-p/WildSongBench"),
+                "dataset_revision": getattr(args, "wildsong_dataset_revision", None),
+                "request_seed": (getattr(args, "extra_body", None) or {}).get("seed"),
+                "extra_params": (getattr(args, "extra_body", None) or {}).get("extra_params", {}),
+                "max_concurrency": args.max_concurrency,
+                "num_warmups": args.num_warmups,
+            },
+            output_dir=getattr(args, "result_dir", None),
+            random_seed=args.seed,
+        )
+        if "num_prompts" not in getattr(args, "explicit_keys", ()) or args.num_prompts == 0:
+            args.num_prompts = len(dataset.rows)
+        return dataset.sample(
+            tokenizer=tokenizer,
+            num_requests=args.num_prompts,
+            request_id_prefix=args.request_id_prefix,
+            no_oversample=args.no_oversample,
         )
 
     # Handle random-mm dataset (Omni's synthetic multimodal dataset)
@@ -3127,6 +3171,62 @@ async def async_request_openai_audio_speech(
     return output
 
 
+async def async_request_music(
+    request_func_input: RequestFuncInput, session: aiohttp.ClientSession, pbar: tqdm | None = None
+) -> MixRequestFuncOutput:
+    """Request one complete, non-streaming WAV from /v1/audio/speech."""
+    api_url = request_func_input.api_url
+    _validate_api_url(api_url, "OpenAI Audio Speech API", "audio/speech")
+    payload = {
+        "model": request_func_input.model_name or request_func_input.model,
+        "input": request_func_input.prompt,
+        "stream": False,
+        "response_format": "wav",
+    }
+    _update_payload_common(payload, request_func_input)
+    payload.update(stream=False, response_format="wav")
+    payload.pop("stream_format", None)
+    headers = {"Content-Type": "application/json", "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}"}
+    _update_headers_common(headers, request_func_input)
+    output = MixRequestFuncOutput(prompt_len=request_func_input.prompt_len)
+    start = time.perf_counter()
+    output.start_time = start
+    try:
+        async with session.post(api_url, json=payload, headers=headers) as response:
+            audio = await response.read()
+            if response.status != 200:
+                raise ValueError(f"HTTP {response.status}: {audio[:500].decode(errors='replace')}")
+            truncated = response.headers.get("X-Audio-Truncated", "").lower() == "true"
+        with wave.open(io.BytesIO(audio), "rb") as wav:
+            channels = wav.getnchannels()
+            sample_width = wav.getsampwidth()
+            sample_rate = wav.getframerate()
+            frames = wav.getnframes()
+            if channels <= 0 or sample_width <= 0 or sample_rate <= 0 or frames <= 0:
+                raise ValueError("Expected a non-empty WAV response")
+        elapsed = time.perf_counter() - start
+        output.latency = elapsed
+        # Streaming continuity and underrun metrics are undefined for complete WAV responses.
+        output.audio_latency = elapsed
+        output.audio_frames = frames
+        output.audio_duration = frames / sample_rate
+        output.audio_rtf = defs.compute_audio_rtf(elapsed, output.audio_duration)
+        setattr(output, "wildsong_truncated", truncated)
+        sample: WildSongSampleRequest | None = getattr(request_func_input, "wildsong_sample", None)
+        if sample is not None and sample.audio_path:
+            path = Path(sample.audio_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(path.write_bytes, audio)
+        output.success = True
+    except (aiohttp.ClientError, OSError, ValueError, RuntimeError, wave.Error, EOFError):
+        output.success = False
+        output.error = traceback.format_exc()
+    finally:
+        if pbar:
+            pbar.update(1)
+    return output
+
+
 #: Silence budget per Seed-TTS turn: a model-native duplex session generates
 #: per audio unit, and the target text rides the session context, so the
 #: silence only advances the clock. It stops at the turn's response.done --
@@ -3955,6 +4055,9 @@ if "/v1/videos" not in OPENAI_COMPATIBLE_BACKENDS:
     OPENAI_COMPATIBLE_BACKENDS.append("/v1/videos")
 
 ASYNC_REQUEST_FUNCS["openai-audio-speech"] = async_request_openai_audio_speech
+ASYNC_REQUEST_FUNCS["music"] = async_request_music
+if "music" not in OPENAI_COMPATIBLE_BACKENDS:
+    OPENAI_COMPATIBLE_BACKENDS.append("music")
 if "openai-audio-speech" not in OPENAI_COMPATIBLE_BACKENDS:
     OPENAI_COMPATIBLE_BACKENDS.append("openai-audio-speech")
 
@@ -4055,6 +4158,82 @@ def _cancelled_after_timeout_output(request: RequestFuncInput) -> MixRequestFunc
     )
     output.start_time = time.perf_counter()
     return output
+
+
+def _finalize_wildsong(
+    input_requests: list[SampleRequest],
+    outputs: list[MixRequestFuncOutput],
+) -> dict[str, Any] | None:
+    samples = [request for request in input_requests if isinstance(request, WildSongSampleRequest)]
+    if not samples:
+        return None
+    from vllm_omni.benchmarks.data_modules.wildsong_eval import score as score_wildsong
+    from vllm_omni.benchmarks.data_modules.wildsong_eval import summarize as summarize_wildsong
+    from vllm_omni.benchmarks.data_modules.wildsong_eval import write_results
+
+    rows: list[dict[str, Any]] = []
+    for sample, output in zip(samples, outputs, strict=True):
+        row = {
+            "id": sample.prompt_id * sample.candidates_per_prompt + sample.candidate_index,
+            "prompt_id": sample.prompt_id,
+            "candidate_index": sample.candidate_index,
+            "input": sample.prompt,
+            "instructions": (sample.request_overrides or {}).get("instructions", ""),
+            "language": sample.language,
+            "truncated": bool(getattr(output, "wildsong_truncated", False)),
+            "generated": bool(output.success),
+        }
+        if output.success:
+            row.update(e2el_s=output.latency, audio_s=output.audio_duration, rtf=output.audio_rtf)
+            if sample.audio_path:
+                row["audio"] = Path(sample.audio_path).name
+        else:
+            row["generation_error"] = output.error
+        rows.append(row)
+
+    output_dir = Path(samples[0].output_dir) if samples[0].output_dir else None
+    scoring_start = time.perf_counter()
+    if samples[0].per_eval:
+        if output_dir is None:
+            raise ValueError("--per-eval requires --result-dir")
+        score_wildsong(rows, output_dir, samples[0].asr_repeats, asr_url=samples[0].asr_url)
+    summary = summarize_wildsong(rows)
+    summary.update(
+        **(samples[0].workload_metadata or {}),
+        candidates_per_prompt=samples[0].candidates_per_prompt,
+        asr_repeats=samples[0].asr_repeats if samples[0].per_eval else 0,
+        num_prompts=len({sample.prompt_id for sample in samples}),
+        scoring_wall_s=time.perf_counter() - scoring_start if samples[0].per_eval else None,
+    )
+    summary["workload_sha256"] = hashlib.sha256(
+        json.dumps(
+            [
+                {
+                    "prompt_id": sample.prompt_id,
+                    "candidate_index": sample.candidate_index,
+                    "input": sample.prompt,
+                    "instructions": (sample.request_overrides or {}).get("instructions", ""),
+                    "extra_params": (sample.workload_metadata or {}).get("extra_params", {}),
+                }
+                for sample in samples
+            ],
+            ensure_ascii=False,
+            sort_keys=True,
+        ).encode()
+    ).hexdigest()
+    if samples[0].per_eval:
+        from vllm_omni.benchmarks.data_modules.wildsong_eval import get_asr_model
+
+        asr_model = get_asr_model()
+        summary["asr_models"] = {"en": asr_model, "zh": asr_model}
+    if output_dir is not None:
+        write_results(output_dir, rows, summary)
+    generated = summary["generated"]
+    if generated != summary["requested"]:
+        raise RuntimeError(f"WildSongBench generated {generated}/{summary['requested']} candidates")
+    if samples[0].per_eval and summary["scored"] != generated:
+        raise RuntimeError(f"WildSongBench scored {summary['scored']}/{generated} generated candidates")
+    return summary
 
 
 async def _gather_request_outputs(
@@ -4466,6 +4645,7 @@ async def benchmark(
                 )
                 _attach_omni_chat_to_request_func_input(request, request_func_input)
                 _attach_seed_tts_to_request_func_input(request, request_func_input)
+                _attach_wildsong_to_request_func_input(request, request_func_input)
                 _attach_omniinteract_to_request_func_input(request, request_func_input)
                 attach_duplex_eval(request, request_func_input)
                 request_func_input = bind_realtime_video(request, request_func_input)
@@ -4712,7 +4892,7 @@ async def benchmark(
 
     from vllm_omni.benchmarks.validation import request_coverage
 
-    result.update(request_coverage(outputs))
+    result.update(request_coverage(outputs, require_audio_ttfp=endpoint_type != "music"))
 
     from vllm_omni.benchmarks.data_modules.daily_omni_eval import (
         compute_daily_omni_accuracy_metrics,
@@ -4804,6 +4984,9 @@ async def benchmark(
     else:
         result_percentile_metrics.append("e2el")
         process_one_metric("e2el")
+
+    if wildsong_summary := _finalize_wildsong(input_requests, outputs):
+        result["wildsongbench"] = wildsong_summary
 
     return result
 

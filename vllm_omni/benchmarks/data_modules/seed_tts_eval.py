@@ -697,6 +697,42 @@ def _transcribe_zh_wav_path(wav_path: str) -> str:
     return zhconv.convert(transcription, "zh-cn").strip()
 
 
+def _transcribe_f32_16k(waveform: np.ndarray, language: str) -> str:
+    if language == "en":
+        return _transcribe_en_f32_16k(waveform)
+    if language != "zh":
+        raise ValueError(f"unsupported lang {language!r}")
+    import soundfile as sf
+
+    fd, wav_path = tempfile.mkstemp(suffix=".wav")
+    os.close(fd)
+    try:
+        sf.write(wav_path, waveform, 16000, subtype="PCM_16")
+        return _transcribe_zh_wav_path(wav_path)
+    finally:
+        try:
+            os.unlink(wav_path)
+        except OSError:
+            pass
+
+
+def transcribe_wav(path: str | Path, language: str) -> str:
+    """Transcribe a saved WAV using the Seed-TTS language-specific ASR."""
+    import math
+
+    import scipy.signal
+    import soundfile as sf
+
+    audio, sample_rate = sf.read(path, dtype="float32", always_2d=True)
+    if not len(audio):
+        raise ValueError("Empty audio")
+    mono = audio.mean(axis=1)
+    if sample_rate != 16000:
+        divisor = math.gcd(sample_rate, 16000)
+        mono = scipy.signal.resample_poly(mono, 16000 // divisor, sample_rate // divisor)
+    return _transcribe_f32_16k(mono, language)
+
+
 def _missing_deps_message(lang: str) -> str | None:
     try:
         import jiwer  # noqa: F401
@@ -791,8 +827,6 @@ def compute_seed_tts_wer_metrics(
             "seed_tts_asr_failed": 0,
             "seed_tts_content_metric": "wer",
         }
-
-    import soundfile as sf
 
     errs: list[float] = []
     items: list[dict[str, Any]] = []
@@ -909,19 +943,7 @@ def compute_seed_tts_wer_metrics(
                 utmos_failed += 1
 
         try:
-            if row_lang == "en":
-                hyp = _transcribe_en_f32_16k(wav_16k)
-            else:
-                fd, tmp_wav = tempfile.mkstemp(suffix=".wav")
-                os.close(fd)
-                try:
-                    sf.write(tmp_wav, wav_16k, 16000, subtype="PCM_16")
-                    hyp = _transcribe_zh_wav_path(tmp_wav)
-                finally:
-                    try:
-                        os.unlink(tmp_wav)
-                    except OSError:
-                        pass
+            hyp = _transcribe_f32_16k(wav_16k, row_lang)
         except Exception as e:
             logger.exception("Seed-TTS ASR failed for %s", req.seed_tts_utterance_id)
             asr_failed += 1
