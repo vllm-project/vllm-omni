@@ -548,6 +548,8 @@ def test_tts_benchmark_omits_ttft(capsys):
     out = capsys.readouterr().out
     assert "Time to First Token" not in out, "TTS bench must not surface a meaningless TTFT"
     assert "Time to First Packet" in out, "audio TTFP must still be reported"
+    assert "(delivery-side)" not in out, "the shared field spans backends; the header must not claim one scope"
+    assert "Serving Time to First Packet" not in out, "serving-side TTFP needs stage metrics, absent in pure bench"
     assert "End-to-end Latency" in out, "e2el must still be reported"
 
 

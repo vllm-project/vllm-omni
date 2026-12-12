@@ -30,6 +30,16 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 # Bench-side stems (also used as RequestFuncOutput attribute names)
 # ============================================================================
+# First-audio timestamp as reported by the active request backend; the
+# scope differs per backend and the printed header must not claim one:
+# - HTTP speech backends: client-side delivery arrival (includes the
+#   initial-burst reserve hold from #10194).
+# - WebSocket duplex backends (duplex eval / omniinteract): the server's
+#   model-turn -> first-audio measurement when the server reports
+#   ttfp_ms (engine_session computes it server-monotonic; the client
+#   prefers it over its own receive delta), else the client receive delta.
+# The generation-side stage metric is reported separately as AUDIO_TTFPS
+# ("Serving Time to First Packet").
 AUDIO_TTFP = "audio_ttfp"
 AUDIO_ICL = "audio_icl"
 AUDIO_DURATION = "audio_duration"
