@@ -2031,7 +2031,11 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             return
         parked = sum(
             1
-            for queue in (getattr(self, "waiting", None), getattr(self, "kv_holding_waiting", None))
+            for queue in (
+                getattr(self, "waiting", None),
+                getattr(self, "kv_holding_waiting", None),
+                getattr(self, "async_kv_waiting", None),
+            )
             if queue
             for request in queue
             if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ

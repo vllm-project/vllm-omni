@@ -117,13 +117,28 @@ def test_preempted_stream_resumes_in_async_kv_waiting(queued_update, mocker):
     scheduler = _scheduler(mocker)
     request, in_flight = _preempt_ar_step(scheduler)
     scheduler.async_kv_waiting.add_request(scheduler.waiting.pop_request())
+    update = _request([20, 21])
     if queued_update:
-        scheduler.add_request(_request([20, 21]))
+        scheduler.add_request(update)
     scheduler.scheduler_config.max_num_inflight_kv_loads = 1
-    connector = mocker.Mock(spec=["may_load_async", "get_kv_connector_stats", "take_events"])
+    connector = mocker.Mock(
+        spec=[
+            "may_load_async",
+            "supports_divergent_local_hybrid_hits",
+            "get_num_new_matched_tokens",
+            "update_state_after_alloc",
+            "get_kv_connector_stats",
+            "take_events",
+            "build_connector_meta",
+        ]
+    )
     connector.may_load_async.return_value = True
+    connector.supports_divergent_local_hybrid_hits = False
+    connector.get_num_new_matched_tokens.return_value = (0, False)
+    connector.update_state_after_alloc.return_value = None
     connector.get_kv_connector_stats.return_value = None
     connector.take_events.return_value = None
+    connector.build_connector_meta.return_value = None
     scheduler.connector = connector
 
     remove_spy = mocker.spy(scheduler.async_kv_waiting, "remove_requests")
@@ -140,6 +155,18 @@ def test_preempted_stream_resumes_in_async_kv_waiting(queued_update, mocker):
     else:
         assert request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
         assert scheduler.deferred_waiting == {request}
+        assert scheduler.num_waiting_for_streaming_input == 1
+        assert not scheduler.schedule().num_scheduled_tokens
+        assert scheduler.num_waiting_for_streaming_input == 1
+        assert list(scheduler.async_kv_waiting) == [request]
+        scheduler.add_request(update)
+        assert request.status == RequestStatus.WAITING
+        assert scheduler.num_waiting_for_streaming_input == 0
+        assert list(scheduler.async_kv_waiting) == [request]
+    resumed = scheduler.schedule()
+    assert resumed.num_scheduled_tokens == {"stream": 6}
+    assert request.status == RequestStatus.RUNNING
+    assert scheduler.running == [request] and not _waiting(scheduler) and not scheduler.deferred_waiting
 
 
 @pytest.mark.parametrize("end", ["nonresumable", "sentinel", "overflow"])
