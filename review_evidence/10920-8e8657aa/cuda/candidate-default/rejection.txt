@@ -1,0 +1,1 @@
+MoE LoRA is unavailable because its token capacity was not configured. Diffusion MoE keeps LoRA off by default so native expert kernels stay eligible. Set a startup `lora_path` or pass `--enable-moe-lora` / `enable_moe_lora: true` before model load to serve expert adapters.

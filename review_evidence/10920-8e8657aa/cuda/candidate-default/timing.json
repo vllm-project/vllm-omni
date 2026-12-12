@@ -1,0 +1,6 @@
+{
+  "process_started_utc": "2026-12-11T06:36:25+00:00",
+  "checksums_written_utc": "2026-12-11T06:38:45.396693+00:00",
+  "elapsed_s": 140.397,
+  "boundary": "includes model initialization, requests, cleanup and verification"
+}

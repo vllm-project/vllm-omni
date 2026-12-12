@@ -1,0 +1,512 @@
+FFF                                                                      [100%]
+=================================== FAILURES ===================================
+___________________ test_hunyuan_image3_peft_qkv_forward[1] ____________________
+
+tmp_path = PosixPath('/tmp/pytest-of-z00896694/pytest-35/test_hunyuan_image3_peft_qkv_f0')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ef9034ca330>
+tp_size = 1
+
+    @pytest.mark.parametrize("tp_size", [1, 2, 4])
+    def test_hunyuan_image3_peft_qkv_forward(tmp_path, monkeypatch, tp_size):
+        """Disk PEFT -> real manager/hooks -> vLLM sharding -> numerical forward.
+    
+        TP4 also covers replicated KV heads. Only distributed rank discovery is
+        stubbed: projection construction, adapter loading and all LoRA operations
+        execute production code. The oracle indexes checkpoint rows explicitly.
+        """
+        import json
+    
+        from safetensors.torch import save_file
+        from vllm.config import VllmConfig, set_current_vllm_config
+        from vllm.model_executor import parameter
+        from vllm.model_executor.layers import linear
+    
+        def cpu_unquantized_gemm(_layer, inputs, weight, bias=None):
+            return torch.nn.functional.linear(inputs, weight, bias)
+    
+        # This numerical contract intentionally runs on CPU. Accelerator builds
+        # select the unquantized GEMM from the process-wide platform, which would
+        # otherwise dispatch CPU tensors to the ROCm-only custom operator.
+        monkeypatch.setattr(
+            linear,
+            "dispatch_unquantized_gemm",
+            lambda *_args, **_kwargs: cpu_unquantized_gemm,
+        )
+    
+        adapter_dir = tmp_path / "adapter"
+        adapter_dir.mkdir()
+        rank = 2
+        a = torch.arange(16, dtype=torch.float32).reshape(rank, 8) / 16
+        b = torch.arange(32, dtype=torch.float32).reshape(16, rank) / 32
+        prefix = "base_model.model.model.layers.0.self_attn.qkv_proj"
+        save_file(
+            {f"{prefix}.lora_A.weight": a, f"{prefix}.lora_B.weight": b},
+            str(adapter_dir / "adapter_model.safetensors"),
+        )
+        (adapter_dir / "adapter_config.json").write_text(
+            json.dumps({"r": rank, "lora_alpha": rank, "target_modules": ["qkv_proj"]})
+        )
+        request = LoRARequest(lora_name="hi3", lora_int_id=6411, lora_path=str(adapter_dir))
+        x = torch.arange(24, dtype=torch.float32).reshape(3, 8) / 24
+        q_rows = [0, 1, 2, 3, 8, 9, 10, 11]
+        k_rows = [4, 5, 12, 13]
+        v_rows = [6, 7, 14, 15]
+        for tp_rank in range(tp_size):
+            monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: tp_size)
+            monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda: tp_rank)
+            monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: tp_rank)
+            monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: tp_size)
+            with set_current_vllm_config(VllmConfig()):
+                pipeline = _make_hunyuan_image3_pipeline()
+                base = linear.QKVParallelLinear(8, 2, 4, 2, bias=False, params_dtype=torch.float32)
+                base.weight.data.zero_()
+                block = torch.nn.Module()
+                block.self_attn = torch.nn.Module()
+                block.self_attn.qkv_proj = base
+                pipeline.model.layers = torch.nn.ModuleList([block])
+                manager = DiffusionLoRAManager(pipeline, torch.device("cpu"), torch.float32)
+>               manager.set_active_adapter(request, lora_scale=0.5)
+
+tests/diffusion/lora/test_lora_manager.py:2089: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+vllm_omni/lora/manager.py:510: in set_active_adapter
+    self.add_adapter(lora_request)
+vllm_omni/lora/manager.py:1903: in add_adapter
+    lora_model, peft_helper = self._load_adapter(lora_request)
+                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+vllm_omni/lora/manager.py:899: in _load_adapter
+    lora_model = LoRAModel.from_local_checkpoint(
+../moe-venv/lib/python3.12/site-packages/vllm/lora/lora_model.py:363: in from_local_checkpoint
+    return cls.from_lora_tensors(
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+cls = <class 'vllm.lora.lora_model.LoRAModel'>, lora_model_id = 6411
+tensors = {'base_model.model.model.layers.0.self_attn.qkv_proj.lora_A.weight': tensor([[0.0000, 0.0625, 0.1250, 0.1875, 0.2500, ...875, 0.7188],
+        [0.7500, 0.7812],
+        [0.8125, 0.8438],
+        [0.8750, 0.9062],
+        [0.9375, 0.9688]])}
+peft_helper = PEFTHelper(r=2, lora_alpha=2, target_modules=['qkv_proj'], bias='none', modules_to_save=None, task_type=None, use_rslo..., use_qalora=False, rank_pattern={}, alpha_pattern={}, vllm_lora_scaling_factor=1.0, vllm_max_position_embeddings=None)
+device = 'cpu', dtype = torch.float32, model_vocab_size = None
+weights_mapper = None, skip_prefixes = None
+
+    @classmethod
+    def from_lora_tensors(
+        cls,
+        lora_model_id: int,
+        tensors: dict[str, torch.Tensor],
+        peft_helper: PEFTHelper,
+        device: str = "cuda",
+        dtype: torch.dtype | None = None,
+        model_vocab_size: int | None = None,
+        weights_mapper: WeightsMapper | None = None,
+        skip_prefixes: list[str] | None = None,
+        *,
+        expected_lora_modules: set[str] | None = None,
+        unsupported_lora_modules: set[str] | None = None,
+        moe_ep_spec: MoEEPLoadSpec | None = None,
+    ) -> "LoRAModel":
+        """Create a LoRAModel from a dictionary of tensors."""
+        if expected_lora_modules is not None:
+            cls._validate_lora_modules(
+                tensors,
+                expected_lora_modules,
+                peft_helper,
+                weights_mapper,
+                skip_prefixes,
+                unsupported_lora_modules,
+            )
+        pin_memory = str(device) == "cpu" and PIN_MEMORY
+    
+        modules_to_save_names = peft_helper.modules_to_save or []
+        full_parameters: dict[str, dict[str, torch.Tensor]] = {}
+        loras: dict[str, LoRALayerWeights] = {}
+        for tensor_name, tensor in tensors.items():
+            if moe_ep_spec is not None and _is_remote_expert_key(
+                tensor_name, moe_ep_spec
+            ):
+                continue
+            if is_base_embedding_weights(tensor_name):
+                continue
+            # Skip modules based on model-defined prefixes (e.g., MTP layers)
+            if skip_prefixes and cls._should_skip_module(tensor_name, skip_prefixes):
+                continue
+            module_name, is_lora_a = parse_fine_tuned_lora_name(
+                tensor_name, weights_mapper
+            )
+            if module_name in modules_to_save_names:
+                full_parameters.setdefault(module_name, {})[
+                    tensor_name.split(".")[-1]
+                ] = tensor.to(device=device)
+                continue
+    
+            if module_name not in loras:
+                # rank/alpha patterns refer to the names before weights mapping
+                peft_module_name, _ = parse_fine_tuned_lora_name(tensor_name)
+                loras[module_name] = LoRALayerWeights.from_config(
+                    module_name, peft_helper, peft_module_name
+                )
+    
+            if is_lora_a:
+                if (
+                    "lora_embedding_A" in tensor_name
+                    and model_vocab_size is not None
+                    and model_vocab_size != tensor.shape[1]
+                ):
+                    raise RuntimeError(
+                        f"The embedding LoRA size({tensor.shape[1]}) must be consistent"
+                        f" with the base model's vocabulary size({model_vocab_size})."
+                    )
+                loras[module_name].lora_a = tensor.to(device=device, dtype=dtype)
+                if pin_memory:
+>                   loras[module_name].lora_a = loras[module_name].lora_a.pin_memory()
+                                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E                   RuntimeError: No CUDA GPUs are available
+
+../moe-venv/lib/python3.12/site-packages/vllm/lora/lora_model.py:235: RuntimeError
+---------------------------- Captured stdout setup -----------------------------
+--- Running test: test_hunyuan_image3_peft_qkv_forward[1]
+----------------------------- Captured stderr call -----------------------------
+Multiple distributions found for package flashinfer. Picked distribution: flashinfer-python
+[transformers] `Siglip2ImageProcessorFast` is deprecated. The `Fast` suffix for image processors has been removed; use `Siglip2ImageProcessor` instead.
+------------------------------ Captured log call -------------------------------
+WARNING  bitsandbytes.backends.cpu.ops:ops.py:237 Failed to load CPU gemm_4bit_forward from kernels-community: A kernel version or revision must be specified. Use `version=<major>` for a stable kernel API version or `revision=<branch/tag/commit>` for an explicit Hub revision. See: https://huggingface.co/docs/kernels/migration. Please make sure you already `pip install kernels` and the kernels >= 0.11.1
+___________________ test_hunyuan_image3_peft_qkv_forward[2] ____________________
+
+tmp_path = PosixPath('/tmp/pytest-of-z00896694/pytest-35/test_hunyuan_image3_peft_qkv_f1')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ef8e2fc4830>
+tp_size = 2
+
+    @pytest.mark.parametrize("tp_size", [1, 2, 4])
+    def test_hunyuan_image3_peft_qkv_forward(tmp_path, monkeypatch, tp_size):
+        """Disk PEFT -> real manager/hooks -> vLLM sharding -> numerical forward.
+    
+        TP4 also covers replicated KV heads. Only distributed rank discovery is
+        stubbed: projection construction, adapter loading and all LoRA operations
+        execute production code. The oracle indexes checkpoint rows explicitly.
+        """
+        import json
+    
+        from safetensors.torch import save_file
+        from vllm.config import VllmConfig, set_current_vllm_config
+        from vllm.model_executor import parameter
+        from vllm.model_executor.layers import linear
+    
+        def cpu_unquantized_gemm(_layer, inputs, weight, bias=None):
+            return torch.nn.functional.linear(inputs, weight, bias)
+    
+        # This numerical contract intentionally runs on CPU. Accelerator builds
+        # select the unquantized GEMM from the process-wide platform, which would
+        # otherwise dispatch CPU tensors to the ROCm-only custom operator.
+        monkeypatch.setattr(
+            linear,
+            "dispatch_unquantized_gemm",
+            lambda *_args, **_kwargs: cpu_unquantized_gemm,
+        )
+    
+        adapter_dir = tmp_path / "adapter"
+        adapter_dir.mkdir()
+        rank = 2
+        a = torch.arange(16, dtype=torch.float32).reshape(rank, 8) / 16
+        b = torch.arange(32, dtype=torch.float32).reshape(16, rank) / 32
+        prefix = "base_model.model.model.layers.0.self_attn.qkv_proj"
+        save_file(
+            {f"{prefix}.lora_A.weight": a, f"{prefix}.lora_B.weight": b},
+            str(adapter_dir / "adapter_model.safetensors"),
+        )
+        (adapter_dir / "adapter_config.json").write_text(
+            json.dumps({"r": rank, "lora_alpha": rank, "target_modules": ["qkv_proj"]})
+        )
+        request = LoRARequest(lora_name="hi3", lora_int_id=6411, lora_path=str(adapter_dir))
+        x = torch.arange(24, dtype=torch.float32).reshape(3, 8) / 24
+        q_rows = [0, 1, 2, 3, 8, 9, 10, 11]
+        k_rows = [4, 5, 12, 13]
+        v_rows = [6, 7, 14, 15]
+        for tp_rank in range(tp_size):
+            monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: tp_size)
+            monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda: tp_rank)
+            monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: tp_rank)
+            monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: tp_size)
+            with set_current_vllm_config(VllmConfig()):
+                pipeline = _make_hunyuan_image3_pipeline()
+                base = linear.QKVParallelLinear(8, 2, 4, 2, bias=False, params_dtype=torch.float32)
+                base.weight.data.zero_()
+                block = torch.nn.Module()
+                block.self_attn = torch.nn.Module()
+                block.self_attn.qkv_proj = base
+                pipeline.model.layers = torch.nn.ModuleList([block])
+                manager = DiffusionLoRAManager(pipeline, torch.device("cpu"), torch.float32)
+>               manager.set_active_adapter(request, lora_scale=0.5)
+
+tests/diffusion/lora/test_lora_manager.py:2089: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+vllm_omni/lora/manager.py:510: in set_active_adapter
+    self.add_adapter(lora_request)
+vllm_omni/lora/manager.py:1903: in add_adapter
+    lora_model, peft_helper = self._load_adapter(lora_request)
+                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+vllm_omni/lora/manager.py:899: in _load_adapter
+    lora_model = LoRAModel.from_local_checkpoint(
+../moe-venv/lib/python3.12/site-packages/vllm/lora/lora_model.py:363: in from_local_checkpoint
+    return cls.from_lora_tensors(
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+cls = <class 'vllm.lora.lora_model.LoRAModel'>, lora_model_id = 6411
+tensors = {'base_model.model.model.layers.0.self_attn.qkv_proj.lora_A.weight': tensor([[0.0000, 0.0625, 0.1250, 0.1875, 0.2500, ...875, 0.7188],
+        [0.7500, 0.7812],
+        [0.8125, 0.8438],
+        [0.8750, 0.9062],
+        [0.9375, 0.9688]])}
+peft_helper = PEFTHelper(r=2, lora_alpha=2, target_modules=['qkv_proj'], bias='none', modules_to_save=None, task_type=None, use_rslo..., use_qalora=False, rank_pattern={}, alpha_pattern={}, vllm_lora_scaling_factor=1.0, vllm_max_position_embeddings=None)
+device = 'cpu', dtype = torch.float32, model_vocab_size = None
+weights_mapper = None, skip_prefixes = None
+
+    @classmethod
+    def from_lora_tensors(
+        cls,
+        lora_model_id: int,
+        tensors: dict[str, torch.Tensor],
+        peft_helper: PEFTHelper,
+        device: str = "cuda",
+        dtype: torch.dtype | None = None,
+        model_vocab_size: int | None = None,
+        weights_mapper: WeightsMapper | None = None,
+        skip_prefixes: list[str] | None = None,
+        *,
+        expected_lora_modules: set[str] | None = None,
+        unsupported_lora_modules: set[str] | None = None,
+        moe_ep_spec: MoEEPLoadSpec | None = None,
+    ) -> "LoRAModel":
+        """Create a LoRAModel from a dictionary of tensors."""
+        if expected_lora_modules is not None:
+            cls._validate_lora_modules(
+                tensors,
+                expected_lora_modules,
+                peft_helper,
+                weights_mapper,
+                skip_prefixes,
+                unsupported_lora_modules,
+            )
+        pin_memory = str(device) == "cpu" and PIN_MEMORY
+    
+        modules_to_save_names = peft_helper.modules_to_save or []
+        full_parameters: dict[str, dict[str, torch.Tensor]] = {}
+        loras: dict[str, LoRALayerWeights] = {}
+        for tensor_name, tensor in tensors.items():
+            if moe_ep_spec is not None and _is_remote_expert_key(
+                tensor_name, moe_ep_spec
+            ):
+                continue
+            if is_base_embedding_weights(tensor_name):
+                continue
+            # Skip modules based on model-defined prefixes (e.g., MTP layers)
+            if skip_prefixes and cls._should_skip_module(tensor_name, skip_prefixes):
+                continue
+            module_name, is_lora_a = parse_fine_tuned_lora_name(
+                tensor_name, weights_mapper
+            )
+            if module_name in modules_to_save_names:
+                full_parameters.setdefault(module_name, {})[
+                    tensor_name.split(".")[-1]
+                ] = tensor.to(device=device)
+                continue
+    
+            if module_name not in loras:
+                # rank/alpha patterns refer to the names before weights mapping
+                peft_module_name, _ = parse_fine_tuned_lora_name(tensor_name)
+                loras[module_name] = LoRALayerWeights.from_config(
+                    module_name, peft_helper, peft_module_name
+                )
+    
+            if is_lora_a:
+                if (
+                    "lora_embedding_A" in tensor_name
+                    and model_vocab_size is not None
+                    and model_vocab_size != tensor.shape[1]
+                ):
+                    raise RuntimeError(
+                        f"The embedding LoRA size({tensor.shape[1]}) must be consistent"
+                        f" with the base model's vocabulary size({model_vocab_size})."
+                    )
+                loras[module_name].lora_a = tensor.to(device=device, dtype=dtype)
+                if pin_memory:
+>                   loras[module_name].lora_a = loras[module_name].lora_a.pin_memory()
+                                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E                   RuntimeError: No CUDA GPUs are available
+
+../moe-venv/lib/python3.12/site-packages/vllm/lora/lora_model.py:235: RuntimeError
+---------------------------- Captured stdout setup -----------------------------
+--- Running test: test_hunyuan_image3_peft_qkv_forward[2]
+___________________ test_hunyuan_image3_peft_qkv_forward[4] ____________________
+
+tmp_path = PosixPath('/tmp/pytest-of-z00896694/pytest-35/test_hunyuan_image3_peft_qkv_f2')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ef8e2fa7920>
+tp_size = 4
+
+    @pytest.mark.parametrize("tp_size", [1, 2, 4])
+    def test_hunyuan_image3_peft_qkv_forward(tmp_path, monkeypatch, tp_size):
+        """Disk PEFT -> real manager/hooks -> vLLM sharding -> numerical forward.
+    
+        TP4 also covers replicated KV heads. Only distributed rank discovery is
+        stubbed: projection construction, adapter loading and all LoRA operations
+        execute production code. The oracle indexes checkpoint rows explicitly.
+        """
+        import json
+    
+        from safetensors.torch import save_file
+        from vllm.config import VllmConfig, set_current_vllm_config
+        from vllm.model_executor import parameter
+        from vllm.model_executor.layers import linear
+    
+        def cpu_unquantized_gemm(_layer, inputs, weight, bias=None):
+            return torch.nn.functional.linear(inputs, weight, bias)
+    
+        # This numerical contract intentionally runs on CPU. Accelerator builds
+        # select the unquantized GEMM from the process-wide platform, which would
+        # otherwise dispatch CPU tensors to the ROCm-only custom operator.
+        monkeypatch.setattr(
+            linear,
+            "dispatch_unquantized_gemm",
+            lambda *_args, **_kwargs: cpu_unquantized_gemm,
+        )
+    
+        adapter_dir = tmp_path / "adapter"
+        adapter_dir.mkdir()
+        rank = 2
+        a = torch.arange(16, dtype=torch.float32).reshape(rank, 8) / 16
+        b = torch.arange(32, dtype=torch.float32).reshape(16, rank) / 32
+        prefix = "base_model.model.model.layers.0.self_attn.qkv_proj"
+        save_file(
+            {f"{prefix}.lora_A.weight": a, f"{prefix}.lora_B.weight": b},
+            str(adapter_dir / "adapter_model.safetensors"),
+        )
+        (adapter_dir / "adapter_config.json").write_text(
+            json.dumps({"r": rank, "lora_alpha": rank, "target_modules": ["qkv_proj"]})
+        )
+        request = LoRARequest(lora_name="hi3", lora_int_id=6411, lora_path=str(adapter_dir))
+        x = torch.arange(24, dtype=torch.float32).reshape(3, 8) / 24
+        q_rows = [0, 1, 2, 3, 8, 9, 10, 11]
+        k_rows = [4, 5, 12, 13]
+        v_rows = [6, 7, 14, 15]
+        for tp_rank in range(tp_size):
+            monkeypatch.setattr(linear, "get_tensor_model_parallel_world_size", lambda: tp_size)
+            monkeypatch.setattr(linear, "get_tensor_model_parallel_rank", lambda: tp_rank)
+            monkeypatch.setattr(parameter, "get_tensor_model_parallel_rank", lambda: tp_rank)
+            monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: tp_size)
+            with set_current_vllm_config(VllmConfig()):
+                pipeline = _make_hunyuan_image3_pipeline()
+                base = linear.QKVParallelLinear(8, 2, 4, 2, bias=False, params_dtype=torch.float32)
+                base.weight.data.zero_()
+                block = torch.nn.Module()
+                block.self_attn = torch.nn.Module()
+                block.self_attn.qkv_proj = base
+                pipeline.model.layers = torch.nn.ModuleList([block])
+                manager = DiffusionLoRAManager(pipeline, torch.device("cpu"), torch.float32)
+>               manager.set_active_adapter(request, lora_scale=0.5)
+
+tests/diffusion/lora/test_lora_manager.py:2089: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+vllm_omni/lora/manager.py:510: in set_active_adapter
+    self.add_adapter(lora_request)
+vllm_omni/lora/manager.py:1903: in add_adapter
+    lora_model, peft_helper = self._load_adapter(lora_request)
+                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+vllm_omni/lora/manager.py:899: in _load_adapter
+    lora_model = LoRAModel.from_local_checkpoint(
+../moe-venv/lib/python3.12/site-packages/vllm/lora/lora_model.py:363: in from_local_checkpoint
+    return cls.from_lora_tensors(
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+cls = <class 'vllm.lora.lora_model.LoRAModel'>, lora_model_id = 6411
+tensors = {'base_model.model.model.layers.0.self_attn.qkv_proj.lora_A.weight': tensor([[0.0000, 0.0625, 0.1250, 0.1875, 0.2500, ...875, 0.7188],
+        [0.7500, 0.7812],
+        [0.8125, 0.8438],
+        [0.8750, 0.9062],
+        [0.9375, 0.9688]])}
+peft_helper = PEFTHelper(r=2, lora_alpha=2, target_modules=['qkv_proj'], bias='none', modules_to_save=None, task_type=None, use_rslo..., use_qalora=False, rank_pattern={}, alpha_pattern={}, vllm_lora_scaling_factor=1.0, vllm_max_position_embeddings=None)
+device = 'cpu', dtype = torch.float32, model_vocab_size = None
+weights_mapper = None, skip_prefixes = None
+
+    @classmethod
+    def from_lora_tensors(
+        cls,
+        lora_model_id: int,
+        tensors: dict[str, torch.Tensor],
+        peft_helper: PEFTHelper,
+        device: str = "cuda",
+        dtype: torch.dtype | None = None,
+        model_vocab_size: int | None = None,
+        weights_mapper: WeightsMapper | None = None,
+        skip_prefixes: list[str] | None = None,
+        *,
+        expected_lora_modules: set[str] | None = None,
+        unsupported_lora_modules: set[str] | None = None,
+        moe_ep_spec: MoEEPLoadSpec | None = None,
+    ) -> "LoRAModel":
+        """Create a LoRAModel from a dictionary of tensors."""
+        if expected_lora_modules is not None:
+            cls._validate_lora_modules(
+                tensors,
+                expected_lora_modules,
+                peft_helper,
+                weights_mapper,
+                skip_prefixes,
+                unsupported_lora_modules,
+            )
+        pin_memory = str(device) == "cpu" and PIN_MEMORY
+    
+        modules_to_save_names = peft_helper.modules_to_save or []
+        full_parameters: dict[str, dict[str, torch.Tensor]] = {}
+        loras: dict[str, LoRALayerWeights] = {}
+        for tensor_name, tensor in tensors.items():
+            if moe_ep_spec is not None and _is_remote_expert_key(
+                tensor_name, moe_ep_spec
+            ):
+                continue
+            if is_base_embedding_weights(tensor_name):
+                continue
+            # Skip modules based on model-defined prefixes (e.g., MTP layers)
+            if skip_prefixes and cls._should_skip_module(tensor_name, skip_prefixes):
+                continue
+            module_name, is_lora_a = parse_fine_tuned_lora_name(
+                tensor_name, weights_mapper
+            )
+            if module_name in modules_to_save_names:
+                full_parameters.setdefault(module_name, {})[
+                    tensor_name.split(".")[-1]
+                ] = tensor.to(device=device)
+                continue
+    
+            if module_name not in loras:
+                # rank/alpha patterns refer to the names before weights mapping
+                peft_module_name, _ = parse_fine_tuned_lora_name(tensor_name)
+                loras[module_name] = LoRALayerWeights.from_config(
+                    module_name, peft_helper, peft_module_name
+                )
+    
+            if is_lora_a:
+                if (
+                    "lora_embedding_A" in tensor_name
+                    and model_vocab_size is not None
+                    and model_vocab_size != tensor.shape[1]
+                ):
+                    raise RuntimeError(
+                        f"The embedding LoRA size({tensor.shape[1]}) must be consistent"
+                        f" with the base model's vocabulary size({model_vocab_size})."
+                    )
+                loras[module_name].lora_a = tensor.to(device=device, dtype=dtype)
+                if pin_memory:
+>                   loras[module_name].lora_a = loras[module_name].lora_a.pin_memory()
+                                                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E                   RuntimeError: No CUDA GPUs are available
+
+../moe-venv/lib/python3.12/site-packages/vllm/lora/lora_model.py:235: RuntimeError
+---------------------------- Captured stdout setup -----------------------------
+--- Running test: test_hunyuan_image3_peft_qkv_forward[4]
+--- Running Summary
+=========================== short test summary info ============================
+FAILED tests/diffusion/lora/test_lora_manager.py::test_hunyuan_image3_peft_qkv_forward[1]
+FAILED tests/diffusion/lora/test_lora_manager.py::test_hunyuan_image3_peft_qkv_forward[2]
+FAILED tests/diffusion/lora/test_lora_manager.py::test_hunyuan_image3_peft_qkv_forward[4]
+3 failed, 95 deselected, 21 warnings in 15.37s
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute

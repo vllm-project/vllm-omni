@@ -1,0 +1,60 @@
+{
+  "head": "8e8657aa7267fd9cf203a2f8c6165e8892a60cde",
+  "base": "da386ddd4ff305a6338dbe070acd82c567bf4268",
+  "gpu_qkv": {
+    "tests": 3,
+    "errors": 0,
+    "failures": 0,
+    "skipped": 0,
+    "failed": []
+  },
+  "png_files": 17,
+  "same_process_exact_checks": [
+    "candidate: baseline/restored",
+    "candidate: adapted/repeated",
+    "candidate: baseline/zero_scale",
+    "upstream: baseline/restored",
+    "upstream: adapted/repeated",
+    "upstream: baseline/zero_scale",
+    "candidate native before vs after rejected expert adapter"
+  ],
+  "adapter_sha256": "74ec2fa13bdc64b56f69c588fb6c9fd8bd73e0f570a900beff20e8155a00760a",
+  "pixel_deltas": {
+    "candidate: baseline/adapted": {
+      "bit_exact": false,
+      "rgb_mae": 2.4513829549153647,
+      "rgb_max_abs": 11,
+      "differing_pixels": 259530
+    },
+    "upstream vs candidate opt-in: baseline": {
+      "bit_exact": false,
+      "rgb_mae": 0.5546760559082031,
+      "rgb_max_abs": 4,
+      "differing_pixels": 204883
+    },
+    "upstream vs candidate opt-in: adapted": {
+      "bit_exact": false,
+      "rgb_mae": 0.713873545328776,
+      "rgb_max_abs": 4,
+      "differing_pixels": 227042
+    },
+    "upstream initial vs independent upstream repeat: baseline": {
+      "bit_exact": false,
+      "rgb_mae": 0.43854522705078125,
+      "rgb_max_abs": 4,
+      "differing_pixels": 187645
+    },
+    "upstream initial vs independent upstream repeat: adapted": {
+      "bit_exact": false,
+      "rgb_mae": 0.5420417785644531,
+      "rgb_max_abs": 4,
+      "differing_pixels": 204187
+    },
+    "candidate default vs upstream: base image": {
+      "bit_exact": false,
+      "rgb_mae": 0.9840189615885416,
+      "rgb_max_abs": 6,
+      "differing_pixels": 233793
+    }
+  }
+}

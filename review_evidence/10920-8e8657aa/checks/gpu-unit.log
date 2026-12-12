@@ -1,0 +1,4 @@
+...                                                                      [100%]
+--- Running Summary
+3 passed, 95 deselected, 21 warnings in 16.27s
+sys:1: DeprecationWarning: builtin type swigvarlink has no __module__ attribute

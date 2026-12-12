@@ -1,0 +1,22 @@
+async_chunk: false
+pipeline: hunyuan_image3_dit
+platforms:
+  npu:
+    stages:
+    - devices: 0,1,2,3
+      gpu_memory_utilization: 0.65
+      moe_backend: auto
+      parallel_config:
+        enable_expert_parallel: true
+        tensor_parallel_size: 4
+      stage_id: 0
+stages:
+- devices: 0,1,2,3
+  enable_moe_lora: true
+  enforce_eager: true
+  max_num_seqs: 1
+  parallel_config:
+    tensor_parallel_size: 4
+  stage_id: 0
+  trust_remote_code: true
+trust_remote_code: true

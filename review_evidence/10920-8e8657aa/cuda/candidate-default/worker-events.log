@@ -1,0 +1,10 @@
+(DiffusionWorker_TP1 pid=1055655) INFO 12-11 14:38:01 [selector.py:93] Resolved diffusion attention backend 'FLASH_ATTN' for role='self' via attention_config.default
+(DiffusionWorker_TP2 pid=1055656) INFO 12-11 14:38:01 [selector.py:93] Resolved diffusion attention backend 'FLASH_ATTN' for role='self' via attention_config.default
+(DiffusionWorker_TP3 pid=1055657) INFO 12-11 14:38:01 [selector.py:93] Resolved diffusion attention backend 'FLASH_ATTN' for role='self' via attention_config.default
+(DiffusionWorker_TP0 pid=1055654) INFO 12-11 14:38:01 [selector.py:93] Resolved diffusion attention backend 'FLASH_ATTN' for role='self' via attention_config.default
+(DiffusionWorker_TP3 pid=1055657) INFO 12-11 14:38:36 [manager.py:919] Loaded LoRA model: id=8182, num_modules=384
+(DiffusionWorker_TP0 pid=1055654) INFO 12-11 14:38:36 [manager.py:919] Loaded LoRA model: id=8182, num_modules=384
+(DiffusionWorker_TP2 pid=1055656) INFO 12-11 14:38:36 [manager.py:919] Loaded LoRA model: id=8182, num_modules=384
+(DiffusionWorker_TP1 pid=1055655) INFO 12-11 14:38:36 [manager.py:919] Loaded LoRA model: id=8182, num_modules=384
+MoE LoRA is unavailable because its token capacity was not configured. Diffusion MoE keeps LoRA off by default so native expert kernels stay eligible. Set a startup `lora_path` or pass `--enable-moe-lora` / `enable_moe_lora: true` before model load to serve expert adapters.
+PASSED candidate-default: {'baseline.png': 'fb4153ef0ba6ecac4ff45285cfdaca4f9fc5c95cc0bf5981b410509d7324f64a', 'restored.png': 'fb4153ef0ba6ecac4ff45285cfdaca4f9fc5c95cc0bf5981b410509d7324f64a'}

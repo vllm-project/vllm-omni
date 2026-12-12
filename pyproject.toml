@@ -239,6 +239,7 @@ exclude = [
     "build",
     "dist",
     "vllm_omni.egg-info",
+    "review_evidence",
 ]
 
 [tool.ruff.lint]

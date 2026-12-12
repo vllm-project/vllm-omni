@@ -1,0 +1,14 @@
+{
+  "generator_seed": 8182,
+  "file_bytes": 88187856,
+  "weights_sha256": "74ec2fa13bdc64b56f69c588fb6c9fd8bd73e0f570a900beff20e8155a00760a",
+  "peft_config": {
+    "r": 8,
+    "lora_alpha": 8,
+    "target_modules": [
+      "gate_proj",
+      "down_proj",
+      "up_proj"
+    ]
+  }
+}
