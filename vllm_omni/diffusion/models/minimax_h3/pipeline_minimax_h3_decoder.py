@@ -109,6 +109,7 @@ class MiniMaxH3DecoderPipeline(
             device=self.device,
             decode_only=True,
             trust_remote_code=od_config.trust_remote_code,
+            additional_config=od_config.additional_config,
         )
         self.vae = self.video_vae
         self.weights_sources = []
