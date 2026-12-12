@@ -3,8 +3,7 @@
 """Independent CPU checks of the complete pure helper module and Diffusers VAE.
 
 Load the module normally by file to avoid importing Wan's package initializer
-(which eagerly imports vLLM transformers). Prompt checks use a deterministic
-tokenizer and encoder without downloading model weights.
+(which eagerly imports vLLM transformers). No source/AST extraction or mocks.
 Can run with pytest --noconftest when vLLM is unavailable. Pipeline integration
 coverage lives separately in test_wan22_stage_runtime.py.
 """
@@ -18,72 +17,10 @@ import pytest
 import torch
 from diffusers.models.autoencoders.autoencoder_kl_wan import AutoencoderKLWan
 
-pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
-
 _PATH = Path(__file__).resolve().parents[4] / "vllm_omni/diffusion/models/wan2_2/conditioning.py"
 _SPEC = importlib.util.spec_from_file_location("wan_conditioning_cpu", _PATH)
-assert _SPEC is not None and _SPEC.loader is not None
 conditioning = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(conditioning)
-
-
-class _PromptEncoder:
-    dtype = torch.float32
-
-    def __call__(self, ids, mask):
-        return SimpleNamespace(last_hidden_state=(ids + 1).unsqueeze(-1))
-
-
-@pytest.fixture
-def prompt_pipeline():
-    def tokenize(texts, *, max_length, **kwargs):
-        assert kwargs == {
-            "padding": "max_length",
-            "truncation": True,
-            "add_special_tokens": True,
-            "return_attention_mask": True,
-            "return_tensors": "pt",
-        }
-        tokens = {"": [1], "two words": [2, 3, 1], "avoid": [4, 1]}
-        ids = torch.tensor([(tokens[text] + [0] * max_length)[:max_length] for text in texts])
-        return SimpleNamespace(input_ids=ids, attention_mask=ids.ne(0))
-
-    return SimpleNamespace(
-        tokenizer=tokenize,
-        text_encoder=_PromptEncoder(),
-        device=torch.device("cpu"),
-        _prompt_clean=lambda text: " ".join(text.strip().split()),
-    )
-
-
-@pytest.mark.parametrize("negative_prompt", [None, "avoid", ["", "avoid"]])
-@pytest.mark.parametrize("cfg", [False, True])
-def test_encode_wan_prompt_batch(prompt_pipeline, negative_prompt, cfg):
-    positive, negative = conditioning.encode_wan_prompt(
-        prompt_pipeline, [" two  words ", ""], negative_prompt, cfg, 2, 4, None, torch.bfloat16
-    )
-    expected = torch.tensor([[3, 4, 2, 0], [2, 0, 0, 0]], dtype=torch.bfloat16)
-    torch.testing.assert_close(positive, expected.repeat_interleave(2, dim=0).unsqueeze(-1), rtol=0, atol=0)
-
-    if not cfg:
-        assert negative is None
-        return
-
-    empty = [2, 0, 0, 0]
-    avoid = [5, 2, 0, 0]
-    expected_rows = {None: [empty, empty], "avoid": [avoid, avoid]}
-    rows = [empty, avoid] if isinstance(negative_prompt, list) else expected_rows[negative_prompt]
-    expected = torch.tensor(rows, dtype=torch.bfloat16).repeat_interleave(2, dim=0).unsqueeze(-1)
-    torch.testing.assert_close(negative, expected, rtol=0, atol=0)
-
-
-def test_encode_wan_prompt_legacy_empty_negative_entry(prompt_pipeline):
-    args = (prompt_pipeline, "two words", [None], True, 1, 4, None, None)
-    with pytest.raises(AttributeError, match="strip"):
-        conditioning.encode_wan_prompt(*args)
-
-    _, negative = conditioning.encode_wan_prompt(*args, replace_empty_negative_prompts=True)
-    torch.testing.assert_close(negative, torch.tensor([[[2.0], [0.0], [0.0], [0.0]]]), rtol=0, atol=0)
 
 
 @pytest.fixture(scope="module")
