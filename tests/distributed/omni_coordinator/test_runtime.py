@@ -47,15 +47,16 @@ def test_coordinator_context_follows_vllm_spawn(monkeypatch: pytest.MonkeyPatch,
     [
         ("fork", 30.0, "30s"),
         ("spawn", 180.0, "180s"),
+        ("forkserver", 180.0, "180s"),
     ],
 )
-def test_coordinator_ready_timeout_widens_for_spawn(
+def test_coordinator_ready_timeout_by_start_method(
     monkeypatch: pytest.MonkeyPatch,
     start_method: str,
     expected_timeout: float,
     expected_label: str,
 ) -> None:
-    """Spawned coordinators get a wider startup ready timeout than forked ones."""
+    """Only fork inherits the preloaded interpreter and gets the short timeout."""
     parent_conn = Mock()
     child_conn = Mock()
     proc = Mock()
@@ -78,42 +79,33 @@ def test_coordinator_ready_timeout_widens_for_spawn(
     proc.terminate.assert_called_once_with()
     proc.join.assert_called_once_with(timeout=5)
     child_conn.close.assert_called_once_with()
+    parent_conn.close.assert_called_once_with()
 
 
 def test_coordinator_runtime_spawn_preserves_zmq_ipc(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Real spawn startup keeps parent ZMQ IPC sockets healthy and shuts down cleanly."""
+    """Reuse a live parent context and the same IPC endpoint across two sync rounds."""
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
-
-    zmq_ctx = zmq.Context()
-    sockets: list[zmq.Socket] = []
-    runtime: OmniCoordinatorRuntime | None = None
-    try:
-        with tempfile.TemporaryDirectory(prefix="omni_zmq_") as sock_dir:
-            sock1 = zmq_ctx.socket(zmq.REQ)
-            sock1.setsockopt(zmq.LINGER, 0)
-            sock1.bind(f"ipc://{Path(sock_dir) / 'sync1.ipc'}")
-            sockets.append(sock1)
-
-            runtime = OmniCoordinatorRuntime(host="127.0.0.1", heartbeat_timeout=10.0)
-            assert isinstance(runtime._proc, multiprocessing.get_context("spawn").Process)
-            assert runtime._proc.is_alive()
-            assert runtime.router_address.startswith("tcp://127.0.0.1:")
-            assert runtime.pub_address.startswith("tcp://127.0.0.1:")
-
-            sock2 = zmq_ctx.socket(zmq.REQ)
-            sock2.setsockopt(zmq.LINGER, 0)
-            sock2.bind(f"ipc://{Path(sock_dir) / 'sync2.ipc'}")
-            sockets.append(sock2)
-
-            runtime.close()
-            assert not runtime._proc.is_alive()
-            runtime.close()
-            runtime = None
-    finally:
-        if runtime is not None:
-            runtime.close()
-        for sock in sockets:
-            if not sock.closed:
-                sock.close(0)
-        if not zmq_ctx.closed:
-            zmq_ctx.term()
+    with tempfile.TemporaryDirectory(prefix="omni_zmq_") as sock_dir, zmq.Context() as ctx:
+        address = f"ipc://{Path(sock_dir) / 'sync.ipc'}"
+        runtime = None
+        try:
+            for payload in (b"weights-1", b"weights-2"):
+                with ctx.socket(zmq.PUSH) as sender, ctx.socket(zmq.PULL) as receiver:
+                    sender.linger = receiver.linger = 0
+                    sender.sndtimeo = receiver.rcvtimeo = 5000
+                    sender.bind(address)
+                    if runtime is None:
+                        # The first binding must still be live when the coordinator starts.
+                        runtime = OmniCoordinatorRuntime(host="127.0.0.1", heartbeat_timeout=10.0)
+                        assert isinstance(runtime._proc, multiprocessing.get_context("spawn").Process)
+                        assert runtime.router_address.startswith("tcp://127.0.0.1:")
+                        assert runtime.pub_address.startswith("tcp://127.0.0.1:")
+                    assert runtime._proc.is_alive()
+                    receiver.connect(address)
+                    sender.send(payload)
+                    assert receiver.recv() == payload
+        finally:
+            if runtime is not None:
+                runtime.close()
+        assert runtime is not None and not runtime._proc.is_alive()
+        runtime.close()

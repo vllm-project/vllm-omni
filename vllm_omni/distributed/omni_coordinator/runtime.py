@@ -117,7 +117,7 @@ class OmniCoordinatorRuntime:
         self._proc.start()
         child_conn.close()
 
-        ready_timeout = _SPAWN_READY_TIMEOUT if ctx.get_start_method() == "spawn" else _FORK_READY_TIMEOUT
+        ready_timeout = _FORK_READY_TIMEOUT if ctx.get_start_method() == "fork" else _SPAWN_READY_TIMEOUT
         try:
             ready = multiprocessing.connection.wait(
                 [parent_conn, self._proc.sentinel],
