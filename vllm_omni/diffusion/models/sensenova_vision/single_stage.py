@@ -79,17 +79,8 @@ class SenseNovaVisionSingleStageMixin:
     @staticmethod
     def _single_stage_raw_text(fragment: str) -> str:
         """Strip the standard two-stage transport wrapper from one text span."""
-        text = fragment.strip()
-        for prefix in ("<|im_start|>user", "<|im_start|>assistant", "<|im_start|>"):
-            if text.startswith(prefix):
-                text = text[len(prefix) :].lstrip()
-                break
-        for suffix in ("<|im_start|>assistant", "<|im_start|>", "<|im_end|>"):
-            if text.endswith(suffix):
-                text = text[: -len(suffix)].rstrip()
-        if text.endswith("<|im_end|>"):
-            text = text[: -len("<|im_end|>")].rstrip()
-        return text
+        text = fragment.strip().removeprefix("<|im_start|>")
+        return text.removesuffix("<|im_start|>").removesuffix("<|im_end|>").strip()
 
     def _single_stage_terms(self, first_prompt: Any) -> tuple[list[str], list[PIL.Image.Image], bool]:
         prompt = first_prompt if isinstance(first_prompt, str) else (first_prompt.get("prompt") or "")
@@ -100,6 +91,11 @@ class SenseNovaVisionSingleStageMixin:
             images = [images]
         images = [PIL.Image.open(image) if isinstance(image, str) else image for image in images]
         marker = "<|image_pad|>" if understanding_images is not None else IMG2IMG_PLACEHOLDER
+        # Generation text may itself start with "user" or "assistant".
+        # Match the complete chat envelope, including media between the roles.
+        chat_end = "<|im_end|>\n<|im_start|>assistant"
+        if prompt.rstrip().endswith(chat_end):
+            prompt = prompt.rstrip().removesuffix(chat_end).removeprefix("<|im_start|>user\n")
         terms = [self._single_stage_raw_text(term) for term in prompt.split(marker)]
         if len(terms) != len(images) + 1:
             terms = [""] * len(images) + ["".join(terms)]
