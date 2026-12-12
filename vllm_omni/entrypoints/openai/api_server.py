@@ -3814,6 +3814,8 @@ async def start_profile(raw_request: Request, request: ProfileRequest | None = N
         raise_for_profile_rpc_failures(results)
         logger.info("Profiler started.")
         return JSONResponse(content={"status": "SUCCESS"})
+    except ValueError as e:
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(e)) from e
     except Exception as e:
         logger.exception("Failed to start profiler: %s", e)
         raise HTTPException(
