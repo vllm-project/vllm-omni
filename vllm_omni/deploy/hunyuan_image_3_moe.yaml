@@ -12,6 +12,9 @@ connectors:
       host: "auto"
       zmq_port: 50051
       protocol: "rdma"
+      # Required after verifying both SDK builds; omission fails stage preflight.
+      # See docs/design/feature/omni_connectors/mooncake_transfer_engine_connector.md
+      # native_tcp_proto_version: 2
       device_name: ""
       memory_pool_size: 4294967296
       memory_pool_device: "cpu"

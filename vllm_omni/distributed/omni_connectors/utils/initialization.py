@@ -11,7 +11,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..factory import OmniConnectorFactory
-from .config import TRANSFER_ENGINE_CONNECTOR_NAMES, ConnectorSpec, OmniTransferConfig
+from .config import (
+    TRANSFER_ENGINE_CONNECTOR_NAMES,
+    ConnectorSpec,
+    OmniTransferConfig,
+    validate_mooncake_completion_config,
+)
 from .env import expand_env_int
 from .local_rank import get_connector_local_rank
 from .logging import get_connector_logger
@@ -481,9 +486,17 @@ def get_stage_connector_config(
     transfer_config: OmniTransferConfig | None,
     stage_id: int,
 ) -> dict[str, Any]:
-    """Return the serialized connector config payload for a specific stage."""
+    """Validate local Mooncake capability before launch and return stage config.
+
+    Invalid Mooncake options raise ValueError even when the eventual KV
+    connector is lazy or its construction errors would otherwise be suppressed.
+    """
     if transfer_config is None:
         return {}
+
+    for edge, spec in transfer_config.connectors.items():
+        if str(stage_id) in edge and spec.name == "MooncakeTransferEngineConnector":
+            validate_mooncake_completion_config(spec.extra)
 
     try:
         return get_connectors_config_for_stage(transfer_config, stage_id)
