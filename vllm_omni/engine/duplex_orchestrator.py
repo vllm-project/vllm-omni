@@ -631,8 +631,61 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 done, _ = await asyncio.wait((release,), timeout=pool.RELEASE_RPC_TIMEOUT_S)
                 if owners.get(session_id) is owner:
                     if not done:
-                        raise TimeoutError(f"Timed out releasing the Stage-0 window for {session_id}")
-                    release.result()
+                        # The release task stays registered and keeps running, so the
+                        # window state is still released when the engine core services
+                        # the utility RPC. Raising here would pin the session's admission
+                        # slot until the reaper sees the release through, and under
+                        # sustained duplex load that starved enough slots to exhaust
+                        # the session capacity outright (#11301): a late release is
+                        # harmless (idempotent per session id), a pinned slot is not.
+                        # A retry joins the registered task instead of starting a
+                        # second RPC; the done-callback below clears the registry
+                        # entries when the background task finishes, and submit()
+                        # refuses to attach a same-id reopen to the starved pin
+                        # while the task is still in flight.
+                        def _drop_when_complete(
+                            task: asyncio.Task,
+                            session_id: str = session_id,
+                            owner: tuple[int, Any] = owner,
+                        ) -> None:
+                            if task.cancelled():
+                                return
+                            exc = task.exception()
+                            if exc is not None:
+                                logger.error(
+                                    "Background Stage-0 window release for %s failed: %s",
+                                    session_id,
+                                    exc,
+                                )
+                            if self._window_releases.get(session_id) is task:
+                                self._window_releases.pop(session_id, None)
+                            if owners.get(session_id) is owner:
+                                owners.pop(session_id, None)
+
+                        release.add_done_callback(_drop_when_complete)
+                        logger.warning(
+                            "Timed out awaiting the Stage-0 window release for %s; "
+                            "the in-flight release continues in the background",
+                            session_id,
+                        )
+                        # Keep the owner entry: replica retirement still needs it to
+                        # cancel this in-flight release, and a retry that arrives
+                        # after the task completed cleans it up through the tail
+                        # below. The session's admission slot is not tied to this
+                        # entry — the caller has already been told the release is
+                        # in flight and continues its own cleanup.
+                        return
+                    else:
+                        try:
+                            release.result()
+                        except Exception:
+                            # Same reasoning as the timeout: the window state of a
+                            # closed session is inert, so a failed release must not
+                            # hold the admission slot hostage either.
+                            logger.exception(
+                                "Stage-0 window release for %s failed; leaving the release best-effort",
+                                session_id,
+                            )
             finally:
                 if release.done() and self._window_releases.get(session_id) is release:
                     self._window_releases.pop(session_id)
@@ -833,6 +886,14 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             )
             if keeps_window:
                 owner = self._window_replicas.get(context.session_id)
+                starved_release = self._window_releases.get(context.session_id)
+                if starved_release is not None and not starved_release.done():
+                    # A previous close's release RPC timed out and is still in
+                    # flight; the pin it recorded belongs to the closed session,
+                    # so a same-id reopen must not attach its requests to that
+                    # replica (the background task drops the entries on
+                    # completion).
+                    owner = None
                 if owner is not None:
                     pinned_replica_id, client = owner
                     if pool.clients[pinned_replica_id] is not client or not pool.is_replica_available(
@@ -862,7 +923,10 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 if keeps_window and isinstance(request.model_intermediate_buffer, dict):
                     duplex = request.model_intermediate_buffer.get("duplex")
                     if isinstance(duplex, dict):
-                        duplex["session_window_owned"] = context.session_id in self._window_replicas
+                        starved = self._window_releases.get(context.session_id)
+                        duplex["session_window_owned"] = context.session_id in self._window_replicas and not (
+                            starved is not None and not starved.done()
+                        )
                 if submission.input_capacity is not None:
                     self._input_capacity_validator(submission.input_capacity)(
                         length_from_prompt_token_ids_or_embeds(request.prompt_token_ids, request.prompt_embeds)

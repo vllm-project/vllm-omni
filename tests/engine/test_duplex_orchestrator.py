@@ -1986,8 +1986,11 @@ async def test_managed_window_release_timeout_and_owner_retirement(mocker, monke
         owner.call_utility_async.side_effect = delayed_release
         monkeypatch.setattr(pool, "RELEASE_RPC_TIMEOUT_S", 0.02)
         assert (await _close(orchestrator, rpc_q)).ok
-        assert SESSION_ID in manager._closing
-        assert SESSION_ID in orchestrator.replica_placement.snapshot()["sessions"]
+        # A timed-out window release no longer pins the admission slot (#11301):
+        # the in-flight release below still owns the window state, and a retry
+        # joins it, so the session's capacity is released immediately.
+        assert SESSION_ID not in manager._closing
+        assert SESSION_ID not in orchestrator.replica_placement.snapshot()["sessions"]
         pending = orchestrator._window_releases[SESSION_ID]
         if owner_dies:
             await orchestrator._handle_dead_replica(0, index, EngineDeadError("owner died during close"))
@@ -2005,6 +2008,50 @@ async def test_managed_window_release_timeout_and_owner_retirement(mocker, monke
         ) == 1
         await _submit(orchestrator, _append_audio(), session_id="healthy")
         assert "healthy" in manager.runners
+    finally:
+        ack.set()
+        await orchestrator.session_manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_starved_release_does_not_pin_a_same_id_reopen(mocker, monkeypatch):
+    orchestrator, _, rpc_q, _ = _build(replicas=2, runtime_config=_placement_config(replica_groups=[{0: 0}, {0: 1}]))
+    pool = _enable_managed_windows(orchestrator, mocker)
+    ack = asyncio.Event()
+
+    async def delayed_release(method, *args):
+        if method == "omni_release_session_window":
+            await ack.wait()
+
+    try:
+        assert (await _open(orchestrator, rpc_q)).ok
+        await _submit(orchestrator, _append_audio())
+        index, owner = orchestrator._window_replicas[SESSION_ID]
+        owner.call_utility_async.side_effect = delayed_release
+        monkeypatch.setattr(pool, "RELEASE_RPC_TIMEOUT_S", 0.02)
+        assert (await _close(orchestrator, rpc_q)).ok
+        # The starved release keeps its registry entry (retirement needs it to
+        # cancel the in-flight RPC), but the entry must not attach a same-id
+        # reopen to the closed session's pin.
+        starved = orchestrator._window_releases[SESSION_ID]
+        assert not starved.done()
+        assert (await _open(orchestrator, rpc_q)).ok
+        before_calls = [len(client.add_request_calls) for client in pool.clients]
+        await _submit(orchestrator, _append_audio())
+        for client, before in zip(pool.clients, before_calls):
+            for args in client.add_request_calls[before:]:
+                duplex = args[0].model_intermediate_buffer["duplex"]
+                assert duplex["session_window_owned"] is False
+        # The starved release itself still completes: the callback clears
+        # the release registry, and its identity guard leaves the reopened
+        # session's freshly pinned owner in place.
+        new_owner = orchestrator._window_replicas[SESSION_ID]
+        assert new_owner != (index, owner)
+        ack.set()
+        done, _ = await asyncio.wait((starved,), timeout=1)
+        assert starved in done
+        assert SESSION_ID not in orchestrator._window_releases
+        assert orchestrator._window_replicas[SESSION_ID] is new_owner
     finally:
         ack.set()
         await orchestrator.session_manager.shutdown()
