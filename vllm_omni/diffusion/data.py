@@ -2285,7 +2285,11 @@ class DiffusionOutput:
 
         With no ready event, ``_record_device_ready`` already synchronized
         the device on the producer side, so no consumer-side ordering is
-        needed and ``record_stream`` is skipped.
+        needed and ``record_stream`` is skipped. The in-tree platform
+        overrides (CUDA, ROCm, XPU, NPU, MUSA) also return ``None`` when
+        recording the event fails. The producer-side ``synchronize()``
+        still guarantees read readiness there; only the allocator-lifetime
+        ``record_stream`` guard is dropped.
         """
         if self._ready_event is not None:
             self._ready_event.wait()
