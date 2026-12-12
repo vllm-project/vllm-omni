@@ -23,7 +23,10 @@ batch sizes each of the 15 dependent steps is launch- and latency-bound:
 from __future__ import annotations
 
 import torch
+from vllm.logger import init_logger
 from vllm.triton_utils import tl, tldevice, triton
+
+logger = init_logger(__name__)
 
 
 @triton.jit
@@ -562,6 +565,13 @@ class FusedCodePredictor:
         self._pdl_configs = _PDL_CONFIGS if _pdl_supported(dev) and self._pdl_shapes_fit() else ()
         if self._pdl_configs:
             self._init_pdl(max_batch)
+            self._pdl_configs = self._launchable_pdl_configs()
+        if self._pdl_configs and max_batch <= self._pdl_configs[-1][0]:
+            # Every batch takes the PDL chain: drop the weights only the other path reads.
+            for L in self.layers:
+                for key in ("qkv", "o", "gu", "down"):
+                    L[key] = None
+            self.lm_heads = None
         if self.layers[0]["qkv"] is not None:
             # The cuBLAS path reads the residual stream directly: fold the
             # RMSNorm weights into the projections (as the PDL chain does) and
@@ -628,12 +638,36 @@ class FusedCodePredictor:
         self.pdl_cnt = torch.zeros(16384, device=dev, dtype=torch.int32)
         # per-row sums of squares of the residual stream, [N tiles, rows], ping-ponged between producers
         self.pdl_ss = [torch.zeros(hid // 16, rows, device=dev, dtype=torch.float32) for _ in range(2)]
-        if max_batch <= self._pdl_configs[-1][0]:
-            # Every batch takes the PDL chain: drop the weights only the other path reads.
-            for L in self.layers:
-                for key in ("qkv", "o", "gu", "down"):
-                    L[key] = None
-            self.lm_heads = None
+
+    @torch.inference_mode()
+    def _launchable_pdl_configs(self) -> tuple[tuple[int, dict[str, tuple]], ...]:
+        """The config buckets this GPU can launch, cut at the first one that cannot.
+
+        The configs were tuned on H200. GPUs with less shared memory per block (sm120 allows
+        99 KiB) cannot launch the larger tiles; Triton raises ``OutOfResources`` before launching,
+        so each bucket is run once here and the batches from the first failing bucket on take the
+        cuBLAS path.
+        """
+        dev = self.norm_w.device
+        width = self.proj_wt.shape[0] if self.proj_wt is not None else self.hidden
+        for i, (limit, cfg) in enumerate(self._pdl_configs):
+            B = min(limit, self.max_batch)
+            codes = torch.zeros(B, 1, device=dev, dtype=torch.long)
+            inp = torch.zeros(2 * B, width, device=dev, dtype=self.norm_w.dtype)
+            uniforms = torch.full((B, self.groups - 1, self.vocab), 0.5, device=dev)
+            try:
+                self._call_pdl(cfg, B, codes, inp, 1.0, 50, uniforms)
+            except triton.runtime.errors.OutOfResources as error:
+                kept = self._pdl_configs[:i]
+                logger.warning(
+                    "Fused code predictor: the PDL chain config for batches up to %d does not fit this GPU (%s); "
+                    "batches above %d use the cuBLAS path.",
+                    limit, error, kept[-1][0] if kept else 0,
+                )  # fmt: skip
+                return kept
+            if B == self.max_batch:
+                break
+        return self._pdl_configs
 
     def warmup_batches(self) -> list[int]:
         """Batch sizes that between them compile every kernel variant ``__call__`` can launch."""
