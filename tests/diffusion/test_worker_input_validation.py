@@ -5,10 +5,13 @@
 from unittest.mock import Mock
 
 import pytest
+import torch
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.lora.manager import LoRABackend
+from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -51,3 +54,29 @@ def test_dynamic_peft_rejects_multiple_static_adapters(path, scale, mocker):
     with pytest.raises(ValueError, match="single adapter"):
         worker.init_lora_manager()
     manager.assert_not_called()
+
+
+def test_worker_initializes_seeded_generator_on_requested_device():
+    worker = object.__new__(DiffusionModelRunner)
+    worker.device = "cpu"
+    params = OmniDiffusionSamplingParams(seed=123, generator_device="cpu")
+
+    worker._initialize_generator(params)
+
+    assert params.generator is not None
+    assert params.generator.device.type == "cpu"
+    assert params.generator.initial_seed() == 123
+
+
+def test_worker_preserves_explicit_generator_and_seedless_request():
+    worker = object.__new__(DiffusionModelRunner)
+    worker.device = "cpu"
+    explicit = torch.Generator(device="cpu").manual_seed(456)
+    supplied = OmniDiffusionSamplingParams(seed=123, generator=explicit, generator_device="cpu")
+    seedless = OmniDiffusionSamplingParams(generator_device="cpu")
+
+    worker._initialize_generator(supplied)
+    worker._initialize_generator(seedless)
+
+    assert supplied.generator is explicit
+    assert seedless.generator is None

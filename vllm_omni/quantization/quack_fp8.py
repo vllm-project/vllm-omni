@@ -30,6 +30,14 @@ def _is_quack_capable() -> bool:
     have working native FlashInfer FP8 kernels, so default quack off for them.
     """
     try:
+        if not torch.cuda.is_initialized():
+            from vllm.platforms import current_platform
+            from vllm.platforms.cuda import NvmlCudaPlatform
+
+            if isinstance(current_platform, NvmlCudaPlatform):
+                capability = current_platform.get_device_capability(0)
+                if capability is not None:
+                    return capability.major == 10
         if not torch.cuda.is_available():
             return False
         return torch.cuda.get_device_capability()[0] == 10
