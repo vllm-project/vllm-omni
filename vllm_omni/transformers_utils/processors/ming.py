@@ -361,8 +361,20 @@ class MingFlashOmniProcessor(ProcessorMixin):
         encoder_feats_lengths: torch.Tensor,
         special_token: str = PLACEHOLDER_AUDIO_TOKEN_IN_TEXT,
     ) -> list[str]:
+        lengths_by_prompt = encoder_feats_lengths.unbind()
+        if len(lengths_by_prompt) == 1 and len(text) > 1:
+            clip_lengths = lengths_by_prompt[0]
+            clip_counts = [sample.count(special_token) for sample in text]
+            num_placeholders = sum(clip_counts)
+            if num_placeholders != len(clip_lengths):
+                raise ValueError(
+                    f"Got {len(clip_lengths)} audio clips and {num_placeholders} {special_token} placeholders "
+                    "in batched prompts."
+                )
+            lengths_by_prompt = clip_lengths.split(clip_counts)
+
         prompt_strings = []
-        for sample, lengths_tensor in zip(text, encoder_feats_lengths):
+        for sample, lengths_tensor in zip(text, lengths_by_prompt, strict=True):
             for length in lengths_tensor:
                 num_patches = int(length.item())
                 if num_patches == 0:
