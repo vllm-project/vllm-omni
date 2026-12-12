@@ -293,14 +293,22 @@ def test_precapture_covers_final_chunk_without_displacing_steady_graphs(monkeypa
     )
     monkeypatch.setattr(graph_module, "_memory_snapshot", lambda device: None)
     count = WholeEulerCFMGraphWrapper.precapture(
-        wrapper, offsets=range(300, 401), steady=400, channels=4, spk_dim=4, tail_frames=6
+        wrapper,
+        offsets=range(300, 401),
+        steady=400,
+        channels=4,
+        spk_dim=4,
+        keep=(300, 100),
+        setup_batch_limit=4,
+        tail_frames=6,
     )
     assert captured[:15] == [(b, 50, o) for b in [16, 8, 4, 2, 1] for o in [400, 350, 300]]
-    assert count == min(max_graphs, 30)
+    assert count == min(max_graphs, 32)
     assert wrapper.query_widths == (50,)
     if max_graphs == 32:
         assert (1, 100, 350) in captured
-        assert captured[15:] == [(b, 100, o) for b in [16, 8, 4, 2, 1] for o in [400, 350, 300]]
+        assert captured[15:30] == [(b, 100, o) for b in [16, 8, 4, 2, 1] for o in [400, 350, 300]]
+        assert captured[30:] == [(2, 300, 0), (4, 300, 0)]
 
 
 @pytest.mark.parametrize("width,valid", [(0, 0), (3, 2), (8, 8)])

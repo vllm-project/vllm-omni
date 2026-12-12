@@ -136,6 +136,41 @@ try:  # Triton is NPU-only; other backends keep the eager prologue.
         tl.store(out_ptr + row * vocab + offsets, scores, valid)
 
     @triton.jit
+    def _advance_codec_frame(
+        sampled,
+        history,
+        steps,
+        finished,
+        last,
+        limits,
+        stop_mask,
+        row_ids,
+        tokens,
+        emits,
+        stops,
+        eos_id: tl.constexpr,
+        vocab: tl.constexpr,
+        window: tl.constexpr,
+    ):
+        row = tl.program_id(0)
+        token = tl.load(sampled + row)
+        step = tl.load(steps + row)
+        done = tl.load(finished + row)
+        stop_row = tl.load(row_ids + row)
+        stop = (token == eos_id) | tl.load(stop_mask + stop_row * vocab + token) | (step + 1 >= tl.load(limits + row))
+        emit = ~(done | stop)
+        idx = tl.arange(0, window)
+        following = tl.load(history + row * window + idx + 1, idx < window - 1, other=0)
+        shifted = tl.where(idx == window - 1, token, following)
+        tl.store(history + row * window + idx, shifted, emit)
+        tl.store(tokens + row, token)
+        tl.store(emits + row, emit)
+        tl.store(stops + row, done | stop)
+        tl.store(steps + row, step + 1, ~done)
+        tl.store(finished + row, done | stop)
+        tl.store(last + row, token, emit)
+
+    @triton.jit
     def _topk_topp_mask_kernel(
         vals_ptr,
         idx_ptr,
@@ -554,6 +589,30 @@ class TalkerCudaKStepState:
         return self.advance(torch.cat(sampled), frame, eos_token_id)
 
     def advance(self, sampled: torch.Tensor, frame: int, eos_token_id: int) -> torch.Tensor:
+        if (
+            self._native_prelude_eos == eos_token_id
+            and sampled.is_cuda
+            and torch.version.hip is None
+            and sampled.is_contiguous()
+        ):
+            _advance_codec_frame[(sampled.numel(),)](
+                sampled,
+                self.history,
+                self.steps,
+                self.finished,
+                self.last_tokens,
+                self.max_tokens,
+                self.stop_mask,
+                self.row_ids,
+                self.tokens[frame],
+                self.emits[frame],
+                self.stops[frame],
+                eos_id=eos_token_id,
+                vocab=VOCAB_SIZE,
+                window=HISTORY_WINDOW,
+                num_warps=1,
+            )
+            return self.last_tokens
         was_finished = self.finished.clone()
         next_step = self.steps + 1
         stop = (sampled == eos_token_id) | self.stop_mask[self.row_ids, sampled] | (next_step >= self.max_tokens)

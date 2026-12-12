@@ -595,6 +595,7 @@ class HiFTGenerator(nn.Module):
         self.istft_params = istft_params
         self.lrelu_slope = lrelu_slope
         self.audio_limit = audio_limit
+        self.cuda_fp16_convolutions = False
 
         self.num_kernels = len(resblock_kernel_sizes)
         self.num_upsamples = len(upsample_rates)
@@ -666,6 +667,21 @@ class HiFTGenerator(nn.Module):
             persistent=False,
         )
         self.f0_predictor = f0_predictor
+
+    def enable_cuda_fp16_convolutions(self) -> None:
+        """Convert decoder convolution weights once, before graph capture."""
+        for block in (
+            self.conv_pre,
+            self.ups,
+            self.source_downs,
+            self.source_resblocks,
+            self.resblocks,
+            self.conv_post,
+        ):
+            for layer in block.modules():
+                if isinstance(layer, (nn.Conv1d, nn.ConvTranspose1d)):
+                    layer.half()
+        self.cuda_fp16_convolutions = True
 
     def enable_parallel_cuda_resblocks(self, device: torch.device) -> None:
         """Create side streams before capturing MiniCPM's inference graphs."""
@@ -861,6 +877,16 @@ class HiFTGenerator(nn.Module):
         s_stft_real, s_stft_imag = self._stft(s.squeeze(1))
         s_stft = torch.cat([s_stft_real, s_stft_imag], dim=1)
 
+        if self.cuda_fp16_convolutions and x.is_cuda and not self.training:
+            with torch.autocast("cuda", dtype=torch.float16):
+                x = self._decode_convolutions(x, s_stft)
+            x = x.float()
+        else:
+            x = self._decode_convolutions(x, s_stft)
+        split = self.istft_params["n_fft"] // 2 + 1
+        return torch.exp(x[:, :split]), torch.sin(x[:, split:])
+
+    def _decode_convolutions(self, x: torch.Tensor, s_stft: torch.Tensor) -> torch.Tensor:
         streams = getattr(self, "_resblock_streams", ()) if x.is_cuda and x.shape[0] <= 8 and not self.training else ()
         x = self.conv_pre(x)
         for i in range(self.num_upsamples):
@@ -887,10 +913,7 @@ class HiFTGenerator(nn.Module):
             x = xs / self.num_kernels
 
         x = F.leaky_relu(x)
-        x = self.conv_post(x)
-        magnitude = torch.exp(x[:, : self.istft_params["n_fft"] // 2 + 1, :])
-        phase = torch.sin(x[:, self.istft_params["n_fft"] // 2 + 1 :, :])  # actually, sin is redundancy
-        return magnitude, phase
+        return self.conv_post(x)
 
     def _finalize_decode(self, magnitude, phase):
         x = self._istft(magnitude, phase)

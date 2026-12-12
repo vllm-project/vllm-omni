@@ -640,3 +640,29 @@ def test_model_binding_declines_unsupported_sampling_without_rng(params):
     assert result is None
     assert not hasattr(model, "_cuda_kstep_workspaces")
     assert torch.equal(generator.get_state(), before)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="requires NVIDIA CUDA")
+def test_cuda_advance_matches_eager_across_frames():
+    pytest.importorskip("triton")
+    eos = VOCAB_SIZE - 1
+    rows, frames = 6, 4
+    device = torch.device("cuda")
+    eager = TalkerCudaKStepState.allocate(rows, frames, device)
+    eager.history.copy_(torch.arange(rows * HISTORY_WINDOW, device=device).view_as(eager.history))
+    eager.steps.copy_(torch.arange(rows, device=device))
+    eager.last_tokens.copy_(eager.history[:, -1])
+    eager.max_tokens.fill_(32)
+    eager.max_tokens[1] = 2
+    eager.finished[-1] = True
+    eager.stop_mask[2, 13] = True
+    fused = TalkerCudaKStepState.allocate(rows, frames, device)
+    fused.restore(eager.snapshot())
+    assert fused.warmup_native_prelude(eos)
+    for frame in range(frames):
+        tokens = torch.tensor([4 + frame, 7, 12 + frame, eos if frame == 2 else 2, 0, 1], device=device)
+        expected = eager.advance(tokens, frame, eos)
+        actual = fused.advance(tokens, frame, eos)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    for field in ("tokens", "finished", "history", "steps", "emits", "stops", "last_tokens"):
+        torch.testing.assert_close(getattr(fused, field), getattr(eager, field), rtol=0, atol=0)
