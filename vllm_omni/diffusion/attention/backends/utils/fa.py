@@ -94,121 +94,138 @@ def is_flash_attn_4_available() -> bool:
 # Flash Attention implementation discovery. All candidates implement the same
 # logical FLASH_ATTN backend; this never substitutes SDPA at runtime.
 # Bind via aliases so mypy does not treat each candidate import as a redefinition.
-flash_attn_func: FlashAttnFn | None = None
-flash_attn_varlen_func: FlashAttnFn | None = None
-# Hopper-only optional dense FA3 from fa3-fwd. Not assigned to flash_attn_func
-# so masked/packed/piecewise/FP8 keep the vLLM varlen dispatcher.
-optional_fa3_fwd_dense_func: FlashAttnFn | None = None
-# FP8 descales are supported by vLLM's FA3 dispatcher and standalone FA3.
-FLASH_ATTN_SUPPORTS_FP8 = False
-IS_FLASH_ATTN_4 = False
-IS_AITER = False
+_FLASH_ATTN_BINDINGS = (
+    "flash_attn_func", "flash_attn_varlen_func", "optional_fa3_fwd_dense_func",
+    "FLASH_ATTN_SUPPORTS_FP8", "IS_FLASH_ATTN_4", "IS_AITER", "HAS_FLASH_ATTN",
+)
 
-if current_omni_platform.is_rocm():
-    # ROCm: try Aiter first
-    try:
-        from vllm._aiter_ops import is_aiter_found_and_supported
 
-        if is_aiter_found_and_supported():
-            from aiter import flash_attn_func as _fa_func
-            from aiter import flash_attn_varlen_func as _fa_varlen
+@cache
+def _initialize_flash_attention() -> None:
+    """Resolve real hardware/backend bindings on first use, not utility import."""
+    flash_attn_func: FlashAttnFn | None = None
+    flash_attn_varlen_func: FlashAttnFn | None = None
+    # Hopper-only optional dense FA3 from fa3-fwd. Not assigned to flash_attn_func
+    # so masked/packed/piecewise/FP8 keep the vLLM varlen dispatcher.
+    optional_fa3_fwd_dense_func: FlashAttnFn | None = None
+    # FP8 descales are supported by vLLM's FA3 dispatcher and standalone FA3.
+    FLASH_ATTN_SUPPORTS_FP8 = False
+    IS_FLASH_ATTN_4 = False
+    IS_AITER = False
 
-            flash_attn_func = _fa_func
-            flash_attn_varlen_func = _fa_varlen
-            IS_AITER = True
-    except (ImportError, ModuleNotFoundError):
-        pass
-elif current_omni_platform.is_xpu():
-    try:
-        from vllm._xpu_ops import xpu_ops  # noqa: F401
+    if current_omni_platform.is_rocm():
+        # ROCm: try Aiter first
+        try:
+            from vllm._aiter_ops import is_aiter_found_and_supported
 
-        flash_attn_varlen_func = xpu_ops.flash_attn_varlen_func
-    except (ImportError, ModuleNotFoundError):
-        pass
-elif current_omni_platform.is_musa():
-    try:
-        from flash_attn_interface import flash_attn_func as _fa_func
-        from flash_attn_interface import flash_attn_varlen_func as _fa_varlen
-
-        flash_attn_func = _fa_func
-        flash_attn_varlen_func = _fa_varlen
-    except (ImportError, ModuleNotFoundError):
-        pass
-else:
-    # CUDA implementation candidates, ordered by preference.
-    # Candidate 1: CuTe-based FA4. This matters on Blackwell, where an
-    # importable Hopper-only FA3 wheel may otherwise be selected and fail
-    # at launch with "no kernel image is available".
-    if _is_blackwell():
-        if is_flash_attn_4_available():
-            try:
-                from flash_attn.cute import flash_attn_func as _fa_func
-                from flash_attn.cute import flash_attn_varlen_func as _fa_varlen
+            if is_aiter_found_and_supported():
+                from aiter import flash_attn_func as _fa_func
+                from aiter import flash_attn_varlen_func as _fa_varlen
 
                 flash_attn_func = _fa_func
                 flash_attn_varlen_func = _fa_varlen
-                IS_FLASH_ATTN_4 = True
-                logger.info("Using CuTe FlashAttention-4 on Blackwell")
-            except Exception as exc:
-                # Optional FA4 dependencies may be present but ABI-incompatible
-                # (for example, mismatched CUTLASS DSL and Quack builds). Treat
-                # that as unavailable so backend discovery can continue.
-                logger.debug("CuTe FlashAttention-4 is unavailable: %s", exc)
-    # Candidate 2: vLLM's maintained FA2/FA3/FA4 dispatcher.
-    if flash_attn_varlen_func is None:
-        try:
-            from vllm.vllm_flash_attn import flash_attn_varlen_func as _fa_varlen
-
-            flash_attn_varlen_func = _fa_varlen
-            FLASH_ATTN_SUPPORTS_FP8 = True
+                IS_AITER = True
         except (ImportError, ModuleNotFoundError):
             pass
+    elif current_omni_platform.is_xpu():
+        try:
+            from vllm._xpu_ops import xpu_ops  # noqa: F401
 
-    # Optional Hopper dense FA3 (not a hard dependency since #7735). Kept
-    # separate from flash_attn_* so only the unmasked dense path can prefer it
-    # (#9092); vLLM varlen + fa_version (#9100) remains for other routes.
-    optional_fa3_fwd_dense_func = _bind_optional_fa3_fwd_dense()
+            flash_attn_varlen_func = xpu_ops.flash_attn_varlen_func
+        except (ImportError, ModuleNotFoundError):
+            pass
+    elif current_omni_platform.is_musa():
+        try:
+            from flash_attn_interface import flash_attn_func as _fa_func
+            from flash_attn_interface import flash_attn_varlen_func as _fa_varlen
 
-    if not _is_blackwell():
-        # Candidate 3: FA3 from a flash-attention source build.
+            flash_attn_func = _fa_func
+            flash_attn_varlen_func = _fa_varlen
+        except (ImportError, ModuleNotFoundError):
+            pass
+    else:
+        # CUDA implementation candidates, ordered by preference.
+        # Candidate 1: CuTe-based FA4. This matters on Blackwell, where an
+        # importable Hopper-only FA3 wheel may otherwise be selected and fail
+        # at launch with "no kernel image is available".
+        if _is_blackwell():
+            if is_flash_attn_4_available():
+                try:
+                    from flash_attn.cute import flash_attn_func as _fa_func
+                    from flash_attn.cute import flash_attn_varlen_func as _fa_varlen
+
+                    flash_attn_func = _fa_func
+                    flash_attn_varlen_func = _fa_varlen
+                    IS_FLASH_ATTN_4 = True
+                    logger.info("Using CuTe FlashAttention-4 on Blackwell")
+                except Exception as exc:
+                    # Optional FA4 dependencies may be present but ABI-incompatible
+                    # (for example, mismatched CUTLASS DSL and Quack builds). Treat
+                    # that as unavailable so backend discovery can continue.
+                    logger.debug("CuTe FlashAttention-4 is unavailable: %s", exc)
+        # Candidate 2: vLLM's maintained FA2/FA3/FA4 dispatcher.
         if flash_attn_varlen_func is None:
             try:
-                from flash_attn_interface import flash_attn_func as _fa_func
-                from flash_attn_interface import flash_attn_varlen_func as _fa_varlen
+                from vllm.vllm_flash_attn import flash_attn_varlen_func as _fa_varlen
 
-                flash_attn_func = _fa_func
                 flash_attn_varlen_func = _fa_varlen
                 FLASH_ATTN_SUPPORTS_FP8 = True
             except (ImportError, ModuleNotFoundError):
                 pass
 
-        # Candidate 4: FA2 from the flash-attn package (multiple import paths).
-        if flash_attn_varlen_func is None:
-            try:
-                from flash_attn import flash_attn_func as _fa_func
-                from flash_attn import flash_attn_varlen_func as _fa_varlen
+        # Optional Hopper dense FA3 (not a hard dependency since #7735). Kept
+        # separate from flash_attn_* so only the unmasked dense path can prefer it
+        # (#9092); vLLM varlen + fa_version (#9100) remains for other routes.
+        optional_fa3_fwd_dense_func = _bind_optional_fa3_fwd_dense()
 
-                flash_attn_func = _fa_func
-                flash_attn_varlen_func = _fa_varlen
-            except (ImportError, ModuleNotFoundError):
-                pass
+        if not _is_blackwell():
+            # Candidate 3: FA3 from a flash-attention source build.
+            if flash_attn_varlen_func is None:
+                try:
+                    from flash_attn_interface import flash_attn_func as _fa_func
+                    from flash_attn_interface import flash_attn_varlen_func as _fa_varlen
 
-        if flash_attn_varlen_func is None:
-            try:
-                from flash_attn.flash_attn_interface import flash_attn_func as _fa_func
-                from flash_attn.flash_attn_interface import flash_attn_varlen_func as _fa_varlen
+                    flash_attn_func = _fa_func
+                    flash_attn_varlen_func = _fa_varlen
+                    FLASH_ATTN_SUPPORTS_FP8 = True
+                except (ImportError, ModuleNotFoundError):
+                    pass
 
-                flash_attn_func = _fa_func
-                flash_attn_varlen_func = _fa_varlen
-            except (ImportError, ModuleNotFoundError):
-                pass
+            # Candidate 4: FA2 from the flash-attn package (multiple import paths).
+            if flash_attn_varlen_func is None:
+                try:
+                    from flash_attn import flash_attn_func as _fa_func
+                    from flash_attn import flash_attn_varlen_func as _fa_varlen
+
+                    flash_attn_func = _fa_func
+                    flash_attn_varlen_func = _fa_varlen
+                except (ImportError, ModuleNotFoundError):
+                    pass
+
+            if flash_attn_varlen_func is None:
+                try:
+                    from flash_attn.flash_attn_interface import flash_attn_func as _fa_func
+                    from flash_attn.flash_attn_interface import flash_attn_varlen_func as _fa_varlen
+
+                    flash_attn_func = _fa_func
+                    flash_attn_varlen_func = _fa_varlen
+                except (ImportError, ModuleNotFoundError):
+                    pass
 
 
-# If no FA backend available, SDPA backend will be selected at the platform level
-# flash_attn_func and flash_attn_varlen_func will be None
-HAS_FLASH_ATTN = (
-    flash_attn_func is not None or flash_attn_varlen_func is not None or optional_fa3_fwd_dense_func is not None
-)
+    # If no FA backend available, SDPA backend will be selected at the platform level
+    # flash_attn_func and flash_attn_varlen_func will be None
+    HAS_FLASH_ATTN = (
+        flash_attn_func is not None or flash_attn_varlen_func is not None or optional_fa3_fwd_dense_func is not None
+    )
+    globals().update({name: value for name, value in locals().items() if name in _FLASH_ATTN_BINDINGS})
+
+
+def __getattr__(name: str) -> object:
+    if name in _FLASH_ATTN_BINDINGS:
+        _initialize_flash_attention()
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def dense_flash_attn_func_for(dtype: torch.dtype) -> FlashAttnFn | None:
@@ -218,9 +235,11 @@ def dense_flash_attn_func_for(dtype: torch.dtype) -> FlashAttnFn | None:
     FP16 falls through so the caller can use vLLM varlen (#9100); ``fa3-fwd``
     0.0.3 ships with FP16 kernels disabled.
     """
-    if optional_fa3_fwd_dense_func is not None and dtype != torch.float16:
-        return optional_fa3_fwd_dense_func
-    return flash_attn_func
+    _initialize_flash_attention()
+    optional_dense = globals()["optional_fa3_fwd_dense_func"]
+    if optional_dense is not None and dtype != torch.float16:
+        return optional_dense
+    return globals()["flash_attn_func"]
 
 
 def validate_fa4_head_dims(head_dim: int, head_dim_v: int, alignment: int) -> bool:

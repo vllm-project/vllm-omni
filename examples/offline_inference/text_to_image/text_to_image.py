@@ -10,7 +10,6 @@ from typing import Any
 
 import numpy as np
 import torch
-from diffusers.utils import numpy_to_pil
 
 from vllm_omni.diffusion.data import logger
 from vllm_omni.diffusion.utils.image_output import extract_images_from_outputs
@@ -95,6 +94,7 @@ def _normalize_images_for_save(images: list[Any]) -> list[Any]:
     normalized = []
     for image in images:
         if isinstance(image, np.ndarray):
+            from diffusers.utils import numpy_to_pil
             normalized.extend(numpy_to_pil(image))
         else:
             normalized.append(image)
@@ -543,7 +543,6 @@ def _apply_ar_stage_inputs(
 
 def main():
     args = parse_args()
-    generator = torch.Generator(device=current_omni_platform.device_type).manual_seed(args.seed)
     use_nextstep = is_nextstep_model(args.model)
 
     cache_config = None
@@ -720,7 +719,9 @@ def main():
         height=args.height,
         width=args.width,
         seed=args.seed,
-        generator=generator,
+        # Keep the seed in the request. The diffusion worker creates the
+        # device-local generator after the stage process has forked.
+        generator_device=current_omni_platform.device_type,
         true_cfg_scale=args.cfg_scale,
         guidance_scale=args.guidance_scale,
         guidance_scale_2=args.guidance_scale_2,

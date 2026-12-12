@@ -39,10 +39,7 @@ if HAS_FLASH_ATTN:
     import flash_attn
     from flash_attn.flash_attn_interface import _flash_attn_forward
 
-if HAS_FLASHINFER:
-    from flashinfer.prefill import single_prefill_with_kv_cache
-
-    _LOG2_E = math.log2(math.e)
+_LOG2_E = math.log2(math.e)
 
 
 @functools.cache
@@ -430,6 +427,7 @@ def flashinfer_attn_forward(
     return_softmax: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     assert HAS_FLASHINFER, "FlashInfer is not available"
+    from flashinfer.prefill import single_prefill_with_kv_cache
     if q.ndim == 4:
         if q.shape[0] > 1:
             raise ValueError("batch size > 1 is not supported")

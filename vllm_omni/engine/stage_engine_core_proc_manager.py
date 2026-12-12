@@ -35,6 +35,7 @@ from vllm.v1.executor import Executor, UniProcExecutor
 from vllm.v1.utils import shutdown
 
 from vllm_omni.engine.stage_engine_core_proc import StageEngineCoreProc
+from vllm_omni.fork_resource_tracker import ensure_fork_resource_tracker
 
 logger = init_logger(__name__)
 
@@ -91,6 +92,7 @@ class StageEngineCoreProcManager(CoreEngineProcManager):
         self._request_shutdown_timeout = vllm_config.shutdown_timeout
 
         context = get_mp_context()
+        ensure_fork_resource_tracker(context)
         common_kwargs: dict[str, object] = {
             "vllm_config": vllm_config,
             "local_client": local_client,

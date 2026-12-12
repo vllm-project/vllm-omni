@@ -819,7 +819,7 @@ def prepare_engine_environment() -> None:
 
     load_omni_general_plugins()
 
-    if os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") != "spawn":
+    if "VLLM_WORKER_MULTIPROC_METHOD" not in os.environ:
         os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
         logger.info("[stage_init] Set VLLM_WORKER_MULTIPROC_METHOD=spawn")
     try:

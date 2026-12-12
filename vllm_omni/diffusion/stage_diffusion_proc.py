@@ -25,6 +25,7 @@ import zmq.asyncio
 from vllm.logger import init_logger
 from vllm.utils.network_utils import get_open_zmq_ipc_path, zmq_socket_ctx
 from vllm.utils.system_utils import get_mp_context
+from vllm_omni.fork_resource_tracker import ensure_fork_resource_tracker
 from vllm.v1.engine.core import EngineCoreProc
 from vllm.v1.engine.utils import (
     CoreEngine,
@@ -884,6 +885,7 @@ class StageDiffusionProcManager:
         )
 
         ctx = get_mp_context()
+        ensure_fork_resource_tracker(ctx)
         from vllm_omni.distributed.weight_sharing.runtime import CONFIG_KEY
         from vllm_omni.distributed.weight_sharing.worker_registry import ConsumerWorkerRegistry
 
@@ -940,6 +942,7 @@ class StageDiffusionProcManager:
         self = cls.__new__(cls)
         self.uses_multiproc = DiffusionExecutor.get_class(od_config).uses_multiproc
         ctx = get_mp_context()
+        ensure_fork_resource_tracker(ctx)
         proc = ctx.Process(
             target=StageDiffusionProc.run_diffusion_proc,
             name="StageDiffusionProc",
