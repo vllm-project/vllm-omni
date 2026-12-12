@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from __future__ import annotations
 
@@ -128,3 +128,56 @@ def test_public_containers_must_be_objects(scope: str, name: str) -> None:
 def test_container_keys_must_be_strings() -> None:
     with pytest.raises(ValueError, match="must be a JSON object with string keys"):
         normalize_diffusion_request_args(root={"extra_args": {1: "invalid"}})
+
+
+_INT64_MAX = 2**63 - 1
+COMMON_FIELD_BOUNDS = (
+    ("height", 1, _INT64_MAX),
+    ("width", 1, _INT64_MAX),
+    ("num_frames", 1, _INT64_MAX),
+    ("num_outputs_per_prompt", 1, 10),
+    ("num_inference_steps", 1, 200),
+    ("guidance_scale", 0.0, 20.0),
+    ("guidance_scale_2", 0.0, 20.0),
+    ("true_cfg_scale", 0.0, 20.0),
+    ("seed", -(2**63), _INT64_MAX),
+)
+COMMON_FIELDS = {name for name, _, _ in COMMON_FIELD_BOUNDS}
+
+
+@pytest.mark.parametrize(("name", "low", "high"), COMMON_FIELD_BOUNDS)
+@pytest.mark.parametrize("scope", ["root", "nested"])
+def test_common_fields_are_bounded(scope: str, name: str, low: int | float, high: int | float) -> None:
+    for value in (low, high):
+        _, request_args = normalize_diffusion_request_args(**{scope: {name: value}}, serving_root_fields=COMMON_FIELDS)
+        assert request_args == {name: value}
+    for value in (low - 1, high + 1):
+        with pytest.raises(ValueError, match=name):
+            normalize_diffusion_request_args(**{scope: {name: value}}, serving_root_fields=COMMON_FIELDS)
+
+
+@pytest.mark.parametrize(
+    ("root", "name"),
+    [
+        ({"num_inference_steps": 7.5}, "num_inference_steps"),
+        ({"num_inference_steps": "many"}, "num_inference_steps"),
+        ({"guidance_scale": float("nan")}, "guidance_scale"),
+        ({"cfg_scale": 21.0}, "true_cfg_scale"),
+        ({"extra_args": {"seed": 2**63}}, "seed"),
+    ],
+)
+def test_common_fields_reject_invalid_values(root: dict[str, object], name: str) -> None:
+    with pytest.raises(ValueError, match=name):
+        normalize_diffusion_request_args(
+            root=root,
+            serving_root_fields=COMMON_FIELDS,
+            root_field_aliases={"cfg_scale": "true_cfg_scale"},
+        )
+
+
+@pytest.mark.parametrize(("name", "value", "expected"), [("num_inference_steps", "20", 20), ("guidance_scale", 7, 7.0)])
+def test_common_fields_are_converted(name: str, value: object, expected: object) -> None:
+    _, request_args = normalize_diffusion_request_args(root={name: value}, serving_root_fields=COMMON_FIELDS)
+
+    assert request_args == {name: expected}
+    assert type(request_args[name]) is type(expected)
