@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Compare diffusion quantization quality with final output metrics.
 
 This tool runs a reference diffusion configuration and a candidate
@@ -17,7 +17,7 @@ Online FP8 Qwen-Image example:
     python -m vllm_omni.quantization.tools.compare_diffusion_trajectory_similarity \\
         --model Qwen/Qwen-Image \\
         --candidate-quantization fp8 \\
-        --ignored-layers img_mlp \\
+        --ignored-layers transformer_blocks.0.img_mlp.net.0.proj \\
         --prompt "a cup of coffee on the table" \\
         --height 1024 --width 1024 --num-inference-steps 20 --seed 42 \\
         --output-json /mnt/data4/cwq/tmp/qwen_image_fp8_similarity.json
@@ -544,8 +544,12 @@ def parse_args() -> argparse.Namespace:
         "--candidate-quantization-config-json",
         help="Candidate quantization_config JSON string or file.",
     )
-    parser.add_argument("--reference-ignored-layers", help="Comma-separated reference ignored layer patterns.")
-    parser.add_argument("--candidate-ignored-layers", help="Comma-separated candidate ignored layer patterns.")
+    parser.add_argument(
+        "--reference-ignored-layers", help="Comma-separated ignored reference layer prefixes or supported patterns."
+    )
+    parser.add_argument(
+        "--candidate-ignored-layers", help="Comma-separated ignored candidate layer prefixes or supported patterns."
+    )
     parser.add_argument("--ignored-layers", help="Alias for --candidate-ignored-layers.")
     parser.add_argument("--reference-load-format", default="default", help="Reference diffusion load format.")
     parser.add_argument("--candidate-load-format", default="default", help="Candidate diffusion load format.")
