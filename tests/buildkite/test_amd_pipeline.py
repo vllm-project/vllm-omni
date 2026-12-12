@@ -3289,6 +3289,7 @@ def test_ltx_weekly_jobs_are_exact_blocking_rocm_owners_and_ready_qualifies_na3d
     ready_command = "\n".join(ready["commands"])
     assert "tests/diffusion/models/ltx2/test_ltx2_diffvae_na3d.py" in ready_command
     assert "test_triton_na3d_matches_explicit_inward_shift_mask_on_rocm" in ready_command
+    assert "test_triton_na3d_handles_more_than_2_31_elements_on_rocm" in ready_command
     assert "core_model and rocm and MI325 and cards_1" in ready_command
 
 
