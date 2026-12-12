@@ -15,7 +15,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 RATIO = 8
 
 
-def _vae(ranks: int, *, per_rank: bool = True) -> DistributedAutoencoderKLWan:
+def _vae(ranks: int, *, per_rank: bool = True, parallel_mode: str = "tile") -> DistributedAutoencoderKLWan:
     vae = DistributedAutoencoderKLWan.__new__(DistributedAutoencoderKLWan)
     torch.nn.Module.__init__(vae)
     vae.register_parameter("dummy_weight", torch.nn.Parameter(torch.ones(1)))
@@ -23,7 +23,7 @@ def _vae(ranks: int, *, per_rank: bool = True) -> DistributedAutoencoderKLWan:
     vae.spatial_compression_ratio = RATIO
     vae.tile_sample_min_height = vae.tile_sample_min_width = 256
     vae.tile_sample_stride_height = vae.tile_sample_stride_width = 192
-    vae.distributed_executor = SimpleNamespace(parallel_size=ranks, world_size=ranks)
+    vae.distributed_executor = SimpleNamespace(parallel_size=ranks, world_size=ranks, parallel_mode=parallel_mode)
     vae.vae_tile_per_rank = per_rank
     vae.clear_cache = lambda: None
     return vae
@@ -94,3 +94,29 @@ def test_crop_split_and_merge_reassemble_the_frame(monkeypatch, halo, height, wi
     out = vae.crop_merge({t.grid_coord: _fake_decode(t) for t in tasks}, grid_spec)
 
     torch.testing.assert_close(out, _fake_decode(SimpleNamespace(tensor=[z])))
+
+
+def test_per_rank_tiles_are_opt_in():
+    assert DistributedAutoencoderKLWan.vae_tile_per_rank is False
+
+
+def test_negative_crop_halo_is_rejected(monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_CROP_HALO", "-1")
+    with pytest.raises(ValueError, match="VLLM_OMNI_WAN_VAE_CROP_HALO"):
+        _vae(4).crop_split(_latent(60, 104))
+
+
+@pytest.mark.parametrize(("mode", "split"), [("crop", "crop_split"), ("tile", "tile_split")])
+def test_tile_parallel_decode_picks_the_operator_for_the_mode(mode, split):
+    vae = _vae(4, parallel_mode=mode)
+    seen = {}
+
+    def execute(z, operator, broadcast_result):
+        seen["split"] = operator.split.__name__
+        seen["merge"] = operator.merge.__name__
+        return z
+
+    vae.distributed_executor.execute = execute
+    vae._tile_parallel_decode(_latent(60, 104), return_dict=False)
+
+    assert seen == {"split": split, "merge": split.replace("split", "merge")}
