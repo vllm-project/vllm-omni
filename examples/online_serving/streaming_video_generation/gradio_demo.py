@@ -13,10 +13,16 @@ Start a vLLM-Omni server with streaming output enabled first, for example:
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import math
 from pathlib import Path
 from typing import Any, TypedDict
+
+import numpy as np
+import pybase64
+import soundfile
+from PIL import Image
 
 try:
     import gradio as gr
@@ -209,6 +215,10 @@ def _model_preset(preset: str) -> tuple[str, int, int, int, list[list[Any]]]:
     return HELIOS_MODEL, 16, 429, 50, PROMPT_UPDATE_VALUES
 
 
+def _media_data_url(data: bytes, media_type: str) -> str:
+    return f"data:{media_type};base64,{pybase64.b64encode(data).decode('ascii')}"
+
+
 def build_browser_stream_config(
     host: str,
     port: int | float,
@@ -234,6 +244,10 @@ def build_browser_stream_config(
     include_true_cfg_scale: bool,
     true_cfg_scale: int | float | None,
     prompt_updates_df: list[list[Any]] | None,
+    reference_image: Image.Image | None = None,
+    reference_audio: tuple[int, np.ndarray] | None = None,
+    enable_prompt_updates: bool = True,
+    use_microphone: bool = False,
     preset: str = "Helios",
 ) -> tuple[str, Any]:
     """Build the browser-side WebSocket request config for the HTML/MSE player."""
@@ -260,7 +274,26 @@ def build_browser_stream_config(
         seed=seed if include_seed else None,
         hy_nomas=hy_nomas,
     )
-    prompt_updates = _parse_prompt_updates_dataframe(prompt_updates_df, hy_nomas=hy_nomas)
+    if reference_image is not None:
+        image_buffer = io.BytesIO()
+        reference_image.save(image_buffer, format="PNG")
+        payload["image_reference"] = {"image_url": _media_data_url(image_buffer.getvalue(), "image/png")}
+    if use_microphone:
+        if reference_image is None:
+            raise gr.Error("A reference image is required for microphone input.")
+        if fps != 16:
+            raise gr.Error("Microphone input requires 16 fps.")
+        payload["extra_params"] = {"live_audio": True}
+    elif reference_audio is not None:
+        sample_rate, samples = reference_audio
+        audio_buffer = io.BytesIO()
+        soundfile.write(audio_buffer, samples, sample_rate, format="WAV")
+        payload["audio_reference"] = {"audio_url": _media_data_url(audio_buffer.getvalue(), "audio/wav")}
+    prompt_updates = (
+        _parse_prompt_updates_dataframe(prompt_updates_df, hy_nomas=hy_nomas)
+        if enable_prompt_updates and not use_microphone
+        else []
+    )
     config = {
         "url": f"ws://{host}:{int(port)}/v1/realtime/video",
         "payload": payload,
@@ -290,6 +323,12 @@ def create_demo() -> gr.Blocks:
                 preset = gr.Dropdown(label="Model preset", choices=["Helios", "Hy-Nomas"], value="Helios")
                 prompt = gr.Textbox(label="Prompt", value=DEFAULT_PROMPT, lines=3)
 
+                reference_image = gr.Image(
+                    label="Reference image (optional)", sources=["upload"], type="pil", image_mode="RGB"
+                )
+                use_microphone = gr.Checkbox(label="Use microphone (AURA)", value=False)
+                reference_audio = gr.Audio(label="Reference audio (optional)", sources=["upload"], type="numpy")
+
                 with gr.Row():
                     width = gr.Number(label="Width", value=640, precision=0)
                     height = gr.Number(label="Height", value=384, precision=0)
@@ -305,6 +344,7 @@ def create_demo() -> gr.Blocks:
                             num_frames = gr.Number(label="Num Frames", value=default_frames, precision=0)
                             steps = gr.Number(label="Num Inference Steps", value=default_steps, precision=0)
                         with gr.Accordion("Prompt Updates", open=True):
+                            enable_prompt_updates = gr.Checkbox(label="Enable Prompt Updates", value=True)
                             gr.Markdown(
                                 "Schedule midway text `session.interaction` messages after `video.start`. "
                                 "With one row, leave it fully empty or fill both **At (s)** and **Prompt**. "
@@ -327,6 +367,7 @@ def create_demo() -> gr.Blocks:
                         "num_frames": num_frames,
                         "num_inference_steps": steps,
                         "prompt_updates_df": prompt_updates_df,
+                        "enable_prompt_updates": enable_prompt_updates,
                     }
 
                 with gr.Accordion("Advanced Sampling", open=False):
@@ -385,6 +426,9 @@ def create_demo() -> gr.Blocks:
             "host": host,
             "port": port,
             "prompt": prompt,
+            "reference_image": reference_image,
+            "reference_audio": reference_audio,
+            "use_microphone": use_microphone,
             "negative_prompt": negative_prompt,
             "include_negative_prompt": include_negative_prompt,
             "width": width,
@@ -433,6 +477,9 @@ def create_demo() -> gr.Blocks:
                 inputs=toggle,
                 outputs=field,
             )
+        use_microphone.change(
+            fn=lambda enabled: gr.update(visible=not enabled), inputs=use_microphone, outputs=reference_audio
+        )
         start_button.click(
             fn=start_stream,
             inputs=inputs,
