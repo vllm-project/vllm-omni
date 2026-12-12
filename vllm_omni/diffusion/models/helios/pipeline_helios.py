@@ -25,6 +25,7 @@ from vllm.utils.math_utils import round_down
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
+from vllm_omni.diffusion.distributed.text_encoder_tp import maybe_shard_text_encoder
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
@@ -362,9 +363,13 @@ class HeliosPipeline(
         # that ``embed_tokens`` shares ``shared.weight`` as intended.
         text_enc_cfg = AutoConfig.from_pretrained(model, subfolder="text_encoder", local_files_only=local_files_only)
         text_enc_cfg.tie_word_embeddings = True
-        self.text_encoder = UMT5EncoderModel.from_pretrained(
+        # Shard before device placement: the full UMT5 would otherwise land on
+        # every rank once and negate the memory saving of
+        # ``--text-encoder-tp-size``.
+        text_encoder = UMT5EncoderModel.from_pretrained(
             model, subfolder="text_encoder", config=text_enc_cfg, torch_dtype=dtype, local_files_only=local_files_only
-        ).to(self.device)
+        )
+        self.text_encoder = maybe_shard_text_encoder(text_encoder, od_config).to(self.device)
         self.vae = AutoencoderKLWan.from_pretrained(
             model, subfolder="vae", torch_dtype=torch.float32, local_files_only=local_files_only
         ).to(self.device)
