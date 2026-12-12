@@ -587,33 +587,77 @@ def test_waiter_does_not_read_fd_reused_after_close(monkeypatch, tmp_path):
         receiver.close()
 
 
-def test_deployment_scope_survives_different_worker_parents(monkeypatch):
+@pytest.mark.parametrize("explicit_edge", [True, False], ids=["explicit-edge", "implicit-shm"])
+def test_deployment_scope_survives_different_worker_parents(monkeypatch, explicit_edge):
     from vllm_omni.distributed.omni_connectors.factory import OmniConnectorFactory
-    from vllm_omni.distributed.omni_connectors.utils.initialization import (
-        load_omni_transfer_config,
-        resolve_connector_spec,
-    )
+    from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec
+    from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
+    from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
 
-    # Build connectors the way stage workers do: the launcher stores the scope
-    # in the edge's extra, and the factory passes that extra as the config.
-    transfer_config = load_omni_transfer_config(
-        config_dict={"stage_args": [{"stage_id": 0}, {"stage_id": 1, "engine_input_source": [0]}]}
-    )
-    edge = transfer_config.connectors[("0", "1")]
+    stages: list[dict[str, int | list[int]]] = [{"stage_id": 0}, {"stage_id": 1}]
+    if explicit_edge:
+        stages[1]["engine_input_source"] = [0]
+    transfer_config = load_omni_transfer_config(config_dict={"stage_args": stages})
+
+    def make_connector(stage_id):
+        spec = get_stage_connector_spec(transfer_config, stage_id=stage_id, async_chunk=False)
+        return OmniConnectorFactory.create_connector(
+            ConnectorSpec(
+                name=spec.get("name", "SharedMemoryConnector"),
+                extra={**spec.get("extra", {}), "stage_id": stage_id},
+            )
+        )
+
     monkeypatch.setattr(os, "getppid", lambda: 111)
-    receiver = OmniConnectorFactory.create_connector(resolve_connector_spec(edge, stage_id=1, role="receiver"))
+    receiver = make_connector(1)
     monkeypatch.setattr(os, "getppid", lambda: 222)
-    sender = OmniConnectorFactory.create_connector(resolve_connector_spec(edge, stage_id=0, role="sender"))
+    sender = make_connector(0)
+    key = f"worker_parents_{uuid.uuid4().hex}"
     try:
-        assert receiver._wake_directory == sender._wake_directory
         generation = receiver.get_wakeup_generation()
-        sender._wake_receiver(1)
+        assert sender.put("0", "1", key, {"value": 1})[0]
         assert receiver.wait_for_change(generation, timeout=0.1)
+        assert receiver.get("0", "1", key)[0] == {"value": 1}
         directory = receiver._wake_directory
     finally:
         receiver.close()
         sender.close()
     assert not os.path.exists(directory)
+
+
+@pytest.mark.parametrize(
+    "deploy_name",
+    [
+        "qwen2_5_omni.yaml",
+        "ming3_audio_flash.yaml",
+        "step_audio_2_async_chunk.yaml",
+        "minimax_h3_disaggregated_decode.yaml",
+        "qwen3_omni_moe.yaml",
+    ],
+)
+def test_shm_stage_specs_use_deployment_scope(deploy_name):
+    from tests.helpers.stage_config import get_deploy_config_path
+    from vllm_omni.config.stage_config import resolve_deploy_yaml
+    from vllm_omni.distributed.omni_connectors.utils.initialization import load_omni_transfer_config
+    from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
+
+    deploy = resolve_deploy_yaml(get_deploy_config_path(deploy_name))
+    for deployment_scope in ("deployment-a", "deployment-b"):
+        transfer_config = load_omni_transfer_config(config_dict=deploy, deployment_scope=deployment_scope)
+        for stage in deploy["stages"]:
+            spec = get_stage_connector_spec(transfer_config, stage["stage_id"], async_chunk=deploy["async_chunk"])
+            assert spec.get("name") == "SharedMemoryConnector"
+            assert spec["extra"]["wakeup_scope"] == deployment_scope
+
+
+def test_shm_stage_specs_without_deploy_yaml_use_deployment_scope():
+    from vllm_omni.engine.stage_init_utils import get_stage_connector_spec, load_omni_transfer_config_for_model
+
+    transfer_config = load_omni_transfer_config_for_model("model", None, deployment_scope="no-deploy-yaml")
+    for stage_id in (0, 1):
+        spec = get_stage_connector_spec(transfer_config, stage_id, async_chunk=False)
+        assert spec.get("name") == "SharedMemoryConnector"
+        assert spec["extra"]["wakeup_scope"] == "no-deploy-yaml"
 
 
 @pytest.mark.parametrize("value,expected", [("bad", 0.005), ("nan", 0.005), ("-1", 0.005), ("20", 0.02)])
