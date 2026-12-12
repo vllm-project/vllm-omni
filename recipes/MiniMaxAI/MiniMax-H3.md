@@ -558,6 +558,15 @@ To select a component, use `--diffusion-quantization-config` with
 `{"text_encoder":{"method":"fp8"}}` for text-decoder-only FP8. The two
 entries can be combined. The shorthand below enables both components.
 
+The video VAE decoder can also use online FP8, but only when the component map
+selects `video_vae` explicitly, for example
+`{"transformer":{"method":"fp8"},"text_encoder":{"method":"fp8"},"video_vae":{"method":"fp8"}}`.
+This quantizes the decoder TransformerBlock linears; the video encoder,
+decoder boundary projections, convolutions, norms, and audio VAE keep
+checkpoint precision. Neither `--quantization fp8` nor a component `default`
+selects the video VAE. An installed NVFP4 replacement decoder takes precedence
+over this path.
+
 Add this option to an existing H3 server command:
 
 ```bash

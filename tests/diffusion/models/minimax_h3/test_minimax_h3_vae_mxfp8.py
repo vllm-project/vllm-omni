@@ -149,11 +149,11 @@ def test_video_vae_mxfp8_rejects_child_overrides(mocker, override):
         vae_mxfp8.resolve_h3_vae_mxfp8(config, device)
 
 
-def test_video_vae_rejects_explicit_fp8():
+def test_video_vae_rejects_unsupported_method():
     from vllm_omni.quantization import build_quant_config
 
-    config = build_quant_config({"video_vae": {"method": "fp8"}})
-    with pytest.raises(ValueError, match="video_vae.*fp8"):
+    config = build_quant_config({"video_vae": {"method": "int8"}})
+    with pytest.raises(ValueError, match="video_vae supports only online FP8 or MXFP8, got 'int8'"):
         vae_mxfp8.resolve_h3_vae_mxfp8(config, torch.device("cpu"))
 
 

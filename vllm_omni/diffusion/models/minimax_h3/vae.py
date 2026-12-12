@@ -19,7 +19,12 @@ import torch.nn as nn
 from PIL import Image
 from safetensors import safe_open
 from transformers.dynamic_module_utils import get_class_from_dynamic_module
+from vllm.config import get_current_vllm_config_or_none
 from vllm.logger import init_logger
+from vllm.model_executor.layers.linear import ReplicatedLinear
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    is_layer_skipped,
+)
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.diffusion.distributed.autoencoders.distributed_vae_executor import (
@@ -32,6 +37,7 @@ from vllm_omni.diffusion.offloader.module_residency import (
     PinnedModuleStager,
 )
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.quantization.component_config import ComponentQuantizationConfig
 
 from .chunked_decode import decode_h3_chunks
 from .ops import install_h3_vae_optimizations
@@ -49,8 +55,165 @@ MINIMAX_H3_AUDIO_CHANNELS = 2
 # Escape hatch back to the checkpoint's whole-video numpy preparation path.
 _VAE_ENCODE_LEGACY_PREP_ENV = "VLLM_OMNI_VAE_ENCODE_LEGACY_PREP"
 
-
 logger = init_logger(__name__)
+
+# MiniMax-H3 always runs video-VAE decode under FP16 autocast. vLLM's scaled
+# FP8 GEMM requires a fused bias to match the output dtype, so construct the
+# replacement linears (and therefore their biases) in that compute dtype.
+_VIDEO_VAE_DECODE_DTYPE = torch.float16
+
+
+@contextmanager
+def _fused_fp8_activation_quant() -> Iterator[None]:
+    """Build VAE FP8 linears with vLLM's fused activation-quant kernel.
+
+    The diffusion VllmConfig resolves to Inductor mode, where ``custom_ops``
+    defaults to ``none`` and QuantFP8 falls back to a torch.compile-wrapped
+    native implementation. VAE decode runs eagerly, so every per-token quant
+    pays Dynamo dispatch on the CPU and leaves the GPU idle. CustomOps pick
+    their forward at construction, so enabling the kernel only while the VAE
+    linears are built leaves every other module's dispatch unchanged.
+    """
+    vllm_config = get_current_vllm_config_or_none()
+    custom_ops = None if vllm_config is None else vllm_config.compilation_config.custom_ops
+    if custom_ops is None or "+quant_fp8" in custom_ops or "-quant_fp8" in custom_ops:
+        yield
+        return
+    vllm_config.compilation_config.custom_ops = [*custom_ops, "+quant_fp8"]
+    try:
+        yield
+    finally:
+        vllm_config.compilation_config.custom_ops = custom_ops
+
+
+def _validate_video_vae_quant_config(
+    quant_config: QuantizationConfig | None,
+) -> None:
+    if quant_config is None:
+        return
+    if quant_config.get_name() != "fp8":
+        raise ValueError(
+            f"MiniMax H3 video VAE currently supports online FP8 quantization only, got {quant_config.get_name()!r}"
+        )
+    if bool(getattr(quant_config, "is_checkpoint_fp8_serialized", False)):
+        raise ValueError("MiniMax H3 video VAE does not have serialized FP8 weights; use online FP8 quantization")
+
+
+def _resolve_video_vae_online_fp8(config: QuantizationConfig | None) -> QuantizationConfig | None:
+    """Only an explicit video_vae FP8 entry opts the decoder into online FP8."""
+    if not isinstance(config, ComponentQuantizationConfig):
+        return None
+    components = config.component_configs
+    video_config = components.get("video_vae")
+    if video_config is None or video_config.get_name() != "fp8":
+        return None
+    if any(name.startswith("video_vae.") for name in components):
+        raise ValueError("video_vae FP8 does not support child overrides (video_vae.*)")
+    return video_config
+
+
+def _make_online_fp8_linear(
+    linear: nn.Linear,
+    quant_config: QuantizationConfig,
+    prefix: str,
+) -> ReplicatedLinear:
+    """Build an FP16-in/out online-FP8 linear from a loaded VAE linear."""
+    replacement = ReplicatedLinear(
+        linear.in_features,
+        linear.out_features,
+        bias=linear.bias is not None,
+        params_dtype=_VIDEO_VAE_DECODE_DTYPE,
+        quant_config=quant_config,
+        prefix=prefix,
+        return_bias=False,
+        disable_tp=True,
+    )
+
+    # The global diffusion dtype is BF16, but video-VAE decode runs in FP16.
+    method = replacement.quant_method
+    method.input_dtype = method.out_dtype = _VIDEO_VAE_DECODE_DTYPE
+    method.fp8_linear.config.input_dtype = _VIDEO_VAE_DECODE_DTYPE
+    method.fp8_linear.config.out_dtype = _VIDEO_VAE_DECODE_DTYPE
+
+    # Use vLLM's loaders so online FP8 finalizes each loaded weight once.
+    replacement.weight.weight_loader(replacement.weight, linear.weight.detach())
+    if linear.bias is not None:
+        replacement.bias.weight_loader(replacement.bias, linear.bias.detach())
+    # Keep CPU-staged decoders on the host after the device-side conversion.
+    return replacement.to(device=linear.weight.device)
+
+
+def _discover_video_vae_transformer_linear_paths(
+    blocks: nn.ModuleList,
+) -> tuple[str, ...]:
+    """Discover the common plain-Linear schema used by every VAE block."""
+    if not blocks:
+        raise RuntimeError("MiniMax H3 video VAE decoder has no transformer blocks")
+
+    schemas = [
+        tuple(sorted(name for name, module in block.named_modules() if name and isinstance(module, nn.Linear)))
+        for block in blocks
+    ]
+    expected = schemas[0]
+    if not expected:
+        raise RuntimeError("MiniMax H3 video VAE TransformerBlocks expose no nn.Linear modules")
+
+    for block_index, schema in enumerate(schemas[1:], start=1):
+        if schema != expected:
+            raise RuntimeError(
+                "MiniMax H3 video VAE TransformerBlock Linear schemas differ: "
+                f"block 0 has {expected}, block {block_index} has {schema}"
+            )
+    return expected
+
+
+@torch.no_grad()
+def _quantize_video_vae_transformer_linears(
+    decoder: nn.Module,
+    quant_config: QuantizationConfig | None,
+) -> int:
+    """Replace the decoder TransformerBlock GEMMs with online-FP8 linears.
+
+    The checkpoint-owned VAE is constructed and loaded before Omni sees it, so
+    its projections are ordinary ``nn.Linear`` modules. Input/output
+    projections, convolutions, norms, and control flow retain checkpoint
+    precision.
+    """
+    _validate_video_vae_quant_config(quant_config)
+    if quant_config is None:
+        return 0
+
+    blocks = getattr(decoder, "transformer_blocks", None)
+    if not isinstance(blocks, nn.ModuleList):
+        raise RuntimeError("MiniMax H3 video VAE decoder does not expose transformer_blocks")
+    linear_paths = _discover_video_vae_transformer_linear_paths(blocks)
+
+    replaced = 0
+    with _fused_fp8_activation_quant():
+        for block_index, block in enumerate(blocks):
+            for relative_path in linear_paths:
+                linear = block.get_submodule(relative_path)
+                prefix = f"video_vae.model.decoder.transformer_blocks.{block_index}.{relative_path}"
+                if is_layer_skipped(
+                    prefix=prefix,
+                    ignored_layers=quant_config.ignored_layers,
+                    fused_mapping=quant_config.packed_modules_mapping,
+                    match_mode=getattr(quant_config, "ignored_layers_match_mode", "exact"),
+                ):
+                    continue
+
+                block.set_submodule(
+                    relative_path,
+                    _make_online_fp8_linear(linear, quant_config, prefix),
+                )
+                replaced += 1
+
+    logger.info(
+        "MiniMax H3 video VAE online FP8 enabled for %d decoder TransformerBlock linears at paths %s.",
+        replaced,
+        linear_paths,
+    )
+    return replaced
 
 
 @contextmanager
@@ -398,7 +561,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         self._pixel_transform = released_decoder_pixels if decoder_path is not None else None
         if self.encode_only and decoder_path is not None:
             raise ValueError("An encode-only VAE cannot load a replacement video decoder")
-        decoder_quant = resolve_h3_vae_mxfp8(quantization_config, device)
+        self.quant_config = _resolve_video_vae_online_fp8(quantization_config)
+        decoder_quant = resolve_h3_vae_mxfp8(quantization_config, device) if self.quant_config is None else None
         if decoder_quant is not None and (self.encode_only or decoder_path is not None or lightvae_decoder_path):
             raise ValueError("video_vae MXFP8 requires the native MiniMax H3 video decoder")
         self.config_dict = _load_component_config(component_path)
@@ -439,9 +603,18 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 decoder,
                 device=device,
             )
+        self.quantized_decoder_linear_count = 0
         if decoder_quant is not None:
             install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
             self.remote.to(device=initial_device)
+        elif self.quant_config is not None and decoder is not None:
+            if decoder_path is None:
+                with device:
+                    self.quantized_decoder_linear_count = _quantize_video_vae_transformer_linears(
+                        decoder, self.quant_config
+                    )
+            else:
+                logger.info("MiniMax H3 video VAE online FP8 skipped: NVFP4 decoder %s is installed.", decoder_path)
         install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
         # The three decoder fast paths below are XPU-only: they were written
         # against the XPU kernels/compile stack and validated there. CUDA and
