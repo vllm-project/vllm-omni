@@ -1807,6 +1807,12 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             coord.ranks,
         )
 
+    @staticmethod
+    def _global_worker_rank() -> int:
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            return torch.distributed.get_rank()
+        return 0
+
     def _component_transport(
         self,
         component: str,
@@ -1905,6 +1911,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             raise ValueError("A distributed layerwise hook group requires at least two blocks")
 
         group, group_size, group_rank = self._component_transport(component)
+        global_rank = self._global_worker_rank()
+        rank_local_mmap = self._using_rank_local_mmap and use_dit_mmap
         hooks: list[DistributedLayerwiseOffloadHook] = []
         self._all_hook_groups.append(hooks)
         self._blocks.append(block_list)
@@ -1913,10 +1921,23 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             for block in block_list
             for owned in (self._tensor_inventory.owned(block),)
         }
-        for block, next_block in zip(
-            chain((block_list[-1],), block_list[:-1]),
-            block_list,
-            strict=True,
+        started = time.monotonic()
+        progress_stride = max(1, len(block_list) // 10)
+        logger.info(
+            "DLO ring setup: component=%s global_rank=%d transport_rank=%d/%d blocks=%d",
+            component,
+            global_rank,
+            group_rank,
+            group_size,
+            len(block_list),
+        )
+        for done, (block, next_block) in enumerate(
+            zip(
+                chain((block_list[-1],), block_list[:-1]),
+                block_list,
+                strict=True,
+            ),
+            start=1,
         ):
             hooks.append(
                 apply_distributed_block_hook(
@@ -1930,7 +1951,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     self.comm_stream,
                     self.config.pin_cpu_memory,
                     shared_buffers=[None, None],
-                    rank_local_mmap=self._using_rank_local_mmap if use_dit_mmap else False,
+                    rank_local_mmap=rank_local_mmap,
                     tensor_transforms=self._mmap_transforms_by_tensor_id,
                     fused_sources=self._mmap_fused_by_tensor_id if use_dit_mmap else None,
                     materialization_probe_tensor=probes[id(block)],
@@ -1939,6 +1960,49 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                     pack_rank_local_bf16=self._pack_rank_local_bf16 and component == DIT_COMPONENT,
                 )
             )
+            if done % progress_stride and done != len(block_list):
+                continue
+            elapsed = time.monotonic() - started
+            if not rank_local_mmap:
+                packed_buffer_bytes = sum(
+                    tensor.numel() * tensor.element_size() for hook in hooks for tensor in hook.cpu_shards.values()
+                )
+                packed_buffer_mib = packed_buffer_bytes / (1 << 20)
+                logger.info(
+                    "DLO ring setup progress: component=%s global_rank=%d transport_rank=%d/%d "
+                    "blocks=%d/%d packed_buffer_mib=%.3f elapsed=%.2fs packed_buffer_mib_per_s=%.3f",
+                    component,
+                    global_rank,
+                    group_rank,
+                    group_size,
+                    done,
+                    len(block_list),
+                    packed_buffer_mib,
+                    elapsed,
+                    packed_buffer_mib / elapsed if elapsed > 0 else 0.0,
+                )
+            else:
+                logger.info(
+                    "DLO ring setup progress: component=%s global_rank=%d transport_rank=%d/%d "
+                    "blocks=%d/%d source=rank-local-mmap elapsed=%.1fs",
+                    component,
+                    global_rank,
+                    group_rank,
+                    group_size,
+                    done,
+                    len(block_list),
+                    elapsed,
+                )
+
+        logger.info(
+            "DLO ring setup complete: component=%s global_rank=%d transport_rank=%d/%d blocks=%d elapsed=%.1fs",
+            component,
+            global_rank,
+            group_rank,
+            group_size,
+            len(block_list),
+            time.monotonic() - started,
+        )
 
         # hooks = [last -> first, block0 -> block1, ...]. Alternating slots
         # keep a prefetch from overwriting the current block for any ring size.
@@ -2218,20 +2282,31 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
 
         # Apply each selected encoder transfer while keeping explicit VAEs and
         # unselected components resident.
+        global_rank = self._global_worker_rank()
+        logger.info("DLO setup phase start: preparing pipeline components global_rank=%d", global_rank)
+        phase_started = time.monotonic()
         prepare_pipeline_components(
             resolved,
             device=self.device,
             staged_components=self._staged_components,
             enable_encoder_blocks=self._try_layerwise_offload_encoder,
         )
+        logger.info(
+            "DLO setup phase done: pipeline components prepared in %.1fs global_rank=%d",
+            time.monotonic() - phase_started,
+            global_rank,
+        )
 
-        if any(component.selected for component in resolved.dits):
+        selected_dits = any(component.selected for component in resolved.dits)
+        if selected_dits:
             logger.info(
                 "Applying distributed layer-wise offloading on %s",
                 [component.path for component in resolved.dits],
             )
+            logger.info("DLO setup phase start: configuring DiT block placement global_rank=%d", global_rank)
 
         # Apply hooks for each DiT module
+        dit_started = time.monotonic()
         resident_eligibility: set[bool] = set()
         for component, stack in iter_streamable_dits(resolved, self.device):
             streaming = list(stack.streaming)
@@ -2252,6 +2327,15 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
                 continue
 
             self._install_hook_group(streaming, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component))
+        if selected_dits:
+            logger.info(
+                "DLO setup phase done: DiT block placement configured in %.1fs global_rank=%d",
+                time.monotonic() - dit_started,
+                global_rank,
+            )
+
+        logger.info("DLO setup phase start: finalizing offload resources global_rank=%d", global_rank)
+        finalization_started = time.monotonic()
         if self._resident_blocks:
             if len(resident_eligibility) > 1:
                 # Residents with different host backings cannot share one
@@ -2287,6 +2371,13 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             self.enabled = bool(self._resident_blocks or self._encoder_modules or self._staged_components)
             if self._using_mmap and not self.enabled:
                 self._release_mmap_handles()
+            logger.info(
+                "DLO setup phase done: offload resources finalized in %.1fs "
+                "(global_rank=%d, enabled=%s, no streaming groups)",
+                time.monotonic() - finalization_started,
+                global_rank,
+                self.enabled,
+            )
             return
 
         # Unified allocation: 2 shared output buffers + 2 shared shard buffers
@@ -2359,12 +2450,6 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             f"{component}: {self.config.transfer_for(component).value}"
             for component in sorted(self.config.components or {DIT_COMPONENT})
         )
-        logger.info(
-            f"Distributed layer-wise offloading enabled on {total_blocks} blocks "
-            f"across {len(self._all_hook_groups)} group(s), "
-            f"transfers={{{transfer_summary}}}, "
-            f"unified shared_buffers=2"
-        )
 
         self.enabled = True
 
@@ -2375,6 +2460,15 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             self._release_mmap_handles()
 
         self._cleanup_after_loading()
+        logger.info(
+            "Distributed layer-wise offloading enabled on %d blocks across %d group(s), "
+            "transfers={%s}, unified shared_buffers=2, finalization=%.1fs, global_rank=%d",
+            total_blocks,
+            len(self._all_hook_groups),
+            transfer_summary,
+            time.monotonic() - finalization_started,
+            global_rank,
+        )
 
     def _release_mmap_handles(self) -> None:
         """Release source handles and the transport-owned HWR lease."""
