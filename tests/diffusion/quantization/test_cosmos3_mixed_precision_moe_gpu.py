@@ -26,7 +26,9 @@ from vllm_omni.diffusion.layers.fused_moe import FusedMoE
 from vllm_omni.diffusion.models.cosmos3.mixed_precision import (
     Cosmos3MixedPrecisionConfig,
     Cosmos3MixedPrecisionRuntime,
+    moe,
 )
+from vllm_omni.diffusion.models.cosmos3.mixed_precision.moe import dequantize_fp8_experts
 from vllm_omni.diffusion.models.cosmos3.mixed_precision.runtime import (
     Cosmos3MixedPrecisionLinearMethod,
 )
@@ -42,6 +44,48 @@ NUM_EXPERTS, HIDDEN, INTERMEDIATE, TOP_K, NUM_TOKENS = 8, 256, 128, 2, 32
 # BF16 rounding of the intermediate and the output; the inputs keep outputs O(1).
 HIGH_TOLERANCE = dict(rtol=2e-2, atol=2e-2)
 HUNYUAN_FP8 = os.environ.get("HUNYUAN_IMAGE3_FP8_MODEL", "feizhai123/hunyuan-image3-modelopt-fp8")
+
+
+@hardware_test(res={"cuda": ["H100", "B200"]})
+@pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="Requires CUDA")
+@pytest.mark.parametrize("contiguous", [True, False])
+@pytest.mark.parametrize("on_cuda", [True, False])
+@pytest.mark.parametrize("backend", [Fp8MoeBackend.TRITON, Fp8MoeBackend.FLASHINFER_CUTLASS])
+def test_fused_expert_dequantization(monkeypatch, backend: Fp8MoeBackend, on_cuda: bool, contiguous: bool) -> None:
+    kernel, grids = moe._dequant_experts_kernel, []
+
+    class KernelSpy:
+        def __getitem__(self, grid):
+            grids.append(grid)
+            return kernel[grid]
+
+    monkeypatch.setattr(moe, "_dequant_experts_kernel", KernelSpy())
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: on_cuda)
+    device = torch.device("cuda:0")
+    generator = torch.Generator(device).manual_seed(0)
+    layer = torch.nn.Module()
+    layer.w13_weight_scale = torch.tensor([0.013, 0, 0.071, 0, 0.33, 0, 1.1, 0], device=device)[::2]
+    layer.w2_weight_scale = layer.w13_weight_scale.flip(0)
+    step = 1 if contiguous else 2
+    for _ in range(2):
+        w13 = torch.randn(4, 130, 129 * step, generator=generator, device=device)
+        w2 = torch.randn(4, 129, 65 * step, generator=generator, device=device)
+        layer.w13_weight = w13.to(torch.float8_e4m3fn)[..., ::step]
+        layer.w2_weight = w2.to(torch.float8_e4m3fn)[..., ::step]
+        w13 = layer.w13_weight
+        if backend == Fp8MoeBackend.FLASHINFER_CUTLASS:
+            up, gate = w13.chunk(2, dim=1)
+            w13 = torch.cat([gate, up], dim=1)
+        expected = (
+            w13.float().mul_(layer.w13_weight_scale.reshape(4, 1, 1)).bfloat16(),
+            layer.w2_weight.float().mul_(layer.w2_weight_scale.reshape(4, 1, 1)).bfloat16(),
+        )
+
+        actual = dequantize_fp8_experts(layer, backend)
+
+        for result, reference in zip(actual, expected, strict=True):
+            torch.testing.assert_close(result, reference, rtol=0, atol=0)
+    assert len(grids) == (4 if on_cuda and contiguous else 0)
 
 
 @pytest.fixture
