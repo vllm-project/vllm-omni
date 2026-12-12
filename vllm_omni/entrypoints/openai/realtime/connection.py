@@ -1043,7 +1043,7 @@ class OpenAIFullDuplexConnection:
                 if language:
                     parts.append(f"The language is {language}.")
                 if prompt:
-                    parts.append(f"Context: {prompt}.")
+                    parts.append(f"Context: {prompt}")
                 parts.append("Output only the transcript text, with no commentary.")
                 instructions = " ".join(parts)
                 engine_input = await self._build_full_prompt(
@@ -1102,6 +1102,22 @@ class OpenAIFullDuplexConnection:
                     # turn with an empty transcript.
                     if delta or finished:
                         delta = streaming_cleaner.process_delta(delta, finished)
+                if delta:
+                    full_transcript += delta
+                    await self._send_event(
+                        {
+                            "type": "conversation.item.input_audio_transcription.delta",
+                            "event_id": _gen_id("evt"),
+                            "item_id": item_id,
+                            "content_index": 0,
+                            "delta": delta,
+                        }
+                    )
+            # A stream can end without a final finish_reason-bearing output;
+            # flush the cleaner once more so buffered text is not dropped.
+            # This is idempotent when the terminal chunk already flushed it.
+            if streaming_cleaner is not None:
+                delta = streaming_cleaner.process_delta("", True)
                 if delta:
                     full_transcript += delta
                     await self._send_event(

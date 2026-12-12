@@ -302,6 +302,52 @@ async def test_model_interface_textless_terminal_completion_flushes_cleaner(monk
 
 
 @pytest.mark.asyncio
+async def test_model_interface_stream_without_finish_reason_flushes_cleaner(monkeypatch) -> None:
+    """A stream that ends without any finish_reason output still flushes.
+
+    The cleaner buffers delimiter-free text until finished=True; when the
+    engine stream simply ends without a terminal completion, the post-loop
+    flush is the only thing that emits the buffered transcript.
+    """
+
+    def _stub_resolve(self):
+        return object()
+
+    def _stub_build(self, model_cls, audio_b64, language, prompt):
+        return {"prompt": "model-interface"}, _BufferingCleaner()
+
+    monkeypatch.setattr(_TranscriptionConnection, "_resolve_transcription_model", _stub_resolve)
+    monkeypatch.setattr(_TranscriptionConnection, "_build_model_transcription_request", _stub_build)
+
+    hold = asyncio.Event()
+    websocket = _InboundFakeWebSocket(
+        [
+            _transcription_update(),
+            _audio_append(b"\x01\x02" * 100),
+            json.dumps({"type": "input_audio_buffer.commit"}),
+        ],
+        disconnect_event=hold,
+    )
+    # _TranscribingEngine's outputs carry no finish_reason at all.
+    connection = _make_connection(websocket, _TranscribingEngine(["hello ", "world"]))
+    conn_task = asyncio.create_task(connection.handle_connection())
+
+    assert await _wait_for(
+        lambda: bool(_events_of_type(websocket, "conversation.item.input_audio_transcription.completed"))
+    ), f"transcription never completed; got: {[e.get('type') for e in _sent_events(websocket)]}"
+    hold.set()
+    await asyncio.wait_for(conn_task, timeout=5.0)
+
+    events = _sent_events(websocket)
+    assert "error" not in [e["type"] for e in events]
+    completed = _events_of_type(websocket, "conversation.item.input_audio_transcription.completed")
+    assert len(completed) == 1
+    assert completed[0]["transcript"] == "hello world"
+    deltas = _events_of_type(websocket, "conversation.item.input_audio_transcription.delta")
+    assert [d["delta"] for d in deltas] == ["hello world"]
+
+
+@pytest.mark.asyncio
 async def test_transcription_session_turn_detection_null_disables_vad() -> None:
     """An explicit ``turn_detection: null`` update disables server VAD."""
     hold = asyncio.Event()
