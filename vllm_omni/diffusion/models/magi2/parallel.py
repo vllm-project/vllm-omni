@@ -38,16 +38,7 @@ class Magi2ParallelGroup:
     world_size: int
     rank: int
     replicated_sequence: bool = False
-
-
-def _dist_group_info(group: dist.ProcessGroup | None) -> Magi2ParallelGroup:
-    if group is None or not dist.is_available() or not dist.is_initialized():
-        return Magi2ParallelGroup(None, 1, 0)
-    return Magi2ParallelGroup(
-        group=group,
-        world_size=dist.get_world_size(group),
-        rank=dist.get_rank(group),
-    )
+    cpu_group: dist.ProcessGroup | None = None
 
 
 def get_magi2_ulysses_group() -> Magi2ParallelGroup:
@@ -119,32 +110,23 @@ def get_magi2_tp_group() -> Magi2ParallelGroup:
 
 
 def get_magi2_replica_group(data_parallel_size: int) -> Magi2ParallelGroup:
-    """Return the complete TP x SP group for one data-parallel replica.
+    """Return the device and CPU groups for one data-parallel replica.
 
-    The pipeline uses this group for conditioning broadcasts and output-rank
-    ownership.  With DP=1 the diffusion world is exactly one TP x SP replica.
-    With DP>1, MAGI currently requires TP=1, so the existing SP group is the
-    complete per-replica group. CFG x DP is deliberately rejected by
-    ``_validate_native_topology``; if that combination is enabled in the
-    future, this helper must select a group fixed to one DP replica and include
-    its CFG ranks rather than returning the SP group alone.
+    With DP=1 the whole world is one replica. With DP>1, topology validation
+    requires both TP and CFG to be 1, so each SP group is a complete replica.
     """
 
     if not dist.is_available() or not dist.is_initialized():
         return Magi2ParallelGroup(None, 1, 0)
-    if data_parallel_size > 1:
-        try:
-            from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+    from vllm_omni.diffusion.distributed.parallel_state import get_sp_group, get_world_group
 
-            coordinator = get_sp_group()
-        except (AssertionError, RuntimeError):
-            return Magi2ParallelGroup(None, 1, 0)
-        return Magi2ParallelGroup(
-            group=coordinator.device_group,
-            world_size=coordinator.world_size,
-            rank=coordinator.rank_in_group,
-        )
-    return _dist_group_info(dist.group.WORLD)
+    coordinator = get_sp_group() if data_parallel_size > 1 else get_world_group()
+    return Magi2ParallelGroup(
+        group=coordinator.device_group if data_parallel_size > 1 else dist.group.WORLD,
+        world_size=coordinator.world_size,
+        rank=coordinator.rank_in_group,
+        cpu_group=coordinator.cpu_group if coordinator.world_size > 1 else None,
+    )
 
 
 def balanced_split_sizes(length: int, world_size: int) -> list[int]:
