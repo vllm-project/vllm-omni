@@ -90,11 +90,8 @@ def generate(
 ) -> tuple[bytes | None, str | None]:
     """Send a request to the SenseNova-Vision server.
 
-    All keyword arguments (height, width, seed, num_inference_steps, ...) are
-    forwarded as top-level fields in the request payload.  The serving layer
-    maps standard keys to sampling params and forwards model-specific keys
-    (cfg_text_scale, cfg_img_scale, timestep_shift, ...) to ``extra_args``
-    through the model extra registry.
+    Standard controls stay at the request root. SenseNova-specific options
+    travel in extra_args, including the single-stage text limit.
 
     Returns:
         ``(image_bytes, text)``. Exactly one is non-None. The ``mixed``
@@ -129,6 +126,13 @@ def generate(
             extras[key] = val
         else:
             payload[key] = val
+
+    # Stage 0 uses the OpenAI budget; the local decoder reads extra_args.
+    if modality in {"text2img", "img2img", "img2dense"}:
+        payload.pop("max_completion_tokens", None)
+        payload["max_tokens"] = 1
+    elif "max_completion_tokens" not in payload and extras.get("max_think_tokens") is not None:
+        payload.setdefault("max_tokens", extras["max_think_tokens"])
 
     # The OpenAI serving layer carries this model-specific selector to the
     # SenseNova pipeline. It is needed for the dense and mixed variants whose
@@ -222,11 +226,13 @@ def main():
     parser.add_argument("--width", type=int, default=1024, help="Image width")
     parser.add_argument("--num-steps", type=int, default=50, help="Inference steps")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
-    # Model-specific parameters forwarded via the model extra registry.
+    # Model-specific parameters forwarded via extra_args.
     parser.add_argument("--cfg-text-scale", type=float, default=None, help="Text CFG scale")
     parser.add_argument("--cfg-img-scale", type=float, default=None, help="Image CFG scale")
     parser.add_argument("--timestep-shift", type=float, default=None, help="Timestep shift")
-    parser.add_argument("--max-think-tokens", type=int, default=None, help="Max think tokens")
+    parser.add_argument(
+        "--max-text-tokens", "--max-think-tokens", dest="max_think_tokens", type=int, help="Text or caption token limit"
+    )
 
     args = parser.parse_args()
 

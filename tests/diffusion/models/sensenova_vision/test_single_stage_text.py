@@ -87,6 +87,7 @@ def test_online_client_sampling_overrides(mocker):
     post.return_value.json.return_value = {"choices": []}
     knobs = dict(cfg_text_scale=0.0, cfg_img_scale=3.0, timestep_shift=8, max_think_tokens=30)
     client.generate("caption", modality="mixed", seed=0, num_inference_steps=5, **knobs)
+    assert post.call_args.kwargs["json"]["max_tokens"] == 30
     extras, common = normalize_diffusion_request_args(
         root=post.call_args.kwargs["json"],
         serving_root_fields=OmniOpenAIServingChat._diffusion_serving_root_fields,
@@ -94,6 +95,17 @@ def test_online_client_sampling_overrides(mocker):
     )
     assert extras == {"sensenova_vision_mode": "caption_generate", **knobs}
     assert common["seed"] == 0 and common["num_inference_steps"] == 5
+
+    for modality in ("text2img", "img2img", "img2dense"):
+        client.generate("image", modality=modality)
+        assert post.call_args.kwargs["json"]["max_tokens"] == 1
+    client.generate("image", modality="img2img", max_completion_tokens=64)
+    assert "max_completion_tokens" not in post.call_args.kwargs["json"]
+    assert post.call_args.kwargs["json"]["max_tokens"] == 1
+    client.generate("describe", modality="img2text", max_think_tokens=64)
+    assert post.call_args.kwargs["json"]["max_tokens"] == 64
+    client.generate("caption", modality="mixed")
+    assert "max_tokens" not in post.call_args.kwargs["json"]
 
 
 def test_request_mode_conflict():
@@ -314,37 +326,33 @@ def test_single_stage_prefill_normalizes_transport_markers_and_uses_vit_only_for
 
 
 @pytest.mark.parametrize(
-    "name, config, thinking",
+    "name, config",
     [
-        ("sensenova_vision", SENSENOVA_VISION_PIPELINE, False),
-        ("sensenova_vision_think", SENSENOVA_VISION_THINK_PIPELINE, True),
-        ("sensenova_vision_single_stage", SENSENOVA_VISION_SINGLE_STAGE_PIPELINE, None),
+        ("sensenova_vision", SENSENOVA_VISION_PIPELINE),
+        ("sensenova_vision_think", SENSENOVA_VISION_THINK_PIPELINE),
+        ("sensenova_vision_single_stage", SENSENOVA_VISION_SINGLE_STAGE_PIPELINE),
     ],
 )
-def test_pipeline_topology(name, config, thinking):
+def test_pipeline_topology(name, config):
     assert OMNI_PIPELINES[name] is config
     assert resolve_pipeline_config(name) is config
     assert config.default_deploy_config_name == name + ".yaml"
     stage0 = config.get_stage(0)
     assert stage0 is not None
-    if thinking is None:
+    if config is SENSENOVA_VISION_SINGLE_STAGE_PIPELINE:
         assert stage0.execution_type == StageExecutionType.DIFFUSION
         assert stage0.input_sources == ()
         assert config.get_stage(1) is None
         return
     kv = stage0.omni_kv_config or {}
     assert kv["need_send_cache"] is True
-    if thinking:
-        assert stage0.prompt_expand_func.endswith(".expand_sensenova_cfg_prompts_think")
-        assert "kv_transfer_criteria" not in kv
-    else:
-        assert kv["kv_transfer_criteria"] == {"type": "prefill_finished"}
+    assert stage0.prompt_expand_func.endswith(".expand_sensenova_cfg_prompts_think")
+    assert "kv_transfer_criteria" not in kv
     stage1 = config.get_stage(1)
     assert stage1.execution_type == StageExecutionType.DIFFUSION
     assert stage1.input_sources == (0,)
     assert stage1.omni_kv_config["need_recv_cache"] is True
-    if thinking:
-        assert stage1.custom_process_input_func.endswith(".bridge_think_text_to_image")
+    assert stage1.custom_process_input_func.endswith(".bridge_think_text_to_image")
 
 
 def _source_outputs(text: str) -> list[SimpleNamespace]:

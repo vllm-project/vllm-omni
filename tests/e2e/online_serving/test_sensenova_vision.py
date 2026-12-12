@@ -22,6 +22,7 @@ from io import BytesIO
 import pytest
 from vllm.assets.image import ImageAsset
 
+from examples.online_serving.sensenova_vision.openai_chat_client import _format_prompt
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams
 from tests.helpers.stage_config import get_deploy_config_path
@@ -69,7 +70,7 @@ def _build_caption_generate_messages(prompt: str, image_b64: str) -> list[dict]:
         {
             "role": "user",
             "content": [
-                {"type": "text", "text": prompt},
+                {"type": "text", "text": _format_prompt("mixed", prompt)},
                 {
                     "type": "image_url",
                     "image_url": {"url": f"data:image/jpeg;base64,{image_b64}"},
@@ -96,6 +97,8 @@ def test_sensenova_vision_img2img_online(omni_server, openai_client) -> None:
         "messages": _build_img2img_messages(IMG2IMG_PROMPT, image_b64),
         "modalities": ["image"],
         "extra_body": {
+            "max_tokens": 1,
+            "extra_args": {"sensenova_vision_mode": "edit"},
             "num_inference_steps": 2,
             "seed": 42,
         },
@@ -121,6 +124,7 @@ def test_sensenova_vision_caption_generate_image_online(omni_server, openai_clie
         "messages": _build_caption_generate_messages(MIXED_PROMPT, image_b64),
         "modalities": ["image"],
         "extra_body": {
+            "max_tokens": 512,
             "height": 512,
             "width": 512,
             "num_inference_steps": 2,

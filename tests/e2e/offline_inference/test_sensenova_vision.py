@@ -25,6 +25,7 @@ Equivalent to running:
 """
 
 import os
+from copy import deepcopy
 
 os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
@@ -129,7 +130,8 @@ def test_sensenova_vision_text2img(omni_runner: OmniRunner) -> None:
     """Test SenseNovaVision text2img produces an image output."""
     omni = omni_runner.omni
     prompt = "<|im_start|>A cute corgi astronaut on the moon, cinematic<|im_end|>"
-    params_list = omni.default_sampling_params_list
+    params_list = deepcopy(omni.default_sampling_params_list)
+    params_list[0].max_tokens = 1
     omni_outputs = list(
         omni.generate(
             prompts=[{"prompt": prompt, "modalities": ["image"], "mode": "generate"}],

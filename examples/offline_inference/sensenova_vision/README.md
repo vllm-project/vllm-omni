@@ -164,6 +164,11 @@ The example builds the two-stage engine with the default deploy config
 `vllm_omni/deploy/sensenova_vision.yaml` (Thinker + DiT sharing GPU 0). To use a
 custom topology or device layout, pass `--deploy-config /path/to/config.yaml`.
 
+`mixed` and `think-*` use the same deployment as plain image tasks. Set
+`--max-text-tokens` (alias `--max-think-tokens`) to limit caption, thinking or
+understanding output. For `text2img`, `img2img`, `img2dense` and `recon3d`,
+the example sets stage 0 `max_tokens=1` so diffusion uses the prompt alone.
+
 By default image outputs are 8-bit ONGs. For offline evaluation of
 `img2dense` / `recon3d` you can opt into the raw VAE tensors (the official
 `inferencer.decode_image(..., output_raw_tensor=True)` float output) with
@@ -175,7 +180,7 @@ scale before decoding, so the maps match the 8-bit path exactly).
 
 Generation knobs mirror the SenseNovaVision per-mode `BASE_PARAMS`: `--steps`,
 `--seed`, `--height`, `--width`, `--cfg-text-scale`, `--cfg-img-scale`,
-`--timestep-shift`, `--max-think-tokens`, and `--extra-args` (JSON object for
+`--timestep-shift`, `--max-text-tokens`, and `--extra-args` (JSON object for
 keys such as `cfg_interval`, `cfg_renorm_type`, `cfg_renorm_min`, `think`,
 `do_sample`, `text_temperature`). When omitted, the SenseNovaVision pipeline fills
 the per-mode defaults.

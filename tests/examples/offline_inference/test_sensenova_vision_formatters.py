@@ -320,21 +320,33 @@ def test_recon3d_one_fim_per_view():
     assert p["modalities"] == ["img2img"]
 
 
-def test_caption_deploy_config(tmp_path):
-    from examples.offline_inference.sensenova_vision.end2end import _select_deploy_config
+def test_caption_companions():
     from vllm_omni.model_executor.models.sensenova_vision.cfg_expand import expand_sensenova_cfg_prompts_think
 
-    assert _select_deploy_config("mixed", None).endswith("sensenova_vision_think.yaml")
     (prompt,) = _format_mixed_prompts(["caption it"], Image.new("RGB", (32, 32)))
     companions = expand_sensenova_cfg_prompts_think(prompt, None)
     assert companions and all(c.sampling_params_override == {"max_tokens": 1} for c in companions)
-    assert _select_deploy_config("img2img", None).endswith("sensenova_vision.yaml")
-    single = "vllm_omni/deploy/sensenova_vision_single_stage.yaml"
-    assert _select_deploy_config("mixed", single) == single
-    custom = tmp_path / "custom.yaml"
-    custom.write_text("stages: []\n")
-    with pytest.raises(ValueError, match="mixed"):
-        _select_deploy_config("mixed", str(custom))
+
+
+@pytest.mark.parametrize(
+    "modality", ["text2img", "img2img", "img2dense", "recon3d", "mixed", "think-text2img", "img2text"]
+)
+def test_offline_text_budget(modality, mocker, tmp_path):
+    from types import SimpleNamespace
+
+    from examples.offline_inference.sensenova_vision import end2end
+
+    mocker.patch("sys.argv", ["example", "--modality", modality, "--output", str(tmp_path), "--max-text-tokens", "37"])
+    mocker.patch.object(end2end, "_load_images", return_value=[Image.new("RGB", (32, 32))] * 2)
+    engine = mocker.patch.object(end2end, "Omni")
+    defaults = [SimpleNamespace(max_tokens=8192), SimpleNamespace(extra_args={})]
+    engine.return_value.default_sampling_params_list = defaults
+    engine.return_value.generate.return_value = []
+    end2end.main()
+    assert engine.call_args.kwargs["deploy_config"].endswith("/sensenova_vision.yaml")
+    params = engine.return_value.generate.call_args.kwargs["sampling_params_list"]
+    assert params[0].max_tokens == (37 if modality in {"mixed", "think-text2img", "img2text"} else 1)
+    assert defaults[0].max_tokens == 8192
 
 
 def test_mixed_prompt_carries_official_caption_text():

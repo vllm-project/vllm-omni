@@ -21,13 +21,12 @@ the pipeline routes outputs through the standard BAGEL modality contract:
                        decoded with ``decode_point_map``, optional text)
     mixed            — ``caption_generate``: returns an image plus the
                        intermediate caption text
-    think-text2text  — ``think_understanding`` on the two-stage think topology
-    think-text2img   — ``think_generate`` on the two-stage think topology
-    think-img2img    — ``think_edit`` on the two-stage think topology
+    think-text2text  — ``think_understanding``
+    think-text2img   — ``think_generate``
+    think-img2img    — ``think_edit``
 
 The ``think-*`` modalities wrap the user content with the BAGEL think system
-prompt and require the ``sensenova_vision_think`` deploy YAML (selected
-automatically unless ``--deploy-config`` is given).
+prompt. All modalities use the same default deployment.
 
 Examples:
 
@@ -67,7 +66,7 @@ Examples:
         --image-path /path/to/photo.jpg \
         --output ./out
 
-    # Think-mode image generation (two-stage think topology)
+    # Think-mode image generation
     python examples/offline_inference/sensenova_vision/end2end.py \
         --modality think-text2img \
         --prompts "A cute corgi astronaut on the moon" \
@@ -77,8 +76,7 @@ Examples:
 import argparse
 import json
 import os
-
-import yaml
+from copy import deepcopy
 
 from vllm_omni.entrypoints.omni import Omni
 
@@ -171,8 +169,6 @@ def _official_text(prompt: str) -> str:
 
 
 # ``--modality`` choices and the SenseNovaVision pipeline mode they map to.
-# The ``think-*`` entries require the ``sensenova_vision_think`` topology
-# (auto-selected in ``main()`` via ``THINK_MODALITIES``).
 MODALITY_MODE = {
     "text2text": "understanding",
     "img2text": "understanding",
@@ -188,16 +184,6 @@ MODALITY_MODE = {
     "think-text2img": "think_generate",
     "think-img2img": "think_edit",
 }
-
-# Modalities that must run on the two-stage think topology: stage 0 decodes
-# its caption or thinking tokens to EOS before the KV cache transfers to the DiT.
-THINK_MODALITIES = frozenset({"mixed", "think-text2text", "think-text2img", "think-img2img"})
-
-# DiT-routed image-output tasks that must NOT decode AR thinking text.  For
-# these the Thinker's max_tokens is clamped to 1 so the KV transfers to the
-# DiT right after prefill (no text decode, no junk text output).  Thinking
-# modes (mixed -> caption_generate, think-*) keep the full budget.
-NON_THINK_DIT_MODALITIES = frozenset({"img2dense", "recon3d"})
 
 # Output-name prefixes per modality (deterministic filenames).
 _MODALITY_PREFIX = {
@@ -262,10 +248,8 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--seed", type=int, default=42, help="Random seed.")
     p.add_argument(
         "--deploy-config",
-        type=str,
-        default=None,
-        help="Path to the SenseNovaVision deploy YAML (two-stage thinker + DiT). "
-        "Defaults to sensenova_vision.yaml, or sensenova_vision_think.yaml for mixed and think-* modalities.",
+        default="vllm_omni/deploy/sensenova_vision.yaml",
+        help="Path to the SenseNovaVision deploy YAML (default: %(default)s).",
     )
     p.add_argument(
         "--num-views",
@@ -292,10 +276,12 @@ def parse_args() -> argparse.Namespace:
         help="Flow-match timestep shift override (default from the per-mode BASE_PARAMS).",
     )
     p.add_argument(
+        "--max-text-tokens",
         "--max-think-tokens",
+        dest="max_think_tokens",
         type=int,
         default=None,
-        help="Max think tokens for text-output modes (default from the per-mode BASE_PARAMS).",
+        help="Text token limit for understanding, caption and thinking requests.",
     )
     p.add_argument(
         "--extra-args",
@@ -616,18 +602,6 @@ def _decode_and_write_recon3d(output_dir, prefix, index, images):
     return paths
 
 
-def _select_deploy_config(modality: str, deploy_config: str | None) -> str:
-    if deploy_config is None:
-        name = "sensenova_vision_think" if modality in THINK_MODALITIES else "sensenova_vision"
-        return f"vllm_omni/deploy/{name}.yaml"
-    if modality == "mixed":
-        with open(deploy_config, encoding="utf-8") as config:
-            pipeline = (yaml.safe_load(config) or {}).get("pipeline")
-        if pipeline not in {"sensenova_vision_think", "sensenova_vision_single_stage"}:
-            raise ValueError("mixed requires caption decoding; use the think or single-stage deployment.")
-    return deploy_config
-
-
 def main():
     global _ACTIVE_MODALITY
     args = parse_args()
@@ -680,8 +654,6 @@ def main():
     elif args.modality in ("text2img", "think-text2img", "text2text", "think-text2text") and not args.image_path:
         pass
 
-    args.deploy_config = _select_deploy_config(args.modality, args.deploy_config)
-
     omni_kwargs = {
         "model": args.model,
         "deploy_config": args.deploy_config,
@@ -715,12 +687,8 @@ def main():
     else:  # mixed
         formatted = _format_mixed_prompts(prompts, image)
 
-    params_list = omni.default_sampling_params_list
-    # The (think) topology is two-stage: params_list[0] is the Thinker's
-    # SamplingParams, params_list[1] is the DiT's OmniDiffusionSamplingParams.
-    # Diffusion knobs belong on the DiT stage; the Thinker only gets a
-    # per-request max_tokens clamp for non-think DiT-routed modalities.
-    diffusion_params = params_list[1] if len(params_list) >= 2 else params_list[0]
+    params_list = deepcopy(omni.default_sampling_params_list)
+    diffusion_params = params_list[-1]
     diffusion_params.num_inference_steps = args.steps  # type: ignore
     if args.seed is not None:
         diffusion_params.seed = args.seed  # type: ignore
@@ -765,11 +733,12 @@ def main():
             raise ValueError(f"--extra-args must be valid JSON: {e}") from e
     diffusion_params.extra_args = extra  # type: ignore
 
-    # Per-request AR think gating: clamp the Thinker's max_tokens to 1 for
-    # non-think DiT-routed tasks so the KV transfers to the DiT right after
-    # prefill (skip the AR text decode).  Thinking modes keep the full budget.
-    if len(params_list) >= 2 and args.modality in NON_THINK_DIT_MODALITIES:
-        params_list[0].max_tokens = 1  # type: ignore
+    if len(params_list) >= 2:
+        # One token finishes at prefill; vLLM does not accept a zero budget.
+        if args.modality in {"text2img", "img2img", "img2dense", "recon3d"}:
+            params_list[0].max_tokens = 1
+        elif extra.get("max_think_tokens") is not None:
+            params_list[0].max_tokens = extra["max_think_tokens"]
 
     outputs = list(omni.generate(prompts=formatted, sampling_params_list=params_list))
     prefix = _MODALITY_PREFIX[args.modality]
