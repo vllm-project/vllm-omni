@@ -1617,6 +1617,7 @@ class OrchestratorBase:
         """Poll stage pools and route logical outputs."""
         while not self._shutdown_event.is_set():
             idle = True
+            processed = None
             for stage_id in range(self.num_stages):
                 pool = self.stage_pools[stage_id]
                 for replica_id in pool.available_replica_ids():
@@ -1839,6 +1840,8 @@ class OrchestratorBase:
             )
 
             while not self._shutdown_event.is_set():
+                payload = None
+                processed = None
                 if pending_get is None:
                     pending_get = asyncio.create_task(ready_q.get(), name="orch-dispatch-get")
                 done, _ = await asyncio.wait(
