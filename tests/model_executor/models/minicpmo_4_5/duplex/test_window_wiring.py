@@ -1648,9 +1648,7 @@ def test_score_unit_stamps_scores_and_consumes_each_observation_once():
     score_unit(bare, untouched)
     assert untouched == {}
 
-    session = SimpleNamespace(
-        model_intermediate_buffer={"duplex": {"seq": 1, "span_observation": (bytes(16), 1.0)}}
-    )
+    session = SimpleNamespace(model_intermediate_buffer={"duplex": {"seq": 1, "span_observation": (bytes(16), 1.0)}})
     unit: dict = {}
     score_unit(session, unit)
     assert unit["input_seq"] == 1
@@ -1669,4 +1667,3 @@ def test_score_unit_stamps_scores_and_consumes_each_observation_once():
     assert unit["input_seq"] == 2
     assert unit["score"] == 1.0
     assert unit["score"] != first
-

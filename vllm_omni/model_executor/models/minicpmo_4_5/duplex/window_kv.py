@@ -733,9 +733,7 @@ def _aligned_span_gaps(
     drop_needed = int(projected) - int(low)
     if drop_needed <= 0:
         return []
-    moved_from = (
-        basic_plan.moved_from if basic_plan is not None else sink_end + align_up(drop_needed, block)
-    )
+    moved_from = basic_plan.moved_from if basic_plan is not None else sink_end + align_up(drop_needed, block)
     if moved_from >= int(projected):
         return []
 
