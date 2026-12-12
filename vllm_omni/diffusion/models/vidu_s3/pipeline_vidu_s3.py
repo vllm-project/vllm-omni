@@ -60,6 +60,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image, ImageOps
 from torch import nn
+from torch.profiler import record_function
 from transformers import AutoConfig, AutoTokenizer
 from vllm.logger import init_logger
 
@@ -840,10 +841,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         )
 
     def run(self, payload: dict, group) -> tuple[bytes, int | None]:
-        rollout = self._prepare_rollout(payload, group)
+        with record_function("vidu_s3.conditioning"):
+            rollout = self._prepare_rollout(payload, group)
         self.backbone = self.stage_model("backbone")
         try:
-            windows = self.run_backbone(rollout=rollout)
+            with record_function("vidu_s3.backbone"):
+                windows = self.run_backbone(rollout=rollout)
         finally:
             self.backbone = None
             self.release()
@@ -884,7 +887,8 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             self.refine_and_decode(windows=windows, rollout=rollout, encoder=encoder)
             if setup_error is not None:
                 raise setup_error
-            return None if encoder is None else encoder.finish()
+            with record_function("vidu_s3.mp4_finish"):
+                return None if encoder is None else encoder.finish()
         finally:
             if encoder is not None:
                 encoder.abort()
@@ -992,9 +996,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 latent_start=rollout.latent_start,
                 seed=rollout.seed,
             )
-        frames = self.vae.decode_chunk(self.refiner.infer(request))
+        with record_function("vidu_s3.refiner"):
+            refined = self.refiner.infer(request)
+        with record_function("vidu_s3.vae_decode"):
+            frames = self.vae.decode_chunk(refined)
         if not last:
-            rollout.reference = self.vae.encode(frames[:, :, -1:], image=True)
+            with record_function("vidu_s3.reference_encode"):
+                rollout.reference = self.vae.encode(frames[:, :, -1:], image=True)
         frames = frames[:, :, : rollout.num_frames - rollout.emitted_frames]
         rollout.latent_start += lr.size(2)
         rollout.emitted_frames += frames.size(2)
