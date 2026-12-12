@@ -151,9 +151,11 @@ Content-Type: application/json
 | `language` | string | "Auto" | Language (see supported languages below) |
 | `instructions` | string | "" | Voice style/emotion instructions |
 | `max_new_tokens` | integer | 2048 | Maximum tokens to generate |
-| `seed` | integer | null | Random seed for repeatable generation. |
+| `temperature` | float | null | Sampling temperature for the first autoregressive stage. Uses vLLM validation and normalization before adapter metadata and stage sampling: finite values in `[0, 2]`, with small positive values raised to `0.01`; `0` selects greedy sampling. A non-null top-level value overrides `extra_params.temperature`; otherwise the legacy nested value or deployment default is used. For Qwen3-TTS, also controls residual Code Predictor sampling unless explicit `extra_params.subtalker_sampling_params` are supplied; see Sampling overrides below. Models whose generation does not consume it (MiniMax Music 3, OmniVoice, VoxCPM2, Voxtral TTS, Ming TTS / Ming-flash-omni TTS, MOSS-TTS family, Higgs Audio v2, Gepard, YuE2, Ming3 Audio) and pure-diffusion TTS deployments reject this field with HTTP 400. For Audex with `cfg_scale > 1`, an explicit value overrides the tuned default of 0.05. |
+| `seed` | integer | null | Random seed for reproducible generation. Controls this request's sampling randomness only; under concurrent batching the interleaving with other requests can still diverge the output. Set `seed` together with `seeded_isolation=true` to run the request in scheduler isolation, which preserves the previously guaranteed byte-reproducible behavior. |
 | `initial_codec_chunk_frames` | integer | null | Per-request initial chunk size override for TTFA tuning. When null, IC is computed dynamically based on server load. |
 | `non_streaming_mode` | bool | null | Qwen3-TTS prompt construction mode override. Does not affect HTTP response streaming or async-chunk pipelining. When null, Qwen3-TTS uses model defaults: Base=false, CustomVoice/VoiceDesign=true. |
+| `text_lead` | integer | null | Qwen3-TTS CustomVoice with `non_streaming_mode=false` only (any other request with a lead is refused): place the first `k` text tokens before codec BOS, the prompt layout of checkpoints trained with a text lead. At most the text's token count plus one. 0 or null keeps the stock streaming layout. See [Text lead](#text-lead). |
 | `extra_params` | object | null | Model-specific generation controls. See the model sections for supported fields. |
 | `stream` | bool | false | When true, stream OpenAI `speech.audio.*` SSE events (requires `response_format="pcm"` or `"wav"`). For raw PCM/WAV byte streaming, set `stream_format="audio"`. |
 | `stream_format` | string | null | Streaming output format. `"audio"` streams raw audio bytes as they are decoded; `"sse"` streams OpenAI `speech.audio.*` Server-Sent Events. If omitted, `stream=true` selects SSE and `stream=false` remains non-streaming. See [Response Format](#response-format). |
@@ -164,6 +166,32 @@ budget. Omitting it preserves deployment defaults; later stages keep their
 configured budgets. This is a token limit, not an audio-duration limit.
 
 **Supported languages:** Only applicable to Qwen3-TTS. Derived from the model configuration (`talker_config.codec_language_id` in the checkpoint's `config.json`), plus `Auto`, which is always accepted. Official Qwen3-TTS checkpoints support: Auto, Chinese, English, Japanese, Korean, German, French, Russian, Portuguese, Spanish, Italian.
+
+#### Text lead
+
+With `text_lead=k`, the Qwen3-TTS CustomVoice streaming prompt holds the first
+`k` text tokens before codec BOS, so the Talker reads `k` tokens ahead of the
+audio. Use it only with a checkpoint trained with that lead.
+
+- The request must use `task_type="CustomVoice"` and `non_streaming_mode=false`.
+  Other requests with a lead get HTTP 400.
+- The lead may be at most the text's token count plus one: the lead rows can
+  hold the whole text and its end. A larger lead gets HTTP 400.
+- A WebSocket session may set `text_lead` in `session.config`. With
+  `model_input_mode="incremental"` the request always uses the streaming
+  layout, so `non_streaming_mode` may be omitted.
+- Offline and engine callers set `additional_information["text_lead"] = [k]`.
+  The Talker's prompt length estimate applies the same checks and raises
+  `TextLeadError` (a `ValueError`) for a lead the prompt cannot lay out. The
+  engine also refuses such a lead before submission when it can tell: a
+  malformed or inapplicable lead, or one past precomputed text token ids. A
+  whole text that skipped the estimate and has a lead past its end gets the
+  largest lead (the whole text and its end) and a warning in the server log.
+- A request with `additional_information["input_stream"]` (text appended while
+  it runs) may also set a lead. Its prefill waits for `k + 1` text tokens, or
+  for the final update. A final update that leaves fewer than `k - 1` tokens
+  is refused. After the prefill, each codec frame reads one more text token,
+  and the request waits while that token has not arrived.
 
 #### Voice Clone Parameters (Base task)
 
@@ -261,6 +289,23 @@ context; adjust the Talker stage's `max_model_len` or split the text when needed
 Raw audio streams (`stream_format="audio"`) send their headers before
 generation ends, and the batch endpoint and WebSocket streaming do not carry the
 flag; use a non-streaming request or the SSE stream to detect truncation.
+
+Ming3's default single-stage pipeline reports reaching its model decode limit
+through the existing error response instead of returning the partial audio as a
+successful synthesis. A non-streaming request returns HTTP 500 with a JSON
+`error.message` naming the effective limit and `x-should-retry: false` to prevent
+OpenAI SDK clients from automatically retrying the same request. An SSE stream ends with
+`speech.audio.error`; if audio has already been sent, its error includes
+`partial_audio: true` and `action: "discard"`. Increase `max_new_tokens` up to
+800 for single-speaker requests, or split the input into shorter requests.
+Podcast's text-derived limit cannot be increased; split its input. At 800,
+split the input rather than increasing the limit further. Without the model
+decode-limit marker, Ming3 does not report a cutoff reason or truncation flag.
+These errors are not
+automatically retried with a different seed. Raw audio streams can terminate
+after partial bytes but cannot carry a terminal JSON error; use SSE when the
+client needs the reason. Custom two-stage Ming3 deployments do not carry the
+model decode-limit marker.
 
 **Raw audio stream** (`stream_format="audio"`). Streams raw audio bytes (PCM or
 WAV) as they are decoded.
@@ -455,7 +500,8 @@ timeout that request payloads cannot override. It starts when the model cannot
 execute its next step because the required text conditioning is unavailable,
 not at every WebSocket message gap. The commitment frontend may still be
 withholding text during this wait. Normal model drain after text EOF is not
-subject to this timeout.
+subject to this timeout. The Talker does not sample codec EOS before it has
+read the end of the text.
 
 Before the initial request is ready, the normal session idle timeout applies.
 The total generation deadline starts after initial input construction succeeds,
@@ -505,7 +551,7 @@ Client -> Server:
 | `{"type": "input.text", "text": "..."}` | Text chunk. It is accumulated in `buffered` mode or fed to the readiness policy in `commitment` mode. |
 | `{"type": "input.done"}` | End-of-input for the current utterance. It flushes buffered text or closes and flushes the commitment policy, waits for submitted work, and keeps the connection open. |
 | `{"type": "session.close"}` | Close the connection. In `commitment` mode it cancels active and queued synthesis. In `buffered` mode it discards text not yet submitted, but a close frame cannot be handled while a request is generating, including requests from the linguistic splitter. There is no separate `input.cancel` message. |
-| `{"type": "session.ping"}`| Deliver an optional keep alive message to the server |
+| `{"type": "session.ping"}` | Deliver an optional keep alive message to the server |
 
 Server -> Client:
 
@@ -672,6 +718,7 @@ the same sampling override validation, precedence, and normalization as REST.
 | `model_input_mode` | `"complete"` or `"incremental"` | `"complete"` | Select one complete request per text segment or one incrementally fed request per utterance. Incremental input requires commitment, PCM streaming, and an opted-in model adapter (currently Qwen3-TTS CustomVoice with MRv2). |
 | `split_granularity` | string | `"none"` | `"none"`: one request per `input.done`. `"sentence"`: split on `.!?` plus CJK `。！？…`, Indic danda `।॥`, and Arabic `؟`. `"clause"`: also split on `,;，；،؛`. |
 | `seed` | integer | null | Forwarded to the speech engine for this session |
+| `seeded_isolation` | bool | false | Explicit opt-in to scheduler isolation for a seeded session: the request waits for the engine to drain and runs alone, which makes its output byte-reproducible under concurrency but lowers throughput while it runs. Requires a seed. A seed alone keeps normal continuous batching. |
 
 ASCII punctuation only ends a unit when whitespace or `input.done` follows it,
 and decimals (`3.14`), thousands separators (`1,000`), abbreviations (`Dr.`,

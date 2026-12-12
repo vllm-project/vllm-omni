@@ -33,6 +33,9 @@ class OmniNewRequestData(NewRequestData):
     additional_information: AdditionalInformationPayload | dict[str, object] | None = None
     model_intermediate_buffer: dict[str, object] | None = None
     resumable: bool = False
+    # Typed per-request opt-in for last-layer hidden-state return
+    # (RL teacher rollouts); read by the MRv2 runner's add_requests.
+    return_hidden_states: bool = False
     segment_generation: int | None = None
 
     @classmethod
@@ -49,6 +52,7 @@ class OmniNewRequestData(NewRequestData):
             additional_information=getattr(request, "additional_information", None),
             model_intermediate_buffer=getattr(request, "model_intermediate_buffer", None),
             resumable=bool(getattr(request, "resumable", False)),
+            return_hidden_states=bool(getattr(request, "return_hidden_states", False)),
             segment_generation=getattr(request, "_omni_segment_generation", None),
         )
 
@@ -85,6 +89,7 @@ class OmniNewRequestData(NewRequestData):
             additional_information=getattr(request, "additional_information", None),
             model_intermediate_buffer=getattr(request, "model_intermediate_buffer", None),
             resumable=bool(getattr(request, "resumable", False)),
+            return_hidden_states=bool(getattr(request, "return_hidden_states", False)),
             segment_generation=getattr(request, "_omni_segment_generation", None),
         )
 
@@ -150,8 +155,6 @@ class OmniSchedulerOutput(SchedulerOutput):
     """Scheduler output with omni-specific transfer metadata."""
 
     finished_requests_needing_kv_transfer: dict[str, dict] = field(default_factory=dict)
-    # Scheduler-confirmed history for terminal speculative full-payload sends.
-    finished_req_output_token_ids: dict[str, list[int]] = field(default_factory=dict)
     pending_input_registrations: list[OmniChunkRecvHandle] = field(default_factory=list)
     data_plane_terminal_req_ids: set[str] = field(default_factory=set)
     input_terminal_req_ids: set[str] = field(default_factory=set)

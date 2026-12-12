@@ -370,6 +370,10 @@ def make_sampling_params(**overrides: Any) -> SimpleNamespace:
         "guidance_scale": None,
         "guidance_scale_provided": False,
         "generator": None,
+        "latents": None,
+        "audio_latents": None,
+        "action_latents": None,
+        "return_trajectory_latents": False,
         "seed": 123,
         "num_outputs_per_prompt": 1,
         "frame_rate": None,
@@ -1373,6 +1377,391 @@ def test_flow_unipc_reproducible_with_same_seed(make_cosmos3_pipeline) -> None:
 
     torch.testing.assert_close(first, second)
     assert not torch.equal(first, different_seed)
+
+
+def _run_trajectory_video(pipeline, **sampling_overrides):
+    from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import (
+        FlowUniPCMultistepScheduler,
+    )
+
+    pipeline.scheduler = FlowUniPCMultistepScheduler(
+        shift=1.0,
+        use_dynamic_shifting=False,
+        prediction_type="flow_prediction",
+    )
+    pipeline._format_and_tokenize_prompts = lambda *args, **kwargs: (_ids(1), _mask(), _ids(0), _mask())
+    params = dict(
+        seed=123,
+        guidance_scale=1.0,
+        guidance_scale_provided=True,
+        num_inference_steps=4,
+        num_frames=5,
+        height=16,
+        width=16,
+        extra_args={"flow_shift": 3.0},
+    )
+    params.update(sampling_overrides)
+    request = make_request_batch({"prompt": "A test video.", "modalities": ["video"]}, make_sampling_params(**params))
+    return pipeline.forward(request)
+
+
+def test_trajectory_latents_are_returned_per_step(make_cosmos3_pipeline) -> None:
+    from diffusers.utils.torch_utils import randn_tensor
+
+    pipeline = make_cosmos3_pipeline()
+    output = _run_trajectory_video(pipeline, return_trajectory_latents=True)
+
+    # The trajectory travels as a structured payload, not in the legacy fields.
+    assert output.trajectory_latents is None and output.trajectory_timesteps is None
+    trajectory = output.output["payload"]["trajectory"]
+    # Initial latent plus one latent per step, each [1, C, T_lat, H_lat, W_lat].
+    assert tuple(trajectory["latents"].shape) == (5, 1, 2, 2, 2, 2)
+    assert tuple(trajectory["timesteps"].shape) == (4,)
+    torch.testing.assert_close(trajectory["timesteps"], pipeline.scheduler.timesteps.float().cpu())
+    # Entry 0 is the initial noise for this seed; the entries differ step to step.
+    noise = randn_tensor((1, 2, 2, 2, 2), generator=torch.Generator().manual_seed(123), dtype=torch.float32)
+    torch.testing.assert_close(trajectory["latents"][0], noise)
+    assert not torch.equal(trajectory["latents"][-1], trajectory["latents"][0])
+
+
+def test_trajectory_latents_do_not_change_the_result(make_cosmos3_pipeline) -> None:
+    pipeline = make_cosmos3_pipeline()
+    plain = _run_trajectory_video(pipeline)
+    traced = _run_trajectory_video(pipeline, return_trajectory_latents=True)
+
+    assert plain.media is not None and plain.output is None
+    torch.testing.assert_close(traced.output["payload"]["video"], plain.media.video.tensor)
+
+
+def test_trajectory_payload_reaches_the_request_output(make_cosmos3_pipeline) -> None:
+    """Postprocessor and output formatter carry the payload to ``OmniRequestOutput``."""
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import get_cosmos3_post_process_func
+    from vllm_omni.diffusion.output_formatter import _trajectory_payload, normalize_diffusion_postprocess_output
+
+    pipeline = make_cosmos3_pipeline()
+    output = _run_trajectory_video(pipeline, return_trajectory_latents=True)
+    postprocess = get_cosmos3_post_process_func(SimpleNamespace(model_config={"guardrails": False}))
+    processed = postprocess(output.output, sampling_params=make_sampling_params(extra_args={"guardrails": False}))
+
+    assert set(processed["payload"]) == {"video", "trajectory"}
+    normalized = normalize_diffusion_postprocess_output(processed)
+    assert normalized.primary_key == "video"
+    trajectory = _trajectory_payload(normalized, output)
+    assert tuple(trajectory["latents"].shape) == (5, 1, 2, 2, 2, 2)
+    assert tuple(trajectory["timesteps"].shape) == (4,)
+
+
+def test_trajectory_payload_stacks_streams_and_denoising_loops() -> None:
+    """Every stream is ``[steps + 1, N, ...]``; loops run one after the other are joined along ``N``."""
+    from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3 as module
+
+    assert module._begin_trajectory_run(None) is None
+    assert module._trajectory_payload(None) is None
+    assert module._with_trajectory({"video": 1}, None) == {"video": 1}
+
+    trajectory: dict[str, list] = {"runs": []}
+    for offset in (0.0, 10.0):  # two loops, e.g. two transfer chunks
+        run = module._begin_trajectory_run(trajectory)
+        module._record_trajectory_step(
+            run, None, torch.full((1, 2, 1, 1, 1), offset), sound_latents=torch.zeros(1, 3, 4)
+        )
+        for step, timestep in enumerate((900.0, 500.0), start=1):
+            module._record_trajectory_step(
+                run,
+                torch.tensor(timestep),
+                torch.full((1, 2, 1, 1, 1), offset + step),
+                sound_latents=torch.full((1, 3, 4), float(step)),
+            )
+
+    payload = module._trajectory_payload(trajectory)
+    assert set(payload) == {"latents", "audio_latents", "timesteps"}
+    assert tuple(payload["latents"].shape) == (3, 2, 2, 1, 1, 1)
+    assert tuple(payload["audio_latents"].shape) == (3, 2, 3, 4)
+    assert payload["timesteps"].tolist() == [900.0, 500.0]
+    # Step index first, then the loop: loop 1 holds 10, 11, 12.
+    assert payload["latents"][:, 1, 0, 0, 0, 0].tolist() == [10.0, 11.0, 12.0]
+
+    flat = module._with_trajectory({"video": "v", "audio": "a"}, trajectory)
+    assert set(flat["payload"]) == {"video", "audio", "trajectory"}
+    envelope = module._with_trajectory({"payload": {"actions": "x"}, "metadata": {"k": 1}}, trajectory)
+    assert set(envelope["payload"]) == {"actions", "trajectory"} and envelope["metadata"] == {"k": 1}
+
+
+def test_trajectory_survives_postprocessing_for_audio_and_action_outputs() -> None:
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import get_cosmos3_post_process_func
+
+    postprocess = get_cosmos3_post_process_func(SimpleNamespace(model_config={"guardrails": False}))
+    params = make_sampling_params(extra_args={"guardrails": False})
+    trajectory = {"latents": torch.zeros(2, 1, 2, 1, 1, 1), "timesteps": torch.zeros(1)}
+    video = torch.zeros(1, 3, 5, 16, 16)
+
+    with_audio = postprocess(
+        {"payload": {"video": video, "audio": torch.zeros(1, 2, 8), "audio_sample_rate": 10, "trajectory": trajectory}},
+        sampling_params=params,
+    )
+    assert with_audio["trajectory"] is trajectory and with_audio["audio_sample_rate"] == 10
+
+    action_only = postprocess(
+        {"payload": {"actions": torch.zeros(1, 2, 2), "trajectory": trajectory}, "metadata": {"actions": {}}},
+        sampling_params=params,
+    )
+    assert action_only["payload"]["trajectory"] is trajectory and "actions" in action_only["payload"]
+
+
+def test_trajectory_latents_cover_every_image_of_a_request(make_cosmos3_pipeline) -> None:
+    from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import (
+        FlowUniPCMultistepScheduler,
+    )
+
+    pipeline = make_cosmos3_pipeline()
+    pipeline.scheduler = FlowUniPCMultistepScheduler(
+        shift=1.0, use_dynamic_shifting=False, prediction_type="flow_prediction"
+    )
+    pipeline._format_and_tokenize_prompts = lambda *args, **kwargs: (_ids(1), _mask(), _ids(0), _mask())
+    request = make_request_batch(
+        {"prompt": "A test image.", "modalities": ["image"]},
+        make_sampling_params(
+            seed=123,
+            guidance_scale=1.0,
+            guidance_scale_provided=True,
+            num_inference_steps=4,
+            height=16,
+            width=16,
+            num_outputs_per_prompt=2,
+            return_trajectory_latents=True,
+            extra_args={"flow_shift": 3.0},
+        ),
+    )
+    trajectory = pipeline.forward(request).output["payload"]["trajectory"]
+
+    # [steps + 1, images, C, 1, H_lat, W_lat]; the two images start from different noise.
+    assert tuple(trajectory["latents"].shape) == (5, 2, 2, 1, 2, 2)
+    assert tuple(trajectory["timesteps"].shape) == (4,)
+    assert not torch.equal(trajectory["latents"][0, 0], trajectory["latents"][0, 1])
+
+
+def _run_request_latents_video(pipeline, *, seed: int = 123, latents: Any = None, **sampling_overrides):
+    output = _run_trajectory_video(pipeline, seed=seed, latents=latents, **sampling_overrides)
+    return output.media.video.tensor
+
+
+def test_request_latents_replace_the_random_draw(make_cosmos3_pipeline) -> None:
+    """``sampling_params.latents`` is the initial noise: with a deterministic sampler the seed stops mattering."""
+    from diffusers.utils.torch_utils import randn_tensor
+
+    pipeline = make_cosmos3_pipeline()
+    shape = (1, 2, 2, 2, 2)  # [1, C, (5 - 1) // 4 + 1, 16 // 8, 16 // 8]
+    noise = randn_tensor(shape, generator=torch.Generator().manual_seed(123), dtype=torch.float32)
+    supplied = noise.clone()
+
+    seeded = _run_request_latents_video(pipeline, seed=123)
+    from_latents = _run_request_latents_video(pipeline, seed=456, latents=supplied)
+    without_batch_dim = _run_request_latents_video(pipeline, seed=789, latents=supplied[0])
+    other_noise = _run_request_latents_video(pipeline, seed=123, latents=torch.zeros(shape))
+
+    # Supplying the noise the seed would have drawn reproduces the seeded run.
+    torch.testing.assert_close(from_latents, seeded)
+    torch.testing.assert_close(without_batch_dim, seeded)
+    assert not torch.equal(other_noise, seeded)
+    # The caller's tensor is not modified.
+    torch.testing.assert_close(supplied, noise)
+
+
+def test_request_latents_advance_the_generator_like_a_draw(make_cosmos3_pipeline) -> None:
+    """Supplied noise still consumes the draw it replaces, so later draws keep their seeded values."""
+    from diffusers.utils.torch_utils import randn_tensor
+
+    pipeline = make_cosmos3_pipeline()
+    shape = (1, 2, 2, 2, 2)
+    seeded = torch.Generator().manual_seed(123)
+    supplied = torch.Generator().manual_seed(123)
+
+    drawn = pipeline._initial_noise(shape, seeded)
+    replaced = pipeline._initial_noise(shape, supplied, latents=torch.zeros(shape))
+
+    assert torch.equal(replaced, torch.zeros(shape))
+    assert not torch.equal(drawn, replaced)
+    # Both generators are at the same position: the next draw is identical.
+    torch.testing.assert_close(
+        randn_tensor((4,), generator=seeded, dtype=torch.float32),
+        randn_tensor((4,), generator=supplied, dtype=torch.float32),
+    )
+
+
+def test_request_latents_reproduce_a_seeded_stochastic_sampler_step(make_cosmos3_pipeline) -> None:
+    """Distilled checkpoints sample stochastically from the request generator at every step.
+
+    Supplying the noise the seed would have drawn must leave that generator where the
+    seeded run has it, so the step's own noise and therefore the result are reproduced.
+    """
+    # The scheduler class the pipeline itself uses for distilled checkpoints.
+    from diffusers import FlowMatchEulerDiscreteScheduler
+
+    pipeline = make_cosmos3_pipeline()
+    shape = (1, 2, 2, 2, 2)
+    model_output = torch.linspace(-1.0, 1.0, steps=16).reshape(shape)
+
+    def first_step(latents: torch.Tensor | None, seed: int = 123) -> torch.Tensor:
+        scheduler = FlowMatchEulerDiscreteScheduler(stochastic_sampling=True)
+        scheduler.set_timesteps(4, device="cpu")
+        generator = torch.Generator().manual_seed(seed)
+        sample = pipeline._initial_noise(shape, generator, latents=latents)
+        return scheduler.step(model_output, scheduler.timesteps[0], sample, generator=generator, return_dict=False)[0]
+
+    seeded_noise = pipeline._initial_noise(shape, torch.Generator().manual_seed(123))
+    seeded = first_step(None)
+    # Same seed: the supplied noise replaces the draw and the step's own noise is unchanged.
+    torch.testing.assert_close(first_step(seeded_noise.clone()), seeded)
+    # Another seed: the initial noise is the same, the step's own noise is not.
+    assert not torch.equal(first_step(seeded_noise.clone(), seed=456), seeded)
+
+
+def test_request_video_noise_leaves_the_sound_draw_seeded(make_cosmos3_pipeline) -> None:
+    """Supplying only the video noise does not shift the sound noise drawn after it."""
+    pipeline = make_cosmos3_pipeline()
+    calls = _capture_diffuse_inputs(pipeline)
+    pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, sound_gen=True, sound_dim=3)
+    pipeline.transformer.sound_latent_frames_for_sequence_parallel = lambda **kwargs: kwargs["sound_frames"]
+    pipeline._sound_tokenizer = SimpleNamespace(sample_rate=10, latent_ch=3, hop_size=4)
+    pipeline._resolve_sound_target_samples = lambda *args: (20, 2.0, 10)
+    pipeline._decode_sound_latents = lambda *args: torch.ones(1, 2, 20)
+
+    seeded = _run_sound_request(pipeline, calls, seed=123)
+    video_only = _run_sound_request(pipeline, calls, seed=123, latents=torch.zeros_like(seeded["latents"]))
+
+    torch.testing.assert_close(video_only["sound_latents"], seeded["sound_latents"])
+
+
+def test_request_latents_reject_wrong_shape(make_cosmos3_pipeline) -> None:
+    pipeline = make_cosmos3_pipeline()
+
+    with pytest.raises(ValueError, match="initial video noise shape mismatch"):
+        _run_request_latents_video(pipeline, latents=torch.zeros(1, 2, 3, 2, 2))
+
+
+def _capture_diffuse_inputs(pipeline) -> list[dict[str, Any]]:
+    """Stub everything around latent preparation and record what reaches the denoising loop."""
+    calls: list[dict[str, Any]] = []
+
+    def fake_diffuse(**kwargs):
+        calls.append(kwargs)
+        outputs = [kwargs["latents"]]
+        if kwargs.get("action_latents") is not None:
+            outputs.append(kwargs["action_latents"])
+        if kwargs.get("sound_latents") is not None:
+            outputs.append(kwargs["sound_latents"])
+        return outputs[0] if len(outputs) == 1 else tuple(outputs)
+
+    pipeline.diffuse = fake_diffuse
+    pipeline._format_and_tokenize_prompts = lambda *args, **kwargs: (_ids(2), _mask(), _ids(1), _mask())
+    pipeline._set_flow_shift = lambda target: setattr(pipeline, "_current_flow_shift", float(target))
+    pipeline._decode_latents = lambda latents: latents
+    return calls
+
+
+def _run_sound_request(pipeline, calls, **sampling_overrides):
+    pipeline.forward(
+        make_request_batch(
+            {"prompt": "A robot", "modalities": ["video"], "generate_sound": True},
+            make_sampling_params(num_frames=9, frame_rate=3.0, height=16, width=16, **sampling_overrides),
+        )
+    )
+    return calls[-1]
+
+
+def test_request_noise_for_sound_uses_audio_latents(make_cosmos3_pipeline) -> None:
+    """``sampling_params.audio_latents`` is the initial sound noise; video noise stays seeded."""
+    pipeline = make_cosmos3_pipeline()
+    calls = _capture_diffuse_inputs(pipeline)
+    pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, sound_gen=True, sound_dim=3)
+    # The stub transformer has no sequence-parallel layout; keep the frame count as is.
+    pipeline.transformer.sound_latent_frames_for_sequence_parallel = lambda **kwargs: kwargs["sound_frames"]
+    pipeline._sound_tokenizer = SimpleNamespace(sample_rate=10, latent_ch=3, hop_size=4)
+    pipeline._resolve_sound_target_samples = lambda *args: (20, 2.0, 10)
+    pipeline._decode_sound_latents = lambda *args: torch.ones(1, 2, 20)
+
+    seeded = _run_sound_request(pipeline, calls, seed=123)
+    sound_noise = seeded["sound_latents"].clone()
+    assert tuple(sound_noise.shape) == (1, 3, 5)
+
+    # Same sound noise under another seed: sound is reproduced, video is not.
+    supplied = _run_sound_request(pipeline, calls, seed=456, audio_latents=sound_noise)
+    torch.testing.assert_close(supplied["sound_latents"], sound_noise)
+    assert not torch.equal(supplied["latents"], seeded["latents"])
+
+    # Video and sound noise together reproduce the seeded request exactly.
+    both = _run_sound_request(
+        pipeline, calls, seed=789, latents=seeded["latents"].clone(), audio_latents=sound_noise[0]
+    )
+    torch.testing.assert_close(both["latents"], seeded["latents"])
+    torch.testing.assert_close(both["sound_latents"], sound_noise)
+
+    with pytest.raises(ValueError, match="initial sound noise shape mismatch"):
+        _run_sound_request(pipeline, calls, audio_latents=torch.zeros(1, 3, 7))
+
+
+def test_request_noise_for_action_uses_action_latents(make_cosmos3_pipeline) -> None:
+    """``sampling_params.action_latents`` is the initial action noise."""
+    from diffusers.utils.torch_utils import randn_tensor
+
+    pipeline = make_cosmos3_pipeline()
+    calls = _capture_diffuse_inputs(pipeline)
+    pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, action_gen=True, action_dim=4)
+    pipeline._prepare_latents_i2v = lambda *args, **kwargs: (
+        torch.zeros(1, 2, 1, 1, 1),
+        torch.ones(1, 1, 1, 1, 1),
+        torch.zeros(1, 2, 1, 1, 1),
+    )
+
+    def run(seed: int, action_latents: torch.Tensor | None = None):
+        pipeline.forward(
+            make_request_batch(
+                {
+                    "prompt": "Pick the block.",
+                    "modalities": ["video"],
+                    "additional_information": {"preprocessed_image": torch.zeros(1, 3, 16, 16)},
+                },
+                make_sampling_params(
+                    seed=seed,
+                    height=16,
+                    width=16,
+                    action_latents=action_latents,
+                    extra_args={
+                        "action_mode": "policy",
+                        "action_chunk_size": 2,
+                        "raw_action_dim": 2,
+                        "domain_name": "bridge_orig_lerobot",
+                    },
+                ),
+            )
+        )
+        return calls[-1]["action_latents"]
+
+    seeded = run(123)
+    # The action noise is the first draw of the request generator.
+    noise = randn_tensor((1, 2, 4), generator=torch.Generator().manual_seed(123), dtype=torch.float32)
+    supplied_noise = noise.clone()
+    supplied = run(456, action_latents=supplied_noise)
+
+    torch.testing.assert_close(supplied, seeded)
+    assert not torch.equal(run(456), seeded)
+    # Dimensions beyond raw_action_dim are zeroed as for drawn noise; the caller's tensor is untouched.
+    assert torch.count_nonzero(supplied[:, :, 2:]) == 0
+    torch.testing.assert_close(supplied_noise, noise)
+
+    with pytest.raises(ValueError, match="initial action noise shape mismatch"):
+        run(123, action_latents=torch.zeros(1, 3, 4))
+
+
+def test_request_noise_rejects_streams_the_request_does_not_generate(make_cosmos3_pipeline) -> None:
+    pipeline = make_cosmos3_pipeline()
+
+    with pytest.raises(ValueError, match="audio_latents was supplied, but this request does not generate sound"):
+        _run_request_latents_video(pipeline, audio_latents=torch.zeros(1, 3, 5))
+    with pytest.raises(ValueError, match="action_latents was supplied, but this request does not generate actions"):
+        _run_request_latents_video(pipeline, action_latents=torch.zeros(1, 2, 4))
+    with pytest.raises(ValueError, match="initial video noise must be a torch.Tensor"):
+        _run_request_latents_video(pipeline, latents=[[0.0]])
 
 
 def test_distilled_set_timesteps_uses_fixed_sigma_schedule(make_cosmos3_pipeline) -> None:
@@ -2894,7 +3283,7 @@ def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
     monkeypatch.setattr(transformer_cosmos3, "_get_ulysses_state", lambda: (1, 0, None))
     monkeypatch.setattr(
         current_omni_platform,
-        "get_diffusion_attn_backend_cls",
+        "resolve_diffusion_attn_backend",
         lambda **kwargs: DiffusionAttentionBackendEnum.TORCH_SDPA.get_path(),
     )
     selector._cached_get_backend_cls.cache_clear()
@@ -3351,7 +3740,7 @@ def test_forward_transfer_uses_transfer_prompt_contract_and_source_fps_except_ws
             max(1, video.shape[-1] // pipeline.vae_scale_factor_spatial),
         )
 
-    def fake_prepare(target_norm, current_conditional_frames, generator):
+    def fake_prepare(target_norm, current_conditional_frames, generator, latents=None):
         del current_conditional_frames, generator
         latent = fake_encode(target_norm)
         velocity_mask = torch.ones(1, 1, latent.shape[2], 1, 1)
@@ -3439,10 +3828,12 @@ def test_forward_transfer_runs_multichunk_overlap_path(
 
     original_prepare = pipeline._prepare_transfer_latents
 
-    def recording_prepare(target_norm, current_conditional_frames, generator):
+    def recording_prepare(target_norm, current_conditional_frames, generator, latents=None):
         captured["targets"].append(target_norm.detach().clone())
         captured["conditional_frames"].append(current_conditional_frames)
-        return original_prepare(target_norm, current_conditional_frames, generator)
+        prepared = original_prepare(target_norm, current_conditional_frames, generator, latents=latents)
+        captured.setdefault("prepared", []).append(tuple(item.detach().clone() for item in prepared))
+        return prepared
 
     pipeline._prepare_transfer_latents = recording_prepare
 
@@ -3492,6 +3883,41 @@ def test_forward_transfer_runs_multichunk_overlap_path(
 
     assert captured["conditional_frames"] == [2, 1]
     assert len(captured["decode_calls"]) == 2
+
+    # With return_trajectory_latents, each chunk's denoising loop is recorded.
+    assert "trajectory" not in output.output["payload"]
+    request.sampling_params.return_trajectory_latents = True
+    captured["decode_calls"].clear()
+    traced = pipeline.forward(request)
+    request.sampling_params.return_trajectory_latents = False
+    trajectory = traced.output["payload"]["trajectory"]
+    latent_shape = tuple(captured["decode_calls"][0].shape[1:])
+    # [steps + 1, chunks, C, T_lat, H_lat, W_lat] for one step and two chunks.
+    assert tuple(trajectory["latents"].shape) == (2, 2, *latent_shape)
+    assert tuple(trajectory["timesteps"].shape) == (1,)
+    for chunk_id in range(2):
+        torch.testing.assert_close(trajectory["latents"][-1, chunk_id], captured["decode_calls"][chunk_id][0])
+    torch.testing.assert_close(traced.output["payload"]["video"], output.output["payload"]["video"])
+
+    # Caller-supplied noise: one tensor per chunk, stacked in chunk order.
+    chunk_shape = captured["prepared"][0][0].shape  # [1, C, T_lat, H_lat, W_lat]
+    noise = torch.randn((2, *chunk_shape[1:]), generator=torch.Generator().manual_seed(7))
+    prepared_by_seed = []
+    for seed in (1, 2):
+        captured["prepared"].clear()
+        captured["decode_calls"].clear()
+        request.sampling_params.seed = seed
+        request.sampling_params.latents = noise
+        pipeline.forward(request)
+        prepared_by_seed.append([chunk[0] for chunk in captured["prepared"]])
+    for chunk_id in range(2):
+        # The seed no longer matters, and frames that are not conditioned hold the supplied noise.
+        torch.testing.assert_close(prepared_by_seed[0][chunk_id], prepared_by_seed[1][chunk_id])
+        torch.testing.assert_close(prepared_by_seed[0][chunk_id][:, :, -1], noise[chunk_id : chunk_id + 1, :, -1])
+    request.sampling_params.latents = noise[:1]
+    with pytest.raises(ValueError, match=r"must have shape \[2, C, T_lat, H_lat, W_lat\]"):
+        pipeline.forward(request)
+    request.sampling_params.latents = None
     assert output.output["payload"]["video"].shape == (1, 3, 8, 16, 16)
     torch.testing.assert_close(
         output.output["payload"]["video"][0, 0, :, 0, 0],
@@ -3601,7 +4027,8 @@ class TestForwardRouting:
             }
             return _ids(2), _mask(), _ids(1), _mask()
 
-        def fake_prepare(height, width, num_frames, generator):
+        def fake_prepare(height, width, num_frames, generator, latents=None):
+            assert latents is None
             captured["prepare_calls"].append((height, width, num_frames, generator.initial_seed()))
             return torch.zeros(1, 2, 1, 1, 1)
 
@@ -3682,9 +4109,9 @@ class TestForwardRouting:
         events: list[Any] = []
         real_prepare = type(pipeline)._prepare_latents.__get__(pipeline)
 
-        def prepare(height, width, num_frames, generator):
+        def prepare(height, width, num_frames, generator, latents=None):
             events.append("prepare")
-            return real_prepare(height, width, num_frames, generator)
+            return real_prepare(height, width, num_frames, generator, latents=latents)
 
         def diffuse(**kwargs):
             latents = kwargs["latents"]
@@ -3759,6 +4186,36 @@ class TestForwardRouting:
         torch.testing.assert_close(
             image, expected + torch.arange(3, dtype=expected.dtype).view(-1, 1, 1, 1, 1), atol=0, rtol=0
         )
+
+    @pytest.mark.parametrize(
+        "additional_config",
+        [
+            pytest.param({}, id="batched"),
+            pytest.param({"cosmos3_batch_t2i_outputs": False}, id="serial"),
+        ],
+    )
+    def test_t2i_outputs_use_request_noise_per_image(self, make_cosmos3_pipeline, additional_config) -> None:
+        pipeline = make_cosmos3_pipeline()
+        pipeline.od_config = self._t2i_od_config(additional_config=additional_config)
+        self._install_forward_stubs(pipeline)
+        events = self._record_t2i_events(pipeline)
+        # One noise tensor per image, stacked in draw order; the seed is a different one.
+        noise = torch.cat(self._serial_t2i_draws(3, seed=123), dim=0)
+
+        def run(latents):
+            events.clear()
+            pipeline.forward(
+                make_request_batch(
+                    {"prompt": "A painted robot", "modalities": ["image"]},
+                    make_sampling_params(height=16, width=16, num_outputs_per_prompt=3, seed=999, latents=latents),
+                )
+            )
+            return torch.cat([event[1] for event in events if not isinstance(event, str)], dim=0)
+
+        assert torch.equal(run(noise), noise)
+        assert not torch.equal(run(None), noise)
+        with pytest.raises(ValueError, match=r"must have shape \[3, C, T_lat, H_lat, W_lat\]"):
+            run(noise[:2])
 
     @pytest.mark.parametrize(
         ("fallback", "od_config_kwargs"),
@@ -3999,7 +4456,8 @@ class TestForwardRouting:
         assert pipeline.scheduler.set_timesteps_calls == []
         assert captured["prepare_action"]["clean_action"] is inputs.action_tensor
         assert captured["prepare_action"]["condition_indexes"] == [0]
-        assert captured["prepare_action_video"]["kwargs"] == {"image_size": None}
+        assert captured["prepare_action_video"]["kwargs"] == {"image_size": None, "latents": None}
+        assert captured["prepare_action"]["latents"] is None
         assert captured["diffuse_calls"][-1]["shared_kwargs"]["action_domain_ids"].tolist() == [7]
         assert captured["diffuse_calls"][-1]["timesteps"].tolist() == [4, 3, 2, 1]
         assert output.output["payload"]["actions"].shape == (1, 2, 2)
@@ -4011,6 +4469,17 @@ class TestForwardRouting:
         assert output.output["metadata"]["common"]["action_only_output"] is True
         assert "robolab_action_postprocess" in output.output["metadata"]["internal"]
         assert "robolab_policy_inputs" not in output.output["metadata"]
+
+        # Caller-supplied initial noise reaches both latent preparations.
+        video_noise = torch.ones(1, 2, 1, 1, 1)
+        action_noise = torch.ones(1, 2, 4)
+        pipeline.forward(
+            make_request_batch("ignored", make_sampling_params(latents=video_noise, action_latents=action_noise))
+        )
+        assert captured["prepare_action_video"]["kwargs"]["latents"] is video_noise
+        assert captured["prepare_action"]["latents"] is action_noise
+        with pytest.raises(ValueError, match="audio_latents was supplied, but this request does not generate sound"):
+            pipeline.forward(make_request_batch("ignored", make_sampling_params(audio_latents=torch.zeros(1, 3, 4))))
 
     @pytest.mark.parametrize(
         ("prompt", "sampling_params", "message"),
@@ -4456,9 +4925,8 @@ def test_multiview_system_prompt_matches_reference_selection(transfer: bool, joi
 )
 @pytest.mark.parametrize("joint", [False, True])
 def test_multiview_forward_per_view_negative_captions(
-    make_cosmos3_pipeline, monkeypatch, source, explicit, expected, joint: bool
+    make_cosmos3_pipeline, source, explicit, expected, joint: bool
 ) -> None:
-    from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3_multiview as pipeline_module
     from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import Cosmos3MultiviewPipeline
     from vllm_omni.model_extras.cosmos3 import COSMOS3_MADS_CAMERAS
 
@@ -4469,8 +4937,8 @@ def test_multiview_forward_per_view_negative_captions(
     pipeline.multiview_cross_view_past_window_seconds = 0.4
     pipeline.multiview_backend = "triton"
     pipeline.transformer._pad_to_patch_size = lambda h, w: (1, 1, 0, 0)
-    pipeline._prepare_camera_major_pixels = lambda *args, **kwargs: torch.zeros(1)
-    pipeline._encode_multiview_video = lambda *args, **kwargs: torch.zeros(1, 2, 150, 1, 1)
+    lidar_control = torch.zeros(1, 128, 10, 1, 3) if joint else None
+    pipeline._encode_inputs = lambda **kwargs: (None, torch.zeros(1, 2, 150, 1, 1), lidar_control, None)
     pipeline._prepare_multiview_latents = lambda **kwargs: (
         torch.zeros(1, 2, 150, 1, 1),
         torch.ones(1, 1, 150, 1, 1),
@@ -4483,7 +4951,10 @@ def test_multiview_forward_per_view_negative_captions(
         return kwargs["latents"]
 
     pipeline.diffuse_transfer = diffuse
-    pipeline._decode_multiview_latents = lambda *args, **kwargs: torch.zeros(1)
+    pipeline._decode_outputs = lambda final_targets, **kwargs: (
+        torch.zeros(1),
+        torch.zeros(1, 3, final_targets[1].shape[2], 1, 3) if kwargs["return_lidar"] else None,
+    )
     tokenizations = _capture_tokenize_calls(pipeline)
     views = [
         {"camera_key": COSMOS3_MADS_CAMERAS[1], "prompt": "A truck passes.", "control_path": "right.mp4"},
@@ -4492,19 +4963,8 @@ def test_multiview_forward_per_view_negative_captions(
     extra = {"multiview": {"views": views}, "wsm": {}, "aspect_ratio": "16,9"}
     if joint:
         extra["lidar"] = {"control_path": "lidar.safetensors", "return_output": True}
-        monkeypatch.setattr(
-            pipeline_module, "load_lidar_frames", lambda path, num_sweeps: torch.zeros(3, num_sweeps, 1, 3)
-        )
         pipeline.transformer.lidar_patch_hw = (1, 1)
-        pipeline.lidar_encoder = lambda frames: torch.zeros(1, 128, frames.shape[1], 1, 3)
-
-        class Decoder:
-            config = pipeline.multiview_config["lidar"]
-
-            def __call__(self, latents):
-                return torch.zeros(1, 3, latents.shape[2], 1, 3)
-
-        pipeline.lidar_decoder = Decoder()
+        pipeline.lidar_decoder = SimpleNamespace(config=pipeline.multiview_config["lidar"])
     prompt = {"prompt": "Driving."}
     sp = make_sampling_params(
         num_frames=297,
@@ -4577,8 +5037,9 @@ def _t2v_multiview_pipeline(make_cosmos3_pipeline, num_views: int = 2):
         torch.zeros(1, 2, latent_t, 1, 1),
     )
     pipeline.diffuse_transfer = lambda **kwargs: kwargs["latents"]
-    pipeline._decode_multiview_latents = lambda *args, **kwargs: torch.zeros(
-        1, 3, num_views * _T2V_MULTIVIEW_FRAMES, 4, 4
+    pipeline._decode_outputs = lambda *args, **kwargs: (
+        torch.zeros(1, 3, num_views * _T2V_MULTIVIEW_FRAMES, 4, 4),
+        None,
     )
     _capture_tokenize_calls(pipeline)
     return pipeline
@@ -4663,8 +5124,12 @@ def test_multiview_condition_indexes_expand_per_view_local_frames(
         return prepare_latents(**kwargs)
 
     pipeline._prepare_multiview_latents = capture
-    pipeline._prepare_camera_major_pixels = lambda *args, **kwargs: torch.zeros(1)
-    pipeline._encode_multiview_video = lambda *args, **kwargs: torch.zeros(1, 2, 16, 1, 1)
+    pipeline._encode_inputs = lambda *args, **kwargs: (
+        torch.zeros(1, 2, 16, 1, 1),
+        torch.zeros(1, 2, 16, 1, 1),
+        None,
+        None,
+    )
     views = [
         {**view, "control_path": f"control{index}.mp4"}
         | ({"vision_path": f"vision{index}.mp4"} if index in vision_views else {})
@@ -4698,6 +5163,30 @@ def test_multiview_forward_rejects_out_of_range_max_sequence_length(make_cosmos3
     )
 
     with pytest.raises(ValueError, match=rf"max_sequence_length must be positive.*requested={length},"):
+        pipeline.forward(make_request_batch({"prompt": "Driving."}, sp))
+
+
+@pytest.mark.parametrize(
+    ("field", "message"),
+    [
+        ("audio_latents", "audio_latents was supplied, but this request does not generate sound"),
+        ("action_latents", "action_latents was supplied, but this request does not generate actions"),
+    ],
+)
+def test_multiview_forward_rejects_noise_for_streams_it_does_not_generate(
+    make_cosmos3_pipeline, field: str, message: str
+) -> None:
+    """Multiview generates only cameras; sound or action noise is rejected, not dropped."""
+    pipeline = _t2v_multiview_pipeline(make_cosmos3_pipeline)
+    sp = make_sampling_params(
+        num_frames=_T2V_MULTIVIEW_FRAMES,
+        num_inference_steps=1,
+        latents=None,
+        extra_args={"multiview": {"views": _t2v_multiview_views()}},
+        **{field: torch.zeros(1, 3, 5)},
+    )
+
+    with pytest.raises(ValueError, match=message):
         pipeline.forward(make_request_batch({"prompt": "Driving."}, sp))
 
 
@@ -5001,11 +5490,10 @@ def test_multiview_denoising_state_is_float32_with_bf16_model() -> None:
     pipeline.vae_scale_factor_spatial = 8
     # Two cameras with two latent frames each; latent frame 0 of each camera is conditioned.
     encoded = torch.full((1, 2, 4, 2, 2), 0.3, dtype=torch.bfloat16)
-    pipeline._encode_multiview_video = lambda video, **kwargs: encoded
     # 1 + 2**-12 rounds to 1 in BF16; injected reference noise must survive unrounded.
     injected = torch.full((1, 2, 4, 2, 2), 1.0 + 2**-12)
     prepare = dict(
-        target_pixels=torch.zeros(1),
+        vision_latents=encoded,
         condition_indexes=[0, 2],
         num_views=2,
         num_frames=5,
@@ -5422,6 +5910,224 @@ def test_pipeline_parallel_rejects_cache_backends(pp_size, cache_backend, should
             _validate_cosmos3_pp_cache_backend(od_config)
     else:
         _validate_cosmos3_pp_cache_backend(od_config)
+
+
+@pytest.mark.parametrize("cache_backend", ["cache_dit", "tea_cache", "mag_cache", "step_cache", "Sea_Cache", ""])
+def test_multiview_rejects_cache_backends_other_than_seacache(cache_backend) -> None:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import _validate_multiview_cache_backend
+
+    with pytest.raises(ValueError, match=f"cache_backend='{cache_backend}'"):
+        _validate_multiview_cache_backend(OmniDiffusionConfig(cache_backend=cache_backend))
+
+
+@pytest.mark.parametrize("cache_backend", ["sea_cache", "none", None])
+def test_multiview_accepts_seacache_and_no_cache(cache_backend) -> None:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import _validate_multiview_cache_backend
+
+    _validate_multiview_cache_backend(OmniDiffusionConfig(cache_backend=cache_backend))
+
+
+@pytest.mark.parametrize(("cache_backend", "loads"), [("cache_dit", False), ("sea_cache", True)])
+def test_multiview_pipeline_validates_cache_backend_before_loading(monkeypatch, cache_backend, loads) -> None:
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+    from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3_multiview as multiview
+
+    class LoadedError(Exception):
+        pass
+
+    def load(self, *, od_config, prefix=""):
+        raise LoadedError
+
+    monkeypatch.setattr(multiview, "_validated_multiview_deployment_config", lambda config: {})
+    monkeypatch.setattr(multiview, "validate_multiview_parallel_config", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        multiview.Cosmos3MultiviewPipeline, "_resolve_attention_backend", staticmethod(lambda: "triton")
+    )
+    monkeypatch.setattr(multiview.Cosmos3OmniDiffusersPipeline, "__init__", load)
+
+    with pytest.raises(LoadedError if loads else ValueError):
+        multiview.Cosmos3MultiviewPipeline(od_config=OmniDiffusionConfig(cache_backend=cache_backend))
+
+
+@pytest.fixture
+def make_tiny_multiview_transformer(monkeypatch: pytest.MonkeyPatch):
+    """Build identical two-layer fp32 multiview transformers with random weights, runnable on CPU."""
+    from vllm.model_executor import parameter
+    from vllm.model_executor.layers import linear
+
+    from tests.diffusion.models.cosmos3.test_cosmos3_transformer import (
+        _tiny_cosmos3_config,
+        _tiny_multiview_deployment,
+    )
+    from vllm_omni.diffusion.attention import selector
+    from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+    from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
+    from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3_multiview import Cosmos3MultiviewVFMTransformer
+    from vllm_omni.platforms import current_omni_platform
+
+    for module in (linear, parameter):
+        monkeypatch.setattr(module, "get_tensor_model_parallel_rank", lambda: 0)
+        monkeypatch.setattr(module, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(transformer_cosmos3, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(transformer_cosmos3, "_get_ulysses_state", lambda: (1, 0, None))
+    monkeypatch.setattr(
+        current_omni_platform,
+        "resolve_diffusion_attn_backend",
+        lambda **kwargs: DiffusionAttentionBackendEnum.TORCH_SDPA.get_path(),
+    )
+    selector._cached_get_backend_cls.cache_clear()
+    config = _tiny_cosmos3_config(
+        num_hidden_layers=2,
+        latent_patch_size=2,
+        backbone_type="cosmos3_multiview",
+        multiview=_tiny_multiview_deployment(),
+    )
+
+    def make() -> nn.Module:
+        torch.manual_seed(0)
+        model = Cosmos3MultiviewVFMTransformer(
+            OmniDiffusionConfig(model=None, tf_model_config=TransformerConfig.from_dict(config), dtype=torch.float32)
+        ).eval()
+        with torch.no_grad():
+            for param in model.parameters():
+                param.normal_(0, 0.5)
+        return model
+
+    yield make
+    selector._cached_get_backend_cls.cache_clear()
+
+
+@pytest.mark.usefixtures("sequential_cfg_parallel")
+@torch.no_grad()
+def test_multiview_transfer_loop_runs_seacache_backend_per_cfg_branch(
+    make_cosmos3_pipeline, make_tiny_multiview_transformer
+) -> None:
+    from vllm_omni.diffusion.cache.seacache import SeaCacheBackend, SeaCacheRootHook
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+    from vllm_omni.diffusion.models.cosmos3.multiview_flex_attention import MaskItem, MultiviewLayout
+    from vllm_omni.diffusion.models.cosmos3.multiview_packing import pack_state
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import Cosmos3MultiviewPipeline
+
+    num_steps = 6
+    torch.manual_seed(1)
+    camera, lidar = torch.randn(1, 2, 4, 4, 4), torch.randn(1, 4, 2, 1, 4)
+    control, lidar_control = torch.randn_like(camera), torch.randn_like(lidar)
+    cond_ids, uncond_ids = torch.tensor([[1, 2, 3, 4, 5]]), torch.tensor([[6, 7, 8]])
+    velocity_mask = torch.ones(1, 1, 4, 1, 1)
+    layout = MultiviewLayout(
+        items=(
+            MaskItem((4, 2, 2), 2, is_control=True, seconds_per_frame=0.2),
+            MaskItem((4, 2, 2), 2, seconds_per_frame=0.2),
+            MaskItem((2, 1, 4), 1, view_offset=2, is_control=True, is_lidar=True, seconds_per_frame=0.1),
+            MaskItem((2, 1, 4), 1, view_offset=2, is_lidar=True, seconds_per_frame=0.1),
+        ),
+        cross_view_past_window_seconds=0.4,
+        max_und_tokens=64,
+    )
+
+    def make_pipeline() -> tuple[Cosmos3MultiviewPipeline, list[int]]:
+        pipeline = make_cosmos3_pipeline()
+        pipeline.__class__ = Cosmos3MultiviewPipeline
+        pipeline.transformer = make_tiny_multiview_transformer()
+        pipeline.scheduler.timesteps = torch.linspace(900.0, 100.0, num_steps)
+        pipeline.scheduler.sigmas = pipeline.scheduler.timesteps / 1000
+        gen_calls: list[int] = []
+        pipeline.transformer.gen_layers[0].register_forward_hook(
+            lambda module, args, output: gen_calls.append(pipeline.current_step_index)
+        )
+        return pipeline, gen_calls
+
+    def denoise(pipeline: Cosmos3MultiviewPipeline) -> torch.Tensor:
+        return pipeline.diffuse_transfer(
+            latents=pack_state([camera.clone(), lidar.clone()]),
+            timesteps=pipeline.scheduler.timesteps,
+            cond_ids=cond_ids,
+            cond_mask=None,
+            uncond_ids=uncond_ids,
+            uncond_mask=None,
+            guidance_scale=3.0,
+            control_guidance=1.0,
+            control_guidance_interval=None,
+            control_latents=[control],
+            shared_kwargs={
+                "_multiview_caption_lengths": {cond_ids.data_ptr(): (2, 3), uncond_ids.data_ptr(): (1, 2)},
+                "noisy_frame_mask": velocity_mask,
+                "packed_shapes": (tuple(camera.shape[1:]), tuple(lidar.shape[1:])),
+                "lidar_control_latents": lidar_control,
+                "multiview_layout": layout,
+                "rig_view_ids": torch.tensor([0, 1]),
+                "lidar_condition_frames": 0,
+                "lidar_condition_latents": None,
+            },
+            velocity_mask=velocity_mask,
+            condition_latents=torch.zeros_like(camera),
+            open_guidance_interval=True,
+            text_cfg_below_one=True,
+        )
+
+    def enable(pipeline: Cosmos3MultiviewPipeline, threshold: float) -> tuple[SeaCacheBackend, SeaCacheRootHook]:
+        backend = SeaCacheBackend(DiffusionCacheConfig(sea_threshold=threshold, sea_max_consecutive_cached=2))
+        backend.enable(pipeline)
+        hook = pipeline.transformer._hook_registry.get_hook(SeaCacheRootHook._HOOK_NAME)
+        assert isinstance(hook, SeaCacheRootHook)
+        assert pipeline._cache_context_factory == hook.cache_context
+        assert pipeline._cache_begin_step == hook.begin_step
+        return backend, hook
+
+    uncached_pipeline, uncached_calls = make_pipeline()
+    uncached = denoise(uncached_pipeline)
+    assert uncached_calls == [step for step in range(num_steps) for _ in range(2)]
+    assert torch.isfinite(uncached).all()
+
+    miss_pipeline, miss_calls = make_pipeline()
+    miss_backend, miss_hook = enable(miss_pipeline, threshold=0.0)
+    miss_backend.refresh(miss_pipeline, num_steps)
+    assert torch.equal(denoise(miss_pipeline), uncached)
+    assert (miss_hook.full_count, miss_hook.skip_count) == (2 * num_steps, 0)
+    assert miss_calls == uncached_calls
+
+    pipeline, gen_calls = make_pipeline()
+    backend, hook = enable(pipeline, threshold=1e9)
+    backend.refresh(pipeline, num_steps)
+    begin_step, enter_context = pipeline._cache_begin_step, pipeline._cache_context_factory
+    begun: list[tuple[int, tuple[str, ...]]] = []
+    decisions: list[tuple[int, str, bool]] = []
+
+    def record_begin(branches: tuple[str, ...]) -> None:
+        begun.append((pipeline.current_step_index, branches))
+        begin_step(branches)
+
+    @contextmanager
+    def record_context(name: str):
+        skipped = hook.skip_count
+        with enter_context(name):
+            yield
+        decisions.append((pipeline.current_step_index, name, hook.skip_count > skipped))
+
+    pipeline._cache_begin_step = record_begin
+    pipeline._cache_context_factory = record_context
+    cached = denoise(pipeline)
+
+    assert begun == [(step, ("cond", "uncond")) for step in range(num_steps)]
+    assert [(step, name) for step, name, _ in decisions] == [
+        (step, name) for step in range(num_steps) for name in ("cond", "uncond")
+    ]
+    skipped_steps = {
+        name: [step for step, branch, skipped in decisions if branch == name and skipped] for name in ("cond", "uncond")
+    }
+    assert skipped_steps["cond"] == skipped_steps["uncond"] == [1, 2, 4]
+    assert (hook.full_count, hook.skip_count) == (6, 6)
+    assert gen_calls == [step for step in (0, 3, 5) for _ in range(2)]
+    assert cached.shape == uncached.shape and torch.isfinite(cached).all()
+    assert not torch.equal(cached, uncached)
+
+    backend.refresh(pipeline, num_steps)
+    assert (hook.full_count, hook.skip_count) == (0, 0)
+    assert pipeline._cache_context_factory == hook.cache_context
+    assert pipeline._cache_begin_step == hook.begin_step
 
 
 @pytest.mark.parametrize(

@@ -77,12 +77,15 @@ def _snapshot(
     text: str,
     *,
     stop: bool = False,
+    speech_yield: bool = False,
 ) -> SimpleNamespace:
     """A Stage0 output as the resumable request reports it: every token so far."""
     multimodal_output: dict[str, object] = {
         "latent": np.ones((1, 16), dtype=np.float32),
         "special_token_ids": dict(SPECIAL_TOKEN_IDS),
     }
+    if speech_yield:
+        multimodal_output["duplex_speech_yield"] = 1
     completion = SimpleNamespace(
         token_ids=list(token_ids),
         text=text,
@@ -142,6 +145,22 @@ def test_listen_only_units_are_listen_decisions_without_text() -> None:
         assert results[0]["end_of_turn"] is False
         assert results[0]["model_turn_id"] == 0
         assert not results[0].get("text")
+
+
+def test_speech_yield_closes_only_a_trailing_listen() -> None:
+    session, _ = _session()
+    trailing = _project(session, _snapshot([LISTEN], "", stop=True, speech_yield=True))
+    assert trailing[0]["is_listen"] is True
+    assert trailing[0]["end_of_turn"] is True
+
+    session, _ = _session()
+    intermediate = _project(session, _snapshot([LISTEN, SPEAK], "", speech_yield=True))
+    assert intermediate[0]["is_listen"] is True
+    assert intermediate[0]["end_of_turn"] is False
+
+    session, _ = _session()
+    coalesced = _project(session, _snapshot([LISTEN, LISTEN], "", stop=True, speech_yield=True))
+    assert [result["end_of_turn"] for result in coalesced] == [False, True]
 
 
 def test_reply_units_emit_text_once_and_close_each_segment() -> None:
@@ -316,6 +335,7 @@ def test_thinker_only_without_a_tokenizer_fails_without_leaking_latent_or_text()
     session, encoded = _session(tokenizer=None)
     results = _project(session, _snapshot([SPEAK, A, CHUNK_EOS], "一", stop=True))
     assert [result.get("error_code") for result in results] == ["runtime_data_plane_missing_tokenizer"]
+    assert "model_turn_id" not in results[0]
     assert _texts(results) == ""
     assert encoded == []
 
@@ -402,6 +422,7 @@ def test_stop_string_without_a_unit_terminator_fails_instead_of_completing() -> 
     assert _texts(results) == "一二"
     assert not any(r.get("end_of_turn") or r.get("segment_complete") for r in results)
     assert results[-1]["error_code"] == "runtime_data_plane_unterminated_unit"
+    assert results[-1]["model_turn_id"] == 2
     assert _project(session, output, active_response_id="resp", turn_id=2) == []
 
 

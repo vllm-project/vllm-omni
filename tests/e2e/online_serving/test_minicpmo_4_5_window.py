@@ -72,7 +72,7 @@ def test_window_continuous_input(omni_server, tmp_path, mode, camera):
         assert isinstance(result["frames_sent"], int) and result["frames_sent"] >= 120
 
 
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.advanced_model
 @pytest.mark.parametrize("omni_server", SERVER_PARAMS, indirect=True)
 @pytest.mark.parametrize("mode", ["off", "basic", "context"])
