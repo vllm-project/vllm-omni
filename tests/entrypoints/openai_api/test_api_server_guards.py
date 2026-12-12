@@ -118,6 +118,10 @@ def multistage_handler(monkeypatch):
         async def warmup(self):
             return None
 
+    class _FakeSpeechStreaming(_FakeSpeech):
+        def __init__(self, *args, **kwargs):
+            self._idle_timeout = kwargs.get("idle_timeout", 30)
+
     monkeypatch.setattr(api_server, "load_chat_template", lambda *_a, **_k: None)
     monkeypatch.setattr(api_server, "process_lora_modules", lambda modules, _defaults: modules or [])
     monkeypatch.setattr(api_server, "OpenAIServingModels", _FakeModels)
@@ -138,7 +142,7 @@ def multistage_handler(monkeypatch):
     monkeypatch.setattr(api_server, "ServingTokens", _FakeCtor)
     monkeypatch.setattr(api_server, "OmniOpenAIServingSpeech", _FakeSpeech)
     monkeypatch.setattr(api_server, "OmniOpenAIServingAudioGenerate", _FakeCtor)
-    monkeypatch.setattr(api_server, "OmniStreamingSpeechHandler", _FakeCtor)
+    monkeypatch.setattr(api_server, "OmniStreamingSpeechHandler", _FakeSpeechStreaming)
     monkeypatch.setattr(api_server, "create_streaming_video_handler", lambda **_k: _marker("streaming_video"))
     monkeypatch.setattr(api_server, "OmniOpenAIServingVideo", _FakeCtor)
 
@@ -741,6 +745,7 @@ class _FakeEngineClient:
         vllm_config=None,
         supported_tasks=None,
         session_only=False,
+        tts_streaming_idle_timeout=None,
     ) -> None:
         self.engine = object.__new__(OmniEngineBase)
         self.engine.tracer_provider = None
@@ -753,6 +758,7 @@ class _FakeEngineClient:
         self.errored = False
         self.vllm_config = vllm_config
         self.supported_tasks = supported_tasks if supported_tasks is not None else ("generate",)
+        self.tts_streaming_idle_timeout = tts_streaming_idle_timeout
 
     async def get_vllm_config(self):
         return self.vllm_config
@@ -2021,7 +2027,8 @@ async def test_diffusion_supported_tasks_set_handlers(diffusion_handler, tasks, 
         (("x2v",), {"openai_serving_video"}),
     ],
 )
-async def test_supported_tasks_set_handlers(multistage_handler, tasks, wired):
+@pytest.mark.parametrize(("tts_streaming_idle_timeout"), [(5, 5), (None, 30)])
+async def test_supported_tasks_set_handlers(multistage_handler, tasks, wired, tts_streaming_idle_timeout):
     engine = _FakeEngineClient(
         stage_configs=[object(), object()],
         vllm_config=SimpleNamespace(
@@ -2030,6 +2037,7 @@ async def test_supported_tasks_set_handlers(multistage_handler, tasks, wired):
             parallel_config=SimpleNamespace(_api_process_rank=0),
         ),
         supported_tasks=tasks,
+        tts_streaming_idle_timeout=tts_streaming_idle_timeout[0],
     )
     state = State()
     await api_server.omni_init_app_state(engine, state, _minimal_args())
@@ -2040,6 +2048,9 @@ async def test_supported_tasks_set_handlers(multistage_handler, tasks, wired):
         must_be_wired=_MULTISTAGE_MUST_BE_WIRED | wired,
         must_be_none=_MULTISTAGE_MUST_BE_NONE | (_MODALITY_HANDLERS - wired),
     )
+
+    if "speech" in tasks:
+        assert state.openai_streaming_speech._idle_timeout == tts_streaming_idle_timeout[1]
 
 
 @pytest.mark.parametrize(
