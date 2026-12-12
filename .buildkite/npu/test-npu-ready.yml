@@ -30,6 +30,26 @@ steps:
             -m 'core_model and npu and A3'
             --run-level 'core_model'
 
+      - label: "Qwen3-Omni encoder graph replay - A2"
+        key: ready-qwen3-omni-encoder-graphs-a2
+        depends_on: image-build-a2
+        mirror_hardwares: a2b3_npu_1
+        timeout_in_minutes: 15
+        source_file_dependencies:
+          - "vllm_omni/model_executor/models/qwen3_omni/"
+          - "vllm_omni/platforms/npu/"
+          - "vllm_omni/worker/encoder_cudagraph.py"
+          - "vllm_omni/worker_v2/model_states/omni_model_state.py"
+          - "tests/model_executor/models/qwen3_omni/test_encoder_graphs_npu.py"
+          - "tests/helpers/mark.py"
+          - ".buildkite/npu/test-npu-ready.yml"
+        commands:
+          - >-
+            pytest -s -v
+            tests/model_executor/models/qwen3_omni/test_encoder_graphs_npu.py
+            -m 'core_model and npu and A2 and cards_1'
+            --run-level 'core_model'
+
       - label: "MOSS codec cache commit - A2"
         key: ready-moss-codec-cache-commit-a2
         depends_on: image-build-a2

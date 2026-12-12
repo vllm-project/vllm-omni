@@ -25,6 +25,34 @@ from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState, _m
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize("single_replay", [False, True])
+def test_model_state_installs_only_the_requested_encoder_manager(mocker, single_replay):
+    generic_manager = object()
+    model = SimpleNamespace(encoder_cudagraph_single_replay=single_replay)
+    config = SimpleNamespace()
+    device = torch.device("cpu")
+
+    def init_default(state, *_args):
+        state.scheduler_config = SimpleNamespace(max_num_seqs=4)
+        state.model = model
+        state.device = device
+        state.encoder_runner = SimpleNamespace(cudagraph_manager=generic_manager)
+        if single_replay:
+            state.dtype = torch.bfloat16
+
+    mocker.patch.object(DefaultModelState, "__init__", init_default)
+    factory = mocker.patch("vllm_omni.worker.encoder_cudagraph.create_single_replay_encoder_manager")
+
+    state = OmniModelState(config, model, None, device)
+
+    if single_replay:
+        factory.assert_called_once_with(config, device, torch.bfloat16, model)
+        assert state.encoder_runner.cudagraph_manager is factory.return_value
+    else:
+        factory.assert_not_called()
+        assert state.encoder_runner.cudagraph_manager is generic_manager
+
+
 def test_prepare_attn_forwards_release_model_specific_metadata():
     state = object.__new__(OmniModelState)
     metadata = object()
