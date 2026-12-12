@@ -734,6 +734,9 @@ class OmniModelState(DefaultModelState):
         input_ids = model_inputs.get("input_ids")
         if input_ids is None:
             input_ids = input_batch.input_ids
+        positions = model_inputs.get("positions")
+        if not (isinstance(positions, torch.Tensor) and positions.ndim == 1):
+            positions = getattr(input_batch, "positions", None)
 
         embeds = model_inputs.get("inputs_embeds")
         if embeds is None:
@@ -825,6 +828,8 @@ class OmniModelState(DefaultModelState):
                 info["_omni_num_computed_tokens"] = int(num_computed_tokens)
             if prompt_len is not None and num_computed_tokens is not None:
                 info["_omni_is_prefill"] = int(num_computed_tokens) < int(prompt_len)
+            if isinstance(positions, torch.Tensor) and positions.ndim == 1 and positions.shape[0] >= start + n_tok:
+                info["_omni_positions"] = positions[start : start + n_tok]
 
             is_prefill = (
                 int(num_computed_tokens) < int(prompt_len)
@@ -1093,13 +1098,16 @@ class OmniModelState(DefaultModelState):
         hidden_states: torch.Tensor,
         input_batch: InputBatch,
         multimodal_outputs: Any | None = None,
+        num_rejected: torch.Tensor | None = None,
     ) -> None:
         """Per-request postprocess after model forward.
 
         Extracts per-request updates from hidden_states and writes them
         back to the intermediate buffer (e.g. ``last_talker_hidden``).
         Models that declare ``postprocess_requires_multimodal_outputs`` also
-        receive the current step's structured output.
+        receive the current step's structured output. When ``num_rejected`` is
+        supplied after speculative verification, tail indices exclude rejected
+        draft rows.
         """
         if not self.has_postprocess:
             return
@@ -1118,8 +1126,14 @@ class OmniModelState(DefaultModelState):
                     and query_start_loc.device == hidden_states.device
                     and query_start_loc.shape[0] >= input_batch.num_reqs + 1
                 ):
+                    row_starts = query_start_loc[: input_batch.num_reqs]
                     last_token_indices = query_start_loc[1 : input_batch.num_reqs + 1] - 1
                 else:
+                    row_starts = torch.as_tensor(
+                        [int(input_batch.query_start_loc_np[i]) for i in range(input_batch.num_reqs)],
+                        device=hidden_states.device,
+                        dtype=torch.long,
+                    )
                     last_token_indices = torch.as_tensor(
                         [
                             int(input_batch.query_start_loc_np[i]) + int(input_batch.num_scheduled_tokens[i]) - 1
@@ -1127,6 +1141,16 @@ class OmniModelState(DefaultModelState):
                         ],
                         device=hidden_states.device,
                         dtype=torch.long,
+                    )
+                if num_rejected is not None:
+                    rejected = num_rejected[: input_batch.num_reqs].to(
+                        device=last_token_indices.device,
+                        dtype=last_token_indices.dtype,
+                    )
+                    last_token_indices = torch.clamp(
+                        last_token_indices - rejected,
+                        min=row_starts,
+                        max=last_token_indices,
                     )
                 output_key, values = batch_postprocess(
                     hidden_states=hidden_states,
@@ -1163,6 +1187,7 @@ class OmniModelState(DefaultModelState):
                         keepdim=False,
                     )
                 return
+        rejected_list = num_rejected[: input_batch.num_reqs].tolist() if num_rejected is not None else None
         for i in range(input_batch.num_reqs):
             req_idx = int(input_batch.idx_mapping_np[i])
             buf = self.intermediate_buffer.buffers[req_idx]
@@ -1172,7 +1197,8 @@ class OmniModelState(DefaultModelState):
                 continue
             start = int(input_batch.query_start_loc_np[i])
             n_tok = int(input_batch.num_scheduled_tokens[i])
-            h_slice = hidden_states[start : start + n_tok]
+            kept = max(1, min(n_tok - int(rejected_list[i]), n_tok)) if rejected_list is not None else n_tok
+            h_slice = hidden_states[start : start + kept]
             info = {key: value for key, value in buf.items() if isinstance(key, str) and key != "hidden_states"}
             if getattr(self.model, "postprocess_requires_multimodal_outputs", False):
                 info["multimodal_outputs"] = multimodal_outputs

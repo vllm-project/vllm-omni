@@ -1347,6 +1347,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             # These outputs are materialized by make_omni_output() in the AR
             # sampling phase, so their state update must wait for that phase.
             and not getattr(self.model, "postprocess_requires_multimodal_outputs", False)
+            and not self._defers_postprocess_to_sample()
         ):
             self.model_state.run_postprocess(hidden_states, input_batch)
 
@@ -1365,6 +1366,14 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
 
         assert isinstance(hidden_states, torch.Tensor)
         return None
+
+    def _defers_postprocess_to_sample(self) -> bool:
+        return (
+            self.num_speculative_steps > 0
+            and bool(getattr(self.model_state, "has_postprocess", False))
+            and type(self.model_state).run_postprocess is OmniModelState.run_postprocess
+            and not getattr(self.model, "postprocess_requires_multimodal_outputs", False)
+        )
 
     def _full_graph_step_output(self, batch_desc, *, model_inputs, input_batch):
         """Platform hook for FULL-graph replay; None keeps the stock replay."""
