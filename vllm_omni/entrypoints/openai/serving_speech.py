@@ -137,6 +137,23 @@ _AUDEX_NO_AUDIO_GUARD_MODEL_TYPES = frozenset({"audex", "audex_tta"})
 _VOICE_DIR_SETTLE_NS = 50_000_000
 _REF_AUDIO_MIN_DURATION = 1.0  # seconds
 _REF_AUDIO_MAX_DURATION = 30.0  # seconds
+# VoxCPM2 loudness normalization thresholds. Calibrated on Ascend NPU bench
+# audio: generated clip-to-clip RMS spans 0.006-0.10 (up to ~17x), which
+# collapses perceived SNR ("hiss"/"background noise"), while normal full-clip
+# speech sits at RMS ~0.10. Quiet-but-valid clips are boosted toward the
+# target RMS with the gain capped so the boosted peak stays below full scale;
+# clips already at healthy loudness pass through untouched (boost-only).
+_LOUDNESS_TARGET_RMS = 0.09
+_LOUDNESS_PEAK_CEIL = 0.95
+_LOUDNESS_MIN_GAIN = 1.01
+# Gain ceiling: covers the measured quiet-but-valid floor (RMS 0.006 needs
+# 15x to reach the target) while bounding any pathological amplification.
+_LOUDNESS_MAX_GAIN = 15.0
+# Low-level bypass, at the badcase guard's silence boundary: below this RMS
+# the input is silence or non-speech (measured runaway-silence floor ~0.001),
+# and scalar gain cannot improve the speech-to-noise ratio — amplifying a
+# noise-floor clip would only make hiss louder.
+_LOUDNESS_MIN_INPUT_RMS = 0.004
 # Models with no built-in speakers: an unknown voice name must be uploaded first.
 _NO_BUILTIN_SPEAKER_LABELS = {
     "cosyvoice3": "CosyVoice3",
@@ -161,6 +178,64 @@ def _check_ref_audio_duration(duration: float) -> None:
             f"Reference audio too long ({duration:.1f}s). "
             f"Maximum {_REF_AUDIO_MAX_DURATION:.0f}s supported — use a shorter clip."
         )
+
+
+def _loudness_norm_enabled_from_env() -> bool:
+    """Resolve ``VLLM_OMNI_SPEECH_LOUDNESS_NORM`` (opt-in: default off)."""
+    return os.environ.get("VLLM_OMNI_SPEECH_LOUDNESS_NORM", "0").strip().lower() not in {"", "0", "false", "no", "off"}
+
+
+def _loudness_normalize_audio(audio: np.ndarray) -> tuple[np.ndarray, float]:
+    """Boost-only RMS normalization; returns ``(audio, gain)``.
+
+    Guards are documented once, on the constants above: gain is
+    ``min(target_rms / rms, peak_ceil / peak, max_gain)``, applied only
+    between the non-speech floor and the target, above the min-gain
+    threshold. Empty input and loud clips pass through with gain 1.0.
+    """
+    audio = np.asarray(audio, dtype=np.float32)
+    flat = audio.reshape(-1)
+    if flat.size == 0:
+        return audio, 1.0
+    rms = float(np.sqrt(np.mean(flat * flat)))
+    if rms <= 0.0 or rms >= _LOUDNESS_TARGET_RMS:
+        return audio, 1.0
+    if rms < _LOUDNESS_MIN_INPUT_RMS:
+        # Scalar gain cannot improve the speech-to-noise ratio below the
+        # floor; boosting would only make hiss louder.
+        return audio, 1.0
+    peak = float(np.abs(flat).max()) or 1.0
+    gain = min(_LOUDNESS_TARGET_RMS / rms, _LOUDNESS_PEAK_CEIL / peak, _LOUDNESS_MAX_GAIN)
+    if gain <= _LOUDNESS_MIN_GAIN:
+        return audio, 1.0
+    return audio * gain, gain
+
+
+def _voxcpm2_finalize_encoder_inputs(
+    audio: np.ndarray,
+    sample_rate: int,
+    target_rate: int | None,
+    speed: float,
+    enabled: bool,
+) -> tuple[np.ndarray, int, float]:
+    """Finalize the encoder inputs for a VoxCPM2 non-streaming clip.
+
+    Disabled: pass-through, so the encoder keeps its pre-feature
+    speed-then-resample order (the switch stays a pure opt-in). Enabled:
+    replicate that order here (speed, then resample to the requested rate)
+    and run the boost last, so the cap holds on the delivered sample grid;
+    the encoder receives matched rates and speed ``1.0``.
+    """
+    if not enabled:
+        return audio, sample_rate, speed
+    audio = AudioMixin.apply_speed_adjustment(audio, speed)
+    if target_rate is not None and int(target_rate) != int(sample_rate):
+        audio = AudioMixin._resample_audio(audio, sample_rate, int(target_rate))
+        sample_rate = int(target_rate)
+    audio, gain = _loudness_normalize_audio(audio)
+    if gain > 1.0:
+        logger.info("VoxCPM2 loudness normalized: gain %.2f", gain)
+    return audio, sample_rate, 1.0
 
 
 _REF_AUDIO_METADATA_FETCH_ATTEMPTS = 3
@@ -2879,14 +2954,38 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             # serialize as an empty-but-successful WAV.
             raise ValueError("Audex produced no audio (the thinker emitted zero or invalid codec tokens)")
 
-        audio_obj = CreateAudio(
-            audio_tensor=audio_tensor,
-            sample_rate=sample_rate,
-            output_sample_rate=request.sample_rate,
-            response_format=request.response_format or "wav",
-            speed=self._audio_encode_speed(request),
-            base64_encode=base64_encode,
-        )
+        # VoxCPM2 loudness normalization (non-streaming only): generated
+        # clip-to-clip loudness varies up to ~17x (RMS 0.006-0.10), which
+        # collapses perceived SNR — quiet-but-valid clips sound like
+        # "hiss"/"background noise". Guard semantics live on the constants
+        # above; flag-off must reach the encoder untouched (byte parity
+        # with the pre-feature path, speed-then-resample order included).
+        if self._tts_model_type == "voxcpm2":
+            enabled = _loudness_norm_enabled_from_env()
+            audio_tensor, sample_rate, encoder_speed = _voxcpm2_finalize_encoder_inputs(
+                audio_tensor,
+                sample_rate,
+                request.sample_rate,
+                self._audio_encode_speed(request),
+                enabled,
+            )
+            audio_obj = CreateAudio(
+                audio_tensor=audio_tensor,
+                sample_rate=sample_rate,
+                output_sample_rate=None if enabled else request.sample_rate,
+                response_format=request.response_format or "wav",
+                speed=encoder_speed,
+                base64_encode=base64_encode,
+            )
+        else:
+            audio_obj = CreateAudio(
+                audio_tensor=audio_tensor,
+                sample_rate=sample_rate,
+                output_sample_rate=request.sample_rate,
+                response_format=request.response_format or "wav",
+                speed=self._audio_encode_speed(request),
+                base64_encode=base64_encode,
+            )
         audio_response: AudioResponse = self.create_audio(audio_obj)
         if collect is not None:
             collect["audio_format"] = _encoded_audio_format(
