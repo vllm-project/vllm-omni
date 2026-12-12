@@ -5,6 +5,8 @@
 The chunk generator and the speech loader are stand-ins; ``forward``, ``_request_inputs`` and the crop run
 as written."""
 
+import subprocess
+import sys
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -118,3 +120,35 @@ def test_streaming_covers_short_speech(monkeypatch, speech_samples):
     _, emitted, _ = _run(monkeypatch, None, speech_samples, streaming=True)
     speech_frames = video_frames_for(speech_samples, SAMPLE_RATE, KYUTAI_AURA_1_3B.fps)
     assert sum(out.output.shape[2] for out in emitted) == speech_frames
+
+
+def test_importing_config_does_not_load_the_pipeline():
+    package = "vllm_omni.diffusion.models.kyutai_aura"
+    heavy = (module.__name__, f"{package}.transformer", f"{package}.audio")
+    code = (
+        "import sys\n"
+        f"import {package}.config\n"
+        f"loaded = [name for name in {heavy!r} if name in sys.modules]\n"
+        "assert not loaded, loaded\n"
+        f"import {package} as package\n"
+        "exports = {name: getattr(package, name) for name in package.__all__}\n"
+        f"assert exports['KyutaiAuraPipeline'].__module__ == {module.__name__!r}\n"
+        f"assert exports['get_kyutai_aura_post_process_func'].__module__ == {module.__name__!r}\n"
+        f"assert exports['KyutaiAuraTransformer'].__module__ == {package + '.transformer'!r}\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_native_resolver_does_not_load_the_pipeline(tmp_path):
+    package = "vllm_omni.diffusion.models.kyutai_aura"
+    heavy = (module.__name__, f"{package}.transformer", f"{package}.audio")
+    code = (
+        "import sys\n"
+        "from vllm_omni.diffusion.utils.hf_utils import resolve_native_diffusion_model_class\n"
+        f"for model in ('/nonexistent/model', {str(tmp_path)!r}):\n"
+        "    assert resolve_native_diffusion_model_class(model) is None, model\n"
+        f"assert {package + '.config'!r} in sys.modules\n"
+        f"loaded = [name for name in {heavy!r} if name in sys.modules]\n"
+        "assert not loaded, loaded\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
