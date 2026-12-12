@@ -1,0 +1,317 @@
+{
+  "logical_device": "npu:0",
+  "full_graph_descriptors": [
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 8,
+      "tokens": 8
+    },
+    {
+      "requests": 4,
+      "tokens": 4
+    },
+    {
+      "requests": 2,
+      "tokens": 2
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    },
+    {
+      "requests": 1,
+      "tokens": 1
+    }
+  ],
+  "returned_driver_events": [
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay",
+    "replay"
+  ]
+}

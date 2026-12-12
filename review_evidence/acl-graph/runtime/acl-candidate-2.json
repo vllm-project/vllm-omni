@@ -1,0 +1,27 @@
+{
+  "source_sha256": "5c7d13fb5c5e60592f5bf0324ba9521f2f29c07988ff602aed6b35fe2ea320b9",
+  "effective_engine": {
+    "dtype": "torch.bfloat16",
+    "max_seq_len": "4096",
+    "tensor_parallel_size": "4",
+    "pipeline_parallel_size": "1",
+    "data_parallel_size": "1",
+    "enforce_eager": "False",
+    "decode_context_parallel_size": "1"
+  },
+  "logical_to_physical_devices": "0->4, 1->5, 2->6, 3->7",
+  "selected_worker_log_lines": [
+    "INFO 12-11 16:53:30 [backends.py:421] [backbone] Compiling a graph for compile range (1, 2048) takes 22.56 s",
+    "INFO 12-11 16:53:30 [backends.py:421] [backbone] Compiling a graph for compile range (1, 2048) takes 22.65 s",
+    "INFO 12-11 16:53:30 [backends.py:421] [backbone] Compiling a graph for compile range (1, 2048) takes 23.00 s",
+    "INFO 12-11 16:53:30 [backends.py:421] [backbone] Compiling a graph for compile range (1, 2048) takes 23.10 s",
+    "Capturing CUDA graphs (FULL):   0%|          | 0/4 [00:00<?, ?it/s]",
+    "Capturing CUDA graphs (FULL):  25%|██▌       | 1/4 [00:00<00:02,  1.21it/s]",
+    "Capturing CUDA graphs (FULL):  50%|█████     | 2/4 [00:01<00:01,  1.63it/s]",
+    "Capturing CUDA graphs (FULL):  75%|███████▌  | 3/4 [00:01<00:00,  1.83it/s]",
+    "Capturing CUDA graphs (FULL): 100%|██████████| 4/4 [00:02<00:00,  1.96it/s]",
+    "Capturing CUDA graphs (FULL): 100%|██████████| 4/4 [00:02<00:00,  1.81it/s]",
+    "INFO 12-11 16:53:39 [model_runner.py:1216] Graph capturing finished in 4 secs, took 0.34 GiB",
+    "INFO 12-11 16:53:40 [model_runner.py:1216] Graph capturing finished in 4 secs, took 0.34 GiB"
+  ]
+}
