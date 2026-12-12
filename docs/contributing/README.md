@@ -95,8 +95,9 @@ the Omni copyright; the hook then exits non-zero so you restage the rewrite.
 Derived files that retain OpenMDW-1.1 obligations alongside Apache-2.0 use
 one license expression: `SPDX-License-Identifier: Apache-2.0 AND OpenMDW-1.1`.
 Keep the original copyright notices as well as the project notice. The header
-check requires one supported expression and rejects duplicate or unsupported
-license lines without rewriting their licensing. This is not a path exemption.
+check requires this expression only on the exact paths listed in
+`OPENMDW_FILES` in `tools/pre_commit/check_spdx_header.py`. Other files must use
+Apache-2.0. Duplicate or mismatched identifiers fail without being rewritten.
 
 #### Forbidden imports
 

@@ -69,16 +69,37 @@ def test_opt_in_timing_records_spans_and_restores_context(monkeypatch, tmp_path,
     assert ("transformer" in stages) is not fail
 
 
-def test_timing_context_is_restored_when_trace_emission_fails(monkeypatch):
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_missing_boot_id_keeps_trace_without_clock_domain(monkeypatch, tmp_path, error):
+    path = tmp_path / "timeline.jsonl"
+    monkeypatch.setenv("COSMOS3_EXECUTION_TIMING", "1")
+    monkeypatch.setenv("COSMOS3_TIMING_SYNC", "0")
+    monkeypatch.setenv("COSMOS3_WORKER_TIMELINE", str(path))
+
+    def unavailable(self):
+        assert str(self) == "/proc/sys/kernel/random/boot_id"
+        raise error
+
+    with monkeypatch.context() as patch:
+        patch.setattr(timing.Path, "read_text", unavailable)
+        assert Pipeline().forward() == 3
+    assert json.loads(path.read_text())["clock_domain"] is None
+    assert timing._CURRENT.get() is None
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_trace_write_failure_preserves_result_or_original_error(monkeypatch, tmp_path, fail):
     monkeypatch.setenv("COSMOS3_EXECUTION_TIMING", "1")
     monkeypatch.setenv("COSMOS3_TIMING_SYNC", "0")
 
-    def fail(self):
-        raise OSError("unwritable trace")
-
-    monkeypatch.setattr(timing.WorkerTiming, "emit", fail)
-    with pytest.raises(OSError, match="unwritable trace"):
-        Pipeline().forward()
+    monkeypatch.setenv("COSMOS3_WORKER_TIMELINE", str(tmp_path))
+    monkeypatch.setenv("COSMOS3_WORKER_STARTUP_TIMELINE", str(tmp_path))
+    pipeline = Pipeline(fail=fail)
+    if fail:
+        with pytest.raises(RuntimeError, match="inference failed"):
+            pipeline.forward()
+    else:
+        assert pipeline.forward() == 3
     assert timing._CURRENT.get() is None
 
 

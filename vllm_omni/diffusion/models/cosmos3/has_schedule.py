@@ -2,13 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Pure PyTorch Horizon-Aware Schedule helpers for FASTER.
-
-The functions operate in normalized rectified-flow time where 1 is noise and
-0 is clean. Converting normalized times to model timesteps (for example,
-``tau * 1000``) remains the caller's responsibility.
-"""
-
 from __future__ import annotations
 
 from typing import Literal
@@ -50,16 +43,7 @@ def compute_has_hit_times(
     formula: HASFormula = "paper_v1",
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Return per-position hit times with shape ``[B, H]``.
-
-    ``formula='paper_v1'`` implements ``u0 * (1-q)**alpha`` from the v1
-    manuscript. ``formula='paper_v3'`` implements ``u0 * (1-q**alpha)`` from
-    the current v3 manuscript and official implementation. The legacy aliases
-    ``paper`` and ``code`` map to ``paper_v1`` and ``paper_v3`` respectively.
-    The two formula families are identical at alpha=1.
-    Prefix entries are assigned the first valid suffix hit time; callers must
-    still force their local times to zero with the prefix mask.
-    """
+    """Return [B, H] hit times; callers must mask prefix positions separately."""
     _validate_inputs(prefix_lengths, horizon, alpha, u0, formula)
     device = prefix_lengths.device
     positions = torch.arange(horizon, device=device, dtype=dtype)[None, :]

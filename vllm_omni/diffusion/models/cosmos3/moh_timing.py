@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Versioned timing boundary shared by the worker, HTTP bridge and evaluator."""
 
 import math
 import time
@@ -10,11 +9,6 @@ MOH_TIMING_CONTRACT = "moh_sample_actions_v2"
 
 
 def model_infer_ms(timing: Any, contract: Any) -> float | None:
-    """Accept only a worker's explicitly versioned sampler measurement.
-
-    Old policy timings measured HTTP round trips. Never silently reuse them
-    as model timings, or substitute job/pipeline/profiler durations.
-    """
     if contract != MOH_TIMING_CONTRACT or not isinstance(timing, dict):
         return None
     value = timing.get("infer_ms")

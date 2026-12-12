@@ -26,6 +26,10 @@ Batched conditioning and multiple requested outputs are rejected before latent
 preparation; the sampler also rejects unexpected batched latents. The batch-one
 NumPy noise sequence is unchanged for synchronous and streaming calls.
 
+Both native profiles preserve the JSON prompt's aspect ratio in text conditioning
+even if the padded canvas or requested ratio differs. This does not resize the
+canvas. Ordinary generation still resolves conflicting metadata to the canvas.
+
 The core has no dependency on the policy HTTP frontend, client plugin or LIBERO
 installation. A separate frontend may create channels and consume these callbacks.
 Non-streaming inference does not require callback configuration. Callback
@@ -52,6 +56,10 @@ timestamps. Input transfer and output conversion remain outside the interval.
 With timing disabled (the default), no timing synchronization is added and the
 diffusion pipeline profiler remains available. When enabled, sampler timing and
 the pipeline profiler are mutually exclusive.
+
+Worker traces use a null `clock_domain` when the host boot ID is unavailable.
+Do not correlate such timestamps across processes. Trace write failures are
+logged without replacing the inference result or original exception.
 
 `return_video` controls video decoding and delivery only. Both video-enabled and
 action-only requests finish the full sampling grid and return all 16 actions in

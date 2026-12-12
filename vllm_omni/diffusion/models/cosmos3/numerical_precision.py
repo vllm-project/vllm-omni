@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Explicit accuracy profile for comparing CUDA and Ascend Cosmos3 inference."""
 
 import os
 
@@ -8,11 +7,6 @@ import torch
 
 
 def configure_numerical_precision(device: torch.device, dtype: torch.dtype) -> bool:
-    """Configure every model worker, including workers started with spawn.
-
-    FP32 alone does not disable TF32/HF32. Keep this diagnostic profile opt-in:
-    BF16 deployment and other models retain their existing execution policy.
-    """
     enabled = os.environ.get("COSMOS3_STRICT_PRECISION", "0")
     if enabled not in {"0", "1"}:
         raise ValueError("COSMOS3_STRICT_PRECISION must be 0 or 1")
