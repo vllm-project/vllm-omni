@@ -137,9 +137,9 @@ repetition penalty 1.2. Its HNR floor is **0.5 dB for those two requests only**.
 Other scenarios and the shared default retain 1.0 dB. ASR and exact sample
 comparison across raw PCM, SSE and complete WAV remain required.
 
-The same 32 kHz, libsndfile PCM16 measurement on the original checkpoint
+The historical 32 kHz, libsndfile PCM16 calibration used the original checkpoint
 (`27b5a5f5f541a1db3a51d6fd1b0fc7147b92cd01`) with official reference source
-`12fac06eb8fa53bad8b3941d3cb11e9c869477c4` gave:
+`12fac06eb8fa53bad8b3941d3cb11e9c869477c4` and an earlier HNR estimator:
 
 | Path | Measured HNR (dB) |
 | --- | ---: |
@@ -159,5 +159,6 @@ for the matching-precision comparison; original files and sampling semantics
 are unchanged. Natural official streaming states are a different contract and
 were not assumed waveform-equivalent. CPU regressions continue to reject
 silence, constant signals and white noise at the calibrated floor, including
-32 kHz noise. These measurements calibrate this protocol case; they do not
-establish a universal Soprano quality floor or a subjective quality score.
+32 kHz noise. The current V2 case on RTX 4090 Laptop scored 4.35 dB with the shared
+estimator. The historical 0.5 dB floor remains scoped to this diagnostic
+case while L4 results are pending.
