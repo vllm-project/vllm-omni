@@ -13,6 +13,7 @@ from vllm.outputs import CompletionOutput, PoolingOutput, PoolingRequestOutput, 
 from vllm.sampling_params import RequestOutputKind
 from vllm.tokenizers import TokenizerLike
 from vllm.v1.engine import EngineCoreOutput, EngineCoreRequest, FinishReason
+from vllm.v1.engine.admission_control import SharedAdmissionStats
 from vllm.v1.engine.output_processor import OutputProcessor as VLLMOutputProcessor
 from vllm.v1.engine.output_processor import (
     OutputProcessorOutput,
@@ -506,6 +507,7 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
         log_stats: bool,
         stream_interval: int = 1,
         tracing_enabled: bool = False,
+        admission_stats: SharedAdmissionStats | None = None,
         engine_core_output_type: str | None = None,
         output_modality: OutputModality = OutputModality.TEXT,
     ):
@@ -515,6 +517,8 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
             tokenizer: Tokenizer for detokenizing text outputs
             log_stats: Whether to log statistics
             stream_interval: Stream interval for output generation
+            admission_stats: Shared admission-control stats forwarded to the
+                base OutputProcessor.
             engine_core_output_type: Optional output type string (e.g.,
                 "image", "audio", "latent", "token_ids"). Converted to OutputModality
                 internally. Kept for backward compatibility with
@@ -528,6 +532,7 @@ class MultimodalOutputProcessor(VLLMOutputProcessor):
             collect_stats=log_stats,
             stream_interval=stream_interval,
             tracing_enabled=tracing_enabled,
+            admission_stats=admission_stats,
         )
         # Convert string-based engine_core_output_type to OutputModality
         if engine_core_output_type is not None:
