@@ -95,6 +95,7 @@ class ResBlock(torch.nn.Module):
     ):
         super().__init__()
         self.causal = causal
+        self.cuda_channels_last = False
         self.convs1 = nn.ModuleList()
         self.convs2 = nn.ModuleList()
 
@@ -126,6 +127,14 @@ class ResBlock(torch.nn.Module):
         self.activations2 = nn.ModuleList([Snake(channels, alpha_logscale=False) for _ in range(len(self.convs2))])
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.cuda_channels_last and x.is_cuda and not self.training:
+            x = x.transpose(1, 2).contiguous().transpose(1, 2)
+            for activation1, conv1, activation2, conv2 in zip(
+                self.activations1, self.convs1, self.activations2, self.convs2, strict=True
+            ):
+                branch = self._channels_last_conv(activation1(x), conv1)
+                x = self._channels_last_conv(activation2(branch), conv2) + x
+            return x
         for idx in range(len(self.convs1)):
             xt = self.activations1[idx](x)
             xt = self.convs1[idx](xt)
@@ -133,6 +142,19 @@ class ResBlock(torch.nn.Module):
             xt = self.convs2[idx](xt)
             x = xt + x
         return x
+
+    @staticmethod
+    def _channels_last_conv(x: torch.Tensor, layer: nn.Conv1d) -> torch.Tensor:
+        # A singleton height exposes cuDNN's channels-last kernels for this temporal convolution.
+        return F.conv2d(
+            x.unsqueeze(2),
+            layer.weight.unsqueeze(2),
+            layer.bias,
+            (1, layer.stride[0]),
+            (0, layer.padding[0]),
+            (1, layer.dilation[0]),
+            layer.groups,
+        ).squeeze(2)
 
     def remove_weight_norm(self) -> int:
         """Fold this block's conv weight norms; returns the folded count."""
@@ -668,7 +690,7 @@ class HiFTGenerator(nn.Module):
         )
         self.f0_predictor = f0_predictor
 
-    def enable_cuda_fp16_convolutions(self) -> None:
+    def enable_cuda_fp16_convolutions(self, *, channels_last_resblocks: bool = False) -> None:
         """Convert decoder convolution weights once, before graph capture."""
         for block in (
             self.conv_pre,
@@ -682,6 +704,20 @@ class HiFTGenerator(nn.Module):
                 if isinstance(layer, (nn.Conv1d, nn.ConvTranspose1d)):
                     layer.half()
         self.cuda_fp16_convolutions = True
+        if channels_last_resblocks:
+            for block in (*self.source_resblocks, *self.resblocks):
+                layers = (*block.convs1, *block.convs2)
+                if block.causal or not all(
+                    type(layer) is nn.Conv1d and isinstance(layer.weight, nn.Parameter) for layer in layers
+                ):
+                    continue
+                with torch.no_grad():
+                    for layer in layers:
+                        weight = layer.weight
+                        weight.set_(weight.transpose(1, 2).contiguous().transpose(1, 2))
+                for activation in (*block.activations1, *block.activations2):
+                    activation.preserve_channels_last = True
+                block.cuda_channels_last = True
 
     def enable_parallel_cuda_resblocks(self, device: torch.device) -> None:
         """Create side streams before capturing MiniCPM's inference graphs."""

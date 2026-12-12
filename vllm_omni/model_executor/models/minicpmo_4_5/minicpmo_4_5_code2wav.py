@@ -2053,7 +2053,9 @@ class MiniCPMO45Code2Wav(nn.Module):
                 os.getenv("VLLM_OMNI_REPLICA_ID", "0"),
             )
         if current_omni_platform.is_cuda() and read_bool_flag(extra, "hift_cuda_fp16_convolutions", False):
-            token2wav.hift.enable_cuda_fp16_convolutions()
+            token2wav.hift.enable_cuda_fp16_convolutions(
+                channels_last_resblocks=read_bool_flag(extra, "hift_cuda_channels_last_resblocks", False)
+            )
             logger.info("MiniCPM-o HiFT CUDA convolutions use FP16 with FP32 excitation and spectral synthesis")
         self.backend = BatchedToken2Wav(
             token2wav,

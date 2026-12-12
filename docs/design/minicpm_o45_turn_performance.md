@@ -125,7 +125,11 @@ Mean first-audio latency was 1,019 and 1,042 ms, respectively.
 The default MiniCPM-o CUDA deployment sets `hift_cuda_fp16_convolutions: true`
 in the shared-memory connector options for CUDA. HiFT uses FP16 for decoder
 convolutions and FP32 for excitation, spectral reconstruction and waveform
-synthesis. Set the option to false to use FP32 decoder convolutions.
+synthesis. Set the option to false to use FP32 decoder convolutions. The CUDA
+profile also sets `hift_cuda_channels_last_resblocks`. Supported residual
+blocks keep channel values adjacent in memory across their convolutions and
+Snake activations. Their convolution kernels, dilation and learned weights
+are preserved. The option can be switched off independently.
 
 `cfm_float16: true` in connector `extra` opts CUDA or ROCm Code2Wav into FP16
 for the CFM estimator, its random-noise table and attention caches. The flow

@@ -3148,6 +3148,33 @@ def test_parallel_hift_resblocks_replay_in_original_sum_order():
             torch.testing.assert_close(result, reference(), rtol=0, atol=0)
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.hip is not None, reason="CUDA channels-last convolution"
+)
+def test_hift_channels_last_resblock_replays_dense_waveform():
+    torch.manual_seed(7)
+    model = _small_hift()
+    model.remove_weight_norm()
+    model.enable_cuda_fp16_convolutions()
+    block = model.source_resblocks[0]
+    channels = block.convs1[0].in_channels
+    x = torch.randn(3, channels, 57, device="cuda", dtype=torch.float16)
+    with torch.inference_mode():
+        expected = [block(x * factor) for factor in (1, -0.25)]
+        keys = set(block.state_dict())
+        model.enable_cuda_fp16_convolutions(channels_last_resblocks=True)
+        assert set(block.state_dict()) == keys and block.cuda_channels_last
+        torch.testing.assert_close(block(x), expected[0], rtol=2e-3, atol=2e-3)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            waveform = block(x)
+        x.mul_(-0.25)
+        graph.replay()
+        assert waveform.transpose(1, 2).is_contiguous()
+        assert block.convs1[0].weight.stride(1) == 1
+        torch.testing.assert_close(waveform, expected[1], rtol=2e-3, atol=2e-3)
+
+
 def _fp16_whole_euler_options(monkeypatch, **overrides):
     pool = torch.cuda.graph_pool_handle()
     monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)

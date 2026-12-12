@@ -187,6 +187,7 @@ platforms:
           ref_setup_batch_size: 4
           token2wav_float16: true
           hift_cuda_fp16_convolutions: true
+          hift_cuda_channels_last_resblocks: true
           token2wav_runtime_prompt_cache_size: 16
           # BatchedToken2Wav owns its caches; omit unused upstream chunk buffers
           # before device placement, saving about 1.04 GiB per FP16 replica.
