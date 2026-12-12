@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, call
 
@@ -26,6 +27,7 @@ def _make_omni(*, stage_types: list[str]) -> AsyncOmni:
     omni._paused = False
     omni._admitting = 0
     omni._hold_admission_until_resume = False
+    omni._failed_ar_sleep_stages = set()
     omni._paused_stage_ids = set()
     omni._sleeping_tags = set()
     omni._stage_sleeping_tags = {}
@@ -686,8 +688,6 @@ def test_sleep_failure_preserves_explicit_pause_and_keeps_post_dispatch_closed()
         assert omni_paused._paused is True
         assert omni_paused._hold_admission_until_resume is True
 
-        # 2. Post-dispatch AR sleep RPC failure stays fail-closed (no sleeping tags recorded)
-        # even if a subsequent sleep() fails before dispatch; only resume_generation() reopens it.
         omni_rpc_fail = _make_omni(stage_types=["llm"])
         omni_rpc_fail._engine_core_rpc = AsyncMock(side_effect=RuntimeError("engine sleep rpc failed"))
 
@@ -695,7 +695,8 @@ def test_sleep_failure_preserves_explicit_pause_and_keeps_post_dispatch_closed()
             await omni_rpc_fail.sleep(level=1, mode="abort")
 
         assert omni_rpc_fail._paused is True
-        assert omni_rpc_fail._hold_admission_until_resume is True
+        assert omni_rpc_fail._hold_admission_until_resume is False
+        assert omni_rpc_fail._failed_ar_sleep_stages == {0}
         assert not omni_rpc_fail._sleeping_tags
 
         omni_rpc_fail._clear_frontend_mm_cache = AsyncMock(side_effect=RuntimeError("pre-dispatch fail"))
@@ -703,7 +704,109 @@ def test_sleep_failure_preserves_explicit_pause_and_keeps_post_dispatch_closed()
             await omni_rpc_fail.sleep(level=1, mode="abort")
 
         assert omni_rpc_fail._paused is True
-        assert omni_rpc_fail._hold_admission_until_resume is True
+        assert omni_rpc_fail._failed_ar_sleep_stages == {0}
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+def test_post_dispatch_ar_sleep_failure_warns_on_wake_and_recovers_via_sleep_or_resume(caplog):
+    async def run() -> None:
+        omni = _make_omni(stage_types=["llm"])
+        omni._engine_core_rpc = AsyncMock(side_effect=RuntimeError("engine sleep rpc failed"))
+
+        with pytest.raises(RuntimeError, match="engine sleep rpc failed"):
+            await omni.sleep(level=1, mode="abort")
+
+        with caplog.at_level(logging.WARNING, logger="vllm_omni.entrypoints.async_omni"):
+            acks = await omni.wake_up()
+
+        assert acks == []
+        assert omni._paused is True
+        assert omni._failed_ar_sleep_stages == {0}
+        assert any(
+            rec.levelno == logging.WARNING and "failed AR sleep RPC on stage(s) [0]" in rec.message
+            for rec in caplog.records
+        )
+
+        omni._engine_core_rpc = AsyncMock(return_value=[True])
+        await omni.sleep(level=1, mode="abort")
+        assert omni._failed_ar_sleep_stages == set()
+        assert omni._paused is True
+
+        await omni.wake_up()
+        assert omni._paused is False
+
+        omni_resume = _make_omni(stage_types=["llm"])
+        omni_resume._engine_core_rpc = AsyncMock(side_effect=RuntimeError("engine sleep rpc failed"))
+        with pytest.raises(RuntimeError, match="engine sleep rpc failed"):
+            await omni_resume.sleep(level=1, mode="abort")
+
+        omni_resume._engine_core_rpc = AsyncMock(return_value=[True])
+        await omni_resume.resume_generation()
+        assert omni_resume._failed_ar_sleep_stages == set()
+        assert omni_resume._paused is False
+
+        omni_explicit = _make_omni(stage_types=["llm"])
+        await omni_explicit.pause_generation(mode="abort")
+        omni_explicit._engine_core_rpc = AsyncMock(side_effect=RuntimeError("engine sleep rpc failed"))
+        with pytest.raises(RuntimeError, match="engine sleep rpc failed"):
+            await omni_explicit.sleep(level=1, mode="abort")
+
+        omni_explicit._engine_core_rpc = AsyncMock(return_value=[True])
+        await omni_explicit.sleep(level=1, mode="abort")
+        assert omni_explicit._failed_ar_sleep_stages == set()
+        assert omni_explicit._hold_admission_until_resume is True
+
+        await omni_explicit.wake_up()
+        assert omni_explicit._paused is True
+        assert omni_explicit._hold_admission_until_resume is True
+
+        await omni_explicit.resume_generation()
+        assert omni_explicit._paused is False
+
+    asyncio.run(run())
+
+
+@pytest.mark.cpu
+def test_post_dispatch_ar_sleep_failure_is_per_stage_and_warns_after_other_stage_wakes(caplog):
+    async def run() -> None:
+        omni = _make_omni(stage_types=["llm", "llm"])
+
+        async def rpc(method: str, *, stage_ids=None, **kwargs):
+            if method == "sleep" and stage_ids == [0]:
+                raise RuntimeError("stage 0 sleep rpc failed")
+            return [True]
+
+        omni._engine_core_rpc = AsyncMock(side_effect=rpc)
+
+        with pytest.raises(RuntimeError, match="stage 0 sleep rpc failed"):
+            await omni.sleep(stage_ids=[0], level=1, mode="abort")
+
+        assert omni._paused is True
+        assert omni._failed_ar_sleep_stages == {0}
+
+        await omni.sleep(stage_ids=[1], level=1, mode="abort")
+        assert omni._failed_ar_sleep_stages == {0}
+
+        with caplog.at_level(logging.WARNING, logger="vllm_omni.entrypoints.async_omni"):
+            await omni.wake_up(stage_ids=[1])
+
+        assert not omni._sleeping_tags
+        assert omni._paused is True
+        assert omni._failed_ar_sleep_stages == {0}
+        assert any(
+            rec.levelno == logging.WARNING and "failed AR sleep RPC on stage(s) [0]" in rec.message
+            for rec in caplog.records
+        )
+
+        await omni.resume_generation(stage_ids=[1])
+        assert omni._paused is True
+        assert omni._failed_ar_sleep_stages == {0}
+
+        await omni.resume_generation(stage_ids=[0])
+        assert omni._failed_ar_sleep_stages == set()
+        assert omni._paused is False
 
     asyncio.run(run())
 

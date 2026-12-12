@@ -247,7 +247,12 @@ each affected offline or serving entrypoint. Sleep must wait for in-flight
 `generate()` admission before EngineCore offload; `wake_up` restores
 admission once all sleeping tags are warm and no other `sleep` is in flight,
 unless an explicit `pause_generation()` or `release_kv_cache_memory()` holds it
-until `resume_generation()`. Sleeping tags are tracked per
+until `resume_generation()`, or an AR `EngineCore.sleep` RPC failed or was
+cancelled post-dispatch. Post-dispatch AR sleep failures latch those stages
+fail-closed until a subsequent `sleep()` succeeds for them (followed by
+`wake_up()`) or `resume_generation()` explicitly resumes them; `wake_up()` logs
+a warning if admission remains held by a failed AR sleep when all sleeping tags
+are warm. Sleeping tags are tracked per
 stage so `wake_up(stage_ids=[0])` does not skip a later `wake_up(stage_ids=[1])`.
 Streaming input pumps take an admission slot immediately before each EngineCore
 ADD or update, not while waiting for the next client chunk. Frontend abort

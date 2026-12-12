@@ -159,6 +159,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         # all sleeping tags are restored, matching upstream vLLM AsyncLLM so
         # sleep -> wake_up -> generate keeps working.
         self._hold_admission_until_resume: bool = False
+        self._failed_ar_sleep_stages: set[int] = set()
         # Stages whose scheduler pause_generation closed (AR in any mode,
         # diffusion with mode="keep"); admission stays closed until
         # resume_generation has reopened all of them.
@@ -614,9 +615,10 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         )
 
     def _maybe_reopen_admission_locked(self) -> None:
-        """Clear ``_paused`` when no hold, sleeping tag, or in-flight sleep remains."""
+        """Clear ``_paused`` when no hold, failed AR sleep, sleeping tag, or in-flight sleep remains."""
         if (
             not getattr(self, "_hold_admission_until_resume", False)
+            and not getattr(self, "_failed_ar_sleep_stages", None)
             and not getattr(self, "_sleeping_tags", None)
             and getattr(self, "_inflight_sleeps", 0) == 0
             and not getattr(self, "_idle_closed", False)
@@ -1436,19 +1438,23 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             logger.info("[%s] Resuming AR stage(s) %s via EngineCore", self._name, ar_stage_ids)
             await self._engine_core_rpc("resume_scheduler", stage_ids=ar_stage_ids)
             self._paused_stage_ids.difference_update(ar_stage_ids)
+            failed_ar = getattr(self, "_failed_ar_sleep_stages", None)
+            if failed_ar:
+                failed_ar.difference_update(ar_stage_ids)
         diffusion_stage_ids = [sid for sid in diffusion_stage_ids if sid in self._paused_stage_ids]
         if diffusion_stage_ids:
             logger.info("[%s] Resuming diffusion stage(s) %s via DiffusionEngine", self._name, diffusion_stage_ids)
             await self._engine_core_rpc("resume_scheduler", stage_ids=diffusion_stage_ids)
             self._paused_stage_ids.difference_update(diffusion_stage_ids)
 
-        if self._paused_stage_ids:
+        remaining_paused = self._paused_stage_ids | getattr(self, "_failed_ar_sleep_stages", set())
+        if remaining_paused:
             # Reopening admission now would let new requests queue on a stage
             # whose scheduler is still closed.
             logger.info(
                 "[%s] Admission stays paused: stage(s) %s are still paused",
                 self._name,
-                sorted(self._paused_stage_ids),
+                sorted(remaining_paused),
             )
             return
 
@@ -1632,7 +1638,12 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         admission reopens automatically (matching upstream vLLM ``AsyncLLM``
         where ``EngineCore.wake_up`` auto-resumes the scheduler), unless an
         explicit :meth:`pause_generation` (or :meth:`release_kv_cache_memory`)
-        holds admission until :meth:`resume_generation`.
+        holds admission until :meth:`resume_generation`, or an AR
+        ``EngineCore.sleep`` RPC failed or was cancelled post-dispatch. In the
+        post-dispatch AR failure case, affected stage(s) stay latched
+        fail-closed until a subsequent :meth:`sleep` succeeds for them
+        (followed by :meth:`wake_up`) or :meth:`resume_generation` explicitly
+        resumes them.
         """
         # Validate before touching admission state. Raising after
         # ``_paused = True`` would wedge generate() for good: nothing was
@@ -1687,7 +1698,11 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                         args=(level, mode),
                     )
                 except BaseException:
-                    self._hold_admission_until_resume = True
+                    failed_ar = getattr(self, "_failed_ar_sleep_stages", None)
+                    if failed_ar is None:
+                        failed_ar = set()
+                        self._failed_ar_sleep_stages = failed_ar
+                    failed_ar.update(ar_stage_ids)
                     raise
                 # EngineCore.sleep has no OmniACK handshake; emit stage-level SUCCESS
                 # markers so callers/tests that count ACKs keep a stable API.
@@ -1703,6 +1718,9 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
                     for sid in ar_stage_ids
                 )
                 self._record_stage_sleep(ar_stage_ids, sleep_tags)
+                failed_ar = getattr(self, "_failed_ar_sleep_stages", None)
+                if failed_ar:
+                    failed_ar.difference_update(ar_stage_ids)
                 if level == 2 and not ar_level2_wake_enabled():
                     self._level2_sleeping = True
 
@@ -1793,10 +1811,13 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         Restores the frontend ``_paused`` admission gate once all sleeping
         tags across all stages are warm, unless an explicit
         :meth:`pause_generation` or :meth:`release_kv_cache_memory` holds
-        admission until :meth:`resume_generation`. Partial wakes (e.g.
-        ``tags=["weights"]`` while ``kv_cache`` is still asleep, or waking a
-        subset of sleeping stages) keep ``_paused`` closed until the remaining
-        sleeping tags are restored.
+        admission until :meth:`resume_generation`, or an AR stage remains
+        latched fail-closed after a post-dispatch ``EngineCore.sleep`` failure
+        (in which case a warning is logged; retry :meth:`sleep` for the failed
+        stage(s) or call :meth:`resume_generation` to reopen admission).
+        Partial wakes (e.g. ``tags=["weights"]`` while ``kv_cache`` is still
+        asleep, or waking a subset of sleeping stages) keep ``_paused`` closed
+        until the remaining sleeping tags are restored.
         """
         self._check_idle_lifecycle()
         self._final_output_handler()
@@ -1821,7 +1842,25 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         else:
             requested_tags = [t for t in tags if t in _current_tags]
         if not requested_tags:
-            logger.info(f"[{self._name}] Requested tags {tags} are already warm. Skipping wake_up.")
+            failed_ar = sorted(getattr(self, "_failed_ar_sleep_stages", ()))
+            if failed_ar and self._paused:
+                logger.warning(
+                    "[%s] Requested tags %s are already warm, but frontend admission remains "
+                    "paused after a failed AR sleep RPC on stage(s) %s; retry sleep() for "
+                    "those stage(s) or call resume_generation() to reopen admission.",
+                    self._name,
+                    tags,
+                    failed_ar,
+                )
+            elif getattr(self, "_hold_admission_until_resume", False) and self._paused:
+                logger.info(
+                    "[%s] Requested tags %s are already warm, but frontend admission remains "
+                    "held until resume_generation() is called.",
+                    self._name,
+                    tags,
+                )
+            else:
+                logger.info(f"[{self._name}] Requested tags {tags} are already warm. Skipping wake_up.")
             return []
 
         final_acks: list[OmniACK] = []
@@ -1871,10 +1910,25 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             # cannot wedge admission closed.
             # Always notify parked waiters (e.g. generate() waiting on sleeping
             # tags after wake_up(tags=["weights"]) + resume_generation(), #8678).
+            failed_ar: list[int] = []
             with anyio.CancelScope(shield=True):
                 async with self._pause_cond:
                     self._maybe_reopen_admission_locked()
+                    if (
+                        self._paused
+                        and not getattr(self, "_sleeping_tags", None)
+                        and getattr(self, "_inflight_sleeps", 0) == 0
+                    ):
+                        failed_ar = sorted(getattr(self, "_failed_ar_sleep_stages", ()))
                     self._pause_cond.notify_all()
+            if failed_ar:
+                logger.warning(
+                    "[%s] All sleeping tags are warm, but frontend admission remains paused "
+                    "after a failed AR sleep RPC on stage(s) %s; retry sleep() for those "
+                    "stage(s) or call resume_generation() to reopen admission.",
+                    self._name,
+                    failed_ar,
+                )
 
     async def _wake_diffusion(self, stage_ids: list[int], requested_tags: list[str]) -> list[OmniACK]:
         """Worker-level wake RPC for diffusion stages only."""
