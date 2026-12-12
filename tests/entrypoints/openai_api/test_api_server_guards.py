@@ -55,16 +55,21 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.routing import APIRoute, APIWebSocketRoute
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 from starlette.datastructures import State
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.types import ASGIApp
 from starlette.websockets import WebSocketDisconnect
 from vllm.entrypoints.anthropic import api_router as anthropic_api_router
+from vllm.entrypoints.openai.models.protocol import BaseModelPath
+from vllm.entrypoints.openai.models.serving import OpenAIServingModels
+from vllm.entrypoints.serve.exception_handling.register import init_exception_handler
 from vllm.entrypoints.serve.instrumentator import metrics as metrics_api_router
 from vllm.entrypoints.serve.tokenize import api_router as tokenization_api_router
 from vllm.entrypoints.serve.tokenize.protocol import DetokenizeResponse, TokenizeResponse, TokenizerInfoResponse
 from vllm.exceptions import RetryableRequestError
+from vllm.renderers.hf import HfRenderer
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.config.config_factory import StageConfigFactory
@@ -1637,6 +1642,70 @@ def test_chat_completion_raw_body_guards_reject_lax_types(field, value, detail) 
 def test_chat_completion_raw_body_guards_allow_null_defaults(raw_body) -> None:
     """Explicit JSON null keeps the upstream request model's default behavior."""
     api_server._validate_chat_completion_raw_body(raw_body)
+
+
+@pytest.mark.parametrize("mode", ["http", "sse", "batch"])
+@pytest.mark.parametrize(
+    ("max_tokens", "input_tokens", "parameter"),
+    [(9, 1, "max_tokens"), (1, 9, "input_tokens")],
+    ids=["output-limit", "input-limit"],
+)
+async def test_chat_completion_preprocessing_validation_returns_bad_request(
+    mocker, request: pytest.FixtureRequest, mode: str, max_tokens: int, input_tokens: int, parameter: str
+) -> None:
+    engine_client = mocker.MagicMock(errored=False, stage_configs=[])
+    engine_client.resolve_entry_stage_id.return_value = 0
+    model_config = engine_client.model_config
+    model_config.max_model_len = 8
+    model_config.multimodal_config = None
+    model_config.renderer_num_workers = 1
+    model_config.supports_multimodal_inputs = False
+    engine_client.vllm_config.model_config = model_config
+    engine_client.vllm_config.kv_transfer_config = None
+
+    renderer = HfRenderer(engine_client.vllm_config, tokenizer=None)
+    request.addfinalizer(renderer.shutdown)
+    mocker.patch.object(renderer, "get_tokenizer", return_value=mocker.Mock())
+    mocker.patch.object(renderer, "render_messages_async", return_value=([], {"prompt_token_ids": [1] * input_tokens}))
+    engine_client.renderer = renderer
+    models = OpenAIServingModels(engine_client, [BaseModelPath(name="demo-model", model_path="unused")])
+    online_renderer = mocker.Mock()
+    online_renderer.validate_chat_template.return_value = None
+
+    path = "/v1/chat/completions"
+    messages = [{"role": "user", "content": "hello"}]
+    body = {"model": "demo-model", "messages": messages, "max_tokens": max_tokens, "stream": mode == "sse"}
+    serving_class = api_server.OmniOpenAIServingChat
+    state_key = "openai_serving_chat"
+    if mode == "batch":
+        path += "/batch"
+        body["messages"] = [messages]
+        serving_class = api_server.OmniOpenAIServingChatBatch
+        state_key = "openai_serving_chat_batch"
+
+    app = FastAPI()
+    app.state.args = Namespace(log_error_stack=False)
+    handler = serving_class(
+        engine_client,
+        models,
+        response_role="assistant",
+        online_renderer=online_renderer,
+        request_logger=None,
+        chat_template=None,
+        chat_template_content_format="auto",
+    )
+    setattr(app.state, state_key, handler)
+    init_exception_handler(app)
+    app.include_router(api_server.router)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://testserver") as client:
+        response = await client.post(path, json=body)
+
+    assert response.status_code == 400, response.text
+    error = response.json()["error"]
+    assert error["type"] == "BadRequestError"
+    assert error["param"] == parameter
+    assert error["code"] == 400
+    engine_client.generate.assert_not_called()
 
 
 @pytest.mark.parametrize("stream", [False, True], ids=["http", "sse"])
