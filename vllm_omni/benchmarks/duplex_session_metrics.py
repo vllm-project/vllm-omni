@@ -16,7 +16,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from vllm_omni.metrics.definitions import compute_audio_rtf
 
@@ -48,6 +48,7 @@ DUPLEX_RESPONSE_LATENCY_FIELDS = (
     ("ttfp_ms", "duplex_response_ttfp_ms", "server TTFP", 3, "ms"),
     ("client_ttft_ms", "duplex_client_ttft_ms", "client TTFT", 3, "ms"),
     ("client_ttfp_ms", "duplex_client_ttfp_ms", "client append TTFP", 3, "ms"),
+    ("stats_ttfp_ms", "duplex_stats_ttfp_ms", "stats speak-open TTFP", 3, "ms"),
     ("client_rtf", "duplex_client_rtf", "client append RTF", 6, ""),
     ("busy_rtf", "duplex_busy_rtf", "busy RTF", 6, ""),
     ("stall_ratio", "duplex_stall_ratio", "stall ratio", 6, ""),
@@ -169,14 +170,105 @@ def session_stats_turn_metrics(
     }
 
 
+def session_stats_speak_open_ttfp_ms(
+    turns: Sequence[object],
+    response_id: str,
+    *,
+    audio_stage_id: int | None,
+) -> float | None:
+    """Milliseconds from ``response_id``'s speak-open chunk to its first audio piece.
+
+    The speak-open chunk is the epoch's earliest chunk whose work on ``audio_stage_id`` starts after
+    the previous response's audio and before this response's first audio piece. None unless the
+    response's turn is final and bound to it alone. Chunks are handled in order, so a chunk submitted
+    before the last one that worked for earlier audio cannot open this response: the key is also None
+    when the candidate itself worked for earlier audio, or when the real speak-open chunk's work may
+    have been dropped as a late span (see ``_late_spans_may_hold``).
+    """
+    turn = next(
+        (t for t in turns if isinstance(t, Mapping) and response_id in (t.get("response_ids") or ())),
+        None,
+    )
+    if audio_stage_id is None or turn is None or not turn_is_final(turn) or turn.get("response_ids") != [response_id]:
+        return None
+    epoch_turns = [t for t in turns if isinstance(t, Mapping) and t.get("epoch") == turn.get("epoch")]
+    pieces = [
+        (piece.get("response_id"), int(piece["emitted_ns"]))
+        for t in epoch_turns
+        for piece in t.get("audio") or ()
+        if isinstance(piece, Mapping) and isinstance(piece.get("emitted_ns"), int)
+    ]
+    first = min((ns for rid, ns in pieces if rid == response_id), default=None)
+    if first is None:
+        return None
+    previous = max((ns for rid, ns in pieces if rid != response_id and ns < first), default=None)
+    chunks = [
+        (int(chunk["submitted_ns"]), _stage_work_starts(chunk, audio_stage_id))
+        for t in epoch_turns
+        for chunk in t.get("chunks") or ()
+        if isinstance(chunk, Mapping) and isinstance(chunk.get("submitted_ns"), int)
+    ]
+    opened = [
+        submitted
+        for submitted, starts in chunks
+        if any((previous is None or start > previous) and start < first for start in starts)
+    ]
+    last_earlier_audio_chunk_ns = max(
+        (submitted for submitted, starts in chunks if previous is not None and any(s <= previous for s in starts)),
+        default=None,
+    )
+    if not opened or (last_earlier_audio_chunk_ns is not None and min(opened) <= last_earlier_audio_chunk_ns):
+        return None
+    if any(
+        _late_spans_may_hold(t, audio_stage_id, after_ns=last_earlier_audio_chunk_ns, before_ns=min(opened))
+        for t in epoch_turns
+    ):
+        return None
+    return round((first - min(opened)) / 1e6, 3)
+
+
+def _stage_work_starts(chunk: Mapping[str, Any], stage_id: int) -> list[int]:
+    """Start times of ``chunk``'s spans on ``stage_id``."""
+    return [
+        int(span[0])
+        for work in chunk.get("stage_work") or ()
+        if isinstance(work, Mapping) and work.get("stage_id") == stage_id
+        for span in work.get("spans") or ()
+    ]
+
+
+def _late_spans_may_hold(turn: Mapping[str, Any], audio_stage_id: int, *, after_ns: int | None, before_ns: int) -> bool:
+    """Whether ``turn`` dropped spans that could be the speak-open work of a chunk submitted in between.
+
+    A final turn counts spans that arrive after it became final in ``late_spans`` instead of keeping
+    them. Its chunks after the last one with ``audio_stage_id`` work show no such work; one submitted
+    after ``after_ns`` and before the candidate (``before_ns``) may be the real speak-open chunk.
+    """
+    late = turn.get("late_spans")
+    if not turn.get("final") or not isinstance(late, int) or late <= 0:
+        return False
+    chunks = sorted(
+        (c for c in turn.get("chunks") or () if isinstance(c, Mapping) and isinstance(c.get("submitted_ns"), int)),
+        key=lambda c: int(c["submitted_ns"]),
+    )
+    worked = [index for index, chunk in enumerate(chunks) if _stage_work_starts(chunk, audio_stage_id)]
+    trailing = chunks[worked[-1] + 1 :] if worked else chunks
+    return any(
+        (after_ns is None or int(chunk["submitted_ns"]) > after_ns) and int(chunk["submitted_ns"]) < before_ns
+        for chunk in trailing
+    )
+
+
 def apply_session_stats_to_request_metrics(
     request_metrics: Sequence[dict[str, object]],
     session_stats: Mapping[str, object] | None,
 ) -> None:
     """Copy RFC #8325 turn fields onto request rows that share a ``response_id``.
 
+    ``stats_ttfp_ms`` is derived from every turn of the response's epoch.
+
     No-op when ``session_stats`` is omitted (server did not collect, or the
-    client never asked). Same keys as the Seed-TTS probe's ``turn_session_stats``.
+    client never asked).
     """
     if session_stats is None:
         return
@@ -221,6 +313,11 @@ def apply_session_stats_to_request_metrics(
                 "server_stats_final": bool(derived.get("final")),
                 "server_missing_stage_ids": derived.get("missing_stage_ids", []),
                 "server_stage_ids": reported_stage_ids,
+                "stats_ttfp_ms": (
+                    session_stats_speak_open_ttfp_ms(turns, response_id, audio_stage_id=max(stage_ids, default=None))
+                    if stage_ids is not None
+                    else None
+                ),
             }
         )
 
@@ -338,7 +435,7 @@ def collect_duplex_session_metrics(
     )
     from vllm_omni.clients.duplex import distribution_summary
 
-    for field in ("client_ttft_ms", "client_ttfp_ms"):
+    for field in ("client_ttft_ms", "client_ttfp_ms", "stats_ttfp_ms"):
         if (summary := distribution_summary(_finite_nonnegative(request_metrics, field))) is not None:
             session_metrics[field] = summary
     stream_metrics = collector.global_timing_summary(
