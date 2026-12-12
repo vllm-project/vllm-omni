@@ -465,6 +465,20 @@ class DuplexSessionRunner:
             )
         )
 
+    def on_turn_controller_output(
+        self,
+        stage_id: int,
+        output: RequestOutput,
+        *,
+        request_id: str,
+    ) -> bool:
+        """Consume one decoupled control-plane sidecar output (never forwarded to data plane)."""
+        del stage_id, request_id
+        handler = getattr(self.plugin, "on_turn_controller_output", None)
+        if callable(handler):
+            handler(self.model_state, output)
+        return True
+
     def on_stage_output(
         self,
         stage_id: int,
@@ -945,6 +959,10 @@ class DuplexSessionRunner:
         await self._cancel_active_response(self.tasks.active_response_task, reason=reason, notify=False)
         self.tasks.active_response_task = None
         self._cleanup_duplex_session_state()
+        tc_req_id = getattr(self.model_state, "turn_controller_request_id", None)
+        if isinstance(tc_req_id, str) and tc_req_id:
+            await self.stage_port.close_turn_controller(tc_req_id, abort=True)
+            setattr(self.model_state, "turn_controller_request_id", None)
         if not self.run.closed_emitted and not self.run.closed_deferred:
             self.run.close_reason = self.run.close_reason or reason
             if emit_closed:
@@ -2122,6 +2140,25 @@ class DuplexSessionRunner:
         payload["is_speech"] = (
             False if video_only else overlap_policy.input_looks_like_speech(self.session, event, payload)
         )
+        # Decoupled control-plane sidecar (e.g. Fish ATD): feed live reverse
+        # assistant_playing feedback and annotate turn_controller_event before
+        # overlap_policy.decide() runs.
+        step_cp = getattr(self.plugin, "step_control_plane_audio", None)
+        if not video_only and callable(step_cp):
+            cp_playing = helpers.response_in_progress(self.session, self.tasks)
+            cp_event = await step_cp(
+                self.model_state,
+                self.stage_port,
+                event,
+                assistant_playing=cp_playing,
+                session=self.session,
+            )
+            if isinstance(cp_event, Mapping):
+                event = {**event, **cp_event}
+                if "turn_controller_event" in cp_event:
+                    payload["turn_controller_event"] = cp_event["turn_controller_event"]
+                if "fish_realtime_actions" in cp_event:
+                    payload["fish_realtime_actions"] = cp_event["fish_realtime_actions"]
         auto_responds = self._session_auto_responds()
         defer_append = False
         buffer_overlap_audio = True

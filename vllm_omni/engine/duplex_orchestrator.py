@@ -40,6 +40,7 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexStageSubmission,
     DuplexStageSubmissionResult,
     duplex_is_auxiliary_request,
+    duplex_is_turn_controller_request,
 )
 from vllm_omni.engine.duplex.messages import DuplexSessionError
 from vllm_omni.engine.duplex.plugin import (
@@ -87,6 +88,8 @@ class DuplexOrchestratorRequestState(OrchestratorRequestState):
     # session output, and the chunk of its latest producing step.
     pending_perf_chunks: dict[int, set[tuple[int, int]]] = field(default_factory=dict)
     stage_output_chunks: dict[int, tuple[int, int]] = field(default_factory=dict)
+    # Decoupled control-plane sidecar (e.g. Fish ATD): survives data-plane barge-in epoch resets.
+    is_control_plane: bool = False
 
 
 class DuplexOrchestrator(Orchestrator, DuplexStagePort):
@@ -154,6 +157,22 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             name = getattr(model_config, "model_stage", None)
             names.append(name if isinstance(name, str) and name else f"stage{stage_id}")
         return names
+
+    def turn_controller_stage_id(self) -> int | None:
+        """Return the stage id with ``duplex_plane_role == 'turn_controller'``, or None."""
+        pipeline = getattr(self.plugin, "_pipeline_config", None)
+        if pipeline is not None:
+            for stage in getattr(pipeline, "stages", ()):
+                if getattr(stage, "duplex_plane_role", "data") == "turn_controller":
+                    return int(stage.stage_id)
+        for stage_id, pool in enumerate(self.stage_pools):
+            stage_cfg = getattr(pool, "stage_config", None)
+            if getattr(stage_cfg, "duplex_plane_role", "data") == "turn_controller":
+                return stage_id
+            model_config = getattr(getattr(pool, "stage_vllm_config", None), "model_config", None)
+            if getattr(model_config, "model_stage", None) == "turn_controller":
+                return stage_id
+        return None
 
     # ------------------------------------------------------------------ #
     # Template seams                                                     #
@@ -290,6 +309,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         if runner is None:
             # Session gone: nothing may forward or reach a client.
             return True
+        if req_state.is_control_plane or duplex_is_turn_controller_request(request_id):
+            return runner.on_turn_controller_output(stage_id, output, request_id=request_id)
         segment = req_state.streaming.segment(stage_id)
         # A codec segment stop is not the utterance. Clear RequestOutput.finished
         # only when THIS poll is a segment park. Leave it for a real request-end
@@ -1072,12 +1093,90 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 req_state=req_state,
             )
 
+    async def submit_turn_controller(
+        self,
+        context: DuplexStageRequestContext,
+        prompt: Any,
+        *,
+        already_submitted: bool,
+    ) -> DuplexStageSubmissionResult:
+        """Submit one chunk to the persistent control-plane sidecar stage.
+
+        Control-plane requests are epoch-independent (``is_control_plane=True``),
+        bypass downstream data-plane prewarm, and survive data-plane barge-in cancels.
+        """
+        request_state = self.request_states.get(context.request_id)
+        if request_state is None:
+            request_state = DuplexOrchestratorRequestState(
+                request_id=context.request_id,
+                prompt=dict(prompt),
+                sampling_params_list=list(context.sampling_params),
+                final_stage_id=context.stage_id,
+                entry_stage_id=context.stage_id,
+                request_timestamp=_time.time(),
+                session_owned=True,
+                session_id=context.session_id,
+                fence=context.fence,
+                config_generation=context.config_generation,
+                is_control_plane=True,
+            )
+            request_state.streaming.enabled = True
+            self.request_states[context.request_id] = request_state
+            self.session_manager.register_request(context.request_id, context.session_id)
+        elif isinstance(request_state, DuplexOrchestratorRequestState):
+            request_state.is_control_plane = True
+            request_state.prompt = dict(prompt)
+        else:
+            raise RuntimeError(f"control-plane request {context.request_id} collides with non-duplex state")
+
+        pool = self.stage_pools[context.stage_id]
+        pinned_replica_id = self._session_route(context.stage_id, request_state)
+        if pinned_replica_id is not None:
+            pool.bind_request_to_replica(context.request_id, pinned_replica_id)
+        route_kwargs: dict[str, Any] = {} if pinned_replica_id is None else {"pinned_replica_id": pinned_replica_id}
+
+        request = await self._build_next_stage_request(
+            context.request_id,
+            context.stage_id,
+            dict(prompt),
+            context.stage_sampling_params,
+            resumable=True,
+        )
+        request.external_req_id = request.request_id
+        if already_submitted:
+            replica_id = await pool.submit_update(context.request_id, request_state, request, **route_kwargs)
+        else:
+            replica_id = await pool.submit_initial(
+                context.request_id,
+                request_state,
+                request,
+                prompt_text=None,
+                **route_kwargs,
+            )
+        self._register_running_request(request_state)
+        return DuplexStageSubmissionResult(
+            request_id=context.request_id,
+            stage_id=context.stage_id,
+            replica_id=replica_id,
+        )
+
+    async def close_turn_controller(self, request_id: str, *, abort: bool = True) -> None:
+        """Explicitly tear down a session's persistent control-plane sidecar request."""
+        if request_id:
+            await self._cleanup_request_ids([request_id], abort=abort)
+
     async def cleanup(self, request_ids: list[str], *, abort: bool = False) -> None:
-        await self._cleanup_request_ids(request_ids, abort=abort)
+        # Data-plane epoch resets / barge-ins must never tear down control-plane sidecars.
+        data_plane_ids = [rid for rid in request_ids if not duplex_is_turn_controller_request(rid)]
+        if data_plane_ids:
+            await self._cleanup_request_ids(data_plane_ids, abort=abort)
 
     async def abort_requests(self, request_ids: list[str]) -> None:
-        if request_ids:
-            await self._abort_request_ids(list(dict.fromkeys(request_ids)))
+        data_plane_ids = [
+            rid for rid in dict.fromkeys(request_ids) if not duplex_is_turn_controller_request(rid)
+        ]
+        if data_plane_ids:
+            await self._abort_request_ids(data_plane_ids)
 
 
 __all__ = ["DuplexOrchestrator", "DuplexOrchestratorRequestState"]

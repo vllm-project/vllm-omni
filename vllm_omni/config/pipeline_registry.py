@@ -77,6 +77,8 @@ from vllm_omni.model_executor.models.dreamzero.pipeline import DREAMZERO_PIPELIN
 from vllm_omni.model_executor.models.fish_omni.pipeline import resolve_fish_omni_pipeline
 from vllm_omni.model_executor.models.fish_realtime.pipeline import (
     FISH_ATD_PIPELINE,
+    FISH_REALTIME_DUPLEX_DRAMA3_PIPELINE,
+    FISH_REALTIME_DUPLEX_PIPELINE,
     FISH_REALTIME_THINKER_PIPELINE,
 )
 from vllm_omni.model_executor.models.fish_speech.pipeline import FISH_SPEECH_PIPELINE
@@ -220,6 +222,8 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "fish_atd": FISH_ATD_PIPELINE,
     "fish_omni": resolve_fish_omni_pipeline,
     "fish_omni_thinker": FISH_REALTIME_THINKER_PIPELINE,
+    "fish_realtime_duplex": FISH_REALTIME_DUPLEX_PIPELINE,
+    "fish_realtime_duplex_drama3": FISH_REALTIME_DUPLEX_DRAMA3_PIPELINE,
     "fish_qwen3_omni": FISH_SPEECH_PIPELINE,
     "gepard": GEPARD_PIPELINE,
     "glm_image": GLM_IMAGE_PIPELINE,
