@@ -945,3 +945,249 @@ def test_denoise_clears_forward_context_progress_on_error():
             None,
             None,
         )
+
+
+def _init_image_pipeline_with_real_encoder(
+    tmp_path,
+    monkeypatch,
+    quantization_config: Any,
+    *,
+    additional_config: dict[str, Any] | None = None,
+    rank: int = 0,
+    dit_world: int = 1,
+    online_adaln: bool = False,
+    refiner_attn_backend: Any = None,
+) -> tuple[h3i.MiniMaxH3ImagePipeline, dict[str, Any]]:
+    from types import SimpleNamespace
+
+    from transformers import Qwen3VLConfig
+
+    from vllm_omni.diffusion.models.minimax_h3 import encoder as encoder_module
+
+    (tmp_path / "model_index.json").write_text(
+        json.dumps(
+            {
+                "_class_name": "MiniMaxH3ImagePipeline",
+                "_minimax_h3": {
+                    "partition": "image",
+                    "tasks": ["t2i", "edit"],
+                    "pdd_fused_heads": "pdd_fused_heads.safetensors",
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "pdd_config.json").write_text(json.dumps(_RELEASE_PDD), encoding="utf-8")
+
+    captured: dict[str, Any] = {}
+
+    class _StubRefinerBlock(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.attn = SimpleNamespace(attention=SimpleNamespace(attn_backend=refiner_attn_backend))
+
+    class _StubTokenRefiner(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_StubRefinerBlock(), _StubRefinerBlock()])
+
+    class _StubDiT(torch.nn.Module):
+        _layerwise_offload_blocks_attrs = ["blocks"]
+
+        def __init__(self, od_config: OmniDiffusionConfig, quant_config: Any = None) -> None:
+            super().__init__()
+            del od_config
+            self.arch = SimpleNamespace(audio_enabled=False)
+            self.adaln_cache = SimpleNamespace(online_checkpoint=online_adaln)
+            self._diffusers_weights = False
+            self.blocks = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
+            self.token_refiner = _StubTokenRefiner()
+            captured["transformer"] = quant_config
+
+        def independently_managed_offload_paths(self) -> tuple[str, ...]:
+            return ()
+
+    class _StubVisionModel(torch.nn.Module):
+        def __init__(self, config: Any) -> None:
+            super().__init__()
+            del config
+            self.blocks = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
+
+    class _StubTextModel(torch.nn.Module):
+        def __init__(
+            self,
+            group: Any,
+            config: Any,
+            selected_layer: int,
+            dtype: torch.dtype,
+            quant_config: Any = None,
+            prefix: str = "text_encoder.text_model",
+        ) -> None:
+            super().__init__()
+            del group, config, selected_layer, dtype, prefix
+            self.layers = torch.nn.ModuleList([torch.nn.Identity(), torch.nn.Identity()])
+            captured["text_model"] = quant_config
+
+    encoder_config = SimpleNamespace(
+        image_token_id=151655,
+        video_token_id=151656,
+        vision_config=object(),
+        text_config=object(),
+    )
+
+    monkeypatch.setattr(h3i, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(h3i, "MiniMaxH3DiTModel", _StubDiT)
+    monkeypatch.setattr(
+        Qwen3VLConfig,
+        "from_pretrained",
+        classmethod(lambda cls, *args, **kwargs: encoder_config),
+    )
+    monkeypatch.setattr(encoder_module, "MiniMaxH3Qwen3VLVisionModel", _StubVisionModel)
+    monkeypatch.setattr(encoder_module, "MiniMaxH3Qwen3VLTextModel", _StubTextModel)
+    monkeypatch.setattr(h3i, "Qwen2TokenizerFast", SimpleNamespace(from_pretrained=lambda *a, **k: object()))
+    monkeypatch.setattr(h3i, "Qwen3VLProcessor", SimpleNamespace(from_pretrained=lambda *a, **k: object()))
+    monkeypatch.setattr(h3i, "MiniMaxH3ImageVAE", SimpleNamespace(from_pretrained=lambda *a, **k: torch.nn.Module()))
+    monkeypatch.setattr(h3i, "_dit_rank_world", lambda: (None, rank, dit_world))
+    monkeypatch.setattr(
+        h3i.MiniMaxH3ImagePipeline,
+        "_build_text_encoder_group",
+        lambda self, tp: SimpleNamespace(rank_in_group=rank, world_size=tp),
+    )
+
+    config = OmniDiffusionConfig(
+        model=str(tmp_path),
+        quantization_config=quantization_config,
+        additional_config=additional_config or {},
+    )
+    pipe = h3i.MiniMaxH3ImagePipeline(od_config=config)
+    return pipe, captured
+
+
+@pytest.mark.parametrize(
+    ("quant_spec", "expected_dit_name", "expected_encoder_name"),
+    [
+        (None, None, None),
+        ("fp8", "fp8", "fp8"),
+        ({"transformer": {"method": "fp8"}}, "fp8", None),
+        ({"text_encoder": {"method": "fp8"}}, None, "fp8"),
+    ],
+)
+def test_init_forwards_resolved_text_encoder_quant_config(
+    tmp_path,
+    monkeypatch,
+    quant_spec,
+    expected_dit_name,
+    expected_encoder_name,
+):
+    pipe, captured = _init_image_pipeline_with_real_encoder(tmp_path, monkeypatch, quant_spec)
+
+    assert isinstance(pipe.text_encoder, h3i.MiniMaxH3Qwen3VLEncoder)
+    assert pipe.text_encoder.is_loaded
+    dit_qc = captured["transformer"]
+    enc_qc = pipe.text_encoder.quant_config
+    assert (None if dit_qc is None else dit_qc.get_name()) == expected_dit_name
+    assert (None if enc_qc is None else enc_qc.get_name()) == expected_encoder_name
+    assert captured["text_model"] is enc_qc
+
+
+def test_init_skips_pre_quantized_text_encoder_config(tmp_path, monkeypatch):
+    from unittest.mock import create_autospec
+
+    from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+
+    pre_quant = create_autospec(QuantizationConfig, instance=True)
+    pre_quant.get_name.return_value = "modelopt"
+
+    pipe, captured = _init_image_pipeline_with_real_encoder(tmp_path, monkeypatch, pre_quant)
+
+    assert isinstance(pipe.text_encoder, h3i.MiniMaxH3Qwen3VLEncoder)
+    assert captured["transformer"] is pre_quant
+    assert pipe.text_encoder.quant_config is None
+    assert captured["text_model"] is None
+
+
+def test_init_rejects_serialized_fp8_text_encoder_config(tmp_path, monkeypatch):
+    from unittest.mock import create_autospec
+
+    from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+
+    serialized_fp8 = create_autospec(QuantizationConfig, instance=True)
+    serialized_fp8.get_name.return_value = "fp8"
+    serialized_fp8.is_checkpoint_fp8_serialized = True
+
+    with pytest.raises(ValueError, match="online FP8 only"):
+        _init_image_pipeline_with_real_encoder(tmp_path, monkeypatch, serialized_fp8)
+
+
+def test_init_text_encoder_fp8_preserves_offload_plan_and_dit_only_gates(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+    from vllm_omni.diffusion.offloader import OffloadConfig, OffloadStrategy, resolve_offload_plan
+    from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, TEXT_ENCODER_COMPONENT
+
+    monkeypatch.setattr(h3i.current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(h3i, "get_tensor_model_parallel_world_size", lambda: 1)
+
+    pipe, captured = _init_image_pipeline_with_real_encoder(
+        tmp_path,
+        monkeypatch,
+        {"text_encoder": {"method": "fp8"}},
+        additional_config={
+            "minimax_h3_reuse_refined_text": True,
+            "minimax_h3_dlo_pack_bf16": True,
+        },
+        online_adaln=True,
+        refiner_attn_backend=FlashAttentionBackend,
+    )
+
+    assert captured["transformer"] is None
+    assert pipe.text_encoder.quant_config is not None
+    assert pipe.text_encoder.quant_config.get_name() == "fp8"
+    assert captured["text_model"] is pipe.text_encoder.quant_config
+    assert pipe._reuse_refined_text is True
+    assert pipe._offload_plan.pack_rank_local_bf16 is True
+
+    offload_cfg = OffloadConfig(
+        strategy=OffloadStrategy.DISTRIBUTED_LAYER_WISE,
+        pin_cpu_memory=True,
+        dlo_use_allgather=False,
+        components=frozenset({DIT_COMPONENT, TEXT_ENCODER_COMPONENT}),
+    )
+    resolved = resolve_offload_plan(pipe, offload_cfg)
+    assert resolved.pack_rank_local_bf16 is True
+    assert len(resolved.encoders) == 1
+    assert resolved.encoders[0].module is pipe.text_encoder
+    assert resolved.encoders[0].on_demand is True
+    assert [stack.attrs for stack in resolved.encoders[0].stacks] == [("vision.blocks",), ("text_model.layers",)]
+
+    with pytest.raises(ValueError, match="Text reuse requires native unquantized"):
+        _init_image_pipeline_with_real_encoder(
+            tmp_path,
+            monkeypatch,
+            "fp8",
+            additional_config={"minimax_h3_reuse_refined_text": True},
+            refiner_attn_backend=FlashAttentionBackend,
+        )
+
+    with pytest.raises(ValueError, match="Packed BF16 weights require unquantized"):
+        _init_image_pipeline_with_real_encoder(
+            tmp_path,
+            monkeypatch,
+            "fp8",
+            additional_config={"minimax_h3_dlo_pack_bf16": True},
+            online_adaln=True,
+        )
+
+    non_encoder_pipe, non_encoder_captured = _init_image_pipeline_with_real_encoder(
+        tmp_path,
+        monkeypatch,
+        "fp8",
+        rank=1,
+        dit_world=2,
+    )
+    assert isinstance(non_encoder_pipe.text_encoder, h3i.MiniMaxH3Qwen3VLEncoder)
+    assert not non_encoder_pipe.text_encoder.is_loaded
+    assert non_encoder_pipe.text_encoder.quant_config is not None
+    assert non_encoder_pipe.text_encoder.quant_config.get_name() == "fp8"
+    assert "text_model" not in non_encoder_captured
+    assert non_encoder_pipe._encoder_modules == []
+    assert non_encoder_pipe._offload_plan.encoder_block_attrs == {}

@@ -78,7 +78,13 @@ from .image_vae import MiniMaxH3ImageVAE
 from .minimax_h3_transformer import MiniMaxH3DiTModel, MiniMaxH3RefinedText
 from .packed_sequence import minimax_h3_packed_sequence_ref2va_blocks
 from .packed_tokens import minimax_h3_patchify_video_latent, minimax_h3_unpatchify_video_tokens
-from .pipeline_minimax_h3 import MiniMaxH3Pipeline, _broadcast_tensor, _dit_cpu_rank_world, _dit_rank_world
+from .pipeline_minimax_h3 import (
+    MiniMaxH3Pipeline,
+    _broadcast_tensor,
+    _dit_cpu_rank_world,
+    _dit_rank_world,
+    _resolve_minimax_h3_text_encoder_quant_config,
+)
 from .reference_isolation import reference_isolation_enabled
 
 logger = init_logger(__name__)
@@ -512,11 +518,13 @@ class MiniMaxH3ImagePipeline(
         self.text_encoder_tp_size = tp_size
         self.text_encoder_group = self._build_text_encoder_group(tp_size)
         encoder_root = self._resolve_text_encoder_root(model_index, root)
+        text_encoder_quant_config = _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
         self.text_encoder = MiniMaxH3Qwen3VLEncoder(
             os.path.join(encoder_root, "text_encoder"),
             device=self.device,
             load_model=rank < tp_size,
             encoder_group=self.text_encoder_group,
+            quant_config=text_encoder_quant_config,
         )
         if rank >= tp_size:
             # Ranks outside the text-encoder TP group hold no encoder weights.
