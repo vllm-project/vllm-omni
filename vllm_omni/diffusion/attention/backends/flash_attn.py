@@ -1713,32 +1713,28 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         extra: dict,
         query_ranges: tuple[QueryRange, ...] | None = None,
     ) -> torch.Tensor | None:
-        """Packed varlen attention on NPU via mindiesd attention_forward_varlen.
+        """Packed varlen attention on NPU.
 
-        Returns None (caller falls back to the mask path) when the packed
-        contract does not hold; see _resolve_packed_seq_npu.
+        Resolves packed document boundaries in the shared backend and delegates
+        Ascend-specific layout, BNSD FIAS opt-in, and fallback handling to
+        ``vllm_omni.platforms.npu.attention.packed_fias``. Returns None when
+        the packed contract does not hold; see _resolve_packed_seq_npu.
         """
         resolved = self._resolve_packed_seq_npu(query, key, extra, query_ranges)
         if resolved is None:
             return None
         seq_q, seq_k = resolved
+        from vllm_omni.platforms.npu.attention.packed_fias import forward_packed_npu_varlen
 
-        from mindiesd import attention_forward_varlen
-
-        q = query.squeeze(0)  # [T, N, D] == TND
-        k = key.squeeze(0)
-        v = value.squeeze(0)
-        # attention_forward_varlen wants cu_seqlens as host lists of cumulative
-        # offsets and forwards cu[1:] as actual_seq_qlen/actual_seq_kvlen.
-        out = attention_forward_varlen(
-            q,
-            k,
-            v,
-            [0, *seq_q],
-            [0, *seq_k],
+        return forward_packed_npu_varlen(
+            query,
+            key,
+            value,
+            seq_q,
+            seq_k,
             softmax_scale=self.softmax_scale,
+            state_owner=self,
         )
-        return out.unsqueeze(0)
 
     def _forward_prefix_kv_slice_npu(
         self,
