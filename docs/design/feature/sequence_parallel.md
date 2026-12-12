@@ -137,6 +137,27 @@ serving measurements separately from traces, and include packing/unpacking
 copies when comparing communication costs. Enabling the option on another
 platform does not establish correctness or a performance gain for that backend.
 
+### Fused ROCm staging (experimental)
+
+For packed exchanges on ROCm, also set
+`VLLM_OMNI_ROCM_FUSED_QKV_PACK=1` before worker startup to enable optional
+Triton layout kernels. Both `VLLM_OMNI_PACKED_QKV` and the fusion option
+default to off; use the same values on every Ulysses rank.
+
+One pack kernel replaces three input copies, and one unpack kernel replaces
+three output materializations. The destination-major wire layout, payload,
+ordinary collective, reverse output exchange, precision and attention
+arithmetic stay unchanged. Projection GEMMs are not fused.
+
+The fusion requires BF16, FP16, FP32 or int32 ROCm inference tensors with
+positive strides, no lazy negative/conjugate views, and bounded signed-32-bit
+wire and address spans. Unsupported inputs or missing Triton retain the
+portable packed staging path. The option does not override transport
+selection or head-chunk overlap routing.
+
+Assess fused staging against the same packed exchange with only the fusion
+switch changed.
+
 ---
 
 ## UAA Mode (Experimental)

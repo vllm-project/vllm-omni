@@ -949,6 +949,7 @@ DIFFUSION_PARALLEL_KNBS = [
     ("use_hsdp", True),
     ("hsdp_shard_size", 2048),
     ("hsdp_replicate_size", 2),
+    ("hsdp_shard_layers", 18),
     ("cfg_parallel_size", 2),
     ("vae_patch_parallel_size", 2),
     ("vae_parallel_mode", "spatial_shard_height"),
@@ -977,6 +978,11 @@ def test_from_cli_args_applies_diffusion_parallel_knobs():
         if knob == "use_hsdp":
             # Standalone HSDP (all other parallelism at 1) cannot
             # auto-calculate its shard size; pass one explicitly.
+            factory_kwargs["hsdp_shard_size"] = 2048
+        if knob == "hsdp_shard_layers":
+            # Partial sharding only exists under HSDP, which needs an explicit
+            # shard size when no other parallelism sets one.
+            factory_kwargs["use_hsdp"] = True
             factory_kwargs["hsdp_shard_size"] = 2048
         if knob == "ulysses_overlap_chunks":
             # The overlap runs on the copy-engine exchange.

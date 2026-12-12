@@ -61,6 +61,31 @@ audio-preservation path. Direct latent transfer and automatic multi-model
 orchestration are outside this recipe; the MP4 handoff works across separate
 serving processes.
 
+## Refine directly from 768p to UHD
+
+Use the same 1344x768 draft and caption. Set the final dimensions in
+`latent_upscale`, leaving `size` at the source dimensions. No 2K intermediate
+is needed. When using one GPU, stop the draft server before loading IC.
+
+For UHD, raise the server's `latent_refine_max_tokens_per_rank` from 200000
+to 380000 on a single B300. This setting limits the combined sequence
+including the draft and conditioning. It does not reserve GPU memory.
+
+```bash
+curl --fail-with-body http://127.0.0.1:8001/v1/videos/sync \
+  --form-string "prompt=$(cat prompt.txt)" \
+  -F 'source_video=@pika-draft.mp4' -F 'size=1344x768' \
+  -F 'num_frames=124' -F 'fps=24' -F 'seed=42' \
+  -F 'extra_params={"regenerate":true,"latent_upscale":{"width":3840,"height":2160},"preencode_mp4":true}' \
+  --output ic-4k.mp4
+```
+
+IC denoises complete 32-pixel patches at 3840x2176 and keeps the center
+2160 rows after decoding. An explicit 1920x1080 target uses the same rule
+at 1920x1088. Explicit 3840x2176 and the default 2560x1440 retain all rows.
+Both tensor output and chunked MP4 encoding apply the crop before conversion
+to uint8. See the [released IC output sizes](https://huggingface.co/Efficient-Large-Model/Open-H3-Regenerate-2K-IC/blob/54a7104b204fb46486cf85c2f600942118186d57/config.json).
+
 ## Validation
 
 A real `up3` request on one B200 completed with HTTP 200 using Diffusers

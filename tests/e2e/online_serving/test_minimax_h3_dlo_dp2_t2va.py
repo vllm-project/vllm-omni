@@ -27,7 +27,7 @@ HEIGHT = 768
 FPS = 24
 NUM_INFERENCE_STEPS = 4
 REQUEST_TIMEOUT_SECONDS = 1800
-TWO_CARD_MARKS = hardware_marks(res={"cuda": "H100", "npu": "A3"}, num_cards=2)
+TWO_CARD_MARKS = hardware_marks(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=2)
 MI300_FOUR_CARD_MARKS = hardware_marks(res={"rocm": "MI325"}, num_cards=4)
 pytestmark = pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg is not installed")
 

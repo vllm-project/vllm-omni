@@ -193,6 +193,7 @@ def test_fused_modulation_preserves_bf16_residual_boundary() -> None:
     assert torch.equal(modulated_out, expected)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 @pytest.mark.skipif(not NVIDIA_CUDA_OR_XPU, reason="NVIDIA CUDA or XPU required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")

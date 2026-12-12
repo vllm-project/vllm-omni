@@ -12,6 +12,7 @@ from vllm_omni.model_executor.models.ming_flash_omni.talker_batch import PackedQ
 pytestmark = [pytest.mark.core_model]
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA graphs require CUDA")
 @pytest.mark.parametrize("window", [None, 128])

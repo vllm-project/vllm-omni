@@ -176,6 +176,14 @@ quantizable layers are affected. Ordinary `torch.nn` encoder layers, VAEs,
 schedulers, and tokenizers are not rewritten automatically. A component map can
 select a narrower scope, but it cannot add quantization support to a layer.
 
+Hy-Nomas can select Tencent's serialized PixelUMM checkpoint through
+`custom_pipeline_args.pixelumm_fp8_checkpoint`. The decoder validates the file's
+layer manifest and constructs vLLM block-FP8 linear layers for its Q, O and MLP
+projections. The weight source filters out the encoder before tensor
+materialization and loads the original BF16 K/V shards into a separate projection.
+The Diffusers configuration continues to provide the decoder architecture.
+See the [Hy-Nomas recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Tencent/Hy-Nomas.md).
+
 For checkpoints using `modelopt_fp4`, a transformer module may intentionally
 keep a full-precision parameter even when the checkpoint stores a packed
 `uint8` weight of shape `[N, K/2]`. The checkpoint adapter dequantizes matching

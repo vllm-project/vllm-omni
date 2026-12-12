@@ -55,6 +55,8 @@ from vllm_omni.quantization import build_quant_config
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, ProfilerConfig
 
+    from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
+
 # Import after TYPE_CHECKING to avoid circular imports at runtime
 # The actual import is deferred to __post_init__ to avoid import order issues
 
@@ -417,6 +419,9 @@ class DiffusionParallelConfig:
     hsdp_replicate_size: int = 1
     """Number of replica groups for HSDP. Each replica holds a full sharded copy."""
 
+    hsdp_shard_layers: int = -1
+    """Number of leading DiT blocks to shard under HSDP. -1 shards every block."""
+
     @model_validator(mode="after")
     def _validate_parallel_config(self) -> Self:
         """Validates the config relationships among the parallel strategies."""
@@ -429,6 +434,13 @@ class DiffusionParallelConfig:
         assert self.ring_degree > 0, "Ring degree must be > 0"
         assert self.allgather_degree > 0, "AllGather degree must be > 0"
         assert self.cfg_parallel_size > 0, "CFG parallel size must be > 0"
+        if self.hsdp_shard_layers == 0 or self.hsdp_shard_layers < -1:
+            raise ValueError(
+                "hsdp_shard_layers must be -1 (shard every block) or a positive layer count, "
+                f"got {self.hsdp_shard_layers}"
+            )
+        if self.hsdp_shard_layers > 0 and not self.use_hsdp:
+            raise ValueError("hsdp_shard_layers requires use_hsdp")
         assert self.vae_patch_parallel_size > 0, "VAE patch parallel size must be > 0"
         if self.ulysses_a2a_backend not in ULYSSES_A2A_BACKENDS:
             raise ValueError(
@@ -1021,6 +1033,7 @@ class OmniDiffusionConfig:
     cache_config: DiffusionCacheConfig | dict[str, Any] = field(default_factory=dict)
     video_output_transport: VideoOutputTransportConfig = field(default_factory=VideoOutputTransportConfig)
     enable_cache_dit_summary: bool = False
+    enable_execution_summary: bool = False
 
     # Prompt-embedding cache. When enabled, ``DiffusionModelRunner`` wraps the
     # pipeline's ``encode_prompt`` so repeated calls with identical prompt
@@ -1705,6 +1718,22 @@ class OmniDiffusionConfig:
                             f"diffusion_attention_schedule does not support block_sparse in {source} ({role}); "
                             "use block_sparse with fixed roles or remove it from the scheduled configuration."
                         )
+        if self.parallel_config.allgather_degree > 1:
+            for config in (
+                self.diffusion_attention_config,
+                *(self.diffusion_attention_schedule.profiles.values() if self.diffusion_attention_schedule else ()),
+            ):
+                for spec in (config.default, *config.per_role.values()):
+                    block_sparse = getattr(spec, "block_sparse", None)
+                    parallel = block_sparse.parallel if block_sparse is not None else None
+                    if parallel is not None and not parallel.get("rainfusion_reorder_hoist", True):
+                        raise ValueError(
+                            "CP x Ulysses requires rainfusion_reorder_hoist=true; otherwise use pure Ulysses"
+                        )
+
+        from vllm_omni.diffusion.attention.strategy import validate_strategy_runtime
+
+        validate_strategy_runtime(self)
         validate_kv_cache_dtype_vs_attention_specs(
             self.diffusion_kv_cache_dtype, self.diffusion_attention_config, self.diffusion_attention_schedule
         )
@@ -2127,9 +2156,7 @@ class OmniDiffusionConfig:
                         self.model_class_name = "Pi05Pipeline"
                     self.set_tf_model_config(TransformerConfig())
                     self.update_multimodal_support()
-                elif model_type == "ti2v" and self.model_class_name == "ABotWorldCausalPipeline":
-                    # The official ABot checkpoint uses its native single-directory
-                    # layout and intentionally has no Diffusers pipeline index.
+                elif model_type in ("ti2v", "ci2v") and self.model_class_name == "ABotWorldCausalPipeline":
                     self.set_tf_model_config(TransformerConfig())
                     self.update_multimodal_support()
                 elif architectures and len(architectures) == 1:
@@ -2171,6 +2198,33 @@ def is_diffusion_request_started_output(output: Any) -> bool:
         isinstance(custom_output, dict)
         and custom_output.get(DIFFUSION_REQUEST_LIFECYCLE_KEY) == DIFFUSION_REQUEST_STARTED
     )
+
+
+@dataclass(frozen=True)
+class ARDiffusionChunkMetadata:
+    """Identity metadata returned with one generated AR block."""
+
+    session_id: str
+    request_id: str
+    chunk_index: int
+    applied_event_ids: tuple[int, ...] = ()
+
+    @classmethod
+    def from_tick(cls, tick: "ARDiffusionTickRequest") -> "ARDiffusionChunkMetadata":
+        return cls(
+            session_id=tick.session_id,
+            request_id=tick.request_id,
+            chunk_index=tick.chunk_index,
+            applied_event_ids=tick.applied_event_ids,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "session_id": self.session_id,
+            "request_id": self.request_id,
+            "chunk_index": self.chunk_index,
+            "applied_event_ids": list(self.applied_event_ids),
+        }
 
 
 @dataclass
@@ -2242,6 +2296,11 @@ class DiffusionOutput:
 
     # Host-side playback diagnostics; carried through the existing output metadata.
     streaming_metrics: dict[str, float | int] = field(default_factory=dict)
+
+    num_completed_steps: int | None = None
+    num_cached_steps: int | None = None
+    execution_facts: dict[str, Any] | None = None
+    execution_runtime: dict[str, Any] | None = None
 
     # In-process ownership only; never part of the pipeline constructor contract.
     _ready_event: torch.Event | None = field(default=None, init=False, repr=False, compare=False)
@@ -2453,9 +2512,15 @@ class AttnQuantSpec:
     q_block_size: int = 1
     k_block_size: int = 16
     flashinfer_backend: str | None = None
+    precision: str | None = None
+    fp8_fa_mode: str | None = None
+    mxfp4_scale_alg: int | None = None
+    mxfp4_dst_type_max: float | None = None
 
     _VALID_DTYPES = frozenset({"float16", "bfloat16", "int8", "fp8_e4m3"})
     _VALID_BLOCK_SIZES = frozenset({1, 4, 16})
+    _VALID_PRECISIONS = frozenset({"fp8", "mxfp8", "mxfp4"})
+    _VALID_FP8_FA_MODES = frozenset({"HIGH_PRECISION", "C8V16_TILING512"})
 
     def __post_init__(self) -> None:
         for name, v in (("dtype_qk", self.dtype_qk), ("dtype_vo", self.dtype_vo)):
@@ -2467,11 +2532,29 @@ class AttnQuantSpec:
                     f"quant.{block_name}={block_value!r} unsupported; "
                     f"kernels exist only for {sorted(self._VALID_BLOCK_SIZES)}."
                 )
+        if self.precision is not None and self.precision not in self._VALID_PRECISIONS:
+            raise ValueError(
+                f"quant.precision={self.precision!r} unsupported; use one of {sorted(self._VALID_PRECISIONS)}."
+            )
+        if self.fp8_fa_mode is not None and self.fp8_fa_mode not in self._VALID_FP8_FA_MODES:
+            raise ValueError(
+                f"quant.fp8_fa_mode={self.fp8_fa_mode!r} unsupported; use one of {sorted(self._VALID_FP8_FA_MODES)}."
+            )
 
     @property
     def enabled(self) -> bool:
-        # Include flashinfer_backend so a variant pin without dtypes is serialized.
-        return self.dtype_qk is not None or self.dtype_vo is not None or self.flashinfer_backend is not None
+        return any(
+            value is not None
+            for value in (
+                self.dtype_qk,
+                self.dtype_vo,
+                self.flashinfer_backend,
+                self.precision,
+                self.fp8_fa_mode,
+                self.mxfp4_scale_alg,
+                self.mxfp4_dst_type_max,
+            )
+        )
 
 
 @dataclass
@@ -2528,8 +2611,38 @@ class RainFusionPrecision(str, Enum):
     """
 
     BF16 = "bf16"
+    FP16 = "fp16"
     FP8 = "fp8"
     MIX = "mix"
+    MXFP8 = "mxfp8"
+
+
+def resolve_mindie_sparse_backend(sparse_type: str, precision: str, backend: str | None = None) -> str:
+    """Validate the four distributed sparse paths before allocating SDK resources."""
+    if sparse_type == "rf_v2" and precision in ("bf16", "fp16"):
+        required = "cann"
+    elif sparse_type == "rf_v3" and precision in ("bf16", "fp16", "mix", "mxfp8"):
+        required = "cann" if precision == "mxfp8" else "eagle"
+    else:
+        raise ValueError(f"Unsupported MindIE parallel sparse_type={sparse_type!r}, precision={precision!r}")
+    if backend is not None and backend != required:
+        raise ValueError(f"MindIE parallel {sparse_type}/{precision} requires bsa_backend={required!r}")
+    return required
+
+
+@dataclass(frozen=True)
+class MindIEParallelConfig:
+    """Controls for the complete MindIE-SD executor and request-level RF reorder."""
+
+    overlap_comm: bool = True
+    rainfusion_reorder_hoist: bool = True
+    optimize_attention_pipeline: bool = True
+    quantized_comm: bool = False
+
+    def __post_init__(self) -> None:
+        for name in ("overlap_comm", "rainfusion_reorder_hoist", "optimize_attention_pipeline", "quantized_comm"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"MindIE parallel {name} must be a boolean and agree across ranks")
 
 
 @dataclass
@@ -2549,8 +2662,15 @@ class BlockSparseSpec:
     precision: str = RainFusionPrecision.BF16.value
     skip_layers: str | list[int] | None = None
     skip_layer_indices: set[int] | None = field(default=None, repr=False)
+    sparse_type: str = "rf_v2"
+    bsa_backend: str | None = None
+    parallel: dict | None = None
 
     def __post_init__(self) -> None:
+        if self.sparse_type not in ("rf_v2", "rf_v3"):
+            raise ValueError("block_sparse.sparse_type must be rf_v2 or rf_v3")
+        if self.parallel is not None:
+            MindIEParallelConfig(**self.parallel)
         self.sparsity = _in_range(self.sparsity, "block_sparse.sparsity", 0.0, 1.0) or 0.0
         if self.start_step < 0:
             raise ValueError(f"block_sparse.start_step must be >= 0; got {self.start_step!r}.")
@@ -2561,6 +2681,10 @@ class BlockSparseSpec:
         if precision not in valid:
             raise ValueError(f"block_sparse.precision must be one of {sorted(valid)}; got {self.precision!r}.")
         self.precision = precision
+        if self.bsa_backend not in (None, "cann", "eagle"):
+            raise ValueError("block_sparse.bsa_backend must be cann or eagle")
+        if self.parallel is not None:
+            self.bsa_backend = resolve_mindie_sparse_backend(self.sparse_type, precision, self.bsa_backend)
         self.skip_layer_indices = parse_kv_cache_skip_selector(self.skip_layers)
 
 
@@ -2590,16 +2714,36 @@ class AttentionSpec:
                 f"skip_softmax is only supported by the TRTLLM_ATTN backend, but backend={self.backend!r}. "
                 "Remove skip_softmax or set backend to TRTLLM_ATTN."
             )
-        if self.quant is not None and self.backend.upper() not in ("TRTLLM_ATTN", "FLASHINFER_ATTN"):
-            raise ValueError(
-                f"quant is only supported by the TRTLLM_ATTN and FLASHINFER_ATTN backends, but "
-                f"backend={self.backend!r}. Remove quant or set a supported backend."
-            )
-        if self.fastvideo_vsa_provider not in ("auto", "fastvideo", "flashinfer", "cudnn", "triton"):
-            raise ValueError("fastvideo_vsa_provider must be auto, fastvideo, flashinfer, cudnn or triton")
+        if self.quant is not None:
+            q = self.quant
+            if self.backend.upper() not in ("TRTLLM_ATTN", "FLASHINFER_ATTN", "FLASH_ATTN"):
+                raise ValueError(
+                    f"quant is only supported by the TRTLLM_ATTN, FLASHINFER_ATTN and FLASH_ATTN backends, but "
+                    f"backend={self.backend!r}. Remove quant or set a supported backend."
+                )
+            if self.backend.upper() == "FLASH_ATTN":
+                if q.dtype_qk is not None or q.dtype_vo is not None or q.flashinfer_backend is not None:
+                    raise ValueError(
+                        "FLASH_ATTN quant supports only MindIE precision and execution options; "
+                        "use quant.precision to select the quantization precision."
+                    )
+            elif (
+                q.precision is not None
+                or q.fp8_fa_mode is not None
+                or q.mxfp4_scale_alg is not None
+                or q.mxfp4_dst_type_max is not None
+            ):
+                raise ValueError("MindIE quant options require the FLASH_ATTN backend.")
+        if self.fastvideo_vsa_provider not in ("auto", "fastvideo", "flashinfer", "cudnn", "triton", "xpu"):
+            raise ValueError("fastvideo_vsa_provider must be auto, fastvideo, flashinfer, cudnn, triton or xpu")
         if self.fastvideo_vsa_precision not in ("bf16", "sage"):
             raise ValueError("fastvideo_vsa_precision must be bf16 or sage")
-        if self.fastvideo_vsa_precision == "sage" and self.fastvideo_vsa_provider in ("fastvideo", "cudnn", "triton"):
+        if self.fastvideo_vsa_precision == "sage" and self.fastvideo_vsa_provider in (
+            "fastvideo",
+            "cudnn",
+            "triton",
+            "xpu",
+        ):
             raise ValueError("Sage VSA precision requires the FlashInfer provider")
         if self.backend.upper() != "FASTVIDEO_VSA" and (
             self.fastvideo_vsa_provider not in ("auto", "fastvideo") or self.fastvideo_vsa_precision != "bf16"
@@ -2659,6 +2803,10 @@ class AttentionSpec:
                     quant_kw["dtype_vo"] = q.dtype_vo
             if q.flashinfer_backend is not None:
                 quant_kw["flashinfer_backend"] = q.flashinfer_backend
+            for name in ("precision", "fp8_fa_mode", "mxfp4_scale_alg", "mxfp4_dst_type_max"):
+                value = getattr(q, name)
+                if value is not None:
+                    quant_kw[name] = value
             if quant_kw:
                 kw["quant"] = quant_kw
         if self.fastvideo_vsa_topk is not None:
@@ -2678,6 +2826,12 @@ class AttentionSpec:
             kw["start_step"] = bs.start_step
             kw["end_step"] = bs.end_step
             kw["precision"] = bs.precision
+            if bs.sparse_type != "rf_v2":
+                kw["sparse_type"] = bs.sparse_type
+            if bs.bsa_backend is not None:
+                kw["bsa_backend"] = bs.bsa_backend
+            if bs.parallel is not None:
+                kw["parallel"] = dict(bs.parallel)
             if bs.skip_layer_indices:
                 kw["skip_layers"] = sorted(bs.skip_layer_indices)
 
@@ -2771,8 +2925,16 @@ class AttentionConfig:
 
     default: AttentionSpec | BlockSparseAttentionSpec | None = None
     per_role: dict[str, AttentionSpec | BlockSparseAttentionSpec] = field(default_factory=dict)
+    presets: dict[str, AttentionSpec | BlockSparseAttentionSpec] = field(default_factory=dict)
+    layout: dict[str, Any] | None = None
+    layouts: dict[str, Any] | None = None
+    schedule: dict[str, Any] | None = None
+    small_request: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
+        active = any(value is not None for value in (self.layout, self.layouts, self.schedule))
+        if active and (self.default is not None or self.per_role):
+            raise ValueError("An active strategy is mutually exclusive with default and per_role")
         if self.default is not None:
             self.default = self._coerce_spec_or_none(self.default, "default")
 
@@ -2782,6 +2944,24 @@ class AttentionConfig:
             if spec is not None:
                 normalized_per_role[role_key] = spec
         self.per_role = normalized_per_role
+        if not isinstance(self.presets, Mapping):
+            raise ValueError("presets must be a mapping")
+        normalized_presets = {}
+        for name, raw in self.presets.items():
+            if not isinstance(name, str) or not name:
+                raise ValueError("Preset names must be nonempty strings")
+            spec = self._coerce_spec(raw, f"presets[{name!r}]")
+            normalized_presets[name] = spec
+        self.presets = normalized_presets
+        self.strategy = None
+        if active:
+            from vllm_omni.diffusion.attention.strategy import AttentionStrategy
+
+            self.strategy = AttentionStrategy(
+                self.presets, self.layout, self.layouts, self.schedule, self.small_request
+            )
+        elif self.small_request is not None:
+            raise ValueError("small_request requires an active strategy with layouts and a schedule")
 
     @staticmethod
     def _coerce_spec(spec_data: Any, field_name: str) -> AttentionSpec | BlockSparseAttentionSpec:
@@ -2862,6 +3042,8 @@ class AttentionConfig:
         role_category: str | None = None,
     ) -> tuple[AttentionSpec | BlockSparseAttentionSpec | None, str | None]:
         """Resolve the AttentionSpec and report which config entry matched."""
+        if self.strategy is not None:
+            raise ValueError("Active attention strategies require operation/layout resolution, not a single role spec")
         spec = self.per_role.get(role)
         if spec is not None:
             return spec, f"attention_config.per_role[{role!r}]"
@@ -2963,6 +3145,8 @@ def parse_attention_config(
         )
 
     if attention_backend is not None:
+        if normalized.strategy is not None:
+            raise ValueError("An active strategy is mutually exclusive with --diffusion-attention-backend")
         if normalized.default is not None:
             raise ValueError(
                 "--diffusion-attention-backend is mutually exclusive with --diffusion-attention-config.default.backend."
@@ -2992,7 +3176,7 @@ def build_attention_config(
     """
     normalized = parse_attention_config(attention_config)
 
-    if normalized.default is not None:
+    if normalized.strategy is not None or normalized.default is not None:
         return normalized
 
     env_attention_backend = os.environ.get("DIFFUSION_ATTENTION_BACKEND")
@@ -3040,17 +3224,19 @@ def validate_kv_cache_dtype_vs_attention_specs(
     attention_config: "AttentionConfig | None",
     schedule: "AttentionScheduleConfig | None" = None,
 ) -> None:
-    """Reject a global attention-quant knob combined with per-backend quant specs.
+    """Validate precision selectors and precision-specific execution options.
 
     ``diffusion_kv_cache_dtype`` requests quantized attention for every layer;
-    an explicit ``quant`` spec is the advanced per-backend override. Setting both
-    is contradictory intent — fail fast instead of picking one silently. A pure
-    ``flashinfer_backend`` variant pin without dtypes is not a conflict. Attention
+    explicit ``quant.dtype_qk``, ``quant.dtype_vo`` or ``quant.precision`` overrides
+    conflict with it.
+    Execution options such as ``flashinfer_backend`` or MindIE modes may coexist
+    with the global knob when no quant dtype or precision is set. Attention
     schedule profiles follow the same rule, because a scheduled step keeps the
-    global knob.
+    global knob. MindIE execution options must match the spec's precision or
+    the global precision before skip-step, skip-layer and model opt-outs apply.
+    Raise ValueError for conflicting selectors or incompatible options.
     """
-    if kv_cache_dtype in (None, "auto", "float"):
-        return
+    global_dtype = None if kv_cache_dtype in (None, "auto", "float") else kv_cache_dtype
     configs = {"diffusion_attention_config": attention_config}
     if schedule is not None:
         configs |= {
@@ -3065,12 +3251,29 @@ def validate_kv_cache_dtype_vs_attention_specs(
     for source, spec in specs:
         if not isinstance(spec, AttentionSpec) or spec.quant is None:
             continue
-        if spec.quant.dtype_qk is not None or spec.quant.dtype_vo is not None:
+        quant = spec.quant
+        if global_dtype is not None and any(
+            value is not None for value in (quant.dtype_qk, quant.dtype_vo, quant.precision)
+        ):
             raise ValueError(
                 f"diffusion_kv_cache_dtype conflicts with a {source} quant spec: "
                 "the unified knob already requests quantized attention. Remove the explicit "
                 "quant spec, or set diffusion_kv_cache_dtype to 'auto' and keep the spec."
             )
+        if spec.backend.upper() != "FLASH_ATTN":
+            continue
+        precision = quant.precision or global_dtype
+        for option, required_precision in (
+            ("fp8_fa_mode", "fp8"),
+            ("mxfp4_scale_alg", "mxfp4"),
+            ("mxfp4_dst_type_max", "mxfp4"),
+        ):
+            if getattr(quant, option) is not None and precision != required_precision:
+                raise ValueError(
+                    f"{source}: quant.{option} requires precision {required_precision!r}, "
+                    f"but resolved precision is {precision!r}. "
+                    "Set a matching quant.precision or diffusion_kv_cache_dtype, or remove the option."
+                )
 
 
 @dataclass

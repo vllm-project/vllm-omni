@@ -335,7 +335,7 @@ def _pipeline(cls, model: torch.nn.Module, batched: bool):
     return pipe
 
 
-@hardware_test(res={"cuda": "L4", "xpu": "B60"})
+@hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"})
 @pytest.mark.parametrize("batch", [1, 2])
 @pytest.mark.parametrize("case", sorted(CASES))
 def test_cfg_batching_matches_sequential(diffusion_env, case, batch):

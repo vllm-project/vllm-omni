@@ -1447,6 +1447,24 @@ existing weight placement. Disabling the result cache also disables automatic
 AdaLN offload. Explicitly enabling it in an incompatible configuration raises
 an error.
 
+`minimax_h3_adaln_cache_mb` bounds the resident projection cache in MiB
+(default 256). The cache holds one entry per block and timestep, so a long
+schedule keeps more of it when the budget is larger:
+
+```bash
+--cache-config '{"minimax_h3_adaln_offload": true, "minimax_h3_adaln_cache_mb": 1024}'
+```
+
+A 50-step schedule alone fills about 970 MiB. With the default 256 MiB budget, a
+server that serves both the 8-step and 50-step schedules cannot keep both: once
+the budget is full, later entries are not stored, so every request recomputes
+the steps outside the retained subset, adding roughly 2.8-3.3 s per request.
+Size the budget for both schedules:
+
+```bash
+--cache-config '{"minimax_h3_adaln_cache_mb": 2048}'
+```
+
 ### Optional offline sidecar
 
 An offline sidecar can seed the first projection results; it is not required to
@@ -1541,9 +1559,13 @@ rejected.
 | `minimax_h3_fl2v_turbo_4step_v1.2_768p_bf16.safetensors` | T2VA / FL2VA | 4 | 4 | 6 | 8 |
 | `minimax_h3_fl2v_turbo_8step_v1.0_bf16.safetensors` | T2VA / FL2VA | 8 | 8 | 12 | 8 |
 | `minimax_h3_fl2v_turbo_8step_v1.0_768p_bf16.safetensors` | T2VA / FL2VA | 8 | 8 | 6 | 8 |
-| `minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors` | T2VA / FL2VA | 8 | 8 | 12 | 128 |
+| `minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors` | T2VA / FL2VA / Ref2VA | 8 | 8 | 12 | 128 |
 | `minimax_h3_ref2v_turbo_4step_v0.1_bf16.safetensors` | Ref2VA | 4 | 4 | 12 | 8 |
 | `minimax_h3_ref2v_turbo_8step_v1.0_768p_bf16.safetensors` | Ref2VA | 8 | 8 | 6 | 8 |
+
+The 8-step v1.2 row also serves Ref2VA, but only on a server started with
+`--task-type ref2va`. The combined partition still cannot serve Ref2VA with
+this adapter.
 
 `audio_flow_shift` is `3.0` across the family. Each row is the complete
 published filename; use it verbatim as `TURBO_FILE` below.
@@ -1574,7 +1596,8 @@ Diffusers file. The filename is the contract, so do not rename an artifact
 either -- a renamed file is rejected rather than served on a guess.
 
 FL2VA artifacts serve `t2va` and `fl2va` on any FL2VA or combined server.
-Ref2VA artifacts require
+The 8-step v1.2 FL2VA artifact also serves `ref2va`, but only on a server
+started with `--task-type ref2va`. Dedicated Ref2VA artifacts likewise require
 `--task-type ref2va`: a combined server serves `ref2va` from a second DiT that
 the adapter cannot bind to, so loading one there is refused rather than silently
 running an undistilled model on the few-step schedule.
@@ -1615,7 +1638,8 @@ both `--lora-path` and the request's `lora.path`, and carrying that row's
 and `12` for the 544p `8step_v1.0`. A request that does not match the loaded
 artifact is rejected, so a mismatch cannot silently degrade output.
 
-The two `ref2v` rows are not served by this FL2VA command. Start a
+The two `ref2v` rows, and Ref2VA with the 8-step v1.2 FL2VA artifact, are not
+served by this FL2VA command. Start a
 `--task-type ref2va` server, take a request from
 [Ref2VA](#3-ref2va-image-only-imageaudio-or-mixed-references) and override
 `num_inference_steps` and `flow_shift` with that row's values; those examples
@@ -1792,8 +1816,10 @@ the linear branch's output projection.
 
 `VDNH3_ATTN` and the checkpoint must be selected together, and the server must
 use `--task-type fl2va`. VDN-H3 scales with tensor parallelism only: `--usp`
-and `--ring` are rejected. Distributed layerwise offload is rejected because it
-installs the DiT without the load-time fusion. The startup log confirms the
+and `--ring` are rejected. DLO is supported with rank-local weight transfer:
+the loader runs VDN-H3's ordinary fused loader first, then DLO streams the
+resulting TP-local blocks. Add `--enable-distributed-layerwise-offload
+--dlo-no-use-allgather` to the serve command. The startup log confirms the
 fusion:
 
 ```text

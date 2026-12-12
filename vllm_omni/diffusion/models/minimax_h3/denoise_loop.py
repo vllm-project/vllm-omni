@@ -25,6 +25,7 @@ from vllm_omni.diffusion.forward_context import (
     set_forward_context_denoise_step_idx,
     set_forward_context_denoise_timestep,
     set_forward_context_denoise_total_steps,
+    start_attention_schedule_sequence,
 )
 from vllm_omni.diffusion.kv_offload_config import REFERENCE_ISOLATION_STATE
 from vllm_omni.diffusion.sampler import SamplingState, sampler_object
@@ -264,6 +265,9 @@ class MiniMaxH3DenoiseBranch:
         ``static_kwargs`` makes every model call reuse the exact same BF16
         tensor without extending its lifetime beyond this request branch.
         """
+        from .attention.rf_reorder_hoist import maybe_hoist_branch
+
+        maybe_hoist_branch(self, model)
         prepare = getattr(model, "prepare_rope_table", None)
         if not callable(prepare):
             return
@@ -292,7 +296,7 @@ class MiniMaxH3DenoiseBranch:
         audio_x = self.audio_x_base.clone()
         audio_x[0].index_copy_(0, self.audio_pos_dev, audio_rows)
         if video_target_timesteps is None and audio_target_timesteps is None:
-            unique_timesteps, inverse_indices = self._unique_step_timesteps(
+            unique_timesteps, inverse_indices = self.unique_step_timesteps(
                 t_video=t_video,
                 t_audio=t_audio,
                 imgvid_cond_timestep=imgvid_cond_timestep,
@@ -318,7 +322,7 @@ class MiniMaxH3DenoiseBranch:
             "inverse_indices": inverse_indices,
         }
 
-    def _unique_step_timesteps(
+    def unique_step_timesteps(
         self,
         *,
         t_video: float,
@@ -326,7 +330,11 @@ class MiniMaxH3DenoiseBranch:
         imgvid_cond_timestep: float,
         audio_ref_cond_timestep: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Sorted unique timesteps and inverse indices of fill_timesteps' rows, without a host sync."""
+        """Sorted unique timesteps and inverse indices of fill_timesteps' rows, without a host sync.
+
+        The unique tensor carries ``_h3_host_key`` so the AdaLN projection cache
+        can name the step without hashing the embedding on the host.
+        """
         audio_timestep = t_audio if self.locked_audio_rows is None else 1.0
         sources = (t_video, t_video, imgvid_cond_timestep, audio_timestep, audio_ref_cond_timestep)
         values = torch.tensor([float(value) for value in sources], dtype=torch.float32).tolist()
@@ -334,6 +342,7 @@ class MiniMaxH3DenoiseBranch:
         lookup = [unique.index(value) if value in unique else 0 for value in values]
         unique_dev = self._upload(torch.tensor(unique, dtype=torch.float32))
         lookup_dev = self._upload(torch.tensor(lookup, dtype=torch.long))
+        setattr(unique_dev, "_h3_host_key", repr(unique))
         return unique_dev, lookup_dev[self.timestep_group_dev]
 
     def _upload(self, host: torch.Tensor) -> torch.Tensor:
@@ -541,6 +550,7 @@ def minimax_h3_denoise_loop(
     # ranges runs only calls with the main num_steps. Sigma windows select from
     # the sigma each call publishes, including the refine call.
     num_steps = len(sigmas_video) - 1
+    start_attention_schedule_sequence()
     if base is not None:
         if type(keep_steps) is not int or not 1 <= keep_steps < num_steps:
             raise ValueError(f"keep_steps must be an integer in [1, {num_steps}) when a base branch is supplied")

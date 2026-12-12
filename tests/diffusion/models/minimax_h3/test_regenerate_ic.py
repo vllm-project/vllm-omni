@@ -146,6 +146,26 @@ def test_ic_refine_context_keeps_draft_as_reference_and_original_audio(tmp_path)
     assert torch.equal(context["regenerate_output_audio"], torch.full((2, 32, 3), 0.75))
 
 
+@pytest.mark.parametrize(
+    "width,height,aligned,top",
+    [(3840, 2160, 2176, 8), (1920, 1080, 1088, 4), (2560, 1440, 1440, 0), (3840, 2176, 2176, 0)],
+)
+def test_ic_output_keeps_center_rows_of_the_aligned_canvas(tmp_path, width, height, aligned, top):
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import _minimax_h3_output_canvas
+
+    pipeline, _ = _regenerate_pipeline(_bundle(tmp_path))
+    del pipeline._resolve_latent_upscale
+    pipeline.latent_upscaler = object()
+    pipeline._regenerate_silence_rows = lambda *_args, **_kwargs: torch.zeros(6, 32)
+    source = replace(_draft_conditioning(), task="ref2va")
+    sampling = _sampling(latent_upscale={"height": height, "width": width})
+    context = pipeline._prepare_regenerate_inputs(source, sampling)
+    target = context["latent_upscale"]
+    assert (target.height, target.width) == (aligned, width)
+    assert _minimax_h3_output_canvas(context, target) == (height, width)
+    assert context["crop_top"] == top
+
+
 def test_sampler_delivers_next_sigma_endpoint_and_clean_audio_timestep():
     branch, video, audio = _make_branch(text_len=5, latent_t=2, latent_h=4, latent_w=6, audio_t=3, seed=42)
 
