@@ -26,7 +26,7 @@ from vllm.assets.image import ImageAsset
 
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams
-from tests.helpers.stage_config import get_deploy_config_path
+from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 
 MODEL = os.environ.get(
     "VLLM_OMNI_LINGBOT_WORLD_V2_CHECKPOINT_PATH",
@@ -70,7 +70,11 @@ lingbot_world_v2_stepwise_server_params = [
     pytest.param(
         OmniServerParams(
             model=MODEL,
-            stage_config_path=get_deploy_config_path("lingbot_world_v2_stepwise.yaml"),
+            stage_config_path=modify_stage_config(
+                get_deploy_config_path("lingbot_world_v2_stepwise.yaml"),
+                updates={"stages.0.devices": "0", "stages.0.model_config.lingbot_sp2_fast_path": False},
+                deletes={"stages.0.parallel_config": None},
+            ),
         ),
         id="lingbot_world_v2_stepwise",
     )

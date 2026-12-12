@@ -1,12 +1,3 @@
-# LingBot-World 2.0 stepwise deploy: single diffusion stage for WS /v1/realtime/video.
-#
-# One AsyncOmni request is one rollout: prepare_encode runs once, then every
-# four DMD steps stream one AR block. Step execution keeps AR-Diffusion paged KV
-# on ARDiffusionModelRunner, so this stage must stay at max_num_seqs=1.
-#
-# The cache geometry is fixed at load time, so ar_diffusion_height/width must
-# match the height/width a client asks for.
-
 pipeline: lingbot_world
 async_chunk: false
 distributed_executor_backend: mp
@@ -14,35 +5,115 @@ dtype: bfloat16
 
 stages:
   - stage_id: 0
-    devices: "0"
+    devices: "0,1"
     max_num_seqs: 1
-    enforce_eager: true
+    enforce_eager: false
     model_class_name: LingBotWorldCausalDMDPipeline
-    # LingBot uses the AR-Diffusion runner for paged KV cache.
-    diffusion_model_runner_cls: vllm_omni.experimental.ar_diffusion.runner.ARDiffusionModelRunner
-    # One request, many streamed chunks. streaming_output implies step_execution,
-    # but both are stated here so the topology is readable on its own.
+    engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine
     step_execution: true
     streaming_output: true
-    # num_inference_steps is for the step scheduler, not the pipeline: it sizes a
-    # request's step budget before the pipeline is reached, so a served request
-    # does not have to carry it. The pipeline itself pins the causal-fast
-    # checkpoint's four-step DMD schedule and rejects any other count.
+    parallel_config:
+      tensor_parallel_size: 1
+      sequence_parallel_size: 2
+      ulysses_degree: 2
+      ring_degree: 1
     default_sampling_params:
       num_inference_steps: 4
       output_type: pil
       extra_args:
         flow_shift: 5.0
+    quantization_config:
+      method: fp8
+      ignored_layers:
+        - transformer.blocks.0.cam_injector_layer1
+        - transformer.blocks.0.cam_injector_layer2
+        - transformer.blocks.1.cam_injector_layer1
+        - transformer.blocks.1.cam_injector_layer2
+        - transformer.blocks.2.cam_injector_layer1
+        - transformer.blocks.2.cam_injector_layer2
+        - transformer.blocks.3.cam_injector_layer1
+        - transformer.blocks.3.cam_injector_layer2
+        - transformer.blocks.4.cam_injector_layer1
+        - transformer.blocks.4.cam_injector_layer2
+        - transformer.blocks.5.cam_injector_layer1
+        - transformer.blocks.5.cam_injector_layer2
+        - transformer.blocks.6.cam_injector_layer1
+        - transformer.blocks.6.cam_injector_layer2
+        - transformer.blocks.7.cam_injector_layer1
+        - transformer.blocks.7.cam_injector_layer2
+        - transformer.blocks.8.cam_injector_layer1
+        - transformer.blocks.8.cam_injector_layer2
+        - transformer.blocks.9.cam_injector_layer1
+        - transformer.blocks.9.cam_injector_layer2
+        - transformer.blocks.10.cam_injector_layer1
+        - transformer.blocks.10.cam_injector_layer2
+        - transformer.blocks.11.cam_injector_layer1
+        - transformer.blocks.11.cam_injector_layer2
+        - transformer.blocks.12.cam_injector_layer1
+        - transformer.blocks.12.cam_injector_layer2
+        - transformer.blocks.13.cam_injector_layer1
+        - transformer.blocks.13.cam_injector_layer2
+        - transformer.blocks.14.cam_injector_layer1
+        - transformer.blocks.14.cam_injector_layer2
+        - transformer.blocks.15.cam_injector_layer1
+        - transformer.blocks.15.cam_injector_layer2
+        - transformer.blocks.16.cam_injector_layer1
+        - transformer.blocks.16.cam_injector_layer2
+        - transformer.blocks.17.cam_injector_layer1
+        - transformer.blocks.17.cam_injector_layer2
+        - transformer.blocks.18.cam_injector_layer1
+        - transformer.blocks.18.cam_injector_layer2
+        - transformer.blocks.19.cam_injector_layer1
+        - transformer.blocks.19.cam_injector_layer2
+        - transformer.blocks.20.cam_injector_layer1
+        - transformer.blocks.20.cam_injector_layer2
+        - transformer.blocks.21.cam_injector_layer1
+        - transformer.blocks.21.cam_injector_layer2
+        - transformer.blocks.22.cam_injector_layer1
+        - transformer.blocks.22.cam_injector_layer2
+        - transformer.blocks.23.cam_injector_layer1
+        - transformer.blocks.23.cam_injector_layer2
+        - transformer.blocks.24.cam_injector_layer1
+        - transformer.blocks.24.cam_injector_layer2
+        - transformer.blocks.25.cam_injector_layer1
+        - transformer.blocks.25.cam_injector_layer2
+        - transformer.blocks.26.cam_injector_layer1
+        - transformer.blocks.26.cam_injector_layer2
+        - transformer.blocks.27.cam_injector_layer1
+        - transformer.blocks.27.cam_injector_layer2
+        - transformer.blocks.28.cam_injector_layer1
+        - transformer.blocks.28.cam_injector_layer2
+        - transformer.blocks.29.cam_injector_layer1
+        - transformer.blocks.29.cam_injector_layer2
+        - transformer.blocks.30.cam_injector_layer1
+        - transformer.blocks.30.cam_injector_layer2
+        - transformer.blocks.31.cam_injector_layer1
+        - transformer.blocks.31.cam_injector_layer2
+        - transformer.blocks.32.cam_injector_layer1
+        - transformer.blocks.32.cam_injector_layer2
+        - transformer.blocks.33.cam_injector_layer1
+        - transformer.blocks.33.cam_injector_layer2
+        - transformer.blocks.34.cam_injector_layer1
+        - transformer.blocks.34.cam_injector_layer2
+        - transformer.blocks.35.cam_injector_layer1
+        - transformer.blocks.35.cam_injector_layer2
+        - transformer.blocks.36.cam_injector_layer1
+        - transformer.blocks.36.cam_injector_layer2
+        - transformer.blocks.37.cam_injector_layer1
+        - transformer.blocks.37.cam_injector_layer2
+        - transformer.blocks.38.cam_injector_layer1
+        - transformer.blocks.38.cam_injector_layer2
+        - transformer.blocks.39.cam_injector_layer1
+        - transformer.blocks.39.cam_injector_layer2
+        - transformer.c2ws_hidden_states_layer1
+        - transformer.c2ws_hidden_states_layer2
     model_config:
       lingbot_reuse_last_step_kv: false
-      # Multi-rank width sharding changes floating-point numerics at shard borders.
-      # Set false for full-frame VAE decode while keeping DiT sequence parallelism.
-      lingbot_vae_spatial_sharding: true
+      lingbot_sp2_fast_path: true
+      lingbot_vae_decode_fast_path: fused
       ar_diffusion_height: 480
       ar_diffusion_width: 832
       ar_diffusion_kv_config:
         gpu_memory_fraction: 0.6
         warmup_cudagraph: true
-        # Superpage KV: set to the FlashAttention key tile, 160 on H100/H200
-        # (FA3) or 128 on B200 (FA4). Output is not bitwise identical to off.
-        # superpage_tokens: 160
+        superpage_tokens: 160

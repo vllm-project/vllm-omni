@@ -270,7 +270,8 @@ remain unsupported for this model.
 
 ### LingBot SM90 two-rank profile
 
-The opt-in `lingbot_sp2_fast_path` exchanges quantized hidden tokens before
+The stepwise YAML enables `lingbot_sp2_fast_path` by default on its two
+configured ranks. It exchanges quantized hidden tokens before
 projecting each rank's QKV heads. The cache manager still owns the original
 BF16 pages and selects the full visible window. The compiled attention operator
 receives the valid length separately from capacity. The two steady layouts
@@ -283,7 +284,7 @@ to the current frame offset. The first VAE decode initializes the temporal
 history one latent at a time. Later calls decode all three latents together
 and retain the causal history. Both ranks participate in the spatial collectives
 before rank zero sends the RGB chunk through the local result queue.
-See the [SM90 recipe](../../../recipes/Robbyant/LingBot-World-2.0.md#experimental-two-gpu-sm90-serving)
+See the [SM90 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Robbyant/LingBot-World-2.0.md#experimental-two-gpu-sm90-serving)
 for constraints and dependencies.
 
 ## NPU host lengths

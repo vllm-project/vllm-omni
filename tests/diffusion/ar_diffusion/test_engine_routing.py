@@ -93,7 +93,6 @@ _AR_DEPLOYS = [
     ("dreamzero_tp1_cfg2", False),
     ("hy_nomas_ar", True),
     ("hy_nomas_ar_recent", True),
-    ("lingbot_world_v2_stepwise", True),
     ("physis_h3", False),
     ("physis_ltx", False),
     ("physis_wan", False),
@@ -149,6 +148,23 @@ def test_shipped_deploy_resolves_default_engine_with_explicit_ar_runner(resolve_
     engine = object.__new__(DiffusionEngine)
     expected_mode = DiffusionExecutionMode.STEP_BATCH if step_execution else DiffusionExecutionMode.REQUEST_BATCH
     assert engine._resolve_execution_mode(config) is expected_mode
+
+
+def test_lingbot_stepwise_deploy_resolves_ar_engine_and_runner(resolve_deploy):
+    config = resolve_deploy(get_deploy_config_path("lingbot_world_v2_stepwise.yaml"))
+    engine_cls = DiffusionEngine.resolve_engine_class(config)
+    assert engine_cls is ARDiffusionEngine
+    assert config.diffusion_model_runner_cls is None
+    assert (
+        DiffusionEngine.resolve_model_runner_class(
+            engine_backend=config.engine_backend,
+            diffusion_model_runner_cls=config.diffusion_model_runner_cls,
+        )
+        is ARDiffusionModelRunner
+    )
+    assert config.step_execution is True
+    assert config.streaming_output is True
+    assert object.__new__(engine_cls)._resolve_execution_mode(config) is DiffusionExecutionMode.STEP_BATCH
 
 
 @pytest.mark.parametrize(

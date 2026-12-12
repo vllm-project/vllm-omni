@@ -25,12 +25,10 @@ def _stage():
     return deploy.stages[0]
 
 
-def test_stage_selects_the_ar_diffusion_runner_and_pipeline() -> None:
+def test_stage_selects_the_ar_diffusion_engine_and_pipeline() -> None:
     stage = _stage()
     assert stage.model_class_name == "LingBotWorldCausalDMDPipeline"
-    # diffusion_model_runner_cls/model_config reach the engine through the passthrough, the
-    # same way the DreamZero AR-Diffusion deploy config does.
-    assert stage.engine_extras["diffusion_model_runner_cls"].endswith("ar_diffusion.runner.ARDiffusionModelRunner")
+    assert stage.engine_extras["engine_backend"] == "vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine"
 
 
 def test_stage_requests_streamed_step_execution_on_one_sequence() -> None:
@@ -48,19 +46,25 @@ def test_stage_declares_the_fixed_ar_cache_geometry() -> None:
     # The KV cache geometry is fixed at load time, so a served request must ask
     # for exactly this resolution.
     assert model_config["lingbot_reuse_last_step_kv"] is False
-    assert not model_config.get("lingbot_sp2_fast_path", False)
     assert model_config["ar_diffusion_height"] == 480
     assert model_config["ar_diffusion_width"] == 832
     assert model_config["ar_diffusion_kv_config"]["gpu_memory_fraction"] == 0.6
 
 
-def test_sp2_sm90_profile_keeps_full_clean_kv_and_camera_precision() -> None:
-    (stage,) = load_deploy_config(get_deploy_config_path("lingbot_world_v2_sp2_sm90.yaml")).stages
+def test_stepwise_profile_keeps_full_clean_kv_and_camera_precision() -> None:
+    stage = _stage()
     model = stage.engine_extras["model_config"]
-    assert stage.step_execution and stage.max_num_seqs == 1
+    assert stage.devices == "0,1"
+    assert stage.enforce_eager is False
+    assert stage.engine_extras["parallel_config"] == {
+        "tensor_parallel_size": 1,
+        "sequence_parallel_size": 2,
+        "ulysses_degree": 2,
+        "ring_degree": 1,
+    }
     assert model["lingbot_sp2_fast_path"] is True
-    assert model["lingbot_reuse_last_step_kv"] is False
     assert model["lingbot_vae_decode_fast_path"] == "fused"
+    assert model["ar_diffusion_kv_config"]["warmup_cudagraph"] is True
     assert model["ar_diffusion_kv_config"]["superpage_tokens"] == 160
     assert stage.default_sampling_params["num_inference_steps"] == 4
     quant = stage.engine_extras["quantization_config"]
