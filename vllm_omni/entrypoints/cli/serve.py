@@ -1270,6 +1270,17 @@ class OmniServeCommand(CLISubcommand):
             "(each chunk is one host-to-device copy + AllGather unit).",
         )
         omni_config_group.add_argument(
+            "--mh-moe-num-head-groups",
+            type=int,
+            default=0,
+            help="Divide all MoE heads into N groups. Each group holds H/N heads and "
+            "W/N cards; cards within a group allgather the group's expert weights "
+            "per layer (overlapped with attention), while cards across groups exchange "
+            "tokens via all-to-all. 0 = disabled (native head-EP path). "
+            "When N equals the world size the layout degenerates to the native path "
+            "and the feature falls back silently.",
+        )
+        omni_config_group.add_argument(
             "--host-weight-runtime-mode",
             choices=("disabled", "preferred", "required"),
             default="disabled",
