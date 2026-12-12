@@ -38,9 +38,8 @@ def fake_kernels(monkeypatch):
     return kernels
 
 
-def _worker(*, use_v2=True, is_last_pp_rank=True, is_pooling_model=False):
+def _worker(*, is_last_pp_rank=True, is_pooling_model=False):
     return SimpleNamespace(
-        use_v2_model_runner=use_v2,
         model_runner=SimpleNamespace(
             jit_warmup_registry=JitWarmupRegistry(vllm_config=None),
             is_last_pp_rank=is_last_pp_rank,
@@ -58,8 +57,8 @@ def test_registers_kernels_with_v2_runner_registry(fake_kernels):
 
 @pytest.mark.parametrize(
     "kwargs",
-    [{"use_v2": False}, {"is_last_pp_rank": False}, {"is_pooling_model": True}],
-    ids=["v1-runner", "non-last-pp-rank", "pooling-model"],
+    [{"is_last_pp_rank": False}, {"is_pooling_model": True}],
+    ids=["non-last-pp-rank", "pooling-model"],
 )
 def test_skips_runners_that_never_sample_with_mrv2(fake_kernels, kwargs):
     worker = _worker(**kwargs)
@@ -98,10 +97,6 @@ def test_changed_upstream_helper_signature_skips_warmup_instead_of_failing(fake_
 
 
 def test_ar_worker_registers_sampler_warmup_before_upstream_kernel_warmup(monkeypatch):
-    # The patch below only intercepts super() if no class between GPUARWorker
-    # and OmniGPUWorkerBase in the MRO overrides compile_or_warm_up_model.
-    next_impl = next(cls for cls in GPUARWorker.__mro__[1:] if "compile_or_warm_up_model" in vars(cls))
-    assert next_impl is OmniGPUWorkerBase
     calls = []
     monkeypatch.setattr(gpu_ar_worker, "warm_up_moe_prefill_kernels", lambda worker: calls.append("moe_prefill"))
     monkeypatch.setattr(

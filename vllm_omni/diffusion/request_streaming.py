@@ -172,4 +172,8 @@ class RequestStreamState:
             finished=True,
             chunk_index=self.next_chunk_index - 1,
             total_chunks=self.next_chunk_index,
+            num_completed_steps=output.num_completed_steps,
+            num_cached_steps=output.num_cached_steps,
+            execution_facts=output.execution_facts,
+            execution_runtime=output.execution_runtime,
         )
