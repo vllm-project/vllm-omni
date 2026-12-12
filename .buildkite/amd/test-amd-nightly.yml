@@ -370,7 +370,7 @@ steps:
           VLLM_OMNI_FAILED_SPEECH_AUDIO_DIR: "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-qwen3-omni-function-expansion/failed-audio"
           QWEN3_OMNI_EXPECTED_GPUS: "2"
           QWEN3_OMNI_EXPECTED_RESULTS: "0"
-          QWEN3_OMNI_EXPECTED_TESTS: "28"
+          QWEN3_OMNI_EXPECTED_TESTS: "30"
           QWEN3_OMNI_MARK_EXPRESSION: "full_model and rocm and MI325 and cards_2"
           QWEN3_OMNI_TEST_TARGET: tests/e2e/online_serving/test_qwen3_omni_expansion.py
           QWEN3_OMNI_TIMEOUT: 165m
