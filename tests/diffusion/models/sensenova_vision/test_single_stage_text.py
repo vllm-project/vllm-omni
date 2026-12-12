@@ -257,6 +257,21 @@ def test_single_stage_caption_generate_decodes_before_injected_kv_denoising(
     assert sampling.extra_args["text_output"] == "interleaved caption"
 
 
+@pytest.mark.parametrize("text", ["user interface mockup", "assistant holding a book", "username", "user\nprofile"])
+def test_literal_generation_prompt(text):
+    from examples.offline_inference.sensenova_vision.end2end import (
+        _format_mixed_prompts,
+        _format_text2img_prompts,
+        _format_text2text_prompts,
+    )
+
+    pipeline = _pipeline()
+    for prompt in (_format_text2img_prompts([text])[0], _format_text2text_prompts([text])[0]):
+        assert pipeline._single_stage_terms(prompt)[0] == [text]
+    mixed = _format_mixed_prompts([text], Image.new("RGB", (16, 16)))[0]
+    assert pipeline._single_stage_terms(mixed)[0] == ["", text]
+
+
 def test_single_stage_prefill_normalizes_transport_markers_and_uses_vit_only_for_understanding() -> None:
     """Understanding converts the two-stage prompt into upstream raw terms."""
     calls: dict[str, Any] = {"vae": 0, "vit": 0, "texts": []}
