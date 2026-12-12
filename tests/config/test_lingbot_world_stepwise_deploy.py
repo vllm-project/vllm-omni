@@ -62,7 +62,7 @@ def test_stepwise_profile_keeps_full_clean_kv_and_camera_precision() -> None:
         "ulysses_degree": 2,
         "ring_degree": 1,
     }
-    assert model["lingbot_sp2_fast_path"] is True
+    assert model["lingbot_sp_fast_path"] is True
     assert model["lingbot_vae_decode_fast_path"] == "fused"
     assert model["ar_diffusion_kv_config"]["warmup_cudagraph"] is True
     assert model["ar_diffusion_kv_config"]["superpage_tokens"] == 160

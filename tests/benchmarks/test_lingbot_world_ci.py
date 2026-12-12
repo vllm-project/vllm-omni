@@ -706,4 +706,4 @@ def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
     model = stage.engine_extras["model_config"]
     assert model["ar_diffusion_height"] == profile["height"] == params["realtime_video_height"] == 480
     assert model["ar_diffusion_width"] == profile["width"] == params["realtime_video_width"] == 832
-    assert model.get("lingbot_sp2_fast_path", False) is (platform == "cuda")
+    assert model.get("lingbot_sp_fast_path", False) is (platform == "cuda")

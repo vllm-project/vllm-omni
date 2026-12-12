@@ -721,16 +721,16 @@ class LingBotWorldCausalDMDPipeline(
         share_first_block = model_config.get("lingbot_share_first_block_kv", False)
         if not isinstance(share_first_block, bool):
             raise ValueError("model_config.lingbot_share_first_block_kv must be a bool.")
-        self._sp2_fast_path = model_config.get("lingbot_sp2_fast_path", False)
+        self._sp2_fast_path = model_config.get("lingbot_sp2_fast_path", model_config.get("lingbot_sp_fast_path", False))
         if not isinstance(self._sp2_fast_path, bool):
-            raise ValueError("model_config.lingbot_sp2_fast_path must be a bool.")
+            raise ValueError("model_config.lingbot_sp_fast_path must be a bool.")
         self.supports_dynamic_lora = not self._sp2_fast_path
         if self._sp2_fast_path and (reuse_last_step_kv or share_first_block):
-            raise ValueError("LingBot SP2 fast path requires clean K/V commits without first-block sharing.")
+            raise ValueError("LingBot SP fast path requires clean K/V commits without first-block sharing.")
         if self._sp2_fast_path and getattr(od_config, "lora_path", None):
-            raise ValueError("LingBot SP2 fast path does not support LoRA.")
+            raise ValueError("LingBot SP fast path does not support LoRA.")
         if self._sp2_fast_path and getattr(od_config, "weight_transfer_config", None) is not None:
-            raise ValueError("LingBot SP2 fast path does not support weight transfer.")
+            raise ValueError("LingBot SP fast path does not support weight transfer.")
         if share_first_block and (reuse_last_step_kv or not od_config.enforce_eager):
             raise ValueError("First-block K/V sharing currently requires eager execution and clean-x0 K/V commits.")
         first_block_limit = model_config.get("lingbot_first_block_kv_cpu_limit_bytes", 4 << 30)
@@ -850,26 +850,31 @@ class LingBotWorldCausalDMDPipeline(
         self.vae_scale_factor_spatial = int(getattr(self.vae.config, "scale_factor_spatial", 8))
         self._ar_height = int(model_config.get("ar_diffusion_height", 480))
         self._ar_width = int(model_config.get("ar_diffusion_width", 832))
+        sequence_parallel_size = int(getattr(parallel_config, "sequence_parallel_size", 1) or 1)
         self._sp2_gather_installed = False
         if self._sp2_fast_path:
             if (
                 managed_component_placement
                 or (self._ar_height, self._ar_width) != (480, 832)
-                or getattr(parallel_config, "ulysses_degree", 1) != 2
+                or sequence_parallel_size not in (2, 4)
+                or getattr(parallel_config, "ulysses_degree", 1) != sequence_parallel_size
+                or getattr(parallel_config, "ring_degree", 1) != 1
                 or getattr(parallel_config, "tensor_parallel_size", 1) != 1
                 or self.device.type != "cuda"
                 or not od_config.step_execution
                 or od_config.distributed_executor_backend not in (None, "mp")
                 or not torch.distributed.is_initialized()
-                or torch.distributed.get_world_size() != 2
+                or torch.distributed.get_world_size() != sequence_parallel_size
             ):
-                raise ValueError("LingBot SP2 fast path requires resident CUDA MP SP2 TP1 step execution at 480x832.")
+                raise ValueError(
+                    "LingBot SP fast path requires resident CUDA MP SP2 or SP4 TP1 step execution at 480x832."
+                )
             from vllm_omni.experimental.ar_diffusion.kv_cache import sage_sp2
 
             sage_sp2.validate_runtime(self.device)
             self._lingbot_reply_rank = torch.distributed.get_rank() == 0
-            logger.info("LingBot SP2 ring RGB enabled: reply=%s", self._lingbot_reply_rank)
-            logger.info("LingBot SP2 camera history enabled slots=%d", CameraProjectionHistory.capacity)
+            logger.info("LingBot SP%d ring RGB enabled: reply=%s", sequence_parallel_size, self._lingbot_reply_rank)
+            logger.info("LingBot SP camera history enabled slots=%d", CameraProjectionHistory.capacity)
         self._ar_diffusion_kv_state: ARDiffusionKVState | None = None
         # The loaded text encoder and transformer projections are immutable in
         # normal inference. Weight or adapter mutation must advance this token.
@@ -888,20 +893,19 @@ class LingBotWorldCausalDMDPipeline(
         vae_sharding = model_config.get("lingbot_vae_spatial_sharding", True)
         if not isinstance(vae_sharding, bool):
             raise ValueError("lingbot_vae_spatial_sharding must be a boolean.")
-        sequence_parallel_size = int(getattr(parallel_config, "sequence_parallel_size", 1) or 1)
         if sequence_parallel_size > 1 and vae_sharding:
             self._install_sharded_vae_decode(sequence_parallel_size)
         fast_path_level = _vae_decode_fast_path(model_config)
         if self._sp2_fast_path:
             if (
-                self._vae_shard_world_size != 2
+                self._vae_shard_world_size != sequence_parallel_size
                 or self._vae_shard_split_dim != "width"
                 or self.vae.dtype != torch.bfloat16
                 or self.vae_scale_factor_temporal != 4
                 or getattr(self.vae.config, "patch_size", None) is not None
                 or fast_path_level != "fused"
             ):
-                raise ValueError("LingBot SP2 fast path requires fused width-sharded BF16 Wan decode.")
+                raise ValueError("LingBot SP fast path requires fused width-sharded BF16 Wan decode.")
             self._sp2_group_decode_logged = False
             from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import install_wan_vae_encoder_fastpath
 
@@ -942,7 +946,7 @@ class LingBotWorldCausalDMDPipeline(
                 block.self_attn.install_sp2_qkv()
             installed = install(self.transformer)
             self._sp2_gather_installed = True
-            logger.info("LingBot SP2 FP8 QKV gather installed: layers=40 aten_fast_accum=True")
+            logger.info("LingBot SP FP8 QKV gather installed: layers=40 aten_fast_accum=True")
             logger.info("LingBot fixed FP8 columns installed layers=%d", installed)
             logger.info("LingBot ATen FP8 installed: mode=all layers=%d", installed)
         patch_frames, patch_height, patch_width = self.transformer.config.patch_size
@@ -1143,7 +1147,7 @@ class LingBotWorldCausalDMDPipeline(
             raise ValueError("LingBot World supports a single prompt request, not request batching.")
         sampling = req.sampling_params
         if getattr(self, "_sp2_fast_path", False) and getattr(sampling, "lora_request", None) is not None:
-            raise ValueError("LingBot SP2 fast path does not support LoRA.")
+            raise ValueError("LingBot SP fast path does not support LoRA.")
         if int(sampling.num_outputs_per_prompt or 1) != 1:
             raise ValueError("LingBot World requires num_outputs_per_prompt=1.")
         generator = getattr(sampling, "generator", None)
@@ -1614,7 +1618,7 @@ class LingBotWorldCausalDMDPipeline(
     def advance_first_block_projection_revision(self) -> None:
         """Retire cross-request self K/V after changing any DiT projection dependency."""
         if getattr(self, "_sp2_gather_installed", False):
-            raise RuntimeError("SP2 gathered QKV requires immutable transformer weights. Restart after weight changes.")
+            raise RuntimeError("Gathered QKV requires immutable transformer weights. Restart after weight changes.")
         runner = getattr(self, "_dmd_block_runner", None)
         if runner is not None:
             runner.invalidate_first_block_kv()
@@ -2119,18 +2123,18 @@ class LingBotWorldCausalDMDPipeline(
         logger.info("LingBot World VAE decode sharded along %s across %d ranks.", _VAE_SHARD_SPLIT_DIM, world_size)
 
     def _install_sp2_wan_decoder(self) -> None:
-        """Bind the shared Wan decoder optimizations inside the existing SP2 halo wrappers."""
+        """Bind the shared Wan decoder optimizations inside the existing halo wrappers."""
         from vllm_omni.diffusion.distributed.autoencoders.wan_spatial_shard import WanDistCausalConv3d, WanDistConv2d
         from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import install_wan_vae_fastpath
 
         report = install_wan_vae_fastpath(self.vae, level="channels_last")
         required = ("WanResidualBlock", "WanResample", "WanDistCausalConv3d", "WanDistConv2d")
         if not report.installed or not report.channels_last or not all(report.patched.get(key) for key in required):
-            raise RuntimeError(f"LingBot SP2 Wan decoder fast path unavailable: {report}")
+            raise RuntimeError(f"LingBot SP Wan decoder fast path unavailable: {report}")
         for module in self.vae.decoder.modules():
             if isinstance(module, (WanDistCausalConv3d, WanDistConv2d)):
                 module.reuse_input_buffer = True
-        logger.info("LingBot World VAE decode fast path installed: fused SP2 Wan channels_last %s", report.patched)
+        logger.info("LingBot World VAE decode fast path installed: fused SP Wan channels_last %s", report.patched)
 
     def _streaming_decoder(self) -> WanStreamingDecoder | None:
         """The session-owned streaming decoder, or ``None`` on a VAE that cannot stream.
@@ -2280,7 +2284,7 @@ class LingBotWorldCausalDMDPipeline(
                 if video.shape != (1, 3, 12, 480, 832):
                     raise RuntimeError("Grouped LingBot continuation did not produce twelve complete frames.")
                 if not self._sp2_group_decode_logged:
-                    logger.info("LingBot SP2 grouped Wan continuation active: 3 latents, 12 frames")
+                    logger.info("LingBot SP grouped Wan continuation active: 3 latents, 12 frames")
                     self._sp2_group_decode_logged = True
                 return video
             return decoder.decode_chunk(vae_latents, state)
@@ -2678,7 +2682,7 @@ class LingBotWorldCausalDMDPipeline(
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         if getattr(self, "_sp2_gather_installed", False):
-            raise RuntimeError("SP2 gathered QKV does not support reloading weights.")
+            raise RuntimeError("Gathered QKV does not support reloading weights.")
         loader = AutoWeightsLoader(self)
         loaded = cast(set[str], loader.load_weights(weights))
         self.advance_conditioning_projection_revision()

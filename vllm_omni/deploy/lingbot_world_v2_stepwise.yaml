@@ -109,7 +109,7 @@ stages:
         - transformer.c2ws_hidden_states_layer2
     model_config:
       lingbot_reuse_last_step_kv: false
-      lingbot_sp2_fast_path: true
+      lingbot_sp_fast_path: true
       lingbot_vae_decode_fast_path: fused
       ar_diffusion_height: 480
       ar_diffusion_width: 832

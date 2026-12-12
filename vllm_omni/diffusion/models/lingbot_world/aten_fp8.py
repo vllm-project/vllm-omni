@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Opt-in native PyTorch FP8 GEMMs for the LingBot SP2 fast path."""
+"""Opt-in native PyTorch FP8 GEMMs for the LingBot SM90 fast path."""
 
 from __future__ import annotations
 
@@ -25,25 +25,25 @@ def _apply_scaled_mm(*, A, B, out_dtype, As, Bs, bias, output_shape):  # noqa: N
     if (
         out_dtype != torch.bfloat16
         or A.dtype != torch.float8_e4m3fn
-        or A.shape[0] != 2340
+        or A.shape[0] not in (1170, 2340)
         or A.shape[1] != B.shape[0]
         or As.shape != (A.shape[0], 1)
         or As.dtype != torch.float32
         or bias is None
     ):
-        raise ValueError("LingBot ATen FP8 requires SP2 BF16 output and dynamic per-token E4M3 input.")
+        raise ValueError("LingBot ATen FP8 requires SP2 or SP4 BF16 output and dynamic per-token E4M3 input.")
     return _mm(A, B, As, Bs, bias).view(*output_shape)
 
 
 def install(transformer) -> int:
-    """Use immutable per-column scales for all five FP8 linears in each SP2 block."""
+    """Use immutable per-column scales for all five FP8 linears in each fast-path block."""
     if len(transformer.blocks) != 40 or envs.VLLM_BATCH_INVARIANT:
-        raise ValueError("LingBot SP2 requires 40 blocks without batch invariance.")
+        raise ValueError("LingBot ATen FP8 requires 40 blocks without batch invariance.")
     kernels = []
     selected = []
     for block in transformer.blocks:
-        if block.self_attn.ulysses_world_size != 2:
-            raise ValueError("LingBot ATen FP8 requires Ulysses SP2.")
+        if block.self_attn.ulysses_world_size not in (2, 4):
+            raise ValueError("LingBot ATen FP8 requires Ulysses SP2 or SP4.")
         targets = (
             (block.ffn[0], 5120, 13824),
             (block.ffn[2], 13824, 5120),
@@ -79,7 +79,7 @@ def install(transformer) -> int:
                 or hasattr(layer, "_lingbot_fp8_columns")
                 or not hasattr(block.self_attn, "_sp2_weight")
             ):
-                raise ValueError("LingBot fixed scales require immutable SP2 gathered weights and a fresh layer.")
+                raise ValueError("LingBot fixed scales require immutable gathered weights and a fresh layer.")
             kernels.append(kernel)
             selected.append(layer)
     if len({id(kernel) for kernel in kernels}) != len(kernels):

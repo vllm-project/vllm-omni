@@ -25,6 +25,7 @@ _LAYER_IDX_TENSORS: dict[int, torch.Tensor] = {}
 logger = init_logger(__name__)
 _SAGE_SEEN: set[int] = set()
 _SP2_WRITE_SCALES: dict[torch.device, torch.Tensor] = {}
+_SAGE_HEAD_SHAPES = ((10, 128), (20, 128))
 
 
 def _layer_idx_tensor(layer_idx: int) -> torch.Tensor:
@@ -584,7 +585,7 @@ class ARDiffusionPagedForwardContext:
             sp2_fast_path
             and key_pool.is_cuda
             and key_pool.dtype == torch.bfloat16
-            and key_pool.shape[1:] == (20, 128)
+            and key_pool.shape[1:] in _SAGE_HEAD_SHAPES
             and self.kv_cache.superpage_size == self.block_size == 160
             and not self.reuse_history
             and stage_key is None
@@ -1084,11 +1085,11 @@ def _paged_write_attn_impl(
         and private_slots is not None
         and k_act is None
         and v_act is None
-        and k_curr.shape == v_curr.shape == (4680, 20, 128)
+        and k_curr.shape == v_curr.shape == (4680, *key_pool.shape[1:])
         and k_curr.dtype == v_curr.dtype == key_pool.dtype == value_pool.dtype == torch.bfloat16
         and k_curr.stride()[1:] == v_curr.stride()[1:] == (128, 1)
         and key_pool.shape == value_pool.shape
-        and key_pool.shape[1:] == (20, 128)
+        and key_pool.shape[1:] in _SAGE_HEAD_SHAPES
         and key_pool.is_contiguous()
         and value_pool.is_contiguous()
         and video_slots.dtype == torch.long
@@ -1129,13 +1130,13 @@ def _paged_write_attn_impl(
         sp2_length in (28088, 28096)
         and block_size == 160
         and max_seq_len == 28960
-        and query.shape == (4680, 20, 128)
+        and query.shape == (4680, *key_pool.shape[1:])
         and query.dtype == key_pool.dtype == value_pool.dtype == torch.bfloat16
         and query.is_cuda
         and query.stride(-1) == 1
         and query.device == key_pool.device == value_pool.device == block_table.device
         and key_pool.shape == value_pool.shape
-        and key_pool.shape[1:] == (20, 128)
+        and key_pool.shape[1:] in _SAGE_HEAD_SHAPES
         and key_pool.is_contiguous()
         and value_pool.is_contiguous()
         and block_table.shape == (1, 181)

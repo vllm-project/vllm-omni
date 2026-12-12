@@ -161,7 +161,7 @@ def test_lingbot_stepwise_deploy_resolves_ar_engine_and_runner(resolve_deploy, m
     assert config.enforce_eager is npu
     assert config.enable_multithread_weight_load is (not npu)
     assert (config.quantization_config is None) is npu
-    assert config.model_config.get("lingbot_sp2_fast_path", False) is (not npu)
+    assert config.model_config.get("lingbot_sp_fast_path", False) is (not npu)
     assert config.model_config.get("lingbot_reuse_last_step_kv", False) is False
     if npu:
         assert not config.model_config.get("lingbot_vae_decode_fast_path")

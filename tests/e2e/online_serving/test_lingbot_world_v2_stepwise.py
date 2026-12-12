@@ -72,7 +72,7 @@ lingbot_world_v2_stepwise_server_params = [
             model=MODEL,
             stage_config_path=modify_stage_config(
                 get_deploy_config_path("lingbot_world_v2_stepwise.yaml"),
-                updates={"stages.0.devices": "0", "stages.0.model_config.lingbot_sp2_fast_path": False},
+                updates={"stages.0.devices": "0", "stages.0.model_config.lingbot_sp_fast_path": False},
                 deletes={"stages.0.parallel_config": None},
             ),
         ),

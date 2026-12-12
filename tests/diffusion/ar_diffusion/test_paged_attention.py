@@ -41,7 +41,8 @@ NEG = "negative"
 
 
 @pytest.mark.cpu
-def test_sp2_fused_slot_writes_preserve_cache_and_private_rows(monkeypatch):
+@pytest.mark.parametrize("heads", [10, 20])
+def test_sp2_fused_slot_writes_preserve_cache_and_private_rows(monkeypatch, heads):
     """Exercise dispatch and all pool mutations on CPU using an independent indexed-copy stand-in."""
     from vllm import _custom_ops as ops
 
@@ -58,18 +59,18 @@ def test_sp2_fused_slot_writes_preserve_cache_and_private_rows(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     calls: list[torch.Tensor] = []
     num_tokens, block, private_count = 4680, 160, 480
-    shape = (34 * block, 20, 128)
+    shape = (34 * block, heads, 128)
     generator = torch.Generator().manual_seed(42)
     key_pool = torch.zeros(shape, dtype=torch.bfloat16).as_subclass(MockCudaPool)
     value_pool = torch.zeros_like(key_pool)
     reference = [torch.zeros(shape, dtype=torch.bfloat16) for _ in range(2)]
-    k = torch.empty(num_tokens, 20, 128, dtype=torch.bfloat16)
-    v = torch.empty(num_tokens, 3, 20, 128, dtype=torch.bfloat16)[:, 2]
-    assert v.stride() == (7680, 128, 1)
+    k = torch.empty(num_tokens, heads, 128, dtype=torch.bfloat16)
+    v = torch.empty(num_tokens, 3, heads, 128, dtype=torch.bfloat16)[:, 2]
+    assert v.stride() == (3 * heads * 128, 128, 1)
 
     def fused(key, value, keys, values, mapping, mode, scale_k, scale_v):
         assert mode == "auto" and scale_k is scale_v and scale_k.dtype == torch.float32 and scale_k == 1
-        assert keys.shape == values.shape == (34, block, 20, 128)
+        assert keys.shape == values.shape == (34, block, heads, 128)
         assert key is k and value is v and mapping is slots
         calls.append(scale_k)
         keys.flatten(0, 1).index_copy_(0, mapping, key)
@@ -135,13 +136,14 @@ def test_sp2_fused_slot_writes_preserve_cache_and_private_rows(monkeypatch):
 
 
 @pytest.mark.cpu
-def test_sp2_fast_path_requires_explicit_opt_in_and_supported_geometry():
+@pytest.mark.parametrize("heads", [5, 10, 20])
+def test_sp2_fast_path_requires_explicit_opt_in_and_supported_geometry(heads):
     class MockCudaPool(torch.Tensor):
         @property
         def is_cuda(self):
             return True
 
-    pool = torch.empty((160, 20, 128), dtype=torch.bfloat16).as_subclass(MockCudaPool)
+    pool = torch.empty((160, heads, 128), dtype=torch.bfloat16).as_subclass(MockCudaPool)
     cache = SimpleNamespace(block_size=160, superpage_size=160, history_staging=[], _k_pools=[pool], _v_pools=[pool])
     ctx = paged_attention_module.ARDiffusionPagedForwardContext(
         cache,
@@ -164,7 +166,7 @@ def test_sp2_fast_path_requires_explicit_opt_in_and_supported_geometry():
         ctx.kv_len = n
         assert layer.to_layer_inputs().sp2_length is None
         inputs = layer.to_layer_inputs(sp2_fast_path=True)
-        assert inputs.sp2_length == expected and inputs.max_seq_len == 28960
+        assert inputs.sp2_length == (expected if heads in (10, 20) else None) and inputs.max_seq_len == 28960
     ctx.private_slots = None
     assert layer.to_layer_inputs(sp2_fast_path=True).sp2_length is None
 

@@ -860,20 +860,21 @@ def _record_shard_install(monkeypatch, module, *, world_size: int):
     return installs, group
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_sp2_fast_path_installs_once_only_when_requested(monkeypatch, enabled: bool) -> None:
+@pytest.mark.parametrize(("enabled", "legacy"), [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("degree", [2, 4])
+def test_sp_fast_path_installs_once_only_when_requested(monkeypatch, enabled: bool, legacy: bool, degree: int) -> None:
     from vllm_omni.diffusion.distributed.autoencoders import wan_vae_fastpath
     from vllm_omni.diffusion.models.lingbot_world import aten_fp8
     from vllm_omni.experimental.ar_diffusion.kv_cache import sage_sp2
 
-    config = _ulysses_config(2)
+    config = _ulysses_config(degree)
     config.model_config.update(ar_diffusion_height=480, ar_diffusion_width=832)
     config.step_execution = True
     config.distributed_executor_backend = "mp"
-    _record_shard_install(monkeypatch, lingbot_pipeline, world_size=2)
+    _record_shard_install(monkeypatch, lingbot_pipeline, world_size=degree)
     monkeypatch.setattr(lingbot_pipeline, "get_local_device", lambda: torch.device("cuda"))
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
-    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: degree)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
     monkeypatch.setattr(_StubVAE, "dtype", torch.bfloat16)
     installs = []
@@ -895,8 +896,10 @@ def test_sp2_fast_path_installs_once_only_when_requested(monkeypatch, enabled: b
         return 200
 
     monkeypatch.setattr(aten_fp8, "install", install_aten)
+    if legacy:
+        config.model_config.update(lingbot_sp_fast_path=True, lingbot_sp2_fast_path=False)
     if enabled:
-        config.model_config.update(lingbot_sp2_fast_path=True, lingbot_vae_decode_fast_path="fused")
+        config.model_config.update(lingbot_sp_fast_path=True, lingbot_vae_decode_fast_path="fused")
     pipeline = _pipeline(lingbot_pipeline, od_config=config)
     assert pipeline._sp2_fast_path is enabled
     assert pipeline.supports_dynamic_lora is (not enabled)
@@ -904,7 +907,7 @@ def test_sp2_fast_path_installs_once_only_when_requested(monkeypatch, enabled: b
     calls = []
     blocks = nn.ModuleList([nn.Identity() for _ in range(40)])
     for index, block in enumerate(blocks):
-        block.self_attn = SimpleNamespace(num_sp_heads=20, install_sp2_qkv=lambda i=index: calls.append(i))
+        block.self_attn = SimpleNamespace(num_sp_heads=40 // degree, install_sp2_qkv=lambda i=index: calls.append(i))
         block.cross_attn = _StubCrossAttention()
     pipeline.transformer.blocks = blocks
     pipeline.transformer.config.num_layers = 40
@@ -920,7 +923,7 @@ def test_sp2_fast_path_installs_once_only_when_requested(monkeypatch, enabled: b
 @pytest.mark.parametrize(
     "override, error",
     [
-        ({"lingbot_sp2_fast_path": "true"}, "must be a bool"),
+        ({"lingbot_sp_fast_path": "true"}, "must be a bool"),
         ({"lingbot_reuse_last_step_kv": True}, "clean K/V commits"),
         ({"lingbot_share_first_block_kv": True}, "clean K/V commits"),
         ({"ar_diffusion_width": 848}, "480x832"),
@@ -928,7 +931,7 @@ def test_sp2_fast_path_installs_once_only_when_requested(monkeypatch, enabled: b
 )
 def test_sp2_fast_path_rejects_incompatible_deployments(override, error) -> None:
     config = _ulysses_config(2)
-    config.model_config.update(ar_diffusion_height=480, ar_diffusion_width=832, lingbot_sp2_fast_path=True)
+    config.model_config.update(ar_diffusion_height=480, ar_diffusion_width=832, lingbot_sp_fast_path=True)
     config.model_config.update(override)
     with pytest.raises(ValueError, match=error):
         _pipeline(lingbot_pipeline, od_config=config)
@@ -936,15 +939,15 @@ def test_sp2_fast_path_rejects_incompatible_deployments(override, error) -> None
 
 def test_sp2_fast_path_rejects_static_lora() -> None:
     config = _od_config(lora_path="adapter")
-    config.model_config["lingbot_sp2_fast_path"] = True
-    with pytest.raises(ValueError, match="LingBot SP2 fast path does not support LoRA"):
+    config.model_config["lingbot_sp_fast_path"] = True
+    with pytest.raises(ValueError, match="LingBot SP fast path does not support LoRA"):
         _pipeline(lingbot_pipeline, od_config=config)
 
 
 def test_sp2_fast_path_rejects_lora_weight_transfer() -> None:
     config = _od_config(weight_transfer_config={"backend": "omni_lora_ipc"})
-    config.model_config["lingbot_sp2_fast_path"] = True
-    with pytest.raises(ValueError, match="LingBot SP2 fast path does not support weight transfer"):
+    config.model_config["lingbot_sp_fast_path"] = True
+    with pytest.raises(ValueError, match="LingBot SP fast path does not support weight transfer"):
         _pipeline(lingbot_pipeline, od_config=config)
 
 
@@ -954,7 +957,7 @@ def test_sp2_fast_path_rejects_request_lora(stepwise: bool) -> None:
     pipeline._sp2_fast_path = True
     state = _stepwise_state()
     state.sampling.lora_request = object()
-    with pytest.raises(ValueError, match="LingBot SP2 fast path does not support LoRA"):
+    with pytest.raises(ValueError, match="LingBot SP fast path does not support LoRA"):
         if stepwise:
             with pipeline.bind_ar_diffusion_state(state.request_id, _FakeARState(state.request_id)):
                 pipeline.prepare_encode(state)
