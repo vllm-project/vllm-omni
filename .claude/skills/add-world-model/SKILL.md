@@ -44,8 +44,9 @@ released configuration and weight index before choosing a similar backbone.
 
 Create a bounded capability table with the requested entry points: offline,
 `/v1/videos`, typed continuation, one-request streaming, realtime interaction,
-and audio delivery. Record the engine, execution flags, output representation,
-and validation status for each relevant row. Use `validated`, `limited`,
+and audio delivery. Record the effective engine and runner separately, along
+with execution flags, output representation, and validation status for each
+relevant row. Use `validated`, `limited`,
 `unsupported`, and `not tested` with the evidence meanings in the production
 skill; an untested path starts as `not tested`.
 
@@ -126,8 +127,13 @@ checks that cross the actual state boundaries in the next step.
 
 Reuse shared category examples, typed request protocols, deploy schemas, and
 existing output transport. Keep checkpoint names and model algorithms out of
-shared runners. For every requested mode, verify its actual engine,
-`step_execution`, `streaming_output`, and returned payload.
+shared runners. For every requested mode, verify the effective engine and
+resolved `diffusion_model_runner_cls` separately, along with `step_execution`,
+`streaming_output`, and the returned payload. Current shipped AR deploys use
+the default `DiffusionEngine` with an explicit `ARDiffusionModelRunner` where
+session KV binding is needed ([#11230](https://github.com/vllm-project/vllm-omni/pull/11230)). Neither execution flag proves that KV is bound;
+test that a continuation reuses the intended session state and that the
+runner releases it on completion or abort.
 
 Keep per-session VAE temporal state and honor stable-frame/lookahead rules.
 Check normal final flush and cancellation separately. If audio is requested,

@@ -78,8 +78,9 @@ allocator lifetimes. Changing-context chunks are not independent repetitions.
 | Metric | Required boundary and context |
 | --- | --- |
 | SDK E2E | Call start to complete CPU output; state whether loading, compile, codec, and disk I/O are included. |
-| API E2E | POST to complete MP4 bytes or first decodable chunk; include polling/network conditions. |
-| Streaming | First chunk, subsequent per-chunk distribution, finalization, and evidenced explanations for stalls. |
+| HTTP API E2E | Client POST to the last byte of the complete MP4. For async `/v1/videos`, include status polling and the content download; report the polling interval. |
+| WebSocket time to first decodable frame | Client send of `session.start` to the first frame the client can decode. An acknowledgment, init segment, or empty fragment does not count. |
+| WebSocket E2E | Client send of `session.start` to receipt of the final media bytes (including any trailer) and `session.done`. Report inter-chunk gaps and post-last-frame finalization separately. |
 | Generation rate | Actual delivered frames divided by the declared time; distinguish playback FPS and concurrent throughput. |
 | GPU memory | Per-rank allocated/reserved, measurement stage, and collection tool. |
 | Host memory | RSS/PSS, process-tree scope, and sampling interval, reported separately from GPU memory. |

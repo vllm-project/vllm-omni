@@ -2,7 +2,9 @@
 
 Resolve these paths and their callers in the target checkout before copying
 an interface. The case studies describe historical revisions, while current
-source and tests define the integration API.
+source and tests define the integration API. The table targets upstream
+`main`; older checkouts may predate the shared chunk executor, wait/resume
+dispatch, or cross-call decoder interface.
 
 | Concern | Starting point |
 | --- | --- |
@@ -11,18 +13,22 @@ source and tests define the integration API.
 | Components and weights | `vllm_omni/diffusion/model_loader/`, adjacent `load_weights` and `WeightsMapper` implementations. |
 | Component, step, and interaction protocols | `vllm_omni/diffusion/models/interface.py`. |
 | AR capabilities and KV geometry | `vllm_omni/experimental/ar_diffusion/capability.py`. |
-| Session transactions and execution | The same directory's `tick_protocol.py`, `session.py`, `consumer.py`, `runner.py`, and `engine.py`. |
+| Typed ticks and AR KV binding | `vllm_omni/experimental/ar_diffusion/`: `tick_protocol.py`, `session.py`, `consumer.py`, and `runner.py`. See `engine.py` for legacy engine selection. |
 | Physical KV storage | The same directory's `kv_cache/{manager,state,segmented,paged_attention}.py`. |
-| Step scheduling | `vllm_omni/diffusion/sched/step_scheduler.py` and worker/model runner. |
+| Step scheduling and execution | `vllm_omni/diffusion/sched/step_scheduler.py` owns waits and deadlines. In `vllm_omni/diffusion/worker/`, `diffusion_model_runner.py` dispatches wait/resume hooks and `chunk_executor.py` advances grouped steps. |
 | Public model parameters | `vllm_omni/model_extras/` and `vllm_omni/diffusion/interaction/`. |
 | Deployments | `vllm_omni/deploy/`, `vllm_omni/config/pipeline_registry.py`. |
+| Cross-call VAE decode | `SupportsStreamingDecode` in `vllm_omni/diffusion/distributed/autoencoders/streaming_decode.py` defines the stateful decode contract. Tiling a single decode call is not cross-call streaming. |
 | Video and A/V delivery | `vllm_omni/entrypoints/openai/serving_video*.py`, `video_api_utils.py`, and the selected codec implementation. |
 | Shared examples | `examples/offline_inference/{text_to_video,diffusion}/`, `examples/online_serving/streaming_video_generation/`. |
 
 Read the branch-local
 [AR capability design](../../../../docs/design/ar_diffusion_pipeline_capability.md)
 and [realtime design](../../../../docs/design/feature/realtime_ar_diffusion.md)
-alongside the source when changing state ownership or serving behavior.
+alongside the source when changing state ownership or serving behavior. See
+[diffusion runtime](../../../../docs/design/module/diffusion/diffusion_runtime.md)
+for runner precedence: explicit `diffusion_model_runner_cls`, then the selected
+engine's runner default, then the platform default.
 
 ## Search commands
 
