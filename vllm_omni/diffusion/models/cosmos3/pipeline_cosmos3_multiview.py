@@ -702,12 +702,14 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
             condition_indexes = [
                 view * latent_frames_per_view + frame for view in known_views for frame in range(latent_frames_per_view)
             ]
+            vision_frames = num_frames
         else:
             if any(index < 0 or index >= latent_frames_per_view for index in local_indexes):
                 raise ValueError("Camera condition frame index is outside the generated latent clip.")
             condition_indexes = [
                 view * latent_frames_per_view + frame for view in range(num_views) for frame in local_indexes
             ]
+            vision_frames = max(local_indexes, default=0) * self.vae_scale_factor_temporal + 1
 
         # Only views with conditioned latent frames need their vision encoded.
         vision_views = sorted({index // latent_frames_per_view for index in condition_indexes}) if has_vision else []
@@ -718,6 +720,7 @@ class Cosmos3MultiviewPipeline(MultiviewVaeMixin, Cosmos3OmniDiffusersPipeline):
             num_frames=num_frames,
             frame_rate=frame_rate,
             vision_views=vision_views,
+            vision_frames=vision_frames,
             keep_first=condition_video_as_image,
             require_complete=completion,
             encode_control=bool(selected_hints),

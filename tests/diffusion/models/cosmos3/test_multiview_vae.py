@@ -156,6 +156,7 @@ def _encode_control_with_loader(monkeypatch, load_frames) -> None:
         num_frames=NUM_FRAMES,
         frame_rate=30.0,
         vision_views=[],
+        vision_frames=NUM_FRAMES,
         keep_first=False,
         require_complete=False,
         encode_control=True,
@@ -230,6 +231,7 @@ def test_single_rank_encode_matches_original(tmp_path) -> None:
         num_frames=NUM_FRAMES,
         frame_rate=30.0,
         vision_views=[0, 2],
+        vision_frames=NUM_FRAMES,
         keep_first=False,
         require_complete=False,
         encode_control=True,
@@ -251,6 +253,125 @@ def test_single_rank_encode_matches_original(tmp_path) -> None:
     assert torch.equal(lidar_condition, pipeline._encode_lidar_condition(lidar_request, sweeps, lidar_control.shape))
 
 
+def _vision_and_control_views(iio, tmp_path) -> list[dict[str, str]]:
+    return [
+        {
+            "camera_key": f"camera_{index}",
+            "vision_path": _write_video(iio, tmp_path / f"vision_{index}.mp4", seed=index, frames=NUM_FRAMES),
+            "control_path": _write_video(iio, tmp_path / f"control_{index}.mp4", seed=10 + index, frames=NUM_FRAMES),
+        }
+        for index in range(2)
+    ]
+
+
+def _encode_vision_prefix(pipeline, views: list[dict[str, str]], vision_frames: int):
+    return pipeline._encode_inputs(
+        views=views,
+        height=HEIGHT,
+        width=WIDTH,
+        num_frames=NUM_FRAMES,
+        frame_rate=30.0,
+        vision_views=[0, 1],
+        vision_frames=vision_frames,
+        keep_first=False,
+        require_complete=False,
+        encode_control=True,
+        lidar_request=None,
+    )
+
+
+def _assert_vision_prefix(vision: torch.Tensor, expected: torch.Tensor, kept: int) -> None:
+    assert vision.shape == expected.shape and vision.dtype == expected.dtype
+    for view in range(2):
+        start = view * LATENT_FRAMES
+        assert torch.equal(vision[:, :, start : start + kept], expected[:, :, start : start + kept])
+        assert not vision[:, :, start + kept : start + LATENT_FRAMES].any()
+
+
+@pytest.mark.parametrize("vision_frames", [1, 5, NUM_FRAMES])
+def test_single_rank_encode_truncates_vision_to_conditioned_frames(tmp_path, monkeypatch, vision_frames: int) -> None:
+    """Only the leading ``vision_frames`` are loaded and encoded; later latent frames are zero."""
+    iio = pytest.importorskip("imageio.v3")
+    from vllm_omni.diffusion.models.cosmos3 import multiview_vae
+
+    loaded: dict[str, int | None] = {}
+    load_frames = multiview_vae.stream_media_to_uint8_cthw
+
+    def record_load(value: str, *, height: int, width: int, max_frames: int | None = None) -> torch.Tensor:
+        loaded[os.path.basename(value)] = max_frames
+        return load_frames(value, height=height, width=width, max_frames=max_frames)
+
+    monkeypatch.setattr(multiview_vae, "stream_media_to_uint8_cthw", record_load)
+    pipeline = _single_rank_pipeline()
+    encode = pipeline._encode_video_tensor
+    encoded_frames: list[int] = []
+
+    def record_encode(pixels: torch.Tensor) -> torch.Tensor:
+        encoded_frames.append(pixels.shape[2])
+        return encode(pixels)
+
+    pipeline._encode_video_tensor = record_encode
+    views = _vision_and_control_views(iio, tmp_path)
+
+    vision, control, _, _ = _encode_vision_prefix(pipeline, views, vision_frames)
+
+    assert sorted(encoded_frames) == sorted([vision_frames, vision_frames, NUM_FRAMES, NUM_FRAMES])
+    assert loaded == {
+        "vision_0.mp4": vision_frames,
+        "vision_1.mp4": vision_frames,
+        "control_0.mp4": NUM_FRAMES,
+        "control_1.mp4": NUM_FRAMES,
+    }
+    kept = (vision_frames - 1) // 4 + 1
+    expected_vision = _original_encode(pipeline, views, "vision")
+    _assert_vision_prefix(vision, expected_vision, kept)
+    assert torch.equal(control, _original_encode(pipeline, views, "control"))
+
+
+def test_grid_ranks_allocate_and_place_truncated_vision(tmp_path, monkeypatch) -> None:
+    """A rank that does not own a vision task receives it in the shortened shape and places it per camera."""
+    iio = pytest.importorskip("imageio.v3")
+    vision_frames, kept = 5, 2
+    views = _vision_and_control_views(iio, tmp_path)
+    sent: dict[int, list[torch.Tensor]] = {0: [], 1: []}
+    received: dict[int, list[tuple[int, ...]]] = {0: [], 1: []}
+    owners: dict[int, list[int]] = {0: [], 1: []}
+    latents = {}
+    for rank in (0, 1):
+        scheduler, _ = _grid_rank0(monkeypatch, peer_message=None)
+        scheduler.rank = rank
+        arrivals = iter(sent[0])
+
+        def broadcast(tensor: torch.Tensor, owner: int, rank: int = rank, arrivals=arrivals) -> None:
+            owners[rank].append(owner)
+            if owner == rank:
+                sent[rank].append(tensor.clone())
+                return
+            received[rank].append(tuple(tensor.shape))
+            if rank == 1:
+                tensor.copy_(next(arrivals))
+
+        monkeypatch.setattr(scheduler, "_broadcast", broadcast)
+        pipeline = _single_rank_pipeline()
+        pipeline._vae_scheduler = scheduler
+        latents[rank] = _encode_vision_prefix(pipeline, views, vision_frames)
+
+    control_shape = (1, 3, LATENT_FRAMES, HEIGHT // 8, WIDTH // 8)
+    vision_shape = (1, 3, kept, HEIGHT // 8, WIDTH // 8)
+    assert owners == {0: [0, 1, 0, 1], 1: [0, 1, 0, 1]}
+    assert received == {0: [control_shape, vision_shape], 1: [control_shape, vision_shape]}
+    assert [tuple(tensor.shape) for tensor in sent[0]] == [control_shape, vision_shape]
+
+    vision, control, _, _ = latents[1]
+    expected_vision = _original_encode(pipeline, views, "vision")
+    expected_control = _original_encode(pipeline, views, "control")
+    _assert_vision_prefix(vision, expected_vision, kept)
+    assert torch.equal(control, expected_control)
+    own = slice(0, LATENT_FRAMES)
+    assert torch.equal(latents[0][0][:, :, :kept], expected_vision[:, :, :kept])
+    assert torch.equal(latents[0][1][:, :, own], expected_control[:, :, own])
+
+
 def test_single_rank_encode_rejects_lidar_condition_without_generated_sweeps() -> None:
     pipeline = _single_rank_pipeline()
     lidar_request = {"control_path": "unused.safetensors", "condition_path": "unused.safetensors"}
@@ -262,6 +383,7 @@ def test_single_rank_encode_rejects_lidar_condition_without_generated_sweeps() -
             num_frames=NUM_FRAMES,
             frame_rate=30.0,
             vision_views=[],
+            vision_frames=NUM_FRAMES,
             keep_first=False,
             require_complete=False,
             encode_control=False,

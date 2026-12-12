@@ -5102,19 +5102,26 @@ def test_multiview_output_reports_generated_rate_as_video_fps(
 
 
 @pytest.mark.parametrize(
-    ("multiview_args", "vision_views", "expected"),
+    ("multiview_args", "vision_views", "expected", "expected_vision_frames"),
     [
-        ({}, (0, 1), [0, 1, 8, 9]),
-        ({"condition_video_as_image": True}, (0, 1), [0, 8]),
-        ({"condition_frame_indexes_vision": "2,0,2"}, (0, 1), [0, 2, 8, 10]),
-        ({}, (1,), list(range(8, 16))),
+        ({}, (0, 1), [0, 1, 8, 9], 5),
+        ({"condition_video_as_image": True}, (0, 1), [0, 8], 1),
+        ({"condition_frame_indexes_vision": "2,0,2"}, (0, 1), [0, 2, 8, 10], 9),
+        ({}, (1,), list(range(8, 16)), _T2V_MULTIVIEW_FRAMES),
     ],
     ids=["default_video_prefix", "video_as_image", "explicit_local_indexes", "view_completion"],
 )
 def test_multiview_condition_indexes_expand_per_view_local_frames(
-    make_cosmos3_pipeline, multiview_args: dict[str, Any], vision_views: tuple[int, ...], expected: list[int]
+    make_cosmos3_pipeline,
+    multiview_args: dict[str, Any],
+    vision_views: tuple[int, ...],
+    expected: list[int],
+    expected_vision_frames: int,
 ) -> None:
-    """Per-view-local latent indexes select the same frames in every camera's camera-major block."""
+    """Per-view-local latent indexes select the same frames in every camera's camera-major block.
+
+    Vision is encoded up to the last conditioned latent frame; view completion encodes the full clip.
+    """
     pipeline = _t2v_multiview_pipeline(make_cosmos3_pipeline)
     prepare_latents = pipeline._prepare_multiview_latents
     captured: dict[str, Any] = {}
@@ -5124,12 +5131,13 @@ def test_multiview_condition_indexes_expand_per_view_local_frames(
         return prepare_latents(**kwargs)
 
     pipeline._prepare_multiview_latents = capture
-    pipeline._encode_inputs = lambda *args, **kwargs: (
-        torch.zeros(1, 2, 16, 1, 1),
-        torch.zeros(1, 2, 16, 1, 1),
-        None,
-        None,
-    )
+    encode_arguments: dict[str, Any] = {}
+
+    def encode_inputs(**kwargs):
+        encode_arguments.update(kwargs)
+        return torch.zeros(1, 2, 16, 1, 1), torch.zeros(1, 2, 16, 1, 1), None, None
+
+    pipeline._encode_inputs = encode_inputs
     views = [
         {**view, "control_path": f"control{index}.mp4"}
         | ({"vision_path": f"vision{index}.mp4"} if index in vision_views else {})
@@ -5146,6 +5154,7 @@ def test_multiview_condition_indexes_expand_per_view_local_frames(
 
     assert captured["num_views"] == 2
     assert captured["condition_indexes"] == expected
+    assert encode_arguments["vision_frames"] == expected_vision_frames
 
 
 @pytest.mark.parametrize("above_ceiling", [False, True], ids=["negative", "above_ceiling"])
