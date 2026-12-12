@@ -722,9 +722,18 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 restored = torch.cat(parts_embeds, dim=0).to(device=input_ids.device, dtype=target_dtype)
                 full_req_embeds = state.prepared_inputs_embeds = restored
                 full_input_token_ids = state.prepared_input_token_ids = rebuilt_ids
+        start = duplex.get("open_input_start")
+        first_header = (
+            seq == 1
+            and state.window_enabled
+            and isinstance(start, int)
+            and not duplex.get("stage0_window", {}).get("replay_cut")
+        )
         pad_token_id = helper.stage_padding_token_id()
-        if prompt_len > int(full_req_embeds.shape[0]):
-            pad_len = prompt_len - int(full_req_embeds.shape[0])
+        pad_len = max(0, prompt_len - int(full_req_embeds.shape[0]))
+        header_rows = len(state.context_token_ids) if first_header else 0
+        header_padding = min(pad_len, max(0, start - header_rows)) if first_header else 0
+        if pad_len:
             pad_ids = torch.full(
                 (pad_len,),
                 pad_token_id,
@@ -732,16 +741,26 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 device=input_ids.device,
             )
             pad_embeds = self.get_input_embeddings(pad_ids).to(dtype=full_req_embeds.dtype)
-            # The appended duplex tokens occupy the tail of the request prompt
-            # and the runner schedules the span [num_computed_tokens, prompt_len).
-            # Padding must therefore sit in front of the real chunk embeddings;
-            # otherwise the audio lands outside the scheduled span, is never
-            # forwarded, and generation runs on pad tokens only. Keeping the
-            # embeddings last also places the decode position directly after the
-            # final audio embedding, matching the official listen/speak decision
-            # point.
-            full_req_embeds = torch.cat([pad_embeds, full_req_embeds], dim=0)
-            full_input_token_ids = [pad_token_id] * pad_len + full_input_token_ids
+            # Keep the unit at the decode end of its reservation. On the
+            # first append the template and the unit have separate budgets.
+            if first_header and header_padding < pad_len:
+                full_req_embeds = torch.cat(
+                    (
+                        pad_embeds[:header_padding],
+                        full_req_embeds[:header_rows],
+                        pad_embeds[header_padding:],
+                        full_req_embeds[header_rows:],
+                    ),
+                    dim=0,
+                )
+                full_input_token_ids[header_rows:header_rows] = [pad_token_id] * (pad_len - header_padding)
+                full_input_token_ids[:0] = [pad_token_id] * header_padding
+            else:
+                full_req_embeds = torch.cat([pad_embeds, full_req_embeds], dim=0)
+                full_input_token_ids = [pad_token_id] * pad_len + full_input_token_ids
+            if first_header:
+                state.prepared_inputs_embeds = full_req_embeds
+                state.prepared_input_token_ids = full_input_token_ids
         elif prompt_len < int(full_req_embeds.shape[0]):
             logger.warning(
                 "MiniCPM-o duplex append produced %d embeddings but the scheduler "
@@ -751,14 +770,11 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 prompt_len,
             )
 
-        start = duplex.get("open_input_start")
         if seq is not None and state.window_enabled and isinstance(start, int) and seq not in state.replay_inputs:
             # Use the positions the runner actually consumes, including reserved
             # padding. A single physical slice can end inside an audio tensor.
-            if seq == 1 and not duplex.get("stage0_window", {}).get("replay_cut"):
-                # Surplus slots sit *before* the model template. Retain exactly
-                # what reached these positions, including the real left padding.
-                prefix_len = duplex["runtime_config"]["duplex_window_prefix_tokens"]
+            if first_header:
+                prefix_len = min(start, header_padding + len(state.context_prefix_token_ids))
                 state.context_prefix_embeds = [full_req_embeds[:prefix_len].clone()]
                 state.context_prefix_token_ids = full_input_token_ids[:prefix_len]
                 state.context_suffix_embeds = [full_req_embeds[prefix_len:start].clone()]

@@ -1595,6 +1595,79 @@ def test_new_input_padding_follows_physical_header_and_carried_rows():
     assert torch.cat(pieces)[:, 0].tolist() == ids
 
 
+@pytest.mark.parametrize("unit_padding", [0, 2])
+def test_tokenizerless_context_eviction_keeps_previous_text_inside_the_physical_template(unit_padding):
+    update = _second_append("context", context_max_units=1)
+    cfg = {"duplex_window_config": update.model_intermediate_buffer["duplex"]["runtime_config"]["duplex_window_config"]}
+    _apply_first_append_context_tokens(
+        cfg, tokenizer=None, instructions=None, initial_user_text=None, ref_sample_count=None
+    )
+    reserve = cfg["duplex_first_append_context_tokens"]
+    helper = _worker()
+    helper.stage_padding_token_id = lambda: 99
+    header = [10, 11, 12]  # Prefix, then the two suffix tokens from the worker tokenizer.
+    state = _state(
+        context_prefix_token_ids=header[:1], context_suffix_token_ids=header[1:], pending_window_unit=_unit_of([20])
+    )
+    helper.take_staged_prefill = lambda *args: {
+        "success": True,
+        "inputs_embeds": torch.cat(_unit_of([*header, 20]).embeds),
+        "input_token_ids": [*header, 20],
+    }
+    model = SimpleNamespace(
+        model_stage="llm",
+        _duplex_data_plane_helper=lambda: helper,
+        _minicpmo45_duplex_session_state=lambda *args: state,
+        _minicpmo45_duplex_prefill_kwargs=lambda *args: {"epoch": 0, "seq": 1},
+        _commit_minicpmo45_duplex_pending_samples=lambda **kwargs: None,
+        get_input_embeddings=lambda ids: ids.float().reshape(-1, 1).expand(-1, 4),
+    )
+    prompt_len = reserve + unit_padding + 1
+    ids, embeds, _ = MiniCPMO45OmniForConditionalGeneration.preprocess(
+        model,
+        torch.zeros(prompt_len, dtype=torch.long),
+        _omni_prompt_len=prompt_len,
+        duplex={
+            "session_id": "s",
+            "data_plane": True,
+            "payload": {},
+            "open_input_start": reserve,
+            "runtime_config": cfg,
+        },
+    )
+    expected_prompt = [99] * (reserve - len(header)) + header + [99] * unit_padding + [20]
+    assert ids.tolist() == embeds[:, 0].tolist() == expected_prompt
+    assert state.replay_inputs[1][2] == [99] * unit_padding + [20]
+    # Chunked prefill of this same append reuses the prepared physical rows.
+    assert state.prepared_input_token_ids == expected_prompt
+    assert state.prepared_inputs_embeds[:, 0].tolist() == expected_prompt
+    # Evict the first completed unit under context_max_units=1. Its generated
+    # text joins the system template and the newer unit stays after the suffix.
+    session = _new_request(_stage0_id("s", 0))
+    session.num_prompt_tokens = reserve + 5 + 6
+    session._minicpmo45_window_open_start = reserve + 5
+    session._minicpmo45_window_units = [{"length": 5, "generated_token_ids": [41]}]
+    update.model_intermediate_buffer["duplex"]["runtime_config"] = cfg
+    _scheduler()._update_request_as_session(session, update)
+    plan = update.model_intermediate_buffer["duplex"]["stage0_window"]
+    assert plan["previous_token_ids"] == [41] and plan["drop_units"] == 1
+    retained_len = session._minicpmo45_window_units[0]["length"]
+    state.window_units = [_unit(30, 5), _unit(50, retained_len)]
+    new_len = plan["replacement_prompt_len"] - reserve - len(plan["previous_token_ids"]) - retained_len
+    state.pending_window_unit = _unit(70, new_len)
+    rows, ids = helper._window_replacement_parts(state, plan)
+    expected = [99] * (reserve - len(header)) + [
+        10,
+        41,
+        11,
+        12,
+        *range(50, 50 + retained_len),
+        *range(70, 70 + new_len),
+    ]
+    assert ids == expected
+    assert torch.cat(rows)[:, 0].tolist() == expected
+
+
 @pytest.mark.parametrize("surplus", [0, 1])
 def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
     helper = _worker()

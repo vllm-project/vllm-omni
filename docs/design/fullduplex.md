@@ -1068,7 +1068,11 @@ for queue updates and the final validity check before delivery.
   On interruption, `ModelChannel` resolves `rollback_after_seq` from the
   per-unit audio span ledger against `playback.ack`. The rollback boundary
   stays after the last unit with any acknowledged audio, or any emitted audio
-  before the first acknowledgement. Each accepted interruption retires the
+  before the first acknowledgement. When PCM arrives before the Stage-0
+  decisions, the session matches segments to SPEAK decisions in order. An
+  interruption during that interval preserves the latest input that could have
+  produced heard PCM, using segment order and the inputs submitted when each
+  segment started. Each accepted interruption retires the
   preceding playback ledger. Units carried from an earlier epoch remain
   eligible for window eviction but cannot be rolled back by the new epoch.
   When trailing Stage-0 units exist after `rollback_after_seq`, the MiniCPM scheduler window policy

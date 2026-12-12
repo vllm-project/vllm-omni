@@ -1220,6 +1220,7 @@ class DuplexSessionRunner:
                     epoch=epoch,
                     model_turn_id=model_turn_id if isinstance(model_turn_id, int) else None,
                 )
+                self._maybe_rearm_playback_deferred_silence()
             return
         if item.kind == "promote_deferred_overlap":
             if self.run.closing or self.session.state != DuplexSessionState.OPEN:
