@@ -421,7 +421,6 @@ def mock_request(mocker: MockerFixture):
     request.frequency_penalty = None
     request.presence_penalty = None
     request.n = None
-    # ChatCompletionRequest logprob defaults
     request.logprobs = False
     request.top_logprobs = 0
     request.prompt_logprobs = None
@@ -674,8 +673,27 @@ def test_request_logprobs_reach_comprehension_stage(mock_engine_client, request_
 
     for field, value in expected.items():
         assert getattr(comprehension, field) == value
-    # Downstream stages keep their deploy defaults.
     assert other.logprobs is None and other.prompt_logprobs is None
+
+
+def test_logprobs_with_sampling_params_list_overrides(mock_engine_client):
+    serving_chat = build_serving_chat(engine_client=mock_engine_client)
+    request = ChatCompletionRequest(model="test", messages=[], logprobs=True, top_logprobs=2)
+    inherited = to_sampling_params_list(
+        mock_engine_client,
+        [{}],
+        request_overrides=serving_chat._request_sampling_overrides(request),
+    )
+    assert inherited[0].logprobs == 2
+    assert inherited[1].logprobs is None
+
+    overridden = to_sampling_params_list(
+        mock_engine_client,
+        [{"logprobs": 5}],
+        request_overrides=serving_chat._request_sampling_overrides(request),
+    )
+    assert overridden[0].logprobs == 5
+    assert overridden[1].logprobs is None
 
 
 def _make_logprob_text_output():
@@ -701,8 +719,7 @@ def test_non_stream_logprob_token_ids_rendered_in_response(top_logprobs):
         logprob_token_ids=[5, 7],
     )
     if top_logprobs is None:
-        # Exercise the None-top_logprobs guard even when Pydantic coerces None -> 0.
-        request.top_logprobs = None  # type: ignore[assignment]
+        setattr(request, "top_logprobs", None)
     choices, _, _, _, _ = serving_chat._create_text_choice(
         request=request,
         omni_outputs=_make_logprob_text_output(),
@@ -729,9 +746,9 @@ async def test_stream_logprob_token_ids_rendered_in_response(mocker: MockerFixtu
         top_logprobs=top_logprobs,
         logprob_token_ids=[5, 7],
     )
-    request.modalities = ["text"]  # type: ignore[attr-defined]
+    setattr(request, "modalities", ["text"])
     if top_logprobs is None:
-        request.top_logprobs = None  # type: ignore[assignment]
+        setattr(request, "top_logprobs", None)
 
     async def result_generator():
         yield _make_logprob_text_output()

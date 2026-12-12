@@ -1571,11 +1571,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if "max_completion_tokens" in explicit_fields and request.max_completion_tokens is not None:
             overrides["max_tokens"] = request.max_completion_tokens
 
-        # The response reads logprobs from the comprehension stage output, so
-        # request them with vLLM's ChatCompletionRequest.to_sampling_params mapping.
-        # Gate the echo -> prompt_logprobs fallback on request.logprobs so
-        # echo-only requests do not attach prompt_logprobs=0 (which breaks
-        # models that reject prompt_logprobs and skips prefix cache).
         if request.logprobs:
             if request.logprob_token_ids:
                 overrides["logprob_token_ids"] = request.logprob_token_ids
