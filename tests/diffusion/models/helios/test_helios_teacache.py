@@ -119,7 +119,9 @@ def test_extractor_round_trip_matches_full_forward():
 
         assert ctx.modulated_input.shape == ctx.hidden_states.shape
         assert ctx.modulated_input.shape[:2] == (BATCH, 12 + 6)
-        torch.testing.assert_close(output, reference, atol=1e-5, rtol=1e-5)
+        # postprocess mirrors the native forward return contract (return_dict=True
+        # yields Transformer2DModelOutput), so unwrap .sample to compare tensors.
+        torch.testing.assert_close(output.sample, reference, atol=1e-5, rtol=1e-5)
 
 
 @pytest.mark.cpu
