@@ -78,6 +78,8 @@ import argparse
 import json
 import os
 
+import yaml
+
 from vllm_omni.entrypoints.omni import Omni
 
 # SenseNova-Vision official prompts (from
@@ -188,8 +190,8 @@ MODALITY_MODE = {
 }
 
 # Modalities that must run on the two-stage think topology: stage 0 decodes
-# its <thinking> tokens to EOS before the KV cache transfers to the DiT.
-THINK_MODALITIES = frozenset({"think-text2text", "think-text2img", "think-img2img"})
+# its caption or thinking tokens to EOS before the KV cache transfers to the DiT.
+THINK_MODALITIES = frozenset({"mixed", "think-text2text", "think-text2img", "think-img2img"})
 
 # DiT-routed image-output tasks that must NOT decode AR thinking text.  For
 # these the Thinker's max_tokens is clamped to 1 so the KV transfers to the
@@ -263,7 +265,7 @@ def parse_args() -> argparse.Namespace:
         type=str,
         default=None,
         help="Path to the SenseNovaVision deploy YAML (two-stage thinker + DiT). "
-        "Defaults to sensenova_vision.yaml, or sensenova_vision_think.yaml for the think-* modalities.",
+        "Defaults to sensenova_vision.yaml, or sensenova_vision_think.yaml for mixed and think-* modalities.",
     )
     p.add_argument(
         "--num-views",
@@ -614,6 +616,18 @@ def _decode_and_write_recon3d(output_dir, prefix, index, images):
     return paths
 
 
+def _select_deploy_config(modality: str, deploy_config: str | None) -> str:
+    if deploy_config is None:
+        name = "sensenova_vision_think" if modality in THINK_MODALITIES else "sensenova_vision"
+        return f"vllm_omni/deploy/{name}.yaml"
+    if modality == "mixed":
+        with open(deploy_config, encoding="utf-8") as config:
+            pipeline = (yaml.safe_load(config) or {}).get("pipeline")
+        if pipeline not in {"sensenova_vision_think", "sensenova_vision_single_stage"}:
+            raise ValueError("mixed requires caption decoding; use the think or single-stage deployment.")
+    return deploy_config
+
+
 def main():
     global _ACTIVE_MODALITY
     args = parse_args()
@@ -666,15 +680,7 @@ def main():
     elif args.modality in ("text2img", "think-text2img", "text2text", "think-text2text") and not args.image_path:
         pass
 
-    # Think modalities need the two-stage think topology (stage 0 decodes its
-    # <thinking> tokens before KV transfer); everything else uses the default
-    # transfer-at-prefill topology.  An explicit --deploy-config always wins.
-    if args.deploy_config is None:
-        args.deploy_config = (
-            "vllm_omni/deploy/sensenova_vision_think.yaml"
-            if args.modality in THINK_MODALITIES
-            else "vllm_omni/deploy/sensenova_vision.yaml"
-        )
+    args.deploy_config = _select_deploy_config(args.modality, args.deploy_config)
 
     omni_kwargs = {
         "model": args.model,
