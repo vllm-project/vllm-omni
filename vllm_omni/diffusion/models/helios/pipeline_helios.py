@@ -15,7 +15,6 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import numpy as np
 import torch
 import torch.nn.functional as F
-from diffusers import AutoencoderKLWan
 from diffusers.utils.torch_utils import randn_tensor
 from torch import nn
 from transformers import AutoConfig, AutoTokenizer, UMT5EncoderModel
@@ -24,6 +23,7 @@ from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.utils.math_utils import round_down
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
@@ -365,7 +365,11 @@ class HeliosPipeline(
         self.text_encoder = UMT5EncoderModel.from_pretrained(
             model, subfolder="text_encoder", config=text_enc_cfg, torch_dtype=dtype, local_files_only=local_files_only
         ).to(self.device)
-        self.vae = AutoencoderKLWan.from_pretrained(
+        # Distributed Wan VAE: identical to the Diffusers one at
+        # ``vae_patch_parallel_size == 1`` and tile/spatial-shard parallel above
+        # it (tiling is switched on by the registry for tile mode).  fp32 is kept
+        # so the decode numerics match the unsharded path.
+        self.vae = DistributedAutoencoderKLWan.from_pretrained(
             model, subfolder="vae", torch_dtype=torch.float32, local_files_only=local_files_only
         ).to(self.device)
 
@@ -1030,6 +1034,16 @@ class HeliosPipeline(
             extra["stage2_start_point_list"].append(state.latents)
         self._set_stage2_timesteps(state)
 
+    def _decode_latents(self, latents: torch.Tensor) -> torch.Tensor | None:
+        """Decode one latent chunk, or ``None`` on ranks the VAE output does not reach.
+
+        Under ``vae_patch_parallel_size > 1`` the distributed Wan VAE merges the
+        tiles on the output-owning rank only, so the remaining ranks get an empty
+        tensor and must not concatenate it into their video history.
+        """
+        video = self.vae.decode(latents, return_dict=False)[0]
+        return video if video.numel() else None
+
     def post_decode(
         self,
         state: StepRequestState,
@@ -1052,11 +1066,12 @@ class HeliosPipeline(
             / extra["latents_std"]
             + extra["latents_mean"]
         )
-        current_video = self.vae.decode(current_latents, return_dict=False)[0]
-        if extra["history_video"] is None:
-            extra["history_video"] = current_video
-        else:
-            extra["history_video"] = torch.cat([extra["history_video"], current_video], dim=2)
+        current_video = self._decode_latents(current_latents)
+        if current_video is not None:
+            if extra["history_video"] is None:
+                extra["history_video"] = current_video
+            else:
+                extra["history_video"] = torch.cat([extra["history_video"], current_video], dim=2)
 
         output = current_latents if extra["output_type"] == "latent" else current_video
         completed_chunk_index = state.chunk_index
@@ -1460,12 +1475,13 @@ class HeliosPipeline(
             )
 
             current_latents = real_history_latents[index_slice].to(vae_dtype) / latents_std + latents_mean
-            current_video = self.vae.decode(current_latents, return_dict=False)[0]
+            current_video = self._decode_latents(current_latents)
 
-            if history_video is None:
-                history_video = current_video
-            else:
-                history_video = torch.cat([history_video, current_video], dim=2)
+            if current_video is not None:
+                if history_video is None:
+                    history_video = current_video
+                else:
+                    history_video = torch.cat([history_video, current_video], dim=2)
 
         if current_omni_platform.is_available():
             current_omni_platform.empty_cache()
