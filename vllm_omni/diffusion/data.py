@@ -2662,6 +2662,7 @@ class BlockSparseSpec:
     sparse_type: str = "rf_v2"
     bsa_backend: str | None = None
     parallel: dict | None = None
+    sparsity_by_step: tuple[float, ...] = ()
 
     def __post_init__(self) -> None:
         if self.sparse_type not in ("rf_v2", "rf_v3"):
@@ -2669,6 +2670,11 @@ class BlockSparseSpec:
         if self.parallel is not None:
             MindIEParallelConfig(**self.parallel)
         self.sparsity = _in_range(self.sparsity, "block_sparse.sparsity", 0.0, 1.0) or 0.0
+        if not isinstance(self.sparsity_by_step, (list, tuple)) or any(
+            type(rate) not in (int, float) or not 0.0 <= rate <= 1.0 for rate in self.sparsity_by_step
+        ):
+            raise ValueError("block_sparse.sparsity_by_step must be a list of numbers within [0, 1]")
+        self.sparsity_by_step = tuple(self.sparsity_by_step)
         if self.start_step < 0:
             raise ValueError(f"block_sparse.start_step must be >= 0; got {self.start_step!r}.")
         if self.end_step < 0:
@@ -2820,6 +2826,8 @@ class AttentionSpec:
         if self.block_sparse is not None:
             bs = self.block_sparse
             kw["sparsity"] = bs.sparsity
+            if bs.sparsity_by_step:
+                kw["sparsity_by_step"] = bs.sparsity_by_step
             kw["start_step"] = bs.start_step
             kw["end_step"] = bs.end_step
             kw["precision"] = bs.precision

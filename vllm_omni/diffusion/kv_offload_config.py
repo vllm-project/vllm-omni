@@ -13,6 +13,7 @@ class ReferenceKVConfig:
     mode: str
     kv_refresh_interval: int = 2
     kv_host_quantization: str = "none"
+    kv_packet_io: bool = False
 
 
 def parse_reference_kv_config(value: dict[str, Any] | None) -> ReferenceKVConfig | None:
@@ -20,7 +21,7 @@ def parse_reference_kv_config(value: dict[str, Any] | None) -> ReferenceKVConfig
         return None
     if not isinstance(value, dict):
         raise ValueError("kv_offload_config must be a JSON object")
-    allowed = {"mode", "kv_refresh_interval", "kv_host_quantization"}
+    allowed = {"mode", "kv_refresh_interval", "kv_host_quantization", "kv_packet_io"}
     unknown = set(value) - allowed
     if unknown:
         raise ValueError(f"unknown kv_offload_config keys: {sorted(unknown)}")
@@ -33,7 +34,10 @@ def parse_reference_kv_config(value: dict[str, Any] | None) -> ReferenceKVConfig
     quantization = value.get("kv_host_quantization", "none")
     if quantization not in ("none", "fp8", "int8"):
         raise ValueError("kv_host_quantization must be none, fp8, or int8")
-    return ReferenceKVConfig(mode, interval, quantization)
+    packet_io = value.get("kv_packet_io", False)
+    if type(packet_io) is not bool:
+        raise ValueError("kv_packet_io must be a boolean")
+    return ReferenceKVConfig(mode, interval, quantization, packet_io)
 
 
 REFERENCE_ISOLATION = "minimax_h3_reference_isolation"

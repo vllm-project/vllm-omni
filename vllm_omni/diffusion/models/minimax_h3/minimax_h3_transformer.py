@@ -164,8 +164,8 @@ def _reference_kv_video_layout(
 ) -> VideoTokenLayout | None:
     """Keep complete reference-video spans in the cached K/V prefix.
 
-    Q has only target rows. Images, partial video spans, and other context
-    retain their existing dense protection because they have no K/V video span.
+    Q has only target rows. Complete image spans retain their sparse geometry
+    after moving to the cached prefix.
     """
     if compact is None:
         return None
@@ -184,9 +184,19 @@ def _reference_kv_video_layout(
         VideoTokenSpan(start=span.start + reference_rows, latent_grid=span.latent_grid, role=span.role)
         for span in compact.video_spans
     )
+    images = []
+    for span in original.image_spans:
+        first = bisect_left(positions, span.start)
+        end = span.start + math.prod(span.latent_grid)
+        removed = bisect_left(positions, end) - first
+        if removed == end - span.start:
+            images.append(replace(span, start=first))
+        elif removed == 0:
+            images.append(replace(span, start=reference_rows + span.start - first))
     return VideoTokenLayout(
         used_len=compact.used_len + reference_rows,
         video_spans=tuple(sorted(spans, key=lambda span: span.start)),
+        image_spans=tuple(sorted(images, key=lambda span: span.start)),
     )
 
 
@@ -1903,16 +1913,18 @@ class MiniMaxH3DiTModel(nn.Module):
             block_video_layout = None
             if video_layout is not None:
                 if not hasattr(reference_kv_state, "_compact_video_layout"):
-                    reference_kv_state._compact_video_layout = _compact_reference_video_layout(
-                        video_layout,
-                        reference_kv_state.global_reference_positions,
-                        block_max_seqlen,
-                    )
+                    positions = reference_kv_state.global_reference_positions
+                    permutation = video_layout.rf_permutation
+                    if permutation:
+                        physical = positions.tolist()
+                        positions = torch.tensor(sorted(permutation[row] for row in physical), dtype=torch.long)
+                    compact_layout = _compact_reference_video_layout(video_layout, positions, block_max_seqlen)
                     reference_kv_state._reference_kv_video_layout = _reference_kv_video_layout(
-                        video_layout,
-                        reference_kv_state.global_reference_positions,
-                        reference_kv_state._compact_video_layout,
+                        video_layout, positions, compact_layout
                     )
+                    if compact_layout is not None and permutation:
+                        compact_layout = replace(compact_layout, pre_rearranged=True, rf_permutation=permutation)
+                    reference_kv_state._compact_video_layout = compact_layout
                 block_video_layout = reference_kv_state._compact_video_layout
 
         control_scale = float(kwargs.get("control_context_scale", 1.0))

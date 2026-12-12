@@ -104,6 +104,7 @@ class RainFusionConfig:
     """
 
     sparsity: float = 0.0
+    image_sparsity: float = 0.0
     start_step: int = 0
     end_step: int = 0
     precision: str = "bf16"
@@ -111,6 +112,7 @@ class RainFusionConfig:
     bsa_backend: str | None = None
     parallel: MindIEParallelConfig | None = None
     skip_layers: frozenset[int] = frozenset()
+    sparsity_by_step: tuple[float, ...] = ()
 
     @classmethod
     def from_backend_kwargs(cls, backend_kwargs: dict | None) -> RainFusionConfig:
@@ -123,8 +125,13 @@ class RainFusionConfig:
         backend = bk.get("bsa_backend")
         if parallel is not None:
             backend = resolve_mindie_sparse_backend(sparse_type, precision, backend)
+        image_sparsity = float(bk.get("image_sparsity", 0.0))
+        if not 0.0 <= image_sparsity <= 1.0:
+            raise ValueError("RainFusion image_sparsity must be within [0, 1]")
         return cls(
+            image_sparsity=image_sparsity,
             sparsity=float(bk.get("sparsity", 0.0)),
+            sparsity_by_step=tuple(bk.get("sparsity_by_step", ())),
             start_step=int(bk.get("start_step", 0)),
             end_step=int(bk.get("end_step", 0)),
             precision=precision,
@@ -134,9 +141,24 @@ class RainFusionConfig:
             skip_layers=frozenset(bk.get("skip_layers") or ()),
         )
 
+    def video_sparsity(self) -> float:
+        """Return the scheduled sparsity for the current denoise step."""
+        if not self.sparsity_by_step:
+            return self.sparsity
+        ctx = get_forward_context() if is_forward_context_available() else None
+        step = ctx.denoise_step_idx if ctx is not None else None
+        if (
+            ctx is None
+            or ctx.total_denoise_steps != len(self.sparsity_by_step)
+            or step is None
+            or not 0 <= step < len(self.sparsity_by_step)
+        ):
+            raise ValueError("RainFusion sparsity_by_step must match the active denoising steps.")
+        return self.sparsity_by_step[step]
+
     @property
     def enabled(self) -> bool:
-        return self.sparsity > 0.0
+        return self.sparsity > 0.0 or self.image_sparsity > 0.0 or any(self.sparsity_by_step)
 
 
 @dataclass(frozen=True)
@@ -147,6 +169,7 @@ class RainFusionPlan:
     prefix_len: int | None = None
     latent_shape: list[int] | None = None
     video_spans: list[dict[str, object]] | None = None
+    image_spans: list[dict[str, object]] | None = None
 
 
 class RainFusionAttentionBackend(AttentionBackend):
@@ -426,7 +449,7 @@ class RainFusionAttentionImpl(AttentionImpl):
             value[:, :used_kv],
             plan,
             dense_forward,
-            sparsity=self.rainfusion.sparsity,
+            sparsity=self.rainfusion.video_sparsity(),
             scale=self.softmax_scale,
             inner_precise=_INNER_PRECISE,
             kernel_dtype="fp16",
@@ -641,7 +664,13 @@ class RainFusionAttentionImpl(AttentionImpl):
             dense_context_seqlen,
             int(used_len),
         )
-        return RainFusionPlan(used_len=int(used_len), video_spans=spans)
+        image_spans = None
+        if self.rainfusion.image_sparsity > 0 and layout.image_spans:
+            image_spans = [
+                {"start": span.start, "latent_shape": list(span.latent_grid)}
+                for span in sorted(layout.image_spans, key=lambda item: item.start)
+            ]
+        return RainFusionPlan(used_len=int(used_len), video_spans=spans, image_spans=image_spans)
 
     def _forward_sparse_npu(
         self,
@@ -705,11 +734,13 @@ class RainFusionAttentionImpl(AttentionImpl):
             "input_layout": _INPUT_LAYOUT,
             "inner_precise": 4 if precision in ("mix", "fp8", "mxfp4", "mxfp8") else _INNER_PRECISE,
             "block_size": _BLOCK_SIZE,
-            "sparsity": self.rainfusion.sparsity,
+            "sparsity": self.rainfusion.video_sparsity(),
             "precision": "bf16" if precision == "fp16" else precision,
         }
         if common_kwargs["sparse_type"] == "rf_v3" and self.rainfusion.bsa_backend is not None:
             common_kwargs["bsa_backend"] = self.rainfusion.bsa_backend
+        if plan.image_spans:
+            common_kwargs.update(image_spans=plan.image_spans, image_sparsity=self.rainfusion.image_sparsity)
         if plan.video_spans is not None:
             out = sparse_attention(
                 q,

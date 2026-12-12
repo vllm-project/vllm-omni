@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import gc
+from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, cast
 
 import torch
@@ -70,6 +72,10 @@ class MindIEParallelResource:
         scale: float,
         sparsity: float,
         pre_rearranged: bool,
+        image_spans: list[dict[str, object]] | None = None,
+        image_sparsity: float = 0.0,
+        post_ulysses_attention: Callable[[int, int, torch.Tensor, torch.Tensor, torch.Tensor], torch.Tensor]
+        | None = None,
     ) -> torch.Tensor:
         if self.state is None or self.failed:
             raise RuntimeError("MindIE parallel resource is closed or failed; recreate the worker")
@@ -79,6 +85,9 @@ class MindIEParallelResource:
 
         self.active = True
         try:
+            ref_options = {"image_spans": image_spans, "image_sparsity": image_sparsity} if image_spans else {}
+            if post_ulysses_attention is not None:
+                ref_options = {"post_ulysses_attention": post_ulysses_attention}
             output = distributed_sparse_attention(
                 q,
                 k,
@@ -91,6 +100,7 @@ class MindIEParallelResource:
                 scale=scale,
                 sparsity=sparsity,
                 pre_rearranged=pre_rearranged,
+                **ref_options,
             )
             self.completed_calls += 1
             return output
@@ -158,18 +168,20 @@ def _validate_mindiesd_parameters(attention, query, key, value, metadata, resolv
     ):
         return None
     valid = metadata.extra.get("valid_kv_length")
-    boundaries = 3 if isinstance(valid, int) and valid == metadata.extra.get("max_seqlen_q") else 2
+    max_kv = metadata.extra.get("max_seqlen_k", metadata.extra.get("max_seqlen_q"))
+    boundaries = 3 if isinstance(valid, int) and valid == max_kv else 2
     for name in ("cu_seqlens_q", "cu_seqlens_k"):
         offsets = metadata.extra.get(name)
         if offsets is not None and len(offsets) > boundaries:
             return None
+    reference_kv = metadata.extra.get("minimax_h3_reference_kv_post_parallel")
+    if reference_kv is None and metadata.extra.get("minimax_h3_compact_reference_rows"):
+        return None
     joint = (metadata.joint_query, metadata.joint_key, metadata.joint_value, metadata.joint_attn_mask)
     if any(t is not None for t in joint) or any(
         metadata.extra.get(name) is not None
         for name in (
             REFERENCE_ISOLATION,
-            "minimax_h3_reference_kv_post_parallel",
-            "minimax_h3_compact_reference_rows",
             "gate_compress",
             "vdn_window",
         )
@@ -181,6 +193,20 @@ def _validate_mindiesd_parameters(attention, query, key, value, metadata, resolv
     ulysses = strategy._ulysses if strategy.name == "ulysses_allgather_kv" else strategy
     coordinator = ulysses._sp_group
     cp_group = coordinator.allgather_group if coordinator.allgather_world_size > 1 else None
+    if reference_kv is not None:
+        from mindiesd.utils.get_platform import is_a5_device
+
+        rf = impl.rainfusion
+        if (
+            cp_group is not None
+            or rf.precision != "mix"
+            or rf.sparse_type != "rf_v3"
+            or rf.parallel.quantized_comm
+            or not is_a5_device()
+        ):
+            raise ValueError(
+                "kv_packet_io requires A5 RainFusion rf_v3 mix with pure Ulysses and unquantized communication"
+            )
     world = dist.get_world_size(ulysses._ulysses_pg)
     if world <= 1 or query.shape[2] % world:
         return None
@@ -189,7 +215,9 @@ def _validate_mindiesd_parameters(attention, query, key, value, metadata, resolv
     cp_size = dist.get_world_size(cp_group) if cp_group is not None else 1
     if plan is None or not 0 < plan.used_len <= world * cp_size * query.shape[1]:
         return None
-    if effective_metadata.extra.get("kv_cache_dtype", "float") not in ("float", precision):
+    if effective_metadata.extra.get("kv_cache_dtype", "float") not in (
+        ("float", "bf16", precision) if reference_kv is not None else ("float", precision)
+    ):
         raise ValueError("MindIE parallel block_sparse.precision conflicts with kv_cache_dtype")
     pre_rearranged = bool(getattr(metadata.video_layout, "pre_rearranged", False))
     if cp_group is not None:
@@ -210,9 +238,14 @@ def try_distributed_sparse_attention(
     metadata: AttentionMetadata,
 ) -> torch.Tensor | None:
     """Execute a validated request with the complete MindIE-SD executor."""
+    reference_kv = metadata.extra.get("minimax_h3_reference_kv_post_parallel")
+    if reference_kv is not None and not reference_kv[0].packet_io:
+        return None
     resolved_attention = attention.effective_attention()
     prepared = _validate_mindiesd_parameters(attention, query, key, value, metadata, resolved_attention)
     if prepared is None:
+        if reference_kv is not None:
+            raise ValueError("kv_packet_io requires an eligible MindIE distributed sparse attention layout")
         impl, backend, _ = resolved_attention
         if getattr(metadata.video_layout, "pre_rearranged", False) and (
             backend is None
@@ -223,6 +256,31 @@ def try_distributed_sparse_attention(
         return None
     impl, coordinator, group, cp_group, plan, pre_rearranged = prepared
     rf = impl.rainfusion
+    packet_attention = None
+    if reference_kv is not None:
+        state, layer_index, compact = reference_kv
+        effective_metadata = attention._with_kv_cache_dtype(metadata)
+        row_orders = None
+        if pre_rearranged:
+            row_orders = state.attention_row_orders(metadata.video_layout.rf_permutation, compact)
+            effective_metadata = replace(
+                effective_metadata,
+                video_layout=replace(metadata.video_layout, pre_rearranged=False, rf_permutation=()),
+            )
+
+        def packet_attention(packet, packets, q, k, v):
+            k, v = state.process_post_ulysses_packet(layer_index, packet, packets, k, v, compact=compact)
+            if row_orders is None:
+                return impl.forward_npu(q, k, v, effective_metadata)
+            q_order, kv_order, output_order = row_orders
+            output = impl.forward_npu(
+                q.index_select(1, q_order),
+                k.index_select(1, kv_order),
+                v.index_select(1, kv_order),
+                effective_metadata,
+            )
+            return output.index_select(1, output_order)
+
     spans = plan.video_spans
     if not spans:
         assert plan.latent_shape is not None
@@ -242,6 +300,9 @@ def try_distributed_sparse_attention(
         spans,
         used_len=plan.used_len,
         scale=impl.softmax_scale,
-        sparsity=rf.sparsity,
-        pre_rearranged=pre_rearranged,
+        sparsity=rf.video_sparsity(),
+        pre_rearranged=pre_rearranged and packet_attention is None,
+        image_spans=plan.image_spans if packet_attention is None else None,
+        image_sparsity=rf.image_sparsity,
+        post_ulysses_attention=packet_attention,
     ).to(query.dtype)

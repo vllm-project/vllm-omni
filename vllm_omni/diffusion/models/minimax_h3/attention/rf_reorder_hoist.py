@@ -8,6 +8,7 @@ import torch
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.distributed_sparse_attention import supports_mindiesd_ulysses
+from vllm_omni.diffusion.kv_offload_config import parse_reference_kv_config
 from vllm_omni.platforms import current_omni_platform
 
 
@@ -56,8 +57,9 @@ def maybe_hoist_branch(branch, model) -> bool:
     if not any(config is not None and config.rainfusion_reorder_hoist for config in configs):
         return False
     od_config = getattr(model, "od_config", None)
-    if getattr(od_config, "kv_offload_config", None) is not None or getattr(od_config, "kv_isolate", False):
-        raise ValueError("RF reorder hoist cannot relabel a reference-KV reuse request or an isolated request")
+    kv_config = parse_reference_kv_config(getattr(od_config, "kv_offload_config", None))
+    if getattr(od_config, "kv_isolate", False):
+        raise ValueError("RF reorder hoist cannot relabel an isolated request")
     if not current_omni_platform.is_npu() or any(
         config is None or not config.rainfusion_reorder_hoist for config in configs
     ):
@@ -90,6 +92,10 @@ def maybe_hoist_branch(branch, model) -> bool:
         device="cpu",
     )
     relabel_branch(branch, sdk_plan.permutation, sdk_plan.inverse)
-    branch.static_kwargs["video_token_layout"] = replace(layout, pre_rearranged=True)
+    branch.static_kwargs["video_token_layout"] = replace(
+        layout,
+        pre_rearranged=True,
+        rf_permutation=tuple(sdk_plan.permutation.tolist()) if kv_config is not None else (),
+    )
     branch.static_kwargs["packed_seq_params"].pop("vsa_prefix_segments", None)
     return True

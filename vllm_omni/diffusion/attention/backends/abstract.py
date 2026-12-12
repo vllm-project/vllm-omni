@@ -304,6 +304,18 @@ class VideoTokenSpan:
 
 
 @dataclass(frozen=True, slots=True)
+class ImageTokenSpan:
+    """Physical reference-image rows in the packed attention sequence."""
+
+    start: int
+    latent_grid: tuple[int, int]
+
+    @property
+    def length(self) -> int:
+        return self.latent_grid[0] * self.latent_grid[1]
+
+
+@dataclass(frozen=True, slots=True)
 class VideoTokenLayout:
     """Video-grid slices in a packed multimodal sequence.
 
@@ -325,6 +337,8 @@ class VideoTokenLayout:
     used_len: int | None = None
     video_spans: tuple[VideoTokenSpan, ...] = ()
     pre_rearranged: bool = False
+    rf_permutation: tuple[int, ...] = ()
+    image_spans: tuple[ImageTokenSpan, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

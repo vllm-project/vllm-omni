@@ -247,6 +247,7 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
             device=device,
             refresh_interval=config.kv_refresh_interval,
             host_quantization=config.kv_host_quantization,
+            packet_io=config.kv_packet_io,
         )
         _log.info(
             "MiniMax-H3 reference-KV enabled: layers=%d, global_ref_rows=%d, "
@@ -269,6 +270,7 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
         device: torch.device,
         refresh_interval: int,
         ring_size: int = 2,
+        packet_io: bool = False,
         pin_memory: bool = True,
         host_quantization: str = "none",
     ) -> None:
@@ -282,8 +284,12 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
             pin_memory=pin_memory,
             host_quantization=host_quantization,
         )
+        self.packet_io = packet_io
         self.ring_size = int(ring_size)
         self.stats = MiniMaxH3ReferenceKVStats()
+        self._packet_layers: set[int] = set()
+        self._attention_row_orders: dict[tuple[bool, int], tuple[torch.Tensor, ...]] = {}
+        self._packet_progress: tuple[int, int, int, int] | None = None
         self._device_ring: torch.Tensor | None = None
         self._device_scale_ring: torch.Tensor | None = None
         self._copy_stream: Any | None = None
@@ -381,7 +387,7 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
                 raise
             return torch.empty(**kwargs)
 
-    def _allocate_post_ulysses_host_pool(self, reference_k: torch.Tensor) -> None:
+    def _allocate_post_ulysses_host_pool(self, reference_k: torch.Tensor, heads: int) -> None:
         self._probe_quantization(reference_k)
         mode = self.effective_host_quantization
         if mode == "none":
@@ -392,7 +398,7 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
             storage_dtype = torch.float8_e4m3fn
 
         # Keep each layer's K/V contiguous for the layerwise H2D copy.
-        shape = (self.num_layers, 2, *reference_k.shape)
+        shape = (self.num_layers, 2, reference_k.shape[0], heads, reference_k.shape[-1])
         self._host_pool = self._empty_host_tensor(
             shape,
             dtype=storage_dtype,
@@ -400,7 +406,7 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
             device_type=self.device.type,
         )
         if mode == "int8":
-            scale_shape = (self.num_layers, 2, int(reference_k.shape[-2]))
+            scale_shape = (self.num_layers, 2, heads)
             self._host_scale_pool = self._empty_host_tensor(
                 scale_shape,
                 dtype=torch.float32,
@@ -457,22 +463,107 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
         reference_k = key[0].index_select(0, positions)
         reference_v = value[0].index_select(0, positions)
         if self._host_pool is None:
-            self._allocate_post_ulysses_host_pool(reference_k)
+            self._allocate_post_ulysses_host_pool(reference_k, key.shape[2])
         assert self._host_pool is not None
         expected = tuple(self._host_pool.shape[2:])
         if tuple(reference_k.shape) != expected:
             raise ValueError(
                 f"post-Ulysses reference K/V shape changed: expected {expected}, got {tuple(reference_k.shape)}"
             )
-        encoded, scales = self._encode_reference_pair(reference_k, reference_v)
-        with record_function("minimax_h3.ref_kv_tier2.populate_post_ulysses"):
-            self._host_pool[layer_index].copy_(encoded, non_blocking=False)
-            if scales is not None:
-                if self._host_scale_pool is None:
-                    raise RuntimeError("INT8 host scale pool is missing")
-                self._host_scale_pool[layer_index].copy_(scales, non_blocking=False)
+        self._store_reference_heads(layer_index, slice(None), reference_k, reference_v)
         self.stats.captured_layers += 1
         self._layers_seen.add(layer_index)
+
+    def _store_reference_heads(self, layer_index, heads, reference_k, reference_v) -> None:
+        encoded, scales = self._encode_reference_pair(reference_k, reference_v)
+        assert self._host_pool is not None
+        with record_function("minimax_h3.ref_kv_tier2.populate_post_ulysses"):
+            self._host_pool[layer_index, :, :, heads].copy_(encoded, non_blocking=False)
+            if scales is not None:
+                assert self._host_scale_pool is not None
+                self._host_scale_pool[layer_index, :, heads].copy_(scales, non_blocking=False)
+
+    def attention_row_orders(
+        self, permutation: tuple[int, ...], compact: bool, padding: int = 0
+    ) -> tuple[torch.Tensor, ...]:
+        """Translate physical Ulysses rows to logical sparse-attention rows and back."""
+        cache_key = (compact, padding)
+        if cache_key not in self._attention_row_orders:
+            if compact:
+                references = self.global_reference_positions.tolist()
+                reference_set = set(references)
+                active = [label for row, label in enumerate(permutation) if row not in reference_set]
+                query_order = sorted(range(len(active)), key=active.__getitem__)
+                reference_order = sorted(range(len(references)), key=lambda row: permutation[references[row]])
+                key_order = reference_order + [len(references) + row for row in query_order]
+            else:
+                query_order = sorted(range(len(permutation)), key=permutation.__getitem__)
+                key_order = query_order
+            if padding:
+                key_order = key_order + list(range(len(key_order), len(key_order) + padding))
+                query_order = query_order + list(range(len(query_order), len(query_order) + padding))
+            inverse = [0] * len(query_order)
+            for logical_row, physical_row in enumerate(query_order):
+                inverse[physical_row] = logical_row
+            self._attention_row_orders[cache_key] = tuple(
+                torch.tensor(order, dtype=torch.long, device=self.device) for order in (query_order, key_order, inverse)
+            )
+        return self._attention_row_orders[cache_key]
+
+    def process_post_ulysses_packet(
+        self,
+        layer_index: int,
+        packet: int,
+        packets: int,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        *,
+        compact: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._step is None or not 0 <= layer_index < self.num_layers or layer_index in self._layers_seen:
+            raise RuntimeError(f"unexpected reference-KV packet for layer {layer_index} in step {self._step}")
+        if not 0 <= packet < packets or compact == self._refresh:
+            raise RuntimeError("reference-KV packet does not match the current step")
+        width = key.shape[2]
+        progress = (layer_index, packet, packets, width)
+        if self._packet_progress != (progress if packet else None):
+            raise RuntimeError("reference-KV packets must cover a layer in head order")
+
+        heads = slice(packet * width, (packet + 1) * width)
+        expected = (self.global_reference_rows, width * packets, key.shape[-1])
+        if self._refresh:
+            positions = self.global_reference_positions
+            reference_k = key[0].index_select(0, positions)
+            reference_v = value[0].index_select(0, positions)
+            if self._host_pool is None:
+                self._allocate_post_ulysses_host_pool(reference_k, expected[1])
+            assert self._host_pool is not None
+            if self._host_pool.shape[2:] != expected:
+                raise ValueError("reference-KV packet head layout changed")
+            self._store_reference_heads(layer_index, heads, reference_k, reference_v)
+        else:
+            if self._host_pool is None or self._host_pool.shape[2:] != expected:
+                raise ValueError("reference-KV packet does not match the populated layout")
+            cached = self._host_pool[layer_index, :, :, heads].to(device=key.device, dtype=key.dtype)
+            if self._host_scale_pool is not None:
+                scales = self._host_scale_pool[layer_index, :, heads].to(device=key.device, dtype=key.dtype)
+                cached = cached * scales[:, None, :, None]
+            key = torch.cat((cached[0].unsqueeze(0), key), dim=1)
+            value = torch.cat((cached[1].unsqueeze(0), value), dim=1)
+
+        if packet + 1 == packets:
+            self._packet_progress = None
+            self._packet_layers.add(layer_index)
+            self._layers_seen.add(layer_index)
+            if self._refresh:
+                self.stats.captured_layers += 1
+            else:
+                self.stats.substituted_layers += 1
+                if self.effective_host_quantization != "none":
+                    self.stats.dequantized_layers += 1
+        else:
+            self._packet_progress = (layer_index, packet + 1, packets, width)
+        return key, value
 
     def process_post_parallel_layer(
         self,
@@ -497,6 +588,7 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
         if self._refresh:
             if compact:
                 raise RuntimeError("refresh steps must retain reference rows")
+            self._packet_layers.discard(layer_index)
             self._capture_post_ulysses_layer(layer_index, key, value)
             return key, value
         if not compact:
@@ -638,21 +730,24 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
         if self._host_pool is None:
             raise RuntimeError("reference-KV Tier2 reuse requested before populate")
 
-        self._ensure_device_ring()
         self.stats.h2d_steps += 1
-        self._prefetch_layer(0)
+        if 0 not in self._packet_layers:
+            self._ensure_device_ring()
+            self._prefetch_layer(0)
         _log.info(
-            "MiniMax-H3 reference-KV Tier2 layerwise H2D: step=%d, layer_bytes=%d, layers=%d, ring_size=%d",
+            "MiniMax-H3 reference-KV Tier2 H2D: step=%d, layer_bytes=%d, layers=%d, ring_size=%d, packet_io=%s",
             step,
             self.host_bytes // self.num_layers,
             self.num_layers,
             self.ring_size,
+            self.packet_io,
         )
 
     def mark_block_cache_skipped(self, layer_indices: list[int]) -> None:
         super().mark_block_cache_skipped(layer_indices)
         next_layer = len(self._layers_seen)
-        if next_layer < self.num_layers:
+        if next_layer < self.num_layers and next_layer not in self._packet_layers:
+            self._ensure_device_ring()
             slot = next_layer % self.ring_size
             if self._slot_layers[slot] != next_layer:
                 self._prefetch_layer(next_layer)
@@ -674,11 +769,11 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
                 f"expected {len(self._layers_seen)}, got {layer_index}"
             )
         if self._device_ring is None:
-            raise RuntimeError("Tier2 device ring is missing on a reuse step")
+            self._ensure_device_ring()
 
         slot = layer_index % self.ring_size
         if self._slot_layers[slot] != layer_index:
-            raise RuntimeError(f"Tier2 slot {slot} contains layer {self._slot_layers[slot]}, expected {layer_index}")
+            self._prefetch_layer(layer_index)
         ready = self._ready_events[slot]
         compute_stream = None
         if ready is not None:
@@ -712,7 +807,7 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
             self._consumed_events[slot] = None
 
         next_layer = layer_index + 1
-        if next_layer < self.num_layers:
+        if next_layer < self.num_layers and next_layer not in self._packet_layers:
             self._prefetch_layer(next_layer)
         return cached[0], cached[1]
 
@@ -739,6 +834,7 @@ class MiniMaxH3ReferenceKVTier2State(_MiniMaxH3ReferenceKVBase):
         self._slot_layers = [None] * self.ring_size
         self._ready_events = [None] * self.ring_size
         self._consumed_events = [None] * self.ring_size
+        self._packet_progress = None
         self._step = None
         self._layers_seen.clear()
 
