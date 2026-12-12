@@ -1113,7 +1113,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if frames.size(2) != expected_frames:
             raise RuntimeError(f"Vidu S3 decoded {frames.size(2)} frames; expected {expected_frames}")
         n = expected_frames if rollout.output_rank else 0
-        rgb = frames[0, :, :n].permute(1, 2, 3, 0).clamp(-1, 1).add(1).mul(127.5).round().byte().cpu().numpy()
+        rgb = frames_to_host_rgb(frames[0, :, :n])
         payload = {"video": rgb}
         metadata = {
             "video": {"fps": float(VIDEO_FPS)},
@@ -1561,6 +1561,22 @@ def encode_portrait(
     low = load_request_image(portrait, (width, height)).to(device)
     high = load_request_image(portrait, (2 * width, 2 * height)).to(device)
     return vae.encode(low, image=True), vae.encode(high, image=True)
+
+
+def frames_to_host_rgb(frames: torch.Tensor) -> np.ndarray:
+    """Return ``[C, T, H, W]`` frames in ``[-1, 1]`` as a contiguous ``[T, H, W, C]`` uint8 host array.
+
+    The layout change happens on the device, so the host receives one dense
+    block it can hand on without another copy. On CUDA the copy lands in pinned
+    memory, which the device writes at full bus speed.
+    """
+    rgb = frames.permute(1, 2, 3, 0).clamp(-1, 1).add(1).mul(127.5).round().byte().contiguous()
+    if rgb.device.type != "cuda":
+        return rgb.cpu().numpy()
+    host = torch.empty(rgb.shape, dtype=torch.uint8, pin_memory=True)
+    host.copy_(rgb, non_blocking=True)
+    torch.cuda.current_stream(rgb.device).synchronize()
+    return host.numpy()
 
 
 class ConditioningCache:
