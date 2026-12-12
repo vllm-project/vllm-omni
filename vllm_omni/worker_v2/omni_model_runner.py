@@ -62,7 +62,10 @@ from vllm_omni.worker_v2.prefix_cache import MRv2PrefixCacheMixin
 from vllm_omni.worker_v2.warmup import is_warmup_request
 
 if TYPE_CHECKING:
+    import torch.nn as nn
+    from vllm.config import VllmConfig
     from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+    from vllm.v1.worker.gpu.model_states.interface import ModelState
 
     from vllm_omni.distributed.weight_sharing.adapters import WeightSharingAdapter
     from vllm_omni.outputs import OmniModelRunnerOutput
@@ -70,6 +73,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+_UPSTREAM_HAS_MODEL_STATE_HOOK = hasattr(GPUModelRunner, "_init_model_state")
 _model_state_patch_lock = threading.RLock()
 
 
@@ -524,33 +528,81 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             return output
         return plane.attach_omni_connector_output(output)
 
+    def _init_model_state(self) -> ModelState:
+        """Build this stage's ``ModelState`` for vLLM's runner hook.
+
+        Overrides ``GPUModelRunner._init_model_state``, which upstream
+        ``load_model`` calls with no arguments after it binds ``self.model``.
+
+        Returns:
+            The ``ModelState`` from :meth:`_build_omni_model_state`.
+        """
+        return self._build_omni_model_state(self.vllm_config, self.model, self.encoder_cache, self.device)
+
+    def _build_omni_model_state(
+        self,
+        vllm_config: VllmConfig,
+        model: nn.Module,
+        encoder_cache: EncoderCache | None,
+        device: torch.device,
+    ) -> ModelState:
+        """Adopt the model's logits vocabulary, then create the stage ``ModelState``.
+
+        Upstream calls this after it builds the model and before it sizes the
+        sampler, so a model whose logits head is narrower than its HF config
+        reports (the MiniCPM-o codec Talker's config has no ``vocab_size``)
+        sizes the MRv2 sampler and request state by that head.
+
+        Args:
+            vllm_config: The engine configuration.
+            model: The loaded model.
+            encoder_cache: The runner's multimodal encoder cache, if any.
+            device: The device the runner executes on.
+
+        Returns:
+            The ``ModelState`` from ``init_omni_model_state``.
+        """
+        self._adopt_model_logits_vocab(model)
+        return init_omni_model_state(vllm_config, model, encoder_cache, device)
+
     def load_model(self, *args: Any, **kwargs: Any) -> None:
+        """Load the model through upstream and build the stage ``ModelState``.
+
+        Upstream's model-construction scope ends before ``custom_sampler``, so
+        the kernels that hook selects are collected in this runner's JIT warmup
+        registry. vLLM with ``GPUModelRunner._init_model_state`` calls
+        :meth:`_init_model_state`; older vLLM gets the state through a
+        lock-guarded swap of its module-level ``init_model_state``, restored
+        when loading returns or raises.
+
+        Args:
+            *args: Positional arguments for ``GPUModelRunner.load_model``.
+            **kwargs: Keyword arguments for ``GPUModelRunner.load_model``.
+
+        Raises:
+            RuntimeError: A weight-sharing load was already attempted.
+            NotImplementedError: The model returns its own auxiliary output and
+                the drafter reads target hidden layers.
+        """
         # Shared weights allow only one load attempt per worker lifetime.
         # Reload requires full sharing-group teardown and worker recreation.
         if getattr(self, "_weight_share_backend", None) is not None:
             raise RuntimeError(
                 "A weight-sharing load was already attempted; tear down the sharing group before retrying."
             )
-        import vllm.v1.worker.gpu.model_runner as _mr_module
+        with self.jit_warmup_registry.activate():
+            if _UPSTREAM_HAS_MODEL_STATE_HOOK:
+                super().load_model(*args, **kwargs)
+            else:
+                import vllm.v1.worker.gpu.model_runner as _mr_module
 
-        def _init_model_state(vllm_config: Any, model: Any, encoder_cache: Any, device: Any) -> Any:
-            # Runs after the model is built and before the sampler is: a model
-            # whose logits head is narrower than its HF config reports (the
-            # MiniCPM-o codec Talker's config has no vocab_size at all) sizes
-            # the MRv2 sampler and request state by that head.
-            self._adopt_model_logits_vocab(model)
-            return init_omni_model_state(vllm_config, model, encoder_cache, device)
-
-        with _model_state_patch_lock:
-            _orig = _mr_module.init_model_state
-            _mr_module.init_model_state = _init_model_state
-            try:
-                # Upstream's model-construction scope ends before custom_sampler.
-                # Collect kernels selected by that hook in this runner's registry.
-                with self.jit_warmup_registry.activate():
-                    super().load_model(*args, **kwargs)
-            finally:
-                _mr_module.init_model_state = _orig
+                with _model_state_patch_lock:
+                    _orig = _mr_module.init_model_state
+                    _mr_module.init_model_state = self._build_omni_model_state
+                    try:
+                        super().load_model(*args, **kwargs)
+                    finally:
+                        _mr_module.init_model_state = _orig
         self._kstep_frames = self._resolve_talker_kstep_frames()
         self._last_aux_output = None
         self._last_multimodal_outputs = None
