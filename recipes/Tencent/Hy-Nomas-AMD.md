@@ -106,7 +106,12 @@ All runs used seed 42, eight steps, 704×1280, and 24 fps.
 | Run | Devices | Output | Output inspection |
 | --- | --- | --- | --- |
 | Offline | 1x MI325X | 121 frames, 1280×704, 24 fps; peak reserved memory 62.3 GiB | A forest beside a river with coherent motion between frames. |
-| Realtime | 2x MI325X, Ulysses 2 | 241 frames in four media chunks, then the trailer; 1280×704, 24 fps | On MI325X the prompt update landed in chunk 1 and `pan_left` in chunk 2; the camera turns toward the river. |
+| Realtime | 2x MI325X, Ulysses 2 | 241 frames in four media chunks, then the trailer; 1280×704, 24 fps; session 123.0 s | On MI325X the prompt update landed in chunk 1 and `pan_left` in chunk 2; the camera turns toward the river. |
+
+The realtime run streams correctly but below real-time speed: its four media
+chunks of 24, 64, 64 and 89 frames arrived after 26.0, 26.7, 35.9 and 34.3 s,
+so the 10.0 s of video took 123.0 s, about 0.08x real time. Memory per chunk
+was not measured.
 
 `tests/e2e/accuracy/test_hy_nomas.py` passed all 12 cases on one MI325X,
 comparing latents bit for bit and decoded video within the pixel tolerance
