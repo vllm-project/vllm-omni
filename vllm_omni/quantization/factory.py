@@ -376,6 +376,14 @@ def _build_single(method: str, **kwargs: Any) -> QuantizationConfig:
     if method in _OVERRIDES:
         return _OVERRIDES[method](**kwargs)
 
+    if method == "fp8_per_channel":
+        from vllm_omni.platforms import current_omni_platform
+
+        if current_omni_platform.is_npu():
+            from .npu_fp8_per_channel import NPUPerChannelFP8Config
+
+            return NPUPerChannelFP8Config(**kwargs)
+
     if method not in QUANTIZATION_METHODS:
         raise ValueError(f"Unknown quantization method: {method!r}. Supported: {SUPPORTED_QUANTIZATION_METHODS}")
 
