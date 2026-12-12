@@ -1100,6 +1100,53 @@ async def test_keep_pause_during_batching_wait_holds_the_batch():
         _stop_engine(engine)
 
 
+def test_close_during_batching_wait_does_not_dispatch(monkeypatch):
+    scheduler = RequestScheduler()
+    scheduler.initialize(
+        OmniDiffusionConfig(max_num_seqs=2, request_batch_max_wait_ms=500.0, diffusion_attention_schedule=None)
+    )
+    engine = _make_engine_with_loop(None, scheduler=scheduler, start_loop=False)
+    engine.od_config.distributed_executor_backend = "mp"
+    request = _make_request("queued")
+    request.sampling_params.emit_request_lifecycle = True
+    request_id = engine._add_prepared_request(request)
+    stream_queue = engine._out_streams[request_id]
+    waiting = threading.Event()
+    wait = engine._cv.wait
+
+    def wait_for_close(timeout=None):
+        if not engine.stop_event.is_set():
+            # Release the real condition lock, but hold the batch window open
+            # until close() notifies it instead of depending on a 50 ms race.
+            waiting.set()
+            deadline = time.monotonic() + 3.0
+            while not engine.stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                wait(remaining)
+        return True
+
+    monkeypatch.setattr(engine._cv, "wait", wait_for_close)
+    engine._loop_started = True
+    engine.worker_thread = threading.Thread(target=engine._busy_loop, daemon=True)
+    engine.worker_thread.start()
+    try:
+        assert waiting.wait(3.0)
+        assert scheduler.num_waiting_requests() == 1
+    finally:
+        engine.close()
+
+    assert not engine.worker_thread.is_alive()
+    assert _executed(engine) == []
+    outcome = stream_queue.get_nowait()
+    assert outcome.error == "DiffusionEngine is closed."
+    assert not outcome.request_started
+    assert stream_queue.empty()
+    assert not scheduler.has_requests()
+    assert engine.executor._closed
+
+
 @pytest.mark.asyncio
 async def test_pause_timeout_leaves_gate_closed_until_explicit_resume():
     loop = asyncio.get_running_loop()

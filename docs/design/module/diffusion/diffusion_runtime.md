@@ -249,6 +249,9 @@ the first schedule of a wave (under `dp_concurrent`, the stable window is
 `min(0.3s, wait/2)`). With the default `request_batch_max_wait_ms == 0`,
 there is no wait. `hsdp_data_parallel` defaults it to 500 ms instead.
 
+If the engine closes during this wait, it checks the stop event before scheduling.
+Requests still waiting do not start, and their streams receive the usual close error.
+
 Before dispatch, both backends reject waves
 whose requests differ in sampling-parameter compatibility or `extra_args`
 (AllGather requires every DP rank to follow the same forward schedule). Each
