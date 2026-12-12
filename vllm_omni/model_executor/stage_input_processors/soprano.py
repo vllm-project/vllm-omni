@@ -75,7 +75,9 @@ def ar_to_decoder_async_chunk(transfer_manager, multimodal_output, request, is_f
     state["terminal"] = finished
     if finished:
         logger.debug("Soprano AR terminal req=%s monotonic_ns=%d", key, perf_counter_ns())
-    last_token = request.output_token_ids[-1] if request.output_token_ids else None
+    last_token = getattr(request, "last_output_token_id", None)
+    if last_token is None and request.output_token_ids:
+        last_token = request.output_token_ids[-1]
     return OmniPayloadStruct(
         codes=CodesStruct(audio=torch.tensor([0], dtype=torch.long)),
         hidden_states=HiddenStatesStruct(output=hidden, output_shape=list(hidden.shape)),

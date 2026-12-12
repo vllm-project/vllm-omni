@@ -123,6 +123,14 @@ def test_length_stop_flushes_partial_block(omni_server, online_client):
     )[0]
     assert_audio_speech_samples(result, samples=2048 * 8, sample_rate=32000)
 
+    complete = online_client.client.audio.speech.with_raw_response.create(
+        model=omni_server.model,
+        input="Hello, this is a simple speech synthesis test.",
+        response_format="wav",
+        extra_body={"max_new_tokens": 9, "seed": 44, "sample_rate": 32000},
+    )
+    assert complete.headers["X-Audio-Truncated"] == "true"
+
 
 @pytest.mark.advanced_model
 @pytest.mark.parametrize("omni_server", _STREAM, indirect=True)

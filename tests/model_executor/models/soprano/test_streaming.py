@@ -12,6 +12,7 @@ from vllm_omni.model_executor.models.soprano.soprano_decoder import SopranoDecod
 from vllm_omni.model_executor.models.soprano.streaming import CONTEXT, DecoderWindow
 from vllm_omni.model_executor.models.soprano.vocos import SopranoDecoder
 from vllm_omni.model_executor.stage_input_processors.soprano import ar_to_decoder_async_chunk
+from vllm_omni.worker_v2.omni_data_plane import _NativeRequestState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -212,6 +213,21 @@ def test_prefill_decode_and_terminal_predictor_ownership(eos):
     assert bool(result.meta.finished) and bool(result.meta.stream_finished)
     assert result.additional_information["soprano_truncated"] is not eos
     assert ar_to_decoder_async_chunk(transfer, None, request, new_token_ids=()) is None
+
+
+@pytest.mark.parametrize(("last_token", "truncated"), [(3, False), (24, True)])
+def test_terminal_snapshot_does_not_require_full_token_history(last_token, truncated):
+    state = _NativeRequestState(
+        request_id="internal",
+        external_req_id="external",
+        prompt_token_ids=[10],
+        output_token_ids=[20, 21, 22, 23, last_token],
+        finished=True,
+    )
+    request = state.snapshot(include_token_history=False)
+    assert not request.output_token_ids
+    result = ar_to_decoder_async_chunk(Transfer(), None, request)
+    assert result.additional_information["soprano_truncated"] is truncated
 
 
 def test_invalid_hidden_handoff_finishes_explicitly_instead_of_hanging():
