@@ -11,10 +11,11 @@ from vllm.multimodal.inputs import MultiModalKwargsItems
 from vllm_omni.model_executor.models.common.nucleus_ras_sampling import nucleus_sample_one, ras_sample_one
 from vllm_omni.model_executor.models.glm_tts import glm_tts as glm_tts_module
 from vllm_omni.model_executor.models.glm_tts.glm_tts import (
-    _GLM_TTS_MISSING_CONDITIONING_ERROR,
+    _GLM_TTS_CONDITIONING_KEYS,
     GLMTTSForConditionalGeneration,
     GLMTTSMultiModalProcessor,
     _glm_tts_allowed_token_ids,
+    _glm_tts_missing_conditioning_error,
     _glm_tts_mrv2_cutoffs,
     _glm_tts_mrv2_ras_supported,
     _glm_tts_mrv2_sample,
@@ -559,7 +560,7 @@ def test_glm_tts_preprocess_reports_audio_without_conditioning() -> None:
 
     # A request-scoped error, not a stage-wide exception: run_preprocess
     # consumes this key into its per-row failure mask.
-    assert info["request_error"] == _GLM_TTS_MISSING_CONDITIONING_ERROR
+    assert info["request_error"] == _glm_tts_missing_conditioning_error(list(_GLM_TTS_CONDITIONING_KEYS))
     assert "prompt_speech_token" not in info
 
 
@@ -583,9 +584,38 @@ def test_glm_tts_preprocess_reports_length_only_audio_feature() -> None:
         mm_features=[feature],
     )
 
-    assert info["request_error"] == _GLM_TTS_MISSING_CONDITIONING_ERROR
+    assert info["request_error"] == _glm_tts_missing_conditioning_error(list(_GLM_TTS_CONDITIONING_KEYS))
     for key in ("prompt_speech_token", "prompt_feat", "embedding"):
         assert key not in info
+
+
+def test_glm_tts_preprocess_reports_partial_conditioning() -> None:
+    model = object.__new__(GLMTTSForConditionalGeneration)
+    model._pad = 0
+    model._ats = 1000
+    model._ate = 2000
+    model._eoa = 3000
+    model._model_dtype = lambda: torch.float32
+
+    # Stage 1 rejects a partial payload, so one conditioning tensor must not
+    # let the prefill through.
+    feature = _audio_mm_feature(prompt_speech_token=torch.tensor([[1, 2, 3]]))
+    _, _, info = model.preprocess(
+        torch.tensor([11, 12]),
+        torch.tensor([[1.0], [2.0]]),
+        mm_features=[feature],
+    )
+
+    assert info["request_error"] == _glm_tts_missing_conditioning_error(["prompt_feat", "embedding"])
+
+    # The same holds when only part of the set was copied to the buffer.
+    _, _, buffered = model.preprocess(
+        torch.tensor([13, 14]),
+        torch.tensor([[1.0], [2.0]]),
+        mm_features=[SimpleNamespace(modality="audio", data=None)],
+        prompt_speech_token=torch.tensor([1, 2, 3]),
+    )
+    assert buffered["request_error"] == _glm_tts_missing_conditioning_error(["prompt_feat", "embedding"])
 
 
 def test_glm_tts_preprocess_keeps_conditioning_on_later_prefill_spans() -> None:
@@ -601,6 +631,8 @@ def test_glm_tts_preprocess_keeps_conditioning_on_later_prefill_spans() -> None:
         torch.tensor([[1.0], [2.0]]),
         mm_features=[SimpleNamespace(modality="audio", data=None)],
         prompt_speech_token=torch.tensor([1, 2, 3]),
+        prompt_feat=torch.zeros(2, 4),
+        embedding=torch.zeros(4),
     )
 
     # A later prefill span may re-read a feature whose data was released; the
@@ -613,7 +645,9 @@ def test_glm_tts_preprocess_keeps_conditioning_on_later_prefill_spans() -> None:
         torch.tensor([13, 14]),
         torch.tensor([[1.0], [2.0]]),
         mm_features=[_audio_mm_feature(prompt_speech_token_len=[torch.tensor([3])])],
+        prompt_speech_token=torch.tensor([1, 2, 3]),
         prompt_feat=torch.zeros(2, 4),
+        embedding=torch.zeros(4),
     )
     assert "request_error" not in length_only
 

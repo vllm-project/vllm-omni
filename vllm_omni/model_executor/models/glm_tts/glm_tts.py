@@ -84,16 +84,21 @@ _GLM_TTS_VOICE_CLONE_KEYS = (
     "glm_tts_text_token_len",
 )
 # The subset stage 1 actually conditions on.  Length metadata alone does not
-# rebuild a reference prefix, so a prefill carrying only lengths is broken.
+# rebuild a reference prefix, and stage 1's ``_validate_voice_clone`` rejects a
+# partial set, so a prefill must reach all three or none.
 _GLM_TTS_CONDITIONING_KEYS = (
     "prompt_speech_token",
     "prompt_feat",
     "embedding",
 )
-_GLM_TTS_MISSING_CONDITIONING_ERROR = (
-    "GLM-TTS prefill lost its voice-clone conditioning: the request carries an audio multimodal "
-    "feature, but no prompt_speech_token/prompt_feat/embedding tensors are reachable."
-)
+
+
+def _glm_tts_missing_conditioning_error(missing: list[str]) -> str:
+    return (
+        "GLM-TTS prefill lost its voice-clone conditioning: stage 1 requires "
+        "prompt_speech_token/prompt_feat/embedding together, but these are not "
+        f"reachable: {', '.join(missing)}."
+    )
 
 
 def _tensor_param_values(
@@ -1626,16 +1631,18 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
                 if conditioning:
                     info_update.update(conditioning)
                 # Lengths alone do not rebuild the reference prefix: stage 1
-                # ignores them without a conditioning tensor, so a length-only
-                # feature must fail like a stripped one.  Conditioning copied on
-                # an earlier span is still valid in the request buffer.
+                # ignores them without a conditioning tensor.  Stage 1's
+                # `_validate_voice_clone` rejects a partial set too, so each
+                # conditioning tensor must be reachable from this feature or
+                # from conditioning copied on an earlier span.
                 has_audio_feature = any(getattr(feature, "modality", None) == "audio" for feature in mm_features)
-                has_conditioning = any(
-                    info_update.get(key) is not None or info_dict.get(key) is not None
+                missing_conditioning = [
+                    key
                     for key in _GLM_TTS_CONDITIONING_KEYS
-                )
-                if has_audio_feature and not has_conditioning:
-                    info_update["request_error"] = _GLM_TTS_MISSING_CONDITIONING_ERROR
+                    if info_update.get(key) is None and info_dict.get(key) is None
+                ]
+                if has_audio_feature and missing_conditioning:
+                    info_update["request_error"] = _glm_tts_missing_conditioning_error(missing_conditioning)
             return input_ids_out, input_embeds.to(dtype=self._model_dtype()), info_update
 
         # Decode: span_len == 1
