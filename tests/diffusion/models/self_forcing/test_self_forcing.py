@@ -58,14 +58,14 @@ def _runtime(monkeypatch):
         lambda *_args, **_kwargs: default_unquantized_gemm,
     )
     monkeypatch.setattr("vllm_omni.diffusion.models.lingbot_world.transformer._ulysses_state", lambda: (1, 0, None))
+    # No model id for HF_HUB_OFFLINE=1 to resolve; built first so a failure leaves no TP group behind.
+    diffusion_config = OmniDiffusionConfig(
+        diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="TORCH_SDPA")),
+    )
     os.environ.setdefault("MASTER_ADDR", "localhost")
     os.environ.setdefault("MASTER_PORT", "29514")
     init_distributed_environment(world_size=1, rank=0, local_rank=0, distributed_init_method="env://", backend="gloo")
     initialize_model_parallel()
-    diffusion_config = OmniDiffusionConfig(
-        model="self-forcing-test",
-        diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="TORCH_SDPA")),
-    )
     with set_current_vllm_config(VllmConfig()), set_current_diffusion_config(diffusion_config), torch.inference_mode():
         yield
     cleanup_dist_env_and_memory()
@@ -270,7 +270,7 @@ def test_stepwise_deploy_streams_the_default_geometry_on_the_ar_diffusion_runner
 
     (stage,) = load_deploy_config(get_deploy_config_path("self_forcing_stepwise.yaml")).stages
     assert stage.model_class_name == "SelfForcingPipeline"
-    assert stage.engine_extras["engine_backend"].endswith("ar_diffusion.engine.ARDiffusionEngine")
+    assert stage.engine_extras["diffusion_model_runner_cls"].endswith("ar_diffusion.runner.ARDiffusionModelRunner")
     assert (stage.step_execution, stage.engine_extras["streaming_output"], stage.max_num_seqs) == (True, True, 1)
     model_config = stage.engine_extras["model_config"]
     assert (model_config["ar_diffusion_height"], model_config["ar_diffusion_width"]) == (
