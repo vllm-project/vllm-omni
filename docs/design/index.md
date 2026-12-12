@@ -88,6 +88,7 @@ The design contracts separate selection mechanics from backend algorithms:
 - [Cache-DiT](feature/cache_dit.md)
 - [TeaCache](feature/teacache.md)
 - [Diffusion Continuous Batching](feature/diffusion_continuous_batching.md)
+- [Configurable VAE dtype](feature/vae_dtype.md)
 
 ## Infrastructure and Performance
 

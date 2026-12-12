@@ -1136,6 +1136,16 @@ class OmniServeCommand(CLISubcommand):
         )
 
         omni_config_group.add_argument(
+            "--vae-dtype",
+            type=str,
+            default=None,
+            help=(
+                "VAE weight dtype name. Only HeliosPipeline reads this; other models ignore it. "
+                "float32, float16, or bfloat16. Unset keeps Helios at float32."
+            ),
+        )
+
+        omni_config_group.add_argument(
             "--vae-encode-fast-path",
             choices=("off", "lossless", "channels_last"),
             default="lossless",

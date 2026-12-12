@@ -1141,6 +1141,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
     vae_stack_tiles: bool = True
+    vae_dtype: str | None = None
     vae_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
     vae_encode_fast_path: Literal["off", "lossless", "channels_last"] = "lossless"
     vae_spatial_temporal_chunk_size: int | None = Field(default=None, ge=1, strict=True)

@@ -67,6 +67,24 @@ ULYSSES_A2A_BACKENDS = ("auto", "nccl", "copy_engine")
 # Accepted values for ``OmniDiffusionConfig.vae_fast_path``.
 VAE_FAST_PATH_LEVELS: tuple[str, ...] = ("off", "lossless", "channels_last")
 
+# Accepted torch dtype names for ``OmniDiffusionConfig.vae_dtype``. A closed
+# map keeps alias spellings such as "float"/"half" out of the config surface.
+VAE_DTYPE_NAMES: dict[str, torch.dtype] = {
+    "float32": torch.float32,
+    "float16": torch.float16,
+    "bfloat16": torch.bfloat16,
+}
+
+
+def resolve_vae_dtype(vae_dtype: str | None, default: torch.dtype = torch.float32) -> torch.dtype:
+    """Map the ``vae_dtype`` config value (a torch dtype name) to a dtype."""
+    if vae_dtype is None:
+        return default
+    resolved = VAE_DTYPE_NAMES.get(vae_dtype) if isinstance(vae_dtype, str) else None
+    if resolved is None:
+        raise ValueError(f"Invalid vae_dtype {vae_dtype!r}; expected float32, float16, or bfloat16")
+    return resolved
+
 
 # Cache backends that synchronize their skip decision across the FSDP shard
 # group, so ranks serving different requests still issue identical collectives.
@@ -1150,6 +1168,8 @@ class OmniDiffusionConfig:
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
     vae_stack_tiles: bool = True
+    # Optional VAE weight dtype for pipelines that support it.
+    vae_dtype: str | None = None
     # Wan VAE decoder fast path. ``"lossless"`` installs the bit-exact fused
     # kernels on every diffusers Wan VAE, ``"channels_last"`` additionally
     # converts decoder convolution weights to channels-last memory format and
@@ -1477,6 +1497,9 @@ class OmniDiffusionConfig:
             raise ValueError("vae_spatial_temporal_chunk_size must be a positive integer")
         if self.vae_fast_path not in VAE_FAST_PATH_LEVELS:
             raise ValueError(f"vae_fast_path must be one of {list(VAE_FAST_PATH_LEVELS)}, got {self.vae_fast_path!r}")
+        # Reject an invalid vae_dtype at the config boundary, before any model
+        # weights (e.g. the Helios text encoder) are loaded.
+        resolve_vae_dtype(self.vae_dtype)
         kernels = KernelConfig(moe_backend=self.moe_backend, linear_backend=self.linear_backend)
         self.moe_backend = kernels.moe_backend
         self.linear_backend = kernels.linear_backend
