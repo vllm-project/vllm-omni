@@ -139,6 +139,9 @@ EXCLUDED_MODELS = [
     "Gr00tN1d7Pipeline",
     "Alpamayo2EdgePipeline",
     "Alpamayo2SuperPipeline",
+    # Robot policy: needs a real checkpoint and a robot observation; covered by
+    # tests/diffusion/models/fastwam and the OpenPI e2e test.
+    "FastWAMPipeline",
     "Pi0Pipeline",
     "Pi05Pipeline",
     "SanaWmPipeline",
