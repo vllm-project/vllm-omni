@@ -99,8 +99,6 @@ TP2_CASE = pytest.param(
 )
 
 
-# --- Ascend A5 SP2 T2I smoke (A3 is covered by the DLO cases above) ---
-
 NPU_SERVER_ARGS = [
     "--enforce-eager",
     "--num-gpus",
