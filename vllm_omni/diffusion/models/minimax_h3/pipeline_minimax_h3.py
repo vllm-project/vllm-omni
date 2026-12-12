@@ -531,6 +531,50 @@ def _prepare_minimax_h3_video_output(video: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _resolve_minimax_h3_requested_num_frames(sampling: Any) -> int | None:
+    """Recover the caller's frame request before 17n+5 alignment.
+
+    ``resolve_minimax_h3_shape`` snaps ``num_frames``/``duration_seconds`` up
+    to the chunked VAE grid, so the aligned count loses the original request.
+    ``None`` means the request took the task default (or no explicit length),
+    which is already on the grid and needs no trim.
+    """
+    extra = getattr(sampling, "extra_args", None) or {}
+    target = extra.get("target")
+    target = target if isinstance(target, Mapping) else {}
+    duration = target.get("duration_seconds", extra.get("duration_seconds", extra.get("duration")))
+    if duration is not None:
+        try:
+            return int(round(float(duration) * MINIMAX_H3_FPS))
+        except (TypeError, ValueError):
+            return None
+    if int(getattr(sampling, "num_frames", None) or 1) > 1:
+        return int(sampling.num_frames)
+    return None
+
+
+def _trim_minimax_h3_output_frames(
+    video: torch.Tensor,
+    audio: torch.Tensor | None,
+    *,
+    requested_num_frames: int | None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Crop the aligned decode output back to the requested frame count.
+
+    The chunked VAE decodes on the 17n+5 grid, so a 97-frame request decodes
+    as 107 frames and the trailing frames are padding. ``video`` is
+    ``[B, C, F, H, W]`` and ``audio`` is ``[..., S]``; the waveform is cut by
+    the same time ratio so audio and video stay in sync.
+    """
+    aligned_frames = video.shape[2]
+    if requested_num_frames is None or requested_num_frames >= aligned_frames:
+        return video, audio
+    video = video[:, :, :requested_num_frames]
+    if audio is not None:
+        audio = audio[..., : round(audio.shape[-1] * requested_num_frames / aligned_frames)]
+    return video, audio
+
+
 def _register_dlo_component_cache(cache: BoundedAllocatorCache, *components: Any) -> None:
     for component in components:
         if component is not None:
@@ -4452,6 +4496,11 @@ class MiniMaxH3Pipeline(
             "height": conditioning.height,
             "width": conditioning.width,
             "num_frames": conditioning.num_frames,
+            "requested_num_frames": (
+                _resolve_minimax_h3_requested_num_frames(sampling)
+                if continuation is None and latent_continuation is None
+                else None
+            ),
             "latent_t": conditioning.latent_t,
             "latent_h": conditioning.height // 16,
             "latent_w": conditioning.width // 16,
@@ -4937,6 +4986,9 @@ class MiniMaxH3Pipeline(
                     if trim is not None:
                         # Decode keeps the real tail as causal context; return only new frames.
                         video, audio = trim_decoded_overlap(video, audio, **trim)
+                    video, audio = _trim_minimax_h3_output_frames(
+                        video, audio, requested_num_frames=context.get("requested_num_frames")
+                    )
                     # Rebind rather than append the expression: the local would
                     # otherwise keep the decoded frames' device storage alive for the
                     # rest of the iteration, and the next seed's diffuse() -- the DiT
@@ -5003,6 +5055,7 @@ class MiniMaxH3Pipeline(
             "video_codec_options": shape.get("video_codec_options"),
             "preencode_batch_frames": shape.get("preencode_batch_frames", 17),
             "trim": shape.get("trim"),
+            "requested_num_frames": shape.get("requested_num_frames"),
         }
         return DiffusionOutput(
             output={
@@ -5178,6 +5231,7 @@ class MiniMaxH3Pipeline(
                     "latent_continuation": context.get("latent_continuation"),
                     "latent_cache_key": context.get("latent_cache_key"),
                     "num_frames": context["num_frames"],
+                    "requested_num_frames": context.get("requested_num_frames"),
                     "video_shift": context.get("video_shift"),
                     "audio_shift": context.get("audio_shift"),
                 },
@@ -5311,6 +5365,9 @@ class MiniMaxH3Pipeline(
             )
             if trim is not None:
                 video, audio = trim_decoded_overlap(video, audio, **trim)
+            video, audio = _trim_minimax_h3_output_frames(
+                video, audio, requested_num_frames=shape.get("requested_num_frames")
+            )
             video = self._offload_model_cpu_stage_output(_prepare_minimax_h3_video_output(video))
             self._release_stage_cache()
         return DiffusionOutput(
