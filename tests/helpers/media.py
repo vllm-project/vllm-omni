@@ -819,6 +819,7 @@ def _get_hf_whisper_model(model_id: str) -> tuple[Any, Any]:
     global _WHISPER_LOADED_DEVICE
     cached = _HF_WHISPER_MODELS.get(model_id)
     if cached is None:
+        import torch
         from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
         device = _WHISPER_LOADED_DEVICE
@@ -826,7 +827,9 @@ def _get_hf_whisper_model(model_id: str) -> tuple[Any, Any]:
             device = _select_whisper_device()
             _WHISPER_LOADED_DEVICE = device
         processor = WhisperProcessor.from_pretrained(model_id)
-        model = WhisperForConditionalGeneration.from_pretrained(model_id).to(device)
+        model = WhisperForConditionalGeneration.from_pretrained(
+            model_id, dtype=torch.float32
+        ).to(device)
         model.eval()
         cached = (model, processor)
         _HF_WHISPER_MODELS[model_id] = cached
