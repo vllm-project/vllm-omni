@@ -42,7 +42,9 @@ def clear_platform_cache():
         (103, True, True, True, False),
         (103, True, False, True, False),
         (110, True, True, False, False),
-        (120, True, True, False, False),
+        (120, True, True, True, False),
+        (120, True, False, True, False),
+        (120, False, True, False, False),
         (121, True, True, False, False),
     ],
 )

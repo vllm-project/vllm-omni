@@ -19,7 +19,7 @@ from vllm_omni.platforms import current_omni_platform
 # for every runtime key is checked bit-for-bit; failures use the ordinary model
 # math. The FNA schedule is performance-tuned for SM90 and has no silent
 # fallback, so qualify the two paths independently.
-_FUSION_CUDA_COMPUTE_CAPABILITIES = frozenset({90, 100, 103})
+_FUSION_CUDA_COMPUTE_CAPABILITIES = frozenset({90, 100, 103, 120})
 _FNA_CUDA_COMPUTE_CAPABILITIES = frozenset({90})
 
 
