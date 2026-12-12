@@ -159,6 +159,14 @@ class TeaCacheHook(ModelHook):
         self.state_manager.set_context(context_name)
         state = self.state_manager.get_state()
 
+        # A layout change makes the previous modulated input incomparable (the
+        # sequence length differs), so invalidate it before the similarity
+        # subtraction below: _should_compute_full_transformer then short-circuits
+        # to a full forward instead of raising on a shape mismatch. The
+        # extractor also folds layout_changed into the SP-synchronized decision.
+        if (ctx.extra_states or {}).get("layout_changed"):
+            state.previous_modulated_input = None
+
         # Decide whether to compute or cache based on modulated input similarity
         local_should_compute = self._should_compute_full_transformer(state, ctx.modulated_input)
         sync_cache_decision = (ctx.extra_states or {}).get("synchronize_cache_decision")

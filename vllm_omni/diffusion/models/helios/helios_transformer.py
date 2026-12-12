@@ -6,6 +6,7 @@ import math
 import weakref
 from collections import OrderedDict
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -659,6 +660,25 @@ class HeliosTransformerBlock(nn.Module):
         return hidden_states
 
 
+@dataclass
+class HeliosForwardPrep:
+    """Block-ready tensors produced by ``prepare_forward_inputs``.
+
+    TeaCache reuses them on a cache hit, so they must be everything the blocks
+    and the output postprocessing need, and nothing that depends on the step.
+    """
+
+    hidden_states: torch.Tensor
+    rotary_emb: torch.Tensor
+    original_context_length: int
+    history_context_length: int
+    temb: torch.Tensor
+    timestep_proj: torch.Tensor
+    encoder_hidden_states: torch.Tensor
+    cross_attn_key_values: list[tuple[torch.Tensor, torch.Tensor]] | None
+    post_patch_shape: tuple[int, int, int]
+
+
 class HeliosTransformer3DModel(nn.Module):
     """Optimized Helios Transformer model for video generation using vLLM layers.
 
@@ -923,8 +943,51 @@ class HeliosTransformer3DModel(nn.Module):
         conditioning_cache: HeliosConditioningCache | None = None,
         conditioning_branch: str = "positive",
     ) -> torch.Tensor | Transformer2DModelOutput:
+        prep = self.prepare_forward_inputs(
+            hidden_states=hidden_states,
+            timestep=timestep,
+            encoder_hidden_states=encoder_hidden_states,
+            indices_hidden_states=indices_hidden_states,
+            indices_latents_history_short=indices_latents_history_short,
+            indices_latents_history_mid=indices_latents_history_mid,
+            indices_latents_history_long=indices_latents_history_long,
+            latents_history_short=latents_history_short,
+            latents_history_mid=latents_history_mid,
+            latents_history_long=latents_history_long,
+            conditioning_cache=conditioning_cache,
+            conditioning_branch=conditioning_branch,
+        )
+        hidden_states = self.run_blocks(prep)
+        output = self.finalize_output(prep, hidden_states)
+
+        if not return_dict:
+            return (output,)
+
+        return Transformer2DModelOutput(sample=output)
+
+    def prepare_forward_inputs(
+        self,
+        hidden_states: torch.Tensor,
+        timestep: torch.LongTensor,
+        encoder_hidden_states: torch.Tensor,
+        indices_hidden_states: torch.Tensor | None = None,
+        indices_latents_history_short: torch.Tensor | None = None,
+        indices_latents_history_mid: torch.Tensor | None = None,
+        indices_latents_history_long: torch.Tensor | None = None,
+        latents_history_short: torch.Tensor | None = None,
+        latents_history_mid: torch.Tensor | None = None,
+        latents_history_long: torch.Tensor | None = None,
+        conditioning_cache: HeliosConditioningCache | None = None,
+        conditioning_branch: str = "positive",
+    ) -> HeliosForwardPrep:
+        """Turn raw latents into the block-ready tensors.
+
+        Everything between the input latents and the first transformer block
+        lives here so that TeaCache can reuse it: its extractor needs the
+        unmodified per-block inputs, and a cache hit must still produce the
+        same output postprocessing as a full forward.
+        """
         batch_size = hidden_states.shape[0]
-        p_t, p_h, p_w = self.config.patch_size
 
         # 1. Process noisy latents
         hidden_states = self.patch_embedding(hidden_states)
@@ -1054,7 +1117,35 @@ class HeliosTransformer3DModel(nn.Module):
         if timestep_proj.ndim == 4:
             timestep_proj = timestep_proj.permute(0, 2, 1, 3)
 
-        # 6. Transformer blocks
+        return HeliosForwardPrep(
+            hidden_states=hidden_states,
+            rotary_emb=rotary_emb,
+            original_context_length=original_context_length,
+            history_context_length=history_context_length,
+            temb=temb,
+            timestep_proj=timestep_proj,
+            encoder_hidden_states=encoder_hidden_states,
+            cross_attn_key_values=cross_attn_key_values,
+            post_patch_shape=(post_patch_num_frames, post_patch_height, post_patch_width),
+        )
+
+    def teacache_modulated_input(self, prep: HeliosForwardPrep) -> torch.Tensor:
+        """Return block 0's post-adaLN input, the tensor TeaCache compares.
+
+        It is computed exactly as ``HeliosTransformerBlock`` does, so the
+        similarity signal sees the timestep modulation instead of raw latents.
+        """
+        block = self.blocks[0]
+        temb = prep.timestep_proj
+        if temb.ndim == 4:
+            shift, scale, *_ = (block.scale_shift_table.unsqueeze(0) + temb.float()).chunk(6, dim=2)
+            shift, scale = shift.squeeze(2), scale.squeeze(2)
+        else:
+            shift, scale, *_ = (block.scale_shift_table + temb.float()).chunk(6, dim=1)
+        return (block.norm1(prep.hidden_states.float()) * (1 + scale) + shift).type_as(prep.hidden_states)
+
+    def run_blocks(self, prep: HeliosForwardPrep) -> torch.Tensor:
+        """Run every transformer block on the prepared inputs."""
         # Manually increment _sp_shard_depth so that attention layers
         # know SP is active and perform Ulysses All-to-All communication.
         # Normally this is done by split_output=True hooks (e.g. rope),
@@ -1067,26 +1158,32 @@ class HeliosTransformer3DModel(nn.Module):
         if is_forward_context_available():
             get_forward_context()._sp_shard_depth += 1
 
-        hidden_states = hidden_states.contiguous()
-        encoder_hidden_states = encoder_hidden_states.contiguous()
-        rotary_emb = rotary_emb.contiguous()
+        hidden_states = prep.hidden_states.contiguous()
+        encoder_hidden_states = prep.encoder_hidden_states.contiguous()
+        rotary_emb = prep.rotary_emb.contiguous()
+        cross_attn_key_values = prep.cross_attn_key_values
 
         for block_idx, block in enumerate(self.blocks):
             cross_attn_key_value = None if cross_attn_key_values is None else cross_attn_key_values[block_idx]
             hidden_states = block(
                 hidden_states,
                 encoder_hidden_states,
-                timestep_proj,
+                prep.timestep_proj,
                 rotary_emb,
-                original_context_length,
+                prep.original_context_length,
                 cross_attn_key_value,
             )
+        return hidden_states
 
-        # 7. Output normalization
-        hidden_states = self.norm_out(hidden_states, temb, original_context_length)
+    def finalize_output(self, prep: HeliosForwardPrep, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Normalize, project and unpatchify block outputs."""
+        p_t, p_h, p_w = self.config.patch_size
+        batch_size = hidden_states.shape[0]
+        post_patch_num_frames, post_patch_height, post_patch_width = prep.post_patch_shape
+
+        hidden_states = self.norm_out(hidden_states, prep.temb, prep.original_context_length)
         hidden_states = self.proj_out(hidden_states)
 
-        # 8. Unpatchify
         # proj_out gather may include padded tokens from non-divisible
         # sequences. Slice to the expected size before reshape.
         expected_seq = post_patch_num_frames * post_patch_height * post_patch_width
@@ -1096,12 +1193,7 @@ class HeliosTransformer3DModel(nn.Module):
             batch_size, post_patch_num_frames, post_patch_height, post_patch_width, p_t, p_h, p_w, -1
         )
         hidden_states = hidden_states.permute(0, 7, 1, 4, 2, 5, 3, 6)
-        output = hidden_states.flatten(6, 7).flatten(4, 5).flatten(2, 3)
-
-        if not return_dict:
-            return (output,)
-
-        return Transformer2DModelOutput(sample=output)
+        return hidden_states.flatten(6, 7).flatten(4, 5).flatten(2, 3)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load weights with QKV fusion, FFN remapping, and TP norm sharding."""
