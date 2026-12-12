@@ -748,6 +748,15 @@ are rejected at startup when present in `default_sampling_params`, or before
 queue admission for individual requests. Remove unsupported parameters;
 there is no V1 fallback.
 
+## Qwen3-Omni residual-codebook sampling
+
+The default Qwen3-Omni deployment enables fused sampling on supported CUDA
+paths. It fuses the final nucleus mask and Gumbel selection in the residual
+code predictor. Floating-point rounding can affect which codec token is
+selected. To compare against unfused sampling, set
+`code_predictor_fused_sampling: false` in the shared-memory connector's
+`extra` section and keep the codec graph batch sizes and chunk ramp fixed.
+
 ## Qwen3-TTS deployment
 
 Qwen3-TTS selects Model Runner V2 by default on CUDA, ROCm, NPU and XPU. With
