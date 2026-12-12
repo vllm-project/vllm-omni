@@ -333,7 +333,9 @@ def _resolve_dit_stacks(
     ):
         resident_head = min(config.dlo_resident_layers, len(blocks))
 
-    if len(blocks) - resident_head == 1:
+    allgather_residents = distributed and config.uses_allgather(DIT_COMPONENT) and config.dp_size > 1
+    ring_size = len(blocks) if allgather_residents else len(blocks) - resident_head
+    if ring_size == 1:
         if explicit and distributed:
             raise ValueError(
                 f"Selected DiT {path!r} leaves only one streaming block after "

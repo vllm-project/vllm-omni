@@ -751,6 +751,12 @@ def _npu_qk_norm_rope(
 
     q_norm = torch_npu.npu_rms_norm(q, q_weight, epsilon=eps)[0]
     k_norm = torch_npu.npu_rms_norm(k, k_weight, epsilon=eps)[0]
+    if envs.VLLM_OMNI_NPU_FUSED_H3_LAYOUT:
+        from vllm_omni.platforms.npu.layers.partial_rotary import try_fused_partial_rope
+
+        output = try_fused_partial_rope(q_norm, k_norm, rope_table, rotary_dim)
+        if output is not None:
+            return output
     return (
         _npu_apply_rope_table(q_norm, rope_table, rotary_dim),
         _npu_apply_rope_table(k_norm, rope_table, rotary_dim),

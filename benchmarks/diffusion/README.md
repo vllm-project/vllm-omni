@@ -9,6 +9,54 @@ The main entrypoint is:
 
 - `benchmarks/diffusion/diffusion_benchmark_serving.py`
 
+## Complete MP4 response and exact-media comparison
+
+`benchmark_video_response.py` measures `/v1/videos/sync` from HTTP submission
+through the complete response body. It excludes input preparation, local file
+writes, decoding, and comparison from the latency. It runs requests serially,
+reports the first request separately, and reports the median and maximum of
+three measured requests after two warmups by default.
+
+Put the endpoint's multipart fields in a JSON object, for example:
+
+```json
+{
+  "prompt": "A slow camera move around the teapot in <Picture 1>.",
+  "short_edge": 768,
+  "aspect_ratio": "16:9",
+  "fps": 24,
+  "num_inference_steps": 50,
+  "flow_shift": 12.0,
+  "audio_flow_shift": 3.0,
+  "seed": 2101,
+  "extra_params": {"task": "ref2va", "duration": 5.0}
+}
+```
+
+With the baseline service ready:
+
+```bash
+python benchmarks/diffusion/benchmark_video_response.py \
+  --base-url http://127.0.0.1:8000 --request-file request.json \
+  --reference teapot.png --output-dir baseline
+```
+
+Restart the service with the candidate configuration, using the same runtime,
+weights, deterministic settings, and request files:
+
+```bash
+python benchmarks/diffusion/benchmark_video_response.py \
+  --base-url http://127.0.0.1:8000 --request-file request.json \
+  --reference teapot.png --output-dir candidate --oracle baseline/signature.json
+```
+
+The output directories retain every MP4, HTTP status, response size, raw timing,
+input hashes, and decoded-media signature. RGB frames and each audio channel
+are hashed in presentation order; frame/sample counts, timestamps, audio
+format, dimensions, and rate must also match exactly. A mismatch fails the
+run. MP4 container hashes are recorded separately. Use a fixed seed and
+deterministic runtime for this strict comparison; PyAV and requests are required.
+
 ## 1. Quick Start
 
 1. Start the server:

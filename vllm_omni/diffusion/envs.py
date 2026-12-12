@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     CUDA_HOME: str | None = None
     LOCAL_RANK: int = 0
     VLLM_OMNI_PACKED_QKV: bool = False
+    VLLM_OMNI_NPU_FUSED_H3_LAYOUT: bool = False
     VLLM_OMNI_ROCM_FUSED_QKV_PACK: bool = False
     VLLM_OMNI_FUSED_QK_NORM_ROPE_MIN_TOKENS: str | None = None
     VLLM_OMNI_ROCM_NATIVE_DIFFUSION_OPS: bool = False
@@ -35,6 +36,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in portable packed QKV/O exchanges for strict Ulysses. Read
     # when the attention strategy is constructed; all ranks must agree.
     "VLLM_OMNI_PACKED_QKV": lambda: os.environ.get("VLLM_OMNI_PACKED_QKV", "0") == "1",
+    "VLLM_OMNI_NPU_FUSED_H3_LAYOUT": lambda: os.environ.get("VLLM_OMNI_NPU_FUSED_H3_LAYOUT", "0") == "1",
     "VLLM_OMNI_ROCM_FUSED_QKV_PACK": lambda: os.environ.get("VLLM_OMNI_ROCM_FUSED_QKV_PACK", "0") == "1",
     # Minimum rotary-table span (B*S positions) at which consumers of the shared
     # fused_qk_norm_rope op take the fused path instead of their eager chain;
@@ -44,8 +46,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # On ROCm, run the shared diffusion RMSNorm and SiluAndMul in PyTorch instead
     # of vLLM's precompiled kernels. Opt-in for runtimes whose vLLM build lacks
     # kernels for the GPU arch (hipErrorInvalidImage); off by default.
-    "VLLM_OMNI_ROCM_NATIVE_DIFFUSION_OPS": lambda: os.environ.get("VLLM_OMNI_ROCM_NATIVE_DIFFUSION_OPS", "0").lower()
-    in ("1", "true"),
+    "VLLM_OMNI_ROCM_NATIVE_DIFFUSION_OPS": lambda: (
+        os.environ.get("VLLM_OMNI_ROCM_NATIVE_DIFFUSION_OPS", "0").lower() in ("1", "true")
+    ),
 }
 
 

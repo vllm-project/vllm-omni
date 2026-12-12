@@ -90,6 +90,12 @@ def all_to_all_4D(
         shard_seqlen = seqlen // seq_world_size
         seq_world_size = dist.get_world_size(group)
 
+        # Platforms may replace this exchange with a collective that keeps the
+        # rank-major layout and skips the input transpose below.
+        fused = current_omni_platform.try_reverse_all_to_all_4d(input, shard_seqlen, shard_hc, hs, group, use_sync)
+        if fused is not None:
+            return fused
+
         # transpose groups of heads with the seq-len parallel dimension, so that we can scatter them!
         # (bs, seqlen, hc/P, hs) -reshape-> (bs, P, seq_len/P, hc/P, hs) -transpose(0, 3)->
         #  (hc/P, P, seqlen/P, bs, hs) -transpose(0, 1) -> (P, hc/P, seqlen/P, bs, hs)
