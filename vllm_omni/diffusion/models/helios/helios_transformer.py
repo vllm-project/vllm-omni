@@ -60,9 +60,13 @@ def history_rope_grid(latent_height: int, latent_width: int) -> tuple[int, int]:
 
     The short/mid/long patches use (1, 2, 2), (2, 4, 4) and (4, 8, 8) strides,
     so their rope is evaluated at half the latent grid and then average-pooled
-    by 2 (mid) or 4 (long) to line up with the patch grid. Deriving the grid
-    from each component's own latent shape keeps the branches independent:
-    previously mid/long reused the ``H1``/``W1`` locals of the short branch.
+    by 2 (mid) or 4 (long) to line up with the patch grid. The grid must be
+    derived from the component's latent shape *before* ``pad_for_3d_conv``:
+    replicating the rope into the padded rows first keeps the pooled values at
+    the boundary identical to the pre-existing short-branch behavior. Deriving
+    the grid from each component's own latent shape keeps the branches
+    independent: previously mid/long reused the ``H1``/``W1`` locals of the
+    short branch.
     """
     return latent_height // 2, latent_width // 2
 
@@ -947,8 +951,8 @@ class HeliosTransformer3DModel(nn.Module):
         # 3. Process mid history latents
         if latents_history_mid is not None and indices_latents_history_mid is not None:
             latents_history_mid = latents_history_mid.to(hidden_states)
-            latents_history_mid = pad_for_3d_conv(latents_history_mid, (2, 4, 4))
             mid_height, mid_width = history_rope_grid(latents_history_mid.shape[-2], latents_history_mid.shape[-1])
+            latents_history_mid = pad_for_3d_conv(latents_history_mid, (2, 4, 4))
             latents_history_mid = self.patch_mid(latents_history_mid)
             latents_history_mid = latents_history_mid.flatten(2).transpose(1, 2)
 
@@ -971,8 +975,8 @@ class HeliosTransformer3DModel(nn.Module):
         # 4. Process long history latents
         if latents_history_long is not None and indices_latents_history_long is not None:
             latents_history_long = latents_history_long.to(hidden_states)
-            latents_history_long = pad_for_3d_conv(latents_history_long, (4, 8, 8))
             long_height, long_width = history_rope_grid(latents_history_long.shape[-2], latents_history_long.shape[-1])
+            latents_history_long = pad_for_3d_conv(latents_history_long, (4, 8, 8))
             latents_history_long = self.patch_long(latents_history_long)
             latents_history_long = latents_history_long.flatten(2).transpose(1, 2)
 
