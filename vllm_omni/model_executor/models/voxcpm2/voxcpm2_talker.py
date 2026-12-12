@@ -512,9 +512,6 @@ class _RequestState:
     # Shape (n_pad_frames, feat_dim) on GPU. None before first decode.
     decode_pad: torch.Tensor | None = None
     decode_step_count: int = 0
-    # Upstream VoxCPM2 retry_badcase: bound the generated patch count at
-    # text_len * 6 + 10 so a melodized/humming generation cannot run away
-    # (mirrors voxcpm.model._generate_with_prompt_cache). 0 = uncapped.
     max_audio_patches: int = 0
     request_start_time: float = 0.0
     prefill_completed: bool = False
@@ -546,7 +543,8 @@ def finish_graph_prefills(pending_requests) -> None:
     """Release prefill inputs only after the final chunk produced its patch."""
     for state, is_prefill, _, _ in pending_requests:
         if is_prefill and state.is_last_prefill_chunk:
-            state.decode_step_count = 0
+            state.decode_step_count = 1
+            # Prefill-tail patch counted: the cap bounds the TOTAL generated patches.
             state.request_start_time = time.perf_counter()
             state.prefill_completed = True
             state.prefill_embeds = None
@@ -3300,7 +3298,8 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
             pred_feat_i = pred_feats[i : i + 1]
             curr_embed_i = curr_embeds[i : i + 1]
             self._commit_decode_state(state, stop_logits_list[i], curr_embed_i, pred_feat_i)
-            state.decode_step_count = 0
+            state.decode_step_count = 1
+            # Prefill-tail patch counted: the cap bounds the TOTAL generated patches.
             state.request_start_time = time.perf_counter()
             state.prefill_completed = True
             state.prefill_masks = None
@@ -3343,7 +3342,8 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
         self._perf.stop("prefill.feat_encoder")
 
         self._commit_decode_state(state, stop_logits, curr_embed, pred_feat)
-        state.decode_step_count = 0
+        state.decode_step_count = 1
+        # Prefill-tail patch counted: the cap bounds the TOTAL generated patches.
         state.request_start_time = time.perf_counter()
         state.prefill_completed = True
         state.prefill_embeds = None
@@ -4367,16 +4367,17 @@ class VoxCPM2TalkerForConditionalGeneration(nn.Module):
                 state.precomputed_is_stopping = None
                 self._discard_pending_stop_mask(state)
                 state.last_audio_patch_gpu = None
-                # The cap needs the FULL target token count: text_token_ids
-                # carries it even when the target is split across prefill
-                # chunks, while the current input_ids span does not — falling
-                # back to the span would undercount the bound and truncate
-                # legitimate audio on a chunked prefill. Unset the cap when
-                # the full count is unavailable.
                 full_target_count = len(token_ids) if real is not None and real[0] else None
                 state.max_audio_patches = _max_audio_patches_for_target(
                     full_target_count, _patch_cap_enabled_from_env()
                 )
+                if state.max_audio_patches == 0 and not getattr(state, "cap_unset_warned", False):
+                    state.cap_unset_warned = True
+                    logger.warning(
+                        "VoxCPM2 patch cap enabled but text_token_ids is unavailable "
+                        "for %s; renders are uncapped up to MAX_DECODE_STEPS",
+                        req_id,
+                    )
                 # SamplingParams.seed reaches vLLM's own sampler but never the
                 # CFM noise draws below, so a seeded request threads its seed
                 # into a dedicated generator here (same pattern as gepard).
