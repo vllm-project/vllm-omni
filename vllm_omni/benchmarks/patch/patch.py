@@ -710,6 +710,20 @@ def get_samples(args, tokenizer, **kwargs):
     any upstream caller reaching this patched replacement keeps working; they are
     forwarded to the original implementation on every delegate path.
     """
+    # Diffusion generation models (not image-edits, which need input images
+    # supplied by the existing dataset path).
+    from vllm_omni.benchmarks.serve import (
+        _is_image_edit_benchmark,
+        is_diffusion_benchmark,
+    )
+
+    if is_diffusion_benchmark(args) and not _is_image_edit_benchmark(args):
+        from vllm_omni.benchmarks.data_modules.diffusion_dataset import (
+            load_diffusion_samples,
+        )
+
+        return load_diffusion_samples(args)
+
     pool_size = getattr(args, "duplex_sample_pool_size", None)
     if pool_size is not None:
         if args.dataset_name not in {"omniinteract", "omni-duplex-eval"}:
@@ -1142,6 +1156,25 @@ datasets.get_samples = get_samples
 _serve_mod = sys.modules.get("vllm.benchmarks.serve")
 if _serve_mod is not None:
     setattr(_serve_mod, "get_samples", get_samples)
+
+    # Upstream re-aligns ``random``/``prefix_repetition`` prompts against the
+    # server's tokenizer after sampling.  The omni diffusion loader emits
+    # final text prompts with ``prompt_len == 0``; upstream would read the
+    # mismatch as a tokenizer discrepancy and truncate every prompt to the
+    # empty string.  Skip alignment for loader-produced prompts.
+    _align_prompts_to_server_tokenizer_orig = getattr(_serve_mod, "_align_prompts_to_server_tokenizer", None)
+
+    if _align_prompts_to_server_tokenizer_orig is not None:
+
+        async def _align_prompts_to_server_tokenizer(base_url, model_id, input_requests, ssl_context=None):
+            if input_requests and all(
+                isinstance(getattr(request, "prompt", None), str) and getattr(request, "prompt_len", None) == 0
+                for request in input_requests
+            ):
+                return input_requests
+            return await _align_prompts_to_server_tokenizer_orig(base_url, model_id, input_requests, ssl_context)
+
+        setattr(_serve_mod, "_align_prompts_to_server_tokenizer", _align_prompts_to_server_tokenizer)
 
 
 class AudioStreamDetails(TypedDict):
