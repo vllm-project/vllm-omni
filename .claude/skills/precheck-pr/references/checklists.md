@@ -111,7 +111,7 @@ Judgment calls that don't grep cleanly — apply them while reading the diff, no
 - [ ] **VRAM measured:** peak GPU memory before and after
 - [ ] **Benchmark script checked in:** under `tests/` or `examples/`, runnable by reviewer
 - [ ] **Exact command line in PR:** not pseudocode, not "run the benchmark"
-- [ ] **Pytest summary included:** `36 passed, 3 skipped, 17 warnings in 2897.66s` — proves the whole suite passes
+- [ ] **Pytest scope and results:** match the command and selected tests to the changed path. Identify relevant skips and deselections before claiming coverage.
 - [ ] **Config changes documented:** if `max_num_seqs`, `gpu_memory_utilization`, or deploy YAML changed, old and new values stated with reasoning
 
 ---

@@ -1,11 +1,13 @@
 ---
 name: precheck-pr
-description: Check a vLLM-Omni contribution's intent, diff, and evidence before submission. Use before implementation or PR submission, including independent pre-review for AI-authored changes. Reports to the contributor.
+description: Help vLLM-Omni contributors check intent before implementation, validate a branch before submission, or decide when to request review or re-review. Includes independent pre-review for AI-authored changes.
 ---
 
 # PR Pre-Check
 
-Self-review your branch before creating a PR against `vllm-project/vllm-omni`. Two modes: **quick** catches showstoppers, **full** does a thorough maintainer-grade review. Never posts to GitHub; the report is for the contributor's terminal only.
+Self-review your branch or your own PR against `vllm-project/vllm-omni`.
+Report locally to the contributor. For an independent review of someone
+else's change, use [review-pr](../review-pr/SKILL.md).
 
 ## Contributor intent gate
 
@@ -66,6 +68,13 @@ only within the audience and information-sharing scope the human authorized.
 
 Default to quick if unsure. Run full before marking a PR "ready for review."
 
+When the author asks whether to request review or re-review, use **full**.
+For an existing PR, compare its target and head with the Step 1 snapshot.
+Separate unpublished changes from what a reviewer can see. If either
+revision moves, refresh affected checks before recommending review.
+Use the [review readiness questions](references/review-readiness.md) in
+Step 4 and lead the Step 6 report with the recommended next action.
+
 ## Workflow
 
 ### Step 1: Pin the target and candidate
@@ -117,7 +126,9 @@ If multiple rows apply (e.g., a diffusion model is also a new model), union the 
 
 ### Step 4: Run Checklist
 
-Ask: "Quick mode or full mode?" Then walk the checklist for the detected PR type from [references/checklists.md](references/checklists.md). Each item produces ✓, ✗, or ⚠.
+If the mode is still unclear, ask whether to run quick or full checks.
+Use the selected mode to walk the [checklists](references/checklists.md)
+for the detected PR types. Each item produces ✓, ✗, or ⚠.
 
 **Also resolve affected design contracts** using the canonical review
 [design-contract resolver](../review-pr/references/process/design-contracts.md).
