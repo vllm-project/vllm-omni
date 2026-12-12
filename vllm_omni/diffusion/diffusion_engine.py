@@ -2153,6 +2153,24 @@ class DiffusionEngine:
             output = self.add_req_and_wait_for_response(req)
             if output.error:
                 raise RuntimeError(f"Dummy run failed: {output.error}")
+        self._drain_worker_devices()
+
+    def _drain_worker_devices(self) -> None:
+        """Wait until every worker finished the warmup's queued device work.
+
+        A completed dummy request does not imply its device work is done:
+        the last queued ops (e.g. VAE-decode convs) can still be pending, and
+        on backends that defer and fuse device work they would run together
+        with the first real request, so its output differs numerically from
+        later identical ones. Synchronize through the workers themselves —
+        the pause barrier's mechanism — rather than in this process: under
+        the multiproc executor the workers own the device contexts, and an
+        engine-local synchronize never reaches their queues.
+        """
+        # No timeout, mirroring the unbounded device wait inside
+        # DiffusionWorker.synchronize_device: serving must not start before
+        # every worker is drained.
+        self.collective_rpc("synchronize_device", timeout=None, kwargs={"timeout": None})
 
     def _submit_rpc(
         self,
