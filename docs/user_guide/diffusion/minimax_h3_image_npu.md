@@ -23,6 +23,13 @@ HCCL_DETERMINISTIC=true TASK_QUEUE_ENABLE=1 vllm serve "${MODEL_PATH:?Set the mo
   --text-encoder-tp-size 4
 ```
 
+Do not set `HCCL_NPU_SOCKET_PORT_RANGE=auto` or
+`HCCL_HOST_SOCKET_PORT_RANGE=auto` for multi-NPU serving: on Atlas A2
+(910B3) the Dummy run fails at HCCL setup with `error code is 5`, and on
+split-domain hosts the first request can fail with `EI0006` (see
+`recipes/MiniMaxAI/MiniMax-H3-Image-NPU.md`, issues #10645 and #11892).
+Leave both variables unset, or use explicit non-overlapping ranges.
+
 AdaLN offload preserves the existing projection-cache and staging ownership.
 Host memory must hold the offloaded weights. This is distinct from approximate
 cross-step activation reuse. The deterministic option enables PyTorch's
