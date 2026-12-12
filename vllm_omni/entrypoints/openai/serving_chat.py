@@ -3713,8 +3713,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         for each stage. Like the speech request logs, it is INFO with
         ``--enable-log-requests`` and DEBUG otherwise; handlers built by
         ``for_diffusion()`` have no request logger and always use DEBUG. With a
-        request logger, the prompt is also logged at DEBUG, with the line capped
-        at ``--max-log-len`` (200 characters when unset).
+        request logger, the prompt is also logged at DEBUG, truncated to
+        ``--max-log-len`` (200 characters when unset) minus the log prefix, as
+        the speech and audio request logs do.
         """
         request_logger = getattr(self, "request_logger", None)
         level = logging.DEBUG if request_logger is None else logging.INFO

@@ -992,8 +992,8 @@ def test_multistage_generate_logs_request_summary(async_omni_test_client, caplog
 
 
 @pytest.mark.parametrize("max_log_len", [None, 80])
-def test_multistage_generate_debug_prompt_log_is_bounded(async_omni_test_client, caplog, max_log_len):
-    """The DEBUG prompt line stays within ``--max-log-len``, or 200 characters when it is unset."""
+def test_multistage_generate_debug_prompt_log_is_truncated(async_omni_test_client, caplog, max_log_len):
+    """The DEBUG prompt is truncated to ``--max-log-len``, or 200 characters when unset, minus the log prefix."""
     chat_handler = async_omni_test_client.app.state.openai_serving_chat
     chat_handler.request_logger = RequestLogger(max_log_len=max_log_len)
 
