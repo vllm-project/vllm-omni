@@ -156,12 +156,12 @@ def _load_flash_attn_varlen():
                 from flash_attn_interface import flash_attn_varlen_func  # type: ignore
 
                 return flash_attn_varlen_func, "flash_attn_interface"
-            except Exception:
+            except (ImportError, OSError, RuntimeError):
                 pass
         from flash_attn import flash_attn_varlen_func  # type: ignore
 
         return flash_attn_varlen_func, "flash_attn"
-    except Exception:
+    except (ImportError, OSError, RuntimeError):
         return None, "sdpa"
 
 
@@ -710,9 +710,7 @@ class FishCausalAudioEncoder(nn.Module):
         syncs so the entire 32-layer encoder can be captured in a FULL CUDA Graph.
         """
         if mel_windows.ndim != 3 or mel_windows.shape[1] != self.num_mel_bins:
-            raise ValueError(
-                f"Expected [B, n_mels={self.num_mel_bins}, frames], got {tuple(mel_windows.shape)}"
-            )
+            raise ValueError(f"Expected [B, n_mels={self.num_mel_bins}, frames], got {tuple(mel_windows.shape)}")
         batch_size, n_mels, frames = mel_windows.shape
         window = self.n_window * 2
         if frames <= 0 or frames % window != 0:
@@ -731,9 +729,9 @@ class FishCausalAudioEncoder(nn.Module):
         x = F.gelu(self.conv2d2(x))
         x = F.gelu(self.conv2d3(x))
         b_tot, c, f_dim, t_dim = x.shape
-        hidden_states = self.conv_out(
-            x.permute(0, 3, 1, 2).contiguous().view(b_tot, t_dim, c * f_dim)
-        ).reshape(batch_size * seq_per_sample, -1)
+        hidden_states = self.conv_out(x.permute(0, 3, 1, 2).contiguous().view(b_tot, t_dim, c * f_dim)).reshape(
+            batch_size * seq_per_sample, -1
+        )
 
         cu_seqlens = torch.arange(
             0, (batch_size + 1) * seq_per_sample, seq_per_sample, device=target_device, dtype=torch.int32

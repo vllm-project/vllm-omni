@@ -44,7 +44,8 @@ AUDIO_END_TOKEN = "<|audio_end|>"
 # Extends the checkpoint's Qwen3.5 chat_template.jinja with audio content items
 # (``audio`` / ``audio_url`` / ``input_audio`` -> ``<|audio_start|><|audio_pad|><|audio_end|>``)
 # while preserving exact <tools>, <tool_call>, <think>, and historical-<think>-stripping rules.
-FISH_REALTIME_THINKER_CHAT_TEMPLATE = """\
+FISH_REALTIME_THINKER_CHAT_TEMPLATE = (
+    """\
 {%- set image_count = namespace(value=0) %}
 {%- set video_count = namespace(value=0) %}
 {%- macro render_content(content, do_vision_count, is_system_content=false) %}
@@ -52,7 +53,10 @@ FISH_REALTIME_THINKER_CHAT_TEMPLATE = """\
         {{- content }}
     {%- elif content is iterable and content is not mapping %}
         {%- for item in content %}
-            {%- if 'audio' in item or 'audio_url' in item or 'input_audio' in item or item.type in ('audio', 'audio_url', 'input_audio') %}
+"""
+    "            {%- if 'audio' in item or 'audio_url' in item or 'input_audio' in item"
+    " or item.type in ('audio', 'audio_url', 'input_audio') %}\n"
+    """\
                 {%- if is_system_content %}
                     {{- raise_exception('System message cannot contain audio.') }}
                 {%- endif %}
@@ -102,7 +106,20 @@ FISH_REALTIME_THINKER_CHAT_TEMPLATE = """\
         {{- tool | tojson }}
     {%- endfor %}
     {{- "\\n</tools>" }}
-    {{- '\\n\\nIf you choose to call a function ONLY reply in the following format with NO suffix:\\n\\n<tool_call>\\n<function=example_function_name>\\n<parameter=example_parameter_1>\\nvalue_1\\n</parameter>\\n<parameter=example_parameter_2>\\nThis is the value for the second parameter\\nthat can span\\nmultiple lines\\n</parameter>\\n</function>\\n</tool_call>\\n\\n<IMPORTANT>\\nReminder:\\n- Function calls MUST follow the specified format: an inner <function=...></function> block must be nested within <tool_call></tool_call> XML tags\\n- Required parameters MUST be specified\\n- You may provide optional reasoning for your function call in natural language BEFORE the function call, but NOT after\\n- If there is no function call available, answer the question like normal with your current knowledge and do not tell the user about function calls\\n</IMPORTANT>' }}
+"""
+    "    {{- '\\n\\nIf you choose to call a function ONLY reply in the following format"
+    " with NO suffix:\\n\\n<tool_call>\\n<function=example_function_name>\\n"
+    "<parameter=example_parameter_1>\\nvalue_1\\n</parameter>\\n"
+    "<parameter=example_parameter_2>\\nThis is the value for the second parameter\\n"
+    "that can span\\nmultiple lines\\n</parameter>\\n</function>\\n</tool_call>\\n\\n"
+    "<IMPORTANT>\\nReminder:\\n- Function calls MUST follow the specified format:"
+    " an inner <function=...></function> block must be nested within"
+    " <tool_call></tool_call> XML tags\\n- Required parameters MUST be specified\\n"
+    "- You may provide optional reasoning for your function call in natural language"
+    " BEFORE the function call, but NOT after\\n- If there is no function call"
+    " available, answer the question like normal with your current knowledge and do"
+    " not tell the user about function calls\\n</IMPORTANT>' }}\n"
+    """\
     {%- if messages[0].role == 'system' %}
         {%- set content = render_content(messages[0].content, false, true)|trim %}
         {%- if content %}
@@ -144,7 +161,10 @@ FISH_REALTIME_THINKER_CHAT_TEMPLATE = """\
             {%- set reasoning_content = message.reasoning_content %}
         {%- else %}
             {%- if '</think>' in content %}
-                {%- set reasoning_content = content.split('</think>')[0].rstrip('\\n').split('<think>')[-1].lstrip('\\n') %}
+"""
+    "                {%- set reasoning_content = content.split('</think>')[0]"
+    ".rstrip('\\n').split('<think>')[-1].lstrip('\\n') %}\n"
+    """\
                 {%- set content = content.split('</think>')[-1].lstrip('\\n') %}
             {%- endif %}
         {%- endif %}
@@ -171,7 +191,11 @@ FISH_REALTIME_THINKER_CHAT_TEMPLATE = """\
                 {%- if tool_call.arguments is defined %}
                     {%- for args_name, args_value in tool_call.arguments|items %}
                         {{- '<parameter=' + args_name + '>\\n' }}
-                        {%- set args_value = args_value | tojson | safe if args_value is mapping or (args_value is sequence and args_value is not string) else args_value | string %}
+"""
+    "                        {%- set args_value = args_value | tojson | safe"
+    " if args_value is mapping or (args_value is sequence and args_value is not string)"
+    " else args_value | string %}\n"
+    """\
                         {{- args_value }}
                         {{- '\\n</parameter>\\n' }}
                     {%- endfor %}
@@ -204,6 +228,7 @@ FISH_REALTIME_THINKER_CHAT_TEMPLATE = """\
         {{- '<think>\\n' }}
     {%- endif %}
 {%- endif %}"""
+)
 
 
 def get_fish_realtime_audio_placeholder(modality: str, index: int) -> str:

@@ -23,7 +23,6 @@ from vllm_omni.core.sched.hybrid_checkpoint import (
 from vllm_omni.engine.duplex.config import DuplexOverlapPolicy, DuplexTurnState
 from vllm_omni.engine.duplex.session import overlap_policy
 from vllm_omni.engine.duplex.turn_controller import (
-    EagerDraftGate,
     EagerDraftState,
     LookbackPcmRingBuffer,
     TurnController,
@@ -33,10 +32,8 @@ from vllm_omni.engine.duplex.turn_controller import (
 from vllm_omni.model_executor.models.fish_realtime.audio_frontend import chunk_available_at_samples
 from vllm_omni.model_executor.models.fish_realtime.decode_chain import (
     BG_SILENT,
-    BG_SPEAK,
     EV_EAGER,
     EV_TAKEN,
-    EV_TURN_END,
     TURN_TOKEN_ORDER,
 )
 from vllm_omni.model_executor.models.fish_realtime.duplex import (
@@ -318,7 +315,7 @@ async def test_fish_atd_turn_controller_streaming_and_duplex_pipeline_yamls():
     # Stage input processors strip <think> and <tool_call> cleanly.
     fake_out = SimpleNamespace(
         request_id="req-1",
-        outputs=[SimpleNamespace(text="<think>\nplan\n</think>\n\nHello there!<tool_call>{\"name\":\"t\"}</tool_call>")],
+        outputs=[SimpleNamespace(text='<think>\nplan\n</think>\n\nHello there!<tool_call>{"name":"t"}</tool_call>')],
     )
     qwen_in = thinker2qwen3tts([fake_out])
     assert len(qwen_in) == 1 and qwen_in[0]["additional_information"]["text"] == ["Hello there!"]
@@ -332,7 +329,9 @@ async def test_fish_atd_turn_controller_streaming_and_duplex_pipeline_yamls():
     assert call is not None and call["name"] == "get_weather" and call["call_id"] == "c1"
 
     # Barge-in WITHOUT explicit played_text_on_barge_in must preserve spoken_full (ordering bug regression!).
-    tc_barge = _ScriptedTurnController([[TurnControllerOutput(TurnControllerEvent.TAKEN, chunk_index=0, onset_lookback_ms=640)]])
+    tc_barge = _ScriptedTurnController(
+        [[TurnControllerOutput(TurnControllerEvent.TAKEN, chunk_index=0, onset_lookback_ms=640)]]
+    )
     sess_barge = FishRealtimeDuplexSession(tc_barge)
     sess_barge.turn_state = DuplexTurnState.ASSISTANT_PLAYING
     sess_barge.assistant_playing = True
@@ -340,14 +339,17 @@ async def test_fish_atd_turn_controller_streaming_and_duplex_pipeline_yamls():
     _, b_acts = await sess_barge.on_client_audio(np.ones(5120, dtype=np.float32))
     assert b_acts[0].kind == "barge_in"
     assert b_acts[0].history_text == "<|im_start|>assistant\nSpoken prefix before interrupt<|im_end|>\n"
-    assert plugin.plan_append(
-        request_id="req-b",
-        fence=DuplexFence(session_id="sess-42", epoch=1, turn_id=1),
-        session_config={},
-        runtime_config={"voice": "Vivian"},
-        seq=1,
-        turn_seq=1,
-        payload={"fish_realtime_actions": b_acts},
-        final=False,
-        sampling_params=None,
-    ).prompt["additional_information"][CHECKPOINT_RESTORE_TAG_KEY] == "turn"
+    assert (
+        plugin.plan_append(
+            request_id="req-b",
+            fence=DuplexFence(session_id="sess-42", epoch=1, turn_id=1),
+            session_config={},
+            runtime_config={"voice": "Vivian"},
+            seq=1,
+            turn_seq=1,
+            payload={"fish_realtime_actions": b_acts},
+            final=False,
+            sampling_params=None,
+        ).prompt["additional_information"][CHECKPOINT_RESTORE_TAG_KEY]
+        == "turn"
+    )

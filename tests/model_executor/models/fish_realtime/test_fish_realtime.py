@@ -428,7 +428,10 @@ def test_thinker_chat_template_renders_audio_and_strips_old_think():
         {"role": "system", "content": "You are a voice assistant."},
         {"role": "user", "content": [{"type": "audio", "audio": "clip1.wav"}]},
         {"role": "assistant", "content": "<think>\nsecret plan\n</think>\n\nHello there!"},
-        {"role": "user", "content": [{"type": "input_audio", "input_audio": {"data": "abc"}}, {"type": "text", "text": " Now?"}]},
+        {
+            "role": "user",
+            "content": [{"type": "input_audio", "input_audio": {"data": "abc"}}, {"type": "text", "text": " Now?"}],
+        },
     ]
     rendered = tmpl.render(messages=messages, add_generation_prompt=True)
     assert "<|audio_start|><|audio_pad|><|audio_end|>" in rendered

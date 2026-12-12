@@ -4,9 +4,9 @@
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass, field
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -115,6 +115,8 @@ class _FakeRequest:
     hybrid_checkpoint: object | None = None
     drop_stale_output: bool = False
     num_stale_output_tokens: int = 0
+    mm_features: list[Any] = field(default_factory=list)
+    num_computed_encoder_tokens: int = 0
 
     def __post_init__(self) -> None:
         self._all_token_ids = list(self.prompt_token_ids)
@@ -126,9 +128,7 @@ def _toy_gdn_step(ssm_state: torch.Tensor, conv_state: torch.Tensor, token_ids: 
     """Deterministic nonlinear GDN-like recurrent transition over token_ids."""
     out = None
     for tok in token_ids:
-        x = torch.sin(torch.arange(ssm_state.numel(), dtype=torch.float32) * 0.1 + float(tok) * 0.37).view_as(
-            ssm_state
-        )
+        x = torch.sin(torch.arange(ssm_state.numel(), dtype=torch.float32) * 0.1 + float(tok) * 0.37).view_as(ssm_state)
         gate = torch.sigmoid(torch.tensor(0.25 + (tok % 7) * 0.1))
         ssm_state.mul_(gate).add_(x * (1.0 - gate))
         conv_state.roll(shifts=-1, dims=-1)
@@ -176,13 +176,16 @@ def test_save_draft_pause_restore_matches_recompute_bit_for_bit():
     save_op = coord.emit_save_op_if_segment_prefill_complete(req, post_step_computed_tokens=26)
     assert save_op is not None and save_op.op == "save" and save_op.target_tokens == 26
     ops = coord.drain_ops()
-    assert apply_hybrid_checkpoint_ops(
-        worker_pool,
-        ops,
-        phase="post_forward",
-        live_state_tensors=live_tensors,
-        mamba_block_idx_for_req=lambda _: 1,
-    ) == 1
+    assert (
+        apply_hybrid_checkpoint_ops(
+            worker_pool,
+            ops,
+            phase="post_forward",
+            live_state_tensors=live_tensors,
+            mamba_block_idx_for_req=lambda _: 1,
+        )
+        == 1
+    )
 
     # 2. Simulate eager_end drafting 20 steps with MTP drafts & extra KV block 12.
     req.prompt_token_ids = list(floor_tokens) + list(draft_tail)
@@ -266,7 +269,9 @@ def test_c_turn_half_block_uncache_and_exact_block_boundary():
     kv_mgr = SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=[attn_mgr, mamba_mgr]))
 
     # Case A: Non-block-aligned L=37 -> keep 3 blocks, free [4, 3] in reverse, uncache block 2.
-    req = _FakeRequest(request_id="r-a", prompt_token_ids=list(range(80)), status=RequestStatus.WAITING_FOR_STREAMING_REQ)
+    req = _FakeRequest(
+        request_id="r-a", prompt_token_ids=list(range(80)), status=RequestStatus.WAITING_FOR_STREAMING_REQ
+    )
     attn_mgr.req_to_blocks["r-a"] = [_FakeBlock(i, f"h{i}") for i in range(5)]
     attn_mgr.num_cached_block["r-a"] = 5
     mamba_mgr.req_to_blocks["r-a"] = [_FakeBlock(99)]
@@ -283,7 +288,9 @@ def test_c_turn_half_block_uncache_and_exact_block_boundary():
     pool2 = _FakeBlockPool()
     attn_mgr2 = _FakeFullAttentionManager(block_size=16, pool=pool2)
     kv_mgr2 = SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=[attn_mgr2]))
-    req2 = _FakeRequest(request_id="r-b", prompt_token_ids=list(range(64)), status=RequestStatus.WAITING_FOR_STREAMING_REQ)
+    req2 = _FakeRequest(
+        request_id="r-b", prompt_token_ids=list(range(64)), status=RequestStatus.WAITING_FOR_STREAMING_REQ
+    )
     attn_mgr2.req_to_blocks["r-b"] = [_FakeBlock(i, f"h{i}") for i in range(4)]
     attn_mgr2.num_cached_block["r-b"] = 4
 

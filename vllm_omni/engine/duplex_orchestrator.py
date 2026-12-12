@@ -1172,9 +1172,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             await self._cleanup_request_ids(data_plane_ids, abort=abort)
 
     async def abort_requests(self, request_ids: list[str]) -> None:
-        data_plane_ids = [
-            rid for rid in dict.fromkeys(request_ids) if not duplex_is_turn_controller_request(rid)
-        ]
+        data_plane_ids = [rid for rid in dict.fromkeys(request_ids) if not duplex_is_turn_controller_request(rid)]
         if data_plane_ids:
             await self._abort_request_ids(data_plane_ids)
 

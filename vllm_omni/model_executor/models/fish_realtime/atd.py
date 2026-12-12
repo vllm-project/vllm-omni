@@ -41,6 +41,8 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
+from vllm_omni.platforms import current_omni_platform
+
 from .audio_encoder import FishCausalAudioEncoder
 from .audio_frontend import get_feat_extract_output_lengths
 from .configuration_fish_atd import FishAtdConfig
@@ -218,11 +220,11 @@ class FishAtdForConditionalGeneration(
                 device=mel_windows.device,
             )
             # Warm up outside capture on a side stream before recording the graph.
-            torch.cuda.synchronize(mel_windows.device)
+            current_omni_platform.synchronize()
             with torch.inference_mode():
                 for _ in range(2):
                     _ = self.encode_chunk_window(static_in)
-            torch.cuda.synchronize(mel_windows.device)
+            current_omni_platform.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph), torch.inference_mode():
                 static_out = self.encode_chunk_window(static_in)
@@ -251,11 +253,7 @@ class FishAtdForConditionalGeneration(
                 [feat[: self.chunk_frames].transpose(0, 1) for feat in features],
                 dim=0,
             ).to(device=target_device, dtype=target_dtype)
-            if (
-                mel_windows.is_cuda
-                and not self._enforce_eager
-                and not torch.cuda.is_current_stream_capturing()
-            ):
+            if mel_windows.is_cuda and not self._enforce_eager and not torch.cuda.is_current_stream_capturing():
                 encoded_chunks = self.encode_chunk_window_graphed(mel_windows)
             else:
                 encoded_chunks = self.encode_chunk_window(mel_windows)

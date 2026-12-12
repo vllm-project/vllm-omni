@@ -93,8 +93,8 @@ def _shift_mm_feature(feat: Any, delta: int) -> Any:
     if pos is None or delta == 0:
         return feat
     new_offset = int(getattr(pos, "offset", 0)) + int(delta)
-    if is_dataclass(pos):
-        new_pos = replace(pos, offset=new_offset)
+    if is_dataclass(pos) and not isinstance(pos, type):
+        new_pos: Any = replace(pos, offset=new_offset)
     elif isinstance(pos, dict):
         new_pos = {**pos, "offset": new_offset}
     else:
@@ -102,7 +102,7 @@ def _shift_mm_feature(feat: Any, delta: int) -> Any:
 
         new_pos = copy.copy(pos)
         new_pos.offset = new_offset
-    if is_dataclass(feat):
+    if is_dataclass(feat) and not isinstance(feat, type):
         return replace(feat, mm_position=new_pos)
     import copy
 
@@ -238,14 +238,14 @@ def _uncache_partial_tail_block(block_pool: Any, tail_block: Any) -> None:
     if callable(evict):
         try:
             evict([tail_block])
-        except Exception:
+        except (TypeError, AttributeError, KeyError):
             pass
     if hasattr(tail_block, "reset_hash"):
         tail_block.reset_hash()
     else:
         try:
             tail_block.block_hash = None
-        except Exception:
+        except AttributeError:
             pass
 
 
@@ -514,7 +514,8 @@ class HybridCheckpointCoordinator:
             )
         if expected_generation is not None and record.generation != expected_generation:
             raise HybridCheckpointError(
-                f"Checkpoint generation mismatch for {req_id}: requested {expected_generation}, active is {record.generation}"
+                f"Checkpoint generation mismatch for {req_id}: "
+                f"requested {expected_generation}, active is {record.generation}"
             )
 
         target_len = record.saved_num_computed_tokens

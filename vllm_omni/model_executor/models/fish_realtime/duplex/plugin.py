@@ -13,11 +13,11 @@ Connects:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
 import asyncio
 import json
 import math
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
@@ -406,7 +406,12 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
 
     def prepare_commit(self, *, operation_id: str, chunk_period_ms: int) -> PcmAppendReservation:
         del chunk_period_ms
-        merged = self.flush(chunk_period_ms=320) or {"type": "audio", "audio": "", "format": "pcm_f32le", "sample_rate_hz": 16000}
+        merged = self.flush(chunk_period_ms=320) or {
+            "type": "audio",
+            "audio": "",
+            "format": "pcm_f32le",
+            "sample_rate_hz": 16000,
+        }
         res = _FishRealtimePcmReservation(operation_id, merged, 0)
         self._reserved = res
         return res
@@ -865,7 +870,7 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
             return None
         try:
             doc = json.loads(raw[start:end].strip())
-        except Exception:
+        except (json.JSONDecodeError, ValueError):
             return None
         if not isinstance(doc, Mapping) or not doc.get("name"):
             return None

@@ -19,7 +19,6 @@ from vllm_omni.config.stage_config import (
     StageExecutionType,
     StagePipelineConfig,
 )
-
 from vllm_omni.model_executor.models.fish_realtime.pipeline import (
     FISH_OMNI_THINKER_PIPELINE,
     FISH_REALTIME_THINKER_PIPELINE,
@@ -66,6 +65,7 @@ FISH_OMNI_PIPELINE = PipelineConfig(
         ),
     ),
 )
+
 
 def resolve_fish_omni_pipeline(hf_config: PretrainedConfig | None = None) -> PipelineConfig:
     """Dispatch ``model_type="fish_omni"`` between Realtime1-Mini Thinker and Drama 3 TTS."""

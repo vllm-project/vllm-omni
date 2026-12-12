@@ -231,9 +231,10 @@ class OmniARModelRunner(OmniGPUModelRunner):
         mamba_group_ids = getattr(self.model_state, "_mamba_kv_group_ids", ())
         if not mamba_group_ids:
             return
-        cache = getattr(self, "_req_mamba_block_ids", None)
+        cache: dict[str, dict[int, int]] | None = getattr(self, "_req_mamba_block_ids", None)
         if cache is None:
-            cache = self._req_mamba_block_ids = {}
+            cache = {}
+            self._req_mamba_block_ids: dict[str, dict[int, int]] = cache
         for req_id in getattr(scheduler_output, "finished_req_ids", ()):
             cache.pop(req_id, None)
         for new_req in getattr(scheduler_output, "scheduled_new_reqs", ()):
