@@ -143,6 +143,8 @@ class CEOverlapUlysses:
             )
         # Like a2a_permute's grow-only workspace: nothing may still use the previous allocation when it is released.
         torch.accelerator.synchronize(self.device)
+        # cuMemCreate-backed symmetric allocations cannot reuse blocks PyTorch has reserved but not allocated.
+        torch.accelerator.empty_cache()
         alloc = symm_mem._SymmetricMemory.empty_strided_p2p((capacity,), (1,), torch.uint8, self.device)
         alloc.zero_()  # flags start below every epoch
         handle = symm_mem.rendezvous(alloc, self.group.group_name)
