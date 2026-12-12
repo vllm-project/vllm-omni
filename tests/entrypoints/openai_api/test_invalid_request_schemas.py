@@ -120,6 +120,8 @@ def test_schema_images_generations_invalid_requests(client: TestClient, body_spe
         ("num_inference_steps", 201, "less_than_equal"),
         ("guidance_scale", -1.0, "greater_than_equal"),
         ("guidance_scale", 21.0, "less_than_equal"),
+        ("guidance_scale", float("nan"), "less_than_equal"),
+        ("guidance_scale", float("inf"), "less_than_equal"),
         ("guidance_scale_2", -1.0, "greater_than_equal"),
         ("guidance_scale_2", 21.0, "less_than_equal"),
         ("true_cfg_scale", -1.0, "greater_than_equal"),
