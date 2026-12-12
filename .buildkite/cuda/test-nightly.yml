@@ -544,6 +544,10 @@ steps:
         source_file_dependencies: diffusion_quantization
         timeout_in_minutes: 60
         commands:
+          # FLUX.2-dev ships a 64GB safetensors file; huggingface_hub refuses
+          # plain HTTP downloads over 50GB and needs hf_xet for the
+          # xet-powered download path (see #11732).
+          - pip install hf_xet
           - pytest -sv tests/diffusion/quantization -m 'full_model and cuda and H100 and B200 and cards_1' --run-level "full_model"
 
       - label: ":full_moon: Diffusion · MiniMax H3 FP8 Quality Test with H100 · 2-GPU"
