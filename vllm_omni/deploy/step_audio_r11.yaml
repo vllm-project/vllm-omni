@@ -1,0 +1,16 @@
+base_config: step_audio_2_async_chunk.yaml
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    tensor_parallel_size: 1
+    max_model_len: 4096
+    gpu_memory_utilization: 0.84
+
+  - stage_id: 1
+    devices: "0"
+    max_model_len: 2048
+    gpu_memory_utilization: 0.12
+    hf_overrides:
+      token2wav_repo: stepfun-ai/Step-Audio-2-mini
+      token2wav_revision: e36fdd5d71e0ea22f09dd94bbab9bfc544ca1e36

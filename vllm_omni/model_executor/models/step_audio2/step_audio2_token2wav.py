@@ -123,8 +123,7 @@ def fade_in_out(
 
 @dataclass
 class _StreamState:
-    """Per-request streaming state for concurrent Token2Wav sessions."""
-
+    request_id: str | None = None
     setup_done: bool = False
     stream_cache: dict | None = None
     hift_cache_dict: dict = field(default_factory=dict)
@@ -794,12 +793,20 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
         model_path = getattr(self.config, "token2wav_path", None)
         model_name_or_path = vllm_config.model_config.model
         if model_path is None:
-            # Resolve HF repo names to local cache path
-            if not os.path.isdir(model_name_or_path):
-                from vllm_omni.transformers_utils.repo_utils import hf_api
+            from vllm_omni.transformers_utils.repo_utils import hf_api
 
-                model_name_or_path = hf_api().snapshot_download(model_name_or_path)
-            model_path = f"{model_name_or_path}/token2wav"
+            codec_repo = getattr(self.config, "token2wav_repo", None)
+            if codec_repo is not None:
+                codec_root = hf_api().snapshot_download(
+                    codec_repo,
+                    revision=getattr(self.config, "token2wav_revision", None),
+                    allow_patterns=["token2wav/*"],
+                )
+            else:
+                if not os.path.isdir(model_name_or_path):
+                    model_name_or_path = hf_api().snapshot_download(model_name_or_path)
+                codec_root = model_name_or_path
+            model_path = os.path.join(codec_root, "token2wav")
 
         float16 = getattr(self.config, "token2wav_float16", False)
 
@@ -823,8 +830,7 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
         # runtime_additional_information on every forward step.
         self.enable_update_additional_information = True
 
-        # Per-request streaming states (ordered list matching batch order).
-        self._stream_states: list[_StreamState] = []
+        self._stream_state: _StreamState | None = None
 
         # Resolve default prompt wav path from model directory.
         # Priority: env var > {model_dir}/assets/default_female.wav > bare filename (cwd)
@@ -986,24 +992,10 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
 
         info = next(info for info in runtime_additional_information if _get_left_context_size(info) is not None)
         last_chunk = _get_left_context_size(info) == 1
-
-        # --- Manage single stream state ---
-        # If the previous request was preempted (setup_done but not finished),
-        # its stale caches must be discarded before we start a new session.
-        if self._stream_states and not self._stream_states[0].finished:
-            state = self._stream_states[0]
-            if state.setup_done and not last_chunk:
-                # Heuristic: a non-last chunk arriving into an already-active
-                # state that we did NOT set up this call means a new request
-                # reused the slot.  For a genuinely continuing request the
-                # state is fine; we cannot distinguish without request IDs,
-                # so we only forcibly reset on an explicit new-session signal
-                # (setup_done=True but stream_cache already consumed all
-                # previous data -- detected below when stream_chunk fails).
-                pass
-        if not self._stream_states or self._stream_states[0].finished:
-            self._stream_states = [_StreamState()]
-        state = self._stream_states[0]
+        request_id = info.get("req_id")
+        state = self._stream_state
+        if state is None or state.finished or state.request_id != request_id:
+            state = self._stream_state = _StreamState(request_id=request_id)
 
         # --- Extract audio tokens ---
         # Kept on device; stream_chunk_for takes the tensor directly.
@@ -1047,6 +1039,10 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
             text_hidden_states=None,
             multimodal_outputs={"model_outputs": [waveform.detach().cpu().contiguous()]},
         )
+
+    def on_requests_finished(self, finished_req_ids: set[str]) -> None:
+        if self._stream_state is not None and self._stream_state.request_id in finished_req_ids:
+            self._stream_state = None
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
         return hidden_states
