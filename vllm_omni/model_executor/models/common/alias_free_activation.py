@@ -70,8 +70,10 @@ def kaiser_sinc_filter1d(cutoff: float, half_width: float, kernel_size: int) -> 
     else:
         time_indices = torch.arange(kernel_size) - half_size
 
+    # follow the window's device (NPU/XPU/CPU) to avoid a mixed-device multiply
+    time_indices = time_indices.to(kaiser_window.device)
     if cutoff == 0:
-        return torch.zeros((1, 1, kernel_size), dtype=torch.float32)
+        return torch.zeros((1, 1, kernel_size), dtype=torch.float32, device=kaiser_window.device)
 
     sinc_filter = torch.sinc(2 * cutoff * time_indices)
     normalized_filter = 2 * cutoff * kaiser_window * sinc_filter
