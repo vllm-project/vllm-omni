@@ -343,8 +343,6 @@ def _unit_rec(
         "seq": seq,
         "length": input_len + gen_len + 2,
         "input_length": input_len,
-        "raw_generated_count": gen_len,
-        "sampled_token_count": gen_len + 1,
         "generated_token_ids": list(range(100, 100 + gen_len)),
         "silence_continuation": silence,
         "turn_closed": turn_closed,
@@ -368,11 +366,8 @@ def test_plan_tail_rollback_drops_silence_and_replays_real_media_as_listen():
     assert plan.cut_pos == 34
     assert plan.kept_unit_count == 1
     assert plan.reclose_last_kept is True
-    assert plan.dropped_unit_seqs == (2,)
-    assert [u["seq"] for u in plan.replayed_media_units] == [3]
-    assert [u["length"] for u in plan.replayed_media_units] == [13]
+    assert plan.rolled_unit_inputs == ((2, None), (3, 11))
     assert plan.new_tail_len == 17
-    assert plan.dropped_generated_tokens == 11
     assert [u["length"] for u in plan.resulting_units] == [17, 13]
     assert all(u["turn_closed"] is True for u in plan.resulting_units)
     assert plan.new_open_start == 20 + 17 + 13
@@ -393,8 +388,7 @@ def test_plan_tail_rollback_to_zero_preserves_initial_real_input_as_listen():
     assert plan.cut_pos == 20
     assert plan.kept_unit_count == 0
     assert plan.reclose_last_kept is False
-    assert plan.dropped_unit_seqs == (2,)
-    assert [u["seq"] for u in plan.replayed_media_units] == [1]
+    assert plan.rolled_unit_inputs == ((1, 11), (2, None))
     assert plan.new_tail_len == 14
     assert plan.new_open_start == 20 + 13
 
@@ -415,8 +409,7 @@ def test_plan_tail_rollback_respects_already_heard_and_interruption_barriers():
     assert plan.cut_pos == 20 + u1["length"] + u2_ctrl["length"]
 
 
-def test_closed_unit_record_sampled_token_count_matches_repetition_history():
-    """chunk_eos and forced/interruption listens never enter state.generated_tokens."""
+def test_closed_unit_record_tracks_turn_closure():
     from dataclasses import dataclass
 
     @dataclass
@@ -447,7 +440,6 @@ def test_closed_unit_record_sampled_token_count_matches_repetition_history():
         completed_terminator=151718,
         special_ids=special_ids,
     )
-    assert chunk_rec["sampled_token_count"] == 3
     assert chunk_rec["turn_closed"] is False
 
     turn_eos_rec = closed_unit_record(
@@ -460,7 +452,6 @@ def test_closed_unit_record_sampled_token_count_matches_repetition_history():
         completed_terminator=151718,
         special_ids=special_ids,
     )
-    assert turn_eos_rec["sampled_token_count"] == 3
     assert turn_eos_rec["turn_closed"] is True
 
     forced_session = _ClosedSessionStub(
@@ -479,7 +470,6 @@ def test_closed_unit_record_sampled_token_count_matches_repetition_history():
         completed_terminator=151705,
         special_ids=special_ids,
     )
-    assert forced_listen_rec["sampled_token_count"] == 0
     assert forced_listen_rec["turn_closed"] is True
 
 
@@ -488,8 +478,6 @@ def test_plan_tail_rollback_treats_head_compacted_fragments_and_sink_end_as_barr
     u1_sink_frag = {
         "length": 12,
         "generated_token_ids": [],
-        "raw_generated_count": 0,
-        "sampled_token_count": 0,
         "seq": 1,
         "partial_head": True,
         "partial_fragment": True,
@@ -509,7 +497,7 @@ def test_plan_tail_rollback_treats_head_compacted_fragments_and_sink_end_as_barr
     assert plan.kept_unit_count == 2
     assert plan.cut_pos == 100 + 12 + u2_heard["length"] - 2
     assert plan.reclose_last_kept is True
-    assert plan.dropped_unit_seqs == (3,)
+    assert plan.rolled_unit_inputs == ((3, None),)
 
     assert (
         plan_tail_rollback(

@@ -294,14 +294,6 @@ def closed_unit_record(
     ids = ids if isinstance(ids, dict) else {}
     turn_eos = int(ids.get("turn_eos_token_id", 151717))
     listen = int(ids.get("listen_token_id", 151705))
-    chunk_eos = int(ids.get("chunk_eos_token_id", 151718))
-    prev_force_listen = isinstance(prev_payload, dict) and prev_payload.get("force_listen") is True
-    if is_interruption or prev_force_listen:
-        sampled_token_count = 0
-    elif completed_terminator is None or completed_terminator == chunk_eos:
-        sampled_token_count = len(generated_ids)
-    else:
-        sampled_token_count = len(generated_ids) + 1
     current_payload = current_duplex.get("payload")
     closed_by_interruption = isinstance(current_payload, dict) and current_payload.get(INTERRUPTION_KEY) is True
     turn_closed = bool(
@@ -314,8 +306,6 @@ def closed_unit_record(
         "seq": prev_seq,
         "length": int(unit_len),
         "input_length": input_length,
-        "raw_generated_count": len(generated_ids),
-        "sampled_token_count": sampled_token_count,
         "generated_token_ids": [int(token_id) for token_id in generated_ids if token_id not in special_ids],
         "silence_continuation": is_silence,
         "has_speech_context": has_speech_context,
@@ -332,9 +322,7 @@ class TailRollbackPlan:
     cut_pos: int
     kept_unit_count: int
     reclose_last_kept: bool
-    replayed_media_units: tuple[dict[str, object], ...]
-    dropped_unit_seqs: tuple[int, ...]
-    dropped_generated_tokens: int
+    rolled_unit_inputs: tuple[tuple[int, int | None], ...]
     new_tail_len: int
     resulting_units: tuple[dict[str, object], ...]
     new_open_start: int
@@ -401,12 +389,6 @@ def plan_tail_rollback(
             break
 
     rolled_closed = closed_units[split_idx:]
-    for u in rolled_closed:
-        u_seq = u.get("seq")
-        u_in = u.get("input_length")
-        if not isinstance(u_seq, int) or not isinstance(u_in, int) or u_in <= 0:
-            return None
-
     kept_closed = [dict(u) for u in closed_units[:split_idx]]
     kept_span_end = int(first_unit_start) + sum(int(u["length"]) for u in kept_closed)
     reclose_last_kept = False
@@ -431,31 +413,20 @@ def plan_tail_rollback(
 
     rolled_all = [*rolled_closed, open_unit]
     replayed_media: list[dict[str, object]] = []
-    dropped_seqs: list[int] = []
-    dropped_gen = 0
+    rolled_inputs: list[tuple[int, int | None]] = []
     for u in rolled_all:
-        sampled_cnt = u.get("sampled_token_count")
-        raw_gen = u.get("raw_generated_count")
-        gen_list = u.get("generated_token_ids")
-        if isinstance(sampled_cnt, int) and sampled_cnt >= 0:
-            dropped_gen += sampled_cnt
-        elif isinstance(raw_gen, int) and raw_gen > 0:
-            dropped_gen += raw_gen
-        elif isinstance(gen_list, list | tuple):
-            dropped_gen += len(gen_list)
-        raw_seq = u.get("seq")
-        u_seq_int = int(raw_seq) if isinstance(raw_seq, int) else 0
+        unit_seq, in_len = u.get("seq"), u.get("input_length")
+        if not isinstance(unit_seq, int) or not isinstance(in_len, int) or in_len <= 0:
+            return None
         if u.get("silence_continuation") is True:
-            dropped_seqs.append(u_seq_int)
+            rolled_inputs.append((unit_seq, None))
             continue
-        raw_in = u.get("input_length")
-        in_len = int(raw_in) if isinstance(raw_in, int) else 0
+        rolled_inputs.append((unit_seq, in_len))
         replayed_media.append(
             {
-                "seq": u_seq_int,
+                "seq": unit_seq,
                 "length": in_len + 2,
                 "input_length": in_len,
-                "raw_generated_count": 0,
                 "generated_token_ids": [],
                 "silence_continuation": False,
                 "has_speech_context": bool(u.get("has_speech_context", False)),
@@ -477,9 +448,7 @@ def plan_tail_rollback(
         cut_pos=cut_pos,
         kept_unit_count=len(kept_closed),
         reclose_last_kept=reclose_last_kept,
-        replayed_media_units=tuple(replayed_media),
-        dropped_unit_seqs=tuple(dropped_seqs),
-        dropped_generated_tokens=dropped_gen,
+        rolled_unit_inputs=tuple(rolled_inputs),
         new_tail_len=new_tail_len,
         resulting_units=resulting_units,
         new_open_start=new_open_start,

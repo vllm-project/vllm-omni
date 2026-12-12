@@ -1287,13 +1287,8 @@ class MiniCPMO45SchedulerWindowPolicy:
             "cut_pos": plan.cut_pos,
             "kept_unit_count": plan.kept_unit_count,
             "reclose_last_kept": plan.reclose_last_kept,
-            "replayed_seqs": [int(u["seq"]) for u in plan.replayed_media_units if isinstance(u.get("seq"), int)],
-            "replayed_input_lengths": [
-                int(u["input_length"]) for u in plan.replayed_media_units if isinstance(u.get("input_length"), int)
-            ],
+            "rolled_unit_inputs": list(plan.rolled_unit_inputs),
             "replayed_has_speech_context": plan.replayed_has_speech_context,
-            "dropped_seqs": list(plan.dropped_unit_seqs),
-            "dropped_generated_tokens": plan.dropped_generated_tokens,
             "new_tail_len": plan.new_tail_len,
         }
 

@@ -1571,7 +1571,12 @@ def test_truncate_tail_blocks_frees_unplayed_pages_and_clamps_cached_count():
 
 
 @pytest.mark.parametrize("in_place", [True, False])
-def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_worker(in_place: bool):
+@pytest.mark.parametrize(
+    "invalid_cache", [None, "missing_unit", "short_ids", "short_embeds", "short_closed_embeds", "input_len", "history"]
+)
+def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_worker(
+    in_place: bool, invalid_cache: str | None, mocker
+):
     """Scheduler tail rollback and Stage-0 worker build identical layouts, keeping real media as listen."""
     prefix_tokens = 20
     unit_id, unit_end_id = 151683, 151684
@@ -1596,8 +1601,6 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
             "seq": 1,
             "length": 16,
             "input_length": 11,
-            "raw_generated_count": 3,
-            "sampled_token_count": 3,
             "generated_token_ids": u1_gen_ids,
             "silence_continuation": False,
             "turn_closed": False,
@@ -1607,10 +1610,8 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
             "seq": 2,
             "length": 17,
             "input_length": 11,
-            "raw_generated_count": 4,
-            "sampled_token_count": 4,
             "generated_token_ids": u2_gen_ids,
-            "silence_continuation": True,
+            "silence_continuation": invalid_cache not in {"short_closed_embeds", "input_len"},
             "turn_closed": False,
             "is_interruption": False,
         },
@@ -1705,6 +1706,7 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
         duplex_mgr.block_size = 16
         duplex_mgr._null_block = -1
         duplex_mgr.req_to_blocks = {session.request_id: [0, 1, 2, 3, 4]}
+        duplex_mgr.block_pool = mocker.Mock()
         duplex_mgr.num_cached_block = {session.request_id: 4}
         scheduler = _SchedulerStub(
             cache_config=_CacheCfgStub(block_size=16),
@@ -1812,6 +1814,33 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
     assert isinstance(stage0_window, dict)
     tail_rb = stage0_window["tail_rollback"]
     assert isinstance(tail_rb, dict)
+    if invalid_cache:
+        media = worker_state.pending_window_unit
+        assert media is not None and media.input_len is not None
+        if invalid_cache == "missing_unit":
+            media.seq = None
+        elif invalid_cache == "short_ids":
+            media.token_ids.pop()
+        elif invalid_cache == "short_embeds":
+            media.embeds = [u3_in_embeds[:-1]]
+        elif invalid_cache == "short_closed_embeds":
+            worker_state.window_units[1].embeds[0] = u2_in_embeds[:-1]
+        elif invalid_cache == "input_len":
+            worker_state.window_units[1].input_len = 10
+        else:
+            worker_state.window_units[1].history_before = None
+        helper._configure_streaming_processor = lambda state: None
+        helper._require_special_token_ids = lambda: None
+        result = helper._stage_prefill_embeddings_only(
+            worker_state, None, seq=4, interruption=True, force_listen=True, stage0_window=stage0_window
+        )
+        assert result["success"] is False
+        assert "tail rollback" in result["request_error"]
+        assert worker_state.generated_tokens == [*u1_gen_ids, *u2_gen_ids, *u3_gen_ids]
+        assert worker_state.pending_window_unit is media
+        assert [unit.seq for unit in worker_state.window_units] == [1, 2]
+        return
+
     result = helper._build_tail_rollback_prefill(
         worker_state,
         tail_rb,
@@ -1897,8 +1926,6 @@ def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserve
             "seq": 1,
             "length": 16,
             "input_length": 11,
-            "raw_generated_count": 3,
-            "sampled_token_count": 3,
             "generated_token_ids": u1_gen_ids,
             "silence_continuation": False,
             "turn_closed": False,
@@ -1908,8 +1935,6 @@ def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserve
             "seq": 2,
             "length": 16,
             "input_length": 11,
-            "raw_generated_count": 3,
-            "sampled_token_count": 3,
             "generated_token_ids": u2_gen_ids,
             "silence_continuation": False,
             "turn_closed": False,

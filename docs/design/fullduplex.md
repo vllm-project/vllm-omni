@@ -1075,7 +1075,9 @@ for queue updates and the final validity check before delivery.
   `silence_continuation` units and their generated assistant speech leave KV and
   repetition-penalty history outright, while unplayed real media units replay
   from their cached Stage-0 pure input embeddings closed with `<|listen|></unit>`
-  (`input_length + 2`) without re-running audio or vision encoders. Through the
+  (`input_length + 2`) without re-running audio or vision encoders. If the worker
+  lacks the planned inputs or their sampling-history boundary, it fails the
+  affected request. Through the
   existing append tail, the plugin inserts
   `<|turn_eos|><|listen|></unit>` to close the preceding kept unit, replacing its
   uncomputed speech terminator, then opens an empty `<unit>` with forced LISTEN.

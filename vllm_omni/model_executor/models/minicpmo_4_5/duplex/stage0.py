@@ -841,14 +841,19 @@ class MiniCPMO45Stage0DuplexRuntime:
                 state.pending_terminator_token = completed_terminator
             tail_rb = stage0_window.get("tail_rollback")
             if interruption and isinstance(tail_rb, dict):
-                return self._build_tail_rollback_prefill(
-                    state,
-                    tail_rb,
-                    seq=seq,
-                    append_identity=append_identity,
-                    force_listen=force_listen,
-                    start_time=start_time,
-                )
+                try:
+                    return self._build_tail_rollback_prefill(
+                        state,
+                        tail_rb,
+                        seq=seq,
+                        append_identity=append_identity,
+                        force_listen=force_listen,
+                        start_time=start_time,
+                    )
+                except _UnrecoverableWindowError as exc:
+                    result = self._stage_prefill_result(False, start_time, str(exc))
+                    result["request_error"] = str(exc)
+                    return result
         num_frames = len(encoded_frames if encoded_frames is not None else (prepared_frames or video_frames or ()))
         # Client TEXT units are separate from server-owned result tokens
         # appended after the unit's media embeddings below.
@@ -1047,7 +1052,6 @@ class MiniCPMO45Stage0DuplexRuntime:
                         state.pending_window_unit.history_before = list(state.generated_tokens)
                 state.pending_window_unit.embeds.extend(embed_parts[unit_embed_start:])
                 state.pending_window_unit.token_ids.extend(token_ids[unit_token_start:])
-                state.pending_window_unit.input_len = len(state.pending_window_unit.token_ids)
             chunk_size = self._streaming_chunk_size(processor)
         if text_token_ids and units_built:
             # Official mixed-mode prefill puts <backend> text after the media
@@ -1061,7 +1065,6 @@ class MiniCPMO45Stage0DuplexRuntime:
             if state.pending_window_unit is not None:
                 state.pending_window_unit.embeds.append(text_embeds)
                 state.pending_window_unit.token_ids.extend(text_token_ids)
-                state.pending_window_unit.input_len = len(state.pending_window_unit.token_ids)
         # Match official streaming_prefill: a unit carries media and optional text.
         # The assistant turn opens once at session init; re-emitting its prefix per chunk
         # re-opened the turn each chunk -> degenerate repetition. tts_bos/listen/turn_eos are
@@ -1169,40 +1172,21 @@ class MiniCPMO45Stage0DuplexRuntime:
         raw_kept = tail_rb.get("kept_unit_count", 0)
         kept_count = max(0, int(raw_kept)) if isinstance(raw_kept, int) else 0
         reclose_last_kept = bool(tail_rb.get("reclose_last_kept", False))
-        raw_rseqs = tail_rb.get("replayed_seqs")
-        replayed_seqs = [int(s) for s in raw_rseqs if isinstance(s, int)] if isinstance(raw_rseqs, list | tuple) else []
-        raw_rlens = tail_rb.get("replayed_input_lengths")
-        replayed_input_lengths = (
-            [int(n) for n in raw_rlens if isinstance(n, int)] if isinstance(raw_rlens, list | tuple) else []
-        )
-        raw_dropped_gen = tail_rb.get("dropped_generated_tokens", 0)
-        dropped_gen = max(0, int(raw_dropped_gen)) if isinstance(raw_dropped_gen, int) else 0
         raw_drop_units = tail_rb.get("drop_units", 0)
         drop_units = max(0, int(raw_drop_units)) if isinstance(raw_drop_units, int) else 0
         in_place = tail_rb.get("in_place") is True
 
-        if state.carried_window_units:
-            state.window_units[:0] = state.carried_window_units
-            state.carried_window_units = []
-
-        kept_units = list(state.window_units[:kept_count])
-        rolled_closed = list(state.window_units[kept_count:])
-        open_pending = state.pending_window_unit
-
-        first_rolled = rolled_closed[0] if rolled_closed else open_pending
-        if first_rolled is not None and first_rolled.history_before is not None:
-            state.generated_tokens = list(first_rolled.history_before)
-        elif dropped_gen > 0:
-            del state.generated_tokens[-dropped_gen:]
-        restored_history = list(state.generated_tokens)
-
-        by_seq: dict[int, _MiniCPMO45WindowUnit] = {u.seq: u for u in rolled_closed if isinstance(u.seq, int)}
-        if open_pending is not None:
-            open_seq = open_pending.seq
-            if not isinstance(open_seq, int) and isinstance(seq, int):
-                open_seq = seq - 1
-            if isinstance(open_seq, int):
-                by_seq[open_seq] = open_pending
+        closed_units = [*state.carried_window_units, *state.window_units]
+        kept_units = closed_units[:kept_count]
+        rolled_units = closed_units[kept_count:]
+        if state.pending_window_unit is not None:
+            rolled_units.append(state.pending_window_unit)
+        planned = tail_rb.get("rolled_unit_inputs")
+        if not isinstance(planned, (list, tuple)) or not rolled_units or len(planned) != len(rolled_units):
+            raise _UnrecoverableWindowError("MiniCPM-o tail rollback is missing cached window units")
+        restored_history = rolled_units[0].history_before
+        if restored_history is None:
+            raise _UnrecoverableWindowError(f"MiniCPM-o tail rollback missing history before seq={rolled_units[0].seq}")
 
         reclose_ids = [self.turn_eos_token_id, self.listen_token_id, self.unit_end_token_id]
         reclose_embeds = [self._embed_token(tid) for tid in reclose_ids]
@@ -1220,36 +1204,78 @@ class MiniCPMO45Stage0DuplexRuntime:
         listen_close_ids = [self.listen_token_id, self.unit_end_token_id]
         listen_close_embeds = [self._embed_token(tid) for tid in listen_close_ids]
         replayed_units: list[_MiniCPMO45WindowUnit] = []
-        for r_seq, r_in_len in zip(replayed_seqs, replayed_input_lengths, strict=True):
-            src = by_seq.get(r_seq)
-            if src is not None and len(src.token_ids) >= r_in_len:
-                in_embeds = self._slice_embed_list(src.embeds, 0, r_in_len)
-                in_ids = list(src.token_ids[:r_in_len])
-            else:
-                fill_id = self.listen_token_id if self.listen_token_id >= 0 else 0
-                in_embeds = [self._embed_token(fill_id)] * r_in_len
-                in_ids = [fill_id] * r_in_len
+        for src, (planned_seq, input_len) in zip(rolled_units, planned, strict=True):
+            if src.seq != planned_seq:
+                raise _UnrecoverableWindowError(f"MiniCPM-o tail rollback expected seq={planned_seq}, found {src.seq}")
+            if input_len is None:
+                continue
+            cached_input_len = len(src.token_ids) if src is state.pending_window_unit else src.input_len
+            if cached_input_len != input_len or len(src.token_ids) < input_len:
+                raise _UnrecoverableWindowError(f"MiniCPM-o tail rollback input length mismatch for seq={planned_seq}")
+            if sum(self._tensor_rows(t) for t in src.embeds) != len(src.token_ids):
+                raise _UnrecoverableWindowError(f"MiniCPM-o tail rollback is missing embeddings for seq={planned_seq}")
             replayed_units.append(
                 _MiniCPMO45WindowUnit(
-                    embeds=[*in_embeds, *listen_close_embeds],
-                    token_ids=[*in_ids, *listen_close_ids],
-                    seq=r_seq,
-                    input_len=r_in_len,
+                    embeds=[*self._slice_embed_list(src.embeds, 0, input_len), *listen_close_embeds],
+                    token_ids=[*src.token_ids[:input_len], *listen_close_ids],
+                    seq=planned_seq,
+                    input_len=input_len,
                     history_before=list(restored_history),
                 )
             )
 
-        state.window_units = [*kept_units, *replayed_units]
-        if not in_place and drop_units > 0:
-            del state.window_units[:drop_units]
+        retained_units = [*kept_units, *replayed_units][drop_units:]
         ctrl_embed = self._embed_token(self.unit_token_id)
         ctrl_id = self.unit_token_id
+        embed_parts: list[torch.Tensor] = []
+        token_ids: list[int] = []
+        previous_ids = marker_ids = None
+        if in_place:
+            if reclose_last_kept:
+                embed_parts.extend(reclose_embeds)
+                token_ids.extend(reclose_ids)
+            prefill_units = replayed_units
+        else:
+            if tail_rb.get("mode") == "context":
+                embed_parts.extend(state.context_prefix_embeds)
+                token_ids.extend(state.context_prefix_token_ids)
+                previous = tail_rb.get("previous_token_ids")
+                marker = tail_rb.get("previous_marker_token_ids")
+                previous_ids = [int(tid) for tid in previous] if isinstance(previous, list) else []
+                marker_ids = [int(tid) for tid in marker] if isinstance(marker, list) else []
+                if previous_ids:
+                    embed_parts.extend(self._embed_token(tid) for tid in [*marker_ids, *previous_ids])
+                    token_ids.extend(marker_ids)
+                    token_ids.extend(previous_ids)
+                embed_parts.extend(state.context_suffix_embeds)
+                token_ids.extend(state.context_suffix_token_ids)
+            else:
+                embed_parts.extend(state.context_embeds)
+                token_ids.extend(state.context_token_ids)
+            prefill_units = retained_units
+        for unit in prefill_units:
+            embed_parts.extend(unit.embeds)
+            token_ids.extend(unit.token_ids)
+        embed_parts.append(ctrl_embed)
+        token_ids.append(ctrl_id)
+        expected = tail_rb.get("new_tail_len" if in_place else "replacement_prompt_len")
+        inputs_embeds = torch.cat([self._as_2d_tensor(embed) for embed in embed_parts], dim=0)
+        if expected != len(token_ids) or inputs_embeds.shape[0] != expected:
+            raise _UnrecoverableWindowError(
+                f"MiniCPM-o tail rollback length mismatch: ids={len(token_ids)}, "
+                f"embeddings={inputs_embeds.shape[0]}, scheduler={expected}"
+            )
+        state.generated_tokens = list(restored_history)
+        state.window_units = retained_units
+        state.carried_window_units.clear()
+        if previous_ids is not None and marker_ids is not None:
+            state.window_previous_ids = previous_ids
+            state.window_previous_marker = marker_ids
         state.pending_window_unit = (
             _MiniCPMO45WindowUnit(
                 embeds=[ctrl_embed],
                 token_ids=[ctrl_id],
                 seq=seq,
-                input_len=1,
                 history_before=list(restored_history),
             )
             if state.window_enabled
@@ -1262,56 +1288,6 @@ class MiniCPMO45Stage0DuplexRuntime:
         state.replay_inputs.clear()
         state.replay_samples.clear()
 
-        embed_parts: list[torch.Tensor] = []
-        token_ids: list[int] = []
-        if in_place:
-            if reclose_last_kept:
-                embed_parts.extend(reclose_embeds)
-                token_ids.extend(reclose_ids)
-            for unit in replayed_units:
-                embed_parts.extend(unit.embeds)
-                token_ids.extend(unit.token_ids)
-            embed_parts.append(ctrl_embed)
-            token_ids.append(ctrl_id)
-            expected = tail_rb.get("new_tail_len")
-            if isinstance(expected, int) and expected != len(token_ids):
-                raise RuntimeError(
-                    f"MiniCPM-o Stage-0 in-place tail rollback length mismatch: "
-                    f"worker={len(token_ids)}, scheduler={expected}"
-                )
-        else:
-            mode = tail_rb.get("mode")
-            if mode == "context":
-                embed_parts.extend(state.context_prefix_embeds)
-                token_ids.extend(state.context_prefix_token_ids)
-                previous = tail_rb.get("previous_token_ids")
-                previous_ids = [int(tid) for tid in previous] if isinstance(previous, list) else []
-                state.window_previous_ids = previous_ids
-                state.window_previous_marker = list(tail_rb.get("previous_marker_token_ids") or ())
-                if previous_ids:
-                    marker = tail_rb.get("previous_marker_token_ids")
-                    marker_ids = [int(tid) for tid in marker] if isinstance(marker, list) else []
-                    embed_parts.extend(self._embed_token(tid) for tid in [*marker_ids, *previous_ids])
-                    token_ids.extend(marker_ids)
-                    token_ids.extend(previous_ids)
-                embed_parts.extend(state.context_suffix_embeds)
-                token_ids.extend(state.context_suffix_token_ids)
-            else:
-                embed_parts.extend(state.context_embeds)
-                token_ids.extend(state.context_token_ids)
-            for unit in state.window_units:
-                embed_parts.extend(unit.embeds)
-                token_ids.extend(unit.token_ids)
-            embed_parts.append(ctrl_embed)
-            token_ids.append(ctrl_id)
-            expected = tail_rb.get("replacement_prompt_len")
-            if isinstance(expected, int) and expected != len(token_ids):
-                raise RuntimeError(
-                    f"MiniCPM-o Stage-0 replacement tail rollback length mismatch: "
-                    f"worker={len(token_ids)}, scheduler={expected}"
-                )
-
-        inputs_embeds = torch.cat([self._as_2d_tensor(embed) for embed in embed_parts], dim=0)
         result = self._stage_prefill_result(True, start_time)
         result.update(
             {

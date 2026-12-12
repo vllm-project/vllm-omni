@@ -1523,6 +1523,8 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
         window_units=[_unit_of([12, 13])],
         pending_window_unit=_unit_of([14, 15]),
     )
+    state.pending_window_unit.seq = 3
+    state.pending_window_unit.history_before = []
     state.replay_inputs = {2: ([], 0, [], torch.zeros(0, 4))}
     helper.take_staged_prefill = lambda *args: {
         "success": True,
@@ -1545,6 +1547,7 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
         _omni_num_computed_tokens=0,
         duplex={
             "session_id": "mixed",
+            "open_input_start": 4,
             "data_plane": True,
             "payload": {},
             "runtime_config": {"duplex_window_config": {"sliding_window_mode": "basic"}},
@@ -1553,3 +1556,18 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
     expected = [10, 11, 12, 13] + [99] * surplus + [14, 15, 16, 17]
     assert ids.tolist() == expected
     assert embeds[:, 0].tolist() == expected
+
+    helper.unit_token_id = 1
+    helper.unit_end_token_id = 2
+    helper.turn_eos_token_id = 3
+    helper._special_token_ids = lambda: {}
+    rollback = helper._build_tail_rollback_prefill(
+        state,
+        {"kept_unit_count": 1, "rolled_unit_inputs": [(3, length - 4)], "in_place": True, "new_tail_len": length - 1},
+        seq=4,
+        append_identity=(1, 4),
+        force_listen=True,
+        start_time=0.0,
+    )
+    assert rollback["input_token_ids"] == [*expected[4:length], LISTEN, 2, 1]
+    assert torch.equal(rollback["inputs_embeds"][: length - 4], embeds[4:length])
