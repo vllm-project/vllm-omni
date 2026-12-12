@@ -1560,6 +1560,108 @@ def test_no_cache_still_runs_final_gen_norm_once(monkeypatch: pytest.MonkeyPatch
     assert tuple(output.shape) == (1, 2, 1, 2, 2)
 
 
+@pytest.mark.parametrize(
+    ("options", "packed"),
+    [
+        pytest.param({}, True, id="ordinary"),
+        pytest.param({"enable_layerwise_offload": True}, True, id="ordinary-layerwise"),
+        pytest.param({"enable_distributed_layerwise_offload": True}, False, id="dit-dlo"),
+        pytest.param({"enable_submodule_offload": True}, False, id="dit-submodule"),
+        pytest.param(
+            {
+                "diffusion_offload_config": {
+                    "mode": "layer",
+                    "components": ["text_encoder"],
+                    "layer_options": {"text_encoder": {"weight_transfer": "allgather"}},
+                }
+            },
+            True,
+            id="encoder-only-dlo",
+        ),
+        pytest.param({"hsdp_weight_load_strategy": "pre_sharded"}, True, id="hsdp-disabled"),
+        pytest.param({"parallel_config": SimpleNamespace(use_hsdp=True)}, True, id="full-hsdp"),
+        pytest.param(
+            {"parallel_config": SimpleNamespace(use_hsdp=True), "hsdp_weight_load_strategy": "pre_sharded"},
+            False,
+            id="pre-sharded-hsdp",
+        ),
+    ],
+)
+def test_npu_ffn_loader_contract(options, packed, monkeypatch, tmp_path):
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.model_loader.host_weight_plan import (
+        build_checkpoint_binding_plan,
+        build_checkpoint_mmap_plan,
+    )
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3 as tr
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniDiffusersPipeline
+
+    platform = Mock(wraps=tr.current_omni_platform)
+    platform.is_npu.return_value = True
+    monkeypatch.setattr(tr, "current_omni_platform", platform)
+    monkeypatch.setattr(tr, "FrameworkAttention", nn.Identity)
+    cfg = SimpleNamespace(tf_model_config=_tiny_cosmos3_config(num_hidden_layers=1), dtype=torch.float32, **options)
+    dit = tr.Cosmos3VFMTransformer(cfg)
+    und, gen = dit.language_model.layers[0].mlp, dit.gen_layers[0].mlp
+    if packed:
+        assert type(und) is type(gen) is tr.Cosmos3NPUFusedGatedMLP
+        return
+
+    pipe = Cosmos3OmniDiffusersPipeline.__new__(Cosmos3OmniDiffusersPipeline)
+    nn.Module.__init__(pipe)
+    pipe.transformer = dit
+    target = nn.Module()
+    target.language_model = nn.Module()
+    target.language_model.layers = nn.ModuleList([nn.Module()])
+    target.language_model.layers[0].mlp = und
+    target.gen_layers = nn.ModuleList([nn.Module()])
+    target.gen_layers[0].mlp = gen
+    weights, expected_keys = {}, {}
+    for path, ckpt in (("language_model.layers.0.mlp", "mlp"), ("gen_layers.0.mlp", "mlp_moe_gen")):
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            key = f"model.layers.0.{ckpt}.{proj}.weight"
+            shape = (8, 16) if proj == "down_proj" else (16, 8)
+            weights[key] = torch.zeros(shape, dtype=cfg.dtype)
+            expected_keys[f"transformer.{path}.{proj}.weight"] = key
+    save_file(weights, str(tmp_path / "model.safetensors"))
+    args = dict(
+        dit_modules=[("transformer", target)],
+        sources=[SimpleNamespace(model_or_path=str(tmp_path), prefix="transformer.")],
+        model_path=str(tmp_path),
+        tensor_parallel_size=1,
+        online_quantization=False,
+    )
+    if options.get("hsdp_weight_load_strategy") == "pre_sharded":
+        result = build_checkpoint_binding_plan(pipe, **args)
+    else:
+        result = build_checkpoint_mmap_plan(pipe, use_hsdp=False, **args)
+    assert result.plan is not None, result.fallback_reason
+    assert type(und) is type(gen) is tr.Cosmos3GatedMLP
+    assert {k: b.checkpoint_key for k, b in result.plan.bindings.items()} == expected_keys
+    assert all(b.transform is None for b in result.plan.bindings.values())
+
+
+@pytest.mark.parametrize("dit_dlo", [False, True], ids=["ordinary", "dit-dlo"])
+def test_edge_ffn_loader_contract(dit_dlo, monkeypatch):
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3 as tr
+    from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3_edge as edge
+
+    platform = Mock(wraps=tr.current_omni_platform)
+    platform.is_npu.return_value = True
+    monkeypatch.setattr(tr, "current_omni_platform", platform)
+    monkeypatch.setattr(tr, "FrameworkAttention", nn.Identity)
+    monkeypatch.setattr(edge, "FrameworkAttention", nn.Identity)
+    dit = edge.Cosmos3EdgeVFMTransformer(
+        SimpleNamespace(
+            tf_model_config=_tiny_cosmos3_edge_config(num_hidden_layers=1),
+            dtype=torch.float32,
+            enable_distributed_layerwise_offload=dit_dlo,
+        )
+    )
+    assert type(dit.gen_layers[0].mlp) is type(dit.language_model.layers[0].mlp) is edge.Cosmos3Relu2MLP
+
+
 def test_qwen_gen_mlp_remains_gated() -> None:
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3GatedMLP, Cosmos3VFMTransformer
 

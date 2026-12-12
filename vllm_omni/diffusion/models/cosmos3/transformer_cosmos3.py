@@ -28,6 +28,7 @@ from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
+    MergedColumnParallelLinear,
     RowParallelLinear,
 )
 from vllm.model_executor.layers.quantization.base_config import (
@@ -55,10 +56,13 @@ from vllm_omni.diffusion.distributed.parallel_state import (
 from vllm_omni.diffusion.distributed.sp_plan import SequenceParallelInput, SequenceParallelOutput
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
+from vllm_omni.diffusion.layers.activation import SiluAndMul
 from vllm_omni.diffusion.models.cosmos3.rope import Cosmos3RotaryEmbedding
 from vllm_omni.diffusion.models.utils import release_module_parameters_to_meta
 from vllm_omni.diffusion.offloader.config import (
+    DIT_COMPONENT,
     OffloadStrategy,
+    resolve_offload,
     resolve_offload_strategy,
 )
 from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
@@ -639,6 +643,47 @@ class Cosmos3GatedMLP(nn.Module):
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
+class Cosmos3NPUFusedGatedMLP(nn.Module):
+    stacked_params_mapping = (("gate_up_proj", "gate_proj", 0), ("gate_up_proj", "up_proj", 1))
+
+    def __init__(self, hidden_size: int, intermediate_size: int, prefix: str) -> None:
+        super().__init__()
+        self.gate_up_proj = MergedColumnParallelLinear(
+            hidden_size,
+            [intermediate_size, intermediate_size],
+            bias=False,
+            gather_output=False,
+            return_bias=False,
+            prefix=f"{prefix}.gate_up_proj",
+        )
+        self.act = SiluAndMul()
+        self.down_proj = RowParallelLinear(
+            intermediate_size,
+            hidden_size,
+            bias=False,
+            input_is_parallel=True,
+            return_bias=False,
+            prefix=f"{prefix}.down_proj",
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.down_proj(self.act(self.gate_up_proj(x)))
+
+
+def _make_mlp(mlp_cls, *, hidden_size, intermediate_size, prefix, quant_config, allow_packed_ffn: bool = True):
+    if (
+        allow_packed_ffn
+        and mlp_cls is Cosmos3GatedMLP
+        and quant_config is None
+        and current_omni_platform.is_npu()
+        and get_tensor_model_parallel_world_size() == 1
+    ):
+        return Cosmos3NPUFusedGatedMLP(hidden_size, intermediate_size, prefix)
+    return mlp_cls(
+        hidden_size=hidden_size, intermediate_size=intermediate_size, prefix=prefix, quant_config=quant_config
+    )
+
+
 # ---------------------------------------------------------------------------
 # Attention Modules
 # ---------------------------------------------------------------------------
@@ -1105,6 +1150,7 @@ class Cosmos3UndDecoderLayer(nn.Module):
         num_key_value_heads: int,
         head_dim: int,
         rms_norm_eps: float,
+        allow_packed_ffn: bool = True,
         use_und_k_norm_for_gen: bool = False,
         quant_config: QuantizationConfig | None = None,
         prefix: str = "",
@@ -1124,7 +1170,9 @@ class Cosmos3UndDecoderLayer(nn.Module):
         )
         self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
-        self.mlp = Cosmos3GatedMLP(
+        self.mlp = _make_mlp(
+            Cosmos3GatedMLP,
+            allow_packed_ffn=allow_packed_ffn,
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
             quant_config=quant_config,
@@ -1163,6 +1211,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
         rms_norm_eps: float,
         quant_config: QuantizationConfig | None = None,
         mlp_cls: type[nn.Module] = Cosmos3GatedMLP,
+        allow_packed_ffn: bool = True,
         cross_attention_cls: type[nn.Module] = Cosmos3CrossAttention,
         qk_norm: bool = True,
         prefix: str = "",
@@ -1183,7 +1232,9 @@ class Cosmos3GenDecoderLayer(nn.Module):
         )
         self.input_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
         self.post_attention_layernorm = RMSNorm(hidden_size, eps=rms_norm_eps)
-        self.mlp = mlp_cls(
+        self.mlp = _make_mlp(
+            mlp_cls,
+            allow_packed_ffn=allow_packed_ffn,
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
             quant_config=quant_config,
@@ -1294,6 +1345,7 @@ class Cosmos3LanguageModel(nn.Module):
         use_und_k_norm_for_gen: bool = False,
         quant_config: QuantizationConfig | None = None,
         release_completed_blocks_to_meta: bool = False,
+        allow_packed_ffn: bool = True,
         prefix: str = "",
         attention_component: str = "transformer",
         attention_strategy_enabled: bool = False,
@@ -1308,6 +1360,7 @@ class Cosmos3LanguageModel(nn.Module):
         self.layers = nn.ModuleList()
         for i in range(num_hidden_layers):
             layer = Cosmos3UndDecoderLayer(
+                allow_packed_ffn=allow_packed_ffn,
                 hidden_size=hidden_size,
                 intermediate_size=intermediate_size,
                 num_attention_heads=num_attention_heads,
@@ -1588,10 +1641,17 @@ class Cosmos3VFMTransformer(nn.Module):
         language_model_quant_config, gen_layers_quant_config = _resolve_cosmos3_quant_configs(
             getattr(od_config, "quantization_config", None)
         )
-        release_completed_blocks_to_meta = bool(
-            getattr(getattr(od_config, "parallel_config", None), "use_hsdp", False)
-            and getattr(od_config, "hsdp_weight_load_strategy", "full") == "pre_sharded"
+        use_hsdp = bool(getattr(getattr(od_config, "parallel_config", None), "use_hsdp", False))
+        release_completed_blocks_to_meta = (
+            use_hsdp and getattr(od_config, "hsdp_weight_load_strategy", "full") == "pre_sharded"
         )
+        allow_packed_ffn = not release_completed_blocks_to_meta
+        if current_omni_platform.is_npu() and not use_hsdp:
+            offload = resolve_offload(od_config)
+            allow_packed_ffn = not (
+                offload.strategy in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE)
+                and offload.offloads(DIT_COMPONENT)
+            )
         mixed_precision_config, mixed_precision_source = resolve_mixed_precision_config(od_config)
         if mixed_precision_config is None:
             if mixed_precision_source == "additional_config_disabled":
@@ -1609,6 +1669,9 @@ class Cosmos3VFMTransformer(nn.Module):
         is_pp_first_rank, is_pp_last_rank = _pp_stage_flags()
 
         if is_pp_first_rank:
+            language_kwargs = self._language_model_kwargs()
+            if issubclass(self._language_model_cls, Cosmos3LanguageModel):
+                language_kwargs["allow_packed_ffn"] = allow_packed_ffn
             self.language_model = self._language_model_cls(
                 hidden_size=self.hidden_size,
                 intermediate_size=self.intermediate_size,
@@ -1628,7 +1691,7 @@ class Cosmos3VFMTransformer(nn.Module):
                     if attention_strategy_enabled
                     else {}
                 ),
-                **self._language_model_kwargs(),
+                **language_kwargs,
             )
 
             # Video projection layers are small; not worth quantizing.
@@ -1686,6 +1749,7 @@ class Cosmos3VFMTransformer(nn.Module):
                 rms_norm_eps=self.rms_norm_eps,
                 quant_config=gen_layers_quant_config,
                 mlp_cls=self._gen_mlp_cls,
+                allow_packed_ffn=allow_packed_ffn,
                 cross_attention_cls=self._cross_attention_cls,
                 qk_norm=self.qk_norm_for_diffusion,
                 prefix=prefix,
