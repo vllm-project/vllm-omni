@@ -573,6 +573,97 @@ class NemotronVoiceChatTalkerForConditionalGeneration(nn.Module):
         if self._upstream_finished(info):
             session["upstream_finished"] = True
 
+    @staticmethod
+    def _native_decode_inputs(session: dict[str, Any]) -> tuple[torch.Tensor, torch.Tensor]:
+        """Feedback codes [1, 1, Q] and CAS [1, 1, H], including silence-on-EOS."""
+        step = int(session["step"])
+        codes = session["code"]
+        if session["silence_codes"] is not None:
+            is_eos = session["timeline"][step : step + 1].reshape(1, 1, 1) == session["text_eos_id"]
+            codes = torch.where(is_eos, session["silence_codes"].expand_as(codes), codes)
+        return codes, session["cas_table"][step : step + 1].unsqueeze(0)
+
+    @torch.inference_mode()
+    def _native_preprocess_rows(
+        self,
+        entries: list[tuple[int, int, dict[str, Any]]],
+        input_embeds: torch.Tensor,
+    ) -> list[dict[str, Any] | None]:
+        """Fuse ordinary native steps together; leave other rows to scalar preprocess."""
+        updates: list[dict[str, Any] | None] = [None] * len(entries)
+        if not self._use_native_backbone:
+            return updates
+        ready: list[tuple[int, int, dict[str, Any]]] = []
+        codes: list[torch.Tensor] = []
+        subwords: list[torch.Tensor] = []
+        for index, (start, span, raw_info) in enumerate(entries):
+            if span != 1:
+                continue
+            info = merge_runtime_info(raw_info)
+            session = self._sessions.get(require_request_id(info, "talker"))
+            if session is None or session["uncond_stream"] is not None:
+                continue
+            offset = max(0, int(info.get("_omni_num_computed_tokens", 0) or 0))
+            step = int(session["step"])
+            if offset != int(session["init_len"]) + step - 1:
+                continue
+            self._refresh_native_timeline(session, info, input_embeds.device)
+            if step >= session["timeline"].numel():
+                continue
+            code, subword = self._native_decode_inputs(session)
+            codes.append(code)
+            subwords.append(subword)
+            ready.append((index, start, session))
+        if not ready:
+            return updates
+
+        from vllm_omni.model_executor.models.nemotron_voicechat.talker_native import build_decode_embeds
+
+        fused = build_decode_embeds(
+            self.tts.tts_model,
+            prev_codes=codes[0] if len(codes) == 1 else torch.cat(codes),
+            subword_embed=subwords[0] if len(subwords) == 1 else torch.cat(subwords),
+            uncond=False,
+        ).to(self._dtype)
+        for (index, start, session), row in zip(ready, fused, strict=True):
+            input_embeds[start : start + 1].copy_(row)
+            session.pop("replaying", None)
+            session["pending_step"] = int(session["step"])
+            updates[index] = {}
+        return updates
+
+    def preprocess_prefill_rows_mrv2(
+        self,
+        *,
+        entries: list[tuple[int, int, dict[str, Any]]],
+        input_ids: torch.Tensor,
+        input_embeds: torch.Tensor,
+    ) -> list[dict[str, Any] | None]:
+        """Write live duplex appends directly into the runner's prefill rows."""
+        return self._native_preprocess_rows(entries, input_embeds)
+
+    def preprocess_decode_batch_mrv2(
+        self,
+        *,
+        input_ids: torch.Tensor,
+        input_embeds: torch.Tensor,
+        req_infos: list[dict[str, Any]],
+    ) -> tuple[torch.Tensor, torch.Tensor, list[dict[str, Any]]]:
+        """Return fresh embeddings so MRv2 scatters gathered decode rows."""
+        if len(req_infos) == 1:
+            ids, embeds, update = self.preprocess(input_ids, input_embeds, **req_infos[0])
+            return ids, embeds, [update]
+        entries = [(row, 1, info) for row, info in enumerate(req_infos)]
+        output_embeds = torch.empty_like(input_embeds)
+        results = self._native_preprocess_rows(entries, output_embeds)
+        updates = []
+        for row, (info, result) in enumerate(zip(req_infos, results, strict=True)):
+            if result is None:
+                _, embeds, result = self.preprocess(input_ids[row : row + 1], input_embeds[row : row + 1], **info)
+                output_embeds[row : row + 1].copy_(embeds)
+            updates.append(result)
+        return input_ids, output_embeds, updates
+
     def _native_preprocess(
         self,
         input_ids: torch.Tensor,
@@ -665,18 +756,11 @@ class NemotronVoiceChatTalkerForConditionalGeneration(nn.Module):
         t = step
         model = self.tts.tts_model
         with torch.inference_mode():
-            prev_codes = session["code"]
-            if session["silence_codes"] is not None:
-                # NeMo's inference_force_speech_silence_on_eos: on an EOS text
-                # frame the code feedback becomes the silence frame, so the
-                # turn ends in clean silence instead of a trailing artifact.
-                # Tensor-level select — no host sync on the timeline token.
-                is_eos = session["timeline"][t : t + 1].reshape(1, 1, 1) == session["text_eos_id"]
-                prev_codes = torch.where(is_eos, session["silence_codes"].expand_as(prev_codes), prev_codes)
+            prev_codes, subword_embed = self._native_decode_inputs(session)
             embeds = build_decode_embeds(
                 model,
                 prev_codes=prev_codes,
-                subword_embed=session["cas_table"][t : t + 1].unsqueeze(0),
+                subword_embed=subword_embed,
                 uncond=False,
             )[0]  # [1, H]
             if session["uncond_stream"] is not None:
@@ -686,7 +770,7 @@ class NemotronVoiceChatTalkerForConditionalGeneration(nn.Module):
                 uncond_embed = build_decode_embeds(
                     model,
                     prev_codes=prev_codes,
-                    subword_embed=session["cas_table"][t : t + 1].unsqueeze(0),
+                    subword_embed=subword_embed,
                     uncond=True,
                 ).to(self._dtype)
                 session["uncond_hidden"] = session["uncond_stream"].step(uncond_embed)
