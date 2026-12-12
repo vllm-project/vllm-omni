@@ -1,4 +1,4 @@
-# Hunyuan AR VAE request RNG
+# AR VAE request RNG (HunyuanImage3, BAGEL)
 
 [Issue #9362](https://github.com/vllm-project/vllm-omni/issues/9362) exposed that
 an encoder batch used its first request's VAE seed. This fix preserves
@@ -61,6 +61,27 @@ sampling and image-based cache reuse. Multiple requests may share the encoder
 output from one VAE posterior sample. Re-encoding after eviction may produce a
 new sample; it does not replace KV already materialized from an earlier sample.
 Seeded requests retain the sequential sampling and cache identity contract above.
+
+## BAGEL img2img
+
+[Issue #12068](https://github.com/vllm-project/vllm-omni/issues/12068): the BAGEL AR
+stage sampled the img2img source image's Flux VAE posterior from the worker's
+global RNG, so a fixed-seed request was not reproducible. BAGEL AR now declares
+`SupportsMMRequestRNG` with the same `vae_generator_seed` field. Its processor emits
+the seed and the VAE input `(height, width)` per `img2img` item as CPU int64
+`keep_on_cpu` fields, and strips the seed from HF processor calls and construction.
+The draw plan is `(1, z_channels, H / 8, W / 8)` in the VAE weight dtype; the encoder
+checks the actual posterior mean against it. BAGEL accepts one `img2img` image
+per request, so it needs no prefix chaining of image hashes.
+
+`/v1/chat/completions` and `/v1/images/edits` both set `vae_generator_seed` for img2img.
+The `__cfg_text` and think-mode `__cfg_img` companions that carry the source image
+inherit it. Each companion is a separate request whose stream starts at the
+same seed, so all CFG branches are built from the same latent.
+
+The single-stage pipeline (`bagel_single_stage.yaml`) does not use this runner
+path. It seeds the global RNG with the request seed before the source-image VAE
+encode, and again before the initial noise as before.
 
 ## Separate DiT questions
 

@@ -541,6 +541,12 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
             dtype=self.od_config.dtype,
         )
 
+    def _seed_global_rng(self, seed: int | None) -> None:
+        if seed is not None:
+            torch.manual_seed(seed)
+            if self.device.type == "cuda":
+                torch.cuda.manual_seed(seed)
+
     @torch.inference_mode()
     def forward(self, req: DiffusionRequestBatch) -> DiffusionOutput:
         if len(req.prompts) > 1:
@@ -725,6 +731,12 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
 
                     # Update gen_context with image (VAE + ViT)
                     if not understanding:
+                        # The VAE posterior of the source image is sampled
+                        # from the global RNG: seed it first, like the
+                        # reference app's set_seed() before building the
+                        # context, so the draw does not depend on earlier
+                        # requests.
+                        self._seed_global_rng(sampling.seed)
                         gen_input_vae, newlens_vae, new_rope_vae = self.bagel.prepare_vae_images(
                             curr_kvlens=gen_context["kv_lens"],
                             curr_rope=gen_context["ropes"],
@@ -948,10 +960,7 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
             )
 
         # ---- Image generation (text2img / img2img) ----
-        if sampling.seed is not None:
-            torch.manual_seed(sampling.seed)
-            if self.device.type == "cuda":
-                torch.cuda.manual_seed(sampling.seed)
+        self._seed_global_rng(sampling.seed)
 
         generation_input = self.bagel.prepare_vae_latent(
             curr_kvlens=gen_context["kv_lens"],
