@@ -21,6 +21,7 @@ from vllm_omni.model_executor.models.glm_tts.glm_tts import (
     _glm_tts_repeated_rows,
 )
 from vllm_omni.model_executor.models.glm_tts.text_frontend import GLMTTSTextFrontend
+from vllm_omni.utils.mm_outputs import to_payload_element
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -651,6 +652,22 @@ def test_glm_tts_make_omni_output_emits_conditioning_per_request_once() -> None:
 
     repeated = model.make_omni_output(torch.randn(3, 4), model_intermediate_buffer=rows)
     assert "prompt_speech_token" not in (repeated.multimodal_outputs or {})
+
+
+def test_glm_tts_conditioning_rows_split_per_request_payload() -> None:
+    """Each request's payload resolves to its own conditioning row."""
+    model = object.__new__(GLMTTSForConditionalGeneration)
+    rows = [
+        {"prompt_speech_token": torch.tensor([1, 2]), "embedding": torch.zeros(4)},
+        {"prompt_speech_token": torch.tensor([3]), "embedding": torch.ones(4)},
+    ]
+
+    out = model.make_omni_output(torch.randn(3, 4), model_intermediate_buffer=rows)
+    extras = out.multimodal_outputs
+    assert extras is not None
+    for idx in range(2):
+        for key in ("prompt_speech_token", "embedding"):
+            assert torch.equal(to_payload_element(extras[key], idx, 0, 1), rows[idx][key])
 
 
 def test_glm_tts_postprocess_caches_prompt_speech_token_len() -> None:
