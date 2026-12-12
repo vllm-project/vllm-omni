@@ -307,6 +307,7 @@ def test_fused_modulation_preserves_bf16_residual_boundary() -> None:
     assert torch.equal(modulated_out, expected)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 @hardware_test(res={"npu": "A2"}, num_cards=1)
 @hardware_test(res={"npu": "A5"}, num_cards=1)

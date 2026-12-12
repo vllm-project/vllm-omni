@@ -57,7 +57,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 
 | Recipe | Task | Hardware |
 | -------- | ------ | ---------- |
-| [`ACVLab/ABot-World.md`](./ACVLab/ABot-World.md) | Offline, typed realtime, and stepwise generation | 1x NVIDIA H200 (measured) |
+| [`ACVLab/ABot-World.md`](./ACVLab/ABot-World.md) | Offline, typed realtime, and stepwise generation | 1x NVIDIA H200 (measured) / 1x AMD MI300X/MI325X (Iris) |
 | [`AURA/AURA_v2-H200.md`](./AURA/AURA_v2-H200.md) | Full-duplex speech + video assistant (Realtime, tool calls) | 1x or 2x H200 141GB |
 | [`Baidu/ERNIE-Image.md`](./Baidu/ERNIE-Image.md) | Text-to-image online serving (ERNIE-Image 8B) | 1x or 2x RTX 4090 24GB |
 | [`Bagel/BAGEL-7B-MoT.md`](./Bagel/BAGEL-7B-MoT.md) | Text-to-image with shared online/offline examples | 1x A100 80GB / 2x CUDA GPUs |
@@ -82,6 +82,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`FunAudioLLM/CosyVoice3-Ascend950PR.md`](./FunAudioLLM/CosyVoice3-Ascend950PR.md) | Online zero-shot voice cloning with WAV and streaming PCM | 1x Ascend 950PR |
 | [`fishaudio/Fish-Speech-S2-Pro.md`](./fishaudio/Fish-Speech-S2-Pro.md) | Online serving for TTS | 1x A800 80GB |
 | [`Helios/Helios.md`](./Helios/Helios.md) | Text-to-video, image-to-video, and video-to-video generation | 1x NVIDIA H20 |
+| [`GensPI/Vidu-S3-AMD.md`](./GensPI/Vidu-S3-AMD.md) | Offline Avatar and Editing, Mini INT8 | 1x AMD Instinct MI325X 256 GiB |
 | [`GensPI/Vidu-S3-Ascend.md`](./GensPI/Vidu-S3-Ascend.md) | Offline Avatar and Editing, Mini INT8 and Pro W4A8 | 4x Ascend 910B4 32 GiB (Mini Ulysses, Pro TP4) |
 | [`GensPI/Vidu-S3-H200.md`](./GensPI/Vidu-S3-H200.md) | Realtime WebSocket streaming for Avatar Mini and Editing Mini | 1x NVIDIA H200 |
 | [`GensPI/Vidu-S3-RTX-5090.md`](./GensPI/Vidu-S3-RTX-5090.md) | Offline Avatar (audio-driven talking head) and Editing (reference-guided video editing), Mini INT8 and Pro W4A8 | 1x RTX 5090 32GB (Mini) / 2x or 4x RTX 5090 (Mini CP, Pro TP4) |

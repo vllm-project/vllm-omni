@@ -19,7 +19,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import (
 pytestmark = pytest.mark.core_model
 
 
-@hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("computed", [8121, 8200, 16384])
 def test_duplex_keeps_history_beyond_allocation_window(computed: int) -> None:
     geometry = duplex_window_geometry(

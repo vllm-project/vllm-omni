@@ -54,7 +54,7 @@ TEXT = (
 )
 
 
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("request_num", [1, 2], ids=["single", "concurrent"])
 def test_speech_requests_complete(omni_server, online_client, request_num):
     responses = online_client.send_audio_speech_request(
@@ -81,7 +81,7 @@ def test_speech_requests_complete(omni_server, online_client, request_num):
         assert np.isfinite(audio).all() and np.any(audio != 0)
 
 
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 def test_speech_stream_delivers_audio_deltas(omni_server, online_client):
     chunks = []
     finished = False

@@ -246,6 +246,10 @@ For LingBot World v2:
 - `lingbot_world/pipeline.py` constructs conditioning, owns small non-KV session state, and
   produces one block plus the standard metadata envelope.
 
+For finite LingBot requests, each rank checks the full FP32 initial noise
+shape against a 512 MiB per-request budget before encoding the prompt.
+Open-ended ticks draw one block at a time and do not allocate a rollout buffer.
+
 ## Ulysses sequence parallelism
 
 LingBot supports pure Ulysses sequence parallelism for both direct and
@@ -271,6 +275,10 @@ from the CPU-owned forward context into paged attention after preparation.
 Direct replay uses the visible tensor shapes. The NPU custom op declares
 the KV pools as mutable inputs.
 
+LingBot preserves the input residual dtype after self-attention, camera
+modulation and the FFN on Ascend. This keeps BF16 residuals compatible with
+the cross-attention LayerNorm in both eager and leased execution.
+
 ## Non-goals
 
 This contract does not currently provide:
@@ -282,10 +290,31 @@ This contract does not currently provide:
 - session migration or replication across workers;
 - retry of an ambiguous partially executed chunk;
 - cross-stage KV transfer; or
-- stateful streaming VAE decode.
+- decoder state management by the explicit tick protocol.
 
 Those features can be layered on top without adding LingBot-specific identity
 or lifecycle fields to the generic runtime.
+
+## Streaming VAE ownership
+
+For stepwise video output, `SupportsStreamingDecode` defines the common
+`decode_chunk(latent, state)` call. `StreamingDecodeState` tracks progress,
+resident cache bytes, and release. `WanStreamingDecodeState` holds Wan's
+causal-convolution slots and cursor. ABot's TAEW2.2 decoder keeps its MemBlock
+history in its own state. The pipeline owns each session's state and releases
+it on reset or close. LingBot's SP8 output options belong to
+`WanStreamingDecoder`.
+
+`WanStreamingDecoder` supports interleaved sessions sharing a VAE. It advances
+the caller's cache under the VAE execution context and applies the opening
+frame rule once per session. The caller selects the non-tiled path and
+configures any spatial sharding before invoking the adapter.
+
+`DistributedAutoencoderKLWan` owns the module-cache path. Its public decode
+entry points select tiling and distributed execution before calling the
+temporal primitive. Vidu S3 uses that primitive with `keep_cache=True` for
+successive windows of one clip, with the caller managing `clear_cache()` and
+`first_chunk`. This path advances the VAE's own cache.
 
 ## Required regression coverage
 

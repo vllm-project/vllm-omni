@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from collections.abc import Callable, Sequence
-from contextlib import nullcontext
+import gc
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
@@ -16,6 +17,24 @@ from vllm.platforms.interface import PlatformEnum
 from vllm.utils.torch_utils import is_torch_equal_or_newer
 
 logger = init_logger(__name__)
+
+
+@contextmanager
+def pause_gc_during_capture() -> Iterator[None]:
+    """Keep automatic garbage collection out of a device-graph capture.
+
+    torch no longer collects before capture by default, so a dead reference
+    cycle can still own captured graphs. If an automatic collection frees one
+    mid-capture, destroying it invalidates the capture. The garbage is
+    collected after capture instead.
+    """
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
 
 
 if TYPE_CHECKING:
@@ -494,7 +513,10 @@ class OmniPlatform(Platform):
         for generator in generators:
             graph.register_generator_state(generator)
         # Share vLLM's pool, which is cached per platform class, with the runner's graphs.
-        with torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool(), capture_error_mode="thread_local"):
+        with (
+            pause_gc_during_capture(),
+            torch.cuda.graph(graph, pool=current_platform.get_global_graph_pool(), capture_error_mode="thread_local"),
+        ):
             capture()
         return graph
 
