@@ -1,0 +1,182 @@
+[
+  {
+    "kind": "pcp",
+    "topk": 1,
+    "dtype": "torch.bfloat16",
+    "rank": 1,
+    "rows": [
+      4,
+      4
+    ],
+    "local_router_bytes": 32,
+    "gathered_router_bytes": 64,
+    "weight_bytes": "4f05df05f8da9356bd66425351f166a5f7305b7c805e6900d9ec0f50790c9886",
+    "expert_ids": "ef6f3175bd5039e68454f1f719b450d0db791087e06524b4debedc9e9bdb67c7",
+    "exact": true
+  },
+  {
+    "kind": "pcp",
+    "topk": 8,
+    "dtype": "torch.bfloat16",
+    "rank": 1,
+    "rows": [
+      4,
+      4
+    ],
+    "local_router_bytes": 256,
+    "gathered_router_bytes": 512,
+    "weight_bytes": "bc65d11979da5ae5693f6ea44fb1ea1094b75c023d09b4d3b5e73771c3ccab4c",
+    "expert_ids": "570c1a1fca8f6b007a5e4d5dcd65c9077cb184c8f405db67da8f8a48150f6898",
+    "exact": true
+  },
+  {
+    "kind": "pcp",
+    "topk": 1,
+    "dtype": "torch.float32",
+    "rank": 1,
+    "rows": [
+      4,
+      4
+    ],
+    "local_router_bytes": 32,
+    "gathered_router_bytes": 64,
+    "weight_bytes": "4f05df05f8da9356bd66425351f166a5f7305b7c805e6900d9ec0f50790c9886",
+    "expert_ids": "ef6f3175bd5039e68454f1f719b450d0db791087e06524b4debedc9e9bdb67c7",
+    "exact": true
+  },
+  {
+    "kind": "pcp",
+    "topk": 8,
+    "dtype": "torch.float32",
+    "rank": 1,
+    "rows": [
+      4,
+      4
+    ],
+    "local_router_bytes": 256,
+    "gathered_router_bytes": 512,
+    "weight_bytes": "49cfed30ee4f50227b964eb399d04ca2ee3098e540682326255c01bdc21e0ce9",
+    "expert_ids": "570c1a1fca8f6b007a5e4d5dcd65c9077cb184c8f405db67da8f8a48150f6898",
+    "exact": true
+  },
+  {
+    "kind": "ep_equal",
+    "topk": 1,
+    "dtype": "torch.bfloat16",
+    "rank": 1,
+    "rows": [
+      4,
+      4
+    ],
+    "local_router_bytes": 32,
+    "gathered_router_bytes": 64,
+    "weight_bytes": "4f05df05f8da9356bd66425351f166a5f7305b7c805e6900d9ec0f50790c9886",
+    "expert_ids": "ef6f3175bd5039e68454f1f719b450d0db791087e06524b4debedc9e9bdb67c7",
+    "exact": true
+  },
+  {
+    "kind": "ep_equal",
+    "topk": 8,
+    "dtype": "torch.bfloat16",
+    "rank": 1,
+    "rows": [
+      4,
+      4
+    ],
+    "local_router_bytes": 256,
+    "gathered_router_bytes": 512,
+    "weight_bytes": "bc65d11979da5ae5693f6ea44fb1ea1094b75c023d09b4d3b5e73771c3ccab4c",
+    "expert_ids": "570c1a1fca8f6b007a5e4d5dcd65c9077cb184c8f405db67da8f8a48150f6898",
+    "exact": true
+  },
+  {
+    "kind": "ep_equal",
+    "topk": 1,
+    "dtype": "torch.float32",
+    "rank": 1,
+    "rows": [
+      4,
+      4
+    ],
+    "local_router_bytes": 32,
+    "gathered_router_bytes": 64,
+    "weight_bytes": "4f05df05f8da9356bd66425351f166a5f7305b7c805e6900d9ec0f50790c9886",
+    "expert_ids": "ef6f3175bd5039e68454f1f719b450d0db791087e06524b4debedc9e9bdb67c7",
+    "exact": true
+  },
+  {
+    "kind": "ep_equal",
+    "topk": 8,
+    "dtype": "torch.float32",
+    "rank": 1,
+    "rows": [
+      4,
+      4
+    ],
+    "local_router_bytes": 256,
+    "gathered_router_bytes": 512,
+    "weight_bytes": "49cfed30ee4f50227b964eb399d04ca2ee3098e540682326255c01bdc21e0ce9",
+    "expert_ids": "570c1a1fca8f6b007a5e4d5dcd65c9077cb184c8f405db67da8f8a48150f6898",
+    "exact": true
+  },
+  {
+    "kind": "ep_ragged",
+    "topk": 1,
+    "dtype": "torch.bfloat16",
+    "rank": 1,
+    "rows": [
+      3,
+      5
+    ],
+    "local_router_bytes": 40,
+    "gathered_router_bytes": 64,
+    "weight_bytes": "4f05df05f8da9356bd66425351f166a5f7305b7c805e6900d9ec0f50790c9886",
+    "expert_ids": "41dcc485a563ab633596fe341fbf1824eab791a8520fba408605d0c8884b503b",
+    "exact": true
+  },
+  {
+    "kind": "ep_ragged",
+    "topk": 8,
+    "dtype": "torch.bfloat16",
+    "rank": 1,
+    "rows": [
+      3,
+      5
+    ],
+    "local_router_bytes": 320,
+    "gathered_router_bytes": 512,
+    "weight_bytes": "28f522a1a320014c221c731a45c668ce3b0d60731ef5bf7f7177b976a49d9368",
+    "expert_ids": "334dd4fa43060b2cf5f995e06f2e6ab0dd876a6757e4737e5410a3975a46b0f0",
+    "exact": true
+  },
+  {
+    "kind": "ep_ragged",
+    "topk": 1,
+    "dtype": "torch.float32",
+    "rank": 1,
+    "rows": [
+      3,
+      5
+    ],
+    "local_router_bytes": 40,
+    "gathered_router_bytes": 64,
+    "weight_bytes": "4f05df05f8da9356bd66425351f166a5f7305b7c805e6900d9ec0f50790c9886",
+    "expert_ids": "41dcc485a563ab633596fe341fbf1824eab791a8520fba408605d0c8884b503b",
+    "exact": true
+  },
+  {
+    "kind": "ep_ragged",
+    "topk": 8,
+    "dtype": "torch.float32",
+    "rank": 1,
+    "rows": [
+      3,
+      5
+    ],
+    "local_router_bytes": 320,
+    "gathered_router_bytes": 512,
+    "weight_bytes": "fe36897654a112d33f2b1cbd8b77c3e6c3a3a72642eb5b4c99048939b40e4d16",
+    "expert_ids": "334dd4fa43060b2cf5f995e06f2e6ab0dd876a6757e4737e5410a3975a46b0f0",
+    "exact": true
+  }
+]

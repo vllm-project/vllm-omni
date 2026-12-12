@@ -1,0 +1,11 @@
+{
+  "python": "3.12.13",
+  "packages": {
+    "torch": "2.10.0",
+    "torch_npu": "2.10.0.post7",
+    "vllm": "0.34.0",
+    "vllm_ascend": "0.19.1rc2.dev3635+g19c063b54",
+    "transformers": "5.22.2",
+    "diffusers": "0.42.0"
+  }
+}

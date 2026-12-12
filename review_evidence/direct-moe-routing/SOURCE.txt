@@ -1,0 +1,4 @@
+Copied byte-for-byte from https://github.com/BLANKETusers/vllm-omni commit f32dee12d4e743b912831500e6af993b69326d80 path direct-moe-routing/.
+The records name candidate 9d8bc2a45511cbaecbd7d3475dee310ca8a2f0a7.
+Commits after that revision on this branch change tests/model_executor/models/hunyuan_image3/test_moe_routing.py only. The routing implementation was not re-measured.
+gloo-transport is a two-rank correctness check, not a throughput measurement.
