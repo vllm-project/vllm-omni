@@ -72,7 +72,7 @@ def test_torch_sdpa_resolves_to_reference_backend_name():
     assert backend.get_name() == "SDPA"
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("bias", [False, True])
 @torch.inference_mode()

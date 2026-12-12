@@ -12,7 +12,7 @@ run on the same checkpoint and inputs.
 
 from __future__ import annotations
 
-import socket
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -30,7 +30,7 @@ from vllm_omni.diffusion.data import (
 # Selected by the CUDA Ready lane "Diffusion · Distributed & Attention Test · 4-GPU"
 # (`core_model and cuda and L4 and cards_4`). No ROCm or XPU lane runs 4-card
 # diffusion tests at the core_model level, so those platforms are not marked.
-_FOUR_CARD = hardware_marks(res={"cuda": "L4"}, num_cards=4)
+_FOUR_CARD = hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=4)
 
 # Heads divide by TP x Ulysses; attention_head_dim == sum(axes_dims_rope).
 _CONFIG: dict[str, Any] = dict(
@@ -46,12 +46,6 @@ _CONFIG: dict[str, Any] = dict(
 )
 _IMAGE_SEQ_LEN = 8  # divisible by the Ulysses degree; LongCat's plan does not pad
 _TEXT_SEQ_LEN = 3
-
-
-def _find_free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
 
 
 def _od_config(tp: int, ulysses: int) -> OmniDiffusionConfig:
@@ -93,7 +87,7 @@ def _make_inputs(device: torch.device) -> dict[str, torch.Tensor]:
     return {name: tensor.to(device) for name, tensor in kwargs.items()}
 
 
-def _worker(rank: int, world_size: int, tp: int, ulysses: int, port: int, checkpoint, queue) -> None:
+def _worker(rank: int, world_size: int, tp: int, ulysses: int, init_method: str, checkpoint, queue) -> None:
     from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
 
     from vllm_omni.diffusion.config import set_current_diffusion_config
@@ -112,7 +106,7 @@ def _worker(rank: int, world_size: int, tp: int, ulysses: int, port: int, checkp
     current_omni_platform.set_device(device)
     with set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device=current_omni_platform.device_type))):
         init_distributed_environment(
-            world_size=world_size, rank=rank, local_rank=rank, distributed_init_method=f"tcp://127.0.0.1:{port}"
+            world_size=world_size, rank=rank, local_rank=rank, distributed_init_method=init_method
         )
         try:
             initialize_model_parallel(tensor_parallel_size=tp, ulysses_degree=ulysses)
@@ -150,12 +144,12 @@ def _worker(rank: int, world_size: int, tp: int, ulysses: int, port: int, checkp
             destroy_distributed_env()
 
 
-def _run(world_size: int, tp: int, ulysses: int, checkpoint) -> list[dict]:
+def _run(world_size: int, tp: int, ulysses: int, checkpoint, rendezvous: Path) -> list[dict]:
     ctx = torch.multiprocessing.get_context("spawn")
     with ctx.Manager() as manager:
         queue = manager.Queue()
         torch.multiprocessing.spawn(
-            _worker, args=(world_size, tp, ulysses, _find_free_port(), checkpoint, queue), nprocs=world_size
+            _worker, args=(world_size, tp, ulysses, rendezvous.as_uri(), checkpoint, queue), nprocs=world_size
         )
         return sorted((queue.get() for _ in range(world_size)), key=lambda report: report["rank"])
 
@@ -164,10 +158,10 @@ def _run(world_size: int, tp: int, ulysses: int, checkpoint) -> list[dict]:
 @pytest.mark.diffusion
 @pytest.mark.parallel
 @pytest.mark.parametrize("world_size", [pytest.param(4, marks=_FOUR_CARD)])
-def test_longcat_merged_row_tp2_ulysses2_matches_tp1(world_size: int):
-    (baseline,) = _run(1, 1, 1, None)
+def test_longcat_merged_row_tp2_ulysses2_matches_tp1(world_size: int, tmp_path: Path):
+    (baseline,) = _run(1, 1, 1, None, tmp_path / "baseline")
     assert not baseline["unloaded_params"], baseline["unloaded_params"]
-    reports = _run(world_size, 2, 2, baseline["checkpoint"])
+    reports = _run(world_size, 2, 2, baseline["checkpoint"], tmp_path / "parallel")
     for report in reports:
         rank = report["rank"]
         assert report["proj_out_tp_sizes"] == [2] * _CONFIG["num_single_layers"], f"[rank {rank}] merged-row TP off"

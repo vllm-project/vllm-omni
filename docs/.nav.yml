@@ -16,11 +16,13 @@ nav:
         - Image Segmentation: serving/image_segmentation_api.md
         - Video Segmentation: serving/video_segmentation_api.md
         - Video Depth: serving/video_depth_api.md
+        - Video Bodies: serving/video_bodies_api.md
         - Videos: serving/videos_api.md
       - Streaming and Realtime:
         - Full Duplex OpenAI: serving/realtime_openai_duplex_api.md
         - Full Duplex: serving/full_duplex_api.md
         - Realtime Duplex Reference: serving/realtime_duplex_api.md
+        - OpenAI Live Sessions: serving/live_sessions_api.md
         - Streaming Video Input: serving/video_stream_api.md
         - Streaming Video Output: serving/streaming_video_output_api.md
         - OpenPI Robot Policy: serving/openpi_api.md

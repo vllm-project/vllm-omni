@@ -22,6 +22,14 @@ editing on two H100 GPUs with resident DiT TP2 and text-encoder TP2. Select the
 two-GPU cases with
 `advanced_model and cuda and H100 and cards_2`.
 
+AMD READY runs the same two generation and editing cases on one MI325. AMD MERGE
+runs two-reference editing on one MI325 and generation and single-reference
+editing with TP2 on two MI325s. The one-GPU AMD cases serve the whole model
+resident (about 116 GiB) instead of offloading it: layerwise offload of both
+components exceeds the 150 GiB host memory of the one-GPU CI pod. For a local
+run, use `rocm and MI325` in place of `cuda and H100` in the matching selector
+and keep the same run level and `cards_1` or `cards_2` mark.
+
 For NPU Ready on Atlas 800T A3, use `npu and A3 and cards_1` in place of
 `cuda and H100 and cards_1` in the `core_model` command. The eager DLO server
 uses one die of an A3 card for generation and single-reference editing.
@@ -33,23 +41,22 @@ with `cards_4` and requires `H3_IMAGE_TEST_BASE_URL`.
 ## Performance
 
 Nightly measures 2048² text-to-image and single-reference editing at six steps,
-concurrency one, two warmups, and ten measured requests. The benchmark records
-latency and throughput in Buildkite artifacts. Profiling and baseline assertions
-are disabled.
+with two warmups and two measured sweeps per endpoint: ten requests at concurrency
+one and 32 at concurrency 16. Buildkite retains the latency and throughput results.
+AMD NIGHTLY requires both cases to execute successfully. These measurement jobs
+have no device-specific performance thresholds.
 
 | CI device | Deployment | Pytest device count |
 | --- | --- | ---: |
 | H100, 1 card | DiT and text-encoder layer offload | 1 |
-| H100, 2 cards | Resident DiT TP2 and text-encoder TP2 | 2 |
-| H100, 4 cards | Resident DiT TP4 and text-encoder TP4 | 4 |
+| H100, 4 cards | Resident DiT TP4 and text-encoder TP4, batched VAE decode and refined-text reuse | 4 |
+| MI325, 4 cards | Resident DiT TP4 and text-encoder TP4 | 4 |
 | Atlas 800T A3, 1 card | Ulysses SP2, text-encoder TP2, DiT layer offload with AllGather | 2 |
-| Atlas 800T A3, 2 cards | Ulysses SP4, text-encoder TP4, DiT layer offload with AllGather | 4 |
 | Atlas 800T A3, 4 cards | Resident DiT TP8 and text-encoder TP8 | 8 |
 
 A3 exposes two dies per card. Its pytest selector and `--num-gpus` count dies.
-Each performance job has a 60-minute timeout. The benchmark harness can wait
-up to 40 minutes for the server, leaving 20 minutes for requests, teardown,
-and artifact upload when startup reaches its limit.
+The CUDA performance jobs have a 60-minute timeout. AMD jobs budget 165 minutes
+for pytest within a 180-minute job.
 
 ```bash
 export BENCHMARK_DIR=tests/dfx/perf/results
