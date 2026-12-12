@@ -4,7 +4,9 @@ import pytest
 
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     MiniCPMO45DuplexPolicy,
+    record_turn_sample,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -19,14 +21,14 @@ def test_turn_text_ends_sentence(text, complete):
 
 @pytest.mark.parametrize(
     ("samples", "tokens"),
-    [(0, 0), (1280, 0), (1281, 1), (1599, 1), (1600, 1), (2880, 1), (2881, 2), (96256, 60), (97281, 61)],
+    [(0, 0), (1280, 0), (97281, 61)],
 )
 def test_reference_audio_token_budget_preserves_partial_frames(samples, tokens):
     assert MiniCPMO45DuplexPolicy.audio_token_count(samples) == tokens
 
 
-@pytest.mark.parametrize("samples", [1281, 1599, 1600, 2880, 2881, 96256])
-def test_reference_audio_budget_matches_feature_extractor_and_pooling(samples):
+@pytest.mark.parametrize("samples,tokens", [(1281, 1), (1599, 1), (1600, 1), (2880, 1), (2881, 2), (96256, 60)])
+def test_reference_audio_budget_matches_feature_extractor_and_pooling(samples, tokens):
     import numpy as np
     import torch
     from transformers import WhisperFeatureExtractor
@@ -39,7 +41,7 @@ def test_reference_audio_budget_matches_feature_extractor_and_pooling(samples):
     conv = torch.nn.Conv1d(1, 1, kernel_size=3, stride=2, padding=1)
     with torch.no_grad():
         pooled = torch.nn.functional.avg_pool1d(conv(torch.zeros(1, 1, mel_frames)), kernel_size=5, stride=5)
-    assert MiniCPMO45DuplexPolicy.audio_token_count(samples) == pooled.shape[-1]
+    assert MiniCPMO45DuplexPolicy.audio_token_count(samples) == pooled.shape[-1] == tokens
 
 
 def test_seed_tts_initial_text_is_part_of_native_duplex_context():
@@ -53,3 +55,16 @@ def test_seed_tts_initial_text_is_part_of_native_duplex_context():
     assert suffix == (
         "<|audio_end|><|im_end|>\n<|im_start|>user\nThe quick brown fox.<|im_end|>\n<|im_start|>assistant\n"
     )
+
+
+@pytest.mark.parametrize(
+    ("flags", "latched"),
+    [({}, False), ({"keep_listen_on_speech": True}, True), ({"allow_speech_interruption": True}, True)],
+)
+def test_kept_listen_latches_the_turn_end_only_when_the_session_allows_yielding(flags, latched):
+    state = _MiniCPMO45Stage0SessionState(
+        session_id="s0", current_turn_ended=False, pending_speech_response_open=True, **flags
+    )
+    record_turn_sample(state, 6, {"listen_token_id": 6}, {}, terminator=True)
+    assert state.current_turn_ended is latched
+    assert state.pending_speech_response_open is not latched

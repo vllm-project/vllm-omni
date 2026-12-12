@@ -13,6 +13,7 @@
 """Inference-only HunYuan V1 internals vendored for vllm-omni HunyuanImage3."""
 
 from itertools import islice
+from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
@@ -49,6 +50,9 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.sequence import IntermediateTensors
 from vllm.v1.attention.backend import AttentionType
+
+if TYPE_CHECKING:
+    from .hunyuan_image3 import HunyuanImage3RotaryEmbedding
 
 
 def _is_moe(config: PretrainedConfig) -> bool:
@@ -192,7 +196,7 @@ class HunYuanAttention(nn.Module):
 
     def forward(
         self,
-        positions: torch.Tensor,
+        positions: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         hidden_states: torch.Tensor,
         kv_states: tuple[torch.Tensor] | None = None,
     ) -> torch.Tensor:
@@ -298,7 +302,7 @@ class HunYuanCrossAttention(nn.Module):
 
     def forward(
         self,
-        positions: torch.Tensor,
+        positions: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         hidden_states: torch.Tensor,
         kv_states: tuple[torch.Tensor] | None = None,
     ) -> torch.Tensor:
@@ -433,6 +437,7 @@ class HunYuanDecoderLayer(nn.Module):
         prefix: str = "",
         layer_id: int = -1,
         enable_eplb: bool = False,
+        moe_block_cls: type[HunYuanSparseMoeBlock] = HunYuanSparseMoeBlock,
     ) -> None:
         super().__init__()
         assert layer_id >= 0
@@ -479,7 +484,7 @@ class HunYuanDecoderLayer(nn.Module):
             raise RuntimeError(f"Unsupported attention type: {attention_type}")
 
         if _is_moe(config):
-            self.mlp = HunYuanSparseMoeBlock(
+            self.mlp = moe_block_cls(
                 config=config,
                 quant_config=quant_config,
                 layer_id=layer_id,
@@ -501,7 +506,7 @@ class HunYuanDecoderLayer(nn.Module):
 
     def forward(
         self,
-        positions: torch.Tensor,
+        positions: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         hidden_states: torch.Tensor,
         residual: torch.Tensor | None,
         kv_states: tuple[torch.Tensor] | None = None,
@@ -535,12 +540,20 @@ class HunYuanDecoderLayer(nn.Module):
     }
 )
 class HunYuanModel(nn.Module, EagleModelMixin):
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        moe_block_cls: type[HunYuanSparseMoeBlock] = HunYuanSparseMoeBlock,
+        quant_config: QuantizationConfig | None = None,
+    ):
         super().__init__()
 
         config = vllm_config.model_config.hf_config
         cache_config = vllm_config.cache_config
-        quant_config = vllm_config.quant_config
+        if quant_config is None:
+            quant_config = vllm_config.quant_config
 
         eplb_config = vllm_config.parallel_config.eplb_config
         enable_eplb = vllm_config.parallel_config.enable_eplb
@@ -549,6 +562,7 @@ class HunYuanModel(nn.Module, EagleModelMixin):
         self.config = config
         self.quant_config = quant_config
 
+        self.shared_rotary_emb: HunyuanImage3RotaryEmbedding | None = None
         self.vocab_size = config.vocab_size
 
         if get_pp_group().is_first_rank or (config.tie_word_embeddings and get_pp_group().is_last_rank):
@@ -562,6 +576,7 @@ class HunYuanModel(nn.Module, EagleModelMixin):
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers,
             lambda prefix: HunYuanDecoderLayer(
+                moe_block_cls=moe_block_cls,
                 config=config,
                 layer_id=int(prefix.split(".")[-1]),
                 cache_config=cache_config,
@@ -600,9 +615,11 @@ class HunYuanModel(nn.Module, EagleModelMixin):
         cla_factor = _get_cla_factor(self.config)
         prev_kv_states = None
         aux_hidden_states = self._maybe_add_hidden_state([], 0, hidden_states, residual)
+        shared_rope = self.shared_rotary_emb
+        layer_positions = positions if shared_rope is None else shared_rope.cos_sin(positions)
         for i, layer in enumerate(islice(self.layers, self.start_layer, self.end_layer)):
             hidden_states, residual, kv_states = layer(
-                positions,
+                layer_positions,
                 hidden_states,
                 residual,
                 prev_kv_states,

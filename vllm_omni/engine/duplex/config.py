@@ -44,6 +44,37 @@ class DuplexConfigError(ValueError):
         self.param = param
 
 
+def _output_modalities(payload: Mapping[str, object]) -> tuple[str, ...] | None:
+    """Preserve omission and validate both spellings before applying defaults."""
+    resolved: tuple[str, ...] | None = None
+    for name in ("modalities", "output_modalities"):
+        if name not in payload:
+            continue
+        value = payload[name]
+        if (
+            not isinstance(value, list | tuple)
+            or not value
+            or any(not isinstance(item, str) or item.lower() not in {"text", "audio"} for item in value)
+        ):
+            raise DuplexConfigError("Output modalities must be a nonempty list of text and/or audio", param=name)
+        current = tuple(item.lower() for item in value)
+        if len(set(current)) != len(current):
+            raise DuplexConfigError("Output modalities must not contain duplicates", param=name)
+        if resolved is not None and set(resolved) != set(current):
+            raise DuplexConfigError("modalities and output_modalities disagree", param=name)
+        resolved = current
+    return resolved
+
+
+def _session_action_capture(value: object) -> bool:
+    """A JSON boolean; an explicit null is rejected like any other non-boolean."""
+    if not isinstance(value, bool):
+        raise DuplexConfigError(
+            "action_capture must be a boolean", code="invalid_action_capture", param="action_capture"
+        )
+    return value
+
+
 class DuplexOverlapPolicy(str, Enum):
     LISTEN_ONLY = "listen_only"
     BARGE_IN_ON_SPEECH = "barge_in_on_speech"
@@ -96,9 +127,13 @@ class DuplexCapabilities:
     """
 
     supports_session_adapter: bool = True
+    supported_output_modalities: frozenset[str] = field(default_factory=lambda: frozenset({"text", "audio"}))
+    default_output_modalities: tuple[str, ...] = ("text", "audio")
     supports_model_native_turn_policy: bool = False
     supports_external_turn_signal: bool = True
     supports_client_commit: bool = True
+    #: Native input units carry their committed item id back when consumed.
+    supports_input_processing_ack: bool = field(default=False, kw_only=True)
     supports_barge_in: bool = True
     supports_playback_ack: bool = True
     supports_input_append: bool = False
@@ -128,6 +163,16 @@ class DuplexCapabilities:
     supports_session_resume: bool = False
     session_admission_mode: str = "serving_managed"
     supports_audio_truncate: bool = False
+    #: ``none`` refuses ``tools``; ``declared`` takes client tools; ``delegate_only``
+    #: takes only the model's own delegate function.
+    tool_mode: str = "none"
+    #: What turns an accepted result into model output: ``client_response_create``,
+    #: ``automatic``, ``next_observation``, or ``none`` without tools.
+    function_call_output_continuation: str = "none"
+    #: Most tools one session may declare; ``None`` means no model limit.
+    max_tools: int | None = 0
+    #: A committed input is a user turn, so it can lift a repeat-call block.
+    clears_function_call_block_on_user_commit: bool = False
     #: Whether this model can serve ``/v1/chat/completions`` on a duplex
     #: session. That needs one thing the protocol cannot assume: the model
     #: honours ``DuplexSessionConfig.initial_user_text``, so a turn can be
@@ -151,13 +196,24 @@ class DuplexCapabilities:
     #: (RFC #8325). Set by the engine from ``duplex_session.collect_stats``, never by
     #: a plugin; see :func:`apply_session_stats_capability`.
     supports_session_stats: bool = False
+    #: Plugin-declared: the sampler can emit per-action records with
+    #: pre-truncation joint logprobs (compose via :func:`apply_action_capture_capability`).
+    supports_action_capture: bool = False
+
+    @property
+    def emits_audio(self) -> bool:
+        """Whether the bound deployment can generate audio output."""
+        return "audio" in self.supported_output_modalities
 
     def as_dict(self) -> dict[str, object]:
         return {
+            "supported_output_modalities": sorted(self.supported_output_modalities),
+            "default_output_modalities": list(self.default_output_modalities),
             "supports_session_adapter": self.supports_session_adapter,
             "supports_model_native_turn_policy": self.supports_model_native_turn_policy,
             "supports_external_turn_signal": self.supports_external_turn_signal,
             "supports_client_commit": self.supports_client_commit,
+            "supports_input_processing_ack": self.supports_input_processing_ack,
             "supports_barge_in": self.supports_barge_in,
             "supports_playback_ack": self.supports_playback_ack,
             "supports_input_append": self.supports_input_append,
@@ -183,6 +239,10 @@ class DuplexCapabilities:
             "supports_session_resume": self.supports_session_resume,
             "session_admission_mode": self.session_admission_mode,
             "supports_audio_truncate": self.supports_audio_truncate,
+            "tool_mode": self.tool_mode,
+            "function_call_output_continuation": self.function_call_output_continuation,
+            "max_tools": self.max_tools,
+            "clears_function_call_block_on_user_commit": self.clears_function_call_block_on_user_commit,
             "supports_image_input": self.supports_image_input,
             "supports_text_only_turn": self.supports_text_only_turn,
             "requires_model_runner_kv": self.requires_model_runner_kv,
@@ -191,16 +251,29 @@ class DuplexCapabilities:
                 "model_native_duplex" if self.supports_model_native_turn_policy else "turn_based_duplex"
             ),
             "adapter_patterns": self.adapter_patterns,
-            "input_modes": ["append_audio_chunk"],
+            "input_modes": ["append_audio_chunk"] + (["append_text"] if self.accepts_input_modality("text") else []),
             "signal_sources": self.signal_sources,
             "stage_handoff_transport": self.stage_handoff_transport,
             "chunk_period_ms": self.chunk_period_ms,
             "target_barge_in_latency_ms": self.target_barge_in_latency_ms,
             "supports_session_stats": self.supports_session_stats,
+            "supports_action_capture": self.supports_action_capture,
         }
 
     def accepts_input_modality(self, modality: str) -> bool:
         return modality in self.required_input_modalities or modality in self.optional_input_modalities
+
+    def resolve_output_modalities(self, modalities: list[str] | None) -> list[str]:
+        requested = _output_modalities({"modalities": modalities}) if modalities is not None else None
+        resolved = requested if requested is not None else self.default_output_modalities
+        unsupported = set(resolved) - self.supported_output_modalities
+        if unsupported:
+            raise DuplexConfigError(
+                f"Deployment does not support output modalities: {', '.join(sorted(unsupported))}",
+                code="unsupported_output_modality",
+                param="modalities",
+            )
+        return list(resolved)
 
     def allows_video_without_audio(self) -> bool:
         """Whether video without speech/audio is legal turn content (AURA video-compulsory)."""
@@ -253,6 +326,14 @@ def apply_session_stats_capability(capabilities: DuplexCapabilities, collect_sta
     if capabilities.supports_session_stats == bool(collect_stats):
         return capabilities
     return replace(capabilities, supports_session_stats=bool(collect_stats))
+
+
+def apply_action_capture_capability(capabilities: DuplexCapabilities, allow_action_capture: bool) -> DuplexCapabilities:
+    """Advertise ``supports_action_capture`` only when plugin AND deployment allow
+    it; the gate is a veto (default true) — the opt-in is the session knob."""
+    if capabilities.supports_action_capture and not allow_action_capture:
+        return replace(capabilities, supports_action_capture=False)
+    return capabilities
 
 
 @dataclass
@@ -341,10 +422,90 @@ def resolve_tool_result_timeout_s(extra_body: Mapping[str, object] | None) -> fl
     return timeout
 
 
+#: ``extra_body`` keys of the tool-call policies. Like the deadline above, they
+#: are set when the session opens, because pending calls were made under them.
+FUNCTION_CALL_RETRY_POLICY_KEY = "function_call_retry_policy"
+FUNCTION_CALL_INTERRUPT_POLICY_KEY = "function_call_interrupt_policy"
+_FUNCTION_CALL_POLICIES: dict[str, tuple[str, ...]] = {
+    FUNCTION_CALL_RETRY_POLICY_KEY: ("user_turn", "never"),
+    FUNCTION_CALL_INTERRUPT_POLICY_KEY: ("cancel", "keep"),
+}
+
+
+def resolve_function_call_policy(extra_body: Mapping[str, object] | None, key: str) -> str:
+    """Read one tool-call policy; the first listed value is its default."""
+    allowed = _FUNCTION_CALL_POLICIES[key]
+    value = extra_body.get(key) if extra_body else None
+    if value is None:
+        return allowed[0]
+    if value not in allowed:
+        raise DuplexConfigError(
+            f"{key} must be one of {', '.join(allowed)}, got {value!r}",
+            code="invalid_function_call_policy",
+            param=key,
+        )
+    return str(value)
+
+
+def effective_function_call_retry_policy(
+    capabilities: DuplexCapabilities, extra_body: Mapping[str, object] | None
+) -> str:
+    """The retry policy this session actually applies.
+
+    ``user_turn`` needs a user-turn boundary. A model without one keeps a block
+    for the session, whatever was requested.
+    """
+    policy = resolve_function_call_policy(extra_body, FUNCTION_CALL_RETRY_POLICY_KEY)
+    return policy if capabilities.clears_function_call_block_on_user_commit else "never"
+
+
+def validate_function_call_policies(extra_body: Mapping[str, object] | None) -> None:
+    for key in _FUNCTION_CALL_POLICIES:
+        resolve_function_call_policy(extra_body, key)
+
+
+#: ``extra_body`` key and value that make a session input-clocked (``session/input_clock.py``).
+INPUT_CLOCK_KEY = "clock"
+INPUT_CLOCK_VALUE = "input"
+
+
+def input_clocked(extra_body: object) -> bool:
+    """Whether a session's ``extra_body`` opts into the input clock (``clock: "input"``)."""
+    return isinstance(extra_body, Mapping) and extra_body.get(INPUT_CLOCK_KEY) == INPUT_CLOCK_VALUE
+
+
+def apply_input_clock_capabilities(
+    capabilities: DuplexCapabilities, extra_body: object, *, input_modalities: frozenset[str] | None = None
+) -> DuplexCapabilities:
+    """The capabilities of an input-clocked session: no overlapping turns, and only the model's clocked modalities.
+
+    The clock credits outputs to the model units in order, so the runner keeps
+    the concurrent-turn gate shut in such a session and a commit during a
+    response waits for it (the deferred-turn path). The session's advertised
+    capabilities say so (no ``supports_concurrent_turn_requests``), instead of
+    repeating the model's flag. ``input_modalities``
+    (``DuplexModelPlugin.input_clock_input_modalities``) keeps only those input
+    modalities: the modality check then refuses the others
+    (``invalid_input_modality``), and the client sees it in the capabilities.
+    """
+    if not input_clocked(extra_body):
+        return capabilities
+    if capabilities.supports_concurrent_turn_requests:
+        capabilities = replace(capabilities, supports_concurrent_turn_requests=False)
+    if input_modalities is not None:
+        capabilities = replace(
+            capabilities,
+            required_input_modalities=capabilities.required_input_modalities & input_modalities,
+            optional_input_modalities=capabilities.optional_input_modalities & input_modalities,
+        )
+    return capabilities
+
+
 @dataclass
 class DuplexSessionConfig:
     model: str | None = None
-    modalities: list[str] = field(default_factory=lambda: ["text", "audio"])
+    # Defaults are deployment facts, resolved by session admission before model work.
+    modalities: list[str] | None = None
     instructions: str | None = None
     #: Text the session treats as the user's opening turn. A caller that cannot
     #: reach the model by speech (an HTTP request, a batch job) puts its prompt
@@ -355,6 +516,11 @@ class DuplexSessionConfig:
     response_format: str = "wav"
     temperature: float | None = None
     max_tokens: int | None = None
+    #: Record per-step policy payloads with pre-truncation joint logprobs;
+    #: set when the session opens and immutable afterwards.
+    action_capture: bool = False
+    #: Seeds the per-request generators; the derived effective seed rides each record.
+    seed: int | None = None
     speed: float | None = None
     use_tts_template: bool = True
     idle_timeout_s: float = 300.0
@@ -371,11 +537,12 @@ class DuplexSessionConfig:
         # validated here; the Realtime path assigns ``extra_body`` after
         # construction and re-validates in ``from_event``.
         resolve_tool_result_timeout_s(self.extra_body)
+        validate_function_call_policies(self.extra_body)
 
     def as_dict(self) -> dict[str, object]:
         return {
             "model": self.model,
-            "modalities": list(self.modalities),
+            **({"modalities": list(self.modalities)} if self.modalities is not None else {}),
             "instructions": self.instructions,
             "initial_user_text": self.initial_user_text,
             "voice": self.voice,
@@ -383,6 +550,8 @@ class DuplexSessionConfig:
             "response_format": self.response_format,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
+            "action_capture": self.action_capture,
+            "seed": self.seed,
             "speed": self.speed,
             "use_tts_template": self.use_tts_template,
             "idle_timeout_s": self.idle_timeout_s,
@@ -398,6 +567,24 @@ class DuplexSessionConfig:
     def normalized(self) -> DuplexSessionConfig:
         """Apply the clamps / defaults ``from_event`` applies to a wire object (typed configs skip them)."""
         return DuplexSessionConfig.from_event({"session": self.as_dict()})
+
+    @property
+    def resolved_modalities(self) -> list[str]:
+        """Output modalities after admission; ``None`` means the deployment default is not applied yet."""
+        if self.modalities is None:
+            raise RuntimeError("output modalities are unresolved; apply with_output_capabilities() first")
+        return self.modalities
+
+    def with_output_capabilities(self, capabilities: DuplexCapabilities) -> DuplexSessionConfig:
+        modalities = capabilities.resolve_output_modalities(self.modalities)
+        if not capabilities.emits_audio:
+            for name, unsupported in (
+                ("voice", bool(_normalized_voice(self.voice))),
+                ("speed", self.speed not in (None, 1)),
+            ):
+                if unsupported:
+                    raise DuplexConfigError(f"{name} requires audio output", code="unsupported_parameter", param=name)
+        return replace(self, modalities=modalities)
 
     @classmethod
     def from_event(cls, event: dict[str, object]) -> DuplexSessionConfig:
@@ -426,6 +613,13 @@ class DuplexSessionConfig:
             config.temperature = float(source["temperature"])
         if isinstance(source.get("max_tokens"), int):
             config.max_tokens = int(source["max_tokens"])
+        if "action_capture" in source:
+            config.action_capture = _session_action_capture(source["action_capture"])
+        seed = source.get("seed")
+        if isinstance(seed, bool) or (seed is not None and not isinstance(seed, int)):
+            raise DuplexConfigError("session seed must be an integer or null", code="invalid_seed", param="seed")
+        if "seed" in source:
+            config.seed = seed
         if isinstance(source.get("speed"), int | float):
             config.speed = float(source["speed"])
         if isinstance(source.get("idle_timeout_s"), int | float):
@@ -442,8 +636,8 @@ class DuplexSessionConfig:
             config.playback_commit_policy = cls._normalize_playback_commit_policy(source["playback_commit_policy"])
         if isinstance(source.get("watermarking"), bool):
             config.watermarking = source["watermarking"]
-        if isinstance(source.get("modalities"), list) and all(isinstance(x, str) for x in source["modalities"]):
-            config.modalities = list(source["modalities"])
+        modalities = _output_modalities(source)
+        config.modalities = list(modalities) if modalities is not None else None
         if isinstance(source.get("extra_body"), dict):
             config.extra_body = dict(source["extra_body"])
             extra = config.extra_body
@@ -463,6 +657,7 @@ class DuplexSessionConfig:
             if isinstance(playback_commit_policy, str):
                 config.playback_commit_policy = cls._normalize_playback_commit_policy(playback_commit_policy)
         resolve_tool_result_timeout_s(config.extra_body)
+        validate_function_call_policies(config.extra_body)
         return config
 
     @classmethod
@@ -556,7 +751,7 @@ class DuplexSessionConfig:
         resolved_model = payload.get("model") if isinstance(payload.get("model"), str) else model
         session: dict[str, object] = {
             "model": resolved_model,
-            "modalities": payload.get("modalities") or payload.get("output_modalities") or ["text", "audio"],
+            **({"modalities": list(modalities)} if (modalities := _output_modalities(payload)) is not None else {}),
             "instructions": payload.get("instructions"),
             # Not a Realtime field, but a session one: a client that cannot
             # reach the model by speech seeds its opening turn here. Without
@@ -572,6 +767,8 @@ class DuplexSessionConfig:
                 or payload.get("max_output_tokens")
                 or payload.get("max_tokens")
             ),
+            **({"action_capture": payload["action_capture"]} if "action_capture" in payload else {}),
+            **({"seed": payload["seed"]} if "seed" in payload else {}),
             "speed": speed,
             "idle_timeout_s": payload.get("idle_timeout_s") or 300.0,
             "watermarking": payload.get("watermarking"),
@@ -591,7 +788,7 @@ class DuplexSessionConfig:
 
         Raises :class:`DuplexConfigError` (``code`` in ``model_update_unsupported``,
         ``voice_update_after_audio_unsupported``, ``ref_audio_update_unsupported``,
-        ``watermarking_update_unsupported``)
+        ``watermarking_update_unsupported``, ``action_capture_update_unsupported``)
         when the patch changes something a live session cannot change.
         ``audio_started`` is ``playback.generated_ms > 0 or playback.sent_ms > 0``.
         """
@@ -607,6 +804,7 @@ class DuplexSessionConfig:
         # Any: the patch is read with ``isinstance(payload.get(...))`` guards and consumed
         # through ``payload[...]``; typing the values ``object`` would need a cast per read.
         payload: dict[str, Any] = dict(patch)
+        modalities = _output_modalities(payload)
         model = payload.get("model")
         audio_config = payload.get("audio")
         audio_input = audio_config.get("input") if isinstance(audio_config, dict) else None
@@ -677,6 +875,24 @@ class DuplexSessionConfig:
             self.response_format = duplex_response_format(response_format)
         if isinstance(payload.get("temperature"), int | float):
             self.temperature = float(payload["temperature"])
+        if "action_capture" in payload:
+            action_capture_patch = _session_action_capture(payload["action_capture"])
+            if action_capture_patch != self.action_capture:
+                raise DuplexConfigError(
+                    "session.update cannot change action_capture after the session is open",
+                    code="action_capture_update_unsupported",
+                    param="action_capture",
+                )
+        if "seed" in payload:
+            seed_patch = payload["seed"]
+            if isinstance(seed_patch, bool) or (seed_patch is not None and not isinstance(seed_patch, int)):
+                raise DuplexConfigError("session seed must be an integer or null", code="invalid_seed", param="seed")
+            if seed_patch != self.seed:
+                raise DuplexConfigError(
+                    "session.update cannot change seed after the session is open",
+                    code="action_capture_update_unsupported",
+                    param="seed",
+                )
         speed = payload.get("speed")
         if not isinstance(speed, int | float) and isinstance(audio_output, dict):
             speed = audio_output.get("speed")
@@ -701,8 +917,7 @@ class DuplexSessionConfig:
             self.overlap_silence_rms = max(0.0, float(payload["overlap_silence_rms"]))
         if isinstance(payload.get("playback_commit_policy"), str):
             self.playback_commit_policy = self._normalize_playback_commit_policy(str(payload["playback_commit_policy"]))
-        modalities = payload.get("modalities") or payload.get("output_modalities")
-        if isinstance(modalities, list) and all(isinstance(item, str) for item in modalities):
+        if modalities is not None:
             self.modalities = list(modalities)
         # A realtime client resends the whole session. Resolve the deadline the
         # same way ``from_realtime`` does: a top-level key wins over ``extra_body``.
@@ -728,6 +943,16 @@ class DuplexSessionConfig:
                     code="tool_result_timeout_update_unsupported",
                     param=TOOL_RESULT_TIMEOUT_KEY,
                 )
+        if isinstance(extra_body_patch, dict):
+            for key in _FUNCTION_CALL_POLICIES:
+                if key in extra_body_patch and resolve_function_call_policy(
+                    extra_body_patch, key
+                ) != resolve_function_call_policy(self.extra_body, key):
+                    raise DuplexConfigError(
+                        f"session.update cannot change {key} after the session is open",
+                        code="function_call_policy_update_unsupported",
+                        param=key,
+                    )
         if isinstance(payload.get("extra_body"), dict):
             self.extra_body.update(payload["extra_body"])
             extra = payload["extra_body"]
@@ -830,6 +1055,7 @@ class ResponseCreateOptions:
         response_payload: Mapping[str, object],
         *,
         private_runtime_config_keys: frozenset[str] = frozenset(),
+        capabilities: DuplexCapabilities | None = None,
     ) -> ResponseCreateOptions:
         """Parse an OpenAI Realtime ``response`` object into response-scoped options.
 
@@ -844,6 +1070,7 @@ class ResponseCreateOptions:
         )
 
         payload: dict[str, object] = dict(response_payload)
+        modalities = _output_modalities(payload)
         audio_config = payload.get("audio")
         audio_output = audio_config.get("output") if isinstance(audio_config, dict) else None
         nested_voice = audio_output.get("voice") if isinstance(audio_output, dict) else None
@@ -859,11 +1086,6 @@ class ResponseCreateOptions:
             or payload.get("tools") is not None
             or payload.get("tool_choice") is not None
         )
-        if unsupported:
-            raise DuplexConfigError(
-                "response.create options are not supported by a model-native duplex session",
-                code="unsupported_native_response_options",
-            )
         instructions = str(payload["instructions"]) if isinstance(payload.get("instructions"), str) else None
         voice = payload.get("voice")
         if not isinstance(voice, str) and isinstance(audio_output, dict):
@@ -887,6 +1109,17 @@ class ResponseCreateOptions:
         if not isinstance(speed, int | float) and isinstance(audio_output, dict):
             speed = audio_output.get("speed")
         speed = float(speed) if isinstance(speed, int | float) else None
+        if capabilities is not None:
+            DuplexSessionConfig(
+                modalities=list(modalities) if modalities is not None else None,
+                voice=voice,
+                speed=speed,
+            ).with_output_capabilities(capabilities)
+        if unsupported:
+            raise DuplexConfigError(
+                "response.create options are not supported by a model-native duplex session",
+                code="unsupported_native_response_options",
+            )
         max_tokens = (
             payload.get("max_response_output_tokens")
             if "max_response_output_tokens" in payload
@@ -898,11 +1131,6 @@ class ResponseCreateOptions:
             token_limit = realtime_max_output_tokens(max_tokens)
         else:
             token_limit = None
-        modalities = payload.get("modalities") or payload.get("output_modalities")
-        if isinstance(modalities, list) and all(isinstance(item, str) for item in modalities):
-            modalities = tuple(modalities)
-        else:
-            modalities = None
         response_extra: dict[str, object] = {}
         conversation = payload.get("conversation")
         if isinstance(conversation, str):

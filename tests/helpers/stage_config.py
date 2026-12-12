@@ -254,6 +254,23 @@ def modify_stage_config(
     return str(output_path)
 
 
+def write_deploy_overlay(base_path: str, overlay: dict[str, Any]) -> str:
+    """Write a deploy overlay inheriting ``base_path`` and return its path.
+
+    For deploy YAMLs that are themselves overlays (``modify_stage_config`` only
+    updates stages the file already lists, and its temp copy would break a
+    relative ``base_config``). Stage entries merge by ``stage_id``.
+    """
+    path = Path(base_path).resolve()
+    if not path.exists():
+        raise FileNotFoundError(f"yaml does not exist: {path}")
+    output_fd, output_path = tempfile.mkstemp(prefix=f"{path.stem}_", suffix=".yaml")
+    atexit.register(Path(output_path).unlink, missing_ok=True)
+    with os.fdopen(output_fd, "w", encoding="utf-8") as f:
+        yaml.dump({"base_config": str(path), **overlay}, f, default_flow_style=None, sort_keys=False)
+    return str(output_path)
+
+
 # ``stage_config.py`` lives under ``tests/helpers/``; repo root is three parents up.
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _DEPLOY_DIR = _REPO_ROOT / "vllm_omni" / "deploy"
@@ -267,7 +284,7 @@ _CI_OVERLAYS: dict[str, dict[str, Any]] = {
         "base_config": "voxcpm2.yaml",
         # Run-level test modifiers inspect the raw overlay before resolving its
         # base config. Keep a stage-id anchor so those modifiers can preserve
-        # the inherited stage while applying CI-only runner selection.
+        # the inherited stage when applying CI-only stage settings.
         "stages": [{"stage_id": 0}],
         "platforms": {
             "rocm": {
@@ -308,10 +325,9 @@ _CI_OVERLAYS: dict[str, dict[str, Any]] = {
                 "max_model_len": 16384,
                 "max_num_batched_tokens": 16384,
                 "max_num_seqs": 1,
-                # Thinker owns its card. On a 22 GiB L4 (build 18653, vLLM 0.32.0),
-                # util 0.9 left 0.8 GiB of KV after the 16.78 GiB weights, runner
-                # buffers and the 16384-token prefill peak; one 16384-token request
-                # needs 0.88 GiB.
+                # Shared overlay: Thinker owns one card; some consumers have only two.
+                # Native V2's 16K context did not fit one L4 at 0.95 in the rc3 run.
+                # The four-card documentation suite adds TP2 locally; keep it there.
                 "gpu_memory_utilization": 0.95,
                 "skip_mm_profiling": True,
                 "default_sampling_params": {"max_tokens": 128},
@@ -363,7 +379,10 @@ _CI_OVERLAYS: dict[str, dict[str, Any]] = {
                         "gpu_memory_utilization": 0.3,
                         "max_num_batched_tokens": 4096,
                         "max_model_len": 4096,
-                        "devices": "2",
+                        # Shares the talker's card, as the base XPU deploy and
+                        # the ROCm overlay above do: 0.5 + 0.3 of one card, so
+                        # the whole pipeline fits on two.
+                        "devices": "1",
                     },
                 ],
             },
@@ -475,7 +494,7 @@ _CI_OVERLAYS: dict[str, dict[str, Any]] = {
             {
                 "stage_id": 0,
                 "devices": "0",
-                "gpu_memory_utilization": 0.85,
+                "gpu_memory_utilization": 0.86,
                 "max_num_seqs": 6,
                 "max_model_len": 32768,
                 "mm_processor_cache_gb": 0,
@@ -547,7 +566,7 @@ _CI_OVERLAYS: dict[str, dict[str, Any]] = {
             {
                 "stage_id": 0,
                 "max_num_seqs": 3,
-                "gpu_memory_utilization": 0.45,
+                "gpu_memory_utilization": 0.48,
             },
             {
                 "stage_id": 1,
@@ -585,7 +604,7 @@ _CI_OVERLAYS: dict[str, dict[str, Any]] = {
             {
                 "stage_id": 0,
                 "max_num_seqs": 1,
-                "gpu_memory_utilization": 0.45,
+                "gpu_memory_utilization": 0.48,
                 "output_connectors": {"to_stage_1": "mooncake_connector"},
             },
             {
@@ -653,6 +672,69 @@ _CI_OVERLAYS: dict[str, dict[str, Any]] = {
                 },
             },
         ],
+    },
+    # All three Qwen2.5-Omni stages on ONE card, for single-card CI lanes.
+    # Validated on an Arc Pro B60 (24 GiB) with Qwen2.5-Omni-3B: the per-stage
+    # utils sum to 0.85 of the card and left 4.98 GiB of thinker KV and
+    # 2.92 GiB of talker KV. The 7B thinker needs 16.78 GiB of weights on its
+    # own, so that size still needs the two-card deploy.
+    "qwen2_5_omni_1card": {
+        "base_config": "qwen2_5_omni.yaml",
+        "async_chunk": False,
+        "stages": [
+            {
+                "stage_id": 0,
+                "max_model_len": 16384,
+                "max_num_batched_tokens": 16384,
+                "max_num_seqs": 1,
+                "gpu_memory_utilization": 0.45,
+                "enforce_eager": True,
+                "skip_mm_profiling": True,
+                "mm_processor_cache_gb": 0,
+                "devices": "0",
+                "default_sampling_params": {"max_tokens": 128},
+            },
+            {
+                "stage_id": 1,
+                "max_model_len": 16384,
+                "max_num_batched_tokens": 16384,
+                "max_num_seqs": 1,
+                "gpu_memory_utilization": 0.25,
+                "enforce_eager": True,
+                "skip_mm_profiling": True,
+                "devices": "0",
+            },
+            {
+                "stage_id": 2,
+                "max_model_len": 16384,
+                "max_num_batched_tokens": 16384,
+                "max_num_seqs": 1,
+                "gpu_memory_utilization": 0.15,
+                "enforce_eager": True,
+                "enable_flashinfer_autotune": False,
+                "async_scheduling": False,
+                "devices": "0",
+            },
+        ],
+        # The base config's own platforms: section puts the talker and code2wav
+        # on device 1 and raises the utils (0.9/0.5/0.3), which is the two-card
+        # XPU deploy. Re-pin them here so the single-card layout survives the
+        # platform merge.
+        "platforms": {
+            "xpu": {
+                "stages": [
+                    {"stage_id": 0, "gpu_memory_utilization": 0.45, "enforce_eager": True, "devices": "0"},
+                    {
+                        "stage_id": 1,
+                        "gpu_memory_utilization": 0.25,
+                        "enforce_eager": True,
+                        "devices": "0",
+                        "env": {"VLLM_XPU_USE_SAMPLER_KERNEL": "0"},
+                    },
+                    {"stage_id": 2, "gpu_memory_utilization": 0.15, "devices": "0"},
+                ],
+            },
+        },
     },
     # Single-stage thinker-only topology for the abort test.
     "qwen2_5_omni_thinker_only": {
@@ -827,77 +909,11 @@ def _delete_dummy_load_format(
     )
 
 
-# Weekly CI sets this so the launched deploy YAML selects the runner. Upstream
-# VLLM_USE_V2_MODEL_RUNNER does not: Omni stages read deploy ``model_runner``.
-_CI_MODEL_RUNNER_ENV = "VLLM_OMNI_CI_MODEL_RUNNER"
-
-
-def _ci_model_runner_override() -> str | None:
-    raw = os.environ.get(_CI_MODEL_RUNNER_ENV, "").strip().lower()
-    if not raw:
-        return None
-    if raw not in {"v1", "v2"}:
-        raise ValueError(f"{_CI_MODEL_RUNNER_ENV} must be 'v1' or 'v2', got {raw!r}")
-    return raw
-
-
-def _apply_ci_model_runner(stage_config_path: str | None) -> str | None:
-    """Write deploy-level ``model_runner`` into a copy of the launch YAML.
-
-    A stage that already sets ``model_runner`` keeps that pin. A CUDA platform
-    block that already sets it is updated too, because that platform value
-    replaces the deploy-level choice when the server loads the file.
-    """
-    runner = _ci_model_runner_override()
-    if runner is None:
-        return stage_config_path
-    if stage_config_path is None:
-        raise ValueError(
-            f"{_CI_MODEL_RUNNER_ENV} is set but this test did not provide a deploy config. "
-            "Weekly CI cannot select model_runner without a deploy YAML."
-        )
-
-    path = Path(stage_config_path)
-    with open(path, encoding="utf-8") as f:
-        config = yaml.safe_load(f) or {}
-    if not isinstance(config, dict):
-        raise ValueError(f"Deploy YAML must be a mapping: {stage_config_path}")
-    config["model_runner"] = runner
-    base_config = config.get("base_config")
-    if isinstance(base_config, str) and not Path(base_config).is_absolute():
-        # The copy lives in the temp directory, so a relative base would no
-        # longer resolve next to the original file.
-        config["base_config"] = str((path.parent / base_config).resolve())
-    # Platform model_runner replaces the deploy-level value at load time, including
-    # a value inherited through base_config. Put the override on this file so the
-    # overlay wins without dropping the base platform's other fields.
-    resolved = resolve_deploy_yaml(path)
-    resolved_cuda = (resolved.get("platforms") or {}).get("cuda") if isinstance(resolved, dict) else None
-    local_platforms = config.get("platforms")
-    local_cuda = local_platforms.get("cuda") if isinstance(local_platforms, dict) else None
-    if (isinstance(resolved_cuda, dict) and "model_runner" in resolved_cuda) or (
-        isinstance(local_cuda, dict) and "model_runner" in local_cuda
-    ):
-        platforms = config.setdefault("platforms", {})
-        if isinstance(platforms, dict):
-            cuda = platforms.setdefault("cuda", {})
-            if isinstance(cuda, dict):
-                cuda["model_runner"] = runner
-
-    output_fd, output_path = tempfile.mkstemp(prefix=f"{path.stem}_", suffix=".yaml")
-    atexit.register(Path(output_path).unlink, missing_ok=True)
-    with os.fdopen(output_fd, "w", encoding="utf-8") as f:
-        yaml.dump(config, f, default_flow_style=None, sort_keys=False, allow_unicode=True, indent=2)
-    return output_path
-
-
 def stage_config_path_for_run_level(stage_config_path: str | None, run_level: str) -> str | None:
     """Apply run-level deploy YAML tweaks for weight loading (dummy vs real)."""
     if run_level in {"advanced_model", "full_model"}:
-        resolved = _delete_dummy_load_format(stage_config_path, run_level)
-    else:
-        resolved = _add_dummy_load_format(stage_config_path, run_level)
-    return _apply_ci_model_runner(resolved)
+        return _delete_dummy_load_format(stage_config_path, run_level)
+    return _add_dummy_load_format(stage_config_path, run_level)
 
 
 __all__ = [

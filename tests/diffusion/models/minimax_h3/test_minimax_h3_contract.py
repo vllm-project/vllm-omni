@@ -4,6 +4,7 @@
 import json
 import sys
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from multiprocessing.reduction import ForkingPickler
 from types import SimpleNamespace
 from typing import Any, TypeVar
@@ -37,6 +38,19 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 _ItemT = TypeVar("_ItemT")
 _ResultT = TypeVar("_ResultT")
+
+
+def _pipeline_config(**overrides):
+    """Config defaults read by partially constructed H3 pipelines in this module."""
+    fields = dict(
+        additional_config={},
+        step_execution=False,
+        cache_backend="none",
+        controlnet_model_path=None,
+        diffusion_offload_config=None,
+    )
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
 
 
 def _append_and_return(items: list[_ItemT], item: _ItemT, result: _ResultT) -> _ResultT:
@@ -411,7 +425,7 @@ def test_preencode_request_preserves_serving_codec_defaults(codec_extra, expecte
     pipeline.default_video_shift = 12.0
     pipeline.default_audio_shift = 3.0
     pipeline.device = torch.device("cpu")
-    pipeline.od_config = SimpleNamespace()
+    pipeline.od_config = _pipeline_config(diffusion_attention_schedule=None)
     pipeline.load_text_encoder = False
     pipeline.load_vae_encoder = False
     pipeline.text_encoder = object()
@@ -465,7 +479,7 @@ def test_h3_prepares_resolved_cache_state_immediately_before_denoise():
     pipeline.default_video_shift = 12.0
     pipeline.default_audio_shift = 3.0
     pipeline.device = torch.device("cpu")
-    pipeline.od_config = SimpleNamespace()
+    pipeline.od_config = _pipeline_config(diffusion_attention_schedule=None)
     pipeline.load_text_encoder = False
     pipeline.load_vae_encoder = False
     cache_spec = object()
@@ -707,6 +721,9 @@ def test_encoder_task_validation_and_transformer_routing():
     with pytest.raises(OmniClientError, match="serves"):
         pipeline._resolve_task("ref2va", {}, turbo_spec=fl2v_spec)
     assert pipeline._resolve_task("ref2va", {"image": object()}, turbo_spec=ref2v_spec) == "ref2va"
+    v1_2_spec = _turbo_spec("minimax_h3_fl2v_turbo_8step_v1.2_768p_bf16.safetensors")
+    with pytest.raises(OmniClientError, match="serves"):
+        pipeline._resolve_task("ref2va", {"image": object()}, turbo_spec=v1_2_spec)
     assert pipeline._resolve_task("t2va") == "t2va"
     assert pipeline._resolve_task("fl2va") == "fl2va"
     assert pipeline._resolve_task("ref2va") == "ref2va"
@@ -725,6 +742,10 @@ def test_encoder_task_validation_and_transformer_routing():
     pipeline.supported_tasks = frozenset({"ref2va"})
     assert pipeline._resolve_task("ref2va") == "ref2va"
     assert pipeline._resolve_task(None, {"audio": object()}, audio_mode="lock_source") == "ref2va"
+    assert (
+        pipeline._resolve_task("ref2va", {"image": object()}, turbo_spec=replace(v1_2_spec, ref2va_base=True))
+        == "ref2va"
+    )
 
     pipeline.partition = "combined"
     pipeline.supported_tasks = frozenset({"t2va", "fl2va", "ref2va"})
@@ -1093,7 +1114,7 @@ def test_decoder_stage_preserves_preencoded_frame_counts(monkeypatch, num_output
     decoder = object.__new__(MiniMaxH3DecoderPipeline)
     nn.Module.__init__(decoder)
     decoder.device = torch.device("cpu")
-    decoder.od_config = SimpleNamespace()
+    decoder.od_config = _pipeline_config()
     payload = {
         "video_latents": [torch.tensor([index]) for index in range(num_outputs)],
         "audio_latents": [torch.zeros(1) for _ in range(num_outputs)],
@@ -1260,7 +1281,7 @@ def _distilled_pipeline(diffuse_calls, base_schedule_by_partition):
     pipeline.default_video_shift = 12.0
     pipeline.default_audio_shift = 3.0
     pipeline.device = torch.device("cpu")
-    pipeline.od_config = SimpleNamespace()
+    pipeline.od_config = _pipeline_config(diffusion_attention_schedule=None)
     pipeline._base_schedule_by_partition = schedules
     pipeline.load_text_encoder = False
     pipeline.load_vae_encoder = False
@@ -1905,6 +1926,53 @@ def test_rainfusion_packed_padding_stays_mask_free_on_unaligned_lengths():
     assert metadata.extra["valid_kv_length"] == 5
 
 
+def test_sage_packed_padding_publishes_valid_kv_length_instead_of_a_mask():
+    """SAGE_ATTN rejects attn_mask, so an unaligned H3 request must reach it as a K/V prefix.
+
+    Drives the real backend class through the packed path: before SAGE_ATTN
+    advertised supports_prefix_kv_slicing, every request whose packed length
+    was not 64-aligned failed with "does not support attn_mask".
+    """
+    from vllm_omni.diffusion.attention.backends.sage_attn import SageAttentionBackend
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
+        MiniMaxH3Attention,
+    )
+
+    class FakeAttention(torch.nn.Module):
+        attn_backend = SageAttentionBackend
+
+        def __init__(self):
+            super().__init__()
+            self.metadata = None
+
+        def effective_attention(self):
+            return self, self.attn_backend, None
+
+        def forward(self, query, key, value, metadata):
+            self.metadata = metadata
+            return query
+
+    attention = object.__new__(MiniMaxH3Attention)
+    torch.nn.Module.__init__(attention)
+    attention.attention = FakeAttention()
+    q = torch.randn(8, 2, 4)
+
+    attention._run_packed_attention(
+        q,
+        q,
+        q,
+        # One request: 5 valid rows padded to the 8-row alignment boundary.
+        cu_seqlens=torch.tensor([0, 5, 8], dtype=torch.int32),
+        max_seqlen=5,
+        packed_total=8,
+    )
+
+    metadata = attention.attention.metadata
+    assert metadata is not None
+    assert metadata.attn_mask is None
+    assert metadata.extra["valid_kv_length"] == 5
+
+
 def _packed_backend(name: str, *, mask_free=False, prefix_kv_slicing=False, multi_doc=False):
     class FakeBackend:
         supports_prefix_kv_slicing = prefix_kv_slicing
@@ -2346,7 +2414,7 @@ def test_no_offload_keeps_text_encoder_resident():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline.od_config = SimpleNamespace(
+    pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
     )
@@ -2367,7 +2435,7 @@ def test_model_offload_uses_hooked_text_encoder_call():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline.od_config = SimpleNamespace(
+    pipeline.od_config = _pipeline_config(
         enable_cpu_offload=True,
         enable_layerwise_offload=False,
     )
@@ -2393,7 +2461,7 @@ def test_legacy_layer_offload_preserves_minimax_stage_lifecycle(enable_layerwise
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline.od_config = SimpleNamespace(
+    pipeline.od_config = _pipeline_config(
         diffusion_offload_config=None,
         enable_cpu_offload=False,
         enable_layerwise_offload=enable_layerwise,
@@ -2421,7 +2489,7 @@ def test_layerwise_encoder_selection_releases_text_encoder():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline.od_config = SimpleNamespace(
+    pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
         enable_distributed_layerwise_offload=False,
@@ -2446,7 +2514,7 @@ def test_layerwise_dit_only_keeps_text_encoder_resident():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline.od_config = SimpleNamespace(
+    pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
         enable_distributed_layerwise_offload=False,
@@ -2468,7 +2536,7 @@ def test_dit_encoder_selection_keeps_vae_resident():
 
     pipeline = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline.od_config = SimpleNamespace(
+    pipeline.od_config = _pipeline_config(
         enable_cpu_offload=False,
         enable_layerwise_offload=False,
         enable_distributed_layerwise_offload=False,
@@ -4175,7 +4243,7 @@ def _peer_rank_preencode_pipeline(monkeypatch):
     pipeline.audio_vae = FakeAudioVAE()
     pipeline.video_vae = PeerRankVideoVAE()
     pipeline.device = torch.device("cpu")
-    pipeline.od_config = SimpleNamespace()
+    pipeline.od_config = _pipeline_config()
     monkeypatch.setattr(mod.MiniMaxH3Pipeline, "_uses_manual_component_offload", lambda self, component: False)
     return pipeline
 
@@ -4279,3 +4347,75 @@ def test_request_cancellation_at_prepare_and_decode_boundaries(preencode, cancel
         pipeline.decode_to_mp4.assert_not_called()
     finally:
         registry.close()
+
+
+@torch.inference_mode()
+def test_unpadded_sage_token_refiner_preserves_legacy_dispatch(monkeypatch):
+    from vllm_omni.diffusion.attention import layer as layer_mod
+    from vllm_omni.diffusion.attention import selector as selector_mod
+    from vllm_omni.diffusion.attention.backends import sage_attn
+    from vllm_omni.diffusion.attention.parallel.base import NoParallelAttention
+    from vllm_omni.diffusion.config import set_current_diffusion_config
+    from vllm_omni.diffusion.data import AttentionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as transformer
+
+    config = AttentionConfig(
+        default={"backend": "TORCH_SDPA"},
+        per_role={"minimax_h3.token_refiner": {"backend": "SAGE_ATTN"}},
+    )
+    arch = transformer.MiniMaxH3DiTArchConfig(
+        num_layers=1, token_refiner_num_layers=1, hidden_size=64, num_attention_heads=2, attention_head_dim=32
+    )
+    # No distributed process group or optional Sage kernel is needed to check
+    # model-owned metadata and dispatch through the real Sage implementation.
+    monkeypatch.setattr(transformer, "QKVParallelLinear", lambda **kwargs: SimpleNamespace(num_heads=2, num_kv_heads=2))
+    monkeypatch.setattr(transformer, "RowParallelLinear", lambda *args, **kwargs: nn.Identity())
+    monkeypatch.setattr(layer_mod, "build_parallel_attention_strategy", lambda **kwargs: NoParallelAttention())
+
+    # The kernel is mocked, so backend lookup must not depend on the host GPU
+    # or optional package availability. Keep role resolution and Sage dispatch real.
+    def resolve_backend(backend_name, head_size):
+        assert backend_name == "SAGE_ATTN" and head_size == 32
+        return sage_attn.SageAttentionBackend
+
+    monkeypatch.setattr(selector_mod, "_cached_get_backend_cls", resolve_backend)
+    calls = []
+
+    def sage_kernel(q, k, v, **kwargs):
+        calls.append(k.shape[1])
+        return torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), scale=kwargs["sm_scale"]
+        ).transpose(1, 2)
+
+    monkeypatch.setattr(sage_attn, "sageattn", sage_kernel)
+    # The custom-op boundary imports the optional package at execution time.
+    # Replace that package too, so this CPU dispatch test needs no Sage install.
+    monkeypatch.setitem(sys.modules, "sageattention", SimpleNamespace(sageattn=sage_kernel))
+    cfg = SimpleNamespace(
+        diffusion_attention_config=config,
+        parallel_config=SimpleNamespace(ring_degree=1),
+        diffusion_kv_cache_dtype=None,
+        diffusion_kv_cache_skip_step_indices=None,
+        diffusion_kv_cache_skip_layer_indices=None,
+    )
+    with set_current_diffusion_config(cfg):
+        attn = transformer.MiniMaxH3Attention(
+            arch,
+            None,
+            prefix="token_refiner.blocks.0.attn",
+            role="minimax_h3.token_refiner",
+            role_category="self",
+            skip_sequence_parallel=True,
+        )
+    assert attn.attention.attn_backend is sage_attn.SageAttentionBackend
+    # Call CUDA dispatch on CPU tensors with only the external kernel replaced.
+    monkeypatch.setattr(attn.attention.attention, "forward", attn.attention.attention.forward_cuda)
+    q, k, v = (torch.randn(7, 2, 32) for _ in range(3))
+    cu = torch.tensor([0, 7], dtype=torch.int32)
+    output = attn._run_packed_attention(q, k, v, cu_seqlens=cu, max_seqlen=7, packed_total=7)
+    assert output.shape == q.shape and calls == [7]
+    padded_cu = torch.tensor([0, 6, 7], dtype=torch.int32)
+    attn._run_packed_attention(q, k, v, cu_seqlens=padded_cu, max_seqlen=6, packed_total=7)
+    with pytest.raises(ValueError, match="does not isolate multi-document"):
+        attn._run_packed_attention(q, k, v, cu_seqlens=cu, max_seqlen=7, packed_total=7, num_requests=2)
+    assert calls == [7, 6]

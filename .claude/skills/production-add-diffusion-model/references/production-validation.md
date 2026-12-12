@@ -424,7 +424,7 @@ small-HBM/DLO row when both are production targets. Declare:
 Use the current harness config style, for example:
 
 ```bash
-pytest -s -v tests/dfx/perf/scripts/run_diffusion_benchmark.py \
+pytest -s -v tests/dfx/perf/scripts/run_benchmark.py \
   --test-config-file tests/dfx/perf/tests/test_<model>_vllm_omni.json
 ```
 

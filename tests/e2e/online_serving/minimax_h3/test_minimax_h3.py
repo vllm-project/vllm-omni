@@ -55,13 +55,17 @@ pytestmark = [pytest.mark.advanced_model, pytest.mark.diffusion]
                         if current_omni_platform.is_npu()
                         else ["--enable-cpu-offload"]
                     ),
-                    "--enforce-eager",
+                    "--stage-overrides",
+                    '{"0": {"enforce_eager": true}, "1": {"enforce_eager": true}}',
                     "--diffusion-attention-backend",
                     "TORCH_SDPA" if current_omni_platform.is_npu() else "FLASH_ATTN",
                     "--additional-config",
                     json.dumps({"latent_upscaler_path": UPSCALER, "latent_upscaler_dtype": "bf16"}),
                 ],
                 env_dict={"VLLM_WORKER_MULTIPROC_METHOD": "spawn"},
+                init_timeout=1800,
+                # Stage 0 loads the H3 encoder; the fixture otherwise passes the 600 s stage default.
+                stage_init_timeout=1800,
             ),
             id="minimax_h3_latent_upscale_refine_tp2",
         ),
@@ -71,8 +75,8 @@ pytestmark = [pytest.mark.advanced_model, pytest.mark.diffusion]
 @pytest.mark.parametrize(
     "task",
     [
-        pytest.param("t2va", marks=hardware_marks(res={"cuda": "H100", "npu": "A3"}, num_cards=2)),
-        pytest.param("fl2va", marks=hardware_marks(res={"cuda": "H100", "npu": "A3"}, num_cards=2)),
+        pytest.param("t2va", marks=hardware_marks(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=2)),
+        pytest.param("fl2va", marks=hardware_marks(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=2)),
     ],
 )
 def test_latent_upscale_and_refine(

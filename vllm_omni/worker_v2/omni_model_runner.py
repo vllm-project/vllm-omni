@@ -5,11 +5,14 @@
 
 from __future__ import annotations
 
+import inspect
 import threading
+from collections.abc import Iterable
 from contextlib import nullcontext
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
+import numpy as np
 import torch
 from torch.utils._pytree import tree_flatten, tree_unflatten
 from vllm.config.compilation import CUDAGraphMode
@@ -18,6 +21,7 @@ from vllm.forward_context import (
     set_forward_context,
 )
 from vllm.logger import init_logger
+from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
 from vllm.v1.worker.gpu.input_batch import InputBatch, set_dummy_context
@@ -36,15 +40,18 @@ from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
 from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 
+from vllm_omni.core.sched.duplex_stage_work import perf_chunk_from_buffer
 from vllm_omni.core.sched.omni_scheduling_coordinator import (
     uses_native_mrv2_data_plane,
 )
+from vllm_omni.model_executor.mm_request_rng import supports_mm_request_rng
 from vllm_omni.model_executor.models.interfaces import SupportsMRv2MultiFrameDecode, supports_multi_frame_decode
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.worker.runner_assisted_metadata import RunnerAssistedFullAttentionMetadataRequest
 from vllm_omni.worker.sampling_utils import sanitize_sampling_params_min_tokens_stop_ids
 from vllm_omni.worker_v2 import staged_writes
+from vllm_omni.worker_v2.mm_request_rng import MMRequestRNGState
 from vllm_omni.worker_v2.model_states import init_omni_model_state
 from vllm_omni.worker_v2.model_states.intermediate_buffer import (
     _resolve_additional_information,
@@ -58,6 +65,7 @@ if TYPE_CHECKING:
     from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
     from vllm_omni.distributed.weight_sharing.adapters import WeightSharingAdapter
+    from vllm_omni.outputs import OmniModelRunnerOutput
     from vllm_omni.worker_v2.native_output_worker import NativeOutputWorker
 
 logger = init_logger(__name__)
@@ -81,6 +89,9 @@ def _runner_assisted_batch_descriptor(
 def _needs_capture_tensor_unwrap(model: Any) -> bool:
     if getattr(model, "_returns_tuple", False):
         return True
+    # Native drafters own their (hidden states, target layers) tuple.
+    if getattr(model, "mrv2_forward_returns_native_aux", False) is True:
+        return False
     # Some models build multimodal outputs from the live batch after replay.
     return bool(getattr(model, "have_multimodal_outputs", False)) and (
         getattr(model, "mrv2_forward_returns_tensor", False) is not True
@@ -104,6 +115,10 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
     encoder_cache: EncoderCache | None
     _native_output_materializer: NativeOutputWorker | None
     model_state: OmniModelState
+    _mm_rng_state: MMRequestRNGState | None = None
+    # Request IDs that opted into last-layer hidden-state return (RL teacher
+    # rollouts). Tracked in add_requests; only these rows pay the copy.
+    _hidden_state_req_ids: set[str] | None = None
     vocab_size: int
     # Speculative decoding state; the upstream __init__ sets the real values.
     use_aux_hidden_state_outputs: bool = False
@@ -117,6 +132,11 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
     # FULL-graph aux-output contract (see _configure_cudagraph_output_contract).
     _full_graph_aux_outputs = False
     _aux_output_spec: Any = None
+    # `_call_model` inspects the model signature once so legacy Omni-only
+    # inputs are not passed to a fixed core-style forward().
+    _forward_signature_resolved: bool = False
+    _forward_accepts_var_kwargs: bool = False
+    _forward_param_names: frozenset[str] | None = None
 
     def _configure_cudagraph_output_contract(self) -> None:
         """Select the CUDA graph output contract declared by the model."""
@@ -129,6 +149,19 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         self._exclude_full_graph = (self._model_has_structured_output and not self._full_graph_aux_outputs) or hasattr(
             self.model, "_last_captured_layers"
         )
+
+    def _shares_drafter_aux_output(self) -> bool:
+        return (
+            self.use_aux_hidden_state_outputs
+            and getattr(self.model, "supports_speculative_payload", False) is True
+            and callable(getattr(self.model, "extract_aux_hidden_states", None))
+        )
+
+    def _shared_drafter_aux(self, hidden_states, payload):
+        _, layers = self.model.extract_aux_hidden_states(
+            OmniOutput(text_hidden_states=hidden_states, multimodal_outputs=payload)
+        )
+        return layers
 
     def _aux_hidden_state_contract_conflicts(self) -> bool:
         """Whether a target-hidden-layer drafter conflicts with the model output.
@@ -175,17 +208,66 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         return model_output
 
     def _add_legacy_forward_inputs(self, model_inputs: dict[str, Any], input_batch: Any) -> None:
-        """Supply forward-only metadata for pipelines not on the native plane."""
+        """Supply forward-only metadata for pipelines not on the native plane.
+
+        The three legacy keys are only meaningful to Omni pipelines, so they are
+        dropped here rather than inside a single dispatch path: PIECEWISE graph
+        replay and the K-step frame loop call ``self.model`` directly and would
+        otherwise hand a fixed core-style forward() keywords it cannot bind.
+        Only these injected keys are filtered; inputs produced by the model
+        state or the caller are left untouched.
+        """
         if self._omni_data_plane is not None:
             return
-        model_inputs.setdefault("sampling_metadata", getattr(input_batch, "sampling_metadata", None))
-        logits_index = getattr(
-            input_batch,
-            "logits_indices",
-            getattr(input_batch, "logits_index", None),
+        self._resolve_forward_signature()
+        legacy_inputs: dict[str, Any] = {
+            "sampling_metadata": getattr(input_batch, "sampling_metadata", None),
+            "logits_index": getattr(
+                input_batch,
+                "logits_indices",
+                getattr(input_batch, "logits_index", None),
+            ),
+            "sampler": self.sampler,
+        }
+        if not self._forward_accepts_var_kwargs and self._forward_param_names is not None:
+            legacy_inputs = {name: value for name, value in legacy_inputs.items() if name in self._forward_param_names}
+        for name, value in legacy_inputs.items():
+            model_inputs.setdefault(name, value)
+
+    def _resolve_forward_signature(self) -> None:
+        """Cache which keyword arguments the model's forward() accepts.
+
+        A model with a fixed core-style signature rejects the legacy inputs,
+        while a model that declares ``**kwargs`` (or whose signature cannot be
+        inspected) keeps receiving every input.
+        """
+        if self._forward_signature_resolved:
+            return
+        try:
+            forward = getattr(self.model, "forward", None)
+            if forward is None:
+                self._forward_accepts_var_kwargs = True
+                self._forward_signature_resolved = True
+                return
+            parameters = list(inspect.signature(forward).parameters.values())
+        except Exception:
+            # A model may expose forward through a descriptor that raises, or
+            # one inspect cannot read. Keep the previous behaviour: send
+            # everything. Catching broadly is deliberate -- the descriptor can
+            # raise anything, and a probe failing must not break the first
+            # forward. Do not cache: the model may be inspectable later (for
+            # example once capture_model has restored the real forward).
+            self._forward_accepts_var_kwargs = True
+            return
+        self._forward_signature_resolved = True
+        self._forward_accepts_var_kwargs = any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters
         )
-        model_inputs.setdefault("logits_index", logits_index)
-        model_inputs.setdefault("sampler", self.sampler)
+        self._forward_param_names = frozenset(
+            parameter.name
+            for parameter in parameters
+            if parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+        )
 
     def _get_mm_embeddings(
         self,
@@ -193,11 +275,17 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         input_batch: Any,
     ) -> torch.Tensor:
         """Call the native vLLM multimodal embedding contract."""
-        return self.model_state.prepare_inputs_embeds(
-            scheduled_encoder_inputs,
-            input_batch,
-            self.req_states,
+        rng_scope = (
+            self._mm_rng_state.tagged_inputs(scheduled_encoder_inputs, self.encoder_cache)
+            if self._mm_rng_state is not None and self.encoder_cache is not None
+            else nullcontext()
         )
+        with rng_scope:
+            return self.model_state.prepare_inputs_embeds(
+                scheduled_encoder_inputs,
+                input_batch,
+                self.req_states,
+            )
 
     def _prepare_mm_inputs(
         self,
@@ -242,12 +330,10 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         with self._staged_writes.activate():
             super().__init__(*args, **kwargs)
         self._validate_parallel_support()
+        self._hidden_state_req_ids = set()
         self._omni_data_plane = (
             OmniRunnerDataPlane(self.vllm_config, self.model_config)
-            if uses_native_mrv2_data_plane(
-                self.model_config,
-                use_v2_model_runner=True,
-            )
+            if uses_native_mrv2_data_plane(self.model_config)
             else None
         )
 
@@ -255,13 +341,11 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         parallel_config = self.vllm_config.parallel_config
         if parallel_config.pipeline_parallel_size > 1:
             raise NotImplementedError(
-                "Omni Model Runner V2 does not support pipeline parallel; "
-                "use model_runner: v1 when pipeline_parallel_size > 1"
+                "Omni Model Runner V2 does not support pipeline parallel; set pipeline_parallel_size=1"
             )
         if getattr(parallel_config, "prefill_context_parallel_size", 1) > 1:
             raise NotImplementedError(
-                "Omni Model Runner V2 does not support prefill context parallelism; "
-                "use model_runner: v1 when prefill_context_parallel_size > 1"
+                "Omni Model Runner V2 does not support prefill context parallelism; set prefill_context_parallel_size=1"
             )
 
     @staged_writes.runner_context
@@ -274,8 +358,19 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         static_staged_writes = (type(sampler) is Sampler or getattr(sampler, "omni_static_staged_writes", False)) and [
             type(p) for p in getattr(sampler, "logits_processors", ())
         ] == [LogitBiasState, PenaltiesState, BadWordsState]
+        hidden_state_req_ids = self._hidden_state_req_ids
+        if hidden_state_req_ids is None:
+            # object.__new__-constructed runners (unit-test doubles) skip __init__.
+            hidden_state_req_ids = self._hidden_state_req_ids = set()
+        for request_data in scheduler_output.scheduled_new_reqs:
+            if getattr(request_data, "return_hidden_states", False):
+                hidden_state_req_ids.add(request_data.req_id)
+        hidden_state_req_ids.difference_update(scheduler_output.finished_req_ids)
         if not scheduler_output.scheduled_new_reqs and static_staged_writes:
             return
+        if self._mm_rng_state is not None:
+            for request_data in scheduler_output.scheduled_new_reqs:
+                self._mm_rng_state.add_request(request_data.req_id, request_data.mm_features)
         logits_processor = getattr(self.model, "logits_processor", None)
         logits_vocab = getattr(logits_processor, "vocab_size", None)
         if logits_vocab is None:
@@ -294,7 +389,17 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         with self._staged_writes.deferred() if static_staged_writes else nullcontext():
             super().add_requests(scheduler_output)
 
+        apply_update = getattr(self.model, "apply_text_input_update", None)
+        if callable(apply_update):
+            for data in scheduler_output.scheduled_new_reqs:
+                payload = getattr(data, "model_intermediate_buffer", None)
+                if payload:
+                    req_idx = self.req_states.req_id_to_index[data.req_id]
+                    apply_update(self.model_state.intermediate_buffer.buffers[req_idx], payload, replace=True)
+
     def shutdown(self) -> None:
+        if self._mm_rng_state is not None:
+            self._mm_rng_state.clear()
         # Every owner must release its resources even if an earlier drain fails.
         try:
             state = getattr(self, "model_state", None)
@@ -312,12 +417,23 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     if self._omni_data_plane is not None:
                         self._omni_data_plane.close()
                 finally:
-                    super().shutdown()
+                    try:
+                        close_model = getattr(getattr(self, "model", None), "close", None)
+                        if callable(close_model):
+                            close_model()
+                    finally:
+                        super().shutdown()
 
     def _prepare_native_data_plane(self, scheduler_output: SchedulerOutput) -> None:
         plane = getattr(self, "_omni_data_plane", None)
         if plane is None:
             return
+        commits = getattr(scheduler_output, "chunk_commits", ())
+        if commits:
+            plane.commit_resumable_outputs(commits)
+        receivers = getattr(scheduler_output, "resume_chunk_receivers", ())
+        if receivers:
+            plane.resume_chunk_receivers(receivers)
         for request_data in getattr(scheduler_output, "scheduled_new_reqs", []):
             if is_warmup_request(request_data.req_id):
                 continue
@@ -325,7 +441,10 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         plane.register_receivers(list(getattr(scheduler_output, "pending_input_registrations", [])))
         if not getattr(self.model_config, "async_chunk", False):
             plane.recv_full_payload_inputs(scheduler_output)
-        natural_terminal_req_ids = set(getattr(scheduler_output, "data_plane_terminal_req_ids", set()))
+        discarded_req_ids = set(getattr(scheduler_output, "discarded_req_ids", set()) or ())
+        natural_terminal_req_ids = set(getattr(scheduler_output, "data_plane_terminal_req_ids", set())).difference(
+            discarded_req_ids
+        )
         aborted_req_ids = set(getattr(scheduler_output, "finished_req_ids", set())).difference(natural_terminal_req_ids)
         if natural_terminal_req_ids:
             plane.request_terminal(natural_terminal_req_ids)
@@ -385,10 +504,19 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         plane = getattr(self, "_omni_data_plane", None)
         return 0 if plane is None else plane.release_shm_resources(request_ids)
 
-    def _reserve_native_data_plane_outputs(self, req_ids: list[str]) -> None:
+    def _reserve_native_data_plane_outputs(self, output: OmniModelRunnerOutput) -> None:
         plane = getattr(self, "_omni_data_plane", None)
         if plane is not None:
-            plane.reserve_outputs(req_ids)
+            # The materializer and transport can run after the next scheduler
+            # update. Bind each tag to this output while its model step is live.
+            buffers = self.model_state.intermediate_buffer.buffers
+            output._duplex_perf_chunks = {
+                req_id: chunk
+                for req_id in output.req_ids
+                if (req_idx := self.req_states.req_id_to_index.get(req_id)) is not None
+                and (chunk := perf_chunk_from_buffer(buffers[req_idx])) is not None
+            }
+            plane.reserve_outputs(output.req_ids)
 
     def _attach_native_data_plane_signals(self, output: Any) -> Any:
         plane = getattr(self, "_omni_data_plane", None)
@@ -427,7 +555,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         self._last_aux_output = None
         self._last_multimodal_outputs = None
         self._configure_cudagraph_output_contract()
-        if self._aux_hidden_state_contract_conflicts():
+        if self._aux_hidden_state_contract_conflicts() and not self._shares_drafter_aux_output():
             # Both would use the forward's tuple output slot.
             raise NotImplementedError(
                 f"{type(self.model).__name__} returns its own auxiliary output; a drafter that "
@@ -443,6 +571,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         ):
             self.supports_mm_inputs = False
             self.encoder_cache = None
+        self._mm_rng_state = MMRequestRNGState(self.model) if supports_mm_request_rng(self.model) else None
 
         self._publish_shared_backbone_if_configured()
         # After model ``__init__`` (which may set cudagraph_specialize_moe_routing).
@@ -454,14 +583,23 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
 
         ensure_moe_specialty_runner_compatible(self)
 
-    def reload_weights(self, *args: Any, **kwargs: Any) -> None:
+    def reload_weights(
+        self,
+        weights_iterator: Iterable[tuple[str, torch.Tensor]] | None = None,
+        weights_path: str | None = None,
+        is_checkpoint_format: bool = True,
+    ) -> None:
         """Preserve upstream reload arguments, but reject updates to shared weights."""
         if getattr(self, "_weight_share_backend", None) is not None:
             raise RuntimeError(
                 "A weight-sharing load was already attempted; "
                 "weight updates require full sharing-group teardown and worker recreation."
             )
-        super().reload_weights(*args, **kwargs)
+        if weights_iterator is not None and not is_checkpoint_format:
+            retired = getattr(self.model, "retired_weight_names", None)
+            if retired:
+                weights_iterator = ((name, tensor) for name, tensor in weights_iterator if name not in retired)
+        super().reload_weights(weights_iterator, weights_path=weights_path, is_checkpoint_format=is_checkpoint_format)
 
     def _publish_shared_backbone_if_configured(self) -> None:
         """Publish finalized AR backbone weights when this rank is a provider.
@@ -528,10 +666,12 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
     # ------------------------------------------------------------------
 
     def _exclude_unsupported_full_graphs(self) -> None:
-        # vLLM 0.29 keys dispatch candidates by (uniform token count, LoRA count).
+        # Keep both native token- and request-keyed dispatch tables aligned
+        # with the capture plan. Uniform decode tables contain FULL graphs.
         manager = self.cudagraph_manager
         assert manager is not None
         manager._capture_descs.pop(CUDAGraphMode.FULL, None)
+        manager._decode_descs.clear()
         manager._candidates = {
             key: [desc for desc in candidates if desc.cg_mode != CUDAGraphMode.FULL]
             for key, candidates in manager._candidates.items()
@@ -614,7 +754,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         torch.accelerator.synchronize()
         return max(free_before - torch.accelerator.get_memory_info()[0], 0)
 
-    def _dispatch_mtp_batch_descriptor(self, num_mtp_reqs: int) -> Any:
+    def _dispatch_mtp_batch_descriptor(self, num_mtp_reqs: int) -> BatchExecutionDescriptor:
         capture_sizes = self.model_state._get_mtp_capture_sizes()
         captured_bucket = next(
             (size for size in sorted(capture_sizes) if num_mtp_reqs <= size <= self.scheduler_config.max_num_seqs),
@@ -626,11 +766,14 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                 num_tokens=num_mtp_reqs,
                 num_reqs=num_mtp_reqs,
             )
-        return self.cudagraph_manager.dispatch(
-            captured_bucket,
-            captured_bucket,
-            1,
-            0,
+        # MTP owns a FULL graph wrapper and capture buckets independently of
+        # the backbone. Its replay must use the same mode as capture even when
+        # the backbone excludes FULL graphs for structured outputs.
+        return BatchExecutionDescriptor(
+            cg_mode=CUDAGraphMode.FULL,
+            num_tokens=captured_bucket,
+            num_reqs=captured_bucket,
+            uniform_token_count=1,
         )
 
     def _make_dummy_input_batch(
@@ -694,7 +837,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         if batch_req_state is None:
             return num_toks, max_query_len
         num_toks = batch_req_state.num_tokens
-        if batch_req_state.has_prefill:
+        if batch_req_state.has_prefill and not getattr(batch_req_state, "decode_graph_eligible", False):
             # Varlen decode graphs replay decodes only. Their query bound
             # alone would admit a short prefill.
             max_query_len = None
@@ -724,15 +867,46 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             return 0
         from vllm_omni.model_executor.models.minicpmo_4_5.talker_kstep_contract import talker_kstep_frames
 
-        frames = talker_kstep_frames(self.model_config.model_stage, self.vllm_config.speculative_config)
+        frames = talker_kstep_frames(
+            self.model_config.model_stage, self.vllm_config.speculative_config, model_config=self.model_config
+        )
         supports_multi_frame_decode(self.model, mrv2=frames > 1)
         return frames
 
+    def _prompt_logits_fn(self) -> Any:
+        """Resolve stateless logits for prompt chunks and sampler warmup."""
+        prompt_logits_fn = getattr(self.model, "compute_prompt_logits", None)
+        return prompt_logits_fn if callable(prompt_logits_fn) else self.model.compute_logits
+
+    @torch.inference_mode()
     def _dummy_sampler_run(self, hidden_states: Any) -> Any:
-        """The Talker's two control logits cannot satisfy profiling's top-k request."""
+        """Warm the sampler without consuming request-local model state."""
         if self._kstep_frames > 1:
             return None
-        return super()._dummy_sampler_run(hidden_states)
+        prompt_logits_fn = getattr(self.model, "compute_prompt_logits", None)
+        if not callable(prompt_logits_fn):
+            return super()._dummy_sampler_run(hidden_states)
+
+        assert self.sampler is not None
+        if self.model_state.dummy_sampler_run(self.sampler, hidden_states):
+            return None
+
+        num_reqs = hidden_states.shape[0]
+        logits = prompt_logits_fn(hidden_states)
+        dummy_input_batch = InputBatch.make_dummy(num_reqs, num_reqs, self.input_buffers)
+
+        # Mirror vLLM 0.34's default sampler profiling passes. Only the logits
+        # projection differs: dummy rows have no request-local sampling state.
+        self.sampler(logits, dummy_input_batch)
+        if current_omni_platform.is_cpu():
+            return None
+
+        warmup_params = SamplingParams.for_sampler_warmup()
+        for req_idx in range(num_reqs):
+            self.sampler.add_request(req_idx, warmup_params)
+        self.sampler.apply_staged_writes()
+        self.sampler(logits, dummy_input_batch)
+        return None
 
     def _build_kstep_model_kwargs_extra(self, model_inputs: dict[str, Any], input_batch: InputBatch) -> dict[str, Any]:
         """Build per-request spans and codec state for the multi-frame loop."""
@@ -821,6 +995,16 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             )
         finally:
             narrow.restore()
+
+    def _set_lora_inputs(self, input_batch: InputBatch) -> None:
+        """Activate the step's adapters: one adapter id per scheduled token and one per logits row."""
+        lora_inputs = self.lora_state.make_lora_inputs(
+            input_batch.req_ids,
+            input_batch.idx_mapping_np,
+            input_batch.num_scheduled_tokens,
+            np.diff(input_batch.cu_num_logits_np),
+        )
+        self._set_active_loras(*lora_inputs)
 
     @torch.inference_mode()
     @staged_writes.runner_context
@@ -944,12 +1128,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             )
 
             if self.lora_config:
-                lora_inputs = self.lora_state.make_lora_inputs(
-                    input_batch.req_ids,
-                    input_batch.idx_mapping_np,
-                    input_batch.num_scheduled_tokens,
-                )
-                self._set_active_loras(*lora_inputs)
+                self._set_lora_inputs(input_batch)
             # Encode vision and audio before language-model attention metadata.
             # A long video's ViT FlashAttention workspace and the prefill's FA3
             # scheduler workspace do not fit together; V1 runs the encoder first.
@@ -1082,15 +1261,19 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     self._last_multimodal_outputs = cast(dict[str, Any], stepped.multimodal_outputs)
             else:
                 replayed = self.cudagraph_manager.run_fullgraph(batch_desc)
-                if self.use_aux_hidden_state_outputs:
+                shared_aux = self._shares_drafter_aux_output()
+                if self.use_aux_hidden_state_outputs and not shared_aux:
                     replayed, draft_aux_hidden_states = replayed
                 hidden_states, self._last_aux_output = self._split_fullgraph_output(replayed)
+                if shared_aux:
+                    draft_aux_hidden_states = self._shared_drafter_aux(hidden_states, self._last_aux_output)
                 if hasattr(self.model, "_last_captured_layers"):
                     self.model._last_captured_layers = self._last_aux_output
         else:
             batch_descriptor = BatchDescriptor(
                 num_tokens=input_batch.num_tokens_after_padding,
-                has_lora=self.lora_config is not None,
+                # vLLM 0.34 dropped BatchDescriptor.has_lora; num_active_loras
+                # carries the lora state.
                 num_active_loras=batch_desc.num_active_loras,
             )
             try:
@@ -1133,7 +1316,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             # Extract hidden_states from model output.
             self._last_aux_output = None
             self._last_multimodal_outputs = None
-            if self.use_aux_hidden_state_outputs:
+            shared_aux = self._shares_drafter_aux_output()
+            if self.use_aux_hidden_state_outputs and not shared_aux:
                 model_output, draft_aux_hidden_states = model_output
             if isinstance(model_output, OmniOutput):
                 hidden_states = model_output.text_hidden_states
@@ -1145,6 +1329,9 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                     self.model._last_captured_layers = self._last_aux_output
             else:
                 hidden_states = model_output
+            if shared_aux:
+                payload = self._last_multimodal_outputs or self._last_aux_output
+                draft_aux_hidden_states = self._shared_drafter_aux(hidden_states, payload)
         if kstep_extra and kstep_frames == 0 and isinstance(hidden_states, torch.Tensor):
             kstep_extra["request_sample_eligible"] = [
                 int(input_batch.num_computed_prefill_tokens_np[i]) + int(input_batch.num_scheduled_tokens[i])
@@ -1185,6 +1372,12 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
 
     def _call_model(self, model_inputs: dict[str, Any], *, input_batch: Any, batch_desc: Any) -> Any:
         """Invoke the model once; platform runners may override for frame loops."""
+        self._resolve_forward_signature()
+        if not self._forward_accepts_var_kwargs and self._forward_param_names is not None:
+            # Filter the whole dict, not just the legacy keys: the model state adds
+            # model_intermediate_buffer / runtime_additional_information /
+            # seq_token_counts, which a fixed core-style forward() cannot bind either.
+            model_inputs = {name: value for name, value in model_inputs.items() if name in self._forward_param_names}
         return self.model(**model_inputs)
 
     # ------------------------------------------------------------------
@@ -1202,6 +1395,7 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         """
         super().update_requests(scheduler_output)
 
+        apply_update = getattr(self.model, "apply_text_input_update", None)
         cached = scheduler_output.scheduled_cached_reqs
         addl_info = getattr(cached, "additional_information", None)
         if not addl_info:
@@ -1214,6 +1408,8 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                 continue
             resolved = _resolve_additional_information(info)
             if resolved:
+                if callable(apply_update):
+                    apply_update(self.model_state.intermediate_buffer.buffers[req_idx], resolved, replace=False)
                 gpu_keys: set[tuple[str, str]] = getattr(self.model, "gpu_resident_buffer_keys", set())
                 self.model_state.intermediate_buffer.update(req_idx, resolved, gpu_keys)
 
@@ -1222,10 +1418,26 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
     # ------------------------------------------------------------------
 
     def finish_requests(self, scheduler_output: SchedulerOutput) -> None:
+        lifecycle_hook = getattr(type(self.model_state), "get_request_lifecycle", None)
+        lifecycle = lifecycle_hook(self.model_state, scheduler_output) if lifecycle_hook is not None else None
+        if lifecycle is not None and lifecycle.reset_req_ids:
+            # Keep scheduler-owned completion metadata unchanged. Only the
+            # worker resets the old phase before add_requests admits its reuse.
+            scheduler_output = replace(
+                scheduler_output,
+                finished_req_ids=scheduler_output.finished_req_ids | lifecycle.reset_req_ids,
+            )
         # IMPORTANT: Must query req_id_to_index BEFORE super().finish_requests()
         # because super() calls req_states.remove_request(req_id) which pops the
         # mapping and returns the slot index to free_indices.
         finished = scheduler_output.finished_req_ids
+        # Scheduler decisions the model follows this step, before it frees finished requests' state.
+        on_scheduled = getattr(self.model, "on_scheduler_output", None)
+        if callable(on_scheduled):
+            on_scheduled(scheduler_output)
+        if self._mm_rng_state is not None:
+            for req_id in finished:
+                self._mm_rng_state.discard(req_id)
         on_finished = getattr(self.model, "on_requests_finished", None)
         if finished and callable(on_finished):
             # Request-owned state outlives generation slots and chunk boundaries.
@@ -1247,3 +1459,6 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
             if idx is not None:
                 self.model_state.remove_request(idx)
         super().finish_requests(scheduler_output)
+        if lifecycle is not None:
+            for req_id in sorted(lifecycle.release_req_ids - all_done):
+                self._remove_request(req_id)
