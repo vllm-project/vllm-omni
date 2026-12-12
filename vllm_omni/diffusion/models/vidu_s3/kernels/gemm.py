@@ -114,6 +114,30 @@ def _grouped_matmul(
     )
 
 
+# Ampere-class tiles for the grouped INT8 product. Each group's INT32 dot and
+# the FP32 accumulation over groups run in the same order for every tile, so
+# every candidate returns the same bits. The first is the previous fixed choice.
+INT8_TILES = [
+    triton.Config({"BLOCK_M": bm, "BLOCK_N": bn}, num_warps=w, num_stages=st)
+    for bm, bn, w, st in (
+        (128, 128, 8, 2),
+        (128, 128, 8, 3),
+        (128, 128, 4, 3),
+        (64, 128, 4, 3),
+        (128, 64, 4, 3),
+        (64, 64, 4, 4),
+        (128, 256, 8, 3),
+        (256, 128, 8, 3),
+    )
+]
+
+_grouped_matmul_tuned = triton.autotune(
+    configs=INT8_TILES,
+    key=["M", "N", "K", "GROUPS"],
+    cache_results=True,
+)(_grouped_matmul)
+
+
 def _quantize_rows(flat: Tensor, group_size: int, *, transposed_scales: bool = False) -> tuple[Tensor, Tensor]:
     m, k = flat.shape
     groups = k // group_size
@@ -185,6 +209,33 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
     group_size = k // groups
     is_musa = quantized.device.type == "musa"
     block_m, block_n, block_k, warps, stages = _int8_tile(m, n, group_size, quantized.device)
+    tune = (
+        quantized.device.type == "cuda"
+        and torch.cuda.get_device_capability(quantized.device) != (9, 0)
+        and min(m, n) >= 128
+        and block_k <= 128
+    )
+    if tune:
+
+        def grid(meta):
+            return (triton.cdiv(m, meta["BLOCK_M"]), triton.cdiv(n, meta["BLOCK_N"]))
+
+        _grouped_matmul_tuned[grid](
+            quantized,
+            scales,
+            weight,
+            weight_scale,
+            output,
+            M=m,
+            N=n,
+            K=k,
+            GROUPS=groups,
+            GROUP_SIZE=group_size,
+            BLOCK_K=block_k,
+            FP16_DOT=False,
+            enable_fp_fusion=False,
+        )
+        return
     _grouped_matmul[(triton.cdiv(m, block_m), triton.cdiv(n, block_n))](
         quantized,
         scales,
