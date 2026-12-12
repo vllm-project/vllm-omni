@@ -34,6 +34,9 @@ class BoundedAllocatorCache:
     * cached-but-unallocated memory is at most 25% of device capacity; and
     * at least 5% of device capacity is physically free.
 
+    Optional byte limits override the corresponding capacity fractions for
+    stage boundaries with a fixed memory budget.
+
     Missing memory telemetry is handled conservatively by releasing the cache.
     Failure paths can force release; normal executor shutdown keeps its own
     unconditional device-cache cleanup because this policy is not global.
@@ -45,14 +48,22 @@ class BoundedAllocatorCache:
         *,
         max_cached_fraction: float = 0.25,
         min_free_fraction: float = 0.05,
+        max_cached_bytes: int | None = None,
+        min_free_bytes: int | None = None,
     ) -> None:
         if not 0.0 <= max_cached_fraction <= 1.0:
             raise ValueError(f"max_cached_fraction must be in [0, 1], got {max_cached_fraction}")
         if not 0.0 <= min_free_fraction <= 1.0:
             raise ValueError(f"min_free_fraction must be in [0, 1], got {min_free_fraction}")
+        if max_cached_bytes is not None and max_cached_bytes < 0:
+            raise ValueError("max_cached_bytes must be nonnegative")
+        if min_free_bytes is not None and min_free_bytes < 0:
+            raise ValueError("min_free_bytes must be nonnegative")
         self.device = device
         self.max_cached_fraction = max_cached_fraction
         self.min_free_fraction = min_free_fraction
+        self.max_cached_bytes = max_cached_bytes
+        self.min_free_bytes = min_free_bytes
 
     def _should_release(self) -> bool:
         if self.device.type == "npu":
@@ -65,7 +76,13 @@ class BoundedAllocatorCache:
             allocated = int(torch.accelerator.memory_allocated(self.device))
         free, total = current_omni_platform.get_device_memory(self.device)
         cached = max(0, reserved - allocated)
-        return cached > int(total * self.max_cached_fraction) or free < int(total * self.min_free_fraction)
+        max_cached = self.max_cached_bytes
+        if max_cached is None:
+            max_cached = int(total * self.max_cached_fraction)
+        min_free = self.min_free_bytes
+        if min_free is None:
+            min_free = int(total * self.min_free_fraction)
+        return cached > max_cached or free < min_free
 
     def release_if_needed(self, *, force: bool = False) -> bool:
         """Release cached blocks when a bound is crossed or release is forced."""

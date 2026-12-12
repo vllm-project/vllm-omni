@@ -1209,6 +1209,9 @@ class MiniMaxH3Pipeline(
         # rejects; fail here instead of on every such request.
         service_schedule = od_config.diffusion_attention_schedule
         additional_config = od_config.additional_config or {}
+        retain_predecode_cache = additional_config.get("minimax_h3_predecode_cache_retention", False)
+        if not isinstance(retain_predecode_cache, bool):
+            raise ValueError("minimax_h3_predecode_cache_retention must be a boolean")
         file_backed = additional_config.get("minimax_h3_file_backed_offload", False)
         if not isinstance(file_backed, bool):
             raise ValueError("minimax_h3_file_backed_offload must be a boolean")
@@ -1225,6 +1228,11 @@ class MiniMaxH3Pipeline(
                 "latent_refine default."
             )
         self.device = get_local_device()
+        self._predecode_cache_retention = (
+            BoundedAllocatorCache(self.device, max_cached_bytes=8 * 1024**3, min_free_bytes=16 * 1024**3)
+            if retain_predecode_cache
+            else None
+        )
         if file_backed:
             if (
                 not current_omni_platform.is_cuda()
@@ -3113,10 +3121,12 @@ class MiniMaxH3Pipeline(
         height: int,
         width: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        # Denoise just ended: its freed activation pages must not stay mapped
-        # through the VAE decode peak. Decoding needs only the ViT decoder
-        # half of the VAE, so the CNN encoder stays off the device.
-        self._release_stage_cache()
+        # Retention is opt-in and bounded at this boundary. The default releases
+        # denoise activations before the VAE peak. Only the ViT decoder is staged.
+        if self._predecode_cache_retention is None:
+            self._release_stage_cache()
+        else:
+            self._predecode_cache_retention.release_if_needed()
         with self._component_on_device(self.video_vae.decoder_component):
             with current_omni_platform.create_autocast_context(
                 device_type=self.device.type,

@@ -232,6 +232,33 @@ The following sections list only the **increment or replacement** relative to
 the recommended lossless configuration; environment variables and the
 remaining flags stay unchanged.
 
+#### Experimental pre-decode allocator-cache retention
+
+To evaluate allocator reuse at the start of ordinary H3 video/audio decoding,
+add this key to the server's existing additional configuration:
+
+```bash
+  --additional-config '{"minimax_h3_predecode_cache_retention":true}'
+```
+
+The setting is a boolean, read at pipeline initialization, and defaults to
+`false`. When enabled, the pre-decode boundary retains idle allocator pages
+only when `reserved - allocated` is at most 8 GiB and physically free device
+memory is at least 16 GiB. Either exceeded bound or unavailable telemetry
+causes cache release. These fixed limits are experimental and do not predict
+the VAE's memory requirement for a new input shape.
+
+The policy applies at the ordinary `decode()` entry, including callers using
+step execution. Chunked `decode_to_mp4()` follows its existing lifecycle.
+Request-end cleanup, failure cleanup, and executor shutdown retain their
+existing release behavior.
+
+Evaluate enabled and disabled runs on the same revision with identical inputs,
+sampling, parallelism and warmup. Record decode time, end-to-end latency,
+allocated/reserved memory, device free memory and output equivalence, including
+larger input shapes and repeated requests. This option has no standalone
+upstream-baseline device performance result yet.
+
 #### Cache-DiT
 
 Append to enable DiT block caching with TaylorSeer extrapolation — see the
