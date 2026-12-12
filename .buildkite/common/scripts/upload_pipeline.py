@@ -961,9 +961,74 @@ def _upload_to_buildkite(content: str) -> None:
     )
 
 
+# Exact comment selectors that upload a whole CI tier (not a single job).
+# Short names map to the YAML file stem; merge/nightly/weekly also accept the
+# PR-label form with a ``-test`` suffix. Ready uses the label ``ready``.
+_COMMENT_TIER_ALIASES = {
+    "ready": "ready",
+    "merge": "merge",
+    "merge-test": "merge",
+    "nightly": "nightly",
+    "nightly-test": "nightly",
+    "weekly": "weekly",
+    "weekly-test": "weekly",
+}
+
+
+def _comment_platform_tiers(platform: str) -> tuple[str, ...]:
+    return ("ready", "nightly") if platform == "npu" else ("ready", "merge", "nightly", "weekly")
+
+
+def _comment_test_yaml(bootstrap_path: Path, platform: str, tier: str) -> Path:
+    prefix = "test-npu" if platform == "npu" else "test"
+    return bootstrap_path.with_name(f"{prefix}-{tier}.yml")
+
+
+def _comment_group_dependency(platform: str, tier: str) -> str | None:
+    return None if platform == "npu" else f"upload-{tier}-pipeline"
+
+
+def _comment_entry_runs_for_pr_label(entry: dict[str, Any], tier: str) -> bool:
+    """Return whether a tier YAML entry would run for a PR carrying that tier label.
+
+    Groups/steps with no ``if`` always qualify. Entries whose final ``||`` clause
+    is the ``{tier}-test`` label check qualify (nightly/weekly). Scheduled-only
+    gates such as ``NIGHTLY=1`` or ``NON_CRITICAL=1`` alone do not.
+    """
+    condition = entry.get("if")
+    if not condition:
+        return True
+    return condition.rsplit(" || ", 1)[-1] == f'build.pull_request.labels includes "{tier}-test"'
+
+
+def _comment_dependency_keys(dependency: Any) -> set[str]:
+    keys: set[str] = set()
+    if isinstance(dependency, str):
+        keys.add(dependency)
+    elif isinstance(dependency, list):
+        for item in dependency:
+            if isinstance(item, str):
+                keys.add(item)
+            elif isinstance(item, dict) and isinstance(item.get("step"), str):
+                keys.add(item["step"])
+    return keys
+
+
+def _comment_collect_image_keys(steps: list[Any]) -> set[str]:
+    needed: set[str] = set()
+    for entry in steps:
+        if not isinstance(entry, dict):
+            continue
+        if "group" in entry:
+            needed |= _comment_collect_image_keys(entry.get("steps") or [])
+            continue
+        needed |= _comment_dependency_keys(entry.get("depends_on")) & BOOTSTRAP_IMAGE_BUILD_KEYS
+    return needed
+
+
 def _comment_job_selector(platform: str) -> str:
     if not os.environ.get("BUILDKITE_PULL_REQUEST", "").isdigit():
-        raise ValueError("single-job builds require a GitHub PR conversation comment")
+        raise ValueError("comment builds require a GitHub PR conversation comment")
     webhook = subprocess.check_output(
         ["buildkite-agent", "meta-data", "get", "buildkite:webhook"], text=True, encoding="utf-8"
     )
@@ -972,15 +1037,144 @@ def _comment_job_selector(platform: str) -> str:
     command = f"/ci-{platform}"
     match = re.fullmatch(rf"{command}[ \t]+([^\r\n]+)", body)
     if payload.get("action") != "created" or not match:
-        raise ValueError(f"expected a new PR comment of the form {command} <step key or exact YAML label>")
+        raise ValueError(f"expected a new PR comment of the form {command} <tier|step key|exact YAML label>")
     return match[1]
+
+
+def _render_comment_pipeline(selector: str, bootstrap_path: Path) -> str:
+    """Upload a whole CI tier or one job from a PR comment, independent of PR labels."""
+    platform = _get_bootstrap_platform(bootstrap_path)
+    tiers = _comment_platform_tiers(platform)
+    if selector in _COMMENT_TIER_ALIASES:
+        tier = _COMMENT_TIER_ALIASES[selector]
+        if tier not in tiers:
+            available = ", ".join(("ready", "nightly-test", "nightly"))
+            raise ValueError(f"{platform.upper()} has no {tier} pipeline; use {available}")
+        return _render_comment_tier(tier, bootstrap_path)
+    return _render_comment_job(selector, bootstrap_path)
+
+
+def _select_comment_tier_entries(
+    doc: dict[str, Any],
+    *,
+    platform: str,
+    tier: str,
+) -> list[dict[str, Any]]:
+    """Keep the tier entries a PR with that tier label would run.
+
+    The tier's own PR-label ``if`` is removed so the comment can stand in for
+    that label. Scheduled-only entries stay excluded. Nested gates, such as an
+    extra ``npu-test`` label, are left in place.
+    """
+    group_dependency = _comment_group_dependency(platform, tier)
+    selected_entries: list[dict[str, Any]] = []
+    for entry in doc["steps"]:
+        if not isinstance(entry, dict) or entry.get("depends_on") != group_dependency:
+            continue
+        if "group" in entry:
+            if not _comment_entry_runs_for_pr_label(entry, tier):
+                continue
+            group = copy.deepcopy(entry)
+            group.pop("if", None)
+            selected_entries.append(group)
+            continue
+        if platform != "cuda" or not _comment_entry_runs_for_pr_label(entry, tier):
+            continue
+        step = copy.deepcopy(entry)
+        step.pop("if", None)
+        selected_entries.append(step)
+    return selected_entries
+
+
+def _comment_tier_for_test_yaml(path: Path) -> str | None:
+    name = path.name
+    if name.startswith("test-npu-") and name.endswith(".yml"):
+        tier = name[len("test-npu-") : -len(".yml")]
+    elif name.startswith("test-") and name.endswith(".yml"):
+        tier = name[len("test-") : -len(".yml")]
+    else:
+        return None
+    if tier in {"ready", "merge", "nightly", "weekly"}:
+        return tier
+    return None
+
+
+def _render_comment_tier_tests(
+    tier: str,
+    path: Path,
+    *,
+    force_all: bool = False,
+    e2e_only: bool = False,
+) -> str:
+    """Render a tier YAML for a whole-tier comment, keeping changed-file filtering."""
+    platform = _get_bootstrap_platform(path)
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    selected_entries = _select_comment_tier_entries(doc, platform=platform, tier=tier)
+    if not selected_entries:
+        raise ValueError(f"no {platform.upper()} PR steps found for tier {tier!r}")
+    ctx = resolve_ci_context_from_git()
+    changed_files = _changed_files_for_source_filter(ctx, force_all=force_all, e2e_only=e2e_only)
+    selected = _render_test_pipeline(
+        {**doc, "steps": selected_entries},
+        changed_files,
+        pipeline_path=path,
+        e2e_only=e2e_only,
+    )
+    return yaml.safe_dump(selected, sort_keys=False, width=4096)
+
+
+def _comment_needed_image_keys(platform: str, tier: str, bootstrap_path: Path) -> set[str]:
+    if platform == "cuda":
+        return {"image-build"}
+    path = _comment_test_yaml(bootstrap_path, platform, tier)
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    selected_entries = _select_comment_tier_entries(doc, platform=platform, tier=tier)
+    needed = _comment_collect_image_keys(selected_entries)
+    if not needed:
+        raise ValueError(f"could not identify CI image builds for {platform.upper()} tier {tier!r}")
+    return needed
+
+
+def _render_comment_tier(tier: str, bootstrap_path: Path) -> str:
+    """Upload the bootstrap image builds and the tier's Upload Pipeline step.
+
+    The Upload Pipeline step then uploads the tier YAML through the normal
+    changed-file filter. Docs-only and other bootstrap ``if`` gates that do
+    not have a PR-label escape hatch are kept. When the injected ``if`` still
+    has that label escape hatch, it is removed so the comment can select the
+    tier without the PR label.
+    """
+    platform = _get_bootstrap_platform(bootstrap_path)
+    ctx = resolve_ci_context_from_git()
+    rendered = _render_bootstrap_pipeline(
+        _load_bootstrap_steps(bootstrap_path),
+        decision=ctx.decision,
+        path=bootstrap_path,
+    )
+    doc = yaml.safe_load(rendered)
+    upload_key = f"upload-{tier}-pipeline"
+    needed_images = _comment_needed_image_keys(platform, tier, bootstrap_path)
+    upload_present = any(isinstance(step, dict) and step.get("key") == upload_key for step in doc.get("steps") or [])
+    kept: list[Any] = []
+    for step in doc.get("steps") or []:
+        if not isinstance(step, dict):
+            continue
+        key = step.get("key")
+        if key == upload_key or (upload_present and key in needed_images):
+            kept.append(step)
+    if not ctx.decision.skip_all:
+        for step in kept:
+            # The comment stands in for the tier label. Docs-only skip_all
+            # already removed that escape hatch, so leave those ``if`` gates.
+            step.pop("if", None)
+    doc["steps"] = kept
+    return yaml.safe_dump(doc, sort_keys=False, width=4096)
 
 
 def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
     """Upload one command step plus its image prerequisite, independent of PR labels."""
     platform = _get_bootstrap_platform(bootstrap_path)
-    test_prefix = "test-npu" if platform == "npu" else "test"
-    tiers = ("ready", "nightly") if platform == "npu" else ("ready", "merge", "nightly", "weekly")
+    tiers = _comment_platform_tiers(platform)
     prefix, separator, name = selector.partition("/")
     if separator and prefix in tiers:
         tiers = (prefix,)
@@ -988,9 +1182,9 @@ def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
 
     matches = []
     for tier in tiers:
-        path = bootstrap_path.with_name(f"{test_prefix}-{tier}.yml")
+        path = _comment_test_yaml(bootstrap_path, platform, tier)
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-        group_dependency = None if platform == "npu" else f"upload-{tier}-pipeline"
+        group_dependency = _comment_group_dependency(platform, tier)
         for entry in doc["steps"]:
             if not isinstance(entry, dict) or entry.get("depends_on") != group_dependency:
                 continue
@@ -1002,8 +1196,7 @@ def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
                     step.pop("depends_on")
                     matches.append((doc, path, step))
                 continue
-            condition = entry.get("if")
-            if condition and condition.rsplit(" || ", 1)[-1] != f'build.pull_request.labels includes "{tier}-test"':
+            if not _comment_entry_runs_for_pr_label(entry, tier):
                 continue
             for step in entry.get("steps", []):
                 if isinstance(step, dict) and selector in (step.get("key"), step.get("label")):
@@ -1089,16 +1282,34 @@ def main() -> int:
         _log(f"missing pipeline file: {path}")
         return 1
 
-    if (
-        os.environ.get("BUILDKITE_GITHUB_EVENT") == "issue_comment"
-        and path.resolve().parent in (ROOT / ".buildkite/cuda", ROOT / ".buildkite/npu")
-        and path.name == BOOTSTRAP_STEPS_FILENAME
-    ):
+    comment_event = os.environ.get("BUILDKITE_GITHUB_EVENT") == "issue_comment"
+    platform_dir = path.resolve().parent in (ROOT / ".buildkite/cuda", ROOT / ".buildkite/npu")
+    if comment_event and platform_dir and path.name == BOOTSTRAP_STEPS_FILENAME:
         try:
-            rendered = _render_comment_job(_comment_job_selector(_get_bootstrap_platform(path)), path)
+            rendered = _render_comment_pipeline(_comment_job_selector(_get_bootstrap_platform(path)), path)
         except (ValueError, KeyError, subprocess.CalledProcessError) as exc:
             _log(str(exc))
             return 1
+    elif comment_event and platform_dir and (tier := _comment_tier_for_test_yaml(path)) is not None:
+        try:
+            selector = _comment_job_selector(_get_bootstrap_platform(path))
+        except (ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            _log(str(exc))
+            return 1
+        selected_tier = _COMMENT_TIER_ALIASES.get(selector)
+        if selected_tier == tier:
+            try:
+                rendered = _render_comment_tier_tests(
+                    tier,
+                    path,
+                    force_all=args.all,
+                    e2e_only=args.e2e,
+                )
+            except (ValueError, KeyError) as exc:
+                _log(str(exc))
+                return 1
+        else:
+            rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
     else:
         rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
     if args.upload:
