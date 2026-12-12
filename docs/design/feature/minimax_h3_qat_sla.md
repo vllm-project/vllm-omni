@@ -59,6 +59,9 @@ the final checkpoint quantization policy, including serialized NVFP4 weights,
 even without a runtime quantization override, before constructing either DiT or
 the encoder/VAE components. Native FL2VA and Ref2VA ControlNet startup regressions
 cover disk-detected C7 and NVFP4 rejection and the unchanged dense initialization.
+Before resolving recipes, ControlNet rejects every nonempty checkpoint
+`quantization_config`, including unknown methods and incomplete metadata.
+Absent or empty metadata remains eligible for dense ControlNet initialization.
 Runtime LoRA is rejected for that serialized path, including dynamically
 loaded adapters, to avoid applying an adapter to already quantized weights.
 The same offline-merge requirement applies to H3 fake MXFP4 and native C7.
@@ -117,6 +120,8 @@ The supplied C7 recipe uses shared exponent
 private exponent clamped below at zero, and half-away-from-zero rounding of
 the twice-scaled significand. Elements clamp to `[-6, 6]` before rescaling.
 The QDQ reference accepts BF16/FP32 and rejects FP16 epsilon underflow.
+The fake C7 linear method validates the weight dtype before allocation and
+loading; the default `e2m1_rne` recipe continues to support FP16.
 Row chunking preserves group boundaries. The recipe uses exponent bounds
 -127/127 and applies to both weights and activations without an outer
 BF16-to-FP32 cast. Exact exclusions and checkpoint numerical behavior remain

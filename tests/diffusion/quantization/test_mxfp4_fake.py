@@ -88,6 +88,39 @@ def test_factory_routes_only_quantizable_linears_and_rejects_unknown_recipe():
         build_quant_config({"method": "mxfp4_fake", "recipe": "unknown_c7_variant"})
 
 
+@pytest.fixture
+def single_rank_weights(monkeypatch):
+    monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr("vllm.model_executor.parameter.get_tensor_model_parallel_world_size", lambda: 1)
+
+
+def test_c7_weight_creation_rejects_fp16_before_allocation(mocker, single_rank_weights):
+    layer = nn.Module()
+    method = MXFP4FakeLinearMethod("mxfp4_c7")
+    allocate = mocker.spy(torch, "empty")
+    with pytest.raises(ValueError, match="mxfp4_c7 requires BF16 or FP32"):
+        method.create_weights(layer, 32, [2], 32, 2, torch.float16, weight_loader=lambda *args: None)
+    allocate.assert_not_called()
+    assert not list(layer.parameters())
+
+
+@pytest.mark.parametrize(
+    "recipe,dtype",
+    [("mxfp4_c7", torch.bfloat16), ("mxfp4_c7", torch.float32), ("e2m1_rne", torch.float16)],
+)
+def test_supported_weight_creation_preserves_dtype_and_loader(recipe, dtype, single_rank_weights):
+    layer = nn.Module()
+    method = MXFP4FakeLinearMethod(recipe)
+
+    def loader(*args):
+        pass
+
+    method.create_weights(layer, 32, [2], 32, 2, dtype, weight_loader=loader)
+    assert layer.weight.shape == (2, 32)
+    assert layer.weight.dtype == dtype
+    assert layer.weight.weight_loader is loader
+
+
 def test_weight_and_activation_both_participate_in_floating_gemm():
     method = MXFP4FakeLinearMethod()
     layer = nn.Linear(32, 2, bias=False)

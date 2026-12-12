@@ -147,6 +147,28 @@ class MXFP4FakeLinearMethod(UnquantizedLinearMethod):
     def __init__(self, recipe: str = "e2m1_rne") -> None:
         self.recipe = recipe
 
+    def create_weights(
+        self,
+        layer: torch.nn.Module,
+        input_size_per_partition: int,
+        output_partition_sizes: list[int],
+        input_size: int,
+        output_size: int,
+        params_dtype: torch.dtype,
+        **extra_weight_attrs: Any,
+    ) -> None:
+        if self.recipe == "mxfp4_c7" and params_dtype not in (torch.bfloat16, torch.float32):
+            raise ValueError("mxfp4_c7 requires BF16 or FP32 weights; FP16 is not supported")
+        super().create_weights(
+            layer,
+            input_size_per_partition,
+            output_partition_sizes,
+            input_size,
+            output_size,
+            params_dtype,
+            **extra_weight_attrs,
+        )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         with torch.no_grad():
             layer.weight.copy_(fake_quantize_mxfp4(layer.weight, self.recipe))

@@ -138,6 +138,7 @@ def resolve_h3_transformer_quant_config(
     *,
     diffusers_weights: bool,
     runtime_lora: bool,
+    require_dense: bool = False,
 ) -> "QuantizationConfig | None":
     """Resolve transformer storage metadata without changing other components.
 
@@ -146,6 +147,9 @@ def resolve_h3_transformer_quant_config(
     requantizes an exported checkpoint or guesses its training recipe.
     """
     from vllm_omni.quantization.factory import resolve_quant_config_from_disk
+
+    if require_dense and disk_config:
+        raise ValueError("H3 control requires dense weights; checkpoint quantization is not supported")
 
     lora_error = h3_quantization_lora_error(config)
     if runtime_lora and lora_error is not None:

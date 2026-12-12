@@ -1479,6 +1479,7 @@ class MiniMaxH3Pipeline(
             read_transformer_quant_metadata(transformer_path),
             diffusers_weights=modular,
             runtime_lora=bool(od_config.lora_path),
+            require_dense=bool(control_path),
         )
         ref_quant_config = None
         if ref2va_model_path is not None:
@@ -1487,6 +1488,7 @@ class MiniMaxH3Pipeline(
                 read_transformer_quant_metadata(ref2va_model_path / "transformer"),
                 diffusers_weights=modular,
                 runtime_lora=bool(od_config.lora_path),
+                require_dense=bool(control_path),
             )
         if quantization_disabled and (transformer_quant_config is not None or ref_quant_config is not None):
             raise ValueError(

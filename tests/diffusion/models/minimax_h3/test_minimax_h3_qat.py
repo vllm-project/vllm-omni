@@ -156,7 +156,8 @@ def test_pipeline_checkpoint_c7_offload_admission_before_model_construction(
 
 @pytest.mark.parametrize("task_type,partition", [("fl2va", "FL2VA"), ("ref2va", "Ref2VA")])
 @pytest.mark.parametrize(
-    "checkpoint_quantization", [None, "c7", "nvfp4"], ids=["dense", "checkpoint-c7", "checkpoint-nvfp4"]
+    "checkpoint_quantization",
+    [None, "empty", "c7", "nvfp4", "fp8", "int8", "nvfp4-metadata", "unknown", "missing-method", "string-fp8"],
 )
 def test_pipeline_controlnet_checks_checkpoint_quantization_before_model_construction(
     tmp_path, mocker, task_type, partition, checkpoint_quantization
@@ -174,6 +175,14 @@ def test_pipeline_controlnet_checks_checkpoint_quantization_before_model_constru
         if checkpoint_quantization == "c7"
         else {}
     )
+    if checkpoint_quantization == "empty":
+        metadata = {"quantization_config": {}}
+    elif checkpoint_quantization in {"fp8", "int8", "nvfp4-metadata", "unknown"}:
+        metadata = {"quantization_config": {"quant_method": checkpoint_quantization.removesuffix("-metadata")}}
+    elif checkpoint_quantization == "missing-method":
+        metadata = {"quantization_config": {"bits": 8}}
+    elif checkpoint_quantization == "string-fp8":
+        metadata = {"quantization_config": "fp8"}
     (model_path / "transformer" / "config.json").write_text(json.dumps(metadata))
     control_path = tmp_path / "control.safetensors"
     control_path.touch()
@@ -199,7 +208,7 @@ def test_pipeline_controlnet_checks_checkpoint_quantization_before_model_constru
         parallel_config=DiffusionParallelConfig(cfg_parallel_size=1, text_encoder_tp_size=1),
     )
     assert config.quantization_config is None
-    if checkpoint_quantization is not None:
+    if checkpoint_quantization not in (None, "empty"):
         with pytest.raises(ValueError, match="H3 control requires dense weights"):
             pipeline_module.MiniMaxH3Pipeline(od_config=config)
         for factory in (dit, encoder, video_vae, audio_vae, tokenizer, processor):

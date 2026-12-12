@@ -86,7 +86,9 @@ from zero, unlike the reference recipe. Elements clamp to `[-6, 6]` before
 restoring the shared scale. The implementation preserves the supplied BF16
 intermediate arithmetic; it does not promote BF16 inputs to FP32. C7 accepts
 BF16/FP32, while FP16 is rejected because it cannot represent the supplied
-epsilon. Row chunking bounds temporary storage without splitting groups.
+epsilon. Unsupported C7 weight dtypes are rejected before weight allocation
+and loading; the default `e2m1_rne` recipe still accepts FP16.
+Row chunking bounds temporary storage without splitting groups.
 The recipe uses exponent bounds -127/127 and applies to both weights and
 activations. The checkpoint must also provide its exact layer exclusion
 policy. Selecting this recipe does not validate the delivered QAT checkpoint
