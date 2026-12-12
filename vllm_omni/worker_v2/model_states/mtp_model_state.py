@@ -453,6 +453,28 @@ class MTPState:
         codes_out = multimodal_outputs.get("codes", {}).get("audio")
         valid_out = multimodal_outputs.get("meta", {}).get("codec_frame_valid")
         if not isinstance(codes_out, torch.Tensor) or not isinstance(valid_out, torch.Tensor):
+            # Models with only the V1 talker_mtp hook (no mrv2_custom_sampler)
+            # don't produce multimodal outputs through the sampler path. Ask
+            # the model for placeholder tensors it can fill in below.
+            placeholder_fn = getattr(self.owner.model, "create_mtp_output_placeholders", None)
+            if callable(placeholder_fn):
+                placeholders = placeholder_fn(input_batch, text_hidden.device)
+                if placeholders is not None:
+                    codes_out, valid_out = placeholders
+                    # Publish under the keys the fish stage-input processor
+                    # reads. codes.audio stays local to post_sample's
+                    # bookkeeping: the codec stage receives its codes through
+                    # the chunk processor's payload, so shipping the token-major
+                    # buffer as well would only duplicate them.
+                    multimodal_outputs.setdefault("meta", {})["codec_frame_valid"] = valid_out
+                    # The current-step frame for the DAC stage; post_sample's
+                    # index_copy_ fills the last token row in place.
+                    multimodal_outputs["audio_codes"] = codes_out
+                    # Without this validity key the stage processor falls back
+                    # to a nonzero-code check that would accept end-of-turn
+                    # frames.
+                    multimodal_outputs["audio_code_valid"] = valid_out
+        if not isinstance(codes_out, torch.Tensor) or not isinstance(valid_out, torch.Tensor):
             raise RuntimeError("Eager Talker-MTP requires retained codes.audio and codec_frame_valid outputs")
         assert self._mtp_input_ids is not None and self._mtp_input_embeds is not None
         assert self._mtp_hidden is not None and self._mtp_text_step is not None
@@ -495,11 +517,10 @@ class MTPState:
         assert codes is not None
         rows = index_to_device(req_indices, device)
         self.embeds.index_copy_(0, rows, frame_embeds[:bsz].reshape(bsz, -1).to(self.embeds.dtype))
-        if self.owner.vllm_config.cache_config.enable_prefix_caching:
-            # Prefix-hit reconstruction reads the latest frame from the buffer.
-            self.owner.intermediate_buffer.update_gpu_tensor_rows(
-                req_indices, self.owner.model.mtp_output_key, codes[:bsz]
-            )
+        # The native data plane and prefix-hit reconstruction read the latest
+        # frame from the buffer; write it on every step, not only when prefix
+        # caching is enabled.
+        self.owner.intermediate_buffer.update_gpu_tensor_rows(req_indices, self.owner.model.mtp_output_key, codes[:bsz])
         if codes_out.ndim != 2:
             raise RuntimeError(f"Eager Talker-MTP expects token-major codes.audio, got {tuple(codes_out.shape)}")
         codes_out.index_copy_(0, last_tokens, codes[:bsz].to(codes_out.dtype))
