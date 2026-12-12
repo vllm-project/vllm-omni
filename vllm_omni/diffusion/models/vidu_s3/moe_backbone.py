@@ -203,6 +203,14 @@ class ViduS3MoEBackbone(nn.Module):
         self.static_conditions = ()
 
     @torch.inference_mode()
+    def use_int8_expert_weights(self) -> None:
+        """Expand every expert matrix to INT8 so the grouped products skip the nibble decode; same bits."""
+        for module in self.modules():
+            if isinstance(module, MoE):
+                module.experts.linear_fc1.use_int8_weight()
+                module.experts.linear_fc2.use_int8_weight()
+
+    @torch.inference_mode()
     def warm_up_gemm_tiles(self, *, dense_rows: int, expert_tokens: int) -> None:
         """Autotune the W4A8 tiles before the first request instead of during it.
 

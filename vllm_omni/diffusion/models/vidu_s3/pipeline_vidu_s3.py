@@ -244,6 +244,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             hashes no media. Defaults to 4 for Mini and 0 for Pro; realtime
             keeps none. Under tensor parallelism the text encoder runs on every
             rank and is not cached, so on Pro the option covers media only.
+        expert_int8_weights (bool):
+            Pro on CUDA with resident stages: hold the expert matrices
+            expanded from W4 to INT8 so the grouped products skip the nibble
+            decode. The output keeps the same bits; each rank holds about
+            12 GB more. Ignored when stage_residency resolves to
+            "cpu_offload", where the larger weights would cost more to move
+            each chunk (default: True).
         refiner_cuda_graph (bool):
             Capture and replay the refiner transformer blocks with
             GraphedForward; incompatible with stage_residency="cpu_offload"
@@ -333,6 +340,9 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 raise ValueError("model_config.avatar_cuda_graph is only supported for avatar-mini")
             if self.stage_residency == "cpu_offload":
                 raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
+        self.expert_int8_weights = cfg.get("expert_int8_weights", True)
+        if type(self.expert_int8_weights) is not bool:
+            raise ValueError("model_config.expert_int8_weights must be a boolean")
         self.refiner_cuda_graph = cfg.get("refiner_cuda_graph", False)
         if type(self.refiner_cuda_graph) is not bool:
             raise ValueError("model_config.refiner_cuda_graph must be a boolean")
@@ -510,12 +520,20 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             from .moe_backbone import ViduS3MoEBackbone
 
             with set_current_diffusion_config(self.od_config):
-                return ViduS3MoEBackbone(
+                backbone = ViduS3MoEBackbone(
                     path=self.checkpoint.backbone,
                     device=self.device,
                     task=self.task,
                     tp_group=get_world_group().device_group,
                 )
+            if (
+                getattr(self, "expert_int8_weights", False)
+                and current_omni_platform.is_cuda()
+                and getattr(self, "stage_residency", "auto") == "resident"
+            ):
+                backbone.use_int8_expert_weights()
+                current_omni_platform.empty_cache()
+            return backbone
         from .dense_backbone import ViduS3DenseBackbone
 
         sp_group = get_sp_group()
