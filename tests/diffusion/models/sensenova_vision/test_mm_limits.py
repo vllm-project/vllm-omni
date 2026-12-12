@@ -66,6 +66,52 @@ from vllm_omni.model_executor.models.sensenova_vision.sensenova_vision import (
 pytestmark = [pytest.mark.diffusion, pytest.mark.core_model, pytest.mark.cpu]
 
 
+@pytest.mark.parametrize(("views", "start"), [(2, 0), (10, 0), (2, 2), (2, 9)])
+def test_route_scheduled_views(mocker, views, start):
+    from vllm_omni.model_executor.models.bagel.model_state import BagelModelState
+    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+
+    model = _model_stub()
+    model._ropes_pending = []
+    model._ropes_metadata = {}
+    model._image_token_id = 1
+    model._img2img_token_id = 2
+    mocker.patch.object(BagelModelState, "__init__", return_value=None)
+    state = model.create_omni_model_state(None, None, torch.device("cpu"))
+    mask = torch.tensor([True] * 3 + [False] + [True] * 3)
+    features = [
+        SimpleNamespace(modality="img2img", identifier=i, mm_position=PlaceholderRange(1 + 7 * i, 7, mask))
+        for i in range(views)
+    ]
+    state.encoder_cache = SimpleNamespace(mm_features={"views": features})
+    state._edit_layouts = {i: (3, 3, 64, 48) for i in range(views)}
+    tokens = [3] + [2] * (7 * views) + [4]
+    positions, delta = model.get_mrope_input_positions(tokens, features)
+    packed = torch.cat([torch.tensor([[0, 1]]), positions[:, start:]], dim=1)
+    mocker.patch.object(OmniModelState, "prepare_inputs", return_value={"positions": packed})
+    counts = [2, len(tokens) - start]
+    batch = SimpleNamespace(
+        req_ids=["text", "views"],
+        input_ids=torch.tensor([3, 4] + tokens[start:]),
+        num_computed_tokens_np=[0, start],
+        num_scheduled_tokens=counts,
+    )
+    inputs = state.prepare_inputs(batch, None)
+    adjusted = model._adjust_positions_for_img2img(
+        inputs["positions"], batch.input_ids, counts, inputs["img2img_layouts"]
+    )
+    assert torch.equal(adjusted, packed[0])
+    assert model._vae_token_mask.nonzero().flatten().tolist() == [
+        2 + i - start for i in range(2, len(tokens), 7) if i >= start
+    ]
+    model.flush_pending_metadata(batch.req_ids)
+    assert model.get_kv_transfer_metadata("views", num_computed_tokens=len(tokens) + 2) == {
+        "image_shape": [64, 48],
+        "prefill_position_count": len(tokens),
+        "ropes": [len(tokens) + delta + 2],
+    }
+
+
 def test_img2img_caption_decode_continues_compressed_positions():
     model = object.__new__(OmniSenseNovaVisionForConditionalGeneration)
     model._img2img_token_id = 2
@@ -85,7 +131,10 @@ def test_img2img_caption_decode_continues_compressed_positions():
     next_position = len(tokens) + delta
     assert next_position == positions[0, -1] + 1 == 5
 
-    adjusted = model._adjust_positions_for_img2img(positions[0], torch.tensor(tokens), [len(tokens)], [(3, 3, 64, 48)])
+    from vllm_omni.model_executor.models.sensenova_vision.model_state import ScheduledViews
+
+    layout = ScheduledViews([(2, 3)], (64, 48), len(tokens))
+    adjusted = model._adjust_positions_for_img2img(positions[0], torch.tensor(tokens), [len(tokens)], [layout])
     assert torch.equal(adjusted, positions[0])
     assert model._vae_token_mask.nonzero().flatten().tolist() == [2]
     assert model._ropes_pending == [{"ropes": [next_position], "image_shape": [64, 48], "prefill_position_count": 10}]
