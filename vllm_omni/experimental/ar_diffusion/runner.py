@@ -117,7 +117,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
     The runner never inspects model internals. At load time it consumes an
     :class:`ARDiffusionKVCacheSpec`; during execution it binds a runner-owned
     :class:`ARDiffusionKVState` through the pipeline's context manager. Sessions
-    persist across requests and end on explicit close, LRU eviction, or failed
+    persist across requests and end on explicit close, LRU eviction (which skips
+    pinned sessions and raises if all resident sessions are pinned), or failed
     forward. A request with ``extra_args["reset"]`` releases the old session
     before executing with a fresh one.
     """
@@ -437,8 +438,10 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
         state = self._sessions.get(session_id)
         if state is None:
             while len(self._sessions) >= self._session_capacity:
-                oldest = next(iter(self._sessions))
-                self._release_session(oldest, reset_model=False, reason="lru_eviction")
+                victim = next((sid for sid, st in self._sessions.items() if not st.pinned), None)
+                if victim is None:
+                    raise RuntimeError("AR-Diffusion session capacity exhausted: all resident sessions are pinned")
+                self._release_session(victim, reset_model=False, reason="lru_eviction")
             state = self._new_session_state(session_id)
             self._sessions[session_id] = state
         self._sessions.move_to_end(session_id)

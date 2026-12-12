@@ -144,6 +144,11 @@ class ARDiffusionRequestAdapter:
         self._prefill = prefill_prefix_tokens
         self._completed_chunks = 0
         self.compacted_tokens = 0
+        # Tokens allocated via allocate_token_slots() that have not yet been
+        # committed via commit_chunk(). Tracked so fork_at_last_commit() catches
+        # in-flight writes even when a chunk fits inside a partial tail block.
+        # Distinct from num_in_flight_tokens below (which vLLM reads and stays 0).
+        self._uncommitted_chunk_tokens = 0
         # Filled only when cross-request prefix reuse is enabled (Phase 3).
         self.block_hashes: list = []
         self.skip_reading_prefix_cache = True
@@ -931,6 +936,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         blocks = self.manager.allocate_slots(adapter, num_new_tokens=num_tokens)
         if blocks is None:
             raise RuntimeError("AR-Diffusion KV pool exhausted while allocating paged attention slots")
+        adapter._uncommitted_chunk_tokens += num_tokens
         return self.block_table(adapter)
 
     def block_table(self, adapter: ARDiffusionRequestAdapter) -> list[int]:
@@ -993,6 +999,7 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         self._require_current_adapter(adapter)
         _log.debug("AR-Diffusion commit: req=%s before=%d", adapter.request_id, adapter.completed_chunks)
         adapter.on_chunk_committed()
+        adapter._uncommitted_chunk_tokens = max(0, adapter._uncommitted_chunk_tokens - self.spec.chunk_size)
         self.manager.remove_skipped_blocks(
             adapter.request_id,
             adapter.num_computed_tokens,
@@ -1001,6 +1008,106 @@ class ARDiffusionKVCache(KVCacheLifecycle[ARDiffusionRequestAdapter]):
         window_manager = cast(ChunkWindowManager, self.manager.coordinator.single_type_managers[0])
         adapter.compacted_tokens += window_manager.compact_block_table(adapter.request_id)
         _log.debug("AR-Diffusion commit: req=%s after=%d", adapter.request_id, adapter.completed_chunks)
+
+    # -- session fork (copy-on-write) ----------------------------------------
+
+    def fork_at_last_commit(
+        self,
+        parent: ARDiffusionRequestAdapter,
+        child_request_id: str,
+    ) -> ARDiffusionRequestAdapter:
+        """Fork a session branch's paged KV state at its last committed chunk.
+
+        Copy-on-write over the paged pool: the child gets a copy of the
+        parent's committed block table with reference counts incremented
+        (``BlockPool.touch``), so both sessions read the same physical blocks.
+        When the committed history ends on a block boundary, zero blocks are
+        allocated and zero KV bytes move. When the history ends mid-block
+        (chunk size not divisible by block size), the single partially-written
+        tail block is copied into a private block for the child so neither
+        branch can overwrite the other's continuation slots in place, while all
+        full prefix blocks remain zero-copy shared.
+
+        Divergence is automatic under the commit-once discipline: committed
+        full blocks are never rewritten, and each session's next
+        ``allocate_chunk`` appends fresh blocks visible only to that session.
+        Window eviction and block-table compaction stay per-request; a physical
+        block returns to the free queue only when its last holder releases it.
+
+        Fork is only legal at a chunk-commit boundary: raises if the parent has
+        allocated-but-uncommitted tokens or blocks, or if the cache uses
+        segmented KV.
+        """
+        if self.segmented_spec is not None:
+            raise RuntimeError("fork_at_last_commit is not supported for segmented KV caches")
+        self._require_current_adapter(parent)
+        if child_request_id in self._adapters:
+            raise ValueError(f"fork target request_id already exists: {child_request_id}")
+
+        st_manager = self.manager.coordinator.single_type_managers[0]
+        parent_blocks = st_manager.req_to_blocks.get(parent.request_id)
+        committed_logical_blocks = (parent.num_computed_tokens + self.block_size - 1) // self.block_size
+        if parent_blocks is None:
+            if committed_logical_blocks > 0:
+                raise RuntimeError(f"unknown parent request in KV manager: {parent.request_id}")
+            parent_blocks_list = []
+        else:
+            parent_blocks_list = list(parent_blocks)
+
+        if parent._uncommitted_chunk_tokens != 0 or len(parent_blocks_list) != committed_logical_blocks:
+            raise RuntimeError(
+                "fork_at_last_commit requires a chunk-commit boundary: "
+                f"parent has {len(parent_blocks_list)} allocated logical blocks and "
+                f"{parent._uncommitted_chunk_tokens} uncommitted tokens for "
+                f"{committed_logical_blocks} committed blocks"
+            )
+
+        child = ARDiffusionRequestAdapter(
+            child_request_id,
+            chunk_size=self.spec.chunk_size,
+            prefill_prefix_tokens=parent._prefill,
+        )
+        child._completed_chunks = parent.completed_chunks
+        child.compacted_tokens = parent.compacted_tokens
+
+        tail_offset = parent.num_computed_tokens % self.block_size
+        needs_private_tail = bool(parent_blocks_list) and tail_offset > 0 and not parent_blocks_list[-1].is_null
+        if needs_private_tail:
+            if self.manager.block_pool.get_num_free_blocks() < 1:
+                raise RuntimeError("AR-Diffusion KV pool exhausted while copying partial tail block for fork")
+            parent_tail = parent_blocks_list[-1]
+            tail_copy = self.manager.block_pool.get_new_blocks(1)[0]
+            try:
+                for k_cache, v_cache in self._kv_pools:
+                    k_cache[tail_copy.block_id, :tail_offset].copy_(k_cache[parent_tail.block_id, :tail_offset])
+                    v_cache[tail_copy.block_id, :tail_offset].copy_(v_cache[parent_tail.block_id, :tail_offset])
+            except BaseException:
+                self.manager.block_pool.free_blocks([tail_copy])
+                raise
+            shared_prefix = parent_blocks_list[:-1]
+            if shared_prefix:
+                self.manager.block_pool.touch(shared_prefix)
+            child_blocks = shared_prefix + [tail_copy]
+        else:
+            child_blocks = list(parent_blocks_list)
+            if child_blocks:
+                self.manager.block_pool.touch(child_blocks)
+
+        if child_blocks or parent.request_id in st_manager.req_to_blocks:
+            st_manager.req_to_blocks[child_request_id] = child_blocks
+        if parent.request_id in st_manager.num_cached_block:
+            st_manager.num_cached_block[child_request_id] = st_manager.num_cached_block[parent.request_id]
+        self._adapters[child_request_id] = child
+
+        _log.debug(
+            "AR-Diffusion fork: parent=%s child=%s shared_blocks=%d private_tail=%s free=%d",
+            parent.request_id,
+            child_request_id,
+            len(child_blocks) - int(needs_private_tail),
+            needs_private_tail,
+            self.manager.block_pool.get_num_free_blocks(),
+        )
+        return child
 
     # -- pool-backed K/V access --------------------------------------------
 
