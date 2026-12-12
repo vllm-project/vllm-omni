@@ -22,7 +22,10 @@ Behaviour:
   navigation entry for a hand-written page is kept by the generator and is
   allowed;
 * something under examples/ staged: the pages are regenerated and staged, so the
-  commit carries the matching docs;
+  commit carries the matching docs. A generated page staged by hand is not
+  replaced behind the contributor's back: when its staged text differs from the
+  regenerated one the commit is refused, because the regeneration would drop
+  that text from the working tree and from the index both;
 * nothing relevant staged: exit quietly.
 
 It runs on every commit (`always_run`), including deletion-only commits, which
@@ -136,14 +139,32 @@ def export_index(root: Path, destination: Path) -> None:
     )
 
 
-def apply_snapshot(root: Path, snapshot: Path, generated_slugs: frozenset[str]) -> tuple[list[str], list[str]]:
-    """Write the snapshot's pages back and report (to_stage, to_remove).
+def staged_page_text(root: Path, path: str) -> str | None:
+    """The staged bytes of ``path``, or None when it is not in the index."""
+    try:
+        return git("show", f":{path}", cwd=root)
+    except subprocess.CalledProcessError:
+        return None
+
+
+def apply_snapshot(
+    root: Path,
+    snapshot: Path,
+    generated_slugs: frozenset[str],
+    staged_pages: frozenset[str] = frozenset(),
+) -> tuple[list[str], list[str], list[str]]:
+    """Write the snapshot's pages back and report (to_stage, to_remove, overwritten).
 
     Every page the snapshot produced is returned for staging, even when the
     bytes already match on disk: the page can exist untracked (someone ran a
     docs build before staging the example) and comparing the working tree alone
     would leave the source committed without it. Redundant writes are still
     skipped, which is a separate concern from what reaches the index.
+
+    A page the contributor staged is left alone. Rewriting it would replace the
+    text in the working tree and `git add` would then replace it in the index
+    too, so a typed edit to a generated page would be gone with no way back;
+    such a page comes back in ``overwritten`` and nothing is written at all.
 
     A page the snapshot did not produce is removed only if git tracks it and its
     slug is one the generator produces. `docs/user_guide/examples/` also holds
@@ -152,26 +173,37 @@ def apply_snapshot(root: Path, snapshot: Path, generated_slugs: frozenset[str]) 
     """
     produced_root = snapshot / GENERATED_PAGE_PREFIX
     target_root = root / GENERATED_PAGE_PREFIX
+    writes: list[tuple[Path, str]] = []
     to_stage: list[str] = []
+    overwritten: list[str] = []
     produced: set[str] = set()
     if produced_root.is_dir():
         for page in sorted(produced_root.rglob("*.md")):
             relative = page.relative_to(produced_root).as_posix()
             produced.add(relative)
-            destination = target_root / relative
+            path = f"{GENERATED_PAGE_PREFIX}{relative}"
             text = page.read_text(encoding="utf-8")
-            if not destination.exists() or destination.read_text(encoding="utf-8") != text:
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_text(text, encoding="utf-8")
-            to_stage.append(f"{GENERATED_PAGE_PREFIX}{relative}")
+            staged = staged_page_text(root, path) if path in staged_pages else None
+            if staged is not None and staged != text:
+                overwritten.append(path)
+                continue
+            writes.append((target_root / relative, text))
+            to_stage.append(path)
 
     nav_source = snapshot / NAV_FILE
     if nav_source.exists():
         nav_text = nav_source.read_text(encoding="utf-8")
-        nav_target = root / NAV_FILE
-        if not nav_target.exists() or nav_target.read_text(encoding="utf-8") != nav_text:
-            nav_target.write_text(nav_text, encoding="utf-8")
+        writes.append((root / NAV_FILE, nav_text))
         to_stage.append(NAV_FILE)
+
+    if overwritten:
+        return [], [], overwritten
+
+    for destination, text in writes:
+        if destination.exists() and destination.read_text(encoding="utf-8") == text:
+            continue
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        destination.write_text(text, encoding="utf-8")
 
     tracked = {path for path in git("ls-files", "-z", "--", GENERATED_PAGE_PREFIX, cwd=root).split("\0") if path}
     to_remove: list[str] = []
@@ -181,7 +213,7 @@ def apply_snapshot(root: Path, snapshot: Path, generated_slugs: frozenset[str]) 
             path = f"{GENERATED_PAGE_PREFIX}{relative}"
             if relative not in produced and path in tracked and Path(relative).stem in generated_slugs:
                 to_remove.append(path)
-    return to_stage, to_remove
+    return to_stage, to_remove, []
 
 
 @contextmanager
@@ -212,7 +244,7 @@ def generator_slugs(root: Path) -> frozenset[str] | None:
     return generate_examples.GENERAL_EXAMPLE_SLUGS
 
 
-def regenerate(root: Path) -> tuple[list[str], list[str]]:
+def regenerate(root: Path, staged_pages: frozenset[str] = frozenset()) -> tuple[list[str], list[str], list[str]]:
     """Regenerate the pages from the index and report what moved.
 
     The generator reads directories, so running it against the working tree
@@ -257,7 +289,7 @@ def regenerate(root: Path) -> tuple[list[str], list[str]]:
                 f"install. Add it to additional_dependencies under the "
                 f"'sync-example-docs' entry in .pre-commit-config.yaml."
             ) from exc
-        return apply_snapshot(root, snapshot, generated_slugs)
+        return apply_snapshot(root, snapshot, generated_slugs, staged_pages)
 
 
 def main() -> int:
@@ -272,7 +304,15 @@ def main() -> int:
     # change; the hand-written pages next to them are not. docs/.nav.yml is only
     # off-limits when the staged edit touches the block the generator owns; a
     # navigation entry for a hand-written page is fine.
-    slugs = generator_slugs(root)
+    #
+    # Loading the generator is only needed to tell those two kinds of page
+    # apart, so it is done only when a page is staged. A commit that touches
+    # docs/.nav.yml alone, or nothing at all, must not pay for the import: the
+    # import reads the display-name manifest and can fail for reasons that have
+    # nothing to do with the commit. When it cannot load, every staged page is
+    # treated as generated, which keeps the reject path working in a tree where
+    # the generator's dependencies are missing.
+    slugs = generator_slugs(root) if pages_staged else None
     blocked = [path for path in pages_staged if slugs is None or Path(path).stem in slugs]
     if nav_staged and not examples_staged and nav_generated_block_changed(root):
         blocked.append(NAV_FILE)
@@ -295,7 +335,7 @@ def main() -> int:
         return 0
 
     try:
-        to_stage, to_remove = regenerate(root)
+        to_stage, to_remove, overwritten = regenerate(root, frozenset(pages_staged))
     except Exception as exc:  # noqa: BLE001 - surface any generator failure to the user
         print(
             f"error: generating the example pages failed: {exc}",
@@ -305,6 +345,20 @@ def main() -> int:
             "\nThis is the hook failing, not something wrong with your commit. To commit "
             "without it, run it again with SKIP=sync-example-docs (Windows: "
             "set SKIP=sync-example-docs) and paste the error above into an issue.",
+            file=sys.stderr,
+        )
+        return 1
+
+    if overwritten:
+        print(
+            "error: these pages are generated and your staged edit would be lost:",
+            file=sys.stderr,
+        )
+        for path in overwritten:
+            print(f"  {path}", file=sys.stderr)
+        print(
+            "\nThe README under examples/ is the source of these pages: move what you "
+            "wrote there. Nothing was changed on disk or in the index.",
             file=sys.stderr,
         )
         return 1

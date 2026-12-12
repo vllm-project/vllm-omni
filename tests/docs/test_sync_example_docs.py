@@ -216,3 +216,62 @@ def test_removing_a_generated_page_on_its_own_is_rejected(tmp_path, monkeypatch)
 
     monkeypatch.chdir(tmp_path)
     assert sync.main() == 1
+
+
+def test_the_generator_is_not_loaded_when_no_page_is_staged(tmp_path, monkeypatch):
+    """A nav-only commit must not pay for the generator import.
+
+    The import reads the display-name manifest; on the always-on hook path that
+    cost used to be paid by every commit in the repository, and a failure in it
+    there had nothing to do with the commit being made.
+    """
+    run = _repo(tmp_path)
+    edited = BASE_NAV.replace(
+        "      - Serving API: user_guide/serving/api.md\n",
+        "      - Serving API: user_guide/serving/api.md\n      - Batch API: user_guide/serving/batch.md\n",
+    )
+    (tmp_path / NAV).write_text(edited, encoding="utf-8")
+    run("add", NAV)
+
+    def fail(root):
+        raise AssertionError("the generator was loaded although no page is staged")
+
+    monkeypatch.setattr(sync, "generator_slugs", fail)
+    monkeypatch.chdir(tmp_path)
+    assert sync.main() == 0
+
+
+def test_a_staged_edit_to_a_generated_page_is_refused_not_rewritten(tmp_path, monkeypatch):
+    """Regenerating used to wipe a hand edit that was staged alongside examples/.
+
+    The snapshot write replaced the working-tree copy and `git add` replaced the
+    index one, so the typed text was gone from git with no way back. The commit
+    has to be refused with both copies still intact.
+    """
+    run = _repo_with_generator(tmp_path)
+    example = tmp_path / "examples/offline_inference/text_to_image/README.md"
+    example.parent.mkdir(parents=True)
+    example.write_text("# Text to image", encoding="utf-8")
+    run("add", "-A")
+
+    monkeypatch.chdir(tmp_path)
+    assert sync.main() == 0
+    run("commit", "-q", "-m", "add the example")
+
+    page = tmp_path / "docs/user_guide/examples/offline_inference/text_to_image.md"
+    page.write_text("# Text to image\n\nA paragraph typed by hand.\n", encoding="utf-8")
+    run("add", "docs/user_guide/examples/offline_inference/text_to_image.md")
+    example.write_text("# Text to image\n\nReworded example.\n", encoding="utf-8")
+    run("add", "examples/offline_inference/text_to_image/README.md")
+
+    assert sync.main() == 1
+
+    assert "A paragraph typed by hand." in page.read_text(encoding="utf-8")
+    staged = subprocess.run(
+        ["git", "show", ":docs/user_guide/examples/offline_inference/text_to_image.md"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    assert "A paragraph typed by hand." in staged
