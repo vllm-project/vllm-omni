@@ -80,6 +80,8 @@ from vllm_omni.engine.duplex.contracts import (
 from vllm_omni.engine.duplex.events import (
     DuplexEvent,
     InputCleared,
+    InputTranscriptionCompleted,
+    InputTranscriptionFailed,
     OutputAudioCleared,
     PlaybackAcknowledged,
     ResponseDone,
@@ -147,6 +149,11 @@ from vllm_omni.engine.duplex.turn_detection import (
 from vllm_omni.metrics.stats import StageRequestStats
 from vllm_omni.protocol.duplex import CONVERTIBLE_INPUT_FORMATS, convert_input_audio_with_rate
 from vllm_omni.protocol.duplex.action_records import STATUS_TRUNCATED_CLOSE, STATUS_TRUNCATED_INTERRUPTION
+from vllm_omni.protocol.realtime.session import (
+    MAX_PENDING_TRANSCRIPTIONS,
+    TRANSCRIPTION_TIMEOUT_S,
+    TranscriptionEmptyError,
+)
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -288,6 +295,9 @@ class DuplexSessionRunner:
             session.model_state = plugin.create_session_state()
         self.model_state: DuplexModelSessionState = session.model_state
         self.tasks = DuplexSessionTasks()
+        self._recognition_jobs: dict[str, asyncio.Task] = {}
+        self._recognition_lock = asyncio.Lock()
+        self._manual_audio_operation_id: str | None = None
         self._mailbox: asyncio.Queue[DuplexCommand | StageOutput | StageProgress | _RefusedInput | _Internal] = (
             asyncio.Queue()
         )
@@ -343,6 +353,7 @@ class DuplexSessionRunner:
             tool_calls=self.tool_calls,
         )
         self.out = SessionEmitter(self.ctx, promote_deferred_overlap=self._promote_deferred_overlap_later)
+        session.on_history_slot_filled = self._rebase_tool_anchors
         self.memory = SessionMemoryRuntime(self.ctx, post=self._post_memory_event, wake=self._wake_memory)
         calibration = plugin.history_calibrator(manager.runtime_config) if session.capabilities.emits_audio else None
         if calibration is not None:
@@ -1418,6 +1429,21 @@ class DuplexSessionRunner:
             self._emit_events(control.events)
             for payload in control.payloads:
                 await self._run_internal_payload(payload)
+            if command.previous_item_id is not None and control.payloads:
+                item_id = str(command.item["id"])
+                # Mixed items store a separate image source next to the audio.
+                # Align every new model message in its acknowledged order.
+                created_ids = {item_id}
+                for payload in control.payloads:
+                    inner = payload.get("payload")
+                    created = inner.get("item") if isinstance(inner, Mapping) else None
+                    if isinstance(created, Mapping) and isinstance(created.get("id"), str):
+                        created_ids.add(created["id"])
+                for created_id in (key for key in projector.conversation_items if key in created_ids):
+                    index = session.align_created_item(created_id, projector.conversation_items)
+                    if index is None:
+                        continue
+                    self._rebase_tool_anchors(created_id, index)
             if session.unanswered_user_items() > previous_user_items:
                 self.memory.note_user_item(command.payload(), str(command.item["id"]))
         elif isinstance(command, DeleteItem):
@@ -1428,6 +1454,8 @@ class DuplexSessionRunner:
                 await self.control.on_turn_signal(payload)
             if control.payloads:
                 self.memory.forget_user_item(command.item_id)
+                if job := self._recognition_jobs.pop(command.item_id, None):
+                    job.cancel()
                 if deleted_user_source and not session.user_source_ids_for_items((command.item_id,)):
                     session.release_input_bytes(
                         self.plugin.on_history_item_deleted(state=self.model_state, item_id=command.item_id)
@@ -1531,6 +1559,20 @@ class DuplexSessionRunner:
         retryable: bool | None = None,
     ) -> None:
         self.out.emit_error(code, message, event_id=event_id, retryable=retryable)
+
+    def _rebase_tool_anchors(self, item_id: str, index: int) -> None:
+        items = self._require_projector().conversation_items
+        if item_id not in items:
+            return
+        ordered = list(items)
+        following_calls = {
+            items[key]["call_id"]
+            for key in ordered[ordered.index(item_id) + 1 :]
+            if items[key].get("type") == "function_call"
+        }
+        updated = self.plugin.runtime_after_item_insertion(self.session.runtime_config, index, following_calls)
+        if updated is not None:
+            self.session.replace_runtime_config(updated)
 
     def _discard_aborted_commit_item(self, realtime_item_id: object) -> None:
         """Drop the id ``resolve_commit`` pushed for this command, and no other.
@@ -1767,6 +1809,9 @@ class DuplexSessionRunner:
 
     def _begin_close(self, reason: str) -> None:
         first_close = not self.run.closing
+        for job in self._recognition_jobs.values():
+            job.cancel()
+        self._recognition_jobs.clear()
         if self.ctx.history_calibration is not None:
             self.ctx.history_calibration.close()
         self.run.closing = True
@@ -2855,17 +2900,18 @@ class DuplexSessionRunner:
         """Whether the retained PCM belongs to a turn this cancel must keep.
 
         A commit that arrived while the previous response was still running is
-        retained together with the response it should start
-        (``_defer_commit_behind_active_response``). That turn owns its audio,
+        retained for a deferred or client-requested response. That turn owns its audio,
         not the response in flight: cancelling the in-flight answer must not
         discard a turn the client has already committed, or the ``response.create``
         that follows finds nothing to answer and the user's speech is lost.
         """
         model_state = self.model_state
+        if model_state.committed_audio_payload is None or model_state.committed_audio_consume_started:
+            return False
         return (
-            model_state.deferred_response_create is True
-            and model_state.committed_audio_payload is not None
-            and not model_state.committed_audio_consume_started
+            model_state.deferred_response_create
+            or self._manual_audio_operation_id is not None
+            and self._manual_audio_operation_id == model_state.committed_audio_operation_id
         )
 
     async def _on_cancel(self, event: dict[str, object], *, reason: str | None = None) -> None:
@@ -3325,6 +3371,88 @@ class DuplexSessionRunner:
             return DuplexConfigError(str(exc), code="response_already_active")
         return None
 
+    def _recognize_commit(
+        self, item_id: object, prefixes: Sequence[PcmAppendReservation], terminal: Mapping[str, object] | None
+    ) -> None:
+        session = self.session
+        configured = session.config.extra_body.get("realtime_input_audio_transcription")
+        if session.recognizer is None or configured is None or not isinstance(item_id, str):
+            return
+        part = session.input_audio_part(item_id)
+        projected = self._require_projector().conversation_items.get(item_id, {})
+        content = projected.get("content") or []
+        index = next((i for i, p in enumerate(content) if isinstance(p, dict) and p.get("type") == "input_audio"), None)
+        if part is None or index is None or not session.claim_input_recognition(item_id):
+            return
+        if part.get("transcript"):
+            # The commit projection already published its supplied transcript.
+            return
+
+        def fail(code):
+            self._emit_events(
+                [
+                    InputTranscriptionFailed(
+                        item_id=item_id,
+                        content_index=index,
+                        error={"type": "transcription_error", "code": code, "message": "Input transcription failed"},
+                    )
+                ]
+            )
+
+        if len(self._recognition_jobs) >= MAX_PENDING_TRANSCRIPTIONS:
+            fail("transcription_queue_full")
+            return
+        # Reservations describe this commit only. Retained/merged payloads may
+        # also contain an earlier item, and deletion mutates those in place.
+        parts = tuple(dict(p) for p in [*(r.payload for r in prefixes), terminal] if p and p.get("audio"))
+        if not parts:
+            fail("transcription_empty")
+            return
+        settings = dict(configured)
+        request_id = f"asr-{session.session_id}-{item_id}-{uuid.uuid4().hex}"
+
+        async def run():
+            try:
+                async with self._recognition_lock:
+                    text, seconds = await asyncio.wait_for(
+                        session.recognizer.recognize(parts, settings, request_id), TRANSCRIPTION_TIMEOUT_S
+                    )
+                if self.closing or session.input_audio_part(item_id) is not part:
+                    return
+                if not text.strip():
+                    fail("transcription_empty")
+                elif session.update_input_transcript(item_id, text, audio_part=part):
+                    content[index]["transcript"] = text
+                    self._emit_events(
+                        [
+                            InputTranscriptionCompleted(
+                                item_id=item_id,
+                                content_index=index,
+                                transcript=text,
+                                usage={"type": "duration", "seconds": seconds},
+                            )
+                        ]
+                    )
+                else:
+                    fail("transcription_error")
+            except asyncio.CancelledError:
+                # Deletion and final disposal retire the source. Cancellation
+                # from the generation backend does not.
+                if not self.closing and session.input_audio_part(item_id) is part:
+                    fail("transcription_error")
+                raise
+            except Exception as exc:
+                if not self.closing and session.input_audio_part(item_id) is part:
+                    fail("transcription_empty" if isinstance(exc, TranscriptionEmptyError) else "transcription_error")
+            finally:
+                if self._recognition_jobs.get(item_id) is asyncio.current_task():
+                    del self._recognition_jobs[item_id]
+
+        task = asyncio.create_task(run(), name="duplex-input-transcription")
+        self._recognition_jobs[item_id] = task
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
     def _reserve_commit_prefixes(self) -> list[PcmAppendReservation]:
         """Reserve every non-terminal unit a commit must keep separate."""
         reserved: list[PcmAppendReservation] = []
@@ -3466,6 +3594,19 @@ class DuplexSessionRunner:
         if commit_reservation is not None:
             commit_reservation.commit()
         if flushed is None:
+            if prefix_reservations:
+                # This commit ended on an exact unit boundary. The prefix
+                # submission already consumed its PCM; there is no final unit.
+                model_state.input_since_commit = False
+                model_state.speech_since_commit = False
+                committed = helpers.commit_audio_input(
+                    session, realtime_item_id=realtime_item_id, transcript=event.get("transcript")
+                )
+                self.emit(
+                    helpers.audio_committed_payload(session, committed=committed, realtime_item_id=realtime_item_id)
+                )
+                self._recognize_commit(realtime_item_id, prefix_reservations, None)
+                return True
             # Non-speech residual: prepare_commit refused a Stage0 unit. Clear
             # the PCM and its byte reservation so silence does not leak into
             # the next turn (MiniCPM-o / auto-response silent commit).
@@ -3495,6 +3636,9 @@ class DuplexSessionRunner:
                 submitted_payload=flushed if should_create_response else None,
             )
         )
+        self._recognize_commit(
+            realtime_item_id, prefix_reservations, commit_reservation.payload if commit_reservation else None
+        )
         operation_id = commit_reservation.operation_id if commit_reservation is not None else uuid.uuid4().hex
         reserved_bytes = (
             commit_reservation.byte_count if commit_reservation is not None else flushed_buffer_reserved_bytes
@@ -3515,7 +3659,9 @@ class DuplexSessionRunner:
             model_state.deferred_response_create = False
         return True
 
-    async def _start_response_from_committed_audio(self, *, event_id: object = None) -> None:
+    async def _start_response_from_committed_audio(
+        self, *, event_id: object = None, target: tuple[str, int] | None = None
+    ) -> None:
         """Answer a client ``response.create``.
 
         A turn starts from committed input. Audio is the usual kind, but the
@@ -3546,8 +3692,10 @@ class DuplexSessionRunner:
         # immediately. Only a turn that still owns the model reaches the
         # response_already_active branch.
         if helpers.response_in_progress(self.session, self.tasks) or self.tasks.append_tasks:
-            if session.active_response_id is None and (
-                session.active_request_id is not None or self.tasks.append_tasks
+            if (
+                target is None
+                and session.active_response_id is None
+                and (session.active_request_id is not None or self.tasks.append_tasks)
             ):
                 # An append is in flight: its terminal append follows in the
                 # same wire order and carries the turn this create asks for.
@@ -3558,6 +3706,24 @@ class DuplexSessionRunner:
                 event_id=event_id,
             )
             session.discard_response_options()
+            return
+        if target is not None:
+            item_id, source_id = target
+            # Keep unrelated pending input available for its own response. The
+            # plugin binds committed PCM against full history before selecting.
+            payload = model_state.committed_audio_payload or {"type": "conversation"}
+
+            def consume_selected(_submit_time: float) -> None:
+                if session.user_source_ids_for_items((item_id,)) == (source_id,):
+                    session.release_input_bytes(self.plugin.consume_answered_input(model_state, item_id))
+                    session.consume_user_source(source_id)
+
+            await self._start_append(
+                {**payload, "target_item_id": item_id, "target_source_id": source_id},
+                final=True,
+                precreate_response=True,
+                on_append_accepted=consume_selected,
+            )
             return
         if model_state.committed_audio_payload is not None:
             committed_payload = model_state.committed_audio_payload
@@ -3644,6 +3810,7 @@ class DuplexSessionRunner:
                 "empty": True,
                 "is_speech": False,
                 "overlap_ack": True,
+                "transcription_empty": session.config.extra_body.get("realtime_input_audio_transcription") is not None,
                 "no_response": True,
                 "realtime_item_id": realtime_item_id,
                 "realtime_event_id": event_id,
@@ -3709,6 +3876,12 @@ class DuplexSessionRunner:
         commit_reservation.commit()
         model_state.deferred_response_create = should_create_response
         model_state.deferred_precreate_response = precreate_response_requested
+        if (
+            not should_create_response
+            and session.config.extra_body.get("realtime_input_audio_transcription") is not None
+        ):
+            # Cancelling the previous answer must not release this manual turn's PCM.
+            self._manual_audio_operation_id = commit_reservation.operation_id
         model_state.input_since_commit = False
         model_state.speech_since_commit = False
         committed = helpers.commit_audio_input(
@@ -3727,6 +3900,7 @@ class DuplexSessionRunner:
         if isinstance(event.get("realtime_event_id"), str):
             committed_payload["realtime_event_id"] = event["realtime_event_id"]
         self.emit(committed_payload)
+        self._recognize_commit(realtime_item_id, prefix_reservations, deferred_payload)
         clock = self._input_clock
         if clock is not None and should_create_response:
             # The turn is submitted once the active response ends; its
@@ -3803,6 +3977,7 @@ class DuplexSessionRunner:
                 submitted_payload=final_payload,
             )
         )
+        self._recognize_commit(realtime_item_id, prefix_reservations, commit_reservation.payload)
         if final_payload is not None:
             await self._start_append(
                 {**final_payload, "duplex_turn_id": data_plane_turn_id},
@@ -3816,7 +3991,7 @@ class DuplexSessionRunner:
                 retained_committed_payload=final_payload,
             )
 
-    def _commit_silent_input(self, *, event_id: str | None = None) -> None:
+    def _commit_silent_input(self, item_id: str, *, event_id: str | None = None) -> None:
         """Commit a turn the client itself marked as silence: drop it and keep listening."""
         session = self.session
         model_state = self.model_state
@@ -3834,6 +4009,8 @@ class DuplexSessionRunner:
                 "empty": True,
                 "is_speech": False,
                 "no_response": True,
+                "realtime_item_id": item_id,
+                "transcription_empty": session.config.extra_body.get("realtime_input_audio_transcription") is not None,
                 **({"realtime_event_id": event_id} if event_id is not None else {}),
             }
         )
@@ -3880,16 +4057,27 @@ class DuplexSessionRunner:
                 or model_state.audio_buffer.has_pending()
                 or model_state.committed_audio_payload is not None
             )
-            if not has_pending_turn:
+            if not has_pending_turn and isinstance(realtime_item_id, str):
                 event_id = event.get("realtime_event_id")
-                self._commit_silent_input(event_id=event_id if isinstance(event_id, str) else None)
+                self._commit_silent_input(realtime_item_id, event_id=event_id if isinstance(event_id, str) else None)
                 return
         precreate_response_requested = event_type == "response.create" or bool(
             event.get("response_create", event_type == "input.commit")
         )
+        target = None
         if event_type == "response.create":
             response_payload = event.get("response")
             if isinstance(response_payload, dict):
+                metadata = response_payload.get("metadata")
+                if isinstance(metadata, dict) and "input_item_id" in metadata:
+                    try:
+                        item_id = metadata["input_item_id"]
+                        if not self.plugin.supports_targeted_audio:
+                            raise DuplexConfigError("This duplex model cannot answer from retained input audio")
+                        target = (item_id, session.target_source_id(item_id))
+                    except DuplexConfigError as exc:
+                        self._emit_error(exc.code, str(exc), event_id=event.get("realtime_event_id"))
+                        return
                 response_options_error = self._apply_response_create_options(response_payload)
                 if response_options_error is not None:
                     self._emit_error(
@@ -3920,14 +4108,23 @@ class DuplexSessionRunner:
                     playback_active=helpers.assistant_playback_active(self.session),
                 )
             )
-            if commit_action is CommitAction.DEFER_ACTIVE_RESPONSE:
+            # A force-listen append can buffer speech without advancing the
+            # overlap counter. Its caption still needs this commit's own PCM.
+            has_buffered_caption = (
+                commit_action is CommitAction.COMMIT_ONLY
+                and model_state.speech_since_commit
+                and model_state.audio_buffer.has_pending()
+                and session.config.extra_body.get("realtime_input_audio_transcription") is not None
+            )
+            if commit_action is CommitAction.DEFER_ACTIVE_RESPONSE or has_buffered_caption:
                 if not helpers.next_commit_allowed(
                     self.session,
                     self.tasks,
                     concurrent_turn_requests_released=self.run.concurrent_turn_requests_released,
                 ):
                     if (
-                        session.config.overlap_policy != DuplexOverlapPolicy.LISTEN_ONLY.value
+                        commit_action is CommitAction.DEFER_ACTIVE_RESPONSE
+                        and session.config.overlap_policy != DuplexOverlapPolicy.LISTEN_ONLY.value
                         and session.overlap_speech_ms <= session.config.overlap_short_ack_ms
                     ):
                         self._discard_short_overlap_ack(
@@ -3952,7 +4149,7 @@ class DuplexSessionRunner:
         if event_type == "response.create":
             if session.unanswered_user_items() or model_state.committed_audio_payload is not None:
                 self.memory.note_committed_input(event, has_new_user_input=True)
-            await self._start_response_from_committed_audio(event_id=event.get("realtime_event_id"))
+            await self._start_response_from_committed_audio(event_id=event.get("realtime_event_id"), target=target)
             return
         next_commit_allowed = helpers.next_commit_allowed(
             self.session,
@@ -4011,6 +4208,10 @@ class DuplexSessionRunner:
                 transcript=event.get("transcript"),
             )
         )
+        if committed is not None:
+            # No fresh PCM was reserved for this acknowledgement. Never
+            # substitute retained bytes from another turn.
+            self._recognize_commit(realtime_item_id, (), None)
 
     # ------------------------------------------------------------------ #
     # playback.ack (moved from OmniDuplexSessionHandler)                 #

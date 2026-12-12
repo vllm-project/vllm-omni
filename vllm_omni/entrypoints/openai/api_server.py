@@ -198,6 +198,7 @@ from vllm_omni.entrypoints.openai.serving_rl_rollout import ServingRLRollout
 from vllm_omni.entrypoints.openai.serving_run import ServingRun, run_endpoint_restrictions
 from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 from vllm_omni.entrypoints.openai.serving_speech_stream import OmniStreamingSpeechHandler
+from vllm_omni.entrypoints.openai.serving_transcription import OmniServingTranscription
 from vllm_omni.entrypoints.openai.serving_video import (
     LatentEditInput,
     OmniOpenAIServingVideo,
@@ -265,6 +266,7 @@ from vllm_omni.entrypoints.serve.utils.routes import (
     _remove_route_from_router,
     remove_route_from_app,
 )
+from vllm_omni.entrypoints.transcription import SameModelTranscriber, TranscriptionStage
 from vllm_omni.entrypoints.utils import PureDiffusionLauncherAdapter, mark_serve_cli_args
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt, absorb_attention_schedule_extra_args
@@ -869,6 +871,31 @@ async def build_async_omni_from_stage_config(
                 async_omni.shutdown()
 
 
+def _init_transcription_services(engine_client, state, args, base_model_paths, request_logger) -> None:
+    state.same_model_transcriber = None
+    state.openai_serving_transcription = None
+    state.openai_serving_translation = None
+    if getattr(engine_client, "session_only", False) is True:
+        return
+    stage = getattr(engine_client, "transcription_stage", None)
+    kwargs = dict(
+        request_logger=request_logger, enable_force_include_usage=getattr(args, "enable_force_include_usage", False)
+    )
+    if isinstance(stage, TranscriptionStage):
+        recognizer = SameModelTranscriber(engine_client, stage, {path.name for path in base_model_paths})
+        state.same_model_transcriber = recognizer
+        if isinstance(engine_client, DuplexOmni):
+            engine_client.input_transcriber = recognizer
+        state.openai_serving_transcription = OmniServingTranscription(recognizer, state.openai_serving_models, **kwargs)
+    elif "transcription" in state.supported_tasks:
+        state.openai_serving_transcription = OpenAIServingTranscription(
+            engine_client, state.openai_serving_models, **kwargs
+        )
+        state.openai_serving_translation = OpenAIServingTranslation(
+            engine_client, state.openai_serving_models, **kwargs
+        )
+
+
 async def _init_duplex_app_state(
     engine_client: DuplexOmni,
     state: State,
@@ -901,8 +928,6 @@ async def _init_duplex_app_state(
         "openai_serving_pooling",
         "openai_serving_classification",
         "openai_serving_scores",
-        "openai_serving_transcription",
-        "openai_serving_translation",
         "openai_serving_speech",
         "openai_serving_audio_generate",
         "openai_serving_video",
@@ -915,6 +940,7 @@ async def _init_duplex_app_state(
     ):
         setattr(state, attribute, None)
     state.openai_serving_duplex = OmniDuplexSessionHandler(duplex_omni=engine_client)
+    _init_transcription_services(engine_client, state, args, base_model_paths, request_logger)
     # One engine, both surfaces. ``DuplexOmni`` extends ``AsyncOmni``, so the
     # ordinary chat service runs on it unchanged: a chat request is a turn-based
     # request on the same pipeline, not a session, and costs no admission slot.
@@ -930,7 +956,7 @@ async def _init_duplex_app_state(
         )
     else:
         logger.info(
-            "Duplex mode: serving %s over /v1/realtime?duplex=1 only "
+            "Duplex mode: serving %s over /v1/realtime?duplex=1 "
             "(/v1/chat/completions unavailable: the model does not declare supports_chat_completions)",
             engine_client.model,
         )
@@ -1434,26 +1460,7 @@ async def omni_init_app_state(
         default_chat_template_kwargs=default_chat_template_kwargs,
         trust_request_chat_template=args.trust_request_chat_template,
     )
-    state.openai_serving_transcription = (
-        OpenAIServingTranscription(
-            engine_client,
-            state.openai_serving_models,
-            request_logger=request_logger,
-            enable_force_include_usage=args.enable_force_include_usage,
-        )
-        if "transcription" in supported_tasks
-        else None
-    )
-    state.openai_serving_translation = (
-        OpenAIServingTranslation(
-            engine_client,
-            state.openai_serving_models,
-            request_logger=request_logger,
-            enable_force_include_usage=args.enable_force_include_usage,
-        )
-        if "transcription" in supported_tasks
-        else None
-    )
+    _init_transcription_services(engine_client, state, args, base_model_paths, request_logger)
     state.anthropic_serving_messages = (
         AnthropicServingMessages(
             engine_client,

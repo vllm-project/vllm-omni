@@ -51,6 +51,7 @@ from vllm_omni.engine.duplex.events import (
     InputCleared,
     InputCommitted,
     InputTranscriptionCompleted,
+    InputTranscriptionFailed,
     ItemAdded,
     ItemCreated,
     ItemDeleted,
@@ -273,7 +274,13 @@ def _previous_item_id(state: RealtimeProjectionState, item_id: str) -> str | Non
 
 def _item_snapshot(item: Mapping[str, object]) -> dict[str, object]:
     """Deep-copy an item for outbound events so later state mutations cannot rewrite them."""
-    return deepcopy(dict(item))
+    snapshot = deepcopy(dict(item))
+    if snapshot.get("role") == "user" and isinstance(snapshot.get("content"), list):
+        for part in snapshot["content"]:
+            if isinstance(part, dict) and part.get("type") in {"audio", "input_audio"}:
+                part.pop("audio", None)
+                part.pop("data", None)
+    return snapshot
 
 
 def _conversation_item_added_events(state: RealtimeProjectionState, item: dict[str, object]) -> list[DuplexEvent]:
@@ -283,7 +290,18 @@ def _conversation_item_added_events(state: RealtimeProjectionState, item: dict[s
         explicit_previous_item_id if isinstance(explicit_previous_item_id, str) else state.last_conversation_item_id
     )
     if isinstance(item_id, str) and item_id:
-        state.last_conversation_item_id = item_id
+        if explicit_previous_item_id is not None:
+            ordered = list(state.conversation_items)
+            if item_id in ordered:
+                ordered.remove(item_id)
+            pos = 0 if previous_item_id == "root" else ordered.index(previous_item_id) + 1
+            ordered.insert(pos, item_id)
+            state.conversation_items[item_id] = item
+            state.conversation_items = {key: state.conversation_items[key] for key in ordered}
+            previous_item_id = ordered[pos - 1] if pos else None
+            state.last_conversation_item_id = ordered[-1]
+        else:
+            state.last_conversation_item_id = item_id
     snapshot = _item_snapshot(item)
     return [
         ItemAdded(previous_item_id=previous_item_id, item=snapshot),
@@ -296,7 +314,7 @@ def _conversation_item_done_event(state: RealtimeProjectionState, item: dict[str
     previous_item_id = _previous_item_id(state, item_id) if isinstance(item_id, str) else None
     if isinstance(item_id, str) and item_id:
         state.conversation_items[item_id] = item
-        state.last_conversation_item_id = item_id
+        state.last_conversation_item_id = next(reversed(state.conversation_items))
     return ItemDone(previous_item_id=previous_item_id, item=_item_snapshot(item))
 
 
@@ -1030,8 +1048,6 @@ def _project(state: RealtimeProjectionState, event: dict[str, object]) -> list[D
         item_id = _acknowledge_pending_commit_item_id(
             state, event_item_id if isinstance(event_item_id, str) and event_item_id else None
         )
-        if isinstance(event_item_id, str) and event_item_id in state.pending_commit_item_ids:
-            state.pending_commit_item_ids.remove(event_item_id)
         committed_item = state.conversation_items.get(item_id)
         commit_events: list[DuplexEvent] = []
         if committed_item is None:
@@ -1061,6 +1077,18 @@ def _project(state: RealtimeProjectionState, event: dict[str, object]) -> list[D
         if transcription_event is not None:
             commit_events.append(transcription_event)
         commit_events.append(_conversation_item_done_event(state, committed_item))
+        if transcription_event is None and event.get("transcription_empty") is True:
+            commit_events.append(
+                InputTranscriptionFailed(
+                    item_id=item_id,
+                    content_index=0,
+                    error={
+                        "type": "transcription_error",
+                        "code": "transcription_empty",
+                        "message": "Input transcription failed",
+                    },
+                )
+            )
         return commit_events
     if event_type == "input.cancelled":
         return [InputCleared()]
@@ -1115,6 +1143,7 @@ def _project(state: RealtimeProjectionState, event: dict[str, object]) -> list[D
             already_known = created_item_id in state.conversation_items
             state.conversation_items[created_item_id] = created_item
             if already_known:
+                created_item.pop("_previous_item_id", None)
                 if created_item.get("status") == "completed":
                     return [_conversation_item_done_event(state, created_item)]
                 return []
@@ -1416,19 +1445,9 @@ class ResolvedCommit:
 
 def resolve_commit(state: RealtimeProjectionState, command: Commit) -> ResolvedCommit:
     """Apply the old translator's commit rules (empty buffer, non-speech commit, item id)."""
-    if command.realtime_item_id is None and not state.input_audio_buffer_has_audio:
-        if state.input_audio_buffer_had_non_speech:
-            state.input_audio_buffer_had_non_speech = False
-            state.active_input_item_id = None
-            payload: dict[str, object] = {
-                "type": "input_audio_buffer.commit",
-                "final": command.final,
-                "response_create": False,
-                "is_speech": False,
-            }
-            if command.event_id is not None:
-                payload["realtime_event_id"] = command.event_id
-            return ResolvedCommit(payload=payload, events=[], reset_vad=True)
+    empty = command.realtime_item_id is None and not state.input_audio_buffer_has_audio
+    silent = empty and state.input_audio_buffer_had_non_speech
+    if empty and not silent:
         return ResolvedCommit(
             payload=None,
             events=[
@@ -1440,19 +1459,25 @@ def resolve_commit(state: RealtimeProjectionState, command: Commit) -> ResolvedC
             ],
         )
     item_id = command.realtime_item_id or state.active_input_item_id or f"item_{uuid4().hex}"
+    if item_id in state.conversation_items or item_id in state.pending_commit_item_ids:
+        return ResolvedCommit(
+            payload=None, events=[error_event("bad_event", "Item ID already exists", event_id=command.event_id)]
+        )
     state.pending_commit_item_ids.append(item_id)
     events = emit_input_speech_stopped(state, item_id=item_id, audio_end_ms=0)
     transcript = _consume_input_transcript_hint(state)
     state.active_input_item_id = None
     state.input_audio_buffer_has_audio = False
     state.input_audio_buffer_had_non_speech = False
-    payload = {
+    payload: dict[str, object] = {
         "type": "input_audio_buffer.commit",
         "final": command.final,
         "realtime_item_id": item_id,
         "response_create": bool(command.create_response) if command.create_response is not None else False,
     }
-    if command.is_speech is not None:
+    if silent:
+        payload.update(is_speech=False, response_create=False)
+    elif command.is_speech is not None:
         payload["is_speech"] = command.is_speech
     if transcript:
         payload["transcript"] = transcript
@@ -1569,9 +1594,24 @@ def resolve_create_item(state: RealtimeProjectionState, command: CreateItem) -> 
     admitted against a call the session had already moved past.
     """
     item = dict(command.item)
+    item.pop("_previous_item_id", None)
     if isinstance(command.previous_item_id, str):
         item["_previous_item_id"] = command.previous_item_id
     item_id = str(item["id"])
+    if item_id in state.conversation_items:
+        return ResolvedControl(
+            payloads=[],
+            events=[error_event("bad_event", "Item ID already exists", event_id=command.event_id, param="item.id")],
+        )
+    if command.previous_item_id not in (None, "root") and command.previous_item_id not in state.conversation_items:
+        return ResolvedControl(
+            payloads=[],
+            events=[
+                error_event(
+                    "bad_event", "Unknown previous_item_id", event_id=command.event_id, param="previous_item_id"
+                )
+            ],
+        )
     item_type = item.get("type")
     role = item.get("role")
     if item_type == "function_call_output":
@@ -1601,7 +1641,6 @@ def resolve_create_item(state: RealtimeProjectionState, command: CreateItem) -> 
                     )
                 ],
             )
-    ack_events = register_user_item(state, item) if item_type == "message" and role == "user" else []
     signal_payload: dict[str, object] = {
         "type": "turn.signal",
         "event": "conversation.item.create",
@@ -1610,10 +1649,10 @@ def resolve_create_item(state: RealtimeProjectionState, command: CreateItem) -> 
     if command.event_id is not None:
         signal_payload["realtime_event_id"] = command.event_id
     if item_type != "message" or role in {"assistant", "system"}:
-        return ResolvedControl(payloads=[signal_payload], events=ack_events)
+        return ResolvedControl(payloads=[signal_payload], events=[])
     content = item.get("content")
     if not isinstance(content, list):
-        return ResolvedControl(payloads=[], events=ack_events)
+        return ResolvedControl(payloads=[], events=register_user_item(state, item))
     text_chunks: list[str] = []
     image_parts: list[Mapping[str, object]] = []
     audio_payloads: list[dict[str, object]] = []
@@ -1652,12 +1691,19 @@ def resolve_create_item(state: RealtimeProjectionState, command: CreateItem) -> 
                 speech_hints, audio=append.audio, fmt=append.format, overlap_silence_rms=state.overlap_silence_rms
             ):
                 continue
-            state.input_speech_started = True
             payload = append.payload()
             copy_realtime_input_hints(part, payload)
             copy_realtime_input_hints(item, payload)
             audio_payloads.append(payload)
     if audio_payloads:
+        if image_parts and f"{item_id}_image" in state.conversation_items:
+            return ResolvedControl(
+                payloads=[],
+                events=[
+                    error_event("bad_event", "Image item ID already exists", event_id=command.event_id, param="item.id")
+                ],
+            )
+        state.input_speech_started = True
         state.input_audio_buffer_has_audio = True
         transcript = input_transcript_from_item(item)
         commit_payload: dict[str, object] = {
@@ -1681,16 +1727,18 @@ def resolve_create_item(state: RealtimeProjectionState, command: CreateItem) -> 
             image_item["content"] = list(image_parts)
             payloads.append({**signal_payload, "payload": {"item": image_item}})
         payloads.extend([*audio_payloads, commit_payload])
-        return ResolvedControl(payloads=payloads, events=ack_events)
+        return ResolvedControl(payloads=payloads, events=register_user_item(state, item))
     if not text_chunks and not image_parts:
-        return ResolvedControl(payloads=[], events=ack_events)
+        return ResolvedControl(payloads=[], events=register_user_item(state, item))
     # An image is content in its own right, not a decoration on text. Dropping
     # the payload here would still ack the item to the client, so the picture
     # would be silently missing from every prompt that followed.
     stored_item = dict(item)
     stored_item["status"] = "completed"
     signal_payload["payload"] = {"item": stored_item}
-    return ResolvedControl(payloads=[signal_payload], events=ack_events)
+    # SessionControl validates image support, capacity and URLs before it
+    # publishes this item. Don't acknowledge a create it may still reject.
+    return ResolvedControl(payloads=[signal_payload], events=[])
 
 
 __all__ = [

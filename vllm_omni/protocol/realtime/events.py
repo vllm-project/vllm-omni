@@ -375,14 +375,24 @@ class ItemTruncated(RealtimeEvent):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class InputTranscriptionCompleted(RealtimeEvent):
     wire_type = "conversation.item.input_audio_transcription.completed"
+    optional_wire_fields = frozenset({"usage"})
 
     item_id: str | None = None  # type: ignore[assignment]
     content_index: int = 0
     transcript: str = ""
+    usage: Mapping[str, object] | None = None
 
     @property
     def text(self) -> str | None:
         return self.transcript
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class InputTranscriptionFailed(RealtimeEvent):
+    wire_type = "conversation.item.input_audio_transcription.failed"
+    item_id: str
+    content_index: int
+    error: Mapping[str, object]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -440,6 +450,7 @@ __all__ = [
     "InputCleared",
     "InputCommitted",
     "InputTranscriptionCompleted",
+    "InputTranscriptionFailed",
     "ItemAdded",
     "ItemCreated",
     "ItemDeleted",

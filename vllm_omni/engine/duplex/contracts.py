@@ -16,7 +16,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from types import MappingProxyType
-from typing import NamedTuple
+from typing import NamedTuple, Protocol
 
 import regex as re
 
@@ -134,6 +134,14 @@ class DuplexOutputContext:
             MappingProxyType(dict(self.segment_output_metadata)),
         )
         object.__setattr__(self, "perf_chunks", frozenset(self.perf_chunks))
+
+
+class CommittedAudioRecognizer(Protocol):
+    def settings(self, values: Mapping[str, object]) -> dict[str, object]: ...
+
+    async def recognize(
+        self, parts: tuple[dict[str, object], ...], settings: dict[str, object], request_id: str
+    ) -> tuple[str, float]: ...
 
 
 class DuplexStagePort(ABC):

@@ -643,6 +643,23 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         _remember_expired(updated, expired)
         return updated
 
+    def runtime_after_item_insertion(self, runtime_config, index, following_calls):
+        # A pair is spliced after N model messages, not N projected items.
+        # At an equal boundary the wire order breaks the tie.
+        def rebase(length, call_id):
+            return length + int(index < length or (index == length and call_id in following_calls))
+
+        updated = dict(runtime_config)
+        anchors = runtime_config.get("qwen_call_anchors")
+        if anchors:
+            updated["qwen_call_anchors"] = {key: rebase(length, key) for key, length in anchors.items()}
+        for key in ("qwen_tool_turns", "qwen_tool_turns_inflight"):
+            if turns := runtime_config.get(key):
+                updated[key] = [
+                    {**turn, "history_len": rebase(turn["history_len"], _tool_call_id(turn))} for turn in turns
+                ]
+        return updated if updated != runtime_config else None
+
     def has_pending_tool_followup(self, runtime_config: Mapping[str, object]) -> bool:
         # A notice waits for the next user turn; it is not an answer to speak.
         return any(not turn.get("notice") for turn in _tool_turns(runtime_config, "qwen_tool_turns"))
@@ -1014,6 +1031,10 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
                 params[0].max_tokens = runtime_config["max_tokens"]
         return params
 
+    @property
+    def supports_targeted_audio(self):
+        return not self._history_runtime.uses_history_context
+
     def prepare_prompt_config(
         self, config: dict[str, object], *, state: QwenDuplexSessionState, payload: dict[str, object]
     ) -> dict[str, object]:
@@ -1035,6 +1056,9 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
 
     def on_history_item_deleted(self, *, state: QwenDuplexSessionState, item_id: str) -> int:
         """Remove deleted idle commits before a reused item ID can merge with them."""
+        return self.consume_answered_input(state, item_id)
+
+    def consume_answered_input(self, state: QwenDuplexSessionState, item_id: str) -> int:
         if state.committed_audio_consume_started:
             return 0
         payload = state.committed_audio_payload
@@ -1129,11 +1153,22 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
                     raise DuplexInputCapacityError("Cannot rebind retained audio without commit provenance")
                 return False
             value = payload
-        state.audio_history = [
-            (old_keys, old_value)
-            for old_keys, old_value in retained
-            if not any(key is old for key in keys for old in old_keys)
-        ]
+        # A targeted response can consume one part of a pending merge. When
+        # rebinding the remainder, preserve its previously answered siblings.
+        rebound = {id(key) for key in keys}
+        if has_source_ids:
+            other = [
+                (msg, item_id) for msg, item_id in zip(history, source_ids) if id(msg.get("content")) not in rebound
+            ]
+            state.audio_history = live_audio_bindings(
+                retained, [msg for msg, _ in other], [item_id for _, item_id in other]
+            )
+        else:
+            state.audio_history = [
+                (old_keys, old_value)
+                for old_keys, old_value in retained
+                if all(id(key) not in rebound for key in old_keys)
+            ]
         state.audio_history.append((keys, value))
         return True
 
@@ -1172,6 +1207,20 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         has_audio = bool(payload.get("audio"))
         retained = state.audio_history
         selected = self._history_runtime.select_original(state.history_policy_state, history)
+        indices = config.get("response_history_indices")
+        if indices is not None:
+            allowed = set(indices)
+            item_ids = config["conversation_item_ids"]
+            target_index = item_ids.index(payload["target_item_id"])
+            kept = [i for start, end in selected for i in range(start, end) if i in allowed]
+            if target_index not in kept:
+                raise DuplexInputCapacityError("Selected input is no longer in model context")
+            # Filter merged PCM as well as messages. Never prune the live
+            # bindings merely because this response requested a narrower view.
+            retained = live_audio_bindings(retained, [history[i] for i in kept], [item_ids[i] for i in kept])
+            if not any(any(key is history[target_index]["content"] for key in keys) for keys, _ in retained):
+                raise DuplexInputCapacityError("Selected input recording is no longer retained")
+            selected = [(i, i + 1) for i in kept]
         messages = []
         included_audio = set()
         for index, end in selected:
@@ -1198,7 +1247,12 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
                         )
                 # The view formats older context. The unanswered user run is
                 # request input even when the policy keeps zero media turns.
-                if view is not None and src < current_turn_start and message.get("role") == "user":
+                if (
+                    view is not None
+                    and src < current_turn_start
+                    and message.get("role") == "user"
+                    and (indices is None or src != target_index)
+                ):
                     message = view[src]
                 content = message.get("content")
                 if message.get("role") == "user" and isinstance(content, list):
@@ -1236,7 +1290,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             else:
                 messages.extend(resolved)
                 included_audio.update(turn_audio)
-        if has_audio and not current_is_in_history:
+        if indices is None and has_audio and not current_is_in_history:
             # History is context, not a replacement for the current request.
             # Re-encoding only history here makes Qwen answer an old question.
             messages.append({"role": "user", "audio_payload": payload, "_src": len(history)})
@@ -1419,7 +1473,38 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
             *self._collect_tool_turns(runtime_config.get("qwen_tool_turns_inflight")),
             *self._collect_tool_turns(session_config.get("qwen_tool_turns")),
         ]
+        excluded_waiting = []
+        excluded_inflight = []
+        indices = session_config.get("response_history_indices")
+        if indices is not None:
+            allowed = set(indices)
+
+            def applies(turn):
+                owner = session_config.get("tool_source_ids", {}).get(_tool_call_id(turn))
+                if owner is not None:
+                    if owner == payload["target_source_id"]:
+                        return True
+                    # Preserve earlier conversation tool calls, but not a
+                    # later turn's call just because a system note survived.
+                    ids = session_config["conversation_item_ids"]
+                    sources = session_config["conversation_user_source_ids"]
+                    return any(sources.get(ids[i]) == owner for i in allowed)
+                return turn["history_len"] - 1 in allowed
+
+            excluded_waiting = [
+                turn for turn in self._collect_tool_turns(session_config.get("qwen_tool_turns")) if not applies(turn)
+            ]
+            excluded_inflight = [
+                turn
+                for turn in self._collect_tool_turns(runtime_config.get("qwen_tool_turns_inflight"))
+                if not applies(turn)
+            ]
+            folded = [turn for turn in folded if applies(turn)]
         history, remaining_tool_turns, inflight_tool_turns = self._splice_tool_turns(list(history), folded)
+        if remaining_tool_turns is not None:
+            remaining_tool_turns.extend(excluded_waiting)
+        if inflight_tool_turns is not None:
+            inflight_tool_turns.extend(excluded_inflight)
         if has_audio and runtime_config.get("initial_user_text"):
             history = [*history, {"role": "user", "content": runtime_config["initial_user_text"]}]
         audios = []

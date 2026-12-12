@@ -736,6 +736,18 @@ class DuplexModelPlugin(ABC):
         defaults: tuple[object, ...],
     ) -> tuple[object, ...]: ...
 
+    supports_targeted_audio: bool = False
+
+    def consume_answered_input(self, state: DuplexModelSessionState, item_id: str) -> int:
+        """Release only this source from pending input after a targeted submission."""
+        return 0
+
+    def runtime_after_item_insertion(
+        self, runtime_config: Mapping[str, object], index: int, following_calls: set[str]
+    ) -> dict[str, object] | None:
+        """Rebase model-owned history positions after a middle insertion."""
+        return None
+
     def prepare_prompt_config(
         self, config: dict[str, object], *, state: DuplexModelSessionState, payload: dict[str, object]
     ) -> dict[str, object]:

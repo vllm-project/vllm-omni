@@ -18,6 +18,7 @@ import uuid
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import replace
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 
 import anyio
@@ -353,6 +354,7 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
         arrival_time: float | None = None,
         submitted: asyncio.Future[None] | None = None,
         entry_stage_id: int = 0,
+        final_stage_id: int | None = None,
         watermarking: bool | None = None,
     ) -> AsyncGenerator[OmniRequestOutput, None]:
         """Generate outputs for the given prompt(s) asynchronously.
@@ -383,6 +385,8 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             entry_stage_id: Stage the request is submitted to; > 0 bypasses
                 stage 0 and leaves the prompt raw for that stage. Streaming
                 prompts always enter at stage 0.
+            final_stage_id: Select a specific configured output endpoint when
+                multiple stages can produce the requested modality.
             watermarking: Whether configured watermarking applies to this request
                 (None means enabled); False disables it on every stage.
 
@@ -474,6 +478,11 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
             # Determine the final stage for E2E stats
             final_stage_id_for_e2e = self._compute_final_stage_id(output_modalities)
             final_output_stage_ids = self._compute_final_output_stage_ids(output_modalities) or [final_stage_id_for_e2e]
+            if final_stage_id is not None:
+                if final_stage_id < entry_stage_id or final_stage_id not in final_output_stage_ids:
+                    raise ValueError("Requested endpoint cannot provide the requested output")
+                final_stage_id_for_e2e = final_stage_id
+                final_output_stage_ids = [final_stage_id]
 
             metrics = OrchestratorMetrics(
                 self.num_stages,
@@ -2060,4 +2069,13 @@ class AsyncOmni(AsyncOmniBase, EngineClient):
 
     async def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         """Return the task set exposed by the orchestrator-backed engine."""
-        return tuple(self.engine.supported_tasks)
+        tasks = tuple(self.engine.supported_tasks)
+        if self.transcription_stage is not None and "transcription" not in tasks:
+            tasks += ("transcription",)
+        return tasks
+
+    @cached_property
+    def transcription_stage(self):
+        from vllm_omni.entrypoints.transcription import resolve_transcription_stage
+
+        return resolve_transcription_stage(self)
