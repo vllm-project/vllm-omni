@@ -81,6 +81,30 @@ def test_file_backed_encode_only_vae_stages_audio_on_demand(encode_audio):
     pipeline._release_stage_cache.assert_called_once_with()
 
 
+def test_file_backed_vaes_are_recognized_as_manual_offload_stages():
+    """Per-stage VAEs must be staged even though the shared policy omits them."""
+    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.diffusion.models.minimax_h3.vae import (
+        MiniMaxH3AudioVAE,
+        MiniMaxH3VideoVAE,
+        _VideoVAEPartProxy,
+    )
+
+    pipeline = SimpleNamespace(
+        od_config=SimpleNamespace(diffusion_offload_config={}),
+        _file_backed_vae_factories=(object(), object()),
+        text_encoder=None,
+    )
+    pipeline._uses_manual_component_offload = MiniMaxH3Pipeline._uses_manual_component_offload.__get__(pipeline)
+
+    video_vae = object.__new__(MiniMaxH3VideoVAE)
+    audio_vae = object.__new__(MiniMaxH3AudioVAE)
+    assert pipeline._uses_manual_component_offload(video_vae) is True
+    assert pipeline._uses_manual_component_offload(audio_vae) is True
+    assert pipeline._uses_manual_component_offload(_VideoVAEPartProxy(video_vae, "decoder")) is True
+    assert pipeline._uses_manual_component_offload(torch.nn.Linear(1, 1)) is False
+
+
 def test_h3_full_pipeline_profiler_includes_local_encoding():
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
 
@@ -700,3 +724,60 @@ def test_requested_model_offload_without_backend_uses_resident_components():
     assert actual is expected
     pipeline.text_encoder.load_to_device.assert_called_once_with()
     pipeline.text_encoder.encode_ids.assert_called_once()
+
+
+def test_media_vae_context_is_skipped_without_local_media_or_encoder():
+    """A text-only file-backed request must not construct the VAE encoder."""
+    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+
+    pipeline = SimpleNamespace(
+        load_vae_encoder=False,
+        _file_backed_vae_factories=(object(), object()),
+    )
+    pipeline._needs_local_media_vae = MiniMaxH3Pipeline._needs_local_media_vae.__get__(pipeline)
+
+    assert pipeline._needs_local_media_vae(None) is False
+    # A text-only request carries a MediaInput but no VAE-backed condition.
+    assert pipeline._needs_local_media_vae(_media()) is False
+    media = _media(images=(torch.zeros(4, 4, 3, dtype=torch.uint8),))
+    assert pipeline._needs_local_media_vae(media) is False
+
+    pipeline.load_vae_encoder = True
+    assert pipeline._needs_local_media_vae(media) is True
+    # The resident path constructs the VAEs regardless of the lifecycle gate;
+    # only file-backed offload builds them per stage.
+    pipeline.load_vae_encoder = False
+    pipeline._file_backed_vae_factories = None
+    assert pipeline._needs_local_media_vae(media) is True
+
+
+def test_external_vae_upscaler_reads_only_the_native_config(tmp_path):
+    """An external-decode worker still needs the VAE stats for the upscaler."""
+    import json
+
+    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+
+    native = tmp_path / "download" / "FL2VA" / "video_vae"
+    native.mkdir(parents=True)
+    stats = {"latent_channels": 2, "latents_mean": [0.5, -0.5], "latents_std": [2.0, 3.0]}
+    (native / "config.json").write_text(json.dumps(stats), encoding="utf-8")
+    calls: list[object] = []
+
+    class Spec:
+        def resolve_native_vae_config(self, model_root):
+            calls.append(model_root)
+            return native
+
+    pipeline = SimpleNamespace(load_vae_decoder=False, _fasth3_checkpoint=Spec())
+    pipeline._resolve_upscaler_latent_stats = MiniMaxH3Pipeline._resolve_upscaler_latent_stats.__get__(pipeline)
+
+    assert pipeline._resolve_upscaler_latent_stats(tmp_path / "release" / "video_vae", tmp_path / "release") == (
+        [0.5, -0.5],
+        [2.0, 3.0],
+    )
+    assert calls == [tmp_path / "release"]
+
+    # A locally loaded VAE never triggers the config-only fetch.
+    pipeline.load_vae_decoder = True
+    assert pipeline._resolve_upscaler_latent_stats(native, tmp_path / "release") == ([0.5, -0.5], [2.0, 3.0])
+    assert calls == [tmp_path / "release"]
