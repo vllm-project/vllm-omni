@@ -69,7 +69,7 @@ directory to the worker's Python path lets it share vLLM's NumPy 2 environment.
 
 ```bash
 git clone https://github.com/shengshu-ai/Motubrain-2.0.git /opt/Motubrain-2.0
-git -C /opt/Motubrain-2.0 checkout 308137cd0ce9de48ec5e6ed3bd0619859db22c9f
+git -C /opt/Motubrain-2.0 checkout 9d2ff20cdd3802312c7a54965c7834bee4976820
 uv pip install /opt/Motubrain-2.0 einops omegaconf addict
 git clone https://github.com/ByteDance-Seed/Depth-Anything-3.git /opt/Depth-Anything-3
 git -C /opt/Depth-Anything-3 checkout 3d835ec1a5802d64a8b8b15f817a1ab54809bfe4
@@ -83,6 +83,14 @@ local copies in `stages[0].engine_extras.model_config`. For an original Wan
 `.pth` file set `wan_config` to the matching VAE config directory and
 `wan_subfolder` to null. For a standalone DA3 safetensors file set
 `da3_config` to its model config.
+
+For [Nano-Base](https://huggingface.co/GensPI/Motubrain2.0-Nano-Base), use the
+Astribot S1 deployment with its `astribot_s1_profile.json` and adjacent action statistics.
+
+Set `encoder_offload: true` under `stages[0].engine_extras.model_config` to
+run Wan, DA3 and T5Gemma on CUDA and store idle encoder weights on the CPU.
+T5Gemma transfers one layer at a time. When the option is omitted,
+`MOTUBRAIN_ENCODER_OFFLOAD=1` enables offload. An explicit `false` disables it.
 
 When the policy bundle embeds robot profiles, select one with
 `model_config.embodiment`; otherwise supply `model_config.profile` or the
@@ -221,8 +229,8 @@ the calibrated extrinsic, synchronized camera frames and formatted instruction.
 
 The following example replays an Astribot observation saved as a NumPy archive.
 It reads the three RGB frames, the state and the extrinsic from the same capture.
-Run it in a client environment with the codec from the same vLLM-Omni checkout.
-The example checkout path on the client is `/opt/vllm-omni`.
+Run it on a client with the matching checkpoint's `sampling.json` and the codec
+from the same vLLM-Omni checkout. The client uses `/opt/vllm-omni` below.
 
 ```bash
 uv pip install numpy msgpack 'websockets>=12'
@@ -230,11 +238,17 @@ export PYTHONPATH="/opt/vllm-omni/vllm_omni/entrypoints${PYTHONPATH:+:${PYTHONPA
 ```
 
 ```python
+import json
+from pathlib import Path
 from uuid import uuid4
 
 import numpy as np
 from motubrain2_codec import pack_message, unpack_message
 from websockets.sync.client import connect
+
+sampling = json.loads(Path("/models/astribot-serving/policy/sampling.json").read_text())
+template = sampling["io_contract"]["embodiments"]["astribot_s1"]["prompt_template"]
+prompt = template.format(instruction="拿起物体。")
 
 uri = "ws://localhost:8000/v1/realtime/robot/motubrain2"
 with connect(uri, compression=None, max_size=None) as ws:
@@ -244,7 +258,7 @@ with connect(uri, compression=None, max_size=None) as ws:
         keys = (*meta["camera_sources"], "state", "camera_extrinsic")
         observation = {key: record[key] for key in keys}
     session = str(uuid4())
-    ws.send(pack_message({**observation, "prompt": "Pick up the object", "session_id": session, "seed": 42}))
+    ws.send(pack_message({**observation, "prompt": prompt, "session_id": session, "seed": 42}))
     actions = unpack_message(ws.recv())
     assert isinstance(actions, np.ndarray) and actions.dtype == np.float32
     assert actions.shape == (24, 25) and np.isfinite(actions).all()
