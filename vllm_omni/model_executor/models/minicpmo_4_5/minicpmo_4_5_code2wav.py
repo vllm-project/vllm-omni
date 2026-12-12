@@ -540,6 +540,12 @@ class MiniCPMO45Code2Wav(nn.Module):
             ),
             "slot_pool": read_bool_flag(extra, "cfm_slot_pool", False),
             "row_offset_merge": read_bool_flag(extra, "cfm_row_offset_merge", False),
+            "segmented_att_copy_max_bytes": int(extra.get("cfm_attention_copy_max_bytes", 64 * 2**20))
+            if os.getenv("VLLM_OMNI_REPLICA_ID") == "1"
+            and read_bool_flag(
+                extra, "secondary_vocoder_tight_memory", os.getenv("MINICPMO_CODE2WAV_SECONDARY_TIGHT_MEMORY") == "1"
+            )
+            else 0,
         }
         # Exact-shape flow-encoder graphs (``FlowEncoderGraphs``, default off).
         # ``cfm_encoder_graph_rows`` is the largest row count or a list of counts.

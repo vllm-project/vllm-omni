@@ -1818,6 +1818,11 @@ The frame path qualifies BF16 preprocessing per layout against the checkpoint pr
 The same deployment encodes compatible, ready audio units in pairs through Whisper SDPA.
 It keeps each session's native KV cache so a unit can go back to the single-session path at any time.
 
+The stock Thinker profile on this 910B1 placement uses FULL graphs and prefill
+buckets of 80, 96, 160, 240, 320 and 400 tokens. Explicit CLI compilation
+overrides, eager execution, custom prefill buckets, and turn deployments keep
+their resolved graph settings.
+
 Entirely zero PCM windows use the guarded log-mel shortcut, with
 nonzero windows still processed by the checkpoint. The Thinker can pass prompt
 IDs as a little-endian byte snapshot. The Talker accepts both packed snapshots

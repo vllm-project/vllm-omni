@@ -3,12 +3,17 @@
 
 import gc
 import weakref
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.model_executor.models.minicpmo_4_5.encoder_cuda_graph import EncoderCudaGraph
+from vllm_omni.model_executor.models.minicpmo_4_5.encoder_graph import EncoderNPUGraph
+from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
+    MiniCPMO45OmniForConditionalGeneration,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     SiglipVisionConfig,
     SiglipVisionTransformer,
@@ -16,6 +21,48 @@ from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model]
+
+
+@pytest.mark.cpu
+def test_ascend_duplex_zero_graph_slots_skip_vision_optimization():
+    vision = SimpleNamespace(training=False, _encoder_graph=EncoderNPUGraph(torch.sin, max_graphs=0))
+    model = SimpleNamespace(_colocated_npu_duplex=True, thinker=SimpleNamespace(vpm=vision, vision_packed_encode=False))
+
+    MiniCPMO45OmniForConditionalGeneration.capture_auxiliary_graphs(model)
+
+    assert vars(vision).keys() == {"training", "_encoder_graph"}
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(("vision_batch", "resampler_limit", "batches"), [(16, 0, (1, 2)), (1, 0, (1,)), (16, 1, (1,))])
+def test_ascend_duplex_vision_capture_runs_in_inference_mode(mocker, vision_batch, resampler_limit, batches):
+    graph = EncoderNPUGraph(torch.sin, max_graphs=2)
+    weight = SimpleNamespace(device=SimpleNamespace(type="npu"), dtype=torch.bfloat16)
+    vision = SimpleNamespace(
+        training=False,
+        _encoder_graph=graph,
+        config=SimpleNamespace(hidden_size=1152),
+        embeddings=SimpleNamespace(patch_embedding=SimpleNamespace(weight=weight)),
+    )
+    thinker = SimpleNamespace(
+        vpm=vision,
+        vision_packed_encode=False,
+        config=SimpleNamespace(vision_batch_size=vision_batch),
+        resampler_max_frames=resampler_limit,
+    )
+    model = SimpleNamespace(_colocated_npu_duplex=True, thinker=thinker)
+    mocker.patch.object(
+        torch, "npu", SimpleNamespace(memory_allocated=lambda _: 0, memory_reserved=lambda _: 0), create=True
+    )
+
+    def precapture(weight, hidden_size, shapes):
+        assert torch.is_inference_mode_enabled()
+        assert shapes == tuple((batch, 1032) for batch in batches)
+        return len(shapes)
+
+    mocker.patch.object(graph, "precapture_unmasked", side_effect=precapture)
+    MiniCPMO45OmniForConditionalGeneration.capture_auxiliary_graphs(model)
+    graph.precapture_unmasked.assert_called_once()
 
 
 def _make_graph(forward, **kwargs):

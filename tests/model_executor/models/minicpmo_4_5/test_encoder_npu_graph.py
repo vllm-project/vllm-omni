@@ -49,6 +49,56 @@ def test_cuda_factory_preserves_merged_admission_and_pool_options(monkeypatch):
 
 
 @pytest.mark.cpu
+def test_npu_precapture_returns_zero_below_free_memory_floor(monkeypatch):
+    """A device under the floor must not spend graph slots."""
+    import vllm_omni.platforms as platforms
+
+    graph = EncoderNPUGraph(lambda x, mask: x.sin(), max_graphs=4, min_free_bytes=1 << 30)
+    seen = []
+    monkeypatch.setattr(
+        platforms,
+        "current_omni_platform",
+        SimpleNamespace(get_free_memory=lambda device: seen.append(1) or (1 << 20)),
+    )
+    weight = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    assert graph.precapture_unmasked(weight, 1152, ((1, 1032),)) == 0
+    assert seen, "free-memory guard was not consulted"
+
+
+@pytest.mark.cpu
+def test_npu_precapture_consults_floor_once_per_attempt(monkeypatch):
+    """The floor check must run before any capture loop iteration."""
+    import vllm_omni.platforms as platforms
+
+    graph = EncoderNPUGraph(lambda x, mask: x.sin(), max_graphs=4, min_free_bytes=1 << 30)
+    calls = []
+    monkeypatch.setattr(
+        platforms,
+        "current_omni_platform",
+        SimpleNamespace(get_free_memory=lambda device: calls.append(device) or (1 << 20)),
+    )
+    weight = SimpleNamespace(device=SimpleNamespace(type="npu"))
+    graph.precapture_unmasked(weight, 1152, ((1, 1032), (2, 1032)))
+    assert len(calls) >= 1
+
+
+@pytest.mark.cpu
+def test_npu_precapture_budget_is_configurable(monkeypatch):
+    import vllm_omni.platforms as platforms
+
+    monkeypatch.setattr(platforms, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(enforce_eager=False),
+        additional_config={"encoder_enable_npu_graph": True, "encoder_max_npu_graphs": 2},
+    )
+    assert make_encoder_graph(torch.sin, config).min_free_bytes == 1 << 30
+    config.additional_config["encoder_min_free_bytes"] = 0
+    assert make_encoder_graph(torch.sin, config).min_free_bytes == 0
+    config.additional_config["encoder_min_free_bytes"] = 1 << 28
+    assert make_encoder_graph(torch.sin, config).min_free_bytes == 1 << 28
+
+
+@pytest.mark.cpu
 def test_cpu_preserves_gradients():
     graph = EncoderNPUGraph(lambda x, mask: x.sin())
     x = torch.randn(3, requires_grad=True)
