@@ -966,6 +966,48 @@ def test_process_weights_skips_completed_online_quant_layer(monkeypatch):
     assert model.layer.to_calls == []
 
 
+def test_process_weights_scopes_to_the_requested_components(monkeypatch):
+    """``only_modules`` must not drag mmap-planned components into the sweep.
+
+    The plan-active load path finalizes a component it kept on the ordinary
+    loader; a model-wide pass would move the mmap-planned components onto the
+    target device, which defeats streaming (and raises on file-backed meta
+    reservations).
+    """
+    from unittest.mock import Mock
+
+    from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
+    from vllm.model_executor.model_loader.reload import layerwise
+
+    model = nn.Module()
+    model.text_encoder = nn.Module()
+    model.text_encoder.q = nn.Linear(2, 2, bias=False)
+    model.transformer = nn.Module()
+    model.transformer.proj = nn.Linear(2, 2, bias=False)
+
+    encoder_quant = Mock(spec=QuantizeMethodBase)
+    encoder_quant.uses_meta_device = True
+    model.text_encoder.quant_method = encoder_quant
+    encoder_layer_quant = Mock(spec=QuantizeMethodBase)
+    encoder_layer_quant.uses_meta_device = True
+    model.text_encoder.q.quant_method = encoder_layer_quant
+    dit_quant = Mock(spec=QuantizeMethodBase)
+    dit_quant.uses_meta_device = True
+    model.transformer.proj.quant_method = dit_quant
+    finalize = Mock()
+    monkeypatch.setattr(layerwise, "finalize_layerwise_processing", finalize)
+
+    loader = _make_loader_with_weights([])
+    loader._process_weights_after_loading(model, torch.device("cpu"), only_modules={"text_encoder"})
+
+    encoder_quant.process_weights_after_loading.assert_called_once()
+    encoder_layer_quant.process_weights_after_loading.assert_called_once()
+    dit_quant.process_weights_after_loading.assert_not_called()
+    # The model-wide straggler sweep still runs; modules without layerwise
+    # reload state are skipped inside it.
+    finalize.assert_called_once_with(model, model_config=None)
+
+
 class _ConfigAwareModel(nn.Module):
     def __init__(self, *, od_config):
         super().__init__()
@@ -2742,6 +2784,25 @@ def test_pinned_dit_keeps_the_ordinary_loader():
     assert len(_dit_modules_for_mmap_plan(modules, None)) == 2
 
 
+def test_unselected_dit_keeps_the_ordinary_loader():
+    """A DiT the run did not select must not enter the checkpoint-mmap plan.
+
+    The backend only realizes selected components, so planning an unselected
+    DiT would skip its ordinary weight source and leave random weights on the
+    device it is subsequently placed on.
+    """
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.model_loader.diffusers_loader import _dit_modules_for_mmap_plan
+
+    modules = SimpleNamespace(
+        dit_names=["transformer"],
+        dits=[nn.Linear(2, 2, bias=False)],
+    )
+    assert _dit_modules_for_mmap_plan(modules, None) == (("transformer", modules.dits[0]),)
+    assert _dit_modules_for_mmap_plan(modules, None, selected=False) == ()
+
+
 def _encoder_mmap_plan(backing: BackingKind) -> OffloadPlan:
     return OffloadPlan(
         encoder_component_types={"text_encoder": "text_encoder"},
@@ -2986,6 +3047,11 @@ def test_encoder_incompatible_with_the_plan_keeps_the_dit_mmap_plan(tmp_path: Pa
     assert result.plan is not None
     assert result.plan.planned_source_prefixes == frozenset({"transformer."})
     assert set(result.plan.bindings) == {"transformer.weight"}
+    # The partial plan keeps the reason the encoder was dropped, so the loader's
+    # stranded-component error can name it instead of a generic message.
+    assert result.fallback_reason is not None
+    assert "text encoder" in result.fallback_reason
+    assert "text_encoder" in result.fallback_reason
 
     # The DiT alone must still be validated; a broken DiT keeps the fallback.
     save_file({"other": full}, str(tmp_path / "transformer" / "model.safetensors"))
@@ -3056,3 +3122,169 @@ def test_fused_source_shapes_must_match_each_projection(tmp_path, keys, source_s
         expected_shapes=expected_shapes,
     )
     _validate_source_metadata({"encoder.proj.weight": target}, {"encoder.proj.weight": aligned})
+
+
+@pytest.mark.parametrize(
+    ("data_parallel_size", "sequence_parallel_size", "uses_allgather", "expected"),
+    [
+        (1, 1, True, 1),
+        (1, 4, True, 4),
+        (4, 2, True, 4),
+        (1, 4, False, 1),
+    ],
+)
+def test_encoder_transport_group_size_matches_the_backend(
+    data_parallel_size, sequence_parallel_size, uses_allgather, expected
+):
+    from vllm_omni.diffusion.model_loader.diffusers_loader import _encoder_transport_group_size
+
+    assert (
+        _encoder_transport_group_size(
+            data_parallel_size=data_parallel_size,
+            sequence_parallel_size=sequence_parallel_size,
+            uses_allgather=uses_allgather,
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("uses_allgather", "group_size", "expected"),
+    [
+        (True, 2, "AllGather"),
+        (True, 4, "AllGather"),
+        (True, 1, "rank-local"),
+        (False, 4, "rank-local"),
+    ],
+)
+def test_host_weight_plan_transfer_matches_the_source_group(uses_allgather, group_size, expected):
+    """The plan log must use the same group as the source handling under SP."""
+    from vllm_omni.diffusion.model_loader.diffusers_loader import _host_weight_plan_transfer
+
+    assert _host_weight_plan_transfer(uses_allgather, group_size) == expected
+
+
+def test_dlo_plan_failure_on_a_meta_model_fails_loudly(monkeypatch):
+    """Do not hand a meta-built component to the ordinary loader.
+
+    A pipeline that built its components for mmap streaming (for example the
+    file-backed switch) leaves them on ``meta``. If the plan preflight rejects
+    the checkpoint, ordinary weight loaders copy into those meta tensors and
+    fail deep in loading; surface the planning reason instead.
+    """
+    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
+
+    od_config = OmniDiffusionConfig(
+        model="",
+        dtype=torch.float32,
+        parallel_config=DiffusionParallelConfig(data_parallel_size=2, sequence_parallel_size=1),
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=True,
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+    model = nn.Module()
+    model.transformer = nn.Linear(2, 2, bias=False)
+    model.transformer.weight = nn.Parameter(torch.empty(2, 2, device="meta"), requires_grad=False)
+    loader._init_from_load_format = lambda *_args, **_kwargs: model  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        loader_mod,
+        "build_checkpoint_mmap_plan",
+        lambda *_args, **_kwargs: HostWeightPlanResult(None, "checkpoint shape mismatch"),
+    )
+    loader.load_weights = lambda *_args, **_kwargs: pytest.fail(  # type: ignore[method-assign]
+        "ordinary loading must not run for a model built on meta"
+    )
+
+    with pytest.raises(RuntimeError, match="checkpoint shape mismatch"):
+        loader.load_model(load_device="cpu", device=torch.device("cpu"))
+
+
+def test_meta_component_outside_a_partial_plan_is_rejected():
+    """An encoder preflight can drop one component while the DiT plan survives."""
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.model_loader.diffusers_loader import _meta_components_outside_plan
+
+    transformer = nn.Linear(2, 2, bias=False)
+    transformer.weight = nn.Parameter(torch.empty(2, 2, device="meta"), requires_grad=False)
+    encoder = nn.Linear(2, 2, bias=False)
+    encoder.weight = nn.Parameter(torch.empty(2, 2, device="meta"), requires_grad=False)
+    plan = SimpleNamespace(planned_source_prefixes=frozenset({"transformer."}))
+    assert _meta_components_outside_plan(plan, (("transformer", transformer), ("encoder", encoder))) == ["encoder"]
+    encoder.weight = nn.Parameter(torch.zeros(2, 2), requires_grad=False)
+    assert _meta_components_outside_plan(plan, (("transformer", transformer), ("encoder", encoder))) == []
+
+
+def test_online_quantized_encoder_keeps_the_dit_mmap_plan(monkeypatch, tmp_path: Path):
+    """An online FP8 encoder must not take the plan, or the DiT, down with it."""
+    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
+
+    class Pipeline(nn.Module):
+        _dit_modules: ClassVar[list[str]] = ["transformer"]
+        _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
+        _vae_modules: ClassVar[list[str]] = []
+        _resident_modules: ClassVar[list[str]] = []
+        _offload_plan = _encoder_mmap_plan(BackingKind.CHECKPOINT_MMAP)
+
+        def __init__(self):
+            super().__init__()
+            self.transformer = nn.Linear(2, 2, bias=False)
+            self.text_encoder = _SplitQKVEncoder()
+            self.text_encoder.q.quant_method = SimpleNamespace(uses_meta_device=True)
+            self.weights_sources = (
+                DiffusersPipelineLoader.ComponentSource(
+                    str(tmp_path / "transformer"), None, None, prefix="transformer."
+                ),
+                DiffusersPipelineLoader.ComponentSource(
+                    str(tmp_path / "text_encoder"), None, None, prefix="text_encoder."
+                ),
+            )
+
+    od_config = _loader_config(
+        dtype=torch.float32,
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1, sequence_parallel_size=1, use_hsdp=False, tensor_parallel_size=1
+        ),
+        quantization_config="fp8",
+        diffusion_attention_schedule=None,
+        diffusion_offload_config={
+            "mode": "layer",
+            "components": ["dit", "text_encoder"],
+            "layer_options": {"dit": {"weight_transfer": "allgather"}},
+        },
+        model="unused",
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+    model = Pipeline()
+    planned_encoders: list[tuple[str, nn.Module]] = []
+    loaded_sources: list[str] = []
+
+    def fake_plan(_model, *, encoder_modules, **_kwargs):
+        planned_encoders.extend(encoder_modules)
+        return HostWeightPlanResult(
+            HostWeightPlan(
+                backing_kind="checkpoint_mmap",
+                bindings={},
+                planned_source_prefixes=frozenset({"transformer."}),
+            )
+        )
+
+    loader._init_from_load_format = lambda *_args, **_kwargs: model  # type: ignore[method-assign]
+    loader.load_weights = lambda _model, sources=(), **_: loaded_sources.extend(  # type: ignore[method-assign]
+        source.prefix for source in sources
+    )
+    finalized_scopes: list[frozenset[str]] = []
+    loader._process_weights_after_loading = lambda _model, _device, **kwargs: finalized_scopes.append(  # type: ignore[method-assign]
+        kwargs.get("only_modules", frozenset())
+    )
+    loader._apply_skip_softmax_calibration = lambda _model: None  # type: ignore[method-assign]
+    monkeypatch.setattr(loader_mod, "build_checkpoint_mmap_plan", fake_plan)
+
+    assert loader.load_model(load_device="cpu") is model
+    assert planned_encoders == []
+    assert loaded_sources == ["text_encoder."]
+    # The dropped encoder went through the ordinary loader, so the loader must
+    # finalize it — scoped to it, never as a model-wide pass.
+    assert finalized_scopes == [frozenset({"text_encoder"})]
+    plan = loader.take_host_weight_plan()
+    assert plan is not None and plan.planned_source_prefixes == frozenset({"transformer."})

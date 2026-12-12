@@ -182,8 +182,11 @@ def _resolve_component_backing(
     requested = declaration.component_backing.get(path, default_backing) if declaration is not None else default_backing
     # The loader plans every selected DiT from the checkpoint, and AllGather
     # only changes how each rank stages its shard, so a DiT keeps its mmap
-    # backing under a multi-rank AllGather. An encoder joins the plan only when
-    # its own transfer is rank-local, so that case must degrade here.
+    # backing under a multi-rank AllGather. An encoder must satisfy two
+    # conditions: its own transfer must be rank-local (checked here), and the
+    # loader's dit_mmap_ready gate must allow the plan. This resolver cannot see
+    # the second condition, so a rank-local encoder under a multi-rank AllGather
+    # DiT keeps its declaration and is silently loaded by the ordinary path.
     uses_allgather = (
         component_type is TEXT_ENCODER_COMPONENT
         and config.strategy is OffloadStrategy.DISTRIBUTED_LAYER_WISE

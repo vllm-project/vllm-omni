@@ -81,6 +81,30 @@ def test_file_backed_encode_only_vae_stages_audio_on_demand(encode_audio):
     pipeline._release_stage_cache.assert_called_once_with()
 
 
+def test_file_backed_vaes_are_recognized_as_manual_offload_stages():
+    """Per-stage VAEs must be staged even though the shared policy omits them."""
+    from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
+    from vllm_omni.diffusion.models.minimax_h3.vae import (
+        MiniMaxH3AudioVAE,
+        MiniMaxH3VideoVAE,
+        _VideoVAEPartProxy,
+    )
+
+    pipeline = SimpleNamespace(
+        od_config=SimpleNamespace(diffusion_offload_config={}),
+        _file_backed_vae_factories=(object(), object()),
+        text_encoder=None,
+    )
+    pipeline._uses_manual_component_offload = MiniMaxH3Pipeline._uses_manual_component_offload.__get__(pipeline)
+
+    video_vae = object.__new__(MiniMaxH3VideoVAE)
+    audio_vae = object.__new__(MiniMaxH3AudioVAE)
+    assert pipeline._uses_manual_component_offload(video_vae) is True
+    assert pipeline._uses_manual_component_offload(audio_vae) is True
+    assert pipeline._uses_manual_component_offload(_VideoVAEPartProxy(video_vae, "decoder")) is True
+    assert pipeline._uses_manual_component_offload(torch.nn.Linear(1, 1)) is False
+
+
 def test_h3_full_pipeline_profiler_includes_local_encoding():
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
 
