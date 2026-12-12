@@ -740,14 +740,6 @@ class TestLayerwiseComponentConfig:
             (
                 {
                     "mode": "layer",
-                    "components": ["text_encoder"],
-                    "layer_options": {"text_encoder": {"resident_layers": 1}},
-                },
-                "supports only the 'dit'",
-            ),
-            (
-                {
-                    "mode": "layer",
                     "components": ["dit"],
                     "layer_options": {"text_encoder": {}},
                 },
@@ -821,6 +813,32 @@ class TestLayerwiseComponentConfig:
                         "mode": "layer",
                         "components": ["dit"],
                         "layer_options": {"dit": {"weight_transfer": "allgather", "resident_layers": 1}},
+                    }
+                )
+            )
+
+    def test_text_encoder_residency_selects_layerwise_backend(self):
+        config = _resolve_offload_config(
+            {
+                "mode": "layer",
+                "components": ["text_encoder"],
+                "layer_options": {"text_encoder": {"resident_layers": 44}},
+            }
+        )
+
+        assert config.strategy is OffloadStrategy.LAYER_WISE
+        assert config.resident_layers_for("text_encoder") == 44
+        assert config.resident_layers_for("dit") == 0
+        assert not config.uses_allgather("text_encoder")
+
+    def test_text_encoder_residency_rejects_allgather(self):
+        with pytest.raises(ValueError, match="resident_layers requires text_encoder.weight_transfer='rank-local'"):
+            OffloadConfig.from_od_config(
+                _offload_od_config(
+                    diffusion_offload_config={
+                        "mode": "layer",
+                        "components": ["text_encoder"],
+                        "layer_options": {"text_encoder": {"weight_transfer": "allgather", "resident_layers": 4}},
                     }
                 )
             )
@@ -1018,3 +1036,137 @@ class TestLayerwiseComponentConfig:
                     dlo_resident_layers=12,
                 )
             )
+
+
+class TestEncoderPartialResidencyLayerwiseBackend:
+    """End-to-end CPU tests for partial text_encoder residency in LayerWiseOffloadBackend."""
+
+    @staticmethod
+    def _make_linear_encoder(num_vision: int = 2, num_text: int = 6):
+        class _LinearBlock(nn.Module):
+            def __init__(self, scale: float):
+                super().__init__()
+                self.linear = nn.Linear(4, 4, bias=True)
+                with torch.no_grad():
+                    self.linear.weight.copy_(torch.eye(4) * scale)
+                    self.linear.bias.fill_(scale * 0.1)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return self.linear(x)
+
+        class _MultiStackTextEncoder(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.vision = nn.Module()
+                self.vision.blocks = nn.ModuleList([_LinearBlock(1.0 + 0.05 * i) for i in range(num_vision)])
+                self.text_model = nn.Module()
+                self.text_model.layers = nn.ModuleList([_LinearBlock(1.0 + 0.1 * i) for i in range(num_text)])
+                self.head = nn.Linear(4, 4, bias=False)
+                with torch.no_grad():
+                    self.head.weight.copy_(torch.eye(4))
+                self.load_calls = 0
+                self.offload_calls = 0
+
+            def load_to_device(self):
+                self.load_calls += 1
+
+            def offload_to_cpu(self):
+                self.offload_calls += 1
+                for hook in getattr(self, "_omni_layerwise_hooks", []):
+                    hook.offload_layer()
+
+            def forward_text(self, x: torch.Tensor) -> torch.Tensor:
+                for layer in self.text_model.layers:
+                    x = layer(x)
+                return self.head(x)
+
+        class _Pipeline(nn.Module):
+            _dit_modules = ["transformer"]
+            _encoder_modules = ["text_encoder"]
+            _vae_modules = []
+            _resident_modules = []
+            _offload_plan = OffloadPlan(
+                encoder_component_types={"text_encoder": "text_encoder"},
+                encoder_block_attrs={"text_encoder": ("vision.blocks", "text_model.layers")},
+                resident_encoder_block_attrs={"text_encoder": ("text_model.layers",)},
+                on_demand_component_paths=frozenset({"text_encoder"}),
+            )
+
+            def __init__(self):
+                super().__init__()
+                self.transformer = _SingleBlockModel(num_blocks=2)
+                self.text_encoder = _MultiStackTextEncoder()
+
+        return _Pipeline()
+
+    def test_partial_encoder_residency_is_bit_exact_and_hooks_only_tail(self, patched_offload_runtime):
+        pipeline = self._make_linear_encoder(num_vision=2, num_text=6)
+        x = torch.tensor([[1.0, -2.0, 3.0, 0.5]])
+        expected = pipeline.text_encoder.forward_text(x).clone()
+
+        config = OffloadConfig(
+            strategy=OffloadStrategy.LAYER_WISE,
+            pin_cpu_memory=False,
+            components=frozenset({"text_encoder"}),
+            resident_layers_by_component={"text_encoder": 4},
+        )
+        backend = LayerWiseOffloadBackend(config, torch.device("cpu"))
+        backend.enable(pipeline)
+
+        try:
+            text_layers = pipeline.text_encoder.text_model.layers
+            vision_blocks = pipeline.text_encoder.vision.blocks
+
+            for layer in text_layers[:4]:
+                assert getattr(layer, "_hook_registry", None) is None
+                assert layer.linear.weight.numel() == 16
+                assert layer.linear.weight.untyped_storage().size() > 0
+
+            for block in (*vision_blocks, *text_layers[4:]):
+                registry = getattr(block, "_hook_registry", None)
+                assert registry is not None
+                assert LayerwiseOffloadHook._HOOK_NAME in registry._hooks
+                assert block.linear.weight.untyped_storage().size() == 0
+
+            for _ in range(2):
+                pipeline.text_encoder.load_to_device()
+                actual = pipeline.text_encoder.forward_text(x)
+                assert torch.equal(actual, expected)
+                pipeline.text_encoder.offload_to_cpu()
+                for layer in text_layers[:4]:
+                    assert layer.linear.weight.untyped_storage().size() > 0
+                for layer in text_layers[4:]:
+                    assert layer.linear.weight.untyped_storage().size() == 0
+        finally:
+            backend.disable()
+
+        for block in (*pipeline.text_encoder.vision.blocks, *pipeline.text_encoder.text_model.layers):
+            registry = getattr(block, "_hook_registry", None)
+            assert registry is None or LayerwiseOffloadHook._HOOK_NAME not in registry._hooks
+            assert block.linear.weight.untyped_storage().size() > 0
+        assert torch.equal(pipeline.text_encoder.forward_text(x), expected)
+
+    def test_full_encoder_stack_residency_installs_no_hooks_on_that_stack(self, patched_offload_runtime):
+        pipeline = self._make_linear_encoder(num_vision=2, num_text=4)
+        x = torch.tensor([[0.5, 1.5, -1.0, 2.0]])
+        expected = pipeline.text_encoder.forward_text(x).clone()
+
+        config = OffloadConfig(
+            strategy=OffloadStrategy.LAYER_WISE,
+            pin_cpu_memory=False,
+            components=frozenset({"text_encoder"}),
+            resident_layers_by_component={"text_encoder": 8},
+        )
+        backend = LayerWiseOffloadBackend(config, torch.device("cpu"))
+        backend.enable(pipeline)
+
+        try:
+            for layer in pipeline.text_encoder.text_model.layers:
+                assert getattr(layer, "_hook_registry", None) is None
+                assert layer.linear.weight.untyped_storage().size() > 0
+            for block in pipeline.text_encoder.vision.blocks:
+                assert LayerwiseOffloadHook._HOOK_NAME in block._hook_registry._hooks
+
+            assert torch.equal(pipeline.text_encoder.forward_text(x), expected)
+        finally:
+            backend.disable()

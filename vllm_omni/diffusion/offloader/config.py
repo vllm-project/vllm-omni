@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from enum import Enum
 from typing import Any, TypeVar
 
@@ -97,9 +98,14 @@ class ResolvedOffload:
     transfers: Mapping[str, DLOTransfer]
     pin_memory: bool
     resident_layers: int
+    resident_layers_by_component: Mapping[str, int] = dataclass_field(default_factory=dict)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "transfers", _FrozenMapping(self.transfers))
+        resident_map = {component: 0 for component in OFFLOAD_COMPONENTS}
+        resident_map[DIT_COMPONENT] = self.resident_layers
+        resident_map.update(self.resident_layers_by_component)
+        object.__setattr__(self, "resident_layers_by_component", _FrozenMapping(resident_map))
 
     def offloads(self, component: str) -> bool:
         return component in self.components
@@ -107,6 +113,12 @@ class ResolvedOffload:
     def uses_allgather(self, component: str = DIT_COMPONENT) -> bool:
         try:
             return self.transfers[component] is DLOTransfer.ALLGATHER
+        except KeyError as exc:
+            raise ValueError(f"Unknown offload component {component!r}") from exc
+
+    def resident_layers_for(self, component: str = DIT_COMPONENT) -> int:
+        try:
+            return self.resident_layers_by_component[component]
         except KeyError as exc:
             raise ValueError(f"Unknown offload component {component!r}") from exc
 
@@ -170,13 +182,10 @@ def _parse_layer_options(component: str, value: Any) -> LayerOffloadOptions:
 
     if type(resident_layers) is not int or resident_layers < 0:
         raise ValueError(f"resident_layers for {component} must be a non-negative integer")
-    parsed = LayerOffloadOptions(
+    return LayerOffloadOptions(
         weight_transfer=weight_transfer,
         resident_layers=resident_layers,
     )
-    if component != DIT_COMPONENT and parsed.resident_layers:
-        raise ValueError("resident_layers currently supports only the 'dit' component")
-    return parsed
 
 
 def parse_diffusion_offload_config(value: Any) -> ParsedDiffusionOffloadConfig | None:
@@ -224,9 +233,9 @@ def parse_diffusion_offload_config(value: Any) -> ParsedDiffusionOffloadConfig |
             "diffusion_offload_config.layer_options requires mode='layer'; "
             f"configured for: {', '.join(sorted(raw_layer_options))}"
         )
-    dit = layer_options.get(DIT_COMPONENT)
-    if dit is not None and dit.resident_layers and dit.weight_transfer is DLOTransfer.ALLGATHER:
-        raise ValueError("resident_layers requires dit.weight_transfer='rank-local'")
+    for component, options in layer_options.items():
+        if options.resident_layers and options.weight_transfer is DLOTransfer.ALLGATHER:
+            raise ValueError(f"resident_layers requires {component}.weight_transfer='rank-local'")
 
     return ParsedDiffusionOffloadConfig(
         mode=mode,
@@ -246,8 +255,8 @@ def _public_strategy(public: ParsedDiffusionOffloadConfig) -> OffloadStrategy:
         return OffloadStrategy.MODEL_LEVEL
 
     needs_distributed_backend = any(
-        settings.weight_transfer is DLOTransfer.ALLGATHER or settings.resident_layers
-        for settings in public.layer_options.values()
+        settings.weight_transfer is DLOTransfer.ALLGATHER or (component == DIT_COMPONENT and settings.resident_layers)
+        for component, settings in public.layer_options.items()
     )
     return OffloadStrategy.DISTRIBUTED_LAYER_WISE if needs_distributed_backend else OffloadStrategy.LAYER_WISE
 
@@ -297,22 +306,28 @@ def resolve_offload(config: Any) -> ResolvedOffload:
             ),
             TEXT_ENCODER_COMPONENT: DLOTransfer.RANK_LOCAL,
         }
+        resident_layers = int(getattr(config, "dlo_resident_layers", 0))
         resolved = ResolvedOffload(
             strategy=legacy,
             public=None,
             components=DEFAULT_OFFLOAD_COMPONENTS,
             transfers=transfers,
             pin_memory=bool(getattr(config, "pin_cpu_memory", True)),
-            resident_layers=int(getattr(config, "dlo_resident_layers", 0)),
+            resident_layers=resident_layers,
+            resident_layers_by_component={
+                DIT_COMPONENT: resident_layers,
+                TEXT_ENCODER_COMPONENT: 0,
+            },
         )
     else:
         strategy = _public_strategy(public)
         if legacy is not OffloadStrategy.NONE and legacy is not strategy:
             raise ValueError("diffusion_offload_config cannot be combined with legacy enable_*_offload flags")
         transfers = {component: DLOTransfer.RANK_LOCAL for component in OFFLOAD_COMPONENTS}
+        resident_layers_by_component = {component: 0 for component in OFFLOAD_COMPONENTS}
         for component, options in public.layer_options.items():
             transfers[component] = options.weight_transfer or DLOTransfer.RANK_LOCAL
-        dit_options = public.layer_options.get(DIT_COMPONENT)
+            resident_layers_by_component[component] = options.resident_layers
         resolved = ResolvedOffload(
             strategy=strategy,
             public=public,
@@ -321,7 +336,8 @@ def resolve_offload(config: Any) -> ResolvedOffload:
             pin_memory=(
                 public.pin_memory if public.pin_memory is not None else bool(getattr(config, "pin_cpu_memory", True))
             ),
-            resident_layers=0 if dit_options is None else dit_options.resident_layers,
+            resident_layers=resident_layers_by_component[DIT_COMPONENT],
+            resident_layers_by_component=resident_layers_by_component,
         )
 
     parallel_config = getattr(config, "parallel_config", None)
