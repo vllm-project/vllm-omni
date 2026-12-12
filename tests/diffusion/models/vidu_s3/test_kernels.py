@@ -880,21 +880,28 @@ def test_vidu_s3_video_codec_fast_path_interleaved_causal_parity(device: torch.d
 
 @pytest.mark.parametrize("device", [_CUDA], indirect=True)
 @pytest.mark.parametrize("rows,expect_rocm", [(32768, True), (32767, False), (4096, False)])
-def test_vidu_rocm_qk_rmsnorm_matches_aten(device: torch.device, rows: int, expect_rocm: bool) -> None:
+def test_vidu_rocm_qk_rmsnorm_matches_aten(
+    device: torch.device, rows: int, expect_rocm: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """ROCm dispatches aiter for width-128 q/k when rows >= 32768; output matches F.rms_norm bit for bit."""
-    from vllm_omni.platforms import current_omni_platform
     from vllm_omni.diffusion.models.vidu_s3.layers import RMSNorm
+    from vllm_omni.platforms import current_omni_platform
 
     if current_omni_platform is None or not current_omni_platform.is_rocm():
         pytest.skip("ROCm only")
+    from vllm_omni.platforms.rocm.models import vidu_s3 as rocm_vidu_s3
+
+    calls = []
+    aiter_rms_norm = rocm_vidu_s3.rms_norm
+
+    def counting_rms_norm(*args, **kwargs):
+        calls.append(1)
+        return aiter_rms_norm(*args, **kwargs)
+
+    monkeypatch.setattr(rocm_vidu_s3, "rms_norm", counting_rms_norm)
     layer = RMSNorm(128, dtype=torch.bfloat16).to(device)
-    # Non-contiguous FP32 view (refiner-like) and a contiguous bf16 backbone-like input.
-    base = torch.randn(rows, 128, device=device, dtype=torch.float32)
-    strided = base[:, :128]
-    if strided.is_contiguous():
-        big = torch.randn(rows, 256, device=device, dtype=torch.float32)
-        strided = big[:, :128]
-    assert not strided.is_contiguous()
+    # A non-contiguous FP32 view, as in the refiner, and a contiguous bf16 input, as in the backbone.
+    strided = torch.randn(rows, 256, device=device, dtype=torch.float32)[:, :128]
     out = layer(strided)
     ref = torch.nn.functional.rms_norm(strided.float(), (128,), layer.weight.float(), eps=1e-6).to(strided.dtype)
     assert torch.equal(out, ref)
@@ -902,7 +909,8 @@ def test_vidu_rocm_qk_rmsnorm_matches_aten(device: torch.device, rows: int, expe
     out_b = layer(bf16)
     ref_b = torch.nn.functional.rms_norm(bf16.float(), (128,), layer.weight.float(), eps=1e-6).to(bf16.dtype)
     assert torch.equal(out_b, ref_b)
-    # Width gate: hidden 4096 never takes the ROCm branch (near-lossless in E19).
+    assert len(calls) == (2 if expect_rocm else 0)
+    # Width 4096 keeps F.rms_norm: aiter is not bit-identical at that width.
     if rows == 32768:
         wide = RMSNorm(4096, dtype=torch.bfloat16).to(device)
         x = torch.randn(64, 4096, device=device, dtype=torch.bfloat16)

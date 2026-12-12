@@ -215,11 +215,7 @@ class RMSNorm(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         weight = self.weight.float() if self.weight is not None else None
         x32 = x.float()
-        if (
-            weight is not None
-            and x32.shape[-1] == 128
-            and x32.numel() // x32.shape[-1] >= 32768
-        ):
+        if weight is not None and x32.shape[-1] == 128 and x32.numel() // x32.shape[-1] >= 32768:
             from vllm_omni.platforms import current_omni_platform
 
             if current_omni_platform is not None and current_omni_platform.is_rocm():
