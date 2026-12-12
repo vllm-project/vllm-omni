@@ -30,23 +30,8 @@ from PIL import Image
 from vllm.multimodal.inputs import MultiModalKwargsItems
 from vllm.multimodal.parse import ImageProcessorItems, MultiModalDataItems
 
-from examples.offline_inference.sensenova_vision.end2end import (
-    _format_dense_detection_prompts,
-    _format_dense_ocr_prompts,
-    _format_img2dense_prompts,
-    _format_img2img_prompts,
-    _format_img2text_prompts,
-    _format_mixed_prompts,
-    _format_multi_img2text_prompts,
-    _format_recon3d_prompts,
-    _format_text2img_prompts,
-    _format_text2text_prompts,
-    _format_think_img2img_prompts,
-    _format_think_text2img_prompts,
-    _format_think_text2text_prompts,
-    _official_text,
-)
 from vllm_omni.model_executor.models.bagel.bagel import Img2ImgProcessorItems
+from vllm_omni.model_executor.models.sensenova_vision.prompt_utils import build_prompt
 from vllm_omni.model_executor.stage_input_processors.bagel import (
     GEN_THINK_SYSTEM_PROMPT,
     VLM_THINK_SYSTEM_PROMPT,
@@ -124,10 +109,9 @@ def info_ctx(tokenizer, hf_config):
 
 
 def _make_processor(info):
-    """A real OmniBagelMultiModalProcessor whose info is injected."""
-    from vllm_omni.model_executor.models.bagel import bagel as bagel_module
+    from vllm_omni.model_executor.models.sensenova_vision.sensenova_vision import OmniSenseNovaVisionMultiModalProcessor
 
-    proc = object.__new__(bagel_module.OmniBagelMultiModalProcessor)
+    proc = object.__new__(OmniSenseNovaVisionMultiModalProcessor)
     proc.info = info
     proc.dummy_inputs = None
     proc.cache = None
@@ -225,7 +209,7 @@ def _placeholders_bind_all_items(prompt: dict, tokenizer, info_ctx) -> None:
 
 
 def test_text2text_scaffold():
-    (p,) = _format_text2text_prompts(["What is the capital of France?"])
+    p = build_prompt("text2text", "What is the capital of France?")
     num_pads, num_fims = _assert_prompt_matches_mm_data(p)
     assert (num_pads, num_fims) == (0, 0)
     assert p["prompt"].startswith(f"{_IM_START}user\n")
@@ -234,24 +218,25 @@ def test_text2text_scaffold():
 
 def test_img2text_scaffold():
     img = Image.new("RGB", (32, 32))
-    (p,) = _format_img2text_prompts(["describe"], img)
+    p = build_prompt("img2text", "describe", [img])
     num_pads, num_fims = _assert_prompt_matches_mm_data(p)
     assert (num_pads, num_fims) == (1, 0)
 
 
 @pytest.mark.parametrize(
-    "formatter",
-    [_format_dense_detection_prompts, _format_dense_ocr_prompts],
+    "modality",
+    ["dense_detection", "dense_OCR"],
 )
-def test_dense_understanding_scaffolds(formatter):
+def test_dense_understanding_scaffolds(modality):
     img = Image.new("RGB", (32, 32))
-    (p,) = formatter(["detect things"], img)
+    p = build_prompt(modality, "detect things", [img])
+    assert p["mode"] == modality
     num_pads, num_fims = _assert_prompt_matches_mm_data(p)
     assert (num_pads, num_fims) == (1, 0)
 
 
 def test_official_text_drops_only_the_image_placeholder():
-    """_official_text must behave like upstream generate()'s split:
+    """The builder must behave like upstream generate()'s split:
     drop <image>, keep every other byte of the template."""
     official_det = (
         "<image> Please detect all instances of <p>bird</p>, <p>boat</p>, "
@@ -259,11 +244,11 @@ def test_official_text_drops_only_the_image_placeholder():
         "image. Output the results as a structured text list with each detection "
         "including category and bounding box coordinates in <bbox> format."
     )
-    assert _official_text(official_det).endswith("in <bbox> format.")
-    assert "<image>" not in _official_text(official_det)
     # The detection scaffold carries the FULL official <p>/<bbox> template.
     img = Image.new("RGB", (32, 32))
-    (p,) = _format_dense_detection_prompts([official_det], img)
+    p = build_prompt("dense_detection", official_det, [img])
+    assert "<image>" not in p["prompt"]
+    assert "in <bbox> format.<|im_end|>" in p["prompt"]
     assert "<p>bird</p>, <p>boat</p>" in p["prompt"]
 
 
@@ -275,12 +260,12 @@ def test_official_seg_template_passes_through_verbatim():
         "categories: <p>person furthest to the right</p>?"
     )
     img = Image.new("RGB", (32, 32))
-    (p,) = _format_dense_detection_prompts([official_seg], img)
+    p = build_prompt("dense_detection", official_seg, [img])
     assert "<p>person furthest to the right</p>?" in p["prompt"]
 
 
 def test_text2img_scaffold():
-    (p,) = _format_text2img_prompts(["a corgi astronaut"])
+    p = build_prompt("text2img", "a corgi astronaut")
     num_pads, num_fims = _assert_prompt_matches_mm_data(p)
     assert (num_pads, num_fims) == (0, 0)
     # Generation scaffold has NO user/assistant turns.
@@ -289,7 +274,7 @@ def test_text2img_scaffold():
 
 def test_img2img_scaffold():
     img = Image.new("RGB", (32, 32))
-    (p,) = _format_img2img_prompts(["edit this"], img)
+    p = build_prompt("img2img", "edit this", [img])
     num_pads, num_fims = _assert_prompt_matches_mm_data(p)
     assert (num_pads, num_fims) == (0, 1)
     assert p["prompt"].startswith(_FIM_MIDDLE)
@@ -297,21 +282,21 @@ def test_img2img_scaffold():
 
 def test_img2dense_scaffold():
     img = Image.new("RGB", (32, 32))
-    (p,) = _format_img2dense_prompts(["depth map"], img)
+    p = build_prompt("img2dense", "depth map", [img])
     num_pads, num_fims = _assert_prompt_matches_mm_data(p)
     assert (num_pads, num_fims) == (0, 1)
 
 
 def test_multi_img2text_one_pad_per_view():
     imgs = [Image.new("RGB", (32, 32)) for _ in range(3)]
-    (p,) = _format_multi_img2text_prompts(["camera pose"], imgs)
+    p = build_prompt("multi-img2text", "camera pose", imgs)
     num_pads, num_fims = _assert_prompt_matches_mm_data(p)
     assert (num_pads, num_fims) == (3, 0)
 
 
 def test_recon3d_one_fim_per_view():
     imgs = [Image.new("RGB", (32, 32)) for _ in range(4)]
-    (p,) = _format_recon3d_prompts(["reconstruct"], imgs)
+    p = build_prompt("recon3d", "reconstruct", imgs)
     num_pads, num_fims = _assert_prompt_matches_mm_data(p)
     assert (num_pads, num_fims) == (0, 4)
     # All fim markers precede the chat-wrapped prompt (upstream interleaves
@@ -320,10 +305,57 @@ def test_recon3d_one_fim_per_view():
     assert p["modalities"] == ["img2img"]
 
 
+@pytest.mark.parametrize(
+    "modality, mode, count, output, budget",
+    [
+        ("text2text", "understanding", 0, "text", 37),
+        ("img2text", "understanding", 1, "text", 37),
+        ("multi-img2text", "understanding", 2, "text", 37),
+        ("dense_detection", "dense_detection", 1, "text", 37),
+        ("dense_OCR", "dense_OCR", 1, "text", 37),
+        ("text2img", "generate", 0, "image", 1),
+        ("img2img", "edit", 1, "image", 1),
+        ("img2dense", "dense_perception", 1, "image", 1),
+        ("mixed", "caption_generate", 1, "image", 37),
+    ],
+)
+def test_client_task_contract(mocker, modality, mode, count, output, budget):
+    from examples.online_serving.sensenova_vision import openai_chat_client as client
+
+    images = [object() for _ in range(count)]
+    offline = build_prompt(modality, "test", images)
+    post = mocker.patch.object(client.requests, "post")
+    post.return_value.json.return_value = {"choices": []}
+    client.generate("test", modality=modality, image_url=["https://example.org/image"] * count, max_think_tokens=37)
+    payload = post.call_args.kwargs["json"]
+    assert payload["extra_args"]["sensenova_vision_mode"] == offline["mode"] == mode
+    assert payload["modalities"] == [output]
+    assert payload["max_tokens"] == budget
+    content = payload["messages"][0]["content"]
+    assert len(content) == count + 1
+    if output == "text":
+        assert content[0]["text"] == "test"
+        assert (
+            offline["prompt"]
+            == "<|im_start|>user\n" + "<|image_pad|>\n" * count + "test<|im_end|>\n<|im_start|>assistant\n"
+        )
+    elif modality == "mixed":
+        assert content[0]["text"] == offline["prompt"] == "<|fim_middle|><|im_start|>test<|im_end|><|im_start|>"
+    else:
+        assert content[0]["text"] == "<|im_start|>test<|im_end|>"
+        assert offline["prompt"] == _FIM_MIDDLE * count + content[0]["text"]
+
+
+@pytest.mark.parametrize("modality, count", [("img2img", 0), ("mixed", 0), ("multi-img2text", 1), ("recon3d", 1)])
+def test_missing_views(modality, count):
+    with pytest.raises(ValueError, match=modality):
+        build_prompt(modality, "test", [object()] * count)
+
+
 def test_caption_companions():
     from vllm_omni.model_executor.models.sensenova_vision.cfg_expand import expand_sensenova_cfg_prompts_think
 
-    (prompt,) = _format_mixed_prompts(["caption it"], Image.new("RGB", (32, 32)))
+    prompt = build_prompt("mixed", "caption it", [Image.new("RGB", (32, 32))])
     companions = expand_sensenova_cfg_prompts_think(prompt, None)
     assert companions and all(c.sampling_params_override == {"max_tokens": 1} for c in companions)
 
@@ -358,7 +390,7 @@ def test_mixed_prompt_carries_official_caption_text():
         "answer."
     )
     img = Image.new("RGB", (32, 32))
-    (p,) = _format_mixed_prompts([official_caption], img)
+    p = build_prompt("mixed", official_caption, [img])
     tail = f"{_IM_START}Please briefly describe the contents of the image. Please respond with interleaved segmentation masks for the corresponding parts of the answer.{_IM_END}{_IM_START}"
     assert p["prompt"].endswith(tail)
 
@@ -374,7 +406,7 @@ def test_mixed_scaffold_conditions_via_img2img():
     no opener (sampling after EOS -> degenerate loops).
     """
     img = Image.new("RGB", (32, 32))
-    (p,) = _format_mixed_prompts(["caption it"], img)
+    p = build_prompt("mixed", "caption it", [img])
     num_pads, num_fims = _assert_prompt_matches_mm_data(p)
     assert (num_pads, num_fims) == (0, 1)
     assert p["mode"] == "caption_generate"
@@ -390,7 +422,7 @@ def test_mixed_scaffold_conditions_via_img2img():
 
 
 def test_think_text2text_wraps_with_vlm_system_prompt():
-    (p,) = _format_think_text2text_prompts(["what is here?"])
+    p = build_prompt("think-text2text", "what is here?")
     num_pads, num_fims = _assert_prompt_matches_mm_data(p)
     assert (num_pads, num_fims) == (0, 0)
     assert p["mode"] == "think_understanding"
@@ -402,7 +434,7 @@ def test_think_text2text_wraps_with_vlm_system_prompt():
 
 
 def test_think_text2img_wraps_with_gen_system_prompt():
-    (p,) = _format_think_text2img_prompts(["a corgi astronaut"])
+    p = build_prompt("think-text2img", "a corgi astronaut")
     num_pads, num_fims = _assert_prompt_matches_mm_data(p)
     assert (num_pads, num_fims) == (0, 0)
     assert p["mode"] == "think_generate"
@@ -415,7 +447,7 @@ def test_think_text2img_wraps_with_gen_system_prompt():
 
 def test_think_img2img_keeps_conditioning_marker():
     img = Image.new("RGB", (32, 32))
-    (p,) = _format_think_img2img_prompts(["make it cartoon"], img)
+    p = build_prompt("think-img2img", "make it cartoon", [img])
     num_pads, num_fims = _assert_prompt_matches_mm_data(p)
     assert (num_pads, num_fims) == (0, 1)
     assert p["mode"] == "think_edit"
@@ -429,29 +461,29 @@ def test_think_img2img_keeps_conditioning_marker():
 
 def test_processor_binds_single_image_understanding(tokenizer, info_ctx):
     img = Image.new("RGB", (64, 64))
-    (p,) = _format_img2text_prompts(["describe this image"], img)
+    p = build_prompt("img2text", "describe this image", [img])
     _placeholders_bind_all_items(p, tokenizer, info_ctx)
 
 
 def test_processor_binds_single_image_generation_conditioning(tokenizer, info_ctx):
     img = Image.new("RGB", (64, 64))
-    (p,) = _format_img2img_prompts(["turn into a cartoon"], img)
+    p = build_prompt("img2img", "turn into a cartoon", [img])
     _placeholders_bind_all_items(p, tokenizer, info_ctx)
 
 
 def test_processor_binds_multi_view_camera_pose(tokenizer, info_ctx):
     imgs = [Image.new("RGB", (64, 64)) for _ in range(3)]
-    (p,) = _format_multi_img2text_prompts(["estimate camera pose"], imgs)
+    p = build_prompt("multi-img2text", "estimate camera pose", imgs)
     _placeholders_bind_all_items(p, tokenizer, info_ctx)
 
 
 def test_processor_binds_mixed_caption_conditioning(tokenizer, info_ctx):
     img = Image.new("RGB", (64, 64))
-    (p,) = _format_mixed_prompts(["briefly describe this image"], img)
+    p = build_prompt("mixed", "briefly describe this image", [img])
     _placeholders_bind_all_items(p, tokenizer, info_ctx)
 
 
 def test_processor_binds_multi_view_recon3d(tokenizer, info_ctx):
     imgs = [Image.new("RGB", (512, 512)) for _ in range(4)]
-    (p,) = _format_recon3d_prompts(["reconstruct the scene"], imgs)
+    p = build_prompt("recon3d", "reconstruct the scene", imgs)
     _placeholders_bind_all_items(p, tokenizer, info_ctx)

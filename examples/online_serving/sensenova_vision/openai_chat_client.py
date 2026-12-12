@@ -45,6 +45,21 @@ from pathlib import Path
 
 import requests
 
+# Keep the HTTP client standalone; contract tests compare these modes with the model.
+_MODES = {
+    "text2img": "generate",
+    "img2img": "edit",
+    "img2text": "understanding",
+    "text2text": "understanding",
+    "img2dense": "dense_perception",
+    "dense_detection": "dense_detection",
+    "dense_OCR": "dense_OCR",
+    "multi-img2text": "understanding",
+    "mixed": "caption_generate",
+}
+
+_IMAGE_TASKS = {"text2img", "img2img", "img2dense", "mixed"}
+
 
 def _encode_image(image_url: str) -> str:
     """Encode a local file or URL to a base64 data URI."""
@@ -66,18 +81,15 @@ def _format_prompt(modality: str, prompt: str) -> str:
     im_start = "<|im_start|>"
     im_end = "<|im_end|>"
 
-    if modality == "text2img":
-        return f"{im_start}{prompt}{im_end}"
-    if modality in ("img2img", "img2dense"):
-        # The serving model processor inserts <|fim_middle|> when img2img
-        # media is present, so retain the same user text span as offline.
-        return f"{im_start}{prompt}{im_end}"
     if modality == "mixed":
         # caption_generate needs VAE+ViT conditioning followed by a bare BOS
         # from which the AR stage decodes the complete interleaved caption.
         # This is byte-for-byte the offline formatter's scaffold.
         text = prompt.replace("<image>", "").strip()
         return f"<|fim_middle|>{im_start}{text}{im_end}{im_start}"
+    if modality in _IMAGE_TASKS:
+        # Serving inserts the conditioning marker for ordinary image edits.
+        return f"{im_start}{prompt}{im_end}"
     return prompt
 
 
@@ -107,16 +119,8 @@ def generate(
     messages = [{"role": "user", "content": content}]
     payload: dict = {"messages": messages}
 
-    if modality == "mixed":
-        # The single-stage chat endpoint routes any request containing
-        # ``text`` through its text-only response branch. Request the image
-        # so the segmentation result reaches the OpenAI response. The
-        # intermediate caption remains available through offline inference.
-        payload["modalities"] = ["image"]
-    elif modality in ("text2img", "img2img", "img2dense"):
-        payload["modalities"] = ["image"]
-    else:
-        payload["modalities"] = ["text"]
+    # Mixed requests return the segmentation image, not a text-only response.
+    payload["modalities"] = ["image" if modality in _IMAGE_TASKS else "text"]
 
     extras = dict(kwargs.pop("extra_args", None) or {})
     for key, val in kwargs.items():
@@ -128,27 +132,13 @@ def generate(
             payload[key] = val
 
     # Stage 0 uses the OpenAI budget; the local decoder reads extra_args.
-    if modality in {"text2img", "img2img", "img2dense"}:
+    if modality in _IMAGE_TASKS and modality != "mixed":
         payload.pop("max_completion_tokens", None)
         payload["max_tokens"] = 1
     elif "max_completion_tokens" not in payload and extras.get("max_think_tokens") is not None:
         payload.setdefault("max_tokens", extras["max_think_tokens"])
 
-    # The OpenAI serving layer carries this model-specific selector to the
-    # SenseNova pipeline. It is needed for the dense and mixed variants whose
-    # output modality alone cannot identify the inference mode.
-    mode_by_modality = {
-        "text2img": "generate",
-        "img2img": "edit",
-        "img2text": "understanding",
-        "text2text": "understanding",
-        "img2dense": "dense_perception",
-        "dense_detection": "dense_detection",
-        "dense_OCR": "dense_OCR",
-        "multi-img2text": "understanding",
-        "mixed": "caption_generate",
-    }
-    payload["extra_args"] = {**extras, "sensenova_vision_mode": mode_by_modality[modality]}
+    payload["extra_args"] = {**extras, "sensenova_vision_mode": _MODES[modality]}
 
     try:
         print(f"Sending {modality} request to {server_url}...")
@@ -202,17 +192,7 @@ def main():
         "--modality",
         "-m",
         default="text2img",
-        choices=[
-            "text2img",
-            "img2img",
-            "img2text",
-            "text2text",
-            "img2dense",
-            "dense_detection",
-            "dense_OCR",
-            "multi-img2text",
-            "mixed",
-        ],
+        choices=sorted(_MODES),
         help="Task modality",
     )
     parser.add_argument(
@@ -266,7 +246,7 @@ def main():
     extra: dict[str, object] = {
         "seed": args.seed,
     }
-    if args.modality in ("text2img", "img2img", "img2dense", "mixed"):
+    if args.modality in _IMAGE_TASKS:
         extra.update(
             height=args.height,
             width=args.width,

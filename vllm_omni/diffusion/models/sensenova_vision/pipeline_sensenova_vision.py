@@ -235,7 +235,7 @@ class SenseNovaVisionPipeline(SenseNovaVisionSingleStageMixin, BagelPipeline):
         """Number of VAE+ViT conditioning blocks in the recon3d prompt.
 
         Each input view contributes exactly one ``<|fim_middle|>`` marker
-        (``_format_recon3d_prompts`` builds the marker block per view, and the
+        (``build_prompt`` builds the marker block per view, and the
         orchestrator hands the original prompt dict to this stage unchanged),
         so the marker count equals the number of conditioned views.  Counting
         markers also stays correct when ``multi_modal_data`` is dropped on the
