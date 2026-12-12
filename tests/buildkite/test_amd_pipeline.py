@@ -865,7 +865,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
     (
         "ROCm · Model Executor GPU Coverage (R2-01) · Shard %N/%t",
         AMD_READY_PIPELINE,
-        "NonBlocking",
+        "Blocking",
         R2_01_EXPECTED_COUNT,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
@@ -1457,7 +1457,7 @@ def test_ready_flashattention_publishes_bf16_aiter_module_on_success() -> None:
     assert step["depends_on"] == "amd-build"
     assert "VLLM_OMNI_AITER_MHA_SAME_BUILD_STEP" not in step.get("env", {})
     assert step["mirror_hardwares"] == ["amdproduction"]
-    assert step["grade"] == "NonBlocking"
+    assert step["grade"] == "Blocking"
     assert step["timeout_in_minutes"] == 60
     assert "export VLLM_ROCM_USE_AITER=1" in step["commands"]
     _assert_build_scoped_aiter_mha_cache(step, "tests/diffusion/attention/", publishes=True)
@@ -6599,17 +6599,17 @@ def _walk_rendered_steps(steps: list[dict]):
         yield from _walk_rendered_steps(step.get("steps", []))
 
 
-def _rendered_ready_step(label: str) -> dict:
-    """Render READY and return the leaf whose label ends with ``label``."""
+def _rendered_ready_step(label: str, pipeline: Path = AMD_READY_PIPELINE) -> dict:
+    """Render ``pipeline`` (READY by default) and return the leaf whose label ends with ``label``."""
     minijinja = _minijinja_bin()
     if minijinja is None:
-        pytest.skip("minijinja-cli is required to render the AMD READY pipeline")
+        pytest.skip("minijinja-cli is required to render the AMD pipeline")
     assert minijinja is not None
     result = subprocess.run(
         [
             minijinja,
             str(AMD_TEMPLATE),
-            str(AMD_READY_PIPELINE),
+            str(pipeline),
             "-D",
             "branch=feature",
             "-D",
@@ -6658,6 +6658,17 @@ def test_verl_generate_ready_renders_blocking() -> None:
     assert rendered["depends_on"] == "amd-build"
     assert rendered["soft_fail"] is False
     assert rendered["env"]["VLLM_ROCM_USE_AITER"] == "0"
+
+
+def test_qwen3_omni_async_perf_renders_after_the_no_async_perf() -> None:
+    """The async perf job waits for the no-async job and still runs when it fails."""
+    no_async = _rendered_ready_step("Qwen3-Omni No-Async-Chunk Perf", AMD_NIGHTLY_PIPELINE)
+    async_chunk = _rendered_ready_step("Qwen3-Omni Async-Chunk Perf", AMD_NIGHTLY_PIPELINE)
+    assert no_async["depends_on"] == "amd-build"
+    assert "allow_dependency_failure" not in no_async
+    assert async_chunk["depends_on"] == no_async["key"]
+    assert async_chunk["allow_dependency_failure"] is True
+    assert no_async["soft_fail"] is async_chunk["soft_fail"] is True
 
 
 def test_distributed_buffer_ready_pins_two_gpu_smokes() -> None:

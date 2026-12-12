@@ -41,6 +41,7 @@ from vllm_omni.diffusion.models.physis.wan.pipeline_config import PHYSIS_WAN_PIP
 from vllm_omni.diffusion.models.pi0_pipeline_config import PI0_PIPELINE
 from vllm_omni.diffusion.models.pi05_pipeline_config import PI05_PIPELINE
 from vllm_omni.model_executor.models.abot_world.pipeline import ABOT_WORLD_PIPELINE
+from vllm_omni.model_executor.models.ace_music_flash.pipeline import ACE_MUSIC_V1_FLASH_PIPELINE
 from vllm_omni.model_executor.models.alpamayo2_edge.pipeline import ALPAMAYO2_EDGE_PIPELINE
 from vllm_omni.model_executor.models.alpamayo2_super.pipeline import ALPAMAYO2_SUPER_PIPELINE
 from vllm_omni.model_executor.models.audex.pipeline import (
@@ -177,6 +178,7 @@ PipelineResolverFunc: TypeAlias = Callable[[PretrainedConfig | None], PipelineCo
 # --- Multi-stage omni pipelines (LLM-centric; audio / video I/O) ---
 OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     "abot_world": ABOT_WORLD_PIPELINE,
+    "ace_music_v1_flash": ACE_MUSIC_V1_FLASH_PIPELINE,
     "alpamayo2_edge": ALPAMAYO2_EDGE_PIPELINE,
     "alpamayo2_super": ALPAMAYO2_SUPER_PIPELINE,
     "arktts": AUDIO8_TTS_PIPELINE,
