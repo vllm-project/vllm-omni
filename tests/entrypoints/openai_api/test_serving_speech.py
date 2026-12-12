@@ -5431,6 +5431,21 @@ def test_sample_rate_uses_adapter_capabilities():
     assert server._validate_speech_sample_rate(request) == ("sample_rate is not supported by the current TTS model")
 
 
+@pytest.mark.parametrize("model_type", ["indextts2", "indextts2_5"])
+def test_indextts_adapters_accept_the_native_sample_rate(model_type):
+    """#12053: an undeclared capability set rejected even the native 22.05 kHz."""
+    server = object.__new__(OmniOpenAIServingSpeech)
+    server._tts_model_type = model_type
+    request = OpenAICreateSpeechRequest(input="hello", sample_rate=22050)
+
+    assert server._validate_speech_sample_rate(request) is None
+
+    request.sample_rate = 44100
+    assert server._validate_speech_sample_rate(request) == (
+        "sample_rate=44100 is not supported by the current TTS model; supported rates: 22050"
+    )
+
+
 def test_streaming_speech_session_config_scopes_native_speed_to_http():
     with pytest.raises(
         ValidationError,

@@ -1575,6 +1575,11 @@ def test_indextts_adapters_are_versioned():
     assert detect_tts_model_type("indextts2_5_talker", None) == "indextts2_5"
 
 
+@pytest.mark.parametrize("adapter_cls", [IndexTTS2Adapter, IndexTTS25Adapter])
+def test_indextts_adapters_declare_the_native_sample_rate(adapter_cls):
+    assert adapter_cls.supported_output_sample_rates == frozenset({22050})
+
+
 def test_indextts25_validates_explicit_language():
     adapter = IndexTTS25Adapter(type("Context", (), {"server": object()})())
 
