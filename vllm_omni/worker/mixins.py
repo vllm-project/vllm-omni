@@ -18,6 +18,27 @@ class OmniWorkerMixin:
 
     model_runner: Any
     parallel_config: ParallelConfig
+    rank: int
+
+    def get_stage_post_warmup_memory_stats(self) -> dict[str, int] | None:
+        super_probe = getattr(super(), "get_stage_post_warmup_memory_stats", None)
+        if callable(super_probe):
+            return super_probe()
+        if self.rank != 0:
+            return None
+        model = self.model_runner.get_model()
+        get_stats = getattr(model, "get_stage_post_warmup_memory_stats", None)
+        if get_stats is None:
+            return None
+
+        stats = get_stats()
+        if stats is None:
+            return None
+
+        return {
+            "allocated_bytes": stats.allocated_bytes,
+            "reserved_bytes": stats.reserved_bytes,
+        }
 
     def reset_weights(self) -> None:
         invalidate = getattr(self.model_runner.get_model(), "invalidate_weight_caches", None)
