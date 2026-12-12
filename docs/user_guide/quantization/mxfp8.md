@@ -20,7 +20,7 @@ This method supports three modes:
 
 | Device | Online | Offline (Native) | Offline (AutoRound) |
 | -------- | -------- | ------------------ | --------------------- |
-| NVIDIA Blackwell/Rubin GPU (SM 100, 103, 107) | ✅ | ❌ | ⭕ |
+| NVIDIA Blackwell/Rubin GPU (SM 100, 103, 107, 120, 121) | ✅ | ❌ | ⭕ |
 | NVIDIA Ada/Hopper GPU (SM 89/90) | ❌ | ❌ | ⭕ |
 | NVIDIA Ampere GPU (SM 80/86) | ❌ | ❌ | ⭕ |
 | AMD ROCm | ⭕ | ⭕ | ⭕ |
@@ -32,8 +32,8 @@ Legend: `✅` supported, `❌` unsupported, `⭕` not verified in this guide.
 **Note**: Intel XPU only supports AutoRound MXFP8 for offline mode. Use AutoRound quantized checkpoints or online mode for XPU.
 
 CUDA online mode reuses vLLM's MXFP8 online linear method and kernel selection.
-It requires a vLLM build with CUDA MXFP8 support and its FlashInfer CuTe-DSL
-dependencies. Other CUDA compute capabilities are rejected explicitly. This
+It requires a vLLM build with CUDA MXFP8 support and the relevant FlashInfer
+dependencies. SM12x uses the FlashInfer CUTLASS kernel. Other CUDA compute capabilities are rejected explicitly. This
 path handles diffusion linear layers; it does not add CUDA MXFP8 MoE support.
 Native serialized MXFP8 checkpoints are not supported on CUDA.
 
@@ -41,6 +41,11 @@ CUDA validation covers SM107 on Vera Rubin: BF16/FP16 input, 2D/3D and strided
 activations, bias, fused QKV/MLP loading, row-parallel weight loading, and an
 H3-Image SP4 serving run. SM100/SM103 are enabled through the upstream kernel
 path but were not included in that MXFP8 hardware validation.
+
+On an RTX 5090 (SM120), online MXFP8 was exercised with FLUX.3 Image Klein
+text-to-image generation at 512×512 and 16 steps. This is a functional
+validation, not a quality guarantee; validate output quality for your workload.
+Other diffusion models and SM121 have not been validated on SM12x.
 
 ## Model Type Support
 
