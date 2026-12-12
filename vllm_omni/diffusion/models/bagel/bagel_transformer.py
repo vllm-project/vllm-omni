@@ -1530,8 +1530,13 @@ class Bagel(CFGParallelMixin, nn.Module):
         packed_text_indexes: torch.LongTensor,
         packed_position_ids: torch.LongTensor,
         packed_seqlens: torch.IntTensor,
+        *,
+        vae_seed: int | None = None,
     ):
-        padded_latent = vae_model.encode(padded_images)
+        if vae_seed is None:
+            padded_latent = vae_model.encode(padded_images)
+        else:
+            padded_latent = vae_model.encode(padded_images, seed=vae_seed)
 
         p = self.latent_patch_size
         packed_latent = list()
