@@ -40,6 +40,7 @@ import json
 import os
 import re
 import shlex
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -56,6 +57,7 @@ PYTHONPATH_EXPORT = f'export PYTHONPATH="{SCRIPTS_DIR}$${{PYTHONPATH:+:$$PYTHONP
 ARTIFACT_PATHS = ["timings/jobs/*.json"]
 _SHARD_SUFFIX = re.compile(r" · Shard(?: %N/%t| \d+/\d+)$")
 _SHELL_EXPAND_ARG = re.compile(r"^(?:--(?:num-shards|shard-id)=)?\${1,2}[A-Za-z_][A-Za-z0-9_]*$")
+_SHELL_PYTEST_PREFIX = re.compile(r"""^[ \t]*(?:timeout[ \t]+[^\r\n]*?[ \t]+)?(?:pytest|"pytest"|'pytest')(?=[ \t])""")
 FILE_SHARD_ENV = "VLLM_OMNI_FILE_SHARD_LIST"
 FILE_SHARD_ROOT = Path("timings/file-shards")
 _VALUE_OPTIONS = {
@@ -299,11 +301,14 @@ def discover_test_files(command: str, root: Path) -> list[str]:
     argv = _pytest_argv(command)
     if argv is None:
         return []
+    targets, ignored, ignore_globs = _collection_paths(argv)
+    ignored_paths = {(root / name).resolve() for name in ignored}
+    ignored_patterns = [os.path.abspath(root / pattern) for pattern in ignore_globs]
     files: list[str] = []
-    for target in _targets(argv):
+    for target in targets:
         if "::" in target:
             continue
-        files.extend(_files_for_target(target, root))
+        files.extend(_files_for_target(target, root, ignored_paths, ignored_patterns))
     return sorted(set(files))
 
 
@@ -731,6 +736,12 @@ def _inject_plugin(command: str) -> str:
         return command
     plain = _pytest_argv(command)
     if plain is not None and command.lstrip().startswith(("pytest", "timeout")):
+        targets, _, _ = _collection_paths(plain)
+        if any(_has_path_glob(target.split("::", 1)[0]) for target in targets):
+            # Keep the original quoting so the shell can expand target globs.
+            rewritten, substitutions = _SHELL_PYTEST_PREFIX.subn(rf"\g<0> {PLUGIN_FLAG}", command, count=1)
+            if substitutions:
+                return rewritten
         # Keep a single-line pytest / timeout pytest command as one argv list.
         argv = shlex.split(command)
         try:
@@ -855,35 +866,53 @@ def _pytest_argv(command: str) -> list[str] | None:
     return argv
 
 
-def _targets(argv: list[str]) -> list[str]:
+def _collection_paths(argv: list[str]) -> tuple[list[str], list[str], list[str]]:
     targets: list[str] = []
+    exclusions: dict[str, list[str]] = {"--ignore": [], "--ignore-glob": []}
     index = 1
     while index < len(argv):
         arg = argv[index]
-        if arg in _VALUE_OPTIONS:
+        option, separator, value = arg.partition("=")
+        if option in exclusions:
+            if not separator and index + 1 < len(argv):
+                index += 1
+                value = argv[index]
+            exclusions[option].append(value)
+        elif arg in _VALUE_OPTIONS:
             index += 2
             continue
-        if arg.startswith("-"):
-            index += 1
-            continue
-        targets.append(arg)
+        elif not arg.startswith("-"):
+            targets.append(arg)
         index += 1
-    return targets
+    return targets, exclusions["--ignore"], exclusions["--ignore-glob"]
 
 
-def _files_for_target(target: str, root: Path) -> list[str]:
-    if any(char in target for char in "*?["):
+def _is_ignored(path: Path, ignored: set[Path], patterns: list[str]) -> bool:
+    return path in ignored or any(fnmatch(str(path), pattern) for pattern in patterns)
+
+
+def _has_path_glob(path: str) -> bool:
+    return any(char in path for char in "*?[")
+
+
+def _files_for_target(target: str, root: Path, ignored: set[Path], patterns: list[str]) -> list[str]:
+    # pytest applies collection exclusions below an explicit target, including shell-expanded paths.
+    if _has_path_glob(target):
         matches = [path for path in root.glob(target) if path.is_file() and _is_test_module(path)]
         return [_relative(path, root) for path in matches]
-    path = root / target
+    path = (root / target).resolve()
     if path.is_file() and _is_test_module(path):
         return [_relative(path, root)]
     if not path.is_dir():
         return []
     found: list[str] = []
-    for file in path.rglob("*.py"):
-        if _is_test_module(file):
-            found.append(_relative(file, root))
+    for folder, dirs, files in os.walk(path):
+        directory = Path(folder)
+        dirs[:] = [name for name in dirs if not _is_ignored(directory / name, ignored, patterns)]
+        for name in files:
+            file = directory / name
+            if fnmatch(name, "*.py") and _is_test_module(file) and not _is_ignored(file, ignored, patterns):
+                found.append(_relative(file, root))
     return found
 
 
