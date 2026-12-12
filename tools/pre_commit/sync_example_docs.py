@@ -292,8 +292,55 @@ def regenerate(root: Path, staged_pages: frozenset[str] = frozenset()) -> tuple[
         return apply_snapshot(root, snapshot, generated_slugs, staged_pages)
 
 
-def main() -> int:
+def check_drift(root: Path) -> int:
+    """Regenerate from the committed tree and report pages that would change.
+
+    The hook works from the index, so under pre-commit's `--all-files` on a fresh
+    checkout there is nothing staged and it returns without doing anything: a hand
+    edit of a generated page passes CI and the docs build overwrites it. This mode
+    answers the other question — is what is committed what the generator produces?
+
+    The regenerated writes are reverted before returning, so the tree is left exactly
+    as it was found. A dirty tree is refused rather than reverted: those edits are the
+    contributor's, not ours.
+    """
+    paths = [GENERATED_PAGE_PREFIX, NAV_FILE]
+    if [line for line in git("status", "--porcelain", "--", *paths, cwd=root).splitlines() if line]:
+        print(
+            "error: --check regenerates in place, so it needs a clean tree; commit or "
+            "stash your edits to the example pages and docs/.nav.yml first.",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        regenerate(root, frozenset())
+    except Exception as exc:  # noqa: BLE001 - surface any generator failure to the user
+        print(f"error: generating the example pages failed: {exc}", file=sys.stderr)
+        return 1
+    drift = [line for line in git("status", "--porcelain", "--", *paths, cwd=root).splitlines() if line]
+    # Put the tree back whatever happens next: a check that leaves edits behind is worse
+    # than no check at all.
+    subprocess.run(["git", "checkout", "--", *paths], cwd=root, check=False)
+    for line in drift:
+        if line.startswith("?? "):
+            (root / line[3:].strip()).unlink(missing_ok=True)
+    if not drift:
+        return 0
+    print("error: the committed example pages do not match examples/:", file=sys.stderr)
+    for line in drift:
+        print(f"  {line}", file=sys.stderr)
+    print(
+        "\nRun the hook locally and commit what it stages: `pre-commit run sync-example-docs --files examples/`.",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
     root = repo_root()
+    if "--check" in argv:
+        return check_drift(root)
     staged = staged_files(root)
 
     examples_staged = [f for f in staged if f.startswith(EXAMPLES_PREFIX)]
