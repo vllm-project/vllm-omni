@@ -5,11 +5,13 @@ import math
 
 import pytest
 import torch
+from vllm.platforms.interface import DeviceCapability
 
 from tests.helpers.block_sparse import make_attention_inputs, selected_attention_reference
 from tests.helpers.mark import hardware_test
+from vllm_omni.diffusion.attention.backends import flash_attn as flash_attn_mod
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata
-from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+from vllm_omni.diffusion.attention.backends.flash_attn import FA4SparseAdapter, FlashAttentionBackend
 from vllm_omni.diffusion.attention.capabilities import (
     CompilationMode,
     ExecutionContext,
@@ -428,6 +430,36 @@ def test_adapter_preparation_does_not_probe_synthetic_shapes(monkeypatch):
     adapter = FA4SparseAdapter()
     adapter.prepare("auto", 192, 12, 3, torch.device("cuda:0"), (128, 128))
     assert adapter.dependency_version == "test"
+
+
+@pytest.mark.cpu
+def test_fa4_prepare_device_version_guard(monkeypatch):
+    platform = flash_attn_mod.current_omni_platform
+    args = ("auto", 64, 1, 1, torch.device("cuda:0"), (128, 64))
+    for ver in ("4.0.0b33", "4.0.0b41"):
+        monkeypatch.setattr(FA4SparseAdapter, "_load_api", staticmethod(lambda ver=ver: (None, None, ver)))
+        for major, minor in ((8, 9), (12, 0)):
+            capability = DeviceCapability(major, minor)
+            monkeypatch.setattr(platform, "get_device_capability", lambda index, capability=capability: capability)
+            adapter = FA4SparseAdapter()
+            match = rf"flash-attn-4=={ver}.*compute capability {major}\.{minor}.*4\.0\.0b42"
+            with pytest.raises(ValueError, match=match):
+                adapter.prepare(*args)
+            assert not hasattr(adapter, "dependency_version")
+
+    monkeypatch.setattr(FA4SparseAdapter, "_load_api", staticmethod(lambda: (None, None, "4.0.0b33")))
+    for capability in (DeviceCapability(9, 0), DeviceCapability(10, 0), None):
+        monkeypatch.setattr(platform, "get_device_capability", lambda index, capability=capability: capability)
+        adapter = FA4SparseAdapter()
+        adapter.prepare(*args)
+        assert adapter.dependency_version == "4.0.0b33"
+
+    monkeypatch.setattr(platform, "get_device_capability", pytest.fail)
+    for ver in ("4.0.0b42", "4.0.0", "test"):
+        monkeypatch.setattr(FA4SparseAdapter, "_load_api", staticmethod(lambda ver=ver: (None, None, ver)))
+        adapter = FA4SparseAdapter()
+        adapter.prepare(*args)
+        assert adapter.dependency_version == ver
 
 
 @pytest.fixture
