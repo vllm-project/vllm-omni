@@ -683,9 +683,9 @@ def test_config_factory_model_fallback_limited_to_registered_pipelines(tmp_path)
     ace_dir = tmp_path / "custom_ace_dir"
     ace_dir.mkdir()
     (ace_dir / "config.json").write_text(json.dumps({"model": "ace-music-v1-flash"}), encoding="utf-8")
-    assert StageConfigFactory.get_model_type(str(ace_dir)) == "ace_music_v1_flash"
+    assert StageConfigFactory.try_infer_model_type(str(ace_dir), trust_remote_code=False) == "ace_music_v1_flash"
 
     other_dir = tmp_path / "qwen3_tts"
     other_dir.mkdir()
     (other_dir / "config.json").write_text(json.dumps({"model": "unrelated-string"}), encoding="utf-8")
-    assert StageConfigFactory.get_model_type(str(other_dir)) == "qwen3_tts"
+    assert StageConfigFactory.try_infer_model_type(str(other_dir), trust_remote_code=False) == "qwen3_tts"
