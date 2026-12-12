@@ -48,6 +48,42 @@ def _pipeline() -> SenseNovaVisionPipeline:
     return object.__new__(SenseNovaVisionPipeline)
 
 
+@pytest.mark.parametrize("source", ["mode", "sensenova_vision_mode", "extras"])
+@pytest.mark.parametrize(
+    ("mode", "key", "expected"),
+    [
+        ("edit", "cfg_img_scale", 2.0),
+        ("caption_generate", "think", True),
+        ("dense_perception", "cfg_renorm_type", "text_channel"),
+        ("recon3d", "cfg_text_scale", 1.0),
+    ],
+)
+def test_request_mode(source, mode, key, expected):
+    from vllm_omni.entrypoints.openai.diffusion_request_utils import normalize_diffusion_request_args
+
+    prompt = {} if source == "extras" else {source: mode}
+    extras, _ = normalize_diffusion_request_args(
+        root={"extra_args": {"sensenova_vision_mode": mode} if not prompt else {}}
+    )
+    params = OmniDiffusionSamplingParams(extra_args={**extras, "timestep_shift": 7}, num_inference_steps=9)
+    req = SimpleNamespace(prompts=[prompt], requests=[SimpleNamespace(sampling_params=params)], sampling_params=params)
+    bridge_think_text_to_image(
+        [SimpleNamespace(outputs=[SimpleNamespace(text=_CAPTION)])], prompt, sampling_params=params
+    )
+    _pipeline()._apply_mode_defaults(req)
+    assert params.extra_args[key] == expected
+    assert params.extra_args["timestep_shift"] == 7 and params.num_inference_steps == 9
+    assert params.extra_args.get("text_output") == (_CAPTION if mode == "caption_generate" else None)
+    assert _pipeline()._is_recon3d(req) == (mode == "recon3d")
+
+
+def test_request_mode_conflict():
+    params = OmniDiffusionSamplingParams(extra_args={"sensenova_vision_mode": "edit"})
+    req = SimpleNamespace(prompts=[{"mode": "recon3d"}], requests=[SimpleNamespace(sampling_params=params)])
+    with pytest.raises(ValueError, match="Conflicting"):
+        _pipeline()._apply_mode_defaults(req)
+
+
 def _contexts() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], tuple[int, int]]:
     cache = SimpleNamespace(seq_lens=[8])
     context = {"kv_lens": [8], "ropes": [8], "past_key_values": cache}
