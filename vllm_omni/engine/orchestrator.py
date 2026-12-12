@@ -276,7 +276,7 @@ def _attach_async_chunk_prewarm_payload(
     stage_client: Any,
     request_id: str,
     stage_id: int,
-) -> None:
+) -> dict[str, Any] | None:
     """Add the stage's prewarm payload to its placeholder's additional_information.
 
     Keys are flat ``f"{ASYNC_CHUNK_PREWARM_NS}.{name}"`` so tensor values stay
@@ -284,7 +284,7 @@ def _attach_async_chunk_prewarm_payload(
     """
     payload_func = getattr(stage_client, "async_chunk_prewarm_payload_func", None)
     if not callable(payload_func):
-        return
+        return None
     try:
         payload = payload_func(prompt)
     except Exception:
@@ -295,14 +295,15 @@ def _attach_async_chunk_prewarm_payload(
             stage_id,
             exc_info=True,
         )
-        return
+        return None
     if not isinstance(payload, dict) or not payload:
-        return
+        return None
     additional_information = base_input.get("additional_information")
     base_input["additional_information"] = {
         **(additional_information if isinstance(additional_information, dict) else {}),
         **{f"{ASYNC_CHUNK_PREWARM_NS}.{key}": value for key, value in payload.items()},
     }
+    return payload
 
 
 def _update_stale_request_metadata(
@@ -4119,13 +4120,19 @@ class OrchestratorBase:
                 if attach_prewarm_payload and not req_state.session_owned and not downstream_resumable:
                     # Pass the original prompt: base_input has already dropped
                     # multi_modal_data, which the payload function may read.
-                    _attach_async_chunk_prewarm_payload(
+                    payload = _attach_async_chunk_prewarm_payload(
                         base_input,
                         req_state.prompt,
                         next_pool.stage_client,
                         request_id,
                         next_stage_id,
                     )
+                    if payload and not route_kwargs and next_pool.route_by_reference:
+                        ref = payload.get("ref_audio")
+                        if isinstance(ref, torch.Tensor) and ref.device.type == "cpu":
+                            replica = next_pool.select_reference_replica(request_id, ref)
+                            if replica is not None:
+                                route_kwargs["pinned_replica_id"] = replica
                 request = build_engine_core_request_from_tokens(
                     request_id=request_id,
                     prompt=base_input,
@@ -4479,11 +4486,15 @@ class Orchestrator(OrchestratorBase):
         )
 
     def _native_mrv2_receiver_stage(self, final_stage_id: int) -> int | None:
-        """First downstream stage up to ``final_stage_id`` that receives on MRv2's native data plane."""
+        """First downstream stage without native streaming-session support on MRv2.
+
+        A stage whose pipeline declares ``supports_duplex_mrv2`` owns a V2
+        streaming-prompt implementation, so resumable prompts may cross it.
+        """
         for stage_id in range(1, min(final_stage_id, len(self.stage_pools) - 1) + 1):
             vllm_config = getattr(self.stage_pools[stage_id], "stage_vllm_config", None)
             model_config = getattr(vllm_config, "model_config", None)
-            if uses_native_mrv2_data_plane(model_config):
+            if uses_native_mrv2_data_plane(model_config) and not getattr(model_config, "supports_duplex_mrv2", False):
                 return stage_id
         return None
 

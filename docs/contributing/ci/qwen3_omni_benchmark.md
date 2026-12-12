@@ -20,8 +20,8 @@ report generation. The `function` filter excludes this benchmark job.
 | NPU | async-prefix | English Seed-TTS | 1 / 16 / 32 / 64 | 32 / 256 / 1088 / 1088 | at 32 |
 
 The CUDA matrix has five runs. A3 nightly runs the four async-prefix Seed-TTS
-cases and uploads their performance JSON. Seed-TTS accuracy cases use all
-1088 utterances.
+cases and uploads their performance JSON plus the evaluated Seed-TTS
+`result_acc_*.json`. Seed-TTS accuracy cases use all 1088 utterances.
 Performance-only tiers use fixed prefixes of the pinned manifest:
 32 utterances at c1, 256 at c16 and 512 at CUDA c32. Every tier requires
 complete request/audio/metric coverage for its configured sample count.
@@ -146,12 +146,21 @@ The numerical performance check uses mean busy RTF. The other measurements below
 | P99 response TTFP (ms) | 1072.009 | 2058.277 | +92.00% |
 
 The shared runner persists one `result_test_*.json` for each dataset case,
-including quality, performance, software/data revisions, qualification scope
+including performance, software/data revisions, qualification scope
 and validation errors, before asserting success. HTML/Excel readers consume
 these ordinary performance artifacts. Performance subsets are marked
 `qualification_scope: performance-subset`; accuracy cases are `full-dataset`.
 Performance references must match the exact request count; subset and
 full-dataset measurements are separate workloads. Unmeasurable TPOT is null.
+
+When `ACC_BENCH_RESULT_DIR` is set, Daily-Omni and evaluated Seed-TTS cases
+also publish `result_acc_*.json` and omit the prefixed quality keys from the
+performance JSON. The CUDA async-prefix job writes Daily-Omni reports under
+`tests/e2e/accuracy/daily_omni/results` and Seed-TTS reports under
+`tests/e2e/accuracy/seed_tts/results`; the evaluated Seed-TTS case sets the
+Seed-TTS directory in `benchmark_env` so both suites in the combined job keep
+separate paths. The A3 async-prefix Seed-TTS job writes the Seed-TTS directory.
+Both jobs upload those accuracy files together with the performance JSON.
 
 Evaluated DuplexEval cases also publish `result_acc_*.json` under
 `tests/e2e/accuracy/omni_duplex_eval/results` (or `ACC_BENCH_RESULT_DIR`). This
