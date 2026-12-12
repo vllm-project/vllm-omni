@@ -507,6 +507,7 @@ x-sparse-fa4: &sparse_fa4
 source_file_dependencies:
   lingbot_world_perf:
     - .buildkite/cuda/scripts/install_lingbot_sage.sh
+    - tests/dfx/perf/tests/test_lingbot_world_realtime_sp2_fast.json
     - tests/dfx/perf/tests/test_lingbot_world_realtime.json
     - tests/e2e/accuracy/lingbot_world/configs/
     - vllm_omni/deploy/lingbot_world_v2_stepwise.yaml

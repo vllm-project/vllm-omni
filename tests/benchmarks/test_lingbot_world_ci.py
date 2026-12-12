@@ -666,7 +666,23 @@ def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
     from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 
     profile = json.loads((ROOT / f"tests/e2e/accuracy/lingbot_world/configs/{platform}.json").read_text())
-    tests = json.loads((ROOT / "tests/dfx/perf/tests/test_lingbot_world_realtime.json").read_text())
+    directory = ROOT / "tests/dfx/perf/tests"
+    tests = json.loads((directory / "test_lingbot_world_realtime.json").read_text())
+    if platform == "cuda":
+        reference = tests[0]
+        tests = json.loads((directory / "test_lingbot_world_realtime_sp2_fast.json").read_text())
+        (fast,) = tests
+        assert fast["test_name"] != reference["test_name"]
+        control = reference["benchmark_params"][0]
+        candidate = fast["benchmark_params"][0]
+        assert "H100" in control["baseline"] and "baseline" not in candidate
+        assert control["name"] != candidate["name"]
+        assert f"recipe={candidate['name']}" in candidate["metadata"]
+        assert reference["server_params"]["serve_args"]["deploy-config"].endswith("/usp2_compiled.yaml")
+        excluded = {"baseline", "name", "metadata", "result_record"}
+        assert {k: v for k, v in candidate.items() if k not in excluded} == {
+            k: v for k, v in control.items() if k not in excluded
+        }
     entry = next(
         test
         for test in tests
@@ -674,6 +690,7 @@ def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
             platform in mark.get("hardware_marks", {}).get("res", {}) for mark in test["mark"] if isinstance(mark, dict)
         )
     )
+    assert f"deploy_config={STEPWISE_DEPLOY}" in entry["benchmark_params"][0]["metadata"]
     assert entry["server_params"]["serve_args"]["deploy-config"] == profile["deploy_config"] == STEPWISE_DEPLOY
     assert profile["cards"] == profile["dies"] == profile.get("reserved_cards", cards) == cards
     args = server_arguments(profile)

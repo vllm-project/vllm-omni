@@ -2090,6 +2090,9 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
     from tests.dfx.perf.scripts import run_benchmark as runner
     from vllm_omni.benchmarks.realtime_video.serving import build_serve_args
 
+    npu_profile = Path(__file__).parents[3] / "e2e/accuracy/lingbot_world/configs/npu.json"
+    npu_deploy = Path(json.loads(npu_profile.read_text())["deploy_config"]).name
+    expected = [("cuda", "H100", 2, "usp2_compiled.yaml"), ("npu", "A2", 4, npu_deploy)]
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
     assert len(configs) == 2
     monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
@@ -2107,19 +2110,14 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         )
         assert f"workload_image={args.realtime_video_image}" in args.metadata
         assert "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2" in args.metadata
-        config = configs[len(calls) - 1]
-        deploy = config["server_params"]["serve_args"]["deploy-config"]
-        assert f"deploy_config={deploy}" in args.metadata
-        assert kwargs["baseline_config"] == config["benchmark_params"][0]["baseline"]
+        assert kwargs["baseline_config"] == configs[len(calls) - 1]["benchmark_params"][0]["baseline"]
         assert args.backend == args.dataset_name == "realtime-video"
         return _realtime_video_perf_record()
 
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
-    deploy = "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml"
-    expected = [("cuda", "H100", 2), ("npu", "A2", 4)]
-    for config, (platform, resource, cards) in zip(configs, expected, strict=True):
+    for config, (platform, resource, cards, deploy) in zip(configs, expected, strict=True):
         assert config["mark"][0]["hardware_marks"] == {"res": {platform: resource}, "num_cards": cards}
-        assert config["server_params"]["serve_args"]["deploy-config"] == deploy
+        assert config["server_params"]["serve_args"]["deploy-config"].endswith(deploy)
         params = config["benchmark_params"][0]
         assert set(params["baseline"]) == {resource}
         monkeypatch.setattr(runner, "get_runtime_resource_label", lambda resource=resource: resource)
