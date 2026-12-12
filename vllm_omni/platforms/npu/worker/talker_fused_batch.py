@@ -1,0 +1,274 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+"""One Ascend graph for a short-context multi-request Talker K-step."""
+
+import torch
+from vllm.logger import init_logger
+
+from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_tts import HISTORY_WINDOW
+from vllm_omni.model_executor.models.output_templates import OmniOutput
+from vllm_omni.platforms.npu.worker.talker_batched_decode import CompactGraph
+from vllm_omni.platforms.npu.worker.talker_context import scheduled_length
+from vllm_omni.platforms.npu.worker.talker_fused_decode import (
+    CAPACITY,
+    WIDTH,
+    commit_request,
+    prepare_request,
+    sampling_inputs,
+    summarize,
+)
+from vllm_omni.platforms.npu.worker.talker_fused_sampling import make_device_sampler
+from vllm_omni.utils.device_copy import index_to_device
+
+logger = init_logger(__name__)
+
+
+class BatchedTalkerGraph(CompactGraph):
+    def __init__(self, runner, talker, first, metadata, embeds, positions, rows, params):
+        super().__init__(runner, talker, first, metadata, embeds, positions, rows, CAPACITY, rows * WIDTH)
+        self.initial_embed = torch.empty_like(self.embed)
+        self.step_positions = self.positions.new_empty((WIDTH, rows))
+        self.step_slots = self.slots.new_empty((WIDTH, rows))
+        self.history = self.slots.new_empty((rows, HISTORY_WINDOW), dtype=torch.long)
+        self.uniforms = embeds.new_empty((WIDTH, rows), dtype=torch.float32)
+        self.window = self.lengths.new_empty((3, rows))
+        self.active = self.slots.new_ones((rows,), dtype=torch.bool)
+        # Keep inputs and outputs outside the pool shared by the batch sizes.
+        self.packed = self.slots.new_empty((WIDTH, rows, 4), dtype=torch.long)
+        self.hidden_frames = embeds.new_empty((WIDTH, rows, embeds.shape[-1]))
+        self.eos = talker._codec_eos_id
+        temperature, top_k, top_p, _, penalty = params[3:8]
+        self.sample = make_device_sampler(self.eos, temperature, top_k, top_p, penalty, embeds.device)
+        self.qualified = False
+
+    def bind_step(self, first, embeds, positions, requests):
+        rows = self.rows
+        self.prepare_step(first, WIDTH, rows)
+        self.initial_embed.copy_(embeds[::WIDTH])
+        self.step_positions.copy_(positions.view(rows, WIDTH).t())
+        self.step_slots.copy_(first.slot_mapping[: rows * WIDTH].view(rows, WIDTH).t())
+        history, uniforms, window = zip(*(sampling_inputs(self.model, live) for live in requests), strict=True)
+        for target, values in (
+            (self.history, history),
+            (self.uniforms, tuple(zip(*uniforms, strict=True))),
+            (self.window, tuple(zip(*window, strict=True))),
+        ):
+            target.copy_(torch.tensor(values, dtype=target.dtype, pin_memory=True), non_blocking=True)
+
+    def snapshot_kv(self):
+        slots = self.step_slots.t().reshape(-1).long()
+        return slots, [cache.index_select(0, slots) for cache in self.kv]
+
+    def restore_kv(self, saved):
+        slots, originals = saved
+        for cache, original in zip(self.kv, originals, strict=True):
+            cache.index_copy_(0, slots, original)
+
+    def forward_step(self):
+        embeds, history, active = self.initial_embed, self.history, self.active
+        step_start, min_tokens, max_tokens = self.window.unbind()
+        for frame in range(WIDTH):
+            self.embed.copy_(embeds)
+            self.positions.copy_(self.step_positions[frame])
+            self.slots.copy_(self.step_slots[frame])
+            torch.add(self.first_length, frame, out=self.lengths)
+            hidden = super().forward()
+            logits = self.model.head_code[0](hidden).float()
+            step = step_start + frame
+            token, guard = self.sample(logits, history, step < min_tokens, self.uniforms[frame])
+            stop = ~active | (token == self.eos) | (step + 1 >= max_tokens)
+            emit = ~stop
+            self.packed[frame].copy_(torch.stack((token, emit.long(), stop.long(), (guard & active).long()), dim=-1))
+            self.hidden_frames[frame].copy_(hidden)
+            if frame + 1 < WIDTH:
+                history = torch.where(emit[:, None], torch.cat((history[:, 1:], token[:, None]), dim=1), history)
+                embeds = self.model.emb_code[0](token)
+                active = emit
+
+    def capture(self, saved):
+        runner = self.runner
+        current = torch.npu.current_stream()
+        warmup = runner._talker_fused_batch_warmup
+        warmup.wait_stream(current)
+        try:
+            with torch.npu.stream(warmup):
+                self.forward_step()
+        finally:
+            current.wait_stream(warmup)
+        self.restore_kv(saved)
+        graph = torch.npu.NPUGraph()
+        capture_stream = runner._talker_fused_batch_capture_stream
+        capture_stream.wait_stream(current)
+        try:
+            with torch.npu.graph(graph, pool=runner._talker_fused_batch_pool, stream=capture_stream):
+                self.forward_step()
+        finally:
+            current.wait_stream(capture_stream)
+        # The first qualification replay must start from the original KV.
+        self.restore_kv(saved)
+        self.graph = graph
+        logger.info("[talker-fused-batch] captured rows=%d frames=%d capacity=%d", self.rows, WIDTH, self.capacity)
+
+
+def commit_batch(talker, requests, hidden_frames, packed_device, packed, samples):
+    rows = len(requests)
+    hidden = hidden_frames.transpose(0, 1).reshape(rows * WIDTH, -1)
+    row_continue, row_stop, flag_false, flag_true, _ = talker._step_constants(hidden)
+    stop_mask = packed_device[:, :, 2].t().reshape(-1, 1).bool()
+    talker.set_batch_stop_logits(torch.where(stop_mask, row_stop, row_continue))
+    deltas, finished, valids = [], [], []
+    for live, frames, (codes, stops, _, draws) in zip(requests, packed, samples, strict=True):
+        deltas.append(commit_request(talker, live, frames, codes, stops[-1], draws))
+        finished.append(flag_true if stops[-1] else flag_false)
+        valids.append(torch.ones(len(codes), dtype=torch.bool))
+    return OmniOutput(
+        text_hidden_states=hidden,
+        multimodal_outputs={
+            "codes": {"audio": deltas},
+            "meta": {"finished": finished, "codec_frame_valid": valids},
+        },
+    )
+
+
+def check_shadow(talker, reference, samples, graph, slots, optimized_kv):
+    output = reference.multimodal_outputs
+    expected_codes = [delta.reshape(-1).tolist() for delta in output["codes"]["audio"]]
+    expected_finished = [bool(flag.item()) for flag in output["meta"]["finished"]]
+    expected_stops = talker.batch_stop_logits.argmax(dim=-1).bool().cpu().reshape(graph.rows, WIDTH).tolist()
+    codes_ok = [codes for codes, _, _, _ in samples] == expected_codes
+    stops_ok = [stops for _, stops, _, _ in samples] == expected_stops
+    stops_ok &= [stops[-1] for _, stops, _, _ in samples] == expected_finished
+    kv_matches = [
+        cache.index_select(0, slots).eq(value).all() for cache, value in zip(graph.kv, optimized_kv, strict=True)
+    ]
+    kv_ok = bool(torch.stack(kv_matches).all().item())
+    logger.info(
+        "[talker-fused-batch] qualification rows=%d codec=%s stops=%s kv=%s", graph.rows, codes_ok, stops_ok, kv_ok
+    )
+    return codes_ok and stops_ok and kv_ok
+
+
+def run_fused_batch_step(runner, batch_desc, model_inputs, batch, run_model):
+    def baseline():
+        return runner._run_kstep_frames(model_inputs, batch, run_model=run_model)
+
+    rows = batch.num_reqs
+    size = rows * WIDTH
+    parallel = runner.vllm_config.parallel_config
+    length = scheduled_length(batch, rows, WIDTH)
+    if (
+        batch_desc.num_reqs != rows
+        or batch_desc.num_tokens != size
+        or batch.has_prefill
+        or length is None
+        or length > CAPACITY
+        or runner.use_aux_hidden_state_outputs
+        or model_inputs.get("intermediate_tensors") is not None
+        or parallel.tensor_parallel_size != 1
+        or parallel.pipeline_parallel_size != 1
+        or runner.model_state._request_token_spans(batch) != [(i, i + WIDTH) for i in range(0, size, WIDTH)]
+    ):
+        return baseline()
+    graphs = getattr(runner, "_talker_fused_batch_graphs", None)
+    graph = None
+    if graphs is not None and rows in graphs:
+        graph = graphs[rows]
+        if graph is None:
+            return baseline()
+    infos = model_inputs.get("model_intermediate_buffer") or []
+    embeds, positions = model_inputs.get("inputs_embeds"), model_inputs.get("positions")
+    metadata = runner.model_state.attn_metadata
+    if (
+        len(infos) != rows
+        or embeds is None
+        or embeds.dtype != torch.bfloat16
+        or embeds.shape[0] != size
+        or positions is None
+        or positions.shape != (size,)
+        or not isinstance(metadata, dict)
+        or not metadata
+        or (graph is not None and tuple(graph.metadata) != tuple(metadata))
+    ):
+        return baseline()
+    first = next(iter(metadata.values()))
+    block_size = runner.vllm_config.cache_config.block_size
+    if (
+        block_size != 128
+        or getattr(first, "seq_lens_device", None) is None
+        or first.seq_lens_device.numel() != rows
+        or first.block_tables.shape[0] != rows
+        or first.block_tables.shape[1] < CAPACITY // block_size
+        or first.slot_mapping.ndim != 1
+        or first.slot_mapping.numel() < size
+        or not all(
+            getattr(meta, "seq_lens_device", None) is first.seq_lens_device
+            and meta.block_tables is first.block_tables
+            and meta.slot_mapping is first.slot_mapping
+            for meta in metadata.values()
+        )
+    ):
+        return baseline()
+    talker = getattr(runner.model, "talker", runner.model)
+    talker._flush_deferred_cleanup()
+    requests = []
+    for row, info in enumerate(infos):
+        live = prepare_request(talker, info, row)
+        if live is None:
+            return baseline()
+        duplex = info.get("duplex")
+        if isinstance(duplex, dict) and duplex.get("data_plane") is True:
+            return baseline()
+        requests.append(live)
+
+    saved = None
+    try:
+        if graphs is None:
+            graphs = runner._talker_fused_batch_graphs = {}
+            runner._talker_fused_batch_warmup = torch.npu.Stream()
+            runner._talker_fused_batch_capture_stream = torch.npu.Stream()
+            runner._talker_fused_batch_pool = torch.npu.graph_pool_handle()
+        if graph is None:
+            graph = BatchedTalkerGraph(
+                runner, talker, first, metadata, embeds, positions, rows, requests[0].sampler["params"]
+            )
+            graphs[rows] = graph
+        graph.bind_step(first, embeds, positions, requests)
+        if not graph.qualified:
+            saved = graph.snapshot_kv()
+            if graph.graph is None:
+                graph.capture(saved)
+        assert graph.graph is not None
+        graph.graph.replay()
+        packed = graph.packed.cpu().transpose(0, 1).tolist()
+        samples = [summarize(frames) for frames in packed]
+        guarded = any(guard for _, _, guard, _ in samples)
+        if saved is not None and not guarded:
+            # The scheduler keeps each prefix through its first stop query.
+            indices = [row * WIDTH + frame for row, (_, _, _, draws) in enumerate(samples) for frame in range(draws)]
+            slots = saved[0]
+            slots = slots.index_select(0, index_to_device(indices, slots.device))
+            optimized_kv = [cache.index_select(0, slots) for cache in graph.kv]
+    except (RuntimeError, TypeError, ValueError, AttributeError):
+        graphs[rows] = None
+        logger.exception("[talker-fused-batch] capture or replay failed rows=%d", rows)
+        if graph is not None and saved is not None:
+            graph.restore_kv(saved)
+        return baseline()
+
+    if saved is not None:
+        graph.restore_kv(saved)
+    if guarded:
+        # Host state advances on commit. The baseline reuses the reserved KV.
+        logger.info_once("[talker-fused-batch] numeric fallback rows=%d", rows)
+        return baseline()
+    if saved is not None:
+        result = baseline()
+        if check_shadow(talker, result, samples, graph, slots, optimized_kv):
+            graph.qualified = True
+        else:
+            graphs[rows] = None
+        return result
+    result = commit_batch(talker, requests, graph.hidden_frames, graph.packed, packed, samples)
+    runner._kstep_ran_last = True
+    logger.info_once("[talker-fused-batch] active replay rows=%d frames=%d", rows, WIDTH)
+    return result

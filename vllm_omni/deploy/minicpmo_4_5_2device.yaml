@@ -50,6 +50,7 @@ platforms:
         num_replicas: 2
         max_num_seqs: 16
         additional_config:
+          fused_batch_decode: true
           minicpmo_prefill_precapture: true
           minicpmo_talker_compact_decode: true
           minicpmo_talker_fused_decode: true

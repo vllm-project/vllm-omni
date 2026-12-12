@@ -36,11 +36,15 @@ CAPACITY = SHORT_CONTEXT
 
 
 @dataclass
-class LiveStep:
+class LiveRequest:
     info: dict
     request_id: str
     state: dict
     sampler: dict
+
+
+@dataclass
+class LiveStep(LiveRequest):
     embeds: torch.Tensor
     positions: torch.Tensor
     slots: torch.Tensor
@@ -49,24 +53,10 @@ class LiveStep:
     metadata: dict
 
 
-def prepare_step(runner, talker, batch_desc, model_inputs, batch):
-    if (
-        batch.num_reqs != 1
-        or batch_desc.num_reqs != 1
-        or batch_desc.num_tokens != WIDTH
-        or batch.has_prefill
-        or runner.use_aux_hidden_state_outputs
-        or model_inputs.get("intermediate_tensors") is not None
-    ):
+def prepare_request(talker, info, row):
+    if not isinstance(info, dict) or info.get("native_duplex") or info.get("_omni_is_prefill"):
         return None
-    info = model_inputs.get("model_intermediate_buffer", ())
-    if len(info) != 1 or not isinstance(info[0], dict):
-        return None
-    info = info[0]
-    if info.get("native_duplex") or info.get("_omni_is_prefill"):
-        return None
-    request_id = _request_key(info, 0)
-    talker._flush_deferred_cleanup()
+    request_id = _request_key(info, row)
     state = talker._request_audio_states.get(request_id)
     sampler = getattr(talker, "_request_host_codec_states", {}).get(request_id)
     if not state or not sampler or not sampler.get("history"):
@@ -89,6 +79,26 @@ def prepare_step(runner, talker, batch_desc, model_inputs, batch):
         )
         return None
     if info.get("_omni_finished") or request_id in talker._deferred_cleanup_ids:
+        return None
+    return LiveRequest(info, request_id, state, sampler)
+
+
+def prepare_step(runner, talker, batch_desc, model_inputs, batch):
+    if (
+        batch.num_reqs != 1
+        or batch_desc.num_reqs != 1
+        or batch_desc.num_tokens != WIDTH
+        or batch.has_prefill
+        or runner.use_aux_hidden_state_outputs
+        or model_inputs.get("intermediate_tensors") is not None
+    ):
+        return None
+    infos = model_inputs.get("model_intermediate_buffer", ())
+    if len(infos) != 1:
+        return None
+    talker._flush_deferred_cleanup()
+    live = prepare_request(talker, infos[0], 0)
+    if live is None:
         return None
     metadata = runner.model_state.attn_metadata
     if not isinstance(metadata, dict) or not metadata:
@@ -124,7 +134,23 @@ def prepare_step(runner, talker, batch_desc, model_inputs, batch):
     embeds, positions = model_inputs.get("inputs_embeds"), model_inputs.get("positions")
     if embeds is None or positions is None or positions.ndim != 1 or embeds.dtype != torch.bfloat16:
         return None
-    return LiveStep(info, request_id, state, sampler, embeds, positions, slots, lengths, blocks, metadata)
+    return LiveStep(
+        live.info, live.request_id, live.state, live.sampler, embeds, positions, slots, lengths, blocks, metadata
+    )
+
+
+def sampling_inputs(talker, live):
+    history = live.sampler["history"][-HISTORY_WINDOW:]
+    history = [-1] * (HISTORY_WINDOW - len(history)) + history
+    rng = random.Random(0)
+    rng.setstate(live.sampler["generator"].getstate())
+    uniforms = [rng.random() for _ in range(WIDTH)]
+    window = (
+        live.state["step"],
+        _codec_int_param(live.state, "min_tokens", talker._codec_min_tokens),
+        _codec_int_param(live.state, "max_tokens", talker._codec_max_tokens),
+    )
+    return history, uniforms, window
 
 
 class TalkerFusedGraph:
@@ -184,21 +210,10 @@ class TalkerFusedGraph:
         self.slots.copy_(live.slots[:WIDTH])
         self.lengths.copy_(live.lengths)
         self.blocks.copy_(live.blocks[:, : self.blocks.shape[1]])
-        history = live.sampler["history"][-HISTORY_WINDOW:]
-        self.history.copy_(torch.tensor([[-1] * (HISTORY_WINDOW - len(history)) + history], dtype=torch.long))
-        rng = random.Random(0)
-        rng.setstate(live.sampler["generator"].getstate())
-        self.uniforms.copy_(torch.tensor([rng.random() for _ in range(WIDTH)], dtype=torch.float32))
-        self.window.copy_(
-            torch.tensor(
-                [
-                    live.state["step"],
-                    _codec_int_param(live.state, "min_tokens", self.talker._codec_min_tokens),
-                    _codec_int_param(live.state, "max_tokens", self.talker._codec_max_tokens),
-                ],
-                dtype=torch.int32,
-            )
-        )
+        history, uniforms, window = sampling_inputs(self.talker, live)
+        self.history.copy_(torch.tensor([history], dtype=torch.long))
+        self.uniforms.copy_(torch.tensor(uniforms, dtype=torch.float32))
+        self.window.copy_(torch.tensor(window, dtype=torch.int32))
 
     def snapshot_kv(self):
         slots = self.slots.long()
@@ -291,16 +306,16 @@ def summarize(packed):
     return codes, stops, guard, draws
 
 
-def commit(talker, live, hidden, packed, codes, stops, draws):
+def commit_request(talker, live, packed, codes, finished, draws):
     state, sampler = live.state, live.sampler
     for _ in range(draws):
         sampler["generator"].random()
     sampler["step"] += draws
-    sampler["finished"] = stops[-1]
+    sampler["finished"] = finished
     sampler["history"].extend(codes)
     del sampler["history"][:-HISTORY_WINDOW]
     state["step"] = sampler["step"]
-    state["finished"] = stops[-1]
+    state["finished"] = finished
     full_ids = state.get("codec_full_ids")
     if isinstance(full_ids, list):
         full_ids.extend(token for token, _, _, _ in packed[:draws])
@@ -320,6 +335,11 @@ def commit(talker, live, hidden, packed, codes, stops, draws):
         "current": talker._host_sample_device_ids.narrow(0, token, 1),
         "accumulated": state["codes"],
     }
+    return delta
+
+
+def commit(talker, live, hidden, packed, codes, stops, draws):
+    delta = commit_request(talker, live, packed, codes, stops[-1], draws)
     row_continue, row_stop, flag_false, flag_true, _ = talker._step_constants(hidden)
     talker.set_batch_stop_logits(torch.stack([row_stop if stop else row_continue for stop in stops]))
     return OmniOutput(

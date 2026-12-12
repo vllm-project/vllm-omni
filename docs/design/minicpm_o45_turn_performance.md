@@ -439,17 +439,25 @@ additional device memory and synchronous capture latency on admitted requests;
 warm representative prompts and tail lengths before measuring steady-state
 performance. A few warmup requests do not guarantee coverage of variable tails.
 
-## NPU Talker decode graph experiment
+## NPU MRv2 Talker decode graphs
+
+Stage 1 in `minicpmo_4_5.yaml` uses `FULL_DECODE_ONLY`. The bundled NPU
+profiles set `additional_config.fused_batch_decode: true` on Stage 1.
+Set it to `false` to use the frame loop. With Triton available, the fused
+path uses a single NPUGraph to advance the 16 codec frames of an eligible
+static BF16 decode batch of two to eight requests. The path uses a
+512-token context capacity and requires TP=1 and PP=1. It keeps codec
+sampling and feedback on the device and reads back the packed result after
+replay. Each batch size first compares codec output, stop rows, and committed
+KV against the reference path. Unsupported steps, graph failures, and
+numerically ambiguous samples fall back to the existing frame loop.
 
 Stage 1 can request `FULL_AND_PIECEWISE` through the NPU stage override's
 `compilation_config.cudagraph_mode`. This requests full decode graphs and
 piecewise prefill execution, subject to backend support and capture buckets.
-The default deployment remains `PIECEWISE` until full-model correctness and
-performance have been validated on the target Ascend stack.
 
-Full replay skips Python `Talker.forward`. The model's batch-preprocess hook
-therefore flushes deferred request cleanup before preprocessing reuses codec
-slots. The forward cleanup remains a fallback for direct callers. The Omni
+Full replay skips Python `Talker.forward`. On NPU, the Talker's request-finished
+hook clears request state before MRv2 releases the runner slot for reuse. The Omni
 NPU forward adapter also passes the attention backend to the full graph
 wrapper, matching Ascend's selection of the updatable attention graph path.
 Dynamic attention parameters keep the upstream update/replay ordering.

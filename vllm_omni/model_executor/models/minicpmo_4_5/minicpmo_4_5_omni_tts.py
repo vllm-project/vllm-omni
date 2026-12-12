@@ -3999,6 +3999,10 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         sampler = getattr(self, "_mrv2_sampler", None)
         if sampler is not None:
             sampler.forget_requests(finished_req_ids)
+        if current_omni_platform.is_npu():
+            # FULL replay skips forward(). Release request state before the
+            # runner can reuse the request slot in this step.
+            self._flush_deferred_cleanup()
 
     def _flush_deferred_cleanup(self) -> None:
         """Drop every per-request cache a finished request left behind.
