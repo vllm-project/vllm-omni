@@ -2065,6 +2065,7 @@ source_file_dependencies:
     - vllm_omni/experimental/ar_diffusion/streaming_decode.py
     - vllm_omni/platforms/
     - tests/diffusion/distributed/test_wan_spatial_shard.py
+    - tests/diffusion/distributed/test_wan_spatial_fastpath.py
     - tests/helpers/mark.py
     - tests/conftest.py
     - .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
