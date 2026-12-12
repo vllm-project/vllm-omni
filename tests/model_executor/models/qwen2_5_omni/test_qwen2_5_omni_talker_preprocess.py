@@ -342,3 +342,20 @@ def test_prompt_length_mismatch_is_rejected():
             _omni_prompt_len=TALKER_PROMPT_LEN + 1,
             _omni_num_computed_tokens=0,
         )
+
+
+def test_prefill_without_thinker_output_fails_only_the_request():
+    model = _make_prefill_model()
+    input_ids = torch.zeros(TALKER_PROMPT_LEN, dtype=torch.long)
+
+    out_ids, _, update = model.talker_preprocess(
+        input_ids,
+        None,
+        **_thinker_payload(num_output_rows=0),
+        _omni_is_prefill=True,
+        _omni_prompt_len=TALKER_PROMPT_LEN,
+        _omni_num_computed_tokens=0,
+    )
+
+    assert torch.equal(out_ids, input_ids)
+    assert "request_error" in update
