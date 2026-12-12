@@ -437,6 +437,7 @@ def test_h3_vae_dispatch_is_extended_by_adding_an_operator_set(monkeypatch):
     assert dispatch.resolve_h3_vae_operators(torch.device("cpu")) is None
 
 
+@pytest.mark.nvidia_only
 def test_h3_vae_dispatch_selects_supported_cuda_capabilities(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3.ops.vae import dispatch
 

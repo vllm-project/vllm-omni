@@ -175,6 +175,8 @@ class OmniModelConfig(ModelConfig):
     recompute_preemption: Literal["allow", "fail"] = "allow"
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
+    supports_duplex_mrv2: bool = False
+    supports_live_sessions: bool = False
     # Stage-1 active stream slots; 0 keeps legacy chunk-level round-robin.
     active_stream_window: int = 0
     duplex_max_sessions: int = 1
@@ -186,6 +188,10 @@ class OmniModelConfig(ModelConfig):
     # worker-side before IPC. Read by the AR scheduler.
     pooling_output_decoder: str | None = None
     final_output: bool = False
+    # True when at least one downstream stage consumes this stage's outputs.
+    # Single-stage / terminal deployments (e.g. Thinker-only) set this to False
+    # so models can skip building and copying inter-stage-only latent tensors.
+    has_downstream_stages: bool = True
     hf_config_name: str | None = None
     custom_process_next_stage_input_func: str | None = None
     stage_connector_config: dict[str, Any] = field(

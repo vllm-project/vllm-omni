@@ -7597,6 +7597,7 @@ class TestTTSAsyncOffloading:
         response = await qwen3_tts_server.create_speech(OpenAICreateSpeechRequest(input="Hello", task_type="Base"))
 
         assert response.status_code == 500
+        assert "x-should-retry" not in response.headers
         qwen3_tts_server._generate_audio_bytes.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -7998,6 +7999,70 @@ class TestLengthTruncationSignal:
         "fish_omni",
         "qwen3_tts",
     ]
+
+    @pytest.mark.parametrize("limit", [None, 0, 250, 600, 800])
+    @pytest.mark.parametrize("finish_reason", ["stop", "length"])
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_ming3_decode_limit_uses_existing_error_response(
+        self, make_server, mocker, limit, finish_reason, stream
+    ):
+        from vllm_omni.model_executor.models.ming3_tts.constants import KEY_DECODE_LIMIT_REACHED
+
+        server = make_server("qwen3_tts")
+        server._tts_model_type = "ming3_tts"
+        output = self._output("req-ming3-limit", finish_reason)
+        if limit is not None:
+            output.multimodal_output[KEY_DECODE_LIMIT_REACHED] = [torch.tensor([limit])]
+
+        async def generator():
+            if stream:
+                yield self._output("req-ming3-limit", "stop")
+            yield output
+
+        prepare = mocker.patch.object(
+            server, "_prepare_speech_generation", return_value=("req-ming3-limit", generator(), {})
+        )
+        response = await server.create_speech(
+            OpenAICreateSpeechRequest(
+                input="Long text", response_format="pcm", **({"stream": True, "stream_format": "sse"} if stream else {})
+            )
+        )
+        if stream:
+            assert "x-should-retry" not in response.headers
+            events = [json.loads(event.split("data: ", 1)[1]) async for event in response.body_iterator]
+            if not limit:
+                assert events[-1]["type"] == "speech.audio.done"
+                return
+            assert events[-1]["type"] == "speech.audio.error"
+            assert events[-1]["error"]["partial_audio"] is True
+            message = events[-1]["error"]["message"]
+            assert not any(event["type"] == "speech.audio.done" for event in events)
+        else:
+            if not limit:
+                assert response.status_code == 200
+                assert "x-should-retry" not in response.headers
+                return
+            assert response.status_code == 500
+            assert response.headers["x-should-retry"] == "false"
+            message = json.loads(response.body)["error"]["message"]
+        assert f"decode limit of {limit} steps" in message
+        assert "max_new_tokens" in message and "800" in message
+        assert "split" in message.lower()
+        if limit == 800:
+            assert "Increase" not in message
+        prepare.assert_awaited_once()
+
+    @pytest.mark.parametrize("finish_reason", ["stop", "length"])
+    async def test_ming3_two_stage_without_marker_does_not_claim_completeness(self, make_server, mocker, finish_reason):
+        server = make_server("qwen3_tts")
+        server._tts_model_type = "ming3_tts"
+        server.engine_client.model_config.engine_output_type = "latent"
+        output = self._output("req-ming3-two-stage", finish_reason)
+        response = await self._create_speech(server, mocker, output)
+        assert response.status_code == 200
+        assert "x-audio-truncated" not in response.headers
+        done = await self._sse_done(server, output)
+        assert "truncated" not in done
 
     @pytest.fixture
     def make_server(self, mocker: MockerFixture):
