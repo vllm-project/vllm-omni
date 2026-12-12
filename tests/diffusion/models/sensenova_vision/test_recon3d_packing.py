@@ -206,6 +206,37 @@ def _recon3d_pipeline() -> SenseNovaVisionPipeline:
     return pipeline
 
 
+def test_reconstruction_noise_is_request_local():
+    from vllm_omni.diffusion.models.bagel.bagel_transformer import Bagel
+
+    pipeline = _recon3d_pipeline()
+    core = pipeline.bagel
+    core.latent_channel = core.latent_patch_size = 1
+    core.get_flattened_position_ids = lambda *a, **kw: torch.arange(4)
+    core.prepare_input = Bagel.prepare_input.__get__(core)
+    core.prepare_vae_latent = Bagel.prepare_vae_latent.__get__(core)
+    pipeline.new_token_ids = {"start_of_image": 1, "end_of_image": 2}
+    draws = []
+
+    def generate(**kwargs):
+        draws.append(kwargs["packed_init_noises"].clone())
+        return _fake_generate_image(**kwargs)
+
+    core.generate_image = generate
+    initial = torch.get_rng_state()
+    explicit = torch.Generator().manual_seed(123)
+    for seed, generator in [(0, None), (123, None), (0, None), (None, explicit)]:
+        req = _recon3d_request()
+        req.sampling_params.seed = seed
+        req.sampling_params.generator = generator
+        pipeline._forward_recon3d(req)
+    assert torch.equal(initial, torch.get_rng_state())
+    assert torch.equal(draws[0], draws[2])
+    assert torch.equal(draws[1], draws[3])
+    assert not torch.equal(draws[0], draws[1])
+    assert not torch.equal(draws[0][:4], draws[0][4:])
+
+
 def test_is_recon3d_selects_mode() -> None:
     """Only the recon3d mode routes to the multi-view decode."""
     pipeline = _recon3d_pipeline()

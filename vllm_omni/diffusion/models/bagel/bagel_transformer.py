@@ -1679,7 +1679,9 @@ class Bagel(CFGParallelMixin, nn.Module):
 
         return past_key_values
 
-    def prepare_input(self, curr_kvlens, curr_rope, image_sizes, new_token_ids=None):
+    def prepare_input(
+        self, curr_kvlens, curr_rope, image_sizes, new_token_ids=None, *, generator: torch.Generator | None = None
+    ):
         packed_text_ids, packed_text_indexes = list(), list()
         packed_vae_position_ids, packed_vae_token_indexes, packed_init_noises = list(), list(), list()
         packed_position_ids, packed_seqlens = list(), list()
@@ -1698,7 +1700,13 @@ class Bagel(CFGParallelMixin, nn.Module):
             h, w = H // self.latent_downsample, W // self.latent_downsample
             num_image_tokens = h * w
 
-            packed_init_noises.append(torch.randn(num_image_tokens, self.latent_channel * self.latent_patch_size**2))
+            shape = (num_image_tokens, self.latent_channel * self.latent_patch_size**2)
+            if generator is None:
+                packed_init_noises.append(torch.randn(*shape))
+            else:
+                packed_init_noises.append(
+                    torch.randn(*shape, generator=generator, device=generator.device, dtype=torch.float32)
+                )
             packed_vae_token_indexes.extend(range(query_curr, query_curr + num_image_tokens))
             packed_seqlens.append(num_image_tokens + 2)
             query_curr += num_image_tokens
@@ -1722,8 +1730,10 @@ class Bagel(CFGParallelMixin, nn.Module):
 
         return generation_input
 
-    def prepare_vae_latent(self, curr_kvlens, curr_rope, image_sizes, new_token_ids):
-        return self.prepare_input(curr_kvlens, curr_rope, image_sizes, new_token_ids)
+    def prepare_vae_latent(
+        self, curr_kvlens, curr_rope, image_sizes, new_token_ids, *, generator: torch.Generator | None = None
+    ):
+        return self.prepare_input(curr_kvlens, curr_rope, image_sizes, new_token_ids, generator=generator)
 
     def prepare_vae_latent_cfg(self, curr_kvlens, curr_rope, image_sizes):
         packed_position_ids = list()
