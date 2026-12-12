@@ -116,17 +116,19 @@ def _resolve_sparse_backend(spec: BlockSparseAttentionSpec, head_size: int):
 
 
 def _model_default_backend() -> str | None:
-    """The configured model's default attention backend on this CUDA device, if it declares one."""
+    """The configured model's default attention backend on this device, if it declares one."""
     from vllm_omni.diffusion.config import get_current_diffusion_config_or_none
     from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
     from vllm_omni.platforms import current_omni_platform
 
     config = get_current_diffusion_config_or_none()
     metadata = get_diffusion_model_metadata(getattr(config, "model_class_name", None))
-    if not metadata.default_attention_backends or not current_omni_platform.is_cuda():
+    if not metadata.default_attention_backends:
         return None
     if getattr(config, "step_execution", False) and getattr(config, "max_num_seqs", 1) > 1:
         return None
+    if not current_omni_platform.is_cuda():
+        return metadata.default_attention_backend(None)
     capability = current_omni_platform.get_device_capability()
     return metadata.default_attention_backend(capability.major if capability is not None else None)
 

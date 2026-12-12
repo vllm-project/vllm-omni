@@ -15,7 +15,7 @@ pytestmark = [
 ]
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @torch.inference_mode()
 def test_streaming_graphs_preserve_ring_state_and_owned_pcm():
     decoder = _make_decoder().to(device="cuda", dtype=torch.bfloat16)
@@ -60,7 +60,7 @@ def test_streaming_graphs_preserve_ring_state_and_owned_pcm():
     torch.testing.assert_close(*kept, rtol=0, atol=0)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @torch.inference_mode()
 def test_icl_graph_matches_eager_across_reordered_chunks():
     decoder = _make_decoder().to(device="cuda", dtype=torch.bfloat16)
@@ -116,7 +116,7 @@ def test_icl_graph_matches_eager_across_reordered_chunks():
         cursor += length
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @torch.inference_mode()
 def test_initial_full_window_matches_split_priming_and_continuation():
     decoder = _make_decoder().to(device="cuda", dtype=torch.bfloat16)

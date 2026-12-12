@@ -12,7 +12,10 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 
+from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.cuda_graph import GraphedForward
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
+from vllm_omni.platforms import current_omni_platform
 
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
 from .kv_history import BODY_AUDIO, BODY_FRAMES, CACHE_FRAME_LIMITS, HEAD_AUDIO, ViduS3PagedHistory
@@ -31,6 +34,7 @@ from .utils import (
     ViduS3AvatarBackboneRequest,
     ViduS3EditingBackboneRequest,
     ascend_fast_mode,
+    gather_heads,
     gather_sequence,
     heads_to_sequence,
     resolve_gpu_device,
@@ -46,6 +50,47 @@ class ViduS3DenseBackbone(nn.Module):
 
     ALLOWED_GEMM_BACKENDS = frozenset({"int8", "bf16"})
     DEFAULT_GEMM_BACKEND = "int8"
+    avatar_graph: GraphedForward | None = None
+    avatar_cond_graph: GraphedForward | None = None
+    _active_prepared_kv: tuple[PreparedAvatarKV, ...] | None = None
+
+    def enable_avatar_graph(self) -> None:
+        """Enable reusable static KV buffers and CUDA-graph capture for Avatar decode."""
+        graph_cls = current_omni_platform.get_graphed_forward_cls()
+        window_chunks = getattr(self, "window_chunks", 6)
+        num_steps = max(1, len(getattr(self, "timesteps", (0.0, 0.75, 0.953125, 1.0))) - 1)
+        step_entries = (window_chunks + 1) * num_steps
+        self.avatar_graph = graph_cls(
+            self._avatar_step_graphed,
+            device=self.device,
+            max_entries=max(24, step_entries),
+            group=self.cp_group,
+            name="vidu-s3-avatar",
+        )
+        self.avatar_cond_graph = graph_cls(
+            self._prepare_audio_conditions_graphed,
+            device=self.device,
+            max_entries=max(8, window_chunks + 2),
+            group=self.cp_group,
+            name="vidu-s3-avatar-cond",
+        )
+
+    def enable_fp8_linear(self) -> None:
+        """Convert every quantized ``Int8Linear`` layer in the backbone to per-channel W8A8 FP8."""
+        for module in self.modules():
+            if isinstance(module, Int8Linear):
+                module.enable_fp8_linear()
+
+    def enable_sm90_int8(self) -> bool:
+        """Prepare the SM90 TMA+WGMMA INT8 extension and enable it on backbone ``Int8Linear`` layers."""
+        from .kernels.int8_sm90 import prepare_sm90_module
+
+        if prepare_sm90_module(self.device) is None:
+            return False
+        for module in self.modules():
+            if isinstance(module, Int8Linear):
+                module.enable_sm90_int8()
+        return True
 
     def __init__(
         self,
@@ -281,33 +326,70 @@ class ViduS3DenseBackbone(nn.Module):
             interpolation=self.rope_interpolate_factor,
         )
 
-        caption_counts = sequence_counts(len(caption), self.cp_group)
-        caption_tokens = None if caption_kv else self.c_embed(split_sequence(caption, self.cp_group))
-        audio_tokens = self.a_embed(split_sequence(audio, self.cp_group))
-        reference_tokens = self.patch_embed(split_sequence(torch.cat(refs), self.cp_group)) if refs else None
-        conditions, new_audio = [], []
-        for i, block in enumerate(self.vidu_blocks):
-            caption_tokens, audio_tokens, reference_tokens, condition, raw_audio = block(
-                block.prepare_conditions,
-                caption_tokens,
-                audio_tokens,
-                reference_tokens,
-                [part.audio[i] for part in cache],
-                audio_rope,
-                audio_history_rope,
-                ref_rope,
-                reference_ids,
-                caption_counts,
-                caption_kv=caption_kv[i] if caption_kv else None,
+        if (
+            self.avatar_cond_graph is not None
+            and self.avatar_cond_graph.enabled
+            and not prefill
+            and caption_kv
+            and not refs
+        ):
+            hist_len, cap_len = self._prepare_avatar_cond_buffers(cache, caption_kv)
+            audio_k, audio_v, raw_k = self.avatar_cond_graph(
+                audio=audio,
+                audio_rope=audio_rope,
+                audio_history_rope=audio_history_rope,
+                hist_len=hist_len,
+                cap_len=cap_len,
+                keep_alive=(self._avatar_cond_static_bufs,),
             )
-            conditions.append(condition)
-            new_audio.append(raw_audio)
+            conditions = [
+                Conditions(None, KV(audio_k[i], audio_v[i]), caption_kv[i]) for i in range(len(self.vidu_blocks))
+            ]
+            new_audio = [KV(raw_k[i], audio_v[i]) for i in range(len(self.vidu_blocks))]
+        else:
+            caption_counts = sequence_counts(len(caption), self.cp_group)
+            caption_tokens = None if caption_kv else self.c_embed(split_sequence(caption, self.cp_group))
+            audio_tokens = self.a_embed(audio)
+            reference_tokens = self.patch_embed(split_sequence(torch.cat(refs), self.cp_group)) if refs else None
+            conditions, new_audio = [], []
+            for i, block in enumerate(self.vidu_blocks):
+                caption_tokens, audio_tokens, reference_tokens, condition, raw_audio = block(
+                    block.prepare_conditions,
+                    caption_tokens,
+                    audio_tokens,
+                    reference_tokens,
+                    [part.audio[i] for part in cache],
+                    audio_rope,
+                    audio_history_rope,
+                    ref_rope,
+                    reference_ids,
+                    caption_counts,
+                    caption_kv=caption_kv[i] if caption_kv else None,
+                )
+                conditions.append(condition)
+                new_audio.append(raw_audio)
+
+        prepared_kv: tuple[PreparedAvatarKV, ...] | None = None
+        kv_sig: tuple[int, int, int, int, int] | None = None
+        if self.avatar_graph is not None:
+            video_history = tuple([part.video[i] for part in cache] for i in range(len(self.vidu_blocks)))
+            curr_tokens = frames * height * width
+            max_hist_frames = 1 + (self.sink_chunks + self.window_chunks - 1) * BODY_FRAMES
+            ref_tokens = sum(math.prod(g) for g in ref_grids)
+            max_cap = max(len(caption), 256)
+            max_total = (max_hist_frames + BODY_FRAMES) * (height * width) + ref_tokens + BODY_AUDIO + max_cap
+            prepared_kv, kv_sig = self._prepare_reusable_avatar_kv(
+                conditions, video_history, history_rope, curr_tokens, min_capacity=max_total
+            )
 
         # Sink KV is clean (t=0). Rolling KV comes from the last noisy evaluation.
         if prefill:
             video = head[0, :, 0].flatten(1).T.to(self.device, self.dtype)
             video = split_sequence(video, self.cp_group)
-            _, new_video = self(video, 0, conditions, cache, video_rope, history_rope, write=True)
+            if prepared_kv is not None:
+                _, new_video = self._avatar_step(video, 0, prepared_kv, video_rope, write=True)
+            else:
+                _, new_video = self(video, 0, conditions, cache, video_rope, history_rope, write=True)
         else:
             video = torch.randn(
                 (frames * height * width, channels),
@@ -318,21 +400,44 @@ class ViduS3DenseBackbone(nn.Module):
             video = video.to(self.device, self.dtype).float()
             video = split_sequence(video, self.cp_group)
             in_sink = chunk < self.sink_chunks
-            for step in range(len(self.timesteps) - 1, 0, -1):
-                s, t = self.timesteps[step - 1], self.timesteps[step]
-                velocity, new_video = self(
-                    video.to(self.dtype),
-                    step,
-                    conditions,
-                    cache,
-                    video_rope,
-                    history_rope,
-                    write=not in_sink and step == 1,
-                )
-                video = video + velocity * (s - t)
+            use_graph = self.avatar_graph is not None and prepared_kv is not None and not in_sink
+            self._active_prepared_kv = prepared_kv if use_graph else None
+            try:
+                for step in range(len(self.timesteps) - 1, 0, -1):
+                    s, t = self.timesteps[step - 1], self.timesteps[step]
+                    write = not in_sink and step == 1
+                    if use_graph:
+                        velocity, new_video = self.avatar_graph(
+                            video=video.to(self.dtype),
+                            step=step,
+                            video_rope=video_rope,
+                            write=write,
+                            variant=kv_sig,
+                            keep_alive=(prepared_kv,),
+                        )
+                    elif prepared_kv is not None:
+                        velocity, new_video = self._avatar_step(
+                            video.to(self.dtype), step, prepared_kv, video_rope, write=write
+                        )
+                    else:
+                        velocity, new_video = self(
+                            video.to(self.dtype),
+                            step,
+                            conditions,
+                            cache,
+                            video_rope,
+                            history_rope,
+                            write=write,
+                        )
+                    video = video + velocity * (s - t)
+            finally:
+                self._active_prepared_kv = None
             video = video.to(self.dtype)
             if in_sink:
-                _, new_video = self(video, 0, conditions, cache, video_rope, history_rope, write=True)
+                if prepared_kv is not None:
+                    _, new_video = self._avatar_step(video, 0, prepared_kv, video_rope, write=True)
+                else:
+                    _, new_video = self(video, 0, conditions, cache, video_rope, history_rope, write=True)
 
         if paged is None:
             cache = (*cache, ChunkKV(new_video, new_audio))
@@ -347,7 +452,8 @@ class ViduS3DenseBackbone(nn.Module):
             )
         self.chunk_index = chunk + 1
         self.grid, self.prompt, self.generator = grid, caption, generator
-        self.caption_kv = tuple(condition.caption for condition in conditions)
+        if not caption_kv:
+            self.caption_kv = tuple(condition.caption for condition in conditions)
         video = gather_sequence(
             video,
             sequence_counts(frames * height * width, self.cp_group),
@@ -461,6 +567,172 @@ class ViduS3DenseBackbone(nn.Module):
         self.grid, self.generator = grid, generator
         return video.T.reshape(1, channels, 1, height, width).contiguous()
 
+    def _prepare_avatar_cond_buffers(
+        self,
+        cache: Sequence[ChunkKV],
+        cached_caption_kvs: Sequence[KV],
+    ) -> tuple[int, int]:
+        """Populate reusable static audio-history and caption KV buffers for graphed conditioning."""
+        ref_t = cached_caption_kvs[0].key
+        cap_len = int(ref_t.shape[0])
+        hist_len = sum(int(part.audio[0].key.shape[0]) for part in cache)
+        max_hist = max(hist_len, HEAD_AUDIO + (self.sink_chunks + self.window_chunks) * BODY_AUDIO)
+        max_cap = max(cap_len, 256)
+        head_shape = (ref_t.shape[1], ref_t.shape[2], ref_t.dtype)
+        bufs = getattr(self, "_avatar_cond_static_bufs", None)
+        buf_meta = getattr(self, "_avatar_cond_static_meta", None)
+        if (
+            bufs is None
+            or buf_meta is None
+            or buf_meta[0] < max_hist
+            or buf_meta[1] < max_cap
+            or buf_meta[2] != head_shape
+        ):
+            if self.avatar_cond_graph is not None and bufs is not None:
+                self.avatar_cond_graph.clear()
+            hist_k = tuple(ref_t.new_empty((max_hist, ref_t.shape[1], ref_t.shape[2])) for _ in self.vidu_blocks)
+            hist_v = tuple(ref_t.new_empty((max_hist, ref_t.shape[1], ref_t.shape[2])) for _ in self.vidu_blocks)
+            cap_k = tuple(ref_t.new_empty((max_cap, ref_t.shape[1], ref_t.shape[2])) for _ in self.vidu_blocks)
+            cap_v = tuple(ref_t.new_empty((max_cap, ref_t.shape[1], ref_t.shape[2])) for _ in self.vidu_blocks)
+            bufs = (hist_k, hist_v, cap_k, cap_v)
+            self._avatar_cond_static_bufs = bufs
+            self._avatar_cond_static_meta = (max_hist, max_cap, head_shape)
+            self._avatar_cond_cap_ref = None
+        hist_k, hist_v, cap_k, cap_v = bufs
+        if getattr(self, "_avatar_cond_cap_ref", None) is not cached_caption_kvs:
+            for i, ckv in enumerate(cached_caption_kvs):
+                cap_k[i].narrow(0, 0, cap_len).copy_(ckv.key)
+                cap_v[i].narrow(0, 0, cap_len).copy_(ckv.value)
+            self._avatar_cond_cap_ref = cached_caption_kvs
+        for i in range(len(self.vidu_blocks)):
+            pos = 0
+            hk_buf = hist_k[i]
+            hv_buf = hist_v[i]
+            for part in cache:
+                akv = part.audio[i]
+                n = akv.key.shape[0]
+                hk_buf.narrow(0, pos, n).copy_(akv.key)
+                hv_buf.narrow(0, pos, n).copy_(akv.value)
+                pos += n
+        return hist_len, cap_len
+
+    def _prepare_audio_conditions_graphed(
+        self,
+        *,
+        audio: Tensor,
+        audio_rope: RotaryPhases,
+        audio_history_rope: RotaryPhases,
+        hist_len: int,
+        cap_len: int,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Run all blocks' audio conditioning against static history and caption buffers."""
+        hist_k, hist_v, cap_k, cap_v = self._avatar_cond_static_bufs
+        audio_tokens = self.a_embed(audio)
+        audio_ks, audio_vs, raw_ks = [], [], []
+        for i, block in enumerate(self.vidu_blocks):
+            audio_tokens, ak, av, raw_k = block(
+                block.prepare_audio_conditions,
+                audio_tokens,
+                cap_k[i].narrow(0, 0, cap_len),
+                cap_v[i].narrow(0, 0, cap_len),
+                hist_k[i].narrow(0, 0, hist_len),
+                hist_v[i].narrow(0, 0, hist_len),
+                audio_rope,
+                audio_history_rope,
+            )
+            audio_ks.append(ak)
+            audio_vs.append(av)
+            raw_ks.append(raw_k)
+        return torch.stack(audio_ks), torch.stack(audio_vs), torch.stack(raw_ks)
+
+    def _prepare_reusable_avatar_kv(
+        self,
+        conditions: Sequence[Conditions],
+        raw_histories: Sequence[Sequence[KV]],
+        history_rope: RotaryPhases,
+        curr_tokens: int,
+        *,
+        min_capacity: int,
+    ) -> tuple[tuple[PreparedAvatarKV, ...], tuple[int, int, int, int, int]]:
+        """Assemble per-block static KV buffers once per chunk with in-place history RoPE."""
+        first_cond = conditions[0]
+        first_hist = raw_histories[0]
+        hist_len = sum(kv.key.shape[0] for kv in first_hist)
+        ref_len = first_cond.reference.key.shape[0] if first_cond.reference is not None else 0
+        prefix_len = ref_len + hist_len
+        suffix_len = first_cond.audio.key.shape[0] + first_cond.caption.key.shape[0]
+        total = prefix_len + curr_tokens + suffix_len
+        ref_t = first_cond.audio.key
+        sig = (total, ref_t.shape[1], ref_t.shape[2], prefix_len, curr_tokens)
+        cap_needed = max(total, min_capacity)
+        cached_bufs = getattr(self, "_avatar_static_kv_bufs", None)
+        cached_cap = getattr(self, "_avatar_static_kv_cap", 0)
+        cached_shape = getattr(self, "_avatar_static_kv_head_shape", None)
+        head_shape = (ref_t.shape[1], ref_t.shape[2], ref_t.dtype)
+        if cached_bufs is None or cached_cap < cap_needed or cached_shape != head_shape:
+            if self.avatar_graph is not None and cached_bufs is not None:
+                self.avatar_graph.clear()
+            cached_bufs = tuple(
+                (
+                    ref_t.new_empty((cap_needed, ref_t.shape[1], ref_t.shape[2])),
+                    ref_t.new_empty((cap_needed, ref_t.shape[1], ref_t.shape[2])),
+                )
+                for _ in self.vidu_blocks
+            )
+            self._avatar_static_kv_bufs = cached_bufs
+            self._avatar_static_kv_cap = cap_needed
+            self._avatar_static_kv_head_shape = head_shape
+        prepared = tuple(
+            block.self_attention.prepare_static_kv_from_raw(
+                cond,
+                hist,
+                history_rope,
+                curr_tokens,
+                buffers=(buf[0].narrow(0, 0, total), buf[1].narrow(0, 0, total)),
+            )
+            for block, cond, hist, buf in zip(self.vidu_blocks, conditions, raw_histories, cached_bufs, strict=True)
+        )
+        return prepared, sig
+
+    def _avatar_step_graphed(
+        self,
+        *,
+        video: Tensor,
+        step: int,
+        video_rope: RotaryPhases,
+        write: bool,
+    ) -> tuple[Tensor, list[KV]]:
+        prepared_kv = self._active_prepared_kv
+        assert prepared_kv is not None
+        return self._avatar_step(video, step, prepared_kv, video_rope, write=write)
+
+    def _avatar_step(
+        self,
+        video: Tensor,
+        step: int,
+        prepared_kv: Sequence[PreparedAvatarKV],
+        video_rope: RotaryPhases,
+        *,
+        write: bool,
+    ) -> tuple[Tensor, list[KV]]:
+        video = self.patch_embed(video)
+        saved = []
+        for block, static_kv in zip(self.vidu_blocks, prepared_kv, strict=True):
+            video, kv = block(
+                block.forward_avatar,
+                video,
+                step,
+                None,
+                None,
+                video_rope,
+                None,
+                prepared_kv=static_kv,
+                write=write,
+            )
+            if write:
+                saved.append(kv)
+        return self.final_layer(video, step), saved
+
     def forward(
         self,
         video,
@@ -546,6 +818,8 @@ class ViduS3DenseBackbone(nn.Module):
         self.chunk_index = 0
         self.grid = self.prompt = self.generator = None
         self.caption_kv: tuple[KV, ...] = ()
+        self._avatar_cond_cap_ref = None
+        self._active_prepared_kv = None
 
     def prepare_caption(
         self,
@@ -608,6 +882,13 @@ class Conditions(NamedTuple):
     caption: KV
 
 
+class PreparedAvatarKV(NamedTuple):
+    key: Tensor
+    value: Tensor
+    current_start: int
+    current_len: int
+
+
 class EditingConditions(NamedTuple):
     reference: KV
     caption: KV
@@ -648,6 +929,19 @@ class DenseAttention(nn.Module):
         self.cp_group = cp_group
         self.local_heads = heads // (dist.get_world_size(cp_group) if cp_group is not None else 1)
         self.head_start = self.local_heads * (dist.get_rank(cp_group) if cp_group is not None else 0)
+        self._attention = (
+            None
+            if current_omni_platform.is_npu()
+            else Attention(
+                self.local_heads,
+                self.head_dim,
+                causal=False,
+                softmax_scale=self.head_dim**-0.5,
+                role="vidu_s3.backbone",
+                role_category="self",
+                skip_sequence_parallel=True,
+            )
+        )
         linear = Int8Linear if quantized else nn.Linear
         self.x_qkv = linear(hidden, 3 * hidden, bias=False, dtype=dtype)
         if avatar:
@@ -672,17 +966,11 @@ class DenseAttention(nn.Module):
         self.c_proj = None if last else nn.Linear(hidden, hidden, bias=False, dtype=dtype)
         self.r_embed = nn.Embedding(reference_embeddings, self.head_dim, dtype=dtype) if reference_embeddings else None
 
-    @staticmethod
-    def attend(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
-        """SDPA over ``[batch, tokens, heads, head_dim]``.
-
-        The call sites pass the checkpoint layout ``[tokens, heads, head_dim]``
-        with an added batch axis.  ``F.scaled_dot_product_attention`` expects
-        ``[batch, heads, tokens, head_dim]``, so the two middle axes are
-        swapped here and swapped back on the result.
-        """
-        out = vidu_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
-        return out.transpose(1, 2)
+    def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+        """Attention over ``[batch, tokens, heads, head_dim]``."""
+        if q.device.type == "npu" or self._attention is None:
+            return vidu_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)).transpose(1, 2)
+        return self._attention(q, k, v)
 
     def prepare_conditions(
         self,
@@ -709,8 +997,8 @@ class DenseAttention(nn.Module):
                 out = self.attend(cq[None], ck[None], cv[None])[0]
                 caption_out = self.c_proj(heads_to_sequence(out, caption_counts, self.cp_group).flatten(1))
 
-        audio_counts = sequence_counts(audio_rope.cos.shape[0], self.cp_group)
-        aqkv = sequence_to_heads(self.a_qkv(audio).unflatten(-1, shape), audio_counts, self.cp_group)
+        band = slice(self.head_start, self.head_start + self.local_heads)
+        aqkv = self.a_qkv(audio).unflatten(-1, shape)[:, band]
         aq, ak, av = aqkv.unbind(-2)
         aq, ak, av = self.a_q_layernorm(aq), self.a_k_layernorm(ak), av.contiguous()
         raw_audio = KV(ak, av)
@@ -722,7 +1010,7 @@ class DenseAttention(nn.Module):
             keys.insert(0, apply_rotary(hk, history_rope))
             values.insert(0, hv)
         out = self.attend(aq[None], torch.cat(keys)[None], torch.cat(values)[None])[0]
-        audio_out = self.a_proj(heads_to_sequence(out, audio_counts, self.cp_group).flatten(1))
+        audio_out = self.a_proj(gather_heads(out, self.cp_group).flatten(1))
 
         reference_out, ref_kv = None, None
         if reference is not None:
@@ -745,25 +1033,115 @@ class DenseAttention(nn.Module):
             raw_audio,
         )
 
-    def forward(self, video, conditions: Conditions, history: list[KV], video_rope, history_rope):
+    def prepare_audio_conditions(
+        self,
+        audio: Tensor,
+        ck: Tensor,
+        cv: Tensor,
+        hk: Tensor,
+        hv: Tensor,
+        audio_rope: RotaryPhases,
+        history_rope: RotaryPhases,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Compute replicated audio attention and KV against static caption and history tensors."""
+        shape = (self.heads, 3, self.head_dim)
+        band = slice(self.head_start, self.head_start + self.local_heads)
+        aqkv = self.a_qkv(audio).unflatten(-1, shape)[:, band]
+        aq, ak, av = aqkv.unbind(-2)
+        aq, ak_raw, av = self.a_q_layernorm(aq), self.a_k_layernorm(ak), av.contiguous()
+        aq, ak = apply_rotary(aq, audio_rope), apply_rotary(ak_raw, audio_rope)
+        if hk.shape[0] > 0:
+            keys = torch.cat((apply_rotary(hk, history_rope), ak, ck))
+            values = torch.cat((hv, av, cv))
+        else:
+            keys = torch.cat((ak, ck))
+            values = torch.cat((av, cv))
+        out = self.attend(aq[None], keys[None], values[None])[0]
+        audio_out = self.a_proj(gather_heads(out, self.cp_group).flatten(1))
+        return audio_out, ak, av, ak_raw
+
+    def prepare_static_kv_from_raw(
+        self,
+        conditions: Conditions,
+        raw_history: Sequence[KV],
+        history_rope: RotaryPhases,
+        current_len: int,
+        *,
+        buffers: tuple[Tensor, Tensor],
+    ) -> PreparedAvatarKV:
+        """Assemble static KV into pre-allocated buffers with in-place history RoPE and bias."""
+        key_buf, val_buf = buffers
+        pos = 0
+        if conditions.reference is not None:
+            n = conditions.reference.key.shape[0]
+            key_buf.narrow(0, pos, n).copy_(conditions.reference.key)
+            val_buf.narrow(0, pos, n).copy_(conditions.reference.value)
+            pos += n
+        hist_start = pos
+        for kv in raw_history:
+            n = kv.key.shape[0]
+            key_buf.narrow(0, pos, n).copy_(kv.key)
+            val_buf.narrow(0, pos, n).copy_(kv.value)
+            pos += n
+        hist_len = pos - hist_start
+        if hist_len:
+            hist_k = key_buf.narrow(0, hist_start, hist_len)
+            bias = None if self.r_embed is None else self.r_embed.weight[0]
+            apply_rotary(hist_k, history_rope, out=hist_k, add_bias=bias)
+        prefix_len = pos
+        pos += current_len
+        for sk, sv in (
+            (conditions.audio.key, conditions.audio.value),
+            (conditions.caption.key, conditions.caption.value),
+        ):
+            n = sk.shape[0]
+            key_buf.narrow(0, pos, n).copy_(sk)
+            val_buf.narrow(0, pos, n).copy_(sv)
+            pos += n
+        return PreparedAvatarKV(key_buf, val_buf, prefix_len, current_len)
+
+    def forward(
+        self,
+        video,
+        conditions: Conditions | None,
+        history: list[KV] | None,
+        video_rope,
+        history_rope,
+        *,
+        prepared_kv: PreparedAvatarKV | None = None,
+        write: bool = True,
+    ):
         counts = sequence_counts(video_rope.cos.shape[0], self.cp_group)
         qkv = self.x_qkv(video).unflatten(-1, (self.heads, 3, self.head_dim))
         q, k, v = sequence_to_heads(qkv, counts, self.cp_group).unbind(-2)
+        identity = None if self.r_embed is None else self.r_embed.weight[0]
+        if prepared_kv is not None:
+            k_slot = prepared_kv.key.narrow(0, prepared_kv.current_start, prepared_kv.current_len)
+            v_slot = prepared_kv.value.narrow(0, prepared_kv.current_start, prepared_kv.current_len)
+            q = apply_rotary(self.q_layernorm(q), video_rope, add_bias=identity)
+            k_norm = self.k_layernorm(k)
+            apply_rotary(k_norm, video_rope, add_bias=identity, out=k_slot)
+            if write:
+                v_cont = v.contiguous()
+                v_slot.copy_(v_cont)
+                current: KV | None = KV(k_norm, v_cont)
+            else:
+                v_slot.copy_(v)
+                current = None
+            out = self.attend(q[None], prepared_kv.key[None], prepared_kv.value[None])[0]
+            return self.x_proj(heads_to_sequence(out, counts, self.cp_group).flatten(1)), current
         q, k, v = self.q_layernorm(q), self.k_layernorm(k), v.contiguous()
         current = KV(k, v)
-        q, k = apply_rotary(q, video_rope), apply_rotary(k, video_rope)
-        identity = None if self.r_embed is None else self.r_embed.weight[0]
-        if identity is not None:
-            q, k = q + identity, k + identity
+        q = apply_rotary(q, video_rope, add_bias=identity)
+        k = apply_rotary(k, video_rope, add_bias=identity)
         keys, values = [], []
+        assert conditions is not None
         if conditions.reference is not None:
             keys.append(conditions.reference.key)
             values.append(conditions.reference.value)
         if history:
             hk, hv = (torch.cat(parts) for parts in zip(*history))
-            hk = apply_rotary(hk, history_rope)
-            if identity is not None:
-                hk = hk + identity
+            hk = apply_rotary(hk, history_rope, add_bias=identity)
             keys.append(hk)
             values.append(hv)
         keys.extend((k, conditions.audio.key, conditions.caption.key))
@@ -953,9 +1331,53 @@ class DenseBlock(ViduS3BackboneBlock):
             reference = reference + self.norm(self.x_mlp(self.norm(reference) * rms)) * rmg
         return caption, audio, reference, conditions, raw_audio
 
-    def forward_avatar(self, video, step: int, conditions, history, video_rope, history_rope):
+    def prepare_audio_conditions(
+        self,
+        audio: Tensor,
+        ck: Tensor,
+        cv: Tensor,
+        hk: Tensor,
+        hv: Tensor,
+        audio_rope: RotaryPhases,
+        history_rope: RotaryPhases,
+    ) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        """Advance the replicated audio stream by one block against static caption and history KV."""
+        audio_attn_scale, ag, ams, amg = self.a_modulation.unbind(0)
+        ax, ak, av, raw_k = self.self_attention.prepare_audio_conditions(
+            self.norm(audio) * audio_attn_scale,
+            ck,
+            cv,
+            hk,
+            hv,
+            audio_rope,
+            history_rope,
+        )
+        audio = audio + self.norm(ax) * ag
+        audio = audio + self.norm(self.a_mlp(self.norm(audio) * ams)) * amg
+        return audio, ak, av, raw_k
+
+    def forward_avatar(
+        self,
+        video,
+        step: int,
+        conditions,
+        history,
+        video_rope,
+        history_rope,
+        *,
+        prepared_kv: PreparedAvatarKV | None = None,
+        write: bool = True,
+    ):
         scale, gate, mlp_scale, mlp_gate = self.x_modulation[step].unbind(0)
-        attended, kv = self.self_attention(self.norm(video) * scale, conditions, history, video_rope, history_rope)
+        attended, kv = self.self_attention(
+            self.norm(video) * scale,
+            conditions,
+            history,
+            video_rope,
+            history_rope,
+            prepared_kv=prepared_kv,
+            write=write,
+        )
         video = video + self.norm(attended) * gate
         video = video + self.norm(self.x_mlp(self.norm(video) * mlp_scale)) * mlp_gate
         return video, kv

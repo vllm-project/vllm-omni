@@ -19,7 +19,7 @@ from vllm_omni.diffusion.models.hy_nomas.pipeline_hy_nomas import HyNomasPipelin
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
-@hardware_test(res={"cuda": ["L4", "H100"]}, num_cards=1)
+@hardware_test(res={"cuda": ["L4", "H100"], "rocm": "MI325"}, num_cards=1)
 def test_to_host_stages_cuda_chunk_through_pinned_memory(mocker):
     """A CUDA chunk must be copied through a pinned buffer and match a pageable copy."""
     frames = torch.randint(0, 256, (2, 4, 8, 8), dtype=torch.uint8, device="cuda")
@@ -33,7 +33,7 @@ def test_to_host_stages_cuda_chunk_through_pinned_memory(mocker):
     np.testing.assert_array_equal(staged, frames.cpu().numpy())
 
 
-@hardware_test(res={"cuda": ["L4", "H100"]}, num_cards=1)
+@hardware_test(res={"cuda": ["L4", "H100"], "rocm": "MI325"}, num_cards=1)
 def test_to_host_does_not_alias_the_source_tensor():
     """The returned array must own its buffer, so a later chunk cannot overwrite it."""
     frames = torch.zeros((1, 2, 2, 2), dtype=torch.uint8, device="cuda")
