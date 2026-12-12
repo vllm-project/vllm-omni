@@ -714,6 +714,30 @@ def _detect_local_bind_address(master_address: str, master_port: int) -> str:
         s.close()
 
 
+def _resolve_tcp_bind_templates(bind_addresses: Any) -> EngineZmqAddresses:
+    """Turn upstream bind templates into endpoints an engine can connect to.
+
+    ``get_engine_zmq_bind_addresses`` returns ``tcp://host:0`` placeholders
+    that upstream resolves from the socket that binds them. The Omni stage
+    client binds only after the engine has been told where to connect, so a
+    placeholder would reach the child verbatim. Assign explicit ports here;
+    IPC paths are already concrete and pass through untouched.
+    """
+    inputs, outputs = list(bind_addresses.inputs), list(bind_addresses.outputs)
+    templates = [
+        (group, index)
+        for group in (inputs, outputs)
+        for index, address in enumerate(group)
+        if address.startswith("tcp://") and address.endswith(":0")
+    ]
+    if templates:
+        # One call so the ports are unique across inputs and outputs.
+        ports = get_open_ports_list(count=len(templates))
+        for (group, index), port in zip(templates, ports):
+            group[index] = f"{group[index][:-1]}{port}"
+    return EngineZmqAddresses(inputs=inputs, outputs=outputs)
+
+
 def _engine_count(parallel_config: Any) -> int:
     data_parallel_size_local = getattr(parallel_config, "data_parallel_size_local", None)
     if data_parallel_size_local is not None and data_parallel_size_local > 0:
@@ -1070,6 +1094,36 @@ def _launch_omni_core_engines(
     # 2. MoE models: wave coordination in addition to stats
     run_coordinator = vllm_config.needs_dp_coordinator and dp_rank == 0
 
+    # Mirrors upstream launch_core_engines: rank 0 owns the Elastic EP
+    # coordination TCPStore, and wait_for_engine_startup requires its port
+    # before the engine handshake.
+    coord_store = None
+    create_coord_store = (
+        parallel_config.enable_elastic_ep
+        and parallel_config.data_parallel_backend != "ray"
+        and dp_rank == 0
+        and not parallel_config._coord_store_port
+    )
+    if create_coord_store:
+        from vllm.distributed.utils import create_tcp_store
+
+        coord_store_host = parallel_config.data_parallel_master_ip
+        coord_store = create_tcp_store(
+            coord_store_host,
+            0,
+            is_master=True,
+            world_size=-1,
+            wait_for_workers=False,
+        )
+        parallel_config._coord_store_port = coord_store.port
+        logger.info(
+            "[omni] Created Elastic EP coordination TCPStore on %s:%d for stage %d replica %d",
+            coord_store_host,
+            coord_store.port,
+            stage_id,
+            replica_id,
+        )
+
     if run_coordinator:
         coordinator = DPCoordinator(
             parallel_config,
@@ -1085,6 +1139,9 @@ def _launch_omni_core_engines(
             replica_id,
             coordinator.proc.pid,
         )
+        if coord_store is not None:
+            # Keep the store alive for as long as the coordinator.
+            coordinator._coord_store = coord_store
     else:
         coordinator = None
 
@@ -1171,6 +1228,10 @@ def _launch_omni_core_engines(
                         # Upstream class: vLLM v0.35 names this collect_stats.
                         collect_stats=log_stats,
                     )
+
+            if coord_store is not None and coordinator is None:
+                # No coordinator to own the store, so the manager retains it.
+                local_engine_manager._coord_store = coord_store
 
             yield local_engine_manager, coordinator, addresses
             wait_for_engine_startup_with_deadline(
@@ -1268,13 +1329,9 @@ def launch_stage_replica(
         )
     else:
         # Upstream replaced get_engine_zmq_addresses() with bind-address
-        # templates (f226af0e11); the resolved EngineZmqAddresses keep the
-        # same inputs/outputs placeholder semantics for the stage frontend.
-        bind_addresses = get_engine_zmq_bind_addresses(vllm_config)
-        addresses = EngineZmqAddresses(
-            inputs=bind_addresses.inputs,
-            outputs=bind_addresses.outputs,
-        )
+        # templates (f226af0e11). TCP templates carry port 0, so resolve them
+        # before the addresses reach the stage client and engine handshake.
+        addresses = _resolve_tcp_bind_templates(get_engine_zmq_bind_addresses(vllm_config))
     handshake_address = get_open_zmq_ipc_path()
     engines_to_handshake = [CoreEngine(index=0, local=True)]
     with scoped_spawn_device_env(stage_visible_devices, spawn_device_lock, stage_id=stage_id, replica_id=replica_id):

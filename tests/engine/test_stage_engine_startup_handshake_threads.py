@@ -184,6 +184,55 @@ def test_multi_api_dealer_queues_hello_before_router_binds(
         client.result(timeout=5)
 
 
+def test_single_api_resolves_tcp_templates_before_client_and_handshake(
+    fake_startup: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        stage_engine_startup,
+        "get_engine_zmq_bind_addresses",
+        lambda _config: EngineZmqBindAddresses(inputs=["tcp://127.0.0.1:0"], outputs=["tcp://[::1]:0"]),
+    )
+    port_requests: list[int] = []
+
+    def open_ports(count: int) -> list[int]:
+        port_requests.append(count)
+        return [41001, 41002]
+
+    monkeypatch.setattr(stage_engine_startup, "get_open_ports_list", open_ports)
+
+    with stage_engine_startup.launch_stage_replica(
+        vllm_config=fake_startup.config,
+        executor_class=object,
+        log_stats=False,
+        stage_id=0,
+    ) as resources:
+        # The stage client is built from these inside the context body.
+        assert resources.addresses.inputs == ["tcp://127.0.0.1:41001"]
+        assert resources.addresses.outputs == ["tcp://[::1]:41002"]
+
+    assert port_requests == [2]
+    # The engine handshake advertises the same concrete endpoints.
+    assert fake_startup.launches[0].addresses is resources.addresses
+
+
+def test_single_api_ipc_addresses_skip_port_allocation(
+    fake_startup: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected_port_allocation(count: int) -> list[int]:
+        raise AssertionError("IPC endpoints must not allocate TCP ports")
+
+    monkeypatch.setattr(stage_engine_startup, "get_open_ports_list", unexpected_port_allocation)
+
+    with stage_engine_startup.launch_stage_replica(
+        vllm_config=fake_startup.config,
+        executor_class=object,
+        log_stats=False,
+        stage_id=0,
+    ) as resources:
+        assert resources.addresses.inputs == ["ipc://single-in"]
+        assert resources.addresses.outputs == ["ipc://single-out"]
+
+
 @pytest.mark.parametrize("body_fails", [False, True])
 def test_single_api_retains_socket_around_context_body(fake_startup: SimpleNamespace, body_fails: bool) -> None:
     owner = threading.get_ident()
