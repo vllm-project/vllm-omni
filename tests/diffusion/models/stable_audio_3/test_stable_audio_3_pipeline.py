@@ -47,3 +47,28 @@ def test_decode_noise_follows_the_request_seed_and_leaves_the_global_rng():
             draws.append(torch.randn(4))
     assert torch.equal(draws[0], draws[1]) and not torch.equal(draws[0], draws[2])
     assert torch.equal(torch.random.get_rng_state(), state)
+
+
+def test_dit_checkpoints_layers_only_when_gradients_are_enabled(monkeypatch):
+    from vllm_omni.diffusion.models.stable_audio_3 import stable_audio_3_transformer as dit
+
+    calls = []
+    checkpoint = dit.checkpoint
+
+    def record(layer, *args, **kwargs):
+        calls.append(layer)
+        return checkpoint(layer, *args, **kwargs)
+
+    monkeypatch.setattr(dit, "checkpoint", record)
+    model = dit.ContinuousTransformer(dim=16, depth=2, dim_heads=8, rotary_pos_emb=False)
+    x = torch.randn(1, 4, 16, requires_grad=True)
+    expected = model(x)
+    expected.sum().backward()
+    assert calls == list(model.layers)
+    assert x.grad is not None
+
+    calls.clear()
+    with torch.inference_mode():
+        actual = model(x)
+    torch.testing.assert_close(actual, expected.detach(), atol=0, rtol=0)
+    assert calls == []
