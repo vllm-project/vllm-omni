@@ -2794,6 +2794,12 @@ steps:
         grade: NonBlocking
         timeout_in_minutes: 240
         source_file_dependencies: [omni_minicpmo_4_5_perf, rocm_diffusion_nightly_runner]
+        env:
+          SEED_TTS_WER_EVAL: "1"
+          SEED_TTS_SIM_EVAL: "1"
+          SEED_TTS_UTMOS_EVAL: "0"
+          SEED_TTS_EVAL_DEVICE: "cuda:1"
+          SEED_TTS_SIM_DEVICE: "cuda:1"
         artifact_paths:
           - artifacts/rocm-perf-minicpmo-45-2gpu/**/*
         commands:
