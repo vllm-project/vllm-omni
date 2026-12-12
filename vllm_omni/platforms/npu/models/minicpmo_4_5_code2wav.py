@@ -371,7 +371,7 @@ def _patched_build_backend(self) -> None:
     if "code2wav_fused_qkv_norm" in config:
         logger.warning_once(
             "MiniCPM-o NPU additional_config.code2wav_fused_qkv_norm has been removed and is ignored, "
-            "including false. Eligible FP32 inputs automatically use fused QKV normalization; "
+            "including false. Eligible FP32 and FP16 inputs automatically use fused QKV normalization; "
             "unsupported inputs use the native fallback. Remove the stale key from your deployment or overlay YAML."
         )
     cfm_config = getattr(self, "_cfm_graph_config", {})

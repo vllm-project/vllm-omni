@@ -286,6 +286,7 @@ def test_precapture_covers_final_chunk_without_displacing_steady_graphs(monkeypa
         _slot_graphs={},
         device=torch.device("cpu"),
         dtype=torch.float32,
+        _euler_dtype=torch.float32,
         _ensure_graph=entry,
         _precapture_fill=lambda statics: None,
         _stats=stats,
@@ -350,17 +351,17 @@ def test_capture_key_mask_cache_is_bounded_and_excludes_dynamic_masks():
 
 
 @pytest.mark.parametrize("device_type", ["cuda", "npu", "cpu"])
-def test_graph_memory_telemetry_uses_device_allocator(monkeypatch, mocker, device_type):
+def test_graph_memory_telemetry_uses_device_allocator(monkeypatch, device_type):
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import graphs as graph_module
 
     device = SimpleNamespace(type=device_type)
-    api = mocker.Mock()
+    api = Mock()
     api.memory_allocated.return_value = 10
     api.memory_reserved.return_value = 20
     api.max_memory_allocated.return_value = 30
     api.max_memory_reserved.return_value = 40
-    monkeypatch.setattr(torch, "npu", api if device_type == "npu" else mocker.Mock(), raising=False)
-    monkeypatch.setattr(torch, "accelerator", api if device_type == "cuda" else mocker.Mock())
+    monkeypatch.setattr(torch, "npu", api if device_type == "npu" else Mock(), raising=False)
+    monkeypatch.setattr(torch, "accelerator", api if device_type == "cuda" else Mock())
     if device_type == "cpu":
         assert graph_module._memory_snapshot(device) is None
         assert graph_module._memory_peak(device) is None
@@ -400,17 +401,20 @@ def test_aligned_reserve_does_not_retry_same_allocation(mocker):
     assert wrapper._unsupported == {key}
 
 
-def test_npu_precapture_stops_after_graph_exceeds_memory_budget(monkeypatch, mocker):
+@pytest.mark.parametrize("estimator_dtype", [torch.float32, torch.float16], ids=["fp32", "fp16"])
+def test_npu_precapture_stops_after_graph_exceeds_memory_budget(monkeypatch, estimator_dtype):
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import graphs as graph_module
 
-    api = mocker.Mock()
+    api = Mock()
     api.memory_allocated.return_value = 0
     api.memory_reserved.side_effect = [0, 2048]
     monkeypatch.setattr(torch, "npu", api, raising=False)
     # Keep tensor allocation on CPU; exercise the real NPU telemetry and
     # precapture stop policy without requiring a device or graph capture.
     empty = torch.empty
-    monkeypatch.setattr(graph_module.torch, "empty", lambda shape, **kwargs: empty(shape))
+    monkeypatch.setattr(
+        graph_module.torch, "empty", lambda shape, *, dtype, **kwargs: empty(shape, device="cpu", dtype=dtype)
+    )
     wrapper = WholeEulerCFMGraphWrapper.__new__(WholeEulerCFMGraphWrapper)
     wrapper.enabled = True
     wrapper.att_slots = 0
@@ -422,12 +426,13 @@ def test_npu_precapture_stops_after_graph_exceeds_memory_budget(monkeypatch, moc
     wrapper._cache = {}
     wrapper._slot_graphs = {}
     wrapper.device = SimpleNamespace(type="npu")
-    wrapper.dtype = torch.float32
+    wrapper.dtype = estimator_dtype
     wrapper._stats = {"captures": 0}
-    wrapper.arena = mocker.Mock()
+    wrapper.arena = Mock()
     wrapper.arena.att_bytes.return_value = 0
 
-    def entry(**kwargs):
+    def entry(*, x, **kwargs):
+        assert x.dtype == torch.float32
         wrapper._stats["captures"] += 1
         return ()
 
