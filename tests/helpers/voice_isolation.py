@@ -238,9 +238,7 @@ class VoiceIsolationSuite:
                     host=server.host, port=server.port, api_key="EMPTY", run_level=run_level, log_stats=server.log_stats
                 )
                 with closing(client.client):
-                    if mode == "no_async_chunk":
-                        # The serial control reports the first failed attempt and can tear down its server.
-                        client.client.max_retries = 0
+                    client.client.max_retries = 0
                     registration_error = None
                     if any(source == "registered" for source, _ in plan):
                         try:

@@ -115,14 +115,15 @@ def test_partial_registration_fails_both_registered_batches_and_leaves_inline_ru
     assert request.param is params and not voice_dirs[0].exists()
 
 
-def test_no_async_control_sends_once_on_timeout_and_closes_client(monkeypatch) -> None:
+@pytest.mark.parametrize(("args", "concurrency"), [(["--no-async-chunk"], 1), ([], 1), ([], 8)])
+def test_timeout_sends_each_request_once_and_closes_client(monkeypatch, args, concurrency) -> None:
     import httpx
     from openai import OpenAI
 
     from tests.helpers import client, runtime
 
     suite = _suite()
-    request = SimpleNamespace(param=runtime.OmniServerParams(model="m", server_args=["--no-async-chunk"]))
+    request = SimpleNamespace(param=runtime.OmniServerParams(model="m", server_args=args))
     received = []
     voice_dirs = []
 
@@ -149,14 +150,15 @@ def test_no_async_control_sends_once_on_timeout_and_closes_client(monkeypatch) -
     monkeypatch.setattr(client, "OnlineOmniClient", lambda **kwargs: SimpleNamespace(client=sdk))
     monkeypatch.setattr(runtime, "iter_omni_server", server_fixture)
     monkeypatch.setattr(suite, "reference_audio_urls", lambda: {"a": "data:a", "b": "data:b", "c": "data:c"})
-    mode = suite.generate(request, "full_model", [("inline", 1)])
+    mode = suite.generate(request, "full_model", [("inline", concurrency)])
 
-    assert len(received) == 1
-    route, body, deadlines = received[0]
+    expected = 1 if concurrency == 1 else suite.n_requests
+    assert sorted(body["seed"] for _, body, _ in received) == list(range(2000, 2000 + expected))
+    route, body, deadlines = min(received, key=lambda row: row[1]["seed"])
     assert route == "/v1/audio/speech"
     assert body["seed"] == 2000 and body["ref_audio"] == "data:a" and body["ref_text"] == "ref a"
     assert deadlines["read"] == 600.0
-    assert suite.generated[mode, "inline", 1]["error"].startswith("APITimeoutError:")
+    assert suite.generated[mode, "inline", concurrency]["error"].startswith("APITimeoutError:")
     assert sdk.is_closed() and not voice_dirs[0].exists()
 
 

@@ -1580,7 +1580,7 @@ source_file_dependencies:
     - vllm_omni/worker_v2/
     - vllm_omni/platforms/npu/worker/npu_omni_model_runner.py
 
-  # CosyVoice3 cross-request voice isolation (CUDA weekly L4 step).
+  # CosyVoice3 voice isolation runs in CUDA weekly and AMD nightly.
   # Covers the model, its stage processor, the deploy
   # yaml the test uses, the speech adapter that sets voice_name for registered
   # voices, the voice upload/delete routes, the speaker cache keyed by voice name,
