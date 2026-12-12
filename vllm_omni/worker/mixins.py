@@ -19,6 +19,12 @@ class OmniWorkerMixin:
     model_runner: Any
     parallel_config: ParallelConfig
 
+    def reset_weights(self) -> None:
+        invalidate = getattr(self.model_runner.get_model(), "invalidate_weight_caches", None)
+        if callable(invalidate):
+            invalidate()
+        super().reset_weights()  # type: ignore[misc]
+
     def prepare_first_frame_weight_change(self, has_active_requests: bool) -> bool:
         """Switch future requests to the downstream codec before either copy changes."""
         model = self.model_runner.get_model()

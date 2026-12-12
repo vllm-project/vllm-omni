@@ -32,6 +32,7 @@ def _reference(vae, latents: torch.Tensor) -> torch.Tensor:
     return torch.cat(outputs)
 
 
+@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("graphs", [False, True])
@@ -95,6 +96,7 @@ def test_step_decode_matches_streaming_reference(graphs):
         assert (got - want).abs().max().item() <= tolerance
 
 
+@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("graphs", [False, True])
@@ -146,6 +148,7 @@ def test_invalid_step_rows_keep_kv_length_and_resume(graphs):
         positions = expected
 
 
+@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("graphs", [False, True])
@@ -168,6 +171,7 @@ def test_side_stream_matches_serial_decode_with_slot_reuse(graphs):
         assert graph._capture_stream_owner.cuda_stream not in pooled
     state = object.__new__(Ming3ModelState)
     state._step_vae = side
+    state.decode_limit = torch.zeros(4, dtype=torch.long, device="cuda")
     state._vae_positions = torch.zeros(4, dtype=torch.long, device="cuda")
     state._sample_rate = torch.tensor(1600, dtype=torch.int32)
     state._audio_chunks = {}
@@ -236,6 +240,7 @@ def test_side_stream_matches_serial_decode_with_slot_reuse(graphs):
     torch.testing.assert_close(state._vae_positions.cpu(), torch.from_numpy(positions))
 
 
+@pytest.mark.nvidia_only
 @cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_side_stream_exception_restores_caller_stream(monkeypatch):
@@ -245,6 +250,7 @@ def test_side_stream_exception_restores_caller_stream(monkeypatch):
 
     state = object.__new__(Ming3ModelState)
     state._step_vae = StepVAEDecoder(_vae(packed=True).cuda().bfloat16().decoder, max_slots=1)
+    state.decode_limit = torch.zeros(1, dtype=torch.long, device="cuda")
     batch = _batch([0], computed=[0], scheduled=[1], prompt_len=[1], seq_lens=[1])
     main = torch.cuda.current_stream()
 
