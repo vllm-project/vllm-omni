@@ -23,6 +23,7 @@ class StepAudio2Adapter(ARTTSAdapter):
 
     stage_keys = frozenset({"step_audio2_thinker"})
     name = "step_audio2"
+    sequential_full_payload = True
 
     def validate(self, request: "OpenAICreateSpeechRequest") -> str | None:
         if not request.input or not request.input.strip():
@@ -40,7 +41,7 @@ class StepAudio2Adapter(ARTTSAdapter):
         """
         system_prompt = request.instructions or "以自然的语速读出下面的文字。"
         # Deploy configs mark non-Mini checkpoints through stage-0 hf_overrides.
-        engine_client = self.ctx.engine_client
+        engine_client: Any = self.ctx.engine_client
         hf_config = getattr(getattr(engine_client, "model_config", None), "hf_config", None)
         variant = getattr(hf_config, "step_audio2_variant", "mini")
         if variant == "base":

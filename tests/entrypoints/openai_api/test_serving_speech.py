@@ -7097,6 +7097,42 @@ class TestTTSAsyncOffloading:
         yield server
         server.shutdown()
 
+    @pytest.fixture
+    def step_audio2_server(self, mocker: MockerFixture):
+        mocker.patch(
+            "vllm_omni.entrypoints.openai.tts_adapters.base.load_supported_speakers",
+            return_value=set(),
+        )
+        mocker.patch(
+            "vllm_omni.entrypoints.openai.tts_adapters.base.load_codec_frame_rate",
+            return_value=None,
+        )
+        mock_engine_client = mocker.MagicMock()
+        mock_engine_client.errored = False
+        mock_engine_client.model_config = mocker.MagicMock(
+            model="stepfun-ai/Step-Audio-2-mini",
+            hf_config=mocker.MagicMock(step_audio2_variant="mini"),
+        )
+        mock_engine_client.default_sampling_params_list = [SimpleNamespace(max_tokens=1024)]
+        mock_engine_client.tts_batch_max_items = 32
+        mock_engine_client.generate = mocker.MagicMock(return_value="generator")
+        mock_engine_client.tts_max_instructions_length = None
+        mock_engine_client.stage_configs = [
+            SimpleNamespace(
+                engine_args=SimpleNamespace(model_stage="step_audio2_thinker"),
+                tts_args={},
+            )
+        ]
+        mock_models = mocker.MagicMock()
+        mock_models.is_base_model.return_value = True
+        server = OmniOpenAIServingSpeech(
+            engine_client=mock_engine_client,
+            models=mock_models,
+            request_logger=mocker.MagicMock(),
+        )
+        yield server
+        server.shutdown()
+
     @pytest.fixture(params=[True, False], ids=["stage-metrics-on", "stage-metrics-off"])
     def qwen3_stage_output(self, request, mocker: MockerFixture):
         """Use the real stage-stat builder and merge, not hand-written usage metadata."""
@@ -7415,10 +7451,36 @@ class TestTTSAsyncOffloading:
 
         mock_coerce.assert_called_once_with(qwen3_tts_server.engine_client.default_sampling_params_list, False)
 
+    @pytest.mark.parametrize(
+        ("async_chunk", "expected_output_kind"),
+        [
+            (False, "FINAL_ONLY"),
+            (True, "DELTA"),
+        ],
+        ids=["sequential-final-only", "async-chunk-delta"],
+    )
+    def test_prepare_speech_generation_step_audio2_output_kind(
+        self, step_audio2_server, async_chunk: bool, expected_output_kind: str
+    ):
+        """Step-Audio2 keeps Stage-0 FINAL_ONLY when async_chunk=False and coerces to DELTA when True."""
+        from vllm.sampling_params import RequestOutputKind
+
+        defaults = [SamplingParams(max_tokens=1024)]
+        step_audio2_server.engine_client.default_sampling_params_list = defaults
+        step_audio2_server.engine_client.model_config.async_chunk = async_chunk
+        request = OpenAICreateSpeechRequest(input="hello", stream_format="audio", response_format="pcm")
+
+        asyncio.run(step_audio2_server._prepare_speech_generation(request))
+
+        params = step_audio2_server.engine_client.generate.call_args.kwargs["sampling_params_list"]
+        assert params[0].output_kind == getattr(RequestOutputKind, expected_output_kind)
+        assert defaults[0].output_kind == RequestOutputKind.CUMULATIVE
+        assert params[0] is not defaults[0]
+
     def test_prepare_speech_generation_no_async_chunk_stream_keeps_delta_for_non_qwen3(
         self, voxtral_server, mocker: MockerFixture
     ):
-        """FINAL_ONLY streaming for async_chunk=False is scoped to qwen3_tts only."""
+        """FINAL_ONLY streaming for async_chunk=False is scoped to full-payload TTS models only."""
         voxtral_server.engine_client.model_config.async_chunk = False
         mocker.patch.object(voxtral_server._get_tts_adapter(), "validate", return_value=None)
         voxtral_server._adapter._encoder_loaded = mocker.AsyncMock(return_value=False)
