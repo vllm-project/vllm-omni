@@ -141,7 +141,7 @@ def test_negative_recent_phases_is_rejected() -> None:
 
 
 @pytest.mark.parametrize("policy_name", sorted(RETENTION_POLICIES))
-def test_retention_keeps_exactly_the_policys_segments_over_thirteen_windows(policy_name) -> None:
+def test_retention_keeps_exactly_the_policy_segments_over_thirteen_windows(policy_name) -> None:
     retention = RETENTION_POLICIES[policy_name]
     pool = _segmented_pool()
     baseline = _free(pool)
