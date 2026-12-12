@@ -19,8 +19,15 @@ from vllm_omni.diffusion.models.minimax_h3.vae import (
     MiniMaxH3VideoVAE,
     _VideoVAEPartProxy,
 )
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+@pytest.fixture(autouse=True)
+def _cpu_residency_runtime(monkeypatch):
+    monkeypatch.setattr(current_omni_platform, "synchronize", torch.cpu.synchronize)
+    monkeypatch.setattr(current_omni_platform, "empty_cache", lambda: None)
 
 
 class _FakeRemoteModel(nn.Module):
@@ -42,6 +49,7 @@ def _vae() -> MiniMaxH3VideoVAE:
     vae = object.__new__(MiniMaxH3VideoVAE)
     nn.Module.__init__(vae)  # bare instance: enable Module attribute assignment
     vae._device_target = torch.device("cpu")
+    vae._pin_memory = False
     vae.remote = _FakeRemote()
     vae.model = vae.remote.model
     vae._stager = None
@@ -196,6 +204,7 @@ def test_missing_checkpoint_structure_falls_back_to_whole_stager():
     vae = object.__new__(MiniMaxH3VideoVAE)
     nn.Module.__init__(vae)
     vae._device_target = torch.device("cpu")
+    vae._pin_memory = False
 
     class BareRemote(nn.Module):
         def __init__(self):
