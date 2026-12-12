@@ -16,6 +16,10 @@ Use the [IC recipe](../Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md) for
 the default 2K regeneration stage after a 768p Pika draft. These native paths
 do not establish the speedups reported for the separate FastVideo runtime.
 
+Pika Flex and DMAD use fixed grids and CFG 1. Omit custom timesteps and
+sigmas. Select a single active student adapter without stacking it with a
+style adapter.
+
 ## NVFP4 QAD
 
 The supported profile is `FastVideo/Pika-H3-Flex-NVFP4-QAD`, using NVFP4
@@ -172,7 +176,8 @@ Select the adapter in each request as described below. This mode preserves
 the official BF16 rounding in text normalization, DiT normalization,
 modulation, SwiGLU and LoRA accumulation. It selects PyTorch Flash SDPA and
 keeps the original video decoder in FP32. It requires eager execution,
-unquantized TP=SP=1 and no approximate cache backend. Text-encoder CPU
+unquantized TP=SP=1 and no approximate cache backend. Keep attention fixed
+at TORCH_SDPA and disable step and sigma schedules. Text-encoder CPU
 offload reduces residency; it still needs a large GPU and sufficient host RAM.
 It is a comparison configuration, with different performance from the
 four-GPU optimized configuration.

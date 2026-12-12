@@ -25,7 +25,7 @@ vllm serve Efficient-Large-Model/Open-H3-Regenerate-2K-IC --omni \
 ```
 
 This configuration targets a B200 with enough memory for the native BF16
-Ref2VA DiT, encoder and original FP32 VAE. The higher token budget includes
+Ref2VA DiT, encoder and original H3 VAE with default decode autocast. The higher token budget includes
 the draft reference, 2K target and text/vision conditioning; it is not a memory guarantee on other
 hardware. Local text/vision and VAE encoding, eager request execution and
 unquantized IC weights are required. Approximate denoising caches, request
@@ -89,7 +89,7 @@ to uint8. See the [released IC output sizes](https://huggingface.co/Efficient-La
 ## Validation
 
 A real `up3` request on one B200 completed with HTTP 200 using Diffusers
-0.42.1, the original FP32 VAE and a 200,000-token budget. Its Pika NVFP4 input
+0.42.1, the original H3 VAE with default decode autocast and a 200,000-token budget. Its Pika NVFP4 input
 is 1344x768; decoding the output confirms 2560x1440, 124 frames at 24 fps and
 stereo 32 kHz audio. The request omitted `num_inference_steps` and selected
 three steps. The first successful complete-MP4 request after the integration

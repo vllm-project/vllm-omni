@@ -626,8 +626,6 @@ def load_pika_h3_lora(
     )
     _pack_h3_turbo_fc1(lora_model)
     logger.info("Pika H3 Flex %s: 6 re-noising steps, rank=alpha=128, video/audio shifts=12/3", spec.task)
-    torch.backends.cuda.matmul.allow_tf32 = False
-    torch.backends.cudnn.allow_tf32 = True
     return lora_model, peft_helper, spec
 
 

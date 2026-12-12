@@ -71,6 +71,15 @@ def _load(path, partition="fl2va"):
     )
 
 
+def test_pika_load_preserves_worker_precision(tmp_path, monkeypatch):
+    monkeypatch.setattr(lora_module, "_TURBO_TARGET_DIMS", _TINY_TARGET_DIMS)
+    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_tf32", True)
+    monkeypatch.setattr(torch.backends.cudnn, "allow_tf32", False)
+    _load(_artifact(tmp_path))
+    assert torch.backends.cuda.matmul.allow_tf32
+    assert not torch.backends.cudnn.allow_tf32
+
+
 @pytest.mark.parametrize("task", ["fl2va", "ref2va"])
 def test_pika_loads_all_factors_and_preserves_alpha_and_gate_order(tmp_path, monkeypatch, task):
     monkeypatch.setattr(lora_module, "_TURBO_TARGET_DIMS", _TINY_TARGET_DIMS)
@@ -158,6 +167,35 @@ def _sampling(**overrides):
 def test_pika_request_cannot_silently_change_sampling(overrides):
     with pytest.raises(ValueError):
         PikaSpec("fl2va", "0" * 64).check_request(_sampling(**overrides), "t2va")
+
+
+@pytest.mark.parametrize("student", ["pika", "dmad"])
+@pytest.mark.parametrize(
+    "override",
+    [{"sigmas": [1.0, 0.0]}, {"timesteps": torch.tensor([1])}, {"guidance_scale": 2.0}, {"true_cfg_scale": 3.0}],
+)
+def test_student_rejects_custom_grids_and_cfg(student, override):
+    from vllm_omni.diffusion.models.minimax_h3.dmad import DmadSpec
+    from vllm_omni.errors import OmniClientError
+
+    pipe = object.__new__(pipeline_module.MiniMaxH3Pipeline)
+    pipe.od_config = OmniDiffusionConfig()
+    spec = PikaSpec("fl2va", "0" * 64) if student == "pika" else DmadSpec(4)
+    if student == "pika":
+        pipe._pika_lora_specs = {7: spec}
+    else:
+        pipe._dmad_lora_specs = {7: spec}
+    params = _sampling(num_inference_steps=spec.denoise_steps, **override)
+    with pytest.raises(OmniClientError, match="grid|CFG"):
+        pipe._validate_renoise_sampling(params, "t2va")
+
+
+@pytest.mark.parametrize("scales", [[1.0, 0.0], [0.0, 1.0]])
+def test_student_scale_ignores_a_disabled_companion(scales):
+    from vllm_omni.diffusion.models.minimax_h3.dmad import DmadSpec
+
+    for spec in (PikaSpec("fl2va", "0" * 64), DmadSpec(4)):
+        spec.check_request(_sampling(num_inference_steps=spec.denoise_steps, lora_scale=scales), "t2va")
 
 
 def test_pika_active_schedule_and_scale_zero_restore_base():

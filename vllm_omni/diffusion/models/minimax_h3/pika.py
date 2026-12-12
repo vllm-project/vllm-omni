@@ -50,6 +50,7 @@ class PikaSpec:
             raise ValueError(f"Pika {self.task} adapter cannot serve task={task}")
         scale = sampling.lora_scale
         if isinstance(scale, list):
+            scale = [value for value in scale if value != 0.0]
             if len(scale) != 1:
                 raise ValueError(f"{self.name} requires a single adapter scale")
             scale = scale[0]

@@ -1022,6 +1022,9 @@ class MiniMaxH3Pipeline(
     def _validate_diffusion_lora_composition(self, *, lora_model: LoRAModel) -> None:
         # Transient sources are not in the manager cache. Check each source
         # immediately after loading, before another load can prune its spec.
+        for specs in (getattr(self, "_pika_lora_specs", {}), getattr(self, "_dmad_lora_specs", {})):
+            if lora_model.id in specs:
+                raise OmniClientError(f"{specs[lora_model.id].name} cannot be composed with other adapters")
         if lora_model.id in self._native_lora_specs:
             raise OmniClientError("MiniMax-H3 native distilled LoRA cannot be composed with other adapters")
         if isinstance(self._turbo_lora_specs.get(lora_model.id), PDDSpec):
@@ -1088,6 +1091,15 @@ class MiniMaxH3Pipeline(
     ) -> PikaSpec | DmadSpec | None:
         spec = self._active_renoise_spec(sampling)
         if spec is not None:
+            if sampling.timesteps is not None or sampling.sigmas is not None:
+                raise OmniClientError(
+                    f"{spec.name} uses its released grid and does not accept custom timesteps or sigmas"
+                )
+            if any(
+                scale not in (None, 1.0)
+                for scale in (sampling.guidance_scale, sampling.guidance_scale_2, sampling.true_cfg_scale)
+            ):
+                raise OmniClientError(f"{spec.name} requires CFG 1")
             try:
                 spec.check_request(
                     sampling, task, step_execution=bool(getattr(self.od_config, "step_execution", False))
@@ -4039,6 +4051,7 @@ class MiniMaxH3Pipeline(
                     request_context is not None
                     and task == "ref2va"
                     and renoise_spec is None
+                    and not (sampling.extra_args or {}).get("regenerate")
                     and continuation is None
                     and resolve_continuation_request(sampling.extra_args or {}) is None
                 ):
@@ -4511,6 +4524,10 @@ class MiniMaxH3Pipeline(
         service = self.od_config.diffusion_attention_schedule
         attention_schedule = require_request_attention_schedule_fits(sampling, service, num_steps)
         sigma_schedule = resolve_request_attention_sigma_schedule(sampling, service)
+        if (attention_schedule or sigma_schedule) and (self.od_config.additional_config or {}).get(
+            "minimax_h3_reference_numerics", False
+        ):
+            raise InvalidAttentionScheduleError("H3 reference numerics requires fixed TORCH_SDPA attention")
         if (attention_schedule or sigma_schedule) and reference_isolation_enabled(self.od_config):
             raise InvalidAttentionScheduleError(
                 "--kv-isolate requires a fixed attention backend; "
@@ -4807,8 +4824,6 @@ class MiniMaxH3Pipeline(
                 "Open-H3-Regenerate refines the upscaled draft, so latent_upscale must give a latent height and "
                 "width divisible by 2 (32 pixels); use align=32 or a compatible target size"
             )
-        # The released IC 1080p and UHD canvases include equal padding above and below.
-        # Keep the full 32-pixel patch grid for denoising and the token budget.
         crop_top = 0
         requested = upscale_extra["latent_upscale"]
         if self._regenerate.is_ic and target is not None and isinstance(requested, Mapping):

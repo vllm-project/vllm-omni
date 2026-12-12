@@ -11,12 +11,14 @@ import torch
 from safetensors.torch import save_file
 
 from vllm_omni.diffusion.models.minimax_h3 import pdd_lora
+from vllm_omni.diffusion.models.minimax_h3.dmad import DmadSpec
 from vllm_omni.diffusion.models.minimax_h3.lora import (
     _TURBO_EXPECTED_RAW_TARGETS,
     _TURBO_TARGET_DIMS,
     parse_pika_turbo_filename,
 )
 from vllm_omni.diffusion.models.minimax_h3.pdd_lora import PDDSpec, load_minimax_h3_pdd_lora, pdd_block_plan
+from vllm_omni.diffusion.models.minimax_h3.pika import PikaSpec
 from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
 from vllm_omni.lora.request import LoRARequest
 
@@ -431,6 +433,38 @@ def _managed_pipeline(monkeypatch, adapter_path, max_cached_adapters=1):
 
 def _request(adapter_id):
     return LoRARequest(f"adapter-{adapter_id}", adapter_id, f"/models/adapter-{adapter_id}")
+
+
+@pytest.mark.parametrize("spec", [PikaSpec("fl2va", "0" * 64), DmadSpec(4)], ids=["pika", "dmad"])
+@pytest.mark.parametrize("student_first", [True, False])
+def test_renoise_adapters_are_rejected_before_composition(monkeypatch, spec, student_first):
+    from unittest.mock import Mock
+
+    from vllm.lora.lora_model import LoRAModel
+
+    from vllm_omni.errors import OmniClientError
+
+    pipeline, manager, _, _ = _managed_pipeline(monkeypatch, None, max_cached_adapters=1)
+    pipeline._pika_lora_specs = {}
+    pipeline._dmad_lora_specs = {}
+    specs = pipeline._pika_lora_specs if isinstance(spec, PikaSpec) else pipeline._dmad_lora_specs
+    student, style = _request(1), _request(2)
+
+    def load(request):
+        pipeline._prune_lora_specs()
+        if request.lora_int_id == student.lora_int_id:
+            specs[request.lora_int_id] = spec
+        return LoRAModel(lora_model_id=request.lora_int_id, rank=1, loras={}), SimpleNamespace(r=1)
+
+    monkeypatch.setattr(manager, "_load_adapter", load)
+    compose = Mock(side_effect=AssertionError("a re-noising adapter must be refused before composition"))
+    monkeypatch.setattr(manager, "_compose_lora_models", compose)
+    requests = [student, style] if student_first else [style, student]
+    for _ in range(2):
+        with pytest.raises(OmniClientError, match="cannot be composed"):
+            manager.set_active_adapters(requests, [1.0, 1.0])
+    compose.assert_not_called()
+    assert manager._composed_adapters == {}
 
 
 @pytest.mark.parametrize("pdd_first", [True, False])
