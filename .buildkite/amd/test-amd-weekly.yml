@@ -1843,11 +1843,27 @@ steps:
         artifact_paths:
           - artifacts/rocm-ltx23-distilled-i2v-accuracy-weekly-1gpu/**/*
         commands:
-          - >-
-            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            1 1 105m rocm-ltx23-distilled-i2v-accuracy-weekly-1gpu
-            tests/e2e/accuracy/ltx/test_ltx_official_similarity.py::test_ltx_matches_official[ltx23_distilled_i2v]
-            -m 'slow and diffusion and rocm and MI325 and cards_1'
+          # DEBUG (do not merge): record the pod runtime and keep both audio outputs.
+          - |
+            diag="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-ltx23-distilled-i2v-accuracy-weekly-1gpu/diag"
+            mkdir -p "$$diag"
+            env | sort | grep -E '^(HSA|ROC|HIP|LD_|MIOPEN|AMD|GPU|PYTORCH|TORCH|HCC|OMP|MKL|NCCL|RCCL|VLLM_ROCM|DIFFUSION|HF_HOME|PATH)' > "$$diag/env.txt" || true
+            cat /etc/ld.so.preload > "$$diag/ld.so.preload.txt" 2>&1 || true
+            rocminfo > "$$diag/rocminfo.txt" 2>&1 || true
+            python -c 'import torch, torchaudio, numpy; print(torch.__version__, torch.version.hip, torchaudio.__version__, numpy.__version__)' > "$$diag/versions.txt" 2>&1 || true
+            status=0
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh \
+              1 1 105m rocm-ltx23-distilled-i2v-accuracy-weekly-1gpu \
+              'tests/e2e/accuracy/ltx/test_ltx_official_similarity.py::test_ltx_matches_official[ltx23_distilled_i2v]' \
+              -m 'slow and diffusion and rocm and MI325 and cards_1' || status=$$?
+            for out in $$(find / -xdev -type d -path '*accuracy/artifacts/ltx_official/ltx23_distilled_i2v' 2>/dev/null); do
+              for side in official omni; do
+                mkdir -p "$$diag/$$side"
+                cp "$$out/$$side/audio.npy" "$$out/$$side/metadata.json" "$$out/$$side/frame_0000.png" "$$diag/$$side/" 2>/dev/null || true
+              done
+              cp "$$out/metrics.json" "$$diag/" 2>/dev/null || true
+            done
+            exit "$$status"
 
       - label: "LTX legacy · LTX-2 two-stage T2V · 1-GPU"
         agent_pool: mi300_1
