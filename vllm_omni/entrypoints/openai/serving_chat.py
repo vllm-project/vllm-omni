@@ -139,6 +139,8 @@ from vllm_omni.entrypoints.openai.protocol.audio import (
     CreateAudio,
 )
 from vllm_omni.entrypoints.openai.protocol.images import (
+    _INT64_MAX,
+    _INT64_MIN,
     ImageData,
     ImageEditARDeltaChunk,
     ImageEditImageChunk,
@@ -171,15 +173,6 @@ from vllm_omni.utils.speakers import (
 
 logger = init_logger(__name__)
 
-# Per-stage fields logged for image requests. Like vLLM's SamplingParams log
-# line, each field is logged with its effective value, defaults included. A field
-# is listed when the image request can set it and it changes the output or the
-# compute cost: vLLM's core sampling fields for AR stages, and for diffusion
-# stages the fields set from n, size, seed, num_inference_steps, guidance_scale,
-# true_cfg_scale, layers and the extra num_frames field. Free-form request
-# strings (prompt text, generator_device), tensors, runtime state and open-ended
-# dicts/lists are not logged. Undeclared request fields reach some of these
-# params unvalidated, so only bounded numbers are logged (_is_loggable_number).
 _IMAGE_REQUEST_LOG_FIELDS = (
     "n",
     "num_outputs_per_prompt",
@@ -196,9 +189,7 @@ _IMAGE_REQUEST_LOG_FIELDS = (
     "true_cfg_scale",
     "layers",
 )
-# Same bounds as the private constants in protocol/images.py (used for ``seed``).
-_INT64_MIN = -(2**63)
-_INT64_MAX = 2**63 - 1
+_DEFAULT_PROMPT_LOG_LEN = 200
 
 
 def _is_loggable_number(value: Any) -> bool:
@@ -3718,22 +3709,22 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
     ) -> None:
         """Log an image request under its ID with an allowlisted parameter summary.
 
-        Follows the speech request logs: INFO with ``--enable-log-requests``,
-        DEBUG otherwise, and the prompt (truncated to ``--max-log-len``, as in
-        vLLM's RequestLogger) at DEBUG only when request logging is enabled.
+        The summary holds the bounded numeric values of ``_IMAGE_REQUEST_LOG_FIELDS``
+        for each stage. Like the speech request logs, it is INFO with
+        ``--enable-log-requests`` and DEBUG otherwise; handlers built by
+        ``for_diffusion()`` have no request logger and always use DEBUG. With a
+        request logger, the prompt is also logged at DEBUG, with the line capped
+        at ``--max-log-len`` (200 characters when unset).
         """
-        # Instances built by for_diffusion() have no request logger.
         request_logger = getattr(self, "request_logger", None)
         level = logging.DEBUG if request_logger is None else logging.INFO
         if not logger.isEnabledFor(level):
             return
         if request_logger is not None:
             max_log_len = request_logger.max_log_len
-            logger.debug(
-                "Request %s details: prompt: %r.",
-                request_id,
-                prompt if max_log_len is None else prompt[:max_log_len],
-            )
+            cap = max_log_len if isinstance(max_log_len, int) else _DEFAULT_PROMPT_LOG_LEN
+            base_len = len(f"Request {request_id} details: prompt: ")
+            logger.debug("Request %s details: prompt: %r.", request_id, prompt[: max(cap - base_len, 0)])
         params = [
             {name: value for name in _IMAGE_REQUEST_LOG_FIELDS if _is_loggable_number(value := getattr(sp, name, None))}
             for sp in sampling_params_list

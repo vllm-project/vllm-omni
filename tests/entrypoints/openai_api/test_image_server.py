@@ -991,6 +991,30 @@ def test_multistage_generate_logs_request_summary(async_omni_test_client, caplog
         assert f"'{raw_field}':" not in message
 
 
+@pytest.mark.parametrize("max_log_len", [None, 80])
+def test_multistage_generate_debug_prompt_log_is_bounded(async_omni_test_client, caplog, max_log_len):
+    """The DEBUG prompt line stays within ``--max-log-len``, or 200 characters when it is unset."""
+    chat_handler = async_omni_test_client.app.state.openai_serving_chat
+    chat_handler.request_logger = RequestLogger(max_log_len=max_log_len)
+
+    with caplog.at_level(logging.DEBUG, logger="vllm_omni.entrypoints.openai.serving_chat"):
+        response = async_omni_test_client.post(
+            "/v1/images/generations",
+            json={"prompt": "a cat " + "x" * 5000},
+            headers={"X-Request-Id": "trace-123"},
+        )
+    assert response.status_code == 200
+
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.DEBUG and "img_gen-trace-123" in record.getMessage()
+    ]
+    assert len(messages) == 1
+    assert "a cat" in messages[0]
+    assert len(messages[0]) <= (max_log_len or 200) + 3  # %r quotes and the trailing period
+
+
 def test_multistage_generate_log_summary_drops_unvalidated_extra_values(async_omni_test_client, caplog):
     """Undeclared request fields can reach logged params; only bounded numbers are logged."""
     chat_handler = async_omni_test_client.app.state.openai_serving_chat
