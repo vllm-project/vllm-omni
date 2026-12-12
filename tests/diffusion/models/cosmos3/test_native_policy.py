@@ -33,6 +33,8 @@ def run_policy(
     profiling=False,
     outputs=1,
     image_batch=1,
+    latents=None,
+    action_latents=None,
 ):
     pipeline = _make_cosmos3_pipeline()
     pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, action_gen=True, action_dim=64)
@@ -69,6 +71,8 @@ def run_policy(
         guidance_scale_provided=True,
         frame_rate=20.0,
         seed=seed,
+        latents=latents,
+        action_latents=action_latents,
         num_outputs_per_prompt=outputs,
         extra_args=extras,
     )
@@ -81,6 +85,19 @@ def run_policy(
         params,
     )
     return pipeline.forward(request), decoded, sampler.calls
+
+
+def test_native_policy_honors_supplied_noise_without_changing_conditioning():
+    _, reference, _ = run_policy()
+    video = torch.zeros_like(reference[0])
+    actions = torch.ones(1, 16, 64)
+    _, first, calls = run_policy(latents=video, action_latents=actions)
+    _, second, _ = run_policy(seed=1, latents=video, action_latents=actions)
+    torch.testing.assert_close(first[0], second[0], rtol=0, atol=0)
+    torch.testing.assert_close(first[0][:, :, :1], reference[0][:, :, :1])
+    assert not torch.equal(first[0], reference[0])
+    assert (calls[0][1][..., :10] == 1).all() and (calls[0][1][..., 10:] == 0).all()
+    assert (actions == 1).all() and (video == 0).all()
 
 
 @pytest.mark.parametrize("return_video", [None, True, False])

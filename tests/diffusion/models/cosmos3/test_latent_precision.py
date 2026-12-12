@@ -47,7 +47,8 @@ def test_projection_precision_does_not_change_latent_or_timestep_dtype(monkeypat
     model.proj_in.register_forward_pre_hook(lambda module, args: inputs.append(args[0].dtype))
     if modality == "action":
         model.action_proj_in.register_forward_pre_hook(lambda module, args: inputs.append(args[0].dtype))
-    expected = model._embed_timestep(timestep, torch.float32)
+    embeddings = []
+    model.time_embedder.register_forward_hook(lambda module, args, result: embeddings.append(result.detach().clone()))
     with torch.autocast("cpu", dtype=dtype) if dtype != torch.float32 else nullcontext():
         prep = model._gen_preprocess(
             latents,
@@ -59,8 +60,8 @@ def test_projection_precision_does_not_change_latent_or_timestep_dtype(monkeypat
             sound_latents=torch.randn(1, 3, 4) if modality == "sound" else None,
         )
     assert inputs == [torch.float32] * (2 if modality == "action" else 1)
-    assert prep.time_embed.dtype == torch.float32
-    torch.testing.assert_close(prep.time_embed, expected, rtol=0, atol=0)
+    assert embeddings[0].dtype == prep.time_embed.dtype == torch.float32
+    torch.testing.assert_close(prep.time_embed, embeddings[0], rtol=0, atol=0)
     assert latents.dtype == torch.float32
 
 

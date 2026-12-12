@@ -70,6 +70,72 @@ def receivers(monkeypatch):
 def publish(publisher):
     ready = torch.ones(16, dtype=torch.bool)
     publisher.after_step(0, torch.zeros(1, 16, 64), ready)
+    publisher.verify_complete()
+
+
+def test_blocked_callback_does_not_block_later_steps_or_reorder_actions(monkeypatch):
+    monkeypatch.setenv(CALLBACK_BASE_URL_ENV, "http://127.0.0.1:8080")
+    publisher = ActionReadyPublisher(TOKEN, 10)
+    started = threading.Event()
+    release = threading.Event()
+    events = []
+
+    def post(url, *, json, timeout, allow_redirects):
+        from requests import Response
+
+        assert max(timeout) < 1 and not allow_redirects
+        events.append(json)
+        started.set()
+        assert release.wait(3)
+        response = Response()
+        response.status_code = 200
+        return response
+
+    monkeypatch.setattr(publisher.session, "post", post)
+    actions = torch.zeros(1, 16, 10)
+    try:
+        publisher.after_step(0, actions, torch.arange(16) == 0)
+        assert started.wait(2)
+        actions.fill_(1)
+        publisher.after_step(1, actions, torch.ones(16, dtype=torch.bool))
+        assert len(events) == 1 and not publisher.seen.any()
+        release.set()
+        publisher.verify_complete()
+        assert [event["action_indices"] for event in events] == [[0], list(range(1, 16))]
+        assert events[0]["actions"] == [[0.0] * 10]
+    finally:
+        release.set()
+        publisher.close()
+
+
+def test_drain_timeout_cancels_queued_callbacks(monkeypatch):
+    monkeypatch.setenv(CALLBACK_BASE_URL_ENV, "http://127.0.0.1:8080")
+    publisher = ActionReadyPublisher(TOKEN, 10)
+    release = threading.Event()
+    started = threading.Event()
+    steps = []
+
+    def post(url, *, json, **kwargs):
+        from requests import Response
+
+        steps.append(json["step"])
+        started.set()
+        assert release.wait(5)
+        response = Response()
+        response.status_code = 200
+        return response
+
+    monkeypatch.setattr(publisher.session, "post", post)
+    try:
+        publisher.after_step(0, torch.zeros(1, 16, 10), torch.arange(16) == 0)
+        assert started.wait(2)
+        with pytest.raises(TimeoutError, match="draining"):
+            publish(publisher)
+    finally:
+        publisher.close()
+        release.set()
+        publisher._sender.join(timeout=2)
+    assert steps == [1] and not publisher._sender.is_alive()
 
 
 def test_callback_uses_only_worker_origin(receivers):

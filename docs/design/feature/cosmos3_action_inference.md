@@ -12,8 +12,13 @@ The worker-side publisher lives in
 comes from the trusted startup setting
 `VLLM_OMNI_COSMOS3_ACTION_CALLBACK_BASE_URL`, an HTTP(S) origin without credentials,
 path, query or fragment. The worker appends `/internal/action_events/<token>`.
-Requests cannot select an origin. Redirects and non-2xx responses fail; publishers
-close their sessions when inference exits. Token format validation does not prove
+Requests cannot select an origin. A single request-local sender delivers immutable
+CPU snapshots in FIFO order, with at most 16 non-empty events and one cancellation
+marker. Sampling does not wait for HTTP. Connect and read timeouts are 200 and
+500 ms. Redirects, non-2xx responses and transport errors fail the stream without
+retry. The worker waits at most one second after sampling for all acknowledgements.
+On failure it cancels pending events; an in-flight POST may already have arrived.
+The sender owns and closes its session. Token format validation does not prove
 that a channel has been issued; the receiving service owns that check.
 
 Both native LIBERO profiles accept one sample and one output per request.

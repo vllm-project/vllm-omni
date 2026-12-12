@@ -5967,6 +5967,7 @@ def make_tiny_multiview_transformer(monkeypatch: pytest.MonkeyPatch):
     )
     from vllm_omni.diffusion.attention import selector
     from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+    from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
     from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3_multiview import Cosmos3MultiviewVFMTransformer
@@ -5982,6 +5983,7 @@ def make_tiny_multiview_transformer(monkeypatch: pytest.MonkeyPatch):
         "resolve_diffusion_attn_backend",
         lambda **kwargs: DiffusionAttentionBackendEnum.TORCH_SDPA.get_path(),
     )
+    monkeypatch.setattr(SDPAImpl, "forward", SDPAImpl.forward_oot)
     selector._cached_get_backend_cls.cache_clear()
     config = _tiny_cosmos3_config(
         num_hidden_layers=2,

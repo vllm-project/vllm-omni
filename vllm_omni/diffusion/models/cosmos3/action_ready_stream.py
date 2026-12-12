@@ -6,6 +6,8 @@
 """Publish completed action positions without changing the model's denoising state."""
 
 import os
+from queue import Queue
+from threading import Event, Thread
 from urllib.parse import urlsplit
 
 import requests
@@ -64,43 +66,71 @@ class ActionReadyPublisher:
         self.callback_url = action_callback_url(token)
         self.total_steps = total_steps
         self.seen = torch.zeros(16, dtype=torch.bool)
+        self._queued = torch.zeros_like(self.seen)
+        self._events: Queue[dict | None] = Queue(maxsize=17)
+        self._cancel = Event()
+        self._error: Exception | None = None
+        self._sender = Thread(target=self._send, daemon=True)
         self.session = requests.Session()
         self.session.trust_env = False
 
-    def _publish(self, actions: torch.Tensor, ready: torch.Tensor, completed_steps: int) -> None:
+    def _send(self) -> None:
+        try:
+            while (event := self._events.get()) is not None:
+                if self._cancel.is_set():
+                    return
+                response = self.session.post(self.callback_url, json=event, timeout=(0.2, 0.5), allow_redirects=False)
+                response.raise_for_status()
+                if not 200 <= response.status_code < 300:
+                    raise RuntimeError(f"Policy callback returned HTTP {response.status_code}; redirects are disabled")
+                self.seen[event["action_indices"]] = True
+                if self.seen.all():
+                    return
+        except Exception as exc:
+            self._error = exc
+        finally:
+            self.session.close()
+
+    def after_step(self, step: int, actions: torch.Tensor, ready: torch.Tensor) -> None:
+        if self._error is not None:
+            raise self._error
         if actions.ndim != 3 or actions.shape[0] != 1 or actions.shape[1] != 16 or actions.shape[2] < 10:
             raise ValueError("Streaming requires [1,16,D>=10] native action latents")
-        newly_ready = ready.detach().to(device="cpu") & ~self.seen
+        newly_ready = ready.detach().to(device="cpu") & ~self._queued
         indices = torch.nonzero(newly_ready, as_tuple=False).flatten()
         if indices.numel() == 0:
             return
         values = actions[0].index_select(0, indices.to(actions.device))[:, :10].detach().float().cpu()
-        response = self.session.post(
-            self.callback_url,
-            json={
+        if self._sender.ident is None:
+            self._sender.start()
+        self._events.put_nowait(
+            {
                 "type": "partial",
-                "step": completed_steps,
+                "step": step + 1,
                 "total_steps": self.total_steps,
                 "action_indices": indices.tolist(),
                 "actions": values.tolist(),
                 "policy_profile": POLICY_PROFILE,
                 "action_stream_version": 1,
-            },
-            timeout=10,
-            allow_redirects=False,
+            }
         )
-        response.raise_for_status()
-        if not 200 <= response.status_code < 300:
-            raise RuntimeError(f"Policy action callback returned HTTP {response.status_code}; redirects are disabled")
-        self.seen |= newly_ready
-
-    def after_step(self, step: int, actions: torch.Tensor, ready: torch.Tensor) -> None:
-        self._publish(actions, ready, step + 1)
+        self._queued |= newly_ready
 
     def verify_complete(self) -> None:
         """A successful full-chunk stream must finalize every position in-loop."""
-        if not bool(self.seen.all()):
+        if not self._queued.all():
+            raise RuntimeError("HAS denoising did not finalize every action")
+        self._sender.join(timeout=1.0)
+        if self._sender.is_alive():
+            raise TimeoutError("Timed out draining Cosmos3 action callbacks")
+        if self._error is not None:
+            raise self._error
+        if not self.seen.all():
             raise RuntimeError("HAS denoising did not publish every completed action")
 
     def close(self) -> None:
-        self.session.close()
+        if self._sender.ident is None:
+            self.session.close()
+        elif self._sender.is_alive():
+            self._cancel.set()
+            self._events.put_nowait(None)

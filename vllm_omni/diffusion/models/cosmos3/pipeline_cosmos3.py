@@ -4871,6 +4871,7 @@ class Cosmos3OmniDiffusersPipeline(
                 num_frames,
                 generator,
                 image_size=native_frame_size,
+                latents=request_latents,
             )
             image_latent = condition_latents[:, :, 0:1]
         elif is_v2v:
@@ -4915,16 +4916,18 @@ class Cosmos3OmniDiffusersPipeline(
                 array = np.random.RandomState(seed % (2**32)).standard_normal(tuple(shape[1:])).astype(np.float32)
                 return torch.from_numpy(array).unsqueeze(0).to(self.device)
 
-            latents = (
-                velocity_mask.float() * _native_noise(latents.shape)
-                + (1 - velocity_mask.float()) * condition_latents.float()
-            )
-            action_noise = _native_noise(action_latents.shape)
-            action_noise[..., raw_action_dim:] = 0
-            action_latents = (
-                action_velocity_mask.float() * action_noise
-                + (1 - action_velocity_mask.float()) * action_condition_latents.float()
-            )
+            if request_latents is None:
+                latents = (
+                    velocity_mask.float() * _native_noise(latents.shape)
+                    + (1 - velocity_mask.float()) * condition_latents.float()
+                )
+            if sp.action_latents is None:
+                action_noise = _native_noise(action_latents.shape)
+                action_noise[..., raw_action_dim:] = 0
+                action_latents = (
+                    action_velocity_mask.float() * action_noise
+                    + (1 - action_velocity_mask.float()) * action_condition_latents.float()
+                )
 
         T_latent = latents.shape[2]
         H_latent = latents.shape[3]

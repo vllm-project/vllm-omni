@@ -121,7 +121,7 @@ def test_production_loop_streams_after_update_and_matches_nonstream(monkeypatch,
 
     class Session:
         def post(self, url, *, json, timeout, allow_redirects):
-            events.append((len(harness.calls), json))
+            events.append(json)
             return SimpleNamespace(status_code=200, raise_for_status=lambda: None)
 
         def close(self):
@@ -137,18 +137,17 @@ def test_production_loop_streams_after_update_and_matches_nonstream(monkeypatch,
     monkeypatch.setattr(ActionReadyPublisher, "__init__", initialize)
     _, actual = denoise(harness, stream={"version": 1, "token": "a" * 32}, device=device)
     assert len(harness.calls) == 10 and harness.reset_count == 1
-    assert events[0][0] == 1 and events[0][1]["step"] == 1
-    assert events[0][1]["action_indices"] == [0]
+    assert events[0]["step"] == 1 and events[0]["action_indices"] == [0]
+    assert [event["step"] for event in events] == sorted({event["step"] for event in events})
     merged = np.zeros((16, 10), dtype=np.float32)
     seen: set[int] = set()
-    for count, event in events:
+    for event in events:
         indices = event["action_indices"]
-        assert count == event["step"]
         assert not seen.intersection(indices)
         seen.update(indices)
         merged[indices] = event["actions"]
 
-        for _, later_actions in harness.calls[count:]:
+        for _, later_actions in harness.calls[event["step"] :]:
             np.testing.assert_array_equal(later_actions[0, indices, :10].cpu(), event["actions"])
     assert seen == set(range(16)) and closed == [True]
     np.testing.assert_array_equal(merged, actual[0, :, :10].cpu())
