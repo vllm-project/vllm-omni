@@ -17,9 +17,13 @@ floors is rejected.
 
 AMD NIGHTLY captures the same pinned checkpoint, three scenes, SP2 topology and
 fixed-input VAE replay on two MI300-family GPUs. The advisory step publishes
-the generation manifest, checksums and raw outputs. The pinned WBench/VBench
-environment uses CUDA wheels. To score a capture, use an H100 checkout at its
-exact Git commit and set `AMD_BUILD_ID` to the source Buildkite build UUID:
+the generation manifest, checksums and raw outputs. After capture, the same job
+runs precision, WBench and VBench using an isolated ROCm evaluator and uploads
+the reports under `artifacts/rocm-lingbot-world-scores`. The evaluator uses the
+AMD’s pinned PyTorch 2.4 ROCm 6.3.1 wheels and the same evaluator sources and weights as CUDA.
+
+For a separate H100 replay, check out the capture's Git commit and set
+`AMD_BUILD_ID` to the source Buildkite build UUID:
 
 ```bash
 buildkite-agent artifact download 'artifacts/rocm-lingbot-world-capture/**/*' . \
@@ -31,7 +35,8 @@ python -m tests.e2e.accuracy.lingbot_world.prepare measure \
 ```
 
 The three measurement reports are written under `artifacts/lingbot-rocm-scores`.
-Compare independent captures across workers before recording ROCm score floors
+Use the GPU model in each capture’s `allocation.json` to compare independent
+MI325X workers before recording ROCm score floors
 and a ROCm precision baseline with its source artifact. The normal accuracy
 tests require those baselines for a blocking verdict.
 

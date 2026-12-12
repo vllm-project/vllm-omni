@@ -80,7 +80,8 @@ def test_rocm_capture_checks_allocation_without_remapping(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("failed_suite", [None, "wbench"])
-def test_measure_capture_checks_all_three_reports(tmp_path, monkeypatch, failed_suite):
+@pytest.mark.parametrize("backend", ["cuda", "rocm"])
+def test_measure_capture_checks_all_three_reports(tmp_path, monkeypatch, failed_suite, backend):
     from tests.e2e.accuracy.lingbot_world import prepare, runner
     from vllm_omni.benchmarks.realtime_video import eval as accuracy_eval
 
@@ -100,13 +101,21 @@ def test_measure_capture_checks_all_three_reports(tmp_path, monkeypatch, failed_
             str(capture),
             "--root",
             str(tmp_path / "evaluator"),
+            *(["--evaluator-backend", backend] if backend == "rocm" else []),
         ],
     )
     monkeypatch.setattr(runner, "measurement_data", lambda settings: (settings["generation"], {}))
-    monkeypatch.setattr(prepare, "prepare_evaluators", lambda root: root / "bin/python")
+
+    def provision(root, selected):
+        assert calls == ["precision"]
+        assert selected == backend
+        return root / "bin/python"
+
+    monkeypatch.setattr(prepare, "prepare_evaluators", provision)
     calls = []
 
-    def measure(path, *, suite, output_dir, **_):
+    def measure(path, *, suite, output_dir, evaluator_requirements, **_):
+        assert evaluator_requirements == prepare.evaluator_requirements(ROOT, backend)
         assert path == capture / "generation.json" and output_dir == output / suite
         calls.append(suite)
         return {"passed": suite != failed_suite}
@@ -118,6 +127,24 @@ def test_measure_capture_checks_all_three_reports(tmp_path, monkeypatch, failed_
     else:
         prepare.main()
     assert calls == ["precision", "wbench", "vbench"]
+
+
+def test_evaluator_locks_pin_the_same_backend_independent_packages():
+    from tests.e2e.accuracy.lingbot_world.prepare import evaluator_cache_key, evaluator_requirements
+
+    def pins(backend):
+        lines = evaluator_requirements(ROOT, backend).read_text().splitlines()
+        return dict(line.split("==") for line in lines if line.strip() and not line.lstrip().startswith("#"))
+
+    cuda, rocm = pins("cuda"), pins("rocm")
+    cuda.pop("triton")
+    assert rocm.pop("pytorch-triton-rocm") == "3.0.0+rocm6.3.1.75cc27c26a"
+    assert rocm.pop("sympy") == "1.12.1"
+    cuda.pop("sympy")
+    for package in ("torch", "torchvision"):
+        assert rocm.pop(package) == cuda.pop(package).replace("+cu124", "+rocm6.3.1")
+    assert rocm == {name: version for name, version in cuda.items() if not name.startswith("nvidia-")}
+    assert evaluator_cache_key(ROOT, "rocm") != evaluator_cache_key(ROOT, "cuda")
 
 
 def test_capture_rejects_unsupported_platform():

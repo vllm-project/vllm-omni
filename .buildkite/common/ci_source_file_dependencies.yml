@@ -541,6 +541,7 @@ source_file_dependencies:
     - tests/e2e/accuracy/lingbot_world/
     - pyproject.toml
     - requirements/video-quality.txt
+    - requirements/video-quality-rocm.txt
     - requirements/video-quality.in
     - vllm_omni/benchmarks/realtime_video/
     - vllm_omni/benchmarks/serve.py

@@ -73,7 +73,7 @@ def verify_environment(python: Path, requirements: Path) -> dict[str, str]:
     )
     actual = json.loads(result.stdout)
     if actual != expected:
-        raise RegressionError("Evaluator environment differs from requirements/video-quality.txt")
+        raise RegressionError(f"Evaluator environment differs from {requirements}")
     return actual
 
 

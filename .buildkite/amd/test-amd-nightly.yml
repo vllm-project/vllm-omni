@@ -756,21 +756,28 @@ steps:
 
   - group: ":full_moon: LingBot World MI300 Nightly"
     steps:
-      - label: "LingBot World Accuracy Capture · 2-GPU"
+      - label: "LingBot World Accuracy · 2-GPU"
         key: rocm-lingbot-world-capture
         agent_pool: mi300_2
         depends_on: amd-build
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         source_file_dependencies: lingbot_world_accuracy
-        timeout_in_minutes: 120
+        timeout_in_minutes: 180
         artifact_paths:
           - artifacts/rocm-lingbot-world-capture/**/*
+          - artifacts/rocm-lingbot-world-scores/**/*
         commands:
           - >-
             python -m tests.e2e.accuracy.lingbot_world.prepare capture
             --profile tests/e2e/accuracy/lingbot_world/configs/rocm.json
             --output "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-lingbot-world-capture"
+          - >-
+            python -m tests.e2e.accuracy.lingbot_world.prepare measure
+            --evaluator-backend rocm
+            --profile tests/e2e/accuracy/lingbot_world/configs/rocm.json
+            --generation "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-lingbot-world-capture"
+            --output "$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-lingbot-world-scores"
 
   - group: ":full_moon: LingBot-Video MI300 Nightly"
     steps:

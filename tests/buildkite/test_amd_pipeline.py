@@ -1711,6 +1711,22 @@ def test_diffusion_perf_nightly_jobs_mirror_cuda_perf(
     ) in command
 
 
+def test_lingbot_world_scores_the_same_capture_on_its_rocm_allocation() -> None:
+    step = _find_step("LingBot World Accuracy · 2-GPU", AMD_NIGHTLY_PIPELINE)
+    capture, measure = map(split, step["commands"])
+    assert step["agent_pool"] == "mi300_2"
+    assert step["grade"] == "NonBlocking"
+    assert step["key"] == "rocm-lingbot-world-capture"
+    assert capture[:4] == ["python", "-m", "tests.e2e.accuracy.lingbot_world.prepare", "capture"]
+    assert measure[:4] == [*capture[:3], "measure"]
+    assert measure[measure.index("--evaluator-backend") + 1] == "rocm"
+    assert measure[measure.index("--generation") + 1] == capture[capture.index("--output") + 1]
+    assert measure[measure.index("--profile") + 1] == capture[capture.index("--profile") + 1]
+    for command in (capture, measure):
+        path = command[command.index("--output") + 1].split("}/")[1]
+        assert f"{path}/**/*" in step["artifact_paths"]
+
+
 def test_lingbot_video_perf_job_is_removed() -> None:
     label = "Diffusion X2V · Perf · LingBot-Video Dense · 1-GPU"
     for pipeline_path in (AMD_NIGHTLY_PIPELINE, AMD_WEEKLY_PIPELINE, AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
