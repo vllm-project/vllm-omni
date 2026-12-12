@@ -1,0 +1,62 @@
+pipeline: duo
+async_chunk: false
+trust_remote_code: true
+distributed_executor_backend: mp
+session_mode: duplex
+duplex_session:
+  max_sessions: 1
+  warmup_frames: -1
+  max_pending_output_bytes_per_session: 16777216
+stages:
+  - stage_id: 0
+    model: /models/duo-base/intent
+    tokenizer: /models/duo-base/intent_adapter
+    devices: '0,1,2,3'
+    tensor_parallel_size: 4
+    dtype: bfloat16
+    max_model_len: 8192
+    max_num_batched_tokens: 8192
+    max_num_seqs: 1
+    kv_cache_memory_bytes: 2415919104
+    enforce_eager: true
+    enable_prefix_caching: false
+    async_scheduling: false
+    disable_custom_all_reduce: true
+    limit_mm_per_prompt: {image: 0, video: 1}
+    hf_overrides:
+      architectures: [DuoIntentForConditionalGeneration]
+      text_config: {vocab_size: 151681}
+      intent_adapter_path: /models/duo-base/intent_adapter
+      duo_intent_tp: true
+      duo_wide_rows: true
+    default_sampling_params: {temperature: 0.0, max_tokens: 128, detokenize: false}
+  - stage_id: 1
+    model: /models/duo-runtime/realization
+    devices: '0,1,2,3,4,5,6,7'
+    dtype: bfloat16
+    step_execution: true
+    streaming_output: false
+    diffusion_model_runner_cls: vllm_omni.diffusion.models.duo.model_runner.DuoModelRunner
+    parallel_config:
+      tensor_parallel_size: 8
+      sequence_parallel_size: 1
+    model_config:
+      duo:
+        adapter_path: /models/duo-runtime/realization_adapter.safetensors
+        adapter_modules: [attn.to_q, attn.to_k, attn.to_v, attn.to_out.0, ff.net.0.proj, ff.net.2, proj_in, audio_proj_in, context_embedder, proj_out, audio_proj_out]
+        compact_padding: true
+        history_blocks: 2
+        num_blocks: 256
+        kv_capacity: 8192
+        max_sessions: 1
+    default_sampling_params: {num_inference_steps: 4}
+    max_num_seqs: 1
+  - stage_id: 2
+    model: /models/duo-runtime/codec
+    devices: '4'
+    dtype: float32
+    diffusion_model_runner_cls: vllm_omni.diffusion.models.duo.model_runner.DuoModelRunner
+    model_config:
+      duo_codec: {max_sessions: 1}
+    default_sampling_params: {num_inference_steps: 1}
+    max_num_seqs: 1

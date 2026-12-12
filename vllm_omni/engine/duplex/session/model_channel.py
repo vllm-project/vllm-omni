@@ -26,9 +26,9 @@ import copy
 import json
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, cast
 
 from vllm.logger import init_logger
 
@@ -1043,7 +1043,8 @@ class ModelChannel:
             return None
         if self._out.auto_responds():
             active_request_id = session.active_request_id
-            if active_request_id is not None and active_request_id != item.request_id:
+            owner_request_id = self._ctx.plugin.data_plane.owner_request_id(item.request_id)
+            if active_request_id is not None and active_request_id != owner_request_id:
                 if not (
                     session.capabilities.supports_concurrent_turn_requests
                     and session.is_draining_request(item.request_id)
@@ -1211,6 +1212,12 @@ class ModelChannel:
                 expected_epoch=expected_epoch,
             )
             emitted_response = emitted_response or did_emit
+            completed = cast(Sequence[str], model_result.get("completed_request_ids", ()))
+            if completed:
+                await self._ctx.stage_port.cleanup(list(completed), abort=False)
+                session.release_resources_for_request_ids(completed)
+                for child_id in completed:
+                    self._ctx.plugin.data_plane.close_stream(child_id)
             close_reason = close_reason or close_reason_for_result
             if self._ctx.run.closing or (expected_epoch is not None and session.epoch != expected_epoch):
                 return None, emitted_response
@@ -2041,6 +2048,9 @@ class ModelChannel:
                     {"text_chars": max(0, int(mark_text_chars)), "audio_end_ms": max(0, int(mark_duration_ms))}
                 ]
             payload["playback"] = session.playback_for_response(target_id).as_dict()
+            if isinstance(video := model_result.get("video"), Mapping):
+                payload["video"] = video
+                payload["channels"] = model_result.get("channels")
             sample_rate_hz = model_result.get("sample_rate_hz") or model_result.get("audio_sample_rate_hz")
             if isinstance(sample_rate_hz, int | float) and int(sample_rate_hz) > 0:
                 payload["sample_rate_hz"] = int(sample_rate_hz)

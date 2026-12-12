@@ -421,6 +421,8 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "QwenImageDMD2Pipeline": _SUPPORTED,
     "HunyuanImage3ForCausalMM": _SUPPORTED,
     # Runtime-only LoRA specializations
+    "DuoPipeline": _runtime_only("uses a fixed training adapter through a custom loader"),
+    "DuoCodecPipeline": _not_capable(_NON_LLM_STAGE),
     "TaoMateH3Pipeline": _runtime_only(
         "uses diffusion_lora_fixed_adapter, diffusion_lora_scale_in_epilogue, and custom loader"
     ),
@@ -549,6 +551,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
 }
 
 AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
+    "DuoIntentForConditionalGeneration": _runtime_only("uses a fixed training adapter through a custom loader"),
     # Migrated to SupportsMergedLoRA
     "Qwen3OmniMoeForConditionalGeneration": _SUPPORTED,
     "Qwen3OmniMoeThinkerForConditionalGeneration": _SUPPORTED,

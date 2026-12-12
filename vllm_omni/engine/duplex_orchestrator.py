@@ -17,7 +17,7 @@ import time as _time
 from collections.abc import Callable, Coroutine
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from vllm.inputs import split_enc_dec_input
 from vllm.logger import init_logger
@@ -29,6 +29,7 @@ from vllm.v1.engine.exceptions import EngineDeadError
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.core.sched.duplex_stage_work import stage_work_rows
 from vllm_omni.core.sched.window_policy import duplex_window_replay_enabled
+from vllm_omni.diffusion.data import is_diffusion_request_started_output
 from vllm_omni.engine import OmniEngineCoreOutput, OmniEngineCoreRequest
 from vllm_omni.engine.duplex.contracts import (
     DuplexFence,
@@ -56,7 +57,6 @@ from vllm_omni.engine.orchestrator import (
     Orchestrator,
     OrchestratorRequestState,
     _build_terminal_empty_output,
-    build_engine_core_request_from_tokens,
     stamp_downstream_stage_submit,
     stamp_stage_submit,
 )
@@ -69,6 +69,7 @@ if TYPE_CHECKING:
     from vllm.outputs import RequestOutput
 
     from vllm_omni.engine import OmniEngineCoreOutputs
+    from vllm_omni.engine.stage_client import StagePoolClient
     from vllm_omni.engine.stage_pool import StagePool
     from vllm_omni.metrics.stats import StageRequestStats
 
@@ -87,6 +88,9 @@ class DuplexOrchestratorRequestState(OrchestratorRequestState):
     # session output, and the chunk of its latest producing step.
     pending_perf_chunks: dict[int, set[tuple[int, int]]] = field(default_factory=dict)
     stage_output_chunks: dict[int, tuple[int, int]] = field(default_factory=dict)
+
+    parent_request_id: str | None = None
+    model_state_opens: dict[int, asyncio.Task] = field(default_factory=dict)
 
 
 class DuplexOrchestrator(Orchestrator, DuplexStagePort):
@@ -115,6 +119,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         self.replica_placement: DuplexReplicaPlacement | None = None
         self._window_replicas: dict[str, tuple[int, Any]] = {}
         self._window_releases: dict[str, asyncio.Task] = {}
+        self._model_state_closes: dict[tuple[str, int, int], tuple[StagePoolClient, str, asyncio.Task | None]] = {}
         admission_limit = None
         if duplex_session_config.replica_policy == "least_sessions":
             stage_replica_counts = [pool.num_replicas for pool in self.stage_pools]
@@ -252,7 +257,6 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         replica_id: int,
         req_state: OrchestratorRequestState,
     ) -> None:
-        del replica_id
         if not isinstance(req_state, DuplexOrchestratorRequestState) or req_state.fence is None:
             return
         runner = self.session_manager.runner_for_request_id(request_id)
@@ -262,6 +266,12 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         req_state.stage_fences[stage_id] = fence
         try:
             runner.session.bind_stage_request(stage_id, request_id, fence=fence)
+            if req_state.parent_request_id is not None:
+                # The input stream owns native model KV across child retirement.
+                # Keep its replica binding until epoch/session teardown.
+                parent_id = req_state.parent_request_id
+                self.stage_pools[stage_id].bind_request_to_replica(parent_id, replica_id)
+                runner.session.bind_stage_request(stage_id, parent_id, fence=fence)
         except DuplexFenceMismatchError:
             # The session already advanced past this request's epoch (cancel
             # raced the submit); the cancel path aborts the stale request id.
@@ -563,10 +573,12 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 )
                 cleanup_ids.extend(stale_request_ids)
             cleanup_ids = list(dict.fromkeys(cleanup_ids))
+        model_closes = {} if abort else self._model_session_closes(cleanup_ids, include_children=False)
         try:
             outputs = await super()._cleanup_request_ids(
                 cleanup_ids, abort=abort, release_owners=release_owners, trace_error=trace_error
             )
+            await self._close_model_sessions(model_closes)
             if closing_session_ids:
                 await self.session_manager.finalize_closed_sessions(closing_session_ids)
         except BaseException:
@@ -746,6 +758,33 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         self._sync_bridge_state(request_state, context)
         self.session_manager.register_request(context.request_id, context.session_id)
 
+    def _fork_stage_request(
+        self, parent: DuplexOrchestratorRequestState, request_id: str, stage_id: int
+    ) -> DuplexOrchestratorRequestState:
+        """Reserve an independently scheduled child under the same session fence."""
+        bridge = parent.streaming.bridge_states["duplex"]
+        context = DuplexStageRequestContext(
+            request_id=request_id,
+            session_id=parent.session_id,
+            fence=cast(DuplexFence, parent.fence),
+            stage_id=stage_id,
+            final_stage_id=parent.final_stage_id,
+            config_generation=parent.config_generation,
+            sampling_params=tuple(parent.sampling_params_list),
+            session_config=bridge["session_config"],
+            runtime_config=bridge["runtime_config"],
+        )
+        runner = self.session_manager.runner_for_request_id(parent.request_id)
+        assert runner is not None
+        runner.session.reserve_stage_request(stage_id, request_id, fence=context.fence)
+        # Cancellation may run while the stage send awaits acknowledgement.
+        runner.session.request_resources[(stage_id, request_id)].submitted = True
+        self.ensure_request(context)
+        child = cast(DuplexOrchestratorRequestState, self.request_states[request_id])
+        child.parent_request_id = parent.request_id
+        child.stage_output_chunks.update(parent.stage_output_chunks)
+        return child
+
     def _upgrade_processed_stage_request(self, request, raw_prompt):
         request = super()._upgrade_processed_stage_request(request, raw_prompt)
         if not self.plugin.capabilities(
@@ -753,6 +792,9 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         ).supports_core_resumable_request and not isinstance(request, OmniEngineCoreRequest):
             request = OmniEngineCoreRequest.from_request(request)
         return request
+
+    def _next_stage_input_is_tokens(self, next_input):
+        return super()._next_stage_input_is_tokens(next_input) and not next_input.get("multi_modal_data")
 
     async def _build_next_stage_request(self, req_id, next_stage_id, next_input, params, **kwargs):
         state = self.request_states.get(req_id)
@@ -817,7 +859,8 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
 
     async def submit(self, submission: DuplexStageSubmission) -> DuplexStageSubmissionResult:
         context = submission.context
-        input_guard = nullcontext() if submission.resumable else self._stage_input_submission(context.stage_id)
+        token_append = submission.resumable and not submission.prompt.get("multi_modal_data")
+        input_guard = nullcontext() if token_append else self._stage_input_submission(context.stage_id)
         async with input_guard as mark_submitting:
             request_state = self.request_states.get(context.request_id)
             if not isinstance(request_state, DuplexOrchestratorRequestState):
@@ -851,45 +894,31 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 pool.bind_request_to_replica(context.request_id, pinned_replica_id)
             route_kwargs: dict[str, Any] = {} if pinned_replica_id is None else {"pinned_replica_id": pinned_replica_id}
             request_state.streaming.enabled = submission.resumable
-            if submission.resumable:
-                request = build_engine_core_request_from_tokens(
-                    request_id=context.request_id,
-                    prompt=dict(submission.prompt),
-                    params=context.stage_sampling_params,
-                    model_config=self.stage_pools[context.stage_id].stage_vllm_config.model_config,
-                    resumable=True,
-                )
-                if keeps_window and isinstance(request.model_intermediate_buffer, dict):
-                    duplex = request.model_intermediate_buffer.get("duplex")
-                    if isinstance(duplex, dict):
-                        duplex["session_window_owned"] = context.session_id in self._window_replicas
-                if submission.input_capacity is not None:
-                    self._input_capacity_validator(submission.input_capacity)(
-                        length_from_prompt_token_ids_or_embeds(request.prompt_token_ids, request.prompt_embeds)
-                    )
-            else:
+            validation = (
+                {}
+                if submission.input_capacity is None
+                else {"validate_input_tokens": self._input_capacity_validator(submission.input_capacity)}
+            )
+            if not submission.resumable:
                 # Keep raw Stage0 prompt (additional_information / multi_modal_data) for
                 # stage input processors via process_engine_inputs. Resumable requests
                 # leave it unset: their prompt is one append with Stage0's duplex
                 # buffer, which the async-chunk prewarm would copy downstream.
                 request_state.prompt = dict(submission.prompt)
-                # Use the ordinary multimodal input processor for turn-model plugins.
-                # Its CPU preprocessing runs off the session/orchestrator event loop.
-                validation = (
-                    {}
-                    if submission.input_capacity is None
-                    else {"validate_input_tokens": self._input_capacity_validator(submission.input_capacity)}
-                )
-                request = await self._build_next_stage_request(
-                    context.request_id,
-                    context.stage_id,
-                    dict(submission.prompt),
-                    context.stage_sampling_params,
-                    resumable=False,
-                    **validation,
-                )
-                if self.request_states.get(context.request_id) is not request_state:
-                    raise RuntimeError("duplex request cancelled during input preprocessing")
+            request = await self._build_next_stage_request(
+                context.request_id,
+                context.stage_id,
+                dict(submission.prompt),
+                context.stage_sampling_params,
+                resumable=submission.resumable,
+                **validation,
+            )
+            if keeps_window and isinstance(request.model_intermediate_buffer, dict):
+                duplex = request.model_intermediate_buffer.get("duplex")
+                if isinstance(duplex, dict):
+                    duplex["session_window_owned"] = context.session_id in self._window_replicas
+            if self.request_states.get(context.request_id) is not request_state:
+                raise RuntimeError("duplex request cancelled during input preprocessing")
             request.external_req_id = request.request_id
             mm_features = getattr(request, "mm_features", None)
             if mm_features is not None:
@@ -985,6 +1014,28 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         The orchestrator owns this await so abort cancels the submit with the
         poll, and a failed submit surfaces instead of a fire-and-forget task.
         """
+        if not plan.forward:
+            return
+        if plan.child_request_id is not None:
+            req_state = self._fork_stage_request(
+                cast(DuplexOrchestratorRequestState, req_state), plan.child_request_id, source_stage_id + 1
+            )
+        if source_stage_id + 1 in self.plugin.model_state_stage_ids():
+            try:
+                admitted = await self._dispatch_or_fail_request(
+                    lambda: self._open_model_session(
+                        cast(DuplexOrchestratorRequestState, req_state), source_stage_id + 1
+                    ),
+                    req_id=req_state.request_id,
+                    stage_id=source_stage_id + 1,
+                    operation="model session admission",
+                )
+            except DuplexFenceMismatchError:
+                return
+            if not admitted:
+                return
+            if req_state.request_id not in self.request_states:
+                return
         await self._forward_to_next_stage(
             req_state.request_id,
             source_stage_id,
@@ -1038,7 +1089,15 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         req_state: OrchestratorRequestState,
         stage_metrics: Any,
     ) -> None:
-        plan = self.plugin.plan_partial_stage_output(self, stage_id, replica_id, output, req_state)
+        if is_diffusion_request_started_output(output):
+            # Admission notifications carry no model or session output.
+            return
+        try:
+            plan = self.plugin.plan_partial_stage_output(self, stage_id, replica_id, output, req_state)
+        except Exception as exc:
+            if await self._handle_forward_failure(req_state.request_id, stage_id, req_state, exc):
+                return
+            raise
         deferred: PartialStageForward | None = None
         if plan is not None:
             source_stage_id = self._partial_forward_source_stage(plan, stage_id)
@@ -1071,6 +1130,102 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 replica_id=replica_id,
                 req_state=req_state,
             )
+
+    async def _open_model_session(self, request: DuplexOrchestratorRequestState, stage_id: int) -> None:
+        parent = cast(
+            DuplexOrchestratorRequestState,
+            self.request_states[request.parent_request_id or request.request_id],
+        )
+        runner = self.session_manager.runner_for_request_id(parent.request_id)
+        assert request.fence is not None
+        if runner is None:
+            raise RuntimeError("Model session admission lost its parent request")
+        if runner.session.epoch != request.fence.epoch:
+            raise DuplexFenceMismatchError(runner.session.fence, request.fence)
+        pool = self.stage_pools[stage_id]
+        pinned = self._session_route(stage_id, request)
+        if pinned is not None:
+            pool.bind_request_to_replica(request.request_id, pinned)
+        replica = pool.select_replica_id(request.request_id, affinity_request_id=parent.request_id)
+        pool.bind_request_to_replica(parent.request_id, replica)
+        if stage_id not in parent.model_state_opens:
+            client = pool.get_bound_client(request.request_id)
+            assert client is not None
+            key = self.plugin.model_state_session_key(request.session_id, request.fence.epoch)
+            parent.model_state_opens[stage_id] = asyncio.create_task(
+                self._model_session_rpc(client, "reset_ar_diffusion_session", key)
+            )
+        # Cleanup joins this RPC before closing, even if the submit is cancelled.
+        await asyncio.shield(parent.model_state_opens[stage_id])
+
+    def _model_session_closes(
+        self, request_ids: list[str], *, include_children: bool = True
+    ) -> dict[tuple[str, int, int], tuple[StagePoolClient, str, asyncio.Task | None]]:
+        stage_ids = self.plugin.model_state_stage_ids()
+        closes = {key: close for key, close in self._model_state_closes.items() if key[0] in request_ids}
+        if not stage_ids:
+            return closes
+        for request_id in request_ids:
+            request = self.request_states.get(request_id)
+            if not isinstance(request, DuplexOrchestratorRequestState) or request.fence is None:
+                continue
+            if request.parent_request_id is not None and not include_children:
+                continue
+            key = self.plugin.model_state_session_key(request.session_id, request.fence.epoch)
+            for stage_id in stage_ids:
+                client = self.stage_pools[stage_id].get_bound_client(request_id)
+                if client is not None:
+                    parent = self.request_states.get(request.parent_request_id or request_id)
+                    opening = (
+                        parent.model_state_opens.get(stage_id)
+                        if isinstance(parent, DuplexOrchestratorRequestState)
+                        else None
+                    )
+                    closes[(request.parent_request_id or request_id, stage_id, id(client))] = (client, key, opening)
+        self._model_state_closes.update(closes)
+        return closes
+
+    @staticmethod
+    async def _model_session_rpc(client: StagePoolClient, method: str, key: str) -> None:
+        result = await client.collective_rpc_async(method=method, args=(key,), timeout=30)
+        if isinstance(result, dict) and result.get("error"):
+            raise RuntimeError(f"{method} failed for {key}: {result['reason']}")
+
+    async def _close_model_sessions(
+        self, closes: dict[tuple[str, int, int], tuple[StagePoolClient, str, asyncio.Task | None]]
+    ) -> None:
+        error = None
+        for close_id, (client, key, opening) in closes.items():
+            try:
+                if opening is not None:
+                    # A failed open may have admitted only some ranks; still close all.
+                    await asyncio.gather(asyncio.shield(opening), return_exceptions=True)
+                await self._model_session_rpc(client, "close_ar_diffusion_session", key)
+            except Exception as exc:
+                logger.warning("Model session close remains pending for %s: %s", key, exc)
+                if error is None:
+                    error = exc
+            else:
+                self._model_state_closes.pop(close_id, None)
+        if error is not None:
+            raise error
+
+    async def _abort_request_ids(self, request_ids: list[str]) -> list[OutputMessage]:
+        parents = set(request_ids)
+        request_ids = list(
+            dict.fromkeys(
+                request_ids
+                + [
+                    rid
+                    for rid, state in self.request_states.items()
+                    if isinstance(state, DuplexOrchestratorRequestState) and state.parent_request_id in parents
+                ]
+            )
+        )
+        closes = self._model_session_closes(request_ids)
+        outputs = await super()._abort_request_ids(request_ids)
+        await self._close_model_sessions(closes)
+        return outputs
 
     async def cleanup(self, request_ids: list[str], *, abort: bool = False) -> None:
         await self._cleanup_request_ids(request_ids, abort=abort)

@@ -433,6 +433,9 @@ class DuplexDataPlane(ABC):
     @abstractmethod
     def mark_terminal(self, request_id: str) -> None: ...
 
+    def owner_request_id(self, request_id: str) -> str:
+        return request_id
+
     @abstractmethod
     def close_stream(self, request_id: str) -> None: ...
 
@@ -469,6 +472,8 @@ class PartialStageForward:
     close_only: bool = False
     queue_close_after: bool = False
     source_stage_id: int | None = None
+    forward: bool = True
+    child_request_id: str | None = None
 
 
 def duplex_text_history(conversation: Iterable[Mapping[str, object]]) -> tuple[tuple[str, str], ...]:
@@ -651,6 +656,12 @@ class DuplexModelPlugin(ABC):
     def input_stage_id(self, payload: object) -> int:
         """Select the entry stage for one append before reserving its request."""
         return 0
+
+    def model_state_session_key(self, session_id: str, epoch: int) -> str:
+        return session_id
+
+    def model_state_stage_ids(self) -> frozenset[int]:
+        return frozenset()
 
     def split_transcription_input(self, payload: object) -> tuple[object, dict[str, object] | None]:
         """Separate the next ASR-only input from a batched response input.
@@ -892,11 +903,13 @@ class DuplexModelPlugin(ABC):
         output: object,
         req_state: object,
     ) -> PartialStageForward | None:
-        """Return a Talker update the orchestrator should submit, or None.
+        """Return a stage update the orchestrator should submit, or None.
 
         Default models do not split Stage1 text. The orchestrator owns the
         actual ``_forward_to_next_stage`` call, including follow-ups whose
         ``source_stage_id`` is not the producing stage.
+        A child request ID gives the update its own stage lifetime under the
+        source request's session fence.
         """
         del orchestrator, stage_id, replica_id, output, req_state
         return None
