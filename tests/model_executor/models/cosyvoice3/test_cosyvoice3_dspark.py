@@ -259,7 +259,7 @@ def test_ras_dynamic_dynamo_tracing_matches_eager_across_shapes():
         torch.testing.assert_close(compiled(*args), dspark.ras_probabilities(*args))
 
 
-@pytest.mark.parametrize("gap", [20.0, 35.0, 80.0])
+@pytest.mark.parametrize("gap", [20.0, 35.0, 80.0, 100.0, 103.0, 120.0, 1000.0])
 def test_ras_redraw_retains_mass_when_initial_float_probability_rounds_to_one(gap):
     logits = torch.tensor([[gap, 0.0, -1.0]])
     result = dspark.ras_probabilities(
