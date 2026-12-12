@@ -14,7 +14,7 @@ from vllm_omni.config.omni_config import (
     VllmOmniConfig,
     _global_stage_cli_fields,
 )
-from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
+from vllm_omni.config.pipeline_registry import resolve_pipeline_config
 from vllm_omni.config.resolver import OmniConfigResolution
 from vllm_omni.config.stage_config import PipelineConfig
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
@@ -30,7 +30,7 @@ def test_disable_log_stats_is_not_a_stage_config_field() -> None:
 
 
 def test_structured_tts_config_accepts_disable_log_stats() -> None:
-    pipeline = OMNI_PIPELINES["qwen3_tts"]
+    pipeline = resolve_pipeline_config("qwen3_tts")
     assert isinstance(pipeline, PipelineConfig)
 
     config = VllmOmniConfig.from_pipeline_config(

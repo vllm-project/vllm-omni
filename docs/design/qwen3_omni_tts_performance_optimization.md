@@ -344,10 +344,10 @@ above 64 retains the cuBLAS weights and selects that path for batches above
 the default attention backend. Reference encoding uses the main BF16 path;
 backend-specific throughput measurements should use explicit overrides.
 
-### Experimental Qwen3-TTS single-GPU throughput profile
+### Two-stage opt-in tuning options
 
-The opt-in `qwen3_tts_high_concurrency_single_gpu.yaml` profile uses a
-Qwen3-TTS-specific execution path on CUDA with BF16 weights:
+For explicit two-stage CUDA deployments based on `qwen3_tts.yaml`, the following
+connector extra options remain supported in overlays:
 
 - `code_predictor_kv_cache` reuses each layer's keys and values across the 15
   residual-codebook predictions within one audio frame. The first step writes
@@ -389,7 +389,6 @@ for requirements and ownership. Startup includes compilation and graph capture.
 
 ```bash
 vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --omni \
-  --deploy-config vllm_omni/deploy/qwen3_tts_high_concurrency_single_gpu.yaml \
   --api-server-count 4 --stage-init-timeout 1800 --init-timeout 2400
 ```
 

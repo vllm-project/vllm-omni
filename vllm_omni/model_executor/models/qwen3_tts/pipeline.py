@@ -5,8 +5,13 @@
 Chunked vs end-to-end mode is dispatched from ``deploy.async_chunk``.
 """
 
+from dataclasses import replace
+
+from transformers import PretrainedConfig
+
 from vllm_omni.config.endpoint_policy import speech_only_endpoint_restrictions
 from vllm_omni.config.stage_config import (
+    DeployConfig,
     PipelineConfig,
     StageExecutionType,
     StagePipelineConfig,
@@ -115,3 +120,68 @@ QWEN3_TTS_FUSED_PIPELINE = PipelineConfig(
         ),
     ),
 )
+
+
+_QWEN3_TTS_CUDA_DEFAULT_PIPELINE = replace(
+    QWEN3_TTS_FUSED_PIPELINE,
+    model_type="qwen3_tts",
+)
+
+
+# Minimum total GPU memory required to auto-select the single-stage fused
+# profile at its shipped ``gpu_memory_utilization: 0.5`` and ``max_num_seqs: 128``
+# (~11.8 GiB non-KV footprint for weights, projected text table, MTP graphs and
+# 128-slot streaming codec graphs, which leaves no KV budget on 24 GiB cards).
+_FUSED_DEFAULT_MIN_MEMORY_BYTES = 32 * 1024**3
+
+
+def _truthy_option(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "on")
+    return False
+
+
+def deploy_config_requests_stream_decode(deploy_config: DeployConfig) -> bool:
+    """Return True when stage 0 of an explicit deploy config opts into ``talker_stream_decode``."""
+    for stage in deploy_config.stages:
+        if stage.stage_id != 0:
+            continue
+        extra = stage.engine_extras.get("additional_config")
+        if isinstance(extra, dict) and _truthy_option(extra.get("talker_stream_decode")):
+            return True
+    if isinstance(deploy_config.platforms, dict):
+        cuda_override = deploy_config.platforms.get("cuda")
+        if isinstance(cuda_override, dict):
+            for stage in cuda_override.get("stages") or ():
+                if isinstance(stage, dict) and stage.get("stage_id") == 0:
+                    extra = stage.get("additional_config")
+                    if isinstance(extra, dict) and _truthy_option(extra.get("talker_stream_decode")):
+                        return True
+    return False
+
+
+def resolve_qwen3_tts_pipeline(hf_config: PretrainedConfig | None = None) -> PipelineConfig | None:
+    """Default to the single-stage fused pipeline on >= 32 GiB CUDA GPUs, keeping two-stage elsewhere.
+
+    Queries total device memory via NVML without initializing CUDA in the parent
+    process, following :func:`resolve_cosyvoice3_pipeline`. Explicit
+    ``--deploy-config`` paths still take precedence over this default.
+    """
+    from vllm.platforms import current_platform
+
+    from vllm_omni.platforms import current_omni_platform
+
+    if hf_config is not None and getattr(hf_config, "model_type", None) != "qwen3_tts":
+        return None
+    if current_omni_platform.is_cuda():
+        try:
+            total_mem = current_platform.get_device_total_memory()
+        except Exception:
+            total_mem = 0
+        if total_mem >= _FUSED_DEFAULT_MIN_MEMORY_BYTES:
+            return _QWEN3_TTS_CUDA_DEFAULT_PIPELINE
+    return QWEN3_TTS_PIPELINE

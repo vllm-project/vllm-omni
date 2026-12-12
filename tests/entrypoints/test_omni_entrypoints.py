@@ -23,7 +23,6 @@ from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.omni_config import VllmOmniConfig
-from vllm_omni.config.pipeline_registry import OMNI_PIPELINES
 from vllm_omni.config.stage_config import StageConfig, StageType
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine, StageRuntimeInfo
 from vllm_omni.engine.messages import ErrorMessage, NextStageInputMessage, OutputMessage
@@ -381,7 +380,9 @@ def test_resolve_sampling_params_list_merges_required_stop_tokens():
 
 
 def test_sampling_constraints_are_forwarded_by_typed_stage_configs():
-    config = VllmOmniConfig.from_pipeline_config(OMNI_PIPELINES["qwen3_tts"])
+    from vllm_omni.config.pipeline_registry import resolve_pipeline_config
+
+    config = VllmOmniConfig.from_pipeline_config(resolve_pipeline_config("qwen3_tts"))
 
     constraints = OmniBase._get_sampling_constraints_list(config.stage_configs)
 

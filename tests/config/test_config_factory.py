@@ -1286,8 +1286,9 @@ class TestPipelineRegistration:
             )
 
         assert isinstance(omni_config, VllmOmniConfig)
-        assert omni_config.pipeline_config is OMNI_PIPELINES["qwen3_tts"]
-        assert len(omni_config.stage_configs) == 2
+        assert omni_config.pipeline_config is resolve_pipeline_config("qwen3_tts")
+        expected_stages = len(omni_config.pipeline_config.stages)
+        assert len(omni_config.stage_configs) == expected_stages
 
     def test_create_from_model_preserves_model_on_structured_diffusion_stage(self):
         class FakeConfig(PretrainedConfig):
@@ -1868,9 +1869,10 @@ stages:
         )
 
         deploy = load_deploy_config(deploy_path)
-        pipeline = resolve_pipeline_config("qwen3_tts")
+        pipeline = resolve_pipeline_config("qwen3_tts_2stage")
         stages = merge_pipeline_deploy(pipeline, deploy)
         assert isinstance(pipeline, PipelineConfig)
+        assert len(stages) == 2
 
         assert deploy.custom_voice_dir == str(custom_voice_dir)
         assert {s.yaml_engine_args.get("custom_voice_dir") for s in stages} == {str(custom_voice_dir)}
@@ -2996,14 +2998,14 @@ class TestQwen2_5OmniPipeline:
 
 class TestQwen3TTSPipeline:
     def test_registered(self):
-        p = resolve_pipeline_config("qwen3_tts")
+        p = resolve_pipeline_config("qwen3_tts_2stage")
         assert isinstance(p, PipelineConfig)
         assert p is not None
         assert p.model_arch == "Qwen3TTSTalkerForConditionalGeneration"
         assert len(p.stages) == 2
 
     def test_talker_stage(self):
-        p = resolve_pipeline_config("qwen3_tts")
+        p = resolve_pipeline_config("qwen3_tts_2stage")
         assert isinstance(p, PipelineConfig)
 
         s = p.get_stage(0)
@@ -3017,7 +3019,7 @@ class TestQwen3TTSPipeline:
         assert s.model_arch is None
 
     def test_code2wav_stage_has_per_stage_model_arch(self):
-        p = resolve_pipeline_config("qwen3_tts")
+        p = resolve_pipeline_config("qwen3_tts_2stage")
         assert isinstance(p, PipelineConfig)
 
         s = p.get_stage(1)
@@ -3037,7 +3039,7 @@ class TestQwen3TTSPipeline:
             pytest.skip("qwen3_tts deploy yaml not found")
 
         deploy = load_deploy_config(deploy_path)
-        pipeline = OMNI_PIPELINES["qwen3_tts"]
+        pipeline = OMNI_PIPELINES["qwen3_tts_2stage"]
         stages = merge_pipeline_deploy(pipeline, deploy)
 
         # Stage 0 inherits pipeline-level model_arch
@@ -3495,7 +3497,7 @@ class TestPlatformOverrides:
 
     def test_qwen3_tts_rocm_uses_mrv2_with_eager_code2wav(self):
         deploy_path = Path(get_deploy_config_path("qwen3_tts.yaml"))
-        pipeline = resolve_pipeline_config("qwen3_tts")
+        pipeline = resolve_pipeline_config("qwen3_tts_2stage")
 
         base = load_deploy_config(deploy_path)
         assert base.stages[0].enforce_eager is None
@@ -3513,18 +3515,18 @@ class TestPlatformOverrides:
         assert [stage.model_config.use_v2_model_runner for stage in structured.stage_configs] == [True, True]
         assert structured.stage_by_id(1).model_config.enforce_eager is True
 
-    @pytest.mark.parametrize("deploy_name", ["qwen3_tts.yaml", "qwen3_tts_high_concurrency.yaml"])
+    @pytest.mark.parametrize("deploy_name", ["qwen3_tts.yaml"])
     @pytest.mark.parametrize("platform", ["cuda", "npu", "rocm"])
     def test_qwen3_tts_default_code2wav_dtype_is_bf16(self, monkeypatch, deploy_name, platform):
         monkeypatch.setattr("vllm_omni.platforms.current_omni_platform.device_name", platform)
         deploy = load_deploy_config(Path(get_deploy_config_path(deploy_name)))
         deploy = _apply_platform_overrides(deploy, platform=platform)
-        stages = merge_pipeline_deploy(resolve_pipeline_config("qwen3_tts"), deploy)
+        stages = merge_pipeline_deploy(resolve_pipeline_config("qwen3_tts_2stage"), deploy)
 
         assert stages[1].yaml_engine_args["dtype"] == "bfloat16"
         assert all(stage.yaml_engine_args["use_v2_model_runner"] for stage in stages)
 
-    @pytest.mark.parametrize("deploy_name", ["qwen3_tts.yaml", "qwen3_tts_high_concurrency.yaml"])
+    @pytest.mark.parametrize("deploy_name", ["qwen3_tts.yaml"])
     @pytest.mark.parametrize("platform", ["cuda", "npu", "rocm"])
     @pytest.mark.parametrize("dtype", ["float32", "bfloat16", "float16"])
     def test_qwen3_tts_propagates_explicit_code2wav_dtype(self, monkeypatch, deploy_name, platform, dtype):
@@ -3532,7 +3534,7 @@ class TestPlatformOverrides:
         deploy = load_deploy_config(Path(get_deploy_config_path(deploy_name)))
         deploy.stages[1].engine_extras["dtype"] = dtype
         deploy = _apply_platform_overrides(deploy, platform=platform)
-        stages = merge_pipeline_deploy(resolve_pipeline_config("qwen3_tts"), deploy)
+        stages = merge_pipeline_deploy(resolve_pipeline_config("qwen3_tts_2stage"), deploy)
 
         assert stages[1].yaml_engine_args["dtype"] == dtype
         assert all(stage.yaml_engine_args["use_v2_model_runner"] for stage in stages)
@@ -3814,7 +3816,7 @@ class TestPlatformOverrides:
     @pytest.mark.parametrize(
         "filename,pipeline_key",
         [
-            ("qwen3_tts.yaml", "qwen3_tts"),
+            ("qwen3_tts.yaml", "qwen3_tts_2stage"),
             ("moss_tts_local.yaml", "moss_tts_local"),
             ("chatterbox_turbo.yaml", "chatterbox_turbo"),
             ("chatterbox.yaml", "chatterbox"),
@@ -4605,10 +4607,10 @@ class TestSentinelDefaultPrecedence:
             assert stage.runtime_overrides == {}
 
     def test_async_chunk_dispatches_processors(self):
-        """A single ``qwen3_tts`` pipeline picks per-chunk vs end-to-end
+        """A single ``qwen3_tts_2stage`` pipeline picks per-chunk vs end-to-end
         processors based on ``deploy.async_chunk``, without needing a
         separate variant pipeline registration."""
-        pipeline = resolve_pipeline_config("qwen3_tts")
+        pipeline = resolve_pipeline_config("qwen3_tts_2stage")
         assert isinstance(pipeline, PipelineConfig)
 
         # async_chunk=True → stage 0's per-chunk processor wires up, stage 1
