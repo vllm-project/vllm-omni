@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-import inspect
 import json
 import logging
 import os
@@ -28,6 +27,7 @@ from vllm_omni.diffusion.models.anima.anima_text_conditioner import (
 )
 from vllm_omni.diffusion.models.anima.anima_transformer import ANIMA_TRANSFORMER_CONFIG, AnimaTransformer3DModel
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
+from vllm_omni.diffusion.models.schedulers.timesteps import retrieve_timesteps
 from vllm_omni.diffusion.offloader.config import OffloadStrategy, resolve_offload_strategy
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.utils.size_utils import normalize_min_aligned_size
@@ -36,42 +36,6 @@ from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 logger = logging.getLogger(__name__)
 
 ANIMA_VAE_SCALE_FACTOR = 8
-
-
-def retrieve_timesteps(
-    scheduler: Any,
-    num_inference_steps: int | None = None,
-    device: str | torch.device | None = None,
-    timesteps: list[int] | None = None,
-    sigmas: list[float] | None = None,
-    **kwargs: Any,
-) -> tuple[torch.Tensor, int]:
-    if timesteps is not None and sigmas is not None:
-        raise ValueError("Only one of `timesteps` or `sigmas` can be passed. Please choose one to set custom values")
-    if timesteps is not None:
-        if "timesteps" not in inspect.signature(scheduler.set_timesteps).parameters:
-            raise ValueError(
-                f"The current scheduler class {scheduler.__class__}'s `set_timesteps` does not support custom"
-                f" timestep schedules. Please check whether you are using the correct scheduler."
-            )
-        scheduler.set_timesteps(timesteps=timesteps, device=device, **kwargs)
-        scheduler_timesteps = scheduler.timesteps
-        num_inference_steps = len(scheduler_timesteps)
-    elif sigmas is not None:
-        if "sigmas" not in inspect.signature(scheduler.set_timesteps).parameters:
-            raise ValueError(
-                f"The current scheduler class {scheduler.__class__}'s `set_timesteps` does not support custom"
-                f" sigmas schedules. Please check whether you are using the correct scheduler."
-            )
-        scheduler.set_timesteps(sigmas=sigmas, device=device, **kwargs)
-        scheduler_timesteps = scheduler.timesteps
-        num_inference_steps = len(scheduler_timesteps)
-    else:
-        scheduler.set_timesteps(num_inference_steps, device=device, **kwargs)
-        scheduler_timesteps = scheduler.timesteps
-    if num_inference_steps is None:
-        num_inference_steps = len(scheduler_timesteps)
-    return cast(torch.Tensor, scheduler_timesteps), num_inference_steps
 
 
 _ANIMA_ORIGINAL_TRANSFORMER_RENAMES = {
