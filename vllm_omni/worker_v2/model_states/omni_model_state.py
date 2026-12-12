@@ -284,11 +284,15 @@ class OmniModelState(DefaultModelState):
     ) -> StreamingAudioSnapshot | None:
         return self._mtp_state.prepare_audio_output(input_batch, req_states, outputs)
 
-    def get_request_errors(self) -> tuple[torch.Tensor, str] | None:
-        """Optional owned per-row failure mask and reason for the current step.
+    def get_request_errors(self) -> tuple[torch.Tensor, list[str | None]] | None:
+        """Optional owned per-row failure mask and per-row reasons for the
+        current step.
 
         The runner copies the mask with its other outputs and only reads it
         after D2H completes. A failure terminates that request, not the batch.
+        Each reason stays with the request that produced it: the mask may flag
+        several requests that failed for different reasons, so a single shared
+        reason would misattribute one request's failure to another.
         """
         return getattr(self, "_preprocess_error", None)
 
@@ -969,9 +973,14 @@ class OmniModelState(DefaultModelState):
                 if self._preprocess_error is None:
                     self._preprocess_error = (
                         torch.zeros(input_batch.num_reqs, dtype=torch.bool, device=input_ids.device),
-                        "Model prefill could not restore accepted session context",
+                        [None] * input_batch.num_reqs,
                     )
                 self._preprocess_error[0][i] = True
+                # Keep each request's reason with the request that produced
+                # it: the mask may flag several requests that failed for
+                # different reasons, so a single shared reason would report
+                # one request's failure as another's.
+                self._preprocess_error[1][i] = str(error)
                 logger.error("Request %s failed during prefill: %s", input_batch.req_ids[i], error)
 
             # Write back in-place
