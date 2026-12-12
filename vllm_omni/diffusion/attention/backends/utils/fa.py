@@ -16,7 +16,7 @@
 # limitations under the License.
 # Adapted from https://github.com/huggingface/transformers/blob/main/src/transformers/modeling_flash_attention_utils.py
 import inspect
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import cache, lru_cache
 from typing import Any
 
@@ -24,6 +24,7 @@ import torch
 import torch.nn.functional as F
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.attention.capabilities import MaskMode
 from vllm_omni.platforms import current_omni_platform
 
 FlashAttnFn = Callable[..., Any]
@@ -744,3 +745,34 @@ def _is_packed_sequence(position_ids, batch_size):
 
     increasing_position_sequences = torch.arange(position_ids.shape[1], device=position_ids.device) + position_ids.min()
     return batch_size == 1 and (increasing_position_sequences - position_ids).abs().sum().bool()
+
+
+def resolve_published_mask_mode(
+    attention_mask: torch.Tensor | None,
+    extra: Mapping[str, Any],
+) -> MaskMode:
+    """Parse ``extra['attention_mask_mode']`` into a validated ``MaskMode``."""
+    published_mask_mode = extra.get("attention_mask_mode")
+    if attention_mask is None:
+        return MaskMode.NONE
+    if published_mask_mode is None:
+        return MaskMode.UNKNOWN
+    try:
+        mask_mode = MaskMode(published_mask_mode)
+    except ValueError as error:
+        raise ValueError(f"Unknown attention_mask_mode {published_mask_mode!r}") from error
+    if mask_mode is MaskMode.UNKNOWN:
+        raise ValueError("attention_mask_mode='unknown' is reserved for unpublished semantics")
+    return mask_mode
+
+
+def should_use_masked_attn(
+    attention_mask: torch.Tensor | None,
+    mask_mode: MaskMode,
+) -> bool:
+    """Decide masked-varlen vs dense attention without reading published masks."""
+    if attention_mask is None:
+        return False
+    if mask_mode is MaskMode.UNKNOWN:
+        return bool(torch.any(~attention_mask))
+    return mask_mode is not MaskMode.NONE

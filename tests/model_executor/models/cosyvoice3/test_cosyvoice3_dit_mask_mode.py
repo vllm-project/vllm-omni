@@ -7,6 +7,7 @@ from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from vllm_omni.diffusion.attention import layer as attention_layer
+from vllm_omni.diffusion.attention.backends import flash_attn, flash_attn_hub
 from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
 from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend
 from vllm_omni.diffusion.models.cosyvoice3_audio import cosyvoice3_dit
@@ -103,17 +104,47 @@ def test_dit_reads_a_padded_mask_once_per_forward_for_flash_attn(monkeypatch):
     assert torch.equal(output, expected)
 
 
+class _FakePlatform:
+    def __init__(self, platform: str) -> None:
+        self._platform = platform
+
+    def is_cuda(self) -> bool:
+        return self._platform == "cuda"
+
+    def is_rocm(self) -> bool:
+        return self._platform == "rocm"
+
+    def is_musa(self) -> bool:
+        return self._platform == "musa"
+
+
 @pytest.mark.parametrize(
     ("backend", "device_type", "npu_graph", "expected"),
     [
         ("FLASH_ATTN", "cuda", False, True),
         ("FLASH_ATTN", "musa", False, True),
+        ("FLASH_ATTN_HUB", "cuda", False, True),
+        ("FLASH_ATTN_HUB", "musa", False, True),
+        ("FLASH_ATTN_3_HUB", "cuda", False, True),
+        ("FLASH_ATTN_3_HUB", "musa", False, True),
         ("TORCH_SDPA", "cuda", False, False),
         ("FLASH_ATTN", "cuda", True, False),
+        ("FLASH_ATTN_HUB", "cuda", True, False),
         ("FLASH_ATTN", "xpu", False, False),
+        ("FLASH_ATTN_HUB", "xpu", False, False),
+        ("FLASH_ATTN_3_HUB", "xpu", False, False),
     ],
 )
-def test_mask_mode_is_published_only_where_flash_attn_honors_it(backend, device_type, npu_graph, expected):
+def test_mask_mode_is_published_only_where_flash_attn_honors_it(
+    monkeypatch: pytest.MonkeyPatch,
+    backend: str,
+    device_type: str,
+    npu_graph: bool,
+    expected: bool,
+):
+    fake_platform = _FakePlatform(device_type)
+    monkeypatch.setattr(flash_attn, "current_omni_platform", fake_platform)
+    monkeypatch.setattr(flash_attn_hub, "current_omni_platform", fake_platform)
     dit, _ = _dit()
     layer = cosyvoice3_dit.DiTAttention(dim=32, heads=2, dim_head=16, dropout=0.0)
     layer.attn.attn_backend = DiffusionAttentionBackendEnum[backend].get_class()
