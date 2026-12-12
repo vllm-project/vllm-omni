@@ -40,7 +40,23 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.weight_management.loader import ExpectedManifest, FinalManifest, Preflight
     from vllm_omni.diffusion.weight_management.offload import PlacementPlan, Unit
     from vllm_omni.diffusion.weight_management.policy import OffloadPolicy
-    from vllm_omni.diffusion.weight_management.startup import FaultPlan  # type: ignore[attr-defined]
+    from vllm_omni.diffusion.weight_management.startup import FaultPlan
+
+
+class WeightStack(str, enum.Enum):
+    """Weight-management implementation selector (RFC 01 section 1)."""
+
+    LEGACY = "legacy"
+    UNIFIED = "unified"
+
+
+@dataclass(frozen=True)
+class ExecutionOffloadFacts:
+    """Engine and executor offload facts shared across stacks (RFC 01 section 9.2)."""
+
+    weight_collectives: bool
+    text_encoder_allgather: bool
+    whole_component_offload: bool
 
 
 class LoadState(enum.Enum):

@@ -80,13 +80,13 @@ HSDP_DATA_PARALLEL_DEFAULT_BATCH_WAIT_MS = 500.0
 
 def uses_rank_local_dp_concurrency(od_config: object) -> bool:
     """Whether sharded weights serve different requests on each rank."""
-    from vllm_omni.diffusion.offloader.config import any_selected_component_uses_allgather
+    from vllm_omni.diffusion.weight_management.startup import execution_offload_facts
 
     parallel_config = getattr(od_config, "parallel_config", None)
     if (getattr(parallel_config, "data_parallel_size", 1) or 1) <= 1:
         return False
     return bool(
-        getattr(parallel_config, "hsdp_data_parallel", False) or any_selected_component_uses_allgather(od_config)
+        getattr(parallel_config, "hsdp_data_parallel", False) or execution_offload_facts(od_config).weight_collectives
     )
 
 
@@ -106,6 +106,67 @@ def _move_diffusion_alias(
         stacklevel=3,
     )
     normalized[canonical_name] = legacy_value
+
+
+def _as_bool(value: object) -> bool:
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("0", "false", "no", "off", "n", "f", ""):
+            return False
+        if lowered in ("1", "true", "yes", "on", "y", "t"):
+            return True
+    return bool(value)
+
+
+def validate_weight_backend(config: object) -> str:
+    """Validate the selector and temporary unified admission limits (RFC 01-2)."""
+    from vllm_omni.diffusion.weight_management.errors import ConfigError
+    from vllm_omni.diffusion.weight_management.startup import WeightStack, parse_weight_stack
+
+    values = config if isinstance(config, Mapping) else vars(config)
+    stack = parse_weight_stack(values.get("weight_backend"))
+    if stack is WeightStack.UNIFIED:
+        unsupported = [
+            name
+            for name in (
+                "enable_cpu_offload",
+                "enable_submodule_offload",
+                "enable_prompt_embed_cache",
+                "enable_layerwise_offload",
+                "enable_distributed_layerwise_offload",
+            )
+            if _as_bool(values.get(name, False))
+        ]
+        additional = values.get("additional_config")
+        if isinstance(additional, Mapping) and additional.get("minimax_h3_file_backed_offload"):
+            unsupported.append("minimax_h3_file_backed_offload")
+        if values.get("diffusion_offload_config", None) is not None:
+            unsupported.append("diffusion_offload_config")
+        limit = values.get("dlo_host_registration_limit_gib", 0)
+        if limit is not None:
+            try:
+                if float(limit) > 0:
+                    unsupported.append("dlo_host_registration_limit_gib")
+            except (TypeError, ValueError) as exc:
+                raise ConfigError(
+                    f"dlo_host_registration_limit_gib must be a number, got {limit!r}",
+                    fix="use --weight-backend legacy",
+                ) from exc
+        if values.get("host_weight_runtime_mode", "disabled") != "disabled":
+            unsupported.append("host_weight_runtime_mode")
+        if values.get("host_weight_runtime_root", None) is not None:
+            unsupported.append("host_weight_runtime_root")
+        unsupported.extend(
+            name
+            for name in ("OMNI_DIFFUSION_PROMPT_EMBED_CACHE", "OMNI_DIFFUSION_PROMPT_EMBED_CACHE_SIZE")
+            if name in os.environ
+        )
+        if unsupported:
+            raise ConfigError(
+                f"unified does not yet support {', '.join(unsupported)}",
+                fix="use --weight-backend legacy",
+            )
+    return stack.value
 
 
 def normalize_omni_diffusion_kwargs(
@@ -1216,6 +1277,7 @@ class OmniDiffusionConfig:
     enable_broadcast_weight_load: bool = False
     num_weight_load_threads: int = 4
 
+    weight_backend: str = "legacy"
     # Shard meta parameters before reading rank-local HF safetensors slices.
     hsdp_weight_load_strategy: str = "full"
 
@@ -1449,6 +1511,7 @@ class OmniDiffusionConfig:
         )
 
     def __post_init__(self):
+        self.weight_backend = validate_weight_backend(self)
         from vllm_omni.diffusion.kv_offload_config import parse_reference_kv_config, validate_kv_isolate
 
         if type(self.dlo_chunk_size_mb) is not int or self.dlo_chunk_size_mb <= 0:
@@ -1617,7 +1680,9 @@ class OmniDiffusionConfig:
             )
         # Resolve offload only after DP/SP normalization so cached policy
         # validation observes the actual execution topology.
-        offload_strategy = materialize_legacy_offload_flags(self)
+        from vllm_omni.diffusion.weight_management.startup import is_unified
+
+        offload_strategy = OffloadStrategy.NONE if is_unified(self) else materialize_legacy_offload_flags(self)
         # Parsed before the 'full' check, which needs the normalized value: a schedule without
         # profiles parses to None.
         self.diffusion_attention_schedule = parse_attention_schedule_config(self.diffusion_attention_schedule)
