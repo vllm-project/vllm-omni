@@ -2713,8 +2713,14 @@ def test_lightvae_installs_before_device_move_and_stager(monkeypatch, tmp_path):
         assert torch.equal(vae.model.decoder.x_embedder.weight, expected["decoder.x_embedder.weight"])
         events.append("stager")
 
+    def install_guard(decoder):
+        """Record installation on the decoder that the adapter will use."""
+        assert decoder is model.decoder
+        events.append("guard")
+
     monkeypatch.setattr(vae_module, "_load_component_config", lambda _: checkpoint.config)
     monkeypatch.setattr(vae_module, "_load_remote_component", lambda *args, **kwargs: Remote())
+    monkeypatch.setattr(vae_module, "install_compiled_rope_output_guard", install_guard)
     monkeypatch.setattr(vae_module, "install_h3_vae_optimizations", lambda *args, **kwargs: events.append("optimize"))
     monkeypatch.setattr(vae_module.MiniMaxH3VideoVAE, "_build_residency_stagers", stage)
     vae = vae_module.MiniMaxH3VideoVAE(
@@ -2723,7 +2729,7 @@ def test_lightvae_installs_before_device_move_and_stager(monkeypatch, tmp_path):
         load_device=torch.device("cpu"),
         lightvae_decoder_path=str(path),
     )
-    assert events == ["move", "optimize", "stager"]
+    assert events == ["move", "guard", "optimize", "stager"]
     assert vae.model is model
 
 
