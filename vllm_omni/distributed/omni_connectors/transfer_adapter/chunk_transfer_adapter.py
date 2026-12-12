@@ -1084,7 +1084,7 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
             # sender/receiver state; otherwise a late old-turn put can erase a
             # newly admitted turn for the same request.
             if is_payload_finished and is_finished:
-                self.cleanup(request.request_id, external_req_id)
+                self.cleanup_sender(external_req_id)
         else:
             # R1.2 of #4855. connector.put returning False is a silent drop: no
             # exception, no retry, and the caller's `if success:` block simply
