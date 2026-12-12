@@ -290,6 +290,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         install_decode_allocate_fast_path(self.kv_cache_manager)
         self._dtps: DTPSScheduler | None = None
         self._init_dtps_scheduler()
+        from vllm_omni.core.sched.hybrid_checkpoint import HybridCheckpointCoordinator
+
+        max_ckpt_slots = int(getattr(self.vllm_config.scheduler_config, "max_num_seqs", 64))
+        self._hybrid_checkpoint_coordinator = HybridCheckpointCoordinator(max_slots=max_ckpt_slots)
         # Track requests that need KV cache transfer when finished
         # Value is {"seq_len": int, "block_ids": list[int]}
         self.requests_needing_kv_transfer: dict[str, dict[str, Any]] = {}
@@ -363,6 +367,18 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 self._record_context_overflow(request, required, self.max_model_len)
                 return
         super().add_request(request)
+        ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
+        if ckpt_coord is not None:
+            from vllm_omni.core.sched.hybrid_checkpoint import extract_checkpoint_directive
+
+            for info in (
+                getattr(request, "model_intermediate_buffer", None),
+                getattr(request, "additional_information", None),
+            ):
+                save_tag, _, _, enc_cursor, _ = extract_checkpoint_directive(info)
+                if save_tag is not None:
+                    ckpt_coord.arm_save(request.request_id, tag=save_tag, encoder_cursor=enc_cursor)
+                    break
 
     def register_input_stream(self, request_id: str, stream: object) -> None:
         """Register a stream that was validated before scheduler admission."""
@@ -406,6 +422,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def _free_request_blocks(self, request: Request) -> None:
         """Keep native Mooncake pages coalescible without changing vLLM APIs."""
+        ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
+        if ckpt_coord is not None:
+            ckpt_coord.on_request_preempted_or_finished(request)
 
         if not self._uses_native_mooncake_connector() or self.kv_cache_manager.enable_caching:
             super()._free_request_blocks(request)
@@ -1471,6 +1490,15 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # No-op when self._dtps is None (non-AR+DiT or disabled).
         if self._dtps is not None:
             self._dtps.maybe_reorder_waiting(self.waiting, self.running)
+        # Hold requests draining a pending hybrid checkpoint pause_and_park out of
+        # new token scheduling until their <=1 in-flight step settles.
+        ckpt_coord_pre = getattr(self, "_hybrid_checkpoint_coordinator", None)
+        paused_ckpt_reqs: list[Request] = []
+        if ckpt_coord_pre is not None and ckpt_coord_pre.pending_pause_request_ids():
+            paused_ids = set(ckpt_coord_pre.pending_pause_request_ids())
+            paused_ckpt_reqs = [r for r in self.running if r.request_id in paused_ids]
+            if paused_ckpt_reqs:
+                self.running = [r for r in self.running if r.request_id not in paused_ids]
         try:
             text_input_waits = self._prepare_text_input_waits(blocked_text_requests)
             defer_generation = False
@@ -1491,6 +1519,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 scheduled_tokens = scheduler_output.get("num_scheduled_tokens")
             scheduled_any = bool(scheduled_tokens)
         finally:
+            if paused_ckpt_reqs:
+                self.running.extend(paused_ckpt_reqs)
             if original_token_budget is not None:
                 self.max_num_scheduled_tokens = original_token_budget
             self._restore_text_input_waits(text_input_waits)
@@ -1514,6 +1544,20 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._attach_text_input_updates(scheduler_output)
         finished_reqs = self.get_finished_requests_needing_kv_transfer()
 
+        # Emit armed hybrid checkpoint save ops for any request finishing segment prefill this step.
+        ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
+        if ckpt_coord is not None:
+            for req_id, num_sched in scheduler_output.num_scheduled_tokens.items():
+                req = self.requests.get(req_id)
+                if req is not None and num_sched > 0:
+                    ckpt_coord.emit_save_op_if_segment_prefill_complete(
+                        req,
+                        post_step_computed_tokens=req.num_computed_tokens,
+                    )
+            checkpoint_ops = ckpt_coord.drain_ops()
+        else:
+            checkpoint_ops = []
+
         # Wrap in omni scheduler output to carry transfer metadata.
         omni_output = self._wrap_omni_scheduler_output(
             scheduler_output,
@@ -1521,6 +1565,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         )
         if window_ops:
             omni_output.duplex_carry_ops = window_ops
+        if checkpoint_ops:
+            omni_output.omni_checkpoint_ops = checkpoint_ops
         return omni_output
 
     def update_from_output(
@@ -2290,6 +2336,35 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             stopped_preempted_reqs,
         )
 
+        # Complete any 2-tick hybrid checkpoint pause_and_park drains once
+        # their in-flight step finishes, and immediately apply deferred restores.
+        ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
+        if ckpt_coord is not None and ckpt_coord.pending_pause_request_ids():
+            for paused_req_id in ckpt_coord.pending_pause_request_ids():
+                paused_req = self.requests.get(paused_req_id)
+                if paused_req is None:
+                    continue
+                was_parked = paused_req.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+                if ckpt_coord.finalize_parked_if_quiescent(paused_req):
+                    if paused_req in self.running:
+                        self.running.remove(paused_req)
+                    if not was_parked:
+                        self.num_waiting_for_streaming_input += 1
+                    deferred = ckpt_coord.pop_deferred_restore(paused_req_id)
+                    if deferred is not None:
+                        self._apply_hybrid_checkpoint_restore(
+                            paused_req,
+                            restore_tag=deferred.tag,
+                            expected_gen=deferred.expected_generation,
+                            save_tag=deferred.save_tag_after,
+                            enc_cursor=deferred.encoder_cursor,
+                            new_prompt_token_ids=deferred.new_prompt_token_ids,
+                            new_mm_features=deferred.new_mm_features,
+                            arrival_time=deferred.arrival_time,
+                            sampling_params=deferred.sampling_params,
+                            perf_chunk=deferred.perf_chunk,
+                        )
+
         OmniSchedulerMixin._finish_error_requests(self, outputs)
 
         failed_requests = self._handle_failed_kv_load_outputs(
@@ -2369,6 +2444,49 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         return engine_core_outputs
 
+    def _apply_hybrid_checkpoint_restore(
+        self,
+        session: Request,
+        *,
+        restore_tag: Any,
+        expected_gen: int | None,
+        save_tag: Any | None,
+        enc_cursor: int,
+        new_prompt_token_ids: list[int] | None,
+        new_mm_features: Any | None,
+        arrival_time: float | None,
+        sampling_params: Any | None,
+        perf_chunk: Any | None,
+    ) -> None:
+        """Atomically restore a quiescent session to its saved checkpoint and re-admit it."""
+        ckpt_coord = self._hybrid_checkpoint_coordinator
+        if sampling_params is not None:
+            session.sampling_params = sampling_params
+            if getattr(sampling_params, "max_tokens", None) is not None:
+                session.max_tokens = sampling_params.max_tokens
+        ckpt_coord.prepare_restore(
+            session,
+            self.kv_cache_manager,
+            tag=restore_tag,
+            new_prompt_token_ids=new_prompt_token_ids,
+            new_mm_features=new_mm_features,
+            expected_generation=expected_gen,
+        )
+        if hasattr(session, "update_block_hashes"):
+            session.update_block_hashes()
+        if save_tag is not None:
+            ckpt_coord.arm_save(session.request_id, tag=save_tag, encoder_cursor=enc_cursor)
+        if arrival_time is not None:
+            session.arrival_time = arrival_time
+        if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+            self.num_waiting_for_streaming_input -= 1
+        session.status = RequestStatus.WAITING
+        self.deferred_waiting.discard(session)
+        if session in self.kv_holding_waiting:
+            self.kv_holding_waiting.remove_requests((session,))
+        self._enqueue_waiting_request(session)
+        set_request_perf_chunk(session, perf_chunk)
+
     def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> bool:
         """Apply the next streaming update to a persistent session.
 
@@ -2442,6 +2560,59 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             getattr(update, "model_intermediate_buffer", None),
             getattr(update, "additional_information", None),
         )
+        # Hybrid (KV + GDN/Mamba) state checkpoint directives on streaming updates.
+        ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
+        if ckpt_coord is not None:
+            from vllm_omni.core.sched.hybrid_checkpoint import (
+                DeferredCheckpointRestore,
+                extract_checkpoint_directive,
+            )
+
+            for info in update_infos:
+                save_tag, restore_tag, expected_gen, enc_cursor, pause_park = extract_checkpoint_directive(info)
+                update_mm_features = getattr(update, "mm_features", None)
+                if pause_park:
+                    was_parked = session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+                    quiescent_now = ckpt_coord.request_pause_and_park(session, discard_uncommitted=True)
+                    if quiescent_now:
+                        if session in self.running:
+                            self.running.remove(session)
+                        if not was_parked:
+                            self.num_waiting_for_streaming_input += 1
+                    elif restore_tag is not None:
+                        # Tick 1 of 2-tick protocol: let the <=1 in-flight step drain
+                        # in update_from_output() before atomically restoring on Tick 2.
+                        ckpt_coord.defer_restore(
+                            req_id,
+                            DeferredCheckpointRestore(
+                                tag=restore_tag,
+                                expected_generation=expected_gen,
+                                save_tag_after=save_tag,
+                                encoder_cursor=enc_cursor,
+                                new_prompt_token_ids=list(update.prompt_token_ids),
+                                new_mm_features=list(update_mm_features) if update_mm_features else None,
+                                arrival_time=update.arrival_time,
+                                sampling_params=update.sampling_params,
+                                perf_chunk=perf_chunk,
+                            ),
+                        )
+                        return True
+                if restore_tag is not None:
+                    self._apply_hybrid_checkpoint_restore(
+                        session,
+                        restore_tag=restore_tag,
+                        expected_gen=expected_gen,
+                        save_tag=save_tag,
+                        enc_cursor=enc_cursor,
+                        new_prompt_token_ids=update.prompt_token_ids,
+                        new_mm_features=update_mm_features,
+                        arrival_time=update.arrival_time,
+                        sampling_params=update.sampling_params,
+                        perf_chunk=perf_chunk,
+                    )
+                    return True
+                if save_tag is not None:
+                    ckpt_coord.arm_save(req_id, tag=save_tag, encoder_cursor=enc_cursor)
         if self.chunk_transfer_adapter and self.chunk_transfer_adapter.receives_chunks:
             self.chunk_transfer_adapter.requests_num_chunks_sent.pop(session.external_req_id, None)
             if stage_id != 0:
