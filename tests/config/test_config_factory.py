@@ -2225,9 +2225,9 @@ stages:
     @pytest.mark.parametrize(
         ("deploy_name", "platform", "expected_dtype"),
         [
-            ("step_audio_2.yaml", "cuda", "float16"),
+            ("step_audio_2.yaml", "cuda", None),
             ("step_audio_2.yaml", "npu", None),
-            ("step_audio_2_base.yaml", "cuda", "float16"),
+            ("step_audio_2_base.yaml", "cuda", None),
             ("step_audio_2_base.yaml", "npu", None),
             ("step_audio_2_async_chunk.yaml", "cuda", None),
             ("step_audio_2_async_chunk.yaml", "npu", None),

@@ -200,6 +200,9 @@ class _TrtDiTEstimatorAdapter(nn.Module):
         self._torch_estimator = torch_estimator
         self._trt_stepper = trt_stepper
         self._fallback_warned = False
+        self._cached_mask: torch.Tensor | None = None
+        self._cached_mask_version: int = -1
+        self._cached_mask_valid: bool = False
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -256,6 +259,19 @@ class _TrtDiTEstimatorAdapter(nn.Module):
         )
         return out.to(mu.dtype), new_cnn, new_att
 
+    def reset_mask_cache(self) -> None:
+        self._cached_mask = None
+        self._cached_mask_version = -1
+        self._cached_mask_valid = False
+
+    def _mask_all_valid(self, mask: torch.Tensor) -> bool:
+        mask_version = int(getattr(mask, "_version", -1))
+        if mask is not self._cached_mask or mask_version != self._cached_mask_version:
+            self._cached_mask = mask
+            self._cached_mask_version = mask_version
+            self._cached_mask_valid = bool(mask.min().item() > 0)
+        return self._cached_mask_valid
+
     def forward(
         self,
         x: torch.Tensor,
@@ -269,7 +285,7 @@ class _TrtDiTEstimatorAdapter(nn.Module):
         chunk = int(x.shape[2])
         can_use_trt = spks is not None and cond is not None and self._within_profile(batch, chunk, 0)
         if can_use_trt and mask is not None:
-            can_use_trt = bool(mask.min().item() > 0)
+            can_use_trt = self._mask_all_valid(mask)
         if not can_use_trt:
             self._warn_fallback_once(
                 f"forward shape (batch={batch}, chunk={chunk}) or mask incompatible with TRT profile"
@@ -842,16 +858,21 @@ class StepAudio2Token2WavCore(nn.Module):
         )
 
         with self._flow_autocast():
-            mel = self.flow.inference(
-                generated_speech_tokens,
-                generated_speech_tokens_lens,
-                prompt_speech_tokens,
-                prompt_speech_tokens_lens,
-                prompt_mels,
-                prompt_mels_lens,
-                spk_emb,
-                self.n_timesteps,
-            )
+            try:
+                mel = self.flow.inference(
+                    generated_speech_tokens,
+                    generated_speech_tokens_lens,
+                    prompt_speech_tokens,
+                    prompt_speech_tokens_lens,
+                    prompt_mels,
+                    prompt_mels_lens,
+                    spk_emb,
+                    self.n_timesteps,
+                )
+            finally:
+                estimator = getattr(getattr(self.flow, "decoder", None), "estimator", None)
+                if isinstance(estimator, _TrtDiTEstimatorAdapter):
+                    estimator.reset_mask_cache()
 
         wav, _ = self.hift.inference(speech_feat=mel.float())
 
@@ -1246,7 +1267,7 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
         if env_device_spk is not None:
             use_device_spk = env_device_spk
         else:
-            use_device_spk = bool(getattr(self.config, "token2wav_device_spk", True))
+            use_device_spk = bool(getattr(self.config, "token2wav_device_spk", use_trt if is_cuda else False))
 
         if use_device_spk and is_npu:
             self.token2wav.enable_device_spk_embedding(use_trt=False)

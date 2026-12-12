@@ -37,9 +37,3 @@ stages:
       top_k: -1
       max_tokens: 1
       seed: 42
-
-platforms:
-  cuda:
-    stages:
-      - stage_id: 1
-        dtype: float16

@@ -143,7 +143,7 @@ def test_step_audio2_token2wav_async_chunk_multi_request_batch(monkeypatch):
     assert model._stream_states_by_req["req-b"].finished is True
 
 
-def test_trt_dit_estimator_adapter_dispatch_and_fallback():
+def test_trt_dit_estimator_adapter_dispatch_and_fallback(monkeypatch):
     from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import _TrtDiTEstimatorAdapter
 
     class _FakeTorchEstimator(torch.nn.Module):
@@ -199,15 +199,35 @@ def test_trt_dit_estimator_adapter_dispatch_and_fallback():
     assert torch_est.chunk_calls == 1
     assert torch.allclose(out_fb, torch.ones_like(x_big))
 
+    min_calls = 0
+    orig_min = torch.Tensor.min
+
+    def _counting_min(self, *args, **kwargs):
+        nonlocal min_calls
+        min_calls += 1
+        return orig_min(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "min", _counting_min)
+
     mask_ones = torch.ones(2, 1, 16)
-    out_ns = adapter.forward(x, mask_ones, mu, t, spks=spks, cond=cond)
-    assert stepper.calls == 2
+    for _ in range(3):
+        out_ns = adapter.forward(x, mask_ones, mu, t, spks=spks, cond=cond)
+    assert min_calls == 1
+    assert stepper.calls == 4
     assert torch.allclose(out_ns, torch.full_like(x, 10.0))
+
+    # In-place mutation invalidates cached mask check via _version.
+    mask_ones[:, :, -1] = 0
+    out_ns_mut = adapter.forward(x, mask_ones, mu, t, spks=spks, cond=cond)
+    assert min_calls == 2
+    assert torch_est.fwd_calls == 1
+    assert torch.allclose(out_ns_mut, torch.full_like(x, 2.0))
 
     mask_partial = torch.ones(2, 1, 16)
     mask_partial[:, :, -1] = 0
     out_ns_fb = adapter.forward(x, mask_partial, mu, t, spks=spks, cond=cond)
-    assert torch_est.fwd_calls == 1
+    assert min_calls == 3
+    assert torch_est.fwd_calls == 2
     assert torch.allclose(out_ns_fb, torch.full_like(x, 2.0))
 
 
@@ -242,7 +262,7 @@ def test_p0_cuda_config_defaults_and_env_overrides(monkeypatch):
     m_fp16 = StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg_fp16)
     assert m_fp16.token2wav.float16 is True
     assert trt_dit_calls == 0
-    assert device_spk_calls == [False]
+    assert device_spk_calls == []
 
     cfg_bf16 = SimpleNamespace(
         model_config=SimpleNamespace(
@@ -290,14 +310,21 @@ def test_p0_cuda_config_defaults_and_env_overrides(monkeypatch):
     monkeypatch.setenv("STEP_AUDIO2_TOKEN2WAV_TRT", "1")
     monkeypatch.setenv("STEP_AUDIO2_TOKEN2WAV_TRT_DTYPE", "float32")
     monkeypatch.setenv("STEP_AUDIO2_TOKEN2WAV_FLOAT16", "0")
-    monkeypatch.setenv("STEP_AUDIO2_TOKEN2WAV_DEVICE_SPK", "0")
     monkeypatch.setenv("STEP_AUDIO2_TOKEN2WAV_BATCHED_CFM", "0")
+    m_trt_default_spk = StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg_fp16)
+    assert m_trt_default_spk.token2wav.float16 is False
+    assert m_trt_default_spk._use_batched_cfm is False
+    assert trt_dit_calls == 1
+    assert m_trt_default_spk.token2wav._trt_dit_config["dtype"] == torch.float32
+    assert device_spk_calls == [True]
+
+    monkeypatch.setenv("STEP_AUDIO2_TOKEN2WAV_DEVICE_SPK", "0")
     m2 = StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg_fp16)
     assert m2.token2wav.float16 is False
     assert m2._use_batched_cfm is False
-    assert trt_dit_calls == 1
+    assert trt_dit_calls == 2
     assert m2.token2wav._trt_dit_config["dtype"] == torch.float32
-    assert device_spk_calls[-1] is False
+    assert device_spk_calls == [True]
 
     monkeypatch.setenv("STEP_AUDIO2_TOKEN2WAV_FLOAT16", "1")
     m3 = StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg_hf_override)
