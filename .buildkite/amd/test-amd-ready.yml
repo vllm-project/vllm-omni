@@ -1102,6 +1102,27 @@ steps:
       tests/diffusion/distributed/test_longcat_merged_row_tp_sp.py
       -m 'core_model and rocm and MI325 and cards_4 and not nvidia_only'
 
+# CUDA READY "Omni · MiniCPM-o 4.5 Perf Test". NonBlocking until MI325
+# baselines exist.
+- label: "Omni · Perf · MiniCPM-o 4.5 READY Seed-TTS · 1-GPU"
+  agent_pool: mi300_1
+  depends_on: amd-build
+  mirror_hardwares: [amdproduction]
+  grade: NonBlocking
+  timeout_in_minutes: 60
+  env:
+    ROCM_DIFFUSION_RUN_LEVEL: core_model
+  artifact_paths:
+    - artifacts/rocm-perf-minicpmo-45-ready/**/*
+  commands:
+    - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-minicpmo-45-ready/benchmark-results"
+    - >-
+      bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+      1 1 45m rocm-perf-minicpmo-45-ready
+      tests/dfx/perf/scripts/run_benchmark.py
+      --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5_ready.json --assert-baseline
+      -m 'core_model and omni and rocm and MI325 and cards_1'
+
 - label: "ROCm · One-Card Worker GPU Test"
   agent_pool: mi300_1
   depends_on: amd-build
