@@ -80,9 +80,9 @@ class ChatterboxConfig(PretrainedConfig):
         kwargs.setdefault("eos_token_id", STOP_SPEECH_TOKEN)
         super().__init__(**kwargs)
         self.variant = variant
-        # Stage 1's flow runs under bfloat16 autocast unless a deploy file
-        # overrides it; HiFT always runs in float32. Stage 1 validates it
-        # when it is built.
+        # Stage 1's flow runs in bfloat16 unless a deploy file overrides it:
+        # on CUDA on a BF16 copy of its weights, elsewhere under autocast.
+        # HiFT always runs in float32. Stage 1 validates it when it is built.
         self.flow_dtype = flow_dtype
 
         # Ids at or above this are control tokens the decoder must never see.

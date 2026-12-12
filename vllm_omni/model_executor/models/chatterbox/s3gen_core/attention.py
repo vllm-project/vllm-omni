@@ -71,6 +71,9 @@ class EspnetRelPositionMultiHeadedAttention(RelPositionMultiHeadedAttention):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute 'Scaled Dot Product Attention' with relative positions.
 
+        On CUDA in eval mode, the relative-position bias and the padding mask
+        go into one SDPA call as its additive mask.
+
         Args:
             query (torch.Tensor): Query tensor (#batch, time1, size).
             key (torch.Tensor): Key tensor (#batch, time2, size).
@@ -103,17 +106,34 @@ class EspnetRelPositionMultiHeadedAttention(RelPositionMultiHeadedAttention):
         # (batch, head, time1, d_k)
         q_with_bias_v = (q + self.pos_bias_v).transpose(1, 2)
 
+        # compute matrix b and matrix d
+        # (batch, head, time1, 2 * time1 - 1)
+        matrix_bd = torch.matmul(q_with_bias_v, p.transpose(-2, -1))
+        if matrix_bd.shape[-1] != k.shape[-2]:
+            matrix_bd = self.rel_shift(matrix_bd)
+
+        scale = 1.0 / math.sqrt(self.d_k)
+        if q_with_bias_u.is_cuda and not self.training:
+            rel_bias = matrix_bd * scale
+            if mask.size(2) > 0:
+                pad_mask = mask.unsqueeze(1).eq(0)[:, :, :, : k.size(2)]
+                rel_bias = rel_bias.masked_fill(pad_mask, float("-inf"))
+            out = torch.nn.functional.scaled_dot_product_attention(
+                q_with_bias_u,
+                k,
+                v,
+                attn_mask=rel_bias,
+                dropout_p=0.0,
+                scale=scale,
+            )
+            out = out.transpose(1, 2).contiguous().view(query.size(0), -1, self.h * self.d_k)
+            return self.linear_out(out), new_cache
+
         # compute attention score
         # first compute matrix a and matrix c
         # as described in https://arxiv.org/abs/1901.02860 Section 3.3
         # (batch, head, time1, time2)
         matrix_ac = torch.matmul(q_with_bias_u, k.transpose(-2, -1))
-
-        # compute matrix b and matrix d
-        # (batch, head, time1, 2 * time1 - 1)
-        matrix_bd = torch.matmul(q_with_bias_v, p.transpose(-2, -1))
-        if matrix_ac.shape != matrix_bd.shape:
-            matrix_bd = self.rel_shift(matrix_bd)
 
         scores = (matrix_ac + matrix_bd) / math.sqrt(self.d_k)  # (batch, head, time1, time2)
 
