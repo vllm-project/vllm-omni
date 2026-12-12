@@ -112,6 +112,30 @@ def test_schema_images_generations_invalid_requests(client: TestClient, body_spe
 
 
 @pytest.mark.parametrize(
+    "field, value, err_type",
+    [
+        ("n", 0, "greater_than_equal"),
+        ("n", 11, "less_than_equal"),
+        ("num_inference_steps", 0, "greater_than_equal"),
+        ("num_inference_steps", 201, "less_than_equal"),
+        ("guidance_scale", -1.0, "greater_than_equal"),
+        ("guidance_scale", 21.0, "less_than_equal"),
+        ("guidance_scale", float("nan"), "less_than_equal"),
+        ("guidance_scale", float("inf"), "less_than_equal"),
+        ("guidance_scale_2", -1.0, "greater_than_equal"),
+        ("guidance_scale_2", 21.0, "less_than_equal"),
+        ("true_cfg_scale", -1.0, "greater_than_equal"),
+        ("true_cfg_scale", 21.0, "less_than_equal"),
+        ("seed", -(2**63) - 1, "greater_than_equal"),
+        ("seed", 2**63, "less_than_equal"),
+    ],
+)
+def test_schema_images_edits_out_of_range_fields(client: TestClient, field: str, value: float, err_type: str) -> None:
+    response = client.post("/v1/images/edits", data={"prompt": "make it brighter", field: str(value)})
+    _assert_bad_request(response, (f"body.{field}", err_type))
+
+
+@pytest.mark.parametrize(
     "overrides, err_message",
     [
         pytest.param({"input": "   "}, ("cannot be empty", "input"), id="input_whitespace_only"),
