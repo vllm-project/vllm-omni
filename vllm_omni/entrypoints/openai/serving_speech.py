@@ -77,6 +77,8 @@ from vllm_omni.entrypoints.openai.tts_adapters.base import (
     conditioning_cache_salt,
     validate_tts_request,
 )
+from vllm_omni.entrypoints.openai.tts_adapters.voxcpm2 import _text_normalizer
+from vllm_omni.entrypoints.openai.tts_adapters.voxcpm2_digits import spoken_cjk_count
 from vllm_omni.entrypoints.utils import coerce_param_message_types
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.metrics.modality import observe_audio_first_packet, observe_audio_streaming_finalize
@@ -132,6 +134,11 @@ def _stage_speech_metadata(stage: Any) -> tuple[str | None, str | None, str | No
 # payloads and must fail the request, never serialize as a successful empty
 # WAV. Covers both the TTS ("audex") and TTA ("audex_tta") pipelines.
 _AUDEX_NO_AUDIO_GUARD_MODEL_TYPES = frozenset({"audex", "audex_tta"})
+
+_BADCASE_MAX_S_PER_CHAR = 0.64
+_BADCASE_MARGIN_S = 0.4
+_BADCASE_MIN_S_PER_CHAR = 0.10
+_BADCASE_SILENCE_RMS = 0.004
 # A shared speaker directory whose mtime is unchanged is trusted once a scan
 # started this long after it, which covers coarse filesystem timestamp ticks.
 _VOICE_DIR_SETTLE_NS = 50_000_000
@@ -2879,6 +2886,9 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             # serialize as an empty-but-successful WAV.
             raise ValueError("Audex produced no audio (the thinker emitted zero or invalid codec tokens)")
 
+        if self._tts_model_type == "voxcpm2":
+            self._voxcpm2_badcase_guard(audio_tensor, sample_rate, request)
+
         audio_obj = CreateAudio(
             audio_tensor=audio_tensor,
             sample_rate=sample_rate,
@@ -2896,6 +2906,43 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         if usage_out is not None:
             usage_out.append(self._build_speech_usage(request, bytes_tts_params or {}, usage_acc.total()))
         return audio_response.audio_data, audio_response.media_type
+
+    def _voxcpm2_badcase_guard(self, audio_tensor: Any, sample_rate: int, request: OpenAICreateSpeechRequest) -> None:
+        """Validate completed VoxCPM2 audio (non-streaming); raise for badcases.
+
+        Never applied to streaming responses: chunks may already have been
+        emitted, and failing the stream would trade a bad-sounding success
+        for a hard client error.
+        """
+        if os.environ.get("VLLM_OMNI_SPEECH_BADCASE_GUARD", "1").strip().lower() in {"0", "false", "no", "off"}:
+            return
+        audio = np.asarray(audio_tensor, dtype=np.float32).reshape(-1)
+        if audio.size == 0:
+            return
+        text = request.input or ""
+        cjk = spoken_cjk_count(text, _text_normalizer())
+        if cjk < 2:
+            return
+        duration_s = audio.size / float(sample_rate or 48000)
+        rms = float(np.sqrt(np.mean(audio * audio))) if audio.size else 0.0
+        s_per_char = duration_s / cjk
+        reasons: list[str] = []
+        if duration_s > cjk * _BADCASE_MAX_S_PER_CHAR + _BADCASE_MARGIN_S:
+            reasons.append(f"melodization {s_per_char:.2f}s/char > {_BADCASE_MAX_S_PER_CHAR}")
+        if cjk >= 3 and duration_s < cjk * _BADCASE_MIN_S_PER_CHAR:
+            reasons.append(f"truncation {s_per_char:.2f}s/char < {_BADCASE_MIN_S_PER_CHAR}")
+        if rms < _BADCASE_SILENCE_RMS:
+            reasons.append(f"silence rms={rms:.4f} < {_BADCASE_SILENCE_RMS}")
+        if reasons:
+            logger.warning(
+                "VoxCPM2 badcase guard rejected audio for request: %.80s (%s); scheduling retry",
+                text,
+                "; ".join(reasons),
+            )
+            raise TTSGenerationError(
+                f"VoxCPM2 badcase detected ({'; '.join(reasons)}); retrying generation",
+                retryable=True,
+            )
 
     def _get_normalized_voice(self, voice: str | None) -> str | None:
         """Get the normalized voice to be used; currently this means that
@@ -3442,6 +3489,21 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             try:
                 audio_data, media_type = await self._generate_audio_bytes(
                     req, base64_encode=True, usage_out=usage_box, has_inline_ref_audio=has_inline_ref_audio
+                )
+            except TTSGenerationError as e:
+                if not e.retryable or req.seed is not None or req.max_new_tokens is not None:
+                    logger.exception("Batch item %d failed: %s", idx, e)
+                    return SpeechBatchItemResult(index=idx, status="error", error=str(e))
+                retry_seed = int(random_uuid()[:8], 16)
+                retry_req = req.model_copy(update={"seed": retry_seed})
+                usage_box.clear()
+                logger.warning(
+                    "Batch item %d failed generation validation; retrying once with seed=%d",
+                    idx,
+                    retry_seed,
+                )
+                audio_data, media_type = await self._generate_audio_bytes(
+                    retry_req, base64_encode=True, usage_out=usage_box, has_inline_ref_audio=has_inline_ref_audio
                 )
             except Exception as e:
                 logger.exception("Batch item %d failed: %s", idx, e)

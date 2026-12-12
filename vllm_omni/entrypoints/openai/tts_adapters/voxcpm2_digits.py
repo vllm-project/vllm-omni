@@ -147,3 +147,18 @@ def normalize_voxcpm2_text(text: str, text_normalizer: Any) -> str:
         if isinstance(normalized, str):
             text = normalized
     return text.replace(_VOXCPM2_ZERO_SENTINEL, "0")
+
+
+def spoken_cjk_count(text: str, normalizer: Any) -> int:
+    """Count CJK characters of the text VoxCPM2 will actually speak.
+
+    Applies the same text frontend as generation (edge-digit shaping, then
+    ``normalize_voxcpm2_text``) before counting, so digit/symbol runs are
+    counted as the spoken Chinese they expand to; counting the raw request
+    text inflates seconds-per-char for mixed input and false-rejects
+    legitimate renders. ``normalizer=None`` (the optional dependency
+    unavailable) counts the TN-off spoken text.
+    """
+    spoken = shape_voxcpm2_edge_digits(text)
+    spoken = normalize_voxcpm2_text(spoken, normalizer)
+    return sum(1 for ch in spoken if "\u4e00" <= ch <= "\u9fff")
