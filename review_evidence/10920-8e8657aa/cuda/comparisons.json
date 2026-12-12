@@ -1,0 +1,152 @@
+{
+  "upstream: baseline/adapted": {
+    "bit_exact": false,
+    "rgb_mae": 2.3492024739583335,
+    "rgb_max_abs": 11,
+    "differing_pixels": 259197
+  },
+  "upstream: baseline/restored": {
+    "bit_exact": true,
+    "rgb_mae": 0.0,
+    "rgb_max_abs": 0,
+    "differing_pixels": 0
+  },
+  "upstream: adapted/repeated": {
+    "bit_exact": true,
+    "rgb_mae": 0.0,
+    "rgb_max_abs": 0,
+    "differing_pixels": 0
+  },
+  "upstream: baseline/zero_scale": {
+    "bit_exact": true,
+    "rgb_mae": 0.0,
+    "rgb_max_abs": 0,
+    "differing_pixels": 0
+  },
+  "candidate: baseline/adapted": {
+    "bit_exact": false,
+    "rgb_mae": 2.4513829549153647,
+    "rgb_max_abs": 11,
+    "differing_pixels": 259530
+  },
+  "candidate: baseline/restored": {
+    "bit_exact": true,
+    "rgb_mae": 0.0,
+    "rgb_max_abs": 0,
+    "differing_pixels": 0
+  },
+  "candidate: adapted/repeated": {
+    "bit_exact": true,
+    "rgb_mae": 0.0,
+    "rgb_max_abs": 0,
+    "differing_pixels": 0
+  },
+  "candidate: baseline/zero_scale": {
+    "bit_exact": true,
+    "rgb_mae": 0.0,
+    "rgb_max_abs": 0,
+    "differing_pixels": 0
+  },
+  "upstream vs candidate opt-in: baseline": {
+    "bit_exact": false,
+    "rgb_mae": 0.5546760559082031,
+    "rgb_max_abs": 4,
+    "differing_pixels": 204883
+  },
+  "upstream vs candidate opt-in: adapted": {
+    "bit_exact": false,
+    "rgb_mae": 0.713873545328776,
+    "rgb_max_abs": 4,
+    "differing_pixels": 227042
+  },
+  "upstream vs candidate opt-in: restored": {
+    "bit_exact": false,
+    "rgb_mae": 0.5546760559082031,
+    "rgb_max_abs": 4,
+    "differing_pixels": 204883
+  },
+  "upstream vs candidate opt-in: repeated": {
+    "bit_exact": false,
+    "rgb_mae": 0.713873545328776,
+    "rgb_max_abs": 4,
+    "differing_pixels": 227042
+  },
+  "upstream vs candidate opt-in: zero_scale": {
+    "bit_exact": false,
+    "rgb_mae": 0.5546760559082031,
+    "rgb_max_abs": 4,
+    "differing_pixels": 204883
+  },
+  "upstream initial vs independent upstream repeat: baseline": {
+    "bit_exact": false,
+    "rgb_mae": 0.43854522705078125,
+    "rgb_max_abs": 4,
+    "differing_pixels": 187645
+  },
+  "upstream repeat vs candidate opt-in: baseline": {
+    "bit_exact": false,
+    "rgb_mae": 0.5665067036946615,
+    "rgb_max_abs": 4,
+    "differing_pixels": 194007
+  },
+  "upstream initial vs independent upstream repeat: adapted": {
+    "bit_exact": false,
+    "rgb_mae": 0.5420417785644531,
+    "rgb_max_abs": 4,
+    "differing_pixels": 204187
+  },
+  "upstream repeat vs candidate opt-in: adapted": {
+    "bit_exact": false,
+    "rgb_mae": 0.6017303466796875,
+    "rgb_max_abs": 4,
+    "differing_pixels": 207901
+  },
+  "upstream initial vs independent upstream repeat: restored": {
+    "bit_exact": false,
+    "rgb_mae": 0.43854522705078125,
+    "rgb_max_abs": 4,
+    "differing_pixels": 187645
+  },
+  "upstream repeat vs candidate opt-in: restored": {
+    "bit_exact": false,
+    "rgb_mae": 0.5665067036946615,
+    "rgb_max_abs": 4,
+    "differing_pixels": 194007
+  },
+  "upstream initial vs independent upstream repeat: repeated": {
+    "bit_exact": false,
+    "rgb_mae": 0.5420417785644531,
+    "rgb_max_abs": 4,
+    "differing_pixels": 204187
+  },
+  "upstream repeat vs candidate opt-in: repeated": {
+    "bit_exact": false,
+    "rgb_mae": 0.6017303466796875,
+    "rgb_max_abs": 4,
+    "differing_pixels": 207901
+  },
+  "upstream initial vs independent upstream repeat: zero_scale": {
+    "bit_exact": false,
+    "rgb_mae": 0.43854522705078125,
+    "rgb_max_abs": 4,
+    "differing_pixels": 187645
+  },
+  "upstream repeat vs candidate opt-in: zero_scale": {
+    "bit_exact": false,
+    "rgb_mae": 0.5665067036946615,
+    "rgb_max_abs": 4,
+    "differing_pixels": 194007
+  },
+  "candidate default vs upstream: base image": {
+    "bit_exact": false,
+    "rgb_mae": 0.9840189615885416,
+    "rgb_max_abs": 6,
+    "differing_pixels": 233793
+  },
+  "candidate native before vs after rejected expert adapter": {
+    "bit_exact": true,
+    "rgb_mae": 0.0,
+    "rgb_max_abs": 0,
+    "differing_pixels": 0
+  }
+}

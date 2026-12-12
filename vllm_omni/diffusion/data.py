@@ -1103,6 +1103,7 @@ class OmniDiffusionConfig:
     lora_scale: float | list[float] = 1.0
     lora_backend: LoRABackend = LoRABackend.PEFT  # available choices: ["peft", "distill"]
     lora_application: str = "runtime"
+    enable_moe_lora: bool = False
     max_cpu_loras: int | None = None
 
     output_type: str = "pil"

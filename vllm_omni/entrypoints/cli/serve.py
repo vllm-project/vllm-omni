@@ -743,6 +743,18 @@ class OmniServeCommand(CLISubcommand):
             ),
         )
         omni_config_group.add_argument(
+            "--enable-moe-lora",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help=(
+                "Opt in to MoE expert LoRA before model load. Required for "
+                "request-time expert adapters when no startup --lora-path is set. "
+                "Use --no-enable-moe-lora to override a stage YAML opt-in back to off. "
+                "On XPU this flag alone does not install LoRAConfig; pass a startup "
+                "--lora-path. Default leaves MoE kernel selection to vLLM."
+            ),
+        )
+        omni_config_group.add_argument(
             "--diffusion-compile-granularity",
             choices=["regional", "full"],
             default=None,

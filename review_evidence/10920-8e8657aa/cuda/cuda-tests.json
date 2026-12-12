@@ -1,0 +1,20 @@
+[
+  {
+    "test": "test_hunyuan_image3_peft_qkv_forward[1]",
+    "location": "tests.diffusion.lora.test_lora_manager",
+    "seconds": 15.827,
+    "outcome": "passed"
+  },
+  {
+    "test": "test_hunyuan_image3_peft_qkv_forward[2]",
+    "location": "tests.diffusion.lora.test_lora_manager",
+    "seconds": 0.009,
+    "outcome": "passed"
+  },
+  {
+    "test": "test_hunyuan_image3_peft_qkv_forward[4]",
+    "location": "tests.diffusion.lora.test_lora_manager",
+    "seconds": 0.013,
+    "outcome": "passed"
+  }
+]

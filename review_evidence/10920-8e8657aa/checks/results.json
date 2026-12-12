@@ -1,0 +1,36 @@
+{
+  "head": "8e8657aa7267fd9cf203a2f8c6165e8892a60cde",
+  "baseline": "da386ddd4ff305a6338dbe070acd82c567bf4268",
+  "worktree_clean": true,
+  "suites": {
+    "focused": {
+      "tests": 48,
+      "errors": 0,
+      "failures": 0,
+      "skipped": 0,
+      "failed": []
+    },
+    "regression": {
+      "tests": 860,
+      "errors": 0,
+      "failures": 3,
+      "skipped": 2,
+      "failed": [
+        "test_hunyuan_image3_peft_qkv_forward[1]",
+        "test_hunyuan_image3_peft_qkv_forward[2]",
+        "test_hunyuan_image3_peft_qkv_forward[4]"
+      ]
+    },
+    "regression-base-qkv": {
+      "tests": 3,
+      "errors": 0,
+      "failures": 3,
+      "skipped": 0,
+      "failed": [
+        "test_hunyuan_image3_peft_qkv_forward[1]",
+        "test_hunyuan_image3_peft_qkv_forward[2]",
+        "test_hunyuan_image3_peft_qkv_forward[4]"
+      ]
+    }
+  }
+}

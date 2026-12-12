@@ -1,0 +1,4 @@
+Copied byte-for-byte from https://github.com/BLANKETusers/vllm-omni commit 5d5a26e639370a5257aeafd701deef21ae2e5689 path 10920/8e8657aa/.
+The records name head 8e8657aa7267fd9cf203a2f8c6165e8892a60cde.
+Later commits on this branch add --no-enable-moe-lora and, on XPU only, do not install LoRAConfig when that flag is set without a startup adapter.
+The L20X images cover the BF16 CUDA default and opt-in paths. Those paths are unchanged by the later commits. The images do not cover the XPU refusal.
