@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 TensorTransform = Callable[[torch.Tensor], torch.Tensor]
 FuseTransform = Callable[[Sequence[torch.Tensor]], torch.Tensor]
 SourceRemap = Callable[[str], str | None]
+_SourceBindings = dict[str, list[tuple[str, str]]]
 
 
 @dataclass(frozen=True)
@@ -102,7 +103,7 @@ def has_online_quantization(model: nn.Module) -> bool:
     return any(getattr(getattr(module, "quant_method", None), "uses_meta_device", False) for module in model.modules())
 
 
-def _resolve_source_root(source: object) -> str:
+def _resolve_source_root(source: object, allow_patterns: Sequence[str] | None) -> str:
     source_root = os.fspath(getattr(source, "model_or_path"))
     subfolder = getattr(source, "subfolder", None)
     if not os.path.isdir(source_root):
@@ -113,7 +114,9 @@ def _resolve_source_root(source: object) -> str:
         source_root = download_weights_from_hf(
             model_name_or_path=source_root,
             cache_dir=None,
-            allow_patterns=["*.safetensors", "*.safetensors.index.json"],
+            allow_patterns=(
+                ["*.safetensors", "*.safetensors.index.json"] if allow_patterns is None else list(allow_patterns)
+            ),
             revision=getattr(source, "revision", None),
             subfolder=subfolder,
         )
@@ -121,7 +124,7 @@ def _resolve_source_root(source: object) -> str:
 
 
 def _record_binding(
-    model_to_ckpt: dict[str, list[tuple[str, str]]],
+    model_to_ckpt: _SourceBindings,
     model_name: str,
     checkpoint_key: str,
     file_path: str,
@@ -143,10 +146,15 @@ def _add_safetensors_source(
     checkpoint_dir: str,
     prefix: str,
     remap_fn: Callable[[str], str | None] | None,
-    model_to_ckpt: dict[str, list[tuple[str, str]]],
+    model_to_ckpt: _SourceBindings,
+    allow_patterns: Sequence[str] | None = None,
 ) -> int:
     indexed_keys = 0
-    index_files = sorted(glob.glob(os.path.join(checkpoint_dir, "*.safetensors.index.json")))
+    # Like the ordinary loader, explicit patterns replace index discovery so
+    # a sidecar can be selected even when a checkpoint index is present.
+    index_files = (
+        sorted(glob.glob(os.path.join(checkpoint_dir, "*.safetensors.index.json"))) if allow_patterns is None else []
+    )
     if index_files:
         for index_file in index_files:
             with open(index_file, encoding="utf-8") as handle:
@@ -164,7 +172,15 @@ def _add_safetensors_source(
                 indexed_keys += 1
         return indexed_keys
 
-    for filename in sorted(glob.glob(os.path.join(checkpoint_dir, "*.safetensors"))):
+    filenames: list[str] = []
+    for pattern in ("*.safetensors",) if allow_patterns is None else allow_patterns:
+        # Like the ordinary loader, the first pattern with matches wins.
+        filenames = sorted(glob.glob(os.path.join(checkpoint_dir, pattern)))
+        if filenames:
+            break
+    for filename in filenames:
+        if not filename.endswith(".safetensors"):
+            raise _PlanIncompatibleError(f"direct checkpoint loading requires safetensors files, got {filename}")
         with safe_open(filename, framework="pt", device="cpu") as handle:
             for checkpoint_key in handle.keys():
                 source_name = prefix + checkpoint_key
@@ -186,26 +202,49 @@ def _remap_for_prefix(
     return remap_fn
 
 
-def _build_source_map(
+def build_checkpoint_source_plan(
+    pipeline: nn.Module,
     *,
+    dit_modules: Sequence[tuple[str, nn.Module]],
     sources: Sequence[object],
     model_path: str | None,
-    remap_fn: Callable[[str], str | None] | None,
-    component_remaps: dict[str, SourceRemap] | None = None,
-) -> dict[str, list[tuple[str, str]]]:
-    model_to_ckpt: dict[str, list[tuple[str, str]]] = {}
+    use_pipeline_key_remap: bool = True,
+    encoder_modules: Sequence[tuple[str, nn.Module]] = (),
+) -> tuple[frozenset[str], tuple[tuple[int | None, _SourceBindings], ...]]:
+    """Plan checkpoint entries before validating their final runtime layouts.
+
+    Each map is paired with its index into ``sources``, so sources that share a
+    prefix keep their own checkpoint adapters. Legacy discovery has no source
+    descriptor and uses ``None`` as its index.
+    """
+    remap_fn = getattr(type(pipeline), "_remap_ckpt_key", None)
+    if not callable(remap_fn) and use_pipeline_key_remap:
+        remap_fn = getattr(pipeline, "remap_checkpoint_key", None)
+    if not callable(remap_fn):
+        remap_fn = None
+    component_remaps = _component_remaps(encoder_modules)
+    planned_source_prefixes = _planned_source_prefixes(sources, (*dit_modules, *encoder_modules))
+    source_maps: list[tuple[int | None, _SourceBindings]] = []
     indexed_keys = 0
 
-    for source in sources:
+    for index, source in enumerate(sources):
         prefix = getattr(source, "prefix", "")
+        if prefix not in planned_source_prefixes:
+            continue
+        allow_patterns = getattr(source, "allow_patterns_overrides", None)
+        if allow_patterns is not None and not allow_patterns:
+            raise _PlanIncompatibleError(f"checkpoint source {prefix!r} has no allowed file patterns")
+        bindings: _SourceBindings = {}
         indexed_keys += _add_safetensors_source(
-            _resolve_source_root(source),
+            _resolve_source_root(source, allow_patterns),
             prefix,
             _remap_for_prefix(prefix, remap_fn, component_remaps),
-            model_to_ckpt,
+            bindings,
+            allow_patterns,
         )
+        source_maps.append((index, bindings))
 
-    if not sources:
+    if not source_maps:
         if remap_fn is None:
             raise _PlanIncompatibleError(
                 "the loader has no component weight sources and the pipeline has no checkpoint-key remapper"
@@ -229,22 +268,25 @@ def _build_source_map(
             for pattern in ("*.safetensors.index.json", "*.safetensors")
             for path in glob.glob(os.path.join(resolved_model_path, "**", pattern), recursive=True)
         }
+        legacy_bindings: _SourceBindings = {}
         for checkpoint_dir in sorted(checkpoint_dirs):
             indexed_keys += _add_safetensors_source(
                 checkpoint_dir,
                 "",
                 _remap_for_prefix("", remap_fn, component_remaps),
-                model_to_ckpt,
+                legacy_bindings,
             )
+        source_maps.append((None, legacy_bindings))
 
-    if not model_to_ckpt:
+    binding_count = sum(len(bindings) for _, bindings in source_maps)
+    if not binding_count:
         raise _PlanIncompatibleError("no compatible safetensors entries were found in the loader's model sources")
     logger.info(
-        "Indexed %d runtime tensor names from %d checkpoint keys for checkpoint preflight",
-        len(model_to_ckpt),
+        "Indexed %d mapped names across sources from %d checkpoint keys for checkpoint preflight",
+        binding_count,
         indexed_keys,
     )
-    return model_to_ckpt
+    return planned_source_prefixes, tuple(source_maps)
 
 
 def _is_persistent_buffer(module: nn.Module, local_name: str) -> bool:
@@ -452,26 +494,23 @@ def build_checkpoint_binding_plan(
         # install the base checkpoint and silently skip that fusion.
         return HostWeightPlanResult(None, "load-time weight fusion requires the ordinary loader")
 
-    remap_fn = getattr(type(pipeline), "_remap_ckpt_key", None)
-    if not callable(remap_fn) and use_pipeline_key_remap:
-        remap_fn = getattr(pipeline, "remap_checkpoint_key", None)
-    if not callable(remap_fn):
-        remap_fn = None
     adapter = get_direct_mmap_adapter(pipeline)
     component_modules = tuple(dit_modules) + tuple(encoder_modules)
 
     try:
-        component_remaps = _component_remaps(encoder_modules)
-        planned_source_prefixes = _planned_source_prefixes(sources, component_modules)
-        planned_sources = tuple(
-            source for source in sources if getattr(source, "prefix", "") in planned_source_prefixes
-        )
-        model_to_ckpt = _build_source_map(
-            sources=planned_sources,
+        planned_source_prefixes, source_maps = build_checkpoint_source_plan(
+            pipeline,
+            dit_modules=dit_modules,
+            sources=sources,
             model_path=model_path,
-            remap_fn=remap_fn,
-            component_remaps=component_remaps,
+            use_pipeline_key_remap=use_pipeline_key_remap,
+            encoder_modules=encoder_modules,
         )
+        model_to_ckpt: _SourceBindings = {}
+        for _, bindings_for_source in source_maps:
+            for model_name, checkpoint_entries in bindings_for_source.items():
+                for checkpoint_key, file_path in checkpoint_entries:
+                    _record_binding(model_to_ckpt, model_name, checkpoint_key, file_path)
         required = _collect_required_component_tensors(component_modules)
         if not required:
             raise _PlanIncompatibleError("no component parameters or persistent buffers were discovered")
@@ -634,5 +673,6 @@ __all__ = [
     "TensorBinding",
     "build_checkpoint_binding_plan",
     "build_checkpoint_mmap_plan",
+    "build_checkpoint_source_plan",
     "has_online_quantization",
 ]
