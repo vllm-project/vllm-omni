@@ -284,7 +284,7 @@ steps:
             flash_attn_func(q, q, q, causal=True)'
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            1 15 165m rocm-diffusion-quantization
+            1 16 165m rocm-diffusion-quantization
             tests/diffusion/quantization
             --ignore=tests/diffusion/quantization/test_gguf_diffusion.py
             --deselect tests/diffusion/quantization/test_quantization_fp8.py::test_single_stage_ltx2_fp8_uses_less_memory
@@ -858,7 +858,7 @@ steps:
         agent_pool: mi300_1
         mirror_hardwares: [amdproduction]
         grade: Blocking
-        timeout_in_minutes: 90
+        timeout_in_minutes: 105
         source_file_dependencies:
           - diffusion_hunyuan_video_cachedit
           - diffusion_offloader
@@ -870,9 +870,10 @@ steps:
         commands:
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            1 2 70m rocm-hunyuanvideo15-nightly
+            1 3 85m rocm-hunyuanvideo15-nightly
             'tests/e2e/online_serving/test_hunyuan_video_15_expansion.py::test_hunyuan_video_15_t2v_default[default]'
             'tests/e2e/online_serving/test_hunyuan_video_15_expansion.py::test_hunyuan_video_15_t2v_features[single_card_cachedit_layerwise]'
+            'tests/e2e/online_serving/test_hunyuan_video_15_expansion.py::test_hunyuan_video_15_t2v_features[single_card_cpu_offload]'
             -m "slow and diffusion and rocm and MI325 and cards_1"
 
       - label: "HunyuanVideo-1.5 T2V CacheDiT TP2 VAE2"
@@ -1834,9 +1835,27 @@ steps:
         commands:
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            2 4 45m rocm-sana-video-sp-2gpu
+            2 5 45m rocm-sana-video-sp-2gpu
             tests/diffusion/distributed/test_sana_video_sp_numeric.py::test_sp2_matches_sp1_fp32
+            tests/diffusion/distributed/test_sana_video_sp_numeric.py::test_sp2_bf16_drift_informational
             -m "full_model and diffusion and parallel and rocm and MI325 and cards_2"
+
+      # CUDA NIGHTLY runs this file under torchrun on H100. The LingBot registry
+      # case checks the CUDA-only VAE fast-path install and is deselected.
+      - label: "Wan VAE Spatial Fast Path · 2 GPUs"
+        agent_pool: mi300_2
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 40
+        source_file_dependencies: diffusion_wan_vae_spatial_shard
+        commands:
+          - >-
+            timeout --signal=TERM --kill-after=2m 30m
+            torchrun --standalone --nnodes=1 --nproc-per-node=2 -m pytest -sv
+            tests/diffusion/distributed/test_wan_spatial_fastpath.py
+            --deselect tests/diffusion/distributed/test_wan_spatial_fastpath.py::test_registry_preserves_lingbot_streaming_spatial_decoder
+            -m 'full_model and rocm and MI325 and cards_2' --run-level "full_model" -rs
 
       - label: "SANA-Video Sequence Parallel Numerics · 4 GPUs"
         agent_pool: mi300_4
@@ -2764,3 +2783,22 @@ steps:
               fi
             fi
             (exit "$$status")
+
+  - group: ":full_moon: ROCm Diffusion E2E Parity MI300 Nightly"
+    steps:
+      # CUDA NIGHTLY "HunyuanImage3 Accuracy Test" DiT TP4 IT2I case.
+      - label: "HunyuanImage3 DiT TP4 IT2I Accuracy · 4-GPU"
+        agent_pool: mi300_4
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 180
+        source_file_dependencies: [diffusion_hunyuan_image3_accuracy, rocm_diffusion_nightly_runner]
+        artifact_paths:
+          - artifacts/rocm-hunyuan-image3-accuracy-4gpu/**/*
+        commands:
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            4 1 165m rocm-hunyuan-image3-accuracy-4gpu
+            tests/e2e/accuracy/test_hunyuan_image3.py::test_hunyuan_image3_dit_tp4_it2i_online
+            -m 'full_model and rocm and MI325 and cards_4'

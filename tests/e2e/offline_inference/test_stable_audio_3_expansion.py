@@ -6,10 +6,9 @@
 This file mirrors tests/e2e/offline_inference/test_stable_audio_expansion.py for SA3.
 
 The DiT + SAME autoencoder are ported (see vllm_omni/diffusion/models/stable_audio_3/).
-Point ``STABLE_AUDIO_3_TEST_MODEL`` at a directory prepared by
-``tools/download_stable_audio_3.py`` (which writes
-the ``model_index.json`` / ``transformer/config.json`` the engine needs); it defaults
-to the bare HF repo id otherwise.
+``STABLE_AUDIO_3_TEST_MODEL`` defaults to the bare HF repo id, which resolves to
+``StableAudio3Pipeline`` without a ``model_index.json`` (#11018); it can also point
+at a local copy of the checkpoint.
 """
 
 from __future__ import annotations
@@ -69,10 +68,8 @@ def _generate_short_sa3_clip(
 @hardware_test(res={"cuda": "L4"})
 def test_stable_audio_3_short_clip_smoke() -> None:
     """SA3 short-clip smoke test — checks basic text→audio works end-to-end."""
-    # ``model_class_name`` must be passed explicitly: the default-stage-cfg
-    # factory reads it from ``kwargs`` when deciding ``final_output_type``
-    # (#2077), before ``model_index.json`` auto-resolution runs.
-    omni = Omni(model=_MODEL_REPO, model_class_name="StableAudio3Pipeline")
+    # No ``model_class_name``: the bare Hub ID must resolve on its own (#11018).
+    omni = Omni(model=_MODEL_REPO)
     try:
         audio = _generate_short_sa3_clip(omni)
 
@@ -96,6 +93,7 @@ def test_stable_audio_3_variable_length() -> None:
     """SA3 variable-length test — verifies latents scale to requested duration.
 
     This is SA3-distinctive vs SA Open 1.0 (which has fixed sample_size).
+    Keeps the explicit ``model_class_name`` so that path stays covered too.
     """
     omni = Omni(model=_MODEL_REPO, model_class_name="StableAudio3Pipeline")
     try:

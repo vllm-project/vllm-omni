@@ -598,6 +598,17 @@ _OMNI_MODELS = {
         "runtime",
         "Yue2ForCausalLM",
     ),
+    ## ACE-Music-V1-Flash (text-to-music; looped Qwen3.5 AR -> 2B DiT + 48 kHz SpecDecoder)
+    "AceMusicFlashARForConditionalGeneration": (
+        "ace_music_flash",
+        "loop_lm",
+        "AceMusicFlashARForConditionalGeneration",
+    ),
+    "AceMusicFlashAcousticForConditionalGeneration": (
+        "ace_music_flash",
+        "acoustic",
+        "AceMusicFlashAcousticForConditionalGeneration",
+    ),
 }
 
 
