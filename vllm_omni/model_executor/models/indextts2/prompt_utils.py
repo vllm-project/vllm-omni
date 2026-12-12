@@ -44,11 +44,15 @@ def estimate_indextts2_prefill_prompt_len(
     text_normalization: bool = True,
     tokenizer_file: str = INDEXTTS25_TOKENIZER_FILE,
     text_preprocessed: bool = False,
+    max_text_tokens: int | None = None,
 ) -> int:
     """Return the placeholder prompt length expected by the IndexTTS2 talker.
 
     IndexTTS 2 uses 34 conditioning tokens. IndexTTS 2.5 uses one projected
     CAMPPlus speaker token followed by two zero tokens.
+
+    With ``max_text_tokens``, IndexTTS 2 text longer than the talker's text
+    position table raises ``ValueError`` instead of indexing past the table.
     """
     if model_type == "indextts2_5":
         text_ids, _ = prepare_indextts25_text(
@@ -65,7 +69,12 @@ def estimate_indextts2_prefill_prompt_len(
         )
     else:
         tokenizer = _get_text_tokenizer(model_id_or_path)
-        text_token_count = len(tokenizer.encode(text, add_special_tokens=False)) + _V2_TEXT_WRAPPER_TOKENS
+        text_token_count = len(tokenizer.encode(text, add_special_tokens=False))
+        if max_text_tokens is not None and text_token_count > max_text_tokens:
+            raise ValueError(
+                f"IndexTTS2 input text is {text_token_count} tokens; the model supports at most {max_text_tokens}"
+            )
+        text_token_count += _V2_TEXT_WRAPPER_TOKENS
         conditioning_prefix_tokens = _V2_CONDITIONING_PREFIX_TOKENS
     return conditioning_prefix_tokens + text_token_count + _START_MEL_TOKENS
 

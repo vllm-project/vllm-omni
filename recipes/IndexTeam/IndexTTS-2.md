@@ -135,6 +135,9 @@ curl http://localhost:8092/v1/audio/speech \
 - Streaming limitation: `async_chunk` is disabled in
   `vllm_omni/deploy/indextts2.yaml`; S2Mel requires the full mel-code sequence
   before audio generation.
+- Input length: one request accepts at most 600 BPE text tokens (the
+  checkpoint's `max_text_tokens`). Longer input is rejected with HTTP 400;
+  IndexTTS-2 has no automatic segmentation, so split long text client-side.
 - First request can be slower because reference encoders and auxiliary models
   are lazily loaded and cached.
 - The tokenizer normalizes Chinese punctuation before BPE encoding, including
