@@ -719,11 +719,17 @@ def _npu_apply_rope_table(
     half-width cos/sin values from the packed table; expand them to H3's
     non-interleaved 96-D rotary layout. The 32 non-rotary head dimensions
     bypass the kernel.
+
+    ``x`` is modified in place: the rotated channels are written back into it
+    and ``x`` itself is returned, so the result keeps ``x``'s dtype. Callers
+    must pass a tensor whose contents they no longer need
+    (``_npu_qk_norm_rope`` passes fresh RMSNorm outputs). Inference only: the
+    in-place write is not autograd-safe.
     """
     import torch_npu
 
     half = rotary_dim // 2
-    x_rot, x_pass = x[..., :rotary_dim], x[..., rotary_dim:]
+    x_rot = x[..., :rotary_dim]
     cos = rope_table[..., :half]
     sin = rope_table[..., half:]
 
@@ -734,7 +740,10 @@ def _npu_apply_rope_table(
     sin = sin.unsqueeze(0).unsqueeze(2).repeat(1, 1, 1, 2)
     x_rot = torch_npu.npu_rotary_mul(x_rot.unsqueeze(0), cos, sin).squeeze(0)
 
-    return torch.cat((x_rot, x_pass), dim=-1)
+    # Write the rotated channels back instead of concatenating a new full-width
+    # copy of every head; the pass-through channels are already in place.
+    x[..., :rotary_dim].copy_(x_rot)
+    return x
 
 
 def _npu_qk_norm_rope(

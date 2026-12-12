@@ -191,6 +191,39 @@ def test_npu_qk_norm_rope_ignores_installed_mindiesd(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.cpu
+def test_npu_apply_rope_table_writes_back_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the in-place contract of ``_npu_apply_rope_table``.
+
+    The rotated channels are written back into the tensor that was passed in
+    and that same tensor is returned: no full-width copy is rebuilt, and the
+    pass-through channels are left as they were.
+    """
+    from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
+
+    def npu_rotary_mul(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor):
+        half = _ROTARY_DIM // 2
+        return torch.cat(
+            (
+                x[..., :half] * cos[..., :half] - x[..., half:] * sin[..., :half],
+                x[..., half:] * cos[..., half:] + x[..., :half] * sin[..., half:],
+            ),
+            dim=-1,
+        )
+
+    monkeypatch.setitem(sys.modules, "torch_npu", types.SimpleNamespace(npu_rotary_mul=npu_rotary_mul))
+    q, _, q_weight, _, rope_table = _inputs()
+    x = F.rms_norm(q, (_HEAD_DIM,), q_weight, _EPS)
+    pass_through = x[..., _ROTARY_DIM:].clone()
+    expected, _ = _reference(q, q, q_weight, q_weight, rope_table)
+
+    out = fused._npu_apply_rope_table(x, rope_table, _ROTARY_DIM)
+
+    assert out is x
+    torch.testing.assert_close(out[..., _ROTARY_DIM:], pass_through, atol=0, rtol=0)
+    torch.testing.assert_close(out, expected, atol=0, rtol=0)
+
+
+@pytest.mark.cpu
 def test_npu_eagle_receives_original_packed_qkv(monkeypatch: pytest.MonkeyPatch) -> None:
     from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
 
