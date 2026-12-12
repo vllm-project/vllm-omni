@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +16,26 @@ from vllm_omni.worker.talker_cuda_graph import (
 )
 
 pytestmark = pytest.mark.core_model
+
+
+@pytest.mark.cpu
+def test_framewise_kv_snapshot_restores_one_frame_per_row_across_shared_and_separate_slot_maps():
+    caches = {name: torch.arange(12).reshape(2, 1, 6, 1) + offset for offset, name in enumerate(("a", "b", "c"))}
+    shared = torch.tensor([[1, 2], [7, 8], [-1, -1]])
+    separate = torch.tensor([[3, 4], [3, 5], [-1, -1]])
+    tx = FlashAttentionKVTransaction(caches, {"a": shared, "b": shared, "c": separate})
+    saved = tx.snapshot(first_frame_only=True)
+    assert saved["a:slots"].tolist() == saved["b:slots"].tolist() == [1, 7]
+    assert saved["c:slots"].tolist() == [3]
+    expected = {name: cache.clone() for name, cache in caches.items()}
+    for name, cache in caches.items():
+        cache.fill_(-1)
+        untouched = torch.ones(cache.numel(), dtype=torch.bool)
+        untouched[saved[name + ":slots"]] = False
+        expected[name].view(-1)[untouched] = -1
+    tx.restore(saved)
+    for name, cache in caches.items():
+        torch.testing.assert_close(cache, expected[name])
 
 
 class _State:
@@ -135,7 +155,6 @@ class _FakeCUDA:
         monkeypatch.setattr(torch.cuda, "current_stream", lambda *args: self)
         monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
         monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: self)
-        monkeypatch.setattr(torch.cuda, "graph", self.capture)
 
     def wait_stream(self, stream):
         pass
@@ -145,14 +164,13 @@ class _FakeCUDA:
         if self.failure == "registration":
             raise RuntimeError("registration failed")
 
-    @contextmanager
-    def capture(self, graph):
+    def capture_begin(self):
         self.captures += 1
         self.in_capture = True
-        try:
-            yield
-        finally:
-            self.in_capture = False
+
+    def capture_end(self):
+        assert self.in_capture
+        self.in_capture = False
 
     def replay(self):
         self.replays += 1
@@ -398,3 +416,11 @@ def test_fused_rejects_invalid_frame_count_without_advancing_state():
             state.advance, state_key="invalid", snapshot=state.snapshot, restore=state.restore, framewise=True
         )
     state.assert_matches(initial)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(("length", "bound"), [(1, 512), (512, 512), (513, 4096), (4096, 4096), (4097, 8192)])
+def test_talker_graph_context_bound_covers_every_scheduled_position(length, bound):
+    from vllm_omni.worker.talker_cuda_graph import _graph_seq_bound
+
+    assert _graph_seq_bound(length) == bound

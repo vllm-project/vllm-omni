@@ -51,7 +51,9 @@ _SEQ_BOUND_CEIL = 4096
 
 
 def _graph_seq_bound(value: int) -> int:
-    """Reuse the full Talker context bound instead of capturing per token."""
+    """Reuse one short-context graph for speech and the full bound for longer streams."""
+    if value <= 512:
+        return 512
     return max(1 << max(0, int(value) - 1).bit_length(), _SEQ_BOUND_CEIL)
 
 
@@ -68,17 +70,25 @@ class FlashAttentionKVTransaction:
     caches: dict[str, torch.Tensor]
     slots: dict[str, torch.Tensor]
 
-    def snapshot(self) -> dict[str, torch.Tensor]:
+    def snapshot(self, *, first_frame_only: bool = False) -> dict[str, torch.Tensor]:
         saved = {}
+        slot_groups = {}
         for name, cache in self.caches.items():
             if cache.ndim != 4:
                 raise ValueError("CUDA K-step KV transaction requires [blocks, heads, tokens, 2*head_dim]")
-            slots = self.slots[name].reshape(-1).long()
-            slots = torch.unique(slots[slots >= 0])
-            if slots.numel() and bool((slots >= cache.shape[0] * cache.shape[2]).any()):
-                raise ValueError("CUDA K-step KV slot exceeds the bound cache")
+            source = self.slots[name]
+            key = (id(source), cache.shape[0], cache.shape[2])
+            if key not in slot_groups:
+                # Framewise warmup and capture both start at cursor zero.
+                selected = source[:, 0] if first_frame_only else source
+                slots = selected.reshape(-1).long()
+                slots = torch.unique(slots[slots >= 0])
+                if slots.numel() and bool((slots >= cache.shape[0] * cache.shape[2]).any()):
+                    raise ValueError("CUDA K-step KV slot exceeds the bound cache")
+                slot_groups[key] = slots
+            slots = slot_groups[key]
             saved[name + ":slots"] = slots
-            saved[name] = cache[slots // cache.shape[2], :, slots % cache.shape[2], :].clone()
+            saved[name] = cache[slots // cache.shape[2], :, slots % cache.shape[2], :]
         return saved
 
     def restore(self, saved: dict[str, torch.Tensor]) -> None:
@@ -283,8 +293,16 @@ class CUDANarrowStep:
                         for generator in generators:
                             if generator is not None:
                                 graph.register_generator_state(generator)
-                        with torch.cuda.graph(graph):
-                            output = forward_frames()
+                        # Reuse the warmed side stream after the caller restored
+                        # KV and sampling state. Online shape admission should
+                        # not flush the process's device and pinned host caches.
+                        stream.wait_stream(current)
+                        with torch.cuda.stream(stream):
+                            graph.capture_begin()
+                            try:
+                                output = forward_frames()
+                            finally:
+                                graph.capture_end()
                 except Exception as exc:
                     capture_error = exc
                 finally:
@@ -519,11 +537,17 @@ def run_cuda_fused_step(
     transaction = FlashAttentionKVTransaction(caches, {name: slots for name, (slots, _) in narrow.layer_steps.items()})
 
     generators = tuple(g for g in getattr(owner, "_cuda_kstep_generators", ()) if g is not None)
+    framewise = bool(
+        getattr(owner, "_cuda_kstep_rng_increment", 0)
+        and workspace.exponential_noise is not None
+        and not generators
+        and torch.version.hip is None
+    )
 
     def snapshot():
         return (
             workspace.snapshot(),
-            transaction.snapshot(),
+            transaction.snapshot(first_frame_only=framewise),
             narrow.inputs_embeds.clone(),
             tuple(g.get_state() for g in generators),
         )
@@ -542,12 +566,7 @@ def run_cuda_fused_step(
         getattr(owner, "_cuda_kstep_sampling", ()),
         cache_fingerprint,
     )
-    if (
-        getattr(owner, "_cuda_kstep_rng_increment", 0)
-        and workspace.exponential_noise is not None
-        and not generators
-        and torch.version.hip is None
-    ):
+    if framewise:
         logger.info_once("[kstep-cuda-framewise] Replaying one frame graph with device-selected metadata/noise/output")
         hidden, stops = _run_cuda_framewise_step(
             narrow,

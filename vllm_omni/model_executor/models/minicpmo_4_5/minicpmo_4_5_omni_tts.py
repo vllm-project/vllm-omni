@@ -56,6 +56,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import (
     TalkerCodecDeviceState,
     TalkerCodecSampleResult,
     TalkerCudaKStepState,
+    _truncate_codec_logits,
     codec_sample_result,
     draw_seeded_codec_ids,
     greedy_codec_sample,
@@ -2358,13 +2359,15 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if vocab_size:
             widths.add(int(vocab_size))
         for rows in (1, 2):
+            generators = [torch.Generator(device=target) for _ in range(rows)]
             for width in sorted(w for w in widths if w > 0):
                 draws = torch.empty((rows, width), dtype=torch.float32, device=target)
-                fill_exponential_rows(
-                    draws,
-                    [torch.Generator(device=target) for _ in range(rows)],
-                    list(range(rows)),
-                )
+                fill_exponential_rows(draws, generators, list(range(rows)))
+            # Device-indexed K-step noise uses a separate Triton specialization.
+            steps = torch.empty((frames, rows, _CODEC_VOCAB_SIZE), dtype=torch.float32, device=target)
+            fill_exponential_steps(steps, tuple(generators))
+            if 0 < self._codec_top_k <= 32 and 0 < self._codec_top_p < 1:
+                _truncate_codec_logits(steps[0], top_k=self._codec_top_k, top_p=self._codec_top_p)
 
     kstep_continue_token_id = CONTINUE_TOKEN_ID
 
