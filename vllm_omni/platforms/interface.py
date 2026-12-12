@@ -399,9 +399,13 @@ class OmniPlatform(Platform):
         to ensure the event captures all completed work including
         cross-device communication results.
 
-        Returns ``None`` by default so that platforms without a native
-        implementation (ROCm, XPU, MUSA) fall through to a safe no-op.
-        Override in platform subclasses to provide real event support.
+        Returns ``None`` by default for platforms without device-event support.
+        Subclasses override this method to return a real event. When this
+        method returns ``None`` there is no event to order on.
+        ``DiffusionOutput._record_device_ready()`` calls ``synchronize()``
+        instead, so ``DiffusionOutput._wait_device_ready()`` skips
+        ``record_stream()`` (see ``vllm_omni/diffusion/data.py``).
+        ``WorkerProc._async_output_loop()`` skips ``wait_event()``.
         """
         return None
 

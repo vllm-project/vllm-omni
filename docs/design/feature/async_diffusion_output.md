@@ -118,7 +118,7 @@ the previous video; the engine must not force that storage to be released.
    - **Path 1**: `execute_model` / `execute_model_batch` → generates `rpc_id`, registers Future, waits for pump to deliver `compute_done`
    - **Path 2**: All other RPCs → `_sync_result_buffer` (pump-fed) or `_result_mq` (step-mode, no pump)
 
-5. **record_device_event** (`platforms/`): Cross-platform GPU event recording for side-stream synchronization. Implemented for CUDA, NPU, ROCm, XPU, MUSA; base class returns `None` (safe no-op).
+5. **record_device_event** (`platforms/`): Cross-platform GPU event recording for side-stream synchronization. Implemented for CUDA, NPU, ROCm, XPU, and MUSA. The base class returns `None` on platforms without device-event support. Callers then handle readiness without an event (`DiffusionOutput` synchronizes and skips `record_stream()`, and `WorkerProc._async_output_loop()` skips `wait_event()`).
 
 6. **IPC side-stream D2H** (`ipc.py`): `pack_diffusion_output_shm()` and helpers accept `d2h_stream` parameter; use `pin_memory` + `copy_(non_blocking=True)` on the side stream instead of synchronous `.cpu()`.
 
@@ -234,6 +234,9 @@ client streaming) needs no extra flag: it is enabled when `step_execution=False`
 - `vllm_omni/platforms/interface.py`: `OmniPlatform.record_device_event()` base class
 - `vllm_omni/platforms/cuda/platform.py`: `CudaOmniPlatform.record_device_event()`
 - `vllm_omni/platforms/npu/platform.py`: `NPUOmniPlatform.record_device_event()`
+- `vllm_omni/platforms/rocm/platform.py`: `RocmOmniPlatform.record_device_event()`
+- `vllm_omni/platforms/xpu/platform.py`: `XPUOmniPlatform.record_device_event()`
+- `vllm_omni/platforms/musa/platform.py`: `MUSAOmniPlatform.record_device_event()`
 - `vllm_omni/diffusion/models/hunyuan_image3/pipeline_hunyuan_image3.py`: `get_hunyuan_image3_post_process_func()`, postprocess removal
 - `vllm_omni/diffusion/registry.py`: `_DIFFUSION_POST_PROCESS_FUNCS` postprocess registry
 
