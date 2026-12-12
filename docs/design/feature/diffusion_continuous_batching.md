@@ -160,7 +160,7 @@ that do not belong in the shared contract should be stored in `state.extra`.
 Queueing and lifecycle metadata remain in the scheduler's request state.
 
 Current native pipelines that explicitly enable step execution include
-Qwen-Image, BAGEL, HunyuanImage3, and Helios. Step execution alone does not
+Qwen-Image, SD3, BAGEL, HunyuanImage3, and Helios. Step execution alone does not
 imply continuous-batching support: Qwen-Image accepts batched step states.
 BAGEL accepts batched step states for image generation with its default,
 think-mode, and single-stage deploy configs. Only the diffusion stage uses the
@@ -201,8 +201,31 @@ CFG-sensitive, LoRA, `attention_schedule` (with its source), and
 `attention_sigma_schedule` fields must be compatible, resolved as in the
 request-batch key. FIFO head-of-line blocking also applies here.
 
+SD3 adds its text encoder padding length or the supplied embedding and pooled
+tensor layouts to the step key. With classifier-free guidance, the negative
+condition also participates. SD3 attention uses unmasked text conditioning,
+so requests with distinct layouts advance in separate waves.
+
 Chunk-capable pipelines may emit intermediate results. Final-only step
 pipelines emit when the request finishes even if `streaming_output=True`.
+Streaming enables step execution automatically on pipelines that permit it.
+SD3 requires explicit `step_execution=True` in both streaming and non-streaming
+configurations. It defaults to 28 denoising steps, as in request mode. Use
+`sigmas` for custom step schedules. SD3 step mode rejects `timesteps`.
+
+### Internal SD3 snapshot handoff
+
+Pause at a completed step boundary, export the CPU snapshot, then release the
+worker state. The scheduler keeps the request parked until all ranks accept
+the restore or the caller aborts it. A fresh engine can reconstruct the
+request envelope after the caller verifies the frozen base and reinstalls the
+original runtime LoRA. The worker verifies the adapter fingerprint and
+execution profile before continuing. Quantized engines and stochastic SDE
+state are outside this snapshot contract.
+
+Derived pipelines that change the denoising algorithm must opt out of step
+execution until their step methods preserve the new algorithm's state and
+outputs.
 
 ### MixFusion (Mixed-Resolution Step Batching)
 
@@ -220,7 +243,7 @@ cost of a pipeline contract the scheduler must not assume generically:
   `diffusion_kv_mode=paged_scheduler` (request-level only). Because
   resolution only leaves the step-batch key under the `StepScheduler`,
   server-level `enable_mixfusion` also enables step execution automatically
-  (same coupling as `streaming_output`).
+  on the pipelines that support MixFusion.
 - The scheduler resolves the capability in `initialize()` and only then
   applies the shape relaxation through `mixfusion.request.relax_step_batch_key`.
   MixFusion policy and packing live under `vllm_omni/diffusion/mixfusion/`.
