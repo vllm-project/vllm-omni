@@ -586,12 +586,12 @@ def test_omni_sm120_missing_flashinfer_has_actionable_error(monkeypatch):
 @pytest.mark.parametrize("size, rate", [(64, 0.8), (128, 0.9)])
 @pytest.mark.parametrize("precision, backend", [(None, None), ("bf16", "cann"), ("fp16", "eagle")])
 def test_ascend_vsa_routes_checkpoint_geometry(monkeypatch, size, rate, precision, backend):
-    for name, option in (("FASTH3_ASCEND_PRECISION", precision), ("FASTH3_ASCEND_BSA_BACKEND", backend)):
+    for name, option in (("VLLM_OMNI_FASTH3_ASCEND_PRECISION", precision), ("VLLM_OMNI_FASTH3_ASCEND_BSA_BACKEND", backend)):
         if option is None:
             monkeypatch.delenv(name, raising=False)
         else:
             monkeypatch.setenv(name, option)
-    monkeypatch.setenv("FASTH3_ASCEND_EXPERIMENT", "vsa")
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "vsa")
     module = types.ModuleType("mindiesd")
     calls = {}
 
@@ -615,27 +615,32 @@ def test_ascend_vsa_routes_checkpoint_geometry(monkeypatch, size, rate, precisio
     assert calls["sparsity"] == rate
     torch.testing.assert_close(calls["gate_compress"], x)
 
-    monkeypatch.setenv("FASTH3_ASCEND_EXPERIMENT", "bsa")
-    monkeypatch.setenv("FASTH3_ASCEND_SPARSITY", "0.85")
+    metadata.extra.pop("vsa_h3_sparsity")
+    metadata.extra.pop("gate_compress")
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "bsa")
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", "0.85")
     _h3_impl().forward_npu(x, x, x, metadata)
     assert calls["mode"] == "bsa"
     assert calls["sparsity"] == 0.85
+    assert calls["gate_compress"] is None
 
-    monkeypatch.setenv("FASTH3_ASCEND_EXPERIMENT", "vsa")
+    metadata.extra["gate_compress"] = x
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "vsa")
     _h3_impl().forward_npu(x, x, x, metadata)
     assert calls["mode"] == "vsa"
     assert calls["sparsity"] == 0.85
 
-    monkeypatch.setenv("FASTH3_ASCEND_EXPERIMENT", "dense")
-    monkeypatch.delenv("FASTH3_ASCEND_SPARSITY")
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "dense")
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY")
     _h3_impl().forward_npu(x, x, x, metadata)
     assert calls["mode"] == "dense"
     assert calls["sparsity"] is None
+    assert calls["gate_compress"] is None
 
 
 def test_ascend_without_experiment_uses_default_sdpa(monkeypatch):
-    monkeypatch.delenv("FASTH3_ASCEND_EXPERIMENT", raising=False)
-    monkeypatch.delenv("FASTH3_ASCEND_SPARSITY", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
     monkeypatch.setitem(sys.modules, "mindiesd", types.ModuleType("mindiesd"))
     impl = _h3_impl()
     x = torch.ones(1, 67, 2, 8, dtype=torch.bfloat16)
@@ -646,7 +651,7 @@ def test_ascend_without_experiment_uses_default_sdpa(monkeypatch):
 
 
 def test_ascend_token_refiner_uses_sdpa_without_video_layout(monkeypatch):
-    monkeypatch.setenv("FASTH3_ASCEND_EXPERIMENT", "vsa")
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "vsa")
     impl = _h3_impl()
     x = torch.ones(1, 7, 2, 8, dtype=torch.bfloat16)
     metadata = AttentionMetadata(extra={"vsa_h3_tile_size": 64})
@@ -655,3 +660,15 @@ def test_ascend_token_refiner_uses_sdpa_without_video_layout(monkeypatch):
     metadata.extra["vsa_h3_sparsity"] = 0.8
     with pytest.raises(ValueError, match="complete packed video layout"):
         impl.forward_npu(x, x, x, metadata)
+
+
+def test_ascend_explicit_mode_rejects_invalid_mindie_output(monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "dense")
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
+    module = types.ModuleType("mindiesd")
+    module.vsa_attention = lambda q, k, v, **kwargs: q[:, :1]
+    monkeypatch.setitem(sys.modules, "mindiesd", module)
+    x = torch.ones(1, 67, 2, 8, dtype=torch.bfloat16)
+    metadata = _h3_metadata((3,), (4, 4, 4))
+    with pytest.raises(RuntimeError, match="BSND tensor matching the query"):
+        _h3_impl().forward_npu(x, x, x, metadata)

@@ -152,13 +152,21 @@ def test_omni_base_components_use_pinned_revision(tmp_path, monkeypatch):
 def test_ascend_startup_only_requires_mindiesd_for_explicit_mode(monkeypatch):
     monkeypatch.setattr(fasth3_checkpoint, "get_local_device", lambda: SimpleNamespace(type="npu"))
     monkeypatch.setitem(sys.modules, "mindiesd", ModuleType("mindiesd"))
-    monkeypatch.delenv("FASTH3_ASCEND_EXPERIMENT", raising=False)
-    monkeypatch.delenv("FASTH3_ASCEND_SPARSITY", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_FASTH3_ASCEND_SPARSITY", raising=False)
+    from vllm_omni.diffusion.attention.backends.fastvideo_vsa import FastVideoVSABackend, current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+    FastVideoVSABackend.validate_available()
     spec = AttentionSpec(backend="FASTVIDEO_VSA")
     fasth3_checkpoint.check_base_vsa_provider(spec, name="FastH3 Omni", tile_size=128)
 
-    monkeypatch.setenv("FASTH3_ASCEND_EXPERIMENT", "dense")
+    monkeypatch.setenv("VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT", "dense")
     with pytest.raises(ValueError, match="vsa_attention"):
+        fasth3_checkpoint.check_base_vsa_provider(spec, name="FastH3 Omni", tile_size=128)
+
+    monkeypatch.setattr(sys.modules["mindiesd"], "vsa_attention", lambda q, k, v: q, raising=False)
+    with pytest.raises(ValueError, match="vsa_attention API"):
         fasth3_checkpoint.check_base_vsa_provider(spec, name="FastH3 Omni", tile_size=128)
 
 

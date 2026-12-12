@@ -291,7 +291,7 @@ class MiniMaxH3Attention(nn.Module):
             self.total_num_heads * self.head_dim,
             bias=False,
             params_dtype=_BF16_DTYPE,
-            quant_config=None if current_omni_platform.is_npu() else self._gate_quant_config,
+            quant_config=self._gate_quant_config,
             prefix=self._gate_prefix,
         )
         if hasattr(self.to_gate_compress, "weight"):
@@ -447,7 +447,7 @@ class MiniMaxH3Attention(nn.Module):
         }
         if gate_compress is not None:
             extra["gate_compress"] = gate_compress.unsqueeze(0)
-        ascend_vsa = current_omni_platform.is_npu() and self.vsa_sparsity is not None
+        ascend_vsa = current_omni_platform.is_npu() and resolve_fasth3_ascend_attention()[0] is not None
         if (gate_compress is not None or ascend_vsa) and video_layout is not None and video_layout.video_spans:
             extra["vsa_h3_prefix_segments"] = vsa_prefix_segments
         if reference_isolation is not None and reference_isolation.reference_rows:
