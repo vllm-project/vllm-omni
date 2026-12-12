@@ -538,6 +538,7 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "ViduS3Pipeline": _not_capable(
         "pre-quantized INT8/W4A8 checkpoints on native Triton GEMM kernels; LoRA is rejected at construction"
     ),
+    "WanAnimate2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "WanDMDPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "WanI2VDMD2Pipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),
     "WanImageToVideoPipeline": _not_capable(_PENDING_DIFFUSION_MIGRATION),

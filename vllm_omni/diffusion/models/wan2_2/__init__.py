@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from vllm_omni.platforms import current_omni_platform
 
@@ -12,6 +12,11 @@ from .pipeline_wan2_2 import (
     get_wan22_pre_process_func,
     load_transformer_config,
     retrieve_latents,
+)
+from .pipeline_wan2_2_animate import (
+    Wan22AnimatePipeline,
+    get_wan22_animate_post_process_func,
+    get_wan22_animate_pre_process_func,
 )
 from .pipeline_wan2_2_i2v import (
     Wan22I2VPipeline,
@@ -29,6 +34,7 @@ from .pipeline_wan2_2_vace import (
     get_wan22_vace_post_process_func,
     get_wan22_vace_pre_process_func,
 )
+from .wan2_2_animate_transformer import WanAnimate2Transformer3DModel
 from .wan2_2_transformer import WanTransformer3DModel
 from .wan2_2_vace_transformer import VaceWanTransformerBlock, WanVACETransformer3DModel
 
@@ -47,6 +53,10 @@ __all__ = [
     "Wan22S2VPipeline",
     "get_wan22_s2v_post_process_func",
     "get_wan22_s2v_pre_process_func",
+    "Wan22AnimatePipeline",
+    "get_wan22_animate_post_process_func",
+    "get_wan22_animate_pre_process_func",
+    "WanAnimate2Transformer3DModel",
     "Wan22VACEPipeline",
     "get_wan22_vace_post_process_func",
     "get_wan22_vace_pre_process_func",
