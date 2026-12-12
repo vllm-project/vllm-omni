@@ -259,6 +259,18 @@ steps:
         commands:
           - pytest -s -v tests/e2e/online_serving/test_qwen3_tts_customvoice.py -m 'core_model and npu' --run-level 'core_model'
 
+      - label: ":sound: TTS · VoxCPM2 Test - A3"
+        key: ready-tts-voxcpm2-npu
+        source_file_dependencies: [tts_voxcpm2_function, ci_npu]
+        depends_on: image-build-a3
+        timeout_in_minutes: 60
+        mirror_hardwares: a3_npu_2
+        env:
+          VLLM_WORKER_MULTIPROC_METHOD: spawn
+          VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+        commands:
+          - pytest -s -v tests/e2e/online_serving/test_voxcpm2_tts.py -m 'slow and npu and A3 and tts' --run-level 'core_model'
+
       - label: "Diffusion · Wan22 Test"
         cancel_on_build_failing: true
         source_file_dependencies: [diffusion_wan22_function, ci_npu]

@@ -34,7 +34,7 @@ COPY requirements/npu-test.txt requirements/
 
 RUN export PIP_INDEX_URL="${NPU_CI_PYPI_INDEX_URL}" && \
     python3 -m pip install -U pip && \
-    python3 -m pip install -v -r requirements/npu-test.txt --default-timeout=60
+    python3 -m pip install -v -r requirements/npu-test.txt "voxcpm==2.0.3" --default-timeout=60
 
 # Install the same NPU dependencies that setup.py declares before copying
 # the source tree so source-only changes can reuse this layer.
