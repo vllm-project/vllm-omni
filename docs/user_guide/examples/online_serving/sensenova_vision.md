@@ -42,6 +42,12 @@ See [`sensenova_vision.yaml`](https://github.com/vllm-project/vllm-omni/tree/mai
 cd examples/online_serving/sensenova_vision
 ```
 
+The default deployment handles both plain and caption-conditioned images.
+For direct chat requests, set `max_tokens: 1` for plain generation, editing,
+and dense prediction. For `mixed`, set `extra_args.sensenova_vision_mode` to
+`caption_generate` and omit `max_tokens` or set a caption budget such as 512.
+The client supplies the prompt markers and token limits automatically.
+
 ### Text to Image (text2img)
 
 **Python client:**
@@ -59,8 +65,10 @@ python openai_chat_client.py \
 curl http://localhost:8092/v1/chat/completions \
   -H "Content-Type: application/json" \
   -d '{
-    "messages": [{"role": "user", "content": [{"type": "text", "text": "A cute corgi astronaut on the moon, cinematic"}]}],
+    "messages": [{"role": "user", "content": [{"type": "text", "text": "<|im_start|>A cute corgi astronaut on the moon, cinematic<|im_end|>"}]}],
     "modalities": ["image"],
+    "max_tokens": 1,
+    "extra_args": {"sensenova_vision_mode": "generate"},
     "height": 1024,
     "width": 1024,
     "num_inference_steps": 50,
@@ -155,7 +163,7 @@ python openai_chat_client.py \
 | `--cfg-text-scale` | `None` | Text CFG scale (forwarded to `extra_args`) |
 | `--cfg-img-scale` | `None` | Image CFG scale (forwarded to `extra_args`) |
 | `--timestep-shift` | `None` | Flow-match timestep shift (forwarded to `extra_args`) |
-| `--max-think-tokens` | `None` | Max think tokens for text modes (forwarded to `extra_args`) |
+| `--max-text-tokens` / `--max-think-tokens` | `None` | Token limit for text and captions; defaults to the server budget |
 
 ## FAQ
 

@@ -195,7 +195,7 @@ the offline-only flag.
 
 Model-specific generation parameters can be forwarded with the dedicated CLI
 flags (`--cfg-text-scale`, `--cfg-img-scale`, `--timestep-shift`,
-`--max-think-tokens`) or as a JSON object through `--extra-args`:
+`--max-text-tokens`) or as a JSON object through `--extra-args`:
 
 ```bash
 python examples/offline_inference/sensenova_vision/end2end.py \
@@ -270,9 +270,11 @@ python openai_chat_client.py \
   --output /tmp/sensenova_vision_text2img.png
 ```
 
-The `--cfg-text-scale`, `--cfg-img-scale`, `--timestep-shift`, and
-`--max-think-tokens` flags forward SenseNovaVision-specific parameters through the
-pipeline-declared `extra_args` contract.
+The default deployment handles ordinary images and caption-conditioned images
+without a restart. Both clients accept `--max-text-tokens` (legacy alias:
+`--max-think-tokens`). For direct two-stage requests set `max_tokens` to 1 for
+plain images, or omit it or use a larger limit for captions and understanding.
+Single-stage decoding uses `extra_args.max_think_tokens` instead.
 
 Equivalent curl for text2img with SenseNovaVision-specific generation parameters:
 
@@ -284,25 +286,22 @@ curl http://localhost:8092/v1/chat/completions \
       {
         "role": "user",
         "content": [
-          {"type": "text", "text": "A cute corgi astronaut on the moon, cinematic"}
+          {"type": "text", "text": "<|im_start|>A cute corgi astronaut on the moon, cinematic<|im_end|>"}
         ]
       }
     ],
     "modalities": ["image"],
+    "max_tokens": 1,
     "height": 1024,
     "width": 1024,
     "num_inference_steps": 50,
-    "cfg_text_scale": 4.0,
-    "cfg_img_scale": 1.5,
+    "extra_args": {"sensenova_vision_mode": "generate", "cfg_text_scale": 4.0, "cfg_img_scale": 1.5},
     "seed": 42
   }'
 ```
 
-The important part is that model-specific keys such as `cfg_text_scale`,
-`cfg_img_scale`, `cfg_interval`, `cfg_renorm_type`, `cfg_renorm_min`, and
-`timestep_shift` belong in the request body. The serving layer routes the
-declared keys into `OmniDiffusionSamplingParams.extra_args` for the SenseNovaVision
-pipeline.
+Put model-specific overrides such as `cfg_text_scale`, `cfg_img_scale` and
+`timestep_shift` inside `extra_args`, not at the request root.
 
 #### Verification
 
@@ -316,11 +315,12 @@ curl http://localhost:8092/v1/chat/completions \
       {
         "role": "user",
         "content": [
-          {"type": "text", "text": "A ceramic teapot on a wooden table"}
+          {"type": "text", "text": "<|im_start|>A ceramic teapot on a wooden table<|im_end|>"}
         ]
       }
     ],
     "modalities": ["image"],
+    "max_tokens": 1,
     "height": 1024,
     "width": 1024,
     "num_inference_steps": 25,

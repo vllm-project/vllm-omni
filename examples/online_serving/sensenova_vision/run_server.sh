@@ -6,8 +6,7 @@
 
 MODEL="${MODEL:-RzZ/SenseNova-Vision-7B-MoT}"
 PORT="${PORT:-8092}"
-# For caption_generate, set DEPLOY_CONFIG=vllm_omni/deploy/sensenova_vision_think.yaml
-# so the caption conditions the image. The chat response remains image-only.
+# The default deployment supports both plain and caption-conditioned images.
 DEPLOY_CONFIG="${DEPLOY_CONFIG:-vllm_omni/deploy/sensenova_vision.yaml}"
 
 echo "Starting SenseNova-Vision server..."
