@@ -22,6 +22,7 @@ steps:
             tests/platforms/npu/test_qwen3_omni_model_state.py
             tests/platforms/npu/test_npu_generation_forward_context.py
             tests/platforms/npu/test_code2wav_graph_wrapper.py
+            tests/platforms/npu/test_yuanrong_transfer_engine_connector.py
             -m 'core_model and cpu'
             --run-level 'core_model'
           - >-

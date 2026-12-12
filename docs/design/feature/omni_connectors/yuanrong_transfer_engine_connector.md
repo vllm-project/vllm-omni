@@ -116,13 +116,13 @@ edges:
 Important fields:
 
 | Parameter | Recommended Value | Notes |
-|---|---|---|
+| --- | --- | --- |
 | `host` | `"auto"` | Advertises a routable local host IP for ZMQ metadata exchange. |
 | `zmq_port` | `50051` | Base ZMQ port. The runtime applies stage/rank offsets. |
 | `rpc_port` | `"auto"` | Lets TransferEngine choose an available RPC port. |
 | `protocol` | `"ascend"` | Uses the Ascend TransferEngine backend. |
-| `device_name` | `"auto"` | Each TP worker resolves to its local logical NPU, for example `npu:0`, `npu:1`, etc. |
-| `memory_pool_device` | `"npu"` | Required for the Ascend fast path. This registers NPU memory with TransferEngine. |
+| `device_name` | `"auto"` | Each TP worker resolves to its local logical NPU, for example `npu:0`, `npu:1`, etc. An explicit name has to be `npu` or `npu:<id>`, with `<id>` a non-negative integer the worker can address. |
+| `memory_pool_device` | `"npu"` | Required for the Ascend fast path. This registers NPU memory with TransferEngine. It takes the same `npu` / `npu:<id>` forms as `device_name`. |
 | `memory_pool_size` | `1073741824` | 1 GiB per worker is a practical starting point for KV-cache transfer validation. Increase if the transfer pool is exhausted. |
 
 `memory_pool_device: "cpu"` is rejected for
@@ -131,6 +131,47 @@ can lead to Ascend P2P failures such as HCCL RA init errors, QP timeouts, or
 FFTS/SDMA runtime errors. `memory_pool_device: "cpu"` is common for
 `MooncakeTransferEngineConnector`, but Yuanrong TE on Ascend only supports
 `"npu"`.
+
+`device_name` and `memory_pool_device` are resolved before the transfer engine
+is initialized, and the resolved name reaches the engine. Both fields follow
+one rule set, and the resolver rejects, with an error that names the field and
+its accepted values:
+
+- a device of another platform (`"cpu"`, `"cuda:0"`, ...);
+- an `npu:<id>` whose id is not a non-negative integer (`"npu:"`, `"npu:abc"`,
+  `"npu:-1"`, ...);
+- an `npu:<id>` whose id is outside the range of the NPUs the process can
+  address (`"npu:4"` on a 4-card host, `"npu:8"` on a 4-card host);
+- a `${VAR}` that the environment does not define.
+
+Without those checks a wrong recipe fails later, inside the Yuanrong
+TransferEngine, at pool registration time, with an error that does not name the
+field. The device count is read from `torch.npu.device_count()`, which honours
+`ASCEND_RT_VISIBLE_DEVICES`; a host that cannot report a count skips the range
+check and only rejects a malformed id.
+
+Two details follow from the ids being *logical*:
+
+- `npu:<id>` addresses the id the process sees, not the physical card. On a
+  host that masks cards with `ASCEND_RT_VISIBLE_DEVICES=4,5`, only `npu:0` and
+  `npu:1` exist, and `npu:4` is rejected even though a card 4 is present;
+- a name is canonicalized to lower case, so `NPU:3` is resolved to `npu:3` and
+  the engine only ever sees one spelling of a device.
+
+## Tests
+
+`tests/platforms/npu/test_yuanrong_transfer_engine_connector.py` pins the
+configuration contract above on a CPU host: the device name rules, the NPU-only
+memory pool and its id rules, the port resolution, and the two cases that need
+a whole connector: a masked host, where only the visible ids are addressable,
+and a startup rejection, where the configuration is refused before the
+transfer engine, a socket or a card is touched.
+
+The file carries the `core_model` and `cpu` markers, so it runs in the CPU
+selections: the `Platforms Test` step of the NPU L2 pipeline
+(`.buildkite/npu/test-npu-ready.yml`), the `Simple Test` step of the CUDA L2
+pipeline and the `Simple · Other Test` shards of the AMD L2 pipeline, all of
+which select `tests/` with `-m 'core_model and cpu'`.
 
 ## 4-Card AR-to-DiT TP Example
 
@@ -196,7 +237,7 @@ and metadata. The actual P2P data transfer happens on the receiver side during
 ## Troubleshooting
 
 | Symptom | Likely Cause | Action |
-|---|---|---|
+| --- | --- | --- |
 | `IPv4 device IP not found` | NPU HCCN IPv4 is missing. | Run `hccn_tool -i <id> -ip -g` and configure IPv4 for every participating NPU. |
 | `P2PCommInitRootInfo failed`, `ra init failed`, `RA_QP_STATUS_TIMEOUT` | Ascend P2P/RDMA/QP setup failed. | First verify device IPv4, link health, and device-to-device ping. Then test a minimal Yuanrong TE pair outside vLLM. |
 | `fftsplus sdma error`, `context is abort` | Runtime SDMA/FFTS failure, often after an invalid or failed P2P transfer. | Use `memory_pool_device: "npu"` for Ascend TE, reduce `memory_pool_size` if OOM occurs, and isolate the failing NPU pair with a Yuanrong TE demo. |

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import queue
 import socket
@@ -65,24 +65,98 @@ class QueryResponse:
     lengths: list[int]
 
 
+def _visible_npu_device_count() -> int | None:
+    """Return how many NPUs this process can address, or None when unknown.
+
+    ``torch.npu.device_count()`` counts the logical devices that are visible
+    to this process, which is the same numbering ``npu:<id>`` addresses and
+    the same numbering the worker uses for its own device. On a host without
+    torch_npu the count is unknown, and an unknown count skips the range check
+    instead of guessing one.
+    """
+    npu = getattr(torch, "npu", None)
+    if npu is None:
+        return None
+    try:
+        count = int(npu.device_count())
+    except RuntimeError as exc:
+        logger.debug("Could not read the NPU device count: %s", exc)
+        return None
+    return count if count > 0 else None
+
+
+def _validate_npu_device_name(device_name: str, field_name: str) -> str:
+    """Return the canonical NPU device name, rejecting names the engine cannot resolve.
+
+    The device name reaches the Yuanrong TransferEngine verbatim, so a device of
+    another platform, an empty or non-numeric device id, or an id outside the
+    range of the NPUs this process can address only fails inside the engine, at
+    pool registration time, instead of at startup.
+
+    ``npu:<id>`` addresses a *logical* device: the ids are the ones
+    ``torch.npu.device_count()`` reports, so a host that masks cards with
+    ``ASCEND_RT_VISIBLE_DEVICES`` only accepts the ids that remain visible.
+    """
+    name = device_name.strip().lower()
+    if name == "npu":
+        return name
+    if not name.startswith("npu:"):
+        raise ValueError(
+            f"YuanrongTransferEngineConnector requires an NPU device for {field_name}. "
+            f"Got {field_name}={device_name!r}. Expected 'auto', 'npu' or 'npu:<id>'."
+        )
+    device_id = name.partition(":")[2]
+    if not (device_id.isascii() and device_id.isdigit()):
+        raise ValueError(
+            f"YuanrongTransferEngineConnector requires a numeric NPU device id for {field_name}. "
+            f"Got {field_name}={device_name!r}. "
+            "Expected 'auto', 'npu' or 'npu:<id>' where <id> is a non-negative integer."
+        )
+    device_count = _visible_npu_device_count()
+    if device_count is not None and int(device_id) >= device_count:
+        raise ValueError(
+            f"YuanrongTransferEngineConnector NPU device id {device_id} for {field_name} is out of range. "
+            f"Got {field_name}={device_name!r}. This process can address {device_count} NPU(s), "
+            f"so <id> must be in 0..{device_count - 1}."
+        )
+    return name
+
+
 def _resolve_device_name(configured_device: Any, protocol: str) -> str:
-    device_name = str(expand_env_value(configured_device or "auto")).strip()
-    if device_name.lower() not in AUTO_DEVICE_VALUES:
-        return device_name
-    if protocol.lower() in {"ascend", "hccl", "npu"}:
-        return f"npu:{get_connector_local_rank()}"
-    return ""
+    """Resolve the device this connector registers its transfer pool on.
+
+    ``auto`` means the worker's own logical NPU, and only for the Ascend
+    protocols; every other value has to name an NPU this connector can use.
+    An unresolved environment reference, a device of another platform or a
+    device id the engine could not resolve is rejected here instead of
+    surfacing later as an engine error.
+    """
+    configured = configured_device if configured_device is not None else "auto"
+    device_name = str(expand_env_value(configured, strict=True, field_name="device_name")).strip()
+    if device_name.lower() in AUTO_DEVICE_VALUES:
+        if protocol.lower() in {"ascend", "hccl", "npu"}:
+            return _validate_npu_device_name(f"npu:{get_connector_local_rank()}", "device_name")
+        return ""
+    return _validate_npu_device_name(device_name, "device_name")
 
 
 def _resolve_pool_device(configured_device: Any) -> str:
-    pool_device = str(expand_env_value(configured_device or "npu")).strip().lower()
-    if pool_device in AUTO_DEVICE_VALUES:
-        return "npu"
-    if not (pool_device == "npu" or pool_device.startswith("npu:")):
-        raise ValueError(
-            f"YuanrongTransferEngineConnector requires an NPU memory pool. Got memory_pool_device={pool_device!r}."
+    """Resolve the device the transfer pool is registered on.
+
+    The pool has to live on an NPU: a CPU pool makes Ascend P2P fail later,
+    inside the engine, instead of at startup. The id rules are the ones of
+    ``device_name``, because the pool is registered on a device id too.
+    """
+    pool_device = str(
+        expand_env_value(
+            configured_device if configured_device is not None else "npu",
+            strict=True,
+            field_name="memory_pool_device",
         )
-    return pool_device
+    ).strip()
+    if pool_device.lower() in AUTO_DEVICE_VALUES:
+        return "npu"
+    return _validate_npu_device_name(pool_device, "memory_pool_device")
 
 
 class YuanrongTransferEngineConnector(OmniConnectorBase):
