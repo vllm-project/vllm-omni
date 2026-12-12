@@ -12,11 +12,13 @@ repos:
       - id: debug-statements
       - id: end-of-file-fixer
         # Preserve the checksum of the unmodified third-party ABCJS bundle.
-        exclude: ^apps/ComfyUI-ABC-Preview/web/vendor/abcjs-basic-min\.cjs$
+        exclude: ^apps/ComfyUI-ABC-Preview/web/vendor/abcjs-basic-min\.cjs$|^review_evidence/
       - id: mixed-line-ending
         args: ["--fix=lf"]
+        exclude: ^review_evidence/
       - id: trailing-whitespace
         args: ["--markdown-linebreak-ext=md"]
+        exclude: ^review_evidence/
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.14.10
@@ -30,7 +32,7 @@ repos:
     hooks:
       - id: typos
         # only for staged files
-        exclude: ^apps/ComfyUI-ABC-Preview/web/vendor/abcjs-basic-min\.cjs$
+        exclude: ^apps/ComfyUI-ABC-Preview/web/vendor/abcjs-basic-min\.cjs$|^review_evidence/
 
   - repo: https://github.com/rhysd/actionlint
     # v1.7.8+ sets `go 1.24.0` in go.mod, which older Go toolchains (and most
@@ -49,7 +51,7 @@ repos:
         args: [--fix]
         files: (^docs/|^recipes/|(^|/)README\.md$|^CONTRIBUTING\.md$)
         # Agent skill docs and CLAUDE.md are not user-facing docs/READMEs.
-        exclude: (^|/)CLAUDE\.md$|^\.claude/|^\.cursor/
+        exclude: (^|/)CLAUDE\.md$|^\.claude/|^\.cursor/|^review_evidence/
 
   # Keep `local` last so `suggestion` stays the final hook. Autofix repos
   # (ruff, typos, markdownlint, trailing-whitespace, etc.) must run first;
@@ -134,6 +136,7 @@ repos:
       args: [tools/pre_commit/shellcheck.sh]
       language: system
       types: [shell]
+      exclude: ^review_evidence/
 
     - id: check-spdx-header
       name: Check SPDX headers
@@ -141,6 +144,7 @@ repos:
       language: python
       types_or: [python, pyi, rust, proto, shell]
       files: \.(py|pyi|rs|proto|sh)$
+      exclude: ^review_evidence/
 
     - id: check-forbidden-imports
       name: Check forbidden imports
@@ -148,6 +152,7 @@ repos:
       language: python
       types: [python]
       additional_dependencies: [regex]
+      exclude: ^review_evidence/
 
     - id: check-torch-cuda-call
       name: Prevent new torch.cuda API calls
@@ -155,6 +160,7 @@ repos:
       language: python
       types: [python]
       additional_dependencies: [regex]
+      exclude: ^review_evidence/
 
     - id: check-buildkite
       name: Validate Buildkite Pipelines
