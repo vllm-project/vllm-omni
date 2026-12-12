@@ -728,7 +728,8 @@ def _apply_vae_fast_paths_if_enabled(model, od_config: OmniDiffusionConfig) -> N
 
     Controlled by ``vae_fast_path`` and ``vae_encode_fast_path`` (``off`` / ``lossless`` / ``channels_last``).
     Each VAE gets the fast path registered for it in :mod:`vllm_omni.diffusion.vae_fast_path` (built in: every
-    Wan-family VAE, on CUDA, XPU and MUSA). Failures never abort model loading.
+    Wan-family VAE, on CUDA, XPU and MUSA, and the decoder-only causal-Conv3D
+    spatial padding on Ascend). Failures never abort model loading.
     """
     from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
 

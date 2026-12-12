@@ -732,6 +732,7 @@ def test_registry_hook_installs_on_supported_platform(mocker, device_type: str, 
     platform.is_cuda.return_value = device_type == "cuda"
     platform.is_xpu.return_value = device_type == "xpu"
     platform.is_musa.return_value = device_type == "musa"
+    platform.is_npu.return_value = False
     mocker.patch.object(registry_module, "current_omni_platform", platform)
 
     registry_module._apply_vae_fast_paths_if_enabled(_StubPipeline(vae), SimpleNamespace(vae_fast_path=level))
@@ -777,13 +778,24 @@ def test_partial_spatial_group_installs_tile_fastpath(monkeypatch):
     assert install_wan_vae_fastpath(vae, level="channels_last").installed
 
 
-def test_registry_hook_skips_unsupported_platform_and_non_wan_vaes(mocker) -> None:
+def test_registry_hook_supports_npu_and_skips_other_platforms_and_non_wan_vaes(mocker) -> None:
     _, vae = _build_pair(TINY_RESIDUAL, torch.float32)
     platform = mocker.Mock()
     platform.is_cuda.return_value = False
     platform.is_xpu.return_value = False
     platform.is_musa.return_value = False
+    platform.is_npu.return_value = True
     mocker.patch.object(registry_module, "current_omni_platform", platform)
+    registry_module._apply_vae_fast_paths_if_enabled(_StubPipeline(vae), SimpleNamespace(vae_fast_path="lossless"))
+    assert is_installed(vae)
+    assert set(getattr(vae, REPORT_ATTR).patched) == {"WanCausalConv3d"}
+    assert not is_encoder_installed(vae)
+
+    uninstall_wan_vae_fastpath(vae)
+    registry_module._apply_vae_fast_paths_if_enabled(_StubPipeline(vae), SimpleNamespace(vae_fast_path="channels_last"))
+    assert not is_installed(vae)
+
+    platform.is_npu.return_value = False
     registry_module._apply_vae_fast_paths_if_enabled(_StubPipeline(vae), SimpleNamespace(vae_fast_path="lossless"))
     assert not is_installed(vae)
 
@@ -801,6 +813,8 @@ def test_registry_encoder_decoder_settings_are_independent(mocker, decode_level,
     vae = AutoencoderKLWan(**CONFIG).eval()
     platform = mocker.Mock()
     platform.is_cuda.return_value = True
+    platform.is_xpu.return_value = False
+    platform.is_npu.return_value = False
     mocker.patch.object(registry_module, "current_omni_platform", platform)
     registry_module._apply_vae_fast_paths_if_enabled(
         _StubPipeline(vae), SimpleNamespace(vae_fast_path=decode_level, vae_encode_fast_path=encode_level)
@@ -817,6 +831,8 @@ def test_registry_component_failure_does_not_disable_other_component(mocker, fai
     vae = AutoencoderKLWan(**CONFIG).eval()
     platform = mocker.Mock()
     platform.is_cuda.return_value = True
+    platform.is_xpu.return_value = False
+    platform.is_npu.return_value = False
     mocker.patch.object(registry_module, "current_omni_platform", platform)
     install_name = "install_wan_vae_encoder_fastpath" if failed_component == "encoder" else "install_wan_vae_fastpath"
     mocker.patch.object(wan_vae_fastpath, install_name, side_effect=RuntimeError("injected failure"))
@@ -892,3 +908,23 @@ def test_kernel_devices_and_conv_bias_deferral_policy(
     assert rn.on_kernel_device(fake_tensor) is True
     assert fastpath_forwards._may_defer_conv_bias(owner, fake_tensor) is expected
     assert rn.on_kernel_device(torch.empty(1, device="cpu")) is False
+
+
+@pytest.mark.parametrize(
+    "exc,expected",
+    [
+        # Ascend reports exhaustion as a plain RuntimeError, the way
+        # vllm_omni/platforms/npu already recognises it.
+        (RuntimeError("NPU out of memory. Tried to allocate 2.00 GiB"), True),
+        (RuntimeError("CUDA out of memory. Tried to allocate 20.00 MiB"), True),
+        (torch.OutOfMemoryError("allocator"), True),
+        # XPU's Level Zero markers do not carry the phrase, so they stay listed.
+        (RuntimeError("native error: UR_RESULT_ERROR_OUT_OF_DEVICE_MEMORY"), True),
+        (RuntimeError("UR_RESULT_ERROR_OUT_OF_RESOURCES"), True),
+        # Anything else must still propagate out of the probe.
+        (RuntimeError("shape mismatch"), False),
+        (ValueError("out of memory"), False),
+    ],
+)
+def test_device_oom_classifier_covers_every_backend_that_declines_a_probe(exc, expected) -> None:
+    assert fastpath_forwards.is_device_oom(exc) is expected

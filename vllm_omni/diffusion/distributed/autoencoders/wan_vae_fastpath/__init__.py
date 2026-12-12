@@ -11,7 +11,11 @@ The diffusers Wan VAE and the implementations registered in :mod:`.families`
 * ``"lossless"`` (default): bit-exact rewrites of the decoder's data movement
   and normalization (fused Triton kernels with exact PyTorch fallbacks).
 * ``"channels_last"``: additionally converts decoder convolution weights to
-  channels-last memory format (faster cuDNN kernels, not bit-exact).
+  channels-last memory format (faster cuDNN kernels, not bit-exact). CUDA only.
+
+On Ascend neither of those applies: ``"lossless"`` installs only the decoder's
+bit-exact causal-Conv3D internal spatial padding, and ``"channels_last"`` is
+refused.
 * ``"off"``: leave the diffusers implementation untouched.
 
 The framework installs it from ``vllm_omni.diffusion.registry.initialize_model``
