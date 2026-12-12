@@ -573,9 +573,58 @@ source_file_dependencies:
   # Hardware presets and shared test helpers. Not a job key — do not attach this
   # to a step. Fallback-only diffs keep every job, even when a job lists a shared
   # path. Mixed diffs use normal job dependencies when any job-key prefix matches.
+  # Registry changes are only scoped when a consumer key lists the registry path.
   source_filter_fallback:
     - .buildkite/common/ci_mirror_hardwares.yml
     - tests/helpers/
+
+  # Optional Intel XPU Ready pipeline. Reuse shared CUDA scopes where source
+  # dependencies match; keep scopes here for XPU/B60-only coverage.
+  intel_xpu_diffusion_function:
+    - tests/diffusion/attention/test_sparge_attn_xpu.py
+    - tests/diffusion/batching/test_diffusion_batching.py
+    - tests/diffusion/cache/test_teacache.py
+    - tests/diffusion/lora/test_images_generations_lora.py
+    - tests/e2e/offline_inference/test_stable_audio_expansion.py
+    - tests/e2e/offline_inference/test_wan21_autoround_mxfp4.py
+    - tests/e2e/offline_inference/test_z_image.py
+    - tests/e2e/online_serving/test_nextstep_expansion.py
+    - vllm_omni/diffusion/
+    - vllm_omni/inputs/data.py
+
+  intel_xpu_omni_tts_function:
+    - *qwen2_5_omni
+    - *qwen3_tts
+    - tests/e2e/offline_inference/test_qwen2_5_omni_expansion.py
+    - tests/e2e/offline_inference/test_qwen3_tts_base.py
+    - tests/e2e/offline_inference/test_voxtral_tts_expansion.py
+    - tests/e2e/online_serving/test_voxtral_tts_expansion.py
+    - vllm_omni/model_executor/models/voxtral_tts/
+    - vllm_omni/model_executor/stage_input_processors/voxtral_tts.py
+    - vllm_omni/entrypoints/openai/tts_adapters/voxtral.py
+
+  intel_xpu_platform_function:
+    - tests/platforms/test_record_device_event.py
+    - vllm_omni/platforms/xpu/
+
+  intel_xpu_ci:
+    - .buildkite/intel/
+    - .buildkite/common/ci_source_file_dependencies.yml
+    - docker/Dockerfile.xpu
+    - requirements/xpu.txt
+
+  intel_xpu_shared_runtime:
+    - tests/engine/
+    - tests/entrypoints/
+    - tests/model_executor/
+    - tests/worker/
+    - tests/worker_v2/
+    - vllm_omni/attention/
+    - vllm_omni/engine/
+    - vllm_omni/entrypoints/
+    - vllm_omni/model_executor/
+    - vllm_omni/worker
+    - vllm_omni/worker_v2/
 
   # --- features ---
   ar_diffusion_kv:

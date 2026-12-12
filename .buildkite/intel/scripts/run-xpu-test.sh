@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-# This script build the XPU docker image and run the offline inference inside the container.
+# Local Docker runner; Buildkite's default Intel lane uses run-xpu-test-k8s.sh.
 set -ex
 
 omni_source_dir=$(git rev-parse --show-toplevel)
@@ -19,7 +19,8 @@ upstream_base_image="vllm/vllm-openai-xpu:${VLLM_VERSION}"
 local_base_image="xpu/vllm-omni-ci-base:${VLLM_VERSION}"
 # The job id in the tag keeps the 1-card and 2-card jobs of one commit from
 # deleting each other's image when they land on the same host.
-image_name="xpu/vllm-omni-ci:${BUILDKITE_COMMIT:?BUILDKITE_COMMIT must be set}-${BUILDKITE_JOB_ID:-local}"
+commit="${BUILDKITE_COMMIT:?BUILDKITE_COMMIT must be set}"
+image_name="xpu/vllm-omni-ci:${commit}-${BUILDKITE_JOB_ID:-local}"
 container_name="xpu_${BUILDKITE_COMMIT}_$(
     tr -dc A-Za-z0-9 </dev/urandom | head -c 10
     echo
@@ -94,8 +95,8 @@ resolve_vllm_base() {
 
 resolve_vllm_base
 
-# Try building the docker image. The Dockerfile fails the build unless the
-# base's vLLM is VLLM_VERSION at VLLM_COMMIT.
+# The Dockerfile checks that the base's vLLM matches VLLM_VERSION and
+# VLLM_COMMIT.
 docker_build "${image_name}" \
     --build-arg "VLLM_BASE=${base_image_name}" \
     --build-arg "VLLM_VERSION=${VLLM_VERSION}" \
@@ -161,7 +162,7 @@ time timeout -k 30 "${XPU_TEST_BUDGET}" docker run \
     bash -c '
     set -uo pipefail
     pip install tblib==3.1.0 || exit 1
-    cd /workspace/vllm-omni || exit 1
+    cd /vllm-omni || exit 1
 
     # Card budget. The agent sets ZE_AFFINITY_MASK; take its first entry for the
     # cards_1 stages and its first two for the cards_2 ones, so a test can never
@@ -317,7 +318,9 @@ PY
         stage "xpu dispatch (no card)" 15m "${one_card}" -n "${XPU_CPU_WORKERS:-8}" \
             "${xpu_path[@]}" \
             -m "core_model and cpu and not (cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)"
+    fi
 
+    if [ "${run_1card}" = 1 ]; then
         # The omni models go first and in their own process. They want the most
         # device memory of anything here - Qwen2.5-Omni colocates three stages
         # on one card at utils 0.45/0.25/0.15 - so they run on a clean card.

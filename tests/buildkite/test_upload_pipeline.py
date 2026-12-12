@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 from __future__ import annotations
 
+import copy
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -35,7 +37,10 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 CUDA_BOOTSTRAP_STEPS = Path(".buildkite/cuda/bootstrap-upload-steps.yml")
 NPU_BOOTSTRAP_STEPS = Path(".buildkite/npu/bootstrap-upload-steps.yml")
 CUDA_READY_YAML = Path(".buildkite/cuda/test-ready.yml")
+INTEL_BOOTSTRAP_STEPS = Path(".buildkite/intel/bootstrap-upload-steps.yml")
+INTEL_PIPELINE_YAML = Path(".buildkite/intel/pipeline-intel.yml")
 NIGHTLY_YAML = Path(".buildkite/cuda/test-nightly.yml")
+INTEL_READY_YAML = Path(".buildkite/intel/test-ready.yml")
 BOOTSTRAP_STEPS_TEMPLATE = """steps:
   - key: image-build
   - key: upload-ready-pipeline
@@ -208,6 +213,29 @@ def test_bootstrap_steps_loaded_from_file() -> None:
     assert "key: image-build" in steps
     assert "key: upload-ready-pipeline" in steps
     assert "placeholder:" not in steps
+
+
+def test_intel_bootstrap_reuses_image_for_opt_in_ready_upload() -> None:
+    steps = _load_bootstrap_steps(INTEL_BOOTSTRAP_STEPS)
+    decision = resolve_ci_decision(["vllm_omni/platforms/xpu/xpu_platform.py"])
+    rendered = _render_bootstrap_pipeline(
+        steps,
+        decision=decision,
+        path=INTEL_BOOTSTRAP_STEPS,
+    )
+    by_key = {step["key"]: step for step in yaml.safe_load(rendered)["steps"]}
+
+    assert by_key["intel-xpu-image-build"]["if"] == '(build.env("INTEL_XPU_READY") == "1")'
+    assert by_key["upload-intel-xpu-ready-pipeline"]["if"] == '(build.env("INTEL_XPU_READY") == "1")'
+    assert by_key["upload-intel-xpu-ready-pipeline"]["depends_on"] == "intel-xpu-image-build"
+
+    docs_only = resolve_ci_decision(["docs/intel-xpu-ready.md"])
+    skipped = _render_bootstrap_pipeline(
+        steps,
+        decision=docs_only,
+        path=INTEL_BOOTSTRAP_STEPS,
+    )
+    assert yaml.safe_load(skipped)["steps"] == []
 
 
 def test_docs_only_allows_main_scheduled_nightly_weekly_only() -> None:
@@ -728,6 +756,7 @@ def test_pipeline_source_file_dependency_keys_are_registered() -> None:
         | _pipeline_dep_keys(Path(".buildkite/cuda/test-merge.yml"))
         | _pipeline_dep_keys(Path(".buildkite/cuda/test-nightly.yml"))
         | _pipeline_dep_keys(Path(".buildkite/cuda/test-weekly.yml"))
+        | _pipeline_dep_keys(INTEL_READY_YAML)
         | _pipeline_dep_keys(Path(".buildkite/amd/test-amd-nightly.yml"))
         | _pipeline_dep_keys(Path(".buildkite/amd/test-amd-weekly.yml"))
         | _pipeline_dep_keys(Path(".buildkite/npu/test-npu-ready.yml"))
@@ -792,6 +821,90 @@ def test_source_filter_nightly_yaml_does_not_select_ready_platform_jobs(
     }
     assert _surviving_labels(doc, [nightly], pipeline_path=ready) == set()
     assert _surviving_labels(doc, [nightly, "pkg/alpha/model.py"], pipeline_path=ready) == {"Alpha"}
+
+
+def test_intel_xpu_ready_pipeline_filters_by_supported_sources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
+    doc = yaml.safe_load(INTEL_READY_YAML.read_text(encoding="utf-8"))
+
+    def selected_labels(changed_files: list[str]) -> set[str]:
+        rendered = _render_test_pipeline(
+            copy.deepcopy(doc),
+            changed_files=changed_files,
+            pipeline_path=INTEL_READY_YAML,
+        )
+        return {step["label"] for step in _iter_steps(rendered) if "label" in step}
+
+    assert selected_labels(["tests/diffusion/batching/test_diffusion_batching.py"]) == {
+        "Intel XPU: Core model · 1 card",
+        "Intel XPU: Core model · 2 cards",
+        "Intel XPU: Advanced model · 1 card",
+    }
+    assert selected_labels(["vllm_omni/model_executor/models/qwen3_omni/qwen3_omni.py"]) == {
+        "Intel XPU: Core model · 1 card",
+        "Intel XPU: Core model · 2 cards",
+        "Intel XPU: Advanced model · 1 card",
+        "Intel XPU: Omni · 1 card",
+    }
+    assert selected_labels(["docker/Dockerfile.xpu"]) == {
+        "Intel XPU: Core model · 1 card",
+        "Intel XPU: Core model · 2 cards",
+        "Intel XPU: MXFP8 quantization · 1 card",
+        "Intel XPU: Advanced model · 1 card",
+        "Intel XPU: Omni · 1 card",
+    }
+    assert selected_labels([".buildkite/common/ci_source_file_dependencies.yml"]) == {
+        "Intel XPU: Core model · 1 card",
+        "Intel XPU: Core model · 2 cards",
+        "Intel XPU: MXFP8 quantization · 1 card",
+        "Intel XPU: Advanced model · 1 card",
+        "Intel XPU: Omni · 1 card",
+    }
+
+
+def test_intel_default_pipeline_uses_k8s_and_consistent_image_pins() -> None:
+    doc = yaml.safe_load(INTEL_PIPELINE_YAML.read_text(encoding="utf-8"))
+    steps = list(_iter_steps(doc))
+    build = next(step for step in steps if step.get("key") == "intel-xpu-image-build")
+    image_env = build["env"]
+
+    dockerfile = Path("docker/Dockerfile.xpu").read_text(encoding="utf-8")
+    version = re.search(r"^ARG VLLM_VERSION=(.+)$", dockerfile, re.MULTILINE)
+    commit = re.search(r"^ARG VLLM_COMMIT=(.+)$", dockerfile, re.MULTILINE)
+    assert version is not None and commit is not None
+    assert image_env["VLLM_VERSION"] == version.group(1)
+    assert image_env["VLLM_COMMIT"] == commit.group(1)
+
+    bootstrap = yaml.safe_load(
+        Path(".buildkite/intel/bootstrap-upload-steps.yml").read_text(encoding="utf-8")
+    )
+    assert bootstrap["env"] == image_env
+    build_script = Path(".buildkite/intel/scripts/build-xpu-ci-image.sh").read_text(
+        encoding="utf-8"
+    )
+    assert '--build-arg "VLLM_VERSION=${VLLM_VERSION}"' in build_script
+    assert '--build-arg "VLLM_COMMIT=${VLLM_COMMIT}"' in build_script
+
+    test_steps = [step for step in steps if step.get("key", "").startswith("intel-xpu-test-")]
+    assert len(test_steps) == 4
+    for step in test_steps:
+        assert step["depends_on"] == "intel-xpu-image-build"
+        assert step["agents"]["queue"] == "intel-gpu-k8s"
+        assert step["command"].startswith(
+            "bash /vllm-omni/.buildkite/intel/scripts/run-xpu-test-k8s.sh all "
+        )
+        pod_spec = step["plugins"][0]["kubernetes"]["podSpec"]
+        container = pod_spec["containers"][0]
+        assert container["image"] == (
+            "public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:"
+            "${BUILDKITE_COMMIT}-intel-xpu-ready"
+        )
+        assert pod_spec["resourceClaims"][0]["resourceClaimTemplateName"] in {
+            "b70-1",
+            "b70-2",
+        }
 
 
 @pytest.mark.parametrize(
@@ -1043,6 +1156,10 @@ def test_source_filter_fallback_is_fallback_when_no_job_key_matches(
     # Only pipeline YAML / fallback paths → no listed prefix match → keep every step.
     for changed in [pipeline_yaml.as_posix(), *shared_paths]:
         assert surviving_keys([changed]) == {"ungated", "gated_a", "gated_b"}, changed
+
+    # Registry edits are covered by CPU-side config tests and do not fan out to
+    # every hardware pipeline; consumers can opt into the path through a job key.
+    assert surviving_keys([".buildkite/common/ci_source_file_dependencies.yml"]) == {"ungated"}
 
     # A different pipeline YAML is not a fallback for this upload.
     assert surviving_keys([".buildkite/cuda/test-nightly.yml"]) == {"ungated"}
