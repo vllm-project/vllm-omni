@@ -1,17 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Unit tests for the VoxCPM2 non-streaming badcase guard.
-
-Pure numpy on the CPU: no model, no NPU. The guard mirrors upstream
-VoxCPM2's retry_badcase for the non-streaming finalize path; the retry
-loop itself (retryable TTSGenerationError -> fresh-seed re-render) is
-covered by ``test_serving_speech.py::test_nonstream_retries_retryable_generation_error_once``.
-"""
+"""Unit tests for the VoxCPM2 non-streaming badcase guard."""
 
 import numpy as np
 import pytest
 
+import vllm_omni.entrypoints.openai.serving_speech as serving_speech
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 from vllm_omni.entrypoints.openai.serving_speech import (
     _BADCASE_MARGIN_S,
@@ -21,20 +16,22 @@ from vllm_omni.entrypoints.openai.serving_speech import (
     OmniOpenAIServingSpeech,
     TTSGenerationError,
 )
+from vllm_omni.entrypoints.openai.tts_adapters.voxcpm2_digits import spoken_cjk_count
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 class _GuardHost:
-    """Bind the guard method only — the thresholds are module globals the
-    method reads directly, so the tests exercise the real production reads
-    (no test-host mirroring that could mask a serving failure)."""
-
     _voxcpm2_badcase_guard = OmniOpenAIServingSpeech._voxcpm2_badcase_guard
 
 
 _HOST = _GuardHost()
 _SR = 48000
+
+
+class _FakeNormalizer:
+    def normalize(self, text: str) -> str:
+        return text.replace("3", "三")
 
 
 def _audio(seconds: float, rms: float = 0.09) -> np.ndarray:
@@ -54,7 +51,6 @@ def _cjk(n: int) -> str:
 
 
 def test_melodization_is_detected_and_retryable():
-    # 8 CJK chars at > 0.64 s/char (+ margin) = a singing render.
     text = _cjk(8) + "。"
     audio = _audio(seconds=8 * 0.80, rms=0.05)
     with pytest.raises(TTSGenerationError, match="melodization") as exc_info:
@@ -87,22 +83,48 @@ def test_healthy_speech_passes_through():
 
 
 def test_english_text_passes_through_unvalidated():
-    # The criteria are calibrated on CJK renders; < 2 CJK chars skips.
-    audio = _audio(seconds=0.5, rms=0.0)  # even silence is not judged here
+    audio = _audio(seconds=0.5, rms=0.0)
     _HOST._voxcpm2_badcase_guard(audio, _SR, _request("Hello world"))
 
 
 def test_empty_audio_passes_through():
-    # Zero-length output is the Audex contract's business, not this guard's.
     _HOST._voxcpm2_badcase_guard(np.zeros(0, dtype=np.float32), _SR, _request(_cjk(8)))
 
 
-def test_env_gate_disables_the_guard(monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_SPEECH_BADCASE_GUARD", "0")
-    audio = _audio(seconds=8 * 0.80, rms=0.05)  # would be melodization
+@pytest.mark.parametrize("value", ["0", "false", "no", "off", "OFF", " False "])
+def test_falsy_spellings_disable_the_guard(monkeypatch, value):
+    monkeypatch.setenv("VLLM_OMNI_SPEECH_BADCASE_GUARD", value)
+    audio = _audio(seconds=8 * 0.80, rms=0.05)
     _HOST._voxcpm2_badcase_guard(audio, _SR, _request(_cjk(8) + "。"))
+
+
+@pytest.mark.parametrize("value", ["1", "true", "on", "yes", " 1 "])
+def test_other_values_keep_the_guard_on(monkeypatch, value):
+    monkeypatch.setenv("VLLM_OMNI_SPEECH_BADCASE_GUARD", value)
+    audio = _audio(seconds=8 * 0.80, rms=0.05)
+    with pytest.raises(TTSGenerationError, match="melodization"):
+        _HOST._voxcpm2_badcase_guard(audio, _SR, _request(_cjk(8) + "。"))
 
 
 def test_threshold_constants_are_the_calibrated_band():
     assert (_BADCASE_MAX_S_PER_CHAR, _BADCASE_MARGIN_S) == (0.64, 0.4)
     assert (_BADCASE_MIN_S_PER_CHAR, _BADCASE_SILENCE_RMS) == (0.10, 0.004)
+
+
+def test_spoken_cjk_count_uses_the_normalized_text():
+    assert spoken_cjk_count("我有3个苹果", _FakeNormalizer()) == 6
+    assert spoken_cjk_count("我有3个苹果", None) == 5
+    assert spoken_cjk_count("Hello world", _FakeNormalizer()) == 0
+
+
+def test_mixed_digit_text_is_judged_on_the_spoken_text(monkeypatch):
+    monkeypatch.setattr(serving_speech, "_text_normalizer", lambda: _FakeNormalizer())
+    audio = _audio(seconds=5 * 0.75, rms=0.09)
+    _HOST._voxcpm2_badcase_guard(audio, _SR, _request("我有3个苹果"))  # must not raise
+
+
+def test_raw_text_denominator_would_false_reject_the_same_audio(monkeypatch):
+    monkeypatch.setattr(serving_speech, "_text_normalizer", lambda: _FakeNormalizer())
+    audio = _audio(seconds=5 * 0.75, rms=0.09)
+    with pytest.raises(TTSGenerationError, match="melodization"):
+        _HOST._voxcpm2_badcase_guard(audio, _SR, _request("我有个苹果"))  # 5 spoken chars only

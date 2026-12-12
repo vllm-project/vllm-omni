@@ -2247,6 +2247,72 @@ class TestTTSMethods:
         assert events[1]["error"]["code"] == HTTPStatus.INTERNAL_SERVER_ERROR
         assert "failed to synthesize audio" in events[1]["error"]["message"]
 
+    @pytest.mark.asyncio
+    async def test_batch_item_retryable_generation_error_is_retried_once(
+        self,
+        speech_server,
+        mocker: MockerFixture,
+    ) -> None:
+        """A guard-detected batch item is re-rendered once with a fresh seed."""
+        from vllm_omni.entrypoints.openai.protocol.audio import (
+            BatchSpeechRequest,
+            SpeechBatchItem,
+        )
+
+        calls: list[OpenAICreateSpeechRequest] = []
+
+        async def _generate(req, **kwargs):
+            calls.append(req)
+            if len(calls) == 1:
+                raise TTSGenerationError("VoxCPM2 badcase detected (melodization); retrying generation", retryable=True)
+            return b"retry-ok-bytes", "audio/wav"
+
+        mocker.patch.object(speech_server, "_generate_audio_bytes", new=_generate)
+        mocker.patch.object(speech_server, "_check_model", new=mocker.AsyncMock(return_value=None))
+        mocker.patch.object(speech_server, "_validate_tts_request", return_value=None)
+        speech_server._batch_max_items = 32
+
+        batch_resp = await speech_server.create_speech_batch(
+            BatchSpeechRequest(items=[SpeechBatchItem(input="Hello", voice=None)])
+        )
+        assert batch_resp.results[0].status == "success"
+        assert batch_resp.results[0].audio_data == "retry-ok-bytes"
+        assert batch_resp.succeeded == 1
+        assert len(calls) == 2
+        assert calls[0].seed is None
+        assert calls[1].seed is not None and calls[1].seed != calls[0].seed
+
+    @pytest.mark.asyncio
+    async def test_batch_item_seeded_generation_error_fails_without_retry(
+        self,
+        speech_server,
+        mocker: MockerFixture,
+    ) -> None:
+        """An explicitly seeded batch item is never re-rendered: reproducibility."""
+        from vllm_omni.entrypoints.openai.protocol.audio import (
+            BatchSpeechRequest,
+            SpeechBatchItem,
+        )
+
+        calls: list[OpenAICreateSpeechRequest] = []
+
+        async def _generate(req, **kwargs):
+            calls.append(req)
+            raise TTSGenerationError("VoxCPM2 badcase detected (melodization)", retryable=True)
+
+        mocker.patch.object(speech_server, "_generate_audio_bytes", new=_generate)
+        mocker.patch.object(speech_server, "_check_model", new=mocker.AsyncMock(return_value=None))
+        mocker.patch.object(speech_server, "_validate_tts_request", return_value=None)
+        speech_server._batch_max_items = 32
+
+        batch_resp = await speech_server.create_speech_batch(
+            BatchSpeechRequest(items=[SpeechBatchItem(input="Hello", seed=7)])
+        )
+        assert batch_resp.results[0].status == "error"
+        assert "melodization" in batch_resp.results[0].error
+        assert batch_resp.failed == 1
+        assert len(calls) == 1
+
     def test_is_tts_detection_with_tts_stage(self, mocker: MockerFixture):
         """Test TTS model detection when TTS stage exists."""
         mock_engine_client = mocker.MagicMock()
