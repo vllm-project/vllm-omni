@@ -46,7 +46,6 @@ logger = init_logger(__name__)
 
 
 def _exclude_talker_static_kernel_op(excluded_op: str) -> None:
-    # vLLM-Ascend 0.35 reads the blacklist here during compile and capture.
     if find_spec("vllm_ascend.compilation.static_kernel") is not None:
         from vllm_ascend.compilation import static_kernel
 
