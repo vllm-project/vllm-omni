@@ -1333,6 +1333,7 @@ class OmniDiffusionConfig:
     # heuristic tactics, because vLLM autotunes FlashInfer only in its LLM worker warm-up. None (default) = auto:
     # on for CUDA SM100+ with FlashInfer installed; True / False force it. The first request of a new shape is slower.
     diffusion_flashinfer_autotune: bool | None = None
+    diffusion_quack_autotune: bool | None = None
 
     # Runtime diffusion attention method (not vLLM's --kv-cache-dtype for AR models).
     # None/"auto" keeps native dtype; other values are validated by the selected backend.

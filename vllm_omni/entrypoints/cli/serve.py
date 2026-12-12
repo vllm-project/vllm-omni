@@ -920,6 +920,13 @@ class OmniServeCommand(CLISubcommand):
             ),
         )
         omni_config_group.add_argument(
+            "--diffusion-quack-autotune",
+            action=argparse.BooleanOptionalAction,
+            default=None,
+            help="Autotune Quack FP8 GEMMs in diffusion stages (enabled by default when Quack is used). "
+            "Disable to skip the tactic search for new shapes.",
+        )
+        omni_config_group.add_argument(
             "--diffusion-flashinfer-autotune",
             action=argparse.BooleanOptionalAction,
             default=None,

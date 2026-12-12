@@ -1159,6 +1159,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     linear_backend: str = "auto"
     force_cutlass_fp8: bool = False
     diffusion_flashinfer_autotune: bool | None = None
+    diffusion_quack_autotune: bool | None = None
     enable_diffusion_pipeline_profiler: bool = False
     enable_mixfusion: bool = False
     mixfusion_min_chunk_tokens: int = 256

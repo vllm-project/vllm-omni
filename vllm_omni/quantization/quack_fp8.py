@@ -16,6 +16,18 @@ logger = init_logger(__name__)
 
 _TRUTHY = {"1", "true", "yes", "on"}
 _gemm_interface = None
+_autotune = True
+
+
+@contextmanager
+def quack_autotune(enabled: bool):
+    global _autotune
+    previous = _autotune
+    _autotune = enabled
+    try:
+        yield
+    finally:
+        _autotune = previous
 
 
 def _is_quack_capable() -> bool:
@@ -133,7 +145,7 @@ def quack_scaled_fp8_mm(
         return None
     out = torch.empty(a.shape[0], b.shape[1], device=a.device, dtype=out_dtype)
     alpha = scale_a.reshape(1).float() * scale_b.reshape(1).float()
-    gemm.gemm(a, b, out=out, bias=bias, alpha=alpha, tuned=True)
+    gemm.gemm(a, b, out=out, bias=bias, alpha=alpha, tuned=_autotune)
     return out
 
 

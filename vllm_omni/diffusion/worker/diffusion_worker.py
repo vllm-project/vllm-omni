@@ -682,6 +682,14 @@ class DiffusionWorker:
     def _get_profiler(self) -> WorkerProfiler | None:
         return getattr(self, "profiler", None)
 
+    def _quack_autotune_context(self) -> AbstractContextManager[Any]:
+        setting = getattr(getattr(self, "od_config", None), "diffusion_quack_autotune", None)
+        if setting is None:
+            return nullcontext()
+        from vllm_omni.quantization.quack_fp8 import quack_autotune
+
+        return quack_autotune(setting)
+
     def _flashinfer_autotune_context(
         self,
         requests: list[Any] | None = None,
@@ -831,6 +839,7 @@ class DiffusionWorker:
             set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=self.od_config),
             set_current_vllm_config(self.vllm_config),
             cutlass_fp8_context,
+            self._quack_autotune_context(),
         ):
             self.model_runner.load_model(
                 memory_pool_context_fn=self._maybe_get_memory_pool_context,
@@ -882,7 +891,8 @@ class DiffusionWorker:
         """Run the optional, model-owned warmup once startup dummy work completes."""
         if self.model_runner is None:
             raise RuntimeError("Model runner must be initialized before Helios VAE warmup")
-        self.model_runner.run_helios_vae_warmup()
+        with self._quack_autotune_context():
+            self.model_runner.run_helios_vae_warmup()
 
     def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
         """Return native rank-local specs for every diffusion Worker."""
@@ -916,10 +926,13 @@ class DiffusionWorker:
                 )
                 return int(override)
 
-            with memory_profiling(
-                self.init_snapshot,
-                weights_memory=self.model_runner.model_memory_usage,
-            ) as profile_result:
+            with (
+                memory_profiling(
+                    self.init_snapshot,
+                    weights_memory=self.model_runner.model_memory_usage,
+                ) as profile_result,
+                self._quack_autotune_context(),
+            ):
                 self.model_runner.profile_run(profile_requests)
 
             current_omni_platform.empty_cache()
@@ -1327,7 +1340,7 @@ class DiffusionWorker:
                 logger.warning("LoRA activation skipped: %s", exc)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward") if profiler else nullcontext()
-        with ctx, self._flashinfer_autotune_context([request]):
+        with ctx, self._flashinfer_autotune_context([request]), self._quack_autotune_context():
             kwargs: dict[str, Any] = {"kv_prefetch_job": kv_prefetch_job}
             if diffusion_kv_metadata is not None:
                 kwargs["diffusion_kv_metadata"] = diffusion_kv_metadata
@@ -1361,7 +1374,7 @@ class DiffusionWorker:
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward_batch") if profiler else nullcontext()
         batch_requests = [new_req.req for new_req in scheduler_output.scheduled_new_reqs]
-        with ctx, self._flashinfer_autotune_context(batch_requests):
+        with ctx, self._flashinfer_autotune_context(batch_requests), self._quack_autotune_context():
             output = self.model_runner.execute_model_batch(scheduler_output, od_config)
         if profiler:
             profiler.step()
@@ -1380,7 +1393,7 @@ class DiffusionWorker:
                 request_ids=list(scheduler_output.scheduled_request_ids),
                 new_request_ids=[new_req.req.request_id for new_req in new_reqs],
             )
-            with ctx, tune_ctx:
+            with ctx, tune_ctx, self._quack_autotune_context():
                 output = self.model_runner.execute_stepwise(scheduler_output)
         except Exception:
             # The engine terminates every scheduled request when execution raises.
