@@ -103,6 +103,7 @@ class ResponseState:
     active_response_input_commit_seq: int | None = None
     active_response_awaits_input_commit: bool = False
     last_response_id: str | None = None
+    last_response_turn_id: int | None = None
     #: Overlapped-input: prior-turn Stage2/3 request ids still draining under
     #: their own ``response_id`` after the next turn opened a new response.
     draining_response_by_request: dict[str, str] = field(default_factory=dict)
@@ -137,6 +138,7 @@ RESPONSE_REQUEST_MEASUREMENT_ORIGIN: dict[str, str] = {
 class PlaybackLedger:
     current: DuplexPlaybackCursor = field(default_factory=DuplexPlaybackCursor)
     by_response: dict[str, DuplexPlaybackCursor] = field(default_factory=dict)
+    ack_received: bool = False
 
 
 @dataclass
@@ -643,6 +645,14 @@ class DuplexEngineSession:
         return self._response.last_response_id
 
     @property
+    def last_response_turn_id(self) -> int | None:
+        return self._response.last_response_turn_id
+
+    @property
+    def playback_ack_received(self) -> bool:
+        return self._playback.ack_received
+
+    @property
     def overlap_speech_ms(self) -> int:
         return self._input.overlap_speech_ms
 
@@ -842,6 +852,8 @@ class DuplexEngineSession:
 
     def bind_response_turn(self, turn_id: int | None) -> None:
         self._response.active_response_turn_id = turn_id
+        if turn_id is not None:
+            self._response.last_response_turn_id = turn_id
 
     def active_response_accepts_model_turn(self, turn_id: int | None) -> bool:
         if self._response.active_response_id is None:
@@ -1181,6 +1193,7 @@ class DuplexEngineSession:
         response_id = f"resp-{self.session_id}-{self.epoch}-{uuid4().hex[:8]}"
         self._response.active_response_id = response_id
         self._response.active_response_turn_id = self.turn_id if turn_id is None else int(turn_id)
+        self._response.last_response_turn_id = self._response.active_response_turn_id
         self._clear_response_request_timing()
         self._response.active_response_request_started_at_s = self._response.request_started_at_s_by_turn.pop(
             self._response.active_response_turn_id,
@@ -1626,6 +1639,7 @@ class DuplexEngineSession:
         *,
         response_id: str | None = None,
     ) -> DuplexPlaybackView:
+        self._playback.ack_received = True
         playback = self._playback_cursor_for_response(response_id)
         playback.acknowledge(played_ms, committed_ms)
         return playback.snapshot()
@@ -1764,6 +1778,8 @@ class DuplexEngineSession:
         self._playback.current = DuplexPlaybackCursor()
         if self.active_response_id is not None:
             self._playback.by_response[self.active_response_id] = self._playback.current
+        else:
+            self._response.last_response_turn_id = None
 
     def end_response(
         self,

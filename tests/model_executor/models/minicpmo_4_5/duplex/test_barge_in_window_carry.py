@@ -26,6 +26,11 @@ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm_omni.core.sched.window_policy import WindowOperation
+from vllm_omni.engine.duplex.contracts import DuplexFence
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import (
+    _apply_first_append_context_tokens,
+    build_duplex_data_plane_prompt,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import APPEND_TEXT_TOKEN_IDS_KEY
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
     MiniCPMO45Stage0DuplexRuntime,
@@ -1114,6 +1119,69 @@ def _first_input(request: Request, mode: str = "basic") -> dict:
     return duplex
 
 
+@pytest.mark.parametrize("old_control", [False, True])
+def test_rollback_to_zero_keeps_the_previous_epoch_intact(old_control):
+    sched = _scheduler()
+    new = _new_request(_stage0_id("s", 1))
+    _first_input(new)
+    units = [{**CARRIED[0], "seq": 7, "is_interruption": old_control}, CARRIED[1]]
+    _kept(sched)["s"] = {
+        "source": _stage0_id("s", 0),
+        "seq": 8,
+        "previous": [],
+        "units": units,
+        "close_on_next_input": False,
+    }
+    policy = sched._window_policy
+    policy.prepare_admission(new, 4096)
+    update = _second_append("basic")
+    duplex = update.model_intermediate_buffer["duplex"]
+    duplex["payload"] = {"duplex_interruption": True, "rollback_after_seq": 0}
+    policy.prepare_append(sched, new, update, segment_output_ids=[40], completed_terminator=CHUNK_EOS)
+
+    rollback = duplex["stage0_window"]["tail_rollback"]
+    assert rollback["cut_pos"] == 3 + 5 + 6
+    assert rollback["kept_unit_count"] == 2
+    assert rollback["reclose_last_kept"] is False
+    assert rollback["rolled_unit_inputs"] == [(1, 6)]
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_tokenizerless_first_audio_rollback_excludes_reserved_context(owned):
+    sched = _scheduler()
+    request_id = _stage0_id("s", 0)
+    new = _new_request(request_id)
+    update = _second_append("basic", high=4096)
+    duplex = update.model_intermediate_buffer["duplex"]
+    duplex["payload"] = {"duplex_interruption": True, "rollback_after_seq": 0}
+    cfg: dict[str, object] = {"duplex_window_config": duplex["runtime_config"]["duplex_window_config"]}
+    _apply_first_append_context_tokens(
+        cfg, tokenizer=None, instructions=None, initial_user_text=None, ref_sample_count=None
+    )
+    duplex["runtime_config"] = cfg
+    prompt = build_duplex_data_plane_prompt(
+        request_id=request_id,
+        fence=DuplexFence("s", turn_id=0),
+        session_config={},
+        runtime_config=cfg,
+        seq=1,
+        turn_seq=1,
+        payload={"audio": base64.b64encode(bytes(16000 * 4)).decode(), "format": "pcm_f32le"},
+        final=False,
+    )
+    new.model_intermediate_buffer = prompt["model_intermediate_buffer"]
+    first = new.model_intermediate_buffer["duplex"]
+    first["session_window_owned"] = owned
+    new.num_prompt_tokens = len(prompt["prompt_token_ids"])
+    policy = sched._window_policy
+    policy.prepare_admission(new, 4096)
+    policy.prepare_append(sched, new, update, segment_output_ids=[40], completed_terminator=CHUNK_EOS)
+    rollback = duplex["stage0_window"]["tail_rollback"]
+    assert rollback["rolled_unit_inputs"] == [(1, 11)]
+    assert rollback["cut_pos"] == first["open_input_start"] == cfg["duplex_window_prefix_tokens"] == 48
+    assert rollback["replacement_prompt_len"] == 48 + 11 + 2 + 1
+
+
 @pytest.mark.parametrize("mode", ["basic", "context", "off"])
 @pytest.mark.parametrize("parked", [True, False])
 def test_first_admission_replays_only_the_accepted_open_input(mode, parked):
@@ -1273,7 +1341,9 @@ def test_first_text_after_cancel_reopens_the_turn(backend, parked):
     token = runtime._embed_token
     previous = [31, runtime.chunk_eos_token_id, runtime.unit_end_token_id]
     kept = _MiniCPMO45CarriedWindow.pack([_MiniCPMO45WindowUnit([token(i) for i in previous], previous)])
-    policy = _scheduler()._window_policy
+    kept.sampling_history = [51, 52]
+    sched = _scheduler()
+    policy = sched._window_policy
     new = _new_request(_stage0_id("text-resume", 1))
     duplex = _first_input(new, "off")
     duplex["payload"] = {"is_speech": False} if backend else {"type": "text", "text_token_ids": [20, 21]}
@@ -1305,6 +1375,18 @@ def test_first_text_after_cancel_reopens_the_turn(backend, parked):
     assert result["num_input_tokens"] == new.num_prompt_tokens
     assert new._minicpmo45_window_units[-1]["length"] == len(closed)
     assert kept.token_ids == [previous]
+
+    state.generated_tokens.append(81)
+    control = _second_append("off")
+    interrupt = control.model_intermediate_buffer["duplex"]
+    interrupt["runtime_config"] = duplex["runtime_config"]
+    interrupt["payload"] = {"duplex_interruption": True, "rollback_after_seq": 0}
+    policy.prepare_append(sched, new, control, segment_output_ids=[81], completed_terminator=CHUNK_EOS)
+    rollback = interrupt["stage0_window"]["tail_rollback"]
+    runtime._build_tail_rollback_prefill(
+        state, rollback, seq=2, append_identity=(1, 2), force_listen=True, start_time=0.0
+    )
+    assert state.generated_tokens == [51, 52]
 
 
 def test_already_listening_at_cancel_does_not_force_next_speech_to_listen():
@@ -1513,6 +1595,79 @@ def test_new_input_padding_follows_physical_header_and_carried_rows():
     assert torch.cat(pieces)[:, 0].tolist() == ids
 
 
+@pytest.mark.parametrize("unit_padding", [0, 2])
+def test_tokenizerless_context_eviction_keeps_previous_text_inside_the_physical_template(unit_padding):
+    update = _second_append("context", context_max_units=1)
+    cfg = {"duplex_window_config": update.model_intermediate_buffer["duplex"]["runtime_config"]["duplex_window_config"]}
+    _apply_first_append_context_tokens(
+        cfg, tokenizer=None, instructions=None, initial_user_text=None, ref_sample_count=None
+    )
+    reserve = cfg["duplex_first_append_context_tokens"]
+    helper = _worker()
+    helper.stage_padding_token_id = lambda: 99
+    header = [10, 11, 12]  # Prefix, then the two suffix tokens from the worker tokenizer.
+    state = _state(
+        context_prefix_token_ids=header[:1], context_suffix_token_ids=header[1:], pending_window_unit=_unit_of([20])
+    )
+    helper.take_staged_prefill = lambda *args: {
+        "success": True,
+        "inputs_embeds": torch.cat(_unit_of([*header, 20]).embeds),
+        "input_token_ids": [*header, 20],
+    }
+    model = SimpleNamespace(
+        model_stage="llm",
+        _duplex_data_plane_helper=lambda: helper,
+        _minicpmo45_duplex_session_state=lambda *args: state,
+        _minicpmo45_duplex_prefill_kwargs=lambda *args: {"epoch": 0, "seq": 1},
+        _commit_minicpmo45_duplex_pending_samples=lambda **kwargs: None,
+        get_input_embeddings=lambda ids: ids.float().reshape(-1, 1).expand(-1, 4),
+    )
+    prompt_len = reserve + unit_padding + 1
+    ids, embeds, _ = MiniCPMO45OmniForConditionalGeneration.preprocess(
+        model,
+        torch.zeros(prompt_len, dtype=torch.long),
+        _omni_prompt_len=prompt_len,
+        duplex={
+            "session_id": "s",
+            "data_plane": True,
+            "payload": {},
+            "open_input_start": reserve,
+            "runtime_config": cfg,
+        },
+    )
+    expected_prompt = [99] * (reserve - len(header)) + header + [99] * unit_padding + [20]
+    assert ids.tolist() == embeds[:, 0].tolist() == expected_prompt
+    assert state.replay_inputs[1][2] == [99] * unit_padding + [20]
+    # Chunked prefill of this same append reuses the prepared physical rows.
+    assert state.prepared_input_token_ids == expected_prompt
+    assert state.prepared_inputs_embeds[:, 0].tolist() == expected_prompt
+    # Evict the first completed unit under context_max_units=1. Its generated
+    # text joins the system template and the newer unit stays after the suffix.
+    session = _new_request(_stage0_id("s", 0))
+    session.num_prompt_tokens = reserve + 5 + 6
+    session._minicpmo45_window_open_start = reserve + 5
+    session._minicpmo45_window_units = [{"length": 5, "generated_token_ids": [41]}]
+    update.model_intermediate_buffer["duplex"]["runtime_config"] = cfg
+    _scheduler()._update_request_as_session(session, update)
+    plan = update.model_intermediate_buffer["duplex"]["stage0_window"]
+    assert plan["previous_token_ids"] == [41] and plan["drop_units"] == 1
+    retained_len = session._minicpmo45_window_units[0]["length"]
+    state.window_units = [_unit(30, 5), _unit(50, retained_len)]
+    new_len = plan["replacement_prompt_len"] - reserve - len(plan["previous_token_ids"]) - retained_len
+    state.pending_window_unit = _unit(70, new_len)
+    rows, ids = helper._window_replacement_parts(state, plan)
+    expected = [99] * (reserve - len(header)) + [
+        10,
+        41,
+        11,
+        12,
+        *range(50, 50 + retained_len),
+        *range(70, 70 + new_len),
+    ]
+    assert ids == expected
+    assert torch.cat(rows)[:, 0].tolist() == expected
+
+
 @pytest.mark.parametrize("surplus", [0, 1])
 def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
     helper = _worker()
@@ -1523,6 +1678,8 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
         window_units=[_unit_of([12, 13])],
         pending_window_unit=_unit_of([14, 15]),
     )
+    state.pending_window_unit.seq = 3
+    state.pending_window_unit.history_before = []
     state.replay_inputs = {2: ([], 0, [], torch.zeros(0, 4))}
     helper.take_staged_prefill = lambda *args: {
         "success": True,
@@ -1545,6 +1702,7 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
         _omni_num_computed_tokens=0,
         duplex={
             "session_id": "mixed",
+            "open_input_start": 4,
             "data_plane": True,
             "payload": {},
             "runtime_config": {"duplex_window_config": {"sliding_window_mode": "basic"}},
@@ -1553,3 +1711,18 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
     expected = [10, 11, 12, 13] + [99] * surplus + [14, 15, 16, 17]
     assert ids.tolist() == expected
     assert embeds[:, 0].tolist() == expected
+
+    helper.unit_token_id = 1
+    helper.unit_end_token_id = 2
+    helper.turn_eos_token_id = 3
+    helper._special_token_ids = lambda: {}
+    rollback = helper._build_tail_rollback_prefill(
+        state,
+        {"kept_unit_count": 1, "rolled_unit_inputs": [(3, length - 4)], "in_place": True, "new_tail_len": length - 1},
+        seq=4,
+        append_identity=(1, 4),
+        force_listen=True,
+        start_time=0.0,
+    )
+    assert rollback["input_token_ids"] == [*expected[4:length], LISTEN, 2, 1]
+    assert torch.equal(rollback["inputs_embeds"][: length - 4], embeds[4:length])

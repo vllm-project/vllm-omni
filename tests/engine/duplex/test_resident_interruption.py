@@ -91,7 +91,9 @@ def _capped_reply(request_id):
 async def test_interrupt_does_not_cancel_an_inflight_append(h):
     await h.run(append_audio())
     request_id = h.stage0_request_id()
-    await h.deliver_and_settle(tts_output(request_id))
+    events = await h.deliver_and_settle(tts_output(request_id, tts_is_last_chunk=True))
+    response_id = find(events, "response.created").response_id
+    await h.run(commands.AckPlayback(response_id=response_id, played_ms=1000))
     h.port.submit_gate = asyncio.Event()
     h.submit(append_audio())
     await asyncio.wait_for(h.port.submit_started.wait(), 2)
@@ -107,6 +109,7 @@ async def test_interrupt_does_not_cancel_an_inflight_append(h):
     assert len(payloads) == 3
     assert payloads[1]["type"] == "audio"
     assert payloads[2][INTERRUPTION_KEY] is True
+    assert payloads[2]["rollback_after_seq"] == 1
     assert not h.port.aborts and not h.port.cleanups
 
 
@@ -689,6 +692,7 @@ async def test_followup_keeps_response_across_control_completion(h, input_kind, 
         h.port.submit_gate.set()
         await h.settle()
     assert h.session.input_seq == interruptions + 2 and not h.runner.closing
+    assert h.runner.run.submitted_unit_ledger[-1].turn_id == interruptions
     if input_kind == "commit":
         final = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]
         assert final["final"] is True and final["payload"]["_native_explicit_reply"] is True
@@ -774,3 +778,603 @@ async def test_text_queued_during_interruption_can_be_cancelled(h):
     await h.deliver_and_settle(_control(request_id), stage_id=0, segment_finished=True, model_turn_id=1)
     assert h.session.active_response_id is None and not h.runner.run.interruption_pending
     assert not h.port.aborts and not h.port.cleanups
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "h",
+    [{"stages": 3, "extra_body": {"silence_continuation": True, "silence_continuation_max_lead_units": 1}}],
+    indirect=True,
+)
+@pytest.mark.parametrize("partial_input", [False, True])
+async def test_silence_continuation_pauses_at_playback_lead_limit_and_resumes_on_ack(h, mocker, partial_input):
+    mocker.patch(
+        "vllm_omni.engine.duplex.session.runner.compute_silence_continuation_deadline", return_value=(0.0, 0.0)
+    )
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    assert len(h.port.submissions) == 1
+
+    events = await h.deliver_and_settle(
+        tts_output(request_id, samples=24000, text="first ", tts_is_last_chunk=True),
+        stage_id=2,
+    )
+    response_id = find(events, "response.created").response_id
+    assert len(h.port.submissions) == 1
+    assert h.runner._playback_deferred_silence is not None
+
+    if partial_input:
+        await h.run(append_audio(samples=4000))
+    await h.run(commands.AckPlayback(response_id=response_id, played_ms=1000))
+    if partial_input:
+        assert len(h.port.submissions) == 1
+        await h.run(commands.ClearInput())
+    await h.settle()
+    assert len(h.port.submissions) == 2
+    duplex_env = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]
+    assert duplex_env.get("silence_continuation") is True
+    assert h.runner._playback_deferred_silence is None
+    assert h.session.playback.played_ms == h.session.playback.sent_ms == 1000
+    assert h.runner.model.silence_continuation_playback_backpressured()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "h",
+    [{"stages": 3, "extra_body": {"silence_continuation": True, "silence_continuation_max_lead_units": 2}}],
+    indirect=True,
+)
+async def test_interrupt_attaches_playback_ack_rollback_seq_and_updates_unit_ledger(h, mocker):
+    mocker.patch(
+        "vllm_omni.engine.duplex.session.runner.compute_silence_continuation_deadline", return_value=(0.0, 0.0)
+    )
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    events = await h.deliver_and_settle(
+        tts_output(request_id, samples=24000, text="one ", tts_is_last_chunk=True),
+        stage_id=2,
+    )
+    response_id = find(events, "response.created").response_id
+    assert len(h.port.submissions) == 2
+    assert h.port.submissions[1].prompt["model_intermediate_buffer"]["duplex"].get("silence_continuation") is True
+
+    await h.deliver_and_settle(
+        tts_output(request_id, samples=48000, text="one two ", tts_is_last_chunk=True),
+        stage_id=2,
+    )
+    assert len(h.port.submissions) == 2
+
+    await h.run(append_audio(is_speech=True))
+    assert len(h.port.submissions) == 3
+    await h.run(commands.AckPlayback(response_id=response_id, played_ms=1000))
+
+    await h.run(commands.CancelResponse())
+    assert len(h.port.submissions) == 4
+    control_payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert control_payload[INTERRUPTION_KEY] is True
+    assert control_payload["rollback_after_seq"] == 1
+
+    assert not h.runner.run.submitted_unit_ledger
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "h",
+    [{"stages": 3, "extra_body": {"silence_continuation": True, "silence_continuation_max_lead_units": 1}}],
+    indirect=True,
+)
+async def test_playback_deferred_silence_resumes_on_session_update_cap_relaxation(h, mocker):
+    mocker.patch(
+        "vllm_omni.engine.duplex.session.runner.compute_silence_continuation_deadline", return_value=(0.0, 0.0)
+    )
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(
+        tts_output(request_id, samples=24000, text="first ", tts_is_last_chunk=True),
+        stage_id=2,
+    )
+    assert len(h.port.submissions) == 1
+    assert h.runner._playback_deferred_silence is not None
+
+    await h.run(commands.UpdateSession(patch={"extra_body": {"silence_continuation_max_lead_units": 0}}))
+    await h.settle()
+    assert len(h.port.submissions) == 2
+    assert h.runner._playback_deferred_silence is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "h",
+    [{"stages": 3, "extra_body": {"silence_continuation": True}}],
+    indirect=True,
+)
+async def test_post_end_of_turn_playing_interrupt_and_turn2_ack_latch_roll_back_unplayed_tail(h, mocker):
+    mocker.patch(
+        "vllm_omni.engine.duplex.session.runner.compute_silence_continuation_deadline", return_value=(0.0, 0.0)
+    )
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    events = await h.deliver_and_settle(
+        tts_output(request_id, samples=24000, text="one ", tts_is_last_chunk=True, turn_id=0),
+        stage_id=2,
+    )
+    resp1 = find(events, "response.created").response_id
+    assert len(h.port.submissions) == 2
+
+    await h.deliver_and_settle(
+        tts_output(request_id, samples=48000, text="one two.", tts_is_last_chunk=True, turn_end=True, turn_id=0),
+        stage_id=2,
+    )
+    assert h.session.active_response_id is None
+    assert h.session.turn_id == 1
+
+    await h.run(commands.AckPlayback(response_id=resp1, played_ms=1000))
+    await h.run(commands.BargeIn())
+    assert len(h.port.submissions) == 3
+    ctrl1 = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert ctrl1[INTERRUPTION_KEY] is True
+    assert ctrl1["rollback_after_seq"] == 1
+    await h.deliver_and_settle(_control(request_id), stage_id=0, segment_finished=True, model_turn_id=1)
+
+    assert h.session.playback_ack_received is True
+    await h.run(append_audio())
+    await h.deliver_and_settle(
+        tts_output(request_id, samples=72000, text="turn2 ", tts_is_last_chunk=True, turn_id=2),
+        stage_id=2,
+    )
+    await h.run(commands.CancelResponse())
+    ctrl2 = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert ctrl2[INTERRUPTION_KEY] is True
+    assert ctrl2["rollback_after_seq"] == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "h",
+    [
+        {
+            "thinker_only": True,
+            "stages": 1,
+            "extra_body": {"silence_continuation": True, "silence_continuation_max_lead_units": 1},
+        }
+    ],
+    indirect=True,
+)
+async def test_thinker_only_text_deployment_skips_audio_backpressure_and_tail_rollback(h, mocker):
+    mocker.patch(
+        "vllm_omni.engine.duplex.session.runner.compute_silence_continuation_deadline", return_value=(0.0, 0.0)
+    )
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(
+        _stage0(request_id, [SPEAK, A, CHUNK_EOS], "hello ", stop=True),
+        stage_id=0,
+        segment_finished=True,
+    )
+    assert len(h.port.submissions) == 2
+
+    await h.run(commands.CancelResponse())
+    ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert ctrl[INTERRUPTION_KEY] is True
+    assert "rollback_after_seq" not in ctrl
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "h",
+    [{"stages": 3, "extra_body": {"silence_continuation": True, "silence_continuation_max_lead_units": 1}}],
+    indirect=True,
+)
+async def test_pipelined_stage0_speak_then_fast_listen_and_completed_turn_listen_keep_ledger_aligned(h, mocker):
+    mocker.patch(
+        "vllm_omni.engine.duplex.session.runner.compute_silence_continuation_deadline", return_value=(0.0, 0.0)
+    )
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    await h.run(append_audio(is_speech=False))
+    await h.deliver_and_settle(
+        _stage0(request_id, [LISTEN], "", stop=True), stage_id=0, segment_finished=True, model_turn_id=0
+    )
+
+    await h.deliver_and_settle(
+        tts_output(request_id, samples=24000, text="hello", tts_is_last_chunk=True, turn_end=True, turn_id=0),
+        stage_id=2,
+    )
+    ledger = h.runner.run.submitted_unit_ledger
+    assert [(u.seq, u.stage0_decided, u.audio_start_ms, u.audio_completed) for u in ledger] == [
+        (1, "speak", 0, True),
+        (2, "listen", None, False),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+async def test_interrupt_before_first_tts_chunk_rolls_back_speaking_unit_preceding_listen(h):
+    await h.run(append_audio())
+    await h.run(append_audio(is_speech=False))
+    request_id = h.stage0_request_id()
+
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    await h.deliver_and_settle(
+        _stage0(request_id, [LISTEN], "", stop=True),
+        stage_id=0,
+        segment_finished=True,
+        model_turn_id=0,
+    )
+    ledger = h.runner.run.submitted_unit_ledger
+    assert [(u.seq, u.stage0_decided) for u in ledger] == [
+        (1, "speak"),
+        (2, "listen"),
+    ]
+
+    await h.run(commands.AckPlayback(played_ms=0))
+    await h.run(commands.BargeIn())
+    ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert ctrl[INTERRUPTION_KEY] is True
+    assert ctrl["rollback_after_seq"] == 0
+    assert not h.runner.run.submitted_unit_ledger
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "h",
+    [{"stages": 3, "extra_body": {"silence_continuation": True, "silence_continuation_max_lead_units": 2}}],
+    indirect=True,
+)
+@pytest.mark.parametrize("later_heard", [False, True])
+async def test_rollback_only_removes_the_unheard_suffix_after_zero_pcm(h, mocker, later_heard):
+    mocker.patch(
+        "vllm_omni.engine.duplex.session.runner.compute_silence_continuation_deadline", return_value=(0.0, 0.0)
+    )
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    events = await h.deliver_and_settle(
+        tts_output(request_id, samples=24000, text="one ", tts_is_last_chunk=True, turn_id=0),
+        stage_id=2,
+    )
+    response_id = find(events, "response.created").response_id
+    assert len(h.port.submissions) == 2
+
+    await h.run(commands.AckPlayback(response_id=response_id, played_ms=1000))
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    await h.deliver_and_settle(
+        tts_output(request_id, samples=0, text="", tts_is_last_chunk=True, turn_id=0),
+        stage_id=2,
+    )
+    unit2 = next(u for u in h.runner.run.submitted_unit_ledger if u.seq == 2)
+    assert unit2.audio_completed is True
+    assert unit2.audio_start_ms is None
+
+    if later_heard:
+        await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+        await h.deliver_and_settle(
+            tts_output(request_id, samples=48000, text="one three ", tts_is_last_chunk=True),
+            stage_id=2,
+        )
+        await h.run(commands.AckPlayback(response_id=response_id, played_ms=1100))
+        assert len(h.port.submissions) == 4
+
+    await h.run(commands.CancelResponse())
+    ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert ctrl[INTERRUPTION_KEY] is True
+    assert ctrl["rollback_after_seq"] == (3 if later_heard else 1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+@pytest.mark.parametrize("followup_heard", [False, True])
+async def test_second_interruption_uses_only_the_followup_playback(h, followup_heard):
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    events = await h.deliver_and_settle(tts_output(request_id, tts_is_last_chunk=not followup_heard), stage_id=2)
+    await h.run(commands.AckPlayback(response_id=find(events, "response.created").response_id, played_ms=500))
+    await h.run(commands.CancelResponse())
+    assert "rollback_after_seq" not in h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+
+    await h.run(commands.AppendText(text="New question"))
+    await h.deliver_and_settle(_control(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=1)
+    events = await h.deliver_and_settle(
+        tts_output(request_id, samples=48000, text="new", tts_is_last_chunk=True, turn_id=1), stage_id=2
+    )
+    if followup_heard:
+        response_id = find(events, "response.output_audio.delta").response_id
+        await h.run(commands.AckPlayback(response_id=response_id, played_ms=100))
+        await h.run(append_audio())
+    await h.run(commands.CancelResponse())
+    ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert ctrl["rollback_after_seq"] == (3 if followup_heard else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "h",
+    [{"stages": 3, "extra_body": {"silence_continuation": True, "silence_continuation_max_lead_units": 1}}],
+    indirect=True,
+)
+async def test_empty_text_unit_does_not_consume_the_continuation_audio(h, mocker):
+    mocker.patch(
+        "vllm_omni.engine.duplex.session.runner.compute_silence_continuation_deadline", return_value=(0.0, 0.0)
+    )
+    await h.run(commands.AppendText(text="Say it now."))
+    request_id = h.stage0_request_id()
+    empty = _stage0(request_id, [CHUNK_EOS], "", stop=True)
+    empty.multimodal_output["duplex_text_input"] = True
+    await h.deliver_and_settle(
+        empty,
+        stage_id=0,
+        segment_finished=True,
+        model_turn_id=0,
+        segment_token_ids=[CHUNK_EOS],
+        segment_output_metadata=empty.multimodal_output,
+    )
+    assert len(h.port.submissions) == 2
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    await h.deliver_and_settle(tts_output(request_id, tts_is_last_chunk=True), stage_id=2)
+    assert len(h.port.submissions) == 2
+    await h.run(commands.AckPlayback(response_id=h.session.active_response_id, played_ms=1000))
+    assert len(h.port.submissions) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+@pytest.mark.parametrize("decisions_arrived", [False, True])
+async def test_early_pcm_before_listen_and_speak_keeps_the_heard_input(h, decisions_arrived):
+    await h.run(append_audio())
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    events = await h.deliver_and_settle(tts_output(request_id, tts_is_last_chunk=True), stage_id=2)
+    await h.run(commands.AckPlayback(response_id=find(events, "response.created").response_id, played_ms=100))
+    # This input was submitted after the PCM and cannot have produced it.
+    await h.run(append_audio())
+    if decisions_arrived:
+        await h.deliver_and_settle(
+            _stage0(request_id, [LISTEN], "", stop=True), stage_id=0, segment_finished=True, model_turn_id=0
+        )
+        await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+        first, second, _ = h.runner.run.submitted_unit_ledger
+        assert (first.stage0_decided, first.audio_start_ms) == ("listen", None)
+        assert (second.stage0_decided, second.audio_start_ms, second.audio_completed) == ("speak", 0, True)
+
+    await h.run(commands.CancelResponse())
+    ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert ctrl["rollback_after_seq"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+async def test_two_early_tts_segments_can_roll_back_only_the_unheard_one(h):
+    await h.run(append_audio())
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    first = await h.deliver_and_settle(tts_output(request_id, tts_is_last_chunk=True), stage_id=2)
+    await h.deliver_and_settle(tts_output(request_id, samples=48000, tts_is_last_chunk=True), stage_id=2)
+    await h.run(commands.AckPlayback(response_id=find(first, "response.created").response_id, played_ms=100))
+    await h.run(commands.CancelResponse())
+    ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert ctrl["rollback_after_seq"] == 1
+
+
+@pytest.mark.asyncio
+async def test_unit_ledger_keeps_stage0_decisions_in_order_past_4096_units(h):
+    model = h.runner.model
+    for seq in range(1, 4098):
+        model._record_submitted_unit(epoch=h.session.epoch, seq=seq, turn_id=0, silence_continuation=False)
+    model._record_unit_listened({}, model_turn_id=0)
+    model.record_unit_stage0_forwarded(epoch=h.session.epoch, model_turn_id=0)
+    assert [(u.seq, u.stage0_decided) for u in h.runner.run.submitted_unit_ledger[:3]] == [
+        (1, "listen"),
+        (2, "speak"),
+        (3, None),
+    ]
+    model.prune_submitted_unit_ledger()
+    assert h.runner.run.submitted_unit_ledger[0].seq == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+async def test_unit_ledger_retains_unacknowledged_boundary_past_128_units(h):
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    events = await h.deliver_and_settle(
+        tts_output(request_id, samples=24000, text="unheard ", tts_is_last_chunk=True, turn_id=0),
+        stage_id=2,
+    )
+    response_id = find(events, "response.created").response_id
+    await h.run(commands.AckPlayback(response_id=response_id, played_ms=0))
+
+    for _ in range(130):
+        await h.run(append_audio(is_speech=True))
+    assert h.runner.run.submitted_unit_ledger[0].seq == 1
+
+    await h.run(commands.CancelResponse())
+    ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert ctrl[INTERRUPTION_KEY] is True
+    assert ctrl["rollback_after_seq"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+async def test_listen_during_initial_submit_preserves_heard_unit(h):
+    h.port.submit_gate = asyncio.Event()
+    h.submit(append_audio())
+    await asyncio.wait_for(h.port.submit_started.wait(), 2)
+    request_id = h.stage0_request_id()
+    h.deliver(_stage0(request_id, [LISTEN], "", stop=True), stage_id=0, segment_finished=True, model_turn_id=0)
+    await h.settle(timeout_s=0.05)
+    h.port.submit_gate.set()
+    await h.settle()
+    await h.run(append_audio())
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    events = await h.deliver_and_settle(
+        tts_output(request_id, samples=24000, text="heard", tts_is_last_chunk=True, turn_id=0), stage_id=2
+    )
+    await h.run(commands.AckPlayback(response_id=find(events, "response.created").response_id, played_ms=1000))
+    await h.run(append_audio())
+    await h.run(commands.CancelResponse())
+    ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert ctrl["rollback_after_seq"] == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior_input", [False, True])
+async def test_rejected_submit_removes_provisional_pcm_fence(h, mocker, prior_input):
+    if prior_input:
+        await h.run(append_audio())
+    model = h.runner.model
+
+    async def reject_with_early_pcm(submission):
+        for start_ms in (0, 1000):
+            model._record_unit_audio_progress(
+                turn_id=0,
+                previous_sent_ms=start_ms,
+                mark_duration_ms=start_ms + 1000,
+                segment_ended=True,
+                has_audio=True,
+            )
+        raise DuplexInputCapacityError("input exceeds capacity")
+
+    rejected = mocker.patch.object(h.port, "submit", side_effect=reject_with_early_pcm)
+    with pytest.raises(DuplexInputCapacityError, match="input exceeds capacity"):
+        await model._append_via_data_plane(
+            {"type": "text", "text": "test input"},
+            final=False,
+            operation_id=None,
+            expected_epoch=h.session.epoch,
+            input_audio_part=None,
+        )
+    mocker.stop(rejected)
+    assert [u.seq for u in h.runner.run.submitted_unit_ledger] == ([1] if prior_input else [])
+    assert [s.through_seq for s in model._pending_tts] == ([1] if prior_input else [])
+    await h.run(append_audio())
+    if prior_input:
+        model.record_unit_stage0_forwarded(epoch=h.session.epoch, model_turn_id=0)
+        assert h.runner.run.submitted_unit_ledger[0].audio_completed
+    model.record_unit_stage0_forwarded(epoch=h.session.epoch, model_turn_id=0)
+    assert h.runner.run.submitted_unit_ledger[-1].audio_start_ms is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "h",
+    [{"stages": 3, "extra_body": {"silence_continuation": True, "silence_continuation_max_lead_units": 2}}],
+    indirect=True,
+)
+async def test_interrupt_rolls_back_inflight_append_resolved_in_wire_order(h, mocker):
+    mocker.patch(
+        "vllm_omni.engine.duplex.session.runner.compute_silence_continuation_deadline", return_value=(0.0, 0.0)
+    )
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+
+    h.port.submit_gate = asyncio.Event()
+    h.port.submit_started.clear()
+    events = await h.deliver_and_settle(
+        tts_output(request_id, samples=24000, text="one ", tts_is_last_chunk=True, turn_id=0),
+        stage_id=2,
+    )
+    response_id = find(events, "response.created").response_id
+    await asyncio.wait_for(h.port.submit_started.wait(), 2)
+    assert [u.seq for u in h.runner.run.submitted_unit_ledger] == [1, 2]
+
+    await h.run(commands.AckPlayback(response_id=response_id, played_ms=1000))
+    h.submit(commands.CancelResponse())
+    await h.settle(timeout_s=0.05)
+
+    h.port.submit_gate.set()
+    await h.settle()
+    assert len(h.port.submissions) == 3
+    ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert ctrl[INTERRUPTION_KEY] is True
+    assert ctrl["rollback_after_seq"] == 1
+    assert not h.runner.run.submitted_unit_ledger
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "h",
+    [{"stages": 3, "extra_body": {"silence_continuation": True, "silence_continuation_max_lead_units": 1}}],
+    indirect=True,
+)
+async def test_backpressured_natural_end_of_turn_clears_stale_deferred_silence_for_buffer_clear(h, mocker):
+    mocker.patch(
+        "vllm_omni.engine.duplex.session.runner.compute_silence_continuation_deadline", return_value=(0.0, 0.0)
+    )
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    events = await h.deliver_and_settle(
+        tts_output(request_id, samples=24000, text="first ", tts_is_last_chunk=True, turn_id=0),
+        stage_id=2,
+    )
+    response_id = find(events, "response.created").response_id
+    assert h.runner._playback_deferred_silence is not None
+
+    await h.deliver_and_settle(
+        tts_output(request_id, samples=24000, text="first.", tts_is_last_chunk=True, turn_end=True, turn_id=0),
+        stage_id=2,
+    )
+    await h.run(commands.AckPlayback(response_id=response_id, played_ms=1000))
+    await h.settle()
+    assert h.runner._playback_deferred_silence is None
+    assert len(h.port.submissions) == 1
+
+    cleared = await h.run(commands.ClearOutputAudio())
+    assert types(cleared) == ["output_audio_buffer.cleared"]
+    assert not h.runner.run.interruption_pending
+    assert len(h.port.submissions) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+async def test_empty_tts_turn_cannot_roll_back_the_next_turns_heard_audio(h):
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    empty = tts_output(request_id, samples=0, text="", turn_end=True, tts_is_last_chunk=True)
+    await h.deliver_and_settle(empty, stage_id=2)
+    assert h.session.active_response_id is None
+
+    await h.run(append_audio())
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=1)
+    await h.deliver_and_settle(empty, stage_id=2)
+    assert not h.runner.run.submitted_unit_ledger[-1].audio_completed
+    events = await h.deliver_and_settle(
+        tts_output(request_id, text="heard", turn_id=1, tts_is_last_chunk=True), stage_id=2
+    )
+    await h.run(commands.AckPlayback(response_id=find(events, "response.created").response_id, played_ms=100))
+    await h.run(commands.CancelResponse())
+    ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert ctrl[INTERRUPTION_KEY] is True
+    assert "rollback_after_seq" not in ctrl
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+@pytest.mark.parametrize("third_input", [None, "before_turn_end", "after_turn_end"])
+async def test_queued_audio_is_bound_to_the_turn_that_speaks_it(h, third_input):
+    await h.run(append_audio())
+    await h.run(append_audio())
+    if third_input == "before_turn_end":
+        await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    events = await h.deliver_and_settle(tts_output(request_id, turn_end=True, tts_is_last_chunk=True), stage_id=2)
+    await h.run(commands.AckPlayback(response_id=find(events, "response.created").response_id, played_ms=1000))
+
+    if third_input == "after_turn_end":
+        await h.run(append_audio())
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=1)
+    events = await h.deliver_and_settle(
+        tts_output(request_id, samples=48000, text="new", turn_id=1, tts_is_last_chunk=True), stage_id=2
+    )
+    if third_input == "before_turn_end":
+        await h.run(commands.AckPlayback(response_id=find(events, "response.created").response_id, played_ms=100))
+    await h.run(commands.CancelResponse())
+    ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert ctrl["rollback_after_seq"] == (2 if third_input == "before_turn_end" else 1)

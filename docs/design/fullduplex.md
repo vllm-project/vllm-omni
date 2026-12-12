@@ -1061,16 +1061,49 @@ for queue updates and the final validity check before delivery.
 - **Native MiniCPM interruption retains the Thinker.** For automatic resumable
   sessions, `response.cancel`, `output_audio_buffer.clear`, explicit barge-in
   and overlap-policy barge-in stop the response and invalidate its queued
-  audio immediately. Through the existing append tail, the plugin inserts
-  `<|turn_eos|><|listen|></unit>` to close the preceding unit, replacing its
+  audio immediately. While a response is running, `silence_continuation_max_lead_units`
+  (adaptive default `2` once `playback.ack` is observed; `0` or `false` disables)
+  bounds how many unacknowledged audio units synthetic silence continuation may
+  run ahead of client playback. Once playback catches up, clearing a partial
+  real input also lets a deferred silence continuation resume.
+  On interruption, `ModelChannel` resolves `rollback_after_seq` from the
+  per-unit audio span ledger against `playback.ack`. The rollback boundary
+  stays after the last unit with any acknowledged audio, or any emitted audio
+  before the first acknowledgement. Each unit enters the ledger before stage
+  submission so early outputs can identify it. A failed submission removes
+  its entry. When PCM arrives before the Stage-0 decisions, the session matches
+  segments to SPEAK decisions in order. An interruption during that interval
+  preserves the latest input that could have
+  produced heard PCM, using segment order and the inputs submitted when each
+  segment started. Each accepted interruption retires the
+  preceding playback ledger. Units carried from an earlier epoch remain
+  eligible for window eviction but cannot be rolled back by the new epoch.
+  When trailing Stage-0 units exist after `rollback_after_seq`, the MiniCPM scheduler window policy
+  rolls back the unplayed tail in place via
+  `MiniCPMO45DuplexWindowManager.truncate_tail_blocks` (or falls back to
+  `replace_streaming_prompt` when the duplex window manager is absent): unplayed
+  `silence_continuation` units and their generated assistant speech leave KV and
+  repetition-penalty history outright. If a context window already folded an
+  unheard unit into its previous-text prefix, the scheduler replaces the
+  prompt and the worker restores the sampling history before that unit.
+  Unplayed real media units still in the window replay
+  from their cached Stage-0 pure input embeddings closed with `<|listen|></unit>`
+  (`input_length + 2`) without re-running audio or vision encoders. If the worker
+  lacks the planned inputs or their sampling-history boundary, it fails the
+  affected request. Through the
+  existing append tail, the plugin inserts
+  `<|turn_eos|><|listen|></unit>` to close the preceding kept unit, replacing its
   uncomputed speech terminator, then opens an empty `<unit>` with forced LISTEN.
   Stage 0 uses its own EOS token ID, so audio-only sessions can interrupt
   without an orchestrator tokenizer. EOS must close the interrupted speech
   unit. Placing it in the new control unit can make the model continue the
   cancelled answer after a follow-up. Window accounting includes EOS in the
-  closed unit rather than the new control unit. No request is aborted,
-  no epoch is advanced, and no system/reference prefix or retained history is
-  replayed. Buffered and already submitted input remains owned by that stream.
+  closed unit. A successful interruption keeps the request and epoch. In-place
+  truncation reuses the cached system and reference prefix and retained history.
+  Prompt replacement rebuilds that prefix and the retained units from cached
+  embeddings. A new epoch that inherits a window also inherits its accepted
+  sampling history as the rollback point for the first input. Buffered and
+  already submitted input remains owned by the stream.
   Stage 0 confirms the marked control when its segment stops on LISTEN, even
   if the previous segment reached its length limit immediately after turn EOS.
   This routing decision advances the bridge and releases output suppression

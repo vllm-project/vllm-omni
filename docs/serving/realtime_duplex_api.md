@@ -675,7 +675,7 @@ when the session is created.
 In automatic MiniCPM duplex sessions (`extra_body.auto_response=true`),
 `response.cancel`, `output_audio_buffer.clear`, and explicit or speech-overlap
 barge-in end the current response while keeping the original Thinker request,
-epoch and KV. The server queues a text-only turn-end control followed by
+epoch and retained context. The server queues a text-only turn-end control followed by
 forced listening. Already submitted inputs finish in order; subsequent inputs
 continue on the same stream. Late text/audio from the cancelled answer is
 discarded. A later answer receives a new response ID, so clients should discard
@@ -688,11 +688,15 @@ arrives. Once input and playback have drained, each clear receives one
 text-only reply fails, a cancellation finishes, or the model only listens
 without opening a reply. If input or speech handed to TTS is still pending,
 the server acknowledges the clear and queues the interruption.
-No history prefill is needed for this interruption, on either local or hosted
-Stage-0 replicas. Normal sliding-window eviction still applies. As in the
-official native implementation, KV can contain generated speech the client has
-not played; playback acknowledgements govern conversation history and do not
-roll back the Thinker KV.
+
+When the Thinker tracks a replayable window, interruption can remove a
+contiguous tail of unplayed assistant speech from its KV cache. The server
+keeps the entire last unit whose playback has started according to
+`playback.ack`. Until the first acknowledgement, it keeps units that have
+already emitted audio. It drops unplayed synthetic silence units and replays
+real input from the removed tail as listen-only units. The scheduler can
+truncate the cache in place or rebuild the retained prompt from cached
+embeddings. Normal sliding-window eviction still applies.
 
 These interruption commands also retain partial PCM buffered before the
 interruption, including explicit `barge_in`. For example, 250 ms buffered
@@ -1391,16 +1395,17 @@ request replays the voice/persona prefill).
 ### Session options that control model time
 
 A few `extra_body` keys change how the server advances the model between
-client inputs. They are model-neutral. `silence_continuation` can be changed
-with any `session.update` and is on by default; turning it off also stops a
-silence unit that was already waiting for its slot. `clock` and the two
-`input_clock_unit_*` timeouts are set when the session is created and cannot
-be changed afterwards, and `clock` requires a model that supports it (see
-below).
+client inputs. They are model-neutral. `silence_continuation` and
+`silence_continuation_max_lead_units` can be changed with any `session.update`;
+turning `silence_continuation` off also stops a silence unit that was already
+waiting for its slot. `clock` and the two `input_clock_unit_*` timeouts are set
+when the session is created and cannot be changed afterwards, and `clock`
+requires a model that supports it (see below).
 
 | `extra_body` key | Default | Effect |
 | --- | --- | --- |
 | `silence_continuation` | `true` | `false` stops the server from feeding the model silence units of its own while a response is running. Use it when the client streams its microphone continuously (silence included), so the model only ever hears audio the client sent. |
+| `silence_continuation_max_lead_units` | `2` (once `playback.ack` is received) | Bounds how many unacknowledged audio units synthetic silence continuation may run ahead of client `playback.ack` before pausing until `playback.ack` advances. Sessions that never send `playback.ack` remain uncapped when omitted; set a positive integer to enforce an explicit cap immediately, or `0` / `false` to disable lookahead backpressure. |
 | `clock` | unset | `"input"` makes the session *input-clocked*: model time advances only with client input, and every client input is acknowledged once its outputs are out (see below). Set it when the session is created. |
 | `input_clock_unit_timeout_s` | `15` | Input-clocked sessions only: liveness valve, see [Timeouts](#timeouts). Set it when the session is created. |
 | `input_clock_unit_max_s` | `60` | Input-clocked sessions only: maximum unit age, see [Timeouts](#timeouts). Set it when the session is created. |
@@ -1840,7 +1845,7 @@ Semantic divergences hidden behind shared names:
 | Session lifetime | `session.heartbeat` / `session.heartbeat_ack`, `session.event_ack`, `session.close` / `session.closed`, `session.resume` / `session.resumed` / `session.replaced` / `session.expired` / `session.resync_required`; `server_event_seq`, `resume_token`, `attachment_generation`; query params `?duplex=1`, `autostart`, `resume` |
 | Turn-taking | `response.speak`, `response.listen`, `overlap.decision`, `overlap_policy`, `barge_in`, `turn.signal`, `input.cancel`, `input.text.append`, `epoch` / `turn_id` fencing, `force_listen` |
 | Playback truth | `playback.ack` / `playback.acknowledged`, `playback_commit_policy` (`ack_only` \| `commit_all_on_done`), `playback{generated_ms, sent_ms, played_ms, committed_ms}`, `history_committed`, `audio_text_marks` |
-| Model time | `input_audio_buffer.processed`, `extra_body` (`silence_continuation`, `clock`, `input_clock_unit_timeout_s`, `input_clock_unit_max_s`), `session.input_index` on `session.resumed` (see [Session options that control model time](#session-options-that-control-model-time)) |
+| Model time | `input_audio_buffer.processed`, `extra_body` (`silence_continuation`, `silence_continuation_max_lead_units`, `clock`, `input_clock_unit_timeout_s`, `input_clock_unit_max_s`), `session.input_index` on `session.resumed` (see [Session options that control model time](#session-options-that-control-model-time)) |
 | Model negotiation | `capabilities{implementation_level, supports_input_append, supports_barge_in, supports_session_resume, chunk_period_ms, input_modes, …}`, `ref_audio`, `extra_body` (`auto_response`, `force_listen_count`, `duplex_initial_user_text`) |
 | Diagnostics | `duplex.function_call.done`, the full error-code vocabulary (`REALTIME_ERROR_TYPES_BY_CODE` in `vllm_omni/engine/duplex/events.py`) |
 

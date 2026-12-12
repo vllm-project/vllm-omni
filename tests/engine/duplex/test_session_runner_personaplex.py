@@ -160,6 +160,7 @@ async def test_each_frame_is_one_stage0_submission_with_prefill_only_on_the_firs
         assert [len(sub.prompt["prompt_token_ids"]) for sub in h.port.submissions] == [1 + PREFILL_SLOTS, 1, 1]
         duplex = submitted_duplex(h.port)
         assert [item["seq"] for item in duplex] == [1, 2, 3]
+        assert not h.runner.run.submitted_unit_ledger
         assert all(item["epoch"] == 0 for item in duplex)
         assert all(item["session_id"] == SESSION_ID for item in duplex)
         assert all("incarnation" not in item for item in duplex)

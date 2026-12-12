@@ -26,13 +26,18 @@ import copy
 import json
 import time
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol
 
 from vllm.logger import init_logger
 
-from vllm_omni.engine.duplex.config import DuplexSessionState
+from vllm_omni.engine.duplex.config import (
+    DEFAULT_SILENCE_CONTINUATION_MAX_LEAD_UNITS,
+    DuplexSessionState,
+    resolve_silence_continuation_max_lead_units,
+)
 from vllm_omni.engine.duplex.contracts import (
     DuplexAppendPlan,
     DuplexFence,
@@ -56,7 +61,13 @@ from vllm_omni.engine.duplex.plugin import (
 )
 from vllm_omni.engine.duplex.session import helpers
 from vllm_omni.engine.duplex.session.action_ledger import ActionLedgerError
-from vllm_omni.engine.duplex.session.context import CommittedInputContinuation, DuplexSessionContext, StageOutput
+from vllm_omni.engine.duplex.session.context import (
+    CommittedInputContinuation,
+    DuplexSessionContext,
+    InterruptionPlaybackSnapshot,
+    StageOutput,
+    SubmittedUnitAudioSpan,
+)
 from vllm_omni.engine.duplex.session.emitter import SessionEmitter
 from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession, DuplexFenceMismatchError
 from vllm_omni.engine.duplex.session.lease import DuplexLeaseActivity
@@ -75,6 +86,16 @@ if TYPE_CHECKING:
     from vllm.outputs import RequestOutput
 
 logger = init_logger(__name__)
+
+
+@dataclass(slots=True)
+class _PendingTTSSegment:
+    """PCM observed before its Stage-0 SPEAK decision reaches the mailbox."""
+
+    turn_id: int
+    through_seq: int  # Latest submitted input that could have produced this segment.
+    audio_start_ms: int | None = None
+    audio_completed: bool = False
 
 
 def _response_awaits_playback_ack(session, response_id, *, should_commit: bool, committed_message) -> bool:
@@ -239,6 +260,9 @@ class ModelChannel:
         self._schedule_silence_continuation = schedule_silence_continuation
         self._silence_continuation_enabled = silence_continuation_enabled
         self._abort_request = abort_request
+        interruption_payload = getattr(ctx.plugin, "interruption_payload", None)
+        self._tracks_unit_playback = interruption_payload is not None and interruption_payload() is not None
+        self._pending_tts: deque[_PendingTTSSegment] = deque()
         self._input_transcriptions: dict[str, CommittedInputContinuation] = {}
         self._deferred_text_listen: tuple[int, dict[str, object]] | None = None
 
@@ -625,6 +649,14 @@ class ModelChannel:
             if on_append_prepared is not None:
                 on_append_prepared()
             prompt = dict(append_plan.prompt)
+            is_silence_continuation = engine_unit and not (
+                isinstance(payload, Mapping) and payload.get("fast_path") is True
+            )
+            if is_silence_continuation:
+                mib = prompt.get("model_intermediate_buffer")
+                if isinstance(mib, dict) and isinstance(mib.get("duplex"), dict):
+                    mib = {**mib, "duplex": {**mib["duplex"], "silence_continuation": True}}
+                    prompt["model_intermediate_buffer"] = mib
             perf, perf_chunk = session.perf, None
             if perf is not None:
                 # Before submit: a live resumable request can report spans while it awaits.
@@ -649,7 +681,28 @@ class ModelChannel:
                     seed=session.config.seed,
                     response_index=session.capture_scope_index(),
                 )
+            # A resident stage can deliver LISTEN, SPEAK or PCM while submit awaits
+            # downstream admission. Give that output its input identity immediately.
+            interruption = isinstance(payload, Mapping) and payload.get("duplex_interruption") is True
+            unit = None
+            if not interruption:
+                unit = self._record_submitted_unit(
+                    epoch=fence.epoch,
+                    seq=reservation.update.seq,
+                    turn_id=reservation.update.turn_id,
+                    silence_continuation=is_silence_continuation,
+                )
             try:
+                if unit is not None:
+                    mib = prompt.get("model_intermediate_buffer")
+                    if isinstance(mib, dict) and isinstance(mib.get("duplex"), dict):
+                        # The window can forget eviction history older than every
+                        # possible playback rollback in this epoch.
+                        floor = self._ctx.run.submitted_unit_ledger[0].seq - 1
+                        prompt["model_intermediate_buffer"] = {
+                            **mib,
+                            "duplex": {**mib["duplex"], "playback_rollback_floor_seq": floor},
+                        }
                 runtime_patch = self._ctx.plugin.runtime_patch_for_submitted_prompt(prompt)
                 submission = DuplexStageSubmission(
                     context=request_context,
@@ -662,6 +715,7 @@ class ModelChannel:
                     self._input_transcriptions[request_id] = remaining_transcription_input
                 submission_result = await self._ctx.stage_port.submit(submission)
             except BaseException:
+                self._discard_submitting_unit(unit)
                 if input_note is not None and session.actions is not None:
                     session.actions.discard_input_annotation(fence.epoch, input_note)
                 if perf is not None and perf_chunk is not None:
@@ -693,7 +747,13 @@ class ModelChannel:
                 update = session.commit_append(reservation)
                 session.bind_stage_request(stage_id, request_id, fence=fence)
                 self._ctx.plugin.commit_append_plan(request_id)
+                if interruption:
+                    self._ctx.run.submitted_unit_ledger.clear()
+                    self._pending_tts.clear()
+                else:
+                    self.prune_submitted_unit_ledger()
             except BaseException:
+                self._discard_submitting_unit(unit)
                 if input_note is not None and session.actions is not None:
                     session.actions.discard_input_annotation(fence.epoch, input_note)
                 if perf is not None and perf_chunk is not None:
@@ -1185,7 +1245,10 @@ class ModelChannel:
                     # the ordered append commits, so it cannot invalidate an
                     # in-flight reservation and abort the resident request.
                     session.complete_model_turn(result_turn, advance_input_fence=False)
-                    if not run.interruption_pending and session.active_response_id is not None:
+                    if run.interruption_pending:
+                        continue
+                    self._advance_queued_unit_turns(session.turn_id)
+                    if session.active_response_id is not None:
                         # Text or an explicit commit/create can reserve the next reply
                         # while controls are pending. Keep that response and
                         # its options, but replace the cancelled turn captured
@@ -1221,7 +1284,7 @@ class ModelChannel:
             pending_turn = coerce_int(pending_result.get("model_turn_id"))
             if pending_epoch == session.epoch and pending_turn is not None and pending_turn >= session.turn_id:
                 pending_close, pending_emitted = await self._send_one_model_output_event(
-                    pending_result, expected_epoch=pending_epoch
+                    pending_result, expected_epoch=pending_epoch, replaying_listen=True
                 )
                 close_reason = close_reason or pending_close
                 emitted_response = emitted_response or pending_emitted
@@ -1700,6 +1763,7 @@ class ModelChannel:
         model_result: dict[str, object],
         *,
         expected_epoch: int | None = None,
+        replaying_listen: bool = False,
     ) -> tuple[str | None, bool]:
         session = self._ctx.session
         data_plane = self._ctx.plugin.data_plane
@@ -1778,6 +1842,7 @@ class ModelChannel:
             return close_reason, False
         is_listen = model_result.get("is_listen")
         if model_result.get("is_buffering") is True or model_result.get("prefill_success") is False:
+            self._record_unit_buffered()
             if model_result.get("data_plane_request_id") == session.active_request_id:
                 session.clear_request()
             payload = {
@@ -1791,6 +1856,8 @@ class ModelChannel:
             self._attach_runtime_metadata(payload, model_result)
             self._out.emit(payload)
             return close_reason, emitted_response
+        if is_listen is True and not replaying_listen:
+            self._record_unit_listened(model_result, model_turn_id=model_turn_id)
         if is_listen is True and not draining:
             ended_turn_id = self._terminal_listen_turn_id(
                 model_result, model_turn_id=model_turn_id, data_plane_request_id=data_plane_request_id
@@ -1821,6 +1888,13 @@ class ModelChannel:
             tts_segment_ended = (
                 model_result.get("stage_role") == "tts" and model_result.get("abort_data_plane_request") is True
             )
+            if tts_segment_ended and not draining:
+                self._record_unit_audio_progress(
+                    turn_id=model_turn_id,
+                    previous_sent_ms=None,
+                    mark_duration_ms=None,
+                    segment_ended=True,
+                )
             text_unit_ended = model_result.get("segment_complete") is True
             auto_continues = auto_response and (model_turn_id is not None or session.active_response_id is not None)
             # Without a TTS stage, unit ends are the only thing that continues an explicit response.
@@ -1872,6 +1946,13 @@ class ModelChannel:
             and session.active_response_id is None
             and draining_response_id is None
         ):
+            if model_result.get("stage_role") == "tts" and (model_turn_id is None or model_turn_id >= session.turn_id):
+                self._record_unit_audio_progress(
+                    turn_id=model_turn_id,
+                    previous_sent_ms=None,
+                    mark_duration_ms=None,
+                    segment_ended=True,
+                )
             emitted_response = self._complete_model_turn_without_output(
                 model_result,
                 model_turn_id=model_turn_id,
@@ -1996,6 +2077,17 @@ class ModelChannel:
             audio_complete=model_result.get("audio_complete") is True,
             response_id=target_id,
         )
+        if target_id is None:
+            self._record_unit_audio_progress(
+                turn_id=model_turn_id,
+                previous_sent_ms=previous_sent_ms,
+                mark_duration_ms=mark_duration_ms,
+                segment_ended=bool(
+                    (model_result.get("stage_role") == "tts" and model_result.get("abort_data_plane_request") is True)
+                    or end_of_turn
+                ),
+                has_audio=has_audio,
+            )
         if self._ctx.history_calibration is not None and response_id is not None:
             self._ctx.history_calibration.record(target_id or response_id, model_result)
         if not emits_audio:
@@ -2447,6 +2539,339 @@ class ModelChannel:
         except Exception as exc:
             self._ctx.run.fast_path_active = False
             logger.exception("Failed to schedule a duplex tool-call fast-path append: %s", exc)
+
+    def _record_submitted_unit(
+        self,
+        *,
+        epoch: int,
+        seq: int,
+        turn_id: int,
+        silence_continuation: bool,
+    ) -> SubmittedUnitAudioSpan | None:
+        run = self._ctx.run
+        if not self._tracks_unit_playback or not self._ctx.session.capabilities.emits_audio:
+            return None
+        ledger = run.submitted_unit_ledger
+        if ledger and ledger[0].epoch != epoch:
+            ledger.clear()
+            self._pending_tts.clear()
+        interrupted = run.interrupted_through_turn
+        if interrupted is not None and interrupted[0] == epoch:
+            turn_id = max(turn_id, interrupted[1] + 1)
+        unit = SubmittedUnitAudioSpan(epoch=epoch, seq=seq, turn_id=turn_id, silence_continuation=silence_continuation)
+        ledger.append(unit)
+        return unit
+
+    def _discard_submitting_unit(self, unit: SubmittedUnitAudioSpan | None) -> None:
+        if unit is None or unit.epoch != self._ctx.session.epoch:
+            return
+        ledger = self._ctx.run.submitted_unit_ledger
+        if unit in ledger:
+            ledger.remove(unit)
+        # A buffered PCM segment can still belong to an older undecided
+        # input. It must never match a retry reusing the rejected sequence.
+        if not self._pending_tts or self._pending_tts[-1].through_seq != unit.seq:
+            return
+        undecided = (u for u in ledger if u.stage0_decided is None and u.seq < unit.seq)
+        candidate = next(undecided, None)
+        retained: deque[_PendingTTSSegment] = deque()
+        for segment in self._pending_tts:
+            if segment.through_seq == unit.seq:
+                if candidate is None or candidate.turn_id > segment.turn_id:
+                    continue
+                segment.through_seq = unit.seq - 1
+            retained.append(segment)
+            if candidate is not None and candidate.seq <= segment.through_seq and candidate.turn_id <= segment.turn_id:
+                candidate = next(undecided, None)
+        self._pending_tts = retained
+
+    def prune_submitted_unit_ledger(self) -> None:
+        """Evict only settled/acknowledged prefix entries past 128 units."""
+        ledger = self._ctx.run.submitted_unit_ledger
+        if len(ledger) <= 128:
+            return
+        session = self._ctx.session
+        # A later Stage-0 decision still consumes this entry in wire order.
+        if ledger[0].epoch == session.epoch and ledger[0].stage0_decided is None:
+            return
+        playback = session.playback
+        playback_uncommitted = max(playback.sent_ms, playback.generated_ms) > playback.committed_ms
+        min_keep_turn = session.turn_id
+        if session.active_response_turn_id is not None:
+            min_keep_turn = min(min_keep_turn, session.active_response_turn_id)
+        if playback_uncommitted and session.last_response_turn_id is not None:
+            min_keep_turn = min(min_keep_turn, session.last_response_turn_id)
+        if ledger[0].turn_id < min_keep_turn:
+            for u in ledger:
+                if u.epoch == session.epoch and u.stage0_decided == "speak" and not u.audio_completed:
+                    min_keep_turn = min(min_keep_turn, u.turn_id)
+        playback_owner_turn = (
+            session.active_response_turn_id
+            if session.active_response_turn_id is not None
+            else session.last_response_turn_id
+        )
+        acked_ms = max(playback.played_ms, playback.committed_ms)
+        while len(ledger) > 128:
+            head = ledger[0]
+            if head.epoch == session.epoch and head.stage0_decided is None:
+                break
+            if head.epoch != session.epoch or head.turn_id < min_keep_turn or head.stage0_decided == "listen":
+                ledger.pop(0)
+                continue
+            if (
+                session.playback_ack_received
+                and head.turn_id == playback_owner_turn
+                and head.audio_completed
+                and head.audio_start_ms is not None
+                and head.audio_start_ms < acked_ms
+            ):
+                ledger.pop(0)
+                continue
+            break
+
+    def _advance_queued_unit_turns(self, turn_id: int) -> None:
+        """Advance undecided inputs together when their model turn overtakes the input fence."""
+        for unit in self._ctx.run.submitted_unit_ledger:
+            if unit.epoch == self._ctx.session.epoch and unit.stage0_decided is None:
+                unit.turn_id = max(unit.turn_id, turn_id)
+
+    def _pending_output_unit(
+        self, turn_id: int | None, *, decision: str | None = None
+    ) -> SubmittedUnitAudioSpan | None:
+        """Consume Stage-0 decisions in submission order and match TTS by the confirmed turn."""
+        epoch = self._ctx.session.epoch
+        oldest = None
+        for unit in self._ctx.run.submitted_unit_ledger:
+            if unit.epoch != epoch or unit.stage0_decided != decision or unit.audio_completed:
+                continue
+            if turn_id is None or unit.turn_id == turn_id:
+                return unit
+            if decision is None:
+                if unit.turn_id < turn_id:
+                    self._advance_queued_unit_turns(turn_id)
+                return unit
+            if oldest is None:
+                oldest = unit
+        if oldest is not None and turn_id is not None:
+            oldest.turn_id = max(oldest.turn_id, turn_id)
+        return oldest
+
+    def record_unit_stage0_forwarded(self, *, epoch: int, model_turn_id: int | None = None) -> None:
+        """Mark the oldest undecided Stage-0 unit as forwarded to TTS (speaking)."""
+        if epoch != self._ctx.session.epoch:
+            return
+        run = self._ctx.run
+        if run.interruption_pending:
+            return
+        interrupted = run.interrupted_through_turn
+        if (
+            interrupted is not None
+            and interrupted[0] == epoch
+            and model_turn_id is not None
+            and model_turn_id <= interrupted[1]
+        ):
+            return
+        target = self._pending_output_unit(model_turn_id)
+        if target is not None:
+            target.stage0_decided = "speak"
+            if self._pending_tts:
+                segment = self._pending_tts[0]
+                if target.seq <= segment.through_seq and model_turn_id in (None, segment.turn_id):
+                    self._pending_tts.popleft()
+                    target.turn_id = segment.turn_id
+                    target.audio_start_ms = segment.audio_start_ms
+                    target.audio_completed = segment.audio_completed
+
+    def _record_unit_buffered(self) -> None:
+        epoch = self._ctx.session.epoch
+        ledger = self._ctx.run.submitted_unit_ledger
+        for idx in range(len(ledger) - 1, -1, -1):
+            u = ledger[idx]
+            if u.epoch == epoch and u.stage0_decided is None:
+                del ledger[idx]
+                break
+
+    def _record_unit_listened(
+        self,
+        model_result: Mapping[str, object],
+        *,
+        model_turn_id: int | None,
+    ) -> None:
+        if model_result.get("interruption_completed") is True:
+            return
+        source = model_result.get("listen_source")
+        if model_result.get("model_listen") is False and source != "empty_input_unit":
+            if source == "auto_response_segment_complete":
+                self._record_unit_audio_progress(
+                    turn_id=model_turn_id,
+                    previous_sent_ms=None,
+                    mark_duration_ms=None,
+                    segment_ended=True,
+                )
+            return
+        target = self._pending_output_unit(model_turn_id)
+        if target is not None:
+            target.stage0_decided = "listen"
+
+    def _record_unit_audio_progress(
+        self,
+        *,
+        turn_id: int | None,
+        previous_sent_ms: int | None,
+        mark_duration_ms: int | None,
+        segment_ended: bool,
+        has_audio: bool = False,
+    ) -> None:
+        session = self._ctx.session
+        resolved_turn = (
+            turn_id
+            if turn_id is not None
+            else (session.active_response_turn_id if session.active_response_turn_id is not None else session.turn_id)
+        )
+        target: SubmittedUnitAudioSpan | _PendingTTSSegment | None = self._pending_output_unit(
+            resolved_turn, decision="speak"
+        )
+        if target is None:
+            if (
+                self._pending_tts
+                and self._pending_tts[-1].turn_id == resolved_turn
+                and not self._pending_tts[-1].audio_completed
+            ):
+                target = self._pending_tts[-1]
+            else:
+                ledger = self._ctx.run.submitted_unit_ledger
+                last = next(
+                    (
+                        u
+                        for u in reversed(ledger)
+                        if u.epoch == session.epoch and u.stage0_decided is None and u.turn_id <= resolved_turn
+                    ),
+                    None,
+                )
+                if last is None:
+                    return
+                target = _PendingTTSSegment(resolved_turn, last.seq)
+                self._pending_tts.append(target)
+        prev_ms = 0 if previous_sent_ms is None else max(0, int(previous_sent_ms))
+        if (
+            has_audio
+            and mark_duration_ms is not None
+            and int(mark_duration_ms) > prev_ms
+            and target.audio_start_ms is None
+        ):
+            target.audio_start_ms = prev_ms
+        if segment_ended:
+            target.audio_completed = True
+
+    def silence_continuation_playback_backpressured(self) -> bool:
+        """Whether silence continuation should pause until ``playback.ack`` catches up."""
+        session = self._ctx.session
+        if not session.capabilities.emits_audio or session.active_response_id is None:
+            return False
+        playback = session.playback
+        audio_ms = max(playback.sent_ms, playback.generated_ms)
+        if audio_ms <= 0 and "audio" not in session.response_config.resolved_modalities:
+            return False
+        max_lead = resolve_silence_continuation_max_lead_units(session.config.extra_body)
+        if max_lead == 0:
+            return False
+        if max_lead is None:
+            if not session.playback_ack_received:
+                return False
+            effective_max_lead = DEFAULT_SILENCE_CONTINUATION_MAX_LEAD_UNITS
+        else:
+            effective_max_lead = max_lead
+        chunk_period_ms = max(1, int(session.capabilities.chunk_period_ms or 1000))
+        acked_ms = max(playback.played_ms, playback.committed_ms)
+        active_turn = (
+            session.active_response_turn_id if session.active_response_turn_id is not None else session.turn_id
+        )
+        unvoiced_units = sum(
+            1
+            for u in self._ctx.run.submitted_unit_ledger
+            if u.epoch == session.epoch
+            and u.turn_id >= active_turn
+            and u.silence_continuation
+            and u.stage0_decided != "listen"
+            and not u.audio_completed
+            and u.audio_start_ms is None
+        )
+        # A late decision must not charge the same silence once as queued
+        # input and again as generated PCM. Discount only unambiguous matches.
+        if self._pending_tts:
+            undecided = (
+                u for u in self._ctx.run.submitted_unit_ledger if u.epoch == session.epoch and u.stage0_decided is None
+            )
+            for unit, segment in zip(undecided, self._pending_tts):
+                if unit.seq != segment.through_seq:
+                    break
+                if (
+                    unit.silence_continuation
+                    and unit.turn_id >= active_turn
+                    and (segment.audio_completed or segment.audio_start_ms is not None)
+                ):
+                    unvoiced_units -= 1
+        return max(0, audio_ms - acked_ms) + unvoiced_units * chunk_period_ms >= effective_max_lead * chunk_period_ms
+
+    def capture_interruption_playback_snapshot(self) -> InterruptionPlaybackSnapshot | None:
+        """Capture active playback state before response cancellation clears the cursor."""
+        session = self._ctx.session
+        if not session.capabilities.emits_audio:
+            return None
+        playback = session.playback
+        playback_uncommitted = max(playback.sent_ms, playback.generated_ms) > playback.committed_ms
+        playback_owner_turn = (
+            session.active_response_turn_id
+            if session.active_response_turn_id is not None
+            else session.last_response_turn_id
+        )
+        if session.active_response_turn_id is not None:
+            active_turn = session.active_response_turn_id
+        elif playback_uncommitted and session.last_response_turn_id is not None:
+            active_turn = session.last_response_turn_id
+        else:
+            active_turn = session.turn_id
+        inflight_speak_turns = [
+            u.turn_id
+            for u in self._ctx.run.submitted_unit_ledger
+            if u.epoch == session.epoch and u.stage0_decided == "speak" and not u.audio_completed
+        ]
+        inflight_speak_turns.extend(s.turn_id for s in self._pending_tts if not s.audio_completed)
+        if inflight_speak_turns:
+            active_turn = min(active_turn, min(inflight_speak_turns))
+        acked_ms = max(playback.played_ms, playback.committed_ms) if active_turn == playback_owner_turn else 0
+        return InterruptionPlaybackSnapshot(
+            epoch=session.epoch,
+            active_turn=active_turn,
+            ack_received=session.playback_ack_received,
+            acked_ms=acked_ms,
+        )
+
+    def resolve_interruption_rollback_seq(self, snapshot: InterruptionPlaybackSnapshot) -> int | None:
+        """Find the unheard suffix after the last audible unit once preceding appends have settled."""
+        # Match unresolved TTS segments from the tail. Their FIFO order and
+        # submission fences give the latest possible producer of each segment.
+        segments = reversed(self._pending_tts)
+        pending = next(segments, None)
+        keep_seq = None
+        for unit in reversed(self._ctx.run.submitted_unit_ledger):
+            if unit.epoch != snapshot.epoch or unit.stage0_decided == "listen":
+                continue
+            turn_id, audio_start_ms = unit.turn_id, unit.audio_start_ms
+            if (
+                pending is not None
+                and unit.stage0_decided is None
+                and unit.seq <= pending.through_seq
+                and unit.turn_id <= pending.turn_id
+            ):
+                turn_id, audio_start_ms = pending.turn_id, pending.audio_start_ms
+                pending = next(segments, None)
+            if turn_id < snapshot.active_turn:
+                continue
+            if audio_start_ms is not None and (not snapshot.ack_received or audio_start_ms < snapshot.acked_ms):
+                break
+            keep_seq = max(0, unit.seq - 1)
+        return keep_seq
 
     def silence_continuation_is_stale(
         self,
