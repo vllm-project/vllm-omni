@@ -79,6 +79,7 @@ import os
 from copy import deepcopy
 
 from vllm_omni.entrypoints.omni import Omni
+from vllm_omni.model_executor.models.sensenova_vision.tasks import TASKS
 
 # SenseNova-Vision official prompts (from
 # SenseNova-Vision/inference/sensenova_vision.py).
@@ -168,23 +169,6 @@ def _official_text(prompt: str) -> str:
     return prompt.replace("<image>", "").strip()
 
 
-# ``--modality`` choices and the SenseNovaVision pipeline mode they map to.
-MODALITY_MODE = {
-    "text2text": "understanding",
-    "img2text": "understanding",
-    "dense_detection": "dense_detection",
-    "dense_OCR": "dense_OCR",
-    "text2img": "generate",
-    "img2img": "edit",
-    "img2dense": "dense_perception",
-    "multi-img2text": "understanding",
-    "recon3d": "recon3d",
-    "mixed": "caption_generate",
-    "think-text2text": "think_understanding",
-    "think-text2img": "think_generate",
-    "think-img2img": "think_edit",
-}
-
 # Output-name prefixes per modality (deterministic filenames).
 _MODALITY_PREFIX = {
     "text2text": "text2text",
@@ -219,7 +203,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument(
         "--modality",
         default="text2img",
-        choices=sorted(MODALITY_MODE),
+        choices=sorted(TASKS),
         help="SenseNova-Vision task modality.",
     )
     p.add_argument(
@@ -606,6 +590,7 @@ def main():
     global _ACTIVE_MODALITY
     args = parse_args()
     _ACTIVE_MODALITY = args.modality
+    task = TASKS[args.modality]
 
     os.makedirs(args.output, exist_ok=True)
     os.environ.setdefault("DIFFUSION_ATTENTION_BACKEND", "FLASH_ATTN")
@@ -735,7 +720,7 @@ def main():
 
     if len(params_list) >= 2:
         # One token finishes at prefill; vLLM does not accept a zero budget.
-        if args.modality in {"text2img", "img2img", "img2dense", "recon3d"}:
+        if not task.defaults.decodes_text:
             params_list[0].max_tokens = 1
         elif extra.get("max_think_tokens") is not None:
             params_list[0].max_tokens = extra["max_think_tokens"]
@@ -743,16 +728,7 @@ def main():
     outputs = list(omni.generate(prompts=formatted, sampling_params_list=params_list))
     prefix = _MODALITY_PREFIX[args.modality]
 
-    text_modalities = {
-        "text2text",
-        "img2text",
-        "dense_detection",
-        "dense_OCR",
-        "multi-img2text",
-        "think-text2text",
-    }
-
-    if args.modality in text_modalities:
+    if task.defaults.understanding_output:
         for i, req_output in enumerate(outputs):
             text = _extract_text(req_output)
             path = _write_text(args.output, prefix, i, text)
