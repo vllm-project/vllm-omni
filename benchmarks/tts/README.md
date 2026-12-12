@@ -194,6 +194,34 @@ the error includes the response Content-Type. Valid PCM responses are unchanged.
 The DFX runner requires `completed` to equal the requested count, so these
 failures also fail that gate; no performance thresholds are relaxed.
 
+#### Save streamed audio for QA auditioning
+
+Set `VLLM_OMNI_BENCH_SAVE_AUDIO_DIR=<dir>` to dump each streamed response as a
+WAV with a correct self-describing header (raw-PCM transport itself carries
+none) plus a `manifest.jsonl` mapping every file to its request id, prompt,
+sample rate, frames, duration, TTFP and RTF. Each benchmark run writes into a
+fresh `run_<timestamp>` subfolder, and the file counter is process-wide
+(numbering continues across runs in the same process); the run's first save
+writes the manifest, which always describes exactly the wav set produced so
+far — never stale entries from earlier runs. Probe renders (readiness/health
+requests sent during the run at `--probe-request-rate`) are saved with a
+`probe_` filename prefix and carry `"probe": true` in their manifest rows, so
+QA can tell them from measured requests. Saved copies are loudness normalized
+(gain-up only, 0.95 peak clip) so a mixed set auditions consistently; saving
+is scheduled off the request path (it holds no benchmark concurrency slot)
+and the timed run flushes pending dumps right after the request gather,
+outside the measured window.
+
+A metric definition this PR changes for every run (export on or off): WAV
+responses are accounted from their RIFF structure — frame counts, duration,
+TTFP and continuity come from the `data` chunk, so the 44-byte header and any
+trailing metadata chunk no longer inflate them. Runs that compare a pre-change
+baseline against this build should treat this as a metric redefinition, not
+noise. The measured window itself is unchanged: `benchmark_duration` still
+ends after the probe join and the pbar close, and the queued export flush
+lands after the snapshot, outside the window.
+
+
 #### Add WER / SIM / UTMOS to any of the above
 
 Append `--seed-tts-wer-eval` (and optionally `SEED_TTS_EVAL_DEVICE=cuda:0`

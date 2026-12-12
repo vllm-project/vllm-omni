@@ -14,6 +14,7 @@ import wave
 from argparse import Namespace
 from contextlib import asynccontextmanager
 from itertools import count
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -191,17 +192,20 @@ class MockResponse:
 
     headers: dict[str, str]
 
-    def __init__(self, status, chunks, delay_between_chunks=0):
+    def __init__(self, status, chunks, delay_between_chunks=0, headers=None, delays=None):
         self.status = status
         self.reason = "OK" if status == 200 else "Error"
+        self.headers = headers or {}
+        self.content = self
         self._chunks = chunks
         self._delay = delay_between_chunks
-        self.content = self
+        self._delays = delays
 
     async def iter_any(self):
-        for chunk in self._chunks:
-            if self._delay > 0:
-                await asyncio.sleep(self._delay)
+        for i, chunk in enumerate(self._chunks):
+            delay = self._delays[i] if self._delays else self._delay
+            if delay > 0:
+                await asyncio.sleep(delay)
             yield chunk
 
     async def __aenter__(self):
@@ -850,6 +854,831 @@ async def test_audio_speech_stream_uses_server_pcm_format(
 
     assert output.success is True
     assert output.audio_duration == pytest.approx(expected_duration_s)
+
+
+def _pcm_s16le_sine(amplitude: float, seconds: float, sample_rate: int = 48000) -> bytes:
+    import numpy as np
+
+    t = np.arange(int(sample_rate * seconds)) / sample_rate
+    return (amplitude * np.sin(2 * np.pi * 440.0 * t) * 32767.0).astype(np.int16).tobytes()
+
+
+def _wav_rms(path) -> float:
+    import numpy as np
+
+    with wave.open(str(path), "rb") as wav_file:
+        frames = wav_file.readframes(wav_file.getnframes())
+    samples = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+    return float(np.sqrt(np.mean(samples * samples))) if samples.size else 0.0
+
+
+@pytest.mark.asyncio
+async def test_audio_speech_stream_saves_wav_and_manifest(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    import itertools
+
+    from vllm_omni.benchmarks.patch import patch
+
+    monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+    patch._BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="小美播报下午三点的会议",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    mock_response = MockResponse(
+        200,
+        [_pcm_s16le_sine(0.01, 0.5)],
+        headers={"X-Audio-Sample-Rate": "48000", "X-Audio-Channels": "1"},
+    )
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=mock_response)
+
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is True
+    run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
+    assert not list(run_dir.glob("bench_*.wav"))
+    await patch._await_pending_audio_saves()
+    wavs = list(run_dir.glob("bench_*.wav"))
+    assert len(wavs) == 1
+    with wave.open(str(wavs[0]), "rb") as wav_file:
+        assert wav_file.getframerate() == 48000
+        assert wav_file.getnchannels() == 1
+        assert wav_file.getsampwidth() == 2
+    manifest_lines = (run_dir / "manifest.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(manifest_lines) == 1
+    entry = json.loads(manifest_lines[0])
+    assert entry["file"] == wavs[0].name
+    assert entry["prompt"] == "小美播报下午三点的会议"
+    assert "小美播报下午三点的会议" in manifest_lines[0]
+    assert entry["sample_rate"] == 48000
+    assert entry["channels"] == 1
+    assert entry["frames"] == 24000
+    assert entry["duration_s"] == pytest.approx(0.5)
+    assert entry["ttfp_ms"] >= 0.0
+    assert entry["rtf"] >= 0.0
+    assert _wav_rms(wavs[0]) == pytest.approx(0.09, abs=0.01)
+
+
+@pytest.mark.asyncio
+async def test_audio_speech_stream_without_save_dir_writes_nothing(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+):
+    from vllm_omni.benchmarks.patch import patch
+
+    monkeypatch.delenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", raising=False)
+    save_spy = mocker.patch.object(patch, "_save_streamed_pcm_as_wav", wraps=patch._save_streamed_pcm_as_wav)
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="no dump without the env",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    mock_response = MockResponse(200, [b"\x00" * 96000])
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=mock_response)
+
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is True
+    await patch._await_pending_audio_saves()
+    assert save_spy.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_audio_speech_stream_saves_off_the_request_slot(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    import itertools
+
+    from vllm_omni.benchmarks.patch import patch
+
+    monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+    patch._BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
+    real_save = patch._save_streamed_pcm_as_wav
+
+    def slow_save(*args, **kwargs):
+        time.sleep(0.3)
+        return real_save(*args, **kwargs)
+
+    mocker.patch.object(patch, "_save_streamed_pcm_as_wav", side_effect=slow_save)
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="slot check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    mock_response = MockResponse(
+        200,
+        [_pcm_s16le_sine(0.01, 0.5)],
+        headers={"X-Audio-Sample-Rate": "48000", "X-Audio-Channels": "1"},
+    )
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=mock_response)
+
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is True
+    run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
+    assert not list(run_dir.glob("bench_*.wav"))
+    await patch._await_pending_audio_saves()
+    assert len(list(run_dir.glob("bench_*.wav"))) == 1
+
+
+def test_save_streamed_pcm_loud_clip_passes_through(tmp_path):
+    from vllm_omni.benchmarks.patch import patch
+
+    pcm = _pcm_s16le_sine(0.5, 0.1)
+    path = patch._save_streamed_pcm_as_wav(
+        str(tmp_path), pcm, sample_rate=48000, channels=1, sample_width=2, request_tag="req-1", prompt="loud"
+    )
+    assert _wav_rms(path) == pytest.approx(0.5 / (2**0.5), abs=0.01)
+
+
+def test_save_streamed_pcm_manifest_describes_exactly_one_run(tmp_path):
+    from vllm_omni.benchmarks.patch import patch
+
+    kwargs = dict(sample_rate=48000, channels=1, sample_width=2)
+    patch._save_streamed_pcm_as_wav(str(tmp_path), b"\x00\x00", request_tag="a", prompt="first", **kwargs)
+    patch._save_streamed_pcm_as_wav(str(tmp_path), b"\x00\x00", request_tag="b", prompt="second", **kwargs)
+    manifest_path = tmp_path / "manifest.jsonl"
+    lines = manifest_path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 2
+
+    patch._BENCH_AUDIO_MANIFEST_OPENED.discard(str(tmp_path))
+    patch._save_streamed_pcm_as_wav(str(tmp_path), b"\x00\x00", request_tag="c", prompt="new-run", **kwargs)
+    lines = manifest_path.read_text(encoding="utf-8").strip().splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["prompt"] == "new-run"
+
+
+@pytest.mark.asyncio
+async def test_audio_speech_stream_gets_one_folder_per_run(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    """Two runs of different lengths sharing one save dir: each manifest describes exactly its own wav set."""
+    import itertools
+
+    monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+    headers = {"X-Audio-Sample-Rate": "48000", "X-Audio-Channels": "1"}
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="run folder check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    holder: dict[str, list[bytes] | None] = {"chunks": None}
+
+    def post(**kwargs):
+        return MockResponse(200, holder["chunks"], headers=headers)
+
+    mock_session = mocker.AsyncMock()
+    mock_session.post = post
+
+    async def one_run(seconds: float) -> Path:
+        patch._BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
+        patch._BENCH_AUDIO_MANIFEST_OPENED.clear()
+        patch._BENCH_AUDIO_RUN_DIRS.clear()
+        holder["chunks"] = [_pcm_s16le_sine(0.5, seconds)]
+        output = await async_request_openai_audio_speech(request_input, mock_session)
+        assert output.success is True
+        await patch._await_pending_audio_saves()
+        return Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
+
+    run_dir_1 = await one_run(0.5)
+    run_dir_2 = await one_run(0.2)
+
+    assert run_dir_1 != run_dir_2
+    manifest_1 = json.loads((run_dir_1 / "manifest.jsonl").read_text(encoding="utf-8").strip())
+    manifest_2 = json.loads((run_dir_2 / "manifest.jsonl").read_text(encoding="utf-8").strip())
+    assert manifest_1["frames"] == 24000
+    assert manifest_2["frames"] == 9600
+    assert [p.name for p in sorted(run_dir_2.glob("bench_*.wav"))] == [manifest_2["file"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_audio", [False, True])
+@pytest.mark.parametrize("split_at", [None, 8])
+async def test_audio_speech_stream_server_wav_is_handled_explicitly(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path, split_at, save_audio
+):
+    """response_format=wav via --extra-body: the RIFF header must not be misread as PCM samples.
+
+    The RIFF/"WAVE" magic spans 12 bytes, so the format probe must survive a
+    transport split anywhere inside that prefix — a split right after the
+    8-byte RIFF size field leaves "WAVE" in the second chunk, and probing the
+    first chunk alone misses WAV detection (the 44-byte header would count as
+    22 PCM frames: 12022 instead of 12000). Both chunkings and both export
+    settings must agree on frames, duration, and RTF for identical arrival
+    timing.
+    """
+    import itertools
+
+    if save_audio:
+        monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+        patch._BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
+    else:
+        monkeypatch.delenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", raising=False)
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="server wav check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(48000)
+        wav_file.writeframes(_pcm_s16le_sine(0.5, 0.25))
+    wav_bytes = buf.getvalue()
+    if split_at is None:
+        chunks = [wav_bytes[:64], wav_bytes[64:]]
+    else:
+        chunks = [wav_bytes[:split_at], wav_bytes[split_at:]]
+    mock_response = MockResponse(200, chunks)
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=mock_response)
+
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is True
+    assert output.audio_frames == 12000
+    assert output.audio_duration == pytest.approx(0.25)
+    assert output.audio_rtf == pytest.approx((output.audio_latency or 0.0) / 0.25)
+    if not save_audio:
+        return
+    await patch._await_pending_audio_saves()
+    run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
+    wavs = list(run_dir.glob("bench_*.wav"))
+    assert len(wavs) == 1
+    assert wavs[0].read_bytes() == wav_bytes
+    with wave.open(wavs[0], "rb") as wav_file:
+        assert wav_file.getnframes() == 12000
+        assert wav_file.getframerate() == 48000
+        assert wav_file.readframes(12000) == wav_bytes[44:]
+        assert wav_file.readframes(1) == b""
+    entry = json.loads((run_dir / "manifest.jsonl").read_text(encoding="utf-8").strip())
+    assert entry["frames"] == 12000
+    assert entry["duration_s"] == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_audio", [False, True])
+async def test_audio_speech_stream_streaming_wav_header_uses_received_payload(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path, save_audio
+):
+    """Streaming WAV: the header's 0xFFFFFFFF placeholders must not become metrics.
+
+    The speech server streams response_format=wav with a 44-byte header that
+    declares unknown lengths (0xFFFFFFFF, matching OpenAI's streaming WAV).
+    getnframes() trusts the placeholder and reports 2147483647 frames —
+    44739.24 s for 48 kHz mono, a near-zero RTF, and the same bogus counts in
+    the export manifest, with export enabled and disabled. The frame count
+    must come from the received data payload instead.
+    """
+    import itertools
+
+    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+
+    if save_audio:
+        monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+        patch._BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
+    else:
+        monkeypatch.delenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", raising=False)
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="streaming wav check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    header = _create_wav_header(48000, 1, 16)
+    assert len(header) == 44
+    wav_bytes = header + _pcm_s16le_sine(0.5, 0.25)
+    mock_response = MockResponse(200, [wav_bytes[:8], wav_bytes[8:64], wav_bytes[64:]])
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=mock_response)
+
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is True
+    assert output.audio_frames == 12000
+    assert output.audio_duration == pytest.approx(0.25)
+    assert output.audio_rtf == pytest.approx((output.audio_latency or 0.0) / 0.25)
+    if not save_audio:
+        return
+    await patch._await_pending_audio_saves()
+    run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
+    wavs = list(run_dir.glob("bench_*.wav"))
+    assert len(wavs) == 1
+    saved = wavs[0].read_bytes()
+    assert saved[44:] == wav_bytes[44:]
+    assert saved[:4] == wav_bytes[:4]
+    assert saved[8:12] == wav_bytes[8:12]
+    assert saved[12:40] == wav_bytes[12:40]
+    data_offset, _ = patch._wav_data_chunk_extent(saved)
+    assert int.from_bytes(saved[4:8], "little") == len(saved) - 8
+    assert int.from_bytes(saved[data_offset - 4 : data_offset], "little") == len(saved) - data_offset
+    with wave.open(wavs[0], "rb") as wav_file:
+        assert wav_file.getnframes() == 12000
+        assert wav_file.getframerate() == 48000
+        assert wav_file.readframes(12000) == wav_bytes[44:]
+        assert wav_file.readframes(1) == b""
+    entry = json.loads((run_dir / "manifest.jsonl").read_text(encoding="utf-8").strip())
+    assert entry["frames"] == 12000
+    assert entry["duration_s"] == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+async def test_wer_capture_on_wav_stream_passes_data_chunk_only(mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch):
+    """Seed-TTS WER capture on a WAV response must not feed the header to scoring.
+
+    The optional WER capture grabs the wire buffer, which for a server WAV
+    includes the RIFF header (12,022 s16 samples instead of 12,000 on the
+    44-byte fixture). Detected WAV: the normalizer receives only the data
+    chunk, so the audio scored is the audio the server synthesized.
+    """
+    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+
+    monkeypatch.setenv("SEED_TTS_WER_EVAL", "1")
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="wer capture check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    request_input.seed_tts_row = True
+    payload = _pcm_s16le_sine(0.5, 0.25)  # 12000 s16 frames
+    wav_bytes = _create_wav_header(48000, 1, 16) + payload
+    mock_response = MockResponse(200, [wav_bytes[:8], wav_bytes[8:64], wav_bytes[64:]])
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=mock_response)
+
+    seen: list[bytes] = []
+    real_norm = patch._pcm_s16le_to_seed_tts_wer_bytes
+
+    def spy(pcm_bytes, **kwargs):
+        seen.append(pcm_bytes)
+        return real_norm(pcm_bytes, **kwargs)
+
+    mocker.patch.object(patch, "_pcm_s16le_to_seed_tts_wer_bytes", spy)
+
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is True
+    assert len(seen) == 1
+    assert seen[0] == payload
+    assert output.tts_output_pcm_bytes  # normalized 24 kHz bytes came back
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("save_audio", [False, True])
+async def test_continuity_starts_at_the_first_pcm_chunk_for_wav_streams(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path, save_audio
+):
+    """Continuity measures playable PCM: the header cannot start the clock.
+
+    A header-only chunk that arrives before any PCM must not open the
+    playback window — the player has nothing to play until the first data
+    byte. With the header delivered immediately and the first PCM chunk
+    delayed, the fix keeps continuity clean; counting the header bytes as
+    playable audio (the pre-fix behavior) books a 0.3 s underrun instead.
+    """
+    import itertools
+
+    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+
+    if save_audio:
+        monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+        patch._BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
+    else:
+        monkeypatch.delenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", raising=False)
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="continuity check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    header = _create_wav_header(48000, 1, 16)
+    assert len(header) == 44
+    wav_bytes = header + _pcm_s16le_sine(0.5, 0.25)
+    chunks = [wav_bytes[:44], wav_bytes[44:24044], wav_bytes[24044:]]
+    mock_response = MockResponse(200, chunks, delays=[0.0, 0.3, 0.0])
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=mock_response)
+
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is True
+    assert output.audio_frames == 12000
+    assert output.audio_duration == pytest.approx(0.25)
+    assert output.audio_underrun_event_count == 0
+    assert output.audio_underrun_s == pytest.approx(0.0)
+    assert output.audio_continuity_ok is True
+    assert 0.25 <= output.audio_ttfp <= 0.45
+    if not save_audio:
+        return
+    await patch._await_pending_audio_saves()
+    run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
+    wavs = list(run_dir.glob("bench_*.wav"))
+    assert len(wavs) == 1
+    saved = wavs[0].read_bytes()
+    assert saved[44:] == wav_bytes[44:]
+    assert int.from_bytes(saved[4:8], "little") == len(saved) - 8
+
+
+@pytest.mark.asyncio
+async def test_continuity_and_ttfp_start_at_the_first_complete_frame(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+):
+    """A partial PCM frame must not start the playback clock or TTFP."""
+    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="split frame check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    header = _create_wav_header(48000, 1, 16)
+    assert len(header) == 44
+    wav_bytes = header + _pcm_s16le_sine(0.5, 0.25)
+    chunks = [wav_bytes[:45], wav_bytes[45:24046], wav_bytes[24046:]]
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=MockResponse(200, chunks, delays=[0.0, 0.3, 0.0]))
+
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is True
+    assert output.audio_frames == 12000
+    assert output.audio_duration == pytest.approx(0.25)
+    assert output.audio_underrun_event_count == 0
+    assert output.audio_underrun_s == pytest.approx(0.0)
+    assert output.audio_continuity_ok is True
+    assert 0.25 <= output.audio_ttfp <= 0.45
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream_len", [44, 45])
+async def test_zero_complete_frame_wav_streams_are_rejected(mocker: MockerFixture, monkeypatch, stream_len):
+    """A WAV stream that ends with zero complete frames must fail."""
+    from vllm_omni.entrypoints.openai.serving_speech import _create_wav_header
+
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="zero frame check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    stream = _create_wav_header(48000, 1, 16) + _pcm_s16le_sine(0.5, 0.25)
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [stream[:stream_len]]))
+
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is False
+    assert "no complete PCM frame" in output.error
+    assert output.audio_frames == 0
+
+
+@pytest.mark.asyncio
+async def test_probe_render_is_marked_in_the_export(mocker, monkeypatch, tmp_path):
+    """Probe renders are saved but distinguishable from measured requests.
+
+    With probe_request_rate enabled, the probe loop drives the same request
+    handler as the measured run, so its WAV saves would land in the run
+    manifest indistinguishably. Probe renders carry a "probe-health"
+    request tag: the saved WAV gets a probe_ filename prefix and the
+    manifest row is marked, so QA can tell measured rows from probes.
+    """
+    import itertools
+
+    monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+    patch._BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="probe render",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+        request_id="probe-health",
+    )
+    request_input_mixed = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="measured render",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+        request_id="measured-1",
+    )
+    for rid, req_input in (("probe-health", request_input), ("measured-1", request_input_mixed)):
+        mock_session = mocker.AsyncMock()
+        mock_session.post = mocker.MagicMock(
+            return_value=MockResponse(
+                200, [_pcm_s16le_sine(0.5, 0.25)], headers={"X-Audio-Sample-Rate": "48000", "X-Audio-Channels": "1"}
+            )
+        )
+        req_input.request_id = rid
+        out = await patch.async_request_openai_audio_speech(req_input, mock_session)
+        assert out.success is True
+
+    await patch._await_pending_audio_saves()
+    run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
+    rows = [json.loads(line) for line in (run_dir / "manifest.jsonl").read_text().splitlines() if line]
+    probe_rows = [r for r in rows if r["probe"]]
+    measured_rows = [r for r in rows if not r["probe"]]
+    assert len(rows) == 2 and len(probe_rows) == 1 and len(measured_rows) == 1
+    assert probe_rows[0]["file"].startswith("probe_")
+    assert measured_rows[0]["file"].startswith("bench_")
+    wavs = sorted(p.name for p in run_dir.glob("**/*.wav"))
+    assert any(n.startswith("probe_") for n in wavs)
+    assert any(n.startswith("bench_") for n in wavs)
+
+
+@pytest.mark.asyncio
+async def test_trailing_riff_metadata_chunk_is_not_playable_audio(
+    mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path
+):
+    """A finalized WAV with a trailing LIST chunk must match the clean WAV."""
+    import itertools
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(48000)
+        wav_file.writeframes(_pcm_s16le_sine(0.5, 0.25))
+    clean = buf.getvalue()
+    info_payload = b"INFOIART" + b"vLLM-Omni replay"
+    assert len(info_payload) % 2 == 0
+    with_metadata = clean + b"LIST" + len(info_payload).to_bytes(4, "little") + info_payload
+    with_metadata = with_metadata[:4] + (len(with_metadata) - 8).to_bytes(4, "little") + with_metadata[8:]
+
+    monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+    patch._BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="trailing metadata check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    results = {}
+    for label, wav_bytes in (("clean", clean), ("metadata", with_metadata)):
+        mock_session = mocker.AsyncMock()
+        mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [wav_bytes[:64], wav_bytes[64:]]))
+        out = await async_request_openai_audio_speech(request_input, mock_session)
+        assert out.success is True
+        await patch._await_pending_audio_saves()
+        run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
+        manifest = json.loads((run_dir / "manifest.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
+        results[label] = {
+            "frames": out.audio_frames,
+            "duration": out.audio_duration,
+            "underrun": out.audio_underrun_s,
+            "continuity_ok": out.audio_continuity_ok,
+            "underrun_events": out.audio_underrun_event_count,
+            "manifest_frames": manifest["frames"],
+        }
+        patch._BENCH_AUDIO_RUN_DIRS.clear()
+
+    assert results["clean"]["frames"] == 12000
+    for key in ("frames", "duration", "underrun", "continuity_ok", "underrun_events", "manifest_frames"):
+        assert results["metadata"][key] == results["clean"][key], (key, results)
+    assert results["metadata"]["frames"] == 12000
+    assert results["metadata"]["manifest_frames"] == 12000
+
+
+@pytest.mark.asyncio
+async def test_wav_with_a_trailing_partial_frame_is_rejected(mocker: MockerFixture):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(48000)
+        wav_file.writeframes(_pcm_s16le_sine(0.5, 0.25))
+    wav_bytes = buf.getvalue()[:49]
+
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [wav_bytes[:64], wav_bytes[64:]]))
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="stray byte check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is False
+    assert "incomplete final PCM frame" in output.error
+
+
+@pytest.mark.asyncio
+async def test_export_off_wav_accounting_matches_export_on(mocker: MockerFixture, monkeypatch, tmp_path):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(48000)
+        wav_file.writeframes(_pcm_s16le_sine(0.5, 0.25))
+    clean = buf.getvalue()
+    info_payload = b"INFOIART" + b"vLLM-Omni replay"
+    assert len(info_payload) % 2 == 0
+    with_metadata = clean + b"LIST" + len(info_payload).to_bytes(4, "little") + info_payload
+    with_metadata = with_metadata[:4] + (len(with_metadata) - 8).to_bytes(4, "little") + with_metadata[8:]
+
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="export parity check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    results = {}
+    for label, wav_bytes in (("clean", clean), ("metadata", with_metadata)):
+        for export in (False, True):
+            if export:
+                monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+                patch._BENCH_AUDIO_SAVE_INDEX = count(1)
+                patch._BENCH_AUDIO_RUN_DIRS.clear()
+            else:
+                monkeypatch.delenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", raising=False)
+            mock_session = mocker.AsyncMock()
+            mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [wav_bytes[:64], wav_bytes[64:]]))
+            out = await async_request_openai_audio_speech(request_input, mock_session)
+            assert out.success is True
+            if export:
+                await patch._await_pending_audio_saves()
+                run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
+                manifest = json.loads((run_dir / "manifest.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
+                assert manifest["frames"] == 12000
+                patch._BENCH_AUDIO_RUN_DIRS.clear()
+            results[(label, export)] = (
+                out.audio_frames,
+                out.audio_duration,
+                out.audio_underrun_s,
+                out.audio_continuity_ok,
+                out.audio_underrun_event_count,
+                out.success,
+            )
+    assert results[("clean", False)] == results[("clean", True)] == (12000, 0.25, 0.0, True, 0, True)
+    assert results[("metadata", False)] == results[("metadata", True)] == (12000, 0.25, 0.0, True, 0, True)
+
+
+@pytest.mark.asyncio
+async def test_export_off_rejects_header_only_and_partial_frame_streams(mocker: MockerFixture, monkeypatch):
+    monkeypatch.delenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", raising=False)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(48000)
+        wav_file.writeframes(_pcm_s16le_sine(0.5, 0.25))
+    final_wav = buf.getvalue()
+
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="export-off reject check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    for name, wav_bytes, match in (
+        ("header-only", final_wav[:44], "no complete PCM frame"),
+        ("one-byte", final_wav[:45], "no complete PCM frame"),
+        ("partial-frame", final_wav[:49], "incomplete final PCM frame"),
+    ):
+        mock_session = mocker.AsyncMock()
+        mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [wav_bytes]))
+        out = await async_request_openai_audio_speech(request_input, mock_session)
+        assert out.success is False, name
+        assert match in out.error, name
+
+
+@pytest.mark.asyncio
+async def test_unparsable_wav_header_fails_the_request(mocker: MockerFixture, monkeypatch):
+    monkeypatch.delenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", raising=False)
+    header = bytearray(64)
+    header[0:4] = b"RIFF"
+    header[8:12] = b"WAVE"
+    header[12:16] = b"fmt "
+    header[16:20] = (4).to_bytes(4, "little")
+
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [bytes(header)]))
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="corrupt header check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    out = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert out.success is False
+    assert "unparsable WAV header" in out.error
+
+
+@pytest.mark.asyncio
+async def test_benchmark_duration_excludes_queued_wav_saves(monkeypatch, tmp_path):
+    """A slow WAV save after the last response must not count as benchmark time.
+
+    Timing contract: benchmark_duration is recorded after the probe join and
+    the pbar close — the pre-existing boundary — and before the final save
+    flush, so queued export I/O never extends the measured window.
+    """
+    import itertools
+
+    monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+    patch._BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
+    patch._BENCH_AUDIO_RUN_DIRS.clear()
+    real_save = patch._save_streamed_pcm_as_wav
+
+    def slow_save(*args, **kwargs):
+        time.sleep(0.4)
+        return real_save(*args, **kwargs)
+
+    monkeypatch.setattr(patch, "_save_streamed_pcm_as_wav", slow_save)
+
+    async def request_func(request_func_input, session, pbar=None):
+        run_dir = patch._resolve_audio_save_run_dir(str(tmp_path))
+        patch._schedule_streamed_pcm_save(
+            run_dir,
+            _pcm_s16le_sine(0.01, 0.05),
+            sample_rate=48000,
+            channels=1,
+            sample_width=2,
+            request_tag=request_func_input.request_id,
+            prompt="slow save",
+        )
+        await asyncio.sleep(0.02)
+        return MixRequestFuncOutput(
+            success=True, prompt_len=1, output_tokens=1, ttft=0.01, text_latency=0.02, latency=0.02
+        )
+
+    monkeypatch.setitem(patch.ASYNC_REQUEST_FUNCS, "test-slow-save", request_func)
+    result = await patch.benchmark(
+        task_type=patch.TaskType.GENERATION,
+        endpoint_type="test-slow-save",
+        api_url="http://unused/v1/audio/speech",
+        base_url="http://unused",
+        model_id="test-model",
+        model_name="test-model",
+        tokenizer=None,
+        input_requests=[
+            patch.SampleRequest(prompt="hello", prompt_len=1, expected_output_len=1, request_id=str(i))
+            for i in range(2)
+        ],
+        logprobs=None,
+        request_rate=float("inf"),
+        burstiness=1.0,
+        disable_tqdm=True,
+        num_warmups=0,
+        profile=False,
+        selected_percentile_metrics=[],
+        selected_percentiles=[],
+        ignore_eos=True,
+        goodput_config_dict={},
+        max_concurrency=2,
+        lora_modules=None,
+        extra_headers=None,
+        extra_body=None,
+        ready_check_timeout_sec=0,
+    )
+    assert result["duration"] < 0.3
+    run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
+    assert len(list(run_dir.glob("bench_*.wav"))) == 2
 
 
 @pytest.mark.asyncio
