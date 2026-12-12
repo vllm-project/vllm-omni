@@ -22,6 +22,8 @@ from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image import QwenImageP
 from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_edit import QwenImageEditPipeline
 from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_edit_plus import QwenImageEditPlusPipeline
 from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image_layered import QwenImageLayeredPipeline
+from vllm_omni.diffusion.models.qwen_image_21 import pipeline_qwen_image_21
+from vllm_omni.diffusion.models.qwen_image_21.pipeline_qwen_image_21 import QwenImage21Pipeline
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -106,6 +108,7 @@ def test_default_platform_supports_device_scheduler_timesteps() -> None:
         (pipeline_qwen_image, QwenImagePipeline),
         (pipeline_qwen_image_edit, QwenImageEditPipeline),
         (pipeline_qwen_image_edit_plus, QwenImageEditPlusPipeline),
+        (pipeline_qwen_image_21, QwenImage21Pipeline),
     ],
 )
 @pytest.mark.parametrize("supports_device", [True, False])

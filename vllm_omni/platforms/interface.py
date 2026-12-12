@@ -428,9 +428,12 @@ class OmniPlatform(Platform):
 
     @classmethod
     def supports_device_scheduler_timesteps(cls) -> bool:
-        """Whether diffusion pipelines may place scheduler timesteps and sigmas on
-        the accelerator device. True keeps the default device-resident schedule;
-        False keeps them on the host (CPU)."""
+        """Whether pipelines that consult this capability may place scheduler
+        timesteps and sigmas on the accelerator device. Currently consulted by
+        QwenImagePipeline, QwenImageEditPipeline, QwenImageEditPlusPipeline,
+        QwenImageLayeredPipeline, and QwenImage21Pipeline. True keeps the
+        default device-resident schedule; False keeps their timesteps and sigmas
+        on the host (CPU); other pipelines are unaffected."""
         return True
 
     @classmethod
