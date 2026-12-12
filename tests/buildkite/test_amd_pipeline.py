@@ -865,7 +865,7 @@ _ROCM_MIGRATED_AMD_GPU_JOBS = (
     (
         "ROCm · Model Executor GPU Coverage (R2-01) · Shard %N/%t",
         AMD_READY_PIPELINE,
-        "NonBlocking",
+        "Blocking",
         R2_01_EXPECTED_COUNT,
         "core_model and rocm and MI325 and not nvidia_only and not "
         "(cards_2 or cards_3 or cards_4 or cards_5 or cards_6 or cards_7 or cards_8)",
@@ -1457,7 +1457,7 @@ def test_ready_flashattention_publishes_bf16_aiter_module_on_success() -> None:
     assert step["depends_on"] == "amd-build"
     assert "VLLM_OMNI_AITER_MHA_SAME_BUILD_STEP" not in step.get("env", {})
     assert step["mirror_hardwares"] == ["amdproduction"]
-    assert step["grade"] == "NonBlocking"
+    assert step["grade"] == "Blocking"
     assert step["timeout_in_minutes"] == 60
     assert "export VLLM_ROCM_USE_AITER=1" in step["commands"]
     _assert_build_scoped_aiter_mha_cache(step, "tests/diffusion/attention/", publishes=True)
