@@ -79,6 +79,10 @@ When tracing is enabled, pipeline and stage error spans use that same resolved
 classification, including upstream `RequestError.code` and cache-miss
 `ServiceUnavailableError`. Unclassified stage failures use `stage_error`.
 
+The asynchronous video status route treats a stored failure as a completed
+status lookup: `GET /v1/videos/{id}` returns HTTP 200 with `status: failed` and
+the stored error. The content route remains non-2xx for failed jobs.
+
 Offline generation discards non-fatal request-scoped errors whose requests
 are no longer registered, including queued errors from an aborted batch.
 Global errors and fatal errors still propagate, even when a fatal error

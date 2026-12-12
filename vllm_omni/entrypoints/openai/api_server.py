@@ -238,7 +238,6 @@ from vllm_omni.entrypoints.openai.video.generation.helpers import (
     _parse_video_form,
     _persist_uploaded_reference,
     _run_video_generation_job,
-    _status_code_for_video_failure,
     validate_latent_continuation_source,
     video_response_from_request,
 )
@@ -3640,14 +3639,15 @@ async def list_videos(
 
 
 @router.get("/v1/videos/{video_id}", response_model=None, dependencies=[Depends(_require_single_api_video_store)])
-async def retrieve_video(video_id: str) -> VideoResponse | JSONResponse:
+async def retrieve_video(video_id: str) -> VideoResponse:
     """Retrieve metadata for a previously created video job.
 
     Args:
         video_id: Identifier returned by ``POST /v1/videos``.
 
     Returns:
-        The stored ``VideoResponse`` for the requested job.
+        The stored ``VideoResponse`` for the requested job. Failed jobs are
+        returned with HTTP 200 and their error in the response body.
 
     Raises:
         HTTPException: If the video job does not exist.
@@ -3655,15 +3655,6 @@ async def retrieve_video(video_id: str) -> VideoResponse | JSONResponse:
     job = await VIDEO_STORE.get(video_id)
     if job is None:
         raise HTTPException(status_code=404, detail="Video not found")
-    if job.status == VideoGenerationStatus.FAILED:
-        status_code = _status_code_for_video_failure(job.error)
-        content = job.model_dump(mode="json")
-        if content.get("error") is not None:
-            content["error"]["code"] = status_code
-        return JSONResponse(
-            content=content,
-            status_code=status_code,
-        )
     return job
 
 
