@@ -62,8 +62,9 @@ class ARDiffusionKVConfig:
     scratch_blocks_per_branch: int | None = None
 
     def __post_init__(self) -> None:
-        if self.scratch_blocks_per_branch is not None and self.scratch_blocks_per_branch < 0:
-            raise ValueError(f"scratch_blocks_per_branch must be non-negative, got {self.scratch_blocks_per_branch}")
+        value = self.scratch_blocks_per_branch
+        if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 0):
+            raise ValueError(f"scratch_blocks_per_branch must be a non-negative integer, got {value!r}")
 
     @property
     def sliding_window(self) -> int | None:

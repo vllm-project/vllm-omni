@@ -678,9 +678,18 @@ def test_scratch_environment_fallback_warns_deprecation(monkeypatch):
     assert "ar_diffusion_kv_config.scratch_blocks_per_branch" in warnings[0]
 
 
-def test_scratch_config_override_rejects_negative_values():
-    with pytest.raises(ValueError, match="scratch_blocks_per_branch must be non-negative"):
-        ARDiffusionKVConfig(enable=True, chunk_size=BLOCK, window_chunks=9, scratch_blocks_per_branch=-1)
+@pytest.mark.parametrize("value", [-1, 12.5, "12", True])
+def test_scratch_config_override_rejects_non_integer_or_negative_values(value):
+    with pytest.raises(ValueError, match="scratch_blocks_per_branch must be a non-negative integer"):
+        ARDiffusionKVConfig(enable=True, chunk_size=BLOCK, window_chunks=9, scratch_blocks_per_branch=value)
+
+
+def test_scratch_config_override_from_deploy_yaml_rejects_a_float():
+    od_config = OmniDiffusionConfig(
+        model_config={"ar_diffusion_kv_config": {"chunk_size": BLOCK, "scratch_blocks_per_branch": 12.5}},
+    )
+    with pytest.raises(ValueError, match="scratch_blocks_per_branch must be a non-negative integer"):
+        resolve_ar_diffusion_kv_config(od_config)
 
 
 def test_scratch_config_override_is_read_from_deploy_model_config():
