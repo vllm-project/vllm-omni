@@ -4236,6 +4236,56 @@ async def test_inventory_rpc_does_not_block_request_handler() -> None:
 
 
 @pytest.mark.asyncio
+async def test_inventory_rpc_fans_out_all_live_replicas(orchestrator_factory) -> None:
+    stage0_r0 = FakeCollectiveRpcStageClient(
+        stage_type="llm", final_output=False, rpc_result=[{"id": 7, "name": "style-a"}]
+    )
+    stage0_r1 = FakeCollectiveRpcStageClient(
+        stage_type="llm", final_output=False, rpc_result=[{"id": 8, "name": "style-b"}]
+    )
+    stage1_r0 = FakeCollectiveRpcStageClient(stage_type="llm", final_output=True, rpc_result=[])
+    stage_pools = _build_stage_pools(
+        [[stage0_r0, stage0_r1], [stage1_r0]],
+        output_processors=[FakeOutputProcessor(), FakeOutputProcessor()],
+        stage_vllm_configs=[
+            SimpleNamespace(model_config=SimpleNamespace(max_model_len=64)),
+            SimpleNamespace(model_config=SimpleNamespace(max_model_len=64)),
+        ],
+    )
+    orchestrator_fixture = orchestrator_factory([], stage_pools=stage_pools)
+
+    try:
+        orchestrator_fixture.request_sync_q.put_nowait(
+            CollectiveRPCRequestMessage(
+                rpc_id="rpc-inventory",
+                method=LORA_ADAPTERS_RPC,
+                timeout=1.0,
+                args=(),
+                kwargs={},
+                stage_ids=None,
+            )
+        )
+        msg = await _get_rpc_message(orchestrator_fixture)
+    finally:
+        await _shutdown_orchestrator(orchestrator_fixture)
+
+    assert msg.stage_ids == [0, 0, 1]
+    assert msg.results == [
+        {
+            "stage_id": 0,
+            "replica_id": 0,
+            "result": [{"id": 7, "name": "style-a"}],
+        },
+        {
+            "stage_id": 0,
+            "replica_id": 1,
+            "result": [{"id": 8, "name": "style-b"}],
+        },
+        {"stage_id": 1, "replica_id": 0, "result": []},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_multi_replica_cfg_companion_inherits_parent_affinity(orchestrator_factory) -> None:
     """CFG companions should be routed to the same stage-0 replica as their parent."""
     stage0_r0 = FakeStageClient(stage_type="llm", final_output=False)
