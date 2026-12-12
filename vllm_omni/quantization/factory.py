@@ -215,6 +215,20 @@ def _build_torchao_float8_weight_only(**kw: Any) -> QuantizationConfig:
     )
 
 
+def _build_sparkstreamer_qat(**kw: Any) -> QuantizationConfig:
+    """Lazily build SparkStreamer packed QAT mixed-precision config (MXFP8/NVFP4)."""
+    from vllm_omni.diffusion.models.sparkstreamer_h3.quantization import QATMixedConfig
+
+    return QATMixedConfig(**kw)
+
+
+def _build_sparkstreamer_qat_noop(**kw: Any) -> QuantizationConfig:
+    """Lazily build SparkStreamer QAT no-op linear config for BF16 diagnostics."""
+    from vllm_omni.diffusion.models.sparkstreamer_h3.quantization import QATNoOpConfig
+
+    return QATNoOpConfig(**kw)
+
+
 _OVERRIDES: dict[str, Callable[..., QuantizationConfig]] = {
     "fp8": _build_fp8,
     "int8": _build_int8,
@@ -230,6 +244,8 @@ _OVERRIDES: dict[str, Callable[..., QuantizationConfig]] = {
     "auto_round": _build_inc,
     "torchao": _build_torchao,
     "torchao_float8_weight_only": _build_torchao_float8_weight_only,
+    "sparkstreamer_qat": _build_sparkstreamer_qat,
+    "sparkstreamer_qat_noop": _build_sparkstreamer_qat_noop,
 }
 
 
