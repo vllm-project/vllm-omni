@@ -113,6 +113,15 @@ output buffer.
 
 ## Optional CFM precision and speaker replay
 
+The default CUDA deployment uses three CFM Euler steps per reference and
+generated packet. Set `token2wav_n_timesteps: 5` in the CUDA connector
+options to select five steps. The shared profile uses five. Reducing the
+number of steps changes the synthesized waveform. On English Seed-TTS
+with 64 concurrent requests and one L20X serving all stages, the five-step
+and three-step builds measured mean audio RTF of 0.42691 and 0.41396,
+WER of 2.36% and 2.31%, and speaker similarity of 0.8643 and 0.8615.
+Mean first-audio latency was 1,019 and 1,042 ms, respectively.
+
 The default MiniCPM-o CUDA deployment sets `hift_cuda_fp16_convolutions: true`
 in the shared-memory connector options for CUDA. HiFT uses FP16 for decoder
 convolutions and FP32 for excitation, spectral reconstruction and waveform
