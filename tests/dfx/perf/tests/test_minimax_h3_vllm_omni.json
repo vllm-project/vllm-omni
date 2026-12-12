@@ -16,7 +16,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "MiniMax-H3 T2VA text-to-video+audio on 4 GPUs (USP4, no HSDP, adaLN weights on the host with a 2048 MiB projection cache, encoder-TP4, VAE-PP4 tile)",
+    "description": "MiniMax-H3 T2VA text-to-video+audio on 4 GPUs (USP4 + HSDP4, encoder-TP4, VAE-PP4 tile)",
     "server_params": {
       "model": "MiniMaxAI/MiniMax-H3",
       "serve_args": {
@@ -25,15 +25,12 @@
         "num-gpus": 4,
         "usp": 4,
         "ring": 1,
+        "use-hsdp": true,
+        "hsdp-shard-size": 4,
         "text-encoder-tp-size": 4,
         "vae-patch-parallel-size": 4,
         "vae-parallel-mode": "tile",
         "vae-use-tiling": true,
-        "cache-config": {
-          "minimax_h3_adaln_cache": true,
-          "minimax_h3_adaln_offload": true,
-          "minimax_h3_adaln_cache_mb": 2048
-        },
         "stage-init-timeout": 1800,
         "init-timeout": 1800,
         "enable-diffusion-pipeline-profiler": true
