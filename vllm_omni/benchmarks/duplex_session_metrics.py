@@ -176,15 +176,13 @@ def session_stats_speak_open_ttfp_ms(
 
     The speak-open chunk is the epoch's earliest chunk whose work on ``audio_stage_id`` starts after
     the previous response's audio and before this response's first audio piece. None unless the
-    response's turn is final and bound to it alone. Chunks are handled in order, so a chunk submitted
-    before the last one that worked for earlier audio cannot open this response: the key is also None
-    when the candidate itself worked for earlier audio, or when the real speak-open chunk's work may
-    have been dropped as a late span (see ``_late_spans_may_hold``).
+    response is listed in exactly one turn, which is final and bound to it alone. Chunks are handled
+    in order, so a chunk submitted before the last one that worked for earlier audio cannot open this
+    response: the key is also None when the candidate itself worked for earlier audio, or when the
+    real speak-open chunk's work may have been dropped as a late span (see ``_late_spans_may_hold``).
     """
-    turn = next(
-        (t for t in turns if isinstance(t, Mapping) and response_id in (t.get("response_ids") or ())),
-        None,
-    )
+    bound = [t for t in turns if isinstance(t, Mapping) and response_id in (t.get("response_ids") or ())]
+    turn = bound[0] if len(bound) == 1 else None
     if audio_stage_id is None or turn is None or not turn_is_final(turn) or turn.get("response_ids") != [response_id]:
         return None
     epoch_turns = [t for t in turns if isinstance(t, Mapping) and t.get("epoch") == turn.get("epoch")]

@@ -400,6 +400,11 @@ def test_stats_ttfp_is_withheld_without_one_final_speaking_response(overrides) -
     assert session_stats_speak_open_ttfp_ms([_speaking_turn(**overrides)], "r1", audio_stage_id=2) is None
 
 
+def test_stats_ttfp_is_withheld_when_a_response_is_listed_in_two_turns() -> None:
+    later = _speaking_turn(turn_id=1, chunks=[], audio=[])
+    assert session_stats_speak_open_ttfp_ms([_speaking_turn(), later], "r1", audio_stage_id=2) is None
+
+
 def test_stats_ttfp_finds_a_speak_open_chunk_that_the_ledger_put_in_the_previous_turn() -> None:
     first = {
         "epoch": 0,
