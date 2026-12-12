@@ -685,10 +685,13 @@ def initialize_model(
 
             if not isinstance(model.vae, DistributedAutoencoderKLWan):
                 raise ValueError(f"vae_parallel_mode='crop' supports Wan VAEs only, got {type(model.vae).__name__}")
+            if model.vae.config.patch_size is not None:
+                raise ValueError("vae_parallel_mode='crop' does not support patchified Wan VAEs (patch_size is set)")
         if vae_pp_size > 1 and is_distributed_vae and vae_mode in ("tile", "crop") and not od_config.vae_use_tiling:
             logger.info(
-                "vae_patch_parallel_size=%d in tile mode requires vae_use_tiling; automatically enabling it.",
+                "vae_patch_parallel_size=%d in %s mode requires vae_use_tiling; automatically enabling it.",
                 vae_pp_size,
+                vae_mode,
             )
             od_config.vae_use_tiling = True
 
@@ -702,10 +705,10 @@ def initialize_model(
 
         if isinstance(getattr(model, "vae", None), DistributedAutoencoderKLWan):
             model.vae.spatial_temporal_chunk_size = od_config.vae_spatial_temporal_chunk_size
+            model.vae.vae_tile_per_rank = bool(od_config.vae_tile_per_rank)
 
         if is_distributed_vae:
             model.vae.set_parallel_size(vae_pp_size, mode=vae_mode)
-            model.vae.vae_tile_per_rank = bool(getattr(od_config, "vae_tile_per_rank", True))
 
         # Apply sequence parallelism if enabled
         # This follows diffusers' pattern where enable_parallelism() is called

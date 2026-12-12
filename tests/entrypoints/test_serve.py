@@ -1696,6 +1696,20 @@ def test_serve_parser_accepts_vae_spatial_temporal_chunk_size() -> None:
     assert args.get_explicit_kwargs_dict()["vae_spatial_temporal_chunk_size"] == 2
 
 
+def test_serve_parser_accepts_vae_tile_per_rank() -> None:
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="subcommand")
+    OmniServeCommand().subparser_init(subparsers)
+    args = parser.parse_args(["serve", "fake-model", "--omni"])
+    assert args.vae_tile_per_rank is None
+    assert "vae_tile_per_rank" not in args.get_explicit_kwargs_dict()
+    for flag, value in (("--vae-tile-per-rank", True), ("--no-vae-tile-per-rank", False)):
+        args = parser.parse_args(["serve", "fake-model", "--omni", flag])
+        assert args.get_explicit_kwargs_dict()["vae_tile_per_rank"] is value
+    args = parser.parse_args(["serve", "fake-model", "--omni", "--vae-parallel-mode", "crop"])
+    assert args.vae_parallel_mode == "crop"
+
+
 def test_serve_parser_rejects_removed_shm_threshold_bytes() -> None:
     """``--shm-threshold-bytes`` has no reader left in the tree; the serve
     parser must reject it instead of accepting a value that is dropped."""

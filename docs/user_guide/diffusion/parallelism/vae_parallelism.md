@@ -29,10 +29,10 @@ See supported models list in [Supported Models](../../diffusion_features.md#supp
 
 VAE patch parallelism uses two strategies based on image size:
 
-| Strategy         | Use Case                           | How It Works                                                                                               | Overlap Handling                                                                            | Output Quality                                                                                                            |
-| ---------------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| **Tiled Decode** | Large images (triggers VAE tiling) | Distributes existing VAE tiling computation across ranks. Each rank decodes a subset of overlapping tiles. | Uses VAE's native `blend_v` and `blend_h` functions to seamlessly merge overlapping regions | Bit-identical to single-GPU tiling (Wan: with `--no-vae-tile-per-rank`, see [below](#per-rank-tiles-and-crop-decode-wan)) |
-| **Patch Decode** | Small images (no VAE tiling)       | Splits latent into spatial patches with halos. Each rank decodes one patch with boundary context.          | Halo regions provide edge context; core regions are directly stitched without blending      | Near-identical (diff < 0.5%, visually imperceptible)                                                                      |
+| Strategy         | Use Case                           | How It Works                                                                                               | Overlap Handling                                                                            | Output Quality                                                                                                          |
+| ---------------- | ---------------------------------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| **Tiled Decode** | Large images (triggers VAE tiling) | Distributes existing VAE tiling computation across ranks. Each rank decodes a subset of overlapping tiles. | Uses VAE's native `blend_v` and `blend_h` functions to seamlessly merge overlapping regions | Bit-identical to single-GPU tiling (Wan `--vae-tile-per-rank` is not, see [below](#per-rank-tiles-and-crop-decode-wan)) |
+| **Patch Decode** | Small images (no VAE tiling)       | Splits latent into spatial patches with halos. Each rank decodes one patch with boundary context.          | Halo regions provide edge context; core regions are directly stitched without blending      | Near-identical (diff < 0.5%, visually imperceptible)                                                                    |
 
 VAE Patch Parallelism **reuses the DiT process group** (`dit_group`) and does not initialize a separate ProcessGroup. This means:
 
@@ -118,9 +118,9 @@ In `DiffusionParallelConfig`:
 
 In `OmniDiffusionConfig` (CLI `--vae-tile-per-rank` / `--no-vae-tile-per-rank`):
 
-| Parameter           | Type | Default | Description                                                                                                         |
-| ------------------- | ---- | ------- | ------------------------------------------------------------------------------------------------------------------- |
-| `vae_tile_per_rank` | bool | `True`  | Wan distributed tile decode: one tile per rank on a 2D rank grid instead of diffusers' fixed 256-pixel tiles.       |
+| Parameter           | Type | Default | Description                                                                                                   |
+| ------------------- | ---- | ------- | ------------------------------------------------------------------------------------------------------------- |
+| `vae_tile_per_rank` | bool | `False` | Wan distributed tile decode: one tile per rank on a 2D rank grid instead of diffusers' fixed 256-pixel tiles. |
 
 Additional requirements:
 
@@ -241,15 +241,15 @@ python3 benchmarks/diffusion/diffusion_benchmark_serving.py \
 
 ## Per-Rank Tiles and Crop Decode (Wan)
 
-With `vae_parallel_mode="tile"` and `vae_patch_parallel_size > 1`, the Wan VAE sizes its decode
-tiles to the rank grid: one tile per rank (for example 2x4 tiles on 8 ranks at 1280x720), with the
+With `vae_parallel_mode="tile"`, `vae_patch_parallel_size > 1` and `--vae-tile-per-rank`
+(`vae_tile_per_rank=True`, off by default), the Wan VAE sizes its decode tiles to the rank grid: one tile per rank (for example 2x4 tiles on 8 ranks at 1280x720), with the
 same 64-pixel blend overlap and merge as diffusers' tiling. diffusers' fixed 256-pixel tiles at a
 192-pixel stride decode about 1.65x the frame at 720p and spread 28 uneven tiles over the ranks;
 per-rank tiles decode about 1.25x the frame with equal work per rank. Single-rank tiling is unchanged.
 
-Because the tile boundaries move, the output depends on the number of VAE ranks and differs slightly
-from fixed-tile decode. `--no-vae-tile-per-rank` (`vae_tile_per_rank=False`) keeps the fixed tiles,
-whose output does not depend on the card count.
+Each rank decodes one larger tile, so peak decode memory per rank grows (most with few ranks), and
+because the tile boundaries move, the output depends on the number of VAE ranks and differs slightly
+from fixed-tile decode. The default fixed tiles keep the output independent of the card count.
 
 `vae_parallel_mode="crop"` (Wan VAEs only) goes one step further: each rank decodes one crop of about
 1/N of the frame, widened by `VLLM_OMNI_WAN_VAE_CROP_HALO` latent rows/columns (default `2`) that are
