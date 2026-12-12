@@ -26,6 +26,7 @@ def pipeline():
     instance = object.__new__(MiniMaxH3Pipeline)
     torch.nn.Module.__init__(instance)
     instance.device = torch.device("cpu")
+    instance.load_vae_encoder = True
     return instance
 
 

@@ -522,9 +522,10 @@ def build_checkpoint_binding_plan(
         # example a TP-sharded runtime shape. The DiT must not fall back to the
         # ordinary loader and materialize in full for that; plan it alone. The
         # encoder then keeps its ordinary weight source like any unplanned one.
+        encoder_paths = [component_path for component_path, _module in encoder_modules]
         logger.info(
             "Text encoder(s) %s cannot join the checkpoint-mmap plan (%s); planning the DiT alone",
-            [component_path for component_path, _module in encoder_modules],
+            encoder_paths,
             exc,
         )
         dit_only = build_checkpoint_binding_plan(
@@ -537,7 +538,14 @@ def build_checkpoint_binding_plan(
             use_pipeline_key_remap=use_pipeline_key_remap,
             has_distilled_lora=has_distilled_lora,
         )
-        return dit_only
+        if dit_only.plan is None:
+            return dit_only
+        # Carry the encoder reason on the partial plan: the loader uses it when
+        # a component built on meta has no source in the surviving plan.
+        return HostWeightPlanResult(
+            dit_only.plan,
+            f"text encoder(s) {encoder_paths} cannot join the checkpoint-mmap plan: {exc}",
+        )
 
     return HostWeightPlanResult(
         HostWeightPlan(
