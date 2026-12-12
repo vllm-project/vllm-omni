@@ -132,20 +132,18 @@ To pre-download the exact checkpoints used here:
 ```bash
 pip install -U huggingface_hub
 
-export QWEN21_MODEL=/path/to/Qwen-Image-2.1
-export QWEN21_TURBO=/path/to/Qwen-Image-2.1-Turbo
 
 hf download Qwen/Qwen-Image-2.1 \
   --revision b3179ad355be050328e483a9dfdd9e60cd62adfa \
-  --local-dir "$QWEN21_MODEL"
+  --local-dir /path/to/Qwen-Image-2.1
 
 hf download Qwen/Qwen-Image-2.1-Turbo \
   --revision fc13ba1986fcb905854dc8de2f52eee395f49b5b \
-  --local-dir "$QWEN21_TURBO"
+  --local-dir /path/to/Qwen-Image-2.1-Turbo
 ```
 
-If you use the local checkpoints, replace `Qwen/Qwen-Image-2.1-Turbo` in the
-serve command with `"$QWEN21_TURBO"` and keep `--served-model-name`.
+If you serve a downloaded checkpoint, pass `/path/to/Qwen-Image-2.1-Turbo`
+as the model argument and keep `--served-model-name Qwen/Qwen-Image-2.1-Turbo`.
 
 ### Serve profiles
 
@@ -160,10 +158,28 @@ The die ids above are examples. Use `npu-smi` to pick free dies, set
 `ASCEND_RT_VISIBLE_DEVICES` to those visible dies, and add the matching
 `--device /dev/davinciN` flags to `docker run`.
 
+The exact replay inputs are in the r4 evidence bundle:
+
+```bash
+curl -L -o /tmp/qwen21_a3_evidence_20261208_r4.tar.gz \
+  https://github.com/HowYoung0202/vllm-omni/releases/download/qwen21-a3-evidence-20261208-r4/qwen21_a3_evidence_20261208_r4.tar.gz
+
+curl -L -o /tmp/qwen21_a3_evidence_20261208_r4.tar.gz.sha256 \
+  https://github.com/HowYoung0202/vllm-omni/releases/download/qwen21-a3-evidence-20261208-r4/qwen21_a3_evidence_20261208_r4.tar.gz.sha256
+
+cd /tmp && sha256sum -c qwen21_a3_evidence_20261208_r4.tar.gz.sha256
+
+mkdir -p /tmp/qwen21-evidence
+tar -xzf /tmp/qwen21_a3_evidence_20261208_r4.tar.gz -C /tmp/qwen21-evidence
+
+cd /path/to   # repository root
+mkdir -p examples
+cp -r /tmp/qwen21-evidence/replay/examples/Qwen-Image-2.1 examples/
+```
+
 Set the replay paths once:
 
 ```bash
-export QWEN21_MODEL=/path/to/Qwen-Image-2.1
 export QWEN21_EXAMPLES=/path/to/examples/Qwen-Image-2.1
 export ASSETS="$QWEN21_EXAMPLES/assets"
 export PROMPTS="$QWEN21_EXAMPLES/prompts"
@@ -200,7 +216,8 @@ python benchmarks/diffusion/diffusion_benchmark_serving.py \
   --output-file edit4_metrics.json
 ```
 
-(`raw/*.json`); this recipe keeps the latency and memory summaries.
+The full matrix and derived speedups are in the evidence bundle; this recipe
+keeps the latency and memory summaries.
 
 ## Verification
 
@@ -224,7 +241,7 @@ curl -sS -X POST http://127.0.0.1:8091/v1/images/edits \
 ```
 
 The edit images come from `$ASSETS`. Run this from the repository root.
-the repository root. Expected results: `out.png` and `edit.png` are non-empty
+Expected results: `out.png` and `edit.png` are non-empty
 PNG files, and the API returns `200` with `data[0].b64_json`.
 
 ## Reproducibility
