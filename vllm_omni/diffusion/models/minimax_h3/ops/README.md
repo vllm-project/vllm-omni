@@ -38,8 +38,12 @@ To opt into fused RMSNorm, RoPE and SwiGLU, set
 `--additional-config '{"video_vae_fused_ops": true}'`. For
 `minimax_h3_disaggregated_decode`, set the same key in the decoder stage's
 `additional_config`. The A5 installer reads this boolean from the stage's
-diffusion configuration. Fusion is independent of MXFP8 selection. Unsupported
-decoder structures and RMSNorm or RoPE inputs retain the reference operations.
+diffusion configuration. With online video VAE MXFP8 and resident weights,
+eligible feed-forward blocks also fuse the gate/up projection, SwiGLU, and
+activation requantization. Unavailable CANN support, unsupported activations,
+and CPU-staged weights use the separate MXFP8 projection and SwiGLU operations.
+Unsupported decoder structures and RMSNorm or RoPE inputs retain the reference
+operations.
 Set `MINIMAX_H3_VAE_DECODER_VIT_ROPE_TORCH_COMPILE=1` at startup to let the
 checkpoint manage RoPE compilation while allowing the other A5 fusions.
 The A5 kernels can differ from the reference in floating-point rounding.

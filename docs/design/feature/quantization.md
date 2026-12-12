@@ -127,6 +127,18 @@ and also rejects `null` child entries when this path is enabled. See the
 [MXFP8 guide](../../user_guide/quantization/mxfp8.md) for supported checkpoints
 and residency modes.
 
+On a resident decoder, the `video_vae_fused_ops` opt-in also allows an
+eligible MXFP8 feed-forward block to fuse the gate/up projection, SwiGLU, and
+requantization. The fallback retains the selected MXFP8 projections and
+applies SwiGLU separately.
+
+The MiniMax H3 DiT has its own `minimax_h3_dit_quantmm_swiglu` opt-in for
+native NPU MXFP8. With offload disabled, resident MLPs prepare NZ gate/up
+weights during online or offline weight processing. If the offload policy
+excludes the DiT, each MLP prepares NZ once on its first eligible forward
+after device placement. Ordinary DiT layerwise offload uses the ND weight
+restored by block prefetch.
+
 ## Online and pre-quantized checkpoints
 
 The same method name can represent two different loading paths:

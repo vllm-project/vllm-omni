@@ -494,6 +494,26 @@ T2VA only; FL2VA and Ref2VA are not supported, and neither
 `--enable-cpu-offload` nor `--enable-layerwise-offload` may be combined with
 it.
 
+## Optional quantized SwiGLU on Ascend A5
+
+For MiniMax-H3 DiT on Ascend A5 with TP=1, set
+`minimax_h3_dit_quantmm_swiglu` to `true` in `--additional-config` to fuse
+the gate/up projection, SwiGLU and output requantization. Both MLP projections
+must use native NPU MXFP8, either online or from a serialized MXFP8 checkpoint.
+A resident DiT prepares the gate/up weight in NZ format at load time when
+offload is disabled. When only the text encoder is offloaded, the DiT prepares
+NZ on its first eligible forward pass after the weight reaches the NPU.
+Ordinary DiT layerwise offload uses the ND weight restored for each block.
+Unsupported configurations, inputs and CANN interfaces use the separate projections.
+
+In a four-device comparison using one T2VA prompt and seed 1101, DiT-only
+fusion reduced end-to-end latency from 9.386 s to 9.340 s (0.49%). The
+raised red sail was no longer clearly visible, and the decoded audio had
+6.64 dB SNR relative to the unfused baseline. With only video VAE fusion
+enabled, the raised sail remained visible and the decoded PCM matched the
+baseline exactly. See the [comparison clips and measurements](https://github.com/vllm-project/vllm-omni/pull/11484)
+when evaluating these switches on your own prompts and seeds.
+
 ## Optional LiteVAE video decoder
 
 Add the following to select the standard non-INT8 Lite decoder:

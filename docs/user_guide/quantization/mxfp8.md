@@ -127,6 +127,17 @@ Initialization checks that the installed MindIE-SD build provides
 `mindiesd.quant_attention`. To disable Video VAE MXFP8, omit `video_vae` or
 set it to `null`. Masked or packed attention uses the checkpoint's
 implementation.
+
+With Video VAE MXFP8 enabled, `--additional-config '{"video_vae_fused_ops": true}'`
+also lets eligible resident decoder blocks fuse the gate/up projection,
+SwiGLU, and activation requantization on Ascend A5. For disaggregated decoding,
+set `video_vae_fused_ops: true` in the decoder stage's `additional_config`.
+If CANN does not provide `cann_ops_nn.quant_matmul_activation_quant` or its
+interface is incompatible, the block runs the MXFP8 gate/up QuantMM, standalone
+SwiGLU, and the MXFP8 down projection in sequence. CPU-staged weights and
+unsupported activations also use this path. With the switch off, the checkpoint
+feed-forward implementation uses the MXFP8 projections.
+
 The video encoder, audio VAE, and decoder boundary projections retain their
 original precision. Global MXFP8 and the component map's default do not
 select the Video VAE. An explicit `video_vae` method other than `mxfp8` is
