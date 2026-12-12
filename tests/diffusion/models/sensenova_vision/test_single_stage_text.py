@@ -285,16 +285,12 @@ def test_single_stage_caption_generate_decodes_before_injected_kv_denoising(
 
 @pytest.mark.parametrize("text", ["user interface mockup", "assistant holding a book", "username", "user\nprofile"])
 def test_literal_generation_prompt(text):
-    from examples.offline_inference.sensenova_vision.end2end import (
-        _format_mixed_prompts,
-        _format_text2img_prompts,
-        _format_text2text_prompts,
-    )
+    from vllm_omni.model_executor.models.sensenova_vision.prompt_utils import build_prompt
 
     pipeline = _pipeline()
-    for prompt in (_format_text2img_prompts([text])[0], _format_text2text_prompts([text])[0]):
-        assert pipeline._single_stage_terms(prompt)[0] == [text]
-    mixed = _format_mixed_prompts([text], Image.new("RGB", (16, 16)))[0]
+    for modality in ("text2img", "text2text"):
+        assert pipeline._single_stage_terms(build_prompt(modality, text))[0] == [text]
+    mixed = build_prompt("mixed", text, [Image.new("RGB", (16, 16))])
     assert pipeline._single_stage_terms(mixed)[0] == ["", text]
 
 

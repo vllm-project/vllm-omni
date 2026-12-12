@@ -45,7 +45,7 @@ from typing import Any
 
 from vllm.logger import init_logger
 
-from vllm_omni.model_executor.models.sensenova_vision.tasks import THINK_TEXT_MODES
+from vllm_omni.model_executor.models.sensenova_vision.tasks import TASKS, THINK_TEXT_MODES
 
 # Single source of truth for the think system prompts (shared with the AR
 # stage's prompt-expansion module so the two stages never drift apart).
@@ -85,6 +85,45 @@ def build_think_prompt(content: str, mode: str = "generate") -> str:
     """
     system_prompt = VLM_THINK_SYSTEM_PROMPT if mode == _THINK_UNDERSTANDING_MODE else GEN_THINK_SYSTEM_PROMPT
     return f"{_IM_START}system\n{system_prompt}{_IM_END}\n{_IM_START}user\n{content}"
+
+
+def build_prompt(modality: str, text: str, images: list[Any] | None = None) -> dict[str, Any]:
+    """Build one offline prompt, binding each marker to its input in view order."""
+    task = TASKS[modality]
+    images = images or []
+    if len(images) < task.min_images:
+        required = "one --image-path" if task.min_images == 1 else "two --image-path values"
+        raise ValueError(f"--modality {modality} requires at least {required}")
+
+    understanding = task.defaults.understanding_output
+    result: dict[str, Any] = {"mode": task.mode}
+    count = 0
+    if task.min_images:
+        key = "image" if understanding else "img2img"
+        count = 1 if task.min_images == 1 else len(images)
+        result["multi_modal_data"] = {key: images[0] if count == 1 else images}
+
+    if task.mode == "caption_generate":
+        # Caption decoding starts from a bare BOS, not an assistant turn.
+        text = text.replace("<image>", "").strip()
+        prompt = f"{_IM_START}{text}{_IM_END}{_IM_START}"
+    elif task.defaults.think:
+        prompt = build_think_prompt(text, mode=task.mode)
+    elif understanding:
+        if count == 1:
+            text = text.replace("<image>", "").strip()
+        pads = "<|image_pad|>\n" * count
+        prompt = f"{_IM_START}user\n{pads}{text}"
+    else:
+        prompt = f"{_IM_START}{text}{_IM_END}"
+
+    if understanding:
+        result["prompt"] = f"{prompt}{_IM_END}\n{_IM_START}assistant\n"
+        result["modalities"] = ["text"]
+    else:
+        result["prompt"] = "<|fim_middle|>" * count + prompt
+        result["modalities"] = ["img2img" if count else "image"]
+    return result
 
 
 def bridge_think_text_to_image(
@@ -160,6 +199,7 @@ def _extract_stage0_text(source_outputs: list[Any]) -> str | None:
 
 
 __all__ = [
+    "build_prompt",
     "resolve_mode",
     "build_think_prompt",
     "bridge_think_text_to_image",

@@ -138,7 +138,7 @@ def _recon3d_request(*, num_views: int = 2, mode: str = "recon3d") -> DiffusionR
 def _recon3d_request_from_prompt(*, num_markers: int, num_views: int | None = None) -> DiffusionRequestBatch:
     """A recon3d request whose prompt carries ``num_markers`` <|fim_middle|> views.
 
-    Mirrors ``_format_recon3d_prompts``: each conditioned input view contributes
+    Mirrors ``build_prompt``: each conditioned input view contributes
     exactly one marker at the head of the prompt.  ``num_views=None`` leaves the
     per-request knob unset so ``_forward_recon3d`` must derive the default.
     """

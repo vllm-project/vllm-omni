@@ -79,6 +79,7 @@ import os
 from copy import deepcopy
 
 from vllm_omni.entrypoints.omni import Omni
+from vllm_omni.model_executor.models.sensenova_vision.prompt_utils import build_prompt
 from vllm_omni.model_executor.models.sensenova_vision.tasks import TASKS
 
 # SenseNova-Vision official prompts (from
@@ -138,36 +139,6 @@ EDIT_PROMPT = "Turn this image into a vibrant cartoon-style illustration."
 # ``ImageTransform(512, 256, 16)``: long edge 512, short edge 256).
 RECON3D_HEIGHT = 256
 RECON3D_WIDTH = 512
-
-# BAGEL/SenseNovaVision chat-scaffold markers.  The AR multimodal processor
-# expands each <|image_pad|> into the ViT patch block of one ``image`` item and
-# each <|fim_middle|> into the VAE+ViT conditioning block of one ``img2img``
-# item, so the number of markers must equal the number of supplied items.
-_IM_START = "<|im_start|>"
-_IM_END = "<|im_end|>"
-_FIM_MIDDLE = "<|fim_middle|>"
-_IMAGE_PAD_BLOCK = "<|image_pad|>\n"
-# Understanding tasks continue after an opened assistant turn.
-# NOTE: only TRUE understanding-mode sequences may carry this suffix. Upstream
-# pack_sequence/prepare_prompts wrap every text segment as
-# [<|im_start|>] ids [<|im_end|>] and NEVER emit an assistant role opener, so
-# appending {_IM_END}{_IM_START}assistant\n behind an already-EOS-terminated
-# scaffold puts {prompt}<|im_end|><|im_start|>assistant\n INSIDE a segment the
-# AR treats as chat context -- out-of-distribution for the checkpoint.
-_UNDERSTANDING_SUFFIX = f"{_IM_END}\n{_IM_START}assistant\n"
-
-
-def _official_text(prompt: str) -> str:
-    """Official prompt text after upstream ``generate()``'s ``<image>`` split.
-
-    Upstream ``generate`` splits the question on ``<image>`` and enqueues each
-    non-empty stripped part verbatim as a text segment; the port's scaffold
-    carries the image separately, so ``<image>`` is simply dropped here --
-    everything AFTER it passes through BYTE-FOR-BYTE (including trailing '?')
-    exactly as upstream ``update_context_text`` sees it.
-    """
-    return prompt.replace("<image>", "").strip()
-
 
 # Output-name prefixes per modality (deterministic filenames).
 _MODALITY_PREFIX = {
@@ -289,207 +260,6 @@ def _load_images(image_paths):
     return images
 
 
-def _single_image(image_paths):
-    images = _load_images(image_paths)
-    if not images:
-        raise ValueError(f"--modality {args_modality()} requires at least one --image-path")
-    return images[0]
-
-
-# Small helper so the argument name is not confused with module-level ``args``.
-def args_modality() -> str:
-    return _ACTIVE_MODALITY
-
-
-_ACTIVE_MODALITY = "text2img"
-
-
-def _format_text2text_prompts(prompts):
-    return [
-        {
-            "prompt": f"{_IM_START}user\n{p}{_UNDERSTANDING_SUFFIX}",
-            "modalities": ["text"],
-            "mode": "understanding",
-        }
-        for p in prompts
-    ]
-
-
-def _format_img2text_prompts(prompts, image):
-    return [
-        {
-            "prompt": f"{_IM_START}user\n{_IMAGE_PAD_BLOCK}{_official_text(p)}{_UNDERSTANDING_SUFFIX}",
-            "multi_modal_data": {"image": image},
-            "modalities": ["text"],
-            "mode": "understanding",
-        }
-        for p in prompts
-    ]
-
-
-def _format_dense_detection_prompts(prompts, image):
-    return [
-        {
-            "prompt": f"{_IM_START}user\n{_IMAGE_PAD_BLOCK}{_official_text(p)}{_UNDERSTANDING_SUFFIX}",
-            "multi_modal_data": {"image": image},
-            "modalities": ["text"],
-            "mode": "dense_detection",
-        }
-        for p in prompts
-    ]
-
-
-def _format_dense_ocr_prompts(prompts, image):
-    return [
-        {
-            "prompt": f"{_IM_START}user\n{_IMAGE_PAD_BLOCK}{_official_text(p)}{_UNDERSTANDING_SUFFIX}",
-            "multi_modal_data": {"image": image},
-            "modalities": ["text"],
-            "mode": "dense_OCR",
-        }
-        for p in prompts
-    ]
-
-
-def _format_text2img_prompts(prompts):
-    # Generation scaffold: no user/assistant turns, <|im_start|> wraps the raw
-    # prompt (matches ``build_text_to_image_prompt`` and the passing e2e test).
-    return [{"prompt": f"{_IM_START}{p}{_IM_END}", "modalities": ["image"], "mode": "generate"} for p in prompts]
-
-
-def _format_img2img_prompts(prompts, image):
-    # img2img conditioning: <|fim_middle|> marks where the VAE+ViT block of the
-    # input image is expanded; modalities must say "img2img" so the AR stage
-    # routes embeddings through VAE+ViT (not ViT-only understanding).
-    return [
-        {
-            "prompt": f"{_FIM_MIDDLE}{_IM_START}{p}{_IM_END}",
-            "multi_modal_data": {"img2img": image},
-            "modalities": ["img2img"],
-            "mode": "edit",
-        }
-        for p in prompts
-    ]
-
-
-def _format_img2dense_prompts(prompts, image):
-    return [
-        {
-            "prompt": f"{_FIM_MIDDLE}{_IM_START}{p}{_IM_END}",
-            "multi_modal_data": {"img2img": image},
-            "modalities": ["img2img"],
-            "mode": "dense_perception",
-        }
-        for p in prompts
-    ]
-
-
-def _format_multi_img2text_prompts(prompts, images):
-    # Multi-view understanding: one <|image_pad|> per input view, in input
-    # order, before the prompt text (requires the SenseNova mm limit of 10).
-    image_block = _IMAGE_PAD_BLOCK * len(images)
-    return [
-        {
-            "prompt": f"{_IM_START}user\n{image_block}{p}{_UNDERSTANDING_SUFFIX}",
-            "multi_modal_data": {"image": images},
-            "modalities": ["text"],
-            "mode": "understanding",
-        }
-        for p in prompts
-    ]
-
-
-def _format_recon3d_prompts(prompts, images):
-    # Multi-view generation conditioning (mirrors upstream reconstruct_3d,
-    # which interleaves [*images, prompt]): N <|fim_middle|> markers expand to
-    # N VAE+ViT blocks, then the chat-wrapped prompt.  Order matters: the
-    # first marker binds view 0.
-    fim_block = _FIM_MIDDLE * len(images)
-    return [
-        {
-            "prompt": f"{fim_block}{_IM_START}{p}{_IM_END}",
-            "multi_modal_data": {"img2img": images},
-            "modalities": ["img2img"],
-            "mode": "recon3d",
-        }
-        for p in prompts
-    ]
-
-
-def _format_mixed_prompts(prompts, image):
-    # caption_generate conditions on the image like edit/dense_perception
-    # (<|fim_middle|> VAE+ViT block, modalities single-key img2img), but the
-    # AR stage must decode a real caption that reaches EOS so the DiT is
-    # conditioned on a COMPLETE interleaved caption.
-    #
-    # Marker parity (verified against SenseNova-Vision upstream): upstream
-    # NEVER emits chat role words, and <|im_start|>/<|im_end|> ARE its bos/eos
-    # special tokens.  Every training/inference text segment carries exactly
-    # ONE pair ([bos]+ids+[eos], ``pack_sequence``/``prepare_prompts``), and
-    # caption decoding STARTS from a freshly fed bos: ``prepare_start_tokens``
-    # feeds [<|im_start|>] as the first decode step attending the whole
-    # context (``Bagel.generate_text``).  So the AR must sample from a trailing
-    # bare <|im_start|> opener:
-    #   [fim block] [<|im_start|>]{p}[<|im_end|>] [<|im_start|>] -> caption -> [<|im_end|>]
-    # Empirical GPU evidence for each variant: ending at [<|im_end|>] alone
-    # degenerates to dot-fills (sampling after EOS is off-distribution);
-    # a full "assistant" turn truncates early (role words are OOD); NO opener
-    # at all degenerates to token loops.  Role words/newlines stay out.
-    #
-    # Prompt text parity: upstream generate() splits the question on
-    # ``<image>`` and enqueues every non-empty part VERBATIM (byte-for-byte,
-    # trailing '?' included) via update_context_text.  The caption template's
-    # post-<image> text IS 'Please briefly describe ... in the answer.';
-    # feeding a shortened paraphrase or stripping punctuation yields prompts
-    # outside the training distribution of the <p>/<color> instrumented
-    # captions, which corrupts the interleaved conditioning the DiT relies on.
-    return [
-        {
-            "prompt": (f"{_FIM_MIDDLE}{_IM_START}{_official_text(p)}{_IM_END}{_IM_START}"),
-            "multi_modal_data": {"img2img": image},
-            "modalities": ["img2img"],
-            "mode": "caption_generate",
-        }
-        for p in prompts
-    ]
-
-
-def _format_think_text2text_prompts(prompts):
-    from vllm_omni.model_executor.models.sensenova_vision.prompt_utils import build_think_prompt
-
-    return [
-        {
-            "prompt": f"{build_think_prompt(p, mode='think_understanding')}{_UNDERSTANDING_SUFFIX}",
-            "modalities": ["text"],
-            "mode": "think_understanding",
-        }
-        for p in prompts
-    ]
-
-
-def _format_think_text2img_prompts(prompts):
-    from vllm_omni.model_executor.models.sensenova_vision.prompt_utils import build_think_prompt
-
-    # Think image generation: the think system+user wrapper replaces the plain
-    # <|im_start|>{p}<|im_end|> generation scaffold; prepare_prompts adds the
-    # port's single bos/eos pair around it (see prompt_utils docstring caveat).
-    return [{"prompt": build_think_prompt(p), "modalities": ["image"], "mode": "think_generate"} for p in prompts]
-
-
-def _format_think_img2img_prompts(prompts, image):
-    from vllm_omni.model_executor.models.sensenova_vision.prompt_utils import build_think_prompt
-
-    return [
-        {
-            "prompt": f"{_FIM_MIDDLE}{build_think_prompt(p)}",
-            "multi_modal_data": {"img2img": image},
-            "modalities": ["img2img"],
-            "mode": "think_edit",
-        }
-        for p in prompts
-    ]
-
-
 def _extract_text(req_output) -> str:
     """Extract generated text from an OmniRequestOutput (lance end2end.py style).
 
@@ -587,9 +357,7 @@ def _decode_and_write_recon3d(output_dir, prefix, index, images):
 
 
 def main():
-    global _ACTIVE_MODALITY
     args = parse_args()
-    _ACTIVE_MODALITY = args.modality
     task = TASKS[args.modality]
 
     os.makedirs(args.output, exist_ok=True)
@@ -621,57 +389,8 @@ def main():
         prompts = args.prompts or default_prompts[args.modality]
 
     images = _load_images(args.image_path)
-    if args.modality in (
-        "img2text",
-        "dense_detection",
-        "dense_OCR",
-        "img2img",
-        "img2dense",
-        "mixed",
-        "think-img2img",
-    ):
-        if not images:
-            raise ValueError(f"--modality {args.modality} requires at least one --image-path")
-        image = images[0]
-    elif args.modality in ("multi-img2text", "recon3d"):
-        if len(images) < 2:
-            raise ValueError(f"--modality {args.modality} requires at least two --image-path values")
-    elif args.modality in ("text2img", "think-text2img", "text2text", "think-text2text") and not args.image_path:
-        pass
-
-    omni_kwargs = {
-        "model": args.model,
-        "deploy_config": args.deploy_config,
-    }
-    omni = Omni(**omni_kwargs)
-
-    if args.modality == "text2text":
-        formatted = _format_text2text_prompts(prompts)
-    elif args.modality == "img2text":
-        formatted = _format_img2text_prompts(prompts, image)
-    elif args.modality == "dense_detection":
-        formatted = _format_dense_detection_prompts(prompts, image)
-    elif args.modality == "dense_OCR":
-        formatted = _format_dense_ocr_prompts(prompts, image)
-    elif args.modality == "text2img":
-        formatted = _format_text2img_prompts(prompts)
-    elif args.modality == "img2img":
-        formatted = _format_img2img_prompts(prompts, image)
-    elif args.modality == "img2dense":
-        formatted = _format_img2dense_prompts(prompts, image)
-    elif args.modality == "multi-img2text":
-        formatted = _format_multi_img2text_prompts(prompts, images)
-    elif args.modality == "recon3d":
-        formatted = _format_recon3d_prompts(prompts, images)
-    elif args.modality == "think-text2text":
-        formatted = _format_think_text2text_prompts(prompts)
-    elif args.modality == "think-text2img":
-        formatted = _format_think_text2img_prompts(prompts)
-    elif args.modality == "think-img2img":
-        formatted = _format_think_img2img_prompts(prompts, image)
-    else:  # mixed
-        formatted = _format_mixed_prompts(prompts, image)
-
+    formatted = [build_prompt(args.modality, prompt, images) for prompt in prompts]
+    omni = Omni(model=args.model, deploy_config=args.deploy_config)
     params_list = deepcopy(omni.default_sampling_params_list)
     diffusion_params = params_list[-1]
     diffusion_params.num_inference_steps = args.steps  # type: ignore
