@@ -3,6 +3,7 @@
 
 """MRV2 admission, capture, dispatch and request lifecycle contracts."""
 
+import inspect
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -678,16 +679,25 @@ def test_mrv2_rejects_parallel_modes_at_startup(parallel_config, match):
         runner._validate_parallel_support()
 
 
+def test_model_state_hook_detection_matches_upstream_contract():
+    import vllm_omni.worker_v2.omni_model_runner as omni_mr
+
+    upstream_hook = getattr(GPUModelRunner, "_init_model_state", None)
+    assert omni_mr._UPSTREAM_HAS_MODEL_STATE_HOOK is (upstream_hook is not None)
+    if upstream_hook is None:
+        pytest.skip("installed vLLM has no GPUModelRunner._init_model_state")
+    else:
+        assert list(inspect.signature(upstream_hook).parameters) == ["self"]
+        assert "_init_model_state" in inspect.unwrap(GPUModelRunner.load_model).__code__.co_names
+
+
 @pytest.mark.parametrize("upstream_hook", [True, False])
 def test_load_model_builds_omni_state_through_hook_or_factory_swap(monkeypatch, upstream_hook):
-    """With vLLM's runner hook the module factory stays untouched; older vLLM
-    gets the Omni state through a swap of that factory, restored afterwards."""
     import vllm.v1.worker.gpu.model_runner as mr
     from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 
     import vllm_omni.worker_v2.omni_model_runner as omni_mr
 
-    assert omni_mr._UPSTREAM_HAS_MODEL_STATE_HOOK == hasattr(GPUModelRunner, "_init_model_state")
     upstream_factory = mr.init_model_state
     model = SimpleNamespace(logits_vocab_size=7)
     omni_state = object()
@@ -701,7 +711,6 @@ def test_load_model_builds_omni_state_through_hook_or_factory_swap(monkeypatch, 
             self.model_state = self._init_model_state()
         else:
             self.model_state = mr.init_model_state(self.vllm_config, self.model, self.encoder_cache, self.device)
-        # Upstream sizes the sampler from vocab_size after the state is built.
         assert self.vocab_size == self.req_states.vocab_size == 7
 
     def omni_factory(*args):
@@ -728,7 +737,6 @@ def test_load_model_builds_omni_state_through_hook_or_factory_swap(monkeypatch, 
 
 
 def test_load_model_factory_swap_is_restored_when_loading_fails(monkeypatch):
-    """On older vLLM a failing load still restores the module factory."""
     import vllm.v1.worker.gpu.model_runner as mr
     from vllm.model_executor.warmup.jit_warmup import JitWarmupRegistry
 
