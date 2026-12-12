@@ -243,7 +243,7 @@ steps:
       agent_pool: mi300_1
       depends_on: amd-build
       mirror_hardwares: [amdproduction]
-      grade: NonBlocking
+      grade: Blocking
       timeout_in_minutes: 60
       commands:
         - export VLLM_ROCM_USE_AITER=1
@@ -876,7 +876,7 @@ steps:
   parallelism: 3
   depends_on: amd-build
   mirror_hardwares: [amdproduction]
-  grade: NonBlocking
+  grade: Blocking
   # Two shards measured median 22.7 minutes and max 30.8 from October 19-26.
   # A third shard is the next cut. Re-read --durations=0 before adding a fourth.
   # The command timeout leaves five minutes for the summary artifact.
@@ -1101,6 +1101,27 @@ steps:
       tests/diffusion/distributed/test_distributed_vae_gather.py
       tests/diffusion/distributed/test_longcat_merged_row_tp_sp.py
       -m 'core_model and rocm and MI325 and cards_4 and not nvidia_only'
+
+# CUDA READY "Omni · MiniCPM-o 4.5 Perf Test". NonBlocking until MI325
+# baselines exist.
+- label: "Omni · Perf · MiniCPM-o 4.5 READY Seed-TTS · 1-GPU"
+  agent_pool: mi300_1
+  depends_on: amd-build
+  mirror_hardwares: [amdproduction]
+  grade: NonBlocking
+  timeout_in_minutes: 60
+  env:
+    ROCM_DIFFUSION_RUN_LEVEL: core_model
+  artifact_paths:
+    - artifacts/rocm-perf-minicpmo-45-ready/**/*
+  commands:
+    - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-minicpmo-45-ready/benchmark-results"
+    - >-
+      bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+      1 1 45m rocm-perf-minicpmo-45-ready
+      tests/dfx/perf/scripts/run_benchmark.py
+      --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5_ready.json --assert-baseline
+      -m 'core_model and omni and rocm and MI325 and cards_1'
 
 # CUDA READY "Diffusion · MiniMax-H3 DLO DP2 T2VA Test". NonBlocking until it
 # has a burn-in record on the mi300_2 pods (DLO keeps the checkpoint in host RAM).
