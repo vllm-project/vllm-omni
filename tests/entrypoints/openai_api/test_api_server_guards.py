@@ -52,6 +52,7 @@ from types import SimpleNamespace
 from typing import Any, NoReturn
 
 import pytest
+import vllm.entrypoints.openai.models.protocol as models_protocol
 from fastapi import FastAPI, HTTPException
 from fastapi.routing import APIRoute, APIWebSocketRoute
 from fastapi.testclient import TestClient
@@ -70,6 +71,7 @@ from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.engine.omni_engine_base import OmniEngineBase, _derive_supported_tasks
 from vllm_omni.entrypoints.openai import api_server
+from vllm_omni.entrypoints.openai.models.serving import SessionServingModels, _DiffusionServingModels
 from vllm_omni.entrypoints.serve.utils import errors as serve_errors
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -85,12 +87,36 @@ class _FakeVllmConfig:
     parallel_config: _FakeParallelConfig
 
 
-class _FakeModels:
+class _FakeModels(SessionServingModels):
     def __init__(self, *args, **kwargs):
-        self.base_model_paths = kwargs.get("base_model_paths") or []
+        super().__init__(kwargs.get("base_model_paths") or [])
 
     async def init_static_loras(self):
         return None
+
+
+@pytest.mark.parametrize("registry_type", [_DiffusionServingModels, SessionServingModels])
+def test_served_model_guard_uses_registry_membership(registry_type, mocker):
+    registry = registry_type(
+        [models_protocol.BaseModelPath(name=name, model_path="model") for name in ("primary", "alias")]
+    )
+    app = FastAPI()
+    app.state.openai_serving_models = registry
+    request = Request({"type": "http", "app": app})
+    membership = mocker.spy(registry, "is_base_model")
+    for name, expected in (("primary", True), ("alias", True), ("missing", False)):
+        assert api_server._is_served_model(request, name, "primary") is expected
+    assert membership.call_args_list == [mocker.call(name) for name in ("primary", "alias", "missing")]
+
+
+@pytest.mark.parametrize("registry", [None, SimpleNamespace(), _DiffusionServingModels([]), SessionServingModels([])])
+def test_served_model_guard_retains_default_without_registered_names(registry):
+    app = FastAPI()
+    if registry is not None:
+        app.state.openai_serving_models = registry
+    request = Request({"type": "http", "app": app})
+    assert api_server._is_served_model(request, "primary", "primary")
+    assert not api_server._is_served_model(request, "missing", "primary")
 
 
 @pytest.fixture
@@ -148,9 +174,11 @@ def multistage_handler(monkeypatch):
 @pytest.fixture
 def diffusion_handler(monkeypatch):
     speech_kwargs = {}
+    handler_kwargs = {}
 
     def _for_diffusion_factory(label: str):
         def _factory(cls, *args, **kwargs):
+            handler_kwargs[label] = kwargs
             return _marker(label)
 
         return classmethod(_factory)
@@ -175,7 +203,7 @@ def diffusion_handler(monkeypatch):
         classmethod(lambda cls, *a, **k: _marker("openpi")),
     )
 
-    return {"speech_kwargs": speech_kwargs}
+    return {"speech_kwargs": speech_kwargs, "handler_kwargs": handler_kwargs}
 
 
 def test_omni_api_worker_sets_parent_death_signal_before_validation(mocker):
@@ -1548,7 +1576,9 @@ def test_images_generation_without_multistage_chat_handler_preserves_unavailable
     # ``_get_engine_and_model`` lives in ``app_state`` and binds utils directly.
     app.state.engine_client = SimpleNamespace(stage_configs=[{"stage_type": "llm"}, {"stage_type": "diffusion"}])
     app.state.stage_configs = app.state.engine_client.stage_configs
-    app.state.openai_serving_models = SimpleNamespace(base_model_paths=[SimpleNamespace(name="demo-model")])
+    app.state.openai_serving_models = SessionServingModels(
+        [models_protocol.BaseModelPath(name="demo-model", model_path="demo-model")]
+    )
     app.state.openai_serving_chat = None
     app.state.args = SimpleNamespace(max_generated_image_size=None)
     app.state.supported_tasks = ("x2i",)
@@ -1791,12 +1821,12 @@ async def test_pure_diffusion_app_state_key_snapshot(diffusion_handler) -> None:
     """
     stage = SimpleNamespace(stage_type="diffusion", engine_args={})
     engine = _FakeEngineClient(stage_configs=[stage])
-
+    handler_kwargs = diffusion_handler["handler_kwargs"]
     state = State()
     await api_server.omni_init_app_state(
         engine,
         state,
-        _minimal_args(),
+        _minimal_args(served_model_name=["image-primary", "image-alias"]),
     )
 
     _assert_app_state_snapshot(
@@ -1806,6 +1836,8 @@ async def test_pure_diffusion_app_state_key_snapshot(diffusion_handler) -> None:
         must_be_none=_DIFFUSION_MUST_BE_NONE,
     )
     assert state.diffusion_engine is engine
+    for label in ("chat", "chat_batch"):
+        assert handler_kwargs[label]["served_model_names"] == ["image-primary", "image-alias"]
     assert isinstance(state.anthropic_serving_messages, api_server._UnsupportedAnthropicMessages)
 
 
@@ -1999,7 +2031,9 @@ _MODALITY_HANDLERS = _CHAT_HANDLERS | {
 async def test_diffusion_supported_tasks_set_handlers(diffusion_handler, tasks, wired):
     engine = _FakeEngineClient(stage_configs=[SimpleNamespace(stage_type="diffusion")], supported_tasks=tasks)
     state = State()
-    await api_server.omni_init_app_state(engine, state, _minimal_args())
+    await api_server.omni_init_app_state(
+        engine, state, _minimal_args(served_model_name=["image-primary", "image-alias"])
+    )
 
     _assert_app_state_snapshot(
         state,
@@ -2008,6 +2042,11 @@ async def test_diffusion_supported_tasks_set_handlers(diffusion_handler, tasks, 
         must_be_none=_DIFFUSION_MUST_BE_NONE | ((_MODALITY_HANDLERS | {"openai_streaming_video_output"}) - wired),
     )
     assert state.supported_tasks == frozenset(tasks)
+    for label in ("chat", "chat_batch"):
+        if f"openai_serving_{label}" in wired:
+            assert diffusion_handler["handler_kwargs"][label]["served_model_names"] == ["image-primary", "image-alias"]
+        else:
+            assert label not in diffusion_handler["handler_kwargs"]
 
 
 @pytest.mark.asyncio

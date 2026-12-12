@@ -26,6 +26,7 @@ from vllm_omni.entrypoints.duplex.serving import OmniDuplexSessionHandler
 from vllm_omni.entrypoints.duplex.warmup import wait_for_duplex_warmup
 from vllm_omni.entrypoints.duplex_omni import DuplexOmni
 from vllm_omni.entrypoints.openai import api_server
+from vllm_omni.entrypoints.openai.models.serving import SessionServingModels
 from vllm_omni.entrypoints.openai.realtime import connection as realtime_connection
 from vllm_omni.utils.tracking_parser import TrackingNamespace
 
@@ -142,9 +143,9 @@ class _FakeDuplexOmni(DuplexOmni):
         return SimpleNamespace()
 
 
-class _FakeModels:
+class _FakeModels(SessionServingModels):
     def __init__(self, *args, **kwargs) -> None:
-        self.base_model_paths = kwargs.get("base_model_paths") or []
+        super().__init__(kwargs.get("base_model_paths") or [])
 
 
 def test_realtime_handler_reads_both_vad_model_paths() -> None:
@@ -564,6 +565,34 @@ def test_turn_based_deployment_uses_openai_realtime(mocker) -> None:
 
     with TestClient(app) as client:
         _assert_openai_realtime_connection(client, "/v1/realtime?model=omni-model")
+
+
+@pytest.mark.parametrize("model", [None, "omni-model", "realtime-alias", "auto", "missing-model"])
+def test_openai_realtime_served_model_names(model, mocker) -> None:
+    app = _turn_based_realtime_app(None, mocker)
+    app.state.openai_serving_chat._ming3_speech_service = None
+    app.state.openai_serving_models = SessionServingModels(
+        [BaseModelPath(name=name, model_path="omni-model") for name in ("omni-model", "realtime-alias")]
+    )
+    connection = mocker.spy(realtime_connection, "OpenAIFullDuplexConnection")
+    warmup = mocker.spy(duplex_openai, "wait_for_duplex_warmup")
+    path = "/v1/realtime" if model is None else f"/v1/realtime?model={model}"
+    with TestClient(app) as client, client.websocket_connect(path) as websocket:
+        event = websocket.receive_json()
+        if model in {"auto", "missing-model"}:
+            assert event["type"] == "error"
+            assert event["error"]["code"] == "unsupported_model"
+            assert event["error"]["param"] == "model"
+            with pytest.raises(WebSocketDisconnect) as closed:
+                websocket.receive_json()
+            assert closed.value.code == 1008
+            connection.assert_not_called()
+            warmup.assert_not_called()
+        else:
+            assert event["type"] == "session.created"
+            assert event["session"]["model"] == "omni-model"
+            connection.assert_called_once()
+            warmup.assert_awaited_once()
 
 
 def test_turn_based_realtime_answers_session_update_with_session_updated(mocker) -> None:
