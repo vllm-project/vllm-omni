@@ -45,6 +45,8 @@ def _layer(device, pools):
         value_dim=V_HEADS * HEAD_V,
         prefix="gdn",
         enable_packed_recurrent_decode=False,
+        use_replayssm=False,
+        beta_scale=1.0,
     )
 
     def chunk(**kw):

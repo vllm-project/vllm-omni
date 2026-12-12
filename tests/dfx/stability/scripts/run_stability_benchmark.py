@@ -42,7 +42,7 @@ import pytest
 from tests.dfx.conftest import (
     create_paired_omni_benchmark_pytest_params,
     create_test_parameter_mapping,
-    load_benchmark_configs,
+    load_configs,
 )
 from tests.dfx.stability.helpers import (
     RunOneBatchFn,
@@ -160,15 +160,31 @@ def _select_batch_runner(params: dict[str, Any]) -> RunOneBatchFn:
     return _run_one_vllm_bench_batch
 
 
+def _load_stability_configs(config_path: str | None) -> list[dict[str, Any]]:
+    """Parse stability JSON without the perf-runner schema check.
+
+    Diffusion stability cases still set ``dataset`` without ``dataset_name``.
+    ``load_benchmark_configs`` rejects that retired perf schema, so this runner
+    uses the raw ``load_configs`` parse and keeps its own directory merge.
+    """
+    if config_path is not None:
+        return load_configs(config_path)
+    configs: list[dict[str, Any]] = []
+    for path in sorted(STABILITY_TESTS_DIR.glob("*.json")):
+        configs.extend(load_configs(str(path)))
+    if not configs:
+        raise ValueError(f"No benchmark JSON files found under {STABILITY_TESTS_DIR}")
+    return configs
+
+
 _config_file_path = _get_config_file_from_argv()
+_raw_configs = _load_stability_configs(_config_file_path)
 if _config_file_path is None:
-    _raw_configs = load_benchmark_configs(config_dir=STABILITY_TESTS_DIR)
     print(
         f"No config file given: loaded {len(_raw_configs)} stability case(s) from "
         f"{STABILITY_TESTS_DIR}/*.json (filter with -m, e.g. -m diffusion)"
     )
 else:
-    _raw_configs = load_benchmark_configs(_config_file_path)
     print(f"Config file: loaded {len(_raw_configs)} stability case(s) from {_config_file_path}")
 
 FASTH3_LORA = _resolve_fasth3_lora(_raw_configs)

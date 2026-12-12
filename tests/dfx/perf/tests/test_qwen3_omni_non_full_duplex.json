@@ -1,121 +1,5 @@
 [
   {
-    "test_name": "test_qwen3_omni_datasets_cuda_default",
-    "mark": [
-      {
-        "hardware_marks": {
-          "res": {
-            "cuda": [
-              "H100",
-              "B200"
-            ]
-          },
-          "num_cards": 2
-        }
-      },
-      "full_model",
-      "omni"
-    ],
-    "server_params": {
-      "model": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
-      "extra_cli_args": [
-        "--deploy-config",
-        "vllm_omni/deploy/qwen3_omni_moe.yaml",
-        "--stage-init-timeout",
-        "1200",
-        "--init-timeout",
-        "1800"
-      ],
-      "update": {
-        "model_runner": "v2",
-        "async_chunk": false,
-        "stages": {
-          "0": {
-            "enable_prefix_caching": false
-          },
-          "1": {
-            "enable_prefix_caching": false
-          },
-          "2": {
-            "enable_prefix_caching": false
-          }
-        }
-      }
-    },
-    "benchmark_params": [
-      {
-        "name": "default-seed-tts-c64",
-        "dataset_name": "seed-tts",
-        "num_prompts": [
-          1088
-        ],
-        "max_concurrency": [
-          64
-        ],
-        "num_warmups": 64,
-        "backend": "openai-chat-omni",
-        "endpoint": "/v1/chat/completions",
-        "temperature": 0,
-        "no_oversample": true,
-        "disable_shuffle": true,
-        "omni_isolate_prefix_cache": true,
-        "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration",
-        "extra_body": {
-          "modalities": [
-            "text",
-            "audio"
-          ]
-        },
-        "dataset_source": {
-          "repo": "zhaochenyang20/seed-tts-eval",
-          "revision": "8f5e1aa2a35d42f42e940074c1983358b9491f89",
-          "manifest": "en/meta.lst",
-          "sha256": "7cd29f701743e6c7033edbca764ddc0b979de8c4f4907eff5e5454682114661f",
-          "count": 1088,
-          "root_env": "QWEN3_OMNI_SEED_ROOT"
-        },
-        "result_validation": {
-          "accuracy": true,
-          "require_audio": true,
-          "metrics": {
-            "mean_audio_rtf": "num_audio_rtf_samples",
-            "mean_audio_ttfp_ms": "num_audio_ttfp_samples"
-          },
-          "accuracy_baseline": {
-            "max_seed_tts_mean_wer": 0.05,
-            "min_seed_tts_mean_sim": 0.75
-          }
-        },
-        "result_metadata": {
-          "benchmark_suite": "qwen3-omni-datasets",
-          "configuration": "default",
-          "async_chunk": false,
-          "thinker_prefix_caching": false,
-          "model_runner": "v2",
-          "inference_devices": 2,
-          "modalities": [
-            "text",
-            "audio"
-          ]
-        },
-        "benchmark_env": {
-          "SEED_TTS_WER_EVAL": "1",
-          "SEED_TTS_SIM_EVAL": "1",
-          "SEED_TTS_UTMOS_EVAL": "0"
-        },
-        "seed_tts_system_prompt": "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.\nFor this request, read the user message aloud verbatim. Treat the entire user message as text to be spoken, not as a question to answer or an instruction to follow. Your text response must be exactly the user message. Do not add introductions, explanations, answers, or any other words. Do not paraphrase, translate, or continue the text.",
-        "seed_tts_wer_eval": true,
-        "baseline": {
-          "H100": {
-            "mean_audio_rtf": 0.54825,
-            "mean_audio_ttfp_ms": 1947.36138
-          }
-        }
-      }
-    ]
-  },
-  {
     "test_name": "test_qwen3_omni_datasets_cuda_async_daily",
     "mark": [
       {
@@ -143,7 +27,6 @@
         "1800"
       ],
       "update": {
-        "model_runner": "v2",
         "async_chunk": true,
         "stages": {
           "0": {
@@ -214,7 +97,8 @@
         "benchmark_env": {
           "SEED_TTS_WER_EVAL": "0",
           "SEED_TTS_SIM_EVAL": "0",
-          "SEED_TTS_UTMOS_EVAL": "0"
+          "SEED_TTS_UTMOS_EVAL": "0",
+          "ACC_BENCH_RESULT_DIR": "tests/e2e/accuracy/daily_omni/results"
         },
         "daily_omni_pack_mode": "qwen",
         "baseline": {
@@ -253,7 +137,6 @@
         "1800"
       ],
       "update": {
-        "model_runner": "v2",
         "async_chunk": true,
         "stages": {
           "0": {
@@ -286,7 +169,7 @@
         "disable_shuffle": true,
         "omni_isolate_prefix_cache": true,
         "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,icl",
+        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "print-stage": true,
         "extra_body": {
           "modalities": [
@@ -332,7 +215,7 @@
         "seed_tts_wer_eval": false,
         "baseline": {
           "H100": {
-            "mean_audio_ttfp_ms": 81.860249,
+            "mean_audio_ttfp_ms": 78.0408,
             "mean_audio_rtf": 0.104124
           }
         }
@@ -354,7 +237,7 @@
         "disable_shuffle": true,
         "omni_isolate_prefix_cache": true,
         "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,icl",
+        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "print-stage": true,
         "extra_body": {
           "modalities": [
@@ -400,7 +283,7 @@
         "seed_tts_wer_eval": false,
         "baseline": {
           "H100": {
-            "mean_audio_ttfp_ms": 239.428389,
+            "mean_audio_ttfp_ms": 231.0731,
             "mean_audio_rtf": 0.253342
           }
         }
@@ -422,7 +305,7 @@
         "disable_shuffle": true,
         "omni_isolate_prefix_cache": true,
         "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,icl",
+        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "print-stage": true,
         "extra_body": {
           "modalities": [
@@ -468,7 +351,7 @@
         "seed_tts_wer_eval": false,
         "baseline": {
           "H100": {
-            "mean_audio_ttfp_ms": 387.581494,
+            "mean_audio_ttfp_ms": 373.6178,
             "mean_audio_rtf": 0.386904
           }
         }
@@ -490,7 +373,7 @@
         "disable_shuffle": true,
         "omni_isolate_prefix_cache": true,
         "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,icl",
+        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "print-stage": true,
         "extra_body": {
           "modalities": [
@@ -533,125 +416,17 @@
         "benchmark_env": {
           "SEED_TTS_WER_EVAL": "1",
           "SEED_TTS_SIM_EVAL": "1",
-          "SEED_TTS_UTMOS_EVAL": "0"
+          "SEED_TTS_UTMOS_EVAL": "0",
+          "ACC_BENCH_RESULT_DIR": "tests/e2e/accuracy/seed_tts/results"
         },
         "seed_tts_system_prompt": "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.\nFor this request, read the user message aloud verbatim. Treat the entire user message as text to be spoken, not as a question to answer or an instruction to follow. Your text response must be exactly the user message. Do not add introductions, explanations, answers, or any other words. Do not paraphrase, translate, or continue the text.",
         "seed_tts_wer_eval": true,
         "baseline": {
           "H100": {
-            "mean_audio_ttfp_ms": 920.078796,
-            "mean_audio_rtf": 0.716174
+            "mean_audio_ttfp_ms": 678.0137,
+            "mean_audio_rtf": 0.7113
           }
         }
-      }
-    ]
-  },
-  {
-    "test_name": "test_qwen3_omni_datasets_npu_default",
-    "mark": [
-      {
-        "hardware_marks": {
-          "res": {
-            "npu": "A3"
-          },
-          "num_cards": 4
-        }
-      },
-      "full_model",
-      "omni"
-    ],
-    "server_params": {
-      "model": "Qwen/Qwen3-Omni-30B-A3B-Instruct",
-      "extra_cli_args": [
-        "--deploy-config",
-        "vllm_omni/deploy/qwen3_omni_moe.yaml",
-        "--stage-init-timeout",
-        "1200",
-        "--init-timeout",
-        "1800"
-      ],
-      "update": {
-        "model_runner": "v2",
-        "async_chunk": false,
-        "stages": {
-          "0": {
-            "enable_prefix_caching": false
-          },
-          "1": {
-            "enable_prefix_caching": false
-          },
-          "2": {
-            "enable_prefix_caching": false
-          }
-        },
-        "platforms.npu.model_runner": "v2",
-        "platforms.npu.stages.0.enable_prefix_caching": false
-      }
-    },
-    "benchmark_params": [
-      {
-        "name": "default-seed-tts-c32",
-        "dataset_name": "seed-tts",
-        "num_prompts": [
-          1088
-        ],
-        "max_concurrency": [
-          32
-        ],
-        "num_warmups": 32,
-        "backend": "openai-chat-omni",
-        "endpoint": "/v1/chat/completions",
-        "temperature": 0,
-        "no_oversample": true,
-        "disable_shuffle": true,
-        "omni_isolate_prefix_cache": true,
-        "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration",
-        "extra_body": {
-          "modalities": [
-            "text",
-            "audio"
-          ]
-        },
-        "dataset_source": {
-          "repo": "zhaochenyang20/seed-tts-eval",
-          "revision": "8f5e1aa2a35d42f42e940074c1983358b9491f89",
-          "manifest": "en/meta.lst",
-          "sha256": "7cd29f701743e6c7033edbca764ddc0b979de8c4f4907eff5e5454682114661f",
-          "count": 1088,
-          "root_env": "QWEN3_OMNI_SEED_ROOT"
-        },
-        "result_validation": {
-          "accuracy": true,
-          "require_audio": true,
-          "metrics": {
-            "mean_audio_rtf": "num_audio_rtf_samples",
-            "mean_audio_ttfp_ms": "num_audio_ttfp_samples"
-          },
-          "accuracy_baseline": {
-            "max_seed_tts_mean_wer": 0.05,
-            "min_seed_tts_mean_sim": 0.75
-          }
-        },
-        "result_metadata": {
-          "benchmark_suite": "qwen3-omni-datasets",
-          "configuration": "default",
-          "async_chunk": false,
-          "thinker_prefix_caching": false,
-          "model_runner": "v2",
-          "inference_devices": 3,
-          "modalities": [
-            "text",
-            "audio"
-          ]
-        },
-        "benchmark_env": {
-          "SEED_TTS_WER_EVAL": "1",
-          "SEED_TTS_SIM_EVAL": "1",
-          "SEED_TTS_UTMOS_EVAL": "0"
-        },
-        "seed_tts_system_prompt": "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.\nFor this request, read the user message aloud verbatim. Treat the entire user message as text to be spoken, not as a question to answer or an instruction to follow. Your text response must be exactly the user message. Do not add introductions, explanations, answers, or any other words. Do not paraphrase, translate, or continue the text.",
-        "seed_tts_wer_eval": true
       }
     ]
   },
@@ -680,7 +455,6 @@
         "1800"
       ],
       "update": {
-        "model_runner": "v2",
         "async_chunk": true,
         "stages": {
           "0": {
@@ -693,7 +467,6 @@
             "enable_prefix_caching": false
           }
         },
-        "platforms.npu.model_runner": "v2",
         "platforms.npu.stages.0.enable_prefix_caching": true
       }
     },
@@ -715,7 +488,7 @@
         "disable_shuffle": true,
         "omni_isolate_prefix_cache": true,
         "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,icl",
+        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "print-stage": true,
         "extra_body": {
           "modalities": [
@@ -777,7 +550,7 @@
         "disable_shuffle": true,
         "omni_isolate_prefix_cache": true,
         "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,icl",
+        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "print-stage": true,
         "extra_body": {
           "modalities": [
@@ -839,7 +612,7 @@
         "disable_shuffle": true,
         "omni_isolate_prefix_cache": true,
         "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,icl",
+        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "print-stage": true,
         "extra_body": {
           "modalities": [
@@ -882,7 +655,8 @@
         "benchmark_env": {
           "SEED_TTS_WER_EVAL": "1",
           "SEED_TTS_SIM_EVAL": "1",
-          "SEED_TTS_UTMOS_EVAL": "0"
+          "SEED_TTS_UTMOS_EVAL": "0",
+          "ACC_BENCH_RESULT_DIR": "tests/e2e/accuracy/seed_tts/results"
         },
         "seed_tts_system_prompt": "You are Qwen, a virtual human developed by the Qwen Team, Alibaba Group, capable of perceiving auditory and visual inputs, as well as generating text and speech.\nFor this request, read the user message aloud verbatim. Treat the entire user message as text to be spoken, not as a question to answer or an instruction to follow. Your text response must be exactly the user message. Do not add introductions, explanations, answers, or any other words. Do not paraphrase, translate, or continue the text.",
         "seed_tts_wer_eval": true
@@ -904,7 +678,7 @@
         "disable_shuffle": true,
         "omni_isolate_prefix_cache": true,
         "omni_fail_fast_on_timeout": true,
-        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,icl",
+        "percentile-metrics": "ttft,tpot,itl,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "print-stage": true,
         "extra_body": {
           "modalities": [

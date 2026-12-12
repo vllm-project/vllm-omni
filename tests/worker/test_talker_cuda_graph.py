@@ -9,7 +9,11 @@ import torch
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import TalkerCudaKStepState
-from vllm_omni.worker.talker_cuda_graph import CUDANarrowStep, FlashAttentionKVTransaction
+from vllm_omni.worker.talker_cuda_graph import (
+    CUDANarrowStep,
+    FlashAttentionKVTransaction,
+    begin_cuda_narrow_step,
+)
 
 pytestmark = pytest.mark.core_model
 
@@ -63,28 +67,24 @@ class _State:
         assert torch.count_nonzero(self.cache[0, :, 2:]).item() == 0
 
 
-def _narrow(state, *, fake_cuda=False):
+def _narrow(state, *, fake_cuda=False, frames=2):
     return CUDANarrowStep(
         rows=1,
-        frames=2,
+        frames=frames,
         inputs_embeds=SimpleNamespace(device=torch.device("cuda")) if fake_cuda else state.embeds,
         positions=torch.zeros(1, dtype=torch.long),
-        step_slots=torch.zeros((1, 2), dtype=torch.long),
-        step_positions=torch.zeros((1, 2), dtype=torch.long),
-        step_seq_lens=torch.ones((1, 2), dtype=torch.long),
+        step_slots=torch.zeros((1, frames), dtype=torch.long),
+        step_positions=torch.zeros((1, frames), dtype=torch.long),
+        step_seq_lens=torch.ones((1, frames), dtype=torch.long),
         metadata={},
     )
 
 
-def test_cpu_device_always_runs_eager_without_capture():
-    """Non-CUDA devices never touch the graph machinery.
-
-    The K-step escape switches are gone, so ``device.type != "cuda"`` is
-    the only remaining way off the graph path. Pin that both run_model and
-    run_fused take it: the forward itself runs, nothing is captured or
-    replayed, and eager_calls counts every step.
-    """
-    state = _State()  # cpu tensors
+@pytest.mark.cpu
+@pytest.mark.parametrize("framewise", [False, True])
+def test_cpu_device_always_runs_eager_without_capture(framewise):
+    """Non-CUDA execution skips capture and counts every eager frame."""
+    state = _State()
     step = _narrow(state)
     assert step.inputs_embeds.device.type == "cpu"
 
@@ -111,13 +111,15 @@ def test_cpu_device_always_runs_eager_without_capture():
         state_key="t",
         snapshot=snapshot_once,
         restore=lambda saved: None,
+        framewise=framewise,
     )
-    assert step.eager_calls == 2
+    repeats = step.frames if framewise else 1
+    assert step.eager_calls == 1 + repeats
     assert step.captures == 0 and step.replays == 0
     assert step.graphs == {}
     assert not snapped  # the eager branch never snapshots
     assert torch.equal(out, state.embeds)
-    assert len(calls) == 2
+    assert len(calls) == 1 + repeats
 
 
 class _FakeCUDA:
@@ -159,13 +161,17 @@ class _FakeCUDA:
 
 @pytest.mark.cpu
 @pytest.mark.parametrize("failure", ["warmup", "capture", "registration", None])
-def test_fused_trial_advances_state_once_and_failed_key_does_not_retry(monkeypatch, failure):
+@pytest.mark.parametrize("framewise", [False, True])
+def test_fused_trial_advances_state_once_and_failed_key_does_not_retry(monkeypatch, failure, framewise):
     state = _State()
-    narrow = _narrow(state, fake_cuda=True)
+    narrow = _narrow(state, fake_cuda=True, frames=16)
+    repeats = narrow.frames if framewise else 1
     initial = state.snapshot()
-    state.advance()
+    for _ in range(repeats):
+        state.advance()
     expected_once = state.snapshot()
-    state.advance()
+    for _ in range(repeats):
+        state.advance()
     expected_twice = state.snapshot()
     state.restore(initial)
     attempted = False
@@ -180,25 +186,32 @@ def test_fused_trial_advances_state_once_and_failed_key_does_not_retry(monkeypat
         return output
 
     cuda = _FakeCUDA(monkeypatch, forward, failure)
-    kwargs = dict(state_key="state", snapshot=state.snapshot, restore=state.restore, generators=(state.generator,))
+    kwargs = dict(
+        state_key="state",
+        snapshot=state.snapshot,
+        restore=state.restore,
+        generators=(state.generator,),
+        framewise=framewise,
+    )
     output = narrow.run_fused(forward, **kwargs)
     state.assert_matches(expected_once)
-    assert torch.equal(output, expected_once[2])
-    assert narrow.eager_calls == int(failure is not None)
+    if not framewise or failure is not None:
+        assert torch.equal(output, expected_once[2])
+    assert narrow.eager_calls == repeats * int(failure is not None)
     assert narrow.captures == int(failure is None)
-    assert narrow.replays == int(failure is None)
+    assert narrow.replays == repeats * int(failure is None)
     trial_calls = state.calls
     trial_captures = cuda.captures
     narrow.run_fused(forward, **kwargs)
     state.assert_matches(expected_twice)
-    assert state.calls == trial_calls + 1
+    assert state.calls == trial_calls + repeats
     assert cuda.captures == trial_captures
     if failure is not None:
         assert ("fused", "state") in narrow.capture_failures
         assert narrow.capture_failure_eager == 1
         assert cuda.replays == 0
     else:
-        assert cuda.replays == 2
+        assert cuda.replays == 2 * repeats
 
 
 @pytest.mark.cpu
@@ -246,24 +259,142 @@ def test_snapshot_restores_every_workspace_field_rng_kv_and_embedding_in_place()
 
 
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
-def test_real_cuda_fused_first_capture_and_replay_match_one_eager_step():
+@pytest.mark.parametrize("framewise", [False, True])
+def test_real_cuda_fused_first_capture_and_replay_match_eager_frames(framewise):
     state = _State("cuda")
-    narrow = _narrow(state)
+    narrow = _narrow(state, frames=16)
+    repeats = narrow.frames if framewise else 1
     initial = state.snapshot()
-    state.advance()
+    for _ in range(repeats):
+        state.advance()
     expected_once = state.snapshot()
-    state.advance()
+    for _ in range(repeats):
+        state.advance()
     expected_twice = state.snapshot()
     state.restore(initial)
-    kwargs = dict(state_key="state", snapshot=state.snapshot, restore=state.restore, generators=(state.generator,))
-    output = narrow.run_fused(state.advance, **kwargs)
-    torch.accelerator.synchronize()
-    state.assert_matches(expected_once)
-    assert torch.equal(output, expected_once[2])
-    assert narrow.captures == narrow.replays == 1
-    narrow.run_fused(state.advance, **kwargs)
-    torch.accelerator.synchronize()
-    state.assert_matches(expected_twice)
-    assert narrow.captures == 1
-    assert narrow.replays == 2
-    assert narrow.eager_calls == 0
+    kwargs = dict(
+        state_key="state",
+        snapshot=state.snapshot,
+        restore=state.restore,
+        generators=(state.generator,),
+        framewise=framewise,
+    )
+    for iteration, expected in enumerate((expected_once, expected_twice), 1):
+        output = narrow.run_fused(state.advance, **kwargs)
+        torch.accelerator.synchronize()
+        state.assert_matches(expected)
+        assert torch.equal(output, expected[2])
+        assert narrow.captures == 1
+        assert narrow.replays == iteration * repeats
+        assert narrow.eager_calls == 0
+
+
+def _check_metadata_groups(device):
+    from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
+
+    owner = SimpleNamespace()
+    positions = torch.arange(8, device=device)
+    embeds = torch.arange(16, device=device, dtype=torch.float32).reshape(8, 2)
+
+    def metadata(offset):
+        return FlashAttentionMetadata(
+            num_actual_tokens=8,
+            max_query_len=4,
+            query_start_loc=torch.tensor([0, 4, 8], dtype=torch.int32, device=device),
+            max_seq_len=32,
+            seq_lens=torch.tensor([8, 12], dtype=torch.int32, device=device) + offset,
+            block_table=torch.tensor([[0, 1], [2, 3]], dtype=torch.int32, device=device) + offset,
+            slot_mapping=torch.arange(8, device=device) + offset,
+        )
+
+    def begin(shared, offset=0):
+        first, other = metadata(offset), metadata(16 + offset)
+        source = {"a": first, "b": first if shared else other, "c": other}
+        context = SimpleNamespace(
+            attn_metadata=source,
+            slot_mapping={name: item.slot_mapping for name, item in source.items()},
+            cudagraph_runtime_mode=None,
+        )
+        saved_slots = context.slot_mapping
+        step = begin_cuda_narrow_step(
+            forward_context=context,
+            frames=4,
+            positions=positions,
+            inputs_embeds=embeds,
+            spans=[(0, 4), (4, 8)],
+            graph_owner=owner,
+        )
+        assert step is not None
+        assert (step.metadata["a"] is step.metadata["b"]) == shared
+        assert (step.metadata["b"] is step.metadata["c"]) != shared
+        for frame in range(4):
+            step.select(frame)
+            assert torch.equal(step.positions, positions.reshape(2, 4)[:, frame])
+            for name, original in source.items():
+                item = step.metadata[name]
+                assert torch.equal(item.slot_mapping, original.slot_mapping.reshape(2, 4)[:, frame])
+                assert torch.equal(item.seq_lens, original.seq_lens - 3 + frame)
+                assert torch.equal(item.block_table, original.block_table)
+        step.restore()
+        assert context.attn_metadata is source
+        assert context.slot_mapping is saved_slots
+        return step
+
+    shared = begin(True)
+    pointer = shared.metadata["a"].slot_mapping.data_ptr()
+    assert begin(True, 2) is shared
+    assert shared.metadata["a"].slot_mapping.data_ptr() == pointer
+    distinct = begin(False)
+    assert distinct is not shared
+    assert begin(False, 3) is distinct
+    assert begin(True, 4) is shared
+
+
+@pytest.mark.cpu
+def test_narrow_metadata_group_refresh_and_cache_reuse_cpu():
+    _check_metadata_groups("cpu")
+
+
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
+def test_narrow_metadata_group_refresh_and_cache_reuse_cuda():
+    _check_metadata_groups("cuda")
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("fail", [False, True])
+def test_capture_gc_guard_preserves_state_without_collecting(monkeypatch, enabled, fail):
+    import gc
+
+    from vllm_omni.worker.talker_cuda_graph import _capture_gc_guard
+
+    initial = gc.isenabled()
+    gc.enable() if enabled else gc.disable()
+
+    def unexpected_collect(*args, **kwargs):
+        raise AssertionError("A lazy capture must not scan the model heap")
+
+    monkeypatch.setattr(gc, "collect", unexpected_collect)
+    try:
+        try:
+            with _capture_gc_guard():
+                assert not gc.isenabled()
+                if fail:
+                    raise ValueError("capture failed")
+        except ValueError:
+            assert fail
+        assert gc.isenabled() is enabled
+    finally:
+        gc.enable() if initial else gc.disable()
+
+
+@pytest.mark.cpu
+def test_fused_rejects_invalid_frame_count_without_advancing_state():
+    state = _State()
+    narrow = _narrow(state, frames=0)
+    initial = state.snapshot()
+    with pytest.raises(ValueError, match="positive"):
+        narrow.run_fused(
+            state.advance, state_key="invalid", snapshot=state.snapshot, restore=state.restore, framewise=True
+        )
+    state.assert_matches(initial)

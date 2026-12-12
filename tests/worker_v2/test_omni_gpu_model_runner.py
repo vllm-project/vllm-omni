@@ -299,7 +299,8 @@ def test_shutdown_closes_model_owned_first_audio_and_other_resources(moss, sende
     sender = MagicMock()
     if sender_fails:
         sender.close.side_effect = RuntimeError("sender failed")
-    state._mtp_state = SimpleNamespace(first_audio_sender=None if moss else sender)
+    stream = None if moss else MagicMock()
+    state._mtp_state = SimpleNamespace(first_audio_stream=stream, first_audio_sender=None if moss else sender)
     if moss:
         state._early_first_audio = object()
         state._first_audio_sender = sender
@@ -313,6 +314,9 @@ def test_shutdown_closes_model_owned_first_audio_and_other_resources(moss, sende
         else:
             runner.shutdown()
         parent.assert_called_once()
+    if stream is not None:
+        stream.synchronize.assert_called_once_with()
+        assert state._mtp_state.first_audio_stream is None
     sender.close.assert_called_once()
     materializer.close.assert_called_once()
     plane.close.assert_called_once()
@@ -322,6 +326,8 @@ def test_shutdown_closes_model_owned_first_audio_and_other_resources(moss, sende
 def test_shutdown_accepts_upstream_states_without_an_audio_sender():
     runner = _make_runner()
     runner.model_state = object.__new__(DefaultModelState)
+    # Upstream DefaultModelState reads mm_prefix_ranges (None: disabled).
+    runner.model_state.mm_prefix_ranges = None
     runner._native_output_materializer = None
     runner._omni_data_plane = None
     with patch.object(GPUModelRunner, "shutdown") as parent:
@@ -364,6 +370,8 @@ def test_shutdown_unlinks_owned_wakeup_fifo_across_restarts(
                 threads = (plane._recv_thread, plane._save_thread, plane._native_output_worker)
                 runner = object.__new__(OmniGPUModelRunner)
                 runner.model_state = object.__new__(DefaultModelState)
+                # Upstream DefaultModelState reads mm_prefix_ranges (None: disabled).
+                runner.model_state.mm_prefix_ranges = None
                 runner._native_output_materializer = None
                 runner._omni_data_plane = plane
 
@@ -598,6 +606,9 @@ def test_capture_exclusion_keeps_native_decode_dispatch_consistent(mode, support
         parallel_config=SimpleNamespace(tensor_parallel_size=1),
         cache_config=SimpleNamespace(use_kda_recoverssm=False),
         uniform_decode_query_len=1,
+        # The pin caps capture sizes at max_num_seqs * max_model_len
+        # (upstream #67469); 64 * 64 keeps every listed size capturable.
+        model_config=SimpleNamespace(max_model_len=64),
         compilation_config=SimpleNamespace(
             prefill_cudagraph_capture_token_sizes=[1, 8, 16, 64, 512, 1024],
             decode_cudagraph_capture_request_sizes=[1, 2, 8, 32, 64],
@@ -861,12 +872,16 @@ def test_hybrid_state_constructs_and_reuses_request_slots(remove_by_id):
             max_model_len=32,
             enable_prompt_embeds=False,
             uses_mrope=False,
+            # The pin's DefaultModelState probes multimodal admission here
+            # (upstream #65996); disabled keeps mm_prefix_ranges unset.
+            supports_multimodal_inputs=False,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=16),
-        cache_config=SimpleNamespace(mamba_cache_mode="none", use_kda_recoverssm=False),
+        cache_config=SimpleNamespace(mamba_cache_mode="none", use_kda_recoverssm=False, enable_prefix_caching=False),
         # The pin's VllmConfig grew this top-level field; the pin's
         # MambaHybridModelState reads it unconditionally in __init__.
         use_flashinfer_replayssm=False,
+        use_replayssm_trackers=False,
     )
     # Exercise both real parent constructors and their lifecycle methods.
     state = OmniMambaHybridModelState(config, torch.nn.Linear(8, 8), None, torch.device("cpu"))
@@ -927,6 +942,9 @@ def test_encoder_only_state_constructs_and_cleans_request_state(remove_by_id):
             max_model_len=32,
             enable_prompt_embeds=False,
             uses_mrope=False,
+            # The pin's DefaultModelState probes multimodal admission here
+            # (upstream #65996); disabled keeps mm_prefix_ranges unset.
+            supports_multimodal_inputs=False,
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=16),
         cache_config=SimpleNamespace(cache_dtype="auto", block_size=16),

@@ -184,8 +184,24 @@ def test_device_mismatch_is_rejected_before_export(provider_runner, device):
 def test_ordinary_reload_forwards_arguments(provider_runner):
     runner, _, _, _ = provider_runner
     runner.vllm_config.additional_config.clear()
-    upstream_reload = type(runner).__bases__[0].reload_weights
+    upstream_reload = runner.__class__.__base__.reload_weights
     upstream_reload.side_effect = None
     weights = iter(())
     runner.reload_weights(weights, weights_path="checkpoint", is_checkpoint_format=False)
     upstream_reload.assert_called_once_with(weights, weights_path="checkpoint", is_checkpoint_format=False)
+
+
+@pytest.mark.parametrize("is_checkpoint_format", [False, True])
+def test_snapshot_reload_after_first_frame_decoder_retirement(provider_runner, is_checkpoint_format):
+    runner, _, _, _ = provider_runner
+    retired = "first_frame_decoder.code2wav.weight"
+    runner.model.retired_weight_names = {retired}
+    upstream_reload = runner.__class__.__base__.reload_weights
+    upstream_reload.side_effect = None
+    names = ["talker.weight", retired, "unknown.weight"]
+    weights = ((name, torch.ones(1)) for name in names)
+
+    runner.reload_weights(weights, None, is_checkpoint_format)
+
+    forwarded = upstream_reload.call_args.args[0]
+    assert [name for name, _ in forwarded] == (names if is_checkpoint_format else ["talker.weight", "unknown.weight"])

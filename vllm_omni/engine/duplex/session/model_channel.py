@@ -198,7 +198,7 @@ def _with_action_capture_envelope(
     prompt: dict[str, object], *, seed: int | None, response_index: int
 ) -> dict[str, object]:
     """Stamp ``duplex.action_capture`` on the append envelope (enabled flag,
-    seed, response index); mirrors ``with_perf_chunk`` for envelope-less prompts."""
+    seed, scope index); mirrors ``with_perf_chunk`` for envelope-less prompts."""
     buffer = prompt.get("model_intermediate_buffer")
     if buffer is None:
         buffer = {}
@@ -283,6 +283,12 @@ class ModelChannel:
             "epoch": epoch,
             "modalities": list(response_config.resolved_modalities),
         }
+        if (
+            session.capabilities.supports_input_processing_ack
+            and not self._ctx.run.interruption_pending
+            and session.active_response_turn_id is not None
+        ):
+            payload["model_turn_id"] = session.active_response_turn_id
         if request_id is not None:
             payload["request_id"] = request_id
         metadata = response_config.extra_body.get("realtime_response_metadata")
@@ -641,7 +647,7 @@ class ModelChannel:
                 prompt = _with_action_capture_envelope(
                     prompt,
                     seed=session.config.seed,
-                    response_index=session.capture_response_count,
+                    response_index=session.capture_scope_index(),
                 )
             try:
                 runtime_patch = self._ctx.plugin.runtime_patch_for_submitted_prompt(prompt)
@@ -957,7 +963,8 @@ class ModelChannel:
 
         A step the producer marked as not unit-bearing may carry no payload. A
         unit-bearing step without one lost it in transit, terminal or not. An
-        invalid payload closes the session either way.
+        invalid payload closes the session either way. A unit that lands for a
+        scope already spilled is dropped with one warning; the session records on.
         """
         session = self._ctx.session
         actions = session.actions
@@ -980,7 +987,7 @@ class ModelChannel:
             )
             return
         try:
-            actions.ingest(
+            index = actions.ingest(
                 payload,
                 epoch=expected_epoch,
                 turn_id=item.context.identity.fence.turn_id,
@@ -990,6 +997,15 @@ class ModelChannel:
             )
         except (ActionLedgerError, ActionPayloadError) as exc:
             await self._fail_action_capture(str(exc))
+        else:
+            if index < 0:
+                logger.warning(
+                    "duplex action capture payload dropped: its sealed scope was spilled: "
+                    "session=%s stage=%s request=%s",
+                    session.session_id,
+                    item.stage_id,
+                    item.request_id,
+                )
 
     async def _fail_action_capture(self, message: str, *, code: str | None = None) -> None:
         error_code = code if code is not None else "action_capture_invalid"
@@ -1059,14 +1075,14 @@ class ModelChannel:
             # Pass-through ASR belongs to the user, not the assistant output
             # projector. Its metrics and transcript still use this mailbox.
             return None
-        fast_path = self._note_fast_path(item)
-        engine_output = self._build_stage_output(item)
         runtime_config = self._ctx.plugin.runtime_config_after_model_output(
             dict(session.runtime_config),
             item.context.segment_output_metadata,
         )
         if runtime_config is not None:
             session.replace_runtime_config(runtime_config)
+        fast_path = self._note_fast_path(item)
+        engine_output = self._build_stage_output(item)
         drain_result = {"data_plane_outputs": [engine_output]}
         close_reason, emitted_response = await self._send_model_output_events(
             drain_result, expected_epoch=expected_epoch, model_turn_id=item.context.model_turn_id
@@ -1350,7 +1366,7 @@ class ModelChannel:
         close_reason: str | None = None
         emitted_response = False
         if self._ctx.run.fast_path_active:
-            # Inside a tool call the fast path owns the next frame: this pad
+            # On the fast path the model owns the next frame: this pad
             # token does not mean the model is listening, and the step is
             # already scheduled by the output handler.
             return close_reason, emitted_response
@@ -1530,7 +1546,8 @@ class ModelChannel:
             session.end_response(commit_text=False, preserve_request=False)
         else:
             session.clear_request()
-        await self._expose_function_call(function_call, response_id=response_id)
+        model_turn_id = coerce_int(model_result.get("model_turn_id"))
+        await self._expose_function_call(function_call, response_id=response_id, model_turn_id=model_turn_id)
         if response_id is not None:
             self._out.emit(
                 {
@@ -1548,7 +1565,6 @@ class ModelChannel:
             if callable(mark_terminal):
                 mark_terminal(data_plane_request_id)
             await self._abort_request([data_plane_request_id], notify=False)
-        model_turn_id = coerce_int(model_result.get("model_turn_id"))
         if model_turn_id is not None:
             session.complete_model_turn(model_turn_id)
         await self._release_ephemeral_request(data_plane_request_id, whole_turn=True)
@@ -1558,6 +1574,7 @@ class ModelChannel:
         function_call: Mapping[str, object],
         *,
         response_id: str | None = None,
+        model_turn_id: int | None = None,
     ) -> None:
         """Register a recognized call before publishing it.
 
@@ -1616,18 +1633,19 @@ class ModelChannel:
             return
         if updated_runtime is not None:
             session.replace_runtime_config(updated_runtime)
-        self._out.emit(
-            {
-                "type": "function_call.done",
-                "session_id": session.session_id,
-                "epoch": session.epoch,
-                "call_id": call_id,
-                "name": name,
-                "arguments": arguments,
-                "item_id": item_id,
-                "response_id": response_id,
-            }
-        )
+        event: dict[str, object] = {
+            "type": "function_call.done",
+            "session_id": session.session_id,
+            "epoch": session.epoch,
+            "call_id": call_id,
+            "name": name,
+            "arguments": arguments,
+            "item_id": item_id,
+            "response_id": response_id,
+        }
+        if session.capabilities.supports_input_processing_ack and model_turn_id is not None:
+            event["model_turn_id"] = model_turn_id
+        self._out.emit(event)
 
     async def _suppress_function_call(self, call_id: str, name: str, arguments: str, blocked_by: str) -> None:
         """Refuse a repeat without exposing or recording it.
@@ -1749,6 +1767,7 @@ class ModelChannel:
                 await self._expose_function_call(
                     function_call,
                     response_id=speech_response_id if isinstance(speech_response_id, str) else None,
+                    model_turn_id=coerce_int(model_result.get("model_turn_id")),
                 )
             return close_reason, True
         model_turn_id = coerce_int(model_result.get("model_turn_id"))
@@ -2291,6 +2310,7 @@ class ModelChannel:
             "reason": "continuation_limit",
             "model_listen": False,
         }
+        self._attach_runtime_metadata(payload, {"model_turn_id": response_turn_id})
         if response_id is not None:
             payload["response_id"] = response_id
         self._out.emit(payload)
@@ -2328,7 +2348,7 @@ class ModelChannel:
         return item.context.segment_output_metadata
 
     def _note_fast_path(self, item: StageOutput) -> bool:
-        """Track whether this decoded frame is a back-to-back tool-call step.
+        """Track whether this decoded frame is a back-to-back tool-call or tool-response step.
 
         Only a decoded frame can start or end the fast path; a partial output
         neither carries the model's flag nor advances the plugin's step budget.
@@ -2362,7 +2382,7 @@ class ModelChannel:
             model_state.last_native_submit_monotonic = time.monotonic()
             model_state.silence_deadline_monotonic = None
             logger.debug(
-                "Duplex session %s: tool-call fast path ended, %d client frames dropped",
+                "Duplex session %s: fast path ended, %d client frames dropped",
                 self._ctx.session.session_id,
                 self._ctx.run.fast_path_dropped_frames,
             )
@@ -2379,9 +2399,9 @@ class ModelChannel:
     ) -> None:
         """Submit the next silence frame at once instead of on the 80 ms clock.
 
-        The fast path is the model decoding a tool call: its tokens come back
-        to back, so waiting for a client frame between them only adds a frame
-        period per token. These steps are not counted against the response
+        The fast path is the model decoding a tool call or injecting a tool
+        response: its tokens come back to back, so waiting for a client frame
+        between them only adds a frame period per token. These steps are not counted against the response
         continuation limits; the plugin owns the step budget.
         """
         session = self._ctx.session
