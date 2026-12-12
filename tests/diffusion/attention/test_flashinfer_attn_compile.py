@@ -448,6 +448,7 @@ def test_flashinfer_strategy_rejects_unsupported_options(options, error):
         flashinfer_attn.FlashInferAttentionBackend.validate_strategy_preset(spec)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_flashinfer_strategy_switches_compiled_kernels(monkeypatch):

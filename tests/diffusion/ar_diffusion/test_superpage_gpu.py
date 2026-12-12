@@ -72,6 +72,7 @@ def tag_keys(key, start):
         key[:, 0, j] = (ids // 128**j) % 128
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": ["H100", "H200", "B200"]}, num_cards=1)
 @pytest.mark.parametrize("frame,sink,heads", [(1560, 9, 10), (168, 9, 2), (168, 0, 2)])
 @torch.inference_mode()
