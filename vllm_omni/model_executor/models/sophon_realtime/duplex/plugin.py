@@ -71,7 +71,7 @@ def _display(s, final):
     return _strip_tags(_tag_clean(s, final))
 
 
-VISION = _vision()  # thinker has a vision tower (DuplexJevVision): accept camera frames
+VISION = _vision()
 FRAME_TTL = _P.frame_ttl_s
 IMG_MAX = _P.image_max_side
 SYS_CAM = {
@@ -95,8 +95,6 @@ LEAD_TRIM = _P.lead_trim_s
 MIN_RELEASE_AFTER = _P.min_release_after_s
 HIST_TURNS = _P.history_turns
 HIST_SEC = _P.history_seconds
-# Tag build: the system prompt the tag-writing LoRA (tl2) was trained with -- without it the model writes far fewer
-# tags.
 SYS = {
     "zh": (
         "你是智子（Sophon），AI降临派（Adventists AI）训练的 Sophon 系列模型，能听、能看，也能说。"
@@ -114,7 +112,6 @@ SYS = {
 }
 
 
-# ---------------------------------------------------------------- input buffer / session state
 @dataclass
 class _Res(PcmAppendReservation):
     owner: SophonBuffer
@@ -148,16 +145,14 @@ class SophonBuffer(PcmAppendBuffer):
     """All plugin state for one session: this turn's user speech, silence timing, turn-check progress, multi-turn
     history."""
 
-    utt: bytearray = field(default_factory=bytearray)  # this turn's user speech (float32 16k)
-    fb_s: float | None = None  # per-session overrides (runtime_config): fallback seconds
-    minrel_s: float | None = None  # minimum pause before speaking
-    minrel_after_s: float | None = None  # ... applied only after this much user speech
-    last_play: dict | None = (
-        None  # last completed reply: playback start / duration / history entry (used to truncate on barge-in)
-    )
-    frame: str | None = None  # latest camera frame (base64 JPEG/PNG)
+    utt: bytearray = field(default_factory=bytearray)
+    fb_s: float | None = None
+    minrel_s: float | None = None
+    minrel_after_s: float | None = None
+    last_play: dict | None = None
+    frame: str | None = None
     frame_t: float = 0.0
-    pre: bytearray = field(default_factory=bytearray)  # 0.6 s before speech onset (restores the start of the utterance)
+    pre: bytearray = field(default_factory=bytearray)
     rem: np.ndarray = field(default_factory=lambda: np.zeros(0, np.float32))
     noise: float = 0.003
     pc_last: float = 0.0
@@ -170,75 +165,52 @@ class SophonBuffer(PcmAppendBuffer):
     next_check: int = 0
     pending_reply: bool = False
     check_inflight: bool = False
-    decision: tuple | None = (
-        # (should reply?, decision time): takes effect after the framework has handled the turn question's listen event
-        None
-    )
+    decision: tuple | None = None
     decision_ready: bool = False
     t_sil: float = 0.0
-    t_reply: float = 0.0  # time the previous reply was emitted
-    prev_user: object = (
-        None  # user speech behind the previous reply (merged back in when recovering from a premature reply)
-    )
+    t_reply: float = 0.0
+    prev_user: object = None
     prev_rid: str | None = None
     merge_pending: bool = False
-    last_turn: int | None = (
-        # turn_id when the framework accepted the last append (the plugin keeps its own monotonic turn so a reply's
-        # stale turn can't cause fence conflicts)
-        None
-    )
-    inflight_t: float = 0.0  # time the last append was sent; no new append until it actually runs (produces output)
-    gen: int = 0  # +1 whenever the user resumes speaking / a reply is emitted; invalidates in-flight turn checks
+    last_turn: int | None = None
+    inflight_t: float = 0.0
+    gen: int = 0
     fallback: bool = False
-    mute_rid: str | None = None  # premature-reply recovery: stop sending audio for this reply
-    spec_id: str | None = None  # current speculative reply (not yet released)
-    spec_ids: set = field(default_factory=set)  # every speculative id this session issued (cleaned up at close)
-    session_id: str | None = None  # the framework session this buffer belongs to (from the first append's fence)
+    mute_rid: str | None = None
+    spec_id: str | None = None
+    spec_ids: set = field(default_factory=set)
+    session_id: str | None = None
     spec_gen: int = -1
-    max_pf: float = 0.0  # max P(finished) across this turn's turn questions
-    last_pb: float = 0.0  # latest P(backchannel)
+    max_pf: float = 0.0
+    last_pb: float = 0.0
     lang: str = "zh"
-    history: list = field(default_factory=list)  # [{"user": np, "a_audio": np|None, "a_text": str}]
+    history: list = field(default_factory=list)
     last_said: str = ""
-    tool_mocks: dict = field(default_factory=dict)  # session extra_body.tool_mocks (server-side mock executor)
-    retry: dict | None = (
-        None  # a reply append the framework did not accept: send it again as soon as appends are allowed
-    )
-    tool_followup: bool = False  # a tool result is in history: speak the answer as soon as the user is silent
-    tool_mode: str = "mock"  # "mock": run tool_mocks here; "client": hand calls to the gateway over the bridge
+    tool_mocks: dict = field(default_factory=dict)
+    retry: dict | None = None
+    tool_followup: bool = False
+    tool_mode: str = "mock"
     bridge_key: str | None = None
-    call_entry: dict = field(default_factory=dict)  # client mode: call_id -> history entry the call belongs to
-    early_calls: list = field(
-        default_factory=list
-    )  # client mode: calls already announced when the thinker finished (before the audio did)
-    cut: dict | None = None  # last reply cut off by the user speaking: {"t", "said" (text actually heard), "rid"}
-    resume_pending: bool = False  # the model judged this as a back-channel: continue the cut reply
-    owner_active: object = (
-        None  # injected by the plugin: the reply now playing (rid, text, seconds generated, start time, prefix)
-    )
+    call_entry: dict = field(default_factory=dict)
+    early_calls: list = field(default_factory=list)
+    cut: dict | None = None
+    resume_pending: bool = False
+    owner_active: object = None
     reservations: list = field(default_factory=list)
-    clears: int = 0  # +1 on every acknowledged input clear; stamped on each append so a stale one is never submitted
+    clears: int = 0
     lock: threading.Lock = field(default_factory=threading.Lock)
-    closed: bool = False  # the framework closed this session: nothing new may be recorded for it
-    # injected by the plugin: release a speculative reply (returns False if it already finished generating and can't be
-    # released)
+    closed: bool = False
     owner_release: object = None
     owner_drop: object = None
-    turn_checker: object = None  # injected by the plugin: runs the turn question (see turn_check.py)
+    turn_checker: object = None
 
     @property
     def pending_byte_count(self):
         return len(self.utt)
 
     def clear(self):
-        # Stock semantics: drop buffered user audio and unconfirmed appends. On current main the runner only clears on
-        # close, client input.cancel / barge_in and silent commits, so the user's speech during a reply is not lost.
-        # Everything decided about the dropped audio goes too: a new generation makes in-flight turn checks discard
-        # their result, and an armed or speculative reply for that audio is dropped.
         with self.lock:
             self.utt.clear()
-            # Audio from before the clear may not reach the next turn through the pre-onset ring, the partial frame
-            # or the onset counter either.
             self.pre.clear()
             self.rem = np.zeros(0, np.float32)
             self.voiced_ms = 0.0
@@ -247,11 +219,7 @@ class SophonBuffer(PcmAppendBuffer):
             for r in self.reservations:
                 r._active = False
             self.reservations.clear()
-            # A reply append refused or rolled back before the clear must not be resent after it: its audio is from
-            # before the clear.
             self.retry = None
-            # Nor may the previous turn's audio come back through the quick-resume merge: speech after a clear is a new
-            # turn even inside MERGE_WINDOW of the last reply (that reply was cancelled with the clear).
             self.prev_user = None
             self.merge_pending = False
             self.mute_rid = None
@@ -292,26 +260,18 @@ class SophonBuffer(PcmAppendBuffer):
             self.check_inflight = False
             return
         sid = payload.get("spec_id")
-        if (
-            sid and self.spec_id == sid
-        ):  # speculative draft not released yet: forget it; the normal path emits a fresh reply
+        if sid and self.spec_id == sid:
             self.spec_id = None
             if self.owner_drop is not None:
                 self.owner_drop(sid)
             return
-        if sid:  # already released as the answer: resend it as a normal reply
+        if sid:
             payload = {k: v for k, v in payload.items() if k != "spec_id"}
         n = int(payload.get("sophon_retry", 0)) + 1
-        if (
-            n > RETRY_MAX
-            # the same append keeps being refused (e.g. a deterministic plugin error): give up instead of resending
-            # forever
-        ):
+        if n > RETRY_MAX:
             logger.warning("sophon duplex: reply append refused %d times, dropping it", n - 1)
             return
-        self.retry = dict(
-            payload, sophon_retry=n
-        )  # committed reply (utterance already moved out of self.utt): resend it as is
+        self.retry = dict(payload, sophon_retry=n)
         logger.info("sophon duplex: reply append was not accepted, will resend")
 
     def _undo_merge(self):
@@ -333,7 +293,7 @@ class SophonBuffer(PcmAppendBuffer):
 
     def _res(self, op, payload):
         if payload is not None:
-            payload["sophon_clears"] = self.clears  # checked again after planning (see ``prepare_append_plan``)
+            payload["sophon_clears"] = self.clears
         r = _Res(self, op, payload)
         r.t0 = time.monotonic()
         self.reservations.append(r)
@@ -350,8 +310,6 @@ class SophonBuffer(PcmAppendBuffer):
                 self.frame = vf[0]
                 self.frame_t = time.monotonic()
         raw = base64.b64decode(payload.get("audio", ""), validate=True)
-        # silence timing uses a 20 ms energy VAD (adaptive noise floor, same rule as the testbench gateway); the
-        # framework's is_speech has a silence_duration tail and Silero probabilities also linger ~0.5 s
         x = np.frombuffer(raw, dtype="<f4")
         with self.lock:
             if self.rem.size:
@@ -362,8 +320,6 @@ class SophonBuffer(PcmAppendBuffer):
                 f = x[i * 320 : (i + 1) * 320]
                 r = float(np.sqrt(np.mean(f * f)))
                 fb = f.tobytes()
-                # noise floor = min frame RMS over the last 2 s, tracked on every frame (speech has gaps; steady
-                # background noise does not)
                 if VAD_MINSTAT:
                     self._rms_hist.append(r)
                     nm = min(self._rms_hist)
@@ -379,12 +335,8 @@ class SophonBuffer(PcmAppendBuffer):
                             lp = self.last_play
                             self.last_play = None
                             if lp is not None:
-                                played = (
-                                    time.monotonic() - lp["t0"] - 0.25
-                                )  # onset detection lags ~0.1 s + client buffering ~60 ms, etc.
+                                played = time.monotonic() - lp["t0"] - 0.25
                                 if 0 <= played < lp["dur"] - 0.3:
-                                    # user speaking while Sophon talks = barge-in: history keeps only what was actually
-                                    # spoken
                                     e = lp["entry"]
                                     frac = max(0.0, played / lp["dur"])
                                     n = int(len(lp["text"]) * frac)
@@ -410,12 +362,7 @@ class SophonBuffer(PcmAppendBuffer):
                                         n,
                                     )
                             elif self.owner_active is not None:
-                                act = self.owner_active(
-                                    id(self)
-                                    # cut while the reply is still being generated: estimate what was heard from
-                                    # playback
-                                    # time
-                                )
+                                act = self.owner_active(id(self))
                                 if act is not None:
                                     rid_a, text_a, gen_a, t_out_a, pre_a = act
                                     played = time.monotonic() - t_out_a - 0.25
@@ -435,8 +382,6 @@ class SophonBuffer(PcmAppendBuffer):
                                             gen_a,
                                         )
                             if self.prev_user is not None and time.monotonic() - self.t_reply < MERGE_WINDOW:
-                                # user resumed shortly after we replied: most likely we cut in too early -- abort that
-                                # reply and merge the previous speech into this turn (same as the testbench gateway)
                                 self.utt.extend(np.asarray(self.prev_user, np.float32).tobytes())
                                 self.merge_pending = True
                                 self.mute_rid = self.prev_rid
@@ -473,9 +418,7 @@ class SophonBuffer(PcmAppendBuffer):
                             self.t_sil = time.monotonic()
                         self.silence_ms += 20
             now = time.monotonic()
-            for r in list(
-                self.reservations
-            ):  # on framework errors commit/rollback may never be called: give up after RES_TIMEOUT and roll back
+            for r in list(self.reservations):
                 if now - r.t0 > RES_TIMEOUT:
                     logger.warning(
                         "sophon duplex: append reservation not confirmed after %.0f s, rolling back", RES_TIMEOUT
@@ -507,15 +450,13 @@ class SophonBuffer(PcmAppendBuffer):
                 return self._res(operation_id, p)
             if self.retry is not None:
                 if self.speech_ms > 0:
-                    self.retry = None  # the user is already talking again: their new turn replaces the lost reply
+                    self.retry = None
                 elif allow_emit and not self.reservations and not self.inflight_t:
                     p, self.retry = self.retry, None
                     logger.info("sophon duplex: resending reply append")
                     return self._res(operation_id, p)
             if self.speech_ms < 120:
                 return None
-            # turn questions don't go through framework appends (each append advances turn/fence and conflicts with a
-            # reply still playing); instead a background thread asks the same server's stage 0 directly
             if (
                 PERIODIC_S > 0
                 and not self.check_inflight
@@ -551,9 +492,6 @@ class SophonBuffer(PcmAppendBuffer):
                 and not self.pending_reply
             ):
                 if IGNORE_SHORT and self.speech_ms < 1500 and (self.last_pb > 0.5 or self.max_pf < 0.05):
-                    # just a backchannel / hesitation sound like "mm" or "uh" that the model kept judging unfinished:
-                    # don't reply, treat it as unheard (otherwise we'd force an answer to a lone "mm", or even start
-                    # repeating)
                     logger.info(
                         (
                             "sophon duplex: ignore short non-turn sound (speech %.0f ms, P(backchannel)=%.2f, max "
@@ -607,9 +545,9 @@ class SophonBuffer(PcmAppendBuffer):
                 >= (self.minrel_after_s if self.minrel_after_s is not None else MIN_RELEASE_AFTER) * 1000
                 and self.silence_ms < mr * 1000
             ):
-                return None  # judged finished but the pause is still too short: wait; void it if the user keeps talking
+                return None
             if self.pending_reply and self.spec_id is not None and self.spec_gen == self.gen:
-                if self.owner_release(self.spec_id):  # release the speculative reply: no new append needed
+                if self.owner_release(self.spec_id):
                     self.pending_reply = False
                     why = " (fallback)" if self.fallback else ""
                     self.fallback = False
@@ -670,7 +608,7 @@ class SophonBuffer(PcmAppendBuffer):
                 p = None
             with self.lock:
                 if self.gen != gen:
-                    return  # user started talking again: discard this decision
+                    return
                 self.check_inflight = False
                 if p is not None:
                     self.max_pf = max(self.max_pf, p)
@@ -684,12 +622,12 @@ class SophonBuffer(PcmAppendBuffer):
                     and pb >= BC_THR
                     and pb > p
                 ):
-                    self.resume_pending = True  # just an "mm-hmm" / "yeah": continue what was being said
+                    self.resume_pending = True
                     logger.info("sophon duplex: back-channel over a cut reply (P(backchannel)=%.2f) -> resume", pb)
                 elif p is not None and p >= thr:
                     self.pending_reply = True
                     if idx == 0:
-                        self.pc_hit = True  # periodic (noise-robust) check: reply without waiting for an energy pause
+                        self.pc_hit = True
             logger.info(
                 (
                     "sophon turn check #%d P(finished)=%s P(backchannel)=%.2f thr=%.2f -> %s (%.3fs, %.3fs after "
@@ -726,10 +664,10 @@ class SophonBuffer(PcmAppendBuffer):
         if thr is not None:
             p["thr"] = thr
         if VISION and kind == "reply" and self.frame and time.monotonic() - self.frame_t < FRAME_TTL:
-            p["image"] = self.frame  # camera is on: attach the current frame to this reply
+            p["image"] = self.frame
         return p
 
-    def prepare_commit(self, *, operation_id, chunk_period_ms):  # explicit client commit: reply directly
+    def prepare_commit(self, *, operation_id, chunk_period_ms):
         with self.lock:
             return self._res(operation_id, self._payload("reply") if self.utt else None)
 
@@ -739,7 +677,6 @@ class SophonBuffer(PcmAppendBuffer):
         return r.payload
 
 
-# ---------------------------------------------------------------- data plane
 class SophonDataPlane(DuplexDataPlane):
     def __init__(self, plugin, encode_audio):
         self.plugin = plugin
@@ -756,7 +693,7 @@ class SophonDataPlane(DuplexDataPlane):
         self.terminal.add(request_id)
 
     def close_stream(self, request_id):
-        self.terminal.discard(request_id)  # no output follows a closed stream
+        self.terminal.discard(request_id)
 
     def close_session(self, session_id, *, active_request_id=None):
         self.plugin.close_session(session_id)
@@ -779,7 +716,7 @@ class SophonDataPlane(DuplexDataPlane):
                 and info["buf"].mute_rid == rid
                 and not info.get("calls")
             ):
-                continue  # premature-reply recovery: this reply is void, stop sending it
+                continue
             text = getattr(completion, "text", "") if stage_id == 0 else ""
             mm = getattr(output, "multimodal_output", None)
             if not isinstance(mm, Mapping) or "audio" not in mm:
@@ -801,8 +738,6 @@ class SophonDataPlane(DuplexDataPlane):
                 ]
                 audio = np.concatenate(arr) if arr else np.empty(0, np.float32)
                 if LEAD_TRIM and info is not None and not info.get("lead_ok") and audio.size:
-                    # the talker starts every reply with ~0.5 s of digital silence: drop it so the first word plays at
-                    # once
                     nz = np.flatnonzero(np.abs(audio) > 1e-3)
                     cut = info.get("lead_cut", 0)
                     if nz.size == 0 and cut + audio.size <= LEAD_TRIM * rate:
@@ -823,11 +758,7 @@ class SophonDataPlane(DuplexDataPlane):
                     )
             if info is not None and info.get("buf") is not None and info["buf"].inflight_t:
                 info["buf"].inflight_t = 0.0
-            if (
-                info is not None and text
-                # tool calls are not spoken or shown: keep the full text in raw, pass on only the part before
-                # <tool_call>
-            ):
+            if info is not None and text:
                 info["raw"] = info.get("raw", "") + text
                 text = _tools.cut_tool(info["raw"])[len(info["a_text"]) :] if not info.get("rep_cut") else ""
             if info is not None and text and info.get("rep_cut"):
@@ -856,9 +787,7 @@ class SophonDataPlane(DuplexDataPlane):
             ):
                 self.plugin._announce(info)
             done = bool(output.finished) and stage_id == 2
-            if (
-                info is not None and stage_id == 0
-            ):  # Tag build: captions never show sound tags (the talker still gets them)
+            if info is not None and stage_id == 0:
                 cap = info["a_text"]
                 shown = _display(cap, bool(output.finished))
                 prev = info.get("shown", "")
@@ -886,14 +815,14 @@ class SophonDataPlane(DuplexDataPlane):
             if info is not None and info.get("spec") and not info.get("released"):
                 if info.get("dropped"):
                     if done:
-                        self.plugin._reqs.pop(rid, None)  # dropped speculative reply: no audio, no history
+                        self.plugin._reqs.pop(rid, None)
                     continue
-                info["held"].append(ev)  # speculative reply: hold it until the turn is judged finished
+                info["held"].append(ev)
                 if done:
                     info["gen_done"] = True
                 continue
             if info is not None and not info.get("t_out") and (encoded or info.get("held")):
-                info["t_out"] = time.monotonic()  # audio starts flowing to the client (played back in real time)
+                info["t_out"] = time.monotonic()
             if info is not None and info.get("held"):
                 held, info["held"] = info["held"], []
                 yield from held
@@ -925,7 +854,6 @@ def _resample(a, sr_in, sr_out):
     return np.interp(np.linspace(0, len(a) - 1, n), np.arange(len(a)), a).astype(np.float32) if n > 1 else a
 
 
-# ---------------------------------------------------------------- plugin
 class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
     plugin_id = "sophon-realtime"
     projects_intermediate_outputs = True
@@ -934,13 +862,10 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
         self.data_plane = SophonDataPlane(self, encode_audio)
         self.tok = None
         self._tok_lock = asyncio.Lock()
-        # Weak: a buffer lives as long as the framework's session state holds it; close_session also drops it.
         self._bufs: weakref.WeakValueDictionary[int, SophonBuffer] = weakref.WeakValueDictionary()
         self._reqs: dict[str, dict] = {}
-        self._spec_rid: dict[str, str] = {}  # speculative id -> request id
-        self._spec_pending: dict[
-            str, str
-        ] = {}  # speculative replies released/dropped before being planned: spec_id -> "release"/"drop"
+        self._spec_rid: dict[str, str] = {}
+        self._spec_pending: dict[str, str] = {}
         self._spec_lock = threading.Lock()
         self._keys: weakref.WeakValueDictionary[str, SophonBuffer] = weakref.WeakValueDictionary()
         self.bridge = None  # prototype: client tool bridge not ported
@@ -984,17 +909,17 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
         for b in bufs:
             self._bufs.pop(id(b), None)
             with b.lock:
-                b.closed = True  # a plan_append still running in its worker thread must not record anything after this
+                b.closed = True
                 b.history.clear()
                 b.prev_user = None
                 b.utt.clear()
-                b.gen += 1  # in-flight turn checks discard their result
+                b.gen += 1
                 b.pending_reply = False
                 b.spec_id = None
                 for r in b.reservations:
                     r._active = False
                 b.reservations.clear()
-            for k in [k for k, v in list(self._keys.items()) if v is b]:  # after `closed`: no key is added past here
+            for k in [k for k, v in list(self._keys.items()) if v is b]:
                 self._keys.pop(k, None)
         rids = [
             rid
@@ -1042,8 +967,6 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
             "tool_mocks": eb.get("tool_mocks") if isinstance(eb.get("tool_mocks"), Mapping) else {},
             "voice": config.voice or "chelsie",
             "lang": str(eb.get("language") or "zh")[:2],
-            # per-session turn-taking knobs (optional): fallback after this much silence; minimum pause before speaking,
-            # applied only once the user has spoken at least min_release_after_s
             "tool_mode": "client" if eb.get("tool_mode") == "client" else "mock",
             "bridge_key": eb.get("bridge_key") if isinstance(eb.get("bridge_key"), str) else None,
             "history": eb.get("history") if isinstance(eb.get("history"), list) else [],
@@ -1066,7 +989,7 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
                 if isinstance(runtime_config.get("max_tokens"), int)
                 else (240 if runtime_config.get("tools") else 120)
             )
-            p0.logprobs = 20  # turn questions need letter probabilities
+            p0.logprobs = 20
             rp = _P.repetition_penalty
             if rp != 1.0:
                 p0.repetition_penalty = rp
@@ -1076,9 +999,6 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
         return config
 
     async def prepare_append_plan(self, **kwargs):
-        # Tag the buffer with its session on the event loop, before the worker starts: close_session (also on the
-        # loop) finds buffers by session_id, so a close that lands while the first append is being planned still
-        # marks the buffer closed and the worker's _record() refuses to add requests to it.
         payload, fence = kwargs.get("payload"), kwargs.get("fence")
         buf = self._bufs.get(payload.get("sophon_buf")) if isinstance(payload, dict) else None
         if buf is not None and fence is not None:
@@ -1086,10 +1006,6 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
                 if buf.session_id is None:
                     buf.session_id = getattr(fence, "session_id", None)
         plan = await asyncio.to_thread(self.plan_append, **kwargs)
-        # An input clear acknowledged while the worker planned this append dropped its audio: the framework only
-        # rechecks the session epoch, which a clear does not change, so recheck the clear count here before the plan
-        # is submitted. ``_record`` checks it under the same lock, so a clear either lands before the request is
-        # recorded (refused there) or after (forgotten here); either way the cleared audio never reaches the thinker.
         request_id = kwargs.get("request_id")
         if buf is not None and isinstance(payload, dict) and payload.get("sophon_clears") is not None:
             with buf.lock:
@@ -1113,7 +1029,6 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
             if spec_id and self._spec_rid.get(spec_id) == request_id:
                 self._spec_rid.pop(spec_id, None)
 
-    # ---- prompt
     def _render(self, messages, tools=None):
         if tools:
             try:
@@ -1187,23 +1102,14 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
             with buf.lock:
                 mute = buf.mute_rid
                 buf.mute_rid = None
-            if (
-                mute is not None
-                # premature-reply recovery: void the previous reply (no history; its user speech is already merged into
-                # this
-                # turn's buffer)
-            ):
+            if mute is not None:
                 if mute in self._reqs:
                     if not self._reqs[mute].get("calls"):
                         self._reqs.pop(mute, None)
                 elif buf.history and not (buf.history[-1].get("tool_calls") or buf.history[-1].get("chain")):
                     buf.history.pop()
                     buf.last_said = buf.history[-1]["a_text"] if buf.history else ""
-            for rid0, info0 in list(
-                self._reqs.items()
-                # a previous reply still pending = interrupted: record the text spoken so far in history (unreleased
-                # speculative replies are simply dropped)
-            ):
+            for rid0, info0 in list(self._reqs.items()):
                 if info0.get("kind") == "reply" and info0.get("buf") is buf:
                     if info0.get("released"):
                         self._finish_reply(rid0, completed=False)
@@ -1216,9 +1122,7 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
         if tools:
             sys_txt += "\n\n" + _tools.SYS_TOOL.get(lang, _tools.SYS_TOOL["en" if lang != "zh" else "zh"])
         msgs = [{"role": "system", "content": sys_txt}]
-        for m in (
-            runtime_config.get("history") or ()
-        ):  # text history given at session start (e.g. GPT-Live session.start input)
+        for m in runtime_config.get("history") or ():
             if (
                 isinstance(m, Mapping)
                 and m.get("role") in ("user", "assistant")
@@ -1228,14 +1132,12 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
                 msgs.append({"role": m["role"], "content": m["text"]})
         audios = []
         if payload.get("tool_followup"):
-            # a tool result came back: the model answers from history (user speech, its call, the result) -- no new user
-            # speech
             if (
                 buf is not None
                 and buf.history
                 and not (buf.history[-1].get("chain") and "a_text" not in buf.history[-1]["chain"][-1])
             ):
-                with buf.lock:  # a newer turn finished after the result arrived: move the unanswered result onto it
+                with buf.lock:
                     for h in reversed(buf.history[:-1]):
                         ch = h.get("chain")
                         if ch and "a_text" not in ch[-1]:
@@ -1275,8 +1177,6 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
             )
         said = payload.get("resume")
         if said is not None and buf is not None and buf.history:
-            # resume: the last reply was cut by a back-channel. Drop that entry and use the words already spoken as the
-            # start of the assistant turn, so the model simply continues
             entry = buf.history[-1]
             for h in buf.history[:-1]:
                 self._hist(h, msgs, audios)
@@ -1403,12 +1303,12 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
             rid = self._spec_rid.get(spec_id)
             if rid is None:
                 if not self._spec_alive(spec_id):
-                    return False  # its append never reached the engine: emit a fresh reply instead
+                    return False
                 self._spec_pending[spec_id] = "release"
                 return True
             info = self._reqs.get(rid)
             if info is None or info.get("gen_done"):
-                return False  # already finished generating (all held back): can't release, send a new reply instead
+                return False
             info["released"] = True
             if info.get("buf") is not None:
                 info["buf"].prev_rid = rid
@@ -1442,7 +1342,6 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
         return None
 
     def decide_output(self, **_):
-        # Turn-taking is decided before a reply is planned (turn question at pauses), so every output is sent as is.
         return None
 
     def _finish_reply(self, rid, completed):
@@ -1468,7 +1367,7 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
                 "done" if completed else "cut (calls dropped)",
                 json.dumps([(c["name"], c["arguments"]) for c in calls], ensure_ascii=False),
             )
-        if info.get("step") is not None:  # tool follow-up: fill the chain step instead of adding a history entry
+        if info.get("step") is not None:
             st = info["step"]
             st["a_text"] = info["a_text"].strip() + ("" if completed else "……（被用户打断）")
             st["a_audio"] = a if completed and a is not None and a.size > SR // 10 else None
@@ -1498,8 +1397,8 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
         }
         cut = buf.cut
         if not completed and cut is not None and cut.get("rid") == rid:
-            entry["a_text"] = cut["said"] + "……（被用户打断）"  # keep only what was actually spoken
-        if info.get("resume_entry") is not None:  # resume: merge into the original history entry instead of adding one
+            entry["a_text"] = cut["said"] + "……（被用户打断）"
+        if info.get("resume_entry") is not None:
             res = info["resume_entry"]
             res["a_text"] = info["said"] + entry["a_text"]
             res["a_audio"] = None
@@ -1528,9 +1427,6 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
         )
         with buf.lock:
             if completed and a is not None:
-                # the server generates much faster than real time: when generation "finishes" here the client is usually
-                # still playing. Record playback start and duration so history can be truncated at the actual playback
-                # position if the user cuts in
                 buf.last_play = {
                     "t0": info.get("t_out") or time.monotonic(),
                     "dur": a.size / SR,
@@ -1574,14 +1470,12 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
         info["announced"] = True
         if buf is not None and _tools.has_tool(info.get("raw", "")):
             with buf.lock:
-                buf.prev_user = (
-                    None  # it called a tool: speech right after it is a new turn, never a merge & abort of this reply
-                )
+                buf.prev_user = None
         calls = _tools.parse_tool_calls(info.get("raw", ""))
         info["calls"] = calls
         if not calls or buf is None or buf.tool_mode != "client" or not buf.bridge_key or self.bridge is None:
             if calls and (buf is None or buf.tool_mode != "client"):
-                info["announced"] = False  # mock mode: parse again at the end as before
+                info["announced"] = False
             return
         for c in calls:
             logger.info(
@@ -1610,12 +1504,7 @@ class SophonRealtimeDuplexPlugin(DuplexModelPlugin):
         with buf.lock:
             if not buf.history:
                 return False
-            entry = buf.history[
-                -1
-                # the follow-up always answers from the latest turn (if the user spoke since the call, the result joins
-                # that
-                # turn)
-            ]
+            entry = buf.history[-1]
             entry.setdefault("chain", []).append({"results": [output]})
             if speak:
                 buf.tool_followup = True

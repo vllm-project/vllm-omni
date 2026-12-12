@@ -854,7 +854,6 @@ class CosyVoice3Model(
     model_sampler_can_defer_rng = True
     supports_sampled_token_ids_cpu_override = True
     _sampling_eps = 1e-5
-    # Euler steps of the flow decoder; code2wav stages read it from the config (hf_overrides) in __init__.
     flow_n_timesteps: int = 10
 
     @property
@@ -953,8 +952,6 @@ class CosyVoice3Model(
             )
             self.model = self.code2wav.flow_model
             self.hift = self.code2wav.hift
-            # Distilled flows run fewer Euler steps, and some need no
-            # classifier-free guidance; both can be set through hf_overrides.
             self.flow_n_timesteps = int(getattr(self.config, "flow_n_timesteps", None) or 10)
             cfg_rate = getattr(self.config, "flow_inference_cfg_rate", None)
             if cfg_rate is not None:

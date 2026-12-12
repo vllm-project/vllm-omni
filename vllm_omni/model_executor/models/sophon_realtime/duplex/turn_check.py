@@ -39,6 +39,7 @@ from vllm_omni.model_executor.models.sophon_realtime.core.turn_question import (
 
 from .env import api_key as _api_key
 from .env import base_url as _base_url
+from .env import bound_host as _bound_host
 from .env import uds as _uds
 
 logger = init_logger(__name__)
@@ -65,19 +66,23 @@ class LoopbackTurnChecker:
 
     def __init__(self, base_url: str | None = None, api_key: str | None = None):
         self.base_url = base_url or _base_url()
-        # The loopback call reaches this same server, whose certificate names its public host, not 127.0.0.1.
         self.ssl_context = _unverified_context() if self.base_url.startswith("https://") else None
         self.api_key = api_key if api_key is not None else _api_key()
         self._model_id: str | None = None
-        # These calls carry the user's audio and the server's key to the server's own address: never through an
-        # environment proxy (HTTP_PROXY / HTTPS_PROXY), whatever NO_PROXY says.
         handlers: list[urllib.request.BaseHandler] = [urllib.request.ProxyHandler({})]
         if self.ssl_context is not None:
             handlers.append(urllib.request.HTTPSHandler(context=self.ssl_context))
         self._opener = urllib.request.build_opener(*handlers)
-        # ``--uds`` only: there is no TCP listener to call back; turn checks are skipped and replies fall back to the
-        # silence timeout.
         self.unavailable = "the server listens on a Unix socket (--uds) only" if base_url is None and _uds() else None
+        host = _bound_host()
+        if base_url is None and host not in (None, "localhost", "127.0.0.1", "::1") and host not in self.base_url:
+            logger.warning(
+                "sophon turn checks call %s; the server is bound to %s. Set SOPHON_SELF_HOST=%s if it does not "
+                "listen on loopback.",
+                self.base_url,
+                host,
+                host,
+            )
 
     def auth_headers(self) -> dict[str, str]:
         """``Authorization`` for this server's own endpoints when it was started with ``--api-key``."""
@@ -223,7 +228,6 @@ def _ws_connect(url: str, headers: dict[str, str]):
         else "extra_headers"
     )
     tls = {"ssl": _unverified_context()} if url.startswith("wss://") else {}
-    # websockets >= 15 follows proxy environment variables by default; the warm-up talks to this server directly.
     direct = {"proxy": None} if "proxy" in inspect.signature(websockets.connect).parameters else {}
     return websockets.connect(url, max_size=None, **({kw: headers} if headers else {}), **tls, **direct)
 

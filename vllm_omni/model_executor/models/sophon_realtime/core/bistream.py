@@ -26,15 +26,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-# One input position: a text token, a speech/special token, or the previous
-# input again.
 InputItem = tuple[Literal["text"], int] | tuple[Literal["speech"], int] | tuple[Literal["repeat"]]
 REPEAT: InputItem = ("repeat",)
 
 
 @dataclass(frozen=True)
 class BistreamTokens:
-    speech_vocab: int  # number of speech tokens; the special tokens follow
+    speech_vocab: int
     mix_text: int = 5
     mix_speech: int = 15
 
@@ -59,30 +57,29 @@ class BistreamTokens:
 class SamplingPlan:
     """What the sampler must do for one stream at this step."""
 
-    forced: int | None = None  # emit this token (no sampling)
-    final: bool = False  # final phase: only eos among the special tokens
-    discard: bool = False  # intermediate position: the sample is not kept
+    forced: int | None = None
+    final: bool = False
+    discard: bool = False
 
 
 @dataclass
 class BistreamSchedule:
     tokens: BistreamTokens
-    text: list[int] = field(default_factory=list)  # text ids received so far
-    pos: int = 0  # text ids fed
-    finished: bool = False  # the thinker has finished
+    text: list[int] = field(default_factory=list)
+    pos: int = 0
+    finished: bool = False
     phase: Literal["bistream", "final"] = "bistream"
-    out: list[int] = field(default_factory=list)  # sampled tokens of real positions
+    out: list[int] = field(default_factory=list)
     queue: list[InputItem] = field(default_factory=list)
     intermediate: bool = False
-    starved: int = 0  # times the talker ran out of text while the thinker was writing
+    starved: int = 0
     last_token: int | None = None
     next_fill: int = -1
 
     def __post_init__(self) -> None:
         if self.next_fill < 0:
-            self.next_fill = self.tokens.mix_speech  # no prompt speech tokens
+            self.next_fill = self.tokens.mix_speech
 
-    # ------------------------------------------------------------------ text
     def update_text(self, ids: list[int] | None, finished: bool) -> None:
         """Cumulative text from the thinker (never shrinks)."""
         if ids is not None and len(ids) >= len(self.text):
@@ -93,7 +90,6 @@ class BistreamSchedule:
     def done(self) -> bool:
         return self.phase == "final" and self.last_token == self.tokens.eos
 
-    # ------------------------------------------------------------------ inputs
     def next_input(self) -> InputItem | None:
         """The input of this decode step; ``None`` means "the last sampled
         speech token", as in plain decoding."""
@@ -124,7 +120,6 @@ class BistreamSchedule:
         else:
             self.queue = [REPEAT]
 
-    # ------------------------------------------------------------------ sampling
     def plan(self) -> SamplingPlan:
         if self.intermediate:
             return SamplingPlan(forced=self.tokens.fill, discard=True)

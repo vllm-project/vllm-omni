@@ -107,7 +107,7 @@ def _voice_bank(transfer_manager):
 def _voice_prompt(transfer_manager, request) -> EmbeddingsStruct:
     """Flow conditioning of the request's voice. A clip that is still being
     prepared is not waited for: the language's default voice is used."""
-    lang = extract_language_from_request(request)  # a list of entries
+    lang = extract_language_from_request(request)
     if isinstance(lang, (list, tuple)):
         lang = lang[0] if lang else None
     lang = str(lang or "zh").lower()[:2]
@@ -188,7 +188,5 @@ def thinker2talker_flash_async_chunk(
     return _payload(request, stable, is_finished)
 
 
-# Token-only processors: without this flag the scheduler calls them only when the
-# thinker finishes, so the talker would start after the whole reply is written.
 thinker2talker_tag_async_chunk.requires_token_updates = True  # type: ignore[attr-defined]
 thinker2talker_flash_async_chunk.requires_token_updates = True  # type: ignore[attr-defined]

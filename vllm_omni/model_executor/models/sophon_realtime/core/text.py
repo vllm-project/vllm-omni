@@ -96,9 +96,9 @@ def clean_for_speech(text: str, final: bool) -> str:
         j = buf.find(_CLOSE[c], 1)
         if j < 0 or j > _MAX_TAG_CHARS:
             if j > _MAX_TAG_CHARS or len(buf) > _MAX_TAG_CHARS:
-                buf = buf[1:]  # not a tag: speak what follows the bracket
+                buf = buf[1:]
                 continue
-            break  # may still close: hold it back
+            break
         tag, buf = buf[: j + 1], buf[j + 1 :]
         if c in "[<":
             emit_tag(tag)

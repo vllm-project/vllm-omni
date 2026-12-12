@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 import transformers
 
-HOP = 160  # mel hop at 16 kHz
+HOP = 160
 
 
 def qwen3_asr_output_lengths(mel_lengths: torch.Tensor, n_window: int = 50) -> torch.Tensor:
@@ -48,7 +48,7 @@ class DuplexJevProcessor:
         audio_placeholder: str = "<|audio|>",
         full_length: bool = False,
     ):
-        self.audio_processor = feature_extractor  # vLLM reads the WhisperFeatureExtractor here
+        self.audio_processor = feature_extractor
         self.tokenizer = tokenizer
         self.stack_factor = stack_factor
         self.encoder_ds_factor = encoder_ds_factor
@@ -56,7 +56,6 @@ class DuplexJevProcessor:
         self.audio_context_size = audio_context_size
         self.audio_placeholder = audio_placeholder
         self.vocab = tokenizer.get_vocab()
-        # vLLM overrides both with a reserved token (see UltravoxProcessingInfo).
         self.audio_token_replacement = tokenizer.eos_token
         self.audio_replacement_token_id = None
 

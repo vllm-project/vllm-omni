@@ -22,7 +22,7 @@ import regex as re
 
 TC_OPEN, TC_CLOSE = "<tool_call>", "</tool_call>"
 _RE_CALL = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.S)
-MAX_STEPS = 3  # at most this many call -> result -> reply rounds per user turn
+MAX_STEPS = 3
 
 SYS_TOOL = {
     "zh": (
@@ -40,7 +40,7 @@ SYS_TOOL = {
 }
 
 
-WAIT = "<wait>"  # the model's "nothing to say right now" (e.g. a backend update with nothing new): reply stays silent
+WAIT = "<wait>"
 
 
 def cut_tool(text: str, final: bool = False) -> str:
@@ -72,7 +72,7 @@ def _loads(s: str):
         return json.loads(s)
     except Exception:  # noqa: BLE001
         pass
-    i, j = s.find("{"), s.rfind("}")  # trailing junk / missing close tag: try the outermost {...}
+    i, j = s.find("{"), s.rfind("}")
     if i >= 0 and j > i:
         try:
             return json.loads(s[i : j + 1])

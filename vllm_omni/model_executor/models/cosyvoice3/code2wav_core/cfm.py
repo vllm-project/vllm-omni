@@ -133,10 +133,8 @@ class ConditionalCFM(BASECFM):
         # NOTE when flow run in amp mode, x.dtype is float32, which cause nan in trt fp16
         # inference, so set dtype=spks.dtype.  The batch is doubled for CFG:
         # first B rows are conditioned, second B rows are unconditional.
-        # Without guidance (inference_cfg_rate == 0, e.g. distilled flows) only
-        # the conditioned rows are evaluated.
         batch_size = int(x.size(0))
-        use_cfg = float(self.inference_cfg_rate) != 0.0
+        use_cfg = float(self.inference_cfg_rate) != 0.0 or not isinstance(self.estimator, torch.nn.Module)
         estimator_batch = 2 * batch_size if use_cfg else batch_size
         estimator_dtype = spks.dtype if spks is not None else x.dtype
         with cosyvoice3_batch_flow_profile("cosyvoice3_cfm_cfg_allocate_2b"):

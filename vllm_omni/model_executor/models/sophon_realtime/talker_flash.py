@@ -48,8 +48,8 @@ LANGUAGES = {
     "pt": "portuguese",
     "ru": "russian",
 }
-ASSISTANT_ROLE_IDS = (151644, 77091, 198)  # "<|im_start|>assistant\n"
-PROMPT_LEN = 10  # 3 role + 6 codec prefix + 1 (first text token)
+ASSISTANT_ROLE_IDS = (151644, 77091, 198)
+PROMPT_LEN = 10
 DEFAULT_VOICE = "chelsie"
 VOICE_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 MAX_REFERENCE_S = 15.0
@@ -92,14 +92,13 @@ class SophonFlashTalker(Qwen3TTSTalkerForConditionalGeneration):
         self._bad_voice_files: set[tuple[str, float]] = set()
         self._reported_missing: set[str] = set()
         self._force_eos: set[str] = set()
-        self._text_open: set[str] = set()  # tts_eos not fed yet: codec EOS would cut the reply
+        self._text_open: set[str] = set()
 
     @property
     def logitsprocs_need_output_token_ids(self) -> bool:
         """Always: MRV2 opens mrv2_sampling_context, which names the batch's requests, only when this holds."""
         return True
 
-    # ------------------------------------------------------------------ embeddings
     def _text_embed(self, ids, device) -> torch.Tensor:
         t = torch.tensor([list(ids)], dtype=torch.long, device=device)
         return self.text_projection(self.text_embedding(t)).reshape(len(ids), -1).to(self._embedding_dtype)
@@ -108,10 +107,9 @@ class SophonFlashTalker(Qwen3TTSTalkerForConditionalGeneration):
         t = torch.tensor(list(ids), dtype=torch.long, device=device).reshape(-1, 1)
         return self.embed_input_ids(t).reshape(len(ids), -1).to(self._embedding_dtype)
 
-    # ------------------------------------------------------------------ voices
     def _voice(self, voice: str, lang: str, device) -> torch.Tensor:
         voice = (voice or DEFAULT_VOICE).lower().strip()
-        if not VOICE_NAME.fullmatch(voice):  # names come from clients: no paths
+        if not VOICE_NAME.fullmatch(voice):
             voice = DEFAULT_VOICE
         names = (f"{voice}_{lang}", voice, f"{DEFAULT_VOICE}_{lang}", f"{DEFAULT_VOICE}_zh")
         for i, name in enumerate(names):
@@ -127,7 +125,7 @@ class SophonFlashTalker(Qwen3TTSTalkerForConditionalGeneration):
                         continue
                     try:
                         hit = self._voices[name] = (self._load_voice(path, ext), (path, mtime))
-                    except Exception as e:  # a bad voice file must not take the stage down
+                    except Exception as e:
                         self._bad_voice_files.add((path, mtime))
                         logger.error("Sophon-Realtime: cannot load voice %s: %s", path, e)
                         continue
@@ -154,9 +152,8 @@ class SophonFlashTalker(Qwen3TTSTalkerForConditionalGeneration):
                 vec = self._prompt_builder.extract_speaker_embedding(wav, int(sr))
         return vec.detach().reshape(1, -1).to(self._embedding_dtype).cpu()
 
-    # ------------------------------------------------------------------ prefill
     def preprocess_batch(self, **_: Any) -> None:
-        return None  # the prompt is built per request in preprocess()
+        return None
 
     def preprocess_batch_mrv2(self, **_: Any) -> None:
         return None
@@ -174,7 +171,7 @@ class SophonFlashTalker(Qwen3TTSTalkerForConditionalGeneration):
         span = int(input_ids.shape[0])
         cfg, tc = self.config, self.talker_config
         ids, finished = _text_ids(info), _thinker_finished(info)
-        rid = info.get("req_id") or info.get("request_id")  # Model Runner V2 names it req_id
+        rid = info.get("req_id") or info.get("request_id")
         lang = str(_first(info.get("language"), "zh") or "zh").lower()[:2]
         voice = str(_first(info.get("speaker"), DEFAULT_VOICE) or DEFAULT_VOICE)
         lang_id = tc.codec_language_id.get(LANGUAGES.get(lang, "english"), tc.codec_language_id["english"])
@@ -188,7 +185,7 @@ class SophonFlashTalker(Qwen3TTSTalkerForConditionalGeneration):
                 self._codec_embed([tc.codec_pad_id, tc.codec_bos_id], dev),
             ],
             0,
-        )  # (7, H)
+        )
         first = self._text_embed(ids[:1], dev) if ids else pad
         prompt = torch.cat(
             [
@@ -217,9 +214,9 @@ class SophonFlashTalker(Qwen3TTSTalkerForConditionalGeneration):
         if rid is not None:
             self._force_eos.discard(rid)
             if finished and not ids:
-                self._force_eos.add(rid)  # nothing to say: finish at once
+                self._force_eos.add(rid)
             else:
-                self._req_x_vector_only[rid] = True  # no silence in the first frames (stock x-vector guard)
+                self._req_x_vector_only[rid] = True
         update = {
             "hidden_states": {"trailing_text": trailing.detach()},
             "meta": {
@@ -235,7 +232,6 @@ class SophonFlashTalker(Qwen3TTSTalkerForConditionalGeneration):
         }
         return ids_out, prompt, update
 
-    # ------------------------------------------------------------------ decode: append new text
     def _extend(self, info: dict, device) -> dict | None:
         meta = info.get("meta")
         if not isinstance(meta, dict):
@@ -245,7 +241,7 @@ class SophonFlashTalker(Qwen3TTSTalkerForConditionalGeneration):
         eos_done = bool(meta.get("sophon_eos", False))
         steps = int(meta.get("sophon_steps", 0) or 0) + 1
         meta["sophon_steps"] = steps
-        rid = info.get("req_id") or info.get("request_id")  # Model Runner V2 names it req_id
+        rid = info.get("req_id") or info.get("request_id")
         if rid is not None and eos_done and steps > FRAMES_PER_TEXT_TOKEN * max(1, len(ids)) + 60:
             if rid not in self._force_eos:
                 logger.warning("Sophon-Realtime Flash talker: ending runaway reply %s after %d frames", rid, steps)
@@ -318,7 +314,6 @@ class SophonFlashTalker(Qwen3TTSTalkerForConditionalGeneration):
             updates[i] = self._merge(updates[i], ext)
         return out
 
-    # ------------------------------------------------------------------ codec EOS control
     def set_batch_req_ids(self, req_ids) -> None:
         super().set_batch_req_ids(req_ids)
         if self._force_eos:
@@ -331,11 +326,11 @@ class SophonFlashTalker(Qwen3TTSTalkerForConditionalGeneration):
             return logits
         eos = self._codec_eos_token_id
         hold = [i for i, r in enumerate(rids) if r in self._text_open and r not in self._force_eos]
-        if hold:  # the thinker is still writing
+        if hold:
             logits[torch.tensor(hold, device=logits.device), eos] = -1e4
         stop = [i for i, r in enumerate(rids) if r in self._force_eos]
         if stop:
             idx = torch.tensor(stop, device=logits.device)
             logits[idx] = logits[idx] - 1e4
-            logits[idx, eos] = 0.0  # not -inf: min_tokens may mask EOS
+            logits[idx, eos] = 0.0
         return logits

@@ -491,13 +491,24 @@ def test_api_key_list_in_the_config_file_uses_the_first_key(monkeypatch, tmp_pat
         (["--ssl-keyfile", "k.pem", "--ssl-certfile", "c.pem"], "https://127.0.0.1:8000"),
         (["--host", "::"], "http://[::1]:8000"),
         (["--host", "0.0.0.0", "--port", "9000"], "http://127.0.0.1:9000"),
-        (["--host", "10.0.0.5"], "http://10.0.0.5:8000"),
+        (["--host", "10.0.0.5"], "http://127.0.0.1:8000"),
+        (["--host", "fd00::5"], "http://[::1]:8000"),
     ],
 )
 def test_base_url_follows_the_serve_command_line(monkeypatch, argv, url):
     monkeypatch.delenv("SOPHON_PORT", raising=False)
+    monkeypatch.delenv("SOPHON_SELF_HOST", raising=False)
     monkeypatch.setattr(sophon_env.sys, "argv", ["vllm", "serve", "m", *argv])
     assert sophon_env.base_url() == url
+
+
+def test_internal_calls_stay_on_loopback_unless_a_host_is_named(monkeypatch):
+    monkeypatch.delenv("SOPHON_PORT", raising=False)
+    monkeypatch.setattr(sophon_env.sys, "argv", ["vllm", "serve", "m", "--host", "10.0.0.5", "--api-key", "sk"])
+    monkeypatch.delenv("SOPHON_SELF_HOST", raising=False)
+    assert turn_check.LoopbackTurnChecker().base_url == "http://127.0.0.1:8000"
+    monkeypatch.setenv("SOPHON_SELF_HOST", "10.0.0.5")
+    assert turn_check.LoopbackTurnChecker().base_url == "http://10.0.0.5:8000"
 
 
 def test_unix_socket_only_server_turns_model_turn_checks_off(monkeypatch):

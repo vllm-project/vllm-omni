@@ -17,47 +17,33 @@ from dataclasses import dataclass, replace
 
 @dataclass(frozen=True)
 class TurnPolicy:
-    # After the user pauses, the turn question is asked at these silences (s); a reply starts when P(finished)
-    # reaches the threshold of that checkpoint. The last checkpoint doubles as the fallback.
     checks: tuple[float, ...] = (0.2, 0.35, 0.5, 0.8, 1.3, 2.0)
     thresholds: tuple[float, ...] = (0.95, 0.85, 0.7, 0.5, 0.35, 0.25)
-    fallback_s: float = 2.0  # reply anyway after this much silence
-    speech_prob: float = 0.5  # frame speech probability above which a frame counts as speech
-    ignore_short_on_fallback: bool = False  # on fallback, ignore very short back-channels instead of replying
-    # Speculative draft: start writing the reply this early in a pause, held silent until the turn is judged finished.
-    spec_at_s: float = 0.05  # <= 0 disables
-    spec_min_speech_s: float = 0.3  # only once the user has spoken this long
-    # Minimum pause before speaking once the model says "finished", applied only after this much user speech
-    # (long turns breathe mid-sentence; short ones are answered at once).
+    fallback_s: float = 2.0
+    speech_prob: float = 0.5
+    ignore_short_on_fallback: bool = False
+    spec_at_s: float = 0.05
+    spec_min_speech_s: float = 0.3
     min_release_s: float = 0.0
     min_release_after_s: float = 1.0
-    # The user speaks again within this window after a reply started: abort it and answer both utterances together.
     merge_window_s: float = 2.0
-    # Back-channel over a reply that was cut off: continue the cut reply instead of answering the back-channel.
     bc_resume: bool = True
-    bc_threshold: float = 0.5  # P(back-channel) needed (and above P(finished))
-    bc_window_s: float = 4.0  # the cut must be at most this old
-    # Noisy input (street, phone): while a segment keeps going, ask every periodic_s;
-    # reply at P(finished) >= periodic_threshold.
-    periodic_s: float = 0.0  # 0 disables
+    bc_threshold: float = 0.5
+    bc_window_s: float = 4.0
+    periodic_s: float = 0.0
     periodic_min_speech_s: float = 1.0
     periodic_threshold: float = 0.9
-    periodic_dynamic_range: float = (
-        4.0  # peak / median frame RMS the segment needs (about 12 dB): speech, not steady noise
-    )
-    vad_min_statistics: bool = False  # robust noise floor (minimum statistics) for noisy callers
-    # Replies.
-    lead_trim_s: float = 1.0  # drop up to this much leading silence from each spoken reply
-    repetition_guard: bool = False  # cut a reply that starts repeating itself
+    periodic_dynamic_range: float = 4.0
+    vad_min_statistics: bool = False
+    lead_trim_s: float = 1.0
+    repetition_guard: bool = False
     repetition_penalty: float = 1.0
     history_turns: int = 8
-    history_seconds: float = 120.0  # user audio kept in the history
-    # Camera frames (vision build).
+    history_seconds: float = 120.0
     frame_ttl_s: float = 3.0
     image_max_side: int = 448
-    # Engine bookkeeping.
-    reservation_timeout_s: float = 15.0  # an append not confirmed within this time is rolled back (a reply is resent)
-    retry_max: int = 3  # resends of a refused reply append
+    reservation_timeout_s: float = 15.0
+    retry_max: int = 3
 
     def __post_init__(self) -> None:
         if len(self.checks) != len(self.thresholds) or not self.checks:
@@ -103,7 +89,6 @@ _NON_NEGATIVE = (
     "retry_max",
 )
 
-# extra_body key -> (TurnPolicy field, type). Fixed when the session is created.
 SESSION_OVERRIDES: dict[str, tuple[str, type]] = {
     "turn_fallback_s": ("fallback_s", float),
     "min_release_s": ("min_release_s", float),

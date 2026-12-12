@@ -82,9 +82,6 @@ class Qwen3ASREncoderConfig(PretrainedConfig):
         self.dropout = dropout
         self.scale_embedding = scale_embedding
         self.initializer_range = initializer_range
-        # Names used by vLLM's Qwen3-Omni audio encoder. DuplexJev reads the
-        # encoder output before Qwen3-ASR's output projection, so output_dim
-        # only sizes a layer that the thinker replaces.
         self.max_source_positions = kwargs.pop("max_source_positions", max_position_embeddings)
         self.output_dim = kwargs.pop("output_dim", d_model)
         self.conv_chunksize = kwargs.pop("conv_chunksize", 500)
@@ -96,7 +93,6 @@ class Qwen3ASREncoderConfig(PretrainedConfig):
 
     @property
     def encoder_ds_factor(self) -> int:
-        # three stride-2 convolutions: 8x from mel frames to encoder frames
         return 8
 
 

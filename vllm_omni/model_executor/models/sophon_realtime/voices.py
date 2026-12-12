@@ -28,10 +28,10 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-HOP = 10  # prompt tokens are cut to a multiple of the first flow chunk
+HOP = 10
 MAX_REFERENCE_S = 12.0
 MIN_REFERENCE_S = 2.0
-VOICE_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")  # names come from clients: no paths
+VOICE_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 EXTENSIONS = (".pt", ".wav", ".flac")
 CLIP_EXTENSIONS = (".wav", ".flac")
 SCAN_INTERVAL_S = 5.0
@@ -57,7 +57,6 @@ class VoiceBank:
         self._frontend: dict[str, Any] = {}
         self._scanner: threading.Thread | None = None
 
-    # ------------------------------------------------------------------ clip -> conditioning
     def _sessions(self) -> dict[str, Any]:
         if not self._frontend:
             import onnxruntime as ort
@@ -108,7 +107,7 @@ class VoiceBank:
             fmax=None,
             center=False,
         )
-        feat = feat.squeeze(0).transpose(0, 1)[None]  # [1, T, 80]
+        feat = feat.squeeze(0).transpose(0, 1)[None]
         fbank = kaldi.fbank(wav16, num_mel_bins=80, dither=0, sample_frequency=16000)
         fbank = fbank - fbank.mean(0, keepdim=True)
         spk_in = fe["speaker"].get_inputs()[0].name
@@ -118,7 +117,6 @@ class VoiceBank:
             raise ValueError("reference clip too short after tokenization")
         return {"speech_token": tokens[:, :n], "speech_feat": feat[:, : 2 * n].float(), "embedding": emb.float()}
 
-    # ------------------------------------------------------------------ lookup
     def _get(self, name: str, path: str, ext: str, key: tuple[str, float]) -> dict[str, torch.Tensor] | None:
         hit = self._cache.get(name)
         if hit is not None and hit[0] == key:
@@ -134,7 +132,7 @@ class VoiceBank:
                     cond = torch.load(path, map_location="cpu", weights_only=True)
                 else:
                     cond = self.from_clip(path)
-            except Exception as e:  # a bad voice file must not take the stage down
+            except Exception as e:
                 self._bad.add(key)
                 logger.error("Sophon-Realtime: cannot load voice %s: %s", path, e)
                 return None
@@ -162,7 +160,6 @@ class VoiceBank:
                     return cand, cond
         raise ValueError(f"Sophon-Realtime: no voice found in {self.voice_dir}")
 
-    # ------------------------------------------------------------------ background preparation
     def start_scanning(self) -> None:
         """Prepare clip voices in the background: every new or changed clip
         without a ``.pt`` of the same name."""

@@ -90,8 +90,6 @@ def _flatten_info(info: dict) -> dict:
 
 
 class SophonTagTalker(CosyVoice3Model):
-    # Sampling keeps per-request bistream state, so it runs on the host after
-    # each step: no deferred RNG and no runner-side token override.
     model_sampler_can_defer_rng = False
     supports_sampled_token_ids_cpu_override = False
 
@@ -104,8 +102,6 @@ class SophonTagTalker(CosyVoice3Model):
         self._streams: dict[str, BistreamSchedule] = {}
         self._last_fed: dict[str, torch.Tensor] = {}
         self._batch_req_ids: list[str] = []
-        # Model Runner V2 calls mrv2_sampling_context (which names the batch's requests) only for models that ask
-        # for output token ids; the bistream schedule needs the request of every row.
         self.logitsprocs_need_output_token_ids = self.model_stage == "cosyvoice3_talker"
         if self.model_stage == "cosyvoice3_talker":
             tokenizer = get_qwen_tokenizer(
@@ -115,7 +111,6 @@ class SophonTagTalker(CosyVoice3Model):
             )
             self._prompt_ids = tokenizer.encode(LM_PROMPT, allowed_special="all")
 
-    # ------------------------------------------------------------------ embeddings
     def _speech_embed(self, ids) -> torch.Tensor:
         weight = self.model.speech_embedding.weight
         return weight[torch.as_tensor(list(ids), device=weight.device, dtype=torch.long)]
@@ -129,7 +124,7 @@ class SophonTagTalker(CosyVoice3Model):
             return self._text_embed([item[1]])
         if item[0] == "speech":
             return self._speech_embed([item[1]])
-        return self._last_fed[rid]  # "repeat": the previous input again
+        return self._last_fed[rid]
 
     def _stream(self, rid: str) -> BistreamSchedule | None:
         """The stream of ``rid``, moved to the newest end (old streams are
@@ -149,13 +144,12 @@ class SophonTagTalker(CosyVoice3Model):
         self._streams.pop(rid, None)
         self._last_fed.pop(rid, None)
 
-    # ------------------------------------------------------------------ inputs
     def prompt_embeds(self) -> torch.Tensor:
         return torch.cat([self._speech_embed([self.tokens.sos]), self._text_embed(self._prompt_ids)], 0)
 
     def preprocess(self, input_ids: torch.Tensor, input_embeds: torch.Tensor | None, **info: Any):
         info = _flatten_info(info)
-        rid = info.get("req_id") or info.get("request_id")  # Model Runner V2 names it req_id
+        rid = info.get("req_id") or info.get("request_id")
         span = int(input_ids.shape[0])
         is_prefill = info.get("_omni_is_prefill")
         if not isinstance(is_prefill, bool):
@@ -185,7 +179,7 @@ class SophonTagTalker(CosyVoice3Model):
             self._last_fed[rid] = prompt[-1:]
             return input_ids, prompt if dtype is None else prompt.to(dtype), {}
         st = self._stream(rid)
-        if st is None:  # not started here: behave like the stock decode step
+        if st is None:
             return input_ids, self._speech_embed(input_ids.tolist()), {}
         self._sync_text(st, info)
         item = st.next_input()
@@ -197,7 +191,6 @@ class SophonTagTalker(CosyVoice3Model):
         self._last_fed[rid] = embeds
         return input_ids, embeds if dtype is None else embeds.to(dtype), {}
 
-    # ------------------------------------------------------------------ logits / sampling
     def compute_logits(self, hidden_states):
         if self.model_stage != "cosyvoice3_talker":
             return super().compute_logits(hidden_states)
@@ -206,7 +199,7 @@ class SophonTagTalker(CosyVoice3Model):
         fill = self.tokens.fill
         raw_fill = self.model.llm_decoder(hidden_states)[..., fill].clone()
         logits = super().compute_logits(hidden_states)
-        logits[..., fill] = raw_fill.to(logits.dtype)  # the stock head folds fill into EOS
+        logits[..., fill] = raw_fill.to(logits.dtype)
         return logits
 
     def set_batch_req_ids(self, req_ids) -> None:
@@ -223,7 +216,6 @@ class SophonTagTalker(CosyVoice3Model):
         for rid in request_ids:
             self._forget(rid)
 
-    # ------------------------------------------------------------------ Model Runner V2 sampling
     def _bistream_mask(self, logits: torch.Tensor, plans: list) -> torch.Tensor:
         """Rows with a bistream plan may emit speech tokens, ``fill`` (bistream phase) or ``eos`` (final phase) only."""
         t = self.tokens
@@ -335,8 +327,6 @@ class SophonTagTalker(CosyVoice3Model):
         generators = sampling_metadata.generators or {}
         pick = random_sample(sorted_p * keep.to(sorted_p.dtype), generators)
         top_id = sorted_i.gather(1, pick.long().unsqueeze(1)).squeeze(1)
-        # RAS: resample from the full distribution (without top_id) when top_id
-        # is already frequent in the recent window
         recent = torch.full((rows, win), -1, dtype=torch.long)
         for i, st in enumerate(streams):
             if st is not None and st.out:

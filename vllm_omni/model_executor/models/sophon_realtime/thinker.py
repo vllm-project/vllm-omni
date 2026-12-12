@@ -55,13 +55,12 @@ from vllm_omni.transformers_utils.configs.sophon_realtime import Qwen3ASREncoder
 AUDIO_TOKEN = "<|audio|>"
 AUDIO_KEYS = ("audio_features", "audio_embeds", "audio_lens", "audio_token_len", "audio_num_chunks")
 SAMPLE_RATE = 16000
-CHUNK_S = 30  # encoder context per chunk (3000 mel frames)
+CHUNK_S = 30
 MEL_CONTEXT = CHUNK_S * 100
-MAX_AUDIO_CHUNKS = 4  # longest clip budgeted for profiling: 120 s
-ENCODER_BATCH = 16  # chunks per encoder call
+MAX_AUDIO_CHUNKS = 4
+ENCODER_BATCH = 16
 
 
-# ---------------------------------------------------------------- audio path (shared by both thinkers)
 class DuplexJevAudioTower(Qwen3OmniMoeAudioEncoder):
     """Qwen3-ASR encoder called as ``(padded chunks, valid lengths) -> [B, N, C]``.
     DuplexJev's projector reads the encoder output after ``ln_post``, so the
@@ -212,7 +211,6 @@ class DuplexJevAudioMixin:
         return loaded
 
 
-# ---------------------------------------------------------------- multimodal processing (audio part, shared)
 @lru_cache(maxsize=8)
 def load_audio_processor(
     feature_extractor_path: str, tokenizer_path: str, revision: str | None, stack_factor: int, full_length: bool
@@ -242,8 +240,6 @@ def process_audio(processor: DuplexJevProcessor, audios: Sequence[Any]) -> dict[
 def audio_fields_config(hf_inputs: Mapping[str, Any]) -> dict[str, MultiModalFieldConfig]:
     num_chunks = hf_inputs.get("audio_num_chunks", torch.zeros(0))
     return dict(
-        # audio longer than one encoder context is split into chunks, so the
-        # chunk dimension can be larger than the number of audio items
         audio_features=MultiModalFieldConfig.flat_from_sizes("audio", num_chunks),
         audio_token_len=MultiModalFieldConfig.flat_from_sizes("audio", num_chunks),
         audio_lens=MultiModalFieldConfig.flat_from_sizes("audio", num_chunks, keep_on_cpu=True),
@@ -260,7 +256,6 @@ def audio_prompt_update(audio_token_id: int, out_mm_kwargs) -> PromptReplacement
     return PromptReplacement(modality="audio", target=[audio_token_id], replacement=replacement)
 
 
-# ---------------------------------------------------------------- text-only thinker
 class DuplexJevProcessingInfo(BaseProcessingInfo):
     def get_audio_config(self):
         return self.get_hf_config()

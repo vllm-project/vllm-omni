@@ -347,7 +347,6 @@ def resolve_pipeline_config(
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
         inspect.Parameter.KEYWORD_ONLY,
     ):
-        # the alias names the one-argument form; this resolver also declares revision
         resolver: Any = pipeline
         return resolver(hf_config, revision=revision)
     return pipeline(hf_config)

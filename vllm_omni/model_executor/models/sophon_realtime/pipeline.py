@@ -178,7 +178,7 @@ def _sub_config(hf_config: PretrainedConfig, subdir_attr: str, default: str, rev
 
 def _thinker_has_vision(hf_config: PretrainedConfig, revision: str | None = None) -> bool:
     cfg = _sub_config(hf_config, "thinker_subdir", "thinker", revision)
-    return True if cfg is None else "vision_config" in cfg  # the released checkpoints have a vision tower
+    return True if cfg is None else "vision_config" in cfg
 
 
 def _talker_kind(hf_config: PretrainedConfig, revision: str | None = None) -> str:

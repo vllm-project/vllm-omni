@@ -35,7 +35,7 @@ def _config_file_value(name):
         return None
     for key in (name, name.replace("-", "_")):
         v = data.get(key)
-        if isinstance(v, list):  # e.g. ``api-key: [k1, k2]``: any listed key works, use the first non-empty one
+        if isinstance(v, list):
             v = next((x for x in v if x not in (None, "")), None)
         if v is not None:
             return str(v)
@@ -63,12 +63,17 @@ def port():
     return os.environ.get("SOPHON_PORT") or serve_arg("port") or "8000"
 
 
-def base_url():
-    """This server's own address: https when it serves TLS (``--ssl-keyfile`` or a combined ``--ssl-certfile``), its
-    bound host unless that is a wildcard (``::`` maps to ``::1``, so an IPv6-only listener is reached)."""
-    scheme = "https" if (serve_arg("ssl-keyfile") or serve_arg("ssl-certfile")) else "http"
+def bound_host():
+    """``--host`` of `vllm serve`, None for a wildcard."""
     host = serve_arg("host")
-    host = "127.0.0.1" if host in _IPV4_WILDCARDS else ("::1" if host == "::" else host)
+    return None if host in _IPV4_WILDCARDS or host == "::" else host
+
+
+def base_url():
+    """This server's own address for internal calls: loopback (``::1`` for an IPv6 ``--host``), https when it serves
+    TLS. ``SOPHON_SELF_HOST`` names another host, for a server that does not listen on loopback."""
+    scheme = "https" if (serve_arg("ssl-keyfile") or serve_arg("ssl-certfile")) else "http"
+    host = os.environ.get("SOPHON_SELF_HOST") or ("::1" if ":" in (serve_arg("host") or "") else "127.0.0.1")
     host = f"[{host}]" if ":" in host else host
     return f"{scheme}://{host}:{port()}"
 
@@ -92,7 +97,7 @@ def vision():
     d = model_dir()
     if not d:
         return True
-    try:  # vLLM's hub helper: a local folder is read directly, a repo id from the hub cache (same as the root config)
+    try:
         from vllm.transformers_utils.repo_utils import get_hf_file_to_dict
 
         cfg = get_hf_file_to_dict("thinker/config.json", d, revision=serve_arg("revision"))

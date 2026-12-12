@@ -163,6 +163,7 @@ def test_plugin_reads_the_serve_config_file(hub_cache, monkeypatch, tmp_path):
     monkeypatch.delenv("SOPHON_VISION", raising=False)
     monkeypatch.delenv("SOPHON_MODEL", raising=False)
     monkeypatch.delenv("SOPHON_PORT", raising=False)
+    monkeypatch.delenv("SOPHON_SELF_HOST", raising=False)
     old = hub_cache(REPO, TAG_TALKER, VISION_THINKER, commit="a" * 40)
     repo = Path(huggingface_hub.constants.HF_HUB_CACHE) / "models--adventists-ai--Sophon-Realtime-4B-Flash"
     _write(repo / "snapshots" / ("b" * 40), FLASH_TALKER, AUDIO_THINKER)
@@ -171,6 +172,6 @@ def test_plugin_reads_the_serve_config_file(hub_cache, monkeypatch, tmp_path):
     config.write_text(f"revision: {old}\nport: 9123\nhost: 10.0.0.5\nssl_keyfile: /etc/key.pem\n")
     monkeypatch.setattr("sys.argv", ["vllm", "serve", REPO, "--omni", "--config", str(config)])
     assert env.vision() is True
-    assert env.base_url() == "https://10.0.0.5:9123"
+    assert env.base_url() == "https://127.0.0.1:9123"
     monkeypatch.setattr("sys.argv", ["vllm", "serve", REPO, "--omni", "--config", str(config), "--port", "9200"])
-    assert env.base_url() == "https://10.0.0.5:9200"
+    assert env.base_url() == "https://127.0.0.1:9200"

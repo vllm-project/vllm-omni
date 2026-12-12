@@ -163,7 +163,6 @@ class DuplexJevVisionForConditionalGeneration(DuplexJevAudioMixin, qwen3_vl.Qwen
             self._init_audio(audio_cfg, prefix=prefix)
 
     def get_mrope_input_positions(self, input_tokens, mm_features):
-        # audio soft tokens are ordinary text positions
         return super().get_mrope_input_positions(input_tokens, [f for f in mm_features if f.modality != "audio"])
 
     def embed_multimodal(self, **kwargs: object):
@@ -187,7 +186,7 @@ class DuplexJevVisionForConditionalGeneration(DuplexJevAudioMixin, qwen3_vl.Qwen
                     yield name, tensor
 
         loaded = set(super().load_weights(split(weights)))
-        if not audio:  # older checkpoints keep the audio path only in audio/
+        if not audio:
             from safetensors.torch import load_file
 
             mc = self.model_config
