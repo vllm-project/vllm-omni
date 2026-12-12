@@ -139,7 +139,7 @@ Content-Type: application/json
 | `input` | string | **required** | The text to synthesize into speech |
 | `model` | string | server's model | Model to use (optional, should match server if specified) |
 | `voice` | string | "vivian" | Speaker name (e.g., vivian, ryan, aiden) |
-| `response_format` | string | "wav" | Audio format: wav, mp3, flac, pcm, opus |
+| `response_format` | string | "wav" | Audio format: wav, mp3, flac, pcm, opus. Opus is encoded at 48 kHz when the output rate is not an Opus rate (8000, 12000, 16000, 24000, 48000). |
 | `speed` | float | 1.0 | Playback speed (0.25-4.0) |
 
 #### vLLM-Omni Extension Parameters
@@ -147,7 +147,7 @@ Content-Type: application/json
 | Parameter | Type | Default | Description |
 | ----------- | ------ | --------- | ------------- |
 | `task_type` | string | null (inferred) | TTS task type: CustomVoice, VoiceDesign, or Base. For Qwen3-TTS, `ref_audio` or `ref_text` infers Base when this field is omitted, while an uploaded/precomputed voice always selects Base. Other omitted values select CustomVoice; VoiceDesign must be specified explicitly. |
-| `sample_rate` | integer | model native | Target output sample rate. Qwen3-TTS supports 8000 or 24000 Hz; the model remains native 24 kHz internally and is resampled before encoding. |
+| `sample_rate` | integer | model native | Target output sample rate. Qwen3-TTS supports 8000 or 24000 Hz; the model remains native 24 kHz internally and is resampled before encoding. With `opus`, the rate must also be an Opus rate. |
 | `language` | string | "Auto" | Language (see supported languages below) |
 | `instructions` | string | "" | Voice style/emotion instructions |
 | `max_new_tokens` | integer | 2048 | Maximum tokens to generate |
@@ -1172,7 +1172,7 @@ Gepard request fields:
 | ----- | -------- |
 | `input` | Required. Empty/whitespace-only returns 400. |
 | `voice` | Omitted or `"default"` only. Other values 400. |
-| `response_format` | `wav` default. Non-streaming: `wav`/`pcm`/`flac`/`mp3`. `opus` returns 400 (22.05 kHz is not an Opus sample rate). Streaming: `pcm`/`wav` only. |
+| `response_format` | `wav` default. Non-streaming: `wav`/`pcm`/`flac`/`mp3`/`opus` (`opus` is resampled to 48 kHz). Streaming: `pcm`/`wav` only. |
 | `stream` / `stream_format` | SSE (`speech.audio.*`) and raw `audio` byte streaming. |
 | `speed` | Must be `1.0`. Gepard has no native speed control. |
 | `max_new_tokens` | Frame budget (1 token = 1 frame = 1024 samples ≈ 46.4 ms). Default 1000 from deploy YAML; adapter bounds 1..4096. |

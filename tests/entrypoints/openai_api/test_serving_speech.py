@@ -5431,6 +5431,19 @@ def test_sample_rate_uses_adapter_capabilities():
     assert server._validate_speech_sample_rate(request) == ("sample_rate is not supported by the current TTS model")
 
 
+def test_opus_sample_rate_must_be_an_opus_rate():
+    server = object.__new__(OmniOpenAIServingSpeech)
+    server._tts_model_type = "confucius4_tts"
+
+    request = OpenAICreateSpeechRequest(input="hello", sample_rate=22050)
+    assert server._validate_speech_sample_rate(request) is None
+
+    request.response_format = "opus"
+    assert server._validate_speech_sample_rate(request) == (
+        "sample_rate=22050 cannot be encoded as opus; opus rates: 8000, 12000, 16000, 24000, 48000"
+    )
+
+
 def test_streaming_speech_session_config_scopes_native_speed_to_http():
     with pytest.raises(
         ValidationError,
