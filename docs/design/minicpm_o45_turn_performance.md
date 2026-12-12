@@ -122,6 +122,13 @@ and three-step builds measured mean audio RTF of 0.42691 and 0.41396,
 WER of 2.36% and 2.31%, and speaker similarity of 0.8643 and 0.8615.
 Mean first-audio latency was 1,019 and 1,042 ms, respectively.
 
+The CUDA connector sets `flow_reference_max_codec_frames` to 75. For a
+longer normalized reference, the flow encoder conditions on the contiguous
+three-second window with the most active frames. Activity is measured from
+mel energy relative to that reference's peak. Ties select the earliest window.
+CAM++ uses the full normalized prompt for speaker identity. Set the limit to
+zero to use the full prompt for acoustic conditioning as well.
+
 The default MiniCPM-o CUDA deployment sets `hift_cuda_fp16_convolutions: true`
 in the shared-memory connector options for CUDA. HiFT uses FP16 for decoder
 convolutions and FP32 for excitation, spectral reconstruction and waveform

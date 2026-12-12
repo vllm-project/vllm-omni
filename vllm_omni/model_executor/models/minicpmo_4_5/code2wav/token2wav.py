@@ -567,6 +567,9 @@ class BatchedToken2Wav(nn.Module):
             )
         encoder_cfg = dict(chunk_encoder_graph_config or {})
         connector = connector_config or {}
+        self._acoustic_reference_frames = int(connector.get("flow_reference_max_codec_frames", 0))
+        if self._acoustic_reference_frames < 0:
+            raise ValueError("flow_reference_max_codec_frames must be nonnegative")
         left_context = int(connector.get("codec_left_context_frames", 0) or 0)
         chunk_frames = int(connector.get("codec_chunk_frames", 25) or 25)
         initial_frames = int(connector.get("initial_codec_chunk_frames", 0) or 0)
@@ -924,13 +927,31 @@ class BatchedToken2Wav(nn.Module):
             self._cpu_prefetch_submitted_logged = True
         return True
 
+    def _reference_acoustic_window(self, tokens: torch.Tensor, mels: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Choose each voice's contiguous interval with the most active acoustic frames."""
+        width = getattr(self, "_acoustic_reference_frames", 0)
+        if not width or tokens.shape[1] <= width:
+            return tokens, mels
+        upsample = int(self.flow.up_rate)
+        if mels.shape[1] != tokens.shape[1] * upsample:
+            return tokens, mels
+        # Mels are log amplitudes. Select voiced frames within 40 dB of the peak.
+        energy = mels.float().mul(2).exp().mean(dim=-1).reshape(*tokens.shape, upsample).mean(-1)
+        voiced = (energy > energy.amax(dim=1, keepdim=True) * 1e-4).float()
+        start = voiced.unfold(1, width, 1).sum(-1).argmax(-1, keepdim=True)
+        code_index = start + torch.arange(width, device=tokens.device)
+        mel_index = start * upsample + torch.arange(width * upsample, device=mels.device)
+        return tokens.gather(1, code_index), mels.gather(1, mel_index.unsqueeze(-1).expand(-1, -1, mels.shape[-1]))
+
     def _store_reference(self, key: tuple[str, str], speech_tokens, speaker_embedding, mels) -> PromptFeatures:
+        speech_tokens, mels = self._reference_acoustic_window(speech_tokens, mels)
         feature = PromptFeatures(key, speech_tokens, speaker_embedding, mels)
         self._prompt_features[key] = feature
         return feature
 
     def _store_batched_references(self, keys, codes, embeddings, prompts, up_rate: int) -> None:
         prompts = F.pad(prompts, (0, 0, 0, codes.shape[1] * up_rate - prompts.shape[1]), mode="replicate")
+        codes, prompts = self._reference_acoustic_window(codes, prompts)
         for row, key in enumerate(keys):
             self._store_reference(key, codes[row : row + 1], embeddings[row : row + 1], prompts[row : row + 1])
 

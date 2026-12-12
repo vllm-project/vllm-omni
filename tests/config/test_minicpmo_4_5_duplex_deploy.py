@@ -370,6 +370,7 @@ def test_reference_optimizations_are_cuda_only(monkeypatch, deploy_name, platfor
     resolved_extra = deploy.connectors["connector_of_shared_memory"]["extra"]
     for extra in (stage_extra, resolved_extra):
         assert extra["token2wav_n_timesteps"] == (3 if platform == "cuda" else 5)
+        assert extra.get("flow_reference_max_codec_frames", 0) == (75 if platform == "cuda" else 0)
         for flag in (
             "token2wav_float16",
             "token2wav_spk_cuda_graph",
