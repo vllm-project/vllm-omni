@@ -28,6 +28,7 @@ from upload_pipeline import (  # noqa: E402
     _render_bootstrap_pipeline,
     _render_test_pipeline,
     _resolve_source_file_dependencies,
+    filter_pipeline_by_source_dependencies,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -186,6 +187,39 @@ def test_minicpmo_duplex_command_runs_from_sh_and_preserves_pytest_status(tmp_pa
     assert args[args.index("-m") + 1] == "(core_model or advanced_model) and cuda"
     assert "pytest-stdout" in result.stdout
     assert "pytest-stderr" in result.stderr
+
+
+def test_minicpmo_ascend_runtime_selects_ready_and_nightly_jobs() -> None:
+    sources = (
+        "vllm_omni/platforms/npu/models/minicpmo_dspark_sampler.py",
+        "vllm_omni/platforms/npu/models/minicpmo_worker.py",
+        "vllm_omni/platforms/npu/models/minicpmo_runner.py",
+        "vllm_omni/platforms/npu/models/minicpmo_talker_context.py",
+        "vllm_omni/platforms/npu/models/minicpmo_talker_batched_decode.py",
+        "vllm_omni/platforms/npu/models/minicpmo_talker_fused_decode.py",
+        "vllm_omni/platforms/npu/minicpmo_shared_kv.py",
+        "vllm_omni/platforms/npu/models/minicpmo_visual_precision.py",
+    )
+    jobs = {
+        "ready": {
+            "Omni · MiniCPM-o 4.5 Test",
+            "Omni · MiniCPM-o 4.5 Duplex Test",
+            "Omni · MiniCPM-o 4.5 Perf Test",
+        },
+        "nightly": {
+            ":full_moon: Omni · MiniCPM-o 4.5 Test",
+            ":full_moon: Omni · MiniCPM-o 4.5 · Duplex Test",
+            ":full_moon: Omni · MiniCPM-o 4.5 · Perf Test (A3, 2 cards)",
+        },
+    }
+    for lane, expected in jobs.items():
+        pipeline = Path(f".buildkite/npu/test-npu-{lane}.yml")
+        doc = yaml.safe_load(pipeline.read_text(encoding="utf-8"))
+        for source in sources:
+            filtered = filter_pipeline_by_source_dependencies(doc, [source], pipeline_path=pipeline)
+            selected = {step.get("label") for step in _leaf_steps(filtered["steps"])}
+            missing = expected - selected
+            assert not missing, f"{source} did not select {sorted(missing)} in {lane}"
 
 
 def test_bootstrap_if_injected_by_step_key() -> None:

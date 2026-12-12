@@ -13,7 +13,7 @@ from vllm_ascend.attention.attention_v1 import AscendAttentionState
 
 from vllm_omni.platforms.npu.attention import static_shape_decode
 from vllm_omni.platforms.npu.attention.static_shape_backend import OmniStaticShapeAttentionBackendImpl
-from vllm_omni.platforms.npu.worker.talker_context import (
+from vllm_omni.platforms.npu.models.minicpmo_talker_context import (
     SHORT_CONTEXT,
     hybrid_enabled,
     scheduled_length,
@@ -207,11 +207,10 @@ def prepare(runner, talker, model_inputs, input_batch, width):
         return None
     extra = getattr(runner.vllm_config, "additional_config", None)
     # The split Talker profile captures these extra batch sizes for Turn traffic.
-    near_full_enabled = (
-        runner.model_config.session_mode == "turn"
-        and isinstance(extra, dict)
-        and extra.get("minicpmo_talker_replica_route") == "half"
-    )
+    route = extra.get("replica_routing_policy") if isinstance(extra, dict) else None
+    if route is None and isinstance(extra, dict):
+        route = extra.get("minicpmo_talker_replica_route")
+    near_full_enabled = runner.model_config.session_mode == "turn" and route in ("alternate", "half")
     if 8 < rows < 16 and not (near_full_enabled and rows in (13, 14)):
         return None
     if model_inputs.get("intermediate_tensors") is not None:
@@ -277,11 +276,15 @@ def prepare(runner, talker, model_inputs, input_batch, width):
     preferred = full_capacity
     # Keep one capture per enabled large batch and let longer contexts use the reference path.
     if rows > 8:
-        short_capacity = full_capacity
+        short_capacity: int | None = full_capacity
         if isinstance(extra, dict):
-            short_capacity = extra.get("minicpmo_talker_wide_graph_capacity", full_capacity)
+            short_capacity = extra.get("wide_decode_graph_max_context")
+            if short_capacity is None:
+                short_capacity = extra.get("minicpmo_talker_wide_graph_capacity")
+            if short_capacity is None:
+                short_capacity = full_capacity
         if not isinstance(short_capacity, int) or short_capacity not in (256, full_capacity):
-            raise ValueError("minicpmo_talker_wide_graph_capacity must be 256 or 512")
+            raise ValueError("wide_decode_graph_max_context must be 256 or 512")
         if short_capacity != full_capacity:
             if length is None or length > short_capacity:
                 return None

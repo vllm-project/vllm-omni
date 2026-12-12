@@ -35,36 +35,19 @@ platforms:
             rope_theta: 1000000.0
             factor: 4.0
             original_max_position_embeddings: 10240
-        # additional_config replaces the inherited map.
-        additional_config:
-          encoder_enable_npu_graph: true
-          encoder_max_npu_graphs: 4
-          minicpmo_long_prefill_eager: true
-          minicpmo_prefill_precapture: true
-          enable_per_request_rope: true
-          minicpmo_resampler_max_frames: 16
-        env:
-          MINICPMO_NPU_DSPARK_NATIVE_GATHER: "1"
       - stage_id: 1
         devices: "1,0"
         num_replicas: 2
         max_num_seqs: 16
-        additional_config:
-          minicpmo_prefill_precapture: true
-          minicpmo_talker_compact_decode: true
-          minicpmo_talker_fused_decode: true
-          minicpmo_talker_hybrid_context: true
-          minicpmo_talker_replica_route: half
-          minicpmo_talker_short_prefill_eager: true
-          minicpmo_talker_refill_coalesce: true
-          minicpmo_talker_wide_graph_capacity: 256
-        env:
-          MINICPMO_NPU_KSTEP_SKIP_TERMINAL_TAIL: "1"
-          MINICPMO_TALKER_STATIC_EXCLUDED_OP: ScatterPaKvCache
+        engine_extras:
+          additional_config:
+            coalesce_kstep_refill: true
+            wide_decode_graph_max_context: 256
       - stage_id: 2
         devices: "0,1"
         num_replicas: 2
         max_num_seqs: 32
+        async_scheduling: null
         additional_config:
           code2wav_enable_npu_graph: true
           cfm_graph_batch_buckets: [1, 2, 4, 8]
@@ -76,8 +59,6 @@ platforms:
           generation_max_wait_ms: 25
           generation_first_chunk_express: true
           generation_first_chunk_express_min_slack_s: 0.30
-        env:
-          MINICPMO_CODE2WAV_SECONDARY_TIGHT_MEMORY: "1"
     connectors:
       connector_of_shared_memory:
         extra:
@@ -85,12 +66,12 @@ platforms:
           cfm_graph_capture_frames: [16, 32, 48, 64, 80]
           micro_batch_size: 8
           secondary_vocoder_micro_batch_size: 4
+          secondary_vocoder_tight_memory: true
           whole_euler_pad_max_rows: 2
           token2wav_runtime_prompt_cache_size: 512
           token2wav_setup_cache_size: 64
           token2wav_setup_host_cache_size: 512
           token2wav_ref_cpu_prefetch_workers: 4
           cfm_drop_upstream_att_buffer: true
-          code2wav_encoder_padded_flow_history: 416
           code2wav_encoder_padded_flow_continuations: true
-          minicpmo_code2wav_sync_primary: true
+          code2wav_primary_sync_scheduling: true

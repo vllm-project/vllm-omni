@@ -11,13 +11,17 @@ pytestmark = [pytest.mark.core_model]
 
 
 @pytest.mark.cpu
-def test_npu_opt_in_and_enforce_eager(monkeypatch):
+def test_npu_default_budget_explicit_opt_out_and_enforce_eager(monkeypatch):
     import vllm_omni.platforms as platforms
 
     monkeypatch.setattr(platforms, "current_omni_platform", SimpleNamespace(is_npu=lambda: True))
     config = SimpleNamespace(model_config=SimpleNamespace(enforce_eager=False), additional_config={})
+    assert make_encoder_graph(torch.sin, config).max_graphs == 4
+    config.additional_config = {"encoder_enable_npu_graph": False, "encoder_max_npu_graphs": 4}
     assert make_encoder_graph(torch.sin, config) is None
-    config.additional_config = {"encoder_enable_npu_graph": True, "encoder_max_npu_graphs": 2}
+    config.additional_config = {"encoder_max_npu_graphs": 0}
+    assert make_encoder_graph(torch.sin, config) is None
+    config.additional_config = {"encoder_max_npu_graphs": 2}
     assert make_encoder_graph(torch.sin, config).max_graphs == 2
     config.model_config.enforce_eager = True
     assert make_encoder_graph(torch.sin, config) is None

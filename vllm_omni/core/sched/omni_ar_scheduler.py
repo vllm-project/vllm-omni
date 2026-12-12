@@ -577,9 +577,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         return is_final
 
     def _init_prefill_admission_policy(self, extra: Mapping[str, Any]) -> None:
-        """Initialize optional prefill admission and Talker refill policies."""
-        self._talker_refill_coalesce = extra.get("minicpmo_talker_refill_coalesce", False) is True
-        self._last_talker_refill_deferred = False
+        """Initialize optional prefill admission."""
         self._prefill_admission_min_batch = int(extra.get("ar_prefill_admission_min_batch", 0) or 0)
         self._prefill_admission_max_wait_s = float(extra.get("ar_prefill_admission_max_wait_ms", 0) or 0) / 1000
         self._prefill_admission_min_running = int(extra.get("ar_prefill_admission_min_running", 0) or 0)
@@ -600,7 +598,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             return "generation coalescing and ar_prefill_admission_* cannot be enabled together"
         if self._talker_refill_coalesce:
             return (
-                "generation coalescing and minicpmo_talker_refill_coalesce cannot be enabled together; "
+                "generation coalescing and coalesce_kstep_refill cannot be enabled together; "
                 "disable one of these policies"
             )
         parallel = self.vllm_config.parallel_config
@@ -612,6 +610,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def _init_generation_coalescing(self, extra: Mapping[str, Any]) -> None:
         """Initialize AR execution batching after admission policy setup."""
+        self._last_talker_refill_deferred = False
+        refill = extra.get("coalesce_kstep_refill", extra.get("minicpmo_talker_refill_coalesce"))
+        self._talker_refill_coalesce = refill is True
         if "generation_min_batch_size" not in extra and "ar_default_generation_min_batch_size" in extra:
             target = int(extra["ar_default_generation_min_batch_size"])
             if target > self.max_num_running_reqs or self._generation_coalescing_incompatibility(extra):

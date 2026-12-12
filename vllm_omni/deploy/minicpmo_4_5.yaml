@@ -268,9 +268,10 @@ platforms:
         gpu_memory_utilization: 0.55
         # 32768 leaves no KV cache on 910B1 at the colocated budgets above.
         # Audio Conv1d stays eager; the transformer stack is what this graph replays.
-        additional_config:
-          encoder_enable_npu_graph: true
-          encoder_max_npu_graphs: 4  # Per encoder (vision/audio).
+        engine_extras:
+          additional_config:
+            encoder_max_npu_graphs: 4  # Per encoder (vision/audio).
+            vision_resampler_max_frames: 16
         max_num_batched_tokens: 8192
         # Moved here from the platform-shared block; see the base stage note.
         # Duplex KV window (window_kv.py) requires prefix caching disabled.
@@ -326,6 +327,7 @@ platforms:
           cudagraph_mode: FULL_DECODE_ONLY
       - stage_id: 2
         max_num_seqs: 8
+        async_scheduling: false
         # 0.22 covers the 64k-token Code2Wav budget; the headroom that
         # survived a full three-tier concurrency sweep upstream (measured
         # on 910B1 under the pre-merge config, where stage 1's 0.10 was
@@ -372,6 +374,7 @@ platforms:
           token2wav_setup_host_cache_size: 64
           cfm_drop_upstream_att_buffer: true
           code2wav_encoder_tail_precapture: true
+          code2wav_encoder_padded_flow_history: 416
           # Fit singleton, batch and tail captures in the 32-entry pool.
           cfm_graph_capture_frames: [64, 80]
           token2wav_ref_prefetch_setup: true

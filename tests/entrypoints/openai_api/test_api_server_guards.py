@@ -1115,15 +1115,14 @@ async def test_session_only_frontend_starts_without_prefill_generation(monkeypat
     async def serve_http(_app, **_kwargs):
         return asyncio.create_task(asyncio.sleep(0))
 
-    monkeypatch.setenv("MINICPMO_NPU_THINKER_PREFILL_STARTUP", "thinker")
-    monkeypatch.setenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP", "talker")
     monkeypatch.setattr(api_server, "build_openai_app", lambda *_args: FastAPI())
     monkeypatch.setattr(api_server, "build_async_omni", build_engine)
     monkeypatch.setattr(api_server, "omni_init_app_state", lambda *_args: asyncio.sleep(0))
     monkeypatch.setattr(api_server, "serve_http", serve_http)
     monkeypatch.setattr(api_server.STORAGE_MANAGER, "start", lambda **_kwargs: asyncio.sleep(0))
 
-    await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), _minimal_args())
+    args = _minimal_args()
+    await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), args)
 
 
 @pytest.mark.asyncio

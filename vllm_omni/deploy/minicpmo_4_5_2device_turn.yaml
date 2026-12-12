@@ -9,7 +9,11 @@ platforms:
         enable_prefix_caching: true
         engine_extras:
           additional_config:
-            enable_per_request_rope: false
+            per_request_rope: false
+      - stage_id: 1
+        engine_extras:
+          additional_config:
+            replica_routing_policy: alternate
       - stage_id: 2
         engine_extras:
           additional_config:

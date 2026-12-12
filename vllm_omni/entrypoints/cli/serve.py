@@ -16,7 +16,6 @@ import math
 import os
 import signal
 from collections.abc import Mapping
-from contextlib import ExitStack
 from types import FrameType
 from typing import TYPE_CHECKING, Any, cast
 
@@ -1617,16 +1616,7 @@ def run_multi_api_server_omni(args: TrackingNamespace) -> None:
     stage_runtime = None
     api_server_manager = None
     engine_launch = None
-    startup_environment = ExitStack()
     try:
-        deploy_config = getattr(args, "deploy_config", None)
-        if deploy_config:
-            from vllm_omni.platforms import current_omni_platform
-
-            if current_omni_platform.is_npu():
-                from vllm_omni.model_executor.models.minicpmo_4_5.config import npu_prefill_startup_environment
-
-                startup_environment.enter_context(npu_prefill_startup_environment(deploy_config))
         stage_runtime = _build_multi_api_stage_runtime(args, num_api_servers)
         with stage_runtime.launch_stage_engines(num_api_servers) as engine_launch:
             args._omni_stage_client_configs = engine_launch.client_configs
@@ -1656,7 +1646,6 @@ def run_multi_api_server_omni(args: TrackingNamespace) -> None:
             if stage_runtime is not None:
                 stage_runtime.shutdown()
         finally:
-            startup_environment.close()
             sock.close()
             remove_api_server_shared_dir(shared_dir)
         if shutdown_requested:

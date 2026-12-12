@@ -540,6 +540,7 @@ class BatchedToken2Wav(nn.Module):
         self._solve_stats = Code2WavSolveStats()
         self._cfm_tf32 = bool(cfm_tf32)
         cfm_graph_cfg = dict(cfm_graph_config or {})
+        self._att_copy_max_bytes = int(cfm_graph_cfg.get("att_copy_max_bytes", 0))
         # Ragged solves of rows whose caches differ in length (a stream's second chunk next to steady
         # ones): each row keeps its own cache offset, in one slot-pool Whole-Euler replay when it can.
         self._row_offset_merge = bool(cfm_graph_cfg.get("row_offset_merge", False))
@@ -763,6 +764,7 @@ class BatchedToken2Wav(nn.Module):
                         )
                         else None,
                         row_offsets=self._row_offset_merge,
+                        att_copy_max_bytes=self._att_copy_max_bytes,
                         max_companions=3
                         if cfm_graph_cfg.get("max_companions") is None
                         else int(cfm_graph_cfg["max_companions"]),
@@ -2237,7 +2239,9 @@ class BatchedToken2Wav(nn.Module):
                         ]
                     step_rows = step_att.unflatten(2, (2, batch_size))
                     for row, row_cache in enumerate(next_att_rows):
-                        _copy_frame_segments(row_cache[step], step_rows[:, :, :, row], segments)
+                        _copy_frame_segments(
+                            row_cache[step], step_rows[:, :, :, row], segments, max_copy_bytes=self._att_copy_max_bytes
+                        )
                     del step_att, step_rows
                     continue
                 if valid_lengths is not None:
@@ -2365,7 +2369,9 @@ class BatchedToken2Wav(nn.Module):
                     device=estimator_att.device,
                     dtype=self._estimator_att_cache_dtype,
                 )
-                _copy_frame_segments(request_att, att_rows[:, :, :, :, row], keep_ranges)
+                _copy_frame_segments(
+                    request_att, att_rows[:, :, :, :, row], keep_ranges, max_copy_bytes=self._att_copy_max_bytes
+                )
             else:
                 request_att = estimator_att[row]
             result.append(
