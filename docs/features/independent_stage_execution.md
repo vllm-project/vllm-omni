@@ -174,6 +174,9 @@ if __name__ == "__main__":
     main()
 ```
 
+To return MiniMax-H3 Encoder Stage 0 conditioning without running the video
+generation stage, see [MiniMax-H3 standalone encoder](minimax_h3_text_encoder.md).
+
 ## Limitations
 
 This feature is early in its development and currently has the following gaps.

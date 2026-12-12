@@ -45,9 +45,17 @@ from vllm_omni.model_executor.stage_input_processors.minimax_h3 import (
     encoder2diffusion,
     encoder2diffusion_full_payload,
     prepare_encoder_prompt,
+    prepare_standalone_encoder_prompt,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_standalone_encoder_invalid_stage_count_is_client_error(count):
+    with pytest.raises(OmniClientError, match=f"expects one stage parameter, got {count}") as exc_info:
+        prepare_standalone_encoder_prompt({}, [{} for _ in range(count)])
+    assert exc_info.value.status_code == 400
 
 
 class _SegmentTokenizer:

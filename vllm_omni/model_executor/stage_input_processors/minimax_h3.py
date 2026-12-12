@@ -36,10 +36,7 @@ def _diffusion_sampling_params(sampling_params_list: Sequence[Any]) -> Any:
     return diffusion_params[0]
 
 
-def prepare_encoder_prompt(
-    prompt: Any,
-    sampling_params_list: Sequence[Any],
-) -> Any:
+def _prepare_encoder_prompt(prompt: Any, sampling: Any) -> Any:
     """Prepare the H3 encoder request.
 
     TODO(encoder-stage, keep_steps): CodeVideoModel early-only video
@@ -70,10 +67,9 @@ def prepare_encoder_prompt(
     local-text-encoder path (tests/offline) already works end to end via
     ``_prepare_local_conditioning``.
     """
-    sampling = _diffusion_sampling_params(sampling_params_list)
     keep_steps = (getattr(sampling, "extra_args", None) or {}).get("keep_steps")
     if keep_steps is not None:
-        num_steps = int(sampling.num_inference_steps or MINIMAX_H3_DEFAULT_NUM_INFERENCE_STEPS)
+        num_steps = int(getattr(sampling, "num_inference_steps", None) or MINIMAX_H3_DEFAULT_NUM_INFERENCE_STEPS)
         if type(keep_steps) is not int or not 1 <= keep_steps <= num_steps:
             raise OmniClientError(f"MiniMax H3 keep_steps must be an integer in [1, {num_steps}]")
         if keep_steps != num_steps:
@@ -117,6 +113,26 @@ def prepare_encoder_prompt(
     additional_information["meta"] = meta
     transformed["additional_information"] = additional_information
     return transformed
+
+
+def prepare_encoder_prompt(
+    prompt: Any,
+    sampling_params_list: Sequence[Any],
+) -> Any:
+    return _prepare_encoder_prompt(prompt, _diffusion_sampling_params(sampling_params_list))
+
+
+def prepare_standalone_encoder_prompt(
+    prompt: Any,
+    sampling_params_list: Sequence[Any],
+) -> Any:
+    # The stage-0-only topology has no diffusion stage: /v1/run builds this
+    # stage's params as SamplingParams, whose extra_args fix the canvas.
+    if len(sampling_params_list) != 1:
+        raise OmniClientError(
+            f"MiniMax H3 standalone encoding expects one stage parameter, got {len(sampling_params_list)}"
+        )
+    return _prepare_encoder_prompt(prompt, sampling_params_list[0])
 
 
 def _original_prompt(prompt: Any) -> dict[str, Any]:
