@@ -41,6 +41,13 @@ derived from validated configuration.
 **Rule:** Every distributed boundary MUST define tensor shape, sharded
 dimension, placement, dtype, producer, and consumer.
 
+On Ascend A3 the resident MiniMax-H3 W8A8 video DiT can gather INT8 hidden rows
+and FP32 per-token scales within its Ulysses group before projecting Q/K/V.
+Each rank then owns all rows for its TP- and SP-local heads. After attention,
+the inverse AllToAll restores each rank's input rows and TP-local head order
+for the output projection. See the [Ascend recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3-NPU.md#resident-w8a8-sequence-parallelism-on-a3)
+for eligibility and startup options.
+
 ### PARALLEL-INV-003: Collectives are symmetric
 
 **Rule:** Process-group members MUST invoke compatible collectives in the same

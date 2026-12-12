@@ -1016,6 +1016,13 @@ class MiniMaxH3DiTModel(nn.Module):
             online_checkpoint=online_adaln,
         )
         self.od_config = od_config
+        self._use_input_exchange = False
+        if current_omni_platform.is_npu() and quant_config is not None:
+            from .npu.sp_input_exchange import supports_input_exchange
+
+            self._use_input_exchange = supports_input_exchange(
+                od_config, offload, quant_config.get_name(), torch.npu.get_device_name(torch.npu.current_device())
+            )
         if reference_isolation_enabled(od_config) or getattr(od_config, "kv_offload_config", None) is not None:
             from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache_dit import MiniMaxH3CachedAdapter
 
@@ -1955,6 +1962,18 @@ class MiniMaxH3DiTModel(nn.Module):
             self.adaln_cache.prepare(t_emb, key=key)
 
         last_block = len(self.blocks) - 1
+        exchange = None
+        if getattr(self, "_use_input_exchange", False):
+            from .npu.sp_input_exchange import InputExchange
+
+            exchange = InputExchange.for_request(
+                block_rope,
+                packed_total=block_packed_total,
+                num_requests=num_requests,
+                has_reference=reference_kv_state is not None or reference_isolation is not None,
+                has_control=control_rows is not None,
+                has_vdn=vdn_window is not None,
+            )
         handover = {}
         for block_index, block in enumerate(self.blocks):
             defer_gate = block_index < last_block and block_index not in hints
@@ -1974,6 +1993,7 @@ class MiniMaxH3DiTModel(nn.Module):
                 reference_isolation=reference_isolation,
                 vdn_window=vdn_window,
                 **handover,
+                **({"input_exchange": exchange} if exchange is not None else {}),
                 **({"defer_gate": True} if defer_gate else {}),
             )
             handover = {}
