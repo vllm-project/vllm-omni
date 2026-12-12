@@ -1543,3 +1543,143 @@ def test_flattened_layout_preflight_preserves_storage():
     view = validate(key, 16, 8, 8)
     assert view.data_ptr() == key.data_ptr()
     torch.testing.assert_close(storage, before)
+
+
+def test_dual_span_preserves_the_same_units_on_scheduler_and_worker(monkeypatch):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexWindowConfig
+
+    cfg = MiniCPMO45DuplexWindowConfig.from_mapping({"basic_dual_span": True}).as_dict()
+    units = [{"length": 100, "input_seq": i, "score": float(i in (5, 6, 7, 15, 16, 17))} for i in range(80)]
+    prefix = 16
+    size = prefix + 8000
+    pages = [SimpleNamespace(ref_cnt=1) for _ in range(size // BLOCK_SIZE)]
+    manager = SimpleNamespace(req_to_blocks={"r": pages})
+    policy = MiniCPMO45SchedulerWindowPolicy
+    monkeypatch.setattr(policy, "find_duplex_window_manager", lambda scheduler: manager)
+    scheduler = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=[manager])),
+        vllm_config=SimpleNamespace(attention_config=SimpleNamespace(backend=SimpleNamespace(name="FLASH_ATTN"))),
+    )
+    session = SimpleNamespace(
+        request_id="r",
+        num_computed_tokens=size - 2,
+        num_prompt_tokens=size - 2,
+        prompt_token_ids=list(range(size - 2)),
+        _all_token_ids=list(range(size - 2)),
+        _minicpmo45_window_units=units[:-1],
+        _minicpmo45_window_open_start=size - 100,
+    )
+    duplex = {
+        "seq": 81,
+        "data_plane": True,
+        "runtime_config": {
+            "duplex_window_config": cfg,
+            "duplex_first_append_context_tokens": prefix,
+            "duplex_window_prefix_tokens": prefix,
+        },
+    }
+    update = SimpleNamespace(prompt_token_ids=[0] * 50, model_intermediate_buffer={"duplex": duplex})
+    manager.compact_request_blocks = lambda *args, **kwargs: 0
+    scheduler.cache_config = SimpleNamespace(block_size=BLOCK_SIZE, cache_dtype="fp8")
+    assert policy.apply_session_window(scheduler, session, update) is None
+    scheduler.cache_config.cache_dtype = "auto"
+    pages[0].ref_cnt = 2
+    assert policy.apply_session_window(scheduler, session, update) is None
+    assert "stage0_reanchor" not in duplex
+    assert session.num_computed_tokens == size - 2
+    pages[0].ref_cnt = 1
+    plan = policy.apply_session_window(scheduler, session, update)
+    assert plan is not None
+    command = duplex["stage0_reanchor"]
+    assert isinstance(command, dict)
+    assert len(command["span_gaps"]) == 3
+    # The tail starts on the whole-unit boundary nearest the basic plan's
+    # moved_from, not on the later unit the raw span planner would pick.
+    assert command["span_gaps"][-1][1] == 2416
+    assert session.num_computed_tokens + 50 <= 6600
+    assert session.prompt_token_ids == session._all_token_ids
+    assert session.prompt_token_ids[:prefix] == list(range(prefix))
+    state = SimpleNamespace(
+        window_units=[SimpleNamespace(token_ids=list(range(i, i + 100))) for i in range(prefix, size, 100)]
+    )
+    MiniCPMO45Stage0DuplexRuntime._evict_window_units_for_reanchor(None, state, command)
+    ids = [token for u in state.window_units for token in u.token_ids]
+    assert ids[:-2] == session.prompt_token_ids[prefix:]
+    assert len(state.window_units) == len(session._minicpmo45_window_units)
+    assert all(prefix + i * 100 in ids for i in (5, 6, 7, 15, 16, 17, 79))
+    tail_start = command["span_gaps"][-1][1]
+    assert sum(i < tail_start for i in ids) == 800
+    assert ids[800:] == list(range(tail_start, size))
+    # Aligning the tail moves fewer KV rows than ending on the raw span plan.
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.dual_span import choose_gaps
+
+    raw = choose_gaps(list(session._minicpmo45_window_units), prefix, size - 2, size - 2 + 50, 6000)
+    assert sum(b - a for a, b in raw) > sum(b - a for a, b in command["span_gaps"])
+
+
+def test_dual_span_is_opt_in_and_respects_media_discontinuities():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.dual_span import choose_gaps
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import MiniCPMO45DuplexWindowConfig as Config
+
+    assert "basic_dual_span" not in Config().as_dict()
+    for invalid in ({"basic_dual_span": "false"}, {"basic_dual_span": True, "sliding_window_mode": "context"}):
+        with pytest.raises(ValueError, match="basic_dual_span"):
+            Config.from_mapping(invalid)
+    units = [{"length": 100, "input_seq": i * 2, "score": 1.0} for i in range(81)]
+    gaps = choose_gaps(units, 0, 8000, 8100, 6000)
+    assert gaps and gaps[0][0] == 100
+    assert choose_gaps(units, 0, 8000, 8100, 1000) == []
+
+
+def test_score_unit_stamps_scores_and_consumes_each_observation_once():
+    """Pin the salience engine the whole option rests on.
+
+    ``score_unit`` is the only producer of the scores ``choose_gaps`` ranks by,
+    and it reads the observation off the *session* buffer, not the update. A
+    session without one must be a no-op rather than an exception, a repeated
+    ``seq`` must not consume the observation twice, and a new ``seq`` must
+    re-observe against the history built so far.
+    """
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.dual_span import score_unit
+
+    # No observation on the session: the guard returns before touching the unit.
+    bare = SimpleNamespace()
+    untouched: dict = {}
+    score_unit(bare, untouched)
+    assert untouched == {}
+
+    session = SimpleNamespace(model_intermediate_buffer={"duplex": {"seq": 1, "span_observation": (bytes(16), 1.0)}})
+    unit: dict = {}
+    score_unit(session, unit)
+    assert unit["input_seq"] == 1
+    first = unit["score"]
+    # An empty history cannot rank a positive value, so the first look is 0.0.
+    assert first == 0.0
+
+    # Same seq: the observation is already consumed, so the stamp is unchanged.
+    score_unit(session, unit)
+    assert unit["score"] == first
+    assert unit["input_seq"] == 1
+
+    # New seq: the audio energy outranks the single earlier observation.
+    session.model_intermediate_buffer["duplex"] = {"seq": 2, "span_observation": (bytes(16), 2.0)}
+    score_unit(session, unit)
+    assert unit["input_seq"] == 2
+    assert unit["score"] == 1.0
+    assert unit["score"] != first
+
+
+@pytest.mark.parametrize("first_trim", [True, False])
+def test_dual_span_extends_opening_only_before_any_units_are_removed(monkeypatch, first_trim):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import dual_span
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import _aligned_span_gaps
+
+    units = [{"length": 100, "input_seq": i + 1} for i in range(80)]
+    if not first_trim:
+        for unit in units[5:]:
+            unit["input_seq"] += 10
+    # Two 400-token runs. Extending the first makes the second exceed the budget.
+    monkeypatch.setattr(dual_span, "choose_gaps", lambda *args: [(0, 100), (500, 900), (1300, 2900)])
+    gaps = _aligned_span_gaps(None, units, prefix=0, computed=8000, projected=8100, low=6000, block_size=1)
+    expected = [(500, 2900)] if first_trim else [(0, 100), (500, 900), (1300, 2100)]
+    assert gaps == expected

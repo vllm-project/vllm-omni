@@ -336,6 +336,10 @@ def prepare_stage0_window(
             "generated_token_ids": [int(token_id) for token_id in generated_ids if token_id not in special_ids],
         }
     )
+    if window.get("basic_dual_span"):
+        from .dual_span import score_unit
+
+        score_unit(session, units[-1])
     projected_len = base_len + len(update.prompt_token_ids)
     carried_units: list[dict[str, Any]] = []
     if carry is not None:

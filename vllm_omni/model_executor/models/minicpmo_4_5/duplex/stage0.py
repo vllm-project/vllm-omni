@@ -1197,6 +1197,13 @@ class MiniCPMO45Stage0DuplexRuntime:
             sink_end = sink_blocks * block_size
 
         prefix_tokens = int(stage0_reanchor.get("prefix_tokens", 0) or len(state.context_token_ids))
+        if gaps := stage0_reanchor.get("span_gaps"):
+            from .dual_span import retained_indices
+
+            units = state.window_units
+            kept = retained_indices([len(u.token_ids) for u in units], prefix_tokens, gaps)
+            state.window_units = [units[i] for i in kept]
+            return
         drop_start = max(0, int(sink_end) - prefix_tokens)
         drop_end = drop_start + delta
 
