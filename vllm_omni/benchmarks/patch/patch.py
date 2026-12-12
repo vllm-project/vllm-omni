@@ -3056,10 +3056,6 @@ def _save_streamed_pcm_as_wav(
         except Exception:
             pass
     index = next(_BENCH_AUDIO_SAVE_INDEX)
-    # Probe renders (readiness/health requests sent during the run) get a
-    # distinct filename prefix and manifest marker: the shared request
-    # handler schedules WAV saves for every response, and without the marker
-    # a probe render's row is indistinguishable from a measured request's.
     is_probe = bool(request_tag) and str(request_tag).startswith("probe")
     filename = f"{'probe_' if is_probe else 'bench_'}{index:04d}.wav"
     path = os.path.join(save_dir, filename)
@@ -4629,10 +4625,6 @@ async def benchmark(
             multi_modal_content=None,
             chat_messages=None,
         )
-        # Probe renders must be distinguishable in the QA export: the shared
-        # request handler schedules WAV saves for every response, and without
-        # this marker a probe render's manifest row is indistinguishable from
-        # a measured request's row.
         probe_input.request_id = "probe-health"
         interval = 1 / probe_request_rate
         while not probe_stop.is_set():
