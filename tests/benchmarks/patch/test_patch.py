@@ -1364,6 +1364,62 @@ async def test_zero_complete_frame_wav_streams_are_rejected(mocker: MockerFixtur
 
 
 @pytest.mark.asyncio
+async def test_probe_render_is_marked_in_the_export(mocker, monkeypatch, tmp_path):
+    """Probe renders are saved but distinguishable from measured requests.
+
+    With probe_request_rate enabled, the probe loop drives the same request
+    handler as the measured run, so its WAV saves would land in the run
+    manifest indistinguishably. Probe renders carry a "probe-health"
+    request tag: the saved WAV gets a probe_ filename prefix and the
+    manifest row is marked, so QA can tell measured rows from probes.
+    """
+    import itertools
+
+    monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+    patch._BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="probe render",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+        request_id="probe-health",
+    )
+    request_input_mixed = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="measured render",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+        request_id="measured-1",
+    )
+    for rid, req_input in (("probe-health", request_input), ("measured-1", request_input_mixed)):
+        mock_session = mocker.AsyncMock()
+        mock_session.post = mocker.MagicMock(
+            return_value=MockResponse(
+                200, [_pcm_s16le_sine(0.5, 0.25)], {"X-Audio-Sample-Rate": "48000", "X-Audio-Channels": "1"}
+            )
+        )
+        req_input.request_id = rid
+        out = asyncio.run(patch.async_request_openai_audio_speech(req_input, mock_session))
+        assert out.success is True
+
+    await patch._await_pending_audio_saves()
+    run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
+    rows = [json.loads(line) for line in (run_dir / "manifest.jsonl").read_text().splitlines() if line]
+    probe_rows = [r for r in rows if r["probe"]]
+    measured_rows = [r for r in rows if not r["probe"]]
+    assert len(rows) == 2 and len(probe_rows) == 1 and len(measured_rows) == 1
+    assert probe_rows[0]["file"].startswith("probe_")
+    assert measured_rows[0]["file"].startswith("bench_")
+    wavs = sorted(p.name for p in run_dir.glob("**/*.wav"))
+    assert any(n.startswith("probe_") for n in wavs)
+    assert any(n.startswith("bench_") for n in wavs)
+
+
+@pytest.mark.asyncio
 async def test_trailing_riff_metadata_chunk_is_not_playable_audio(
     mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch, tmp_path
 ):
