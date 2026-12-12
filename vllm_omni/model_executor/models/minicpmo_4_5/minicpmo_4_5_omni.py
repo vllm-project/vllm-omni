@@ -422,7 +422,6 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         rows: tuple[DuplexSamplingRow, ...],
     ) -> None:
         """Apply MiniCPM duplex policy before the standard model sampler."""
-        del sampling_metadata
         # The previous step's deferred decisions update the session state read below.
         self._commit_minicpmo45_duplex_pending_samples()
         self._minicpmo45_active_duplex_rows = [row.row_idx for row in rows]
@@ -516,7 +515,20 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                             state.explicit_response_awaiting_content = True
                             turn_ended = False
                     if turn_ended and not pending_speech_context:
-                        force_listen = True
+                        # Venus samples a chunk terminator after turn_eos. Forcing
+                        # LISTEN here writes a different boundary into the next
+                        # unit's KV. An idle new unit has no accepted tokens.
+                        histories = getattr(sampling_metadata, "output_token_ids", None) or ()
+                        history = histories[row_idx] if row_idx < len(histories) else ()
+                        finishing_venus_unit = (
+                            getattr(getattr(self, "config", None), "model_type", None) == "realtime_venus_omni"
+                            and payload.get("type") == "audio"
+                            and not payload.get("open_assistant_turn")
+                            and not payload.get("_native_explicit_reply")
+                            and bool(history)
+                            and history[-1] == turn_eos_id
+                        )
+                        force_listen = force_listen or not finishing_venus_unit
 
             if not force_listen:
                 continue
