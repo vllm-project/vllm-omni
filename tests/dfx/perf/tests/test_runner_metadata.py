@@ -2090,6 +2090,9 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
     from tests.dfx.perf.scripts import run_benchmark as runner
     from vllm_omni.benchmarks.realtime_video.serving import build_serve_args
 
+    npu_profile = Path(__file__).parents[3] / "e2e/accuracy/lingbot_world/configs/npu.json"
+    npu_deploy = Path(json.loads(npu_profile.read_text())["deploy_config"]).name
+    expected = [("cuda", "H100", 2, "usp2_compiled.yaml"), ("npu", "A2", 4, npu_deploy)]
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
     assert len(configs) == 2
     monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
@@ -2112,7 +2115,6 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         return _realtime_video_perf_record()
 
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
-    expected = [("cuda", "H100", 2, "usp2_compiled.yaml"), ("npu", "A2", 4, "npu_usp4_offload.yaml")]
     for config, (platform, resource, cards, deploy) in zip(configs, expected, strict=True):
         assert config["mark"][0]["hardware_marks"] == {"res": {platform: resource}, "num_cards": cards}
         assert config["server_params"]["serve_args"]["deploy-config"].endswith(deploy)

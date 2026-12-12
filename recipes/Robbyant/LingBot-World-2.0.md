@@ -65,6 +65,53 @@ Interactive ticks draw one block at a time because the rollout length is
 unknown. The same seed can therefore yield different outputs for finite
 requests and interactive ticks.
 
+## Experimental SM90 serving
+
+The [stepwise deployment](../../vllm_omni/deploy/lingbot_world_v2_stepwise.yaml)
+on CUDA defaults to a single 480×832 causal-fast stream on two SM90 GPUs. It
+enables `lingbot_sp_fast_path` and sets `lingbot_reuse_last_step_kv`
+to `false`. Each three-latent block has four denoising probes followed
+by a full clean writeback. Enabling last-step reuse with this path is an error.
+
+The tested stack used vLLM 0.35.0, torch 2.14.0+cu132, Triton 3.8.0
+with Gluon, and [SageAttention](https://github.com/thu-ml/SageAttention/tree/eed55afe8c3213a2e32a7d6aec150fd79d6e49f5)
+built for SM90. Install the matching `_fused` and `_qattn_sm90`
+extensions in each worker's Python environment. Check them before starting
+the server.
+
+```bash
+python -c 'import torch; from sageattention import _fused, _qattn_sm90; from triton.experimental import gluon'
+vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
+  --omni --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml
+```
+
+For four SM90 GPUs, append this option to the same command. Only the devices
+and Ulysses group size change.
+
+```bash
+--stage-overrides '{"0":{"devices":"0,1,2,3","parallel_config":{"sequence_parallel_size":4,"ulysses_degree":4}}}'
+```
+
+The optimized path requires local multiprocessing,
+resident immutable weights, width-sharded VAE decoding and 160-token pages.
+Startup rejects a configured LoRA adapter, and requests with LoRA fail before
+generation. The deployment uses online FP8 projections with BF16 camera injectors and C2WS layers.
+Persistent KV stays BF16. Steady attention packs fresh temporary INT8 Q/K
+and FP8 V on each forward. Expect numerical differences from BF16.
+The four-entry camera history adds about 5.45 GiB per session per rank.
+Use regional block compilation or eager execution. Full-transformer compilation
+is unsupported. Validate quality and memory on the intended trajectories and
+session lengths before deployment.
+
+## Ascend A2 stepwise serving
+
+Use the same `--deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml`
+on four A2 devices. The `platforms.npu` section selects BF16 Ulysses SP4
+and eager execution. It offloads the text encoder before denoising and
+reserves a smaller KV budget to leave space for VAE activations. Each block
+retains three latent frames and a full clean KV writeback. The standard
+width-sharded decoder runs without the CUDA optimizations.
+
 ## Experimental KV writeback reuse
 
 To reuse KV from the final denoising step instead of running the additional
@@ -215,8 +262,11 @@ steps followed by one streamed chunk. Identity metadata uses
 Camera motion can be request-scoped (`camera_action_script` / `action_path`) or
 updated mid-session via `session.interaction`.
 
-Serve it with the AR-Diffusion deploy config, which selects the AR-Diffusion
-engine and enables streamed step execution:
+The [SM90 requirements](#experimental-sm90-serving) apply to
+the bundled stepwise YAML. For one GPU, set stage 0 `devices` to `"0"`,
+remove its `parallel_config` and set `model_config.lingbot_sp_fast_path`
+to `false`. The legacy `lingbot_sp2_fast_path` override takes precedence when present.
+This keeps selective FP8 and fused VAE decoding enabled.
 
 ```bash
 vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
@@ -382,11 +432,11 @@ tested commit.
   routing across replicas is not implemented.
 - Tick mode generates one AR block per request. Stepwise mode generates many
   AR blocks in one request. `max_num_seqs` must be one in both cases.
-- Stateful streaming VAE decode is not implemented; the realtime example emits
-  latent chunks.
-- SP/USP, pipeline/CFG parallelism, HSDP, VAE parallelism, quantization methods other than online FP8,
+- The stepwise deployment uses width-sharded streaming VAE decode with
+  Ulysses SP2 or SP4 on CUDA and SP4 on Ascend A2.
+  Other parallel layouts, pipeline/CFG parallelism, HSDP, quantization methods other than online FP8,
   Cache-DiT, TeaCache, causal-pretrain, and the 1.3B checkpoint are not claimed.
-- No AMD GPU, Ascend NPU, or Intel GPU support is claimed.
+- The Ascend A2 configuration is experimental. No AMD or Intel GPU support is claimed.
 
 ## References
 

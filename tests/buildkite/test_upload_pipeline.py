@@ -1097,6 +1097,11 @@ def test_lingbot_recording_commands_preserve_independent_checks_and_failure_stat
         for step in _iter_steps(yaml.safe_load(path.read_text()))
         if step.get("key") == f"lingbot-{platform}-nightly-accuracy"
     )
+    if platform == "cuda":
+        installer = tmp_path / ".buildkite/cuda/scripts/install_lingbot_sage.sh"
+        installer.parent.mkdir(parents=True)
+        installer.write_text("#!/bin/bash\ntouch sage-ready\n")
+        installer.chmod(0o755)
     calls_path = tmp_path / "calls.jsonl"
     for name, exit_code in (("pytest", pytest_exit), ("buildkite-agent", download_exit)):
         executable = tmp_path / name
@@ -1141,6 +1146,7 @@ def test_lingbot_recording_commands_preserve_independent_checks_and_failure_stat
         if download_exit:
             assert "each test will validate its required inputs" in result.stdout
     else:
+        assert (tmp_path / "sage-ready").is_file()
         assert len(calls) == 1
 
 

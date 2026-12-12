@@ -44,7 +44,9 @@ the internal consumer drains output immediately and has no player to send
 feedback. Model sampling defaults are inherited unless the request overrides
 them. Use a synthetic image and prompt rather than private user content.
 
-For example, create a one-chunk request for the LingBot-World stepwise deployment:
+The [LingBot-World stepwise deployment](../design/feature/realtime_ar_diffusion.md#lingbot-sm90-serving-profile)
+uses two SM90 GPUs with SageAttention and Triton Gluon by default.
+Create a one-chunk warmup request for this deployment.
 
 ```python
 import json

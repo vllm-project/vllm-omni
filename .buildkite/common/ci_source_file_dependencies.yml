@@ -506,8 +506,11 @@ x-sparse-fa4: &sparse_fa4
 
 source_file_dependencies:
   lingbot_world_perf:
+    - .buildkite/cuda/scripts/install_lingbot_sage.sh
+    - tests/dfx/perf/tests/test_lingbot_world_realtime_sp2_fast.json
     - tests/dfx/perf/tests/test_lingbot_world_realtime.json
     - tests/e2e/accuracy/lingbot_world/configs/
+    - vllm_omni/deploy/lingbot_world_v2_stepwise.yaml
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/conftest.py
     - vllm_omni/benchmarks/realtime_video/
@@ -538,7 +541,9 @@ source_file_dependencies:
     - vllm_omni/entrypoints/openai/video_stream_base.py
     - vllm_omni/diffusion/distributed/autoencoders/
   lingbot_world_accuracy:
+    - .buildkite/cuda/scripts/install_lingbot_sage.sh
     - tests/e2e/accuracy/lingbot_world/
+    - vllm_omni/deploy/lingbot_world_v2_stepwise.yaml
     - pyproject.toml
     - requirements/video-quality.txt
     - requirements/video-quality.in

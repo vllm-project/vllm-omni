@@ -46,6 +46,10 @@ _failed_shm_copies: list[tuple[Any, torch.Tensor, torch.Tensor, torch.Stream]] =
 _UNSET = object()
 
 
+class LingBotRingRGB(np.ndarray):
+    """One contiguous RGB chunk sent through the local MP result ring."""
+
+
 class _SharedMemoryLease:
     """Keep an unlinked shared-memory mapping alive while array views use it."""
 
@@ -367,6 +371,18 @@ def _pack_value_if_large(
     """
     if isinstance(val, torch.Tensor):
         return _pack_tensor_if_large(val, d2h_stream=d2h_stream, created=created)
+    if isinstance(val, LingBotRingRGB):
+        if (
+            val.dtype != np.uint8
+            or not val.flags.c_contiguous
+            or val.shape
+            not in (
+                (9, 480, 832, 3),
+                (12, 480, 832, 3),
+            )
+        ):
+            raise ValueError("Unexpected LingBot ring RGB shape, layout or dtype.")
+        return np.asarray(val)
     if isinstance(val, np.ndarray):
         return (
             _ndarray_to_shm(val, created=created)
