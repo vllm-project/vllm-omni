@@ -7,8 +7,6 @@ roundings after divide, scale, gamma and scalar zero bias. Model-specific
 channels-last/approximation policy belongs to the caller, not this module.
 """
 
-from collections.abc import Callable
-
 import torch
 from torch import nn
 from torch.nn import functional as F
@@ -90,39 +88,6 @@ def _add_channel_bias(x: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
     return x + bias.view(1, -1, *([1] * (x.dim() - 2)))
 
 
-def _as_rows(
-    x: torch.Tensor, denom: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, Callable[[torch.Tensor], torch.Tensor]] | None:
-    """View ``x``/``denom`` as contiguous ``(N, C, S)`` / ``(N, 1, S)`` without copying.
-
-    Handles the dense layouts the decoder produces: plain contiguous 4D/5D
-    tensors and the frame-major 5D view ``WanResample`` emits
-    (``permute(0, 2, 1, 3, 4)`` of a contiguous ``(b, t, c, h, w)`` buffer).
-    Returns the two views and a function mapping a kernel output back to
-    ``x``'s shape and strides, or ``None`` for any other layout.
-    """
-    if x.dim() == 5:
-        b, c, t, h, w = x.shape
-        if x.is_contiguous():
-            spatial = t * h * w
-            return x.view(b, c, spatial), denom.view(b, 1, spatial), lambda out: out.view(b, c, t, h, w)
-        frame_major = x.permute(0, 2, 1, 3, 4)
-        denom_frame_major = denom.permute(0, 2, 1, 3, 4)
-        if frame_major.is_contiguous() and denom_frame_major.is_contiguous():
-            spatial = h * w
-            return (
-                frame_major.view(b * t, c, spatial),
-                denom_frame_major.view(b * t, 1, spatial),
-                lambda out: out.view(b, t, c, h, w).permute(0, 2, 1, 3, 4),
-            )
-        return None
-    if x.dim() == 4 and x.is_contiguous():
-        n, c, h, w = x.shape
-        spatial = h * w
-        return x.view(n, c, spatial), denom.view(n, 1, spatial), lambda out: out.view(n, c, h, w)
-    return None
-
-
 def rms_norm_fastpath(
     norm: nn.Module,
     x: torch.Tensor,
@@ -158,12 +123,24 @@ def rms_norm_fastpath(
     if bias is not None:
         x = _add_channel_bias(x, bias)
 
+    if kernels_allowed(x):
+        out = rn.rms_norm_fused(
+            x,
+            gamma.reshape(-1),
+            norm.scale,
+            silu=silu,
+            probe_upcast=probe_reduction,
+        )
+        if out is not None:
+            return out
+
     denom = fp32_channel_norm(x, probe=probe_reduction).clamp_min_(1e-12)
 
     if kernels_allowed(x):
-        rows = _as_rows(x, denom)
+        rows = rn.as_norm_rows(x, denom)
         if rows is not None:
             x_rows, denom_rows, restore = rows
+            assert denom_rows is not None
             out = rn.rms_norm_scale(x_rows, denom_rows, gamma.reshape(-1), norm.scale, silu=silu)
             if out is not None:
                 return restore(out)
