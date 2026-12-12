@@ -9,10 +9,9 @@ Blackwell (sm_120) note
 Triton 3.x (through at least 3.8) fails in ``TritonGPUReduceDataDuplication``
 when ``BLOCK_K == PADDED_K == 128`` and the K dimension is consumed in a single
 unrolled step under the specific nibble-addressing pattern used here.  The
-failure is a Triton compiler bug, not a logical defect.  The workaround is to
-set ``BLOCK_K = 64`` so the K loop runs two iterations; the kernel emits
-identical results and passes on all tested architectures.  Whenever the device
-capability is (12, x) we therefore override ``BLOCK_K`` to 64 at dispatch time.
+failure is a Triton compiler bug, not a logical defect.  The tile candidates
+therefore never pair ``BLOCK_K = 128`` with ``PADDED_K = 128``; MUSA keeps
+``BLOCK_K = 64`` for its SQMMA path.
 """
 
 from __future__ import annotations
@@ -29,17 +28,6 @@ from vllm_omni.platforms import current_omni_platform
 from ..utils import is_gpu_tensor
 
 
-def _safe_block_k(device: torch.device) -> int:
-    """Return 64 on Blackwell (sm_120+) or MUSA (mp_31 SQMMA) for Triton compatibility."""
-    if device.type == "musa":
-        return 64
-    if device.type == "cuda":
-        major, _ = torch.cuda.get_device_capability(device)
-        if major >= 12:
-            return 64
-    return 128
-
-
 class ExpertRouting(NamedTuple):
     token_indices: Tensor
     expert_indices: Tensor
@@ -54,6 +42,25 @@ def expert_tile_rows(rows: int, experts: int, device: torch.device | None = None
     if rows >= 48 * experts:
         return 64
     return 32 if rows >= 16 * experts else 16
+
+
+def expert_tuning_rows(limit: int, experts: int) -> list[int]:
+    """Routed row counts that reach every grouped-GEMM autotune key up to ``limit`` rows.
+
+    The key holds the power-of-two bucket of the rows and the ``BLOCK_M`` that
+    ``expert_tile_rows`` picks. ``BLOCK_M`` grows with the rows and its
+    thresholds are three times apart, so a bucket, which spans a factor of two,
+    holds at most two tiles: one at each end.
+    """
+    rows_list = []
+    bucket = 1
+    while bucket < 2 * limit:
+        low = bucket // 2 + 1
+        rows_list.append(low)
+        if bucket != low and expert_tile_rows(bucket, experts) != expert_tile_rows(low, experts):
+            rows_list.append(bucket)
+        bucket *= 2
+    return rows_list
 
 
 @triton.jit
@@ -201,6 +208,7 @@ def _grouped_matmul(
     OUTPUT,
     ROW_OFFSETS,
     TILE_OFFSETS,
+    ROW_BUCKET,  # autotune key only: power-of-two bucket of the routed rows
     EXPERTS: tl.constexpr,
     N: tl.constexpr,
     PADDED_K: tl.constexpr,
@@ -261,6 +269,44 @@ def _grouped_matmul(
             result,
             (rows[:, None] < last_row) & (columns[None, :] < N),
         )
+
+
+def _prune_grouped_tiles(configs, named_args, **kwargs):
+    """Skip K tiles wider than the expert input and the Triton ``BLOCK_K == PADDED_K == 128`` bug."""
+    padded_k = named_args["PADDED_K"]
+    kept = []
+    for config in configs:
+        block_k = config.kwargs["BLOCK_K"]
+        if block_k > padded_k or block_k == padded_k == 128:
+            continue
+        kept.append(config)
+    return kept
+
+
+# BLOCK_M is fixed by the routing tile table, so only the column and K tiles
+# are tuned. The first two are the previous fixed choices (BLOCK_K 128, or 64
+# on sm_120). The INT32 dot is exact, so every candidate returns the same bits.
+GROUPED_TILES = [
+    triton.Config({"BLOCK_N": bn, "BLOCK_K": bk}, num_warps=w, num_stages=st)
+    for bn, bk, w, st in (
+        (64, 128, 4, 3),
+        (64, 64, 4, 3),
+        (128, 128, 4, 3),
+        (128, 128, 8, 3),
+        (128, 64, 4, 4),
+        (128, 64, 8, 3),
+        (256, 64, 8, 3),
+        (64, 128, 4, 4),
+        (64, 64, 4, 4),
+    )
+]
+
+_grouped_matmul_tuned = triton.autotune(
+    configs=GROUPED_TILES,
+    key=["ROW_BUCKET", "EXPERTS", "N", "PADDED_K", "BLOCK_M"],
+    prune_configs_by={"early_config_prune": _prune_grouped_tiles},
+    cache_results=True,
+)(_grouped_matmul)
 
 
 def _quantize_grouped_rows(
@@ -348,33 +394,197 @@ def grouped_w4a8_linear(
         )
         return output
     if rows:
-        is_musa = x.device.type == "musa"
         block_m = expert_tile_rows(rows, experts, x.device)
         row_tiles = min(rows, triton.cdiv(rows, block_m) + experts - 1)
-        col_tiles = triton.cdiv(n, 64)
-        grid = (col_tiles, row_tiles) if block_m == 64 else (row_tiles, col_tiles)
+        row_bucket = triton.next_power_of_2(rows)
         with current_omni_platform.device(x.device):
             quantized, row_scale = _quantize_grouped_rows(x, inv_smooth, routing, padded_k, gather)
-            block_k = _safe_block_k(x.device)
-            _grouped_matmul[grid](
-                quantized,
-                row_scale,
-                weight,
-                group_scale,
-                channel_scale,
-                output,
-                routing.row_offsets,
-                routing.tile_offsets,
-                experts,
-                n,
-                padded_k,
-                experts.bit_length(),
-                block_m,
-                64,
-                block_k,
-                is_musa,
-                num_warps=4,
-                num_stages=1 if is_musa else 3,
-                enable_fp_fusion=False,
+            if x.device.type == "musa":
+                col_tiles = triton.cdiv(n, 64)
+                if block_m == 64:
+                    grid = (col_tiles, row_tiles)
+                else:
+                    grid = (row_tiles, col_tiles)
+                _grouped_matmul[grid](
+                    quantized,
+                    row_scale,
+                    weight,
+                    group_scale,
+                    channel_scale,
+                    output,
+                    routing.row_offsets,
+                    routing.tile_offsets,
+                    row_bucket,
+                    experts,
+                    n,
+                    padded_k,
+                    experts.bit_length(),
+                    block_m,
+                    64,
+                    64,
+                    True,
+                    num_warps=4,
+                    num_stages=1,
+                    enable_fp_fusion=False,
+                )
+            else:
+
+                def grid(meta):
+                    col_tiles = triton.cdiv(n, meta["BLOCK_N"])
+                    if block_m == 64:
+                        return (col_tiles, row_tiles)
+                    return (row_tiles, col_tiles)
+
+                _grouped_matmul_tuned[grid](
+                    quantized,
+                    row_scale,
+                    weight,
+                    group_scale,
+                    channel_scale,
+                    output,
+                    routing.row_offsets,
+                    routing.tile_offsets,
+                    row_bucket,
+                    experts,
+                    n,
+                    padded_k,
+                    experts.bit_length(),
+                    block_m,
+                    enable_fp_fusion=False,
+                )
+    return output
+
+
+@triton.jit
+def _grouped_int8_matmul(
+    QUANTIZED,
+    ROW_SCALE,
+    WEIGHT,
+    CHANNEL_SCALE,
+    OUTPUT,
+    ROW_OFFSETS,
+    TILE_OFFSETS,
+    ROW_BUCKET,  # autotune key only: power-of-two bucket of the routed rows
+    EXPERTS: tl.constexpr,
+    N: tl.constexpr,
+    PADDED_K: tl.constexpr,
+    SEARCH_STEPS: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    """``_grouped_matmul`` on weights already expanded to INT8 by ``expand_w4a8_weight``.
+
+    The expanded values are exactly the ones the packed kernel builds from the
+    nibbles and group scales, and the INT32 dot is exact, so the result has the
+    same bits without decoding the weights in the inner loop.
+    """
+    tile = tl.program_id(1 if BLOCK_M == 64 else 0)
+    if tile < tl.load(TILE_OFFSETS + EXPERTS):
+        lower = 0
+        upper = EXPERTS
+        for _ in tl.static_range(SEARCH_STEPS):
+            middle = (lower + upper) // 2
+            go_right = tl.load(TILE_OFFSETS + middle) <= tile
+            lower = tl.where(go_right, middle, lower)
+            upper = tl.where(go_right, upper, middle)
+        expert = lower.to(tl.int64)
+        local_tile = tile - tl.load(TILE_OFFSETS + expert)
+        first_row = tl.load(ROW_OFFSETS + expert)
+        last_row = tl.load(ROW_OFFSETS + expert + 1)
+        rows = first_row + local_tile * BLOCK_M + tl.arange(0, BLOCK_M)
+        columns = tl.program_id(0 if BLOCK_M == 64 else 1) * BLOCK_N + tl.arange(0, BLOCK_N)
+        lanes = tl.arange(0, BLOCK_K)
+        accumulator = tl.zeros((BLOCK_M, BLOCK_N), tl.int32)
+        for start in range(0, PADDED_K, BLOCK_K):
+            k = start + lanes
+            a = tl.load(
+                QUANTIZED + rows[:, None].to(tl.int64) * PADDED_K + k[None, :],
+                rows[:, None] < last_row,
+                other=0,
             )
+            b = tl.load(
+                WEIGHT + (expert * N + columns[None, :]) * PADDED_K + k[:, None],
+                columns[None, :] < N,
+                other=0,
+            )
+            accumulator = tl.dot(a, b, accumulator, out_dtype=tl.int32)
+        row_scale = tl.load(ROW_SCALE + rows, rows < last_row, other=0)
+        channel_scale = tl.load(CHANNEL_SCALE + expert * N + columns, columns < N, other=0)
+        result = (accumulator.to(tl.float32) * row_scale[:, None]) * channel_scale[None, :]
+        tl.store(
+            OUTPUT + rows[:, None].to(tl.int64) * N + columns[None, :],
+            result,
+            (rows[:, None] < last_row) & (columns[None, :] < N),
+        )
+
+
+GROUPED_INT8_TILES = [
+    triton.Config({"BLOCK_N": bn, "BLOCK_K": bk}, num_warps=w, num_stages=st)
+    for bn, bk, w, st in (
+        (128, 128, 4, 3),
+        (128, 128, 8, 3),
+        (128, 64, 4, 4),
+        (64, 128, 4, 4),
+        (256, 64, 8, 3),
+        (256, 128, 8, 3),
+        (128, 256, 8, 3),
+    )
+]
+
+_grouped_int8_matmul_tuned = triton.autotune(
+    configs=GROUPED_INT8_TILES,
+    key=["ROW_BUCKET", "EXPERTS", "N", "PADDED_K", "BLOCK_M"],
+    prune_configs_by={"early_config_prune": _prune_grouped_tiles},
+    cache_results=True,
+)(_grouped_int8_matmul)
+
+
+def grouped_int8_weight_linear(
+    x: Tensor,
+    weight: Tensor,
+    channel_scale: Tensor,
+    inv_smooth: Tensor,
+    routing: ExpertRouting,
+    *,
+    gather: bool = False,
+) -> Tensor:
+    """``grouped_w4a8_linear`` on ``[experts, N, padded K]`` weights from ``expand_w4a8_weight``: same bits."""
+    experts, n, padded_k = weight.shape
+    tokens, top_k = routing.reverse_indices.shape
+    rows = tokens * top_k
+    if x.shape[0] != (tokens if gather else rows):
+        raise ValueError("Grouped INT8 activation rows do not match routing")
+    x = x.contiguous()
+    output = torch.empty((rows, n), device=x.device, dtype=x.dtype)
+    if not rows:
+        return output
+    block_m = expert_tile_rows(rows, experts, x.device)
+    row_tiles = min(rows, triton.cdiv(rows, block_m) + experts - 1)
+    row_bucket = triton.next_power_of_2(rows)
+    with current_omni_platform.device(x.device):
+        quantized, row_scale = _quantize_grouped_rows(x, inv_smooth, routing, padded_k, gather)
+
+        def grid(meta):
+            col_tiles = triton.cdiv(n, meta["BLOCK_N"])
+            if block_m == 64:
+                return (col_tiles, row_tiles)
+            return (row_tiles, col_tiles)
+
+        _grouped_int8_matmul_tuned[grid](
+            quantized,
+            row_scale,
+            weight,
+            channel_scale,
+            output,
+            routing.row_offsets,
+            routing.tile_offsets,
+            row_bucket,
+            experts,
+            n,
+            padded_k,
+            experts.bit_length(),
+            block_m,
+            enable_fp_fusion=False,
+        )
     return output

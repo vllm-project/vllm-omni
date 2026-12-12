@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import json
 import math
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -96,6 +96,80 @@ def is_gpu_collective_backend(backend: str) -> bool:
 # ===========================================================================
 # Collectives
 # ===========================================================================
+
+_COMM_STREAMS: dict[int, torch.cuda.Stream] = {}
+
+
+def get_comm_stream(device: torch.device) -> torch.cuda.Stream | None:
+    """Return a cached dedicated CUDA stream for asynchronous NCCL overlap."""
+    if device.type != "cuda" or not torch.cuda.is_available():
+        return None
+    index = device.index if device.index is not None else torch.accelerator.current_device_index()
+    stream = _COMM_STREAMS.get(index)
+    if stream is None:
+        stream = torch.cuda.Stream(device=device)
+        _COMM_STREAMS[index] = stream
+    return stream
+
+
+class AsyncCollective:
+    """Handle for a collective launched on ``comm_stream`` with GPU-side event sync."""
+
+    __slots__ = ("_done_event", "_keepalive", "_output", "_postprocess", "_work")
+
+    def __init__(
+        self,
+        output: Tensor,
+        *,
+        done_event: torch.cuda.Event | None = None,
+        work=None,
+        postprocess: Callable[[Tensor], Tensor] | None = None,
+        keepalive: tuple[Tensor, ...] = (),
+    ) -> None:
+        self._output = output
+        self._done_event = done_event
+        self._work = work
+        self._postprocess = postprocess
+        self._keepalive = keepalive
+
+    def wait(self) -> Tensor:
+        if self._work is not None:
+            self._work.wait()
+            self._work = None
+        if self._done_event is not None:
+            compute_stream = torch.cuda.current_stream(self._output.device)
+            compute_stream.wait_event(self._done_event)
+            self._output.record_stream(compute_stream)
+            self._done_event = None
+        self._keepalive = ()
+        out = self._output
+        if self._postprocess is not None:
+            out = self._postprocess(out)
+            self._postprocess = None
+        return out
+
+
+def _launch_on_comm_stream(
+    send: Tensor,
+    output: Tensor,
+    op: Callable[[], object],
+    postprocess: Callable[[Tensor], Tensor] | None = None,
+) -> AsyncCollective:
+    comm_stream = get_comm_stream(send.device)
+    if comm_stream is None:
+        work = op()
+        return AsyncCollective(output, work=work, postprocess=postprocess, keepalive=(send,))
+    compute_stream = torch.cuda.current_stream(send.device)
+    ready_event = torch.cuda.Event()
+    ready_event.record(compute_stream)
+    send.record_stream(comm_stream)
+    output.record_stream(comm_stream)
+    with torch.cuda.stream(comm_stream):
+        comm_stream.wait_event(ready_event)
+        op()
+        done_event = torch.cuda.Event()
+        done_event.record(comm_stream)
+    return AsyncCollective(output, done_event=done_event, postprocess=postprocess, keepalive=(send,))
 
 
 def sequence_counts(total: int, group: dist.ProcessGroup | None) -> tuple[int, ...]:
@@ -199,6 +273,73 @@ def gather_heads(value: Tensor, group: dist.ProcessGroup | None) -> Tensor:
     dist.all_gather_into_tensor(output, value.contiguous(), group=group)
     output = output.reshape(size, *value.shape).movedim(0, 1)
     return output.flatten(1, 2).contiguous()
+
+
+def sequence_to_heads_async(
+    value: Tensor,
+    counts: Sequence[int],
+    group: dist.ProcessGroup | None,
+) -> AsyncCollective:
+    """Launch ``sequence_to_heads`` asynchronously on ``comm_stream``."""
+    if group is None:
+        return AsyncCollective(value)
+    size = len(counts)
+    local = counts[dist.get_rank(group)]
+    heads = value.shape[1] // size
+    tail = value.shape[2:]
+    if sum(counts) == 0:
+        return AsyncCollective(value.new_empty((0, heads, *tail)))
+    send = value.reshape(local, size, heads, *tail).movedim(1, 0).contiguous()
+    send = send.reshape(size * local, heads, *tail)
+    output = value.new_empty((sum(counts), heads, *tail))
+    out_splits = list(counts)
+    in_splits = [local] * size
+    return _launch_on_comm_stream(
+        send,
+        output,
+        lambda: dist.all_to_all_single(
+            output,
+            send,
+            output_split_sizes=out_splits,
+            input_split_sizes=in_splits,
+            group=group,
+        ),
+    )
+
+
+def heads_to_sequence_async(
+    value: Tensor,
+    counts: Sequence[int],
+    group: dist.ProcessGroup | None,
+) -> AsyncCollective:
+    """Launch ``heads_to_sequence`` asynchronously on ``comm_stream``."""
+    if group is None:
+        return AsyncCollective(value)
+    size = len(counts)
+    if sum(counts) == 0:
+        return AsyncCollective(value.new_empty((0, size * value.shape[1], *value.shape[2:])))
+    local = counts[dist.get_rank(group)]
+    send = value.contiguous()
+    output = value.new_empty((size * local, *value.shape[1:]))
+    out_splits = [local] * size
+    in_splits = list(counts)
+    tail = value.shape[1:]
+
+    def _unpack(out: Tensor) -> Tensor:
+        return out.reshape(size, local, *tail).movedim(0, 1).flatten(1, 2).contiguous()
+
+    return _launch_on_comm_stream(
+        send,
+        output,
+        lambda: dist.all_to_all_single(
+            output,
+            send,
+            output_split_sizes=out_splits,
+            input_split_sizes=in_splits,
+            group=group,
+        ),
+        postprocess=_unpack,
+    )
 
 
 # ===========================================================================

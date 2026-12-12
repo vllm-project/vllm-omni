@@ -74,6 +74,80 @@ def test_int8_linear_does_not_depend_on_the_tile(monkeypatch, dtype, group_size)
     assert outputs[0].float().abs().mean().item() > 0.05
 
 
+def _random_w4a8(generator: torch.Generator, *leading: int, k: int) -> tuple[torch.Tensor, ...]:
+    """Packed K128/G16 weights whose dequantized INT8 values stay within range."""
+    weight = torch.randint(0, 256, (*leading, k // 2), generator=generator, dtype=torch.uint8)
+    group_scale = torch.randint(1, 16, (*leading, k // 16), generator=generator, dtype=torch.uint8)
+    channel_scale = torch.rand(leading, generator=generator) * 1e-3 + 1e-5
+    return weight.to("cuda"), group_scale.to("cuda"), channel_scale.to("cuda")
+
+
+@pytest.mark.parametrize(("m", "k", "n"), [(774, 4096, 3072), (25, 4096, 1024), (300, 128, 256)])
+def test_w4a8_linear_does_not_depend_on_the_tile(monkeypatch, m, k, n):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    generator = torch.Generator().manual_seed(0)
+    weight, group_scale, channel_scale = _random_w4a8(generator, n, k=k)
+    inv_smooth = (torch.rand(k, generator=generator) + 0.5).to("cuda")
+    x = torch.randn((m, k), generator=generator).to("cuda", torch.bfloat16)
+    named = {"ROW_BUCKET": gemm.triton.next_power_of_2(m), "PADDED_K": k}
+    tiles = gemm._prune_w4a8_tiles(gemm.W4A8_TILES, named)
+    assert len(tiles) > 1
+    outputs = []
+    for tile in tiles:
+        # A single candidate bypasses benchmarking and runs that tile. Autotuning
+        # skips a tile that does not fit this GPU's shared memory; so does the test.
+        monkeypatch.setattr(gemm._packed_matmul_tuned, "configs", [tile])
+        try:
+            outputs.append(gemm.w4a8_linear(x, weight, group_scale, channel_scale, inv_smooth))
+        except gemm.triton.runtime.errors.OutOfResources:
+            continue
+    assert len(outputs) > 1
+    assert all(torch.equal(outputs[0], other) for other in outputs[1:])
+    assert outputs[0].float().abs().mean().item() > 0
+
+
+@pytest.mark.parametrize(("m", "k", "n"), [(774, 4096, 12288), (3096, 4096, 4096), (25, 4096, 1024), (7, 128, 256)])
+def test_int8_weight_linear_matches_the_packed_kernel_bit_for_bit(m, k, n):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    generator = torch.Generator().manual_seed(0)
+    weight, group_scale, channel_scale = _random_w4a8(generator, n, k=k)
+    inv_smooth = (torch.rand(k, generator=generator) + 0.5).to("cuda")
+    x = torch.randn((m, k), generator=generator).to("cuda", torch.bfloat16)
+    packed = gemm.w4a8_linear(x, weight, group_scale, channel_scale, inv_smooth)
+    expanded = gemm.expand_w4a8_weight(weight, group_scale)
+    assert torch.equal(gemm.int8_weight_linear(x, expanded, channel_scale, inv_smooth), packed)
+
+
+@pytest.mark.parametrize("tokens", [1024, 3096])
+@pytest.mark.parametrize(("k", "n"), [(4096, 512), (512, 4096)])
+def test_grouped_w4a8_does_not_depend_on_the_tile(monkeypatch, tokens, k, n):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import moe_gemm
+
+    experts, top_k = 256, 8
+    generator = torch.Generator().manual_seed(0)
+    weight, group_scale, channel_scale = _random_w4a8(generator, experts, n, k=k)
+    inv_smooth = (torch.rand((experts, k), generator=generator) + 0.5).to("cuda")
+    x = torch.randn((tokens, k), generator=generator).to("cuda", torch.bfloat16)
+    indices = torch.rand((tokens, experts), generator=generator).topk(top_k, dim=-1).indices
+    routing = moe_gemm.dispatch(indices.to("cuda", torch.int32), experts)
+    tiles = moe_gemm._prune_grouped_tiles(moe_gemm.GROUPED_TILES, {"PADDED_K": k})
+    assert len(tiles) > 1
+    outputs = []
+    for tile in tiles:
+        monkeypatch.setattr(moe_gemm._grouped_matmul_tuned, "configs", [tile])
+        try:
+            outputs.append(
+                moe_gemm.grouped_w4a8_linear(x, weight, group_scale, channel_scale, inv_smooth, routing, gather=True)
+            )
+        except moe_gemm.triton.runtime.errors.OutOfResources:
+            continue
+    assert len(outputs) > 1
+    assert all(torch.equal(outputs[0], other) for other in outputs[1:])
+    assert outputs[0].float().abs().mean().item() > 0
+
+
 def _fill(module: torch.nn.Module, generator: torch.Generator) -> None:
     tensors = [*module.named_parameters(), *module.named_buffers()]
     for name, tensor in tensors:
