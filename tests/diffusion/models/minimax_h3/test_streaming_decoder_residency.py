@@ -93,6 +93,94 @@ def test_streaming_decode_stages_only_decoder(monkeypatch, fail_decode):
     assert ("offload", "encoder") not in events
 
 
+class _FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def __call__(self):
+        return self.now
+
+
+@pytest.mark.parametrize("writer_s", [0.0, 7.0])
+def test_streaming_decode_profiles_the_video_vae_decode(monkeypatch, writer_s):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3_decoder import MiniMaxH3DecoderPipeline
+    from vllm_omni.metrics.utils import extract_diffusion_vae_decode_ms
+
+    events = []
+    pipeline, vae, Session = _stub_pipeline(monkeypatch, events)
+    clock = _FakeClock()
+
+    class WriterSession(Session):
+        # Only the MP4 writer's time varies between the parametrized cases.
+        def push(self, chunk):
+            clock.now += writer_s
+
+        def finish(self):
+            clock.now += writer_s
+            return [b"mp4"]
+
+        @property
+        def frame_counts(self):
+            return [2]
+
+    def decode(video_vae, latent, *, session, frame_counts=None):
+        assert video_vae is vae
+        for _ in range(2):
+            clock.now += 1.0  # VAE decode of one chunk
+            session.push(torch.zeros(1, 3, 1, 2, 2))
+        videos = session.finish()
+        if frame_counts is not None:
+            frame_counts.extend(session.frame_counts)
+        events.append(("decoded", "chunks"))
+        return videos
+
+    monkeypatch.setattr(pipeline_module.time, "perf_counter", clock)
+    monkeypatch.setattr(pipeline_module, "_sync_if_useful", lambda: None)
+    monkeypatch.setattr("vllm_omni.diffusion.utils.chunked_video.ChunkedVideoMP4Session", WriterSession)
+    monkeypatch.setattr("vllm_omni.diffusion.utils.chunked_video.decode_to_mp4", decode)
+    monkeypatch.setattr("vllm_omni.diffusion.profiler.diffusion_pipeline_profiler._sync_if_useful", lambda: None)
+    pipeline.setup_diffusion_pipeline_profiler(
+        profiler_targets=["_decode_video_to_mp4", "video_vae.decode_latent", "audio_vae.decode_latent"],
+        enable_diffusion_pipeline_profiler=True,
+    )
+
+    frame_counts = []
+    assert (
+        pipeline.decode_to_mp4(torch.zeros(1), torch.zeros(1), height=2, width=2, frame_counts=frame_counts) == b"mp4"
+    )
+    assert ("decoded", "chunks") in events
+    assert frame_counts == [2]
+    durations = pipeline.stage_durations
+    # The combined span keeps the writer time under its own name ...
+    assert durations["MiniMaxH3Pipeline._decode_video_to_mp4"] == pytest.approx(2.0 + 3 * writer_s)
+    # ... while the VAE-only part, and so the VAE metric, does not move with it.
+    assert durations["MiniMaxH3Pipeline.video_vae.decode_chunks"] == pytest.approx(2.0)
+    assert "MiniMaxH3Pipeline.audio_vae.decode_latent" in durations
+    assert "MiniMaxH3Pipeline.video_vae.decode_latent" not in durations
+    assert extract_diffusion_vae_decode_ms(SimpleNamespace(stage_durations=durations)) == pytest.approx(2000.0)
+    assert "_decode_video_to_mp4" in MiniMaxH3DecoderPipeline._PROFILER_TARGETS
+    assert MiniMaxH3DecoderPipeline._decode_video_to_mp4 is MiniMaxH3Pipeline._decode_video_to_mp4
+
+
+def test_streaming_decode_without_profiler_passes_the_session_through(monkeypatch):
+    events = []
+    pipeline, _vae, Session = _stub_pipeline(monkeypatch, events)
+    sessions = []
+
+    def decode(video_vae, latent, *, session, frame_counts=None):
+        sessions.append(session)
+        return [b"mp4"]
+
+    monkeypatch.setattr("vllm_omni.diffusion.utils.chunked_video.ChunkedVideoMP4Session", Session)
+    monkeypatch.setattr("vllm_omni.diffusion.utils.chunked_video.decode_to_mp4", decode)
+    pipeline.setup_diffusion_pipeline_profiler(enable_diffusion_pipeline_profiler=False)
+
+    assert pipeline.decode_to_mp4(torch.zeros(1), torch.zeros(1), height=2, width=2) == b"mp4"
+    assert len(sessions) == 1 and type(sessions[0]) is Session
+
+
 @pytest.mark.parametrize("fail_decode", [False, True])
 def test_streaming_decode_releases_stage_cache_after_the_chunks(monkeypatch, fail_decode):
     events = []
