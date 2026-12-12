@@ -5,6 +5,7 @@ import pytest
 import torch
 from torch import nn
 
+from tests.diffusion.attention.sla_reference import video_mask_reference
 from vllm_omni.diffusion.attention.backends import sla_attn
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionMetadata,
@@ -213,6 +214,19 @@ def test_missing_a5_probe_reports_bf16_prefix_path(monkeypatch, mindiesd_helpers
     monkeypatch.delattr(mindiesd_helpers["is_a5_device"], "is_a5_device")
     with pytest.raises(ImportError, match="BF16 SLA prefix protection.*is_a5_device"):
         make_impl(head_size=64, softmax_scale=0.125, backend_kwargs={"sla": {"protect_prefix_kv": True}})
+
+
+def test_protected_block_mask_matches_video_reference(monkeypatch, mindiesd_helpers):
+    def mean_pool(x, block):
+        return torch.stack([part.mean(dim=-2) for part in x.split(block, dim=-2)], dim=-2)
+
+    monkeypatch.setattr(mindiesd_helpers["mean_pool"], "mean_pool", mean_pool)
+    rng = torch.Generator().manual_seed(42)
+    q, k = (torch.randn(1, 2, 383, 64, generator=rng) for _ in range(2))
+    mask = protected_block_mask(q, k, topk=0.5, blkq=128, blkk=64, prefix_tokens=65)
+    expected = video_mask_reference(q, k, blkq=128, blkk=64, prefix_blocks=2, keep=2)
+    assert torch.all(mask[..., :2] == 1)
+    torch.testing.assert_close(mask[..., 2:], expected, atol=0, rtol=0)
 
 
 def test_missing_mean_pool_reports_prefix_path(monkeypatch, mindiesd_helpers):

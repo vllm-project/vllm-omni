@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from tests.diffusion.attention.sla_reference import video_mask_reference
 from tests.helpers.mark import hardware_marks
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, PackedPaddingMetadata, VideoTokenLayout
 from vllm_omni.diffusion.attention.backends.sla_attn import SLAAttentionImpl
@@ -26,9 +27,15 @@ def make_prefix_impl(precision, protect):
 
 
 @pytest.mark.parametrize("precision", ["bf16", "fp8"])
-@pytest.mark.parametrize("length", [255, 257], ids=["before-block-boundary", "after-block-boundary"])
+@pytest.mark.parametrize(
+    "length,keep",
+    [(255, 1), (257, 1), (383, 2)],
+    ids=["before-block-boundary", "after-block-boundary", "two-video-blocks"],
+)
 @torch.inference_mode()
-def test_prefix_protection_isolates_suffix_padding_at_block_boundary(monkeypatch, record_property, precision, length):
+def test_prefix_protection_selects_video_blocks_and_isolates_padding(
+    monkeypatch, record_property, precision, length, keep
+):
     if not current_omni_platform.is_npu():
         pytest.skip("Ascend NPU is required")
     impl = make_prefix_impl(precision, True)
@@ -43,8 +50,11 @@ def test_prefix_protection_isolates_suffix_padding_at_block_boundary(monkeypatch
         return original(**kwargs)
 
     monkeypatch.setattr(provider, "_sparse_attention", record_sparse)
-    rng = torch.Generator().manual_seed(42)
-    q, k, v = (torch.randn(1, 320, 2, 64, generator=rng).to(device="npu", dtype=torch.bfloat16) for _ in range(3))
+    rng = torch.Generator().manual_seed(1)
+    q, k, v = (
+        (torch.randint(-8, 9, (1, 384, 2, 64), generator=rng) / 8).to(device="npu", dtype=torch.bfloat16)
+        for _ in range(3)
+    )
     prefix_length = 65
     lengths = torch.tensor([0, length], dtype=torch.int32, device="npu")
     metadata = AttentionMetadata(
@@ -60,7 +70,11 @@ def test_prefix_protection_isolates_suffix_padding_at_block_boundary(monkeypatch
     assert len(masks) == 2 and masks[0].shape == (1, 2, blocks, blocks)
     torch.testing.assert_close(masks[0], masks[1], atol=0, rtol=0)
     assert torch.all(masks[0][..., :2] == 1)
-    assert torch.all(masks[0][..., 2:].sum(-1) == 1)
+    assert torch.all(masks[0][..., 2:].sum(-1) == keep)
+    q_ref, k_ref = (x[:, :length].transpose(1, 2) for x in (q, k))
+    expected = video_mask_reference(q_ref, k_ref, blkq=64, blkk=64, prefix_blocks=2, keep=keep)
+    torch.testing.assert_close(masks[0][..., 2:], expected, atol=0, rtol=0)
+    record_property("selected_video_blocks_per_query_block", keep)
     assert torch.isfinite(baseline).all()
     torch.testing.assert_close(baseline[:, :length], changed[:, :length], atol=0, rtol=0)
     assert torch.count_nonzero(baseline[:, length:]) == 0

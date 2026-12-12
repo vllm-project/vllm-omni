@@ -250,9 +250,13 @@ python -m pytest -q tests/diffusion/attention/test_sla_attn_npu.py \
 
 The module exercises the real BF16/FP8 provider, projection loading through
 H3's normal attention dispatch, nonzero projection effects and padding.
-For each precision, the prefix-protected path runs with valid lengths just
-below and just above a block boundary. Changing only the padded K/V values
-must preserve every valid output exactly and leave the padded outputs zero.
+With a 65-token prefix, 64-token blocks and `topk=0.5`, both precisions must
+retain two prefix blocks and select one video block at valid lengths 255
+and 257 or two at length 383. For every head and query block, the video
+columns passed to the kernel must exactly match a CPU reference that
+averages centered FP32 token-pair scores over each valid tile. Changing
+only the padded K/V values must preserve every valid output exactly and
+leave the padded outputs zero.
 Numerical cases use nonconstant Q/K/V, head dimensions 64/128, block sizes
 64/128 and partial final blocks. Independent per-head/block quantization
 checks encoded Q/K/V and scales exactly, then compares the sparse and final

@@ -6,6 +6,21 @@ import torch
 import torch.nn.functional as F
 
 
+def video_mask_reference(
+    q: torch.Tensor, k: torch.Tensor, *, blkq: int, blkk: int, prefix_blocks: int, keep: int
+) -> torch.Tensor:
+    """Rank video tiles by averaging centered token-pair scores on CPU."""
+    q, k = (x.detach().cpu().float() for x in (q, k))
+    scores = q @ k.transpose(-1, -2)
+    scores -= scores.mean(dim=-1, keepdim=True)
+    tiles = F.avg_pool2d(scores, (blkq, blkk), ceil_mode=True, count_include_pad=False)
+    video = tiles[..., prefix_blocks:]
+    cutoff = video.sort(descending=True).values[..., keep - 1 : keep]
+    selected = video >= cutoff
+    assert torch.all(selected.sum(-1) == keep), "ambiguous video block ranking at the cutoff"
+    return selected.to(torch.int8)
+
+
 def fp8_block_reference(tensor: torch.Tensor, block_size: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize individual head/block rows independently of the batched layout.
 
