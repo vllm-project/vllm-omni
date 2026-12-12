@@ -44,6 +44,7 @@ class _DiffusionKVRowInstall:
 
 @dataclass(frozen=True)
 class _DiffusionKVRequestState:
+    metadata: DiffusionKVMetadata
     generation: int
     snapshot: DiffusionKVSnapshot
     row_installs: tuple[_DiffusionKVRowInstall, ...]
@@ -520,6 +521,7 @@ class DiffusionKVModelRunnerBackend:
             if metadata.allocation_generation == current_state.generation:
                 return False
             self._diffusion_kv_request_states[metadata.request_id] = _DiffusionKVRequestState(
+                metadata=metadata,
                 generation=metadata.allocation_generation,
                 snapshot=snapshot,
                 row_installs=current_state.row_installs,
@@ -547,11 +549,18 @@ class DiffusionKVModelRunnerBackend:
             (install.identity, row) for install, row in zip(installs, rows, strict=True)
         )
         self._diffusion_kv_request_states[metadata.request_id] = _DiffusionKVRequestState(
+            metadata=metadata,
             generation=metadata.allocation_generation,
             snapshot=snapshot,
             row_installs=tuple(installs),
         )
         return True
+
+    def get_diffusion_kv_metadata(self, request_id: str) -> DiffusionKVMetadata:
+        state = self._diffusion_kv_request_states.get(request_id)
+        if state is None:
+            raise ValueError(f"paged_scheduler step request {request_id!r} requires installed Diffusion KV metadata")
+        return state.metadata
 
     def get_diffusion_kv_row(
         self,

@@ -1059,13 +1059,24 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 paged_metadata = self._build_paged_attention_metadata(diffusion_kv_metadata)
                 paged_kv_cached_prefix_len = 0
                 if not native_kv_transfer:
-                    cached_prefix_lens = {row.kv_start_pos for row in paged_metadata.prefill_rows}
-                    if len(cached_prefix_lens) != 1:
+                    prefixes_by_request: dict[str, set[int]] = {}
+                    for row in paged_metadata.prefill_rows:
+                        prefixes_by_request.setdefault(row.request_id, set()).add(int(row.kv_start_pos))
+                    mixed_cfg_rows = {
+                        request_id: sorted(prefixes)
+                        for request_id, prefixes in prefixes_by_request.items()
+                        if len(prefixes) != 1
+                    }
+                    if mixed_cfg_rows:
                         raise ValueError(
-                            "One paged request-level forward requires a uniform cached prefix boundary; "
-                            f"got {sorted(cached_prefix_lens)}"
+                            "One paged request requires a uniform cached prefix across its CFG rows; "
+                            f"got {mixed_cfg_rows}"
                         )
-                    paged_kv_cached_prefix_len = next(iter(cached_prefix_lens))
+                    cached_prefix_lens = {next(iter(prefixes)) for prefixes in prefixes_by_request.values()}
+                    # Shared scalar only when every public request agrees. Mixed
+                    # hits leave 0; models that need per-row cuts must carry them
+                    # outside ForwardContext.
+                    paged_kv_cached_prefix_len = next(iter(cached_prefix_lens)) if len(cached_prefix_lens) == 1 else 0
                 paged_kv_runtime, paged_kv_context = self.diffusion_kv_backend.activate_paged_attention_metadata(
                     paged_metadata
                 )
@@ -1435,6 +1446,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 if sched_new_req.diffusion_kv_metadata is not None and self.od_config.kv_transfer_config is not None:
                     new_state.extra["kv_computed_tokens"] = tuple(
                         seq.num_computed_tokens for seq in sched_new_req.diffusion_kv_metadata.sequences
+                    )
+                elif sched_new_req.diffusion_kv_metadata is not None:
+                    new_state.extra["paged_kv_cached_prefix_lens"] = tuple(
+                        seq.cached_prefix_len for seq in sched_new_req.diffusion_kv_metadata.sequences
                     )
                 state_req = copy.copy(sched_new_req.req)
                 state_req.sampling_params = new_state.sampling
@@ -1855,13 +1870,25 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                 step_cache_stats = new_prompt_embed_cache_stats() if self._execution_summary_enabled() else None
 
             kv_backend = getattr(self, "diffusion_kv_backend", None)
-            paged_kv_runtime = kv_backend if getattr(kv_backend, "paged_attention_adapter", None) is not None else None
-            with set_forward_context(
-                vllm_config=self.vllm_config,
-                omni_diffusion_config=self.od_config,
-                attn_metadata=attn_metadata,
-                paged_kv_runtime=paged_kv_runtime,
-                in_diffusion_kv_memory_profile=in_diffusion_kv_memory_profile,
+            paged_kv_runtime = None
+            paged_kv_context: AbstractContextManager[Any] = nullcontext()
+            if (
+                not in_diffusion_kv_memory_profile
+                and kv_backend is not None
+                and getattr(kv_backend, "paged_attention_adapter", None) is not None
+            ):
+                metadatas = [kv_backend.get_diffusion_kv_metadata(state.request_id) for state in states]
+                paged_metadata = self._build_paged_attention_metadata(metadatas)
+                paged_kv_runtime, paged_kv_context = kv_backend.activate_paged_attention_metadata(paged_metadata)
+            with (
+                set_forward_context(
+                    vllm_config=self.vllm_config,
+                    omni_diffusion_config=self.od_config,
+                    attn_metadata=attn_metadata,
+                    paged_kv_runtime=paged_kv_runtime,
+                    in_diffusion_kv_memory_profile=in_diffusion_kv_memory_profile,
+                ),
+                paged_kv_context,
             ):
                 clear_pipeline_stage_durations(pipeline)
                 execution_batch = self._step_execution_batch(states)
@@ -2026,10 +2053,14 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     runner_output.request_id for runner_output in runner_output_list if runner_output.finished
                 ]
                 self._update_states_after(states, input_batch, pipeline_interrupted)
-                if self.od_config.diffusion_kv_mode is DiffusionKVCacheMode.PAGED_SCHEDULER and terminal_request_ids:
+                if (
+                    getattr(self.od_config, "diffusion_kv_mode", DiffusionKVCacheMode.DENSE_LEGACY)
+                    is DiffusionKVCacheMode.PAGED_SCHEDULER
+                    and terminal_request_ids
+                ):
                     self.remove_diffusion_kv_requests(terminal_request_ids)
 
-                return BatchRunnerOutput.from_list(runner_output_list)
+            return BatchRunnerOutput.from_list(runner_output_list)
 
     def submit_interaction(
         self,

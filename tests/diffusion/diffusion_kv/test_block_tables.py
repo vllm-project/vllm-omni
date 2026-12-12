@@ -599,6 +599,26 @@ def test_generation_is_idempotent_stale_safe_and_conflict_safe(monkeypatch: pyte
     assert block_tables.apply_calls == 1
 
 
+def test_step_metadata_follows_successful_row_retirement(monkeypatch):
+    backend, tables, _ = _runner(monkeypatch)
+    metadata = _metadata()
+    current = replace(metadata, allocation_generation=metadata.allocation_generation + 1)
+    backend.install_diffusion_kv_metadata(metadata)
+    backend.install_diffusion_kv_metadata(current)
+    request_id = current.request_id
+
+    assert backend.remove_diffusion_kv_requests([(request_id, metadata.allocation_generation)]) == 0
+    assert backend.get_diffusion_kv_metadata(request_id) == current
+    tables.fail_apply = True
+    with pytest.raises(RuntimeError):
+        backend.remove_diffusion_kv_requests([(request_id, current.allocation_generation)])
+    assert backend.get_diffusion_kv_metadata(request_id) == current
+    tables.fail_apply = False
+    assert backend.remove_diffusion_kv_requests([(request_id, current.allocation_generation)]) > 0
+    with pytest.raises(ValueError, match="requires installed"):
+        backend.get_diffusion_kv_metadata(request_id)
+
+
 @pytest.mark.parametrize(
     ("metadata", "message"),
     [
