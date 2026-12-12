@@ -133,13 +133,13 @@ def test_deploy_option_reaches_both_decoder_placements(
     from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
     from vllm_omni.model_executor.models.qwen3_omni.qwen3_omni import Qwen3OmniMoeForConditionalGeneration
 
+    profile = "qwen3_omni_duplex.yaml" if first_frame_enabled else "qwen3_omni_moe.yaml"
+    mocker.patch.object(current_omni_platform, "device_name", "cuda")
     overlay = tmp_path / "deploy.yaml"
     overlay.write_text(
-        f"base_config: {get_deploy_config_path('qwen3_omni_moe.yaml')}\n"
+        f"base_config: {get_deploy_config_path(profile)}\n"
         "connectors:\n  connector_of_shared_memory:\n    extra:\n"
         f"      codec_cudnn_fp32_fallback: {str(fallback).lower()}\n"
-        # Exercise both the bundled first-frame default and its explicit opt-out.
-        + ("" if first_frame_enabled else "      talker_first_audio: false\n")
     )
     transfer = load_omni_transfer_config(config_dict=resolve_deploy_yaml(overlay))
     config = Qwen3OmniMoeConfig(

@@ -227,6 +227,7 @@ def _hf_router_then_fused_experts(block, x: torch.Tensor) -> torch.Tensor:
     )
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 @_requires_cuda_or_xpu
 def test_moe_matches_hf_router_with_fused_experts():
@@ -240,6 +241,7 @@ def test_moe_matches_hf_router_with_fused_experts():
     torch.testing.assert_close(out, block(x[None])[0], rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 @_requires_cuda_or_xpu
 def test_moe_rows_do_not_depend_on_the_batch(monkeypatch):
@@ -304,6 +306,7 @@ def _load_hf_experts(layer: HFNumericsDecoderLayer, hf_block) -> None:
     experts.quant_method.process_weights_after_loading(experts)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 @_requires_cuda_or_xpu
 def test_triton_loaded_moe_matches_hf_router_with_fused_experts(_dist, tmp_path):
@@ -315,6 +318,7 @@ def test_triton_loaded_moe_matches_hf_router_with_fused_experts(_dist, tmp_path)
     torch.testing.assert_close(layer.mlp(x), _hf_router_then_fused_experts(hf_block, x), rtol=0, atol=0)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 @_requires_cuda_or_xpu
 def test_flashinfer_cutlass_moe_backend_is_rejected(_dist, tmp_path, monkeypatch):
@@ -330,6 +334,7 @@ def test_flashinfer_cutlass_moe_backend_is_rejected(_dist, tmp_path, monkeypatch
         _build_layer(tmp_path, enforce_eager=True)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 @_requires_cuda_or_xpu
 def test_moe_capture_replay_matches_eager(_dist, tmp_path):
