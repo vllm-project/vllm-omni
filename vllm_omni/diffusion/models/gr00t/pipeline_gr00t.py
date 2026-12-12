@@ -257,7 +257,7 @@ class Gr00tN1d7Pipeline(nn.Module):
             for idx, policy_obs, generator in pending:
                 try:
                     self.policy.check_observation(policy_obs)
-                except (AssertionError, TypeError) as exc:
+                except Exception as exc:
                     outputs[idx] = DiffusionOutput(error=f"GR00T observation is invalid: {exc}")
                 else:
                     valid.append((idx, policy_obs, generator))
