@@ -689,7 +689,7 @@ def _apply_cuda_kstep_host_frames(
                     )
         history = model._request_codec_history.setdefault(request_id, [])
         history.extend(emitted)
-        del history[:-HISTORY_WINDOW]
+        del history[:-_DUPLEX_TURN_END_CODEC_TOKENS]
         if emitted:
             state["last_code"] = emitted[-1]
         bank = getattr(model, "_cuda_kstep_request_bank", None)
@@ -1679,7 +1679,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
 
         ids = info_dict.get("ids")
         previous_codes = ids.get("streaming_prompt_previous_codes") if isinstance(ids, Mapping) else None
-        if self._k_step_frames > 0 and previous_codes is not None:
+        if not isinstance(previous_codes, (torch.Tensor, list, tuple)):
+            raise ValueError("streaming prompt recompute is missing confirmed codec ids")
+        count = previous_codes.numel() if isinstance(previous_codes, torch.Tensor) else len(previous_codes)
+        if count >= _DUPLEX_TURN_END_CODEC_TOKENS:
+            raise ValueError(f"streaming prompt recompute has too many codec ids: {count}")
+        if self._k_step_frames > 0 and count:
             # K-step: the scheduler's confirmed slice carries the 0/1 control
             # rows the two-wide head emits, not codec ids -- feeding them to
             # emb_code would silently rebuild the prompt from continue/stop
@@ -1689,21 +1694,17 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             # values in. The slice only ever covers the frames confirmed
             # since the current prompt, i.e. the tail of that history.
             codec_history = getattr(self, "_request_codec_history", {}).get(request_id)
-            if codec_history is None or len(codec_history) < len(previous_codes):
+            if codec_history is None or len(codec_history) < count:
                 raise ValueError(
                     "K-step streaming prompt recompute is missing confirmed codec frames: "
                     f"history={len(codec_history) if codec_history is not None else 0}, "
-                    f"confirmed={len(previous_codes)}"
+                    f"confirmed={count}"
                 )
-            previous_codes = codec_history[-len(previous_codes) :]
+            previous_codes = codec_history[-count:]
         if isinstance(previous_codes, torch.Tensor):
             code_ids = previous_codes.to(device=self.emb_code[0].weight.device, dtype=torch.long).reshape(-1)
-        elif isinstance(previous_codes, (list, tuple)):
-            code_ids = torch.as_tensor(previous_codes, device=self.emb_code[0].weight.device, dtype=torch.long)
         else:
-            raise ValueError("streaming prompt recompute is missing confirmed codec ids")
-        if code_ids.numel() > _DUPLEX_TURN_END_CODEC_TOKENS - 1:
-            raise ValueError(f"streaming prompt recompute has too many codec ids: {code_ids.numel()}")
+            code_ids = torch.as_tensor(previous_codes, device=self.emb_code[0].weight.device, dtype=torch.long)
         if code_ids.numel() and bool(((code_ids < 0) | (code_ids >= self._codec_eos_id)).any()):
             raise ValueError("streaming prompt recompute codec ids include an invalid or terminal token")
 
