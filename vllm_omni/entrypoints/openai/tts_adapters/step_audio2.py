@@ -41,12 +41,10 @@ class StepAudio2Adapter(ARTTSAdapter):
         """
         system_prompt = request.instructions or "以自然的语速读出下面的文字。"
         # Deploy configs mark non-Mini checkpoints through stage-0 hf_overrides.
-        engine_client = self.ctx.engine_client
+        engine_client: Any = self.ctx.engine_client
         hf_config = getattr(getattr(engine_client, "model_config", None), "hf_config", None)
         variant = getattr(hf_config, "step_audio2_variant", "mini")
         if variant == "base":
-            if engine_client is None:
-                raise RuntimeError("step_audio2 speech requests need the engine client")
             # Upstream examples-base.py encodes the two segments separately.
             tokenizer = await engine_client.get_tokenizer()
             ids = tokenizer.encode(system_prompt + "\n", add_special_tokens=False)
