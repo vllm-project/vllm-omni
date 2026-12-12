@@ -641,7 +641,7 @@ def fake_trt_engine(monkeypatch):
     return FakeEngine
 
 
-def _make_cfm(estimator):
+def _make_cfm(estimator, inference_cfg_rate=0.7):
     from omegaconf import DictConfig
 
     from vllm_omni.model_executor.models.cosyvoice3.code2wav_core.cfm import CausalConditionalCFM
@@ -652,7 +652,7 @@ def _make_cfm(estimator):
             "solver": "euler",
             "t_scheduler": "cosine",
             "training_cfg_rate": 0.2,
-            "inference_cfg_rate": 0.7,
+            "inference_cfg_rate": inference_cfg_rate,
         }
     )
     return CausalConditionalCFM(80, params, n_spks=1, spk_emb_dim=80, estimator=estimator)
@@ -828,3 +828,48 @@ def test_dynamic_session_selects_profile_or_preserves_serial_fallback(monkeypatc
     assert wrapper._pool.qsize() == 1
     expected_switches = [(1, stream.cuda_stream)] if expected_profile == 1 else []
     assert context.profile_switches == expected_switches
+
+
+def _flow_inputs(requests, length=4):
+    generator = torch.Generator().manual_seed(7)
+    x = torch.randn(requests, 80, length, generator=generator)
+    mu = torch.randn(requests, 80, length, generator=generator)
+    mask = torch.ones(requests, 1, length)
+    spks = torch.randn(requests, 80, generator=generator)
+    cond = torch.randn(requests, 80, length, generator=generator)
+    return x, mu, mask, spks, cond, torch.tensor([0.0, 0.25, 0.625, 1.0])
+
+
+@pytest.mark.parametrize("requests", [1, 3])
+def test_cfm_trt_without_guidance_keeps_paired_batches(fake_trt_engine, requests):
+    engine = fake_trt_engine()
+    wrapper = flow_estimator_trt.TrtContextWrapper(engine, "cpu", io_dtype=torch.float16)
+    cfm = _make_cfm(wrapper, inference_cfg_rate=0.0)
+    x, mu, mask, spks, cond, t_span = _flow_inputs(requests)
+    with torch.inference_mode():
+        out = cfm.solve_euler(x, t_span, mu, mask, spks, cond)
+    calls = engine.context.calls
+    assert calls and all(call[0].shape[0] % 2 == 0 for call in calls)
+    assert out.shape == x.shape and torch.isfinite(out).all()
+
+
+def test_cfm_torch_estimator_without_guidance_runs_only_conditioned_rows():
+    class Estimator(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.batches = []
+
+        def forward(self, x, mask, mu, t, spks, cond):
+            self.batches.append(x.shape[0])
+            return (0.5 * x + mu + spks.unsqueeze(-1) + cond + t[:, None, None]) * mask
+
+    estimator = Estimator()
+    x, mu, mask, spks, cond, t_span = _flow_inputs(3)
+    with torch.inference_mode():
+        out = _make_cfm(estimator, inference_cfg_rate=0.0).solve_euler(x, t_span, mu, mask, spks, cond)
+        expected = x.clone()
+        for step in range(1, len(t_span)):
+            t = t_span[step - 1].expand(3)
+            expected = expected + (t_span[step] - t_span[step - 1]) * Estimator()(expected, mask, mu, t, spks, cond)
+    assert estimator.batches == [3, 3, 3]
+    torch.testing.assert_close(out, expected)

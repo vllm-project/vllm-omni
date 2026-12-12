@@ -392,6 +392,7 @@ class StageConfigFactory:
                 revision=revision,
             ),
             user_deploy_config,
+            revision=revision,
         )
         if deploy_config_pipe is not None:
             return deploy_config_pipe
@@ -407,6 +408,7 @@ class StageConfigFactory:
                     trust_remote_code=trust_remote_code,
                     revision=revision,
                 ),
+                revision=revision,
             )
             if pipeline_cfg is not None:
                 return pipeline_cfg
@@ -449,12 +451,14 @@ class StageConfigFactory:
         cls,
         hf_config: PretrainedConfig | None,
         deploy_config: DeployConfig | None,
+        *,
+        revision: str | None = None,
     ) -> PipelineConfig | None:
         """Resolve an explicit pipeline override from a loaded deploy config."""
         if deploy_config is None or deploy_config.pipeline is None:
             return None
 
-        pipeline_cfg = resolve_pipeline_config(deploy_config.pipeline, hf_config)
+        pipeline_cfg = resolve_pipeline_config(deploy_config.pipeline, hf_config, revision=revision)
         if pipeline_cfg is None:
             raise KeyError(
                 f"Pipeline {deploy_config.pipeline!r} from deploy config is not registered "
