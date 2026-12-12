@@ -3358,13 +3358,21 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             return "(<audio>./</audio>)"
         raise ValueError("Only image, video or audio modality is supported")
 
-    def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
+    def __init__(self, *, vllm_config: VllmConfig, prefix: str = "", encoder_only: bool = False):
         super().__init__()
         from vllm_omni.platforms import current_omni_platform
 
         config: MiniCPMOConfig = vllm_config.model_config.hf_config
         multimodal_config = vllm_config.model_config.multimodal_config
 
+        consumer = getattr(config, "duplex_encoder_instance", False) is True and not encoder_only
+        if consumer and (
+            getattr(vllm_config.model_config, "session_mode", "turn") != "duplex"
+            or not current_omni_platform.is_cuda()
+            or vllm_config.parallel_config.tensor_parallel_size != 1
+        ):
+            raise ValueError("duplex_encoder_instance requires a CUDA duplex Thinker with tensor_parallel_size=1")
+        self.uses_encoder_worker = consumer
         self.config = config
         self._duplex_max_sessions = int(getattr(vllm_config.model_config, "duplex_max_sessions", 1) or 1)
         self._enforce_eager = bool(vllm_config.model_config.enforce_eager)
@@ -3381,7 +3389,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         )
 
         # Initialize vision encoder (SigLIP)
-        if multimodal_config.get_limit_per_prompt("image"):
+        if not consumer and multimodal_config.get_limit_per_prompt("image"):
             # Set attention implementation
             # Match the reference vision attention for CUDA duplex: SDPA can
             # change the generated scene descriptions over a long AV session.
@@ -3414,32 +3422,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         else:
             self.vpm = None
 
-        config_dict = config.to_dict()
-        use_qwen3 = config_dict.get("attention_bias") is False
-        if use_qwen3:
-            from transformers import Qwen3Config as _Qwen3Config
-
-            text_config = _Qwen3Config.from_dict(config_dict)
-            llm_arch = "Qwen3ForCausalLM"
-        else:
-            text_config = Qwen2Config.from_dict(config_dict)
-            llm_arch = "Qwen2ForCausalLM"
-        from vllm_omni.model_executor.models.minicpmo_4_5.config import (
-            patch_minicpmo_remote_config,
-        )
-
-        patch_minicpmo_remote_config(text_config)
-        text_vllm_config = (
-            vllm_config.with_hf_config(text_config)
-            if callable(getattr(vllm_config, "with_hf_config", None))
-            else vllm_config
-        )
-        self.llm = init_vllm_registered_model(
-            vllm_config=text_vllm_config,
-            prefix=maybe_prefix(prefix, "llm"),
-            hf_config=text_config,
-            architectures=[llm_arch],
-        )
+        self.llm = None if encoder_only else self._init_language_model(vllm_config, config, prefix)
 
         extra = vllm_config.additional_config or {}
         per_request_rope = extra.get("enable_per_request_rope", extra.get("minicpmo_request_rope", False))
@@ -3449,7 +3432,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         else:
             self.rope_row_offsets = None
 
-        embed_dim = self.llm.config.hidden_size
+        embed_dim = config.hidden_size
 
         # Initialize 3D Resampler
         self.resampler_max_frames = int(extra.get("minicpmo_resampler_max_frames", 0))
@@ -3470,7 +3453,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         self._vision_graph_encoder: VisionGraphEncoder | None = None
 
         # Initialize audio encoder (APM) and audio projection
-        if getattr(config, "init_audio", True) and hasattr(config, "audio_config") and config.audio_config is not None:
+        if not consumer and getattr(config, "init_audio", True) and getattr(config, "audio_config", None) is not None:
             self.apm = MiniCPMWhisperEncoder(config.audio_config)
             audio_output_dim = int(self.apm.config.encoder_ffn_dim // 4)
             self.audio_avg_pooler = nn.AvgPool1d(config.audio_pool_step, stride=config.audio_pool_step)
@@ -3488,7 +3471,37 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             self._encode_audio_transformer if current_omni_platform.is_npu() else self._encode_audio_features
         )
         self._audio_encoder_graph = make_encoder_graph(audio_forward, vllm_config)
-        self.make_empty_intermediate_tensors = self.llm.make_empty_intermediate_tensors
+        if self.llm is not None:
+            self.make_empty_intermediate_tensors = self.llm.make_empty_intermediate_tensors
+
+    @staticmethod
+    def _init_language_model(vllm_config, config, prefix):
+        config_dict = config.to_dict()
+        use_qwen3 = config_dict.get("attention_bias") is False
+        if use_qwen3:
+            from transformers import Qwen3Config as _Qwen3Config
+
+            text_config = _Qwen3Config.from_dict(config_dict)
+            llm_arch = "Qwen3ForCausalLM"
+        else:
+            text_config = Qwen2Config.from_dict(config_dict)
+            llm_arch = "Qwen2ForCausalLM"
+        from vllm_omni.model_executor.models.minicpmo_4_5.config import (
+            patch_minicpmo_remote_config,
+        )
+
+        patch_minicpmo_remote_config(text_config)
+        text_vllm_config = (
+            vllm_config.with_hf_config(text_config)
+            if callable(getattr(vllm_config, "with_hf_config", None))
+            else vllm_config
+        )
+        return init_vllm_registered_model(
+            vllm_config=text_vllm_config,
+            prefix=maybe_prefix(prefix, "llm"),
+            hf_config=text_config,
+            architectures=[llm_arch],
+        )
 
     def _init_request_rope(self, vllm_config) -> None:
         from copy import copy

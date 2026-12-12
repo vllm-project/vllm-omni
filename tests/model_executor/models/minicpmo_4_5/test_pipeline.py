@@ -171,6 +171,7 @@ class TestDeployTopology:
         assert stages[0].attention_backend == ("TRITON_ATTN" if platform == "cuda" else None)
         cuda_flash_talker_profiles = {
             "minicpmo_4_5.yaml",
+            "minicpmo_4_5_duplex_1e1pd.yaml",
             "minicpmo_4_5_3gpu_stage1_replicas.yaml",
             "minicpmo_4_5_4gpu_stage1_replicas.yaml",
             "minicpmo_4_5_2device.yaml",

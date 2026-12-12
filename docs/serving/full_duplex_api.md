@@ -183,6 +183,13 @@ vllm serve openbmb/MiniCPM-o-4_5 --omni \
   --port 8091
 ```
 
+To run MiniCPM-o with a separate encoder on the same CUDA GPU, use
+`--deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_1e1pd.yaml`.
+This single-rank profile gives the encoder its own process and keeps prefill
+and decode together in the Thinker. The two processes transfer embeddings on the GPU using CUDA IPC.
+Allow space in `/dev/shm` for one batch when CUDA IPC is unavailable or an
+output exceeds the 16 MiB device buffer.
+
 Stream a mono, PCM16, 16 kHz WAV file with the provided client:
 
 ```bash
