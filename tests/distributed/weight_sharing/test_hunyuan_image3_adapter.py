@@ -291,6 +291,7 @@ def test_private_load_filters_fused_shared_mlp(adapter, suffix):
 
     model.load_weights.side_effect = load_weights
     loader = loader_cls()
+    loader.od_config = SimpleNamespace(lora_application="runtime")
     loader.counter_before_loading_weights = time.perf_counter()
     loader._get_expected_parameter_names = Mock(return_value={shared, private})
     loader.get_all_weights = Mock(return_value=iter([(checkpoint_key, torch.ones(1)), (private, private_tensor)]))

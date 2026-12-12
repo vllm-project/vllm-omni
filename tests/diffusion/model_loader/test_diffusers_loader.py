@@ -1134,7 +1134,7 @@ class _UnsupportedOnlineQuantMethod:
 
 def _compact_layer_offload_config(
     components: list[str],
-    layer_options: dict[str, dict[str, str]],
+    layer_options: dict[str, dict[str, str | int]],
 ) -> SimpleNamespace:
     return _loader_config(
         dtype=torch.float32,
@@ -1357,7 +1357,16 @@ def test_dlo_plan_loads_component_sources_outside_planned_dit(monkeypatch):
     assert loader.take_host_weight_plan() is plan
 
 
-def test_dlo_plan_fallback_runs_ordinary_loader(monkeypatch):
+@pytest.mark.parametrize(
+    ("application", "backing", "expected_calls"),
+    [
+        ("runtime", BackingKind.CHECKPOINT_MMAP, ["plan", "read", "load", "process"]),
+        ("runtime", BackingKind.PINNED, ["read", "load", "process"]),
+        ("startup-merge", BackingKind.CHECKPOINT_MMAP, ["prepare", "read", "load", "process"]),
+        ("startup-merge", BackingKind.PINNED, ["prepare", "read", "load", "process"]),
+    ],
+)
+def test_dlo_ordinary_loader_preserves_startup_fusion(monkeypatch, application, backing, expected_calls):
     import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
 
     od_config = _loader_config(
@@ -1366,29 +1375,138 @@ def test_dlo_plan_fallback_runs_ordinary_loader(monkeypatch):
             data_parallel_size=1, sequence_parallel_size=1, use_hsdp=False, tensor_parallel_size=1
         ),
         quantization_config=None,
+        lora_application=application,
         diffusion_attention_schedule=None,
         enable_distributed_layerwise_offload=True,
         dlo_use_allgather=False,
         model="unused",
     )
     loader = DiffusersPipelineLoader(LoadConfig(), od_config)
-    model = nn.Module()
+
+    class StartupFusionPipeline(nn.Module):
+        supports_startup_lora_fusion = True
+        _offload_plan = OffloadPlan(component_backing={"transformer": backing})
+
+    model = StartupFusionPipeline()
     model.transformer = nn.Linear(2, 2, bias=False)
     calls: list[str] = []
 
     loader._init_from_load_format = lambda *_args, **_kwargs: model  # type: ignore[method-assign]
-    loader.load_weights = lambda _model: calls.append("load")  # type: ignore[method-assign]
     loader._process_weights_after_loading = lambda *_args: calls.append("process")  # type: ignore[method-assign]
     loader._apply_skip_softmax_calibration = lambda _model: None  # type: ignore[method-assign]
-    monkeypatch.setattr(
-        loader_mod,
-        "build_checkpoint_mmap_plan",
-        lambda *_args, **_kwargs: HostWeightPlanResult(None, "not direct-compatible"),
-    )
+
+    def get_weights(_model):
+        calls.append("read")
+        return iter([("transformer.weight", torch.ones_like(model.transformer.weight))])
+
+    def load_weights(weights):
+        calls.append("load")
+        return {name for name, _ in weights}
+
+    def plan_direct_weights(*_args, **_kwargs):
+        calls.append("plan")
+        return HostWeightPlanResult(None, "not direct-compatible")
+
+    monkeypatch.setattr(loader, "get_all_weights", get_weights)
+    monkeypatch.setattr(model, "prepare_startup_lora", lambda: calls.append("prepare"), raising=False)
+    monkeypatch.setattr(model, "load_weights", load_weights, raising=False)
+    monkeypatch.setattr(loader_mod, "build_checkpoint_mmap_plan", plan_direct_weights)
 
     assert loader.load_model(load_device="cpu") is model
-    assert calls == ["load", "process"]
+    assert calls == expected_calls
     assert loader.take_host_weight_plan() is None
+
+
+def test_dlo_fuses_startup_lora_before_offload_with_managed_adaln(monkeypatch):
+    from vllm.lora.lora_model import LoRAModel
+    from vllm.lora.lora_weights import LoRALayerWeights
+
+    from vllm_omni.diffusion.models.minimax_h3.startup_lora import MiniMaxH3StartupLoRA
+
+    config = _compact_layer_offload_config(["dit"], {"dit": {"weight_transfer": "rank-local", "resident_layers": 1}})
+    config.lora_application = "startup-merge"
+    loader = DiffusersPipelineLoader(LoadConfig(), config)
+    base = torch.ones(2, 2)
+    adaln = torch.eye(2)
+    target = "transformer.proj"
+    adapter = LoRAModel(1, 1, {target: LoRALayerWeights(target, 1, 1, torch.tensor([[1.0, 2.0]]), torch.ones(2, 1))})
+
+    class StartupFusionPipeline(nn.Module):
+        supports_startup_lora_fusion = True
+        _offload_plan = OffloadPlan(independently_managed_submodules=frozenset({"transformer.adaln_proj"}))
+
+        def __init__(self):
+            super().__init__()
+            self.transformer = nn.Module()
+            self.transformer.proj = nn.Linear(2, 2, bias=False)
+            self.transformer.adaln_proj = nn.Linear(2, 2, bias=False)
+
+        def prepare_startup_lora(self):
+            self.fusion = MiniMaxH3StartupLoRA(adapter, 1.0)
+
+        @torch.no_grad()
+        def load_weights(self, weights):
+            params = dict(self.named_parameters())
+            loaded = set()
+            for name, weight in weights:
+                self.fusion.load_weight(name.removeprefix("transformer."), torch.Tensor.copy_, params[name], weight)
+                loaded.add(name)
+            self.fusion.validate()
+            return loaded
+
+    model = StartupFusionPipeline()
+    monkeypatch.setattr(loader, "_init_from_load_format", lambda *_args, **_kwargs: model)
+    monkeypatch.setattr(
+        loader,
+        "get_all_weights",
+        lambda _model: iter([(f"{target}.weight", base), ("transformer.adaln_proj.weight", adaln)]),
+    )
+    monkeypatch.setattr(loader, "_apply_skip_softmax_calibration", lambda _model: None)
+    monkeypatch.setattr(
+        loader_module, "build_checkpoint_mmap_plan", lambda *_args, **_kwargs: pytest.fail("unexpected mmap plan")
+    )
+    attached = []
+    attach = loader._attach_offload_startup_state
+
+    def check_offload_startup_state(loaded_model):
+        torch.testing.assert_close(loaded_model.transformer.proj.weight, torch.tensor([[2.0, 3.0], [2.0, 3.0]]))
+        torch.testing.assert_close(loaded_model.transformer.adaln_proj.weight, adaln)
+        attached.append(loaded_model)
+        attach(loaded_model)
+
+    monkeypatch.setattr(loader, "_attach_offload_startup_state", check_offload_startup_state)
+
+    assert loader.load_model(load_device="cpu") is model
+    assert attached == [model]
+    assert loader.take_host_weight_plan() is None
+
+
+@pytest.mark.parametrize("application", ["startup-merge", "runtime"])
+def test_taomate_inherited_hook_does_not_enable_startup_fusion(mocker, application):
+    from vllm_omni.diffusion.models.taomate_h3.pipeline import TaoMateH3Pipeline
+
+    od_config = _loader_config(
+        lora_application=application,
+        quantization_config=None,
+        parallel_config=DiffusionParallelConfig(),
+    )
+    loader = DiffusersPipelineLoader(LoadConfig(), od_config)
+    model = TaoMateH3Pipeline.__new__(TaoMateH3Pipeline)
+    nn.Module.__init__(model)
+    prepare = mocker.patch.object(model, "prepare_startup_lora")
+    read_weights = mocker.patch.object(loader, "get_all_weights", return_value=iter(()))
+    load = mocker.patch.object(model, "load_weights", return_value=set())
+
+    if application == "startup-merge":
+        with pytest.raises(ValueError, match="startup-merge is not supported by TaoMateH3Pipeline"):
+            loader.load_weights(model)
+        read_weights.assert_not_called()
+        load.assert_not_called()
+    else:
+        loader.load_weights(model)
+        read_weights.assert_called_once_with(model)
+        load.assert_called_once()
+    prepare.assert_not_called()
 
 
 def test_dlo_mmap_plan_with_distilled_lora_falls_back_to_ordinary_loader(monkeypatch):
@@ -2731,7 +2849,6 @@ def test_pinned_dit_keeps_the_ordinary_loader():
     from types import SimpleNamespace
 
     from vllm_omni.diffusion.model_loader.diffusers_loader import _dit_modules_for_mmap_plan
-    from vllm_omni.diffusion.offloader.offload_plan import BackingKind, OffloadPlan
 
     modules = SimpleNamespace(
         dit_names=["transformer", "transformer_2"],
