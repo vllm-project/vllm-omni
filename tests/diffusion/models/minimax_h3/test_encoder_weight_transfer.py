@@ -1,0 +1,170 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
+import pytest
+import torch
+
+from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.models.minimax_h3 import encoder as encoder_module
+from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3
+from vllm_omni.diffusion.models.minimax_h3.encoder import MiniMaxH3Qwen3VLEncoder
+from vllm_omni.diffusion.models.minimax_h3.encoder_config import encoder_weight_transfer
+from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache
+from vllm_omni.diffusion.offloader.sequential_backend import (
+    SequentialOffloadHook,
+    sequential_offload_staging_active,
+)
+
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+@pytest.mark.parametrize(
+    "config,expected",
+    [
+        (None, False),
+        ({}, False),
+        ({"encoder_weight_transfer": False}, False),
+        ({"encoder_weight_transfer": True}, True),
+    ],
+)
+def test_transfer_boolean(config, expected):
+    assert encoder_weight_transfer(config) is expected
+
+
+@pytest.mark.parametrize("value", ["off", "packed", None, 0, 1])
+def test_transfer_rejects_non_boolean(value):
+    with pytest.raises(TypeError, match="encoder_weight_transfer must be a boolean"):
+        encoder_weight_transfer({"encoder_weight_transfer": value})
+
+
+@pytest.mark.parametrize(
+    "mode,components,device,local,enabled,expected",
+    [
+        ("module", ["text_encoder"], "npu", True, True, True),
+        ("module", ["text_encoder"], "npu", True, False, False),
+        (None, [], "npu", True, True, True),
+        ("module", ["dit"], "npu", True, True, False),
+        ("layer", ["text_encoder"], "npu", True, True, False),
+        ("dlo", [], "npu", True, True, False),
+        ("submodule", [], "npu", True, True, False),
+        ("none", [], "npu", True, True, False),
+        ("module", ["text_encoder"], "cuda", True, True, False),
+        ("module", ["text_encoder"], "npu", False, True, False),
+    ],
+)
+def test_pipeline_enables_only_selected_whole_component(mocker, mode, components, device, local, enabled, expected):
+    mocker.patch.object(pipeline_minimax_h3, "get_local_device", return_value=mocker.Mock(type=device))
+    stop = RuntimeError("stop before checkpoint loading")
+    mocker.patch.object(pipeline_minimax_h3, "is_minimax_h3_modular", side_effect=stop)
+    config = OmniDiffusionConfig(
+        parallel_config=DiffusionParallelConfig(),
+        diffusion_attention_schedule=None,
+        additional_config={"encoder_weight_transfer": enabled},
+        model_loaded={"text_encoder": local},
+        diffusion_offload_config={"mode": mode, "components": components} if mode in ("module", "layer") else None,
+        enable_cpu_offload=mode is None,
+        enable_distributed_layerwise_offload=mode == "dlo",
+        enable_submodule_offload=mode == "submodule",
+        model=None,
+        revision=None,
+    )
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    with pytest.raises(RuntimeError) as error:
+        pipeline.__init__(od_config=config)
+    assert error.value is stop
+    assert pipeline._encoder_weight_transfer is expected
+    assert pipeline._offload_plan.encoder_block_attrs == (
+        MiniMaxH3Pipeline._offload_plan.encoder_block_attrs if local else {}
+    )
+
+
+@pytest.fixture
+def encoder(mocker):
+    obj = MiniMaxH3Qwen3VLEncoder("unused", device=torch.device("cpu"), load_model=False)
+    obj.device_target = mocker.Mock(type="npu")
+    obj.vision = torch.nn.Module()
+    obj.vision.patch_embed = torch.nn.Linear(2, 2)
+    obj.vision.blocks = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
+    obj.text_model = torch.nn.Module()
+    obj.text_model.embed_tokens = torch.nn.Embedding(4, 2)
+    obj.text_model.layers = torch.nn.ModuleList([torch.nn.Linear(2, 2)])
+    obj.text_model.block_offloader = None
+    return obj
+
+
+def test_prepare_stages_all_weights_without_device_retention(mocker, encoder):
+    cache = mocker.Mock(spec=BoundedAllocatorCache)
+    mocker.patch.object(encoder_module, "BoundedAllocatorCache", return_value=cache)
+    factory = mocker.patch.object(encoder_module, "PinnedModuleStager")
+    assert encoder.prepare_weight_offload(pin_memory=False) is factory.return_value
+    factory.assert_called_once_with(
+        [
+            encoder.vision.patch_embed,
+            encoder.text_model.embed_tokens,
+            *encoder.vision.blocks,
+            *encoder.text_model.layers,
+        ],
+        encoder.device_target,
+        pin_memory=False,
+        cache_retention=cache,
+        retain_device_storage=False,
+        pack_by_dtype=True,
+    )
+
+
+@pytest.mark.parametrize("block_offload", [False, True])
+def test_prepare_rejects_layer_offload(encoder, block_offload):
+    encoder._omni_layerwise_enabled = not block_offload
+    encoder.text_model.block_offloader = object() if block_offload else None
+    with pytest.raises(RuntimeError, match="requires whole-component offload"):
+        encoder.prepare_weight_offload(pin_memory=False)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_sequential_stager_owns_encoder_load_and_release(mocker, encoder, fail):
+    pipeline = MiniMaxH3Pipeline.__new__(MiniMaxH3Pipeline)
+    torch.nn.Module.__init__(pipeline)
+    pipeline.device = encoder.device_target
+    pipeline.text_encoder = encoder
+    pipeline.transformer = torch.nn.Linear(2, 2)
+    pipeline.video_vae, pipeline.audio_vae = torch.nn.Linear(2, 2), torch.nn.Linear(2, 2)
+    pipeline._encoder_weight_transfer = True
+    stager = mocker.Mock()
+    stager.retain_device_storage = False
+    prepare = mocker.patch.object(encoder, "prepare_weight_offload", return_value=stager)
+    mocker.patch.object(pipeline_minimax_h3.current_omni_platform, "synchronize")
+    mocker.patch.object(pipeline_minimax_h3.current_omni_platform, "get_free_memory", return_value=0)
+    moves = mocker.spy(SequentialOffloadHook, "_move_params")
+    pipeline.enable_omni_model_cpu_offload(device=torch.device("cpu"), pin_memory=False, use_hsdp=False)
+    hook = encoder._hook_registry.get_hook(SequentialOffloadHook._HOOK_NAME)
+    assert hook._stager is stager
+    assert not sequential_offload_staging_active(encoder)
+    prepare.assert_called_once_with(pin_memory=False)
+    hidden = torch.ones(2)
+    encode = mocker.patch.object(
+        encoder, "encode_ids", return_value=hidden, side_effect=RuntimeError("encode failed") if fail else None
+    )
+    for _ in range(2):
+        if fail:
+            with pytest.raises(RuntimeError, match="encode failed"):
+                pipeline._encode_text_hidden(torch.arange(2), {})
+        else:
+            assert pipeline._encode_text_hidden(torch.arange(2), {}) is hidden
+    assert stager.method_calls == [mocker.call.load(), mocker.call.offload()] * 2
+    assert encode.call_args.kwargs["return_on_device"] is True
+    assert all(call.args[0] is not encoder for call in moves.call_args_list)
+    pipeline.disable_omni_model_cpu_offload()
+    assert encoder._hook_registry.get_hook(SequentialOffloadHook._HOOK_NAME) is None
+
+
+def test_default_layerwise_staging_preserves_unpacked_policy(mocker, encoder):
+    encoder._omni_layerwise_enabled = True
+    encoder._omni_layerwise_hooks = []
+    factory = mocker.patch.object(encoder_module, "BoundedAllocatorCache")
+    stager = mocker.patch.object(encoder_module, "PinnedModuleStager")
+    encoder.load_to_device()
+    factory.assert_not_called()
+    assert stager.call_args.kwargs.get("cache_retention") is None
+    assert not stager.call_args.kwargs.get("pack_by_dtype", False)
+    stager.return_value.load.assert_called_once_with()

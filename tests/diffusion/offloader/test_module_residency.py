@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import weakref
 from contextlib import contextmanager
 
 import pytest
@@ -63,6 +64,57 @@ def _aliased_modules() -> tuple[nn.Module, nn.Module]:
     return left, right
 
 
+@pytest.mark.parametrize("fail_at,error", [(1, RuntimeError), (2, RuntimeError), (1, MemoryError)])
+def test_packed_allocation_failure_releases_packs_and_preserves_masters(
+    monkeypatch, patched_runtime, mocker, fail_at, error
+):
+    left, right = _aliased_modules()
+    expected = [tensor.detach().clone() for tensor in (left.weight, right.weight, left.state, right.state)]
+    original_empty = torch.empty
+    original_copy = residency_module._copy_groups_to_cpu
+    allocated = []
+    attempts = 0
+    copy_calls = 0
+
+    def allocate(*args, **kwargs):
+        nonlocal attempts
+        if kwargs.get("pin_memory"):
+            attempts += 1
+            if attempts == fail_at:
+                raise error("pinned allocation failed")
+            value = original_empty(*args, **{**kwargs, "pin_memory": False})
+            allocated.append(weakref.ref(value))
+            return value
+        return original_empty(*args, **kwargs)
+
+    def copy_to_cpu(*args, **kwargs):
+        nonlocal copy_calls
+        copy_calls += 1
+        assert not kwargs["pin_memory"]
+        assert all(ref() is None for ref in allocated), "release earlier packs before allocating fallback masters"
+        return original_copy(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", allocate)
+    monkeypatch.setattr(residency_module, "_copy_groups_to_cpu", copy_to_cpu)
+    stager = PinnedModuleStager(
+        [left, right],
+        torch.device("cpu"),
+        pin_memory=True,
+        pack_by_dtype=True,
+        cache_retention=mocker.Mock(spec=BoundedAllocatorCache),
+    )
+    assert attempts == fail_at
+    assert copy_calls == 1
+    assert all(ref() is None for ref in allocated)
+    assert not any(group.master.is_pinned() for group in stager._groups)
+    for transition in (stager.load, stager.offload):
+        transition()
+        assert left.weight.untyped_storage().data_ptr() == right.weight.untyped_storage().data_ptr()
+        assert left.state.untyped_storage().data_ptr() == right.state.untyped_storage().data_ptr()
+        for actual, reference in zip((left.weight, right.weight, left.state, right.state), expected, strict=True):
+            torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize("inference_parameter", [False, True])
 def test_inference_staging_preserves_parameter_version_tracking(patched_runtime, mocker, inference_parameter):
     with torch.inference_mode(inference_parameter):
@@ -97,7 +149,8 @@ def test_inference_staging_preserves_projection_cache_invalidation(patched_runti
             assert ExactProjectionCache._signature(module) != signature
 
 
-def test_module_group_preserves_parameter_and_buffer_storage_aliases(patched_runtime, mocker):
+@pytest.mark.parametrize("pack_by_dtype", [False, True])
+def test_module_group_preserves_parameter_and_buffer_storage_aliases(patched_runtime, mocker, pack_by_dtype):
     left, right = _aliased_modules()
     expected_left_weight = left.weight.detach().clone()
     expected_right_weight = right.weight.detach().clone()
@@ -109,6 +162,7 @@ def test_module_group_preserves_parameter_and_buffer_storage_aliases(patched_run
         torch.device("cpu"),
         pin_memory=False,
         cache_retention=retention,
+        pack_by_dtype=pack_by_dtype,
     )
 
     master_weight_ptr = left.weight.untyped_storage().data_ptr()
@@ -139,6 +193,59 @@ def test_module_group_preserves_parameter_and_buffer_storage_aliases(patched_run
     assert torch.equal(left.state, expected_left_state)
     assert torch.equal(right.state, expected_right_state)
     retention.release_if_needed.assert_called_once_with(force=False)
+
+
+def test_packed_offload_preserves_strided_offset_aliases_across_requests(patched_runtime, mocker):
+    """Slab offsets must not overwrite a strided view or its cross-module alias."""
+    storage = torch.arange(16, dtype=torch.float32)
+    left, right = nn.Module(), nn.Module()
+    left.bias = nn.Parameter(torch.tensor([101.0, 102.0]))
+    left.weight = nn.Parameter(storage[2:14].reshape(3, 4).t())
+    right.weight = nn.Parameter(storage[6:14].reshape(2, 4))
+    expected = torch.tensor([[2.0, 6.0, 10.0], [3.0, 7.0, 11.0], [4.0, 8.0, 12.0], [5.0, 9.0, 13.0]])
+    stager = PinnedModuleStager(
+        [left, right],
+        torch.device("cpu"),
+        pin_memory=False,
+        cache_retention=mocker.Mock(spec=BoundedAllocatorCache),
+        pack_by_dtype=True,
+    )
+    for _ in range(2):
+        stager.load()
+        assert left.weight.stride() == (1, 4)
+        assert left.weight.untyped_storage().data_ptr() == right.weight.untyped_storage().data_ptr()
+        assert right.weight.storage_offset() - left.weight.storage_offset() == 4
+        torch.testing.assert_close(left.weight, expected, rtol=0, atol=0)
+        left.weight.data[0, 1] = -99
+        assert right.weight[0, 0].item() == -99
+        stager.offload()
+        torch.testing.assert_close(left.weight, expected, rtol=0, atol=0)
+        torch.testing.assert_close(left.bias, torch.tensor([101.0, 102.0]), rtol=0, atol=0)
+
+
+def test_pack_by_dtype_keeps_module_boundaries_and_values(patched_runtime, mocker):
+    left, right = nn.Linear(4, 2), nn.Linear(4, 2)
+    left.register_buffer("position_ids", torch.arange(4, dtype=torch.int64))
+    expected = [
+        tensor.detach().clone() for module in (left, right) for tensor in (*module.parameters(), *module.buffers())
+    ]
+    stager = PinnedModuleStager(
+        [left, right],
+        torch.device("cpu"),
+        pin_memory=False,
+        cache_retention=mocker.Mock(spec=BoundedAllocatorCache),
+        pack_by_dtype=True,
+    )
+
+    assert left.weight.untyped_storage().data_ptr() == left.bias.untyped_storage().data_ptr()
+    assert left.weight.untyped_storage().data_ptr() != right.weight.untyped_storage().data_ptr()
+    assert left.weight.untyped_storage().data_ptr() != left.position_ids.untyped_storage().data_ptr()
+    stager.load()
+    stager.offload()
+
+    actual = [tensor for module in (left, right) for tensor in (*module.parameters(), *module.buffers())]
+    for value, reference in zip(actual, expected, strict=True):
+        assert value.dtype == reference.dtype and torch.equal(value, reference)
 
 
 def test_staging_transitions_are_idempotent_and_reuse_one_event(patched_runtime, mocker):

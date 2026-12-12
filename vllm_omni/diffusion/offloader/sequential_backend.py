@@ -313,7 +313,16 @@ def sequential_offload_staging_active(module: nn.Module) -> bool:
     Fixed staging storage keeps CUDA-graph-captured weight pointers valid
     across offload/load swaps.
     """
-    return SequentialOffloadHook._module_stager(module) is not None
+    stager = SequentialOffloadHook._module_stager(module)
+    return stager is not None and stager.retain_device_storage
+
+
+def set_sequential_offload_stager(module: nn.Module, stager: PinnedModuleStager) -> None:
+    """Use prepared immutable CPU masters for a selected component's swaps."""
+    hook = _get_sequential_offload_hook(module)
+    if not hook.offload_after_context or hook._stager is not None:
+        raise ValueError("Sequential staging requires a selected component without an existing stager")
+    hook._stager = stager
 
 
 @contextmanager
