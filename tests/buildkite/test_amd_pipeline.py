@@ -4216,18 +4216,24 @@ def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
     group = _find_group("TTS E2E Weekly", AMD_WEEKLY_PIPELINE)
     labels = [step["label"] for step in group["steps"]]
 
+    # The V1-only Audex and YuE2 owners left this group with ModelRunner V1.
+    # Their MRV2 online cases run in "Speech and Omni Parity · 1-GPU".
     assert "Audex TTS/TTA/S2S · 1-GPU" not in labels
+    assert "YuE2 online · 1-GPU" not in labels
+    parity = _find_step("Speech and Omni Parity · 1-GPU", AMD_WEEKLY_PIPELINE)
+    for path in (
+        "tests/e2e/online_serving/test_audex_tta.py",
+        "tests/e2e/online_serving/test_audex_tts.py",
+        "tests/e2e/online_serving/test_yue2.py",
+    ):
+        assert _steps_selecting_node(AMD_WEEKLY_PIPELINE, path) == [parity]
     for path in (
         "tests/e2e/offline_inference/test_audex_tts.py",
         "tests/e2e/offline_inference/test_audex_s2s.py",
         "tests/e2e/offline_inference/test_audex_s2t.py",
         "tests/e2e/offline_inference/test_audex_tta.py",
-        "tests/e2e/online_serving/test_audex_tta.py",
-        "tests/e2e/online_serving/test_audex_tts.py",
     ):
         assert _steps_selecting_node(AMD_WEEKLY_PIPELINE, path) == []
-    assert "YuE2 online · 1-GPU" not in labels
-    assert _steps_selecting_node(AMD_WEEKLY_PIPELINE, "tests/e2e/online_serving/test_yue2.py") == []
     assert set(jobs) < set(labels)
     for label, expected in jobs.items():
         step = _find_step(label, AMD_WEEKLY_PIPELINE)
@@ -6772,7 +6778,7 @@ def test_weekly_final_diffusion_parity_qualifiers_are_blocking() -> None:
         "Bagel online · 2-GPU",
         "Bagel multi-replica · 4-GPU",
     }
-    assert len(steps) == 74
+    assert len(steps) == 75
     assert len(promoted_labels) == 13
     assert {step["label"] for step in steps if step["label"] in promoted_labels} == promoted_labels
     assert all(step["grade"] == "Blocking" for step in steps)
