@@ -10,6 +10,7 @@ to DiffusionModelRunner.
 
 from __future__ import annotations
 
+import functools
 import gc
 import multiprocessing as mp
 import os
@@ -85,6 +86,8 @@ from vllm_omni.diffusion.sched.interface import (
     NewRequestData,
     validate_new_request_data_identity,
 )
+from vllm_omni.diffusion.vae_tile_admission import VaeTileBudget
+from vllm_omni.diffusion.vae_tile_runtime import VaeTileDrainTimeoutError, VaeTileRuntime
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config, resolve_diffusion_moe_lora_token_capacity
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput
@@ -436,6 +439,51 @@ def _get_mem_allocator_instance() -> Any:
     return get_mem_allocator_instance()
 
 
+def _vae_tile_runtime_of(worker: Any) -> VaeTileRuntime:
+    """Lazily create the per-worker VAE tile runtime.
+
+    Kept lazy and ``__dict__`` based so workers built without ``__init__``
+    (tests, wrappers) behave exactly as before when no runner is registered.
+    """
+    state = vars(worker)
+    runtime = state.get("_vae_tile_runtime")
+    if runtime is None:
+        runtime = VaeTileRuntime()
+        runtime.add_drain_hook(lambda timeout: worker._drain_vae_tile_outputs(timeout))
+        runtime.add_drain_hook(lambda timeout: worker.synchronize_device(timeout=timeout))
+        state["_vae_tile_runtime"] = runtime
+    return runtime
+
+
+def _leases_vae_tile_submission(fn: Callable[..., Any]) -> Callable[..., Any]:
+    @functools.wraps(fn)
+    def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with _vae_tile_runtime_of(self).submission():
+            return fn(self, *args, **kwargs)
+
+    return wrapper
+
+
+def _guards_vae_tile_generation(reason: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    """Run a weight-relocating method behind the VAE tile weight-lifecycle boundary.
+
+    Only active when tile runners are registered; otherwise a no-op.
+    """
+
+    def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def wrapper(self: Any, *args: Any, **kwargs: Any) -> Any:
+            runtime = _vae_tile_runtime_of(self)
+            if not runtime.has_runners:
+                return fn(self, *args, **kwargs)
+            with runtime.weight_mutation(reason):
+                return fn(self, *args, **kwargs)
+
+        return wrapper
+
+    return decorator
+
+
 def _resolve_ir_op_priority(od_config: OmniDiffusionConfig, vllm_config: VllmConfig) -> Any:
     ir_op_priority = current_omni_platform.get_default_ir_op_priority(vllm_config)
     ir_op_priority_func = get_diffusion_ir_op_priority_func(od_config)
@@ -456,6 +504,8 @@ class DiffusionWorker:
     All model-related operations (loading, compilation, execution) are
     delegated to DiffusionModelRunner.
     """
+
+    _async_output_drain: Callable[[float | None], bool] | None = None
 
     def weight_sharing_control(self, operation: str, messages: tuple[bytes, ...] = ()) -> dict[str, object]:
         from vllm_omni.distributed.weight_sharing.worker_session import control_runner
@@ -998,12 +1048,12 @@ class DiffusionWorker:
         return self.model_runner.remove_diffusion_kv_requests(request_ids)
 
     def prepare_kv_for_forward(self, scheduler_output: DiffusionSchedulerOutput):
-        runner = self.model_runner
-        assert runner is not None, "Model runner not initialized"
-        return _run_and_gather_rank_values(
-            "Diffusion KV receive",
-            lambda: runner.prepare_kv_for_forward(scheduler_output),
-        )
+        def prepare_local():
+            with _vae_tile_runtime_of(self).submission():
+                assert self.model_runner is not None, "Model runner not initialized"
+                return self.model_runner.prepare_kv_for_forward(scheduler_output)
+
+        return _run_and_gather_rank_values("Diffusion KV receive", prepare_local)
 
     def init_lora_manager(self) -> None:
         """Initialize the LoRA manager for this worker."""
@@ -1150,6 +1200,40 @@ class DiffusionWorker:
         typed_init_info = engine.parse_init_info(init_info)
         engine.init_transfer_engine(typed_init_info)
 
+    def _drain_vae_tile_outputs(self, timeout: float | None) -> None:
+        if self._async_output_drain is not None and not self._async_output_drain(timeout):
+            raise VaeTileDrainTimeoutError("Diffusion async outputs did not drain before the VAE tile window")
+
+    def register_vae_tile_runner(self, runner: Any, examples: Callable[[], Any]) -> None:
+        """Register a ``VaeTileRunner`` with the bounded examples used to prepare it."""
+        _vae_tile_runtime_of(self).register(runner, examples)
+
+    def prepare_vae_tile_runners(
+        self, limit_bytes: int, peak_headroom_bytes: int = 0, timeout: float | None = None
+    ) -> dict[str, Any]:
+        """Preparation RPC: derive N for every registered runner in an authorized window.
+
+        Must run at startup before ordinary inference is admitted: new
+        submissions are blocked first, in-flight work is drained, preparation
+        runs, and authorization is revoked before the gate reopens. The caller
+        assigns the budget after reserving other resident pipeline work.
+        """
+        runtime = _vae_tile_runtime_of(self)
+        runtime.set_budget(VaeTileBudget(limit_bytes, peak_headroom_bytes))
+        if timeout is None:
+            return runtime.prepare()
+        return runtime.prepare(timeout=timeout)
+
+    def _begin_vae_tile_weight_mutation(self, reason: str) -> None:
+        runtime = _vae_tile_runtime_of(self)
+        if runtime.has_runners and not runtime.mutation_open:
+            runtime.begin_weight_mutation(reason)
+
+    def _end_vae_tile_weight_mutation(self) -> None:
+        runtime = _vae_tile_runtime_of(self)
+        if runtime.mutation_open:
+            runtime.end_weight_mutation()
+
     def start_weight_update(self, update_id: str | None = None) -> None:
         """Start a new weight update session for diffusion model."""
         engine = self._get_weight_transfer_engine()
@@ -1159,6 +1243,7 @@ class DiffusionWorker:
             )
         if update_id is not None and (not isinstance(update_id, str) or not update_id.strip()):
             raise ValueError("update_id must be a non-empty string")
+        self._begin_vae_tile_weight_mutation("weight_update")
         try:
             if update_id is not None:
                 from vllm_omni.lora.weight_transfer import _accepts_update_id
@@ -1177,6 +1262,7 @@ class DiffusionWorker:
                     "Failed to reset weight update target while cleaning up a failed start_weight_update.",
                     exc_info=True,
                 )
+            self._end_vae_tile_weight_mutation()
             raise
         self._weight_update_active = True
         self._weight_update_id: str | None = update_id
@@ -1214,6 +1300,7 @@ class DiffusionWorker:
                     "Failed to reset weight update target while cleaning up a failed update_weights.",
                     exc_info=True,
                 )
+            self._end_vae_tile_weight_mutation()
             raise
 
     def finish_weight_update(self) -> None:
@@ -1226,6 +1313,7 @@ class DiffusionWorker:
         finally:
             self._weight_update_active = False
             self._weight_update_id = None
+            self._end_vae_tile_weight_mutation()
             try:
                 engine.reset_weight_update_target()
             except Exception:
@@ -1258,6 +1346,8 @@ class DiffusionWorker:
                 "Failed to clean up diffusion weight transfer engine during abort_weight_update.",
                 exc_info=True,
             )
+        finally:
+            self._end_vae_tile_weight_mutation()
         return True
 
     def _attention_strategy_runners(self):
@@ -1280,6 +1370,7 @@ class DiffusionWorker:
             runner.set_warmup(active)
         return self.attention_strategy_status()
 
+    @_leases_vae_tile_submission
     def execute_model(
         self,
         req: OmniDiffusionRequest | list[NewRequestData],
@@ -1344,6 +1435,7 @@ class DiffusionWorker:
             return {"dp_rank": get_data_parallel_rank(), "output": output}
         return output
 
+    @_leases_vae_tile_submission
     def execute_model_batch(
         self, scheduler_output: DiffusionSchedulerOutput, od_config: OmniDiffusionConfig
     ) -> BatchRunnerOutput:
@@ -1367,6 +1459,7 @@ class DiffusionWorker:
             profiler.step()
         return output
 
+    @_leases_vae_tile_submission
     def execute_stepwise(self, scheduler_output: DiffusionSchedulerOutput) -> BaseRunnerOutput:
         """Execute one diffusion step by delegating to the model runner."""
         assert self.model_runner is not None, "Model runner not initialized"
@@ -1477,6 +1570,7 @@ class DiffusionWorker:
             return False
         return self.lora_manager.pin_adapter(adapter_id)
 
+    @_guards_vae_tile_generation("sleep")
     def sleep(self, level: int = 1) -> int:
         """
         Put the worker to sleep, offloading model weights.
@@ -1536,6 +1630,7 @@ class DiffusionWorker:
         logger.info(f"[Worker {self.rank}] Memory usage before sleep: {usage_before / GiB_bytes:.2f} GiB.")
         return usage_before
 
+    @_guards_vae_tile_generation("wake_up")
     def wake_up(self, tags: list[str] | None = None) -> bool:
         """
         Wake up the worker from sleep mode.
@@ -1900,6 +1995,7 @@ class WorkerProc:
         # unsynchronized writers can target the same block and drop a message.
         self._result_mq_lock = threading.Lock()
         if not self.od_config.step_execution:
+            self.worker.worker._async_output_drain = self.drain_async_outputs
             self._async_output_queue = queue.Queue()
             self._async_output_thread = threading.Thread(
                 target=self._async_output_loop,
