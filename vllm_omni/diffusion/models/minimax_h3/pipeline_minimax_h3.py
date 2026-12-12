@@ -220,6 +220,7 @@ from .regenerate import (
     resolve_regenerate_adapter,
 )
 from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch
+from .taeh3 import resolve_h3_tae_decoder_path
 from .time_request import (
     MINIMAX_H3_DEFAULT_NUM_INFERENCE_STEPS,
     MINIMAX_H3_SHAPE_PLANNER,
@@ -1610,6 +1611,7 @@ class MiniMaxH3Pipeline(
         self.audio_vae = None
         if self.load_vae_decoder:
             lightvae_decoder_path = resolve_h3_lightvae_decoder_path(od_config.additional_config or {})
+            tae_decoder_path = resolve_h3_tae_decoder_path(od_config.additional_config)
             video_vae_factory = partial(
                 MiniMaxH3VideoVAE,
                 os.path.join(vae_model_path, "video_vae"),
@@ -1621,11 +1623,13 @@ class MiniMaxH3Pipeline(
                     "video_vae_decoder",
                     str(model_path / "vae_decoder_nvfp4/decoder-nvfp4.safetensors")
                     if lightvae_decoder_path is None
+                    and tae_decoder_path is None
                     and (model_path / "vae_decoder_nvfp4/decoder-nvfp4.safetensors").is_file()
                     else None,
                 ),
                 lightvae_decoder_path=lightvae_decoder_path,
                 stack_decode_tiles=od_config.vae_stack_tiles,
+                tae_decoder_path=tae_decoder_path,
                 quantization_config=od_config.quantization_config,
                 allow_decoder_compile=vae_compile_allowed(
                     bool(od_config.enforce_eager),
