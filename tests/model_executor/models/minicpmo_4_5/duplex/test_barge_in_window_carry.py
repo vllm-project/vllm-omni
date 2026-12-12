@@ -1148,6 +1148,51 @@ def test_first_admission_replays_only_the_accepted_open_input(mode, parked):
     assert ops[1].source_request_id == old.request_id
 
 
+def test_uniform_admission_retains_stride_units_instead_of_prefix_dropping(mocker) -> None:
+    """A uniform successor's admission trims by the retention plan, not a prefix drop.
+
+    A barge-in / response.cancel successor is a fresh seq==1 request, so the
+    admission trim is the only one before its first prefill. With the carried
+    window over the prompt cap, every stride-th evicted unit must keep its
+    chronological slot and the plan must carry the full pre-drop unit list
+    plus the dropped positions — the worker prepends the carried units and
+    deletes exactly those positions.
+    """
+    sched = _scheduler()
+    source = _stage0_id("uni", 0)
+    new = _new_request(_stage0_id("uni", 1))
+    first = _first_input(new, "uniform")
+    first["runtime_config"]["duplex_window_config"]["uniform_retain_stride"] = 2
+    first["runtime_config"]["duplex_window_config"]["uniform_retain_max_tokens"] = 100
+    new.client_index = 3
+    units = [{"length": 10, "generated_token_ids": [41 + i]} for i in range(4)]
+    _kept(sched)["uni"] = {"source": source, "seq": 5, "previous": [], "units": units, "close_on_next_input": False}
+    # 9 prompt tokens + 40 carried = 49; with a cap of 29 the plain prefix
+    # drop would remove units 0 and 1, while the stride-2 plan drops 0 and 2
+    # and keeps the stride-th evictions (positions 1 and 3) in their slots.
+    sched.num_sampled_tokens_per_step = 1
+    sched.max_model_len = 30
+    admit = mocker.patch.object(Scheduler, "add_request")
+
+    sched.add_request(new)
+
+    admit.assert_called_once_with(new)
+    plan = first["stage0_window"]
+    assert plan["mode"] == "uniform"
+    # The worker prepends the full carried list, so the plan names the
+    # pre-drop count and the exact positions to delete.
+    assert plan["carried_units"] == 4
+    assert plan["carried_unit_lengths"] == [10, 10, 10, 10]
+    assert plan["dropped_positions"] == [0, 2]
+    assert plan["replacement_prompt_len"] == 29
+    assert new.num_prompt_tokens == 29
+    # Only the stride-th eviction the plan actually processed carries the
+    # retained mark (position 1); the newest unit (position 3) was never
+    # evicted, so it survives unmarked, exactly like the append-side plan.
+    assert [u["generated_token_ids"] for u in units if u.get("retained") is True] == [[42]]
+    assert [u["generated_token_ids"] for u in new._minicpmo45_window_units] == [[42], [44]]
+
+
 @pytest.mark.parametrize("sample_room", [1, 4])
 @pytest.mark.parametrize("excess", [-1, 0, 1, 109])
 def test_full_history_recovery_at_context_limit(mocker, sample_room, excess):

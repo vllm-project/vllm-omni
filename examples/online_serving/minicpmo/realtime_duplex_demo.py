@@ -1445,7 +1445,7 @@ def parse_args() -> argparse.Namespace:
         help="Stage 0 sampling temperature; omit to preserve the model default.",
     )
     parser.add_argument("--no-realtime-pacing", action="store_true")
-    parser.add_argument("--sliding-window-mode", choices=("off", "basic", "context"), default="off")
+    parser.add_argument("--sliding-window-mode", choices=("off", "basic", "context", "uniform"), default="off")
     parser.add_argument("--basic-window-high-tokens", type=int, default=8000)
     parser.add_argument("--basic-window-low-tokens", type=int, default=6000)
     parser.add_argument("--context-max-units", type=int, default=24)
