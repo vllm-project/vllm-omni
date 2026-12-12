@@ -435,7 +435,6 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
     )
     plugin_id = "qwen3-omni"
     projects_intermediate_outputs = True
-    supports_auxiliary_requests = False
 
     def __init__(self, encode_audio):
         self.data_plane = QwenDataPlane(encode_audio)
@@ -445,6 +444,7 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
         self._history_runtime = QwenHistoryRuntime(DEFAULT_HISTORY_POLICY, {})
         self._history_configuration = None
         self._context_config = DuplexSessionRuntimeConfig()
+        self._supports_auxiliary_override: bool | None = None
         self.max_model_len = 0
         # Checkpoint speaker names, loaded once from the stage-0 model config.
         # ``None`` means "not attempted" (no validation); an empty set means the
@@ -464,15 +464,19 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
                 "qwen_context_policy budget modes cannot be combined with model_custom_options history settings"
             )
         if self._history_configuration == (policy_name, history_limits):
-            self.supports_auxiliary_requests = (
-                runtime_config.qwen_context_policy == "budget_summary" or self._history_runtime.uses_history_context
-            )
             return
         self._history_runtime = QwenHistoryRuntime(policy_name, history_limits)
         self._history_configuration = (policy_name, dict(history_limits))
-        self.supports_auxiliary_requests = (
-            runtime_config.qwen_context_policy == "budget_summary" or self._history_runtime.uses_history_context
-        )
+
+    @property
+    def supports_auxiliary_requests(self) -> bool:
+        if self._supports_auxiliary_override is not None:
+            return self._supports_auxiliary_override
+        return super().supports_auxiliary_requests or self._history_runtime.uses_history_context
+
+    @supports_auxiliary_requests.setter
+    def supports_auxiliary_requests(self, value: bool) -> None:
+        self._supports_auxiliary_override = bool(value)
 
     @property
     def _tool_anchor_window(self) -> int | None:
@@ -535,9 +539,6 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
 
     def history_calibrator(self, runtime_config):
         self._context_config = runtime_config
-        self.supports_auxiliary_requests = (
-            runtime_config.qwen_context_policy == "budget_summary" or self._history_runtime.uses_history_context
-        )
         if runtime_config.history_asr_url is None and runtime_config.history_ms_per_token is None:
             return None
         if self._history_calibrator is None:
@@ -568,9 +569,6 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
         self, *, stage_id: int, runtime_config: DuplexSessionRuntimeConfig
     ) -> DuplexContextViewPolicy | None:
         self._context_config = runtime_config
-        self.supports_auxiliary_requests = (
-            runtime_config.qwen_context_policy == "budget_summary" or self._history_runtime.uses_history_context
-        )
         # Only the Thinker (stage 0) formats conversation history.
         if (
             (not self.uses_context_ledger and not self._history_runtime.behavior.use_media_view)

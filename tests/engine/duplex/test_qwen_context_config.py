@@ -77,3 +77,25 @@ def test_documented_context_overlay_loads_duplex_deployment(tmp_path):
     assert deploy.duplex_session.qwen_context_max_tokens == 4096
     assert deploy.duplex_session.qwen_summary_max_tokens == 512
     assert len(deploy.stages) == 3
+
+
+def test_supports_auxiliary_requests_follows_context_policy_and_legacy_history():
+    from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
+
+    plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
+    assert not plugin.supports_auxiliary_requests
+    plugin._context_config = DuplexSessionRuntimeConfig(qwen_context_policy="budget")
+    assert not plugin.supports_auxiliary_requests
+    plugin._context_config = DuplexSessionRuntimeConfig(qwen_context_policy="budget_summary")
+    assert plugin.supports_auxiliary_requests
+    plugin.configure_server(
+        DuplexSessionRuntimeConfig(
+            qwen_context_policy="legacy",
+            model_custom_options={"history_policy": "incremental"},
+        )
+    )
+    assert plugin.supports_auxiliary_requests
+    plugin.configure_server(DuplexSessionRuntimeConfig(qwen_context_policy="legacy"))
+    assert not plugin.supports_auxiliary_requests
+    plugin.supports_auxiliary_requests = True
+    assert plugin.supports_auxiliary_requests
