@@ -304,3 +304,55 @@ def test_final_backlog_drop_flushes_entire_pending_tail():
         if out is not None:
             emitted.extend(out.codes.audio[0, out.meta.left_context_size :].tolist())
     assert emitted == list(range(1, 41))
+
+
+def test_slow_ar_to_dac_async_chunk_reads_mrv2_frames():
+    transfer_manager = _make_transfer_manager(tensor_payload=True, chunk_frames=1, left_context=0)
+    request = _make_request()
+
+    # A final prefill span: only its last row carries the frame the step sampled.
+    prefill = {
+        "codes": {"audio": torch.tensor([[0, 0, 0], [0, 0, 0], [4, 5, 6]])},
+        "meta": {"codec_frame_valid": torch.tensor([0, 0, 1], dtype=torch.int8)},
+    }
+    payload = slow_ar_to_dac_decoder_async_chunk(transfer_manager, prefill, request)
+    assert payload is not None
+    assert torch.equal(payload.codes.audio, torch.tensor([[4], [5], [6]], dtype=torch.long))
+
+    # The im_end step samples no frame.
+    eos = {
+        "codes": {"audio": torch.tensor([[1, 2, 3]])},
+        "meta": {"codec_frame_valid": torch.tensor([0], dtype=torch.int8)},
+    }
+    assert slow_ar_to_dac_decoder_async_chunk(transfer_manager, eos, request) is None
+    assert len(transfer_manager.code_prompt_token_ids["req"]) == 1
+
+
+def test_mrv2_dac_stream_preserves_each_frame_across_overlapping_windows():
+    from vllm_omni.data_entry_keys import to_dict
+    from vllm_omni.model_executor.models.fish_speech.fish_speech_dac_decoder import FishSpeechDACDecoder
+    from vllm_omni.worker.scheduling_metadata_adapter import DefaultSchedulingMetadataAdapter
+
+    tm = _make_transfer_manager(tensor_payload=True, chunk_frames=25, left_context=25, initial_chunk_frames=4)
+    request = _make_request()
+    adapter = DefaultSchedulingMetadataAdapter(window_codes_as_placeholder=True)
+    decoder = FishSpeechDACDecoder(vllm_config=SimpleNamespace(model_config=SimpleNamespace(model="test")))
+    decoder._codec = SimpleNamespace(decode=lambda codes: codes[:, :1].repeat_interleave(2, dim=-1))
+
+    chunks = []
+    for frame in range(321):
+        step = {
+            "codes": {"audio": torch.full((1, decoder._num_codebooks), frame)},
+            "meta": {"codec_frame_valid": torch.tensor([frame < 320])},
+        }
+        payload = slow_ar_to_dac_decoder_async_chunk(tm, step, request, is_finished=frame == 320)
+        if payload is None:
+            continue
+        info = to_dict(payload)
+        update = adapter.extract(info, model_mode="generation")
+        assert update.prompt_token_ids == (0,)
+        output = decoder(input_ids=torch.tensor(update.prompt_token_ids), runtime_additional_information=[info])
+        chunks.append(output.multimodal_outputs["model_outputs"][0])
+
+    assert bool(payload.meta.finished)
+    torch.testing.assert_close(torch.cat(chunks), torch.arange(320, dtype=torch.float32).repeat_interleave(2))

@@ -11,7 +11,7 @@ For deployment recipes (TTS and multimodal), see [recipes.vllm.ai](https://recip
 ## List of Supported Models
 
 With vLLM 0.34, the Drama 3 / Fish-Omni profile resolves both stages to Model
-Runner V2. End-to-end serving on this profile is unvalidated. Configuration
+Runner V2. CUDA Weekly includes end-to-end tests for this profile. Configuration
 loading rejects the LFM3-Omni and LFM3-Audio profiles because V2 warmup
 cannot initialize their temporal stage. See the
 [Model Runner V2 coverage notes](../configuration/stage_configs.md#model-runner-v2).

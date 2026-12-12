@@ -18,7 +18,7 @@ meta:
 
 model:
   model_id: "fishaudio/drama-3"
-  min_vllm_version: "0.31.0"
+  min_vllm_version: "0.34.0"
   architecture: moe
   parameter_count: "35B"
   active_parameters: "3B"
@@ -46,7 +46,7 @@ omni:
           }' --output output.wav
 
 dependencies:
-  - note: "vLLM-Omni provides the TTS serving backend and the `--omni` serve path. Drama 3 support is in vllm-project/vllm-omni#8900."
+  - note: "Install the matching vLLM wheel first, following the CUDA source installation guide."
     command: "uv pip install git+https://github.com/vllm-project/vllm-omni.git"
 
 features: {}
@@ -82,15 +82,11 @@ guide: |
 
   - **Hardware**: a single CUDA GPU with at least 48 GB. Reference run:
     1x H100 80 GB (stage-0 weights 36.9 GiB).
-  - **vLLM-Omni** with Drama 3 support, on vLLM >= 0.31.
 
   ## Installation
 
-  ```bash
-  uv venv && source .venv/bin/activate
-  uv pip install vllm==0.33.0 --torch-backend=cu130
-  uv pip install git+https://github.com/vllm-project/vllm-omni.git
-  ```
+  Follow the [CUDA source installation guide](https://docs.vllm.ai/projects/vllm-omni/en/latest/getting_started/installation/gpu/#build-wheel-from-source)
+  to install vLLM and vLLM-Omni together.
 
   ## Launch the server
 
