@@ -182,6 +182,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`LiquidAI/LFM3-Audio-2B.md`](./LiquidAI/LFM3-Audio-2B.md) | ASR, audio understanding, TTS, and interleaved text/audio | 1x RTX 4090 24GB |
 | [`LiquidAI/LFM3-Omni-2B.md`](./LiquidAI/LFM3-Omni-2B.md) | Multimodal understanding, TTS, and interleaved text/audio | 1x Ascend 910B1 64GB, 1x RTX 4090 24GB |
 | [`StabilityAI/Stable-Diffusion-3.5.md`](./StabilityAI/Stable-Diffusion-3.5.md) | Text-to-image serving (SD 3.5-medium and SD 3.5-large) | 1x RTX A6000 48GB / 1x Intel Arc Pro B70 32GB |
+| [`Zyphra/ZONOS3-Mini-L4.md`](./Zyphra/ZONOS3-Mini-L4.md) | Online non-streaming TTS with preset voices or a speaker embedding | 1x NVIDIA L4 24GB |
 | [`zai-org/GLM-TTS.md`](./zai-org/GLM-TTS.md) | Online serving for Chinese/English zero-shot voice-cloned TTS | 1x A40 48GB / 2x non-standard RTX 4090 48GB (49,140 MiB each) |
 | [`GLM/GLM-Image.md`](./GLM/GLM-Image.md) | Online serving for image generation | 1x A800 80GB / 2x A800 80GB |
 | [`GLM/GLM-Image-B200.md`](./GLM/GLM-Image-B200.md) | Online text-to-image generation and reference-image editing | 1x NVIDIA B200 (180 GB HBM3e) |

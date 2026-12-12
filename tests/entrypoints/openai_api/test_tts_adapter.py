@@ -105,6 +105,7 @@ EXPECTED_MODEL_TYPES = {
     "moss_tts_nano",
     "moss_tts",
     "higgs_audio_v2",
+    "zonos3",
     "higgs_audio_v3",
     "glm_tts",
     "breeze_tts_2",

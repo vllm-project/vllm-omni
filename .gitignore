@@ -254,6 +254,7 @@ datasets/
 !apps/ComfyUI-vLLM-Omni/example_workflows/*.json
 !apps/ComfyUI-ABC-Preview/example_workflows/*.json
 !vllm_omni/model_executor/models/ming_flash_omni/talker_tn/talker_re.json
+!vllm_omni/model_executor/models/zonos3/languages.json
 # Omni-DuplexEval CI config JSON (e.g. accuracy/omni_duplex_eval)
 !tests/e2e/accuracy/omni_duplex_eval/*.json
 !tests/e2e/accuracy/sensenova_u1_reference.json

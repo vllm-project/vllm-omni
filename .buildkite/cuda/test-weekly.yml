@@ -261,6 +261,26 @@ steps:
             exit $$failed
         mirror_hardwares: l4_1
 
+  - group: ":microphone: ZONOS3-Mini Weekly Test"
+    depends_on: upload-weekly-pipeline
+    if: build.env("NON_CRITICAL") == "1"
+    steps:
+
+      - label: "TTS · ZONOS3-Mini · L4"
+        source_file_dependencies:
+          - tts_zonos3_weekly
+        timeout_in_minutes: 90
+        env:
+          VLLM_OMNI_FAILED_SPEECH_AUDIO_DIR: .
+        artifact_paths:
+          - failed_speech_*
+        commands:
+          - export VLLM_ALLOW_LONG_MAX_MODEL_LEN="1"
+          - export VLLM_USE_DEEP_GEMM="0"
+          - export VLLM_MOE_USE_DEEP_GEMM="0"
+          - pytest -s -v tests/e2e/online_serving/test_zonos3_mini.py -m "slow and L4 and tts" --run-level "full_model"
+        mirror_hardwares: l4_1
+
   - group: ":microphone: Gepard Weekly Test"
     depends_on: upload-weekly-pipeline
     if: build.env("NON_CRITICAL") == "1"
