@@ -243,7 +243,7 @@ steps:
       agent_pool: mi300_1
       depends_on: amd-build
       mirror_hardwares: [amdproduction]
-      grade: NonBlocking
+      grade: Blocking
       timeout_in_minutes: 60
       commands:
         - export VLLM_ROCM_USE_AITER=1
@@ -876,7 +876,7 @@ steps:
   parallelism: 3
   depends_on: amd-build
   mirror_hardwares: [amdproduction]
-  grade: NonBlocking
+  grade: Blocking
   # Two shards measured median 22.7 minutes and max 30.8 from October 19-26.
   # A third shard is the next cut. Re-read --durations=0 before adding a fourth.
   # The command timeout leaves five minutes for the summary artifact.
