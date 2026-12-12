@@ -365,6 +365,11 @@ class OmniSenseNovaVisionForConditionalGeneration(OmniBagelForConditionalGenerat
         llm_config.qk_norm = SENSENOVA_VISION_DEFAULT_QK_NORM
         llm_config.tie_word_embeddings = SENSENOVA_VISION_DEFAULT_TIE_WORD_EMBEDDINGS
 
+    def create_omni_model_state(self, vllm_config, encoder_cache, device):
+        from .model_state import SenseNovaVisionModelState
+
+        return SenseNovaVisionModelState(vllm_config, self, encoder_cache, device)
+
     def get_raw_latent(self) -> None:
         """AR stage produces KV caches, never latents."""
         return None
@@ -387,16 +392,25 @@ class OmniSenseNovaVisionForConditionalGeneration(OmniBagelForConditionalGenerat
         positions: torch.Tensor,
         input_ids: torch.Tensor | None,
         seq_token_counts: Sequence[int],
-        layouts: Sequence[tuple[int, int, int, int] | None],
+        layouts,
     ) -> torch.Tensor:
-        # BAGEL still sets the MoT routing mask and image geometry metadata.
-        # MRv2 already supplies compressed positions for this model.
-        pending_start = len(self._ropes_pending)
-        super()._adjust_positions_for_img2img(positions, input_ids, seq_token_counts, layouts)
+        # MRv2 already supplies compressed positions. Only pack the patch mask.
+        mask = torch.zeros_like(positions, dtype=torch.bool)
+        patches = 0
         end = 0
-        for count, metadata in zip(seq_token_counts, self._ropes_pending[pending_start:]):
+        for count, layout in zip(seq_token_counts, layouts, strict=True):
+            start = end
             end += int(count)
-            metadata["ropes"] = [int(positions[end - 1].item()) + 1]
+            metadata = {"ropes": [positions[end - 1] + 1]}
+            if layout is not None:
+                for left, right in layout.patch_ranges:
+                    mask[start + left : start + right] = True
+                    patches += right - left
+                metadata.update(image_shape=list(layout.image_shape), prefill_position_count=layout.end)
+            self._ropes_pending.append(metadata)
+        self._vae_token_mask = mask if patches else None
+        self._has_vae_tokens = patches > 0
+        self._has_non_vae_tokens = patches < len(mask)
         return positions
 
     def _resize_to_stride(self, pixel_values: torch.Tensor) -> torch.Tensor:
