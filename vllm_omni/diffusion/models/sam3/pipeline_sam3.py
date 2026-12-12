@@ -20,6 +20,7 @@ masks, ``xyxy`` pixel boxes and scores.
 from __future__ import annotations
 
 import itertools
+import os
 import sys
 from collections.abc import Iterable, Iterator
 from typing import Any
@@ -43,6 +44,18 @@ from vllm_omni.diffusion.models.sam3.sam3_model import (
     Sam3DetectorConfig,
     Sam3VisionNeck,
     load_sam3_weights,
+)
+from vllm_omni.diffusion.models.sam3.sam3_multiplex_tracker import (
+    Sam3MultiplexTracker,
+    Sam3MultiplexTrackerConfig,
+    Sam3MultiplexTrackerNeck,
+    is_sam3_multiplex_tensor,
+    load_sam3_multiplex_weights,
+)
+from vllm_omni.diffusion.models.sam3.sam3_multiplex_video import (
+    Sam3MultiplexVideoConfig,
+    Sam3MultiplexVideoSegmenter,
+    Sam3MultiplexVideoState,
 )
 from vllm_omni.diffusion.models.sam3.sam3_tracker import Sam3Tracker, Sam3TrackerConfig
 from vllm_omni.diffusion.models.sam3.sam3_video import Sam3VideoConfig, Sam3VideoSegmenter, Sam3VideoState
@@ -169,6 +182,26 @@ def rle_counts(masks: torch.Tensor) -> list[list[int]]:
     return encoded
 
 
+def _raise_if_native_sam31_checkpoint(model: str, revision: str | None) -> None:
+    """Replace the opaque "Cannot find any model weights" with a pointer to the converter."""
+    names: list[str] = []
+    try:
+        if os.path.isdir(model):
+            names = os.listdir(model)
+        else:
+            from huggingface_hub import snapshot_download
+
+            names = os.listdir(snapshot_download(model, revision=revision, local_files_only=True))
+    except Exception:  # best effort only; the normal loader reports real problems
+        return
+    if "sam3.1_multiplex.pt" in names and not any(name.endswith(".safetensors") for name in names):
+        raise ValueError(
+            f"{model!r} holds only Meta's native sam3.1_multiplex.pt, which the loader cannot read. "
+            "Convert it first: python tools/convert_sam31_checkpoint.py --sam31 <snapshot> --out <dir>, "
+            "then serve <dir>."
+        )
+
+
 class Sam3Pipeline(nn.Module, SupportImageInput):
     """Registered for both ``Sam3Model`` (image) and ``Sam3VideoModel`` (combined) checkpoints."""
 
@@ -176,6 +209,7 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
         super().__init__()
         self.od_config = od_config
         model = od_config.model
+        _raise_if_native_sam31_checkpoint(model, od_config.revision)
         config = get_hf_file_to_dict("config.json", model)
         if not config:
             raise ValueError(f"SAM3 checkpoint {model!r} has no config.json")
@@ -198,6 +232,9 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
             for module in (self.tracker, self.tracker_neck):
                 for param in module.parameters():
                     param.is_checkpoint_optional = True
+        self.multiplex_video_config = Sam3MultiplexVideoConfig()
+        self.multiplex_tracker: Sam3MultiplexTracker | None = None
+        self.multiplex_tracker_neck: Sam3MultiplexTrackerNeck | None = None
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
                 model_or_path=model,
@@ -212,10 +249,13 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         tracker_tensors: list[tuple[str, torch.Tensor]] = []
+        multiplex_tensors: list[tuple[str, torch.Tensor]] = []
 
         def detector_weights():
             for name, tensor in weights:
-                if self.tracker is not None and name.startswith(("tracker_model.", "tracker_neck.")):
+                if is_sam3_multiplex_tensor(name):
+                    multiplex_tensors.append((name, tensor))
+                elif self.tracker is not None and name.startswith(("tracker_model.", "tracker_neck.")):
                     tracker_tensors.append((name, tensor))
                 else:
                     yield name, tensor
@@ -223,7 +263,20 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
         loaded = {"detector." + name for name in load_sam3_weights(self.detector, detector_weights())}
         if self.tracker is not None:
             loaded |= self._load_tracker_weights(tracker_tensors)
-        return loaded
+        return loaded | self._load_multiplex_weights(multiplex_tensors)
+
+    def _load_multiplex_weights(self, tensors: list[tuple[str, torch.Tensor]]) -> set[str]:
+        if not tensors:
+            return set()
+        multiplex_config = Sam3MultiplexTrackerConfig()
+        self.multiplex_tracker = Sam3MultiplexTracker(multiplex_config).to(device=self._device, dtype=torch.float32)
+        self.multiplex_tracker_neck = Sam3MultiplexTrackerNeck(
+            multiplex_config, self.config.vision_config.backbone_config.hidden_size
+        ).to(device=self._device, dtype=torch.float32)
+        load_sam3_multiplex_weights(self.multiplex_tracker, self.multiplex_tracker_neck, tensors)
+        self.tracker = self.tracker_neck = self.video_config = None
+        names = {"multiplex_tracker." + name for name, _ in self.multiplex_tracker.named_parameters()}
+        return names | {"multiplex_tracker_neck." + name for name, _ in self.multiplex_tracker_neck.named_parameters()}
 
     def _load_tracker_weights(self, tensors: list[tuple[str, torch.Tensor]]) -> set[str]:
         """Load Transformers-layout ``tracker_model.*`` / ``tracker_neck.*`` tensors, or disable video."""
@@ -255,7 +308,7 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
 
     @property
     def supports_video(self) -> bool:
-        return self.tracker is not None
+        return self.tracker is not None or self.multiplex_tracker is not None
 
     @property
     def _device(self) -> torch.device:
@@ -333,7 +386,11 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
 
     @torch.inference_mode()
     def segment_video(self, video: Any, prompts: list[str]) -> dict[str, Any]:
-        assert self.tracker is not None and self.tracker_neck is not None and self.video_config is not None
+        multiplex = self.multiplex_tracker is not None
+        if multiplex and len(prompts) != 1:
+            raise ValueError("SAM 3.1 video segmentation tracks exactly one text prompt per request")
+        if not multiplex:
+            assert self.tracker is not None and self.tracker_neck is not None and self.video_config is not None
         frames, fps = _video_frames(video)
         head = list(itertools.islice(frames, _POINTER_LOOKAHEAD))
         if not head:
@@ -346,32 +403,47 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
             )
             mask = tokens["attention_mask"].to(self._device)
             prompt_features.append((self.detector.encode_text(tokens["input_ids"].to(self._device), mask), mask.bool()))
-        state = Sam3VideoState(
-            # Only the first frames' count matters (object-pointer window); a long video is "unbounded".
-            num_frames=len(head) if len(head) < _POINTER_LOOKAHEAD else sys.maxsize,
-            video_height=int(height),
-            video_width=int(width),
-            dtype=self._dtype,
-            prompts=prompts,
-            prompt_features=prompt_features,
-        )
-        segmenter = Sam3VideoSegmenter(self.video_config, self.detector, self.tracker, self.tracker_neck)
+        num_frames = len(head) if len(head) < _POINTER_LOOKAHEAD else sys.maxsize
+        use_autocast = multiplex and self._dtype == torch.bfloat16
+        if multiplex:
+            state = Sam3MultiplexVideoState(
+                num_frames=num_frames,
+                video_height=int(height),
+                video_width=int(width),
+                dtype=torch.float32,
+                prompt_features=prompt_features[0],
+            )
+            segmenter = Sam3MultiplexVideoSegmenter(
+                self.multiplex_video_config, self.detector, self.multiplex_tracker, self.multiplex_tracker_neck
+            )
+        else:
+            state = Sam3VideoState(
+                num_frames=num_frames,
+                video_height=int(height),
+                video_width=int(width),
+                dtype=self._dtype,
+                prompts=prompts,
+                prompt_features=prompt_features,
+            )
+            segmenter = Sam3VideoSegmenter(self.video_config, self.detector, self.tracker, self.tracker_neck)
         pixel_frames = (self._pixel_values(frame) for frame in itertools.chain(head, frames))
         results = []
-        for out in segmenter.propagate(state, pixel_frames):
-            post = segmenter.postprocess(state, out)
-            results.append(
-                {
-                    "object_ids": post["object_ids"].tolist(),
-                    "scores": post["scores"].float().tolist(),
-                    "boxes": post["boxes"].float().cpu().tolist(),
-                    "rle": rle_counts(post["masks"]),
-                }
-            )
+        with torch.autocast(self._device.type, dtype=torch.bfloat16, enabled=use_autocast):
+            for out in segmenter.propagate(state, pixel_frames):
+                post = segmenter.postprocess(state, out)
+                results.append(
+                    {
+                        "object_ids": post["object_ids"].tolist(),
+                        "scores": post["scores"].float().tolist(),
+                        "boxes": post["boxes"].float().cpu().tolist(),
+                        "rle": rle_counts(post["masks"]),
+                    }
+                )
         object_prompts = {}
         for frame in results:
             for obj_id in frame["object_ids"]:
-                object_prompts.setdefault(obj_id, prompts[state.obj_id_to_prompt_id.get(obj_id, 0)])
+                prompt_index = 0 if multiplex else state.obj_id_to_prompt_id.get(obj_id, 0)
+                object_prompts.setdefault(obj_id, prompts[prompt_index])
         return {
             "width": int(width),
             "height": int(height),
@@ -415,7 +487,8 @@ class Sam3Pipeline(nn.Module, SupportImageInput):
         if not self.supports_video:
             return DiffusionOutput(
                 error="This SAM3 checkpoint has no tracker weights; serve a Transformers-format Sam3VideoModel "
-                "checkpoint for video segmentation.",
+                "checkpoint (facebook/sam3) or a SAM 3.1 safetensors checkpoint that includes the tracker.model.* "
+                "tensors for video segmentation.",
                 error_status_code=400,
             )
         try:
