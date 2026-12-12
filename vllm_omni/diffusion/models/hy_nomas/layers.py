@@ -6,6 +6,7 @@ import math
 
 import torch
 from torch import nn
+from vllm.platforms import current_platform
 
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
@@ -41,9 +42,18 @@ class TimestepEmbedder(nn.Module):
     def __init__(self, hidden, **kwargs):
         super().__init__()
         self.mlp = nn.Sequential(nn.Linear(256, hidden, **kwargs), nn.SiLU(), nn.Linear(hidden, hidden, **kwargs))
+        self._freqs: dict[torch.device, torch.Tensor] = {}
 
     def forward(self, t):
-        freqs = torch.exp(-math.log(10000) * torch.arange(128, dtype=torch.float32, device=t.device) / 128)
+        if current_platform.is_rocm():
+            # ROCm's device exp differs from the CPU exp of the reference by 1 ulp on some frequencies.
+            # Cached per device so the warm step stays free of host copies.
+            freqs = self._freqs.get(t.device)
+            if freqs is None:
+                freqs = torch.exp(-math.log(10000) * torch.arange(128, dtype=torch.float32, device="cpu") / 128)
+                freqs = self._freqs.setdefault(t.device, freqs.to(t.device))
+        else:
+            freqs = torch.exp(-math.log(10000) * torch.arange(128, dtype=torch.float32, device=t.device) / 128)
         angles = t.flatten()[:, None].float() * freqs[None]
         values = torch.cat((torch.cos(angles), torch.sin(angles)), dim=-1).view(*t.shape, 256)
         return self.mlp(values.to(self.mlp[0].weight.dtype))

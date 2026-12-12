@@ -20,7 +20,9 @@ from vllm_omni.diffusion.models.hy_nomas import decoder_kernels as k
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
+rocm = hardware_marks(res={"rocm": "MI325"}, num_cards=1)
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available() or not HAS_TRITON, reason="CUDA and Triton required")
+triton_tier = pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="the Triton QK tier serves CUDA only")
 
 
 def use_eager(monkeypatch):
@@ -54,14 +56,14 @@ def eager_qk(x, cos, sin, norm_t, norm_hw):
 @pytest.mark.parametrize(
     "tier,batch,heads,dim,dtype,stacked",
     [
-        ("triton", 1, 8, 128, torch.bfloat16, False),
-        ("triton", 1, 32, 128, torch.bfloat16, False),
-        ("triton", 2, 8, 128, torch.bfloat16, False),
+        pytest.param("triton", 1, 8, 128, torch.bfloat16, False, marks=triton_tier),
+        pytest.param("triton", 1, 32, 128, torch.bfloat16, False, marks=triton_tier),
+        pytest.param("triton", 2, 8, 128, torch.bfloat16, False, marks=triton_tier),
         # Q and K as strided views of a stacked QKV projection.
-        ("triton", 2, 32, 128, torch.bfloat16, True),
-        ("triton", 2, 8, 128, torch.bfloat16, True),
-        ("compile", 2, 8, 64, torch.bfloat16, False),
-        ("compile", 1, 8, 128, torch.float16, True),
+        pytest.param("triton", 2, 32, 128, torch.bfloat16, True, marks=triton_tier),
+        pytest.param("triton", 2, 8, 128, torch.bfloat16, True, marks=triton_tier),
+        pytest.param("compile", 2, 8, 64, torch.bfloat16, False, marks=rocm),
+        pytest.param("compile", 1, 8, 128, torch.float16, True, marks=rocm),
     ],
 )
 @torch.inference_mode()
@@ -101,6 +103,7 @@ def _free_gib():
 
 
 @requires_cuda
+@triton_tier
 @pytest.mark.skipif(_free_gib() < 10, reason="needs about 10 GiB of free GPU memory")
 @torch.inference_mode()
 def test_decoder_triton_offsets_past_int32(monkeypatch):
@@ -123,9 +126,9 @@ def test_decoder_triton_offsets_past_int32(monkeypatch):
     "grid,tile,batch",
     [
         # 704x1280 decoder window.
-        ((10, 44, 80), 8, 1),
+        pytest.param((10, 44, 80), 8, 1, marks=rocm),
         # Partial 2x2 edge tiles, two batch elements.
-        ((1, 18, 34), 8, 2),
+        pytest.param((1, 18, 34), 8, 2, marks=rocm),
     ],
 )
 @torch.inference_mode()

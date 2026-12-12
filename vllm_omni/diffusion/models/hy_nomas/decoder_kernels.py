@@ -15,7 +15,8 @@ The fusion takes the fastest exact implementation that applies:
    reproduces ATen's reduction order, so no FP32 squares are materialized.
 2. ``torch.compile`` with ``emulate_precision_casts`` for other widths, dtypes,
    strides and accelerators. Mean squares stay in ATen to keep its summation
-   order, at the cost of one extra FP32 pass.
+   order, at the cost of one extra FP32 pass. On ROCm their rsqrt stays in
+   ATen too, since Inductor's rsqrt rounds differently there.
 3. ``None`` on CPU, under autograd or inside an outer compile; callers then run
    the eager math.
 
@@ -127,10 +128,20 @@ def _qk_norm_mrope(x, mean_t, mean_hw, eps, weight_t, weight_hw, cos, sin, secti
     return apply_mrope(normalized, cos, sin, sections).to(x.dtype)
 
 
+def _qk_scale_mrope(x, inv_rms_t, inv_rms_hw, weight_t, weight_hw, cos, sin, sections):
+    temporal, spatial = x.float().chunk(2, dim=-1)
+    temporal = weight_t * (temporal * inv_rms_t)
+    spatial = weight_hw * (spatial * inv_rms_hw)
+    normalized = torch.cat((temporal, spatial), dim=-1)
+    return apply_mrope(normalized, cos, sin, sections).to(x.dtype)
+
+
 @cache
 def _compiled(name: str):
     if name == "square":
         return _compile_exact(_square)
+    if name == "qk_scale":
+        return _compile_exact(_qk_scale_mrope)
     return _compile_exact(_qk_norm_mrope)
 
 
@@ -196,7 +207,14 @@ def split_norm_rope(
         part = x[:, first:last]
         mean_t = _mean_square(part[..., :half])
         mean_hw = _mean_square(part[..., half:])
-        out[:, first:last] = _compiled("qk")(
-            part, mean_t, mean_hw, eps, weight_t, weight_hw, cos[:, first:last], sin[:, first:last], sections
-        )
+        if current_platform.is_rocm():
+            inv_rms_t = torch.rsqrt(mean_t + eps)
+            inv_rms_hw = torch.rsqrt(mean_hw + eps)
+            out[:, first:last] = _compiled("qk_scale")(
+                part, inv_rms_t, inv_rms_hw, weight_t, weight_hw, cos[:, first:last], sin[:, first:last], sections
+            )
+        else:
+            out[:, first:last] = _compiled("qk")(
+                part, mean_t, mean_hw, eps, weight_t, weight_hw, cos[:, first:last], sin[:, first:last], sections
+            )
     return out
