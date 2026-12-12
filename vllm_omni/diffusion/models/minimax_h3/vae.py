@@ -443,9 +443,15 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
             self.remote.to(device=initial_device)
         install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
-        # The three decoder fast paths below are XPU-only: they were written
-        # against the XPU kernels/compile stack and validated there. CUDA and
-        # Ascend A5 use the installer above. Like
+        # The three decoder fast paths below were written against the XPU
+        # kernels/compile stack and validated there; the FP16 weight cast alone
+        # is also available on NPU, as an opt-in. CUDA and Ascend A5 use the
+        # installer above instead -- install_h3_vae_optimizations binds the
+        # fused CUDA operators, or on A5 the NPU operators behind
+        # additional_config.video_vae_fused_ops, and neither of those paths
+        # persists the decoder weights in FP16, so this cast stays orthogonal to
+        # them. On every other device the checkpoint's reference decoder runs
+        # unchanged and none of the switches prints or installs anything. Like
         # install_h3_vae_optimizations, they target the checkpoint's own
         # decoder, so a replacement (NVFP4) decoder skips them too.
         _xpu = device.type == "xpu" and decoder_path is None
@@ -473,17 +479,52 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
                 len(_blocks),
                 device,
             )
-        if _xpu and os.environ.get("H3_VAE_FP16_WEIGHTS", "1") == "1" and decoder is not None:
+        # Ascend decodes under the same FP16 autocast and never installs the CUDA path either, so the same cast
+        # applies there. It is opt-in on NPU (H3_VAE_FP16_WEIGHTS=1); the XPU default stays on.
+        _npu = device.type == "npu" and decoder_path is None
+        _fp16_weights = os.environ.get("H3_VAE_FP16_WEIGHTS", "1" if _xpu else "0") == "1"
+        # Persisting the weights in FP16 only matches reference decode while the decode itself runs
+        # in FP16, because it is that autocast which would otherwise re-cast them on every tile.
+        # ``decode_dtype`` is a runtime value, not a device constant -- the NVFP4 decoder sets it to
+        # BF16 above -- so check it here instead of leaving the invariant to ``decoder_path``.
+        if (_xpu or _npu) and _fp16_weights and decoder is not None and self.decode_dtype is torch.float16:
             # CUDA path (ops/vae/__init__.py) persists decoder-block Linear weights in fp16 so autocast does not re-cast
             # every weight on every tile; on XPU that path is never installed. Same cast, env-gated.
             from vllm_omni.diffusion.models.minimax_h3.ops.vae import _decoder_block_linears as _h3_dbl
 
-            _linears = _h3_dbl(decoder) or []
-            for _lin in _linears:
-                _lin.to(dtype=torch.float16)
-            logger.info(
-                "[H3_VAE_FP16_WEIGHTS] %d decoder-block linears persisted as fp16 device=%s", len(_linears), device
-            )
+            if decoder_quant is not None:
+                # ``install_h3_vae_mxfp8`` above replaced every decoder-block ``nn.Linear`` with its
+                # own MXFP8 adapter, which keeps the weight in BF16 and may already have been
+                # transposed to the NZ layout. ``_decoder_block_linears`` matches on ``nn.Linear``,
+                # so it finds nothing and this cast is a no-op either way -- but report that reason
+                # rather than fall through to the structural warning below, which would blame the
+                # checkpoint for a combination that is merely redundant. MXFP8 is the stronger
+                # setting of the two and keeps its own weights.
+                logger.info(
+                    "[H3_VAE_FP16_WEIGHTS] not applied: video_vae MXFP8 owns the decoder-block "
+                    "linears and holds them in its own layout device=%s",
+                    device,
+                )
+            else:
+                _linears = _h3_dbl(decoder) or ()
+                for _lin in _linears:
+                    _lin.to(dtype=torch.float16)
+                if _linears:
+                    logger.info(
+                        "[H3_VAE_FP16_WEIGHTS] %d decoder-block linears persisted as fp16 device=%s",
+                        len(_linears),
+                        device,
+                    )
+                else:
+                    # _decoder_block_linears returns None unless the decoder matches the CUDA fused
+                    # path's structural contract, so an enabled switch can legitimately cast nothing
+                    # (a Lite or future decoder). Name that reason rather than report a count of zero,
+                    # which reads as if the switch were installed and found no work.
+                    logger.warning(
+                        "[H3_VAE_FP16_WEIGHTS] enabled but this decoder does not match the fused-path structure, "
+                        "so no weights were cast device=%s",
+                        device,
+                    )
         self.model = self.remote.model
         self._stager = None
         self._encoder_stager = None
