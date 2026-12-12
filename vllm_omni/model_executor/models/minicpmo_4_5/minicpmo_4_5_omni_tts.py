@@ -2844,20 +2844,20 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 self._cuda_kstep_rng_offsets,
                 getattr(self, "_cuda_kstep_rng_increment", 0),
             )
-        finished_snapshot = workspace.finished.clone()
-        last_snapshot = workspace.last_tokens.clone()
-        deltas: list[torch.Tensor] = []
-        valids: list[torch.Tensor] = []
-        finished_flags: list[torch.Tensor] = []
-        emits = workspace.emits
-        tokens = workspace.tokens
+        # Snapshot each reusable workspace once. The output rows own disjoint
+        # slices and outlive rebinding the workspace to other requests.
+        tokens = workspace.tokens.T.clone(memory_format=torch.contiguous_format)
+        emits = workspace.emits.T.clone(memory_format=torch.contiguous_format)
+        deltas = list(tokens.unsqueeze(-1).unbind())
+        valids = list(emits.unbind())
+        finished_flags = list(workspace.finished.clone().split(1))
+        last_codes = workspace.last_tokens.clone().split(1)
         native_valid_counts = getattr(self, "_cuda_kstep_native_valid_counts", None)
         for row, (info, state) in enumerate(zip(infos, states)):
             # Keep the full width and let the consumer crop via the
             # ``meta.codec_frame_valid`` contract; masked_select would need a
             # blocking read of the replay just launched.
-            delta = tokens[:, row].clone().unsqueeze(1)
-            valid = emits[:, row].clone()
+            delta = deltas[row]
             old_codes = state.get("codes")
             if not isinstance(old_codes, torch.Tensor):
                 old_codes = hidden.new_empty((0,), dtype=torch.long)
@@ -2874,12 +2874,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             # ``last_tokens`` keeps the pre-step id when nothing emits, so the
             # unconditional snapshot matches the host loop's ``if emitted``
             # without a device->host read.
-            state["_kstep_last_code"] = last_snapshot[row : row + 1].clone()
+            state["_kstep_last_code"] = last_codes[row]
             info["audio_state"] = state
             info["audio_codes"] = {"current": current, "accumulated": state["codes"]}
-            deltas.append(delta)
-            valids.append(valid)
-            finished_flags.append(finished_snapshot[row : row + 1].clone())
         # compute_logits expects request-major [B*K, 2] control rows.
         stop = workspace.stops.transpose(0, 1).reshape(-1, 1).long()
         self.batch_stop_logits = hidden.new_full((stop.shape[0], 2), float("-inf")).scatter_(1, stop, 0.0)

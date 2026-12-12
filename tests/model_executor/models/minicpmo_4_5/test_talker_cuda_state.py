@@ -461,6 +461,8 @@ def test_model_binding_commit_and_batch_compaction():
     assert rebound is state
     assert rebound.storage_key() == storage_key
     assert rebound.history.data_ptr() == address
+    assert [delta.flatten().tolist() for delta in deltas_out] == [[3, VOCAB_SIZE - 1], [4, 5]]
+    assert [v.tolist() for v in valids_out] == [[True, False], [True, True]]
     assert [flag.item() for flag in output.multimodal_outputs["meta"]["finished"]] == [True, False]
     assert rebound.history[0, -2:].tolist() == [4, 5]
     assert rebound.history[1].tolist() == [-1] * HISTORY_WINDOW
