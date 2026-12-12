@@ -196,6 +196,7 @@ class MockResponse:
         self.status = status
         self.reason = "OK" if status == 200 else "Error"
         self.headers = headers or {}
+        self.content = self
         self._chunks = chunks
         self._delay = delay_between_chunks
         self._delays = delays
@@ -1399,11 +1400,11 @@ async def test_probe_render_is_marked_in_the_export(mocker, monkeypatch, tmp_pat
         mock_session = mocker.AsyncMock()
         mock_session.post = mocker.MagicMock(
             return_value=MockResponse(
-                200, [_pcm_s16le_sine(0.5, 0.25)], {"X-Audio-Sample-Rate": "48000", "X-Audio-Channels": "1"}
+                200, [_pcm_s16le_sine(0.5, 0.25)], headers={"X-Audio-Sample-Rate": "48000", "X-Audio-Channels": "1"}
             )
         )
         req_input.request_id = rid
-        out = asyncio.run(patch.async_request_openai_audio_speech(req_input, mock_session))
+        out = await patch.async_request_openai_audio_speech(req_input, mock_session)
         assert out.success is True
 
     await patch._await_pending_audio_saves()
