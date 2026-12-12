@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import Any, ClassVar, cast
@@ -106,6 +107,18 @@ def _fix_wan22_residual_vae_keys(
         converted[prefix + tail] = value
 
     return converted
+
+
+def wan_vae_crop_halo() -> int:
+    """Latent margin added to each crop in ``crop`` mode (``VLLM_OMNI_WAN_VAE_CROP_HALO``, default 2)."""
+    raw = os.environ.get("VLLM_OMNI_WAN_VAE_CROP_HALO", "2")
+    try:
+        halo = int(raw)
+    except ValueError:
+        halo = -1
+    if halo < 0:
+        raise ValueError(f"VLLM_OMNI_WAN_VAE_CROP_HALO must be an integer >= 0, got {raw!r}")
+    return halo
 
 
 class OmniAutoencoderKLWan(AutoencoderKLWan):
@@ -482,6 +495,7 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
     # Runtime-only spatial decode setting; checkpoint configuration is unchanged.
     # Values above one trade memory and convolution rounding for fewer launches.
     spatial_temporal_chunk_size: int | None = None
+    vae_tile_per_rank: bool = False
 
     @classmethod
     def from_pretrained(cls, *args: Any, **kwargs: Any):
@@ -508,26 +522,79 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
         self.clear_cache()
 
     def tile_split(self, z: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
+        """Distributed tile split: one tile per rank on a 2D rank grid, same blend overlap and merge.
+
+        The fixed 256-pixel tiles at a 192-pixel stride decode about 1.65x the frame at 720p and
+        spread 28 uneven tiles over 8 ranks; sizing the stride to the rank grid (2 x 4 on 8 ranks,
+        53 x 48 latent tiles) decodes about 1.25x with equal work per rank. Only the distributed
+        executor calls this (single-rank tiling keeps diffusers' fixed tiles).
+        Opt-in with ``--vae-tile-per-rank`` (``OmniDiffusionConfig.vae_tile_per_rank``); otherwise
+        the fixed tiles.
+        """
+        if (
+            not self.vae_tile_per_rank
+            or self.distributed_executor.parallel_mode != "tile"
+            or self.config.patch_size is not None
+        ):
+            return self._tile_split_fixed(z)
+        ratio = self.spatial_compression_ratio
+        overlap = (int(self.tile_sample_min_height) - int(self.tile_sample_stride_height)) // ratio
+        _, _, _, height, width = z.shape
+        ranks = min(int(self.distributed_executor.parallel_size), int(self.distributed_executor.world_size))
+        rows, cols = self._crop_grid(height, width, ranks, overlap // 2)
+        # Tile starts come from the grid's partition boundaries, not a ceil-divided uniform stride:
+        # a uniform stride can yield fewer tiles than the grid (49 latents over 8 columns at stride
+        # 7 gives 7 tiles), leaving ranks idle. Tile (i, j) covers its partition plus ``overlap``
+        # latents past its end, so the next tile blends over the same rows/columns as the fixed split.
+        row_bounds, col_bounds = self._partition(height, rows), self._partition(width, cols)
+        _, _, num_frames, _, _ = z.shape
+        tasks: list[TileTask] = []
+        for i in range(rows):
+            h0, h1 = row_bounds[i], min(height, row_bounds[i + 1] + overlap)
+            for j in range(cols):
+                w0, w1 = col_bounds[j], min(width, col_bounds[j + 1] + overlap)
+                frames = [z[:, :, k : k + 1, h0:h1, w0:w1] for k in range(num_frames)]
+                tasks.append(TileTask(len(tasks), (i, j), frames, workload=(h1 - h0) * (w1 - w0)))
+        tile_spec = {
+            "sample_height": height * ratio,
+            "sample_width": width * ratio,
+            "blend_height": overlap * ratio,
+            "blend_width": overlap * ratio,
+            # Per-row / per-column kept extents (pixels); tile_merge uses them instead of one stride.
+            "tile_sample_strides_height": [(row_bounds[i + 1] - row_bounds[i]) * ratio for i in range(rows)],
+            "tile_sample_strides_width": [(col_bounds[j + 1] - col_bounds[j]) * ratio for j in range(cols)],
+        }
+        return tasks, GridSpec(split_dims=(3, 4), grid_shape=(rows, cols), tile_spec=tile_spec, output_dtype=self.dtype)
+
+    @staticmethod
+    def _partition(size: int, parts: int) -> list[int]:
+        """``parts + 1`` boundaries splitting ``size`` into near-equal, non-empty parts (``parts <= size``)."""
+        return [round(i * size / parts) for i in range(parts + 1)]
+
+    def _tile_split_fixed(self, z: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
+        """Split ``z`` into the VAE's own (diffusers') overlapping fixed-size tiles."""
+        min_h, min_w = self.tile_sample_min_height, self.tile_sample_min_width
+        stride_sample_h, stride_sample_w = self.tile_sample_stride_height, self.tile_sample_stride_width
         _, _, num_frames, height, width = z.shape
         sample_height = height * self.spatial_compression_ratio
         sample_width = width * self.spatial_compression_ratio
 
-        tile_latent_min_height = self.tile_sample_min_height // self.spatial_compression_ratio
-        tile_latent_min_width = self.tile_sample_min_width // self.spatial_compression_ratio
-        tile_latent_stride_height = self.tile_sample_stride_height // self.spatial_compression_ratio
-        tile_latent_stride_width = self.tile_sample_stride_width // self.spatial_compression_ratio
-        tile_sample_stride_height = self.tile_sample_stride_height
-        tile_sample_stride_width = self.tile_sample_stride_width
+        tile_latent_min_height = min_h // self.spatial_compression_ratio
+        tile_latent_min_width = min_w // self.spatial_compression_ratio
+        tile_latent_stride_height = stride_sample_h // self.spatial_compression_ratio
+        tile_latent_stride_width = stride_sample_w // self.spatial_compression_ratio
+        tile_sample_stride_height = stride_sample_h
+        tile_sample_stride_width = stride_sample_w
         if self.config.patch_size is not None:
             sample_height = sample_height // self.config.patch_size
             sample_width = sample_width // self.config.patch_size
             tile_sample_stride_height = tile_sample_stride_height // self.config.patch_size
             tile_sample_stride_width = tile_sample_stride_width // self.config.patch_size
-            blend_height = self.tile_sample_min_height // self.config.patch_size - tile_sample_stride_height
-            blend_width = self.tile_sample_min_width // self.config.patch_size - tile_sample_stride_width
+            blend_height = min_h // self.config.patch_size - tile_sample_stride_height
+            blend_width = min_w // self.config.patch_size - tile_sample_stride_width
         else:
-            blend_height = self.tile_sample_min_height - tile_sample_stride_height
-            blend_width = self.tile_sample_min_width - tile_sample_stride_width
+            blend_height = min_h - tile_sample_stride_height
+            blend_width = min_w - tile_sample_stride_width
 
         tiletask_list: list[TileTask] = []
         for i in range(0, height, tile_latent_stride_height):
@@ -560,6 +627,71 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
             output_dtype=self.dtype,
         )
         return tiletask_list, grid_spec
+
+    @staticmethod
+    def _crop_grid(height: int, width: int, ranks: int, halo: int) -> tuple[int, int]:
+        """Rank grid (rows, cols) whose largest halo-padded crop is smallest (2 x 4 for 90 x 160 on 8)."""
+        best = None
+        for rows in range(1, ranks + 1):
+            if ranks % rows:
+                continue
+            cols = ranks // rows
+            if rows > height or cols > width:
+                continue
+            crop_h = -(-height // rows) + 2 * halo
+            crop_w = -(-width // cols) + 2 * halo
+            key = (crop_h * crop_w, abs(crop_h - crop_w))
+            if best is None or key < best[0]:
+                best = (key, (rows, cols))
+        return best[1] if best is not None else (1, 1)
+
+    def crop_split(self, z: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
+        """One latent crop per rank on a 2D rank grid, each widened by a ``halo``-latent margin.
+
+        Unlike ``tile_split`` (fixed 256-pixel tiles with a quarter overlap, about twice the
+        frame area in total and uneven per rank), every rank decodes one crop of about
+        1/N of the frame plus the margin, which is trimmed again in ``crop_merge`` (no blending).
+        """
+        _, _, num_frames, height, width = z.shape
+        halo = wan_vae_crop_halo()
+        ranks = min(int(self.distributed_executor.parallel_size), int(self.distributed_executor.world_size))
+        rows, cols = self._crop_grid(height, width, ranks, halo)
+        row_bounds, col_bounds = self._partition(height, rows), self._partition(width, cols)
+        tasks: list[TileTask] = []
+        offsets = {}
+        for i in range(rows):
+            h0, h1 = max(0, row_bounds[i] - halo), min(height, row_bounds[i + 1] + halo)
+            for j in range(cols):
+                w0, w1 = max(0, col_bounds[j] - halo), min(width, col_bounds[j + 1] + halo)
+                frames = [z[:, :, k : k + 1, h0:h1, w0:w1] for k in range(num_frames)]
+                offsets[(i, j)] = (
+                    row_bounds[i] - h0,
+                    row_bounds[i + 1] - h0,
+                    col_bounds[j] - w0,
+                    col_bounds[j + 1] - w0,
+                )
+                tasks.append(TileTask(len(tasks), (i, j), frames, workload=(h1 - h0) * (w1 - w0)))
+        grid_spec = GridSpec(
+            split_dims=(3, 4),
+            grid_shape=(rows, cols),
+            tile_spec={"offsets": offsets, "ratio": self.spatial_compression_ratio},
+            output_dtype=self.dtype,
+        )
+        return tasks, grid_spec
+
+    def crop_merge(self, coord_tensor_map: dict[tuple[int, ...], torch.Tensor], grid_spec: GridSpec) -> torch.Tensor:
+        """Trim each decoded crop's margin and concatenate the grid."""
+        rows, cols = grid_spec.grid_shape
+        ratio = grid_spec.tile_spec["ratio"]
+        self.clear_cache()
+        out_rows = []
+        for i in range(rows):
+            parts = []
+            for j in range(cols):
+                a, b, c, d = grid_spec.tile_spec["offsets"][(i, j)]
+                parts.append(coord_tensor_map[(i, j)][:, :, :, a * ratio : b * ratio, c * ratio : d * ratio])
+            out_rows.append(torch.cat(parts, dim=-1))
+        return torch.clamp(torch.cat(out_rows, dim=3), min=-1.0, max=1.0)
 
     def tile_exec(self, task: TileTask) -> torch.Tensor:
         """Decode one tile, retaining raw values and patch layout for blending."""
@@ -721,6 +853,10 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
     def tile_merge(self, coord_tensor_map: dict[tuple[int, ...], torch.Tensor], grid_spec: GridSpec) -> torch.Tensor:
         """Merge decoded tiles into a full image."""
         grid_h, grid_w = grid_spec.grid_shape
+        spec = grid_spec.tile_spec
+        # Per-rank tiles keep a different extent per row/column; fixed tiles share one stride.
+        keep_h = spec.get("tile_sample_strides_height") or [spec.get("tile_sample_stride_height")] * grid_h
+        keep_w = spec.get("tile_sample_strides_width") or [spec.get("tile_sample_stride_width")] * grid_w
         result_rows = []
         self.clear_cache()
         for i in range(grid_h):
@@ -728,23 +864,13 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
             for j in range(grid_w):
                 tile = coord_tensor_map[(i, j)]
                 if i > 0:
-                    tile = self.blend_v(coord_tensor_map[(i - 1, j)], tile, grid_spec.tile_spec["blend_height"])
+                    tile = self.blend_v(coord_tensor_map[(i - 1, j)], tile, spec["blend_height"])
                 if j > 0:
-                    tile = self.blend_h(coord_tensor_map[(i, j - 1)], tile, grid_spec.tile_spec["blend_width"])
-                result_row.append(
-                    tile[
-                        :,
-                        :,
-                        :,
-                        : grid_spec.tile_spec["tile_sample_stride_height"],
-                        : grid_spec.tile_spec["tile_sample_stride_width"],
-                    ]
-                )
+                    tile = self.blend_h(coord_tensor_map[(i, j - 1)], tile, spec["blend_width"])
+                result_row.append(tile[:, :, :, : keep_h[i], : keep_w[j]])
             result_rows.append(torch.cat(result_row, dim=-1))
 
-        dec = torch.cat(result_rows, dim=3)[
-            :, :, :, : grid_spec.tile_spec["sample_height"], : grid_spec.tile_spec["sample_width"]
-        ]
+        dec = torch.cat(result_rows, dim=3)[:, :, :, : spec["sample_height"], : spec["sample_width"]]
 
         if self.config.patch_size is not None:
             dec = unpatchify(dec, patch_size=self.config.patch_size)
@@ -831,12 +957,13 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
         return self._tile_parallel_decode(z, return_dict=return_dict)
 
     def _tile_parallel_decode(self, z: torch.Tensor, return_dict: bool = True):
-        logger.debug("Decode running with distributed executor")
-        result = self.distributed_executor.execute(
-            z,
-            DistributedOperator(split=self.tile_split, exec=self.tile_exec, merge=self.tile_merge),
-            broadcast_result=False,
-        )
+        if self.distributed_executor.parallel_mode == "crop" and self.config.patch_size is None and z.ndim == 5:
+            logger.debug("Decode running with distributed executor (crop)")
+            operator = DistributedOperator(split=self.crop_split, exec=self.tile_exec, merge=self.crop_merge)
+        else:
+            logger.debug("Decode running with distributed executor")
+            operator = DistributedOperator(split=self.tile_split, exec=self.tile_exec, merge=self.tile_merge)
+        result = self.distributed_executor.execute(z, operator, broadcast_result=False)
         if not return_dict:
             return (result,)
 

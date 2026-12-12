@@ -382,6 +382,9 @@ class DiffusionParallelConfig:
 
     - "tile": Patch/tile parallel decode (default). Each rank decodes a subset
       of spatial tiles and the results are stitched on rank 0.
+    - "crop": Wan VAEs only. One spatial crop per rank on a 2D rank grid, widened by a
+      small latent margin (VLLM_OMNI_WAN_VAE_CROP_HALO, default 2) that is trimmed again;
+      no tile overlap or blending, so each rank decodes about 1/N of the frame.
     - "batch": Decode complete images on different ranks, preserving their
       batch order. Requires AutoencoderKL/Flux2 and DP/PP/CFG sizes of 1.
     - "spatial_shard_height": Spatially-sharded decode that splits decoder
@@ -446,8 +449,9 @@ class DiffusionParallelConfig:
             raise ValueError(
                 f"ulysses_a2a_backend must be one of {ULYSSES_A2A_BACKENDS}, but got {self.ulysses_a2a_backend!r}."
             )
-        assert self.vae_parallel_mode in {"tile", "batch", "spatial_shard_height", "spatial_shard_width"}, (
-            "vae_parallel_mode must be one of {'tile', 'batch', 'spatial_shard_height', 'spatial_shard_width'}, "
+        assert self.vae_parallel_mode in {"tile", "crop", "batch", "spatial_shard_height", "spatial_shard_width"}, (
+            "vae_parallel_mode must be one of "
+            "{'tile', 'crop', 'batch', 'spatial_shard_height', 'spatial_shard_width'}, "
             f"but got {self.vae_parallel_mode!r}."
         )
         if self.vae_parallel_mode == "batch" and (
@@ -1162,6 +1166,7 @@ class OmniDiffusionConfig:
     # Latent frames per spatial-shard decode chunk after the first; None selects
     # min(4, spatial group size) for installed channels_last, otherwise 1.
     vae_spatial_temporal_chunk_size: int | None = None
+    vae_tile_per_rank: bool = False
 
     # STA (Sliding Tile Attention) parameters
     mask_strategy_file_path: str | None = None
