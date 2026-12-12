@@ -70,6 +70,14 @@ Closed-loop, audio-clocked interaction benchmark (`mpeval.unified.v3`) for spoke
 - **Dataset**: Pinned [`ChengqianMa/Duplex-MPE`](https://huggingface.co/datasets/ChengqianMa/Duplex-MPE) (`2,000` explicit/implicit pairs; `--mini` `20`-pair smoke subset)
 - **Key metrics**: target response rate (`TR`), conditional/unconditional answer accuracy (`AA`), bystander silence preservation (`SP`), answering-window yield (`AY`)
 
+### [C3](c3/README.md) — Bilingual Spoken Dialogue Ambiguity and Context Dependency
+
+End-to-end spoken dialogue understanding benchmark ([EMNLP 2025](https://aclanthology.org/2025.emnlp-main.1160/)) evaluating phonological ambiguity, semantic/syntactic ambiguity, omission, coreference, and multi-turn consistency over `/v1/chat/completions` in English and Chinese.
+
+- **Layout**: `c3/evaluate.py` (`python -m benchmarks.c3`), `c3/client.py` (single-turn and sequential multi-turn audio-chat driver), `c3/configs/judge.example.json`
+- **Dataset**: Pinned [`ChengqianMa/C3`](https://huggingface.co/datasets/ChengqianMa/C3) (`1,045` automatic LLM-judged instances / `1,079` full instances across `1,586` mono `24 kHz` MP3 clips; `--mini` `42`-instance smoke subset)
+- **Key metrics**: per-language 5-phenomenon macro accuracy (`phonological`, `semantic`, `omission`, `coreference`, `multi-turn`), pooled micro accuracy, and bilingual mean macro accuracy
+
 ### Common serving metrics framework
 
 `vllm_omni/benchmarks/` extends `vllm bench serve --omni` with Omni-specific datasets, backends, and multimodal metrics. Key metrics include:
