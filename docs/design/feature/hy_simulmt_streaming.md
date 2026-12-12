@@ -1,11 +1,12 @@
 # Hy-SimulMT streaming session contract
 
-**Status: proposed; contract scaffolding only.** This is the first serving
+**Status: proposed; contract and fake-backend controller.** This is the serving
 increment for [RFC #9511](https://github.com/vllm-project/vllm-omni/issues/9511).
 It adds types, policy/backend interfaces and a synchronous metadata state
-machine in `vllm_omni/entrypoints/hy_simulmt.py`. It does not enable a model,
-route or scheduler. Realtime wiring, queue execution, metrics and concurrency
-benchmarks follow separately. Existing endpoints retain their behavior.
+machine in `vllm_omni/entrypoints/hy_simulmt.py`, with bounded execution in
+`vllm_omni/entrypoints/hy_simulmt_controller.py`. Realtime wiring, metrics
+export and concurrency benchmarks follow separately. Existing endpoints
+retain their behavior; no model or route is enabled here.
 
 ## Hypotheses and identity
 
@@ -78,7 +79,7 @@ of a rejected append may be accepted. The final barrier applies before the
 remainder can start a fresh segment/epoch. Explicit context reset is allowed
 only at an empty, open boundary; otherwise finalize first.
 
-The future adapter retains authoritative finals and the latest published
+The controller retains authoritative finals and the latest published
 partial in the current epoch as prompt context, with a hard **16,384 Unicode
 character** budget (trim oldest text first). Request context is an immutable
 snapshot; replacing a hypothesis also replaces its context entry. A reset
@@ -86,7 +87,7 @@ clears all context and awaits abort/release of obsolete work before allowing
 new engine dispatch. Already emitted finals remain visible to the client.
 Epoch/segment/revision checks reject late callbacks regardless of whether
 engine cancellation wins the race. The scaffold accounts for samples and
-identities only; buffer ownership and cleanup belong to the adapter.
+identities only; buffer ownership and cleanup belong to the controller.
 
 ## Admission and inference interfaces
 
@@ -125,7 +126,8 @@ cap is a ceiling, not a target concurrency. Replace a queued partial with the
 latest snapshot instead of building a backlog; release the replaced snapshot.
 A running partial remains publishable until a newer result publishes or a
 final is admitted; do not abort it merely because a newer partial was queued.
-Obsolete running work still counts until released.
+Obsolete running work still counts until released. A partial superseded
+before its task starts skips backend dispatch, letting the queued final run.
 A final can replace a queued partial, but its outcome must be explicitly
 `ACCEPTED`; it is never coalesced away. If no slot is available, return
 `BACKPRESSURE` and leave audio, phase and revision counter untouched. Retry
@@ -144,8 +146,78 @@ and revision identity. `cancel(request_id)` is asynchronous and idempotent,
 including for completed/unknown IDs; it must abort engine generation and await
 resource release. Cancelling a Python task alone is insufficient. The owner
 releases queue slots exactly once, suppresses stale results and clears all
-audio/context on disconnect. Scheduling, task tracking, timeouts and the real
-backend implementation are intentionally deferred.
+audio/context on disconnect. The real backend implementation and its abort
+timeout policy are intentionally deferred; it must acknowledge resource
+release or raise on failure.
+
+## Controller execution and instrumentation
+
+`StreamingSessionController(config, backend, emit)` owns one running task and
+at most one queued snapshot. Input methods are synchronous and must be called
+on the same event-loop thread. The callback `emit(ControllerEvent)` is async
+and awaited within the running reservation. It must apply transport
+backpressure rather than spawn unbounded send tasks. The controller does not
+retain an output queue or a whole-session transcript.
+
+If delivery awaits a transport lock or capacity, `emit` must recheck
+`controller.session.is_current(event.request.revision)` for hypothesis events
+after that await, immediately before sending. Final admission, cancellation,
+or a newer published revision may invalidate a partial while delivery waited.
+Queued partials alone do not invalidate running results. The controller keeps the revision
+current until the callback returns and does not publish superseded text into
+prompt context. Terminal error events do not use this success-validity check.
+
+- `append_pcm(bytes)` validates sample alignment and the remaining audio budget
+  before consuming anything. It returns partial admission or `None` when no
+  partial is due. `BACKPRESSURE` here means audio **was accepted**, but no
+  partial snapshot was scheduled. At the exact reset boundary the owner must
+  call `commit()`; no extra partial is scheduled.
+- `commit()` and `end_input()` explicitly return `ACCEPTED` or `BACKPRESSURE`.
+  Rejection preserves audio and metadata for retry. Invalid lifecycle calls
+  raise `ValueError`. Empty input completion is idempotent. Final delivery
+  remains a barrier until the callback succeeds.
+- `reset()` requires an empty open boundary, clears context and awaits obsolete
+  work cleanup before accepting new input. `cancel()` and `close()` invalidate
+  results immediately, clear queued snapshots/audio/context and await the engine
+  cancellation hook and local task. Concurrent close calls share cleanup;
+  cancelling a caller cannot cancel the shielded cleanup. Abort failures are
+  propagated, counted and leave the session terminal.
+
+Inference exceptions also trigger the engine abort hook, including obsolete
+request failures whose user-facing error is suppressed. The worker and a
+concurrent disconnect share one shielded abort task. Its outcome remains
+available to a later `close()` after the inference task has exited, so a failed
+abort cannot be mistaken for released engine resources.
+
+An abort exception propagates without joining an unresponsive inference task.
+After successful engine abortion, the local worker join is bounded by
+`worker_join_timeout_s` (five seconds by default, finite and nonnegative).
+Expiry raises `TimeoutError` and leaves the session terminal. A worker that
+ignores cancellation stays tracked and cannot publish or free a reusable slot
+until it exits. Python cannot forcibly reclaim such a coroutine's buffers;
+backend implementations must still honor their cancellation/resource-release
+contract and enforce their own engine-abort deadline.
+
+The memory ceiling is one live PCM buffer plus at most
+`max_pending_requests` immutable snapshots, each no larger than
+`2 * config.reset_samples` bytes. Coalescing releases the old queued snapshot
+before copying its replacement. If the live buffer cannot grow or a snapshot
+cannot be allocated, the controller ends the session, starts engine cleanup,
+and raises to the caller. Each context snapshot has at most 16,384 characters
+by default. Stored history plus the current partial share that
+budget; partial replacement does not append old hypotheses. Oversized backend
+text is reported as an error rather than retained. Backend and transport
+implementations remain responsible for bounding their own buffers.
+
+`ControllerEvent` carries the request identity, either a hypothesis or an
+explicit error, and queue delay, inference time, and admission-to-result
+latency in monotonic seconds. An injected clock makes these measurements
+deterministic in tests. Delivery time is excluded. Counters record admissions,
+backpressure, coalescing, cancellation, stale results, completions, errors,
+abort failures and maximum pending depth. `pending_depth` includes running
+and cancellation-awaiting-release reservations. Metrics export can consume
+these hooks without changing scheduling. Counter values are per session;
+there are no unbounded metric label maps or retained timing samples.
 
 ## Realtime compatibility (proposed adapter)
 
@@ -231,9 +303,10 @@ CPU unit tests pin duration validation, sample boundaries, admission rollback,
 revision ordering, sustained slow-inference progress, final barriers, empty
 input, reset and cancellation. A
 controllable fake backend exercises late completion and cancellation without
-sleeps or model weights. Subsequent scheduler tests must cover capacity
-release, partial coalescing, backend errors and disconnect cleanup; transport
+sleeps or model weights. Controller tests cover capacity
+release, partial coalescing, backend errors, delivery races, independent sessions,
+long-session storage bounds and disconnect cleanup; subsequent transport
 tests must cover negotiated schemas and acknowledgements. Model parity and
 concurrency 1/4/8 measurements belong to the later integration: report queue
 delay, inference and final/partial latency separately from translation quality
-and StreamLAAL. GPU/Kaggle testing is not needed for this metadata scaffold.
+and StreamLAAL. GPU/Kaggle testing is not needed for this fake-backend controller.
