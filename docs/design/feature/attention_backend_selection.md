@@ -87,8 +87,8 @@ execution path. Scheduling must preserve that distinction; see the
 Backend-specific settings remain typed fields on `AttentionSpec` rather than
 unstructured keyword dictionaries:
 
-- `quant` is consumed by FlashInfer and TRTLLM with backend-specific value
-  validation;
+- `quant` is consumed by FlashInfer, TRTLLM and FLASH_ATTN with backend-specific
+  value validation;
 - `skip_softmax` is consumed by TRTLLM; and
 - `block_sparse` is consumed by block-sparse backends such as RainFusion; and
 - `fastvideo_vsa_topk` is consumed by FastVideo VSA; and
@@ -97,6 +97,13 @@ unstructured keyword dictionaries:
 A backend reads only the fields it owns and rejects incompatible values. New
 options should be added to a shared typed spec only when more than one backend
 shares their semantics; otherwise add a dedicated typed block.
+
+For FLASH_ATTN MindIE execution options, configuration validation resolves
+`quant.precision` or the global `diffusion_kv_cache_dtype` before checking option
+compatibility. FP8 modes require FP8, and MXFP4 options require MXFP4. Options
+without a matching selected precision are rejected for default, per-role and
+scheduled specs. Skip-step, skip-layer and model opt-outs do not change this
+configuration contract; they may still select native attention at execution.
 
 ## Model integration contract
 
@@ -157,6 +164,10 @@ missing-kernel errors remain startup failures, not runtime fallbacks.
 
 Use a new backend for a new provider/capability contract. `custom_attention`
 instead owns communication and requires `skip_sequence_parallel=True`.
+
+## MindIE-SD benchmarking
+
+The shared diffusion `Attention` layer dispatches eligible RainFusion self-attention to SD. H3 can relabel tokens before sharding; SD owns both A2A directions and the SP coordinator drains its state before teardown. Reference isolation declines delegation before allocation and rejects hoisting; incompatible reordered calls raise. See the [configuration contract](../../user_guide/diffusion/parallelism/mindiesd.md). Record hot synchronized DiT/E2E samples, inputs, topology, revisions and SDK path evidence; CPU tests do not qualify NPU numerics or performance.
 
 ## Adding or changing a backend
 

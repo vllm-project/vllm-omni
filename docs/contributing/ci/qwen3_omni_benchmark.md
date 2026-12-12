@@ -6,24 +6,23 @@ cases reuse their inference requests for performance and scoring. Accuracy
 is independent of concurrency. Daily-Omni takes video and audio as input and
 requests a text answer. Seed-TTS requests both text and audio output.
 
-The two combined CUDA jobs have 120-minute timeouts. Their labels include both
+The combined CUDA job has a 120-minute timeout. Its label includes both
 `Accuracy Test` and `Perf Test`, so `tools/nightly/run_nightly_jobs.sh` selects
-them with either the `acc` or `perf` filter and schedules them before performance
-report generation. The `function` filter excludes these benchmark jobs.
+it with either the `acc` or `perf` filter and schedules it before performance
+report generation. The `function` filter excludes this benchmark job.
 
 ## Scenario matrix
 
 | Platform | Deployment | Dataset | Concurrency | Measured requests | Accuracy |
 | --- | --- | --- | --- | --- | --- |
-| CUDA | default | English Seed-TTS | 64 | 1088 | yes |
 | CUDA | async-prefix | Daily-Omni | 8 | 1197 | yes |
 | CUDA | async-prefix | English Seed-TTS | 1 / 16 / 32 / 64 | 32 / 256 / 512 / 1088 | at 64 |
-| NPU | default | English Seed-TTS | 32 | 1088 | yes |
 | NPU | async-prefix | English Seed-TTS | 1 / 16 / 32 / 64 | 32 / 256 / 1088 / 1088 | at 32 |
 
-The CUDA matrix has six runs. The NPU matrix has five local candidate runs,
-including a performance-only c64 trial. Seed-TTS accuracy cases use all 1088
-utterances. Performance-only tiers use fixed prefixes of the pinned manifest:
+The CUDA matrix has five runs. A3 nightly runs the four async-prefix Seed-TTS
+cases and uploads their performance JSON plus the evaluated Seed-TTS
+`result_acc_*.json`. Seed-TTS accuracy cases use all 1088 utterances.
+Performance-only tiers use fixed prefixes of the pinned manifest:
 32 utterances at c1, 256 at c16 and 512 at CUDA c32. Every tier requires
 complete request/audio/metric coverage for its configured sample count.
 Daily-Omni uses all 1197 questions, including both 30-second and 60-second videos. Sources are
@@ -41,8 +40,8 @@ thresholds; `result_metadata` declares deployment labels and device counts.
 The model, backend, input packing and Seed-TTS system prompt are explicit JSON
 parameters, so another model can reuse the same path with its own settings.
 
-Both deployments use MRv2. Default disables async chunk and all stage prefix
-caches. Async-prefix enables async chunk and Thinker prefix caching only.
+The async-prefix benchmark profile uses MRv2 and enables async chunk and
+Thinker prefix caching only.
 CUDA uses two inference devices: Thinker TP1 on device 0, Talker and Code2Wav
 share device 1. CUDA Seed-TTS evaluators reuse device 1 after measurement.
 NPU inherits the production topology and memory limits: Thinker TP2 on devices
@@ -66,8 +65,6 @@ c8 on the same model server, so c8 may reuse prefixes cached during c1. The
 c1 case requires a valid response-level busy RTF measurement. Accuracy scoring
 and calibrated busy RTF references apply to c8. CUDA uses device 2 for the judge and A3
 uses device 3. CUDA also runs OmniInteract `1q1a_math` (60 sessions, c8).
-The five non-duplex NPU cases are available for local execution and await
-A3 qualification.
 
 ## Completeness, accuracy and performance
 
@@ -94,19 +91,22 @@ Daily-Omni records TTFT, TPOT, ITL, E2E latency and request throughput.
 The text-only case retains the H100 mean TTFT reference of 3647.318585 ms
 from the two earlier runs with text and audio output. Seed-TTS also records audio
 duration and uses audio RTF and TTFP for performance regression checks.
-Async-prefix Seed-TTS also reports inter-chunk latency (ICL) for internal
-stream stages. The result's `stage_icl_ms` object stores counts, means,
-medians and selected percentiles by stage ID in milliseconds.
+Async-prefix Seed-TTS reports client-side audio inter-chunk latency (ICL) on
+both CUDA and A3. `mean_audio_icl_ms` is the mean interval between successive
+audio chunks received for successful requests, and `num_audio_icl_samples`
+counts the intervals in that summary.
 Throughput is an aggregate metric, not a per-request percentile.
 `result_validation.metrics` checks that each metric has a valid value and
 the expected number of samples. The H100 references in
 `benchmark_params[].baseline` use the arithmetic mean for each scenario in
 [build 20463](https://buildkite.com/vllm/vllm-omni/builds/20463), running
 [commit `9d86d17f12`](https://github.com/vllm-project/vllm-omni/commit/9d86d17f1223f77c713b04dd398c24257b6c53e5).
-Default Seed-TTS uses three runs, and each async-prefix scenario uses two.
-Both CUDA nightly jobs pass `--assert-baseline` and fail if a calibrated
-H100 metric exceeds its reference by more than 10%. B200 has no calibrated
-reference and continues to collect measurements.
+Each async-prefix scenario uses two runs.
+The CUDA and A3 async-prefix Seed-TTS nightly jobs pass `--assert-baseline`.
+A metric fails the baseline check if it regresses by more than 10% against
+its calibrated hardware reference. B200 and A3 collect performance
+measurements until their references are available. The A3 C32 accuracy
+checks apply during collection.
 
 The H100 full-duplex reference is the arithmetic mean of each day's
 response-level `mean_duplex_busy_rtf` on November 17, 18 and 20, 2026, after
@@ -146,12 +146,21 @@ The numerical performance check uses mean busy RTF. The other measurements below
 | P99 response TTFP (ms) | 1072.009 | 2058.277 | +92.00% |
 
 The shared runner persists one `result_test_*.json` for each dataset case,
-including quality, performance, software/data revisions, qualification scope
+including performance, software/data revisions, qualification scope
 and validation errors, before asserting success. HTML/Excel readers consume
 these ordinary performance artifacts. Performance subsets are marked
 `qualification_scope: performance-subset`; accuracy cases are `full-dataset`.
 Performance references must match the exact request count; subset and
 full-dataset measurements are separate workloads. Unmeasurable TPOT is null.
+
+When `ACC_BENCH_RESULT_DIR` is set, Daily-Omni and evaluated Seed-TTS cases
+also publish `result_acc_*.json` and omit the prefixed quality keys from the
+performance JSON. The CUDA async-prefix job writes Daily-Omni reports under
+`tests/e2e/accuracy/daily_omni/results` and Seed-TTS reports under
+`tests/e2e/accuracy/seed_tts/results`; the evaluated Seed-TTS case sets the
+Seed-TTS directory in `benchmark_env` so both suites in the combined job keep
+separate paths. The A3 async-prefix Seed-TTS job writes the Seed-TTS directory.
+Both jobs upload those accuracy files together with the performance JSON.
 
 Evaluated DuplexEval cases also publish `result_acc_*.json` under
 `tests/e2e/accuracy/omni_duplex_eval/results` (or `ACC_BENCH_RESULT_DIR`). This

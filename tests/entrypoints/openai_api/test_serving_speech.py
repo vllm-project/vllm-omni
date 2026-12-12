@@ -13,7 +13,7 @@ import os
 import struct
 import wave
 from collections import OrderedDict
-from contextlib import asynccontextmanager, closing
+from contextlib import asynccontextmanager, closing, contextmanager
 from dataclasses import FrozenInstanceError, replace
 from http import HTTPStatus
 from inspect import Signature, signature
@@ -163,6 +163,21 @@ async def test_moss_empty_stream_is_an_error(sse, payload):
         else:
             with pytest.raises(TTSGenerationError, match="no audio"):
                 await anext(chunks)
+
+
+@contextmanager
+def _capture_speech_e2e_log(caplog):
+    """Attach caplog to the speech module logger at DEBUG — the vllm logger
+    chain sets propagate=False, so caplog needs the direct handler."""
+    logger = logging.getLogger("vllm_omni.entrypoints.openai.serving_speech")
+    logger.addHandler(caplog.handler)
+    prev = logger.level
+    logger.setLevel(logging.DEBUG)
+    try:
+        yield
+    finally:
+        logger.removeHandler(caplog.handler)
+        logger.setLevel(prev)
 
 
 def _burst_serving():
@@ -350,6 +365,36 @@ async def test_initial_burst_continuity_timeline_follows_delivery(monkeypatch, m
     assert all(size == 640 for size in sizes)
 
 
+@pytest.mark.asyncio
+async def test_speech_e2e_log_reports_real_stream_flag(caplog):
+    """[SpeechE2E] must log the caller's own stream flag. With
+    stream=false + stream_format=audio the raw-audio branch still serves
+    the request; a hardcoded stream=true hides non-streaming traffic from
+    delivery-site triage. Capture mechanics: _log_request logs at DEBUG
+    unless request_logger is set, and vLLM sets propagate=False on the
+    `vllm` logger parent chain — so caplog.handler must be attached to the
+    module logger at DEBUG level (same pattern as the missing-file test)."""
+    serving = _burst_serving()
+    serving.request_logger = None
+
+    async def results():
+        for _ in range(2):
+            yield SimpleNamespace(multimodal_output={"model_outputs": torch.zeros(320), "sr": 24000})
+
+    with _capture_speech_e2e_log(caplog):
+
+        def e2e_lines():
+            return [r.getMessage() for r in caplog.records if "[SpeechE2E]" in r.getMessage()]
+
+        chunks = serving._generate_audio_chunks(results(), "flag-false", response_format="pcm", stream_flag="false")
+        _ = [c async for c in chunks]
+        assert any("stream=false" in m for m in e2e_lines()), e2e_lines()
+
+        chunks = serving._generate_audio_chunks(results(), "flag-true", response_format="pcm", stream_flag="true")
+        _ = [c async for c in chunks]
+        assert any("stream=true" in m for m in e2e_lines()), e2e_lines()
+
+
 class TestAudioMixin:
     @pytest.fixture
     def audio_mixin(self):
@@ -378,33 +423,39 @@ class TestAudioMixin:
 
         assert adjusted_audio.shape == (12000,)
 
-    def test_unsupported_format_fallback(self, audio_mixin, caplog, mocker: MockerFixture):
-        mock_write = mocker.patch("soundfile.write")
+    def test_unsupported_format_fallback(self, audio_mixin, caplog):
         audio_tensor = np.random.rand(24000).astype(np.float32)
         # Use a format that is not in the list of supported formats
         audio_obj = CreateAudio(audio_tensor=audio_tensor, response_format="vorbis")
 
-        audio_mixin.create_audio(audio_obj)
+        response = audio_mixin.create_audio(audio_obj)
 
-        # Should fall back to 'wav'
-        mock_write.assert_called_once()
-        write_kwargs = mock_write.call_args.kwargs
-        assert write_kwargs["format"] == "WAV"
+        # Should fall back to 'wav' (base64_encode defaults to True on CreateAudio)
+        assert response.media_type == "audio/wav"
+        assert response.audio_metadata.format == "wav"
+        assert isinstance(response.audio_data, str)
+        wav_bytes = base64.b64decode(response.audio_data)
+        assert wav_bytes[:4] == b"RIFF"
+        assert wav_bytes[8:12] == b"WAVE"
+        assert "Unsupported response format 'vorbis', defaulting to 'wav'." in caplog.text
 
-    def test_mono_audio_preservation(self, audio_mixin, mocker: MockerFixture):
-        """Test that mono (1D) audio tensors are processed correctly and passed to writer."""
+    def test_mono_audio_preservation(self, audio_mixin):
+        """Test that mono (1D) audio tensors are processed correctly and encoded as mono WAV."""
         mono_tensor = np.random.rand(24000).astype(np.float32)
         audio_obj = CreateAudio(audio_tensor=mono_tensor)
 
-        mock_write = mocker.patch("soundfile.write")
-        audio_mixin.create_audio(audio_obj)
+        response = audio_mixin.create_audio(audio_obj)
 
-        mock_write.assert_called_once()
-        # Verify the tensor passed to soundfile.write is the exact 1D tensor
-        output_tensor = mock_write.call_args[0][1]
-        assert output_tensor.ndim == 1
-        assert output_tensor.shape == (24000,)
-        assert np.array_equal(output_tensor, mono_tensor)
+        assert response.media_type == "audio/wav"
+        assert response.audio_metadata.format == "wav"
+        assert response.audio_metadata.channels == 1
+        assert response.audio_metadata.frame_count == 24000
+        assert isinstance(response.audio_data, str)
+        wav_bytes = base64.b64decode(response.audio_data)
+        assert wav_bytes[:4] == b"RIFF"
+        assert wav_bytes[8:12] == b"WAVE"
+        assert int.from_bytes(wav_bytes[22:24], "little") == 1
+        assert len(wav_bytes) == 44 + 24000 * 2
 
     def test_stereo_audio_preservation(self, audio_mixin, mocker: MockerFixture):
         """Test that stereo (2D) audio tensors are processed correctly and preserved."""
@@ -2093,6 +2144,47 @@ class TestTTSMethods:
         assert response.error.code == HTTPStatus.INTERNAL_SERVER_ERROR
         assert response.error.type == "InternalServerError"
 
+    @pytest.mark.asyncio
+    async def test_create_speech_passes_real_stream_flag_to_chunks(self, speech_server, mocker, caplog):
+        """The raw-audio branch must forward the caller's own stream flag:
+        stream=false + stream_format=audio routes here, and the [SpeechE2E]
+        line must say stream=false (not the hardcoded true). Driven through
+        create_speech so the call-site wiring is covered, not just formatting."""
+
+        mocker.patch.object(speech_server, "_check_model", new=mocker.AsyncMock(return_value=None))
+
+        async def fake_gen():
+            for _ in range(2):
+                yield SimpleNamespace(multimodal_output={"model_outputs": torch.zeros(320), "sr": 24000})
+
+        mocker.patch.object(
+            speech_server,
+            "_prepare_speech_generation",
+            new=mocker.AsyncMock(return_value=(None, fake_gen(), {})),
+        )
+
+        recorded = {}
+        real_chunks = speech_server._generate_audio_chunks
+
+        def recording_chunks(generator, request_id, response_format="pcm", **kwargs):
+            recorded["stream_flag"] = kwargs.get("stream_flag")
+            return real_chunks(generator, request_id, response_format, **kwargs)
+
+        mocker.patch.object(speech_server, "_generate_audio_chunks", side_effect=recording_chunks)
+
+        with _capture_speech_e2e_log(caplog):
+            response = await speech_server.create_speech(
+                OpenAICreateSpeechRequest(input="Hello", stream=False, stream_format="audio", response_format="wav")
+            )
+            assert recorded["stream_flag"] == "false", recorded
+            body = b""
+            async for chunk in response.body_iterator:
+                body += chunk
+            assert body.startswith(b"RIFF")
+
+        e2e = [r.getMessage() for r in caplog.records if "[SpeechE2E]" in r.getMessage()]
+        assert any("stream=false" in m for m in e2e), e2e
+
     def test_is_tts_detection_no_stage(self, speech_server):
         """Test TTS model detection when no TTS stage exists."""
         # Fixture creates server with stage_configs = [] -> _is_tts should be False
@@ -2930,18 +3022,11 @@ class TestTTSMethods:
         """A missing file falls back to the URI-string hash and emits a log
         so the stale-cache risk is visible."""
         file_uri = "file:///path/to/nonexistent/file.wav"
-        target_logger = logging.getLogger("vllm_omni.entrypoints.openai.serving_speech")
-        target_logger.addHandler(caplog.handler)
-        prev_level = target_logger.level
-        target_logger.setLevel(logging.DEBUG)
-        try:
+        with _capture_speech_e2e_log(caplog):
             key = OmniOpenAIServingSpeech._get_ref_audio_cache_key(
                 file_uri,
                 allowed_local_media_path="/path/to/nonexistent",
             )
-        finally:
-            target_logger.removeHandler(caplog.handler)
-            target_logger.setLevel(prev_level)
         expected_key = hashlib.sha1(file_uri.encode("utf-8")).hexdigest()
         assert key == expected_key, "Missing files should fallback to the string hash."
         assert any("stale cache" in r.getMessage() for r in caplog.records), (
@@ -4762,9 +4847,11 @@ class TestStreamingResponse:
             collect=None,
             target_sample_rate=None,
             audio_format=None,
+            stream_flag=None,
         ):
             captured["tts_params"] = tts_params
             captured["target_sample_rate"] = target_sample_rate
+            captured["stream_flag"] = stream_flag
             yield b"\x00\x00"
 
         monkeypatch.setattr(speech_server, "_prepare_speech_generation", prepare)
@@ -4778,6 +4865,42 @@ class TestStreamingResponse:
         assert response.status_code == 200
         assert captured["tts_params"] is finalized_tts_params
         assert captured["target_sample_rate"] is None
+        assert captured["stream_flag"] == "false"
+
+    def test_sse_route_reports_real_stream_flag_in_e2e_log(self, streaming_app, mocker, caplog):
+        """The SSE route forwards the request's own flag into the E2E log.
+
+        stream=false with stream_format=sse routes here as SSE delivery; the
+        emitted [SpeechE2E] line must carry stream=false status=ok, and the
+        body must contain the audio delta and done events — an SSE failure
+        would also answer 200 while logging status=error.
+        """
+
+        speech_server = streaming_app.state.speech_server
+        speech_server.request_logger = None
+
+        async def fake_generate():
+            yield SimpleNamespace(multimodal_output={"model_outputs": torch.zeros(320), "sr": 24000})
+
+        mocker.patch.object(
+            speech_server,
+            "_prepare_speech_generation",
+            new=mocker.AsyncMock(return_value=("sse-flag", fake_generate(), {})),
+        )
+
+        with _capture_speech_e2e_log(caplog):
+            response = TestClient(streaming_app).post(
+                "/v1/audio/speech",
+                json={"input": "Hello", "stream_format": "sse", "stream": False, "response_format": "pcm"},
+            )
+
+        assert response.status_code == 200
+        assert "text/event-stream" in response.headers["content-type"]
+        body = response.text
+        assert "event: speech.audio.delta" in body, "the SSE body must carry audio deltas"
+        assert "event: speech.audio.done" in body, "the SSE body must carry the done event"
+        e2e = [r.getMessage() for r in caplog.records if "[SpeechE2E]" in r.getMessage()]
+        assert any("stream=false status=ok" in m for m in e2e), e2e
 
     def test_sse_streaming(self, streaming_app):
         """stream_format=sse without stream=True returns audio deltas as SSE."""
@@ -7060,7 +7183,7 @@ class TestTTSAsyncOffloading:
                 "additional_information": {"voice": ["test"]},
             }
         )
-        request = OpenAICreateSpeechRequest(input="hello", voice="test", seed=42)
+        request = OpenAICreateSpeechRequest(input="hello", voice="test", seed=42, seeded_isolation=True)
 
         asyncio.run(voxtral_server._prepare_speech_generation(request))
 
@@ -7068,6 +7191,39 @@ class TestTTSAsyncOffloading:
         assert stage0_params.seed == 42
         assert stage0_params.extra_args["tts_local_seed"] == 42
         assert stage0_params.extra_args["omni_user_seed"] is True
+        assert voxtral_server.engine_client.default_sampling_params_list[0].extra_args is None
+
+    def test_seeded_isolation_without_seed_is_rejected(self):
+        """The isolation flag without a seed is a 400, not a silent no-op (#11246)."""
+        from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
+
+        with pytest.raises(ValueError, match="seeded_isolation requires a seed"):
+            OpenAICreateSpeechRequest(input="hello", voice="test", seeded_isolation=True)
+        # The valid combinations still construct.
+        OpenAICreateSpeechRequest(input="hello", voice="test", seed=42, seeded_isolation=True)
+        OpenAICreateSpeechRequest(input="hello", voice="test", seed=42)
+        OpenAICreateSpeechRequest(input="hello", voice="test")
+
+    def test_prepare_speech_generation_seed_alone_keeps_normal_batching(self, voxtral_server, mocker: MockerFixture):
+        """#11226: a client seed controls randomness only - no isolation marker."""
+        default_params = voxtral_server.engine_client.default_sampling_params_list[0]
+        default_params.seed = None
+        default_params.extra_args = None
+        voxtral_server.engine_client.collective_rpc = mocker.AsyncMock(return_value=[False])
+        voxtral_server._adapter._build_prompt_async = mocker.AsyncMock(
+            return_value={
+                "prompt_token_ids": [1, 2, 3],
+                "additional_information": {"voice": ["test"]},
+            }
+        )
+        request = OpenAICreateSpeechRequest(input="hello", voice="test", seed=42)
+
+        asyncio.run(voxtral_server._prepare_speech_generation(request))
+
+        stage0_params = voxtral_server.engine_client.generate.call_args.kwargs["sampling_params_list"][0]
+        assert stage0_params.seed == 42
+        assert stage0_params.extra_args["tts_local_seed"] == 42
+        assert "omni_user_seed" not in stage0_params.extra_args
         assert voxtral_server.engine_client.default_sampling_params_list[0].extra_args is None
 
     def test_prepare_speech_generation_awaits_qwen3_tts_async(self, qwen3_tts_server, mocker: MockerFixture):
@@ -7441,6 +7597,7 @@ class TestTTSAsyncOffloading:
         response = await qwen3_tts_server.create_speech(OpenAICreateSpeechRequest(input="Hello", task_type="Base"))
 
         assert response.status_code == 500
+        assert "x-should-retry" not in response.headers
         qwen3_tts_server._generate_audio_bytes.assert_awaited_once()
 
     @pytest.mark.asyncio
@@ -7842,6 +7999,70 @@ class TestLengthTruncationSignal:
         "fish_omni",
         "qwen3_tts",
     ]
+
+    @pytest.mark.parametrize("limit", [None, 0, 250, 600, 800])
+    @pytest.mark.parametrize("finish_reason", ["stop", "length"])
+    @pytest.mark.parametrize("stream", [False, True])
+    async def test_ming3_decode_limit_uses_existing_error_response(
+        self, make_server, mocker, limit, finish_reason, stream
+    ):
+        from vllm_omni.model_executor.models.ming3_tts.constants import KEY_DECODE_LIMIT_REACHED
+
+        server = make_server("qwen3_tts")
+        server._tts_model_type = "ming3_tts"
+        output = self._output("req-ming3-limit", finish_reason)
+        if limit is not None:
+            output.multimodal_output[KEY_DECODE_LIMIT_REACHED] = [torch.tensor([limit])]
+
+        async def generator():
+            if stream:
+                yield self._output("req-ming3-limit", "stop")
+            yield output
+
+        prepare = mocker.patch.object(
+            server, "_prepare_speech_generation", return_value=("req-ming3-limit", generator(), {})
+        )
+        response = await server.create_speech(
+            OpenAICreateSpeechRequest(
+                input="Long text", response_format="pcm", **({"stream": True, "stream_format": "sse"} if stream else {})
+            )
+        )
+        if stream:
+            assert "x-should-retry" not in response.headers
+            events = [json.loads(event.split("data: ", 1)[1]) async for event in response.body_iterator]
+            if not limit:
+                assert events[-1]["type"] == "speech.audio.done"
+                return
+            assert events[-1]["type"] == "speech.audio.error"
+            assert events[-1]["error"]["partial_audio"] is True
+            message = events[-1]["error"]["message"]
+            assert not any(event["type"] == "speech.audio.done" for event in events)
+        else:
+            if not limit:
+                assert response.status_code == 200
+                assert "x-should-retry" not in response.headers
+                return
+            assert response.status_code == 500
+            assert response.headers["x-should-retry"] == "false"
+            message = json.loads(response.body)["error"]["message"]
+        assert f"decode limit of {limit} steps" in message
+        assert "max_new_tokens" in message and "800" in message
+        assert "split" in message.lower()
+        if limit == 800:
+            assert "Increase" not in message
+        prepare.assert_awaited_once()
+
+    @pytest.mark.parametrize("finish_reason", ["stop", "length"])
+    async def test_ming3_two_stage_without_marker_does_not_claim_completeness(self, make_server, mocker, finish_reason):
+        server = make_server("qwen3_tts")
+        server._tts_model_type = "ming3_tts"
+        server.engine_client.model_config.engine_output_type = "latent"
+        output = self._output("req-ming3-two-stage", finish_reason)
+        response = await self._create_speech(server, mocker, output)
+        assert response.status_code == 200
+        assert "x-audio-truncated" not in response.headers
+        done = await self._sse_done(server, output)
+        assert "truncated" not in done
 
     @pytest.fixture
     def make_server(self, mocker: MockerFixture):

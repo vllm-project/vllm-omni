@@ -102,6 +102,8 @@ class FakePrewarmPool:
     stage_type = "llm"
     get_payload_sender_info = StagePool.get_payload_sender_info
 
+    route_by_reference = False
+
     def select_code2wav_replica(self, request_id: str) -> int | None:
         return None
 

@@ -19,10 +19,7 @@ from _pytest.mark.expression import Expression
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.benchmark]
 ROOT = Path(__file__).resolve().parents[2]
-CUDA_COMBINED_JOB_KEYS = (
-    "nightly-omni-performance-no-async-chunk",
-    "nightly-omni-performance-async-chunk",
-)
+CUDA_COMBINED_JOB_KEYS = ("nightly-omni-performance-async-chunk",)
 
 
 def _load(name, path):
@@ -40,13 +37,11 @@ def test_non_duplex_dataset_matrix(platform):
     params = [p for c in configs for p in c["benchmark_params"] if platform in c["mark"][0]["hardware_marks"]["res"]]
     expected = (
         {
-            ("default", "seed-tts", 64, True),
             ("async-prefix", "daily-omni", 8, True),
             *{("async-prefix", "seed-tts", c, c == 64) for c in (1, 16, 32, 64)},
         }
         if platform == "cuda"
         else {
-            ("default", "seed-tts", 32, True),
             *{("async-prefix", "seed-tts", c, c == 32) for c in (1, 16, 32, 64)},
         }
     )
@@ -65,9 +60,27 @@ def test_non_duplex_dataset_matrix(platform):
         assert p["dataset_source"]["count"] == full_count
         concurrency = p["max_concurrency"][0]
         if p["result_metadata"]["configuration"] == "async-prefix" and p["dataset_name"] == "seed-tts":
-            assert "icl" in p["percentile-metrics"].split(",")
+            assert set(p["percentile-metrics"].split(",")) & {"icl", "audio_icl"} == {"audio_icl"}
         count = full_count if p["result_validation"]["accuracy"] else {1: 32, 16: 256, 32: 512, 64: 1088}[concurrency]
         assert p["num_prompts"] == [count]
+
+
+def test_accuracy_cases_set_suite_acc_bench_result_dir():
+    configs = json.loads((ROOT / "tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json").read_text())
+    acc_dirs = {
+        (config["test_name"], params["name"]): params.get("benchmark_env", {}).get("ACC_BENCH_RESULT_DIR")
+        for config in configs
+        for params in config["benchmark_params"]
+    }
+    assert acc_dirs[("test_qwen3_omni_datasets_cuda_async_daily", "async-prefix-daily-omni-c8")] == (
+        "tests/e2e/accuracy/daily_omni/results"
+    )
+    assert acc_dirs[("test_qwen3_omni_datasets_cuda_async_seed", "async-prefix-seed-tts-c64")] == (
+        "tests/e2e/accuracy/seed_tts/results"
+    )
+    assert acc_dirs[("test_qwen3_omni_datasets_npu_async_prefix", "async-prefix-seed-tts-c32")] == (
+        "tests/e2e/accuracy/seed_tts/results"
+    )
 
 
 def test_dataset_server_groups_do_not_share_a_failed_media_engine():
@@ -83,7 +96,6 @@ def test_dataset_server_groups_do_not_share_a_failed_media_engine():
 @pytest.mark.parametrize(
     "config_file,test_name,prefix",
     [
-        ("test_qwen3_omni_non_full_duplex.json", "test_qwen3_omni_datasets_npu_default", False),
         ("test_qwen3_omni_non_full_duplex.json", "test_qwen3_omni_datasets_npu_async_prefix", True),
         ("test_qwen3_omni_duplex_omni_duplex_eval.json", "test_qwen3_omni_duplex_omni_duplex_eval_npu", True),
     ],
@@ -128,14 +140,19 @@ def test_npu_matrix_preserves_platform_runtime_guards(config_file, test_name, pr
 
 
 def test_cuda_pipeline_uses_json_runner_and_function_regression():
-    pipeline = yaml.safe_load((ROOT / ".buildkite/cuda/test-nightly.yml").read_text())
+    pipeline_text = (ROOT / ".buildkite/cuda/test-nightly.yml").read_text()
+    assert "nightly-omni-performance-no-async-chunk" not in pipeline_text
+    pipeline = yaml.safe_load(pipeline_text)
     steps = [s for group in pipeline["steps"] if "steps" in group for s in group["steps"]]
     combined = [s for s in steps if s.get("key") in CUDA_COMBINED_JOB_KEYS]
-    assert len(combined) == 2
+    assert len(combined) == len(CUDA_COMBINED_JOB_KEYS)
     for step in combined:
         assert 0 < step["timeout_in_minutes"] <= 120
         commands = "\n".join(step["commands"])
         assert "run_benchmark.py" in commands and "test_qwen3_omni_non_full_duplex.json" in commands
+        assert "ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/daily_omni/results" in commands
+        assert "tests/e2e/accuracy/daily_omni/results/*.json" in step["artifact_paths"]
+        assert "tests/e2e/accuracy/seed_tts/results/*.json" in step["artifact_paths"]
     expansion = (ROOT / "tests/e2e/online_serving/test_qwen3_omni_expansion.py").read_text(encoding="utf-8")
     assert "def test_qwen3_omni_seed_tts_reads_questions_verbatim" in expansion
 
@@ -233,7 +250,6 @@ def test_cuda_pipeline_selects_each_matrix_case_once():
                     ):
                         selected[(config["test_name"], params["name"])] += 1
     expected = {
-        ("test_qwen3_omni_datasets_cuda_default", "default-seed-tts-c64"),
         ("test_qwen3_omni_datasets_cuda_async_daily", "async-prefix-daily-omni-c8"),
         *{("test_qwen3_omni_datasets_cuda_async_seed", f"async-prefix-seed-tts-c{c}") for c in (1, 16, 32, 64)},
         ("test_qwen3_omni_duplex_omni_duplex_eval", "c8_accuracy_response_stats"),
@@ -250,6 +266,22 @@ def test_a3_nightly_runs_qwen3_accuracy_and_perf_jobs():
     assert "test_qwen3_omni.py -m" in commands
     assert "test_qwen3_omni_no_async_chunk.json" in commands
     assert "test_qwen3_omni_async_chunk.json" in commands
+
+    seed_tts = next(step for step in steps if step.get("key") == "nightly-omni-qwen3-omni-npu-async-prefix-seed-tts")
+    assert seed_tts["mirror_hardwares"] == "a3_npu_4"
+    assert seed_tts["env"]["SEED_TTS_EVAL_DEVICE"] == "npu:3"
+    args = shlex.split(next(command for command in seed_tts["commands"] if command.startswith("pytest ")))
+    assert "--assert-baseline" in args
+    assert "--require-baseline" not in args
+    assert args[args.index("-k") + 1] == "test_qwen3_omni_datasets_npu_async_prefix"
+    assert args[args.index("--test-config-file") + 1] == "tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json"
+    assert seed_tts["artifact_paths"] == [
+        "tests/dfx/perf/results/result_test_qwen3_omni_datasets_npu_async_prefix_*.json",
+        "tests/e2e/accuracy/seed_tts/results/*.json",
+    ]
+    assert any(
+        command == "export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/seed_tts/results" for command in seed_tts["commands"]
+    )
 
 
 def test_duplex_eval_runs_fixed_c1_subset_before_c8_on_both_platforms():
