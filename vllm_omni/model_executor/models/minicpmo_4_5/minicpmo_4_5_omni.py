@@ -30,6 +30,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from vllm.config import VllmConfig
+from vllm.distributed import get_tensor_model_parallel_rank
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsEagle3, SupportsMRoPE, SupportsMultiModal, SupportsPP
 from vllm.model_executor.models.utils import init_vllm_registered_model, maybe_prefix
@@ -730,6 +731,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             prompt_len = int(prompt_len) if prompt_len is not None else int(full_req_embeds.shape[0])
         except (TypeError, ValueError):
             prompt_len = int(full_req_embeds.shape[0])
+        rebuilt_for_preemption = False
         if (
             token_offset_meta == 0
             and seq is not None
@@ -763,6 +765,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 restored = torch.cat(parts_embeds, dim=0).to(device=input_ids.device, dtype=target_dtype)
                 full_req_embeds = state.prepared_inputs_embeds = restored
                 full_input_token_ids = state.prepared_input_token_ids = rebuilt_ids
+                rebuilt_for_preemption = True
         pad_token_id = helper.stage_padding_token_id()
         if prompt_len > int(full_req_embeds.shape[0]):
             pad_len = prompt_len - int(full_req_embeds.shape[0])
@@ -832,6 +835,27 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         if prompt_rows == 0:
             req_embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
             return input_ids, req_embeds, {"duplex": update_result}
+        if state.token_log is not None and get_tensor_model_parallel_rank() == 0:
+            from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _optional_int
+
+            input_turn = _optional_int(duplex.get("turn_id"))
+            if input_turn is None:
+                input_turn = _optional_int(getattr(duplex.get("fence"), "turn_id", None))
+            # Log the effective scheduled span [token_offset, prompt_len): excludes
+            # already-computed prefix rows, keeps real pad/rebuilt rows that reach KV,
+            # and reflects any scheduler prompt_len truncation.
+            helper.log_input_tokens(
+                state,
+                result,
+                request_id=req_id,
+                epoch=prefill_kwargs["epoch"],
+                seq=seq,
+                force_listen=bool(prefill_kwargs.get("force_listen")),
+                turn=input_turn,
+                token_ids=full_input_token_ids[token_offset:prompt_len],
+                window_replaced=bool(result.get("stage0_window_replaced")) or rebuilt_for_preemption,
+                force_log=rebuilt_for_preemption,
+            )
         req_embeds = full_req_embeds[token_offset : token_offset + prompt_rows]
         input_token_ids = full_input_token_ids[token_offset : token_offset + prompt_rows]
         req_input_ids = index_to_device(input_token_ids, input_ids.device, input_ids.dtype)

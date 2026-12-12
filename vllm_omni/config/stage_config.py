@@ -888,11 +888,26 @@ class DuplexSessionRuntimeConfig:
     # ``session.stats.get`` (RFC #8325). Off: nothing is recorded or attached.
     # Single-host only: stage and API timestamps share one CLOCK_MONOTONIC.
     collect_stats: bool = False
+    # Opt-in debug log of each model unit's input and generated token ids with
+    # their decoded text, special tokens kept (``[duplex_tokens]`` lines on the
+    # ``vllm_omni.duplex_tokens`` logger). Off: nothing is copied or decoded.
+    # Capture hooks live on ``MiniCPMO45DuplexPlugin`` and its Stage0 runtime,
+    # so subclasses that inherit them (such as Realtime Venus and
+    # Sage-Interaction) also emit records; other duplex models ignore the flag.
+    token_log: bool = False
+    # Most ids one record shows before it keeps head and tail and says so; 0 never truncates.
+    token_log_max_ids: int = 256
     # Deployment veto on per-session action capture; the opt-in is the
     # per-session knob, so the gate defaults to true.
     allow_action_capture: bool = True
 
     def __post_init__(self) -> None:
+        if not isinstance(self.token_log, bool):
+            raise ValueError("duplex_session.token_log must be a boolean")
+        if isinstance(self.token_log_max_ids, bool) or not isinstance(self.token_log_max_ids, int):
+            raise ValueError("duplex_session.token_log_max_ids must be an integer >= 0")
+        if self.token_log_max_ids < 0:
+            raise ValueError("duplex_session.token_log_max_ids must be an integer >= 0")
         if not isinstance(self.model_custom_options, dict):
             raise ValueError("duplex_session.model_custom_options must be a mapping")
         if not isinstance(self.collect_stats, bool):
