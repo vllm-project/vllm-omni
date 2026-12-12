@@ -566,6 +566,10 @@ class UnspecifiedOmniPlatform(OmniPlatform):
     device_type = "cpu"
 
     @classmethod
+    def empty_cache(cls) -> None:
+        """CPU execution has no accelerator allocator cache to release."""
+
+    @classmethod
     def get_torch_device(cls, local_rank: int | None = None) -> torch.device:
         return torch.device("cpu")
 

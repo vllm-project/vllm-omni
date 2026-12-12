@@ -154,18 +154,36 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
             )
         return pipeline
 
+    def close_weight_stack(self) -> None:
+        """Release sessions while the old pipeline and its KV pools are still available."""
+        try:
+            for session_id in tuple(self._sessions):
+                self._release_session(session_id, reset_model=False, reason="unload", suppress_errors=True)
+        finally:
+            self._ar_diffusion_capability = None
+            self._ar_diffusion_noisy_kv_capability = None
+            self._ar_diffusion_kv_cache_spec = None
+            self.kv_cache = None
+            self.noisy_kv_cache = None
+            self._session_capacity = 0
+            self._active_stepwise_request_id = None
+            self._stepwise_chunk_started.clear()
+            super().close_weight_stack()
+
     def load_model(
         self,
         memory_pool_context_fn: Callable[[str], AbstractContextManager[Any]] | None = None,
         load_format: str = "default",
         custom_pipeline_name: str | None = None,
         initialize_lora: Callable[[], None] | None = None,
+        memory_pools: Any | None = None,
     ) -> None:
         super().load_model(
             memory_pool_context_fn=memory_pool_context_fn,
             load_format=load_format,
             custom_pipeline_name=custom_pipeline_name,
             initialize_lora=initialize_lora,
+            memory_pools=memory_pools,
         )
         if self.pipeline is None:
             return
@@ -256,6 +274,8 @@ class ARDiffusionModelRunner(DiffusionModelRunner):
                 "ARDiffusionModelRunner currently supports request-mode execution only; "
                 "step_execution=True would bypass per-request AR session binding."
             )
+        # The previous pipeline may have supplied defaults that are not deployment overrides.
+        self.ar_diffusion_kv_config = resolve_ar_diffusion_kv_config(self.od_config)
         # Which pool to build. Request vs step execution is chosen by the caller.
         if isinstance(self.pipeline, SupportsARDiffusionNoisyKV):
             self._preallocate_noisy_kv(self.pipeline, available_bytes=available_bytes)
