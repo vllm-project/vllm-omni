@@ -5,12 +5,13 @@
 from __future__ import annotations
 
 import os
-from contextlib import contextmanager
 from importlib import import_module
 from multiprocessing import current_process
 
 import torch
 from vllm.logger import init_logger
+
+from vllm_omni.quantization import quack_setup
 
 logger = init_logger(__name__)
 
@@ -45,49 +46,19 @@ def quack_enabled() -> bool:
 
 
 def _set_persistent_cache_dir() -> None:
-    if os.environ.get("QUACK_CACHE_DIR"):
-        return
-    root = (
-        os.environ.get("VLLM_CACHE_ROOT")
-        or os.environ.get("XDG_CACHE_HOME")
-        or os.path.join(os.path.expanduser("~"), ".cache")
-    )
-    os.environ["QUACK_CACHE_DIR"] = os.path.join(root, "vllm_omni", "quack")
+    quack_setup.set_cache_dir()
 
 
 def _configure_quack_compilation() -> None:
-    """Keep autotuning in daemon workers without starting compiler children."""
-    try:
-        async_compile = import_module("quack.cache.async_compile")
-    except ModuleNotFoundError as exc:
-        # Older Quack releases compile synchronously and have no async pool.
-        if exc.name not in {"quack.cache", "quack.cache.async_compile"}:
-            raise
-        return
-    original_pool_scope = getattr(async_compile, "pool_scope", None)
-    suppress_pool = getattr(async_compile, "suppress_pool", None)
-    if not callable(original_pool_scope) or not callable(suppress_pool):
-        logger.warning(
-            "Quack async compilation API is unsupported: pool_scope and suppress_pool must be callable. "
-            "Skipping the compilation patch; autotuning in daemon workers may fail."
-        )
-        return
-    if getattr(original_pool_scope, "_omni_daemon_safe", False):
-        return
+    """Keep autotuning in daemon workers without starting compiler children.
 
-    @contextmanager
-    def daemon_safe_pool_scope():
-        # spawn can import this module before installing the child's daemon flag.
-        # Check at tuning time; suppress_pool keeps compilation in-process.
-        if current_process().daemon:
-            with suppress_pool():
-                yield None
-        else:
-            with original_pool_scope() as pool:
-                yield pool
-
-    daemon_safe_pool_scope._omni_daemon_safe = True
-    async_compile.pool_scope = daemon_safe_pool_scope
+    This module's own ``import_module`` / ``current_process`` are passed in so
+    tests that patch them still take effect.
+    """
+    quack_setup.configure_compilation(
+        import_module_fn=import_module,
+        current_process_fn=current_process,
+    )
 
 
 def _load_quack():
@@ -218,7 +189,7 @@ def install_quack_fp8_patch() -> None:
     def apply_scaled_mm(self, *, A, B, out_dtype, As, Bs, bias, output_shape):  # noqa: N803
         return _quack_fp8_scaled_mm(A, B, As, Bs, out_dtype, bias).view(*output_shape)
 
-    apply_scaled_mm._omni_quack_patched = True
+    setattr(apply_scaled_mm, "_omni_quack_patched", True)
     FlashInferFP8ScaledMMLinearKernel.apply_scaled_mm = apply_scaled_mm
     logger.info("Patched FlashInfer FP8 ScaledMM to use quack fused-bias GEMM.")
 

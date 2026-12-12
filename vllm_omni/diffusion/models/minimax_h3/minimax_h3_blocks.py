@@ -43,6 +43,7 @@ from vllm_omni.diffusion.layers.rope import RotaryEmbedding
 from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache, PinnedModuleStager
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
+from .ops import quack_bf16
 from .ops.fc1_swiglu import fc1_swiglu, fc1_swiglu_supported
 from .vdnh3 import VDNConfig, VDNH3HybridAttention
 
@@ -604,8 +605,11 @@ class MiniMaxH3MLP(nn.Module):
         quant_config: QuantizationConfig | None,
         *,
         prefix: str,
+        quack_options: quack_bf16.MiniMaxH3QuackOptions = quack_bf16.DISABLED,
     ) -> None:
         super().__init__()
+        self._quack_options = quack_options
+        self._fc1_interleaved: bool = False
         self.fc1 = MergedColumnParallelLinear(
             arch.hidden_size,
             [arch.ffn_hidden_size, arch.ffn_hidden_size],
@@ -628,8 +632,29 @@ class MiniMaxH3MLP(nn.Module):
             prefix=f"{prefix}.fc2",
         )
 
+    def sync_fc1_layout(self) -> None:
+        """Keep ``fc1.weight`` in the layout the next forward will read.
+
+        The gated GEMM needs adjacent gate/up rows and every other path needs
+        ``[gate; up]``. The owner calls this before the block runs, so a
+        compiled forward never mutates its weights.
+        """
+        eligible = self._quack_options.fc1_gated and quack_bf16.module_eligible(self.fc1)
+        if eligible and not self._fc1_interleaved:
+            quack_bf16.interleave_gate_up_(self.fc1.weight)
+            self._fc1_interleaved = True
+        elif not eligible and self._fc1_interleaved:
+            fc1 = self.fc1.base_layer if isinstance(self.fc1, BaseLayerWithLoRA) else self.fc1
+            quack_bf16.deinterleave_gate_up_(fc1.weight)
+            self._fc1_interleaved = False
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        if self._fuse_fc1_swiglu(x):
+        if self._fc1_interleaved:
+            if quack_bf16.projection_applicable(self.fc1, x):
+                hidden = quack_bf16.gemm_gated_swiglu(x, self.fc1.weight)
+            else:
+                hidden = quack_bf16.gated_swiglu_interleaved(x, self.fc1.weight)
+        elif self._fuse_fc1_swiglu(x):
             hidden = fc1_swiglu(x, self.fc1.weight)
         else:
             hidden, _ = self.fc1(x)
@@ -808,6 +833,7 @@ class MiniMaxH3DiTBlock(nn.Module):
         layer_index: int,
         adaln_cache: MiniMaxH3RuntimeAdalnCache | None = None,
         attention_cls: type[MiniMaxH3Attention] = MiniMaxH3Attention,
+        quack_options: quack_bf16.MiniMaxH3QuackOptions = quack_bf16.DISABLED,
     ) -> None:
         super().__init__()
         self.layer_index = int(layer_index)
@@ -835,6 +861,7 @@ class MiniMaxH3DiTBlock(nn.Module):
             arch,
             quant_config,
             prefix=f"{prefix}.mlp",
+            quack_options=quack_options,
         )
         self.adaln_proj = MiniMaxH3AdalnProj(
             arch,
