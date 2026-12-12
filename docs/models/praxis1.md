@@ -75,6 +75,9 @@ client-frame `[xyz3, R_flat9, gripper]` per arm. `return_diagnostics` adds the
 command dictionaries, normalized/relative actions, video latent, depth and seed
 under `trajectory`; `decode_video` adds command-aligned uint8 `(T, 3, H, W)`
 predicted frames.
+Requests with neither flag skip the final video decoder pass and,
+when action guidance is 1, the final unconditional pass. Action outputs
+are unchanged.
 
 ### Deployment settings
 

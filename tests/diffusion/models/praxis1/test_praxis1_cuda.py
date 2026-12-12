@@ -116,7 +116,7 @@ def build_transformer(attention_impl: str, dtype: torch.dtype, seed: int = 0):
     return model, vllm_config
 
 
-def sample(model, vllm_config, depth: int, settings):
+def sample(model, vllm_config, depth: int, settings, skip_last_video: bool = False):
     from vllm.config import set_current_vllm_config
     from vllm.forward_context import set_forward_context
 
@@ -131,7 +131,9 @@ def sample(model, vllm_config, depth: int, settings):
     cleans = [randn(1, 192, 6, h, w) for _ in range(depth)]
     proprio = torch.randn(1, depth + 1, 10, generator=generator).to(device)
     with set_current_vllm_config(vllm_config), set_forward_context(None, vllm_config):
-        return model.sample_window_joint(text, uncond, anchor, cleans, proprio, seed=7, settings=settings)
+        return model.sample_window_joint(
+            text, uncond, anchor, cleans, proprio, seed=7, settings=settings, skip_last_video=skip_last_video
+        )
 
 
 @pytest.fixture
@@ -176,3 +178,32 @@ def test_bf16_sampler_runs_every_context_depth(vllm_runtime):
         assert torch.isfinite(video).all() and torch.isfinite(actions).all()
     with pytest.raises(ValueError, match="depth"):
         sample(model, config, 4, SamplerSettings(num_steps=1, cfg_video_scale=1.0))
+
+
+@pytest.mark.parametrize(
+    "sampler,full,skipped",
+    [
+        # Expected (encoder, decoder) call counts: full, skipped.
+        ({"num_steps": 2}, (4, 4), (3, 2)),
+        ({"num_steps": 2, "cfg_scale": 1.5}, (4, 4), (4, 2)),
+        ({"num_steps": 1, "cfg_video_scale": 1.0}, (1, 1), (1, 0)),
+    ],
+    ids=["video-guided", "both-guided", "one-step-unguided"],
+)
+def test_bf16_skip_last_video_drops_tower_passes_and_keeps_action_bits(vllm_runtime, mocker, sampler, full, skipped):
+    from vllm_omni.model_extras.praxis1 import SamplerSettings
+
+    model, config = build_transformer("flex", torch.bfloat16)
+    encoder = mocker.spy(model.backbone.encoder, "forward_chunk_causal")
+    decoder = mocker.spy(model.backbone.decoder, "forward_chunk_causal")
+    settings = SamplerSettings(**sampler)
+    for depth in (0, 2):
+        video, actions = sample(model, config, depth, settings)
+        assert (encoder.call_count, decoder.call_count) == full and video is not None
+        encoder.reset_mock()
+        decoder.reset_mock()
+        skipped_video, skipped_actions = sample(model, config, depth, settings, skip_last_video=True)
+        assert (encoder.call_count, decoder.call_count) == skipped and skipped_video is None
+        torch.testing.assert_close(skipped_actions, actions, rtol=0, atol=0)
+        encoder.reset_mock()
+        decoder.reset_mock()

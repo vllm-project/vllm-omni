@@ -14,9 +14,9 @@ from torch import nn
 from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.tokenization_utils_base import BatchEncoding
 
-from vllm_omni.diffusion.models.praxis1 import layers, pipeline_praxis1, processing
+from vllm_omni.diffusion.models.praxis1 import layers, pipeline_praxis1, praxis1_transformer, processing
 from vllm_omni.diffusion.models.praxis1.action_expert import trunk_masks
-from vllm_omni.diffusion.models.praxis1.backbone import observed_context_mask
+from vllm_omni.diffusion.models.praxis1.backbone import TapFeatures, VideoBackbone, observed_context_mask
 from vllm_omni.diffusion.models.praxis1.configuration_praxis1 import _REQUIRED_VALUES, CheckpointError, validate_config
 from vllm_omni.diffusion.models.praxis1.pipeline_praxis1 import Praxis1Pipeline
 from vllm_omni.diffusion.models.praxis1.praxis1_transformer import (
@@ -243,6 +243,67 @@ def test_sampler_noise_grid_and_guidance():
         with pytest.raises(ValueError, match="t_shift"):
             SamplerSettings(t_shift=shift)
     assert not SamplerSettings(cfg_scale=1.0, cfg_video_scale=1.0).guided and SamplerSettings().guided
+
+
+class _TapEncoder(nn.Module):
+    """Stub encoder with taps that depend on the current video state."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.registers = nn.Parameter(torch.zeros(1))
+
+    def forward_chunk_causal(self, text, anchor, clean, noised, timesteps):
+        cond = noised.mean() + text.mean() + timesteps.mean() + (0 if clean is None else clean.mean())
+        return cond, TapFeatures([cond], torch.zeros(0), 1, 1, torch.zeros(0), (0, 0), None)
+
+
+class _TapDecoder(nn.Module):
+    def forward_chunk_causal(self, noised, cond, timesteps):
+        return noised * 0.5 + cond
+
+
+def _tap_expert(_expert, taps, _embeddings, _rope_ids, *, noised_actions, proprio_per_chunk, **_layout):
+    return noised_actions * 0.25 + taps[0] + proprio_per_chunk.mean()
+
+
+@pytest.mark.parametrize(
+    "steps,depth,action_cfg,video_cfg,full,skipped",
+    [
+        # Expected (encoder, decoder) call counts: full, skipped.
+        (2, 1, 1.0, 4.0, (4, 4), (3, 2)),
+        (2, 0, 1.5, 1.0, (4, 2), (4, 1)),
+        (4, 3, 1.5, 4.0, (8, 8), (8, 6)),
+        (2, 1, 1.0, 1.0, (2, 2), (2, 1)),
+        (1, 0, 1.0, 4.0, (2, 2), (1, 0)),
+    ],
+    ids=["video-guided", "action-guided", "both-guided", "unguided", "one-step"],
+)
+def test_skip_last_video_drops_unread_passes_and_keeps_action_bits(
+    mocker, steps, depth, action_cfg, video_cfg, full, skipped
+):
+    backbone = VideoBackbone.__new__(VideoBackbone)
+    nn.Module.__init__(backbone)
+    backbone.encoder, backbone.decoder = _TapEncoder(), _TapDecoder()
+    encoder = mocker.spy(backbone.encoder, "forward_chunk_causal")
+    decoder = mocker.spy(backbone.decoder, "forward_chunk_causal")
+    mocker.patch.object(praxis1_transformer, "run_expert_on_taps", autospec=True, side_effect=_tap_expert)
+    model = Praxis1Transformer(backbone, nn.Module(), minimal_config())
+    gen = torch.Generator().manual_seed(depth)
+    text, uncond, anchor = (torch.randn(shape, generator=gen) for shape in ((1, 5, 8), (1, 3, 8), (1, 4, 1, 2, 2)))
+    cleans = [torch.randn(1, 4, 6, 2, 2, generator=gen) for _ in range(depth)]
+    settings = SamplerSettings(num_steps=steps, cfg_scale=action_cfg, cfg_video_scale=video_cfg)
+    inputs = (text, uncond, anchor, cleans, torch.randn(1, depth + 1, 10, generator=gen), 7, settings)
+
+    video, actions = model.sample_window_joint(*inputs)
+    assert (encoder.call_count, decoder.call_count) == full
+    assert video.shape == (1, 4, 6, 2, 2) and actions.shape == (1, 6, 40)
+
+    encoder.reset_mock()
+    decoder.reset_mock()
+    skipped_video, skipped_actions = model.sample_window_joint(*inputs, skip_last_video=True)
+    assert (encoder.call_count, decoder.call_count) == skipped
+    assert skipped_video is None
+    torch.testing.assert_close(skipped_actions, actions, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("missing_shard", [None, "k", "b"])
