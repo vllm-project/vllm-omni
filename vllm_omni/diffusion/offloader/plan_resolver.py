@@ -239,14 +239,22 @@ def _resolve_dit_children(
 
     A submodule qualifies when the model declares it or when it is large enough
     that keeping it resident would defeat streaming. Submodules that are
-    themselves discovered DiTs are left to their own component. Children mirror
-    the parent's backing and fallback reason: they stream through the same
-    transport, so a degraded parent must not look like an unserved child.
+    themselves discovered DiTs are left to their own component, and children
+    listed in ``resident_dit_children`` stay with the non-block remainder.
+    Children mirror the parent's backing and fallback reason: they stream
+    through the same transport, so a degraded parent must not look like an
+    unserved child.
     """
     children: list[ResolvedComponent] = []
     block_ids = {id(block) for block in stack.blocks}
+    resident_children = (
+        frozenset() if declaration is None else declaration.resident_dit_children.get(dit_path, frozenset())
+    )
     for name, module in dit_module.named_children():
-        if name in stack.attrs:
+        # A child that is itself a discovered DiT is owned by its own component;
+        # the residency declaration must not mask it or the parent would place
+        # it wholesale instead of leaving a ``selected=False`` placeholder.
+        if name in stack.attrs or (name in resident_children and id(module) not in dit_module_ids):
             continue
         declared_attr = None if declaration is None else declaration.offload_submodules.get(name)
         # A boundary wrapper may alias the parent's streamed blocks (for
@@ -441,6 +449,28 @@ def resolve_offload_plan(pipeline: nn.Module, config: OffloadConfig) -> Resolved
             if explicit:
                 raise ValueError(message)
             logger.warning("%s; all blocks will be streamed.", message)
+
+    if declaration is not None and declaration.resident_dit_children:
+        # The residency skip consumes this declaration by name, so a typo'd DiT
+        # path would silently no-op and a typo'd child would fall through to the
+        # on-demand loader contract with a misleading error. Reject both here,
+        # before a backend mutates the model, as the module contract promises.
+        dit_modules_by_path = dict(zip(modules.dit_names, modules.dits))
+        for dit_path, names in declaration.resident_dit_children.items():
+            dit_module = dit_modules_by_path.get(dit_path)
+            if dit_module is None:
+                raise ValueError(f"OffloadPlan.resident_dit_children declares unknown DiT path {dit_path!r}")
+            child_names = {name for name, _ in dit_module.named_children()}
+            missing = set(names) - child_names
+            if missing:
+                raise ValueError(
+                    f"OffloadPlan.resident_dit_children[{dit_path!r}] declares unknown children: {sorted(missing)}"
+                )
+            overlap = set(names) & set(declaration.offload_submodules)
+            if overlap:
+                raise ValueError(
+                    f"OffloadPlan.resident_dit_children[{dit_path!r}] overlaps offload_submodules: {sorted(overlap)}"
+                )
 
     dits: list[ResolvedComponent] = []
     encoders: list[ResolvedComponent] = []
