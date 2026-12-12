@@ -85,6 +85,29 @@ def _decode(backend, values, request_ids, caches, *, terminal=None, legacy=None)
     )
 
 
+def test_single_row_suffix_uses_input_view(backend, mocker):
+    run_batch = mocker.spy(backend, "_run_batch")
+    codes = torch.arange(12).reshape(2, 2, 3)
+    lengths = [3, 2]
+    backend.decode(
+        codes,
+        lengths,
+        request_ids=["first", "second"],
+        caches=[{}, {}],
+        terminal=[False, False],
+        legacy_decoder=None,
+        chunk_size=300,
+        left_context_size=25,
+    )
+
+    assert run_batch.call_count == 2
+    for row, call in enumerate(run_batch.call_args_list):
+        selected = call.args[0]
+        expected = codes[row : row + 1, :, : lengths[row]]
+        torch.testing.assert_close(selected, expected)
+        assert selected.data_ptr() == expected.data_ptr()
+
+
 def test_long_chunk_splits_at_decoder_limit(backend):
     out = _decode(backend, [[1, 2, 3, 4, 5, 6, 7]], ["a"], [{}])[0]
     expected = torch.tensor([[1.0, 3.0, 6.0, 10.0, 15.0, 21.0, 28.0]]).repeat_interleave(2, dim=1)
