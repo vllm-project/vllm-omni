@@ -135,12 +135,14 @@ def _patch_fake_dist(
     monkeypatch,
     *,
     rank: int = 0,
+    world_size: int = 2,
     initialized: bool = True,
     new_group=None,
 ) -> None:
     monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
     monkeypatch.setattr(torch.distributed, "is_initialized", lambda: initialized)
     monkeypatch.setattr(torch.distributed, "get_rank", lambda: rank)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: world_size)
     if new_group is not None:
         monkeypatch.setattr(torch.distributed, "new_group", new_group)
 
@@ -300,10 +302,83 @@ def test_exchange_local_watchdog_bounds_a_blocked_barrier(monkeypatch):
     try:
         with pytest.raises(ConfirmationTimeoutError, match="timed out after 0.01s"):
             channel.exchange("point0_topology", RoundMessage.of("point0_topology", 1, None, None))
+        assert channel.poisoned is True
     finally:
         release.set()
+        for _, thread in list(group_module._ABANDONED_COLLECTIVES):
+            thread.join(timeout=1.0)
+        group_module._prune_abandoned_collectives()
     # The local watchdog, not the (blocked) barrier, bounded the call.
     assert time.monotonic() - started < 0.5
+
+
+def test_exchange_bounds_hung_all_gather_object_with_watchdog(monkeypatch):
+    """A rank that passes the barrier and stalls in all_gather_object must still time out."""
+    channel = GroupConfirmation(world_size=2, cpu_group=object(), timeout_seconds=0.02, rank=1)
+    release = threading.Event()
+
+    monkeypatch.setattr(group_module, "_CONFIRMATION_WATCHDOG_GRACE_SECONDS", 0.05)
+    monkeypatch.setattr(torch.distributed, "monitored_barrier", lambda **kwargs: None)
+
+    def blocking_all_gather_object(gathered, message, group=None):
+        release.wait(2.0)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", blocking_all_gather_object)
+
+    started = time.monotonic()
+    try:
+        with pytest.raises(ConfirmationTimeoutError, match="timed out after 0.02s") as exc_info:
+            channel.exchange("point1_elections", RoundMessage.of("point1_elections", 1, None, None))
+        assert "all_gather_object" in exc_info.value.where
+        assert channel.poisoned is True
+    finally:
+        release.set()
+        for _, thread in list(group_module._ABANDONED_COLLECTIVES):
+            thread.join(timeout=1.0)
+        group_module._prune_abandoned_collectives()
+    assert time.monotonic() - started < 0.5
+
+
+def test_exchange_rejects_reuse_after_watchdog_timeout_and_blocks_group_destroy(monkeypatch):
+    """Timed-out abandoned threads poison reuse and prevent group teardown races."""
+    cpu_group = object()
+    channel = GroupConfirmation(world_size=2, cpu_group=cpu_group, timeout_seconds=0.01, rank=0)
+    sibling = GroupConfirmation(world_size=2, cpu_group=cpu_group, timeout_seconds=5.0, rank=0)
+    release = threading.Event()
+    entered = threading.Event()
+
+    monkeypatch.setattr(group_module, "_CONFIRMATION_WATCHDOG_GRACE_SECONDS", 0.05)
+    monkeypatch.setattr(torch.distributed, "monitored_barrier", lambda **kwargs: None)
+
+    def blocking_all_gather_object(gathered, message, group=None):
+        entered.set()
+        release.wait(2.0)
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", blocking_all_gather_object)
+
+    try:
+        with pytest.raises(ConfirmationTimeoutError):
+            channel.exchange("point0_topology", RoundMessage.of("point0_topology", 0, None, None))
+        assert entered.is_set()
+        with pytest.raises(GroupConfirmationError, match="poisoned") as reuse_exc:
+            channel.exchange("point1_fingerprints", RoundMessage.of("point1_fingerprints", 0, None, None))
+        assert reuse_exc.value.phase == "point1_fingerprints"
+        with pytest.raises(GroupConfirmationError, match="poisoned"):
+            sibling.exchange("point1_fingerprints", RoundMessage.of("point1_fingerprints", 0, None, None))
+        with pytest.raises(GroupConfirmationError, match="still active") as destroy_exc:
+            destroy_allgather_groups()
+        assert destroy_exc.value.phase == "shutdown"
+    finally:
+        release.set()
+        for _, thread in list(group_module._ABANDONED_COLLECTIVES):
+            thread.join(timeout=1.0)
+        group_module._prune_abandoned_collectives()
+
+    # Once the abandoned thread finishes, sibling cleanup works, while the
+    # poisoned channel instance itself remains permanently closed to reuse.
+    destroy_allgather_groups()
+    with pytest.raises(GroupConfirmationError, match="poisoned"):
+        channel.exchange("point1_fingerprints", RoundMessage.of("point1_fingerprints", 0, None, None))
 
 
 def test_exchange_propagates_all_gather_transport_errors_raw(monkeypatch):
@@ -879,7 +954,7 @@ def test_check_unmatched_policy_keys_reports_when_no_rank_declares_a_component()
 
 def test_create_allgather_groups_rejects_single_rank_group_before_new_group(monkeypatch):
     created: list[tuple[tuple[int, ...], str]] = []
-    _patch_fake_dist(monkeypatch, new_group=_recording_new_group(created))
+    _patch_fake_dist(monkeypatch, world_size=1, new_group=_recording_new_group(created))
     fingerprints = [_fingerprints(0, content_identities={"dit": "id"}, collective={"dit": "sig"})]
     gathered = [_point1(fingerprints[0])]
 
@@ -927,7 +1002,7 @@ def test_create_allgather_groups_world_size_one_never_touches_torch_distributed(
 
 def test_create_allgather_groups_tp_two_creates_two_groups_in_rank_order(monkeypatch):
     created: list[tuple[tuple[int, ...], str]] = []
-    _patch_fake_dist(monkeypatch, rank=1, new_group=_recording_new_group(created))
+    _patch_fake_dist(monkeypatch, rank=1, world_size=4, new_group=_recording_new_group(created))
     identities = ["tp-0", "tp-1", "tp-0", "tp-1"]
     fingerprints = [
         _fingerprints(rank, content_identities={"dit": identity}, collective={"dit": f"sig-{identity}"})
@@ -1248,3 +1323,41 @@ def test_from_config_rejects_a_rank_outside_the_replica(monkeypatch):
 
     with pytest.raises(ValueError, match="outside the replica"):
         GroupConfirmation.from_config(SimpleNamespace(dist_timeout=None), rank=1)
+
+
+def test_from_config_rejects_mismatched_explicit_rank(monkeypatch):
+    from vllm_omni.diffusion.distributed import parallel_state as omni_parallel_state
+
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 2)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 1)
+    monkeypatch.setattr(
+        omni_parallel_state,
+        "get_world_group",
+        lambda: SimpleNamespace(cpu_group=object()),
+    )
+
+    with pytest.raises(ValueError, match="does not match torch.distributed rank"):
+        GroupConfirmation.from_config(SimpleNamespace(dist_timeout=5), rank=0)
+
+
+def test_create_allgather_groups_rejects_rank_or_world_size_mismatch(monkeypatch):
+    created: list[tuple[tuple[int, ...], str]] = []
+    _patch_fake_dist(monkeypatch, rank=0, world_size=4, new_group=_recording_new_group(created))
+    fingerprints = [
+        _fingerprints(0, content_identities={"dit": "id-0"}, collective={"dit": "sig"}),
+        _fingerprints(1, content_identities={"dit": "id-0"}, collective={"dit": "sig"}),
+    ]
+    gathered = [_point1(item) for item in fingerprints]
+
+    with pytest.raises(GroupConfirmationError, match="world_size") as ws_exc:
+        create_allgather_groups(fingerprints, gathered, backend="gloo")
+    assert ws_exc.value.phase == "point1_fingerprints"
+    assert created == []
+
+    _patch_fake_dist(monkeypatch, rank=0, world_size=2, new_group=_recording_new_group(created))
+    with pytest.raises(GroupConfirmationError, match="explicit rank 1 does not match") as rank_exc:
+        create_allgather_groups(fingerprints, gathered, backend="gloo", rank=1)
+    assert rank_exc.value.phase == "point1_fingerprints"
+    assert created == []

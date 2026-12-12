@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+import vllm_omni.diffusion.weight_management.group as group_module
 from tests.helpers.distributed import collective_context
 from vllm_omni.diffusion.weight_management.errors import (
     ConfirmationTimeoutError,
@@ -396,12 +397,53 @@ def _scenario_hang_rank0(rank: int, world_size: int, channel: GroupConfirmation,
     return {"error": None, "message": None, "is_timeout": False}
 
 
+def _scenario_hang_after_barrier(rank: int, world_size: int, channel: GroupConfirmation, created: list) -> dict:
+    """Pass monitored_barrier together, then stall rank world_size - 1 inside all_gather_object."""
+    timeout_channel = GroupConfirmation(
+        world_size=world_size,
+        cpu_group=torch.distributed.group.WORLD,
+        timeout_seconds=HANG_CONFIRMATION_TIMEOUT_SECONDS,
+        rank=rank,
+    )
+    hang_rank = world_size - 1
+    real_all_gather = torch.distributed.all_gather_object
+    state = {"entered_gather": False}
+    if rank == hang_rank:
+
+        def delayed_all_gather_object(output_objects, obj, group=None):
+            state["entered_gather"] = True
+            time.sleep(HANG_SECONDS)
+            return real_all_gather(output_objects, obj, group=group)
+
+        torch.distributed.all_gather_object = delayed_all_gather_object
+    try:
+        timeout_channel.exchange("point0_topology", RoundMessage.of("point0_topology", rank, None, {"rank": rank}))
+    except Exception as exc:  # noqa: BLE001 - the test inspects the failure type
+        return {
+            "error": type(exc).__name__,
+            "message": str(exc),
+            "is_timeout": isinstance(exc, ConfirmationTimeoutError),
+            "poisoned": timeout_channel.poisoned,
+            "entered_gather": state["entered_gather"],
+        }
+    finally:
+        torch.distributed.all_gather_object = real_all_gather
+    return {
+        "error": None,
+        "message": None,
+        "is_timeout": False,
+        "poisoned": timeout_channel.poisoned,
+        "entered_gather": state["entered_gather"],
+    }
+
+
 SCENARIOS = {
     "happy": _scenario_happy,
     "peer_failure": _scenario_peer_failure,
     "confirm_failure": _scenario_confirm_failure,
     "hang": _scenario_hang,
     "hang_rank0": _scenario_hang_rank0,
+    "hang_after_barrier": _scenario_hang_after_barrier,
     "tp2": _scenario_tp2,
     "reuse": _scenario_reuse,
     "missing_table": _scenario_missing_table,
@@ -447,15 +489,16 @@ def _group_worker(rank: int, world_size: int, init_method: str, scenario: str, r
         result["status"] = "error"
         result["error"] = f"{type(exc).__name__}: {exc}"
     finally:
-        try:
-            destroy_allgather_groups()
-        except Exception:  # noqa: BLE001 - best-effort worker teardown
-            pass
-        try:
-            if torch.distributed.is_initialized():
-                torch.distributed.destroy_process_group()
-        except Exception:  # noqa: BLE001 - best-effort worker teardown
-            pass
+        if not group_module._has_abandoned_collective():
+            try:
+                destroy_allgather_groups()
+            except Exception:  # noqa: BLE001 - best-effort worker teardown
+                pass
+            try:
+                if torch.distributed.is_initialized():
+                    torch.distributed.destroy_process_group()
+            except Exception:  # noqa: BLE001 - best-effort worker teardown
+                pass
     result_queue.put((rank, result))
 
 
@@ -677,6 +720,20 @@ def test_hang_of_rank_zero_is_bounded_for_the_other_ranks():
         assert 4.5 <= results[rank]["elapsed"] <= HANG_WAIT_UPPER_BOUND_SECONDS
     # Rank 0 was the hung one, so it only returns after its own sleep.
     assert results[0]["elapsed"] >= HANG_SETTLE_LOWER_BOUND_SECONDS
+
+
+def test_hang_after_barrier_during_all_gather_is_bounded():
+    """Ranks that pass monitored_barrier must still return within timeout if a peer stalls in all_gather_object."""
+    results = _run_scenario("hang_after_barrier", 3)
+    _assert_all_ok(results)
+
+    assert results[2]["payload"]["entered_gather"] is True
+    for rank in (0, 1, 2):
+        payload = results[rank]["payload"]
+        assert payload["is_timeout"] is True
+        assert payload["error"] == ConfirmationTimeoutError.__name__
+        assert payload["poisoned"] is True
+        assert 4.5 <= results[rank]["elapsed"] <= HANG_WAIT_UPPER_BOUND_SECONDS
 
 
 def test_default_backend_path_uses_the_platform_shim_and_reuses_groups():

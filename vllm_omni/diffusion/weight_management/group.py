@@ -166,6 +166,12 @@ class GroupConfirmation:
         self.rank = rank
         self.cpu_group = cpu_group
         self.timeout_seconds = resolved_timeout
+        self._poisoned = False
+
+    @property
+    def poisoned(self) -> bool:
+        """Whether a timed-out collective left this channel unusable."""
+        return self._poisoned
 
     @property
     def timeout(self) -> timedelta:
@@ -183,7 +189,10 @@ class GroupConfirmation:
         timeout_seconds = _timeout_seconds_from_config(config)
         if dist.is_available() and dist.is_initialized():
             world_size = dist.get_world_size()
-            resolved_rank = dist.get_rank() if rank is None else rank
+            dist_rank = dist.get_rank()
+            if rank is not None and rank != dist_rank:
+                raise ValueError(f"explicit rank {rank} does not match torch.distributed rank {dist_rank}")
+            resolved_rank = dist_rank
         else:
             world_size = 1
             resolved_rank = 0 if rank is None else rank
@@ -199,35 +208,79 @@ class GroupConfirmation:
             rank=resolved_rank,
         )
 
+    def _record_abandoned_collective(self, thread: threading.Thread | None) -> None:
+        self._poisoned = True
+        if thread is not None and thread.is_alive():
+            _ABANDONED_COLLECTIVES.append((self.cpu_group, thread))
+
+    def _is_early_transport_error(self, started: float) -> bool:
+        elapsed = time.monotonic() - started
+        tolerance = min(_CONFIRMATION_TIMEOUT_TOLERANCE_SECONDS, 0.25 * self.timeout_seconds)
+        return elapsed + tolerance < self.timeout_seconds
+
     def exchange(self, point: str, message: RoundMessage) -> tuple[RoundMessage, ...]:
         """Run one confirmation round and return every rank's message in rank order."""
         if message.point != point:
             raise ValueError(f"round message point {message.point!r} does not match round point {point!r}")
         if message.rank != self.rank:
             raise ValueError(f"round message rank {message.rank} does not match this rank {self.rank}")
+        if self._poisoned or (self.world_size > 1 and _has_abandoned_collective(self.cpu_group)):
+            raise GroupConfirmationError(
+                "confirmation channel is poisoned after a timed-out collective; "
+                "terminate the replica instead of reusing it",
+                phase=point,
+            )
         if self.world_size == 1:
             return (message,)
         if self.cpu_group is None:  # pragma: no cover - guarded by the constructor
             raise ValueError("cpu_group is required when world_size is greater than 1")
 
         started = time.monotonic()
-        barrier_result = _monitored_barrier_with_watchdog(self.cpu_group, self.timeout)
+        deadline = started + self.timeout_seconds
+        cpu_group = self.cpu_group
+        barrier_result, abandoned_barrier = _run_collective_with_watchdog(
+            lambda: dist.monitored_barrier(group=cpu_group, timeout=self.timeout, wait_all_ranks=True),
+            timeout_seconds=self.timeout_seconds,
+            thread_name="weight-stack-confirmation-barrier",
+        )
         if barrier_result is _BARRIER_WATCHDOG_TIMEOUT:
             # The local watchdog fired: this rank did not see the barrier return
             # within the timeout (for example because rank 0 itself never
             # arrived).  ``torch.distributed`` alone only bounds rank 0.
+            self._record_abandoned_collective(abandoned_barrier)
             raise _confirmation_timeout_error(point, self, None)
         if isinstance(barrier_result, BaseException):
             missing_ranks = _missing_ranks_from_barrier_error(barrier_result)
-            elapsed = time.monotonic() - started
-            if missing_ranks is None and elapsed + _CONFIRMATION_TIMEOUT_TOLERANCE_SECONDS < self.timeout_seconds:
+            if missing_ranks is None and self._is_early_transport_error(started):
                 # A peer process died before the barrier timed out: the transport
                 # error is not a confirmation timeout, so let it propagate raw.
                 raise barrier_result
             raise _confirmation_timeout_error(point, self, missing_ranks) from barrier_result
 
         gathered: list[RoundMessage] = [None] * self.world_size  # type: ignore[list-item]
-        dist.all_gather_object(gathered, message, group=self.cpu_group)
+        remaining_seconds = max(0.0, deadline - time.monotonic())
+        gather_result, abandoned_gather = _run_collective_with_watchdog(
+            lambda: dist.all_gather_object(gathered, message, group=cpu_group),
+            timeout_seconds=remaining_seconds,
+            thread_name="weight-stack-confirmation-gather",
+        )
+        if gather_result is _BARRIER_WATCHDOG_TIMEOUT:
+            self._record_abandoned_collective(abandoned_gather)
+            raise _confirmation_timeout_error(
+                point,
+                self,
+                None,
+                where="torch.distributed.all_gather_object on the replica world gloo group",
+            )
+        if isinstance(gather_result, BaseException):
+            if self._is_early_transport_error(started):
+                raise gather_result
+            raise _confirmation_timeout_error(
+                point,
+                self,
+                None,
+                where="torch.distributed.all_gather_object on the replica world gloo group",
+            ) from gather_result
         result = tuple(gathered)
 
         points = {item.point for item in result}
@@ -430,6 +483,7 @@ def create_allgather_groups(
     gathered: Sequence[Point1Payload],
     *,
     backend: str | None = None,
+    rank: int | None = None,
 ) -> AllGatherGroups:
     """Create or reuse the AllGather groups determined by the collected fingerprints.
 
@@ -460,8 +514,21 @@ def create_allgather_groups(
             "AllGather groups require an initialized torch.distributed process group",
             phase="point1_fingerprints",
         )
+    dist_world_size = dist.get_world_size()
+    if len(fingerprints) != dist_world_size:
+        raise GroupConfirmationError(
+            f"replica fingerprint count ({len(fingerprints)}) does not match "
+            f"torch.distributed world_size ({dist_world_size})",
+            phase="point1_fingerprints",
+        )
+    dist_rank = dist.get_rank()
+    if rank is not None and rank != dist_rank:
+        raise GroupConfirmationError(
+            f"explicit rank {rank} does not match torch.distributed rank {dist_rank}",
+            phase="point1_fingerprints",
+        )
     resolved_backend = _dist_backend() if backend is None else backend
-    rank = dist.get_rank()
+    resolved_rank = dist_rank
     per_rank_keys = [set(payload.group_keys) for payload in gathered]
     groups: dict[str, list[AllGatherGroup]] = {}
     for component, ranks in planned:
@@ -475,13 +542,13 @@ def create_allgather_groups(
                 phase="point1_fingerprints",
             )
         if record is None:
-            record = _create_group(ranks, resolved_backend, rank)
+            record = _create_group(ranks, resolved_backend, resolved_rank)
             _ALLGATHER_GROUPS[key] = record
         groups.setdefault(component, []).append(
             AllGatherGroup(
                 component=component,
                 ranks=ranks,
-                group=record.process_group if rank in ranks else None,
+                group=record.process_group if resolved_rank in ranks else None,
             )
         )
     return {component: tuple(component_groups) for component, component_groups in groups.items()}
@@ -493,8 +560,14 @@ def destroy_allgather_groups() -> None:
     Idempotent, and safe to call when no group was created or when the
     distributed environment has already been torn down.  Only groups recorded
     in this module's own table are destroyed; groups owned by other components
-    are never touched.
+    are never touched.  Refuses to tear down groups while a timed-out
+    confirmation collective daemon thread is still active.
     """
+    if _has_abandoned_collective():
+        raise GroupConfirmationError(
+            "cannot destroy AllGather groups while a timed-out confirmation collective thread is still active",
+            phase="shutdown",
+        )
     records = list(_ALLGATHER_GROUPS.values()) + _RETIRED_GROUPS
     _ALLGATHER_GROUPS.clear()
     _RETIRED_GROUPS.clear()
@@ -529,6 +602,18 @@ class _GroupRecord:
 
 _ALLGATHER_GROUPS: dict[tuple[tuple[int, ...], str], _GroupRecord] = {}
 _RETIRED_GROUPS: list[_GroupRecord] = []
+_ABANDONED_COLLECTIVES: list[tuple[ProcessGroup | None, threading.Thread]] = []
+
+
+def _prune_abandoned_collectives() -> None:
+    _ABANDONED_COLLECTIVES[:] = [(group, thread) for group, thread in _ABANDONED_COLLECTIVES if thread.is_alive()]
+
+
+def _has_abandoned_collective(cpu_group: ProcessGroup | None = None) -> bool:
+    _prune_abandoned_collectives()
+    if cpu_group is None:
+        return bool(_ABANDONED_COLLECTIVES)
+    return any(group is cpu_group for group, _ in _ABANDONED_COLLECTIVES)
 
 
 def _timeout_seconds_from_config(config: object) -> float:
@@ -555,6 +640,8 @@ def _confirmation_timeout_error(
     point: str,
     channel: GroupConfirmation,
     missing_ranks: tuple[int, ...] | None,
+    *,
+    where: str = "torch.distributed.monitored_barrier on the replica world gloo group",
 ) -> ConfirmationTimeoutError:
     if missing_ranks:
         what = (
@@ -565,7 +652,7 @@ def _confirmation_timeout_error(
         what = f"confirmation point {point!r} timed out after {channel.timeout_seconds:g}s"
     error = ConfirmationTimeoutError(
         what,
-        where="torch.distributed.monitored_barrier on the replica world gloo group",
+        where=where,
         fix="check the logs of the ranks that did not arrive",
         phase=point,
     )
@@ -574,47 +661,41 @@ def _confirmation_timeout_error(
     return error
 
 
-def _monitored_barrier_with_watchdog(
-    cpu_group: ProcessGroup,
-    timeout: timedelta,
-) -> BaseException | _BarrierWatchdogTimeout | None:
-    """Run the monitored barrier with a local watchdog on every rank.
+def _run_collective_with_watchdog(
+    fn: Callable[[], None],
+    *,
+    timeout_seconds: float,
+    thread_name: str,
+) -> tuple[BaseException | _BarrierWatchdogTimeout | None, threading.Thread | None]:
+    """Run a collective call with a local watchdog daemon thread.
 
     ``torch.distributed.monitored_barrier`` bounds rank 0, the monitor; a rank
-    that waits for a hung rank 0 has no local timeout of its own.  The watchdog
-    therefore gives every rank a bounded return: it returns
-    :data:`_BARRIER_WATCHDOG_TIMEOUT` when the barrier did not finish within
-    ``timeout + grace``, the barrier exception when one was raised, and ``None``
-    on success.  A barrier that outlives the watchdog is left in its daemon
-    thread; the startup has already failed at that point and the worker process
-    terminates the replica.
-
-    ``wait_all_ranks=True`` makes rank 0 wait one full timeout per missing rank,
-    so when two or more ranks never arrive rank 0 can need up to ``k * timeout``
-    to raise.  The watchdog deliberately bounds rank 0 at ``timeout + grace``:
-    startup failure stays bounded (the RFC's primary requirement) at the cost of
-    a generic timeout message on rank 0 instead of the full missing-rank list in
-    that multi-missing-rank case.  The common single-hung-rank case still lists
-    the missing rank.
+    that waits for a hung rank 0 has no local timeout of its own, and
+    ``all_gather_object`` has no per-round timeout parameter.  The watchdog
+    therefore gives every rank a bounded return for both phases: it returns
+    ``(_BARRIER_WATCHDOG_TIMEOUT, thread)`` when the collective does not finish
+    within ``timeout_seconds + grace``, ``(exc, None)`` when it raises, and
+    ``(None, None)`` on success.  An abandoned thread stays tracked until exit
+    so the caller cannot reuse the channel or destroy process groups under it.
     """
     outcome: dict[str, BaseException] = {}
 
     def target() -> None:
         try:
-            dist.monitored_barrier(group=cpu_group, timeout=timeout, wait_all_ranks=True)
+            fn()
         except BaseException as exc:  # noqa: BLE001 - handed back to the caller
             outcome["error"] = exc
 
     thread = threading.Thread(
         target=target,
-        name="weight-stack-confirmation-barrier",
+        name=thread_name,
         daemon=True,
     )
     thread.start()
-    thread.join(timeout.total_seconds() + _CONFIRMATION_WATCHDOG_GRACE_SECONDS)
+    thread.join(max(0.0, timeout_seconds) + _CONFIRMATION_WATCHDOG_GRACE_SECONDS)
     if thread.is_alive():
-        return _BARRIER_WATCHDOG_TIMEOUT
-    return outcome.get("error")
+        return _BARRIER_WATCHDOG_TIMEOUT, thread
+    return outcome.get("error"), None
 
 
 def _missing_ranks_from_barrier_error(exc: BaseException) -> tuple[int, ...] | None:
