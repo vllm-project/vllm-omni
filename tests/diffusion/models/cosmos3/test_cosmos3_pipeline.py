@@ -801,8 +801,8 @@ def test_multiview_preprocess_checks_shared_prompt_and_camera_captions(fake_cosm
         get_cosmos3_multiview_pre_process_func,
     )
 
-    initialized = []
-    checked = []
+    initialized: list[SimpleNamespace] = []
+    checked: list[str] = []
     fake_cosmos3_guardrails.is_guardrails_enabled = _server_and_request_guardrail_gate
     fake_cosmos3_guardrails.ensure_initialized = initialized.append
     fake_cosmos3_guardrails.check_text_safety = checked.append
@@ -911,7 +911,7 @@ def test_multiview_postprocess_preserves_camera_order_lidar_and_metadata(output_
 def test_multiview_postprocess_releases_converted_view_before_next_camera(monkeypatch, output_type: str) -> None:
     from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3_multiview as pipeline_module
 
-    converted_views = []
+    converted_views: list[weakref.ReferenceType] = []
 
     class TrackingVideoProcessor(pipeline_module.VideoProcessor):
         def postprocess_video(self, video, output_type="np"):
@@ -2766,6 +2766,33 @@ def test_format_and_tokenize_prompts_rewrites_json_object_metadata(make_cosmos3_
     )
 
 
+@pytest.mark.parametrize(
+    ("profile", "expected"),
+    [
+        ("libero10_native_nonstream_v1", "4,3"),
+        ("libero10_native_constant_v1", "4,3"),
+        (None, "16,9"),
+    ],
+)
+def test_native_policy_preserves_prompt_ratio_on_wide_canvas(make_cosmos3_pipeline, profile, expected):
+    import json
+
+    pipeline = make_cosmos3_pipeline()
+    calls = _capture_tokenize_calls(pipeline)
+    pipeline._format_and_tokenize_prompts(
+        '{"caption": "A robot", "aspect_ratio": "4,3"}',
+        "",
+        num_frames=17,
+        frame_rate=20,
+        height=720,
+        width=1280,
+        max_sequence_length=32,
+        sp=SimpleNamespace(extra_args={"policy_profile": profile, "aspect_ratio": "1:1"}),
+        is_t2i=False,
+    )
+    assert json.loads(calls[0]["text"])["aspect_ratio"] == expected
+
+
 def test_format_and_tokenize_prompts_transfer_aspect_ratio_override(make_cosmos3_pipeline) -> None:
     import json
 
@@ -3272,6 +3299,7 @@ def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
     from tests.diffusion.models.cosmos3.test_cosmos3_transformer import _tiny_cosmos3_config
     from vllm_omni.diffusion.attention import selector
     from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+    from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
     from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
     from vllm_omni.platforms import current_omni_platform
@@ -3286,6 +3314,7 @@ def tiny_real_cosmos3_transformer(monkeypatch: pytest.MonkeyPatch) -> nn.Module:
         "resolve_diffusion_attn_backend",
         lambda **kwargs: DiffusionAttentionBackendEnum.TORCH_SDPA.get_path(),
     )
+    monkeypatch.setattr(SDPAImpl, "forward", SDPAImpl.forward_oot)
     selector._cached_get_backend_cls.cache_clear()
     torch.manual_seed(0)
     model = transformer_cosmos3.Cosmos3VFMTransformer(
@@ -4285,7 +4314,8 @@ class TestForwardRouting:
         assert torch.equal(events[1][1], self._serial_t2i_draws(1)[0])
         assert output.output["image"].shape[0] == 1
 
-    def test_forward_i2v_sound_and_action_routes(self, make_cosmos3_pipeline) -> None:
+    @pytest.mark.parametrize("profiling", [False, True])
+    def test_forward_i2v_sound_and_action_routes(self, make_cosmos3_pipeline, profiling) -> None:
         pipeline = make_cosmos3_pipeline()
         captured = self._install_forward_stubs(pipeline)
         image_tensor = torch.zeros(1, 3, 16, 16)
@@ -4348,6 +4378,7 @@ class TestForwardRouting:
         assert captured["diffuse_calls"][-1]["sound_latents"] is sound_latents
         assert output.output["audio_sample_rate"] == 10
 
+        pipeline.enable_diffusion_pipeline_profiler = profiling
         pipeline.transformer = pipeline.transformer.__class__(latent_channel_size=2, action_gen=True, action_dim=4)
         output = pipeline.forward(
             make_request_batch(
@@ -5963,6 +5994,7 @@ def make_tiny_multiview_transformer(monkeypatch: pytest.MonkeyPatch):
     )
     from vllm_omni.diffusion.attention import selector
     from vllm_omni.diffusion.attention.backends.registry import DiffusionAttentionBackendEnum
+    from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
     from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3
     from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3_multiview import Cosmos3MultiviewVFMTransformer
@@ -5978,6 +6010,7 @@ def make_tiny_multiview_transformer(monkeypatch: pytest.MonkeyPatch):
         "resolve_diffusion_attn_backend",
         lambda **kwargs: DiffusionAttentionBackendEnum.TORCH_SDPA.get_path(),
     )
+    monkeypatch.setattr(SDPAImpl, "forward", SDPAImpl.forward_oot)
     selector._cached_get_backend_cls.cache_clear()
     config = _tiny_cosmos3_config(
         num_hidden_layers=2,

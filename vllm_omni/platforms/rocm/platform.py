@@ -83,7 +83,9 @@ class RocmOmniPlatform(OmniPlatform, RocmPlatform):
         apply_aiter_groupnorm(model, od_config.model_class_name)
 
     @classmethod
-    def init_diffusion_worker_vllm_config(cls, vllm_config: VllmConfig) -> None:
+    def init_diffusion_worker_vllm_config(
+        cls, vllm_config: VllmConfig, od_config: "OmniDiffusionConfig | None" = None
+    ) -> None:
         import os
 
         # MIOpen's ConvAsmImplicitGemmGTCDynamicFwdXdlopsNHWC solver returns

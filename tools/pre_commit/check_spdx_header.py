@@ -31,6 +31,7 @@ class HeaderStyle:
 class SPDXStatus(Enum):
     """SPDX header status enumeration"""
 
+    INVALID_LICENSE = "invalid_license"
     EMPTY = "empty"  # empty __init__.py
     COMPLETE = "complete"
     MISSING_LICENSE = "missing_license"  # Only has copyright line
@@ -39,6 +40,11 @@ class SPDXStatus(Enum):
 
 
 LICENSE_TEXT = "SPDX-License-Identifier: Apache-2.0"
+ROOT = Path(__file__).resolve().parents[2]
+OPENMDW_FILES = {
+    ROOT / "vllm_omni/diffusion/models/cosmos3/action_ready_stream.py",
+    ROOT / "vllm_omni/diffusion/models/cosmos3/has_schedule.py",
+}
 COPYRIGHT_TEXT = "SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project"
 FILE_STYLES = {
     ".py": HeaderStyle("#", preserve_shebang=True),
@@ -77,6 +83,16 @@ def header_insertion_index(style, lines):
     return 0
 
 
+def read_license_expression(line, style):
+    """Recognize SPDX identifier comments independently of comment whitespace."""
+    text = line.strip()
+    if not text.startswith(style.comment_prefix):
+        return None
+    text = text[len(style.comment_prefix) :].lstrip()
+    marker = "SPDX-License-Identifier:"
+    return text[len(marker) :].strip() if text.startswith(marker) else None
+
+
 def check_spdx_header_status(file_path):
     """Check SPDX header status of the file"""
     style = file_style(file_path)
@@ -87,15 +103,22 @@ def check_spdx_header_status(file_path):
         # Empty file
         return SPDXStatus.EMPTY
 
-    has_license = False
+    license_expressions = [
+        expression for line in lines if (expression := read_license_expression(line, style)) is not None
+    ]
+    if Path(file_path).absolute() in OPENMDW_FILES:
+        if license_expressions != ["Apache-2.0 AND OpenMDW-1.1"]:
+            return SPDXStatus.INVALID_LICENSE
+    elif license_expressions and license_expressions != ["Apache-2.0"]:
+        return SPDXStatus.INVALID_LICENSE
+
+    has_license = bool(license_expressions)
     has_copyright = False
 
     # Check all lines for SPDX headers (not just the first two)
     for raw_line in lines:
         line = raw_line.strip()
-        if line == license_line:
-            has_license = True
-        elif line == copyright_line:
+        if line == copyright_line:
             has_copyright = True
 
     # Determine status based on what we found
@@ -144,7 +167,9 @@ def add_header(file_path, status):
                     break
             if not replaced:
                 for i, line in enumerate(lines):
-                    if line.strip() == license_line:
+                    if read_license_expression(line, style) is not None:
+                        if not line.endswith("\n"):
+                            lines[i] = line + "\n"
                         lines.insert(i + 1, f"{copyright_line}\n")
                         break
 
@@ -163,6 +188,7 @@ def add_header(file_path, status):
 
 def main():
     """Main function"""
+    files_invalid_license = []
     files_missing_both = []
     files_missing_copyright = []
     files_missing_license = []
@@ -172,7 +198,9 @@ def main():
             continue
         status = check_spdx_header_status(file_path)
 
-        if status == SPDXStatus.MISSING_BOTH:
+        if status == SPDXStatus.INVALID_LICENSE:
+            files_invalid_license.append(file_path)
+        elif status == SPDXStatus.MISSING_BOTH:
             files_missing_both.append(file_path)
         elif status == SPDXStatus.MISSING_COPYRIGHT:
             files_missing_copyright.append(file_path)
@@ -199,7 +227,12 @@ def main():
                 print(f"  {file_path}")
                 add_header(file_path, SPDXStatus.MISSING_LICENSE)
 
-    sys.exit(1 if all_files_to_fix else 0)
+    if files_invalid_license:
+        print("Unsupported or duplicate SPDX license headers; review the licensing before changing them:")
+        for file_path in files_invalid_license:
+            print(f"  {file_path}")
+
+    sys.exit(1 if all_files_to_fix or files_invalid_license else 0)
 
 
 if __name__ == "__main__":

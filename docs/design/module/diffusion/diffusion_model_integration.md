@@ -230,3 +230,6 @@ It does not reduce weight residency or cancel layerwise prefetch. A future
 integration that skips weight transfers must coordinate with `OffloadPlan`
 before prefetch and provide a safe miss path; moving weight storage currently
 causes conservative cache invalidation.
+
+Cosmos3 opt-in action schedules and worker callback ownership are described in
+[Cosmos3 action inference](../../feature/cosmos3_action_inference.md).

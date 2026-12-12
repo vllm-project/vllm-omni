@@ -38,6 +38,23 @@ steps:
           - "pytest -sv tests/ -m 'core_model and cpu' -n 4 --dist loadgroup"
         mirror_hardwares: l4_1
 
+      - label: "Cosmos3 · core CPU contracts"
+        timeout_in_minutes: 15
+        source_file_dependencies:
+          - vllm_omni/diffusion/models/cosmos3/
+          - vllm_omni/diffusion/worker/diffusion_worker.py
+          - vllm_omni/platforms/
+          - tests/diffusion/models/cosmos3/
+          - tests/platforms/test_rocm_diffusion_worker_env.py
+        artifact_paths:
+          - artifacts/cosmos3-core/*
+        commands:
+          - mkdir -p artifacts/cosmos3-core
+          - git rev-parse HEAD > artifacts/cosmos3-core/head.txt
+          - python -m pip freeze > artifacts/cosmos3-core/packages.txt
+          - pytest -sv tests/diffusion/models/cosmos3/ tests/platforms/test_rocm_diffusion_worker_env.py -m 'core_model and cpu' --run-level core_model --junitxml=artifacts/cosmos3-core/junit.xml
+        mirror_hardwares: l4_1
+
       # AMD READY R2-01 is non-blocking, so fail the change that moves its
       # pinned collection here. Some parametrizations need a visible GPU.
       - label: "Simple · ROCm R2-01 Collection Count"
