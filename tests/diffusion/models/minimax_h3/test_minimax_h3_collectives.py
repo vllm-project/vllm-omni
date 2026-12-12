@@ -58,6 +58,10 @@ def _collective_worker(rank, rendezvous, backend):
         class VisualCodec:
             fail = False
 
+            @property
+            def encoder_component(self):
+                return self
+
             def is_distributed_enabled(self):
                 return True
 
