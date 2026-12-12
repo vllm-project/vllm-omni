@@ -1767,9 +1767,9 @@ def _next_turn_chunk(
             # Talker context still holds, as with a whole-reply condition.
             room = talker_context - context - _TURN_CHUNK_SAMPLE_RESERVE - 2
             if block_end - block_start > max(room, 0):
-                logger.warning_once(
-                    "MiniCPM-o turn-chunked handoff: the reply outgrew the Talker context; "
-                    "the text past it is not spoken"
+                logger.warning(
+                    "MiniCPM-o turn-chunked handoff: req=%s outgrew the Talker context; the text past it is not spoken",
+                    request_id,
                 )
                 block_end = block_start + max(room, 0)
     if start is None or block_end <= block_start:
