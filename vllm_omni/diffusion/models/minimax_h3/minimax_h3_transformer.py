@@ -61,6 +61,7 @@ from .minimax_h3_blocks import (
     _norm,
     _ring_sequence_parallel_is_active,
 )
+from .numerics import MiniMaxH3RMSNorm, reference_scale_shift
 from .reference_isolation import reference_isolation_enabled
 from .vdnh3 import VDNConfig
 
@@ -575,6 +576,8 @@ class MiniMaxH3TokenRefiner(nn.Module):
 
 
 class MiniMaxH3FinalLayer(nn.Module):
+    reference_numerics: bool = False
+
     def __init__(
         self,
         arch: MiniMaxH3DiTArchConfig,
@@ -717,7 +720,8 @@ class MiniMaxH3FinalLayer(nn.Module):
         """
         shift, scale = self.adaln_proj(t_emb)
         h = self.norm(x)
-        h = indexed_scale_shift_(h, shift, scale, inverse_indices)
+        scale_shift = reference_scale_shift if self.reference_numerics else indexed_scale_shift_
+        h = scale_shift(h, shift, scale, inverse_indices)
         # Preserve full precision through both final output projections.
         h = h.to(_FP32_DTYPE)
         if self.pdd_steps is not None:
@@ -1121,6 +1125,33 @@ class MiniMaxH3DiTModel(nn.Module):
             adaln_cache=self.adaln_cache,
         )
         self._mark_missing_params_required()
+        reference_numerics = (getattr(od_config, "additional_config", None) or {}).get(
+            "minimax_h3_reference_numerics", False
+        )
+        if type(reference_numerics) is not bool:
+            raise ValueError("minimax_h3_reference_numerics must be a boolean")
+        if reference_numerics:
+            if (
+                quant_config is not None
+                or get_tensor_model_parallel_world_size() != 1
+                or ulysses_degree != 1
+                or self.parallel_config.ring_degree != 1
+                or self.parallel_config.allgather_degree != 1
+                or self.controlnet is not None
+            ):
+                raise ValueError("H3 reference numerics requires unquantized TP=SP=1 without ControlNet")
+            if not od_config.enforce_eager or od_config.cache_backend not in (None, "none"):
+                raise ValueError("H3 reference numerics requires enforce_eager=True and no approximate cache backend")
+            for module in self.modules():
+                if isinstance(module, MiniMaxH3Attention) and module.attention.attn_backend.get_name() != "SDPA":
+                    raise ValueError("H3 reference numerics requires the TORCH_SDPA attention backend")
+                if isinstance(
+                    module,
+                    (MiniMaxH3RMSNorm, MiniMaxH3Attention, MiniMaxH3MLP, MiniMaxH3DiTBlock, MiniMaxH3FinalLayer),
+                ):
+                    module.reference_numerics = True
+                if isinstance(module, (ColumnParallelLinear, RowParallelLinear)):
+                    module.diffusion_lora_fuse_addmm = False
 
     def enable_vsa_gates(
         self,
@@ -1506,6 +1537,7 @@ class MiniMaxH3DiTModel(nn.Module):
         refiner_max_seqlen: int,
         seq_len: int,
         device: torch.device,
+        endpoint_timesteps: torch.Tensor | None = None,
         local_span: tuple[int, int],
         num_requests: int = 1,
         global_positions: torch.Tensor | None = None,
@@ -1604,6 +1636,11 @@ class MiniMaxH3DiTModel(nn.Module):
         )
 
         t_emb = self.time_embedder(unique_timesteps) if timestep_embedding is None else timestep_embedding
+        if hasattr(self, "hyperflow_endpoint"):
+            if endpoint_timesteps is None or endpoint_timesteps.shape != unique_timesteps.shape:
+                raise ValueError("HyperFlow needs one endpoint for each unique timestep")
+            endpoint = self.hyperflow_endpoint(endpoint_timesteps.to(device))
+            t_emb = t_emb + self.hyperflow_gate * (endpoint - t_emb)
         return embeddings, t_emb
 
     def create_reference_kv_state(
@@ -1651,6 +1688,7 @@ class MiniMaxH3DiTModel(nn.Module):
         self,
         *,
         pdd_step: int | None = None,
+        endpoint_timesteps: torch.Tensor | None = None,
         refined_text: MiniMaxH3RefinedText | None = None,
         adaln_step: MiniMaxH3AdalnStep | None = None,
         **kwargs: Any,
@@ -1840,6 +1878,7 @@ class MiniMaxH3DiTModel(nn.Module):
             audio_x=audio_x,
             text_embeddings_selected=text_selected,
             unique_timesteps=unique_timesteps.view(-1).to(device),
+            endpoint_timesteps=endpoint_timesteps,
             img_pos=img_pos.to(device),
             audio_pos=audio_pos.to(device),
             text_pos=text_pos.to(device),
@@ -1957,7 +1996,11 @@ class MiniMaxH3DiTModel(nn.Module):
         last_block = len(self.blocks) - 1
         handover = {}
         for block_index, block in enumerate(self.blocks):
-            defer_gate = block_index < last_block and block_index not in hints
+            defer_gate = (
+                block_index < last_block
+                and block_index not in hints
+                and not getattr(block, "reference_numerics", False)
+            )
             hidden = block(
                 hidden,
                 t_emb=t_emb,

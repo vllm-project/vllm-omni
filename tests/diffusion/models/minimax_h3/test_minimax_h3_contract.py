@@ -1414,6 +1414,23 @@ def test_forward_checks_the_attention_schedule_against_the_actual_step_count(mon
     assert len(diffuse_calls) == 1
 
 
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"attention_schedule": [{"start": 0, "end": 2, "profile": "sparse"}]},
+        {"attention_sigma_schedule": [{"low": 0.0, "high": 0.3, "profile": "sparse"}]},
+    ],
+)
+def test_reference_numerics_requires_fixed_attention(monkeypatch, override):
+    _allow_cpu_empty_cache(monkeypatch)
+    calls: list[dict[str, Any]] = []
+    pipeline = _distilled_pipeline(calls, {"fl2va": None, "ref2va": None})
+    pipeline.od_config = _scheduled_od_config(additional_config={"minimax_h3_reference_numerics": True})
+    with pytest.raises(InvalidAttentionScheduleError, match="reference numerics"):
+        pipeline.forward(_t2va_batch(num_inference_steps=4, **override))
+    assert not calls
+
+
 def test_prepare_encode_checks_the_attention_schedule_before_any_step():
     """Step mode checks the request's own schedule in prepare_encode, before the runner binds it for a step."""
     pipeline = _distilled_pipeline([], {"fl2va": [1.0, 0.7, 0.4, 0.15, 0.0], "ref2va": None})

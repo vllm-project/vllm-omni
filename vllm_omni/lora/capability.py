@@ -427,6 +427,8 @@ DIFFUSION_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "Flux3Pipeline": _runtime_only("uses custom _load_diffusion_lora_adapter and binding validator"),
     "MiniMaxH3Pipeline": _runtime_only("uses custom _load_diffusion_lora_adapter and MoE routing"),
     "MiniMaxH3ModularPipeline": _runtime_only("uses custom _load_diffusion_lora_adapter and MoE routing"),
+    "RegenerateH3Pipeline": _runtime_only("uses fixed, load-time IC/HyperFlow/Sharp adapter fusion"),
+    "PikaH3Pipeline": _runtime_only("uses fixed adapters and the custom H3 LoRA loader"),
     "BagelPipeline": _runtime_only("uses layer-level _create_omni_lora_layer factory; pending spec migration"),
     # Structural / declaration defects named in RFC #10444 §2.3 & §4
     "MammothModa2DiTPipeline": _not_capable(

@@ -138,6 +138,23 @@ the PDD configuration and fused heads, tokenizer, processor, and VAE. Finding
 `model_index.json` in a cold or partially populated cache does not establish
 that these other required assets are available.
 
+## MiniMax-H3 student and refiner ownership
+
+Native model discovery takes precedence over a modular checkpoint index so
+merged Pika NVFP4 releases retain their trained sampler. Packed projections,
+text encoding and decoder loading reuse the existing MiniMax-H3 owners.
+Merged release adapters are not applied a second time.
+
+IC extends the existing Regenerate path. Its wrapper supplies the fixed Ref2VA
+base, adapter bundle and default three-step grid; the shared pipeline owns
+source-video encoding, latent upscaling, denoising and decoding. The HyperFlow
+endpoint uses a separate time embedder initialized from the original base
+before adapter fusion. Reference and target tokens both count toward the
+refinement budget. For IC's explicit 1080p and UHD outputs, the budget uses
+the full patch-aligned canvas. Both tensor and chunked MP4 paths keep the
+center rows after decode. A release-specific silence asset fixes supported duration.
+The wrapper does not schedule or route requests between model servers.
+
 ## HunyuanImage3 AR KV token identity
 
 The HunyuanImage3 AR-to-DiT bridge carries the original prompt and generated

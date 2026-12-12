@@ -109,6 +109,8 @@ def _prestart_worker(rank, ranks, init_method, result_dir, fail_start):
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(mod.MiniMaxH3Pipeline, "_component_on_device", lambda *args: nullcontext())
             patch.setattr(mod.current_omni_platform, "create_autocast_context", lambda **kwargs: nullcontext())
+            if not callable(mod.current_omni_platform.empty_cache):
+                patch.setattr(mod.current_omni_platform, "empty_cache", lambda: None)
             patch.setattr(chunked_video, "ChunkedVideoMP4Session", Session)
             result = {"rank": rank, "events": events}
             try:

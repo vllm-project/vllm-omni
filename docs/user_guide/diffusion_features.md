@@ -238,6 +238,9 @@ The following tables show which models support each feature:
 | **LingBot-Video**            |     ❌     |     ❌      |           ❌           |       ❌        |         ❌         |         ❌         |   ❌    |             ✅             |          ❌           |       ❌        |        ❌         |
 | **LongCat-Video-Avatar-1.5** |     ❌     |     ❌      |           ❌           |       ❌        |         ❌         |         ❌         |   ❌    |             ❌             |          ❌           |       ❌        |        ❌         |
 | **MiniMax-H3** ([FastH3 single-card guide](https://github.com/vllm-project/vllm-omni/blob/main/recipes/FastVideo/FastH3%20RefOmni%20Single%20Card.md)) | ✅ (FL2VA) | ✅ | ✅ | ❌ | ✅ (DiT/TE) | ❌ | ✅ | ✅ | ✅ (tile) | ✅ (DiT) | ❌ |
+| **Pika H3 Flex** | ❓ | ❓ | ❓ | ❌ | ❓ | ❌ | ❓ | ❓ | ❓ | ❓ | ❓ (CPU tests) |
+| **Regenerate IC 2K** | ❌ | ❌ | ❓ | ❌ | ❓ | ❓ | ❓ | ❌ (DiT) | ❓ | ❌ | ❌ |
+| **DMAD H3 4/8-step** | ❓ | ❓ | ❓ | ❌ | ❓ | ❌ | ❓ | ❌ | ❓ | ❓ | ❓ (CPU tests) |
 | **PAN 2 T2V I2V**            |     ❌     |     ✅      | ✅ (Ulysses only)<sup>6</sup> |       ✅        |         ✅         |         ❌         |   ✅    |             ✅             |      ✅ (decode)      |       ❓        |        ❌         |
 | **MAGI-2 Preview**           |     ❌     |     ✅      |      ✅ (Ulysses)       |    ✅ (2-way)   |         ✅         |         ❌         |   ✅    | ✅ (1-GPU/LW; DLO DP-AG/SP no-AG) |       ✅ (tile)       |       ❌        |        ❌         |
 | **SANA-WM**                  |     ❌     |     ❌      |          ❌<sup>5</sup> |       ✅        |         ✅         |         ❌         |   ❌    |             ❌             |          ❌           |       ❌        |        ❌         |
@@ -273,6 +276,25 @@ The following tables show which models support each feature:
 > generated window through `/v1/realtime/video`. See the
 > [H200 realtime recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-H200.md)
 > and the [RTX 5090 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md).
+
+> **Pika/DMAD scope:** The MiniMax-H3 row does not qualify its distilled adapters.
+> Pika uses six forwards for T2VA/FL2VA/Ref2VA; DMAD uses its released four/eight-step
+> T2VA schedules and rejects ordinary DiT model/layerwise offload. Both require
+> a single released adapter at scale 1. Reference numerics requires eager,
+> unquantized TP=SP=1, TORCH_SDPA, the original FP32 decoder and no approximate
+> cache. Step execution has CPU sampler tests; current-head real-weight GPU
+> qualification remains pending, including the other feature combinations marked
+> ❓. See the [Pika recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/Pika-H3-Flex.md)
+> and [DMAD recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/DMAD-H3.md)
+> for historical evidence and configuration limits. The Pika NVFP4 QAD release
+> uses the existing packed DiT, text encoder and decoder owners with BF16
+> attention. It rejects reference numerics, extra quantization and DiT offload.
+> IC uses the existing Regenerate path with its fixed adapter bundle, eager
+> unquantized Ref2VA and local encoders. Its default is three steps; four and
+> eight steps select the other released grids. Its current silence asset
+> requires 124 frames at 24 fps. See the
+> [IC recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md)
+> for the separate refinement-stage requirements.
 
 > **Step execution note:** Helios supports single-request step execution only;
 > use `max_num_seqs=1`.

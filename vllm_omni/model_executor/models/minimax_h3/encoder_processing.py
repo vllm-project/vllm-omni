@@ -644,8 +644,9 @@ def prepare_encoder_inputs(
     regenerate = extra_args.get("regenerate", False)
     if not isinstance(regenerate, bool):
         raise OmniClientError("MiniMax H3 regenerate must be a boolean")
+    ic = regenerate and extra_args.get("regenerate_ic") is True
     if regenerate:
-        if task != "t2va" or source_video is None or source_audio is not None:
+        if task != ("ref2va" if ic else "t2va") or source_video is None or source_audio is not None:
             raise OmniClientError("MiniMax H3 regenerate takes a prompt and one source_video draft")
         if raw_video_edit_mask is not None or raw_audio_edit_mask is not None:
             raise OmniClientError("MiniMax H3 regenerate does not take noise masks")
@@ -784,13 +785,14 @@ def prepare_encoder_inputs(
                                 item.get("duration_seconds"),
                             ),
                         )
-                        if item["input_has_audio"]
+                        if item["input_has_audio"] and not ic
                         else None
                         for item in prepared_videos
                     ]
                     for item, audio_future in zip(prepared_videos, audio_futures):
                         full_frames = load_video_frames(item["prepared_path"])
-                        encoded_video_inputs.append(_frames_to_tensor(full_frames))
+                        if not ic:
+                            encoded_video_inputs.append(_frames_to_tensor(full_frames))
                         sampled = sample_reference_video_frames(
                             item["prepared_path"],
                             decoded_frames=full_frames,
@@ -819,8 +821,8 @@ def prepare_encoder_inputs(
                 finally:
                     audio_pool.shutdown(wait=True, cancel_futures=True)
         audio_index = 0
-        for video_index, item in enumerate(prepared_videos, start=1):
-            if item["input_has_audio"]:
+        for video_index, soundtrack in enumerate(video_audio_inputs, start=1):
+            if soundtrack is not None:
                 audio_index += 1
                 condition_labels.append(("audio", audio_index))
             condition_labels.append(("video", video_index))
@@ -902,7 +904,7 @@ def prepare_encoder_inputs(
         audio_t=audio_t,
         images=tuple(_image_to_tensor(image) for image in images),
         videos=tuple(encoded_video_inputs),
-        video_audios=tuple(video_audio_inputs),
+        video_audios=() if ic else tuple(video_audio_inputs),
         audios=tuple((waveform.float().contiguous(), int(sample_rate)) for waveform, sample_rate in standalone_audios),
         keyframe_frame_indices=tuple(keyframe_indices),
         audio_mode=audio_mode,

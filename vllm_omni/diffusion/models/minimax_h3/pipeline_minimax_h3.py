@@ -154,6 +154,7 @@ from .denoise_loop import (
     minimax_h3_denoise_loop,
     minimax_h3_prepare_denoise_rows,
 )
+from .dmad import DmadNoise, DmadSpec, dmad_sigmas
 from .encoder import MiniMaxH3Qwen3VLEncoder
 from .fasth3 import FastH3WeightFusion, resolve_fasth3_fusion
 from .fasth3_checkpoint import FastH3CheckpointSpec, FastH3OmniCheckpointSpec
@@ -183,8 +184,10 @@ from .latent_upscaler import (
 from .lightvae import resolve_h3_lightvae_decoder_path
 from .lora import (
     TurboSpec,
+    load_dmad_h3_lora,
     load_minimax_h3_native_adapter,
     load_minimax_h3_turbo_lora,
+    load_pika_h3_lora,
     parse_pika_turbo_filename,
 )
 from .minimax_h3_blocks import (
@@ -209,17 +212,16 @@ from .packed_tokens import (
     minimax_h3_unpatchify_video_tokens,
 )
 from .pdd_lora import PDDSpec, load_minimax_h3_pdd_lora
+from .pika import PikaNoise, PikaSpec, pika_sigmas
+from .pika_checkpoint import PikaNVFP4Checkpoint
 from .quality_policy import MINIMAX_H3_GENERIC_CACHE_KEY, MiniMaxH3QualityPolicy
 from .reference_isolation import reference_isolation_enabled
 from .regenerate import (
     REGENERATE_DEFAULT_UPSCALE,
-    REGENERATE_SUPPORTED_TASKS,
-    REGENERATE_VIDEO_SHIFT,
     MiniMaxH3RegenerateAdapter,
-    regenerate_schedule,
     resolve_regenerate_adapter,
 )
-from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch
+from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch, sample_h3_renoise
 from .time_request import (
     MINIMAX_H3_DEFAULT_NUM_INFERENCE_STEPS,
     MINIMAX_H3_SHAPE_PLANNER,
@@ -429,7 +431,7 @@ def _minimax_h3_output_canvas(
     """The decoded frame size, which the upscaler moves when it runs."""
     if target is None:
         return int(shape["height"]), int(shape["width"])
-    return target.height, target.width
+    return target.height - 2 * shape.get("crop_top", 0), target.width
 
 
 def _minimax_h3_execution_facts(height: int, width: int, context: Mapping[str, Any]) -> dict[str, Any]:
@@ -874,6 +876,7 @@ class MiniMaxH3Pipeline(
     # Set from --lora-path when it names a VDN-H3 checkpoint directory.
     _vdn: VDNCheckpoint | None = None
     _fasth3_checkpoint: FastH3CheckpointSpec | None = None
+    _pika_checkpoint: PikaNVFP4Checkpoint | None = None
     # Set from --lora-path when it names an Open-H3-Regenerate release.
     _regenerate: MiniMaxH3RegenerateAdapter | None = None
 
@@ -891,6 +894,12 @@ class MiniMaxH3Pipeline(
         self._prune_lora_specs()
         self._turbo_lora_specs.pop(lora_request.lora_int_id, None)
         self._native_lora_specs.pop(lora_request.lora_int_id, None)
+        if not hasattr(self, "_pika_lora_specs"):
+            self._pika_lora_specs: dict[int, PikaSpec] = {}
+        self._pika_lora_specs.pop(lora_request.lora_int_id, None)
+        if not hasattr(self, "_dmad_lora_specs"):
+            self._dmad_lora_specs: dict[int, DmadSpec] = {}
+        self._dmad_lora_specs.pop(lora_request.lora_int_id, None)
         od_config = getattr(self, "od_config", None)
         offload_modes = []
         if od_config is not None:
@@ -900,6 +909,34 @@ class MiniMaxH3Pipeline(
                     offload_modes.append("model-level CPU offload")
                 elif resolved_offload.strategy is OffloadStrategy.LAYER_WISE:
                     offload_modes.append("layerwise offload")
+        pika_loaded = load_pika_h3_lora(
+            partition=self.partition,
+            lora_request=lora_request,
+            lora_path=lora_path,
+            dtype=dtype,
+            unsupported_offload_mode=" or ".join(offload_modes) or None,
+        )
+        if pika_loaded is not None:
+            lora_model, peft_helper, spec = pika_loaded
+            if self._base_schedule_for_task(spec.task) is not None or self._fasth3 is not None:
+                raise ValueError("Pika requires the original MiniMax-H3 base, not a distilled checkpoint")
+            self._pika_lora_specs[lora_request.lora_int_id] = spec
+            return lora_model, peft_helper
+
+        dmad_loaded = load_dmad_h3_lora(
+            partition=self.partition,
+            lora_request=lora_request,
+            lora_path=lora_path,
+            dtype=dtype,
+            unsupported_offload_mode=" or ".join(offload_modes) or None,
+        )
+        if dmad_loaded is not None:
+            lora_model, peft_helper, dmad_spec = dmad_loaded
+            if self._base_schedule_for_task("t2va") is not None or self._fasth3 is not None:
+                raise ValueError("DMAD requires the original MiniMax-H3 base, not a distilled checkpoint")
+            self._dmad_lora_specs[lora_request.lora_int_id] = dmad_spec
+            return lora_model, peft_helper
+
         loaded = load_minimax_h3_turbo_lora(
             partition=self.partition,
             lora_request=lora_request,
@@ -985,6 +1022,9 @@ class MiniMaxH3Pipeline(
     def _validate_diffusion_lora_composition(self, *, lora_model: LoRAModel) -> None:
         # Transient sources are not in the manager cache. Check each source
         # immediately after loading, before another load can prune its spec.
+        for specs in (getattr(self, "_pika_lora_specs", {}), getattr(self, "_dmad_lora_specs", {})):
+            if lora_model.id in specs:
+                raise OmniClientError(f"{specs[lora_model.id].name} cannot be composed with other adapters")
         if lora_model.id in self._native_lora_specs:
             raise OmniClientError("MiniMax-H3 native distilled LoRA cannot be composed with other adapters")
         if isinstance(self._turbo_lora_specs.get(lora_model.id), PDDSpec):
@@ -996,6 +1036,16 @@ class MiniMaxH3Pipeline(
         lora_model: LoRAModel,
         bound_lora_names: frozenset[str],
     ) -> None:
+        if lora_model.id in getattr(self, "_pika_lora_specs", {}):
+            missing = sorted(set(lora_model.loras) - bound_lora_names)
+            if missing:
+                raise ValueError(f"Pika LoRA binding is incomplete: missing={missing[:5]}")
+            return
+        if lora_model.id in getattr(self, "_dmad_lora_specs", {}):
+            missing = sorted(set(lora_model.loras) - bound_lora_names)
+            if missing:
+                raise ValueError(f"Incomplete DMAD H3 adapter binding: {missing[:5]}")
+            return
         if lora_model.id in self._turbo_lora_specs:
             missing = sorted(set(lora_model.loras) - bound_lora_names)
             if missing:
@@ -1012,6 +1062,42 @@ class MiniMaxH3Pipeline(
                 "MiniMax-H3 native LoRA binding is incomplete: "
                 f"bound={len(bound_lora_names)}/{len(lora_model.loras)}, missing={missing[:5]}"
             )
+
+    def _active_pika_spec(self, sampling: OmniDiffusionSamplingParams) -> PikaSpec | None:
+        active = filter_active_lora_adapters(getattr(sampling, "lora_request", None), sampling.lora_scale)
+        specs = getattr(self, "_pika_lora_specs", {})
+        for request, _ in active:
+            if (spec := specs.get(request.lora_int_id)) is not None:
+                if len(active) != 1:
+                    raise OmniClientError("Pika H3 Flex requires a single released adapter without stacking")
+                return spec
+        return None
+
+    def _active_renoise_spec(self, sampling: OmniDiffusionSamplingParams) -> PikaSpec | DmadSpec | None:
+        spec = self._active_pika_spec(sampling)
+        if spec is not None:
+            return spec
+        active = filter_active_lora_adapters(getattr(sampling, "lora_request", None), sampling.lora_scale)
+        specs = getattr(self, "_dmad_lora_specs", {})
+        for request, _ in active:
+            if (spec := specs.get(request.lora_int_id)) is not None:
+                if len(active) != 1:
+                    raise OmniClientError("DMAD H3 requires a single released adapter without stacking")
+                return spec
+        return None
+
+    def _validate_renoise_sampling(
+        self, sampling: OmniDiffusionSamplingParams, task: str
+    ) -> PikaSpec | DmadSpec | None:
+        spec = self._active_renoise_spec(sampling)
+        if spec is not None:
+            try:
+                spec.check_request(
+                    sampling, task, step_execution=bool(getattr(self.od_config, "step_execution", False))
+                )
+            except (ValueError, TypeError) as exc:
+                raise OmniClientError(str(exc)) from exc
+        return spec
 
     def _active_turbo_spec(self, sampling: Any) -> TurboSpec | None:
         """Return the spec of the Turbo adapter this request actually applies.
@@ -1041,6 +1127,8 @@ class MiniMaxH3Pipeline(
         if manager is None:
             self._turbo_lora_specs.clear()
             self._native_lora_specs.clear()
+            getattr(self, "_pika_lora_specs", {}).clear()
+            getattr(self, "_dmad_lora_specs", {}).clear()
 
     def _prune_lora_specs(self) -> None:
         """Drop native and PDD specs whose adapter is no longer in the manager's cache.
@@ -1056,6 +1144,9 @@ class MiniMaxH3Pipeline(
         if manager is None:
             return
         cached = set(manager.list_adapters())
+        for specs in (getattr(self, "_pika_lora_specs", {}), getattr(self, "_dmad_lora_specs", {})):
+            for adapter_id in specs.keys() - cached:
+                specs.pop(adapter_id)
         for adapter_id in self._native_lora_specs.keys() - cached:
             self._native_lora_specs.pop(adapter_id)
         for adapter_id in self._turbo_lora_specs.keys() - cached:
@@ -1320,6 +1411,8 @@ class MiniMaxH3Pipeline(
                     "and no cache/offload/SP/HSDP or reference-KV offload; TP is supported"
                 )
         self._turbo_lora_specs: dict[int, TurboSpec] = {}
+        self._pika_lora_specs: dict[int, PikaSpec] = {}
+        self._dmad_lora_specs: dict[int, DmadSpec] = {}
         self._native_lora_specs: dict[int, NativeDistilledLoRASpec] = {}
         self._lora_manager_ref = None
         model_root = _resolve_minimax_h3_model_root(
@@ -1330,31 +1423,33 @@ class MiniMaxH3Pipeline(
         )
         if modular:
             model_path = model_root
-            self._fasth3_checkpoint = FastH3CheckpointSpec.from_metadata(
-                json.loads((model_root / "fastvideo_inference.json").read_text(encoding="utf-8"))
-            )
+            if self._pika_checkpoint is None:
+                self._fasth3_checkpoint = FastH3CheckpointSpec.from_metadata(
+                    json.loads((model_root / "fastvideo_inference.json").read_text(encoding="utf-8"))
+                )
+            checkpoint_spec = self._pika_checkpoint or self._fasth3_checkpoint
+            assert checkpoint_spec is not None
             if str(od_config.task_type or "auto").lower() == "auto":
-                self.partition = self._fasth3_checkpoint.partition
-            if control_path and self.partition != self._fasth3_checkpoint.partition:
+                self.partition = checkpoint_spec.partition
+            if control_path and self.partition != checkpoint_spec.partition:
                 # The branch hints the DiT this release ships; another partition has none to bind.
                 raise ValueError(
-                    f"H3 control on {self._fasth3_checkpoint.name} requires "
-                    f"--task-type {self._fasth3_checkpoint.partition}"
+                    f"H3 control on {checkpoint_spec.name} requires --task-type {checkpoint_spec.partition}"
                 )
             if (
                 control_path
-                and (model_root / self._fasth3_checkpoint.transformer_component / "nvfp4_weights.safetensors").is_file()
+                and (model_root / checkpoint_spec.transformer_component / "nvfp4_weights.safetensors").is_file()
             ):
                 # The packed NVFP4 DiT (FastH3 Omni QAD) is quantized without od_config.quantization_config.
                 raise ValueError("H3 control requires dense weights; this FastH3 checkpoint ships an NVFP4 DiT")
-            self._fasth3_checkpoint.check_serving_contract(partition=self.partition, od_config=od_config)
-            release = self._fasth3_checkpoint.release_metadata()
+            checkpoint_spec.check_serving_contract(partition=self.partition, od_config=od_config)
+            release = checkpoint_spec.release_metadata()
             if isinstance(self._fasth3_checkpoint, FastH3OmniCheckpointSpec):
                 vae_model_path = self._fasth3_checkpoint.resolve_base_components(
                     load_text_encoder=self.load_text_encoder and not (model_root / "text_encoder/config.json").is_file()
                 )
             else:
-                vae_model_path = self._fasth3_checkpoint.resolve_native_vaes(model_root)
+                vae_model_path = checkpoint_spec.resolve_native_vaes(model_root)
         else:
             model_path = model_root / ("Ref2VA" if self.partition == "ref2va" else "FL2VA")
             model_index = json.loads((model_path / "model_index.json").read_text(encoding="utf-8"))
@@ -1398,7 +1493,8 @@ class MiniMaxH3Pipeline(
             and not (model_path / "text_encoder/config.json").is_file()
             else model_path
         )
-        transformer_component = self._fasth3_checkpoint.transformer_component if modular else "transformer"
+        checkpoint_spec = self._pika_checkpoint or self._fasth3_checkpoint
+        transformer_component = checkpoint_spec.transformer_component if checkpoint_spec is not None else "transformer"
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
                 model_or_path=str(model_path),
@@ -1503,6 +1599,8 @@ class MiniMaxH3Pipeline(
             self._regenerate = resolve_regenerate_adapter(od_config, self.transformer)
         if self._regenerate is not None:
             self._regenerate.check_serving_contract(partition=self.partition, od_config=od_config)
+            if self._regenerate.is_ic:
+                self._regenerate.install(self.transformer)
         self._fasth3 = (
             resolve_fasth3_fusion(od_config, self.transformer)
             if self._vdn is None and self._regenerate is None
@@ -1582,6 +1680,7 @@ class MiniMaxH3Pipeline(
                     device=self.device,
                     load_model=rank < text_encoder_tp_size,
                     encoder_group=self.text_encoder_group,
+                    reference_numerics=(od_config.additional_config or {}).get("minimax_h3_reference_numerics", False),
                     quant_config=self._record_component_quantization(
                         "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
                     ),
@@ -1625,6 +1724,7 @@ class MiniMaxH3Pipeline(
                     else None,
                 ),
                 lightvae_decoder_path=lightvae_decoder_path,
+                reference_numerics=(od_config.additional_config or {}).get("minimax_h3_reference_numerics", False),
                 stack_decode_tiles=od_config.vae_stack_tiles,
                 quantization_config=od_config.quantization_config,
                 allow_decoder_compile=vae_compile_allowed(
@@ -1950,6 +2050,13 @@ class MiniMaxH3Pipeline(
         derived from the step count, together with the count the rest of the
         request speaks in.
         """
+        if self._regenerate is not None and self._regenerate.is_ic:
+            steps = self._regenerate.check_request(sampling)
+            return self._regenerate.schedule(steps).base_schedule, steps
+        renoise_spec = self._active_renoise_spec(sampling)
+        if renoise_spec is not None:
+            self._validate_renoise_sampling(sampling, task)
+            return renoise_spec.base_schedule, renoise_spec.denoise_steps
         if self._fasth3 is not None:
             # A fused student carries its own positions; the checkpoint
             # underneath it is the many-step teacher, whose schedule does not
@@ -2422,10 +2529,12 @@ class MiniMaxH3Pipeline(
         """
         video_latent, audio_latent = init_latents
         video_prior = minimax_h3_patchify_video_latent(
-            video_latent.detach().to(device="cpu", dtype=torch.float32),
+            video_latent.detach().to(device=noise_video.device, dtype=torch.float32),
             patch_size=(1, 2, 2),
         )
-        audio_prior = minimax_h3_pack_audio_latent(audio_latent.detach().to(device="cpu", dtype=torch.float32))
+        audio_prior = minimax_h3_pack_audio_latent(
+            audio_latent.detach().to(device=noise_audio.device, dtype=torch.float32)
+        )
         if video_prior.shape != noise_video.shape:
             raise ValueError(
                 f"refine video rows {tuple(video_prior.shape)} do not match the "
@@ -2505,6 +2614,7 @@ class MiniMaxH3Pipeline(
         refine: MiniMaxH3LatentRefineSpec | None = None,
         precomputed_initial_noise: tuple[torch.Tensor, torch.Tensor] | None = None,
         precomputed_visual_condition_noise: torch.Tensor | None = None,
+        renoise_spec: PikaSpec | DmadSpec | None = None,
     ) -> dict[str, Any]:
         """Build the packed layout, initial rows, anchors, and sigma schedules.
 
@@ -2532,7 +2642,48 @@ class MiniMaxH3Pipeline(
             shift_scale=audio_shift,
             base_schedule=base_schedule,
         )
-        if precomputed_initial_noise is None:
+        renoise_noise: PikaNoise | DmadNoise | None = None
+        ic_anchor = None
+        if self._regenerate is not None and self._regenerate.is_ic:
+            if visual_condition is None or init_latents is None or locked_audio_rows is None:
+                raise OmniClientError("IC needs a draft reference, refinement latents and fixed silence")
+            from .regenerate_ic import ic_initial_noise, ic_shifted_sigmas
+
+            video_sigmas = ic_shifted_sigmas(num_steps)
+            ic_anchor, initial_video = ic_initial_noise(
+                visual_condition,
+                rows=latent_t * (latent_h // 2) * (latent_w // 2),
+                seed=seed,
+                device=self.device,
+            )
+            initial_audio = torch.zeros(2 * audio_t, 32, device=self.device, dtype=torch.float32)
+        elif renoise_spec is not None:
+            if any(
+                value is not None
+                for value in (
+                    video_edit_clean_rows,
+                    audio_edit_clean_rows,
+                    locked_audio_rows,
+                    init_latents,
+                    refine,
+                    control_rows,
+                    guide_blocks,
+                )
+            ):
+                raise OmniClientError(
+                    f"{renoise_spec.name} does not support latent editing, refinement or control conditioning"
+                )
+            noise_cls = PikaNoise if isinstance(renoise_spec, PikaSpec) else DmadNoise
+            renoise_noise = noise_cls(
+                seed=seed, device=self.device, latent_t=latent_t, latent_h=latent_h, latent_w=latent_w, audio_t=audio_t
+            )
+            initial_video, initial_audio = renoise_noise.initial_rows()
+            if isinstance(renoise_spec, PikaSpec):
+                video_sigmas, audio_sigmas = pika_sigmas(12.0), pika_sigmas(3.0)
+            else:
+                video_sigmas = dmad_sigmas(renoise_spec.denoise_steps, 12.0)
+                audio_sigmas = dmad_sigmas(renoise_spec.denoise_steps, 2.0)
+        elif precomputed_initial_noise is None:
             initial_video, initial_audio = self._initial_noise(
                 seed=seed,
                 latent_t=latent_t,
@@ -2628,20 +2779,29 @@ class MiniMaxH3Pipeline(
                 condition_shapes = [visual_condition_shape]
             if not condition_shapes:
                 raise ValueError("visual condition shape is missing")
-            visual_anchor = minimax_h3_imgvid_cond_noise_aug_rows(
-                visual_anchor,
-                condition_shapes=condition_shapes,
-                target_latent_t=latent_t,
-                imgvid_cond_num_frames=len(condition_shapes),
-                seed=seed,
-                noise_aug=MINIMAX_H3_IMGVID_COND_TIMESTEP,
-                precomputed_noise_rows=precomputed_visual_condition_noise,
-                guided=bool(guide_blocks),
-            )
+            if ic_anchor is not None:
+                visual_anchor = ic_anchor
+            elif renoise_noise is not None:
+                assert isinstance(renoise_spec, PikaSpec) and isinstance(renoise_noise, PikaNoise)
+                visual_anchor = renoise_noise.visual_anchor(
+                    visual_anchor, condition_shapes, renoise_spec.conditioning_dtype
+                )
+            else:
+                visual_anchor = minimax_h3_imgvid_cond_noise_aug_rows(
+                    visual_anchor,
+                    condition_shapes=condition_shapes,
+                    target_latent_t=latent_t,
+                    imgvid_cond_num_frames=len(condition_shapes),
+                    seed=seed,
+                    noise_aug=MINIMAX_H3_IMGVID_COND_TIMESTEP,
+                    precomputed_noise_rows=precomputed_visual_condition_noise,
+                    guided=bool(guide_blocks),
+                )
             full_video = torch.zeros(
                 branch.img_pos.shape[0],
                 96,
                 dtype=torch.float32,
+                device=initial_video.device,
             )
             full_video[branch.update_mask] = initial_video
             initial_video = full_video
@@ -2740,6 +2900,7 @@ class MiniMaxH3Pipeline(
                 branch.audio_pos.shape[0],
                 32,
                 dtype=torch.float32,
+                device=initial_audio.device,
             )
             full_audio[branch.audio_update_mask] = initial_audio
             initial_audio = full_audio
@@ -2788,6 +2949,7 @@ class MiniMaxH3Pipeline(
             initial_audio[branch.audio_update_mask] *= audio_sigmas[0]
         return {
             "branch": branch,
+            "renoise_noise": renoise_noise,
             # The request-mode loop moves these onto the device itself; step mode
             # keeps them resident across steps, so normalize once for both.
             "video_rows": initial_video.to(device=self.device, dtype=torch.float32),
@@ -2818,8 +2980,13 @@ class MiniMaxH3Pipeline(
         latent_h: int,
         latent_w: int,
         audio_t: int,
+        renoise_spec: PikaSpec | DmadSpec | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Select the target rows and unpack them back into VAE latents."""
+        regenerate = getattr(self, "_regenerate", None)
+        if isinstance(renoise_spec, DmadSpec) or (regenerate is not None and regenerate.is_ic):
+            video_rows = video_rows.bfloat16().float()
+            audio_rows = audio_rows.bfloat16().float()
         target_video = video_rows[branch.update_mask_dev]
         video_latent = minimax_h3_unpatchify_video_tokens(
             target_video,
@@ -2883,10 +3050,12 @@ class MiniMaxH3Pipeline(
         init_latents: tuple[torch.Tensor, torch.Tensor] | None = None,
         refine: MiniMaxH3LatentRefineSpec | None = None,
         request_context: dict[str, Any] | None = None,
+        renoise_spec: PikaSpec | DmadSpec | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         # Consume request-owned noise here so caller keyword dictionaries cannot
         # keep the host buffers alive throughout denoising.
         inputs = self._build_denoise_inputs(
+            renoise_spec=renoise_spec,
             sampler=sampler,
             task=task,
             text_embeddings=text_embeddings,
@@ -2947,6 +3116,7 @@ class MiniMaxH3Pipeline(
         with self._resident_dit_layers_on_device(enabled=transformer is self.transformer):
             with self.progress_bar(total=len(inputs["sigmas_video"]) - 1) as progress:
                 video_rows, audio_rows = minimax_h3_denoise_loop(
+                    renoise_noise=inputs.get("renoise_noise"),
                     sampler=inputs["sampler"],
                     model=transformer,
                     positive=branch,
@@ -2980,6 +3150,7 @@ class MiniMaxH3Pipeline(
             latent_h=latent_h,
             latent_w=latent_w,
             audio_t=audio_t,
+            renoise_spec=renoise_spec,
         )
 
     def decode_to_mp4(
@@ -2991,6 +3162,7 @@ class MiniMaxH3Pipeline(
         width: int,
         max_pending: int = 2,
         batch_frames: int = 17,
+        crop_top: int = 0,
         video_codec_options: dict[str, str] | None = None,
         frame_counts: list[int] | None = None,
         trim: Mapping[str, Any] | None = None,
@@ -3035,6 +3207,7 @@ class MiniMaxH3Pipeline(
                     max_pending=max_pending,
                     video_codec_options=video_codec_options,
                     crop=(height, width),
+                    crop_top=crop_top,
                     skip_frames=0 if trim is None else int(trim["frames"]),
                 )
                 start_error: BaseException | None = None
@@ -3061,7 +3234,7 @@ class MiniMaxH3Pipeline(
                 with current_omni_platform.create_autocast_context(
                     device_type=self.device.type,
                     dtype=self.video_vae.decode_dtype,
-                    enabled=True,
+                    enabled=self.video_vae.decode_dtype != torch.float32,
                 ):
                     videos = decode_chunks_to_mp4(
                         self.video_vae, video_latent, session=session, frame_counts=frame_counts
@@ -3117,11 +3290,39 @@ class MiniMaxH3Pipeline(
         # through the VAE decode peak. Decoding needs only the ViT decoder
         # half of the VAE, so the CNN encoder stays off the device.
         self._release_stage_cache()
+        additional = getattr(getattr(self, "od_config", None), "additional_config", None) or {}
+        overlap = additional.get("minimax_h3_vae_audio_overlap", False)
+        if type(overlap) is not bool:
+            raise ValueError("minimax_h3_vae_audio_overlap must be a boolean")
+        if overlap:
+            if self.device.type != "cuda":
+                raise ValueError("H3 VAE audio overlap requires CUDA")
+            module = torch.get_device_module(self.device)
+            caller = module.current_stream(self.device)
+            stream = module.Stream(device=self.device)
+            with self._component_on_device(self.audio_vae):
+                with self._component_on_device(self.video_vae.decoder_component):
+                    stream.wait_stream(caller)
+                    audio_latent.record_stream(stream)
+                    try:
+                        with module.stream(stream):
+                            audio = self.audio_vae.decode_latent(audio_latent)
+                        with current_omni_platform.create_autocast_context(
+                            device_type=self.device.type,
+                            dtype=self.video_vae.decode_dtype,
+                            enabled=self.video_vae.decode_dtype != torch.float32,
+                        ):
+                            video = self.video_vae.decode_latent(video_latent)
+                    finally:
+                        stream.synchronize()
+                    audio.record_stream(caller)
+            video = video[..., :height, :width].contiguous()
+            return video, self._offload_model_cpu_stage_output(audio)
         with self._component_on_device(self.video_vae.decoder_component):
             with current_omni_platform.create_autocast_context(
                 device_type=self.device.type,
                 dtype=self.video_vae.decode_dtype,
-                enabled=True,
+                enabled=self.video_vae.decode_dtype != torch.float32,
             ):
                 video = self.video_vae.decode_latent(video_latent)
         video = video[..., :height, :width].contiguous()
@@ -3742,6 +3943,7 @@ class MiniMaxH3Pipeline(
                     self._validate_turbo_sampling(sampling, turbo_spec)
                 if native_spec is not None:
                     self._validate_native_sampling(sampling, task=task)
+                renoise_spec = self._validate_renoise_sampling(sampling, task)
                 if self._fasth3 is not None:
                     self._fasth3.check_request(
                         sampling,
@@ -3839,6 +4041,8 @@ class MiniMaxH3Pipeline(
                 if (
                     request_context is not None
                     and task == "ref2va"
+                    and renoise_spec is None
+                    and not (sampling.extra_args or {}).get("regenerate")
                     and continuation is None
                     and resolve_continuation_request(sampling.extra_args or {}) is None
                 ):
@@ -4095,6 +4299,7 @@ class MiniMaxH3Pipeline(
             self._validate_pdd_sampling(sampling, turbo_spec)
         if native_spec is not None:
             self._validate_native_sampling(sampling, task=task)
+        renoise_spec = self._validate_renoise_sampling(sampling, task)
         if self._fasth3_checkpoint is not None:
             self._fasth3_checkpoint.check_request(
                 sampling,
@@ -4310,6 +4515,10 @@ class MiniMaxH3Pipeline(
         service = self.od_config.diffusion_attention_schedule
         attention_schedule = require_request_attention_schedule_fits(sampling, service, num_steps)
         sigma_schedule = resolve_request_attention_sigma_schedule(sampling, service)
+        if (attention_schedule or sigma_schedule) and (self.od_config.additional_config or {}).get(
+            "minimax_h3_reference_numerics", False
+        ):
+            raise InvalidAttentionScheduleError("H3 reference numerics requires fixed TORCH_SDPA attention")
         if (attention_schedule or sigma_schedule) and reference_isolation_enabled(self.od_config):
             raise InvalidAttentionScheduleError(
                 "--kv-isolate requires a fixed attention backend; "
@@ -4331,7 +4540,11 @@ class MiniMaxH3Pipeline(
                     num_steps=num_steps,
                     base_schedule=base_schedule,
                     flow_shift=float(extra.get("flow_shift", self.default_video_shift)),
-                    audio_flow_shift=float(extra.get("audio_flow_shift", self.default_audio_shift)),
+                    audio_flow_shift=float(
+                        extra.get(
+                            "audio_flow_shift", 2.0 if isinstance(renoise_spec, DmadSpec) else self.default_audio_shift
+                        )
+                    ),
                 )
             except ValueError as exc:
                 logger.warning("Rejecting optional AdaLN sidecar for this schedule; using runtime cache: %s", exc)
@@ -4377,6 +4590,10 @@ class MiniMaxH3Pipeline(
             extra, latent_h=conditioning.height // 16, latent_w=conditioning.width // 16
         )
         latent_refine = self._resolve_latent_refine(extra)
+        if renoise_spec is not None and latent_refine is not None:
+            raise OmniClientError(
+                f"{renoise_spec.name} requires its full released schedule; use latent_upscale without refinement"
+            )
         if latent_refine is not None:
             if (
                 control_rows is not None
@@ -4473,8 +4690,11 @@ class MiniMaxH3Pipeline(
             "sampler": sampler,
             "num_steps": num_steps,
             "video_shift": float(extra.get("flow_shift", self.default_video_shift)),
-            "audio_shift": float(extra.get("audio_flow_shift", self.default_audio_shift)),
+            "audio_shift": float(
+                extra.get("audio_flow_shift", 2.0 if isinstance(renoise_spec, DmadSpec) else self.default_audio_shift)
+            ),
             "base_schedule": base_schedule,
+            "renoise_spec": renoise_spec,
             "keep_steps": keep_steps,
             "base_text_embeddings": (
                 conditioning.base_hidden_states.to(device=self.device, dtype=torch.bfloat16)
@@ -4507,6 +4727,11 @@ class MiniMaxH3Pipeline(
         The last encoding is reused only for the same clip length; it is kept on
         the CPU in FP32, and callers place it where they need it.
         """
+        if self._regenerate is not None and self._regenerate.is_ic:
+            rows = self._regenerate.silence_rows(num_frames=num_frames, audio_t=audio_t)
+            if rows is None:
+                raise RuntimeError("IC refiner did not supply its released silence latent")
+            return rows
         key = (num_frames, audio_t)
         cached = getattr(self, "_regenerate_silence", None)
         if cached is not None and cached[0] == key:
@@ -4552,14 +4777,14 @@ class MiniMaxH3Pipeline(
         if not self.load_vae_encoder:
             raise OmniClientError("Open-H3-Regenerate needs a local VAE encoder")
         num_steps = self._regenerate.check_request(sampling)
-        if conditioning.task not in REGENERATE_SUPPORTED_TASKS:
+        if conditioning.task not in self._regenerate.supported_tasks:
             raise OmniClientError(f"Open-H3-Regenerate refines T2VA drafts, got task={conditioning.task!r}")
         source = conditioning.video_edit_clean_rows
         if source is None or conditioning.video_edit_mask is None or bool(conditioning.video_edit_mask.any()):
             raise OmniClientError("Open-H3-Regenerate needs the draft as source_video and no video_noise_mask")
         if conditioning.audio_edit_mask is not None and bool(conditioning.audio_edit_mask.any()):
             raise OmniClientError("Open-H3-Regenerate does not take an audio_noise_mask")
-        if (
+        if not self._regenerate.is_ic and (
             conditioning.visual_condition is not None
             or conditioning.audio_condition is not None
             or conditioning.ref_blocks
@@ -4590,6 +4815,17 @@ class MiniMaxH3Pipeline(
                 "Open-H3-Regenerate refines the upscaled draft, so latent_upscale must give a latent height and "
                 "width divisible by 2 (32 pixels); use align=32 or a compatible target size"
             )
+        crop_top = 0
+        requested = upscale_extra["latent_upscale"]
+        if self._regenerate.is_ic and target is not None and isinstance(requested, Mapping):
+            size = (requested.get("width"), requested.get("height"))
+            if size in ((1920, 1080), (3840, 2160)) and target.width == size[0] and target.height >= size[1]:
+                crop_top = (target.height - size[1]) // 2
+        ic_blocks = (
+            [{"kind": "video", "latent_t": latent_t, "latent_h": latent_h, "latent_w": latent_w, "ref_audio_t": 0}]
+            if self._regenerate.is_ic
+            else None
+        )
         self._validate_refine_token_budget(
             task=conditioning.task,
             target=target,
@@ -4599,7 +4835,7 @@ class MiniMaxH3Pipeline(
             audio_t=conditioning.audio_t,
             text_len=int(conditioning.hidden_states.shape[0]),
             keyframe_count=0,
-            ref_blocks=None,
+            ref_blocks=ic_blocks,
         )
         quality_plan = self._quality_policy.resolve(
             quality=sampling.quality,
@@ -4618,7 +4854,8 @@ class MiniMaxH3Pipeline(
             "control_rows": None,
             "control_context_scale": 1.0,
             "regenerate_source": (video_latent, audio_latent),
-            "regenerate_output_audio": draft_audio,
+            "crop_top": crop_top,
+            "regenerate_output_audio": draft_audio.to(device=self.device) if draft_audio is not None else None,
             "task": conditioning.task,
             "latent_upscale": target,
             "latent_refine": MiniMaxH3LatentRefineSpec(strength=1.0),
@@ -4632,12 +4869,12 @@ class MiniMaxH3Pipeline(
             "audio_t": conditioning.audio_t,
             "text_embeddings": conditioning.hidden_states.to(device=self.device, dtype=torch.bfloat16),
             "text_tags": conditioning.token_tags.to(device=self.device, dtype=torch.long),
-            "visual_condition": None,
-            "visual_condition_shape": None,
+            "visual_condition": source.to(device=self.device) if self._regenerate.is_ic else None,
+            "visual_condition_shape": (latent_t, latent_h, latent_w) if self._regenerate.is_ic else None,
             "audio_condition": None,
             "ref_audio_t": None,
-            "ref_blocks": None,
-            "visual_condition_shapes": None,
+            "ref_blocks": ic_blocks,
+            "visual_condition_shapes": [(latent_t, latent_h, latent_w)] if self._regenerate.is_ic else None,
             "audio_condition_lengths": None,
             "locked_audio_rows": silence.to(device=self.device),
             "keyframe_frame_indices": None,
@@ -4646,9 +4883,9 @@ class MiniMaxH3Pipeline(
             "seed": int(sampling.seed if sampling.seed is not None else 42),
             "sampler": "euler",
             "num_steps": num_steps,
-            "video_shift": REGENERATE_VIDEO_SHIFT,
+            "video_shift": self._regenerate.video_shift,
             "audio_shift": self.default_audio_shift,
-            "base_schedule": regenerate_schedule(num_steps).base_schedule,
+            "base_schedule": self._regenerate.schedule(num_steps).base_schedule,
             "num_outputs": _resolve_minimax_h3_num_outputs(sampling.num_outputs_per_prompt),
             "preencode_mp4": bool(extra.get("preencode_mp4", False)),
             "preencode_batch_frames": (
@@ -4808,6 +5045,7 @@ class MiniMaxH3Pipeline(
             "base_text_embeddings": context.get("base_text_embeddings"),
             "base_text_tags": context.get("base_text_tags"),
             "sampler": context.get("sampler", "euler"),
+            "renoise_spec": context.get("renoise_spec"),
         }
 
     def _record_component_quantization(
@@ -4848,6 +5086,7 @@ class MiniMaxH3Pipeline(
         upscale_target = context.get("latent_upscale")
         latent_refine = context.get("latent_refine")
         height, width = _minimax_h3_output_canvas(context, upscale_target)
+        crop_top = context.get("crop_top", 0)
         latent_continuation = context.get("latent_continuation")
         prefix = None if latent_continuation is None else _device_prefix(latent_continuation, self.device)
         trim = _continuation_trim(latent_continuation)
@@ -4920,6 +5159,7 @@ class MiniMaxH3Pipeline(
                             audio_latent,
                             height=height,
                             width=width,
+                            crop_top=crop_top,
                             video_codec_options=context["video_codec_options"],
                             batch_frames=context["preencode_batch_frames"],
                             frame_counts=frame_counts,
@@ -4931,9 +5171,11 @@ class MiniMaxH3Pipeline(
                     video, audio = self.decode(
                         video_latent,
                         audio_latent,
-                        height=height,
+                        height=height + 2 * crop_top,
                         width=width,
                     )
+                    if crop_top:
+                        video = video[..., crop_top : crop_top + height, :]
                     if trim is not None:
                         # Decode keeps the real tail as causal context; return only new frames.
                         video, audio = trim_decoded_overlap(video, audio, **trim)
@@ -5154,6 +5396,7 @@ class MiniMaxH3Pipeline(
         state.do_true_cfg = False  # H3 checkpoints are CFG-distilled.
         state.extra.update(
             {
+                "renoise_noise": inputs.get("renoise_noise"),
                 _STEP_BRANCH: branch,
                 _STEP_TRANSFORMER: self._transformer_for_task(context["task"]),
                 _STEP_AUDIO_ROWS: audio_rows,
@@ -5165,6 +5408,7 @@ class MiniMaxH3Pipeline(
                 _STEP_VIDEO_EDIT: inputs.get("video_edit"),
                 _STEP_AUDIO_EDIT: inputs.get("audio_edit"),
                 _STEP_SHAPE: {
+                    "renoise_spec": context.get("renoise_spec"),
                     "height": context["height"],
                     "width": context["width"],
                     "latent_t": context["latent_t"],
@@ -5205,11 +5449,12 @@ class MiniMaxH3Pipeline(
         from copy import copy
 
         batch_states = list(states if states is not None else input_batch.states)
-        groups: dict[str, list[StepRequestState]] = {}
+        groups: dict[tuple[str, bool], list[StepRequestState]] = {}
         results: dict[str, Exception | None] = {}
         for state in batch_states:
-            groups.setdefault(state.extra[_STEP_SAMPLER], []).append(state)
-        for name, group in groups.items():
+            key = (state.extra[_STEP_SAMPLER], state.extra.get("renoise_noise") is not None)
+            groups.setdefault(key, []).append(state)
+        for (name, renoise), group in groups.items():
             try:
                 self._validate_sampler_cache(name)
                 models = {}
@@ -5220,7 +5465,6 @@ class MiniMaxH3Pipeline(
                         raise ValueError("H3 sampling state does not match the requested step")
                     branch = request.extra[_STEP_BRANCH]
                     rows = (request.latents, request.extra[_STEP_AUDIO_ROWS])
-                    sample.latents = (rows[0][branch.update_mask_dev], rows[1][branch.audio_update_mask_dev])
                     adapter = MiniMaxH3Model(
                         request.extra[_STEP_TRANSFORMER],
                         branch,
@@ -5229,12 +5473,23 @@ class MiniMaxH3Pipeline(
                         model_rows=request.extra.get(_STEP_MODEL_ROWS),
                         attention_schedule=request.attention_schedule,
                         attention_sigma_schedule=request.attention_sigma_schedule,
+                        renoise=renoise,
                         attention_schedule_trace=request.attention_schedule_trace,
                     )
+                    video_index, audio_index = adapter.indices
+                    sample.latents = (rows[0].index_select(0, video_index), rows[1].index_select(0, audio_index))
                     request.extra[_STEP_MODEL_ROWS] = adapter.model_rows
                     models[sample] = adapter
                     pending.append(sample)
-                sampler_object(name).sample(
+                run_sampler = (
+                    partial(
+                        sample_h3_renoise,
+                        noises={s: req.extra["renoise_noise"] for s, req in zip(pending, group, strict=True)},
+                    )
+                    if renoise
+                    else sampler_object(name).sample
+                )
+                run_sampler(
                     MiniMaxH3ModelBatch(models, self._packed_batch_supported),
                     pending,
                     num_steps=1,
@@ -5271,6 +5526,7 @@ class MiniMaxH3Pipeline(
             latent_h=shape["latent_h"],
             latent_w=shape["latent_w"],
             audio_t=shape["audio_t"],
+            renoise_spec=shape.get("renoise_spec"),
         )
         continuation = shape.get("latent_continuation")
         prefix = None if continuation is None else _device_prefix(continuation, self.device)

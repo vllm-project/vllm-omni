@@ -75,6 +75,22 @@ def test_audio_overlap_preserves_reference_order_and_waveforms(reference):
     assert prepared.condition_labels == [("audio", 1), ("video", 1), ("video", 2), ("audio", 2), ("video", 3)]
 
 
+def test_ic_uses_video_only_for_conditioning_and_retains_the_soundtrack(reference):
+    path = reference["original_path"]
+    prepared = processing.prepare_encoder_inputs(
+        {"prompt": "draft", "multi_modal_data": {"video": [path], "source_video": path}},
+        OmniDiffusionSamplingParams(
+            height=64, width=64, extra_args={"task": "ref2va", "duration": 5, "regenerate": True, "regenerate_ic": True}
+        ),
+        prepared_reference_videos=[reference],
+    )
+    assert prepared.condition_labels == [("video", 1)]
+    assert len(prepared.qwen_videos) == 1
+    assert prepared.media.audio_edit is not None
+    assert prepared.media.video_edit is not None
+    assert not prepared.media.videos and not prepared.media.video_audios
+
+
 def test_frame_failure_cancels_queued_audio_and_joins_worker(reference, monkeypatch):
     # Hold the real executor's worker so both audio jobs remain queued.
     pool = ThreadPoolExecutor(max_workers=1)

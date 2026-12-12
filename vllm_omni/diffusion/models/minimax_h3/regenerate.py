@@ -127,6 +127,18 @@ class MiniMaxH3RegenerateAdapter:
     source: Path
     fusion: _RegenerateLoRAFusion
     fusion_peak_bytes: int = 0
+    is_ic: ClassVar[bool] = False
+    video_shift: ClassVar[float] = REGENERATE_VIDEO_SHIFT
+    supported_tasks: ClassVar[frozenset[str]] = REGENERATE_SUPPORTED_TASKS
+
+    def schedule(self, steps: int) -> DMD2SigmaSchedule:
+        return regenerate_schedule(steps)
+
+    def install(self, model) -> None:
+        return None
+
+    def silence_rows(self, *, num_frames: int, audio_t: int) -> torch.Tensor | None:
+        return None
 
     @property
     def upscaler_path(self) -> Path:
@@ -306,6 +318,16 @@ def resolve_regenerate_adapter(od_config: Any, transformer: Any) -> MiniMaxH3Reg
     if not lora_path:
         return None
     arch = transformer.arch
+    from .regenerate_ic import MiniMaxH3RegenerateICAdapter
+
+    ic = MiniMaxH3RegenerateICAdapter.from_path(
+        lora_path,
+        head_dim=arch.attention_head_dim,
+        num_blocks=arch.num_layers,
+        num_refiner_blocks=arch.token_refiner_num_layers,
+    )
+    if ic is not None:
+        return ic
     return MiniMaxH3RegenerateAdapter.from_path(
         lora_path,
         head_dim=arch.attention_head_dim,
