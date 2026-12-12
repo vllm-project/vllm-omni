@@ -11,6 +11,7 @@ from typing import Any, cast
 import torch
 from vllm.config import CompilationConfig, DeviceConfig, KernelConfig, KVTransferConfig, VllmConfig
 from vllm.config.lora import LoRAConfig
+from vllm.logger import init_logger
 from vllm.transformers_utils.config import get_hf_text_config
 
 from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -19,6 +20,8 @@ from vllm_omni.platforms import current_omni_platform
 
 # Dense diffusion has no native scheduler token budget to inherit.
 DEFAULT_DIFFUSION_MOE_LORA_MAX_TOKENS = 65536
+
+logger = init_logger(__name__)
 
 
 def resolve_diffusion_max_model_len(od_config: OmniDiffusionConfig) -> int:
@@ -255,12 +258,16 @@ def configure_diffusion_vllm_config(vllm_config: VllmConfig, od_config: OmniDiff
     vllm_config.model_config = _make_diffusion_vllm_model_config(od_config)  # type: ignore[assignment]
     lora_backend = getattr(od_config, "lora_backend", "peft")
     lora_backend = getattr(lora_backend, "value", lora_backend)
-    # MoE LoRA must be decided before model load: vLLM filters expert kernels by
-    # lora_config. Default off restores base-model native kernels; a startup
-    # adapter or --enable-moe-lora opts in for request-time expert adapters.
     has_startup_adapter = bool(getattr(od_config, "lora_path", None))
     enable_moe_lora = bool(getattr(od_config, "enable_moe_lora", False))
     moe_lora_enabled = od_config.is_moe and lora_backend == "peft" and (has_startup_adapter or enable_moe_lora)
+    if moe_lora_enabled and current_omni_platform.is_xpu() and not has_startup_adapter:
+        logger.info(
+            "Not installing MoE LoRA on XPU without a startup adapter; "
+            "LoRAConfig would select the EMULATION expert backend. "
+            "Pass --lora-path to opt in on XPU."
+        )
+        moe_lora_enabled = False
     if moe_lora_enabled:
         vllm_config.lora_config = LoRAConfig(
             max_lora_rank=512,

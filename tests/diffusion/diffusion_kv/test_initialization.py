@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -277,6 +278,38 @@ def test_diffusion_config_opts_in_moe_lora_before_model_load(
         assert config.lora_config.max_cpu_loras == 3
 
 
+def test_xpu_enable_moe_lora_without_startup_adapter_stays_off(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(diffusion_vllm_config.current_omni_platform, "is_xpu", lambda: True)
+    with caplog.at_level(logging.INFO, logger="vllm_omni.diffusion.vllm_config"):
+        config = diffusion_vllm_config.create_diffusion_vllm_config(
+            torch.device("cpu"),
+            _od_config(
+                is_moe=True,
+                lora_backend="peft",
+                lora_path=None,
+                enable_moe_lora=True,
+            ),
+        )
+
+    assert config.lora_config is None
+    assert "EMULATION" in caplog.text
+
+
+def test_xpu_startup_adapter_still_installs_moe_lora(monkeypatch) -> None:
+    monkeypatch.setattr(diffusion_vllm_config.current_omni_platform, "is_xpu", lambda: True)
+    config = diffusion_vllm_config.create_diffusion_vllm_config(
+        torch.device("cpu"),
+        _od_config(
+            is_moe=True,
+            lora_backend="peft",
+            lora_path="/adapter",
+            enable_moe_lora=False,
+        ),
+    )
+
+    assert config.lora_config is not None
+
+
 @pytest.mark.parametrize(
     ("lora_path", "enable_moe_lora", "expects_lora"),
     [
@@ -388,7 +421,6 @@ def test_modelopt_moe_lora_requires_explicit_opt_in(
     moe_backend,
     expects_lora,
 ) -> None:
-    # This checks the pre-load gate, not hardware/backend support for expert LoRA.
     config = diffusion_vllm_config.create_diffusion_vllm_config(
         torch.device("cpu"),
         _od_config(

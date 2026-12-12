@@ -72,6 +72,47 @@ def _resolved(*stages: SimpleNamespace) -> OmniConfigResolution:
     return OmniConfigResolution(config_path="/fake/stages.yaml", stage_configs=tuple(stages))
 
 
+def test_enable_moe_lora_cli_can_override_stage_opt_in(tmp_path) -> None:
+    import yaml
+
+    from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.config.pipeline_registry import resolve_pipeline_config
+
+    deploy_path = tmp_path / "moe_lora.yaml"
+    deploy_path.write_text(
+        yaml.safe_dump(
+            {
+                "pipeline": "hunyuan_image3_dit",
+                "stages": [{"stage_id": 0, "enable_moe_lora": True}],
+            }
+        )
+    )
+    parser = TrackingArgumentParser()
+    subparsers = parser.add_subparsers(dest="subcommand")
+    OmniServeCommand().subparser_init(subparsers)
+
+    omitted = parser.parse_args(["serve", "fake-model", "--omni"])
+    assert omitted.enable_moe_lora is None
+    assert "enable_moe_lora" not in omitted.get_explicit_kwargs_dict()
+
+    enabled = parser.parse_args(["serve", "fake-model", "--omni", "--enable-moe-lora"])
+    assert enabled.get_explicit_kwargs_dict()["enable_moe_lora"] is True
+
+    disabled = parser.parse_args(["serve", "fake-model", "--omni", "--no-enable-moe-lora"])
+    assert disabled.enable_moe_lora is False
+    cli = disabled.get_explicit_kwargs_dict()
+    assert cli["enable_moe_lora"] is False
+
+    pipeline = resolve_pipeline_config("hunyuan_image3_dit")
+    assert pipeline is not None
+    stage = VllmOmniConfig.from_pipeline_config(
+        pipeline,
+        deploy_config_path=str(deploy_path),
+        cli_overrides={"enable_moe_lora": cli["enable_moe_lora"]},
+    ).stage_by_id(0)
+    assert stage.diffusion_config.enable_moe_lora is False
+
+
 def test_serve_parser_accepts_nested_watermark_config() -> None:
     """Ensure the CLI parses Omni's nested watermark config."""
     parser = TrackingArgumentParser()

@@ -18,8 +18,12 @@ MoE kernels for base-model serving. Expert LoRA is enabled when either:
 - `--enable-moe-lora` is set before model load, or `enable_moe_lora: true` is
   set under the diffusion stage in the deploy YAML's `stages` list.
 
-Use the flag when the server starts without an adapter but must accept
-request-time expert `LoRARequest`s later. Dense-only adapters do not need it.
+`--no-enable-moe-lora` turns a stage YAML opt-in back off. Use the flag when
+the server starts without an adapter but must accept request-time expert
+`LoRARequest`s later. Dense-only adapters do not need it. On XPU,
+`--enable-moe-lora` alone does not install `LoRAConfig`: a startup
+`--lora-path` is still required, and without it the experts stay on the native
+XPU backend instead of moving to EMULATION.
 
 !!! note "Migration"
     Before this change, a MoE stage on the PEFT backend installed `lora_config`
@@ -27,9 +31,11 @@ request-time expert `LoRARequest`s later. Dense-only adapters do not need it.
     default covered non-quantized MoE, including BF16, and quantized MoE other
     than native online MXFP4 or native ModelOpt NVFP4. Those FP4 paths also
     installed `lora_config` when `moe_backend` was `marlin` on non-XPU devices.
-    XPU already left expert LoRA off unless a startup adapter was set. After
-    this change, request-time expert adapters need `--enable-moe-lora` or a
-    startup `--lora-path` / `lora_path`. Sending one without either raises
+    XPU already left expert LoRA off unless a startup adapter was set, and it
+    still does: `--enable-moe-lora` alone does not opt XPU in. After
+    this change, request-time expert adapters on other platforms need
+    `--enable-moe-lora` or a startup `--lora-path` / `lora_path`. Sending one
+    without either raises
     `MOE_LORA_UNAVAILABLE_ERROR`. `moe_backend`, including `marlin`, does not
     enable expert LoRA.
 

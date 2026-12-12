@@ -90,6 +90,8 @@ Diffusion LoRA options are fields of `OmniDiffusionConfig`: `lora_path`,
 selected adapters; the distill backend fuses weights once at initialization.
 MoE expert LoRA is opt-in via startup `lora_path` or
 `enable_moe_lora` so base-model MoE kernel selection stays native by default.
+`--no-enable-moe-lora` overrides a stage YAML opt-in. On XPU the flag alone
+does not install expert LoRA; a startup adapter is required.
 See the [Diffusion LoRA guide](../../user_guide/diffusion/lora.md) for formats,
 supported pipelines and checkpoint name mapping
 ([#8001](https://github.com/vllm-project/vllm-omni/issues/8001)).
