@@ -8,7 +8,7 @@ import torch
 from tests.helpers.mark import hardware_marks
 from vllm_omni.model_executor.models.phonon.cuda_graph_wrapper import FlowSampleRunner
 
-pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
+pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -70,7 +70,7 @@ def test_flow_postprocess_graph_restores_capture_state_and_reuses_slots():
         state_buffers=(captured.remaining_tail, captured.active, captured.next_embeddings),
     )
     with torch.inference_mode():
-        snapshot = None
+        snapshot: torch.Tensor | None = None
         for step, slot in enumerate((1, 1, 1, 0, 1)):
             if step == 4:
                 for owner in (eager, captured):
@@ -89,9 +89,9 @@ def test_flow_postprocess_graph_restores_capture_state_and_reuses_slots():
             if step == 0:
                 snapshot = actual[0].clone()
             if step == 2:
-                assert snapshot.item()
+                assert snapshot is not None and snapshot.item()
                 assert not actual[0].item()
-        assert snapshot.item()
+        assert snapshot is not None and snapshot.item()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -129,7 +129,7 @@ def test_compiled_mimi_replay_slot_reuse_and_pcm_ownership():
     captured = copy.deepcopy(eager)
     runner = MimiDecodeRunner(captured)
     slot = torch.tensor([1], device="cuda")
-    saved = []
+    saved: list[tuple[torch.Tensor, torch.Tensor]] = []
     with torch.inference_mode():
         for step in range(6):
             if step == 4:

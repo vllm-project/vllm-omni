@@ -44,6 +44,8 @@ _ARCH_TO_MODEL_TYPE: dict[str, str] = {
     "IndexTTS2TalkerForConditionalGeneration": "indextts2",
     "IndexTTS25S2MelDecoder": "indextts2_5",
     "IndexTTS25TalkerForConditionalGeneration": "indextts2_5",
+    "MisoTTSTalkerForConditionalGeneration": "miso_tts",
+    "MisoTTSMimiDecoder": "miso_tts",
     "OmniVoiceModel": "omnivoice",
     # PersonaPlex ships an empty config.json, so create_model_config() must patch
     # model_type=personaplex from the arch name or the staged pipeline can't load
@@ -63,7 +65,7 @@ _ARCH_TO_MODEL_TYPE: dict[str, str] = {
 # Model types whose official Hub repo ships no config.json, so
 # ``_patch_empty_hf_config`` writes one for a Hub id as well as for a local
 # directory instead of letting transformers fail on the missing file.
-_CONFIG_LESS_MODEL_TYPES: frozenset[str] = frozenset({"chatterbox"})
+_CONFIG_LESS_MODEL_TYPES: frozenset[str] = frozenset({"chatterbox", "miso_tts"})
 
 # Model types whose local bundles may hold only checkpoint files; a missing
 # config.json is patched for a local directory only.
@@ -80,6 +82,9 @@ def _register_omni_hf_configs() -> None:
     try:
         from transformers import AutoConfig
 
+        from vllm_omni.model_executor.models.alpamayo2_edge.configuration_alpamayo2_edge import (
+            Alpamayo2EdgeConfig,
+        )
         from vllm_omni.model_executor.models.alpamayo2_super.configuration_alpamayo2_super import (
             Alpamayo2SuperConfig,
         )
@@ -138,6 +143,7 @@ def _register_omni_hf_configs() -> None:
         _CONFIG_REGISTRY = None
 
     for model_type, config_cls in [
+        ("alpamayo2_edge", Alpamayo2EdgeConfig),
         ("alpamayo2_super", Alpamayo2SuperConfig),
         ("breeze", BreezeConfig),
         ("confucius4", Confucius4Config),
@@ -369,6 +375,7 @@ class OmniEngineArgs(EngineArgs):
     model_arch: str | None = None
     engine_output_type: str | None = None
     final_output: bool = False
+    has_downstream_stages: bool = True
     hf_config_name: str | None = None
     custom_process_next_stage_input_func: str | None = None
     requires_full_payload_input: bool = False
@@ -383,6 +390,8 @@ class OmniEngineArgs(EngineArgs):
     recompute_preemption: Literal["allow", "fail"] = "allow"
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
+    supports_duplex_mrv2: bool = False
+    supports_live_sessions: bool = False
     # WS-A: Stage-1 active stream slots. 0 = legacy preempt-everything.
     # Must be declared here so engine_args dict propagation does not silently
     # drop the value when constructing OmniEngineArgs from kwargs.
@@ -447,6 +456,7 @@ class OmniEngineArgs(EngineArgs):
     cache_config: str | None = None
     video_output_transport: dict[str, object] | None = None
     enable_cache_dit_summary: bool | None = None
+    enable_execution_summary: bool | None = None
     step_execution: bool | None = None
     vae_use_slicing: bool | None = None
     vae_use_tiling: bool | None = None
@@ -494,6 +504,7 @@ class OmniEngineArgs(EngineArgs):
     use_hsdp: bool | None = None
     hsdp_shard_size: int | None = None
     hsdp_replicate_size: int | None = None
+    hsdp_shard_layers: int | None = None
     cfg_parallel_size: int | None = None
     vae_patch_parallel_size: int | None = None
     vae_parallel_mode: str | None = None
@@ -526,7 +537,7 @@ class OmniEngineArgs(EngineArgs):
 
     def __post_init__(self) -> None:
         if not self.use_v2_model_runner:
-            raise ValueError("Model Runner V1 is not supported with vLLM 0.34; select model_runner: v2")
+            raise ValueError("Model Runner V1 is not supported with vLLM 0.34")
         if self.worker_cls in (None, "auto"):
             if self.worker_type == "ar":
                 self.worker_cls = current_omni_platform.get_omni_ar_worker_cls()
@@ -715,6 +726,8 @@ class OmniEngineArgs(EngineArgs):
             recompute_preemption=self.recompute_preemption,
             use_v2_model_runner=self.use_v2_model_runner,
             supports_native_mrv2_data_plane=self.supports_native_mrv2_data_plane,
+            supports_duplex_mrv2=self.supports_duplex_mrv2,
+            supports_live_sessions=self.supports_live_sessions,
             active_stream_window=self.active_stream_window,
             duplex_max_sessions=self.duplex_max_sessions,
             model_stage=self.model_stage,
@@ -725,6 +738,7 @@ class OmniEngineArgs(EngineArgs):
             pooling_output_decoder=self.pooling_output_decoder,
             engine_output_type=self.engine_output_type,
             final_output=self.final_output,
+            has_downstream_stages=self.has_downstream_stages,
             hf_config_name=self.hf_config_name,
             custom_process_next_stage_input_func=self.custom_process_next_stage_input_func,
             requires_full_payload_input=self.requires_full_payload_input,
@@ -870,6 +884,7 @@ class OrchestratorArgs:
     hsdp_data_parallel: bool = False
     hsdp_shard_size: int = -1
     hsdp_replicate_size: int = 1
+    hsdp_shard_layers: int = -1
     diffusion_attention_backend: str | None = None
     fastvideo_vsa_topk: int | None = None
     diffusion_attention_config: str | None = None
@@ -893,6 +908,7 @@ class OrchestratorArgs:
     cache_config: str | None = None
     video_output_transport: dict[str, object] | None = None
     enable_cache_dit_summary: bool = False
+    enable_execution_summary: bool = False
     step_execution: bool = False
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
@@ -980,6 +996,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "cache_config",
         "video_output_transport",
         "enable_cache_dit_summary",
+        "enable_execution_summary",
         "step_execution",
         "vae_use_slicing",
         "vae_use_tiling",
@@ -1019,6 +1036,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "use_hsdp",
         "hsdp_shard_size",
         "hsdp_replicate_size",
+        "hsdp_shard_layers",
         "cfg_parallel_size",
         "vae_patch_parallel_size",
         "vae_parallel_mode",

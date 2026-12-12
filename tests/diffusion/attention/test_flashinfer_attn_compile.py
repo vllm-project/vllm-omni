@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from typing import Any
+
 import pytest
 import torch
 import torch.nn as nn
@@ -8,7 +10,11 @@ import torch.nn as nn
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.attention.backends import flashinfer_attn
 from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
-from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+from vllm_omni.diffusion.attention.contracts import AttentionExecutionEnvironment, bind_attention_execution
+from vllm_omni.diffusion.attention.layer import build_attention
+from vllm_omni.diffusion.attention.strategy import AttentionOperation, ForwardStrategyPlan
+from vllm_omni.diffusion.config import set_current_diffusion_config
+from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, DiffusionParallelConfig, OmniDiffusionConfig
 from vllm_omni.diffusion.forward_context import set_forward_context
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
@@ -112,6 +118,7 @@ def test_active_parallel_context_keeps_stateful_wrapper(
     assert wrapper.run_calls == 1
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_impl_token_stays_cpu_when_initialized_in_device_context():
     # The diffusers loader initializes models inside a target-device context,
@@ -282,7 +289,7 @@ def test_partial_mask_rejections_are_preserved(monkeypatch, backend, causal):
         impl.forward_cuda(query, query, query, metadata)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_auto_sdpa_fallback_layout_survives_inductor_fullgraph(monkeypatch):
     # The boundary op's fake promises a contiguous [B, Q, H, Dv] output, but
     # SDPAImpl returns a permuted (noncontiguous) tensor with the SDPA math
@@ -376,6 +383,7 @@ def test_equivalent_instances_share_one_compiled_graph(monkeypatch):
         assert block.impl._wrapper.run_calls == 2  # eager + compiled calls
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize(
     ("causal", "dtype", "head_dim", "query_gt_kv", "masked"),
@@ -423,3 +431,79 @@ def test_flashinfer_fa2_configs_fullgraph_eager_agreement(
     actual = compiled(query, key, value, metadata)
 
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("options", "error"),
+    [
+        ({"flashinfer_backend": ""}, "nonempty"),
+        ({"flashinfer_backend": 42}, "nonempty"),
+        ({"flashinfer_backend": "fa2", "k_block_size": 4}, "block sizes"),
+    ],
+)
+def test_flashinfer_strategy_rejects_unsupported_options(options, error):
+    spec = AttentionSpec(backend="FLASHINFER_ATTN", quant=options)
+    with pytest.raises(ValueError, match=error):
+        flashinfer_attn.FlashInferAttentionBackend.validate_strategy_preset(spec)
+
+
+@pytest.mark.nvidia_only
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@torch.inference_mode()
+def test_flashinfer_strategy_switches_compiled_kernels(monkeypatch):
+    # Exercise FA3 on Hopper and CuTe DSL when running this test locally on Blackwell.
+    major = torch.cuda.get_device_capability()[0]
+    if major not in (9, 10, 11):
+        pytest.skip("Requires Hopper or datacenter Blackwell")
+    second = "fa3" if major == 9 else "cute-dsl"
+    variants = ("fa2", second)
+    presets: dict[str, dict[str, Any]] = {
+        v: {"backend": "FLASHINFER_ATTN", "quant": {"flashinfer_backend": v}} for v in variants
+    }
+    if second == "cute-dsl":
+        presets[second]["quant"].update(dtype_qk="bfloat16", dtype_vo="fp8_e4m3")
+    config = OmniDiffusionConfig(
+        diffusion_attention_config=AttentionConfig(
+            presets=presets,
+            layouts={v: {"default": v} for v in variants},
+            schedule={
+                "coordinate": "step_index",
+                "phases": [
+                    {"until": 1, "layout": "fa2"},
+                    {"until": 2, "layout": second},
+                    {"until": None, "layout": "fa2"},
+                ],
+            },
+        )
+    )
+    with set_current_diffusion_config(config):
+        layer = build_attention(
+            num_heads=2,
+            head_size=128,
+            softmax_scale=128**-0.5,
+            causal=False,
+            role="self",
+            operation=AttentionOperation("attn", 0, "self", None, component="transformer"),
+            skip_sequence_parallel=True,
+        )
+    bind_attention_execution(layer, AttentionExecutionEnvironment(strategy_enabled=True))
+    plan = ForwardStrategyPlan.from_strategy(config.diffusion_attention_config.strategy)
+    q, k, v = torch.randn(3, 1, 64, 2, 128, device="cuda", dtype=torch.bfloat16).unbind()
+    # Record actual kernel invocations inside the opaque op, outside the compiled graph.
+    calls = []
+    original = flashinfer_attn.FlashInferAttentionImpl._run_wrapper
+
+    def record(impl, query, key, value, *scales):
+        calls.append((impl.flashinfer_backend, query.dtype, key.dtype, value.dtype))
+        return original(impl, query, key, value, *scales)
+
+    monkeypatch.setattr(flashinfer_attn.FlashInferAttentionImpl, "_run_wrapper", record)
+    compiled = torch.compile(layer, fullgraph=True)
+    for step, variant in enumerate(("fa2", second, "fa2")):
+        layout = plan.layout_for_step(step, 3)
+        eager = layer(q, k, v, attention_layout=layout)
+        calls.clear()
+        actual = compiled(q, k, v, attention_layout=layout)
+        assert calls == [(variant, q.dtype, k.dtype, torch.float8_e4m3fn if variant == "cute-dsl" else v.dtype)]
+        torch.testing.assert_close(actual, eager, rtol=0, atol=0)

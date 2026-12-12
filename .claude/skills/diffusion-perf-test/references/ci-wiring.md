@@ -136,10 +136,10 @@ Three separate checks, in order:
 3. **Execution.** Run on suitable hardware. Start with one small row from a
    temporary config (for example the 512x512 row with `num_prompts: 1`) to
    confirm server start, model/tokenizer resolution, backend selection, and a
-   real result before spending the step timeout on the full set. The runner's
-   config-load line is conditional: with a unified-only `--test-config-file` it
-   prints nothing, and `--test-config-file: loaded N ...; skipped M ...` appears
-   only when `M > 0` legacy-schema cases were filtered out. Every sweep step must
+   real result before spending the step timeout on the full set. With
+   `--test-config-file`, the runner prints no config-load line. Without it,
+   it prints how many cases it loaded from `tests/dfx/perf/tests/*.json`.
+   Every sweep step must
    produce a **real** benchmark result under `BENCHMARK_DIR`. An empty sweep
    (wrong key case) indicates a config bug, not a passing benchmark. File
    existence alone is not proof: when the benchmark generates no result,
@@ -158,8 +158,8 @@ explicitly unvalidated, and do not call collection a pass.
 
 `BENCHMARK_DIR` is passed to `vllm bench serve` as `--result-dir` and falls back
 to `tests` when unset; every perf CI step points its result directory at
-`tests/dfx/perf/results` (already gitignored) — unified-runner steps export
-`BENCHMARK_DIR`, legacy diffusion steps export `DIFFUSION_BENCHMARK_DIR`. The
+`tests/dfx/perf/results` (already gitignored). Perf CI steps export
+`BENCHMARK_DIR`. `run_benchmark.py` does not read `DIFFUSION_BENCHMARK_DIR`. The
 directory is not cleaned between runs and filenames carry a timestamp. When
 comparing or uploading, filter by the current run's timestamp (or clear the
 directory first) so a stale file is not read as the current result.
