@@ -1136,11 +1136,21 @@ class MiniCPMO45Stage0DuplexRuntime:
         elif placed and stage0_window.get("close_before_text"):
             # The parked terminator and </unit> are pending replay. Close the
             # old turn before that pair so the new text remains the decode position.
-            last = placed[-1]
-            placed[-1] = _MiniCPMO45WindowUnit(
-                [*last.embeds[:-2], self._embed_token(self.turn_eos_token_id), *last.embeds[-2:]],
-                [*last.token_ids[:-2], self.turn_eos_token_id, *last.token_ids[-2:]],
-            )
+            # With a uniform plan the newest carried unit can be dropped, and
+            # a close parked on it would be deleted below — close the newest
+            # surviving unit instead.
+            last_index = len(placed) - 1
+            dropped = stage0_window.get("dropped_positions")
+            if isinstance(dropped, list) and dropped:
+                dropped_set = {int(pos) for pos in dropped}
+                survivors = [i for i in range(len(placed)) if i not in dropped_set]
+                last_index = survivors[-1] if survivors else None
+            if last_index is not None:
+                last = placed[last_index]
+                placed[last_index] = _MiniCPMO45WindowUnit(
+                    [*last.embeds[:-2], self._embed_token(self.turn_eos_token_id), *last.embeds[-2:]],
+                    [*last.token_ids[:-2], self.turn_eos_token_id, *last.token_ids[-2:]],
+                )
         elif placed and not stage0_window.get("replay_cut"):
             self._end_carried_speech_with_listen(placed[-1])
         state.window_units[:0] = placed

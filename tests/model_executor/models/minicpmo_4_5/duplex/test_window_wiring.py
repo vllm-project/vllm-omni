@@ -1554,3 +1554,60 @@ def test_uniform_rebuild_mixed_lengths_and_non_monotonic_drops():
     assert [u.token_ids[0] for u in state.window_units] == [13]
     # Scheduler/worker length agreement on mixed lengths.
     assert len(token_ids) == stage0_window["replacement_prompt_len"]
+
+
+def test_uniform_admission_plan_replay_cut_with_dropped_positions():
+    """The admission path's plan shape replays through the worker rebuild.
+
+    Admission emits ``replay_cut`` with the full pre-drop carried units
+    (``carried_unit_lengths``) and names non-contiguous ``dropped_positions``;
+    the rebuild must close the turn on a surviving unit — not the newest
+    carried one, which the plan drops — and agree with the scheduler's
+    ``replacement_prompt_len`` (the +1 close token included).
+    """
+    units = [
+        _MiniCPMO45WindowUnit(
+            embeds=[torch.full((1, 4), float(10 + i)) for _ in range(n)],
+            token_ids=[10 + i] * n,
+        )
+        for i, n in enumerate((3, 3, 2, 4, 2))
+    ]
+    state = _MiniCPMO45Stage0SessionState(
+        session_id="req-admit",
+        window_enabled=True,
+        window_units=[],
+        context_embeds=[torch.zeros(1, 4)] * 2,
+        context_token_ids=[7, 8],
+    )
+    state.pending_window_unit = None
+
+    helper = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
+    helper.turn_eos_token_id = 99
+    helper._embed_token = lambda tok: torch.full((1, 4), float(tok))
+    helper._replay_windows = {
+        "req-admit": SimpleNamespace(
+            unpack=lambda: list(units),
+            header=None,
+            sampling_history=[],
+        )
+    }
+    # Admission shape: five carried units, positions 0/1/2/4 dropped (only the
+    # 4-token unit 3 survives), and the turn close before the new text.
+    stage0_window = {
+        "replace": True,
+        "mode": "uniform",
+        "replay_cut": "req-admit",
+        "carried_units": 5,
+        "evicted_at_cut": 0,
+        "carried_unit_lengths": [3, 3, 2, 4, 2],
+        "dropped_positions": [4, 2, 0, 1],
+        "close_before_text": True,
+        "replacement_prompt_len": 2 + 4 + 1,
+    }
+    embeds, token_ids = helper._window_replacement_parts(state, stage0_window)
+    # The close token lands inside the surviving unit's tail (not on the
+    # dropped newest one), and the surviving window keeps only unit 3.
+    assert token_ids == [7, 8, 13, 13, 99, 13, 13]
+    assert len(embeds) == len(token_ids)
+    assert len(token_ids) == stage0_window["replacement_prompt_len"]
+    assert [u.token_ids for u in state.window_units] == [[13, 13, 99, 13, 13]]

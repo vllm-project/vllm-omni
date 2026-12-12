@@ -1078,8 +1078,16 @@ class MiniCPMO45SchedulerWindowPolicy:
         request.update_block_hashes()
         source_lengths = [unit["length"] for unit in units]
         if close_before_text:
-            units[-1] = {**units[-1], "length": units[-1]["length"] + 1}
-            carried += 1
+            survivors = [idx for idx in range(len(units)) if idx not in set(dropped_positions)]
+            # The close token must land on a unit the worker keeps: the newest
+            # carried unit can be dropped, and a +1 there is deleted before the
+            # turn-close substitution is replayed, silently skipping the close.
+            if survivors:
+                last = survivors[-1]
+                units[last] = {**units[last], "length": units[last]["length"] + 1}
+                carried += 1
+            else:
+                close_before_text = False
         if dropped_positions:
             # The uniform plan drops a non-contiguous set: the worker prepends
             # the full carried list (carried_units below is the pre-drop count)
@@ -1102,13 +1110,14 @@ class MiniCPMO45SchedulerWindowPolicy:
             "carried_units": len(units),
             "evicted_at_cut": skipped,
             "carried_unit_lengths": source_lengths,
-            "dropped_positions": list(dropped_positions),
             "replacement_prompt_len": length,
             "previous_token_ids": previous,
             "previous_marker_token_ids": marker,
             "close_on_next_input": close_on_next_input,
             "close_before_text": close_before_text,
         }
+        if mode == "uniform":
+            duplex["stage0_window"]["dropped_positions"] = list(dropped_positions)
         if close_on_next_input:
             duplex["payload"] = {**duplex["payload"], "force_listen": True}
         return None

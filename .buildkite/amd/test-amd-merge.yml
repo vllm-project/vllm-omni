@@ -1167,6 +1167,7 @@ steps:
             "tests/e2e/online_serving/test_minicpmo_4_5_window.py::test_window_rebuild_and_next_session[basic-False-three-stage-single-gpu]"
             "tests/e2e/online_serving/test_minicpmo_4_5_window.py::test_window_rebuild_and_next_session[context-False-three-stage-single-gpu]"
             "tests/e2e/online_serving/test_minicpmo_4_5_window.py::test_window_rebuild_and_next_session[context-True-three-stage-single-gpu]"
+            "tests/e2e/online_serving/test_minicpmo_4_5_window.py::test_window_rebuild_and_next_session[uniform-False-three-stage-single-gpu]"
           )
           printf '%s\n' "$${nodes[@]}" | LC_ALL=C sort > "$$ROCM_MERGE_ARTIFACT_DIR/expected.txt"
           pytest --collect-only -q "$${nodes[@]}" \
@@ -1188,6 +1189,7 @@ steps:
             'tests/e2e/online_serving/test_minicpmo_4_5_window.py::test_window_rebuild_and_next_session[basic-False-three-stage-single-gpu]' \
             'tests/e2e/online_serving/test_minicpmo_4_5_window.py::test_window_rebuild_and_next_session[context-False-three-stage-single-gpu]' \
             'tests/e2e/online_serving/test_minicpmo_4_5_window.py::test_window_rebuild_and_next_session[context-True-three-stage-single-gpu]' \
+            'tests/e2e/online_serving/test_minicpmo_4_5_window.py::test_window_rebuild_and_next_session[uniform-False-three-stage-single-gpu]' \
             -m 'advanced_model and omni and rocm and MI325 and cards_1' --run-level advanced_model \
             --shard-id=0 --num-shards=1 \
             --basetemp="$$ROCM_MERGE_ARTIFACT_DIR/tmp-duplex-window" \
@@ -1203,8 +1205,8 @@ steps:
           skipped = sum(int(suite.attrib.get("skipped", "0")) for suite in suites)
           failures = sum(int(suite.attrib.get("failures", "0")) for suite in suites)
           errors = sum(int(suite.attrib.get("errors", "0")) for suite in suites)
-          if tests != 4 or skipped != 0 or failures != 0 or errors != 0:
-              print("Expected exactly 4 executed minicpmo-duplex-window duplex-window tests; "
+          if tests != 5 or skipped != 0 or failures != 0 or errors != 0:
+              print("Expected exactly 5 executed minicpmo-duplex-window duplex-window tests; "
                     f"tests={tests}, skipped={skipped}, failures={failures}, errors={errors}", file=sys.stderr)
               raise SystemExit(5)
           ' "$$ROCM_MERGE_ARTIFACT_DIR/duplex-window.xml"; then
