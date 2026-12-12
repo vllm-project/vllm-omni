@@ -299,11 +299,26 @@ class OmniModelState(DefaultModelState):
         self._mtp_state.suspend_audio(req_id, req_index)
 
     def custom_sampler(self, sampler: Any) -> tuple[Any, Any] | None:
-        """Let the model replace or wrap the MRv2 sampler (``mrv2_custom_sampler``)."""
+        """Let the model replace or wrap the MRv2 sampler (``mrv2_custom_sampler``).
+
+        Platform states may replace the stock sampler first (Ascend 310P
+        swaps in a Triton-free ``Ascend310PSampler``). The model hook then
+        wraps that sampler, so a model's own batching must see the one the
+        runner will actually call. A replacement sampler does not inherit the
+        stock one's request state, so carry it over; models read
+        ``sampler.req_states``.
+        """
+        base = super().custom_sampler(sampler)
+        if base is not None and getattr(base[0], "req_states", None) is None:
+            req_states = getattr(sampler, "req_states", None)
+            if req_states is not None:
+                base[0].req_states = req_states
         hook = getattr(self.model, "mrv2_custom_sampler", None)
         if callable(hook):
-            return hook(sampler)
-        return super().custom_sampler(sampler)
+            wrapped = hook(base[0] if base is not None else sampler)
+            if wrapped is not None:
+                return wrapped
+        return base
 
     @staticmethod
     def _resolve_decode_preprocess(model: nn.Module) -> Callable | None:

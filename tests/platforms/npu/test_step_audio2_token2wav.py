@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CPU unit tests for the Step-Audio2 Ascend HiFT patch."""
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import types
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -22,7 +23,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 def _load_patch_module(monkeypatch: pytest.MonkeyPatch):
     fake_logger = SimpleNamespace(info=lambda *_args, **_kwargs: None)
     fake_vllm = types.ModuleType("vllm")
-    fake_vllm_logger = types.ModuleType("vllm.logger")
+    fake_vllm_logger: Any = types.ModuleType("vllm.logger")
     fake_vllm_logger.init_logger = lambda _name: fake_logger
     monkeypatch.setitem(sys.modules, "vllm", fake_vllm)
     monkeypatch.setitem(sys.modules, "vllm.logger", fake_vllm_logger)
@@ -63,6 +64,32 @@ def test_even_scale_downsample_matches_linear_interpolate(monkeypatch: pytest.Mo
     actual = module._linear_downsample_even_scale(x, 4)
 
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    ("shape", "scale"),
+    [((1, 2, 3), 480), ((2, 3, 5), 4), ((1, 1, 1), 2), ((1, 480, 34), 480)],
+)
+def test_310p_linear_upsample_matches_linear_interpolate(
+    monkeypatch: pytest.MonkeyPatch,
+    shape: tuple[int, ...],
+    scale: int,
+) -> None:
+    """Gather-based upsample equals ``linear1d`` up to FMA-vs-mul-add rounding."""
+    module = _load_patch_module(monkeypatch)
+    x = torch.randn(shape)
+
+    expected = F.interpolate(x, scale_factor=scale, mode="linear")
+    actual = module._linear_upsample_310p(x, float(scale))
+
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=2e-5)
+
+
+def test_310p_detection_requires_an_npu_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_patch_module(monkeypatch)
+    assert module._is_310p_device(torch.device("cpu")) is False
 
 
 @pytest.mark.parametrize(("shape", "scale"), [((1, 2, 12), 3), ((1, 2, 10), 4)])
@@ -112,6 +139,30 @@ def test_hift_patch_is_exact_idempotent_and_stays_on_device(monkeypatch: pytest.
 
     assert hift.m_source.l_sin_gen.original_calls == 0
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def test_hift_patch_takes_310p_upsample_branch(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_patch_module(monkeypatch)
+    monkeypatch.setattr(module, "_is_310p_device", lambda device: device.type == "cpu")
+
+    class FakeSineGen:
+        sampling_rate = 24000
+        upsample_scale = 4
+        flag_for_pulse = False
+
+        def _f02sine(self, f0_values):
+            return _reference_f02sine(self, f0_values)
+
+    hift = SimpleNamespace(m_source=SimpleNamespace(l_sin_gen=FakeSineGen()))
+    module.patch_step_audio2_hift_for_npu(hift)
+
+    f0_values = torch.rand(1, 16, 3)
+    torch.manual_seed(11)
+    expected = _reference_f02sine(hift.m_source.l_sin_gen, f0_values)
+    torch.manual_seed(11)
+    actual = hift.m_source.l_sin_gen._f02sine(f0_values)
+
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=2e-5)
 
 
 @pytest.mark.parametrize(
@@ -201,7 +252,7 @@ def test_sdpa_context_preserves_exceptions_from_token2wav_body(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     module = _load_patch_module(monkeypatch)
-    fake_attention_patch = types.ModuleType("vllm_omni.platforms.npu.models.cosyvoice2_dit_attn")
+    fake_attention_patch: Any = types.ModuleType("vllm_omni.platforms.npu.models.cosyvoice2_dit_attn")
     fake_attention_patch.apply_cosyvoice2_dit_attn_npu_patch = lambda: None
 
     @contextmanager
@@ -224,7 +275,7 @@ def test_sdpa_context_preserves_exceptions_from_token2wav_body(
 def test_sdpa_context_requires_math_for_npu_graph(monkeypatch: pytest.MonkeyPatch) -> None:
     module = _load_patch_module(monkeypatch)
     required = []
-    fake_attention_patch = types.ModuleType("vllm_omni.platforms.npu.models.cosyvoice2_dit_attn")
+    fake_attention_patch: Any = types.ModuleType("vllm_omni.platforms.npu.models.cosyvoice2_dit_attn")
     fake_attention_patch.apply_cosyvoice2_dit_attn_npu_patch = lambda: None
 
     @contextmanager
@@ -247,13 +298,18 @@ def test_sdpa_context_requires_math_for_npu_graph(monkeypatch: pytest.MonkeyPatc
 
 def test_sdpa_context_does_not_hide_patch_setup_failures(monkeypatch: pytest.MonkeyPatch) -> None:
     module = _load_patch_module(monkeypatch)
-    fake_attention_patch = types.ModuleType("vllm_omni.platforms.npu.models.cosyvoice2_dit_attn")
+    fake_attention_patch: Any = types.ModuleType("vllm_omni.platforms.npu.models.cosyvoice2_dit_attn")
 
     def fail_patch():
         raise RuntimeError("attention patch failed")
 
+    @contextmanager
+    def fake_math_context(*, require_available=False):
+        del require_available
+        yield
+
     fake_attention_patch.apply_cosyvoice2_dit_attn_npu_patch = fail_patch
-    fake_attention_patch.npu_math_sdpa_context = contextmanager(lambda: iter((None,)))
+    fake_attention_patch.npu_math_sdpa_context = fake_math_context
     monkeypatch.setitem(
         sys.modules,
         "vllm_omni.platforms.npu.models.cosyvoice2_dit_attn",

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Iterable, Mapping, Sequence
+from copy import copy
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any, NamedTuple
@@ -30,7 +31,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsPP
 from vllm.model_executor.models.llama import LlamaModel
 from vllm.model_executor.models.utils import maybe_prefix
-from vllm.v1.worker.gpu.input_batch import InputBatch, get_num_sampled_and_rejected
+from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.metrics.logits import get_num_nans
 from vllm.v1.worker.gpu.sample.logits_processor import LogitsContext, LogitsProcessor
 from vllm.v1.worker.gpu.sample.output import SamplerOutput as Mrv2SamplerOutput
@@ -50,6 +51,11 @@ from vllm_omni.model_executor.models.minicpmo_4_5.handoff import (
     SPEECH_FLUSH_KEY,
     TEXT_WITHOUT_AUDIO_KEY,
     unpack_handoff_tensor,
+)
+from vllm_omni.model_executor.models.minicpmo_4_5.mrv2_sampling_counts import (
+    # vLLM's name is a Triton kernel; this module keeps it on Triton builds
+    # and supplies a tensor-op fallback on 310P, which has no Triton backend.
+    num_sampled_and_rejected as get_num_sampled_and_rejected,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import (
     HISTORY_WINDOW,
@@ -861,6 +867,105 @@ class _CodecWindowPenaltiesState(LogitsProcessor):
         return self.base.apply(logits, ctx)
 
 
+class _CodecWindowPenalty310P:
+    """Codec window penalty for a platform sampler without logits processors.
+
+    Ascend 310P's ``Ascend310PSampler`` has no ``logits_processors`` pipeline
+    and rejects the whole-sequence repetition penalty, so this state is not a
+    processor: ``MiniCPMO45TalkerSampler`` applies it directly to the logits
+    before temperature. The arithmetic and the 16-frame window are the same
+    as ``_CodecWindowPenaltiesState``; only the host bookkeeping is simpler
+    because there are no output bin counts or staged UVA writes.
+
+    The window is mirrored on the host instead of read from the request
+    state's device token history. 310P keeps ``all_token_ids`` for the
+    runner's CPU bookkeeping and stages ``total_len`` writes for consumers
+    that apply them; the Triton-free sampler path never uploads those views,
+    so a device-side read sees zeros and the penalty silently does nothing.
+    The host window is fed the codes the model forwards each step, exactly
+    like V1's ``recent_codes``.
+    """
+
+    def __init__(self, req_states: Any, *, window_size: int) -> None:
+        self.req_states = req_states
+        self.window_size = int(window_size)
+        max_num_reqs = int(req_states.max_num_reqs)
+        self.repetition_penalty = torch.ones(max_num_reqs, dtype=torch.float32, device=req_states.device)
+        self.use_window = np.zeros(max_num_reqs, dtype=bool)
+        self.history: list[list[int]] = [[] for _ in range(max_num_reqs)]
+        # A request re-added after preemption or a streaming input update keeps
+        # the slot's history; only a different request on that slot starts over.
+        self._owner: list[Any] = [None] * max_num_reqs
+
+    def add_request(self, req_idx: int, sampling_params: Any) -> None:
+        req_idx = int(req_idx)
+        index_to_req_id = getattr(self.req_states, "index_to_req_id", None)
+        owner = index_to_req_id.get(req_idx) if isinstance(index_to_req_id, dict) else None
+        if self._owner[req_idx] != owner:
+            self.history[req_idx] = []
+            self._owner[req_idx] = owner
+        repetition = float(getattr(sampling_params, "repetition_penalty", 1.0))
+        self.repetition_penalty[req_idx] = repetition
+        self.use_window[req_idx] = repetition != 1.0
+
+    def set_history_prefix(self, slots: list[int], histories: list[list[int]]) -> None:
+        """Seed a slot's window from the request's retained codes (duplex rollover)."""
+        for slot, history in zip(slots, histories):
+            codes = [int(code) for code in history[-self.window_size :] if int(code) >= 0]
+            if codes:
+                self.history[int(slot)] = codes
+
+    def record(self, slots: list[int], codes: list[int]) -> None:
+        """Append the codes this step's rows forwarded (the previous sample)."""
+        for slot, code in zip(slots, codes):
+            window = self.history[int(slot)]
+            window.append(int(code))
+            if len(window) > self.window_size:
+                del window[: len(window) - self.window_size]
+
+    def apply(
+        self,
+        logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        idx_mapping_np: np.ndarray,
+    ) -> torch.Tensor:
+        """Score the window over the rows' logits; one logits row per request."""
+        del expanded_idx_mapping  # host idx_mapping_np already names each row's slot
+        if not np.any(self.use_window[idx_mapping_np]):
+            return logits
+        num_rows, vocab_size = logits.shape
+        # A spare column absorbs the window padding, like the device helper.
+        history = torch.full((num_rows, self.window_size), vocab_size, dtype=torch.long)
+        for row, slot in enumerate(idx_mapping_np[:num_rows].tolist()):
+            recent = self.history[int(slot)][-self.window_size :]
+            if recent:
+                history[row, -len(recent) :] = torch.tensor(recent, dtype=torch.long)
+        history = history.to(logits.device)
+        frequencies = torch.zeros((num_rows, vocab_size + 1), dtype=torch.long, device=logits.device)
+        frequencies.scatter_add_(1, history, torch.ones_like(history))
+        slots = torch.from_numpy(idx_mapping_np[:num_rows].astype(np.int64, copy=False))
+        # ``repetition_penalty`` lives on the runner's device; NPU's
+        # ``index_select`` requires the index tensor on the same device.
+        slots = slots.to(self.repetition_penalty.device)
+        penalties = self.repetition_penalty.index_select(0, slots).to(logits.device, logits.dtype)
+        alpha = torch.pow(penalties.unsqueeze(1), frequencies[:, :vocab_size].to(logits.dtype))
+        return torch.where(logits < 0, logits * alpha, logits / alpha)
+
+
+def _register_mrv2_talker_sampler(sampler: Any, talker: MiniCPMO45OmniTTSForConditionalGeneration) -> Any:
+    """Device state the Talker's MRv2 output hook reads, then the wrapper."""
+    talker._mrv2_empty_speech = torch.zeros(
+        int(sampler.req_states.max_num_reqs), dtype=torch.bool, device=sampler.req_states.device
+    )
+    # Per request slot: silent and quiet codes in a row of the current condition.
+    talker._mrv2_code_runs = torch.zeros(
+        (int(sampler.req_states.max_num_reqs), 2), dtype=torch.long, device=sampler.req_states.device
+    )
+    talker._codec_classes(sampler.req_states.device)
+    talker._mrv2_sampler = MiniCPMO45TalkerSampler(sampler, talker)
+    return talker._mrv2_sampler
+
+
 def _install_mrv2_talker_sampler(sampler: Any, talker: MiniCPMO45OmniTTSForConditionalGeneration) -> Any:
     """Wrap the runner's MRv2 sampler with codec penalties and EOS control.
 
@@ -869,7 +974,23 @@ def _install_mrv2_talker_sampler(sampler: Any, talker: MiniCPMO45OmniTTSForCondi
     and uses per-request Torch exponential draws to preserve the model's seeded
     codec sequence. Rows the model terminates (``_mrv2_forced_eos``) are
     overwritten with codec EOS after sampling.
+
+    Ascend 310P's platform sampler has no logits-processor pipeline at all;
+    the wrapper then owns the codec penalty and the whole draw (see
+    ``_sample_seeded_triton_free``).
     """
+
+    req_states = getattr(sampler, "req_states", None)
+    if req_states is None:
+        raise RuntimeError("MiniCPM-o Talker: MRv2 sampler is missing the runner's request state")
+    if not hasattr(sampler, "logits_processors"):
+        talker._mrv2_penalty_state = _CodecWindowPenalty310P(req_states, window_size=_CODEC_PENALTY_WINDOW)
+        logger.info(
+            "MiniCPM-o Talker: Triton-free MRv2 sampler with the %d-frame codec penalty, "
+            "EOS control, and the V1 seeded exponential draw",
+            _CODEC_PENALTY_WINDOW,
+        )
+        return _register_mrv2_talker_sampler(sampler, talker)
 
     stock = sampler.penalties_state
     processors = sampler.logits_processors
@@ -882,21 +1003,12 @@ def _install_mrv2_talker_sampler(sampler: Any, talker: MiniCPMO45OmniTTSForCondi
     processors[slot] = window
     sampler.penalties_state = window
     talker._mrv2_penalty_state = window
-    talker._mrv2_empty_speech = torch.zeros(
-        int(sampler.req_states.max_num_reqs), dtype=torch.bool, device=sampler.req_states.device
-    )
-    # Per request slot: silent and quiet codes in a row of the current condition.
-    talker._mrv2_code_runs = torch.zeros(
-        (int(sampler.req_states.max_num_reqs), 2), dtype=torch.long, device=sampler.req_states.device
-    )
-    talker._codec_classes(sampler.req_states.device)
     logger.info(
         "MiniCPM-o Talker: MRv2 sampler with device-side %d-frame codec penalty, "
         "EOS control, and the per-request seeded exponential draw",
         _CODEC_PENALTY_WINDOW,
     )
-    talker._mrv2_sampler = MiniCPMO45TalkerSampler(sampler, talker)
-    return talker._mrv2_sampler
+    return _register_mrv2_talker_sampler(sampler, talker)
 
 
 class MiniCPMO45TalkerSampler(OmniSampler):
@@ -909,6 +1021,23 @@ class MiniCPMO45TalkerSampler(OmniSampler):
         # (None when unseeded). Re-admission after preemption or streaming-input
         # updates preserves the stream; only a finished request drops it.
         self._seeded_generators: dict[str, torch.Generator | None] = {}
+        # Ascend 310P's platform sampler has no LogitsProcessor pipeline and
+        # substitutes its own torch draw; the wrapper then owns both stages.
+        self._triton_free = not hasattr(base_sampler, "logits_processors")
+
+    def _base_sampling_params(self, req_idx: int, sampling_params: Any) -> Any:
+        """Register the codec penalty and hide it from a platform sampler that cannot apply it."""
+        if not self._triton_free:
+            return sampling_params
+        penalty = getattr(self.talker, "_mrv2_penalty_state", None)
+        if penalty is not None:
+            penalty.add_request(req_idx, sampling_params)
+        params = copy(sampling_params)
+        # The 16-frame window above implements MiniCPMTTS's repetition penalty
+        # (recent codes only). The platform sampler would either reject it or
+        # penalize the whole sequence, so it must not see it.
+        params.repetition_penalty = 1.0
+        return params
 
     def add_request(self, req_idx: int, sampling_params: Any) -> None:
         req_id = self.req_states.index_to_req_id.get(req_idx)
@@ -918,7 +1047,7 @@ class MiniCPMO45TalkerSampler(OmniSampler):
             # before RequestState has real requests. They need the stock
             # sampling state, but must not create persistent per-request generators.
             if seed is None:
-                self.base_sampler.add_request(req_idx, sampling_params)
+                self.base_sampler.add_request(req_idx, self._base_sampling_params(req_idx, sampling_params))
                 return
             raise RuntimeError(
                 f"MiniCPM-o Talker sampler: slot {req_idx} has no request id; "
@@ -930,7 +1059,7 @@ class MiniCPMO45TalkerSampler(OmniSampler):
                 generator = torch.Generator(device=self.req_states.device)
                 generator.manual_seed(int(seed))
             self._seeded_generators[req_id] = generator
-        self.base_sampler.add_request(req_idx, sampling_params)
+        self.base_sampler.add_request(req_idx, self._base_sampling_params(req_idx, sampling_params))
 
     def forget_requests(self, finished_req_ids: set[str] | list[str]) -> None:
         for req_id in finished_req_ids:
@@ -1104,6 +1233,8 @@ class MiniCPMO45TalkerSampler(OmniSampler):
 
     def _sample_seeded(self, logits: torch.Tensor, input_batch: Any) -> Any:
         """MRv2 logit pipeline followed by the per-request seeded exponential draw."""
+        if self._triton_free:
+            return self._sample_seeded_triton_free(logits, input_batch)
         num_rows = logits.shape[0]
         expanded = input_batch.expanded_idx_mapping
         idx_np = input_batch.idx_mapping_np
@@ -1151,17 +1282,7 @@ class MiniCPMO45TalkerSampler(OmniSampler):
             generator = self._seeded_generators.get(index_to_req_id.get(slot))
             if generator is not None:
                 generators[row] = generator
-        # Chunked prefill still draws a token, but the runner discards it.
-        # Preserve the stream for those rows using the host prefill lengths;
-        # reading num_sampled from the device would synchronize every step.
-        held = []
-        if generators and input_batch.has_prefill:
-            num_reqs = input_batch.num_reqs
-            seq_lens = (
-                input_batch.num_computed_prefill_tokens_np[:num_reqs] + input_batch.num_scheduled_tokens[:num_reqs]
-            )
-            unfinished = seq_lens < input_batch.prefill_len_np[:num_reqs]
-            held = [(generator, generator.get_state()) for row, generator in generators.items() if unfinished[row]]
+        held = self._prefill_generator_holds(generators, input_batch)
         sampled = draw_seeded_codec_ids(
             processed,
             top_k=top_k,
@@ -1195,6 +1316,84 @@ class MiniCPMO45TalkerSampler(OmniSampler):
         if "sampling_mask_tensors" in getattr(Mrv2SamplerOutput, "__dataclass_fields__", {}):
             output_kwargs["sampling_mask_tensors"] = None
         return Mrv2SamplerOutput(**output_kwargs)
+
+    def _prefill_generator_holds(
+        self, generators: dict[int, torch.Generator], input_batch: Any
+    ) -> list[tuple[torch.Generator, Any]]:
+        """Snapshot the generators of rows still in chunked prefill.
+
+        Chunked prefill still draws a token, but the runner discards it.
+        Preserve the stream for those rows using the host prefill lengths;
+        reading num_sampled from the device would synchronize every step.
+        """
+        if not generators or not input_batch.has_prefill:
+            return []
+        num_reqs = input_batch.num_reqs
+        seq_lens = input_batch.num_computed_prefill_tokens_np[:num_reqs] + input_batch.num_scheduled_tokens[:num_reqs]
+        unfinished = seq_lens < input_batch.prefill_len_np[:num_reqs]
+        return [(generator, generator.get_state()) for row, generator in generators.items() if unfinished[row]]
+
+    def _sample_seeded_triton_free(self, logits: torch.Tensor, input_batch: Any) -> Any:
+        """V1 codec pipeline for a platform sampler without Triton kernels.
+
+        Ascend 310P's sampler has no penalty, min-p or logits-processor stage
+        and draws from its own CPU generators. Apply the codec window on the
+        raw logits, then the sampler's temperature/top-k/top-p (the same
+        arithmetic as upstream ``apply_sampling_params``), and draw with V1's
+        seeded torch generator so the codec stream follows the V1 sampler.
+        """
+        sampler = self.base_sampler
+        num_rows = logits.shape[0]
+        expanded = input_batch.expanded_idx_mapping
+        idx_np = input_batch.idx_mapping_np
+        if expanded.shape[0] != num_rows or idx_np.shape[0] != num_rows:
+            # Draft rows are verified elsewhere; keep the platform sampler if a
+            # batch ever arrives with another layout.
+            return sampler(logits, input_batch)
+        processed = logits if logits.dtype == torch.float32 else logits.float()
+        penalty = getattr(self.talker, "_mrv2_penalty_state", None)
+        if isinstance(penalty, _CodecWindowPenalty310P):
+            processed = penalty.apply(processed, expanded, idx_np)
+        # Temperature and top-k/top-p; the FP32 copy matches upstream.
+        processed = sampler.apply_sampling_params(processed, expanded, idx_np)
+        slots = torch.from_numpy(idx_np.astype(np.int64, copy=False))
+        # The 310P sampler keeps temperature on the host; the draw's device
+        # values and the greedy decision must read that same copy.
+        temperature = sampler.temperature_cpu.index_select(0, slots).to(processed.device)
+        host_temperature = sampler.temperature_cpu.numpy()[idx_np]
+        index_to_req_id = self.req_states.index_to_req_id
+        generators = {}
+        for row, slot in enumerate(idx_np.tolist()):
+            generator = self._seeded_generators.get(index_to_req_id.get(slot))
+            if generator is not None:
+                generators[row] = generator
+        held = self._prefill_generator_holds(generators, input_batch)
+        sampled = draw_seeded_codec_ids(
+            processed,
+            # Already applied by apply_sampling_params.
+            top_k=None,
+            top_p=None,
+            has_topp_only_rows=False,
+            temperature=temperature,
+            host_temperature=host_temperature,
+            generators=generators,
+        )
+        for generator, state in held:
+            generator.set_state(state)
+        num_sampled, num_rejected = get_num_sampled_and_rejected(
+            input_batch.seq_lens.new_ones(input_batch.num_reqs),
+            input_batch.seq_lens,
+            input_batch.cu_num_logits,
+            input_batch.idx_mapping,
+            self.req_states.prefill_len.gpu,
+        )
+        return Mrv2SamplerOutput(
+            sampled_token_ids=sampled.view(-1, 1),
+            logprobs_tensors=None,
+            num_nans=None,
+            num_sampled=num_sampled,
+            num_rejected=num_rejected,
+        )
 
 
 class _ForcedEosSampling:
@@ -2199,6 +2398,17 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             eos_before = torch.where(first_row > 0, eos_seen.index_select(0, (first_row - 1).clamp_min(0)), 0)
             eos_input = eos_seen > eos_before
         valid = decode & ~eos_input & ~empty
+        # Feed the host-side codec window the code each decoding row forwarded
+        # this step; V1's ``make_omni_output`` appends the same id.
+        penalties_state = getattr(self, "_mrv2_penalty_state", None)
+        if isinstance(penalties_state, _CodecWindowPenalty310P) and num_rows == num_reqs:
+            slots_host = slot_ids.detach().cpu().tolist()
+            codes_host = last_ids.detach().cpu().tolist()
+            valid_host = valid.detach().cpu().tolist()
+            penalties_state.record(
+                [slot for slot, keep in zip(slots_host, valid_host) if keep],
+                [code for code, keep in zip(codes_host, valid_host) if keep],
+            )
         # MiniCPMTTS.generate's max_new_token, clamped to the Talker context
         # (see ``preprocess``); the sample after the last allowed code is EOS.
         # For native duplex chunks, limit is _DUPLEX_CODEC_FRAMES_PER_CHUNK (25),
