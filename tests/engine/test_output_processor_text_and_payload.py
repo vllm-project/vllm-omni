@@ -59,7 +59,7 @@ def _make_processor(output_modality, detokenizer=None):
         max_tokens_param=None,
         arrival_time=0.0,
         queue=None,
-        log_stats=False,
+        collect_stats=False,
         stream_interval=1,
     )
     processor = MultimodalOutputProcessor(tokenizer=None, log_stats=False, output_modality=output_modality)

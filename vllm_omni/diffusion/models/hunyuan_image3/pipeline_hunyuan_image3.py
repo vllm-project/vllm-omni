@@ -2525,7 +2525,13 @@ class HunyuanImage3Pipeline(
         sigma = None
         if get_forward_context().attention_sigma_schedule:
             sigma = denoise_sigma(state.step_index, scheduler.sigmas)
-        return request_denoise_progress(state.step_index, state.total_steps, timestep, sigma=sigma)
+        return request_denoise_progress(
+            state.step_index,
+            state.total_steps,
+            timestep,
+            sigma=sigma,
+            attention_schedule_trace=state.attention_schedule_trace,
+        )
 
     def step_scheduler(
         self,

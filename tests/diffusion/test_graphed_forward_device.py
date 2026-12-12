@@ -32,7 +32,7 @@ def _graphed(max_entries: int):
     return model, graph, device
 
 
-@hardware_test(res={"cuda": "L4", "xpu": "B60"})
+@hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"})
 @torch.inference_mode()
 def test_replay_matches_eager_across_eviction() -> None:
     model, graph, device = _graphed(max_entries=2)

@@ -12,6 +12,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping
 from copy import copy
+from dataclasses import fields as dataclasses_fields
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, cast
 
@@ -26,7 +27,7 @@ from vllm_omni.distributed.omni_connectors.model_runner.omni_connector_runtime i
     should_accumulate_full_payload_output,
 )
 from vllm_omni.distributed.omni_connectors.utils.serialization import OmniSerializer
-from vllm_omni.outputs import OmniConnectorOutput, SchedulingMetadataUpdate
+from vllm_omni.outputs import OmniConnectorOutput, OmniModelRunnerOutput, SchedulingMetadataUpdate
 from vllm_omni.worker.scheduling_metadata_adapter import DefaultSchedulingMetadataAdapter
 
 
@@ -523,9 +524,17 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
         if not self._connector_output_has_signals(omni_output):
             return result
 
-        from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT
+        from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
-        wrapped = copy(result if result is not None else EMPTY_MODEL_RUNNER_OUTPUT)
+        base = result if result is not None else EMPTY_MODEL_RUNNER_OUTPUT
+        if isinstance(base, OmniModelRunnerOutput):
+            return replace(base, omni_connector_output=omni_output)
+        if isinstance(base, ModelRunnerOutput):
+            # ModelRunnerOutput is a slots dataclass upstream; rebuild the copy as
+            # omni's runner-output subclass, which declares the connector field.
+            field_values = {f.name: getattr(base, f.name) for f in dataclasses_fields(ModelRunnerOutput)}
+            return OmniModelRunnerOutput(**field_values, omni_connector_output=omni_output)
+        wrapped = copy(base)
         wrapped.omni_connector_output = omni_output
         return wrapped
 
