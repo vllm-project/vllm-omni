@@ -62,6 +62,19 @@ CUDA_SINGLE_CARD_MARKS = hardware_marks(res={"cuda": ["H100", "B200"]})
 EXPANSION_SINGLE_CARD_MARKS = hardware_marks(res={"cuda": ["H100", "B200"], "rocm": "MI325"})
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _isolated_server_storage(tmp_path_factory):
+    # Generated videos are saved through ``STORAGE_MANAGER``. The default
+    # /tmp/storage may belong to another user on shared hosts, turning every
+    # /v1/videos status poll into a 500. Set this before the module-scoped
+    # ``omni_server`` subprocess starts (autouse fixtures of the same scope
+    # instantiate first); mirrors tests/dfx/reliability/invalid_param_test/conftest.py.
+    directory = tmp_path_factory.mktemp("lingbot-video-storage")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("VLLM_OMNI_SERVER_STORAGE__PATH", str(directory))
+        yield directory
+
+
 def _dense_server_cases(marks):
     return [pytest.param(_DENSE_SERVER, id="default", marks=marks)]
 
