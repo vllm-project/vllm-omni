@@ -97,11 +97,21 @@ def _expired_silent_tail_deadline(h, monkeypatch):
 
 
 @pytest.mark.parametrize("h", [{"stages": 3, "extra_body": {"silence_continuation": True}}], indirect=True)
-@pytest.mark.parametrize("tail", ["silence", "quiet_pcm", "voiced", "force_listen"])
+@pytest.mark.parametrize("tail", ["silence", "negative_zero", "after_barge_in", "quiet_pcm", "voiced", "force_listen"])
 async def test_continue_with_an_idle_digital_silence_tail(h, monkeypatch, tail):
     await h.run(append_audio())
     await h.deliver_and_settle(tts_output(h.stage0_request_id()), stage_id=2)
-    value = 0.001 if tail == "quiet_pcm" else 0.0
+    if tail == "after_barge_in":
+        original = h.session.active_response_id
+        events = await h.run(commands.BargeIn())
+        assert find(events, "response.done").status == "cancelled"
+        await h.deliver_and_settle(_control(h.stage0_request_id()), stage_id=0, segment_finished=True, model_turn_id=0)
+        await h.run(append_audio())
+        await h.deliver_and_settle(
+            tts_output(h.stage0_request_id(), samples=48000, text="new answer", turn_id=1), stage_id=2
+        )
+        assert h.session.active_response_id not in (None, original)
+    value = {"quiet_pcm": 0.001, "negative_zero": -0.0}.get(tail, 0.0)
     packet = append_audio(samples=4800, value=value, is_speech=tail == "voiced")
     if tail == "force_listen":
         packet = replace(packet, hints={"force_listen": True})
@@ -109,11 +119,12 @@ async def test_continue_with_an_idle_digital_silence_tail(h, monkeypatch, tail):
     _expired_silent_tail_deadline(h, monkeypatch)
     before = len(h.port.submissions)
     response_id = h.session.active_response_id
-    assert await schedule_silence(h) is (tail == "silence")
+    should_pad = tail in ("silence", "negative_zero", "after_barge_in")
+    assert await schedule_silence(h) is should_pad
     await h.settle()
     assert h.session.active_response_id == response_id
     assert h.session.epoch == 0
-    if tail == "silence":
+    if should_pad:
         assert len(h.port.submissions) == before + 1
         payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
         assert payload["sample_rate_hz"] == 16000

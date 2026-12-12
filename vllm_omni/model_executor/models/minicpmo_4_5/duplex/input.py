@@ -445,7 +445,7 @@ class MiniCPMO45PcmAppendBuffer(PcmAppendBuffer):
             and not self._frame_queue
             and not self.has_ready_unit(chunk_period_ms=chunk_period_ms)
             and all(not span.is_speech and not span.force_listen for span in self._spans)
-            and self._buffer.count(b"\x00") == len(self._buffer)
+            and not (np.frombuffer(self._buffer, dtype="<u4") & 0x7FFF_FFFF).any()
         )
 
     def prepare_silent_tail(self, *, operation_id: str, chunk_period_ms: int) -> MiniCPMO45PcmAppendReservation | None:
