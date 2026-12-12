@@ -75,8 +75,8 @@ pytestmark = [pytest.mark.advanced_model, pytest.mark.diffusion]
 @pytest.mark.parametrize(
     "task",
     [
-        pytest.param("t2va", marks=hardware_marks(res={"cuda": "H100", "npu": "A3"}, num_cards=2)),
-        pytest.param("fl2va", marks=hardware_marks(res={"cuda": "H100", "npu": "A3"}, num_cards=2)),
+        pytest.param("t2va", marks=hardware_marks(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=2)),
+        pytest.param("fl2va", marks=hardware_marks(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=2)),
     ],
 )
 def test_latent_upscale_and_refine(
