@@ -44,6 +44,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import (
     RECENT_MESSAGE_WINDOW,
     RECENT_PROMPT_IMAGES,
     Message,
+    is_camera_observation,
     live_audio_bindings,
     select_committed_audio_sources,
 )
@@ -392,6 +393,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
     )
     plugin_id = "qwen3-omni"
     projects_intermediate_outputs = True
+    refresh_auxiliary_policy_while_running = False
 
     def __init__(self, encode_audio):
         self.data_plane = QwenDataPlane(encode_audio)
@@ -410,12 +412,21 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         custom_options = dict(runtime_config.model_custom_options)
         policy_name = custom_options.pop("history_policy", DEFAULT_HISTORY_POLICY)
         history_limits = custom_options.pop("history_limits", {})
-        if custom_options or not isinstance(policy_name, str) or not isinstance(history_limits, dict):
+        summary_during_audio = custom_options.pop("history_summary_during_audio", False)
+        if (
+            custom_options
+            or not isinstance(policy_name, str)
+            or not isinstance(history_limits, dict)
+            or not isinstance(summary_during_audio, bool)
+        ):
             raise DuplexRuntimeConfigError("Invalid Qwen server model_custom_options")
-        if self._history_configuration == (policy_name, history_limits):
+        configuration = (policy_name, history_limits, summary_during_audio)
+        if self._history_configuration == configuration:
             return
-        self._history_runtime = QwenHistoryRuntime(policy_name, history_limits)
-        self._history_configuration = (policy_name, dict(history_limits))
+        self._history_runtime = QwenHistoryRuntime(
+            policy_name, history_limits, summary_during_audio=summary_during_audio
+        )
+        self._history_configuration = (policy_name, dict(history_limits), summary_during_audio)
         self.supports_auxiliary_requests = self._history_runtime.uses_history_context
 
     @property
@@ -439,6 +450,26 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         if not self._history_runtime.uses_history_context:
             return None
         return self._history_runtime.policy_for(state.history_policy_state, history, history_revision)
+
+    def auxiliary_preempted_by_input(
+        self,
+        *,
+        payload: Mapping[str, object],
+        state: QwenDuplexSessionState,
+        has_new_user_input: bool,
+    ) -> bool:
+        """Let camera observations coexist with memory work until a real turn.
+
+        A camera creates ordinary user image items, but does not itself request
+        an answer. Treating each item as an unconsumed question parks all later
+        summaries. A response.create or audio submission still takes priority;
+        mixed image/question items retain the ordinary interactive behavior.
+        """
+        if payload.get("event") != "conversation.item.create":
+            return True
+        body = payload.get("payload")
+        item = body.get("item") if isinstance(body, Mapping) else None
+        return not isinstance(item, Mapping) or not is_camera_observation(item)
 
     async def prepare_auxiliary_request(
         self,

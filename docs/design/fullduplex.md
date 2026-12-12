@@ -345,7 +345,7 @@ while source IDs, revisions, image parts and URLs are unchanged. Pending
 compression work still validates its original message labels and is retried
 when those positions move.
 
-Unanswered user items and intervening system messages form one protected turn.
+Unanswered questions and intervening system messages form one protected turn.
 Merged audio submissions retain their committed source IDs. Only the source
 items whose PCM is present share that payload in the prompt, including on the
 explicit `recent` path. Deleting an assistant reply can join older turns without
@@ -354,8 +354,18 @@ when their payload objects or PCM values are identical.
 Foreground fitting preserves that complete turn, including original media, or
 returns a recoverable capacity error. After removing oversized source items,
 clients can retry the remaining input without submitting a new user item.
-Background dialogue and visual compression wait until the turn has an assistant
-reply. `chunk_messages` is a batch target:
+Background dialogue and visual compression preserve a question until its
+assistant reply. Timestamped camera observations are independently complete
+groups while no question is pending. The foreground builder tries the complete
+selected suffix once, then bisects its length if it exceeds token or media
+limits. Each check uses the exact Qwen template and expanded media tokens;
+images are not preprocessed once per intermediate prefix. For image-only
+counts, the runtime uses the image processor's native patch-geometry method,
+expands the same image markers and tokenizes the resulting text. It does not
+compute pixel features that would be discarded after counting. Mixed audio,
+unsupported image processors and unusual media markers retain the complete
+processor path. The engine still extracts the image features used for inference.
+`chunk_messages` is a batch target:
 an indivisible audio turn can exceed it when its actual audio count, retained
 bytes and processor-expanded input plus reserved output fit the hard limits.
 
@@ -448,6 +458,9 @@ duplex_session:
       recent_messages: 8
       chunk_messages: 8
       summary_tokens: 512
+      visual_chunk_images: 100
+      visual_summary_tokens: 4096
+      visual_summary_repetition_penalty: 1.05
 ```
 
 Pass the overlay with `vllm serve ... --omni --deploy-config /path/to/history.yaml`.
@@ -479,8 +492,61 @@ duplex_session:
 the target. Once triggered, the policy fills a batch up to `chunk_tokens` from
 the oldest completed turns. For example, roughly 7000 original tokens can
 produce a batch of roughly 2000 tokens, leaving roughly 5000 original tokens
-alongside the new summary. The output size is controlled by `summary_tokens`.
+alongside the new summary. Dialogue and audio summary output size is controlled
+by `summary_tokens`. Their built-in compressor asks for 75% of that limit by default so generation
+has room to finish normally. Optional `summary_target_tokens` sets a fixed
+prompt goal below `summary_tokens`, allowing an experiment to raise the hard
+limit without asking for longer memory. Unset values preserve the default
+prompt. The configured generation/storage limit remains unchanged;
+length-truncated output is rejected without advancing source coverage.
 Reaching the trigger does not require a full batch to be available.
+
+Built-in visual compression records a short chronological account of observed
+events, interactions and state changes. Both original-frame batches and
+consolidation of earlier visual notes use this contract, retaining source
+ranges and distinguishing details. Conversation compression continues to
+prioritize persistent user facts and decisions. Neither path accepts a
+length-truncated result. Visual prompts do not specify a token-length target.
+`visual_summary_tokens` independently bounds generation, raw and parsed output,
+and storage for both frame summaries and visual-note consolidation. Changing
+`summary_tokens` or `summary_target_tokens` does not change those visual limits.
+For a policy that compresses visual history, `visual_summary_tokens` must be
+below the effective context limit (the smaller of model capacity and
+`max_context_tokens`). Initialization rejects an unusable reservation. Smaller
+contexts therefore need an explicit smaller visual limit; noncompressing
+policies do not reserve visual summary output.
+Both visual paths apply `visual_summary_repetition_penalty` (default 1.05) to
+reduce repeated-token generation. The value must be finite and positive;
+1.0 disables the penalty on the first attempt for comparison. This visual
+setting does not change initial dialogue/audio summary sampling or foreground
+answer sampling. Length-failure recovery adjusts summary decoding separately,
+as described below. This decoding setting does not guarantee natural termination
+or factual accuracy; incomplete output
+remains rejected without advancing source coverage.
+
+A length rejection feeds back into the next compression attempt. Visual retries
+use a smaller source prefix, retaining the other frames for later work. Both
+visual and dialogue retries increase repetition penalty by 0.05 per rejection,
+starting from at least 1.0. The changed attempt gets a fresh scheduling identity.
+Eight consecutive length rejections for the same source mark compression as
+stalled and stop that source's retries until it changes. Original evidence and
+previous valid memory remain retained; this failure state does not establish
+successful compression or free history capacity.
+Dialogue failure feedback records the full public source references of the
+failed batch. Editing or deleting any captured source clears that feedback at
+history reconciliation; an unrelated append after the captured prefix does not
+reset the failed batch or its attempt limit.
+
+For experimental deployments, the server option
+`duplex_session.model_custom_options.history_summary_during_audio: true` lets
+private Thinker summaries begin after that request's Thinker stage finishes,
+while Talker and Code2Wav continue producing its audio. It defaults to `false`.
+The runner checks the bound request, epoch, model turn and configuration before
+releasing the stage. A pending question or an append still blocks new private
+work; a successfully prepared question preempts running private work as before.
+This scheduling option does not complete the response or truncate its audio.
+It provides additional compute overlap, whose latency and throughput effects
+must be measured for the actual stage placement.
 
 Both token targets default to unset. Setting `recent_tokens` replaces
 `recent_messages`; setting `chunk_tokens` replaces `chunk_messages` for batch
@@ -497,9 +563,25 @@ and model-supplied media-view keys. Unchanged turns reuse their costs after an
 append; edits, regrouping, audio rebinding and visual summary/omission changes
 require a fresh count. Processed and removed groups are pruned. Token counting
 adds CPU preparation work and does not bound total Session storage.
-Visual batches also shrink to `chunk_tokens`, within their existing image-count
-and summary-group targets. Indivisible audio turns and visual entries may exceed
-the soft batch target when they fit the hard model/media limits. An oversized
+An append during counting preserves the captured original prefix; edits or
+removals of captured sources discard the plan. This lets continuous camera
+observations arrive without repeatedly invalidating older eligible material.
+Visual frame batches and visual-note merges do not use `chunk_tokens` as an
+input limit. Their eligible source range is preserved before fitting the
+dialogue/audio batch, then their image-count or summary-group limits and the
+effective model context determine the actual visual batch. The full visual
+prompt plus `visual_summary_tokens` must fit the model context; remaining
+sources stay pending. `recent_tokens` still counts visual inputs when deciding
+whether retained history needs compression. Visual planning also counts original
+images independently to retain a recent suffix within that token target rather
+than summarizing the entire eligible range. Image-count pressure can trigger
+below the token target; it compresses older images while preserving the recent
+suffix as far as the per-request image capacity permits. Camera observations
+already covered by visual memory are excluded from dialogue compression, so
+their timestamps and image-omission markers do not produce redundant dialogue
+summaries. A camera-only dialogue prefix advances using its published visual
+evidence without creating an empty dialogue summary. Indivisible audio turns may exceed
+the dialogue batch target when they fit the hard model/media limits. An oversized
 text turn uses the existing private excerpt-folding path, even when the whole
 turn would fit the model context. No partial excerpt publishes summary coverage.
 An unusably small `chunk_tokens` value can leave no room for excerpt labels;
@@ -538,12 +620,17 @@ client-extracted video frames. No video-file decoder or audio-append frame path
 is added. Completed visual sources become eligible when selected dialogue needs
 compression, when they leave the recent-message target, or when unsummarized
 images reach the per-request image limit. The runtime processes up to
-`visual_chunk_images` (default 8) at a time, shrinking to the actual processor
+`visual_chunk_images` (default 100) at a time, shrinking to the actual processor
 capacity. Five intermediate summaries (`visual_mid_group`) trigger a long-term
 merge; at most 15 long-term summaries (`visual_max_long`) are retained. Each
-visual output is limited by `summary_tokens`, default 512. Oldest long-term
+visual output is limited by `visual_summary_tokens`, default 4096. Oldest long-term
 summaries are retired beyond this bound. Source message positions label visual
-evidence; they are not video timestamps. Qwen installs visual limits when the
+evidence; they are not video timestamps. Frame-summary inputs also retain supplied
+video timestamp text, and visual-note consolidation and foreground memory include
+source video time ranges when the source boundaries have valid timestamps.
+Visual instructions distinguish source identifiers from elapsed video seconds;
+dialogue instructions preserve prior answers needed by follow-up references.
+Qwen installs visual limits when the
 Session model state is constructed; planning does not rewrite live limits.
 Both the history state and its deployment limits are required constructor
 arguments, so callers cannot silently fall back to default visual limits.
@@ -1210,6 +1297,16 @@ stage queue during an ordinary observation. Explicit user interaction takes
 priority through cancellation after its append plan passes validation, and
 suppresses restart until its turn completes. Rejected input leaves an in-flight
 summary running so it can release memory capacity for the next input.
+Qwen image-only `conversation.item.create` messages are observations and do not
+park background scheduling. An optional exact `<12.500 seconds>` text part is
+also treated as observation metadata. Text questions, mixed image/question
+messages, audio commits and `response.create` retain interaction priority;
+observations arriving afterward do not clear an already pending question.
+Within Qwen's summary-aware history, timestamped image observations form separate
+completed source groups while no question is pending. This lets compression make
+progress before the first answer. Unanswered text, audio and unlabelled images
+remain protected until an assistant reply. The default `full_history` renderer
+continues to submit all originals and uses its original grouping rules.
 Requests may specify short retry delays and a cooldown for subsequent attempts;
 failures remain keyed to the same source as newer observations arrive. Background
 failures are logged on the server. Successful application allows the next
@@ -1223,6 +1320,13 @@ leaving existing model-specific auxiliary request and compression interfaces
 unchanged. Plugins that do not opt in retain their existing path.
 
 The committed-history revision lets auxiliary events reuse an unchanged snapshot.
+Plugins default to refreshing auxiliary policy while a private task runs. Qwen
+sets `refresh_auxiliary_policy_while_running=False`: newly admitted camera items
+remain in Session history, while its derived history view is refreshed at the
+next preparation or source-validation boundary. This avoids copying and scanning
+the growing conversation for each frame while that task already owns the slot.
+Foreground preparation still binds current history, and submission and writeback
+still validate current source revisions. An epoch change still cancels the task.
 The ledger is still refreshed before use, and Qwen compares public source IDs and
 revisions before submission and writeback. These checks can grow with retained
 history and summary dependencies; they do not provide constant CPU or memory cost.

@@ -5,6 +5,7 @@
 from io import BytesIO
 
 import pybase64
+import regex as re
 from PIL import Image
 from vllm.multimodal.image import open_image
 
@@ -23,9 +24,30 @@ def decode_image(url: str) -> Image.Image:
 
 def visual_summary_text(history: SessionVisualHistory) -> tuple[str, ...]:
     """Label resolved evidence with its current Session message positions."""
-    return tuple(
-        f"Visual observations from source messages "
-        f"{history.inputs[int(item.first_source_id)].message_index + 1}–"
-        f"{history.inputs[int(item.last_source_id)].message_index + 1}:\n{item.text}"
-        for item in history.summaries()
-    )
+    result = []
+    for item in history.summaries():
+        first = history.inputs[int(item.first_source_id)].message_index
+        last = history.inputs[int(item.last_source_id)].message_index
+        source_text = []
+        if history.snapshot is not None:
+            for index in (first, last):
+                content = history.snapshot.messages[index].get("content")
+                source_text.append(
+                    "\n".join(
+                        str(part.get("text", ""))
+                        for part in content or ()
+                        if isinstance(part, dict) and part.get("type") == "text"
+                    )
+                )
+        time_range = source_video_time_range(*source_text) if source_text else ""
+        result.append(f"Visual observations from source messages {first + 1}–{last + 1}:\n{time_range}{item.text}")
+    return tuple(result)
+
+
+def source_video_time_range(first: str, last: str) -> str:
+    """Keep frame-clock metadata separate from movable Session positions."""
+    pattern = r"<([0-9]+(?:\.[0-9]+)?) seconds>"
+    start, end = re.fullmatch(pattern, first.strip()), re.fullmatch(pattern, last.strip())
+    if start is None or end is None:
+        return ""
+    return f"Source video time range: {start[1]}–{end[1]} seconds.\n"

@@ -508,11 +508,14 @@ class DuplexAuxiliaryPolicy:
     ``source_key`` must remain unchanged when unrelated input is appended so
     that observation traffic cannot reset retries for the same failed work.
     ``allow_during_response`` permits queueing alongside ordinary responses;
-    pending or active user interactions still take priority.
+    pending or active user interactions still take priority. An explicit
+    ``after_interaction_stage`` permits work on that stage once the bound user
+    request has finished there, while later stages continue the response.
     """
 
     source_key: Hashable
     allow_during_response: bool = False
+    after_interaction_stage: int | None = None
 
 
 @dataclass(frozen=True)
@@ -554,6 +557,7 @@ class DuplexModelPlugin(ABC):
 
     projects_intermediate_outputs: bool = False
     supports_auxiliary_requests: bool = False
+    refresh_auxiliary_policy_while_running: bool = True
     #: Whether sessions of this model may set ``extra_body.clock == "input"``;
     #: otherwise such a session is refused (``input_clock_unsupported``).
     #: MiniCPM-o 4.5 opts in. A plugin opts in once ``unit_decision`` /

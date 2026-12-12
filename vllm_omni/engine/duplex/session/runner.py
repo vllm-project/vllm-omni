@@ -484,6 +484,9 @@ class DuplexSessionRunner:
             perf.mark_handled(context.perf_chunks)
         if self.memory.on_output(request_id, output, finished=context.segment_finished):
             return True
+        self.memory.on_foreground_stage_output(
+            stage_id, request_id, context, finished=bool(getattr(output, "finished", False))
+        )
         if self.model.is_input_transcription(request_id):
             self._mailbox.put_nowait(
                 StageOutput(
@@ -2392,13 +2395,13 @@ class DuplexSessionRunner:
         append_epoch = session.epoch
         append_fence = helpers.append_fence(session, payload, epoch=append_epoch)
         append_turn_id = append_fence.turn_id
-        if interactive:
-            self.memory.bind_interaction_turn(append_turn_id)
         request_id = self.ctx.manager.stage_request_id(
             append_fence,
             stage_id=0,
             resumable=session.capabilities.supports_core_resumable_request,
         )
+        if interactive:
+            self.memory.bind_interaction_turn(append_turn_id, request_id=request_id)
         if final or precreate_response:
             session.bind_request(request_id)
         if precreate_response:

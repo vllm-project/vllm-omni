@@ -48,10 +48,11 @@ class Processor:
         return {"input_ids": [list(range(count))]}
 
 
-def runtime(name="incremental", **limits):
+def runtime(name="incremental", *, model_context_tokens=4096, **limits):
+    limits.setdefault("visual_summary_tokens", limits.get("summary_tokens", 512))
     result = QwenHistoryRuntime(name, limits)
     media = MultiModalConfig(limit_per_prompt={"audio": 4, "image": 8})
-    result.bind(Processor(), Mock(spec=ModelConfig, max_model_len=4096, multimodal_config=media))
+    result.bind(Processor(), Mock(spec=ModelConfig, max_model_len=model_context_tokens, multimodal_config=media))
     return result
 
 
@@ -823,3 +824,35 @@ async def test_over_limit_audio_turn_preserves_sources_until_history_is_repaired
         assert not memory.omissions
     finally:
         await h.manager.shutdown()
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_summary_during_audio_requires_explicit_server_option(enabled):
+    owner = runtime(recent_messages=2)
+    owner.summary_during_audio = enabled
+    state = owner.create_state()
+    history = [{"role": role, "content": "Past event."} for role in ("user", "assistant", "user", "assistant", "user")]
+    sync_history(state, history)
+    first = owner.policy_for(state, history, history_revision=1)
+    cached = owner.policy_for(state, history, history_revision=1)
+    assert first is not None and cached == first
+    assert first.allow_during_response is enabled
+    assert first.after_interaction_stage == (0 if enabled else None)
+    plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
+    plugin.configure_server(
+        DuplexSessionRuntimeConfig(
+            model_custom_options={
+                "history_policy": "incremental",
+                "history_summary_during_audio": enabled,
+            }
+        )
+    )
+    assert plugin._history_runtime.summary_during_audio is enabled
+    with pytest.raises(DuplexRuntimeConfigError, match="model_custom_options"):
+        plugin.configure_server(
+            DuplexSessionRuntimeConfig(
+                model_custom_options={
+                    "history_summary_during_audio": "true",
+                }
+            )
+        )

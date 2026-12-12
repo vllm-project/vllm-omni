@@ -4,11 +4,16 @@
 
 import asyncio
 import threading
+from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
+from PIL import Image
 from vllm.config import ModelConfig
+from vllm.config.multimodal import MultiModalConfig
 
 from tests.model_executor.models.qwen3_omni.test_history_multimodal import image_message
 from tests.model_executor.models.qwen3_omni.test_history_policy import (
@@ -24,6 +29,75 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.history_policy import Aud
 from vllm_omni.model_executor.models.qwen3_omni.duplex.plugin import Qwen3OmniDuplexPlugin
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+class GeometryProcessor:
+    image_token = "<|image_pad|>"
+    audio_token = "<|audio_pad|>"
+    video_token = "<|video_pad|>"
+
+    def __init__(self, native_count=123):
+        self.feature_calls = 0
+        self.native_count = native_count
+        self.image_processor = SimpleNamespace(
+            do_resize=True,
+            merge_size=2,
+            get_number_of_image_patches=lambda height, width: height * width,
+        )
+
+    def tokenizer(self, text, **kwargs):
+        return {"input_ids": [list(range(len(text[0].replace(self.image_token, "i"))))]}
+
+    def __call__(self, **kwargs):
+        self.feature_calls += 1
+        return {"input_ids": [list(range(self.native_count))]}
+
+
+@pytest.mark.parametrize(
+    ("prompt", "sizes", "expected"),
+    [("x<|image_pad|>y", [(4, 4)], 6), ("a<|image_pad|>b<|image_pad|>c", [(4, 4), (8, 4)], 15)],
+)
+def test_image_geometry_count_does_not_extract_unused_pixel_features(prompt, sizes, expected):
+    owner = runtime()
+    owner.processor = processor = GeometryProcessor(expected)
+    images = [Image.new("RGB", size) for size in sizes]
+    assert owner._input_tokens(prompt, (), images) == expected
+    assert processor.feature_calls == 0
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        "audio",
+        "no_geometry",
+        "resize_disabled",
+        "placeholder_mismatch",
+        "placeholder_literal",
+        "audio_token",
+        "video_token",
+    ],
+)
+def test_image_geometry_count_preserves_native_fallback(unsupported):
+    owner = runtime()
+    owner.processor = processor = GeometryProcessor()
+    prompt = "x<|image_pad|>y"
+    audio: tuple[np.ndarray, ...] = ()
+    if unsupported == "audio":
+        audio = (np.zeros(160, dtype=np.float32),)
+    elif unsupported == "no_geometry":
+        processor.image_processor.get_number_of_image_patches = None
+    elif unsupported == "resize_disabled":
+        processor.image_processor.do_resize = False
+    elif unsupported == "placeholder_mismatch":
+        prompt += processor.image_token
+    elif unsupported == "placeholder_literal":
+        prompt += "<|image_placeholder|>"
+    elif unsupported == "audio_token":
+        prompt += processor.audio_token
+    elif unsupported == "video_token":
+        prompt += processor.video_token
+    assert owner._input_tokens(prompt, audio, (Image.new("RGB", (4, 4)),)) == 123
+    assert processor.feature_calls == 1
 
 
 def turn(width):
@@ -48,6 +122,7 @@ async def test_deployment_overlay_loads_token_targets_into_compression(tmp_path)
         "duplex_session:\n  model_custom_options:\n    history_policy: incremental\n"
         "    history_limits:\n      recent_messages: 1\n      chunk_messages: 1\n"
         "      recent_tokens: 1000\n      chunk_tokens: 230\n      summary_tokens: 64\n"
+        "      visual_summary_tokens: 512\n"
     )
     plugin = Qwen3OmniDuplexPlugin(lambda *args: "")
     plugin.configure_server(load_deploy_config(config_path).duplex_session)
@@ -178,26 +253,74 @@ async def test_source_edit_during_token_counting_discards_the_old_plan(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_visual_batch_shrinks_to_token_target_before_the_image_count_limit():
-    owner = runtime(recent_tokens=1, chunk_tokens=200)
-    state = owner.create_state()
-    sync_history(
-        state,
-        [*(image_message(color) for color in ("red", "green", "blue")), {"role": "assistant", "content": "seen"}],
+@pytest.mark.parametrize("frames,chunk_tokens,timestamped", [(3, 200, False), (3, 200, True), (100, 3328, True)])
+async def test_visual_batch_ignores_dialogue_chunk_tokens(mocker, frames, chunk_tokens, timestamped):
+    owner = runtime(recent_tokens=1, chunk_tokens=chunk_tokens, model_context_tokens=65536)
+    owner.bind(
+        Processor(),
+        mocker.Mock(
+            spec=ModelConfig,
+            max_model_len=65536,
+            multimodal_config=MultiModalConfig(limit_per_prompt={"audio": 4, "image": 128}),
+        ),
     )
-    for _ in range(2):
-        key = owner.policy_for(state, state.history).source_key
-        request = await owner.prepare(state)
-        assert request is not None
-        assert len(request.prompt["multi_modal_data"]["image"]) == 1
-        assert len(request.model_source.source.covered_ids) == 1
-        assert owner.policy_for(state, state.history).source_key == key
-        assert owner.apply(state, request, completion("visual fact"))
-    assert state.visual.covered == 2 and not state.omissions
+    state = owner.create_state()
+    history = [image_message() for _ in range(frames)]
+    if timestamped:
+        for index, message in enumerate(history):
+            message["content"].insert(0, {"type": "text", "text": f"<{index} seconds>"})
+    sync_history(state, [*history, {"role": "assistant", "content": "seen"}])
+    key = owner.policy_for(state, state.history).source_key
+    request = await owner.prepare(state)
+    assert request is not None
+    assert len(request.prompt["multi_modal_data"]["image"]) == frames
+    assert len(request.model_source.source.covered_ids) == frames
+    assert owner._render_visual(request.model_source, tuple(state.visual.memory.pending))[1] > chunk_tokens
+    assert owner.policy_for(state, state.history).source_key == key
+    assert owner.apply(state, request, completion("visual fact"))
+    assert state.visual.covered == frames and not state.omissions
 
 
 @pytest.mark.asyncio
-async def test_fitted_token_batch_keeps_retry_identity_and_rejects_changed_evidence():
+async def test_visual_note_merge_ignores_dialogue_chunk_tokens():
+    owner = runtime(recent_tokens=1, chunk_tokens=64, visual_chunk_images=1, visual_mid_group=2)
+    state = owner.create_state()
+    sync_history(state, [image_message(), image_message("blue"), {"role": "assistant", "content": "seen"}])
+    for _ in range(2):
+        request = await owner.prepare(state)
+        assert request.model_source.source.kind == "frames"
+        assert owner.apply(state, request, completion("A person places a red cup on a shelf. " * 10))
+    request = await owner.prepare(state)
+    assert request.model_source.source.kind == "long"
+    assert len(request.model_source.source.covered_ids) == 2
+    assert owner.apply(state, request, completion("A person places a cup on a shelf."))
+    assert not state.visual.memory.mid_term
+    assert len(state.visual.memory.long_term) == 1
+
+
+@pytest.mark.asyncio
+async def test_visual_batch_still_fits_context_and_preserves_the_remaining_frames():
+    owner = runtime(recent_tokens=1, chunk_tokens=64)
+    state = owner.create_state()
+    sync_history(state, [image_message() for _ in range(3)] + [{"role": "assistant", "content": "seen"}])
+    request = await owner.prepare(state)
+    entries = tuple(state.visual.memory.pending)
+    assert len(request.model_source.source.covered_ids) == 3
+    _, count, _, _ = owner._render_visual(request.model_source, entries[:2])
+    owner.max_model_len = count + owner.limits.visual_summary_tokens
+    prompt, actual, _, work = owner._render_visual(request.model_source, entries)
+    assert actual + owner.limits.visual_summary_tokens <= owner.max_model_len
+    assert len(prompt["multi_modal_data"]["image"]) == len(work.source.covered_ids) == 2
+    assert owner.apply(state, replace(request, prompt=prompt, model_source=work), completion("Two events."))
+    assert state.visual.covered == 2 and len(state.visual.memory.pending) == 1
+    request = await owner.prepare(state)
+    assert len(request.model_source.source.covered_ids) == 1
+    assert owner.apply(state, request, completion("Third event."))
+    assert state.visual.covered == 3 and not state.visual.memory.pending and not state.omissions
+
+
+@pytest.mark.asyncio
+async def test_fitted_token_batch_keeps_retry_evidence_and_rejects_changed_sources():
     owner = runtime(recent_tokens=1000, chunk_tokens=230, summary_tokens=64)
     state = owner.create_state()
     history = [message for _ in range(10) for message in turn(300)]
@@ -206,11 +329,14 @@ async def test_fitted_token_batch_keeps_retry_identity_and_rejects_changed_evide
     request = await owner.prepare(state)
     assert request is not None and request.model_source.end == 4
     assert not owner.apply(state, request, completion("truncated", "length"))
+    retry_key = owner.policy_for(state, history, 1).source_key
+    assert retry_key != key
     history.append({"role": "system", "content": "unrelated later instruction"})
     sync_history(state, history)
-    assert owner.policy_for(state, history, 2).source_key == key
+    assert owner.policy_for(state, history, 2).source_key == retry_key
     retry = await owner.prepare(state)
     assert retry.model_source == request.model_source
+    assert retry.sampling_params.repetition_penalty > request.sampling_params.repetition_penalty
     history[0] = {"role": "user", "content": "corrected original fact " * 30}
     sync_history(state, history)
     assert not owner.apply(state, retry, completion("stale"))
@@ -406,3 +532,38 @@ async def test_visual_token_cost_expires_when_the_same_source_becomes_summary_or
     assert await owner.prepare(state) is None
     assert count.call_count == 2
     assert len(state.source_costs) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra_observations", [1, 4])
+async def test_camera_appends_during_counting_preserve_eligible_original_prefix(monkeypatch, extra_observations):
+    owner = runtime(recent_tokens=128, chunk_tokens=512)
+    state = owner.create_state()
+    history = turn(1600)
+    sync_history(state, history)
+    original_sources = state.sources
+    entered, release = threading.Event(), threading.Event()
+    count = owner._source_tokens
+
+    def delayed(group):
+        entered.set()
+        assert release.wait(5)
+        return count(group)
+
+    monkeypatch.setattr(owner, "_source_tokens", delayed)
+    task = asyncio.create_task(owner.prepare(state))
+    try:
+        assert await asyncio.to_thread(entered.wait, 5)
+        appended = list(history)
+        for index in range(extra_observations):
+            camera = image_message("blue")
+            camera["content"].insert(0, {"type": "text", "text": f"<{index} seconds>"})
+            appended.append(camera)
+            sync_history(state, appended)
+            assert state.sources[: len(original_sources)] == original_sources
+    finally:
+        release.set()
+    request = await task
+    assert request is not None
+    assert request.history_length == len(history)
+    assert state.processed == 0 and not state.preparing

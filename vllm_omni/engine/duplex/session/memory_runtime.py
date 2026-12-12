@@ -19,6 +19,7 @@ from vllm.logger import init_logger
 
 from vllm_omni.engine.duplex.config import DuplexSessionState
 from vllm_omni.engine.duplex.contracts import (
+    DuplexOutputContext,
     DuplexStageRequestContext,
     DuplexStageSubmission,
     duplex_is_auxiliary_request,
@@ -65,6 +66,9 @@ class SessionMemoryRuntime:
         self._interaction_active = False
         self._interaction_epoch = ctx.session.epoch
         self._interaction_turn: int | None = None
+        self._interaction_request_id: str | None = None
+        self._interaction_config_revision = ctx.session.config_revision
+        self._finished_interaction_stages: set[int] = set()
 
     @property
     def _closing(self) -> bool:
@@ -86,6 +90,22 @@ class SessionMemoryRuntime:
 
     def handle_event(self, kind: str, payload: dict[str, object]) -> bool:
         """Handle private completions and timers on the runner's mailbox."""
+        if kind == "auxiliary_stage_finished":
+            context = payload["context"]
+            assert isinstance(context, DuplexOutputContext)
+            if (
+                self._interaction_active
+                and payload["request_id"] == self._interaction_request_id
+                and context.identity.fence.epoch == self._interaction_epoch == self._ctx.session.epoch
+                and self._interaction_config_revision == self._ctx.session.config_revision
+                and (context.model_turn_id if context.model_turn_id is not None else context.identity.fence.turn_id)
+                == self._interaction_turn
+            ):
+                stage_id = payload["stage_id"]
+                assert isinstance(stage_id, int)
+                self._finished_interaction_stages.add(stage_id)
+                self.maybe_start()
+            return True
         if kind == "auxiliary_ready":
             self.maybe_start()
             return True
@@ -162,14 +182,34 @@ class SessionMemoryRuntime:
             self._clear_interaction_pending()
             self._interaction_active = True
             self._interaction_epoch = self._ctx.session.epoch
+            self._interaction_request_id = None
+            self._finished_interaction_stages.clear()
         return interactive
 
-    def bind_interaction_turn(self, turn_id: int) -> None:
+    def bind_interaction_turn(self, turn_id: int, *, request_id: str) -> None:
         self._interaction_turn = turn_id
+        self._interaction_request_id = request_id
+        self._interaction_config_revision = self._ctx.session.config_revision
+
+    def on_foreground_stage_output(
+        self, stage_id: int, request_id: str, context: DuplexOutputContext, *, finished: bool
+    ) -> None:
+        """Queue stage completion independently of output projection and turn EOS."""
+        if request_id == self._interaction_request_id and context.segment_finished and finished:
+            self._post(
+                "auxiliary_stage_finished",
+                {
+                    "stage_id": stage_id,
+                    "request_id": request_id,
+                    "context": context,
+                },
+            )
 
     def cancel_interaction(self) -> None:
         self._clear_interaction_pending()
         self._interaction_active = False
+        self._interaction_request_id = None
+        self._finished_interaction_stages.clear()
 
     def _context_matches(self, request: DuplexAuxiliaryRequest, epoch: int, config_revision: int) -> bool:
         if self._closing or self._ctx.session.epoch != epoch or self._ctx.session.config_revision != config_revision:
@@ -256,6 +296,14 @@ class SessionMemoryRuntime:
     def maybe_start(self) -> None:
         if not self._ctx.plugin.supports_auxiliary_requests or self._closing:
             return
+        if (
+            not self._ctx.plugin.refresh_auxiliary_policy_while_running
+            and self._task is not None
+            and not self._task.done()
+        ):
+            if self._ctx.session.epoch != self._epoch:
+                self._task.cancel()
+            return
         history = self._current_history()
         # Policy also advances model-owned camera chunks while summaries run;
         # unchanged text history alone cannot establish that it is a no-op.
@@ -267,6 +315,8 @@ class SessionMemoryRuntime:
             self._interaction_active = False
             self._clear_interaction_pending()
             self._interaction_turn = None
+            self._interaction_request_id = None
+            self._finished_interaction_stages.clear()
         if self._interaction_active and (
             (
                 self._interaction_turn is not None
@@ -281,6 +331,8 @@ class SessionMemoryRuntime:
         ):
             self._interaction_active = False
             self._interaction_turn = None
+            self._interaction_request_id = None
+            self._finished_interaction_stages.clear()
         if self._completion_pending:
             return
         if self._task is not None and not self._task.done():
@@ -298,7 +350,15 @@ class SessionMemoryRuntime:
         source = (self._ctx.session.epoch, self._ctx.session.config_revision, policy.source_key)
         if self._retry_source is not None and self._retry_source != source:
             self.cancel_retry()
-        if self._interaction_pending or self._interaction_active:
+        idle_stage = policy.after_interaction_stage
+        stage_idle = (
+            policy.allow_during_response
+            and idle_stage is not None
+            and idle_stage in self._finished_interaction_stages
+            and self._interaction_config_revision == self._ctx.session.config_revision
+            and not self._ctx.tasks.append_tasks
+        )
+        if self._interaction_pending or (self._interaction_active and not stage_idle):
             return
         if not policy.allow_during_response and (
             self._ctx.session.active_response_id is not None or self._ctx.tasks.append_tasks
@@ -311,11 +371,14 @@ class SessionMemoryRuntime:
         self._source = source
         self._epoch = self._ctx.session.epoch
         self._generation += 1
-        self._task = asyncio.create_task(self._run(duplex_text_history(history)), name="duplex-auxiliary")
+        self._task = asyncio.create_task(
+            self._run(duplex_text_history(history), idle_stage=idle_stage if stage_idle else None),
+            name="duplex-auxiliary",
+        )
         self._ctx.services.spawn(self._task, name="duplex-auxiliary")
         self._task.add_done_callback(self._wake)
 
-    async def _run(self, history: tuple[tuple[str, str], ...]) -> None:
+    async def _run(self, history: tuple[tuple[str, str], ...], *, idle_stage: int | None = None) -> None:
         session = self._ctx.session
         epoch, config_revision = session.epoch, session.config_revision
         generation = session.config_generation
@@ -336,7 +399,8 @@ class SessionMemoryRuntime:
             if request is None or not self._context_matches(request, epoch, config_revision):
                 return
             if (
-                not 0 <= request.stage_id < self._ctx.stage_port.stage_count
+                (idle_stage is not None and request.stage_id != idle_stage)
+                or not 0 <= request.stage_id < self._ctx.stage_port.stage_count
                 or not math.isfinite(request.timeout_s)
                 or request.timeout_s <= 0
                 or any(not math.isfinite(delay) or delay < 0 for delay in request.retry_delays_s)
