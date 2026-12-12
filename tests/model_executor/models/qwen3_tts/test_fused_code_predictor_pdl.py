@@ -48,6 +48,7 @@ def _launch(kind: str, a, w, out, ss_in, nt_in, ss_out, M, epi, a_rs=1, a_ro=0, 
     assert int(cnt.abs().sum()) == 0, "split-K arrival counters must return to zero"
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("kind", ["panel", "stream"])
 @torch.inference_mode()
@@ -134,6 +135,7 @@ def _predictor(dev: str):
     )  # fmt: skip
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_pdl_predictor_matches_cublas_path_and_replays_in_graphs(monkeypatch):

@@ -44,7 +44,6 @@ from vllm.entrypoints.launchers.utils.server_utils import get_uvicorn_log_config
 from vllm.entrypoints.mcp.tool_server import DemoToolServer, MCPToolServer, ToolServer
 from vllm.entrypoints.openai.chat_completion.protocol import (
     BatchChatCompletionRequest,
-    ChatCompletionRequest,
     ChatCompletionResponse,
 )
 
@@ -137,6 +136,7 @@ from vllm_omni.entrypoints.openai.errors import (
 from vllm_omni.entrypoints.openai.image_api_utils import (
     SUPPORTED_LAYERED_RESOLUTIONS,
     encode_image_base64_with_compression,
+    encode_image_with_compression,
     parse_size,
     validate_layered_layers,
 )
@@ -154,6 +154,7 @@ from vllm_omni.entrypoints.openai.images.helpers import (
     _supports_segmentation,
     _update_if_not_none,
 )
+from vllm_omni.entrypoints.openai.live.serving import init_live_app_state, serve_live_session
 from vllm_omni.entrypoints.openai.lora import _get_lora_from_json_str, _parse_lora_requests
 from vllm_omni.entrypoints.openai.models import serving as openai_models_serving
 from vllm_omni.entrypoints.openai.protocol.audio import (
@@ -161,6 +162,7 @@ from vllm_omni.entrypoints.openai.protocol.audio import (
     OpenAICreateAudioGenerateRequest,
     OpenAICreateSpeechRequest,
 )
+from vllm_omni.entrypoints.openai.protocol.chat_completion import OmniChatCompletionRequest
 from vllm_omni.entrypoints.openai.protocol.images import (
     ImageData,
     ImageGenerationRequest,
@@ -168,6 +170,7 @@ from vllm_omni.entrypoints.openai.protocol.images import (
     ImageSegmentationResponse,
     ResponseFormat,
     SegmentationMaskFormat,
+    stream_image_file_response,
 )
 from vllm_omni.entrypoints.openai.protocol.rollout import (
     CreateSessionRequest,
@@ -249,7 +252,11 @@ from vllm_omni.entrypoints.openpi.serving import ServingRealtimeRobotOpenPI
 from vllm_omni.entrypoints.serve import weight_transfer_api
 from vllm_omni.entrypoints.serve.omni_control.protocol import OmniSleepRequest, OmniWakeupRequest
 from vllm_omni.entrypoints.serve.profile.protocol import ProfileRequest
-from vllm_omni.entrypoints.serve.profile.utils import _should_enable_profiler_endpoints
+from vllm_omni.entrypoints.serve.profile.utils import (
+    _should_enable_profiler_endpoints,
+    raise_for_profile_rpc_failures,
+    resolve_profile_stage_ids,
+)
 from vllm_omni.entrypoints.serve.utils.errors import (
     _create_engine_error_json_response,
     _register_omni_exception_handlers,
@@ -648,6 +655,11 @@ async def omni_run_server_worker(
             # One frontend retries a self-connect; multiple frontends warm
             # their owned replica groups through the local engine.
             warmup_task = asyncio.create_task(_warmup_duplex_realtime(app, args, duplex_warmup_frames))
+
+        if getattr(app.state, "openai_serving_realtime_robot", None) is not None:
+            from vllm_omni.protocol.numpy_msgpack import MAX_PAYLOAD_BYTES
+
+            uvicorn_kwargs.setdefault("ws_max_size", MAX_PAYLOAD_BYTES)
 
         shutdown_task = await serve_http(
             _TimestampMiddleware(app),
@@ -1128,6 +1140,8 @@ async def omni_init_app_state(
     state.log_stats = not args.disable_log_stats
     state.args = args
     state.sleeping_stages = set()
+    state.live_session_config = None
+    state.live_session_deploy_config = None
 
     # For omni models
     state.stage_configs = engine_client.stage_configs if hasattr(engine_client, "stage_configs") else None
@@ -1196,6 +1210,7 @@ async def omni_init_app_state(
                 engine_client=engine_client,
                 model_name=model_name,
                 stage_configs=diffusion_stage_configs,
+                allowed_local_media_path=getattr(args, "allowed_local_media_path", "") or "",
             )
             if "x2v" in supported_tasks
             else None
@@ -1314,6 +1329,7 @@ async def omni_init_app_state(
         lora_modules=lora_modules,
     )
     await state.openai_serving_models.init_static_loras()
+    init_live_app_state(engine_client, state)
 
     _init_chat_services(
         engine_client,
@@ -1592,7 +1608,7 @@ def _validate_chat_completion_raw_body(raw_body: dict[str, Any]) -> None:
 )
 @with_cancellation
 @load_aware_call
-async def create_chat_completion(request: ChatCompletionRequest, raw_request: Request):
+async def create_chat_completion(request: OmniChatCompletionRequest, raw_request: Request):
     raw_body = await raw_request.json()
     _validate_chat_completion_raw_body(raw_body)
     metrics_header_format = raw_request.headers.get(ENDPOINT_LOAD_METRICS_FORMAT_HEADER_LABEL, "")
@@ -2143,6 +2159,12 @@ async def realtime_websocket(websocket: WebSocket):
     await realtime_handler.handle_websocket(websocket)
 
 
+@router.websocket("/v1/live/sessions")
+async def live_sessions_websocket(websocket: WebSocket):
+    """WebSocket endpoint for the OpenAI Live API (native full-duplex models)."""
+    await serve_live_session(websocket)
+
+
 @router.websocket("/v1/duplex")
 async def duplex_websocket(websocket: WebSocket):
     """Alias of ``/v1/realtime?duplex=1``: the same Realtime duplex session protocol."""
@@ -2400,6 +2422,17 @@ def _build_image_generation_response(
 ) -> ImageGenerationResponse | StreamingResponse:
     """Encode generated images and apply the requested response format."""
     output_format = _choose_output_format(request.output_format or "png", None)
+    if request.response_format == ResponseFormat.FILE:
+        return stream_image_file_response(
+            [
+                encode_image_with_compression(
+                    image, format=output_format, output_compression=request.output_compression
+                )
+                for image in images
+            ],
+            output_format,
+        )
+
     image_data = [
         ImageData(
             b64_json=encode_image_base64_with_compression(
@@ -2422,10 +2455,7 @@ def _build_image_generation_response(
     size = _generated_size_str(images, request.size)
     if size is not None:
         response_kwargs["size"] = size
-    response = ImageGenerationResponse(**response_kwargs)
-    if request.response_format == ResponseFormat.FILE:
-        return response.stream_response()
-    return response
+    return ImageGenerationResponse(**response_kwargs)
 
 
 @router.post(
@@ -2916,16 +2946,6 @@ async def edit_images(
                     detail="openai_serving_chat is not initialized for multi-stage image editing.",
                 )
 
-            # Encode input images to base64 for generate_diffusion_images.
-            import base64
-            import io as _io
-
-            ref_b64_list: list[str] = []
-            for _img in pil_images:
-                buf = _io.BytesIO()
-                _img.save(buf, format="PNG")
-                ref_b64_list.append(base64.b64encode(buf.getvalue()).decode())
-
             extra_body: dict[str, Any] = {
                 **({"seed": seed} if seed is not None else {}),
                 **({"num_outputs_per_prompt": n} if n is not None else {}),
@@ -2971,7 +2991,7 @@ async def edit_images(
             generation_result = await chat_handler.generate_diffusion_images(
                 prompt=prompt_text,
                 extra_body=extra_body,
-                reference_images=ref_b64_list,
+                reference_images=pil_images,
                 request_id=request_id,
                 arrival_time=request_timestamp,
                 stream=stream,
@@ -3458,7 +3478,7 @@ async def create_video(
     ref = None
     try:
         continue_from = await validate_latent_continuation_source(handler, request)
-        ref = video_response_from_request(effective_model_name, request)
+        ref = video_response_from_request(effective_model_name, request, handler.resolve_video_params(request))
         ref.remixed_from_video_id = continue_from
         await VIDEO_STORE.upsert(ref.id, ref)
         task = asyncio.create_task(
@@ -3766,16 +3786,18 @@ async def start_profile(raw_request: Request, request: ProfileRequest | None = N
 
     Args:
         request: Optional request body with stages to profile.
-            - stages: List of stage IDs to profile. If None, profiles all stages.
+            - stages: List of stage IDs to profile. Defaults to configured stages.
 
     Example:
         POST /start_profile
         {"stages": [0, 1]}  # Profile only stages 0 and 1
     """
     try:
-        stages = request.stages if request else None
-        logger.info("Starting profiler for stages: %s", stages if stages else "all")
         engine_client = raw_request.app.state.engine_client
+        stages = resolve_profile_stage_ids(
+            getattr(engine_client, "stage_configs", None), request.stages if request else None
+        )
+        logger.info("Starting profiler for stages: %s", stages if stages is not None else "all")
         # Forward only supplied per-session overrides. AsyncOmni.start_profile
         # already accepts these; a stages-only body stays a stages-only call.
         profile_kwargs: dict[str, Any] = {}
@@ -3788,7 +3810,8 @@ async def start_profile(raw_request: Request, request: ProfileRequest | None = N
                 profile_kwargs["max_iterations"] = request.max_iterations
             if request.profiler_kwargs is not None:
                 profile_kwargs["profiler_kwargs"] = request.profiler_kwargs
-        await engine_client.start_profile(stages=stages, **profile_kwargs)
+        results = await engine_client.start_profile(stages=stages, **profile_kwargs)
+        raise_for_profile_rpc_failures(results)
         logger.info("Profiler started.")
         return JSONResponse(content={"status": "SUCCESS"})
     except Exception as e:
@@ -3804,17 +3827,20 @@ async def stop_profile(raw_request: Request, request: ProfileRequest | None = No
 
     Args:
         request: Optional request body with stages to stop profiling.
-            - stages: List of stage IDs to stop profiling. If None, stops all stages.
+            - stages: List of stage IDs to stop profiling. Defaults to configured stages.
 
     Example:
         POST /stop_profile
         {"stages": [0, 1]}  # Stop profiling only stages 0 and 1
     """
     try:
-        stages = request.stages if request else None
-        logger.info("Stopping profiler for stages: %s", stages if stages else "all")
         engine_client = raw_request.app.state.engine_client
-        await engine_client.stop_profile(stages=stages)
+        stages = resolve_profile_stage_ids(
+            getattr(engine_client, "stage_configs", None), request.stages if request else None
+        )
+        logger.info("Stopping profiler for stages: %s", stages if stages is not None else "all")
+        results = await engine_client.stop_profile(stages=stages)
+        raise_for_profile_rpc_failures(results)
         logger.info("Profiler stopped.")
         return JSONResponse(content={"status": "SUCCESS"})
     except Exception as e:

@@ -1447,6 +1447,24 @@ existing weight placement. Disabling the result cache also disables automatic
 AdaLN offload. Explicitly enabling it in an incompatible configuration raises
 an error.
 
+`minimax_h3_adaln_cache_mb` bounds the resident projection cache in MiB
+(default 256). The cache holds one entry per block and timestep, so a long
+schedule keeps more of it when the budget is larger:
+
+```bash
+--cache-config '{"minimax_h3_adaln_offload": true, "minimax_h3_adaln_cache_mb": 1024}'
+```
+
+A 50-step schedule alone fills about 970 MiB. With the default 256 MiB budget, a
+server that serves both the 8-step and 50-step schedules cannot keep both: once
+the budget is full, later entries are not stored, so every request recomputes
+the steps outside the retained subset, adding roughly 2.8-3.3 s per request.
+Size the budget for both schedules:
+
+```bash
+--cache-config '{"minimax_h3_adaln_cache_mb": 2048}'
+```
+
 ### Optional offline sidecar
 
 An offline sidecar can seed the first projection results; it is not required to
@@ -1798,8 +1816,10 @@ the linear branch's output projection.
 
 `VDNH3_ATTN` and the checkpoint must be selected together, and the server must
 use `--task-type fl2va`. VDN-H3 scales with tensor parallelism only: `--usp`
-and `--ring` are rejected. Distributed layerwise offload is rejected because it
-installs the DiT without the load-time fusion. The startup log confirms the
+and `--ring` are rejected. DLO is supported with rank-local weight transfer:
+the loader runs VDN-H3's ordinary fused loader first, then DLO streams the
+resulting TP-local blocks. Add `--enable-distributed-layerwise-offload
+--dlo-no-use-allgather` to the serve command. The startup log confirms the
 fusion:
 
 ```text
