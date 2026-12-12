@@ -417,7 +417,11 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             # processor is CPU preprocessing, so keep its tensors on the CPU.
             with torch.device("cpu"):
                 helper = self._duplex_data_plane_helper()
-            if (self._colocated_npu_duplex or self._duplex_early_cpu_preprocessing) and helper._vision_prefetch_workers:
+            if (
+                self._colocated_npu_duplex
+                or self._duplex_early_cpu_preprocessing
+                or getattr(self.thinker, "uses_encoder_worker", False) is True
+            ) and helper._vision_prefetch_workers:
                 self.early_input_prefetch = helper.prefetch_vision_cpu
 
     @property

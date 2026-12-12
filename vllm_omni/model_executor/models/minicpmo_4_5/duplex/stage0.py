@@ -368,7 +368,11 @@ class MiniCPMO45Stage0DuplexRuntime:
             from .vision_bf16 import BF16VisionFrameProcessor
 
             self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
-        if colocated_npu_duplex or early_cpu_preprocessing:
+        if (
+            colocated_npu_duplex
+            or early_cpu_preprocessing
+            or getattr(self.thinker, "uses_encoder_worker", False) is True
+        ):
             total_workers = _vision_cpu_budget()
             self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
             # Keep the scheduled pool bounded by the visible CPU quota even when
