@@ -81,7 +81,8 @@ def test_npu_clone_oom_allows_lazy_whole_euler_capture():
     x = Mock()
     x.clone.side_effect = torch.OutOfMemoryError("clone")
 
-    def capture(features):
+    def capture(features, *, setup_batch_limit):
+        assert setup_batch_limit == 4
         return WholeEulerCFMGraphWrapper._record(
             graph, (), SimpleNamespace(x=x), None, None, graph_batch=1, where="prompt"
         )
@@ -94,7 +95,9 @@ def test_npu_clone_oom_allows_lazy_whole_euler_capture():
         precapture_flow_encoder=Mock(return_value=0),
         precapture_chunk_encoder=lambda features: 0,
     )
-    model = SimpleNamespace(backend=backend, _normalized_default_prompt=lambda: (None, "prompt"))
+    model = SimpleNamespace(
+        backend=backend, _normalized_default_prompt=lambda: (None, "prompt"), _ref_setup_batch_size=4
+    )
     MiniCPMO45Code2Wav._precapture_default_prompt(model)
     x.clone.assert_called_once()
     backend.precapture_flow_encoder.assert_called_once()
@@ -112,11 +115,13 @@ def test_encoder_precapture_failure_is_not_reported_as_lazy_fallback():
         _chunk_encoder_graph=graph,
         precapture_hift=lambda: 0,
         prepare_prompt=lambda *args: object(),
-        precapture_whole_euler=lambda features: 0,
+        precapture_whole_euler=lambda features, *, setup_batch_limit: 0,
         precapture_flow_encoder=lambda features: 0,
         precapture_chunk_encoder=fail,
     )
-    model = SimpleNamespace(backend=backend, _normalized_default_prompt=lambda: (None, "prompt"))
+    model = SimpleNamespace(
+        backend=backend, _normalized_default_prompt=lambda: (None, "prompt"), _ref_setup_batch_size=4
+    )
     with pytest.raises(RuntimeError, match="encoder capture failed"):
         MiniCPMO45Code2Wav._precapture_default_prompt(model)
 

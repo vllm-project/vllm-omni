@@ -2051,6 +2051,9 @@ class MiniCPMO45Code2Wav(nn.Module):
                 self._setup_cache_size,
                 os.getenv("VLLM_OMNI_REPLICA_ID", "0"),
             )
+        if current_omni_platform.is_cuda() and read_bool_flag(extra, "hift_cuda_fp16_convolutions", False):
+            token2wav.hift.enable_cuda_fp16_convolutions()
+            logger.info("MiniCPM-o HiFT CUDA convolutions use FP16 with FP32 excitation and spectral synthesis")
         self.backend = BatchedToken2Wav(
             token2wav,
             trt_stepper=trt_stepper,
@@ -2237,6 +2240,7 @@ class MiniCPMO45Code2Wav(nn.Module):
         except Exception:
             logger.warning("MiniCPM-o Code2Wav: default prompt failed; graphs capture lazily", exc_info=True)
             return
-        if precapture("Whole-Euler", partial(backend.precapture_whole_euler, features)):
+        warm_cfm = partial(backend.precapture_whole_euler, features, setup_batch_limit=self._ref_setup_batch_size)
+        if precapture("Whole-Euler", warm_cfm):
             precapture("flow encoder", partial(backend.precapture_flow_encoder, features))
         precapture("chunk encoder", partial(backend.precapture_chunk_encoder, features))

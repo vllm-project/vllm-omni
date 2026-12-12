@@ -61,7 +61,7 @@ ordinary TF32 for CFM DiT GEMMs within Code2Wav forward/capture only
 (`torch.backends.cuda.matmul.allow_tf32` on dense QKV/MLP, Triton
 `input_precision="tf32"` on tiled attention). This is not compensated TF32x3.
 The previous process matmul policy is restored afterwards. cuDNN's TF32 policy
-is independent. HiFT stays IEEE FP32. TF32 changes rounding.
+is independent. TF32 changes rounding.
 The CUDA duplex profile uses MRv2 on all three stages.
 The H200 profile inherits matching FP16 Flow and attention caches. Forcing
 BF16 storage caches disables fused CFM and its dependent slot pool.
@@ -112,6 +112,11 @@ cache returned by replay, which can own storage distinct from the supplied
 output buffer.
 
 ## Optional CFM precision and speaker replay
+
+The default MiniCPM-o CUDA deployment sets `hift_cuda_fp16_convolutions: true`
+in the shared-memory connector options for CUDA. HiFT uses FP16 for decoder
+convolutions and FP32 for excitation, spectral reconstruction and waveform
+synthesis. Set the option to false to use FP32 decoder convolutions.
 
 `cfm_float16: true` in connector `extra` opts CUDA or ROCm Code2Wav into FP16
 for the CFM estimator, its random-noise table and attention caches. The flow
@@ -280,6 +285,9 @@ each frame's position, KV slot, sequence length and pregenerated noise, and
 stores its outputs in the original row/frame order. Attention layers sharing
 metadata retain that aliasing; independent groups retain separate buffers.
 Capture warmup and failure rollback restore the request state, KV and RNG.
+The CUDA runner warms codec sampling before serving. When the native codec
+prelude is active, one kernel updates the stop flags, frame count and
+repetition history for all sampled rows after each frame.
 Other sampling paths retain the full-K graph callback and eager fallback.
 Ordinary HTTP chat can use this fast path through either the default duplex
 deployment or the turn engine. Requests marked `native_duplex` decline the
@@ -306,6 +314,10 @@ pooling. Other configurations retain reference-specific, exact-shape buckets,
 preserving CFM step-graph and TRT dispatch. Mixed-history arena replay is
 restricted to CUDA; the existing opt-in slot path is unchanged on other
 platforms.
+
+The default CUDA deployment waits up to 12 ms to coalesce ready Code2Wav
+requests. During startup, Whole-Euler can also capture grouped reference
+setup at offset zero, up to the reference batch limit and graph budget.
 
 Reference extraction and initial cache setup remain separate for each
 reference; speaker conditioning, attention lengths and cache trimming stay

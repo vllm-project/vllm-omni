@@ -2469,6 +2469,7 @@ class WholeEulerCFMGraphWrapper:
         channels: int,
         spk_dim: int,
         max_graph_bytes: int = 1 << 30,
+        setup_batch_limit: int = 1,
         keep: tuple[int, int] | None = None,
         tail_frames: int = 0,
     ) -> int:
@@ -2491,6 +2492,12 @@ class WholeEulerCFMGraphWrapper:
             keys.extend(
                 (b, w, o) for b in sorted(self._graph_batches(), reverse=True) for w in tail_widths for o in grid
             )
+        if setup_batch_limit > 1 and keep is not None:
+            prompt_width = _capture_query_width(keep[0], widths)
+            for batch in self._graph_batches():
+                key = (batch, prompt_width, 0)
+                if 1 < batch <= setup_batch_limit and key not in keys:
+                    keys.append(key)
         room = self.max_graphs - (len(self._cache) + len(self._slot_graphs))
         if len(keys) > room:
             logger.warning(
