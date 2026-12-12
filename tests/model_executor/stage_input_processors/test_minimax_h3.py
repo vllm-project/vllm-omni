@@ -317,6 +317,47 @@ def test_encoder2diffusion_reuses_encoder_handoff() -> None:
     assert parsed.task == "t2va"
 
 
+def test_encoder2diffusion_keeps_latent_edit_media_for_dit_vae_encoder() -> None:
+    # A DiT stage with vae_encoder re-runs prepare_encoder_inputs() on this
+    # prompt; regenerate / latent-mask edits need the source media and masks,
+    # while encoded image / video / audio conditions must still be dropped.
+    prompt = {
+        "prompt": "test prompt",
+        "multi_modal_data": {
+            "image": object(),
+            "video": object(),
+            "audio": object(),
+            "source_video": "draft.mp4",
+            "source_audio": "draft.wav",
+            "video_noise_mask": "video-mask",
+            "audio_noise_mask": None,
+        },
+    }
+    source = SimpleNamespace(
+        finished=True,
+        request_id="request-1",
+        outputs=[SimpleNamespace(multimodal_output=flatten_payload(_encoder_output()))],
+    )
+
+    result = encoder2diffusion([source], prompt)
+
+    assert result["multi_modal_data"] == {
+        "source_video": "draft.mp4",
+        "source_audio": "draft.wav",
+        "video_noise_mask": "video-mask",
+    }
+    # The caller's prompt is not mutated.
+    assert set(prompt["multi_modal_data"]) == {
+        "image",
+        "video",
+        "audio",
+        "source_video",
+        "source_audio",
+        "video_noise_mask",
+        "audio_noise_mask",
+    }
+
+
 def test_encoder2diffusion_waits_for_one_finished_source() -> None:
     assert encoder2diffusion([SimpleNamespace(finished=False)], {"prompt": "hello"}) is None
     with pytest.raises(RuntimeError, match="exactly one encoder source"):
