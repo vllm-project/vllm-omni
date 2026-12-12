@@ -51,6 +51,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.utils import AutoWeightsLoader, is_pp_missing_parameter
 from vllm.sequence import IntermediateTensors
 
+from vllm_omni.diffusion.attention.strategy import ForwardStrategyPlan
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
@@ -67,6 +68,7 @@ from vllm_omni.diffusion.distributed.pipeline_parallel import (
 )
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
+    set_forward_context_attention_layout,
     set_forward_context_denoise_step_idx,
     set_forward_context_denoise_total_steps,
     set_forward_context_generation_tokens,
@@ -292,6 +294,13 @@ def _cosmos3_gen_parallel_size(od_config: OmniDiffusionConfig) -> int:
 def _cosmos3_hsdp_active(od_config: OmniDiffusionConfig) -> bool:
     parallel_config = getattr(od_config, "parallel_config", None)
     return bool(getattr(parallel_config, "use_hsdp", False))
+
+
+def _cosmos3_transfer_schedule(od_config: OmniDiffusionConfig) -> ForwardStrategyPlan | None:
+    strategy = getattr(getattr(od_config, "diffusion_attention_config", None), "strategy", None)
+    if strategy is None or "transfer" not in strategy.additional_schedules:
+        return None
+    return ForwardStrategyPlan.from_strategy(strategy, schedule_name="transfer")
 
 
 def _cosmos3_batch_t2i_outputs_enabled(od_config: OmniDiffusionConfig) -> bool:
@@ -1245,6 +1254,7 @@ class Cosmos3OmniDiffusersPipeline(
 
     support_image_input: ClassVar[bool] = True
     color_format: ClassVar[str] = "RGB"
+    attention_schedule_modes: ClassVar[tuple[str, ...]] = ("transfer",)
     attention_strategy_components: ClassVar[tuple[str, ...]] = ("transformer",)
 
     _dit_modules: ClassVar[list[str]] = ["transformer.language_model", "transformer"]
@@ -1289,6 +1299,8 @@ class Cosmos3OmniDiffusersPipeline(
         keep = normalize_condition_video_keep(extra_args.get("condition_video_keep"))
         return ReferenceVideoDecodeSpec(max_frames=max_frames, keep=keep)
 
+    _transfer_schedule: ForwardStrategyPlan | None = None
+
     def __init__(
         self,
         *,
@@ -1297,6 +1309,7 @@ class Cosmos3OmniDiffusersPipeline(
     ) -> None:
         super().__init__()
         self.od_config = od_config
+        self._transfer_schedule = _cosmos3_transfer_schedule(od_config)
         _validate_cosmos3_pp_cache_backend(od_config)
         # Reject a non-bool batching switch at startup, not on the first request.
         _cosmos3_batch_t2i_outputs_enabled(od_config)
@@ -3930,6 +3943,9 @@ class Cosmos3OmniDiffusersPipeline(
         try:
             for step_index, t in enumerate(self.progress_bar(timesteps)):
                 self._set_denoise_step_metadata(step_index, timesteps, self.scheduler)
+                if self._transfer_schedule is not None:
+                    layout = self._transfer_schedule.layout_for_step(step_index, len(timesteps))
+                    set_forward_context_attention_layout(layout)
                 self._set_mixed_precision_step(step_index, len(timesteps))
                 timestep = t.unsqueeze(0)
                 step_guidance = guidance_scale if _active_at(t, guidance_interval) else 1.0
@@ -4061,6 +4077,8 @@ class Cosmos3OmniDiffusersPipeline(
                 latents = self._apply_transfer_condition(latents, velocity_mask, condition_latents, shared_kwargs)
                 _record_trajectory_step(trajectory_run, t, latents)
         finally:
+            if self._transfer_schedule is not None:
+                set_forward_context_attention_layout(None)
             # Transfer runs to completion here. The solver's previous samples
             # must not overlap VAE decoding (also release them on failure).
             if isinstance(self.scheduler, FlowUniPCMultistepScheduler):

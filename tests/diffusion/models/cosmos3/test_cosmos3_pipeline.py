@@ -9,6 +9,7 @@ import types
 import weakref
 from contextlib import contextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -3395,6 +3396,54 @@ def test_transfer_control_increment_is_independent_of_text_guidance(
         cfg_normalize=cfg_normalize,
     )
     torch.testing.assert_close(actual, expected)
+
+
+def test_recipe_selects_attention_during_transfer_then_generation(make_cosmos3_pipeline, sequential_cfg_parallel):
+    from vllm_omni.diffusion.attention.strategy import ForwardStrategyPlan
+    from vllm_omni.diffusion.data import parse_attention_config
+    from vllm_omni.diffusion.forward_context import ForwardContext, override_forward_context
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import _cosmos3_transfer_schedule
+
+    path = Path(__file__).resolve().parents[4] / "recipes/attention/cosmos3-nano-mixed60.json"
+    raw = json.loads(path.read_text())
+    raw["layouts"]["transfer_only"] = raw["layouts"]["dense"]
+    raw["additional_schedules"]["transfer"] = {
+        "coordinate": "step_fraction",
+        "phases": [{"until": 0.5, "layout": "transfer_only"}, {"until": 1, "layout": "mixed60"}],
+    }
+    pipeline = make_cosmos3_pipeline()
+    recipe = parse_attention_config(raw)
+    pipeline.od_config.diffusion_attention_config = recipe
+    pipeline._transfer_schedule = _cosmos3_transfer_schedule(pipeline.od_config)
+    plan = ForwardStrategyPlan.from_strategy(recipe.strategy)
+    pipeline.transformer._attention_strategy_runner = SimpleNamespace(plan=plan)
+    pipeline.transformer.latent_patch_size = 1
+    observed = []
+    pipeline.transformer.register_forward_pre_hook(lambda *_: observed.append(plan.layout_names[plan.current_layout()]))
+    latents = torch.zeros(1, 2, 1, 1, 1)
+    common = dict(
+        latents=latents,
+        timesteps=torch.tensor([9, 5, 1]),
+        cond_ids=_ids(2),
+        cond_mask=_mask(),
+        uncond_ids=_ids(1),
+        uncond_mask=_mask(),
+        guidance_scale=1.0,
+        shared_kwargs={"video_shape": (1, 1, 1), "fps": 24.0},
+    )
+    with override_forward_context(ForwardContext()):
+        pipeline.diffuse_transfer(
+            **common,
+            control_guidance=1.0,
+            control_guidance_interval=None,
+            control_latents=[torch.zeros_like(latents)],
+            velocity_mask=torch.ones_like(latents[:, :1]),
+            condition_latents=torch.zeros_like(latents),
+        )
+        assert observed == ["transfer_only", "transfer_only", "mixed60"]
+        observed.clear()
+        pipeline.diffuse(**common)
+        assert observed == ["dense"] * 3
 
 
 @pytest.mark.parametrize("guidance_scale", [0.0, 1e-40, 0.5])
