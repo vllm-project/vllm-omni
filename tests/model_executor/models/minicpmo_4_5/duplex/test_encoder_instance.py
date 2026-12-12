@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from multiprocessing import Pipe
+from threading import RLock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -9,6 +10,7 @@ import pytest
 import torch
 
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance import (
+    EncoderConsumerRuntime,
     _connector,
     _consume,
     _cuda_ipc_buffer,
@@ -82,3 +84,21 @@ def test_ineligible_vision_inputs_leave_ipc_slot_untouched(pixels):
     frames = [{"pixel_values": [pixels], "tgt_sizes": []}]
     assert _stage_vision_inputs(frames, slot, None) is None
     assert (slot == 17).all()
+
+
+def test_vision_call_after_close_never_writes_the_ipc_slot(monkeypatch):
+    runtime = object.__new__(EncoderConsumerRuntime)
+    runtime._lock = RLock()
+    runtime._ipc_buffer = object()
+    runtime._input_stream = object()
+    stage = Mock(return_value=None)
+    monkeypatch.setattr(
+        "vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance._stage_vision_inputs", stage
+    )
+    peer, channel = Pipe()
+    with peer, channel:
+        runtime._channel = channel
+        channel.close()
+        with pytest.raises(OSError, match="closed"):
+            runtime._call("vision", [])
+    stage.assert_not_called()
