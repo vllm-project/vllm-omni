@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Serialized AutoRound MXFP4 loading for the MiniMax-H3 text encoder."""
+"""Checkpoint loading and initial device placement for the MiniMax-H3 text encoder."""
 
 from __future__ import annotations
 
@@ -105,16 +105,15 @@ def _tiny_qwen3_vl_config() -> Qwen3VLConfig:
         num_position_embeddings=16,
         out_hidden_size=_HIDDEN,
     )
-    config = Qwen3VLConfig(
+    return Qwen3VLConfig(
         text_config=text_config.to_dict(),
         vision_config=vision_config.to_dict(),
     )
-    setattr(config, "quantization_config", _mx_quant_config())
-    return config
 
 
 def _build_encoder(monkeypatch: pytest.MonkeyPatch) -> MiniMaxH3Qwen3VLEncoder:
     config = _tiny_qwen3_vl_config()
+    config.quantization_config = _mx_quant_config()
     monkeypatch.setattr(
         Qwen3VLConfig,
         "from_pretrained",
@@ -127,6 +126,34 @@ def _build_encoder(monkeypatch: pytest.MonkeyPatch) -> MiniMaxH3Qwen3VLEncoder:
         load_model=True,
         encoder_group=_SingleRankGroup(),
     )
+
+
+@pytest.mark.parametrize(
+    ("stage_on_cpu", "quantized_checkpoint", "text_device"),
+    [(False, False, "meta"), (True, False, "cpu"), (True, True, "meta")],
+)
+def test_language_tower_initial_device(monkeypatch, stage_on_cpu, quantized_checkpoint, text_device):
+    config = _tiny_qwen3_vl_config()
+    if quantized_checkpoint:
+        config.quantization_config = _mx_quant_config()
+    monkeypatch.setattr(Qwen3VLConfig, "from_pretrained", lambda *args, **kwargs: config)
+
+    with torch.device("meta"):
+        encoder = MiniMaxH3Qwen3VLEncoder(
+            "unused",
+            device=torch.device("meta"),
+            load_model=True,
+            encoder_group=_SingleRankGroup(),
+            init_language_tower_on_cpu=stage_on_cpu,
+        )
+
+    assert {p.device.type for p in encoder.text_model.parameters()} == {text_device}
+    assert {p.device.type for p in encoder.vision.parameters()} == {"meta"}
+    assert encoder.vision.rotary_pos_emb._inv_freq.device.type == "cpu"
+    assert encoder.vision.rotary_pos_emb._inv_freq.dtype == torch.float32
+    assert encoder.device_target == torch.device("meta")
+    if text_device == "cpu":
+        assert {p.dtype for p in encoder.text_model.parameters()} == {torch.bfloat16}
 
 
 def _mxfp4_shard(

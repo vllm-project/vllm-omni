@@ -196,6 +196,7 @@ from .npu.lora import (
     NativeDistilledLoRASpec,
     load_minimax_h3_native_distilled_lora,
 )
+from .npu.memory_npu import should_stage_language_tower_on_cpu
 from .packed_sequence import (
     MINIMAX_H3_MAX_PAD_SEQ_LEN,
     MINIMAX_H3_SEQ_ALIGN,
@@ -1584,6 +1585,12 @@ class MiniMaxH3Pipeline(
                     encoder_group=self.text_encoder_group,
                     quant_config=self._record_component_quantization(
                         "text_encoder", _resolve_minimax_h3_text_encoder_quant_config(od_config.quantization_config)
+                    ),
+                    init_language_tower_on_cpu=(
+                        self.device.type == "npu"
+                        and not modular
+                        and self.partition == "fl2va"
+                        and should_stage_language_tower_on_cpu(od_config, transformer_quant_config)
                     ),
                 )
             if rank < text_encoder_tp_size:

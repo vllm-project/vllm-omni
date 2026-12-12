@@ -650,6 +650,33 @@ def test_h3_model_cpu_offload_shares_embedded_and_standalone_audio_scope(monkeyp
     assert events.count(("offload", pipeline.audio_vae)) == 1
 
 
+@pytest.mark.parametrize(
+    ("offload", "serialized", "expected"),
+    [
+        (
+            {
+                "mode": "layer",
+                "components": ["dit", "text_encoder"],
+                "layer_options": {"dit": {"weight_transfer": "allgather"}},
+            },
+            False,
+            True,
+        ),
+        ({"mode": "layer", "components": ["dit"]}, False, False),
+        ({"mode": "layer", "components": ["dit", "text_encoder"]}, True, False),
+        ({"mode": "module", "components": ["text_encoder"]}, False, False),
+        (None, False, False),
+    ],
+)
+def test_language_tower_cpu_staging_policy(offload, serialized, expected):
+    from vllm_omni.diffusion.models.minimax_h3.npu.memory_npu import should_stage_language_tower_on_cpu
+    from vllm_omni.quantization.int8_config import DiffusionInt8Config
+
+    config = SimpleNamespace(diffusion_offload_config=offload, parallel_config=SimpleNamespace(use_hsdp=False))
+    quant = DiffusionInt8Config(is_checkpoint_int8_serialized=serialized)
+    assert should_stage_language_tower_on_cpu(config, quant) is expected
+
+
 @pytest.mark.parametrize("distributed", [False, True])
 def test_manual_component_offload_wins_over_requested_model_offload(distributed):
     from vllm_omni.diffusion.models.minimax_h3 import MiniMaxH3Pipeline
