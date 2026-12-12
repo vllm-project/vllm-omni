@@ -15,6 +15,7 @@ from torch import nn
 from vllm.logger import init_logger
 
 from .block_map import load_block_sparse_ops, protected_block_mask
+from .config import SLA_HEAD_SIZES
 from .linear import linear_correction
 
 logger = init_logger(__name__)
@@ -47,8 +48,8 @@ class MindIESDFP8SLA(nn.Module):
         if "q_dequant_scale" not in parameters:
             raise RuntimeError(fp8_requirement)
         sla_provider = cast(_SLAProvider, provider)
-        if sla_provider.proj_l.in_features not in (64, 128):
-            raise ValueError("FP8 SLA requires head dimension 64 or 128")
+        if sla_provider.proj_l.in_features not in SLA_HEAD_SIZES:
+            raise ValueError(f"FP8 SLA requires a head size in {SLA_HEAD_SIZES}.")
         if sla_provider.BLKQ not in (64, 128) or sla_provider.BLKK not in (64, 128):
             raise ValueError("FP8 SLA requires query/KV blocks of 64 or 128")
         self.proj_l = sla_provider.proj_l

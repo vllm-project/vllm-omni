@@ -4,6 +4,8 @@
 import math
 from dataclasses import dataclass
 
+SLA_HEAD_SIZES = (64, 128)
+
 
 @dataclass
 class SLASpec:

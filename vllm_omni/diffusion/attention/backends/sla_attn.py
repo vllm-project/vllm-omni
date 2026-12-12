@@ -16,7 +16,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionMetadata,
     VideoTokenLayout,
 )
-from vllm_omni.diffusion.attention.backends.sla_attention.config import SLASpec
+from vllm_omni.diffusion.attention.backends.sla_attention.config import SLA_HEAD_SIZES, SLASpec
 
 logger = init_logger(__name__)
 
@@ -74,7 +74,7 @@ class SLAAttentionBackend(AttentionBackend):
 
     @staticmethod
     def get_supported_head_sizes() -> list[int]:
-        return [16, 32, 64, 128]
+        return list(SLA_HEAD_SIZES)
 
     @classmethod
     def supports_packed_mask_free(cls) -> bool:
@@ -99,8 +99,8 @@ class SLAAttentionImpl(AttentionImpl):
             raise ValueError("SLA_ATTN supports MiniMax-H3 DiT blocks only; keep minimax_h3.token_refiner dense.")
         if causal or qkv_layout != "BSND" or num_kv_heads not in (None, num_heads):
             raise ValueError("SLA_ATTN requires noncausal BSND self-attention with equal Q/K/V heads.")
-        if head_size not in SLAAttentionBackend.get_supported_head_sizes():
-            raise ValueError(f"SLA_ATTN does not support head_size={head_size}.")
+        if head_size not in SLA_HEAD_SIZES:
+            raise ValueError(f"SLA_ATTN does not support head_size={head_size}. Supported sizes are {SLA_HEAD_SIZES}.")
         if not math.isclose(softmax_scale, head_size**-0.5):
             raise ValueError("MindIE-SD SLA requires the standard head_size**-0.5 scale.")
         self.config = SLASpec(**(backend_kwargs or {}).get("sla", {}))

@@ -7,6 +7,7 @@ from torch import nn
 from vllm.logger import init_logger
 
 from .block_map import load_block_sparse_ops, protected_block_mask
+from .config import SLA_HEAD_SIZES
 from .linear import linear_correction
 
 logger = init_logger(__name__)
@@ -24,8 +25,8 @@ class MindIESDBF16SLA(nn.Module):
                 "Use a compatible MindIE-SD and Ascend runtime."
             ) from exc
 
-        if not is_a5_device() or provider.proj_l.in_features not in (64, 128):
-            raise ValueError("BF16 SLA prefix protection requires Ascend A5 and head dimension 64 or 128.")
+        if not is_a5_device() or provider.proj_l.in_features not in SLA_HEAD_SIZES:
+            raise ValueError(f"BF16 SLA prefix protection requires Ascend A5 and a head size in {SLA_HEAD_SIZES}.")
         self.proj_l = provider.proj_l
         self.feature_map_q = provider.feature_map_q
         self.feature_map_k = provider.feature_map_k

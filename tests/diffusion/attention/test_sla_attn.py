@@ -42,11 +42,11 @@ def impl(monkeypatch):
     return make_impl()
 
 
-def make_impl(**updates):
+def make_impl(*, head_size=64, **updates):
     options = dict(
         num_heads=2,
-        head_size=16,
-        softmax_scale=0.25,
+        head_size=head_size,
+        softmax_scale=head_size**-0.5,
         qkv_layout="BSND",
         prefix="blocks.0.attn",
         role="minimax_h3.dit",
@@ -60,11 +60,28 @@ def metadata(used=5):
     return AttentionMetadata(packed_padding=PackedPaddingMetadata(used, used, cu, cu))
 
 
-def test_layout_padding_and_projection(impl):
-    q = torch.randn(1, 8, 2, 16, dtype=torch.bfloat16)
+def test_supported_head_sizes():
+    assert sla_attn.SLAAttentionBackend.get_supported_head_sizes() == [64, 128]
+
+
+@pytest.mark.parametrize("head_size", [16, 32])
+@pytest.mark.parametrize("precision", ["bf16", "fp8"])
+@pytest.mark.parametrize("protect_prefix_kv", [False, True])
+def test_unsupported_head_size_rejected_before_provider(monkeypatch, head_size, precision, protect_prefix_kv):
+    monkeypatch.setattr(sla_attn, "_mindiesd_sla_cls", lambda: pytest.fail("Unexpected MindIE-SD provider lookup"))
+    options = {"precision": precision, "protect_prefix_kv": protect_prefix_kv}
+    with pytest.raises(ValueError, match=rf"head_size={head_size}.*64.*128"):
+        make_impl(head_size=head_size, backend_kwargs={"sla": options})
+
+
+@pytest.mark.parametrize("head_size", [64, 128])
+def test_layout_padding_and_projection(monkeypatch, head_size):
+    monkeypatch.setattr(sla_attn, "_mindiesd_sla_cls", lambda: RecordingSLA)
+    impl = make_impl(head_size=head_size)
+    q = torch.randn(1, 8, 2, head_size, dtype=torch.bfloat16)
     out = impl.forward_npu(q, q, q, metadata())
     call = impl.sla_module.calls[-1]
-    assert call[0].shape == (1, 2, 5, 16)
+    assert call[0].shape == (1, 2, 5, head_size)
     assert all(x.is_contiguous() for x in call)
     torch.testing.assert_close(out[:, :5], q[:, :5])
     assert torch.count_nonzero(out[:, 5:]) == 0
@@ -79,7 +96,7 @@ def test_layout_padding_and_projection(impl):
 @pytest.mark.parametrize("used", [64, 192, 1216])
 def test_zero_selected_blocks_rejected_before_provider(impl, used):
     short = make_impl(backend_kwargs={"sla": {"topk": 0.05}})
-    q = torch.zeros(1, used, 2, 16, dtype=torch.bfloat16)
+    q = torch.zeros(1, used, 2, 64, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="zero KV blocks"):
         short.forward_npu(q, q, q, metadata(used))
     assert not short.sla_module.calls
@@ -201,11 +218,7 @@ def test_missing_sparse_helper_reports_sla_path(monkeypatch, mindiesd_helpers, p
     module = mindiesd_helpers[export]
     monkeypatch.delattr(module, export)
     with pytest.raises(ImportError, match=path) as error:
-        make_impl(
-            head_size=64,
-            softmax_scale=0.125,
-            backend_kwargs={"sla": {"precision": precision, "protect_prefix_kv": precision == "bf16"}},
-        )
+        make_impl(backend_kwargs={"sla": {"precision": precision, "protect_prefix_kv": precision == "bf16"}})
     assert f"{module.__name__}.{export}" in str(error.value)
     assert isinstance(error.value.__cause__, ImportError)
 
@@ -213,7 +226,7 @@ def test_missing_sparse_helper_reports_sla_path(monkeypatch, mindiesd_helpers, p
 def test_missing_a5_probe_reports_bf16_prefix_path(monkeypatch, mindiesd_helpers):
     monkeypatch.delattr(mindiesd_helpers["is_a5_device"], "is_a5_device")
     with pytest.raises(ImportError, match="BF16 SLA prefix protection.*is_a5_device"):
-        make_impl(head_size=64, softmax_scale=0.125, backend_kwargs={"sla": {"protect_prefix_kv": True}})
+        make_impl(backend_kwargs={"sla": {"protect_prefix_kv": True}})
 
 
 def test_protected_block_mask_matches_video_reference(monkeypatch, mindiesd_helpers):
@@ -240,7 +253,7 @@ def test_missing_mean_pool_reports_prefix_path(monkeypatch, mindiesd_helpers):
 def test_incompatible_fp8_operator_reports_required_signature(monkeypatch, mindiesd_helpers, op):
     monkeypatch.setattr(mindiesd_helpers["block_sparse_attention"], "block_sparse_attention", op)
     with pytest.raises(RuntimeError, match="FP8 SLA.*BlockSparseAttentionV3.*q_dequant_scale"):
-        make_impl(head_size=64, softmax_scale=0.125, backend_kwargs={"sla": {"precision": "fp8"}})
+        make_impl(backend_kwargs={"sla": {"precision": "fp8"}})
 
 
 @pytest.mark.parametrize(
@@ -261,7 +274,7 @@ def test_unsupported_attention_contract(impl, options):
 
 @pytest.mark.parametrize("case", ["mask", "ranges", "unequal", "empty", "packed", "batch", "dtype"])
 def test_reject_unsupported_metadata(impl, case):
-    q = torch.randn(1, 8, 2, 16, dtype=torch.bfloat16)
+    q = torch.randn(1, 8, 2, 64, dtype=torch.bfloat16)
     md = metadata()
     if case == "mask":
         md.attn_mask = torch.ones(1, 8, dtype=torch.bool)
@@ -287,7 +300,7 @@ def test_provider_error_is_not_dense_fallback(impl, monkeypatch):
         raise RuntimeError("provider failed")
 
     monkeypatch.setattr(impl.sla_module, "forward", fail)
-    q = torch.randn(1, 8, 2, 16, dtype=torch.bfloat16)
+    q = torch.randn(1, 8, 2, 64, dtype=torch.bfloat16)
     with pytest.raises(RuntimeError, match="provider failed"):
         impl.forward_npu(q, q, q, metadata())
 

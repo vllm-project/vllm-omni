@@ -47,7 +47,7 @@ def test_h3_registers_provider_projection_and_executes_sla(monkeypatch, zero_ini
     monkeypatch.setattr(blocks, "QKVParallelLinear", _FakeLinear)
     monkeypatch.setattr(blocks, "RowParallelLinear", _FakeLinear)
     attn = blocks.MiniMaxH3Attention(
-        blocks.MiniMaxH3DiTArchConfig(num_attention_heads=2, attention_head_dim=16),
+        blocks.MiniMaxH3DiTArchConfig(num_attention_heads=2, attention_head_dim=64, hidden_size=128),
         None,
         prefix="blocks.0.attn",
         role=role,
@@ -57,7 +57,7 @@ def test_h3_registers_provider_projection_and_executes_sla(monkeypatch, zero_ini
     params = dict(attn.named_parameters())
     assert "sla_module.proj_l.weight" in params
     assert params["sla_module.proj_l.weight"].is_checkpoint_optional == zero_init
-    q = torch.randn(8, 2, 16, dtype=torch.bfloat16)
+    q = torch.randn(8, 2, 64, dtype=torch.bfloat16)
     out = attn._run_packed_attention(q, q, q, cu_seqlens=torch.tensor([0, 5, 8]), max_seqlen=5, packed_total=8)
     assert len(attn.sla_module.calls) == 1
     torch.testing.assert_close(out[:5], q[:5])
@@ -70,7 +70,7 @@ def model(*, zero_init=False, enabled=True):
     attention = nn.Module()
     if enabled:
         attention.sla_module = nn.Module()
-        attention.sla_module.proj_l = nn.Linear(16, 16)
+        attention.sla_module.proj_l = nn.Linear(64, 64)
         for param in attention.sla_module.parameters():
             nn.init.zeros_(param)
             param.is_checkpoint_optional = zero_init
@@ -129,7 +129,7 @@ def test_duplicate_projection_fails():
 def test_sla_checkpoint_with_dense_backend_fails():
     dit = model(enabled=False)
     with pytest.raises(ValueError, match="enable SLA_ATTN"):
-        dit.load_weights([("blocks.0.attn.sla_module.proj_l.weight", torch.zeros(16, 16))])
+        dit.load_weights([("blocks.0.attn.sla_module.proj_l.weight", torch.zeros(64, 64))])
 
 
 def test_h3_packed_forward_rejects_reference_cache():
@@ -138,7 +138,7 @@ def test_h3_packed_forward_rejects_reference_cache():
     attn.sla_module = nn.Module()
     attn.attention = Mock(use_ring=False)
     attn.attention.effective_attention.return_value = (None, SLAAttentionBackend, None)
-    q = torch.randn(8, 2, 16, dtype=torch.bfloat16)
+    q = torch.randn(8, 2, 64, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="reference-KV"):
         attn._run_packed_attention(
             q,

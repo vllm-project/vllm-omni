@@ -177,9 +177,10 @@ The default sparse branch is BF16. Explicit `sla.precision=fp8` uses
 block-scaled E4M3 Q/K/V and MindIE-SD quantized BlockSparseAttention, while
 retaining BF16 inputs and the existing linear correction. Missing provider
 FP8 support is an error.
-Both precision modes accept one square request with BF16 Q/K/V and structural
-suffix padding; padding is removed before block selection, quantization and
-linear reduction. Optional `sla.protect_prefix_kv` uses validated H3 layout
+Both precision modes require a head dimension of 64 or 128. They accept one
+square request with BF16 Q/K/V and structural suffix padding. Padding is removed
+before block selection, quantization and linear reduction.
+Optional `sla.protect_prefix_kv` uses validated H3 layout
 metadata for a single target video tail. The sparse branch retains the prefix
 KV blocks for every query and applies top-k to the remaining video blocks.
 The BF16 protected path uses the existing A5 sparse-attention kernel and

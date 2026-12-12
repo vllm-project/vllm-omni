@@ -17,11 +17,12 @@ MindIE-SD must export `mindiesd.layers.SparseLinearAttention` and include its
 SLA dependencies, including triton-ascend.
 The Ascend A5 regression suite has run on MindIE-SD 3.3.3 and 3.3.1.
 
+Both BF16 and FP8 require a head dimension of 64 or 128, with or without
+prefix protection. The backend rejects other head dimensions at initialization.
 FP8 additionally requires torch-npu E4M3 dynamic quantization and MindIE-SD
 BlockSparseAttention with FP8 operands and dequantization-scale support.
-The FP8 path accepts head dimensions 64 or 128. Missing dependencies,
-unsupported shapes or unavailable FP8 support raise an error; the backend
-does not fall back to dense attention.
+Missing dependencies, unsupported shapes or unavailable FP8 support raise
+an error without falling back to dense attention.
 If a MindIE-SD sparse-attention helper is unavailable, the error identifies
 the affected SLA path and required export. Check that MindIE-SD, torch-npu
 and triton-ascend are installed as a compatible stack.
@@ -164,8 +165,7 @@ The `topk` fraction then applies to the remaining video KV blocks, with at
 least one video block selected when any remain. Report the total retained
 fraction using both the protected prefix and selected video blocks.
 
-BF16 prefix protection requires Ascend A5 and head dimension 64 or 128.
-FP8 uses head dimension 64 or 128 with or without prefix protection.
+BF16 prefix protection requires Ascend A5.
 
 ## Verify execution
 
