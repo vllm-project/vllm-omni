@@ -689,7 +689,14 @@ class WanLoraLoaderMixin(LoraLoaderMixin):
                 )
                 continue
 
-            self.load_lora_into_module(state_dict, module, prefix=self.transformer_name, lora_bias_suffix="bias")
+            loaded_keys = self.load_lora_into_module(
+                state_dict, module, prefix=self.transformer_name, lora_bias_suffix="bias"
+            )
+            if not loaded_keys:
+                raise ValueError(
+                    f"No LoRA weights matched {target_module_name} of {self.__class__.__name__} ({lora_path}). "
+                    "Check the adapter's keys and target model."
+                )
             module_to_lora_sd[target_module_name] = state_dict
 
         self.lora_loaded[adapter_name] = module_to_lora_sd

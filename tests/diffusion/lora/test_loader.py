@@ -673,6 +673,33 @@ def test_wan_load_lora_weights_targets_both_transformers(mocker: MockerFixture):
     assert "adapter0" not in pipeline.lora_loaded
 
 
+@pytest.mark.parametrize("layout", ["unmatched_keys", "weight_in_buffer"])
+def test_wan_load_lora_weights_rejects_adapter_that_fuses_nothing(mocker: MockerFixture, layout: str):
+    """An adapter that fuses no key must fail instead of being recorded as fused.
+
+    `weight_in_buffer` copies the layer state ROCm MXFP4 leaves after loading:
+    `weight` is None and the data sits in a `weight_shuffle` buffer, so the
+    layer has no parameter for the adapter to match.
+    """
+    pipeline = DummyWanPipeline(1, HEAD_DIM)
+    state_dict = make_lora_state_dict_for_module(pipeline.transformer)
+    if layout == "unmatched_keys":
+        state_dict = {key.replace(".blocks.", ".missing."): value for key, value in state_dict.items()}
+    else:
+        for layer in pipeline.transformer.modules():
+            if isinstance(layer, nn.Linear):
+                layer.register_buffer("weight_shuffle", layer.weight.detach().clone())
+                del layer.weight
+                layer.register_parameter("weight", None)
+    mocker.patch("vllm_omni.diffusion.lora.loader._load_lora_state_dict", return_value=state_dict)
+
+    with pytest.raises(ValueError, match="No LoRA weights matched transformer of DummyWanPipeline"):
+        pipeline.load_lora_weights(["high.safetensors", "low.safetensors"], "adapter0")
+
+    assert "adapter0" not in pipeline.lora_loaded
+    assert pipeline.lora_is_fused is False
+
+
 def test_prepare_lora_delta_disambiguates_prefix_overlapping_stacked_names():
     """A fused name can be a prefix of another fused name.
 
