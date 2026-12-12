@@ -575,6 +575,10 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "Qwen2_5OmniToken2WavDiTModel": _not_capable(_NON_LLM_STAGE),
     "Qwen2_5OmniToken2WavModel": _not_capable(_NON_LLM_STAGE),
     # Remaining registered omni AR stage models
+    "AceMusicFlashARForConditionalGeneration": _not_capable(
+        "looped Qwen3.5 stage shares repeated core LinearBase modules; does not implement SupportsMergedLoRA"
+    ),
+    "AceMusicFlashAcousticForConditionalGeneration": _not_capable(_NON_LLM_STAGE),
     "Alpamayo2EdgePolicy": _not_capable(_PENDING_AR_MAPPING),
     "Alpamayo2SuperPolicy": _not_capable(_PENDING_AR_MAPPING),
     "AuKForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
@@ -649,6 +653,9 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "MiniMaxH3Encoder": _not_capable(_NON_LLM_STAGE),
     "MiniMaxMusic3AcousticForConditionalGeneration": _not_capable(_NON_LLM_STAGE),
     "MiniMaxMusic3TalkerForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
+    "MisoTTSForCausalLM": _not_capable(_PENDING_AR_MAPPING),
+    "MisoTTSMimiDecoder": _not_capable(_NON_LLM_STAGE),
+    "MisoTTSTalkerForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "MossTTSCodecDecoder": _not_capable(_NON_LLM_STAGE),
     "MossTTSDelayModel": _not_capable(_PENDING_AR_MAPPING),
     "MossTTSLocalModel": _not_capable(_PENDING_AR_MAPPING),
