@@ -281,6 +281,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         # Initialize KV cache manager for connector management.
         payload_transfer_manager = OmniKVTransferManager.from_od_config(od_config)
         self.kv_transfer_manager = payload_transfer_manager if od_config.kv_transfer_config is None else None
+        connector_config = payload_transfer_manager.config.connector_config or {}
+        if connector_config.get("type") == "SharedMemoryConnector":
+            _ = payload_transfer_manager.connector
         self.init_omni_connectors(od_config, payload_transfer_manager, synchronous=True)  # type: ignore[arg-type]
         self._kv_connector = None
         from vllm_omni.diffusion.diffusion_kv.kv_connector import KVReceiveProgress, native_prefetch_enabled

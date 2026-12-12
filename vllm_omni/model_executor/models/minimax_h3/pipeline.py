@@ -1,8 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Two-stage MiniMax H3 topology."""
+"""MiniMax H3 disaggregated encoder and decoder topologies."""
+
+from __future__ import annotations
 
 from dataclasses import replace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from vllm_omni.config.omni_config import StageConfigType
 
 from vllm_omni.config.stage_config import (
     PipelineConfig,
@@ -84,3 +90,43 @@ MINIMAX_H3_DECODE_PIPELINE = PipelineConfig(
         ),
     ),
 )
+
+
+def distribute_component_offload(stages: tuple[StageConfigType, ...]) -> None:
+    """Carry the resolved DiT policy to the stages owning its auxiliary components."""
+    from vllm_omni.config.omni_config import VllmOmniARStageConfig, VllmOmniDiffusionStageConfig
+    from vllm_omni.diffusion.offloader.config import (
+        TEXT_ENCODER_COMPONENT,
+        offload_streams_blocks,
+        should_offload_component,
+    )
+
+    by_role = {stage.model_stage: stage for stage in stages}
+    encoder, dit, decoder = by_role["encoder"], by_role["dit"], by_role["vae_decode"]
+    assert isinstance(encoder, VllmOmniARStageConfig)
+    assert isinstance(dit, VllmOmniDiffusionStageConfig)
+    assert isinstance(decoder, VllmOmniDiffusionStageConfig)
+    policy = dit.diffusion_config
+    legacy = policy.diffusion_offload_config is None and offload_streams_blocks(policy)
+    components = ["vae"] if legacy else []
+    if legacy or should_offload_component(policy, TEXT_ENCODER_COMPONENT):
+        components.append("text_encoder")
+    if components:
+        encoder.runtime_config.additional_config = {
+            **(encoder.runtime_config.additional_config or {}),
+            "_h3_staged_components": components,
+        }
+    decode = decoder.diffusion_config
+    explicit = getattr(decode, "_omni_explicit_fields", ())
+    decoder_owns_placement = any(
+        field in explicit
+        for field in (
+            "diffusion_offload_config",
+            "enable_cpu_offload",
+            "enable_distributed_layerwise_offload",
+            "enable_layerwise_offload",
+            "enable_submodule_offload",
+        )
+    )
+    if legacy and not decoder_owns_placement:
+        decode.additional_config = {**decode.additional_config, "_h3_staged_components": ["vae"]}

@@ -4,6 +4,7 @@
 import subprocess
 from contextlib import contextmanager
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -132,8 +133,9 @@ def _patch_encoder_constructors(monkeypatch, *, rank: int):
     group = SimpleNamespace(rank_in_group=rank, world_size=2, device_group=object())
 
     class FakeVideoVAE(torch.nn.Module):
-        def __init__(self, path, *, device, encode_only, trust_remote_code):
+        def __init__(self, path, *, device, load_device, encode_only, trust_remote_code):
             super().__init__()
+            self.load_device = load_device
             self.path = path
             self.parallel_args = None
             self.trust_remote_code = trust_remote_code
@@ -142,8 +144,9 @@ def _patch_encoder_constructors(monkeypatch, *, rank: int):
             self.parallel_args = (size, process_group)
 
     class FakeAudioVAE(torch.nn.Module):
-        def __init__(self, path, *, device, encode_only, trust_remote_code):
+        def __init__(self, path, *, device, load_device, encode_only, trust_remote_code):
             super().__init__()
+            self.load_device = load_device
             self.path = path
             self.trust_remote_code = trust_remote_code
 
@@ -176,11 +179,13 @@ def _encoder_config(root, *, video_mode="patch", roles=None, trust_remote_code=T
         else roles
     )
     return SimpleNamespace(
+        additional_config={},
         model_config=SimpleNamespace(
+            enforce_eager=True,
             model=str(root / "text_encoder"),
             hf_config=SimpleNamespace(minimax_h3_encoder_components=components),
             trust_remote_code=trust_remote_code,
-        )
+        ),
     )
 
 
@@ -583,7 +588,8 @@ def _cached_encoder_info():
     }
 
 
-def test_make_omni_output_mixed_warmup_and_real_request_metadata() -> None:
+def test_make_omni_output_mixed_warmup_and_real_request_metadata(monkeypatch) -> None:
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     model = _bare_encoder()
     real = _cached_encoder_info()
     output = model.make_omni_output(
@@ -722,3 +728,87 @@ def test_temporal_group_max_pool_causal_boundaries() -> None:
     assert lit(0) == [0]
     assert lit(4) == [1]
     assert lit(5) == [2]
+
+
+@pytest.mark.parametrize("enforce_eager", [False, True])
+def test_encoder_loads_vaes_on_cpu_for_staged_requests(monkeypatch, tmp_path, enforce_eager):
+    encoder, _ = _patch_encoder_constructors(monkeypatch, rank=0)
+    monkeypatch.setattr(encoder, "get_local_device", lambda: torch.device("cuda"))
+    config = _encoder_config(_component_root(tmp_path))
+    config.model_config.enforce_eager = enforce_eager
+    config.additional_config["_h3_staged_components"] = ["vae", "text_encoder"]
+    model = encoder.MiniMaxH3Encoder(vllm_config=config)
+    assert model.video_vae.load_device == model.audio_vae.load_device == torch.device("cpu")
+    assert model._offload_text is enforce_eager
+
+
+@pytest.mark.parametrize("completed", [[True], [False, True]])
+def test_chunked_prefill_keeps_text_until_a_request_finishes(completed):
+    model = _bare_encoder()
+    model._text_stager = Mock()
+    model.make_omni_output(torch.zeros(1, 5120), request_sample_eligible=[False])
+    model._text_stager.offload.assert_not_called()
+    model._token_tags = torch.tensor([1])
+    model.make_omni_output(torch.zeros(1, 5120), request_sample_eligible=completed)
+    model._text_stager.offload.assert_called_once_with()
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "kwargs"),
+    [
+        ("embed_multimodal", {}),
+        ("embed_input_ids", {"input_ids": None}),
+        ("forward", {"input_ids": None, "positions": None}),
+    ],
+)
+def test_encoder_stages_weights_before_each_entrypoint(monkeypatch, entrypoint, kwargs):
+    from vllm_omni.model_executor.models.minimax_h3.text_encoder import MiniMaxH3TextEncoderBackbone
+
+    model = _bare_encoder()
+    model._offload_text = True
+    model._text_stager = Mock()
+
+    def check_residency(self, *args, **kwargs):
+        self._text_stager.load.assert_called_once_with()
+        return 17
+
+    monkeypatch.setattr(MiniMaxH3TextEncoderBackbone, entrypoint, check_residency)
+    assert getattr(model, entrypoint)(**kwargs) == 17
+
+
+def test_encoder_unloads_components_on_error():
+    model = _bare_encoder()
+    model._offload_text = True
+    model._text_stager = Mock()
+    with pytest.raises(RuntimeError, match="test failure"), model._text_on_device():
+        raise RuntimeError("test failure")
+    model._text_stager.load.assert_called_once_with()
+    model._text_stager.offload.assert_called_once_with()
+    vae = Mock()
+    with pytest.raises(RuntimeError, match="test failure"), model._stage_vae(vae):
+        raise RuntimeError("test failure")
+    vae.load_to_device.assert_called_once_with()
+    vae.offload_to_cpu.assert_called_once_with()
+
+
+@pytest.mark.parametrize("supports_release", [False, True])
+def test_worker_releases_opt_in_model_after_warmup(supports_release):
+    from vllm_omni.worker.mixins import OmniWorkerMixin
+
+    calls = []
+
+    class BaseWorker:
+        def compile_or_warm_up_model(self):
+            calls.append("warmup")
+            return 17
+
+    class Worker(OmniWorkerMixin, BaseWorker):
+        pass
+
+    worker = object.__new__(Worker)
+    model = SimpleNamespace()
+    if supports_release:
+        model.release_idle_weights = lambda: calls.append("offload")
+    worker.model_runner = SimpleNamespace(model=model)
+    assert worker.compile_or_warm_up_model() == 17
+    assert calls == (["warmup", "offload"] if supports_release else ["warmup"])

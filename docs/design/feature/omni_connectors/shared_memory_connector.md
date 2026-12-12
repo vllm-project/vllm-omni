@@ -21,6 +21,7 @@ connectors:
 ## Notes
 
 - Auto-mode uses SharedMemoryConnector if no connector is declared for an edge.
+- Synchronous diffusion workers with a configured SHM connector register their stage ID at runner startup so the sender can verify peer visibility before the first payload.
 
 ---
 

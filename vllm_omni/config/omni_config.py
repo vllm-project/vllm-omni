@@ -2815,6 +2815,11 @@ class VllmOmniConfig:
             )
             for topology in pipeline_cfg.stages
         )
+        if pipeline_cfg.model_type == "minimax_h3_disaggregated_decode":
+            from vllm_omni.model_executor.models.minimax_h3.pipeline import distribute_component_offload
+
+            distribute_component_offload(stage_configs)
+
         if strategy_result is not None:
             from vllm_omni.config.composable_parallel import check_device_layout
 
