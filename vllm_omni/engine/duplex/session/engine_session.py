@@ -41,7 +41,7 @@ from vllm_omni.engine.duplex.config import (
 from vllm_omni.engine.duplex.contracts import DuplexFence
 from vllm_omni.engine.duplex.events import TurnEvent
 from vllm_omni.engine.duplex.session.action_ledger import ActionLedgerError, SessionActionLedger
-from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger
+from vllm_omni.engine.duplex.session.context_ledger import DuplexContextLedger, DuplexSourceRef
 from vllm_omni.engine.duplex.session.context_view import DuplexHistoryView
 from vllm_omni.engine.duplex.session.context_view import render_history_view as render_context_view
 from vllm_omni.engine.duplex.session.history_snapshot import DuplexHistorySnapshot, copy_history_message
@@ -542,6 +542,10 @@ class DuplexEngineSession:
     @property
     def history_revision(self) -> int:
         return self._conversation.revision
+
+    def history_sources_current(self, refs: tuple[DuplexSourceRef, ...]) -> bool:
+        revisions = {source.source_id: source.revision for source in self._conversation.sources.values()}
+        return all(revisions.get(ref.source_id) == ref.revision for ref in refs)
 
     def history_snapshot(self) -> DuplexHistorySnapshot:
         """Capture content and identities together, without yielding ownership."""

@@ -2236,3 +2236,66 @@ placeholder out of vocoder input; it does not close the resumable request.
 This filtering does not execute delegated work or supply the external Venus
 memory runtime. The [Realtime-Venus recipe](gh-file:recipes/inclusionAI/Realtime-Venus.md)
 defines the currently exposed serving scope and validation limitations.
+
+## Qwen budget selection and summary memory
+
+Qwen's deployment-owned context policy defaults to `legacy`, which delegates
+to the configured history policy (`full_history` by default). Budget modes
+are mutually exclusive with custom history policies and limits. Opt-in `budget`
+selection operates on complete exchanges after media binding and candidate L1
+rendering. System messages remain mandatory without separating a user from its
+answer. Rendering preserves source order. The final template, tools, media
+expansion and actual output-token reserve share one deployment context budget.
+Candidate prompts must also fit the Thinker's configured per-prompt audio and
+image counts. A mandatory-input overflow is an explicit error. Pending tool continuations pin
+their source turn; published anchors expire according to selected context
+rather than the legacy fixed message count. Before the next submission, a
+deleted or revised source retires its tool result and origin. A new user turn
+can proceed with the remaining valid results. If a bare `response.create`
+has lost its only follow-up, the client receives `context_source_unavailable`
+and subsequent session commands can proceed.
+
+For plugins declaring `uses_context_ledger`, ModelChannel calls
+`observe_history_context` synchronously with the captured versioned snapshot
+and session-owned ledger. Qwen uses that hook to invalidate memory and capture
+source references without passing a mutable ledger to prompt worker threads.
+If history changes during preparation, the session validates the sources used by
+the selected messages, merged audio, tool continuations and selected summary.
+Deleting or revising a dependency rejects the plan. Unrelated appends can
+arrive while the captured prompt proceeds to submission.
+The auxiliary runtime refreshes the same context before selecting background
+work and before accepting an asynchronous result.
+
+`budget_summary` reuses SessionMemoryRuntime's single private request slot.
+Successful prompt submission records omitted source references in model runtime
+state. Qwen selects complete text-bearing exchanges from that committed history,
+combines them with any valid previous summary, and renders a bounded stage-0
+request outside the session event loop. It captures source revisions before
+yielding. The request must pass both the runtime epoch/configuration fences and
+Qwen's source/previous-summary check before mailbox publication.
+
+Summary prompts use the checkpoint's ordinary assistant prefix and separate the
+extraction task from quoted conversation instructions. Empty, truncated,
+acknowledgment-only and explicit no-memory results cannot replace a valid
+summary. These checks reject known degenerate outputs; source validity alone
+does not establish the factual accuracy of model-generated memory. In
+particular, summarizing a truncated or partially played assistant reply can
+introduce fabricated facts that are carried forward by subsequent cumulative
+summaries.
+
+Summary nodes use flat source references instead of an ever-growing parent
+chain. Publication admits the replacement before retiring its predecessor.
+Because a single cumulative summary depends on every summarized source,
+selectively deleting or editing one covered source invalidates the whole
+summary and drops unrelated summarized facts until background summarization
+rebuilds from the remaining committed history.
+`DuplexContextLedger.remove` removes a derived node and its descendants, without
+changing authoritative history or reusing node IDs. The active summary and one
+attempted-work identity live in Qwen's session state, so unrelated history
+appends do not reset failed-work deduplication. Failed work leaves any valid
+previous summary available. Session re-leasing preserves valid memory; process
+recovery is outside this contract.
+
+The context budget bounds submitted tokens, and summary limits bound generated
+text and active work. Neither mechanism bounds resident authoritative history
+or the number of source references needed to validate a long-lived summary.

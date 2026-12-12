@@ -2351,6 +2351,7 @@ class DuplexSessionRunner:
         before_append: Callable[[], bool] | None = None,
         input_audio_parts: dict[str, dict[str, object] | None] | None = None,
         unanswered_source_ids: tuple[int, ...] = (),
+        tool_followup_only: bool = False,
     ) -> asyncio.Task[bool]:
         session = self.session
         model_state = self.model_state
@@ -2460,6 +2461,7 @@ class DuplexSessionRunner:
             on_append_accepted=on_append_accepted,
             on_append_prepared=self.memory.preempt_for_submission if interactive else None,
             before_append=before_append,
+            tool_followup_only=tool_followup_only,
         )
 
         self._reset_failed_append_tail()
@@ -3593,7 +3595,9 @@ class DuplexSessionRunner:
         ):
             # The plugin drops the waiting result only after this append is
             # accepted, so a failed submit leaves the next response.create armed.
-            await self._start_append({"type": "conversation"}, final=True, precreate_response=True)
+            await self._start_append(
+                {"type": "conversation"}, final=True, precreate_response=True, tool_followup_only=True
+            )
             return
         if session.unanswered_user_items():
             # Conversation items are context, not a turn. A model-native model

@@ -47,9 +47,11 @@ from vllm_omni.engine.duplex.contracts import (
     duplex_turn_id_from_request_id,
 )
 from vllm_omni.engine.duplex.plugin import (
+    DuplexContextChangedError,
     DuplexDataPlaneContext,
     DuplexInputCapacityError,
     DuplexRuntimeConfigError,
+    DuplexToolFollowupExpiredError,
     coerce_int,
     payload_turn_id,
     settle_response_runtime,
@@ -319,6 +321,7 @@ class ModelChannel:
         input_audio_parts: dict[str, dict[str, object] | None] | None = None,
         on_append_accepted: Callable[[float], None] | None = None,
         on_append_prepared: Callable[[], None] | None = None,
+        tool_followup_only: bool = False,
     ) -> tuple[bool, bool]:
         session = self._ctx.session
         if not session.capabilities.supports_input_append:
@@ -339,6 +342,7 @@ class ModelChannel:
                 operation_id=operation_id,
                 expected_epoch=expected_epoch,
                 on_append_prepared=on_append_prepared,
+                tool_followup_only=tool_followup_only,
                 input_audio_part=input_audio_part,
                 remaining_transcription_input=(
                     CommittedInputContinuation(remaining_input, input_audio_parts or {})
@@ -346,7 +350,12 @@ class ModelChannel:
                     else None
                 ),
             )
-        except (asyncio.CancelledError, DuplexInputCapacityError):
+        except (
+            asyncio.CancelledError,
+            DuplexInputCapacityError,
+            DuplexContextChangedError,
+            DuplexToolFollowupExpiredError,
+        ):
             raise
         except Exception as exc:
             logger.exception("Failed to append duplex runtime input: %s", exc)
@@ -393,6 +402,7 @@ class ModelChannel:
         input_audio_part: dict[str, object] | None,
         remaining_transcription_input: CommittedInputContinuation | None = None,
         on_append_prepared: Callable[[], None] | None = None,
+        tool_followup_only: bool = False,
     ) -> dict[str, object] | None:
         """Submit one planned append to the stage port and bind the resulting stage request."""
         session = self._ctx.session
@@ -537,6 +547,16 @@ class ModelChannel:
                 await self._ctx.history_calibration.before_prompt()
                 if session.epoch != fence.epoch or session.state != DuplexSessionState.OPEN:
                     raise DuplexFenceMismatchError(session.fence, fence)
+            snapshot = None
+            if self._ctx.plugin.uses_context_ledger:
+                snapshot = session.history_snapshot()
+                updated = self._ctx.plugin.retire_stale_tool_results(session.runtime_config, snapshot)
+                if updated is not None:
+                    session.replace_runtime_config(updated)
+                    if tool_followup_only and not self._ctx.plugin.has_pending_tool_followup(updated):
+                        raise DuplexToolFollowupExpiredError(
+                            "Tool continuation's source was edited or deleted", code="context_source_unavailable"
+                        )
             # Calibration can change history and response-owned runtime together.
             # Freeze the request only after that wait and its close/epoch fence.
             reservation = session.prepare_append(fence)
@@ -561,11 +581,11 @@ class ModelChannel:
             view_policy = self._ctx.plugin.context_view_policy(
                 stage_id=stage_id, runtime_config=self._ctx.manager.runtime_config
             )
-            if view_policy is None and not self._ctx.plugin.uses_history_context:
-                history, item_ids = session.history_for_prompt()
-                snapshot = None
-            else:
+            if snapshot is None and (view_policy is not None or self._ctx.plugin.uses_history_context):
                 snapshot = session.history_snapshot()
+            if snapshot is None:
+                history, item_ids = session.history_for_prompt()
+            else:
                 history, item_ids = session.history, snapshot.item_ids
             user_item_ids = tuple(
                 item_id
@@ -601,6 +621,14 @@ class ModelChannel:
                 self._ctx.plugin.bind_history_context(
                     state=self._ctx.model_state, snapshot=snapshot, ledger=session.context_ledger
                 )
+            if self._ctx.plugin.uses_context_ledger:
+                assert snapshot is not None
+                self._ctx.plugin.observe_history_context(
+                    snapshot=snapshot,
+                    ledger=session.context_ledger,
+                    state=self._ctx.model_state,
+                    runtime_config=session.runtime_config,
+                )
             append_plan = await self._ctx.plugin.prepare_append_plan(
                 request_id=request_id,
                 fence=fence,
@@ -622,6 +650,19 @@ class ModelChannel:
                 raise DuplexFenceMismatchError(session.fence, fence)
             if not isinstance(append_plan, DuplexAppendPlan):
                 raise TypeError("duplex plugin plan_append() must return DuplexAppendPlan")
+            if (
+                self._ctx.plugin.uses_context_ledger
+                and snapshot is not None
+                and session.history_revision != snapshot.history_revision
+                and (
+                    append_plan.history_sources is None
+                    or not session.history_sources_current(append_plan.history_sources)
+                )
+            ):
+                raise DuplexContextChangedError(
+                    "Conversation changed during context preparation; retry the response",
+                    code="context_changed",
+                )
             if on_append_prepared is not None:
                 on_append_prepared()
             prompt = dict(append_plan.prompt)
@@ -734,7 +775,7 @@ class ModelChannel:
                     }
                 ],
             }
-        except DuplexInputCapacityError:
+        except (DuplexInputCapacityError, DuplexContextChangedError):
             resource = session.request_resources.get((stage_id, request_id))
             if resource is not None and not resource.submitted:
                 try:
