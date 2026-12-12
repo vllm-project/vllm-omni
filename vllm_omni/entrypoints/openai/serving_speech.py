@@ -204,6 +204,15 @@ def _is_non_soundfile_container(content: bytes) -> bool:
     return is_adts or content.startswith(b"\x1a\x45\xdf\xa3") or content[4:8] == b"ftyp"
 
 
+def _is_token_only_pipeline(engine_client: Any) -> bool:
+    stages = getattr(engine_client, "stage_configs", ()) or ()
+    if len(stages) != 1:
+        return False
+    stage = stages[0]
+    topology = getattr(stage, "stage_pipeline_config", None) or stage
+    return getattr(topology, "final_output", False) and topology.final_output_type == "token"
+
+
 def _is_default_voice(voice, supported_speakers):
     """Check if a lowercased voice name is the placeholder default and not
     an actual registered/built-in speaker."""
@@ -3179,12 +3188,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             )
 
         try:
-            stages = getattr(self.engine_client, "stage_configs", ()) or ()
-            token_only = False
-            if len(stages) == 1:
-                stage = stages[0]
-                topology = getattr(stage, "stage_pipeline_config", None) or stage
-                token_only = getattr(topology, "final_output", False) and topology.final_output_type == "token"
+            token_only = _is_token_only_pipeline(self.engine_client)
             if request.response_mode == "token":
                 if not token_only:
                     return self.create_error_response("Token responses require a single-stage token pipeline.")
@@ -3443,6 +3447,8 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         batch_request: BatchSpeechRequest,
     ) -> BatchSpeechResponse | ErrorResponse:
         """Generate speech for multiple items concurrently."""
+        if _is_token_only_pipeline(self.engine_client):
+            raise ValueError("Batch speech is not supported by a token-only pipeline.")
         if self._diffusion_mode:
             raise ValueError("Batch speech is not supported in diffusion mode")
         if len(batch_request.items) > self._batch_max_items:

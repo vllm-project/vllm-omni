@@ -239,3 +239,44 @@ async def test_replay_checks_path_before_loading(monkeypatch, tmp_path):
     with pytest.raises(HTTPException, match="Trajectory not found") as exc:
         await replay_trajectory("sample", engine)
     assert exc.value.status_code == 404
+
+
+@pytest.mark.parametrize(("output_type", "status_code"), [("token", 400), ("audio", 200)])
+def test_batch_speech_route_rejects_token_pipeline(output_type, status_code):
+    from unittest.mock import AsyncMock
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from vllm_omni.entrypoints.openai.api_server import router
+    from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
+
+    generate = AsyncMock(return_value=("audio", "audio/wav"))
+    handler = SimpleNamespace(
+        engine_client=SimpleNamespace(stage_configs=[_stage(output=output_type)], errored=False),
+        _diffusion_mode=False,
+        _batch_max_items=8,
+        _check_model=AsyncMock(return_value=None),
+        _merge_batch_item=lambda request, item: item,
+        _validate_tts_request=lambda request: None,
+        _generate_audio_bytes=generate,
+    )
+
+    async def create_batch(request):
+        return await OmniOpenAIServingSpeech.create_speech_batch(handler, request)
+
+    handler.create_speech_batch = create_batch
+    app = FastAPI()
+    app.include_router(router)
+    app.state.openai_serving_speech = handler
+    app.state.enable_server_load_tracking = False
+
+    with TestClient(app) as client:
+        response = client.post("/v1/audio/speech/batch", json={"items": [{"input": "hello"}]})
+    assert response.status_code == status_code
+    if output_type == "token":
+        assert "token-only pipeline" in response.json()["detail"]
+        generate.assert_not_awaited()
+    else:
+        assert response.json()["succeeded"] == 1
+        generate.assert_awaited_once()
