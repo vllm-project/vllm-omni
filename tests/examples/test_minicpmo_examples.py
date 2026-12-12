@@ -152,9 +152,20 @@ def _run_curl_example(tmp_path: Path, *args: str) -> dict:
     return json.loads(body_file.read_text())
 
 
-@pytest.mark.parametrize("args", [("text",), ("use_audio", '["text"]')], ids=["text_audio_out", "text_only"])
-def test_curl_payload_resolves_against_deploy_defaults(tmp_path, args):
+@pytest.mark.parametrize(
+    ("args", "modalities"),
+    [
+        (("text",), None),
+        (("use_audio", '["text"]'), ["text"]),
+        (("use_audio", ' [ "text" ] '), ["text"]),
+        (("text", "['text']"), ["text"]),
+        (("text", '["text", "audio"]'), ["text", "audio"]),
+    ],
+)
+def test_curl_payload_resolves_against_deploy_defaults(tmp_path, args, modalities):
     body = _run_curl_example(tmp_path, *args)
+    assert body["modalities"] == modalities
+    assert body["chat_template_kwargs"]["use_tts_template"] is (modalities != ["text"])
     defaults = _deploy_stage_defaults()
     stage_configs = [
         # The stage config marks the tokenizer-owning stage as the comprehension stage.

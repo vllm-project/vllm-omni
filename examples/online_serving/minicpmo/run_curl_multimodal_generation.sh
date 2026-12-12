@@ -104,7 +104,9 @@ sampling_params_list='[
 # TTS speech path needs use_tts_template at the request root (curl does not
 # flatten nested extra_body). Skip it when the caller asked for text-only.
 USE_TTS_TEMPLATE=true
-if [[ "$MODALITIES" == '["text"]' || "$MODALITIES" == "['text']" ]]; then
+text_only='^[[:space:]]*\[[[:space:]]*"text"[[:space:]]*\][[:space:]]*$'
+if [[ "$MODALITIES" == "['text']" || "$MODALITIES" =~ $text_only ]]; then
+  MODALITIES='["text"]'
   USE_TTS_TEMPLATE=false
 fi
 
