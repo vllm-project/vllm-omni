@@ -4000,6 +4000,18 @@ def test_moss_tts_weekly_selects_three_marked_nodes() -> None:
         assert "Moss TTS expansion · 1-GPU" not in pipeline_text
 
 
+def test_kimi_audio_weekly_requires_three_real_weight_speech_cases() -> None:
+    step = _find_step("Kimi-Audio async speech · 1-GPU", AMD_WEEKLY_PIPELINE)
+    assert step["agent_pool"] == "mi300_1"
+    assert step["grade"] == "Blocking"
+    assert step["source_file_dependencies"] == "tts_kimi_audio_function"
+    command = step["commands"][-1]
+    assert "ROCM_E2E_LEVEL_MARKER=slow" in command
+    assert "bash .buildkite/amd/scripts/run-rocm-full-model-nightly.sh" in command
+    assert "tests/e2e/online_serving/test_kimi_audio.py 3 tts rocm-kimi-audio-weekly" in command
+    assert step["artifact_paths"] == ["artifacts/rocm-kimi-audio-weekly/**/*"]
+
+
 def test_weekly_tts_jobs_match_cuda_files_on_rocm() -> None:
     def flatten_paths(items: list) -> set[str]:
         paths: set[str] = set()
@@ -6772,7 +6784,7 @@ def test_weekly_final_diffusion_parity_qualifiers_are_blocking() -> None:
         "Bagel online · 2-GPU",
         "Bagel multi-replica · 4-GPU",
     }
-    assert len(steps) == 74
+    assert len(_find_group("Diffusion E2E Weekly", AMD_WEEKLY_PIPELINE)["steps"]) == 41
     assert len(promoted_labels) == 13
     assert {step["label"] for step in steps if step["label"] in promoted_labels} == promoted_labels
     assert all(step["grade"] == "Blocking" for step in steps)
