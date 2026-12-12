@@ -56,19 +56,18 @@ class BagelModelState(OmniModelState):
         for row, req_id in enumerate(input_batch.req_ids):
             start = int(input_batch.num_computed_tokens_np[row])
             end = start + int(input_batch.num_scheduled_tokens[row])
-            layout = None
-            for feature in self.encoder_cache.mm_features.get(req_id, ()):
-                position = feature.mm_position
-                if (
-                    feature.modality == "img2img"
-                    and start <= position.offset
-                    and position.offset + position.length <= end
-                ):
-                    layout = self._edit_layouts[feature.identifier]
-                    break
-            layouts.append(layout)
+            features = self.encoder_cache.mm_features.get(req_id, ())
+            layouts.append(self._get_img2img_layout(features, start, end))
         inputs["img2img_layouts"] = layouts
         return inputs
+
+    def _get_img2img_layout(self, features, start: int, end: int):
+        """BAGEL routes the first complete edit block in the scheduled window."""
+        for feature in features:
+            position = feature.mm_position
+            if feature.modality == "img2img" and start <= position.offset and position.offset + position.length <= end:
+                return self._edit_layouts[feature.identifier]
+        return None
 
     def prepare_dummy_inputs(self, num_reqs, num_tokens):
         inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)

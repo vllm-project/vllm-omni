@@ -83,7 +83,8 @@ def test_route_scheduled_views(mocker, views, start):
         SimpleNamespace(modality="img2img", identifier=i, mm_position=PlaceholderRange(1 + 7 * i, 7, mask))
         for i in range(views)
     ]
-    state.encoder_cache = SimpleNamespace(mm_features={"views": features})
+    # A second traversal would lose any views consumed by BAGEL's first pass.
+    state.encoder_cache = SimpleNamespace(mm_features={"views": iter(features)})
     state._edit_layouts = {i: (3, 3, 64, 48) for i in range(views)}
     tokens = [3] + [2] * (7 * views) + [4]
     positions, delta = model.get_mrope_input_positions(tokens, features)
@@ -97,6 +98,8 @@ def test_route_scheduled_views(mocker, views, start):
         num_scheduled_tokens=counts,
     )
     inputs = state.prepare_inputs(batch, None)
+    assert inputs["img2img_layouts"][0] is None
+    assert inputs["input_ids"] is batch.input_ids
     adjusted = model._adjust_positions_for_img2img(
         inputs["positions"], batch.input_ids, counts, inputs["img2img_layouts"]
     )
@@ -110,6 +113,25 @@ def test_route_scheduled_views(mocker, views, start):
         "prefill_position_count": len(tokens),
         "ropes": [len(tokens) + delta + 2],
     }
+
+
+def test_view_window_clips_patches_and_skips_decode(mocker):
+    from vllm_omni.model_executor.models.sensenova_vision.model_state import ScheduledViews, SenseNovaVisionModelState
+    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+
+    state = object.__new__(SenseNovaVisionModelState)
+    feature = SimpleNamespace(modality="img2img", identifier="view", mm_position=PlaceholderRange(1, 10))
+    state.encoder_cache = SimpleNamespace(mm_features={"partial": [feature], "decode": [feature]})
+    state._edit_layouts = {"view": (6, 3, 64, 48)}
+    batch = SimpleNamespace(
+        req_ids=["partial", "decode"],
+        input_ids=torch.zeros(4),
+        num_computed_tokens_np=[2, 11],
+        num_scheduled_tokens=[3, 1],
+    )
+    mocker.patch.object(OmniModelState, "prepare_inputs", return_value={"positions": torch.zeros(1, 4)})
+    layouts = state.prepare_inputs(batch, None)["img2img_layouts"]
+    assert layouts == [ScheduledViews([(0, 3)], (64, 48), 5), None]
 
 
 def test_img2img_caption_decode_continues_compressed_positions():
