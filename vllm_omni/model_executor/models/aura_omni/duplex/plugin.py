@@ -745,8 +745,9 @@ class AuraDuplexPlugin(DuplexModelPlugin):
         *,
         call_id: str,
         history_len: int,
+        name: str | None = None,
     ) -> dict[str, object] | None:
-        del history_len
+        del history_len, name
         batch = runtime_config.get("aura_tool_batch")
         updated = dict(runtime_config)
         updated["aura_tool_batch"] = [*(batch if isinstance(batch, list) else ()), call_id]
