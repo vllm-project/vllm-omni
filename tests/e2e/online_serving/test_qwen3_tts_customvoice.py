@@ -261,7 +261,7 @@ def _output_to_wav(output: str) -> bytes:
 @pytest.mark.core_model
 @pytest.mark.advanced_model
 @pytest.mark.tts
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", run_server_params, indirect=True)
 def test_run_stage_chain_returns_speech(omni_server, run_level: str) -> None:
     """Ensure calling /v1/run once per stage, posting each response as the next request, returns the speech."""
@@ -284,7 +284,7 @@ def test_run_stage_chain_returns_speech(omni_server, run_level: str) -> None:
 @pytest.mark.core_model
 @pytest.mark.advanced_model
 @pytest.mark.tts
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_run_stage_chain_across_single_stage_servers(run_level: str) -> None:
     """Ensure servers that each run one stage chain /v1/run calls into the speech."""
     request_config = {"input": get_prompt(), "voice": "vivian", "response_format": "wav"}
@@ -308,7 +308,7 @@ def test_run_stage_chain_across_single_stage_servers(run_level: str) -> None:
 
 @pytest.mark.core_model
 @pytest.mark.tts
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", run_server_params, indirect=True)
 @pytest.mark.parametrize(
     "edit",

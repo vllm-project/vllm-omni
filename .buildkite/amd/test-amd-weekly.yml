@@ -2754,3 +2754,54 @@ steps:
               fi
             fi
             (exit "$$status")
+
+  - group: "ROCm Parity Weekly"
+    steps:
+      # CUDA WEEKLY "TTS · H100", "Omni · H100 · Single-GPU" and the Chatterbox
+      # and Kimi-Audio cases that run on MI300.
+      - label: "Speech and Omni Parity · 1-GPU"
+        agent_pool: mi300_1
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 240
+        source_file_dependencies: tts_yue2_weekly
+        env:
+          ROCM_DIFFUSION_RUN_LEVEL: full_model
+          VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
+          VLLM_USE_DEEP_GEMM: "0"
+          VLLM_MOE_USE_DEEP_GEMM: "0"
+        artifact_paths:
+          - artifacts/rocm-tts-omni-parity-weekly/**/*
+        commands:
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            1 36 220m rocm-tts-omni-parity-weekly
+            tests/e2e/online_serving/test_audex_tta.py
+            tests/e2e/online_serving/test_audex_tts.py
+            tests/e2e/offline_inference/test_chatterbox.py
+            tests/e2e/online_serving/test_chatterbox.py
+            tests/e2e/online_serving/test_yue2.py
+            tests/e2e/online_serving/test_kimi_audio.py
+            tests/e2e/online_serving/test_joyai_vl_delegation.py
+            tests/e2e/online_serving/test_nemotron_voicechat_duplex.py
+            -m 'rocm and MI325 and cards_1 and not nvidia_only'
+
+      # CUDA WEEKLY "Omni · L4 · 4-GPU" Qwen2.5-Omni AutoRound W4A16 cases.
+      - label: "Omni Parity · Qwen2.5-Omni AutoRound W4A16 · 4-GPU"
+        agent_pool: mi300_4
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 150
+        source_file_dependencies: omni_qwen2_5_omni_expansion
+        env:
+          ROCM_DIFFUSION_RUN_LEVEL: full_model
+        artifact_paths:
+          - artifacts/rocm-qwen2-5-omni-autoround-weekly/**/*
+        commands:
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            4 5 130m rocm-qwen2-5-omni-autoround-weekly
+            tests/e2e/offline_inference/test_qwen2_5_omni_autoround_w4a16_expansion.py
+            -m 'rocm and MI325 and cards_4 and not nvidia_only'

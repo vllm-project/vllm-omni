@@ -34,7 +34,7 @@ def test_minicpmo_kstep_is_on_by_default():
     cuda = {s["stage_id"]: s for s in config["platforms"]["cuda"]["stages"]}
     extra = config["connectors"]["connector_of_shared_memory"]["extra"]
 
-    assert cuda[1]["speculative_config"]["num_speculative_tokens"] == 15
+    assert cuda[1]["speculative_config"]["num_speculative_tokens"] == 24
     assert cuda[1]["async_scheduling"] is False
     assert cuda[1]["default_sampling_params"]["stop_token_ids"] == [1]
     assert extra["cfm_cross_bucket_merge"] is True

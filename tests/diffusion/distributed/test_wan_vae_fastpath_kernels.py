@@ -49,6 +49,7 @@ pytestmark = [
     *hardware_marks(res={"cuda": "L4"}, num_cards=1),
     pytest.mark.diffusion,
     pytest.mark.skipif(DEVICE == "cuda" and not torch.cuda.is_available(), reason="CUDA, XPU, or MUSA required"),
+    pytest.mark.nvidia_only,
 ]
 
 LOW_PRECISION = [torch.bfloat16, torch.float16]

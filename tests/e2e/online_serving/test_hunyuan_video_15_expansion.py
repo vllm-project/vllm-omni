@@ -64,7 +64,7 @@ def _get_diffusion_feature_cases(model: str):
             ),
             id="single_card_cpu_offload",
             marks=[
-                *hardware_marks(res={"cuda": "H100", "npu": "A2"}),
+                *hardware_marks(res={"cuda": "H100", "npu": "A2", "rocm": "MI325"}),
                 pytest.mark.slow,
             ],
         ),
