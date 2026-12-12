@@ -38,6 +38,18 @@ Cache methods trade minimal quality for significant speedup. Quality loss is typ
 MiniMax-H3 decode latency. It preserves the video encoder and audio VAE but
 can change generated pixels. Enable it with `additional_config.lightvae_decoder_path`.
 
+#### MiniMax-H3 Stitched Tile Merge
+
+`additional_config.video_vae_stitch_tiles` (default `false`) merges the decoded
+video VAE tiles directly into the output buffer instead of materializing
+blended tiles and concatenating rows. Decoded frames are bit-identical; only
+the merge step changes. The regular H3 pipeline and the separate decoder
+pipeline accept this setting; encode-only stages ignore it.
+
+```bash
+--additional-config '{"video_vae_stitch_tiles":true}'
+```
+
 #### Experimental MiniMax-H3 Reference Isolation
 
 `--kv-isolate` changes MiniMax-H3's bidirectional attention: visual-reference

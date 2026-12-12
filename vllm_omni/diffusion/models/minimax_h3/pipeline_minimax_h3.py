@@ -233,6 +233,7 @@ from .vae import (
     vae_compile_allowed,
 )
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
+from .vae_stitch import resolve_h3_video_vae_stitch_tiles
 from .variant import BASE_H3, FASTH3_PREVIEW, H3Variant, control_task
 from .vdnh3 import VDNCheckpoint
 
@@ -1626,6 +1627,7 @@ class MiniMaxH3Pipeline(
                 ),
                 lightvae_decoder_path=lightvae_decoder_path,
                 stack_decode_tiles=od_config.vae_stack_tiles,
+                stitch_tiles=resolve_h3_video_vae_stitch_tiles(od_config.additional_config or {}),
                 quantization_config=od_config.quantization_config,
                 allow_decoder_compile=vae_compile_allowed(
                     bool(od_config.enforce_eager),
