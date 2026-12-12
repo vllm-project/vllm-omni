@@ -14,6 +14,10 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 
 from vllm_omni.diffusion.attention.ops.block_sparse import require_fastvideo_sparse, resolve_block_sparse_provider
+from vllm_omni.diffusion.attention.fasth3_ascend import (
+    require_mindie_vsa_attention,
+    resolve_fasth3_ascend_attention,
+)
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.sched.sigma_schedule import DMD2SigmaSchedule
 from vllm_omni.errors import OmniClientError
@@ -52,10 +56,16 @@ def _scheduled_vsa_specs(od_config: OmniDiffusionConfig) -> list[tuple[str, Atte
 
 def _resolve_vsa_provider(spec: AttentionSpec, dtype: torch.dtype, tile_size: int) -> None:
     """Resolve the sparse provider and precision ``spec`` runs with on this worker's device and tile."""
+    device = get_local_device()
+    if device.type == "npu" and tile_size in (64, 128):
+        mode, _ = resolve_fasth3_ascend_attention()
+        if mode is not None:
+            require_mindie_vsa_attention(validate_signature=True)
+        return
     provider = resolve_block_sparse_provider(
         spec.fastvideo_vsa_provider,
         spec.fastvideo_vsa_precision,
-        get_local_device(),
+        device,
         dtype,
         128,
         block_size=tile_size,

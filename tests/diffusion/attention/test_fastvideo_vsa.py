@@ -258,7 +258,8 @@ def test_sdpa_fallback_never_attends_the_structural_padding(monkeypatch):
     assert torch.count_nonzero(baseline[:, valid:]) == 0
 
 
-def test_xpu_sdpa_fallback_never_attends_the_structural_padding(monkeypatch):
+@pytest.mark.parametrize("device", ["xpu", "npu"])
+def test_device_sdpa_fallback_never_attends_the_structural_padding(monkeypatch, device):
     impl = FastVideoVSAImpl(
         num_heads=2,
         head_size=8,
@@ -274,12 +275,14 @@ def test_xpu_sdpa_fallback_never_attends_the_structural_padding(monkeypatch):
         cu_seqlens_q=torch.tensor([0, valid], dtype=torch.int32),
         cu_seqlens_k=torch.tensor([0, valid], dtype=torch.int32),
     )
-    monkeypatch.setattr(impl.sdpa_fallback, "forward", impl.sdpa_fallback.forward_cuda)
+    fallback = "forward_npu" if device == "npu" else "forward"
+    monkeypatch.setattr(impl.sdpa_fallback, fallback, impl.sdpa_fallback.forward_cuda)
+    forward = getattr(impl, f"forward_{device}")
 
-    baseline = impl.forward_xpu(query, query, query, AttentionMetadata(packed_padding=padding, extra={}))
+    baseline = forward(query, query, query, AttentionMetadata(packed_padding=padding, extra={}))
     perturbed_input = query.clone()
     perturbed_input[:, valid:] += 100.0
-    perturbed = impl.forward_xpu(
+    perturbed = forward(
         perturbed_input, perturbed_input, perturbed_input, AttentionMetadata(packed_padding=padding, extra={})
     )
 

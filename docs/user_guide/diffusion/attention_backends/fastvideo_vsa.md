@@ -99,6 +99,27 @@ stages:
 
 </details>
 
+### FastH3 on Ascend
+
+With `FASTVIDEO_VSA` selected, set these environment variables before starting
+the server to choose how FastH3 video attention runs.
+
+| Mode | Startup environment |
+| --- | --- |
+| Default NPU attention (SDPA) | Leave both variables unset. |
+| MindIE SD dense | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=dense` |
+| VSA with trained gate | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=vsa VLLM_OMNI_FASTH3_ASCEND_SPARSITY=0.9` |
+| BSA | `VLLM_OMNI_FASTH3_ASCEND_EXPERIMENT=bsa VLLM_OMNI_FASTH3_ASCEND_SPARSITY=0.8` |
+
+Sparsity is in `[0, 1)`. BSA requires an explicit value. VSA uses the
+checkpoint's target sparsity if omitted. Dense takes no sparsity value. The
+fine attention precision and backend are set with `VLLM_OMNI_FASTH3_ASCEND_PRECISION`
+and `VLLM_OMNI_FASTH3_ASCEND_BSA_BACKEND`. Explicit modes use the MindIE SD
+`vsa_attention` API from revision `884ea0403ca3ca23d7341f4ec07ac9aa7c67ca69`
+([MindIE SD PR #1065](https://gitcode.com/Ascend/MindIE-SD/pull/1065)).
+The operator accepts matching BSND Q/K/V and a projected gate in VSA mode,
+and returns a BSND tensor matching the unpadded query.
+
 ## Choose top-k
 
 The four-step FastH3 adapter uses 64-token video blocks and keeps all prefix
