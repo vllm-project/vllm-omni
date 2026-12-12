@@ -233,6 +233,7 @@ from .vae import (
     vae_compile_allowed,
 )
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
+from .vae_tile_balance import resolve_video_tile_balance_max_tasks
 from .variant import BASE_H3, FASTH3_PREVIEW, H3Variant, control_task
 from .vdnh3 import VDNCheckpoint
 
@@ -1631,6 +1632,7 @@ class MiniMaxH3Pipeline(
                     bool(od_config.enforce_eager),
                     current_omni_platform,
                 ),
+                encode_tile_balance_max_tasks=resolve_video_tile_balance_max_tasks(od_config.additional_config),
             )
             audio_vae_factory = partial(
                 MiniMaxH3AudioVAE,
