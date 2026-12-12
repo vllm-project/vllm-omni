@@ -16,6 +16,7 @@
 
 import math
 import struct
+from collections import OrderedDict
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from copy import copy
@@ -42,7 +43,11 @@ from vllm.platforms import current_platform
 
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.layers.activation import SiluAndMul
-from vllm_omni.diffusion.models.hy_nomas.decoder_attention import packed_local_attention
+from vllm_omni.diffusion.models.hy_nomas.decoder_attention import (
+    choose_halo_grid,
+    packed_local_attention,
+    plan_halo_local_attention,
+)
 from vllm_omni.diffusion.models.hy_nomas.decoder_fp8 import BLOCK_SIZE, validate_fp8_checkpoint
 from vllm_omni.diffusion.models.hy_nomas.decoder_kernels import apply_mrope, split_norm_rope
 
@@ -117,7 +122,24 @@ def unpatchify(tokens: torch.Tensor, grid: tuple[int, int, int]) -> torch.Tensor
 
 def mrope_tables(arch: PixelUMMArchitecture, grid: tuple[int, int, int], device) -> tuple[torch.Tensor, torch.Tensor]:
     """cos/sin [1, T*H*W, 1, head_dim] for a T/H/W-ordered grid, laid out [T | H | W]."""
-    axes = [torch.arange(size, device=device) for size in grid]
+    return mrope_tables_region(arch, grid[0], 0, grid[1], 0, grid[2], device)
+
+
+def mrope_tables_region(
+    arch: PixelUMMArchitecture,
+    frames: int,
+    h_start: int,
+    h_end: int,
+    w_start: int,
+    w_end: int,
+    device,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """cos/sin [1, T*h_local*w_local, 1, head_dim] using global T/H/W coordinates."""
+    axes = (
+        torch.arange(frames, device=device),
+        torch.arange(h_start, h_end, device=device),
+        torch.arange(w_start, w_end, device=device),
+    )
     positions = torch.meshgrid(*axes, indexing="ij")
     thetas = (arch.rope_theta_t, arch.rope_theta_hw, arch.rope_theta_hw)
     cos_parts, sin_parts = [], []
@@ -266,7 +288,9 @@ class PixelUMMAttention(nn.Module):
             skip_sequence_parallel=True,
         )
 
-    def forward(self, hidden_states, cos, sin, neighborhoods=None, packed=None) -> torch.Tensor:
+    def forward(
+        self, hidden_states, cos, sin, neighborhoods=None, packed=None, *, halo_plan=None, halo_group=None
+    ) -> torch.Tensor:
         batch, count, _ = hidden_states.shape
         dim = self.arch.head_dim
         if self.q_proj is None:
@@ -285,7 +309,9 @@ class PixelUMMAttention(nn.Module):
         key = prepare_qk(key, cos, sin, self.k_norm_t, self.k_norm_hw, sections, value.dtype)
         # Keep K/V compressed through neighborhood gathering. The shared backend
         # selects fused GQA where supported and owns the equal-head fallback.
-        if packed is not None:
+        if halo_plan is not None:
+            output = halo_plan(self.attention, query, key, value, halo_group)
+        elif packed is not None:
             # One varlen call reads every tile's neighborhood (decoder_attention.py).
             output = packed(self.attention, query, key, value)
         elif neighborhoods is None:
@@ -333,9 +359,19 @@ class PixelUMMBlock(nn.Module):
         self.mlp = PixelUMMMLP(arch, prefix=f"{prefix}.mlp", fp8=fp8)
 
     def forward(
-        self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor, neighborhoods=None, packed=None
+        self,
+        x: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        neighborhoods=None,
+        packed=None,
+        *,
+        halo_plan=None,
+        halo_group=None,
     ) -> torch.Tensor:
-        x = x + self.attn(self.input_norm(x), cos, sin, neighborhoods, packed)
+        x = x + self.attn(
+            self.input_norm(x), cos, sin, neighborhoods, packed, halo_plan=halo_plan, halo_group=halo_group
+        )
         return x + self.mlp(self.post_attn_norm(x))
 
 
@@ -354,6 +390,8 @@ class PixelUMMHead(nn.Module):
 
 class PixelUMMDecoderModel(nn.Module):
     """`forward(latent [B,32,L,h,w], xt [B,3,4L,32h,32w]) -> x0 prediction`."""
+
+    _PLAN_CACHE_MAXSIZE = 8
 
     def __init__(
         self,
@@ -378,6 +416,47 @@ class PixelUMMDecoderModel(nn.Module):
         )
         self.final_norm = RMSNorm(hidden, eps=arch.rms_norm_eps)
         self.head = PixelUMMHead(hidden, prefix=f"{prefix}.head")
+        self._plan_cache: OrderedDict[tuple, tuple] = OrderedDict()
+        self._halo_plan_cache: OrderedDict[tuple, tuple] = OrderedDict()
+
+    def _get_forward_plan(
+        self,
+        grid: tuple[int, int, int],
+        tokens: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, object, object]:
+        batch = tokens.shape[0]
+        device = tokens.device
+        dtype = tokens.dtype
+        attention = self.layers[0].attn.attention
+        backend = getattr(attention, "attn_backend", None)
+        cacheable = not torch.is_grad_enabled()
+        key = (grid, self.local_attention_tile, batch, dtype, device, id(backend))
+        if cacheable:
+            cached = self._plan_cache.get(key)
+            if cached is not None:
+                self._plan_cache.move_to_end(key)
+                return cached
+        with torch.inference_mode(False), torch.no_grad():
+            cos, sin = mrope_tables(self.arch, grid, device)
+            layout = (
+                local_attention_layout(grid, self.local_attention_tile, device) if self.local_attention_tile else None
+            )
+            perm = None
+            inverse = None
+            neighborhoods = None
+            packed = None
+            if layout is not None:
+                perm, inverse, neighborhoods = layout
+                cos = cos[:, perm].contiguous()
+                sin = sin[:, perm].contiguous()
+                # Every layer's attention shares one backend and one packed plan.
+                packed = packed_local_attention(attention, neighborhoods, tokens)
+        plan = (cos, sin, perm, inverse, neighborhoods, packed)
+        if cacheable:
+            self._plan_cache[key] = plan
+            if len(self._plan_cache) > self._PLAN_CACHE_MAXSIZE:
+                self._plan_cache.popitem(last=False)
+        return plan
 
     def forward(self, latent: torch.Tensor, xt: torch.Tensor) -> torch.Tensor:
         if latent.ndim != 5 or latent.shape[1] != LATENT_CHANNELS:
@@ -400,26 +479,199 @@ class PixelUMMDecoderModel(nn.Module):
             )
             condition = condition.permute(0, 1, 2, 4, 3, 5, 6).reshape(batch, -1, self.arch.hidden_size)
             tokens = tokens + condition.to(tokens.device)
-            cos, sin = mrope_tables(self.arch, grid, tokens.device)
-            layout = None
-            if self.local_attention_tile:
-                layout = local_attention_layout(grid, self.local_attention_tile, tokens.device)
-            neighborhoods = None
-            packed = None
-            if layout is not None:
-                perm, inverse, neighborhoods = layout
+            cos, sin, perm, inverse, neighborhoods, packed = self._get_forward_plan(grid, tokens)
+            if perm is not None:
                 tokens = tokens[:, perm]
-                cos = cos[:, perm]
-                sin = sin[:, perm]
-                # Every layer's attention shares one backend and one packed plan.
-                packed = packed_local_attention(self.layers[0].attn.attention, neighborhoods, tokens)
             for layer in self.layers:
                 tokens = layer(tokens, cos, sin, neighborhoods, packed)
             tokens = self.final_norm(tokens)
-            if layout is not None:
-                tokens = tokens[:, inverse.to(tokens.device)]
+            if inverse is not None:
+                tokens = tokens[:, inverse]
         # The source runs the head after leaving autocast (forward_features returns first).
         return unpatchify(self.head(tokens), grid)
+
+    def _get_halo_plan(
+        self,
+        grid: tuple[int, int, int],
+        batch: int,
+        dtype: torch.dtype,
+        device: torch.device,
+        process_group: dist.ProcessGroup,
+    ):
+        world_size = dist.get_world_size(process_group)
+        rank = dist.get_rank(process_group)
+        attention = self.layers[0].attn.attention
+        backend = getattr(attention, "attn_backend", None)
+        cacheable = not torch.is_grad_enabled()
+        key = (grid, self.local_attention_tile, world_size, rank, batch, dtype, device, id(backend))
+        if cacheable:
+            cached = self._halo_plan_cache.get(key)
+            if cached is not None:
+                self._halo_plan_cache.move_to_end(key)
+                return cached
+        with torch.inference_mode(False), torch.no_grad():
+            built = plan_halo_local_attention(
+                grid=grid,
+                tile=self.local_attention_tile,
+                latent_token_grid=LATENT_TOKEN_GRID,
+                world_size=world_size,
+                rank=rank,
+                batch=batch,
+                dtype=dtype,
+                device=device,
+                attention=attention,
+            )
+            if built is None:
+                return None
+            my_box, boxes, perm, inverse, halo_attn = built
+            cos, sin = mrope_tables_region(
+                self.arch, grid[0], my_box.token_h0, my_box.token_h1, my_box.token_w0, my_box.token_w1, device
+            )
+            cos = cos[:, perm].contiguous()
+            sin = sin[:, perm].contiguous()
+        plan = (my_box, boxes, cos, sin, perm, inverse, halo_attn)
+        if cacheable:
+            self._halo_plan_cache[key] = plan
+            if len(self._halo_plan_cache) > self._PLAN_CACHE_MAXSIZE:
+                self._halo_plan_cache.popitem(last=False)
+        return plan
+
+    def forward_halo(
+        self,
+        latent: torch.Tensor,
+        xt: torch.Tensor,
+        *,
+        process_group: dist.ProcessGroup,
+        output_rank: int = 0,
+        all_ranks: bool = False,
+    ) -> torch.Tensor | None:
+        """Exact intra-window Spatial-Tile Halo-SP forward across ``process_group``."""
+        if latent.ndim != 5 or latent.shape[1] != LATENT_CHANNELS:
+            raise ValueError(f"expected DCAE latent [B,{LATENT_CHANNELS},L,h,w], got {tuple(latent.shape)}")
+        batch, _, frames, height, width = latent.shape
+        pixel_shape = (batch, 3, frames * TUBELET[0], height * 32, width * 32)
+        if tuple(xt.shape) != pixel_shape:
+            raise ValueError(f"xt {tuple(xt.shape)} != expected {pixel_shape}")
+        dtype = latent.dtype
+        grid = (frames, height * LATENT_TOKEN_GRID, width * LATENT_TOKEN_GRID)
+        plan = self._get_halo_plan(grid, batch, dtype, latent.device, process_group)
+        if plan is None:
+            return None
+        my_box, boxes, cos, sin, perm, inverse, halo_attn = plan
+        lh0, lh1, lw0, lw1 = my_box.latent_h0, my_box.latent_h1, my_box.latent_w0, my_box.latent_w1
+        local_h = lh1 - lh0
+        local_w = lw1 - lw0
+        local_grid = (frames, local_h * LATENT_TOKEN_GRID, local_w * LATENT_TOKEN_GRID)
+        # Every layer exchanges halo K/V with peers. A local failure must not
+        # skip those exchanges, or peers would wait on transfers that never
+        # come; finish the communication with placeholders, then raise.
+        launched = 0
+
+        def _mark_launched() -> None:
+            nonlocal launched
+            launched += 1
+
+        def _tracked_halo(attention, query, key, value, group):
+            return halo_attn(attention, query, key, value, group, on_launch=_mark_launched)
+
+        error: Exception | None = None
+        local_video: torch.Tensor | None = None
+        try:
+            latent_local = latent[:, :, :, lh0:lh1, lw0:lw1].contiguous()
+            xt_local = xt[:, :, :, lh0 * 32 : lh1 * 32, lw0 * 32 : lw1 * 32].contiguous()
+            if dtype in (torch.bfloat16, torch.float16):
+                context = torch.autocast(device_type=latent.device.type, dtype=dtype)
+            else:
+                context = nullcontext()
+            with context:
+                tokens, _ = self.embed(patchify(xt_local.to(dtype)))
+                condition, _ = self.cond_proj(latent_local.to(dtype).permute(0, 2, 3, 4, 1))
+                condition = condition.view(
+                    batch, frames, local_h, local_w, LATENT_TOKEN_GRID, LATENT_TOKEN_GRID, self.arch.hidden_size
+                )
+                condition = condition.permute(0, 1, 2, 4, 3, 5, 6).reshape(batch, -1, self.arch.hidden_size)
+                tokens = tokens + condition.to(tokens.device)
+                tokens = tokens[:, perm]
+                for layer in self.layers:
+                    tokens = layer(tokens, cos, sin, halo_plan=_tracked_halo, halo_group=process_group)
+                tokens = self.final_norm(tokens)
+                tokens = tokens[:, inverse]
+            local_video = unpatchify(self.head(tokens), local_grid).contiguous()
+        except Exception as exc:
+            error = exc
+            del exc
+            # K/V take the latent dtype: autocast for half precision, fp32 weights otherwise.
+            for _ in range(launched, len(self.layers)):
+                halo_attn.exchange_placeholder(
+                    batch, self.arch.num_kv_heads, self.arch.head_dim, dtype, latent.device, process_group
+                )
+            local_video = torch.zeros(
+                (batch, 3, frames * TUBELET[0], local_h * 32, local_w * 32),
+                dtype=self.head.linear.weight.dtype,
+                device=latent.device,
+            )
+
+        rank = dist.get_rank(process_group)
+        receives = all_ranks or rank == output_rank
+        ops: list[dist.P2POp] = []
+        recv_bufs: dict[int, torch.Tensor] = {}
+        if all_ranks:
+            for box in boxes:
+                if box.rank == rank:
+                    continue
+                peer_global = dist.get_global_rank(process_group, box.rank)
+                ops.append(dist.P2POp(dist.isend, local_video, peer_global, group=process_group))
+                buf = torch.empty(
+                    (
+                        batch,
+                        3,
+                        frames * TUBELET[0],
+                        (box.latent_h1 - box.latent_h0) * 32,
+                        (box.latent_w1 - box.latent_w0) * 32,
+                    ),
+                    dtype=local_video.dtype,
+                    device=local_video.device,
+                )
+                recv_bufs[box.rank] = buf
+                ops.append(dist.P2POp(dist.irecv, buf, peer_global, group=process_group))
+        elif receives:
+            for box in boxes:
+                if box.rank == rank:
+                    continue
+                peer_global = dist.get_global_rank(process_group, box.rank)
+                buf = torch.empty(
+                    (
+                        batch,
+                        3,
+                        frames * TUBELET[0],
+                        (box.latent_h1 - box.latent_h0) * 32,
+                        (box.latent_w1 - box.latent_w0) * 32,
+                    ),
+                    dtype=local_video.dtype,
+                    device=local_video.device,
+                )
+                recv_bufs[box.rank] = buf
+                ops.append(dist.P2POp(dist.irecv, buf, peer_global, group=process_group))
+        else:
+            destination = dist.get_global_rank(process_group, output_rank)
+            ops.append(dist.P2POp(dist.isend, local_video, destination, group=process_group))
+
+        if ops:
+            for req in dist.batch_isend_irecv(ops):
+                req.wait()
+        if error is not None:
+            raise error
+        if not receives:
+            return None
+        full_video = torch.empty(pixel_shape, dtype=local_video.dtype, device=local_video.device)
+        full_video[:, :, :, lh0 * 32 : lh1 * 32, lw0 * 32 : lw1 * 32] = local_video
+        for box in boxes:
+            if box.rank == rank:
+                continue
+            full_video[:, :, :, box.latent_h0 * 32 : box.latent_h1 * 32, box.latent_w0 * 32 : box.latent_w1 * 32] = (
+                recv_bufs[box.rank]
+            )
+        return full_video
 
 
 def _frame_seed(seed: int, index: int) -> int:
@@ -669,13 +921,24 @@ class PixelUMMDecoder(nn.Module):
         self._decode_group: dist.ProcessGroup | None = None
         self._decode_error_status: torch.Tensor | None = None
         self._decode_output_rank = 0
+        self._decode_mode = "window"
+        self._decode_validate_inputs = True
 
-    def configure_distributed_decode(self, process_group: dist.ProcessGroup, *, output_rank: int = 0) -> None:
+    def configure_distributed_decode(
+        self,
+        process_group: dist.ProcessGroup,
+        *,
+        output_rank: int = 0,
+        mode: str = "window",
+        validate_inputs: bool = True,
+    ) -> None:
         """Configure collective decoding on the supplied group."""
         if not dist.is_initialized():
             raise RuntimeError("PixelUMM window decoding requires torch.distributed")
         if process_group is None:
             raise ValueError("PixelUMM window decoding requires an explicit process group")
+        if mode not in ("window", "halo", "hybrid"):
+            raise ValueError(f"PixelUMM decode mode must be window, halo, or hybrid, got {mode!r}")
         size = dist.get_world_size(process_group)
         if size <= 1:
             raise ValueError("PixelUMM window decoding requires more than one rank")
@@ -685,6 +948,8 @@ class PixelUMMDecoder(nn.Module):
         self._decode_error_status = torch.empty(1, dtype=torch.int32, device=self.device)
         self._decode_group = process_group
         self._decode_output_rank = output_rank
+        self._decode_mode = mode
+        self._decode_validate_inputs = bool(validate_inputs)
 
     def _is_output_rank(self) -> bool:
         return self._decode_group is None or dist.get_rank(self._decode_group) == self._decode_output_rank
@@ -709,8 +974,16 @@ class PixelUMMDecoder(nn.Module):
         if failed.item():
             raise RuntimeError(f"PixelUMM {operation} failed on another decode rank")
 
+    @contextmanager
+    def _strict_guard(self, operation: str) -> Iterator[None]:
+        if self._decode_group is None or not self._decode_validate_inputs:
+            yield
+            return
+        with self._decode_guard(operation):
+            yield
+
     def _validate_decode_metadata(self, values: Sequence[int]) -> None:
-        if self._decode_group is None:
+        if self._decode_group is None or not self._decode_validate_inputs:
             return
         with self._decode_guard("metadata preparation"):
             length = torch.tensor([len(values)], dtype=torch.int64, device=self.device)
@@ -726,7 +999,7 @@ class PixelUMMDecoder(nn.Module):
             raise ValueError("PixelUMM distributed decode requires identical metadata")
 
     def _validate_decode_latent(self, latent: torch.Tensor) -> None:
-        if self._decode_group is None:
+        if self._decode_group is None or not self._decode_validate_inputs:
             return
         with self._decode_guard("latent validation"):
             dtype = str(latent.dtype).encode("ascii")
@@ -885,7 +1158,7 @@ class PixelUMMDecoder(nn.Module):
         return _merge_overlapping(row_outputs, [row * 32 for row in rows], dim=-2)
 
     def _predict_x0(self, latent, xt_source, seed, t_starts=None, pad_short=False, *, all_ranks=False):
-        with self._decode_guard("window preparation"):
+        with self._strict_guard("window preparation"):
             frames, height, width = latent.shape[2:]
             window = self.config.temporal_window_latents
             stride = window - self.config.temporal_overlap_latents
@@ -933,7 +1206,7 @@ class PixelUMMDecoder(nn.Module):
                     *columns,
                 )
             )
-            with self._decode_guard("task preparation"):
+            with self._strict_guard("task preparation"):
                 spatial = [(row, column) for row in rows for column in columns]
                 tasks = [(index, row, column) for index in range(len(t_starts)) for row, column in spatial]
             size = dist.get_world_size(self._decode_group)
@@ -943,49 +1216,182 @@ class PixelUMMDecoder(nn.Module):
             idle_shape = (latent.shape[0], 3, length * 4, tile_h * 32, tile_w * 32)
             pending: dict[int, list[torch.Tensor | None]] = {}
             next_window = 0
-            for first in range(0, len(tasks), size):
-                index = first + rank
-                with self._decode_guard("window computation"):
-                    if index < len(tasks):
-                        temporal, row, column = tasks[index]
-                        start = t_starts[temporal]
-                        real = latent[:, :, start : start + length, row : row + tile_h, column : column + tile_w]
-                        if pad_noise is not None and real.shape[2] < length:
-                            fill = length - real.shape[2]
-                            offset = (start // stride) % (window - fill + 1)
-                            tile = pad_noise[:, :, offset : offset + fill, row : row + tile_h, column : column + tile_w]
-                            real = torch.cat([real, tile.to(real.dtype)], dim=2)
-                        noise = xt_source(start, start + length, row, column, tile_h, tile_w)
-                        local = self.decoder(real.contiguous(), noise.contiguous()).contiguous()
-                    else:
-                        local = torch.empty(idle_shape, device=latent.device, dtype=self.dtype)
-                    if tuple(local.shape) != idle_shape or local.dtype != self.dtype or local.device != latent.device:
-                        raise RuntimeError("PixelUMM window output does not match the distributed tensor contract")
-                    gathered = [torch.empty_like(local) for _ in range(size)] if receives else None
+            # Merging runs only on receiving ranks. A merge failure is held
+            # until the next decode guard, where every rank sees it, so one
+            # rank cannot leave its peers waiting in a later collective.
+            merge_error: Exception | None = None
+
+            def _raise_merge_error() -> None:
+                if merge_error is not None:
+                    raise merge_error
+
+            def _prepare_task_inputs(task_index: int) -> tuple[torch.Tensor, torch.Tensor]:
+                temporal, row, column = tasks[task_index]
+                start = t_starts[temporal]
+                real = latent[:, :, start : start + length, row : row + tile_h, column : column + tile_w]
+                if pad_noise is not None and real.shape[2] < length:
+                    fill = length - real.shape[2]
+                    offset = (start // stride) % (window - fill + 1)
+                    tile = pad_noise[:, :, offset : offset + fill, row : row + tile_h, column : column + tile_w]
+                    real = torch.cat([real, tile.to(real.dtype)], dim=2)
+                noise = xt_source(start, start + length, row, column, tile_h, tile_w)
+                return real.contiguous(), noise.contiguous()
+
+            def _compute_task(task_index: int) -> torch.Tensor:
+                real, noise = _prepare_task_inputs(task_index)
+                out = self.decoder(real, noise).contiguous()
+                if tuple(out.shape) != idle_shape or out.dtype != self.dtype or out.device != latent.device:
+                    raise RuntimeError("PixelUMM window output does not match the distributed tensor contract")
+                return out
+
+            def _merge_task_output(task_index: int, output: torch.Tensor) -> None:
+                nonlocal next_window
+                temporal, tile = divmod(task_index, len(spatial))
+                pending.setdefault(temporal, [None] * len(spatial))[tile] = output
+                while next_window in pending and all(t is not None for t in pending[next_window]):
+                    tiles = pending.pop(next_window)
+                    blender.add(self._merge_tiles(tiles, rows, columns), (t_starts[next_window] - t_starts[0]) * 4)
+                    del tiles
+                    next_window += 1
+
+            def _merge_round(round_first: int, round_outputs: list[torch.Tensor] | None) -> None:
+                nonlocal merge_error
+                if not receives or merge_error is not None:
+                    return
+                try:
+                    assert round_outputs is not None
+                    for source_rank, output in enumerate(round_outputs):
+                        task_index = round_first + source_rank
+                        if task_index >= len(tasks):
+                            break
+                        _merge_task_output(task_index, output)
+                except Exception as exc:
+                    merge_error = exc
+
+            def _can_use_halo() -> bool:
+                if not hasattr(self.decoder, "forward_halo"):
+                    return False
+                tile_tok = getattr(self.decoder, "local_attention_tile", 0)
+                if tile_tok <= 0 or tile_tok % LATENT_TOKEN_GRID != 0:
+                    return False
+                tiles_h = math.ceil((tile_h * LATENT_TOKEN_GRID) / tile_tok)
+                tiles_w = math.ceil((tile_w * LATENT_TOKEN_GRID) / tile_tok)
+                return choose_halo_grid(tiles_h, tiles_w, size) is not None
+
+            def _run_halo_tasks(start_idx: int, end_idx: int) -> None:
+                for task_index in range(start_idx, end_idx):
+                    with self._decode_guard("halo window preparation"):
+                        _raise_merge_error()
+                        real, noise = _prepare_task_inputs(task_index)
+                    # forward_halo completes every halo exchange even when local
+                    # computation fails, so peers reach this guard together.
+                    with self._decode_guard("halo window computation"):
+                        out = self.decoder.forward_halo(
+                            real,
+                            noise,
+                            process_group=self._decode_group,
+                            output_rank=self._decode_output_rank,
+                            all_ranks=all_ranks,
+                        )
+                        if receives:
+                            if out is None or tuple(out.shape) != idle_shape or out.dtype != self.dtype:
+                                raise RuntimeError(
+                                    "PixelUMM halo output does not match the distributed tensor contract"
+                                )
+                    _merge_round(task_index, [out] if receives else None)
+
+            use_halo = self._decode_mode in ("halo", "hybrid") and _can_use_halo()
+            if self._decode_mode == "halo" and use_halo:
+                window_task_count = 0
+                halo_start_idx = 0
+            elif self._decode_mode == "hybrid" and use_halo:
+                window_task_count = (len(tasks) // size) * size
+                halo_start_idx = window_task_count
+            else:
+                window_task_count = len(tasks)
+                halo_start_idx = len(tasks)
+
+            if window_task_count > 0:
                 if all_ranks:
-                    dist.all_gather(gathered, local, group=self._decode_group)
+                    for first in range(0, window_task_count, size):
+                        index = first + rank
+                        with self._decode_guard("window computation"):
+                            _raise_merge_error()
+                            if index < window_task_count:
+                                local = _compute_task(index)
+                            else:
+                                local = torch.empty(idle_shape, device=latent.device, dtype=self.dtype)
+                            gathered = [torch.empty_like(local) for _ in range(size)]
+                        dist.all_gather(gathered, local, group=self._decode_group)
+                        _merge_round(first, gathered)
+                        del gathered, local
                 else:
-                    dist.gather(local, gather_list=gathered, dst=destination, group=self._decode_group)
-                with self._decode_guard("window merge"):
-                    if receives:
-                        assert gathered is not None
-                        for source_rank, output in enumerate(gathered):
-                            task_index = first + source_rank
-                            if task_index >= len(tasks):
-                                break
-                            temporal, tile = divmod(task_index, len(spatial))
-                            pending.setdefault(temporal, [None] * len(spatial))[tile] = output
-                        del output
-                        while next_window in pending and all(tile is not None for tile in pending[next_window]):
-                            tiles = pending.pop(next_window)
-                            blender.add(
-                                self._merge_tiles(tiles, rows, columns), (t_starts[next_window] - t_starts[0]) * 4
-                            )
-                            del tiles
-                            next_window += 1
-                del gathered, local
+                    # Overlap round k compute with round k-1 P2P transfer, skipping idle ranks.
+                    in_flight: tuple[list[dist.Work], int, list[torch.Tensor] | None, torch.Tensor | None] | None = None
+                    try:
+                        for first in range(0, window_task_count, size):
+                            active_count = min(size, window_task_count - first)
+                            index = first + rank
+                            compute_error: Exception | None = None
+                            local = None
+                            try:
+                                if index < window_task_count:
+                                    local = _compute_task(index)
+                            except Exception as exc:
+                                compute_error = exc
+                            prev_merge: tuple[int, list[torch.Tensor] | None] | None = None
+                            if in_flight is not None:
+                                prev_reqs, prev_first, prev_outputs, _prev_local = in_flight
+                                for req in prev_reqs:
+                                    req.wait()
+                                prev_merge = (prev_first, prev_outputs)
+                                in_flight = None
+                            with self._decode_guard("window computation"):
+                                if compute_error is not None:
+                                    raise compute_error
+                                _raise_merge_error()
+                            reqs: list[dist.Work] = []
+                            round_outputs: list[torch.Tensor] | None = None
+                            if receives:
+                                round_outputs = [None] * active_count  # type: ignore[list-item]
+                                ops: list[dist.P2POp] = []
+                                for source_rank in range(active_count):
+                                    if source_rank == rank:
+                                        assert local is not None
+                                        round_outputs[source_rank] = local
+                                    else:
+                                        buf = torch.empty(idle_shape, device=latent.device, dtype=self.dtype)
+                                        round_outputs[source_rank] = buf
+                                        peer_global = dist.get_global_rank(self._decode_group, source_rank)
+                                        ops.append(dist.P2POp(dist.irecv, buf, peer_global, group=self._decode_group))
+                                if ops:
+                                    reqs = dist.batch_isend_irecv(ops)
+                            elif rank < active_count:
+                                assert local is not None
+                                reqs = dist.batch_isend_irecv(
+                                    [dist.P2POp(dist.isend, local, destination, group=self._decode_group)]
+                                )
+                            in_flight = (reqs, first, round_outputs, local)
+                            if prev_merge is not None:
+                                _merge_round(prev_merge[0], prev_merge[1])
+                        if in_flight is not None:
+                            prev_reqs, prev_first, prev_outputs, _prev_local = in_flight
+                            for req in prev_reqs:
+                                req.wait()
+                            in_flight = None
+                            _merge_round(prev_first, prev_outputs)
+                    finally:
+                        if in_flight is not None:
+                            for req in in_flight[0]:
+                                req.wait()
+
+            if halo_start_idx < len(tasks):
+                _run_halo_tasks(halo_start_idx, len(tasks))
             result = None
+            # Always synchronized: it reports deferred merge failures, and
+            # multistep decoding enters another collective after it.
             with self._decode_guard("window finalization"):
+                _raise_merge_error()
                 if receives:
                     if pending or next_window != len(t_starts):
                         raise RuntimeError("PixelUMM window decode left incomplete windows")
@@ -1035,7 +1441,7 @@ class PixelUMMDecoder(nn.Module):
             [`~models.autoencoders.vae.DecoderOutput`] or `tuple`:
                 RGB pixels with shape `(batch, 3, pixel_frames, height * 32, width * 32)`.
         """
-        with self._decode_guard("offline input validation"):
+        with self._strict_guard("offline input validation"):
             if latents.ndim != 5 or latents.shape[1] != 32 or min(latents.shape[2:]) < 1:
                 raise ValueError("latents must have nonempty shape (batch, 32, frames, height, width)")
             seed = self._seed(generator)
@@ -1044,7 +1450,7 @@ class PixelUMMDecoder(nn.Module):
             target_frames = -1 if pixel_frames is None else int(pixel_frames)
             schedule = (
                 tuple(struct.unpack("!q", struct.pack("!d", float(step)))[0] for step in steps)
-                if self._decode_group is not None
+                if self._decode_group is not None and self._decode_validate_inputs
                 else ()
             )
         self._validate_decode_metadata((self.config.num_steps, signed_seed, target_frames, *schedule))
@@ -1070,7 +1476,7 @@ class PixelUMMDecoder(nn.Module):
                             end = offset + 40
                             anchor = video[:, :, offset:end].to(device=state.device, dtype=torch.float32)
                             state[:, :, offset:end] = anchor + ratio * (state[:, :, offset:end] - anchor)
-        with self._decode_guard("offline output preparation"):
+        with self._strict_guard("offline output preparation"):
             if video is None:
                 video = latents.new_empty((0,))
             elif pixel_frames is not None:
@@ -1090,7 +1496,7 @@ class PixelUMMDecoder(nn.Module):
     def _decode_windows(
         self, latent: torch.Tensor, starts: list[int], seed: int, pad_short: bool = False, frame_offset: int = 0
     ) -> torch.Tensor | None:
-        with self._decode_guard("stream window preparation"):
+        with self._strict_guard("stream window preparation"):
             latent = latent.to(device=self.device, dtype=self.dtype)
             xt_source = self._noise_tile(latent, seed, frame_offset)
         return self._predict_x0(latent, xt_source, seed, t_starts=starts, pad_short=pad_short)
@@ -1171,7 +1577,7 @@ class PixelUMMStreamingDecodeSession:
         return snapshot
 
     def _validate_parallel_state(self, operation: int, pixel_frames: int) -> None:
-        if self.model._decode_group is None:
+        if self.model._decode_group is None or not self.model._decode_validate_inputs:
             return
         with self.model._decode_guard("stream state preparation"):
             shape = () if self.buffer is None else tuple(self.buffer.shape)
@@ -1301,11 +1707,12 @@ class PixelUMMStreamingDecodeSession:
 
     def _decode_provisional_raw(self) -> torch.Tensor | None:
         """Decode the exact current tail from the raw stable boundary onward."""
-        with self.model._decode_guard("stream tail planning"):
+        with self.model._strict_guard("stream tail planning"):
             assert self.buffer is not None
             raw_start = self.committed_raw_pixel_frames
             raw_end = self.available_raw_pixel_frames
             selected_starts = None
+            reuse_pending = False
             result = None
             regular_end = self.next_window_start - self.stride + self.window if self.next_window_start > 0 else 0
             if raw_end <= raw_start:
@@ -1333,13 +1740,28 @@ class PixelUMMStreamingDecodeSession:
                     len(starts) - 1,
                 )
                 selected_starts = starts[first_index:]
+                # Regular windows before next_window_start are already blended into pending, with the same weights
+                # a fresh merge would use from the committed boundary on. Decode only the tail windows.
+                tail_starts = [
+                    start for start in selected_starts if start >= self.next_window_start or start % self.stride != 0
+                ]
+                if len(tail_starts) < len(selected_starts):
+                    selected_starts = tail_starts
+                    reuse_pending = True
         if selected_starts is None:
             return result
         decoded = self._decode_windows(selected_starts)
-        with self.model._decode_guard("stream tail slicing"):
+        with self.model._strict_guard("stream tail slicing"):
             if self.model._is_output_rank():
                 assert decoded is not None
-                decoded_raw_start = selected_starts[0] * self.temporal_ratio
+                if reuse_pending:
+                    if self.pending is None:
+                        raise RuntimeError("PixelUMM session is missing pending regular-window output")
+                    tail_raw_start = selected_starts[0] * self.temporal_ratio - self.pending_pixel_start
+                    decoded = _merge_overlapping([self.pending, decoded], [0, tail_raw_start], dim=2)
+                    decoded_raw_start = self.pending_pixel_start
+                else:
+                    decoded_raw_start = selected_starts[0] * self.temporal_ratio
                 local_start, local_end = raw_start - decoded_raw_start, raw_end - decoded_raw_start
                 if not 0 <= local_start <= local_end <= decoded.shape[2]:
                     raise RuntimeError(
@@ -1380,7 +1802,7 @@ class PixelUMMStreamingDecodeSession:
         return stable
 
     def _decode_ready_regular_windows(self) -> torch.Tensor | None:
-        with self.model._decode_guard("stream window planning"):
+        with self.model._strict_guard("stream window planning"):
             starts = []
             while self.next_window_start + self.window <= self.available_latent_frames:
                 starts.append(self.next_window_start)
@@ -1388,7 +1810,7 @@ class PixelUMMStreamingDecodeSession:
         if not starts:
             return None
         decoded = self._decode_windows(starts)
-        with self.model._decode_guard("stream stable-prefix commit"):
+        with self.model._strict_guard("stream stable-prefix commit"):
             if self.model._is_output_rank():
                 assert decoded is not None
                 self._append_decoded_windows(decoded, first_window_start=starts[0])
@@ -1441,7 +1863,7 @@ class PixelUMMStreamingDecodeSession:
     @torch.no_grad()
     def push(self, latent: torch.Tensor, *, pixel_frames: int | None = None) -> torch.Tensor:
         """Append one arbitrary-length segment and return newly stable pixels."""
-        with self.model._decode_guard("stream input validation"):
+        with self.model._strict_guard("stream input validation"):
             if self.finished:
                 raise RuntimeError("Cannot push PixelUMM latents after finish().")
             if latent.ndim != 5 or latent.shape[2] <= 0:
@@ -1460,7 +1882,7 @@ class PixelUMMStreamingDecodeSession:
                 )
         self._validate_parallel_state(0, segment_pixel_frames)
         self.model._validate_decode_latent(latent)
-        with self.model._decode_guard("stream buffer append"):
+        with self.model._strict_guard("stream buffer append"):
             previous_stable = self.committed_pixel_frames
             if self.buffer is not None:
                 self.buffer = torch.cat([self.buffer, latent], dim=2)
@@ -1474,7 +1896,7 @@ class PixelUMMStreamingDecodeSession:
             self.push_latent_frames.append(latent_frames)
             self.push_pixel_frames.append(segment_pixel_frames)
         stable = self._decode_ready_regular_windows()
-        with self.model._decode_guard("stream push finalization"):
+        with self.model._strict_guard("stream push finalization"):
             self._trim_completed_prefix()
             if stable is None or self.committed_pixel_frames <= previous_stable:
                 assert self.buffer is not None
@@ -1484,7 +1906,7 @@ class PixelUMMStreamingDecodeSession:
     @torch.no_grad()
     def finish(self) -> torch.Tensor:
         """Publish the withheld tail and close the append-only timeline."""
-        with self.model._decode_guard("stream finish validation"):
+        with self.model._strict_guard("stream finish validation"):
             if self.rolling and not self.final_segment:
                 raise ValueError("rolling finish requires final_segment=True on the closing segment")
             if self.finished:
@@ -1494,7 +1916,7 @@ class PixelUMMStreamingDecodeSession:
         self._validate_parallel_state(1, -1)
         previous_stable = self.committed_pixel_frames
         provisional_raw = self._decode_provisional_raw()
-        with self.model._decode_guard("stream finish commit"):
+        with self.model._strict_guard("stream finish commit"):
             stable = None
             if self.model._is_output_rank():
                 assert provisional_raw is not None
@@ -1531,14 +1953,14 @@ class PixelUMMStreamingDecodeSession:
         return self.slice_pixels(0, self.available_pixel_frames)
 
     def _decode_windows(self, starts):
-        with self.model._decode_guard("stream window input"):
+        with self.model._strict_guard("stream window input"):
             local_starts = [start - self.buffer_latent_start for start in starts]
             pad_short = bool(self.model.tail_hold_latents) and not self.final_segment
             assert self.buffer is not None
         video = self.model._decode_windows(
             self.buffer, local_starts, self.seed, pad_short=pad_short, frame_offset=self.buffer_latent_start
         )
-        with self.model._decode_guard("stream window output"):
+        with self.model._strict_guard("stream window output"):
             if video is not None and self.to_cpu:
                 video = video.cpu()
         return video

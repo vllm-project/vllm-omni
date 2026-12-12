@@ -89,17 +89,18 @@ def cpu_attention(monkeypatch):
 
 
 def tiny_decoder(**kwargs):
-    model = PixelUMMDecoder(
-        hidden_size=16,
-        intermediate_size=24,
-        num_layers=1,
-        num_heads=2,
-        num_kv_heads=1,
-        head_dim=8,
-        temporal_window_latents=3,
-        temporal_overlap_latents=1,
-        **kwargs,
-    ).eval()
+    config = {
+        "hidden_size": 16,
+        "intermediate_size": 24,
+        "num_layers": 1,
+        "num_heads": 2,
+        "num_kv_heads": 1,
+        "head_dim": 8,
+        "temporal_window_latents": 3,
+        "temporal_overlap_latents": 1,
+    }
+    config.update(kwargs)
+    model = PixelUMMDecoder(**config).eval()
     # vLLM's parallel linear layers allocate uninitialized weights.
     generator = torch.Generator().manual_seed(0)
     with torch.no_grad():
@@ -304,3 +305,31 @@ def test_native_stream_matches_full_decode():
     parts.append(session.finish())
     torch.testing.assert_close(torch.cat(parts, dim=2), full, rtol=0, atol=0)
     assert session.buffer.numel() == 0 and session.pending is None
+
+
+@torch.no_grad()
+def test_stream_finish_decodes_only_the_unaligned_tail_window():
+    """The realtime geometry: 10-latent windows every 5 latents, 16-latent pushes, 61 latents in all."""
+    model = tiny_decoder(temporal_window_latents=10, temporal_overlap_latents=5)
+    latent = torch.randn(1, 32, 61, 1, 1, generator=torch.Generator().manual_seed(42))
+    full = model.decode(latent).sample
+    session = model.create_streaming_decode_session()
+    decoded_starts = []
+    decode_windows = session._decode_windows
+
+    def record_windows(starts):
+        decoded_starts.append(list(starts))
+        return decode_windows(starts)
+
+    session._decode_windows = record_windows
+    parts = []
+    for start, end in ((0, 16), (16, 32), (32, 48), (48, 61)):
+        session.final_segment = end == 61
+        part = session.push(latent[:, :, start:end], pixel_frames=4 * (end - start))
+        if part.numel():
+            parts.append(part)
+    parts.append(session.finish())
+    torch.testing.assert_close(torch.cat(parts, dim=2), full, rtol=0, atol=0)
+    # Windows 45 and 50 were decoded by the last push; finish adds only the tail window at 51.
+    assert decoded_starts[-1] == [51]
+    assert sorted(start for starts in decoded_starts for start in starts) == [*range(0, 51, 5), 51]

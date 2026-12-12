@@ -92,12 +92,13 @@ The converted checkpoint was qualified on one and two H200s at vLLM-Omni commit
 for the tested workloads.
 
 Weights and text encoding remain replicated with sequence parallelism. PixelUMM
-decodes on each rank by default; its optional window mode distributes decode
-windows across the Ulysses group while retaining a decoder on each rank. The
-degree must divide the DiT's 16 attention heads and the spatial
-token count per latent frame. Real-model validation covers degrees one and two.
-Memory and latency depend on the workload; see [Verification](#verification)
-for the measured configurations and revisions.
+decodes on each rank by default; its optional distributed modes share decode work
+across the Ulysses group while retaining a decoder on each rank. See
+[PixelUMM distributed decoding](#pixelumm-distributed-decoding). The degree must
+divide the DiT's 16 attention heads and the spatial token count per latent frame.
+Real-model validation covers degrees one and two. Memory and latency depend on
+the workload; see [Verification](#verification) for the measured configurations
+and revisions.
 CPU offload requires sufficient GPU memory for initial component loading and host
 memory for the staged weights.
 The legacy `--enable-cpu-offload` flag swaps the DiT, text encoder, and PixelUMM
@@ -339,27 +340,69 @@ including any decoder tail that has not been delivered. A disconnect cancels
 an in-flight segment and releases the session. The example Python client saves
 any complete segments it has received to a separate `.partial.mp4` file.
 
-### PixelUMM window decoding
+### PixelUMM distributed decoding
 
-To enable experimental PixelUMM window decoding, add
-`--custom-pipeline-args '{"decoder_parallel_mode":"window"}'` to a multi-rank
-Ulysses deployment. The default is `"none"`. Window mode requires more than one
-Ulysses rank and uses the same group as the DiT. Rank 0 merges and emits the
-decoded frames; decoder weights remain replicated. The DiT head and spatial-token
-divisibility constraints still apply. Real-model correctness and performance
-for this native window mode must be validated for each deployment configuration.
-Error synchronization covers model request preparation and guarded decode
-stages. A rank-local failure before all ranks enter model preparation, or during
-subsequent chunk preparation, may still leave peers waiting for a collective.
+The default `decoder_parallel_mode="none"` replicates the complete PixelUMM decode
+on every rank. To distribute it, add `--custom-pipeline-args` with one of the
+following modes to a multi-rank Ulysses deployment:
 
-For example, an SP4 streaming deployment selects four devices:
+| Mode | Work distribution | When to use it | Numerical contract |
+| --- | --- | --- | --- |
+| `none` | Every rank decodes the complete input independently. | Default; single GPU, or when decoder distribution is unnecessary. | Existing behavior. |
+| `window` | Each rank decodes whole temporal-window/spatial-tile tasks. Output transfer of one round can overlap the next round's compute. | Enough independent tasks to keep the ranks occupied. | Bit-exact in the CPU distributed tests; real-model parity is not yet qualified. |
+| `halo` | All ranks spatially shard each window. Every transformer layer exchanges boundary K/V asynchronously while interior tiles compute. | Few tasks per decode round, such as a short realtime push on SP4, where whole-window assignment would leave ranks idle. | Not bit-exact; compare output quality against `none` on the target workload. |
+| `hybrid` | Complete rounds use `window`; only the remaining tasks use `halo`. | A mix of full rounds and a partial tail round. | Complete window rounds retain the window contract; the halo tail is not bit-exact. |
+
+All distributed modes require strict Ulysses with more than one rank and use the
+same group as the DiT. Global rank 0 merges and emits decoded frames; decoder
+weights remain replicated. The DiT head and per-frame spatial-token divisibility
+constraints still apply.
+
+Halo additionally requires local attention and a local-attention tile size
+aligned to the 2×2 latent-token grid. At least one spatial axis must contain more
+than three local-attention tiles, and each axis must accommodate its assigned
+process-grid dimension. The checkpoint default of 128 pixels gives an 8-token
+tile and satisfies the alignment rule. If these conditions are not met, `halo`
+uses the window implementation instead; `hybrid` likewise processes all tasks with window.
+This fallback changes performance, not the requested output shape. Validate the
+selected mode on the actual resolution and tile configuration rather than
+assuming that every multi-rank request uses halo.
+
+For example, this SP4 streaming deployment selects hybrid decoding:
 
 ```bash
 vllm serve ./Hy-Nomas-Diffusers --omni --port 8098 \
   --deploy-config vllm_omni/deploy/hy_nomas_ar.yaml \
   --ulysses-degree 4 --stage-overrides '{"0":{"devices":"0,1,2,3"}}' \
-  --custom-pipeline-args '{"decoder_parallel_mode":"window"}'
+  --custom-pipeline-args '{"decoder_parallel_mode":"hybrid"}'
 ```
+
+Replace `hybrid` with `window` or `halo` to select another mode. This SP4 command
+and all three distributed decoder modes are configuration-only here: the
+repository contains CPU/Gloo tests for halo and hybrid on SP2/SP4, but H200
+real-model correctness, quality, memory, and performance have not been qualified.
+Error synchronization covers model request preparation and guarded decode stages.
+A rank-local failure before all ranks enter model preparation, or during
+subsequent chunk preparation, may still leave peers waiting for a collective.
+
+### Ulysses transport
+
+Hy-Nomas uses NCCL for DiT Ulysses exchanges by default: the shared default
+`ulysses_a2a_backend="auto"` resolves to `nccl` for this model. Add
+`--ulysses-a2a-backend copy_engine` to opt in to the copy-engine exchange. It
+moves the same bytes, so output is unchanged. The shared transport checks
+apply: the group must be on one node with P2P access and symmetric memory, and
+groups of more than two GPUs need full NVLink; otherwise startup fails. On two
+RTX PRO 6000 GPUs (PCIe, no NVLink) the SP2 streaming recipe produced
+byte-identical MP4 files and 5–6% lower end-to-end latency; measure it on other
+topologies. Keep
+`ulysses_overlap_chunks` disabled. See the
+[sequence-parallel guide](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md#configuration-parameters)
+for the shared transport semantics.
+
+The DiT transport is independent of the PixelUMM decoder mode above. Window and
+halo decoding use their own point-to-point result and boundary-K/V transfers;
+selecting a decoder mode does not opt the DiT into the copy-engine transport.
 
 Change `ar_height`, `ar_width`, `ar_chunk_latent_frames`, `ar_max_latent_frames`,
 `ar_max_segments`, and `ar_session_capacity` through `custom_pipeline_args`.
@@ -484,9 +527,9 @@ MP4 incrementally instead of retaining all decoded frames in host memory.
 
 | Feature | Hy-Nomas support |
 | --- | --- |
-| [Sequence parallelism](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) | Strict Ulysses with the existing worker group. Ring, AllGather-KV, and UAA are unsupported. |
+| [Sequence parallelism](../../docs/user_guide/diffusion/parallelism/sequence_parallel.md) | Strict Ulysses with the existing worker group; `auto` resolves to `nccl` and `copy_engine` is opt-in. Ring, AllGather-KV, UAA, and Ulysses overlap chunks are unsupported. |
 | [CPU offload](../../docs/user_guide/diffusion/cpu_offload.md) | Module offload, including with SP; layerwise and distributed layerwise offload are unsupported. |
-| [Other parallelism](../../docs/user_guide/diffusion/parallelism/overview.md) | Experimental PixelUMM window decoding uses the Ulysses group. TP, PP, DP, CFG, HSDP, text encoder sharding, and VAE patch parallelism are unsupported. |
+| [Other parallelism](../../docs/user_guide/diffusion/parallelism/overview.md) | Experimental PixelUMM `window`, `halo`, and `hybrid` decoding uses the Ulysses group; real-model qualification is pending. TP, PP, DP, CFG, HSDP, text encoder sharding, and VAE patch parallelism are unsupported. |
 | [Other acceleration](../../docs/user_guide/diffusion_features.md) | PixelUMM supports the official block-FP8 checkpoint. DiT quantization, LoRA, and Cache-DiT are unsupported. Use eager execution; full-transformer compilation is rejected and generic regional compilation leaves the cached reference forward unchanged. FlexAttention retains its own kernel compilation. |
 
 ## Verification
@@ -504,7 +547,7 @@ the recorded adapter revisions; native GPU requalification is pending. Relative 
 | A2 | Native rolling PixelUMM decoder, preserving the `16a4c228` source contract | Native GPU precision and performance requalification pending |
 | A3 | Session-bound rolling decode, positions, empty stable metadata, normal final flush | Full cancellation/transport qualification |
 | A4 | Full/recent transactional retention; offline AR and normal realtime/typed output; 18/36 precision and 120+ second delivery | Remaining A4 service matrix, 72 precision, complete high-water accounting and broad W6/full-vs-recent quality |
-| B1–B9 | Basic SP/module offload; experimental window decoding | Window decoding needs real-model requalification, including sustained workloads, offload, and SP4/SP8/SP16; media/kernel/attention/staging optimization, chunk residency/prefetch, encoder sharding, regional compile/graphs and sparsity |
+| B1–B9 | Basic SP/module offload; experimental window, halo, and hybrid decoder configurations | All distributed decoder modes need real-model requalification, including output quality, sustained workloads, offload, and SP4/SP8/SP16; media/kernel/attention/staging optimization, chunk residency/prefetch, encoder sharding, regional compile/graphs and sparsity |
 | C1–C8 | Full/recent through AR state interfaces, bounded CPU archival with experimental sampling policies, experimental one-segment undo in recent mode, and 120-second recent-history serving with opt-in FP8 PixelUMM | Sampling quality evaluation, KV/DiT quantization, pause/resume, and broader undo qualification |
 | D1–D3 | Camera trajectory conditioning | Nomas-PE, official LoRA and browser camera UI |
 
