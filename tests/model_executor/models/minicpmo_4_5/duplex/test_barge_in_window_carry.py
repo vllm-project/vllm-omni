@@ -1341,7 +1341,9 @@ def test_first_text_after_cancel_reopens_the_turn(backend, parked):
     token = runtime._embed_token
     previous = [31, runtime.chunk_eos_token_id, runtime.unit_end_token_id]
     kept = _MiniCPMO45CarriedWindow.pack([_MiniCPMO45WindowUnit([token(i) for i in previous], previous)])
-    policy = _scheduler()._window_policy
+    kept.sampling_history = [51, 52]
+    sched = _scheduler()
+    policy = sched._window_policy
     new = _new_request(_stage0_id("text-resume", 1))
     duplex = _first_input(new, "off")
     duplex["payload"] = {"is_speech": False} if backend else {"type": "text", "text_token_ids": [20, 21]}
@@ -1373,6 +1375,18 @@ def test_first_text_after_cancel_reopens_the_turn(backend, parked):
     assert result["num_input_tokens"] == new.num_prompt_tokens
     assert new._minicpmo45_window_units[-1]["length"] == len(closed)
     assert kept.token_ids == [previous]
+
+    state.generated_tokens.append(81)
+    control = _second_append("off")
+    interrupt = control.model_intermediate_buffer["duplex"]
+    interrupt["runtime_config"] = duplex["runtime_config"]
+    interrupt["payload"] = {"duplex_interruption": True, "rollback_after_seq": 0}
+    policy.prepare_append(sched, new, control, segment_output_ids=[81], completed_terminator=CHUNK_EOS)
+    rollback = interrupt["stage0_window"]["tail_rollback"]
+    runtime._build_tail_rollback_prefill(
+        state, rollback, seq=2, append_identity=(1, 2), force_listen=True, start_time=0.0
+    )
+    assert state.generated_tokens == [51, 52]
 
 
 def test_already_listening_at_cancel_does_not_force_next_speech_to_listen():

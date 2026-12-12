@@ -1476,6 +1476,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                 state.context_embeds = [*prefix.embeds, *suffix.embeds]
                 state.context_token_ids = [*prefix.token_ids, *suffix.token_ids]
             state.generated_tokens = list(record.sampling_history)
+            if state.pending_window_unit is not None:
+                state.pending_window_unit.history_before = list(record.sampling_history)
             state.explicit_response_awaiting_content = False
             state.current_turn_ended = True
             state.pending_speech_context = False

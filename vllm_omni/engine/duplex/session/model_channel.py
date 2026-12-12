@@ -1212,8 +1212,7 @@ class ModelChannel:
                     session.complete_model_turn(result_turn, advance_input_fence=False)
                     if run.interruption_pending:
                         continue
-                    for unit in run.submitted_unit_ledger:
-                        unit.turn_id = max(unit.turn_id, session.turn_id)
+                    self._advance_queued_unit_turns(session.turn_id)
                     if session.active_response_id is not None:
                         # Text or an explicit commit/create can reserve the next reply
                         # while controls are pending. Keep that response and
@@ -1912,6 +1911,13 @@ class ModelChannel:
             and session.active_response_id is None
             and draining_response_id is None
         ):
+            if model_result.get("stage_role") == "tts" and (model_turn_id is None or model_turn_id >= session.turn_id):
+                self._record_unit_audio_progress(
+                    turn_id=model_turn_id,
+                    previous_sent_ms=None,
+                    mark_duration_ms=None,
+                    segment_ended=True,
+                )
             emitted_response = self._complete_model_turn_without_output(
                 model_result,
                 model_turn_id=model_turn_id,
@@ -2587,10 +2593,16 @@ class ModelChannel:
             if keep_tail_start > first_unconfirmed_idx + 1:
                 del ledger[first_unconfirmed_idx + 1 : keep_tail_start]
 
+    def _advance_queued_unit_turns(self, turn_id: int) -> None:
+        """Advance undecided inputs together when their model turn overtakes the input fence."""
+        for unit in self._ctx.run.submitted_unit_ledger:
+            if unit.epoch == self._ctx.session.epoch and unit.stage0_decided is None:
+                unit.turn_id = max(unit.turn_id, turn_id)
+
     def _pending_output_unit(
         self, turn_id: int | None, *, decision: str | None = None
     ) -> SubmittedUnitAudioSpan | None:
-        """Prefer the model turn when it matches a submitted unit, otherwise use submission order."""
+        """Consume Stage-0 decisions in submission order and match TTS by the confirmed turn."""
         epoch = self._ctx.session.epoch
         oldest = None
         for unit in self._ctx.run.submitted_unit_ledger:
@@ -2598,8 +2610,14 @@ class ModelChannel:
                 continue
             if turn_id is None or unit.turn_id == turn_id:
                 return unit
+            if decision is None:
+                if unit.turn_id < turn_id:
+                    self._advance_queued_unit_turns(turn_id)
+                return unit
             if oldest is None:
                 oldest = unit
+        if oldest is not None and turn_id is not None:
+            oldest.turn_id = max(oldest.turn_id, turn_id)
         return oldest
 
     def record_unit_stage0_forwarded(self, *, epoch: int, model_turn_id: int | None = None) -> None:

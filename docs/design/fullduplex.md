@@ -1088,9 +1088,12 @@ for queue updates and the final validity check before delivery.
   without an orchestrator tokenizer. EOS must close the interrupted speech
   unit. Placing it in the new control unit can make the model continue the
   cancelled answer after a follow-up. Window accounting includes EOS in the
-  closed unit rather than the new control unit. No request is aborted,
-  no epoch is advanced, and no system/reference prefix or retained history is
-  replayed. Buffered and already submitted input remains owned by that stream.
+  closed unit. A successful interruption keeps the request and epoch. In-place
+  truncation reuses the cached system and reference prefix and retained history.
+  Prompt replacement rebuilds that prefix and the retained units from cached
+  embeddings. A new epoch that inherits a window also inherits its accepted
+  sampling history as the rollback point for the first input. Buffered and
+  already submitted input remains owned by the stream.
   Stage 0 confirms the marked control when its segment stops on LISTEN, even
   if the previous segment reached its length limit immediately after turn EOS.
   This routing decision advances the bridge and releases output suppression

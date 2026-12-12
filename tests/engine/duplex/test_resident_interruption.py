@@ -1206,3 +1206,53 @@ async def test_backpressured_natural_end_of_turn_clears_stale_deferred_silence_f
     assert types(cleared) == ["output_audio_buffer.cleared"]
     assert not h.runner.run.interruption_pending
     assert len(h.port.submissions) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+async def test_empty_tts_turn_cannot_roll_back_the_next_turns_heard_audio(h):
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    empty = tts_output(request_id, samples=0, text="", turn_end=True, tts_is_last_chunk=True)
+    await h.deliver_and_settle(empty, stage_id=2)
+    assert h.session.active_response_id is None
+
+    await h.run(append_audio())
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=1)
+    await h.deliver_and_settle(empty, stage_id=2)
+    assert not h.runner.run.submitted_unit_ledger[-1].audio_completed
+    events = await h.deliver_and_settle(
+        tts_output(request_id, text="heard", turn_id=1, tts_is_last_chunk=True), stage_id=2
+    )
+    await h.run(commands.AckPlayback(response_id=find(events, "response.created").response_id, played_ms=100))
+    await h.run(commands.CancelResponse())
+    ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert ctrl[INTERRUPTION_KEY] is True
+    assert "rollback_after_seq" not in ctrl
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+@pytest.mark.parametrize("third_input", [None, "before_turn_end", "after_turn_end"])
+async def test_queued_audio_is_bound_to_the_turn_that_speaks_it(h, third_input):
+    await h.run(append_audio())
+    await h.run(append_audio())
+    if third_input == "before_turn_end":
+        await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+    events = await h.deliver_and_settle(tts_output(request_id, turn_end=True, tts_is_last_chunk=True), stage_id=2)
+    await h.run(commands.AckPlayback(response_id=find(events, "response.created").response_id, played_ms=1000))
+
+    if third_input == "after_turn_end":
+        await h.run(append_audio())
+    await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=1)
+    events = await h.deliver_and_settle(
+        tts_output(request_id, samples=48000, text="new", turn_id=1, tts_is_last_chunk=True), stage_id=2
+    )
+    if third_input == "before_turn_end":
+        await h.run(commands.AckPlayback(response_id=find(events, "response.created").response_id, played_ms=100))
+    await h.run(commands.CancelResponse())
+    ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert ctrl["rollback_after_seq"] == (2 if third_input == "before_turn_end" else 1)
