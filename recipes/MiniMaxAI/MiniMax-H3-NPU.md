@@ -681,6 +681,38 @@ logs. A successful HTTP response alone does not prove the cache was used.
 - The lossy configuration (RainFusion + INT8) is validated for T2VA and
   Ref2VA; use the lossless configuration for FL2VA or re-validate first.
 
+## Video VAE encoder tiles
+
+For reference video encoding, add a `video_vae_encode` object to the server's
+`--additional-config` JSON (tile size and minimum overlap are in pixels):
+
+```bash
+--additional-config '{"video_vae_encode":{"tile_batch_size":4}}'
+```
+
+The default `tile_batch_size` is `1`; omitted geometry uses the checkpoint values.
+For batch-only validation, keep the native geometry fixed and compare the raw
+moments, sampled latents and returned conditioning bytes. Treat batching as
+lossless only for configurations that pass this bitwise check with the same
+input pixels, checkpoint, software and device topology. Other configurations
+require their own validation.
+
+A batch size above `1` lets equal-length reference-video clips share a tile
+forward as independent samples. With VAE tile parallelism enabled, Ascend
+workers distribute `(clip, spatial tile)` pairs across the VAE group. This can
+keep ranks busy even when one clip has fewer tiles than the group has ranks.
+When the combined window has fewer tasks than ranks, idle ranks still join the
+gather without running the encoder. The batch size caps tile samples per
+forward; short batches do not use dummy samples. Single clips, keyframe splits
+and padded tails are not merged with neighboring clips; their spatial tiles
+can still be batched up to the configured tile batch size. Encoder tile size and overlap must
+be integers divisible by the checkpoint's spatial compression ratio and satisfy
+`0 < overlap < tile size`. Changing geometry may change reference-video latents;
+this is a lossy, experimental optimization and needs separate PSNR/SSIM and
+video comparisons for each workload. The override applies only during reference-video encode,
+not to image or control conditioning or the decoder. The same options apply on
+both the monolithic diffusion pipeline and the split MiniMax H3 encoder stage.
+
 ## Additional resources
 
 - [MiniMax-H3.md](MiniMax-H3.md) — full GPU guide
@@ -694,3 +726,54 @@ logs. A successful HTTP response alone does not prove the cache was used.
 - [Cache-DiT guide](../../docs/user_guide/diffusion/cache_acceleration/cache_dit.md)
 - [Supported models](../../docs/models/supported_models.md)
 - [Video API](../../docs/serving/videos_api.md)
+
+
+## Full conditioning for a separate encoder stage
+
+The H3 encoder exports hidden states for the complete prompt. Its stage must run a full prefill for every request. Set these existing engine options on stage 0 in a custom deployment; the H3 default deployments now provide them, including inherited NIXL variants:
+
+```yaml
+engine_extras:
+  enable_prefix_caching: false
+  enable_chunked_prefill: false
+```
+
+On the tested TP2/USP4 Ascend 910B4-1 deployment, enabling the generic AR defaults changed repeated video/audio outputs while Video VAE encode tensors stayed bitwise identical. With both options disabled, complete BF16 text conditioning, Video VAE encode, RGB, audio and MP4 repeated bitwise. This is a correctness configuration, not a new performance claim.
+
+A three-stage decoder deployment must explicitly connect `0 -> 1 -> 2`; the default decoder YAML includes both shared-memory edges. For the recorded B4 validation input, stage 0 used `gpu_memory_utilization: 0.7`, `kv_cache_memory_bytes: 536870912`, and `max_model_len: 4096`. Larger prompts and reference sets require a separately sized token and memory budget. The current NPU replay is two denoising steps and establishes functional/numerical regression coverage.
+
+
+When DiT and a separate decoder share Ascend devices, each process needs an HCCL listening port. Configure `HCCL_NPU_SOCKET_PORT_RANGE` for root-info communication domains before launching the service, for example:
+
+```bash
+export HCCL_NPU_SOCKET_PORT_RANGE=45000-45999
+```
+
+The recorded four-rank DiT/four-rank decoder replay used this process-only range. Without a range, the shared devices returned `EI0020` for the default port 16666; the failed run is retained. Rank-table communication uses per-process `device_port` entries instead, as required by HCCL. Choose a range suitable for the host's other deployments.
+
+
+The recommended initial setting keeps the native checkpoint geometry and changes only `tile_batch_size`. On the recorded current-main joint reference/repeat/guide/edit cases this preserves the conditioning and returned RGB/audio bitwise. `tile_size` and `tile_min_overlap` remain explicit experimental controls: they change reference conditioning, and quality must be checked for each workload.
+
+A same-source/model/text-conditioning/seed/TP2+USP4 comparison on the current two-step Ref2VA case measured PSNR **26.82 dB**, mean SSIM **0.9268** and audio SNR **16.65 dB** when changing only 256/64 to 288/16. The paired raw tensors and videos are retained. This observation does not support a general quality-acceptance claim for 288/16; keep native geometry for the validated initial recipe. Historical longer-schedule measurements remain tied to their original revisions and workloads.
+
+The two-step figures above are historical results bound to the recorded source
+at `6160f040` and its frozen main baseline. They establish lossiness for that
+case and do not establish production 20/40-step quality acceptance or a speedup
+for a later source revision. Use a new source-bound experiment for new claims.
+
+## Source-bound 20-step Ref2VA validation
+
+The `pr11259-ref2va20-20261211-r1` protocol uses the original 294-frame
+reference video and prompt, 20 denoising steps, seed 1101, 24 FPS, and a
+736-by-1280 output canvas. It compares the frozen main baseline, native
+256/64 geometry with tile batch sizes 1 and 4, and the separate experimental
+288/16 geometry. Decoder settings and the model remain fixed.
+
+The [versioned report](https://github.com/number1roy/vllm-omni-test-result/releases/download/pr11259-ref2va20-20261211-r1/REPORT.md)
+and [experiment manifest](https://github.com/number1roy/vllm-omni-test-result/releases/download/pr11259-ref2va20-20261211-r1/experiment-manifest.json)
+are the evidence entry points for this protocol. At publication, they record
+the exact baseline and candidate source revisions, commands, dependencies,
+input hashes, raw timings, numerical comparisons, and output artifacts.
+Keep success, failure, negative performance, and quality differences attached
+to their measured source versions. The protocol and links alone do not
+establish a speedup, bitwise parity, or geometry quality acceptance.

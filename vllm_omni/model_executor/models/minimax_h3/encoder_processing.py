@@ -23,7 +23,6 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.models.minimax_h3.conditioning import (
     MiniMaxH3EncoderMediaConditioning,
     MiniMaxH3EncoderMediaInput,
-    MiniMaxH3TimelineGuide,
 )
 from vllm_omni.model_executor.models.minimax_h3.continuation_request import (
     continuation_output_frames,
@@ -940,12 +939,12 @@ def _image_from_tensor(value: torch.Tensor) -> Image.Image:
     return Image.fromarray(array, mode="RGB")
 
 
-def _encode_guide_frames(guide: MiniMaxH3TimelineGuide, video_vae: Any, height: int, width: int) -> torch.Tensor | None:
+def _encode_guide_frames(guide, video_vae, height, width):
     if guide.frames is None:
         return None
     frames = guide.frames.detach().cpu().to(torch.uint8).contiguous()
     if guide.is_clip:
-        rows, shape = video_vae.encode_video(np.asarray(frames.numpy()))
+        rows, shape = video_vae.encode_video(frames.numpy(), reference=False)
         latent_t = int(shape[0])
     else:
         rows = video_vae.encode_image(_image_from_tensor(frames[0]))
@@ -1000,20 +999,7 @@ def _timeline_guide_conditioning(
     )
 
 
-def encode_media(
-    media: MiniMaxH3EncoderMediaInput,
-    *,
-    video_vae: Any,
-    audio_vae: Any,
-    emit_conditioning: bool,
-    component_scope: Callable[[Any], AbstractContextManager[Any]] = nullcontext,
-) -> MiniMaxH3EncoderMediaConditioning | None:
-    """Run codecs on participating ranks; only the output rank runs audio.
-
-    The caller selects participating ranks and configures the VAE process group.
-    Every visual participant must call this function with the same references.
-    Component scopes allow the diffusion runner to stage one codec at a time.
-    """
+def encode_media(media, *, video_vae, audio_vae, emit_conditioning, component_scope=nullcontext):
     # Validate before the non-leader return so all participants reject bad input.
     audio_inputs = _effective_audio_inputs(
         media.video_audios,
@@ -1024,9 +1010,9 @@ def encode_media(
     validate_reference_audio_waveforms([item for item in media.video_audios if item is not None])
     if media.audio_mode != "lock_source":
         validate_reference_audio_waveforms(media.audios)
-    visual_rows: list[torch.Tensor] = []
-    visual_shapes: list[tuple[int, int, int]] = []
-    video_edit_clean_rows: torch.Tensor | None = None
+    visual_rows = []
+    visual_shapes = []
+    video_edit_clean_rows = None
     guide_visual_rows: list[torch.Tensor | None] = [None] * len(media.timeline_guides)
     has_guide_frames = any(guide.frames is not None for guide in media.timeline_guides)
     if media.images or media.videos or media.video_edit is not None or has_guide_frames:
@@ -1038,13 +1024,13 @@ def encode_media(
                 visual_rows.append(video_vae.encode_image(image))
                 visual_shapes.append((1, image.height // 16, image.width // 16))
             for value in media.videos:
-                frames = np.asarray(value.detach().cpu().to(torch.uint8).contiguous().numpy())
+                frames = value.detach().cpu().to(torch.uint8).contiguous().numpy()
                 rows, shape = video_vae.encode_video(frames)
                 visual_rows.append(rows)
                 visual_shapes.append(tuple(int(item) for item in shape))
             if media.video_edit is not None:
-                frames = np.asarray(media.video_edit.detach().cpu().to(torch.uint8).contiguous().numpy())
-                rows, shape = video_vae.encode_video(frames)
+                frames = media.video_edit.detach().cpu().to(torch.uint8).contiguous().numpy()
+                rows, shape = video_vae.encode_video(frames, reference=False)
                 shape = tuple(int(item) for item in shape)
                 expected_shape = (media.latent_t, media.height // 16, media.width // 16)
                 expected_rows = media.latent_t * (media.height // 32) * (media.width // 32)
@@ -1064,9 +1050,9 @@ def encode_media(
     if not emit_conditioning:
         return None
 
-    audio_rows: list[torch.Tensor] = []
-    audio_lengths: list[int] = []
-    audio_edit_clean_rows: torch.Tensor | None = None
+    audio_rows = []
+    audio_lengths = []
+    audio_edit_clean_rows = None
     audio_edit_source_t = 0
     if audio_inputs or media.audio_edit is not None:
         if audio_vae is None:
