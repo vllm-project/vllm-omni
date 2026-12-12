@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import torch
@@ -1800,6 +1801,22 @@ class SanaWmFinalLayer(nn.Module):
         return self.linear(x_mod)
 
 
+@dataclass
+class _SanaWmPreparedInputs:
+    raw_latents: torch.Tensor
+    hidden_states: torch.Tensor
+    encoder_hidden_states: torch.Tensor
+    encoder_attention_mask: torch.Tensor | None
+    time_embed: torch.Tensor
+    timestep_modulation: torch.Tensor
+    spatial_shape: tuple[int, int, int]
+    latent_shape: tuple[int, int, int]
+    rotary_emb: torch.Tensor | None
+    camera_hidden_states: torch.Tensor | None
+    cam_geometry: SanaWmCamGeometry | None
+    noisy_frame_mask: torch.Tensor | None
+
+
 class SanaWmTransformer3DModel(nn.Module):
     """SANA-WM Stage-1 DiT: bidirectional Gated DeltaNet blocks with a softmax
     attention block every ``softmax_every_n``."""
@@ -1965,7 +1982,7 @@ class SanaWmTransformer3DModel(nn.Module):
             width * patch_width,
         )
 
-    def forward(
+    def _prepare_inputs(
         self,
         hidden_states: torch.Tensor,
         timestep: torch.Tensor | float | int,
@@ -1976,11 +1993,12 @@ class SanaWmTransformer3DModel(nn.Module):
         plucker: torch.Tensor | None = None,
         raymap: torch.Tensor | None = None,
         spatial_raymap: torch.Tensor | None = None,
-    ) -> torch.Tensor:
+    ) -> _SanaWmPreparedInputs:
         if hidden_states.ndim != 5:
             raise ValueError("Sana-WM transformer expects latent input shaped [B, C, F, H, W].")
+        raw_latents = hidden_states
         batch_size = hidden_states.shape[0]
-        latent_shape = hidden_states.shape[2:]
+        latent_shape = (int(hidden_states.shape[2]), int(hidden_states.shape[3]), int(hidden_states.shape[4]))
         hidden_states, spatial_shape = self.x_embedder.project_with_shape(hidden_states)
         rotary_emb = None
         if self.config.pos_embed_type == "wan_rope":
@@ -2014,6 +2032,7 @@ class SanaWmTransformer3DModel(nn.Module):
             timestep = timestep.expand(batch_size)
         elif timestep.ndim == 1 and timestep.shape[0] == 1 and batch_size > 1:
             timestep = timestep.expand(batch_size)
+        noisy_frame_mask = timestep > 0
         # Per-frame timestep contract: a rank > 1 ``timestep`` (``(B, 1, F)``
         # from the LTX flow-matching sampler) embeds on the flattened token axis
         # and unflattens back, giving ``(B, 1, F, D)`` / ``(B, 1, F, 6*D)``.
@@ -2063,23 +2082,107 @@ class SanaWmTransformer3DModel(nn.Module):
                 rotary_emb=attn._ucpe_rotary_freqs(rotary_emb),
             )
 
+        return _SanaWmPreparedInputs(
+            raw_latents=raw_latents,
+            hidden_states=hidden_states,
+            encoder_hidden_states=encoder_hidden_states,
+            encoder_attention_mask=encoder_attention_mask,
+            time_embed=time_embed,
+            timestep_modulation=timestep_modulation,
+            spatial_shape=spatial_shape,
+            latent_shape=latent_shape,
+            rotary_emb=rotary_emb,
+            camera_hidden_states=camera_hidden_states,
+            cam_geometry=cam_geometry,
+            noisy_frame_mask=noisy_frame_mask,
+        )
+
+    def compute_first_block_modulated_input(self, prep: _SanaWmPreparedInputs) -> torch.Tensor:
+        """Compute block-0 norm1 modulated input for TeaCache indicators.
+
+        When per-frame modulation is active (frame 0 pinned at t=0 for I2V
+        conditioning) and more than one frame is present, exclude frame 0 so
+        the static conditioning frame does not dilute the relative L1 distance.
+        """
+        block0 = self.blocks[0]
+        hidden_states = prep.hidden_states
+        timestep_modulation = prep.timestep_modulation
+        batch_size, _token_count, hidden_size = hidden_states.shape
+
+        if timestep_modulation.ndim > 2:
+            frames, height, width = prep.spatial_shape
+            spatial_tokens = height * width
+            t_per_frame = timestep_modulation.reshape(batch_size, frames, 6, -1)
+            shift_msa, scale_msa, _, _, _, _ = (block0.scale_shift_table[None, None, :, :] + t_per_frame).chunk(
+                6, dim=-2
+            )
+            x_4d = hidden_states.reshape(batch_size, frames, spatial_tokens, hidden_size)
+            if (
+                frames > 1
+                and prep.noisy_frame_mask is not None
+                and prep.noisy_frame_mask.numel() == batch_size * frames
+            ):
+                # In standard I2V frame 0 has t=0 and frames 1..F-1 are noisy.
+                # Slice frames 1..F-1 before norm1 so static frame 0 neither
+                # wastes norm work nor dilutes relative L1 distance.
+                mask = prep.noisy_frame_mask.reshape(batch_size, frames)
+                if bool(((~mask[:, 0]).all() & mask[:, 1:].any()).item()):
+                    x_4d = x_4d[:, 1:].contiguous()
+                    scale_msa = scale_msa[:, 1:]
+                    shift_msa = shift_msa[:, 1:]
+            modulated = block0.norm1(x_4d, scale_msa, shift_msa)
+            return modulated.reshape(batch_size, -1, hidden_size)
+
+        shift_msa, scale_msa, _, _, _, _ = (
+            block0.scale_shift_table[None] + timestep_modulation.reshape(batch_size, 6, -1)
+        ).chunk(6, dim=1)
+        return block0.norm1(hidden_states, scale_msa, shift_msa)
+
+    def _run_blocks(self, hidden_states: torch.Tensor, prep: _SanaWmPreparedInputs) -> torch.Tensor:
         for block in self.blocks:
             hidden_states = block(
                 hidden_states,
-                encoder_hidden_states,
-                timestep_modulation,
-                spatial_shape,
-                rotary_emb,
-                camera_hidden_states,
-                cam_geometry,
-                encoder_attention_mask,
+                prep.encoder_hidden_states,
+                prep.timestep_modulation,
+                prep.spatial_shape,
+                prep.rotary_emb,
+                prep.camera_hidden_states,
+                prep.cam_geometry,
+                prep.encoder_attention_mask,
             )
-
-        hidden_states = self.final_layer(hidden_states, time_embed.to(hidden_states.dtype), spatial_shape)
-        hidden_states = self._unpatchify(hidden_states, spatial_shape)
-        if hidden_states.shape[2:] != latent_shape:
-            hidden_states = F.interpolate(hidden_states, size=latent_shape, mode="trilinear", align_corners=False)
         return hidden_states
+
+    def _postprocess(self, hidden_states: torch.Tensor, prep: _SanaWmPreparedInputs) -> torch.Tensor:
+        hidden_states = self.final_layer(hidden_states, prep.time_embed.to(hidden_states.dtype), prep.spatial_shape)
+        hidden_states = self._unpatchify(hidden_states, prep.spatial_shape)
+        if hidden_states.shape[2:] != prep.latent_shape:
+            hidden_states = F.interpolate(hidden_states, size=prep.latent_shape, mode="trilinear", align_corners=False)
+        return hidden_states
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        timestep: torch.Tensor | float | int,
+        *,
+        encoder_hidden_states: torch.Tensor | None = None,
+        encoder_attention_mask: torch.Tensor | None = None,
+        camera_hidden_states: torch.Tensor | None = None,
+        plucker: torch.Tensor | None = None,
+        raymap: torch.Tensor | None = None,
+        spatial_raymap: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        prep = self._prepare_inputs(
+            hidden_states,
+            timestep,
+            encoder_hidden_states=encoder_hidden_states,
+            encoder_attention_mask=encoder_attention_mask,
+            camera_hidden_states=camera_hidden_states,
+            plucker=plucker,
+            raymap=raymap,
+            spatial_raymap=spatial_raymap,
+        )
+        hidden_states = self._run_blocks(prep.hidden_states, prep)
+        return self._postprocess(hidden_states, prep)
 
     def load_weights(self, weights: Iterable[tuple[str, Any]]) -> set[str]:
         """Stream checkpoint tensors into the eagerly-built modules.
