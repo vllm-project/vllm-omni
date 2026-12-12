@@ -2085,11 +2085,11 @@ steps:
             'tests/e2e/online_serving/test_sd3_expansion.py::test_sd3_medium[omni_server1]'
             'tests/e2e/online_serving/test_z_image.py::test_basic_001[default]'
             'tests/e2e/online_serving/test_z_image.py::test_different_sizes_001[default]'
-            'tests/e2e/online_serving/test_zimage_expansion.py::test_zimage[parallel_cachedit_fp8_ring2_tp2]'
-            'tests/e2e/online_serving/test_zimage_expansion.py::test_zimage[parallel_teacache_fp8_ulysses2_ring2]'
-            'tests/e2e/online_serving/test_zimage_expansion.py::test_zimage[layerwise_ulysses2_ring2]'
-            'tests/e2e/online_serving/test_zimage_expansion.py::test_zimage[layerwise_tp2]'
-            'tests/e2e/online_serving/test_zimage_expansion.py::test_zimage[layerwise_hsdp]'
+            'tests/e2e/online_serving/test_diffusion_expansion.py::test_text_to_image_expansion[zimage-parallel_cachedit_fp8_ring2_tp2]'
+            'tests/e2e/online_serving/test_diffusion_expansion.py::test_text_to_image_expansion[zimage-parallel_teacache_fp8_ulysses2_ring2]'
+            'tests/e2e/online_serving/test_diffusion_expansion.py::test_text_to_image_expansion[zimage-layerwise_ulysses2_ring2]'
+            'tests/e2e/online_serving/test_diffusion_expansion.py::test_text_to_image_expansion[zimage-layerwise_tp2]'
+            'tests/e2e/online_serving/test_diffusion_expansion.py::test_text_to_image_expansion[zimage-layerwise_hsdp]'
             -m 'slow and diffusion and rocm and MI300 and cards_4'
 
       # Block the exact CUDA-owned Wan2.1 VACE nodes after two clean ROCm
