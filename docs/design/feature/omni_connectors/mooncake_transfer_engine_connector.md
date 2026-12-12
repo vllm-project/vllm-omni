@@ -64,7 +64,7 @@ stages:
 | Parameter | Default | Description |
 |---|---|---|
 | `memory_pool_size` | 4 GB (CPU) / 2 GB (GPU) | Total size of the RDMA-registered memory pool in bytes. Recommended 4 GB for CPU pinned memory; 2 GB for GPU VRAM to conserve device memory. |
-| `memory_pool_device` | `"cpu"` | `"cpu"`: pinned host memory (recommended, works on all topologies). `"cuda"`: GPU VRAM for GPUDirect RDMA (requires NIC-GPU direct PCIe connectivity, PIX topology). |
+| `memory_pool_device` | `"cpu"` | `"cpu"`: pinned host memory (recommended across accelerator topologies; requires accelerator pinning support unless running on Intel XPU, where the host pool is not pinned by PyTorch—see [Memory Pool Modes](#memory-pool-modes)). `"cuda"`: GPU VRAM for GPUDirect RDMA (requires NIC-GPU direct PCIe connectivity, PIX topology). |
 
 ### Networking
 
@@ -114,6 +114,11 @@ receiver_connect  = remote_side_channel_port + tp_rank
 > **Note**: GPUDirect RDMA requires the NIC and GPU to share a direct PCIe
 > switch (PIX topology). On systems where they are connected via PXB or NODE,
 > CPU pinned memory is faster due to GPU BAR1 bandwidth limitations.
+>
+> On Intel XPU the `"cpu"` pool is ordinary host memory. PyTorch pins host
+> memory there as Level Zero host USM, and registering that memory with an
+> RDMA NIC fails (observed with `mlx5`: `ibv_reg_mr` returns `EINVAL`). RDMA
+> registration pins the pool's pages itself.
 
 ## Environment Variables
 
@@ -364,7 +369,7 @@ batch_transfer_sync_write(...)
 
 Each connector instance owns a large pre-registered memory pool:
 
-- CPU pinned memory when `memory_pool_device == "cpu"`
+- CPU pinned memory when `memory_pool_device == "cpu"` (ordinary host memory on Intel XPU)
 - GPU memory when `memory_pool_device == "cuda"`
 
 This avoids repeated memory registration and allows each transfer to allocate subranges from one long-lived pool.
