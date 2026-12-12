@@ -1,0 +1,47 @@
+# Qwen3-TTS two-stage low-latency profile for CUDA (measured on a sliced A10,
+# 11 GB visible, sm_86; c=1 and c=4).
+#
+# Opt-in and purely additive: `qwen3_tts.yaml` is unchanged, so the default
+# deployment keeps re-prefilling the residual predictor every step.
+#
+# A frame carries 16 codebook groups: the Talker samples group 0 and the code
+# predictor produces the other 15 one dependent step at a time. Each step runs
+# the 5-layer predictor, so the predictor re-reads its weights 15 times per
+# frame (~2.4 GB at BF16) — at serving batch sizes that path is launch- and
+# memory-bound, not compute-bound. This profile enables both opt-in layers:
+#
+#   * code_predictor_kv_cache: frame-local incremental K/V, replacing the
+#     growing re-prefill sequence of every step.
+#   * code_predictor_fused: the fused predictor — RMSNorm weights folded into
+#     the projections, q/k-norm + RoPE + this step's K/V write + frame
+#     attention in one kernel, gate/up SiLU-mul fused, top-k Gumbel sampling
+#     fused. On sm_86 it runs its cuBLAS fallback; the PDL launch chain needs
+#     sm_90 or newer and is not exercised here.
+#
+# Qwen3-TTS-12Hz-0.6B-CustomVoice, seed-tts 20 prompts, fixed seed, 3 rounds in
+# alternating variant order, ratios against `qwen3_tts.yaml`:
+#   c=1: RTF 0.713 (0.710-0.720), E2EL 0.722, req/s 1.385
+#   c=4: RTF 0.713 (0.704-0.718), E2EL 0.710, req/s 1.404
+#   TTFP is neutral at c=1 (0.973, prefill-dominated); the c=4 TTFP ratio (0.709)
+#   includes shortened queueing time.
+#
+# FLOATING-POINT RESULTS DIFFER. Reusing one frame's K/V changes GEMM shapes
+# and attention reduction order, so this path is not bitwise equivalent to
+# re-prefill (see docs/design/qwen3_omni_tts_performance_optimization.md), and
+# the same seed does not reproduce the same audio across paths; under sampling
+# the divergence cascades through codec tokens. For identical inputs and sample
+# uniforms the fused predictor matches the re-prefill predictor bit-exactly
+# (test_fused_predictor_matches_full_reference_with_fixed_uniforms). Validate
+# audio quality for your workload.
+#
+# The fused path activates only for requests with do_sample=True,
+# temperature > 0, top_p == 1 and fp32 sample uniforms; other requests (for
+# example greedy decoding) keep the frame-local KV predictor.
+
+base_config: qwen3_tts.yaml
+
+connectors:
+  connector_of_shared_memory:
+    extra:
+      code_predictor_kv_cache: true
+      code_predictor_fused: true
