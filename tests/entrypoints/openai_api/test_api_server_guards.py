@@ -2057,6 +2057,21 @@ def test_diffusion_audio_tasks_distinguish_speech_and_sound(model_class, expecte
     assert _derive_supported_tasks(config.stage_configs) == (expected_task,)
 
 
+@pytest.mark.parametrize(
+    ("pipeline_key", "transcription"),
+    [("glmasr", True), ("joyai_vl_interaction_asr", False), ("step_audio_2_asr", False)],
+)
+def test_pipeline_public_transcription_task(pipeline_key, transcription):
+    from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.config.pipeline_registry import resolve_pipeline_config
+
+    pipeline = resolve_pipeline_config(pipeline_key)
+    config = VllmOmniConfig.from_pipeline_config(pipeline)
+    tasks = _derive_supported_tasks(config.stage_configs, config.pipeline_config)
+    assert "generate" in tasks
+    assert ("transcription" in tasks) is transcription
+
+
 def test_flux_does_not_initialize_speech_handler(diffusion_handler):
     model = "black-forest-labs/FLUX.2-klein-4B"
     config = StageConfigFactory.create_typed_default_diffusion(model, {"model_class_name": "Flux2KleinPipeline"})

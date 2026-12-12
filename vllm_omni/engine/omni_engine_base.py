@@ -80,9 +80,13 @@ _OUTPUT_DRAIN_MAX_BATCH = 256
 _ConfigResolutionResult = OmniConfigResolution | tuple[str | None, list[Any], str | None]
 
 
-def _derive_supported_tasks(stage_configs: Sequence[StageConfigType]) -> tuple[str, ...]:
+def _derive_supported_tasks(
+    stage_configs: Sequence[StageConfigType], pipeline: PipelineConfig | None = None
+) -> tuple[str, ...]:
     """Derive serving tasks from the deployed topology without loading model weights."""
     tasks: set[str] = set()
+    if pipeline is not None and pipeline.supports_transcription:
+        tasks.add("transcription")
     for stage in stage_configs:
         if stage.is_comprehension:
             tasks.add("generate")
@@ -161,6 +165,7 @@ class OmniEngineBase:
     _output_sink: OutputQueueSink | None = None
     _watermark_config: WatermarkConfig | None = None
     _weight_sharing_config: WeightSharingConfig | None = None
+    pipeline_config: PipelineConfig | None = None
 
     def __init__(
         self,
@@ -521,7 +526,7 @@ class OmniEngineBase:
             )
             for metadata in metadata_by_stage
         ]
-        self.supported_tasks = _derive_supported_tasks(self.stage_configs)
+        self.supported_tasks = _derive_supported_tasks(self.stage_configs, self.pipeline_config)
 
     def _bootstrap_orchestrator(
         self,
@@ -727,6 +732,7 @@ class OmniEngineBase:
         config_path: str | None,
     ) -> None:
         """Initialize engine-wide settings resolved from pipeline metadata."""
+        self.pipeline_config = pipeline_config
         self.endpoint_restrictions = pipeline_config.endpoint_restrictions if pipeline_config is not None else ()
         # No duplex_runtime_extension / duplex_serving_adapter / duplex_control
         # here: the pre-framework wiring they named is gone, and design rule 3
