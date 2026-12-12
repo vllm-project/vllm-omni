@@ -16,12 +16,10 @@ from vllm.config import ModelConfig, VllmConfig
 from vllm.config.multimodal import MultiModalConfig
 from vllm.distributed import parallel_state
 from vllm.sampling_params import SamplingParams
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
-from tests.core.test_prefix_cache_mrv2 import input_batch, sched_output
-from tests.worker.test_full_payload_lifecycle import _host as _data_plane_host
-from tests.worker_v2.test_omni_ar_model_runner import _async_output
 from vllm_omni.core.prefix_cache import stage_prefix_cache_config
 from vllm_omni.model_executor.models.qwen2_5_omni import qwen2_5_omni
 from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni import (
@@ -30,7 +28,9 @@ from vllm_omni.model_executor.models.qwen2_5_omni.qwen2_5_omni import (
 from vllm_omni.model_executor.stage_input_processors.qwen2_5_omni import (
     thinker2talker_full_payload,
 )
-from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+from vllm_omni.outputs import OmniModelRunnerOutput
+from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner, OmniAsyncOutput
+from vllm_omni.worker_v2.omni_data_plane import OmniRunnerDataPlane
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -39,6 +39,16 @@ _NUM_BLOCKS = 32
 _THINKER_HIDDEN = 8
 _TALKER_HIDDEN = 4
 _AUDIO_TOKEN_ID = 50
+
+
+def _kv_cache_config() -> KVCacheConfig:
+    spec = AttentionSpec(block_size=_BLOCK_SIZE, num_kv_heads=1, head_size=_THINKER_HIDDEN, dtype=torch.float32)
+    layer = FullAttentionManager.layer_config(spec)
+    return KVCacheConfig(
+        num_blocks=_NUM_BLOCKS,
+        kv_cache_tensors=[],
+        kv_cache_groups=[KVCacheGroup.from_layers({"layer0": layer})],
+    )
 
 
 def _build_model(monkeypatch: pytest.MonkeyPatch, stage: str | None) -> Qwen2_5OmniForConditionalGeneration:
@@ -118,10 +128,7 @@ class _ThinkerHarness:
         runner = OmniARModelRunner.__new__(OmniARModelRunner)
         runner.model = thinker
         runner.is_pooling_model = False
-        runner.kv_cache_config = SimpleNamespace(
-            num_blocks=_NUM_BLOCKS,
-            kv_cache_groups=[SimpleNamespace(kv_cache_spec=object.__new__(FullAttentionSpec))],
-        )
+        runner.kv_cache_config = _kv_cache_config()
         runner.cache_config = SimpleNamespace(enable_prefix_caching=True, block_size=_BLOCK_SIZE)
         runner.scheduler_config = SimpleNamespace(max_num_batched_tokens=2048, max_model_len=4096)
         runner.model_config = SimpleNamespace(engine_output_type="latent", max_model_len=4096)
@@ -140,8 +147,17 @@ class _ThinkerHarness:
         self.runner = runner
 
         self.sent: list[tuple[SimpleNamespace, dict | None]] = []
-        plane = _data_plane_host()
-        plane._custom_process_func = thinker2talker_full_payload
+        plane = OmniRunnerDataPlane(
+            runner.vllm_config,
+            SimpleNamespace(
+                model_stage="thinker",
+                async_chunk=False,
+                stage_connector_config={"extra": {"role": "none"}},
+                custom_process_next_stage_input_func=(
+                    "vllm_omni.model_executor.stage_input_processors.qwen2_5_omni.thinker2talker_full_payload"
+                ),
+            ),
+        )
         plane.is_data_transfer_rank = lambda: True
         plane.cleanup_finished_request = MagicMock()
 
@@ -167,24 +183,48 @@ class _ThinkerHarness:
         rows: list[tuple[str, int, int]],
         hidden: torch.Tensor,
         sampled_tokens: list[list[int]],
-        **sched_kwargs,
+        *,
+        new: list[tuple[str, int, list[int]]] | None = None,
+        cached: list[tuple[str, int, list[int] | None]] | None = None,
     ) -> None:
-        self.runner._prefix_cache_step_begin(sched_output(scheduled={r: n for r, _, n in rows}, **sched_kwargs))
-        batch = input_batch(rows)
+        cached = cached or []
+        req_ids = [r for r, _, _ in rows]
+        schedule = SimpleNamespace(
+            scheduled_new_reqs=[
+                SimpleNamespace(req_id=r, num_computed_tokens=c, block_ids=[blocks]) for r, c, blocks in new or []
+            ],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[r for r, _, _ in cached],
+                num_computed_tokens=[c for _, c, _ in cached],
+                new_block_ids=[None if blocks is None else [blocks] for _, _, blocks in cached],
+            ),
+            num_scheduled_tokens={r: n for r, _, n in rows},
+        )
+        self.runner._prefix_cache_step_begin(schedule)
+        batch = SimpleNamespace(
+            req_ids=req_ids,
+            num_reqs=len(rows),
+            num_scheduled_tokens=np.array([n for _, _, n in rows], dtype=np.int32),
+            num_computed_tokens_np=np.array([c for _, c, _ in rows], dtype=np.int32),
+        )
         batch.num_tokens = batch.num_tokens_after_padding = int(hidden.shape[0])
         batch.query_start_loc_np = np.concatenate(([0], np.cumsum(batch.num_scheduled_tokens)))
         rewrite = self.runner._prefix_cache_save_mrv2(batch, hidden, {})
         finalize = self.runner._prefix_cache_output_finalizer(rewrite, None, mergeable=True)
-        req_ids = [r for r, _, _ in rows]
+        counts = torch.tensor([len(tokens) for tokens in sampled_tokens])
         sampler_out = SamplerOutput(
             torch.tensor(sampled_tokens, dtype=torch.long),
             None,
             None,
-            torch.tensor([len(s) for s in sampled_tokens]),
+            counts,
             torch.zeros(len(rows), dtype=torch.long),
         )
-        result = _async_output(
-            req_ids=req_ids,
+        result = OmniAsyncOutput(
+            model_runner_output=OmniModelRunnerOutput(req_ids=req_ids),
+            num_sampled_tokens=counts,
+            main_stream=MagicMock(),
+            copy_stream=MagicMock(),
+            copy_event=MagicMock(),
             sampler_output=sampler_out,
             text_hidden=hidden,
             multimodal_outputs=None,
@@ -204,7 +244,7 @@ class _ThinkerHarness:
 
     def finish(self, *req_ids: str) -> dict[str, dict | None]:
         self.plane.request_terminal(set(req_ids))
-        self.runner._prefix_cache_step_begin(sched_output(finished=list(req_ids)))
+        self.runner._prefix_cache_step_begin(SimpleNamespace(finished_req_ids=set(req_ids)))
         payloads = {snap.request_id: thinker2talker_full_payload(None, acc, snap) for snap, acc in self.sent}
         self.sent.clear()
         return payloads
@@ -244,6 +284,7 @@ class _ThinkerHarness:
         return self.finish(req_id)[req_id]
 
     def close(self) -> None:
+        self.plane.close()
         self.runner._shutdown_omni_prefix_cache()
 
 
@@ -278,10 +319,7 @@ def test_mrv2_prefix_cache_policy_by_stage(monkeypatch: pytest.MonkeyPatch, stag
     assert runner._omni_cache_policy.native_kv_cache_only is (not is_thinker)
     assert runner._omni_cache_policy.needs_full_hidden_states is is_thinker
 
-    kv_cfg = SimpleNamespace(
-        num_blocks=_NUM_BLOCKS,
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=object.__new__(FullAttentionSpec))],
-    )
+    kv_cfg = _kv_cache_config()
     for enabled, expected in ((True, is_thinker), (False, False)):
         cfg = stage_prefix_cache_config(
             kv_cache_config=kv_cfg,

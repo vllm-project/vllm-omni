@@ -23,7 +23,7 @@ from tests.model_tests.diffusion.task_runners import (
 )
 
 # NOTE: Hardware and model type marks are added dynamically based on test requirements and model type
-pytestmark = [pytest.mark.xdist]
+pytestmark = [pytest.mark.xdist, pytest.mark.usefixtures("diffusion_master_port")]
 
 
 @pytest.mark.parametrize(

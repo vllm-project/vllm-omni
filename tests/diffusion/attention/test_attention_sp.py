@@ -1503,7 +1503,7 @@ def _packed_fa_worker(
     destroy_distributed_env()
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=2)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=2)
 def test_packed_allgather_matches_unsplit_flash_varlen():
     """Real CUDA varlen kernel: AllGather-KV SP output == unsplit packed attention.
 

@@ -4,8 +4,8 @@
 
 import pytest
 
+from vllm_omni.diffusion.worker.chunk_executor import advance_chunk
 from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput, StepRequestState
-from vllm_omni.experimental.ar_diffusion.chunk_executor import advance_chunk
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]

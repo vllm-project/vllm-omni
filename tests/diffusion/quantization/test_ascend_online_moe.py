@@ -95,6 +95,7 @@ def test_online_expert_load(mode, weight_spec, monkeypatch):
     runtime = SimpleNamespace(
         model_config=SimpleNamespace(hf_config=None, dtype=torch.bfloat16, quantization_config=args),
         quant_config=None,
+        lora_config=None,
         use_v2_model_runner=False,
         parallel_config=SimpleNamespace(enable_eplb=False),
     )
@@ -106,12 +107,13 @@ def test_online_expert_load(mode, weight_spec, monkeypatch):
     ascend_config = SimpleNamespace(
         enable_fused_mc2=0, eplb_config=SimpleNamespace(dynamic_eplb=False), weight_nz_mode=1
     )
+    if mode == "int8":
+        monkeypatch.setattr(module, "get_ascend_config", lambda: ascend_config)
     with (
         torch.device("npu"),
         patch.object(module, "get_current_vllm_config", return_value=runtime),
         patch.object(module, "use_cann_megamoe", return_value=False),
         patch("vllm_ascend.utils.get_ascend_config", return_value=ascend_config),
-        patch.object(module, "get_ascend_config", return_value=ascend_config),
     ):
         method = config.get_quant_method(experts, prefix)
         assert isinstance(method, AscendOnlineMoEMethod)
