@@ -483,6 +483,7 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
     # Runtime-only spatial decode setting; checkpoint configuration is unchanged.
     # Values above one trade memory and convolution rounding for fewer launches.
     spatial_temporal_chunk_size: int | None = None
+    vae_tile_per_rank: bool = False
 
     @classmethod
     def from_pretrained(cls, *args: Any, **kwargs: Any):
@@ -515,13 +516,13 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
         spread 28 uneven tiles over 8 ranks; sizing the stride to the rank grid (2 x 4 on 8 ranks,
         53 x 48 latent tiles) decodes about 1.25x with equal work per rank. Only the distributed
         executor calls this (single-rank tiling keeps diffusers' fixed tiles).
-        ``--no-vae-tile-per-rank`` (``OmniDiffusionConfig.vae_tile_per_rank=False``) keeps the fixed tiles.
+        Opt-in with ``--vae-tile-per-rank`` (``OmniDiffusionConfig.vae_tile_per_rank``); otherwise
+        the fixed tiles.
         """
-        per_rank = bool(getattr(self, "vae_tile_per_rank", True))
-        if not per_rank or self.config.patch_size is not None:
+        if not self.vae_tile_per_rank or self.config.patch_size is not None:
             return self._tile_split_fixed(z)
         ratio = self.spatial_compression_ratio
-        overlap = (int(self.tile_sample_min_height) - int(self.tile_sample_stride_height)) // ratio  # 8 latent
+        overlap = (int(self.tile_sample_min_height) - int(self.tile_sample_stride_height)) // ratio
         _, _, _, height, width = z.shape
         ranks = min(int(self.distributed_executor.parallel_size), int(self.distributed_executor.world_size))
         rows, cols = self._crop_grid(height, width, ranks, overlap // 2)
@@ -626,6 +627,8 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
         """
         _, _, num_frames, height, width = z.shape
         halo = int(os.environ.get("VLLM_OMNI_WAN_VAE_CROP_HALO", "2"))
+        if halo < 0:
+            raise ValueError(f"VLLM_OMNI_WAN_VAE_CROP_HALO must be >= 0, got {halo}")
         ranks = min(int(self.distributed_executor.parallel_size), int(self.distributed_executor.world_size))
         rows, cols = self._crop_grid(height, width, ranks, halo)
         row_bounds = [round(i * height / rows) for i in range(rows + 1)]

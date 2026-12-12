@@ -288,7 +288,6 @@ _MODEL_PROMOTE = (
     "SAGE_ATTN_PRECISION",
     "SAGE_ATTN_FORCE_SDPA_BLOCKS",
     "VLLM_OMNI_RING_COMM_TRANSPORT",
-    # Wan VAE crop-parallel decode: latent margin per crop (default 2).
     "VLLM_OMNI_WAN_VAE_CROP_HALO",
 )
 
