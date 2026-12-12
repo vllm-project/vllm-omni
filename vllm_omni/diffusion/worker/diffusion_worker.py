@@ -1317,14 +1317,7 @@ class DiffusionWorker:
             request = req
 
         if self.lora_manager is not None:
-            try:
-                self.lora_manager.set_request_adapters(
-                    request.sampling_params.lora_request, request.sampling_params.lora_scale
-                )
-            except Exception as exc:
-                if request.sampling_params.lora_request is not None:
-                    raise
-                logger.warning("LoRA activation skipped: %s", exc)
+            self._set_request_lora_adapters(request.sampling_params.lora_request, request.sampling_params.lora_scale)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward") if profiler else nullcontext()
         with ctx, self._flashinfer_autotune_context([request]):
@@ -1352,12 +1345,7 @@ class DiffusionWorker:
         # LoRA: same adapter/scale within batch guaranteed by RequestBatchSamplingParamsKey.
         if self.lora_manager is not None and scheduler_output.scheduled_new_reqs:
             sp = scheduler_output.scheduled_new_reqs[0].req.sampling_params
-            try:
-                self.lora_manager.set_request_adapters(sp.lora_request, sp.lora_scale)
-            except Exception as exc:
-                if sp.lora_request is not None:
-                    raise
-                logger.warning("LoRA activation skipped: %s", exc)
+            self._set_request_lora_adapters(sp.lora_request, sp.lora_scale)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward_batch") if profiler else nullcontext()
         batch_requests = [new_req.req for new_req in scheduler_output.scheduled_new_reqs]
@@ -1409,6 +1397,30 @@ class DiffusionWorker:
         # Reached on abort and on the error path, so these requests did not complete their shapes.
         self._finish_flashinfer_tuning(request_ids, completed=False)
 
+    def _set_request_lora_adapters(
+        self,
+        requests: LoRARequest | list[LoRARequest] | None,
+        scales: float | list[float],
+    ) -> None:
+        """Apply the request's LoRA selection with an effective-adapter policy.
+
+        A request that names no adapter still runs with the startup
+        ``lora_path`` adapter, so the raw request is not a reliable signal of
+        whether an adapter is required. Activation failures are fatal whenever
+        an adapter is required: the manager has already reset the LoRA layers
+        by then, so continuing would serve base-model output for a request that
+        asked for -- or was configured with -- that adapter. Failures are only
+        logged when no adapter is required.
+        """
+        assert self.lora_manager is not None, "LoRA manager not initialized"
+        effective_requests, effective_scales = self.lora_manager.resolve_request_adapters(requests, scales)
+        try:
+            self.lora_manager.set_request_adapters(effective_requests, effective_scales)
+        except Exception as exc:
+            if effective_requests is not None:
+                raise
+            logger.warning("LoRA activation skipped: %s", exc)
+
     def _activate_step_lora(self, scheduler_output: DiffusionSchedulerOutput) -> None:
         """Activate the LoRA adapter for the scheduled step batch.
 
@@ -1439,12 +1451,7 @@ class DiffusionWorker:
                 lora_request, lora_scale = entry
                 break
 
-        try:
-            self.lora_manager.set_request_adapters(lora_request, lora_scale)
-        except Exception as exc:
-            if lora_request is not None:
-                raise
-            logger.warning("LoRA activation skipped: %s", exc)
+        self._set_request_lora_adapters(lora_request, lora_scale)
 
     def remove_lora(self, adapter_id: int) -> bool:
         if self.lora_manager is None:
