@@ -36,6 +36,7 @@ class Audio8TTSAdapter(ARTTSAdapter):
 
     stage_keys = frozenset({"audio8_tts_slow_ar"})
     name = "audio8_tts"
+    reports_length_truncation = True
 
     def __init__(self, ctx: Any) -> None:
         super().__init__(ctx)
