@@ -2766,6 +2766,33 @@ def test_format_and_tokenize_prompts_rewrites_json_object_metadata(make_cosmos3_
     )
 
 
+@pytest.mark.parametrize(
+    ("profile", "expected"),
+    [
+        ("libero10_native_nonstream_v1", "4,3"),
+        ("libero10_native_constant_v1", "4,3"),
+        (None, "16,9"),
+    ],
+)
+def test_native_policy_preserves_prompt_ratio_on_wide_canvas(make_cosmos3_pipeline, profile, expected):
+    import json
+
+    pipeline = make_cosmos3_pipeline()
+    calls = _capture_tokenize_calls(pipeline)
+    pipeline._format_and_tokenize_prompts(
+        '{"caption": "A robot", "aspect_ratio": "4,3"}',
+        "",
+        num_frames=17,
+        frame_rate=20,
+        height=720,
+        width=1280,
+        max_sequence_length=32,
+        sp=SimpleNamespace(extra_args={"policy_profile": profile, "aspect_ratio": "1:1"}),
+        is_t2i=False,
+    )
+    assert json.loads(calls[0]["text"])["aspect_ratio"] == expected
+
+
 def test_format_and_tokenize_prompts_transfer_aspect_ratio_override(make_cosmos3_pipeline) -> None:
     import json
 

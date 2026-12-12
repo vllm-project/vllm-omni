@@ -3,8 +3,6 @@
 
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-"""Publish completed action positions without changing the model's denoising state."""
-
 import os
 from queue import Queue
 from threading import Event, Thread
@@ -36,7 +34,6 @@ def validate_action_stream(stream: object) -> str:
 
 
 def action_callback_url(token: str) -> str:
-    """Use only the administrator-configured worker origin for callbacks."""
     validate_action_stream({"version": 1, "token": token})
     base = os.environ.get(CALLBACK_BASE_URL_ENV, "")
     url = urlsplit(base)
@@ -117,7 +114,6 @@ class ActionReadyPublisher:
         self._queued |= newly_ready
 
     def verify_complete(self) -> None:
-        """A successful full-chunk stream must finalize every position in-loop."""
         if not self._queued.all():
             raise RuntimeError("HAS denoising did not finalize every action")
         self._sender.join(timeout=1.0)

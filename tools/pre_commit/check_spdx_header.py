@@ -40,7 +40,11 @@ class SPDXStatus(Enum):
 
 
 LICENSE_TEXT = "SPDX-License-Identifier: Apache-2.0"
-SUPPORTED_LICENSE_EXPRESSIONS = ("Apache-2.0", "Apache-2.0 AND OpenMDW-1.1")
+ROOT = Path(__file__).resolve().parents[2]
+OPENMDW_FILES = {
+    ROOT / "vllm_omni/diffusion/models/cosmos3/action_ready_stream.py",
+    ROOT / "vllm_omni/diffusion/models/cosmos3/has_schedule.py",
+}
 COPYRIGHT_TEXT = "SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project"
 FILE_STYLES = {
     ".py": HeaderStyle("#", preserve_shebang=True),
@@ -102,9 +106,10 @@ def check_spdx_header_status(file_path):
     license_expressions = [
         expression for line in lines if (expression := read_license_expression(line, style)) is not None
     ]
-    if len(license_expressions) > 1 or (
-        license_expressions and license_expressions[0] not in SUPPORTED_LICENSE_EXPRESSIONS
-    ):
+    if Path(file_path).absolute() in OPENMDW_FILES:
+        if license_expressions != ["Apache-2.0 AND OpenMDW-1.1"]:
+            return SPDXStatus.INVALID_LICENSE
+    elif license_expressions and license_expressions != ["Apache-2.0"]:
         return SPDXStatus.INVALID_LICENSE
 
     has_license = bool(license_expressions)
@@ -162,7 +167,7 @@ def add_header(file_path, status):
                     break
             if not replaced:
                 for i, line in enumerate(lines):
-                    if read_license_expression(line, style) in SUPPORTED_LICENSE_EXPRESSIONS:
+                    if read_license_expression(line, style) is not None:
                         if not line.endswith("\n"):
                             lines[i] = line + "\n"
                         lines.insert(i + 1, f"{copyright_line}\n")

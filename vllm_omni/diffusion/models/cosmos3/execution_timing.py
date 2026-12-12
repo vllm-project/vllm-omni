@@ -1,10 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Request-local worker stages. Host wall durations, optionally synchronized.
-
-Flat float fields travel through the existing VideoAction.policy_timing schema.
-No per-step prints and no changes to tensors, sampler or stream ordering.
-"""
 
 import functools
 import itertools
@@ -17,6 +12,9 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
+from vllm.logger import init_logger
+
+logger = init_logger(__name__)
 _TRACE_SEQUENCE = itertools.count(1)
 
 _CURRENT = ContextVar("cosmos3_execution_timing", default=None)
@@ -96,8 +94,10 @@ class WorkerTiming:
         destination = os.environ.get("COSMOS3_WORKER_TIMELINE")
         if not destination:
             return
-        path = Path(destination)
-        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            clock_domain = Path("/proc/sys/kernel/random/boot_id").read_text().strip() or None
+        except OSError:
+            clock_domain = None
         row = dict(
             schema="cosmos3_worker_timeline_v1",
             pid=os.getpid(),
@@ -105,13 +105,19 @@ class WorkerTiming:
             request_id=self.request_id,
             host=socket.gethostname(),
             clock="CLOCK_MONOTONIC perf_counter",
-            clock_domain=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            clock_domain=clock_domain,
             synchronized=self.synchronized,
             events=self.events,
         )
 
-        with path.open("a") as stream:
-            stream.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
+        _append_trace(destination, row)
+
+
+def _append_trace(destination, row):
+    path = Path(destination)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8", opener=lambda p, flags: os.open(p, flags, 0o600)) as stream:
+        stream.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
 
 
 def timed_startup(name):
@@ -130,8 +136,6 @@ def timed_startup(name):
                 raise
             finally:
                 ended = time.perf_counter()
-                path = Path(destination)
-                path.parent.mkdir(parents=True, exist_ok=True)
                 row = dict(
                     stage=name,
                     pid=os.getpid(),
@@ -142,11 +146,10 @@ def timed_startup(name):
                     host=socket.gethostname(),
                     included_in_closed_loop=False,
                 )
-                fd = os.open(path, os.O_CREAT | os.O_APPEND | os.O_WRONLY, 0o600)
                 try:
-                    os.write(fd, (json.dumps(row, separators=(",", ":")) + "\n").encode())
-                finally:
-                    os.close(fd)
+                    _append_trace(destination, row)
+                except (OSError, ValueError) as exc:
+                    logger.warning_once("Could not record Cosmos3 startup timing: %s", exc)
 
         return measured
 
@@ -169,7 +172,6 @@ def timed_worker(name):
 
 
 def instrument_pipeline(cls):
-    """Apply timing to the native methods while preserving the class identity."""
     stages = {
         "_build_robolab_policy_inputs": "request_inputs",
         "_format_and_tokenize_prompts": "text_tokenize",
@@ -221,6 +223,8 @@ def instrument_pipeline(cls):
         finally:
             try:
                 timing.emit()
+            except (OSError, ValueError) as exc:
+                logger.warning_once("Could not record Cosmos3 worker timing: %s", exc)
             finally:
                 _CURRENT.reset(token)
 
