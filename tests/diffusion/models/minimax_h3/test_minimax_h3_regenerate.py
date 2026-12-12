@@ -482,7 +482,33 @@ def test_silence_is_reencoded_when_the_clip_length_changes():
     pipeline.audio_vae = SimpleNamespace(encode_waveform=encode_waveform)
     first = pipeline._regenerate_silence_rows(22, 3)
     assert pipeline._regenerate_silence_rows(22, 3) is first and len(calls) == 1
-    # Another frame count that happens to share the audio length still re-encodes.
+    # Another frame count that happens to share the audio length still re-encodes,
+    # but the silence length depends only on the canvas audio length.
     pipeline._regenerate_silence_rows(23, 3)
-    assert len(calls) == 2 and calls[0] != calls[1]
+    assert len(calls) == 2 and calls == [3 * 800, 3 * 800]
     assert first.device.type == "cpu" and first.dtype == torch.float32
+
+
+def test_silence_encodes_exactly_the_canvas_length_for_two_mod_three_frames():
+    """362 frames is 603.33 audio latents: the canvas rounds down to 603,
+    so the silence must not be encoded from the frame-derived sample count
+    (which the VAE would pad up to 604 latents)."""
+    from contextlib import nullcontext
+
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    nn.Module.__init__(pipeline)
+    pipeline._component_on_device = lambda _module: nullcontext()
+    calls = []
+
+    def encode_waveform(waveform, sample_rate):
+        calls.append(waveform.shape[-1])
+        # The audio VAE pads up to a whole 800-sample latent.
+        encoded_t = -(-waveform.shape[-1] // 800)
+        return torch.zeros(2 * encoded_t, 32, dtype=torch.bfloat16), encoded_t
+
+    pipeline.audio_vae = SimpleNamespace(encode_waveform=encode_waveform)
+    rows = pipeline._regenerate_silence_rows(362, 603)
+    assert calls == [603 * 800]
+    assert rows.shape[0] == 2 * 603
