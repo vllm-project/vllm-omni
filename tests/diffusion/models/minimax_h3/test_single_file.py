@@ -413,6 +413,88 @@ def test_single_file_rejects_file_backed_offload(tmp_path, checkpoint_tensors, m
         pipeline_module.MiniMaxH3Pipeline(od_config=config)
 
 
+def _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch):
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: SimpleNamespace(world_size=1, rank_in_group=0))
+    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(h3.current_omni_platform, "get_device_capability", lambda *args, **kwargs: (8, 9))
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(pipeline_module, "get_local_device", lambda: torch.device("cpu"))
+    for name in ("MiniMaxH3VideoVAE", "MiniMaxH3AudioVAE"):
+        monkeypatch.setattr(pipeline_module, name, lambda *args, **kwargs: torch.nn.Module())
+    base = tmp_path / "base"
+    root = base / "FL2VA"
+    root.mkdir(parents=True)
+    (root / "model_index.json").write_text(
+        json.dumps({"_minimax_h3": {"partition": "fl2va", "tasks": ["t2va", "fl2va"]}})
+    )
+    path = tmp_path / "h3.safetensors"
+    save_file(checkpoint_tensors, path)
+    config = OmniDiffusionConfig(
+        model=str(path),
+        model_class_name="MiniMaxH3Pipeline",
+        task_type="fl2va",
+        model_loaded={"text_encoder": False, "vae_encoder": True},
+        custom_pipeline_args={"base_model": str(base)},
+    )
+    config.enrich_config()
+    return root, config
+
+
+@pytest.mark.parametrize("adapter", ["vdn", "regenerate", "fasth3"])
+def test_single_file_rejects_grouped_qkv_fusion_adapters(tmp_path, checkpoint_tensors, monkeypatch, adapter):
+    _, config = _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch)
+    if adapter == "vdn":
+        vdn = SimpleNamespace(check_serving_contract=lambda **_kwargs: None, config=None)
+        monkeypatch.setattr(pipeline_module.VDNCheckpoint, "from_od_config", staticmethod(lambda *_args: vdn))
+        monkeypatch.setattr(h3.MiniMaxH3DiTModel, "enable_vdn", lambda self, _config: None)
+    elif adapter == "regenerate":
+        regenerate = SimpleNamespace(check_serving_contract=lambda **_kwargs: None)
+        monkeypatch.setattr(pipeline_module, "resolve_regenerate_adapter", lambda *_args: regenerate)
+    else:
+        monkeypatch.setattr(
+            pipeline_module, "resolve_fasth3_fusion", lambda *_args: SimpleNamespace(requires_vsa=False)
+        )
+    with pytest.raises(ValueError, match="grouped QKV layout"):
+        pipeline_module.MiniMaxH3Pipeline(od_config=config)
+
+
+def test_single_file_ignores_packed_dit_in_base_tree(tmp_path, checkpoint_tensors, monkeypatch):
+    root, config = _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch)
+    (root / "transformer").mkdir()
+    (root / "transformer" / "nvfp4_weights.safetensors").write_bytes(b"not read in single-file mode")
+    pipeline = pipeline_module.MiniMaxH3Pipeline(od_config=config)
+    assert [source.prefix for source in pipeline.weights_sources] == ["transformer."]
+    assert pipeline.weights_sources[0].model_or_path == str(tmp_path)
+
+
+def test_single_file_disaggregated_reads_base_from_dit_stage_args(tmp_path):
+    path = tmp_path / "hybrid.safetensors"
+    path.touch()
+    base = tmp_path / "yaml-base"
+    (base / "FL2VA").mkdir(parents=True)
+    deploy = open("vllm_omni/deploy/minimax_h3_disaggregated_decode.yaml", encoding="utf-8").read()
+    stage = "  - stage_id: 1\n"
+    assert deploy.count(stage) == 1
+    deploy = deploy.replace(
+        stage, f"{stage}    custom_pipeline_args:\n      base_model: {base}\n      base_revision: yaml-revision\n"
+    )
+    deploy_path = tmp_path / "deploy.yaml"
+    deploy_path.write_text(deploy, encoding="utf-8")
+    resolved = resolve_omni_config(
+        str(path),
+        trust_remote_code=False,
+        deploy_config_path=str(deploy_path),
+        cli_overrides={"model_class_name": "MiniMaxH3Pipeline", "task_type": "fl2va"},
+        stage_overrides=None,
+        strategy_config_path=None,
+    )
+    encoder, dit, decoder = resolved.stage_configs
+    assert dit.diffusion_config.custom_pipeline_args["base_model"] == str(base)
+    assert encoder.model_config.model == decoder.model_config.model == decoder.diffusion_config.model == str(base)
+    assert encoder.model_config.revision == decoder.diffusion_config.revision == "yaml-revision"
+
+
 @pytest.mark.parametrize("partition", ["fl2va", "ref2va"])
 def test_single_file_base_download_excludes_dense_dits(monkeypatch, tmp_path, partition):
     captured = {}

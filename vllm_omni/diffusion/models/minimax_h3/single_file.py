@@ -165,7 +165,15 @@ def rewrite_single_file_stage_sources(structured_config: Any, custom_pipeline_ar
     pipeline = structured_config.pipeline_config
     if pipeline is None or pipeline.model_type not in _DISAGGREGATED_MODEL_TYPES:
         return
-    base_model, base_revision = resolve_minimax_h3_base_source(custom_pipeline_args)
+    dit_args = next(
+        (
+            stage.diffusion_config.custom_pipeline_args
+            for stage in structured_config.stage_configs
+            if stage.model_stage == "dit" and isinstance(stage, VllmOmniDiffusionStageConfig)
+        ),
+        None,
+    )
+    base_model, base_revision = resolve_minimax_h3_base_source(dit_args or custom_pipeline_args)
     for stage in structured_config.stage_configs:
         if stage.model_stage not in _BASE_COMPONENT_STAGES:
             continue

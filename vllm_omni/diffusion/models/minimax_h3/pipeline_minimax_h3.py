@@ -1471,11 +1471,13 @@ class MiniMaxH3Pipeline(
         from vllm_omni.quantization.fp8_config import SerializedPerChannelFp8Config
 
         if isinstance(transformer_quant_config, SerializedPerChannelFp8Config):
+            if single_file:
+                raise ValueError("serialized FP8 DiT weights need a component tree; a single file holds BF16/FP16/FP32")
             from .checkpoint_quantization import fasth3_fp8_config
 
             transformer_quant_config = fasth3_fp8_config(model_path / transformer_component)
-        packed_dit = model_path / transformer_component / "nvfp4_weights.safetensors"
-        if packed_dit.is_file():
+        packed_dit = None if single_file else model_path / transformer_component / "nvfp4_weights.safetensors"
+        if packed_dit is not None and packed_dit.is_file():
             from vllm.distributed import get_tensor_model_parallel_rank
 
             from .checkpoint_quantization import FastH3NVFP4Config
@@ -1543,6 +1545,11 @@ class MiniMaxH3Pipeline(
             if self._vdn is None and self._regenerate is None
             else None
         )
+        if single_file and (self._vdn is not None or self._regenerate is not None or self._fasth3 is not None):
+            raise ValueError(
+                "VDN-H3, Open-H3-Regenerate and FastH3 LoRAs fuse into the official grouped QKV layout; "
+                "a single-file checkpoint stores packed [Q; K; V] rows and cannot take them"
+            )
         if self._fasth3 is not None and self._fasth3.requires_vsa:
             # The artifact assigns a compression gate per DiT block, so those
             # modules have to exist before load_weights streams them in. Only
