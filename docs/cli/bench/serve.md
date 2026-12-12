@@ -732,7 +732,6 @@ length because input is paced in real time.
 | Result key suffix | Starts at | Ends at |
 | --- | --- | --- |
 | `duplex_response_ttft_ms` / `duplex_response_ttfp_ms` | server: request accepted by the engine | first text / audio output |
-| `duplex_client_ttft_ms` | client: `response.created` received | first non-empty text delta |
 | `duplex_client_ttfp_ms` | client: last `input_audio_buffer.append` send before this `response.created` (after the previous `response.created` or stream start), when that send was recorded | first audio delta |
 | `duplex_client_rtf` | same append-send start as `duplex_client_ttfp_ms` | last audio delta, divided by emitted audio duration |
 | `duplex_busy_rtf` | server: union of the turn's stage work spans (RFC #8325) | that union divided by the turn's emitted audio |
@@ -740,8 +739,8 @@ length because input is paced in real time.
 
 The server timer starts only after the model plugin prepared the prompt and the engine accepted it, so it leaves out
 prompt preparation; for Qwen3-Omni that is decoding the retained images, the chat template, and multimodal
-preprocessing. `duplex_client_ttft_ms` starts when `response.created` is received, after the server detects the end of
-the turn, so Qwen3-Omni's prompt preparation after that event is included. OmniInteract and Omni-DuplexEval record
+preprocessing. Created-to-first-text stays on `response_created_to_first_text_ms` as a client-envelope diagnostic and is
+not a flattened result key. OmniInteract and Omni-DuplexEval record
 append sends, so `duplex_client_ttfp_ms` starts at the last append in that turn window rather than at `response.created`.
 
 Omni-DuplexEval reports each sample's `admission_retry_count` and
@@ -760,8 +759,8 @@ default), so that last append is typically the chunk in which server VAD closed 
 scales with the adapter's chunk size: native OmniInteract uses 200 ms, native Omni-DuplexEval uses ~1 s units, and
 `server_vad` sends 32 ms detector frames. Proactive or silence-driven turns still use the last append in the window.
 Created-origin audio stays on `response_created_to_first_audio_ms` (and
-`audio_output.response_created_to_first_audio_ms`) and is not copied into `client_ttfp_ms`. Both client timers exclude
-VAD silence detection and any delay before the last recorded append / `response.created` arrives, so they do not
+`audio_output.response_created_to_first_audio_ms`) and is not copied into `client_ttfp_ms`. The client append timer
+excludes VAD silence detection and any delay before the last recorded append arrives, so it does not
 measure the full user-speech-end to first-output latency. Per-response `client_rtf` uses the same append-send start
 through the last audio packet, divided by emitted audio duration, when an append send was recorded. The server start
 point differs between model plugins, so compare server keys only within one model; client append keys are only
@@ -855,8 +854,8 @@ the first append of the model turn: with 200 ms chunks every pre-response silenc
 user speech that overlaps the reply shortens both. RTF
 continues to use client receipt of `response.created` through the last audio packet, divided by emitted audio duration.
 When the client recorded `input_audio_buffer.append` sends, `client_ttfp_ms` / `client_rtf` start at the last such send
-before this `response.created` (after the previous `response.created` or stream start). `client_ttft_ms` still starts at
-`response.created`. Created-origin audio is `response_created_to_first_audio_ms` and is not copied into `client_ttfp_ms`.
+before this `response.created` (after the previous `response.created` or stream start). Created-origin audio is
+`response_created_to_first_audio_ms` and is not copied into `client_ttfp_ms`.
 `busy_rtf` / `stall_ratio` are the RFC #8325 server-side ratios above, present when `duplex_session.collect_stats` is on.
 Global TTFT, TTFP, and RTF cover the complete input-stream window. TPOT/ITL use engine stage-0 timing; ITL is emitted only when every
 token interval is present within a continuous generation segment. Model-unit pacing and gaps between generation segments are
@@ -949,7 +948,7 @@ These are local observations, not an H100/B200 timeout guarantee.
 
 The generic summary also displays E2E latency and generated audio duration.
 E2E here spans a complete replayed session, including realtime input; it is not
-per-response generation latency. Client TTFT, append TTFP and append RTF appear
+per-response generation latency. Client append TTFP and append RTF appear
 in the separate duplex per-response summary. Server `busy_rtf` and `stall_ratio`
 are collected with `duplex_session.collect_stats: true`: the client fetches
 `session.stats` before closing each session and maps complete turn statistics to

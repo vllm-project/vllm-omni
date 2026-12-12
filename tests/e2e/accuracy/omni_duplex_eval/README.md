@@ -4,7 +4,7 @@ The MiniCPM-o nightly runs **120 `PR_correction` samples at concurrency 8**,
 generates responses once, then evaluates those same responses. Performance
 timing ends before judging. MiniCPM requires complete generation and judging
 and a finite correction success rate. MiniCPM-o skips the per-session
-`client_ttft_ms` / `client_ttfp_ms` gates (native duplex may finish audio
+`client_ttfp_ms` gate (native duplex may finish audio
 without a non-empty transcript); run-level `required_duplex_metrics` still
 require some samples for the batch.
 

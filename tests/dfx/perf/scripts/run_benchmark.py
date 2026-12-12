@@ -736,7 +736,7 @@ def _is_minicpmo_duplex_eval(result: dict, params: dict) -> bool:
 
     That path may finish a session with audio and an empty transcript, or
     text without PCM. Run-level ``required_duplex_metrics`` still require
-    some client TTFT/TTFP samples for the batch.
+    some client TTFP samples for the batch.
     """
     blob = " ".join(
         str(value)
@@ -785,11 +785,10 @@ def _assert_duplex_eval_result(result: dict, params: dict, num_prompt: int) -> N
     assert summary.get("published_with_unfinished_responses") == 0, "Omni-DuplexEval responses are unfinished"
     if not _is_minicpmo_duplex_eval(result, params):
         for session in sessions:
-            for name in ("client_ttft_ms", "client_ttfp_ms"):
-                metric = session.get(name, {})
-                assert metric.get("count", 0) > 0 and _is_finite_number(metric.get("mean")), (
-                    f"Omni-DuplexEval session has no measured {name}"
-                )
+            metric = session.get("client_ttfp_ms", {})
+            assert metric.get("count", 0) > 0 and _is_finite_number(metric.get("mean")), (
+                "Omni-DuplexEval session has no measured client_ttfp_ms"
+            )
     if params.get("duplex_eval_evaluate"):
         accuracy = summary.get("accuracy")
         assert isinstance(accuracy, dict), "Omni-DuplexEval accuracy is missing"
