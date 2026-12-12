@@ -638,13 +638,25 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                         # sustained duplex load that starved enough slots to exhaust
                         # the session capacity outright (#11301): a late release is
                         # harmless (idempotent per session id), a pinned slot is not.
-                        # The owner entry is dropped below, so no later call joins the
-                        # task — it cleans its own registry entry up on completion.
+                        # A retry joins the registered task instead of starting a
+                        # second RPC; the done-callback below clears the registry
+                        # entries when the background task finishes, and submit()
+                        # refuses to attach a same-id reopen to the starved pin
+                        # while the task is still in flight.
                         def _drop_when_complete(
                             task: asyncio.Task,
                             session_id: str = session_id,
                             owner: tuple[int, Any] = owner,
                         ) -> None:
+                            if task.cancelled():
+                                return
+                            exc = task.exception()
+                            if exc is not None:
+                                logger.error(
+                                    "Background Stage-0 window release for %s failed: %s",
+                                    session_id,
+                                    exc,
+                                )
                             if self._window_releases.get(session_id) is task:
                                 self._window_releases.pop(session_id, None)
                             if owners.get(session_id) is owner:
@@ -874,6 +886,14 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             )
             if keeps_window:
                 owner = self._window_replicas.get(context.session_id)
+                starved_release = self._window_releases.get(context.session_id)
+                if starved_release is not None and not starved_release.done():
+                    # A previous close's release RPC timed out and is still in
+                    # flight; the pin it recorded belongs to the closed session,
+                    # so a same-id reopen must not attach its requests to that
+                    # replica (the background task drops the entries on
+                    # completion).
+                    owner = None
                 if owner is not None:
                     pinned_replica_id, client = owner
                     if pool.clients[pinned_replica_id] is not client or not pool.is_replica_available(
@@ -903,7 +923,10 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
                 if keeps_window and isinstance(request.model_intermediate_buffer, dict):
                     duplex = request.model_intermediate_buffer.get("duplex")
                     if isinstance(duplex, dict):
-                        duplex["session_window_owned"] = context.session_id in self._window_replicas
+                        starved = self._window_releases.get(context.session_id)
+                        duplex["session_window_owned"] = context.session_id in self._window_replicas and not (
+                            starved is not None and not starved.done()
+                        )
                 if submission.input_capacity is not None:
                     self._input_capacity_validator(submission.input_capacity)(
                         length_from_prompt_token_ids_or_embeds(request.prompt_token_ids, request.prompt_embeds)
