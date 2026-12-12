@@ -3954,6 +3954,19 @@ _MOSS_WEEKLY_NODES = (
 )
 
 
+def test_chatterbox_weekly_checks_online_and_offline_counts_separately() -> None:
+    step = _find_step("Chatterbox Turbo and Original · 1-GPU", AMD_WEEKLY_PIPELINE)
+    assert step["agent_pool"] == "mi300_1"
+    assert step["grade"] == "Blocking"
+    assert step["source_file_dependencies"] == "tts_chatterbox_function"
+    commands = [command for command in step["commands"] if "run-rocm-full-model-nightly.sh" in command]
+    assert len(commands) == 2
+    for command, suite, count in zip(commands, ("online_serving", "offline_inference"), (10, 4), strict=True):
+        assert "ROCM_E2E_LEVEL_MARKER=slow" in command
+        assert f"tests/e2e/{suite}/test_chatterbox.py {count} tts" in command
+        assert f"artifacts/{command.split()[-1]}/**/*" in step["artifact_paths"]
+
+
 def test_moss_tts_weekly_selects_three_marked_nodes() -> None:
     step = _find_step("Moss TTS expansion · 1-GPU", AMD_WEEKLY_PIPELINE)
     command = "\n".join(step["commands"])
@@ -6772,7 +6785,7 @@ def test_weekly_final_diffusion_parity_qualifiers_are_blocking() -> None:
         "Bagel online · 2-GPU",
         "Bagel multi-replica · 4-GPU",
     }
-    assert len(steps) == 74
+    assert len(_find_group("Diffusion E2E Weekly", AMD_WEEKLY_PIPELINE)["steps"]) == 41
     assert len(promoted_labels) == 13
     assert {step["label"] for step in steps if step["label"] in promoted_labels} == promoted_labels
     assert all(step["grade"] == "Blocking" for step in steps)
