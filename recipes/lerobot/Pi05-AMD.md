@@ -9,9 +9,9 @@ and protocol are the same as in the [CUDA recipe](./Pi05.md); this file covers
 what is specific to ROCm and the MI325X evidence. MI300X shares the `gfx942`
 code path; the runs below were not repeated on it.
 
-ROCm runs the same eager PyTorch path as CUDA, and both `float32` and
-`bfloat16` work with the stock `vllm_omni/deploy/pi05.yaml`. No ROCm-specific
-setting is required.
+ROCm runs the same eager PyTorch path as CUDA. `float32` runs with the stock
+`vllm_omni/deploy/pi05.yaml`, and `bfloat16` only changes its `dtype` key. No
+ROCm-specific setting is required.
 
 ## Environment
 
@@ -50,7 +50,15 @@ vllm serve lerobot/pi05_base \
   --enforce-eager --disable-log-stats
 ```
 
-To serve in bfloat16, set `dtype: bfloat16` in the deploy config. The
+To serve in bfloat16, write a copy of the deploy config with its top-level
+`dtype` set to `bfloat16` and pass the copy, so the tracked file stays
+unchanged:
+
+```bash
+sed 's/^dtype: float32$/dtype: bfloat16/' vllm_omni/deploy/pi05.yaml > pi05_bf16.yaml
+```
+
+Then serve with `--deploy-config pi05_bf16.yaml`. The
 observation format, camera keys and `sampling_params` are described in the
 [CUDA recipe](./Pi05.md#verification).
 
@@ -121,6 +129,15 @@ directly:
 
 ```bash
 export PI05_PARITY_MODEL_PATH=$(hf download lerobot/pi05_base --revision 22c30e5b34f9e7ab738b1b34fc2fc5ecfe2d28f0)
+```
+
+Fetch the two scripts into the repository root and check them against the
+release's `SHA256SUMS`:
+
+```bash
+BASE=https://github.com/ZJLi2013/vllm-omni/releases/download/pi05-rocm-evidence
+for f in parity_split.py bench_client.py SHA256SUMS; do curl -fsSLO "$BASE/$f"; done
+sha256sum --check --ignore-missing SHA256SUMS   # parity_split.py: OK, bench_client.py: OK
 ```
 
 Parity. The LeRobot side runs in a virtual environment on top of the image's
