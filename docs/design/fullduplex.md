@@ -1066,9 +1066,12 @@ for queue updates and the final validity check before delivery.
   bounds how many unacknowledged audio units synthetic silence continuation may
   run ahead of client playback before pausing until `playback.ack` advances.
   On interruption, `ModelChannel` resolves `rollback_after_seq` from the
-  per-unit audio span ledger against `playback.ack` (or unvoiced synthetic
-  silence units when no `playback.ack` has been received). When trailing Stage-0
-  units exist after `rollback_after_seq`, the MiniCPM scheduler window policy
+  per-unit audio span ledger against `playback.ack`. The rollback boundary
+  stays after the last unit with any acknowledged audio, or any emitted audio
+  before the first acknowledgement. Each accepted interruption retires the
+  preceding playback ledger. Units carried from an earlier epoch remain
+  eligible for window eviction but cannot be rolled back by the new epoch.
+  When trailing Stage-0 units exist after `rollback_after_seq`, the MiniCPM scheduler window policy
   rolls back the unplayed tail in place via
   `MiniCPMO45DuplexWindowManager.truncate_tail_blocks` (or falls back to
   `replace_streaming_prompt` when the duplex window manager is absent): unplayed

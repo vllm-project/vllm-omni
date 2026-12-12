@@ -26,6 +26,11 @@ from vllm.v1.request import Request, RequestStatus, StreamingUpdate
 from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime
 from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
 from vllm_omni.core.sched.window_policy import WindowOperation
+from vllm_omni.engine.duplex.contracts import DuplexFence
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import (
+    _apply_first_append_context_tokens,
+    build_duplex_data_plane_prompt,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import APPEND_TEXT_TOKEN_IDS_KEY
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
     MiniCPMO45Stage0DuplexRuntime,
@@ -1112,6 +1117,69 @@ def _first_input(request: Request, mode: str = "basic") -> dict:
     }
     request.model_intermediate_buffer = info
     return duplex
+
+
+@pytest.mark.parametrize("old_control", [False, True])
+def test_rollback_to_zero_keeps_the_previous_epoch_intact(old_control):
+    sched = _scheduler()
+    new = _new_request(_stage0_id("s", 1))
+    _first_input(new)
+    units = [{**CARRIED[0], "seq": 7, "is_interruption": old_control}, CARRIED[1]]
+    _kept(sched)["s"] = {
+        "source": _stage0_id("s", 0),
+        "seq": 8,
+        "previous": [],
+        "units": units,
+        "close_on_next_input": False,
+    }
+    policy = sched._window_policy
+    policy.prepare_admission(new, 4096)
+    update = _second_append("basic")
+    duplex = update.model_intermediate_buffer["duplex"]
+    duplex["payload"] = {"duplex_interruption": True, "rollback_after_seq": 0}
+    policy.prepare_append(sched, new, update, segment_output_ids=[40], completed_terminator=CHUNK_EOS)
+
+    rollback = duplex["stage0_window"]["tail_rollback"]
+    assert rollback["cut_pos"] == 3 + 5 + 6
+    assert rollback["kept_unit_count"] == 2
+    assert rollback["reclose_last_kept"] is False
+    assert rollback["rolled_unit_inputs"] == [(1, 6)]
+
+
+@pytest.mark.parametrize("owned", [False, True])
+def test_tokenizerless_first_audio_rollback_excludes_reserved_context(owned):
+    sched = _scheduler()
+    request_id = _stage0_id("s", 0)
+    new = _new_request(request_id)
+    update = _second_append("basic", high=4096)
+    duplex = update.model_intermediate_buffer["duplex"]
+    duplex["payload"] = {"duplex_interruption": True, "rollback_after_seq": 0}
+    cfg: dict[str, object] = {"duplex_window_config": duplex["runtime_config"]["duplex_window_config"]}
+    _apply_first_append_context_tokens(
+        cfg, tokenizer=None, instructions=None, initial_user_text=None, ref_sample_count=None
+    )
+    duplex["runtime_config"] = cfg
+    prompt = build_duplex_data_plane_prompt(
+        request_id=request_id,
+        fence=DuplexFence("s", turn_id=0),
+        session_config={},
+        runtime_config=cfg,
+        seq=1,
+        turn_seq=1,
+        payload={"audio": base64.b64encode(bytes(16000 * 4)).decode(), "format": "pcm_f32le"},
+        final=False,
+    )
+    new.model_intermediate_buffer = prompt["model_intermediate_buffer"]
+    first = new.model_intermediate_buffer["duplex"]
+    first["session_window_owned"] = owned
+    new.num_prompt_tokens = len(prompt["prompt_token_ids"])
+    policy = sched._window_policy
+    policy.prepare_admission(new, 4096)
+    policy.prepare_append(sched, new, update, segment_output_ids=[40], completed_terminator=CHUNK_EOS)
+    rollback = duplex["stage0_window"]["tail_rollback"]
+    assert rollback["rolled_unit_inputs"] == [(1, 11)]
+    assert rollback["cut_pos"] == first["open_input_start"] == cfg["duplex_window_prefix_tokens"] == 48
+    assert rollback["replacement_prompt_len"] == 48 + 11 + 2 + 1
 
 
 @pytest.mark.parametrize("mode", ["basic", "context", "off"])

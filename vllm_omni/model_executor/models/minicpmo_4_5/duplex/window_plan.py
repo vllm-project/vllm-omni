@@ -251,6 +251,11 @@ def stage0_unit_closure_tokens(duplex: dict[str, object]) -> int:
     )
 
 
+def carried_unit_record(unit: dict[str, Any]) -> dict[str, Any]:
+    """Keep eviction metadata only. Input sequences restart in the new epoch."""
+    return {"length": unit["length"], "generated_token_ids": unit["generated_token_ids"], "turn_closed": True}
+
+
 def closed_unit_record(
     *,
     session: object,
@@ -573,7 +578,7 @@ def prepare_stage0_window(
         # This request replaced one a barge-in aborted. Its first plan puts
         # that request's completed units back ahead of this one's own, with
         # the text the context window had already moved out of them.
-        carried_units = [dict(unit) for unit in carry.get("units", ())]
+        carried_units = [carried_unit_record(unit) for unit in carry.get("units", ())]
         units = [*carried_units, *units]
         projected_len += sum(int(unit["length"]) for unit in carried_units)
         if mode == "context":

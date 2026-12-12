@@ -3222,7 +3222,6 @@ class DuplexSessionRunner:
                 rollback_after_seq = self.model.resolve_interruption_rollback_seq(playback_snapshot)
                 if rollback_after_seq is not None:
                     control_payload["rollback_after_seq"] = rollback_after_seq
-                    self.model.apply_interruption_rollback_ledger(rollback_after_seq)
             return True
 
         # Already accepted units finish before this control, and subsequent

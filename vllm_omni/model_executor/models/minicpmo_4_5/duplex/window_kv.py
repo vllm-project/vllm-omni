@@ -141,6 +141,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import (
     TailRollbackPlan,
     align_up,
     basic_window_eviction,
+    carried_unit_record,
     cdiv,
     closed_unit_record,
     plan_position_reanchor,
@@ -1045,12 +1046,10 @@ class MiniCPMO45SchedulerWindowPolicy:
         duplex = info.get("duplex") if isinstance(info, dict) else None
         if not isinstance(duplex, dict) or duplex.get("seq") != 1:
             return None
-        if duplex.get("session_window_owned") is False:
-            return None
         cfg = duplex["runtime_config"]
         if "duplex_first_append_context_tokens" in cfg:
             duplex["open_input_start"] = cfg["duplex_first_append_context_tokens"]
-        if not window or "seq" not in window:
+        if duplex.get("session_window_owned") is False or not window or "seq" not in window:
             return None
         if _stage0_order(request.request_id)[1] <= _stage0_order(window["source"])[1]:
             return None
@@ -1101,7 +1100,7 @@ class MiniCPMO45SchedulerWindowPolicy:
         if close_before_text:
             units[-1] = {**units[-1], "length": units[-1]["length"] + 1}
             carried += 1
-        request._minicpmo45_window_units = units.copy()
+        request._minicpmo45_window_units = [carried_unit_record(unit) for unit in units]
         request._minicpmo45_window_previous_token_ids = list(previous)
         request._minicpmo45_window_previous_len = previous_len
         request._minicpmo45_window_open_start = cfg["duplex_first_append_context_tokens"] + carried + previous_len

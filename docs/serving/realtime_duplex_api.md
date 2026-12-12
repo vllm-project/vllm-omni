@@ -675,7 +675,7 @@ when the session is created.
 In automatic MiniCPM duplex sessions (`extra_body.auto_response=true`),
 `response.cancel`, `output_audio_buffer.clear`, and explicit or speech-overlap
 barge-in end the current response while keeping the original Thinker request,
-epoch and KV. The server queues a text-only turn-end control followed by
+epoch and retained context. The server queues a text-only turn-end control followed by
 forced listening. Already submitted inputs finish in order; subsequent inputs
 continue on the same stream. Late text/audio from the cancelled answer is
 discarded. A later answer receives a new response ID, so clients should discard
@@ -688,11 +688,15 @@ arrives. Once input and playback have drained, each clear receives one
 text-only reply fails, a cancellation finishes, or the model only listens
 without opening a reply. If input or speech handed to TTS is still pending,
 the server acknowledges the clear and queues the interruption.
-No history prefill is needed for this interruption, on either local or hosted
-Stage-0 replicas. Normal sliding-window eviction still applies. As in the
-official native implementation, KV can contain generated speech the client has
-not played; playback acknowledgements govern conversation history and do not
-roll back the Thinker KV.
+
+When the Thinker tracks a replayable window, interruption can remove a
+contiguous tail of unplayed assistant speech from its KV cache. The server
+keeps the entire last unit whose playback has started according to
+`playback.ack`. Until the first acknowledgement, it keeps units that have
+already emitted audio. It drops unplayed synthetic silence units and replays
+real input from the removed tail as listen-only units. The scheduler can
+truncate the cache in place or rebuild the retained prompt from cached
+embeddings. Normal sliding-window eviction still applies.
 
 These interruption commands also retain partial PCM buffered before the
 interruption, including explicit `barge_in`. For example, 250 ms buffered

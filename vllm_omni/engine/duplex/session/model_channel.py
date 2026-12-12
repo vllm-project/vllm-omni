@@ -1210,7 +1210,11 @@ class ModelChannel:
                     # the ordered append commits, so it cannot invalidate an
                     # in-flight reservation and abort the resident request.
                     session.complete_model_turn(result_turn, advance_input_fence=False)
-                    if not run.interruption_pending and session.active_response_id is not None:
+                    if run.interruption_pending:
+                        continue
+                    for unit in run.submitted_unit_ledger:
+                        unit.turn_id = max(unit.turn_id, session.turn_id)
+                    if session.active_response_id is not None:
                         # Text or an explicit commit/create can reserve the next reply
                         # while controls are pending. Keep that response and
                         # its options, but replace the cancelled turn captured
@@ -1246,7 +1250,7 @@ class ModelChannel:
             pending_turn = coerce_int(pending_result.get("model_turn_id"))
             if pending_epoch == session.epoch and pending_turn is not None and pending_turn >= session.turn_id:
                 pending_close, pending_emitted = await self._send_one_model_output_event(
-                    pending_result, expected_epoch=pending_epoch
+                    pending_result, expected_epoch=pending_epoch, replaying_listen=True
                 )
                 close_reason = close_reason or pending_close
                 emitted_response = emitted_response or pending_emitted
@@ -1725,6 +1729,7 @@ class ModelChannel:
         model_result: dict[str, object],
         *,
         expected_epoch: int | None = None,
+        replaying_listen: bool = False,
     ) -> tuple[str | None, bool]:
         session = self._ctx.session
         data_plane = self._ctx.plugin.data_plane
@@ -1817,7 +1822,7 @@ class ModelChannel:
             self._attach_runtime_metadata(payload, model_result)
             self._out.emit(payload)
             return close_reason, emitted_response
-        if is_listen is True:
+        if is_listen is True and not replaying_listen:
             self._record_unit_listened(model_result, model_turn_id=model_turn_id)
         if is_listen is True and not draining:
             ended_turn_id = self._terminal_listen_turn_id(
@@ -2503,12 +2508,17 @@ class ModelChannel:
         payload: object,
         silence_continuation: bool,
     ) -> None:
-        if isinstance(payload, Mapping) and payload.get("duplex_interruption") is True:
-            return
-        ledger = self._ctx.run.submitted_unit_ledger
-        if ledger and ledger[0].epoch != epoch:
+        run = self._ctx.run
+        ledger = run.submitted_unit_ledger
+        interruption = isinstance(payload, Mapping) and payload.get("duplex_interruption") is True
+        if interruption or (ledger and ledger[0].epoch != epoch):
             ledger.clear()
-            self._ctx.run.unmatched_tts_speak_units = 0
+            run.unmatched_tts_speak_units = 0
+        if interruption:
+            return
+        interrupted = run.interrupted_through_turn
+        if interrupted is not None and interrupted[0] == epoch:
+            turn_id = max(turn_id, interrupted[1] + 1)
         ledger.append(
             SubmittedUnitAudioSpan(
                 epoch=epoch,
@@ -2631,8 +2641,9 @@ class ModelChannel:
     ) -> None:
         if model_result.get("interruption_completed") is True:
             return
-        if model_result.get("model_listen") is False:
-            if model_result.get("listen_source") == "auto_response_segment_complete":
+        source = model_result.get("listen_source")
+        if model_result.get("model_listen") is False and source != "empty_input_unit":
+            if source == "auto_response_segment_complete":
                 self._record_unit_audio_progress(
                     turn_id=model_turn_id,
                     previous_sent_ms=None,
@@ -2747,31 +2758,17 @@ class ModelChannel:
         )
 
     def resolve_interruption_rollback_seq(self, snapshot: InterruptionPlaybackSnapshot) -> int | None:
-        """Resolve ``rollback_after_seq`` against ``snapshot`` once preceding appends have settled."""
-        ledger = [u for u in self._ctx.run.submitted_unit_ledger if u.epoch == snapshot.epoch]
-        if not ledger:
-            return None
-        for u in ledger:
-            if u.turn_id < snapshot.active_turn or u.stage0_decided == "listen":
+        """Find the unheard suffix after the last audible unit once preceding appends have settled."""
+        keep_seq = None
+        for unit in reversed(self._ctx.run.submitted_unit_ledger):
+            if unit.epoch != snapshot.epoch or unit.turn_id < snapshot.active_turn or unit.stage0_decided == "listen":
                 continue
-            if u.audio_start_ms is None or (snapshot.ack_received and u.audio_start_ms >= snapshot.acked_ms):
-                return max(0, u.seq - 1)
-        return None
-
-    def apply_interruption_rollback_ledger(self, keep_seq: int) -> None:
-        """Prune rolled-back silence units and convert retained media units to listen-only."""
-        epoch = self._ctx.session.epoch
-        kept: list[SubmittedUnitAudioSpan] = []
-        for u in self._ctx.run.submitted_unit_ledger:
-            if u.epoch != epoch or u.seq <= keep_seq:
-                kept.append(u)
-            elif not u.silence_continuation:
-                u.stage0_decided = "listen"
-                u.audio_start_ms = None
-                u.audio_completed = False
-                kept.append(u)
-        self._ctx.run.submitted_unit_ledger = kept
-        self._ctx.run.unmatched_tts_speak_units = 0
+            if unit.audio_start_ms is not None and (
+                not snapshot.ack_received or unit.audio_start_ms < snapshot.acked_ms
+            ):
+                break
+            keep_seq = max(0, unit.seq - 1)
+        return keep_seq
 
     def silence_continuation_is_stale(
         self,
