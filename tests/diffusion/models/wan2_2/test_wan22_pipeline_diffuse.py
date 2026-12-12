@@ -289,6 +289,76 @@ def test_forward_rejects_unusable_sigmas_right_after_set_timesteps(sigma: float)
     assert reached == ["prepare_latents", "diffuse"]
 
 
+def test_default_solver_after_euler_uses_full_unipc_schedule() -> None:
+    pipeline = _make_pipeline()
+    warm_latents = torch.ones(1, 4, 1, 8, 8)
+    observed = []
+
+    def capture(**kwargs):
+        observed.append((pipeline._sample_solver, kwargs["resume_from_step"], kwargs["resume_latents"]))
+        return kwargs["latents"]
+
+    pipeline.diffuse = capture
+    for extra in ({"sample_solver": "euler"}, {}, {"sample_solver": "unipc"}):
+        sampling = OmniDiffusionSamplingParams(
+            num_inference_steps=5,
+            num_frames=1,
+            output_type="latent",
+            seed=42,
+            extra_args=extra,
+            resume_from_step=2,
+            resume_latents=warm_latents,
+        )
+        req = OmniDiffusionRequest(prompt="a boat", sampling_params=sampling, request_id="sample")
+        pipeline.forward(DiffusionRequestBatch(requests=[req]))
+
+    assert observed[0][:2] == ("euler", 2)
+    assert torch.equal(observed[0][2], warm_latents)
+    assert observed[1:] == [("unipc", 0, None), ("unipc", 0, None)]
+
+
+def test_wan_resume_gate_precedes_cache_vote(monkeypatch) -> None:
+    from vllm_omni.diffusion.cache.inter_request.backend import InterRequestCacheBackend
+    from vllm_omni.diffusion.cache.inter_request.cache_store import StepLatentData
+    from vllm_omni.diffusion.data import DiffusionCacheConfig
+
+    pipeline = _make_pipeline()
+    pipeline._sample_solver = "euler"  # previous request
+    backend = InterRequestCacheBackend(DiffusionCacheConfig())
+    backend.enable(pipeline)
+    backend._clip_model = object()
+    monkeypatch.setattr(backend, "encode_prompt", lambda prompt: torch.ones(1))
+    output = torch.ones(1, 2)
+    steps = [StepLatentData(i, 20.0 - i, output) for i in range(5)]
+
+    def request(prompt, **extra):
+        return OmniDiffusionRequest(
+            prompt=prompt,
+            request_id="test",
+            sampling_params=OmniDiffusionSamplingParams(
+                num_inference_steps=5,
+                width=64,
+                height=64,
+                num_frames=1,
+                seed=42,
+                extra_args=extra,
+            ),
+        )
+
+    try:
+        assert backend.store(request("source"), output, step_latents=steps)
+        assert backend.store(request("source", sample_solver="euler"), output, step_latents=steps)
+        for kwargs, expected_step in [({}, 0), ({"sample_solver": "unipc"}, 0), ({"sample_solver": "euler"}, 2)]:
+            req = request("similar", **kwargs)
+            assert backend.short_circuit_requests([req], None) == ([], [req])
+            assert req.sampling_params.resume_from_step == expected_step
+            assert (req.sampling_params.resume_latents is None) == (expected_step == 0)
+        hits, remaining = backend.short_circuit_requests([request("source")], None)
+        assert not remaining and torch.equal(hits[0][1].output, output)
+    finally:
+        backend.shutdown()
+
+
 def test_resolve_wan_sample_solver_rejects_unknown_solver_as_client_error() -> None:
     request = SimpleNamespace(sampling_params=SimpleNamespace(extra_args={"sample_solver": "abc"}))
 
@@ -442,7 +512,11 @@ def test_forward_emits_request_local_typed_media_after_vae_decode() -> None:
         latent_condition,
         first_frame_mask,
         generator,
+        resume_from_step,
+        resume_latents,
     ):
+        assert resume_from_step == 0
+        assert resume_latents is None
         del (
             timesteps,
             prompt_embeds,

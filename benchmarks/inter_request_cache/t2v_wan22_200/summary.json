@@ -1,0 +1,58 @@
+{
+  "model": "Wan2.2-T2V-A14B",
+  "task": "t2v",
+  "video_config": "832x480, 81 frames, 24 fps",
+  "num_inference_steps": 40,
+  "seed": 42,
+  "num_prompts": 200,
+  "hardware": "16x Ascend 910B (CANN 9.0.0), 8-way TP",
+  "prompt_set": "T2V-CompBench CLIP-similarity cluster (200 prompts, ~78% pairwise-reachable at 0.75)",
+  "stages": {
+    "baseline": {
+      "backend": "cache_dit",
+      "duration_s": null,
+      "throughput_qps": null,
+      "latency_mean_s": 124.73,
+      "latency_p50_s": 121.9,
+      "latency_p95_s": 133.0,
+      "latency_p99_s": 133.4,
+      "viclip_score_mean": 0.2437,
+      "viclip_score_std": 0.0334,
+      "sum_recorded_request_latency_s": 24946.0
+    },
+    "warmup": {
+      "backend": "inter_request+cache_dit",
+      "duration_s": 24277.27,
+      "throughput_qps": 0.0082,
+      "latency_mean_s": 120.7074,
+      "latency_p50_s": 123.7583,
+      "latency_p95_s": 135.6375,
+      "latency_p99_s": 136.9362,
+      "viclip_score_mean": 0.2328,
+      "viclip_score_std": 0.0426,
+      "sum_recorded_request_latency_s": 24141.47
+    },
+    "cache_hit": {
+      "backend": "inter_request+cache_dit",
+      "duration_s": 335.13,
+      "throughput_qps": 0.5968,
+      "latency_mean_s": 0.9878,
+      "latency_p50_s": 0.8583,
+      "latency_p95_s": 1.5681,
+      "latency_p99_s": 1.6226,
+      "viclip_score_mean": 0.2328,
+      "viclip_score_std": 0.0426,
+      "sum_recorded_request_latency_s": 197.57
+    }
+  },
+  "hit_rate": 1.0,
+  "throughput_speedup": null,
+  "mean_request_latency_speedup": null,
+  "timing_source": {
+    "file": "test200sim_summary.json",
+    "sha256": "c72b50b91eda7dc9cf2b3fddcab976b770440bf290d1d5b3fd6d65fd87e77034",
+    "prompt_sha256": "18c02746d67745d3114b7a6e81b25f3d5300485a378352ac60efe9c98d6d8205",
+    "duration_s": "Client stage elapsed time. The stored baseline duration was zero (unavailable).",
+    "latency_s": "Server generate() time from the response; excludes MP4 encoding, response transfer and client output processing."
+  }
+}

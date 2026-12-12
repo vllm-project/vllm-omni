@@ -11,11 +11,14 @@ import torch
 
 import vllm_omni.diffusion.worker.diffusion_model_runner as model_runner_module
 from tests.helpers.mark import hardware_test
+from vllm_omni.diffusion.cache.base import CacheBackend
+from vllm_omni.diffusion.cache.inter_request.backend import InterRequestCacheBackend
 from vllm_omni.diffusion.cache.prompt_embed_cache import install_prompt_embed_cache
 from vllm_omni.diffusion.data import (
     AttentionConfig,
     AttentionScheduleConfig,
     AttentionSpec,
+    DiffusionCacheConfig,
     DiffusionOutput,
     VideoOutputTransportConfig,
 )
@@ -516,12 +519,15 @@ def _make_compile_runner(
     return runner
 
 
-class _EnabledCacheBackend:
+class _EnabledCacheBackend(CacheBackend):
     def __init__(self):
         self.refresh_calls = []
 
     def is_enabled(self):
         return True
+
+    def enable(self, pipeline):
+        pass
 
     def refresh(self, pipeline, num_inference_steps, verbose=True):
         self.refresh_calls.append((pipeline, num_inference_steps, verbose))
@@ -1451,15 +1457,109 @@ def _make_batch_runner(pipeline):
     return runner
 
 
-def _make_scheduler_output(num_reqs: int):
-    reqs = [_make_request() for _ in range(num_reqs)]
-    for i, req in enumerate(reqs):
-        req.request_id = f"req-{i}"
-    return SimpleNamespace(
-        scheduled_new_reqs=[
-            SimpleNamespace(request_id=req.request_id, req=req, diffusion_kv_metadata=None) for req in reqs
-        ],
-    )
+def _make_scheduler_output(num_reqs: int, *, seeded_prompt_prefix: str | None = None):
+    records = []
+    for i in range(num_reqs):
+        request_id = f"req-{i}"
+        if seeded_prompt_prefix is None:
+            req = _make_request()
+            req.request_id = request_id
+        else:
+            req = OmniDiffusionRequest(
+                request_id=request_id,
+                prompt=f"{seeded_prompt_prefix} {i}",
+                sampling_params=OmniDiffusionSamplingParams(num_inference_steps=4, seed=i),
+            )
+        records.append(SimpleNamespace(request_id=request_id, req=req, diffusion_kv_metadata=None))
+    return SimpleNamespace(scheduled_new_reqs=records)
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("hit_count, staged", [(1, False), (2, False), (2, True)])
+def test_inter_request_hits_preserve_output_routing(monkeypatch, hit_count, staged):
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(model_runner_module, "current_omni_platform", _fake_platform_for_peak_memory())
+    pipeline = _BatchPipeline([])
+    pipeline.register_diffuse_step_hook = Mock()
+    runner = _make_batch_runner(pipeline)
+    runner.od_config.cache_backend = "inter_request"
+    runner.od_config.stage_output_payload_keys = ("latents",) if staged else ()
+    runner._maybe_send_stage_payload = Mock()
+    cache = InterRequestCacheBackend(DiffusionCacheConfig())
+    cache.enable(pipeline)
+    runner.cache_backend = cache
+    scheduler_output = _make_scheduler_output(num_reqs=2, seeded_prompt_prefix="prompt")
+    requests = [entry.req for entry in scheduler_output.scheduled_new_reqs]
+    for index, req in enumerate(requests):
+        if index < hit_count:
+            cache.store(req, torch.tensor([index]))
+        if staged or index >= hit_count:
+            pipeline._outputs.append(DiffusionOutput(output=torch.tensor([10 + index])))
+
+    try:
+        runner.execute_model_batch(scheduler_output, runner.od_config)
+        published_reqs, outputs = runner._maybe_send_stage_payload.call_args.args
+        assert published_reqs == requests
+        expected = [10, 11] if staged else [0, 11] if hit_count == 1 else [0, 1]
+        assert [out.output.item() for out in outputs] == expected
+        if not staged and hit_count == 2:
+            assert pipeline.last_batch is None
+    finally:
+        runner.shutdown()
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+@pytest.mark.parametrize("summary_enabled", [False, True])
+@pytest.mark.parametrize("mixed", [False, True], ids=["all-exact", "one-miss"])
+def test_inter_request_execution_summary_skips_work_on_exact_hits(monkeypatch, summary_enabled, mixed):
+    class Pipeline(_CachedPromptPipeline, ProgressBarMixin):
+        def forward(self, batch):
+            with self.progress_bar(total=3) as bar:
+                bar.update(3)
+            return super().forward(batch)
+
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(model_runner_module, "current_omni_platform", _fake_platform_for_peak_memory())
+    pipeline = Pipeline()
+    pipeline.set_progress_bar_config(disable=True)
+    runner = _make_batch_runner(pipeline)
+    runner.od_config.cache_backend = "inter_request"
+    runner.od_config.enable_execution_summary = summary_enabled
+    runner.prompt_embed_cache = install_prompt_embed_cache(pipeline)
+    cache = InterRequestCacheBackend(DiffusionCacheConfig())
+    cache.enable(pipeline)
+    runner.cache_backend = cache
+    schedule = _make_scheduler_output(num_reqs=2, seeded_prompt_prefix="prompt")
+    requests = [entry.req for entry in schedule.scheduled_new_reqs]
+    cached_requests = requests[1:] if mixed else requests
+    try:
+        for req in cached_requests:
+            cache.store(req, torch.tensor([42]))
+        result = runner.execute_model_batch(schedule, runner.od_config)
+
+        for index, req in enumerate(requests):
+            hit = not mixed or index == 1
+            output = result.get_request_output(req.request_id).result
+            assert output.output.item() == (42 if hit else 0)
+            assert output.num_cached_steps is None
+            if summary_enabled:
+                assert output.num_completed_steps == (0 if hit else 3)
+                assert output.execution_runtime["prompt_embed_cache"] is True
+                assert output.execution_runtime["prompt_embed_cache_stats"] == {
+                    "hits": 0,
+                    "misses": 0 if hit else 1,
+                    "bypassed": 0,
+                }
+            else:
+                assert output.num_completed_steps is None
+                assert output.execution_runtime is None
+        cache_stats = runner.prompt_embed_cache.stats()
+        assert cache_stats["hits"] == cache_stats["bypassed"] == 0
+        assert cache_stats["misses"] == int(mixed)
+    finally:
+        runner.shutdown()
 
 
 @pytest.mark.core_model
@@ -1580,6 +1680,44 @@ def test_execute_model_batch_prepares_typed_media_before_return(monkeypatch):
 
 @pytest.mark.core_model
 @pytest.mark.cpu
+@pytest.mark.parametrize("mixed", [False, True])
+def test_inter_request_video_replay_uses_current_transport_policy(monkeypatch, mixed):
+    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(model_runner_module, "current_omni_platform", _fake_platform_for_peak_memory())
+    raw = _raw_video_media()
+    pipeline = _BatchPipeline([DiffusionOutput(media=raw)])
+    pipeline.register_diffuse_step_hook = Mock()
+    runner = _make_batch_runner(pipeline)
+    runner.od_config.cache_backend = "inter_request"
+    runner.od_config.video_output_transport = VideoOutputTransportConfig(enable_device_postprocess=True)
+    cache = InterRequestCacheBackend(DiffusionCacheConfig())
+    cache.enable(pipeline)
+    runner.cache_backend = cache
+    cold = _make_scheduler_output(1, seeded_prompt_prefix="video")
+    repeat = _make_scheduler_output(2 if mixed else 1, seeded_prompt_prefix="video")
+    try:
+        first = runner.execute_model_batch(cold, runner.od_config).runner_outputs[0].result.media
+        assert first.prepared_for_transport and first.video.spec.encoding is VideoTensorEncoding.UINT8_FRAMES
+        # Same generation, new presentation. Interpolation needs the original
+        # float samples even when the earlier caller received reduced frames.
+        repeat.scheduled_new_reqs[0].req.sampling_params.enable_frame_interpolation = True
+        pipeline.last_batch = None
+        pipeline._outputs = [DiffusionOutput(media=_raw_video_media())] if mixed else []
+        outputs = runner.execute_model_batch(repeat, runner.od_config).runner_outputs
+        hit = outputs[0].result.media
+        assert hit.prepared_for_transport and hit.video.spec.encoding is VideoTensorEncoding.NORMALIZED_FLOAT
+        torch.testing.assert_close(hit.video.tensor, raw.video.tensor)
+        if mixed:
+            assert [r.prompt for r in pipeline.last_batch.requests] == ["video 1"]
+            assert outputs[1].result.media.video.spec.encoding is VideoTensorEncoding.UINT8_FRAMES
+        else:
+            assert pipeline.last_batch is None
+    finally:
+        runner.shutdown()
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
 def test_split_diffusion_output_by_request_slices_single_and_multi_request_outputs():
     reqs = [_make_request(), _make_request()]
     reqs[0].request_id = "req-0"
@@ -1696,6 +1834,7 @@ def test_load_model_clears_cache_backend_for_unsupported_pipeline(monkeypatch, e
     class _DummyCacheBackend:
         def __init__(self):
             self.enabled = False
+            self.shutdown = Mock()
 
         def enable(self, pipeline):
             del pipeline
@@ -1744,6 +1883,7 @@ def test_load_model_clears_cache_backend_for_unsupported_pipeline(monkeypatch, e
     assert runner.cache_backend is None
     assert runner.od_config.cache_backend is None
     assert dummy_cache_backend.enabled is False
+    dummy_cache_backend.shutdown.assert_called_once_with()
 
 
 @pytest.mark.core_model

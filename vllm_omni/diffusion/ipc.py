@@ -22,14 +22,7 @@ from vllm.utils.torch_utils import PIN_MEMORY
 from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.media import (
     DiffusionMediaOutput,
-    FloatVideoConsumer,
-    VideoColorModel,
     VideoMediaOutput,
-    VideoTensorEncoding,
-    VideoTensorLayout,
-    VideoTensorSpec,
-    VideoTransportConstraints,
-    VideoValueRange,
 )
 
 _SHM_TENSOR_THRESHOLD = 1_000_000  # 1 MB
@@ -418,15 +411,7 @@ def _pack_diffusion_media(
         "schema_version": video.schema_version,
         "prepared_for_transport": True,
         "metadata": media.metadata,
-        "video": {
-            "tensor": packed_tensor,
-            "layout": video.spec.layout.value,
-            "encoding": video.spec.encoding.value,
-            "value_range": video.spec.value_range.value,
-            "color_model": video.spec.color_model.value,
-            "preserve_input_dtype": video.spec.preserve_input_dtype,
-            "pending_float_consumers": sorted(consumer.value for consumer in video.constraints.pending_float_consumers),
-        },
+        "video": {"tensor": packed_tensor, **video.describe_tensor()},
     }
 
 
@@ -445,22 +430,7 @@ def _unpack_diffusion_media(packed: dict[str, Any]) -> DiffusionMediaOutput:
     if packed.get("prepared_for_transport") is not True:
         raise ValueError("Diffusion media wire payload was not prepared for transport")
     media = DiffusionMediaOutput(
-        video=VideoMediaOutput(
-            tensor=tensor,
-            spec=VideoTensorSpec(
-                layout=VideoTensorLayout(video_payload["layout"]),
-                encoding=VideoTensorEncoding(video_payload["encoding"]),
-                value_range=VideoValueRange(video_payload["value_range"]),
-                color_model=VideoColorModel(video_payload["color_model"]),
-                preserve_input_dtype=video_payload.get("preserve_input_dtype", False),
-            ),
-            constraints=VideoTransportConstraints(
-                pending_float_consumers=frozenset(
-                    FloatVideoConsumer(value) for value in video_payload.get("pending_float_consumers", [])
-                )
-            ),
-            schema_version=1,
-        ),
+        video=VideoMediaOutput.from_tensor_description(tensor, video_payload),
         prepared_for_transport=True,
         metadata=packed.get("metadata", {}),
     )
