@@ -465,17 +465,58 @@ class _Magi2StagedComponent(nn.Module):
     ) -> None:
         super().__init__()
         self.module = module
-        self._stager = PinnedModuleStager(
-            module,
-            torch.device(device),
-            pin_memory=pin_memory,
-        )
+        self._device = torch.device(device)
+        self._pin_memory = pin_memory
+        self._stager: PinnedModuleStager | None = None
+
+    @property
+    def is_loaded(self) -> bool:
+        return not isinstance(self.module, nn.Identity)
+
+    def _non_block_modules(self) -> list[nn.Module]:
+        # Groups are tuples of blocks, not the owning ModuleList.
+        block_ids = {id(block) for group in getattr(self, "_omni_layerwise_block_groups", ()) for block in group}
+        text_model = getattr(self.module, "text_model", None)
+        if text_model is None:
+            return [self.module]
+        return [
+            child
+            for child in text_model.children()
+            if not (isinstance(child, nn.ModuleList) and all(id(block) in block_ids for block in child))
+        ]
 
     def load_to_device(self) -> None:
+        if getattr(self, "_omni_layerwise_enabled", False):
+            stager = getattr(self, "_omni_non_block_stager", None)
+            if stager is None:
+                hooks = getattr(self, "_omni_layerwise_hooks", ())
+                pin_memory = bool(getattr(hooks[0], "pin_memory", self._pin_memory)) if hooks else self._pin_memory
+                stager = PinnedModuleStager(
+                    self._non_block_modules(),
+                    self._device,
+                    pin_memory=pin_memory,
+                )
+                self._omni_non_block_stager = stager
+            stager.load()
+            return
+        if self._stager is None:
+            self._stager = PinnedModuleStager(
+                self.module,
+                self._device,
+                pin_memory=self._pin_memory,
+            )
         self._stager.load()
 
     def offload_to_cpu(self) -> None:
-        self._stager.offload()
+        if getattr(self, "_omni_layerwise_enabled", False):
+            for hook in self._omni_layerwise_hooks:
+                hook.offload_layer()
+            stager = getattr(self, "_omni_non_block_stager", None)
+            if stager is not None:
+                stager.offload()
+            return
+        if self._stager is not None:
+            self._stager.offload()
 
     def to(self, *_args: object, **_kwargs: object) -> _Magi2StagedComponent:
         """Keep lifecycle-managed auxiliaries on the host between stages.
@@ -519,6 +560,7 @@ class Magi2Pipeline(
         "audio_decoder",
     ]
     _offload_plan: ClassVar[OffloadPlan] = OffloadPlan(
+        encoder_block_attrs={"text_encoder": ("module.text_model.layers",)},
         on_demand_component_paths=frozenset(
             {
                 "text_encoder",
@@ -526,7 +568,7 @@ class Magi2Pipeline(
                 "video_decoder",
                 "audio_decoder",
             }
-        )
+        ),
     )
 
     @staticmethod
