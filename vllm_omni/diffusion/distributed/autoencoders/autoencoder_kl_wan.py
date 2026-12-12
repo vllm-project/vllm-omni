@@ -109,6 +109,18 @@ def _fix_wan22_residual_vae_keys(
     return converted
 
 
+def wan_vae_crop_halo() -> int:
+    """Latent margin added to each crop in ``crop`` mode (``VLLM_OMNI_WAN_VAE_CROP_HALO``, default 2)."""
+    raw = os.environ.get("VLLM_OMNI_WAN_VAE_CROP_HALO", "2")
+    try:
+        halo = int(raw)
+    except ValueError:
+        halo = -1
+    if halo < 0:
+        raise ValueError(f"VLLM_OMNI_WAN_VAE_CROP_HALO must be an integer >= 0, got {raw!r}")
+    return halo
+
+
 class OmniAutoencoderKLWan(AutoencoderKLWan):
     @classmethod
     def from_wan22_state_dict(cls, state_dict: dict[str, torch.Tensor]) -> Self:
@@ -519,7 +531,11 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
         Opt-in with ``--vae-tile-per-rank`` (``OmniDiffusionConfig.vae_tile_per_rank``); otherwise
         the fixed tiles.
         """
-        if not self.vae_tile_per_rank or self.config.patch_size is not None:
+        if (
+            not self.vae_tile_per_rank
+            or self.distributed_executor.parallel_mode != "tile"
+            or self.config.patch_size is not None
+        ):
             return self._tile_split_fixed(z)
         ratio = self.spatial_compression_ratio
         overlap = (int(self.tile_sample_min_height) - int(self.tile_sample_stride_height)) // ratio
@@ -626,9 +642,7 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
         1/N of the frame plus the margin, which is trimmed again in ``crop_merge`` (no blending).
         """
         _, _, num_frames, height, width = z.shape
-        halo = int(os.environ.get("VLLM_OMNI_WAN_VAE_CROP_HALO", "2"))
-        if halo < 0:
-            raise ValueError(f"VLLM_OMNI_WAN_VAE_CROP_HALO must be >= 0, got {halo}")
+        halo = wan_vae_crop_halo()
         ranks = min(int(self.distributed_executor.parallel_size), int(self.distributed_executor.world_size))
         rows, cols = self._crop_grid(height, width, ranks, halo)
         row_bounds = [round(i * height / rows) for i in range(rows + 1)]
