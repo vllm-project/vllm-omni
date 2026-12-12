@@ -796,6 +796,7 @@ class DiffusionEngine:
                     continue
 
                 try:
+                    self._drain_abort_queue()
                     sched_output = self.scheduler.schedule()
                     for request_id in sched_output.scheduled_request_ids:
                         playback = (self._streaming_playback or {}).get(request_id)
@@ -1449,10 +1450,10 @@ class DiffusionEngine:
             # Waiting on final packing must never pop a newly admitted stream.
             chunk_state = self._request_chunk_states.pop(request_id, None)
         out = self._finalize_finished_request(request_id, runner_output, missing_result_error)
-        out = self._finish_request_stream(chunk_state, out)
-        if out is None:
+        finished_out = self._finish_request_stream(chunk_state, out)
+        if finished_out is None:
             return
-        self._put_stream_output(stream, out)
+        self._put_stream_output(stream, finished_out)
 
     def _emit_outputs(
         self,
