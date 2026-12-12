@@ -1625,6 +1625,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # to avoid expensive operations inside the loop.
         stopped_running_reqs: set[Request] = set()
         stopped_preempted_reqs: set[Request] = set()
+        continuing_reqs: list[Request] = []
         # The per-request emit policy only varies with stop/control state: look the config up once.
         emit_every_step: bool | None = None
         spec_decode_tokens = getattr(scheduler_output, "scheduled_spec_decode_tokens", None)
@@ -2075,6 +2076,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     if self._native_data_plane:
                         self._pending_data_plane_terminal_req_ids.add(req_id)
                 if not finished:
+                    continuing_reqs.append(request)
                     # for streaming input request only
                     if self.chunk_transfer_adapter:
                         if self.vllm_config.model_config.stage_id != 0:
@@ -2288,6 +2290,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             stopped_running_reqs,
             stopped_preempted_reqs,
         )
+        for request in continuing_reqs:
+            self._enqueue_waiting_request(request)
 
         OmniSchedulerMixin._finish_error_requests(self, outputs)
 
@@ -2902,10 +2906,6 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if overflow and request.request_id in overflow:
             self._finish_overflowed_streaming_session(request)
             return True
-        if not finished:
-            # This path admits resumed sessions because Omni overrides the
-            # upstream update_from_output path that normally does so.
-            self._enqueue_waiting_request(request)
         return finished
 
     def _finish_overflowed_streaming_session(self, request: Request) -> None:
