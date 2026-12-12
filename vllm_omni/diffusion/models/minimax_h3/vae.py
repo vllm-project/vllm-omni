@@ -377,8 +377,11 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         quantization_config: QuantizationConfig | None = None,
         allow_decoder_compile: bool = False,
         stack_decode_tiles: bool = True,
+        use_w8a8_swiglu: bool = False,
     ) -> None:
         super().__init__()
+        if not isinstance(use_w8a8_swiglu, bool):
+            raise ValueError("video_vae_w8a8_swiglu must be a JSON boolean")
         self._device_target = device
         self.stack_decode_tiles = bool(stack_decode_tiles)
         self._pin_memory = pin_memory
@@ -386,6 +389,10 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         self.decode_only = bool(decode_only)
         if self.encode_only and self.decode_only:
             raise ValueError("MiniMax H3 video VAE cannot be both encode-only and decode-only")
+        if use_w8a8_swiglu and (
+            device.type != "npu" or self.encode_only or decoder_source is not None or lightvae_decoder_path is not None
+        ):
+            raise ValueError("Video VAE W8A8 SwiGLU requires the native MiniMax H3 NPU decoder")
         if lightvae_decoder_path is not None and decoder_source is not None:
             raise ValueError("lightvae_decoder_path cannot be combined with video_vae_decoder")
         from .vae_nvfp4 import (
@@ -399,6 +406,8 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if self.encode_only and decoder_path is not None:
             raise ValueError("An encode-only VAE cannot load a replacement video decoder")
         decoder_quant = resolve_h3_vae_mxfp8(quantization_config, device)
+        if use_w8a8_swiglu and decoder_quant is not None:
+            raise ValueError("Video VAE W8A8 SwiGLU cannot be combined with video_vae MXFP8")
         if decoder_quant is not None and (self.encode_only or decoder_path is not None or lightvae_decoder_path):
             raise ValueError("video_vae MXFP8 requires the native MiniMax H3 video decoder")
         self.config_dict = _load_component_config(component_path)
@@ -442,6 +451,10 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         if decoder_quant is not None:
             install_h3_vae_mxfp8(decoder, decoder_quant, device=device, load_device=initial_device)
             self.remote.to(device=initial_device)
+        if use_w8a8_swiglu:
+            from .vae_w8a8_swiglu import install_video_vae_w8a8_swiglu
+
+            install_video_vae_w8a8_swiglu(decoder)
         install_temporal_stream_patches(self.remote.model, pixel_transform=self._pixel_transform)
         # The three decoder fast paths below are XPU-only: they were written
         # against the XPU kernels/compile stack and validated there. CUDA and

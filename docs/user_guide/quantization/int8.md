@@ -115,3 +115,11 @@ omni = Omni(
 
 Only add a new model to the supported table after comparing the Int8 output
 against a BF16 baseline and documenting any required `ignored_layers`.
+
+## MiniMax H3 Video VAE
+
+The native Video VAE decoder has a separate Ascend 910B opt-in for biased W8A8
+FFN expansion and SwiGLU fusion. It uses
+`--additional-config '{"video_vae_w8a8_swiglu": true}'` and is disabled by default.
+See the [Video VAE W8A8 guide](../diffusion/minimax_h3_vae_w8a8_swiglu.md) for the
+operator dependency, numerical boundary, and incompatible decoder options.
