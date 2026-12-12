@@ -1115,6 +1115,9 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     # lifecycles that are broader than the compact dit/text_encoder selector.
     enable_cpu_offload: bool = False
     enable_layerwise_offload: bool = False
+    enable_adaln_cache: bool = Field(default=False, strict=True)
+    adaln_cache_max_gib: float = Field(default=25.0, ge=0, allow_inf_nan=False, strict=True)
+    adaln_cache_reserve_gib: float = Field(default=8.0, ge=0, allow_inf_nan=False, strict=True)
     enable_distributed_layerwise_offload: bool = False
     enable_submodule_offload: bool = False
     dlo_use_allgather: bool = True
