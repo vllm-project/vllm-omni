@@ -244,6 +244,11 @@ def talker2code2wav_async_chunk(
             initial_chunk_size = int(entry.list_data[0])
             fixed_initial_chunk_size = True
 
+    emitted_frames = getattr(transfer_manager, "_qwen3_tts_emitted_frames", None)
+    if emitted_frames is None:
+        emitted_frames = {}
+        transfer_manager._qwen3_tts_emitted_frames = emitted_frames
+
     # Dynamic IC: cache per request so boundaries stay stable for its lifetime.
     # Skipped when fixed ramp is active (ramp replaces IC/steady entirely) or
     # a fixed IC is configured — unless adaptive is active, in which case
@@ -257,7 +262,9 @@ def talker2code2wav_async_chunk(
             transfer_manager._cached_ic = _ic_cache
         if request_id not in _ic_cache:
             max_ic = max_ic_for_chunk_size(chunk_size)
-            active = sum(1 for v in transfer_manager.code_prompt_token_ids.values() if len(v) > 0)
+            active = sum(
+                1 for rid, frames in transfer_manager.code_prompt_token_ids.items() if frames or rid in emitted_frames
+            )
             capacity = getattr(transfer_manager, "scheduler_max_num_seqs", 1)
             _ic_cache[request_id] = compute_dynamic_initial_chunk_size(active, capacity, max_ic)
         initial_chunk_size = _ic_cache[request_id]
@@ -283,12 +290,8 @@ def talker2code2wav_async_chunk(
             chunk_size,
         )
         initial_chunk_size = chunk_size
-    length = len(transfer_manager.code_prompt_token_ids[request_id])
-    emitted_frames = getattr(transfer_manager, "_qwen3_tts_emitted_frames", None)
-    if emitted_frames is None:
-        emitted_frames = {}
-        transfer_manager._qwen3_tts_emitted_frames = emitted_frames
-    if request_id in emitted_frames and length <= emitted_frames[request_id]:
+    pending_frames = transfer_manager.code_prompt_token_ids[request_id]
+    if not pending_frames:
         if finished:
             return _empty_finished_async_chunk(request_id, request)
         return None
@@ -302,10 +305,7 @@ def talker2code2wav_async_chunk(
     if full_utterance_decode is True and not finished:
         return None
 
-    if length <= 0:
-        if finished:
-            return _empty_finished_async_chunk(request_id, request)
-        return None
+    length = emitted_frames.get(request_id, 0) + len(pending_frames)
 
     if full_utterance_decode is True:
         first_chunk = request_id not in emitted_frames
@@ -394,7 +394,7 @@ def talker2code2wav_async_chunk(
     if finished and first_chunk:
         context_length = length
     if request_id in emitted_frames:
-        context_length = min(context_length, length - emitted_frames[request_id])
+        context_length = min(context_length, len(pending_frames))
 
     if adaptive_enabled:
         ctrl = transfer_manager._adaptive_states.get(request_id)
@@ -405,7 +405,7 @@ def talker2code2wav_async_chunk(
 
     # Code2Wav keeps the quantizer/conv/Transformer context per request. Ship
     # only the newly completed codec frames after the first chunk.
-    window_frames = transfer_manager.code_prompt_token_ids[request_id][-context_length:]
+    window_frames = pending_frames[-context_length:]
     left_context_size = 0
 
     # ICL reference codes are part of the first decoder initialization only.
@@ -478,13 +478,17 @@ def talker2code2wav_async_chunk(
         meta.request_text_tokens = request_text_tokens
     _stamp_finish_on_next_stop(meta, request, finished=finished)
 
-    emitted_frames[request_id] = length
-    return OmniPayloadStruct(
+    payload = OmniPayloadStruct(
         codes=CodesStruct(audio=code_predictor_codes),
         meta=meta,
         speaker=extract_speaker_from_request(request),
         language=extract_language_from_request(request),
     )
+    # The packed codes own their storage. Only the absolute frame count is
+    # needed to schedule future chunks.
+    emitted_frames[request_id] = length
+    pending_frames.clear()
+    return payload
 
 
 def _copy_async_chunk_tensors_to_cpu(

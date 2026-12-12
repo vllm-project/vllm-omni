@@ -51,6 +51,19 @@ def test_terminal_without_new_frames_does_not_replay_last_chunk(frames):
     assert terminal.meta.joyai_finish_on_next_stop is None
 
 
+def test_streaming_releases_packed_frames():
+    tm = _tm(chunk_frames=2, initial_chunk_frames=2)
+    request = _req("r", finished=False)
+    chunks = []
+    for i in range(6):
+        payload = talker2code2wav_async_chunk(tm, {"codes": {"audio": torch.tensor([i, i + 10])}}, request)
+        if payload is not None:
+            chunks.append(payload.codes.audio)
+        assert len(tm.code_prompt_token_ids["r"]) == (i + 1) % 2
+
+    assert [chunk.tolist() for chunk in chunks] == [[0, 1, 10, 11], [2, 3, 12, 13], [4, 5, 14, 15]]
+
+
 def test_empty_finished_preserves_finish_on_next_stop_stamp():
     from vllm_omni.data_entry_keys import JOYAI_FINISH_ON_NEXT_STOP_KEY
 
@@ -154,7 +167,8 @@ def _tm(
 
 
 def _call(tm, rid, *, n_frames, finished=False, req_ic=None):
-    tm.code_prompt_token_ids[rid] = [_FRAME[:] for _ in range(n_frames)]
+    emitted = getattr(tm, "_qwen3_tts_emitted_frames", {}).get(rid, 0)
+    tm.code_prompt_token_ids[rid] = [_FRAME[:] for _ in range(emitted, n_frames)]
     return talker2code2wav_async_chunk(
         transfer_manager=tm,
         multimodal_output={"codes": {"audio": torch.zeros((0,))}},
@@ -292,7 +306,7 @@ def test_async_chunk_skips_stop_token_zero_frame_without_gpu_value_check():
 
     assert payload is not None
     assert payload.codes.audio.tolist() == _FRAME
-    assert len(tm.code_prompt_token_ids[rid]) == 1
+    assert tm.code_prompt_token_ids[rid] == []
 
 
 def test_async_chunk_uses_authoritative_frame_validity_without_token_history():
@@ -377,10 +391,7 @@ def test_async_chunk_batch_matches_scalar_payloads_and_state():
         assert batched.language == scalar.language
     for request in requests:
         rid = request.external_req_id
-        torch.testing.assert_close(
-            torch.stack(batch_tm.code_prompt_token_ids[rid]),
-            torch.stack(scalar_tm.code_prompt_token_ids[rid]),
-        )
+        assert batch_tm.code_prompt_token_ids[rid] == scalar_tm.code_prompt_token_ids[rid] == []
     torch.testing.assert_close(batch_tm.request_payload["r-batch-0"], scalar_tm.request_payload["r-batch-0"])
 
 
@@ -456,10 +467,10 @@ def test_dynamic_ic_adapts_to_load():
     assert p2 is not None
     assert len(p2.codes.audio) == _Q * 8
 
-    # Requests past initial phase still count in load factor
+    # A request between chunks still counts even when its frame buffer is empty.
     tm2 = _tm(max_num_seqs=4)
     for i in range(3):
-        tm2.code_prompt_token_ids[f"long-{i}"] = [[0]] * 50  # well past cs=25
+        assert _call(tm2, f"long-{i}", n_frames=25, req_ic=25) is not None
     # active=4/4=1.0 -> IC=16
     p3 = _call(tm2, "new", n_frames=16)
     assert p3 is not None
@@ -568,7 +579,7 @@ def test_followup_sends_only_codec_delta_without_ref_metadata():
     """Follow-up chunks rely on decoder state and resend neither reference codes nor metadata."""
     tm = _tm()
     rid = "r-ref2"
-    tm.code_prompt_token_ids[rid] = [_FRAME[:] for _ in range(35)]
+    tm.code_prompt_token_ids[rid] = [_FRAME[:] for _ in range(25)]
     tm.put_req_chunk[rid] = 1
     tm._qwen3_tts_emitted_frames = {rid: 10}
     ref_code = torch.tensor([[9, 9, 9, 9], [8, 8, 8, 8]], dtype=torch.long)
@@ -629,7 +640,7 @@ def test_async_chunks_preserve_codebook_order_with_reference_and_short_tail(tens
     generated = [[1 + f * quantizers + q for q in range(quantizers)] for f in range(30)]
 
     for start, end, finished in [(0, 1, False), (1, 26, False), (26, 30, True)]:
-        rows = generated[:end]
+        rows = generated[start:end]
         if tensor_frames:
             # Non-contiguous int32 rows exercise conversion independently of
             # the native producer's contiguous CPU-long representation.
@@ -999,13 +1010,7 @@ class TestChunkRampEmission:
     RAMP = [1, 4, 8, 16, 25]
 
     def _emit(self, tm, rid, n_frames, finished=False):
-        tm.code_prompt_token_ids[rid] = [_FRAME[:] for _ in range(n_frames)]
-        return talker2code2wav_async_chunk(
-            transfer_manager=tm,
-            multimodal_output={"codes": {"audio": torch.zeros((0,))}},
-            request=_req(rid, finished=finished),
-            is_finished=finished,
-        )
+        return _call(tm, rid, n_frames=n_frames, finished=finished)
 
     def test_ramp_sequence_1_4_8_16_25(self):
         tm = _tm(chunk_ramp=self.RAMP)
@@ -1556,13 +1561,7 @@ class TestAdaptiveConfigParsing:
 
 class TestAdaptiveEmission:
     def _emit(self, tm, rid, n_frames, finished=False):
-        tm.code_prompt_token_ids[rid] = [_FRAME[:] for _ in range(n_frames)]
-        return talker2code2wav_async_chunk(
-            transfer_manager=tm,
-            multimodal_output={"codes": {"audio": torch.zeros((0,))}},
-            request=_req(rid, finished=finished),
-            is_finished=finished,
-        )
+        return _call(tm, rid, n_frames=n_frames, finished=finished)
 
     def test_adaptive_chunk0_uses_dynamic_ic(self):
         tm = _tm(adaptive=True, adaptive_min=2, max_num_seqs=8)
