@@ -1126,6 +1126,7 @@ class _DiffusionConfigProjection(_TrackExplicitConfigFields):
     pin_cpu_memory: bool = True
     diffusion_compile_granularity: Literal["regional", "full"] = "regional"
     diffusion_compile_dynamic: bool = Field(default=True, strict=True)
+    diffusion_fusion_passes: list[Literal["act_quant"]] | None = None
     # Mirrors OmniDiffusionConfig.enable_cuda_graph_decode; enforced by the
     # model (Qwen-Image-2.1) together with enforce_eager, which lives in the
     # shared engine config.

@@ -763,6 +763,17 @@ class OmniServeCommand(CLISubcommand):
             ),
         )
         omni_config_group.add_argument(
+            "--diffusion-fusion-passes",
+            nargs="*",
+            choices=["act_quant"],
+            default=None,
+            help=(
+                "Graph fusion passes to run inside diffusion torch.compile, e.g. 'act_quant' fuses "
+                "SiLU-and-mul into the next linear's activation quantizer where the platform provides a "
+                "fused kernel. Off by default; ignored with --enforce-eager."
+            ),
+        )
+        omni_config_group.add_argument(
             "--enable-cuda-graph-decode",
             action=argparse.BooleanOptionalAction,
             default=None,

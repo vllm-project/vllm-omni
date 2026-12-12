@@ -834,6 +834,7 @@ DIFFUSION_NON_PARALLEL_ENGINE_ARGS = [
     ),
     ("diffusion_compile_granularity", "whole"),
     ("diffusion_compile_dynamic", False),
+    ("diffusion_fusion_passes", ["act_quant"]),
     ("enable_cuda_graph_decode", False),
     ("cuda_graph_persistent_decode", True),
     ("enable_cfg_batching", True),

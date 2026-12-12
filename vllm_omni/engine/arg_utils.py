@@ -445,6 +445,7 @@ class OmniEngineArgs(EngineArgs):
     diffusion_attention_schedule: dict[str, Any] | None = None
     diffusion_compile_granularity: str | None = None
     diffusion_compile_dynamic: bool | None = None
+    diffusion_fusion_passes: list[str] | None = None
     enable_cuda_graph_decode: bool | None = None
     cuda_graph_persistent_decode: bool | None = None
     enable_cfg_batching: bool | None = None
@@ -887,6 +888,7 @@ class OrchestratorArgs:
     diffusion_attention_schedule: dict[str, Any] | None = None
     diffusion_compile_granularity: str | None = None
     diffusion_compile_dynamic: bool | None = None
+    diffusion_fusion_passes: list[str] | None = None
     # CUDA graph capture of fixed-shape KV-cache decode steps (Qwen-Image-2.1
     # today). None defers to the OmniDiffusionConfig default (enabled);
     # --enforce-eager also disables it.
@@ -985,6 +987,7 @@ SHARED_FIELDS: frozenset[str] = frozenset(
         "diffusion_attention_schedule",
         "diffusion_compile_granularity",
         "diffusion_compile_dynamic",
+        "diffusion_fusion_passes",
         "enable_cuda_graph_decode",
         "cuda_graph_persistent_decode",
         "enable_cfg_batching",

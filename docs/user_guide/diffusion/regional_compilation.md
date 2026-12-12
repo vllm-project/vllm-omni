@@ -35,6 +35,28 @@ that provide their own `setup_compile()` implementation manage their compilation
 policy independently. Compilation is lazy, so backend or graph errors can first
 surface on the initial request.
 
+## Graph fusion passes
+
+Compiled regions can run optional post-grad fusion passes. The `act_quant`
+pass fuses a SiLU-and-mul activation into the online quantizer that consumes
+it, when the platform provides a fused kernel (currently Intel XPU with MXFP4
+or MXFP8 online quantization):
+
+```bash
+vllm serve <model> --omni --quantization mxfp8 --diffusion-fusion-passes act_quant
+```
+
+```yaml
+stages:
+  - stage_id: 0
+    diffusion_fusion_passes: [act_quant]
+```
+
+The pass is a no-op on platforms without fused kernels, under
+`--enforce-eager`, and for pipelines that keep their transformer eager or call
+`torch.compile` themselves. See
+[Diffusion Graph Fusion Passes](../../design/feature/diffusion_fusion_passes.md).
+
 ## Pinning one packed shape (MiniMax-H3)
 
 Compiled regions are keyed by input shape. MiniMax-H3 packs a request into a

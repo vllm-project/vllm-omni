@@ -51,6 +51,11 @@ from vllm_omni.diffusion.cache.prompt_embed_cache import (
 )
 from vllm_omni.diffusion.cache.selector import get_cache_backend
 from vllm_omni.diffusion.cancellation import check_request_cancellation, request_cancellation_scope
+from vllm_omni.diffusion.compilation.pass_manager import (
+    build_diffusion_pass_manager,
+    set_active_pass_manager,
+    with_fusion_passes,
+)
 from vllm_omni.diffusion.compile import regionally_compile
 from vllm_omni.diffusion.data import DiffusionOutput, DiffusionRequestAbortedError, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
@@ -377,7 +382,7 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             return
         try:
             if compile_granularity == "full":
-                model.compile(**compile_kwargs)
+                model.compile(**with_fusion_passes(compile_kwargs))
                 compiled_model = model
             else:
                 compiled_model = regionally_compile(model, **compile_kwargs)
@@ -544,6 +549,14 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         # Apply torch.compile if not in eager mode
         if not self.od_config.enforce_eager:
             if current_omni_platform.supports_torch_inductor():
+                set_active_pass_manager(
+                    build_diffusion_pass_manager(
+                        self.vllm_config,
+                        self.od_config.diffusion_fusion_passes,
+                        enforce_eager=self.od_config.enforce_eager,
+                        platform=current_omni_platform,
+                    )
+                )
                 if hasattr(self.pipeline, "setup_compile"):
                     try:
                         self.pipeline.setup_compile()
