@@ -231,6 +231,7 @@ from .vae import (
     _load_component_config,
     _VideoVAEPartProxy,
     vae_compile_allowed,
+    vae_omni_ops_enabled,
 )
 from .vae_mxfp8 import supports_h3_vae_mxfp8_cpu_load
 from .variant import BASE_H3, FASTH3_PREVIEW, H3Variant, control_task
@@ -1209,6 +1210,7 @@ class MiniMaxH3Pipeline(
         # rejects; fail here instead of on every such request.
         service_schedule = od_config.diffusion_attention_schedule
         additional_config = od_config.additional_config or {}
+        use_omni_ops = vae_omni_ops_enabled(additional_config)
         file_backed = additional_config.get("minimax_h3_file_backed_offload", False)
         if not isinstance(file_backed, bool):
             raise ValueError("minimax_h3_file_backed_offload must be a boolean")
@@ -1625,6 +1627,7 @@ class MiniMaxH3Pipeline(
                     else None,
                 ),
                 lightvae_decoder_path=lightvae_decoder_path,
+                use_omni_ops=use_omni_ops,
                 stack_decode_tiles=od_config.vae_stack_tiles,
                 quantization_config=od_config.quantization_config,
                 allow_decoder_compile=vae_compile_allowed(
