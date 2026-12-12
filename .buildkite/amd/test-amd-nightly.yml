@@ -507,6 +507,7 @@ steps:
           - bash .buildkite/amd/scripts/run-qwen3-omni-rocm-nightly.sh
 
       - label: "Qwen3-Omni No-Async-Chunk Perf"
+        key: rocm-qwen3-omni-no-async-chunk-perf
         agent_pool: mi300_2
         depends_on: amd-build
         mirror_hardwares: [amdproduction]
@@ -534,7 +535,8 @@ steps:
 
       - label: "Qwen3-Omni Async-Chunk Perf"
         agent_pool: mi300_2
-        depends_on: amd-build
+        depends_on: rocm-qwen3-omni-no-async-chunk-perf
+        allow_dependency_failure: true
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
         timeout_in_minutes: 180

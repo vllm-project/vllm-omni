@@ -139,6 +139,9 @@ steps:
 {% else %}
         depends_on: amd-build
 {% endif %}
+{% if step.allow_dependency_failure %}
+        allow_dependency_failure: true
+{% endif %}
         agents:
           {% if step.agent_pool %}
           queue: amd_{{ step.agent_pool }}
@@ -222,6 +225,9 @@ steps:
     depends_on: {{ step.depends_on }}
 {% else %}
     depends_on: amd-build
+{% endif %}
+{% if step.allow_dependency_failure %}
+    allow_dependency_failure: true
 {% endif %}
     agents:
       {% if step.agent_pool %}
