@@ -605,15 +605,12 @@ def test_dp_wave_key_resolves_attention_schedules_against_the_service(monkeypatc
 
 
 @pytest.mark.parametrize("allgather", [False, True])
-def test_single_request_allgather_timeout_option(monkeypatch, allgather):
+def test_single_request_execute_model_timeout_option(monkeypatch, allgather):
     executor, scheduled = _make_request_executor(monkeypatch, ["prompt"], allgather=allgather)
     executor.collective_rpc = Mock(return_value=DiffusionOutput(output="done"))
     executor.execute_request(scheduled)
     kwargs = executor.collective_rpc.call_args.kwargs
-    if allgather:
-        assert kwargs["timeout"] == ray_module._DLO_DP_WAVE_TIMEOUT_S
-    else:
-        assert "timeout" not in kwargs
+    assert kwargs["timeout"] == ray_module._EXECUTE_MODEL_TIMEOUT_S
 
 
 def test_single_request_allgather_timeout_fails_executor_and_cleans_up(monkeypatch):

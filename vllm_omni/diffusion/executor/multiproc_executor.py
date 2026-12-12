@@ -32,6 +32,9 @@ from vllm_omni.diffusion.data import (
 )
 from vllm_omni.diffusion.executor.abstract import DiffusionExecutor
 from vllm_omni.diffusion.executor.async_output_cache import AsyncOutputFutureMixin
+from vllm_omni.diffusion.executor.timeout_utils import (
+    positive_timeout_seconds as _positive_timeout_seconds,
+)
 from vllm_omni.diffusion.ipc import DIFFUSION_RPC_RESULT_ENVELOPE, unpack_diffusion_output_shm
 from vllm_omni.diffusion.sched.request_scheduler import (
     build_rank_local_dp_extra_args_signature,
@@ -51,7 +54,13 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _DEQUEUE_TIMEOUT_S = 5.0
-_DLO_DP_WAVE_TIMEOUT_S = float(os.environ.get("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", 600.0))
+
+
+_DLO_DP_WAVE_TIMEOUT_S = _positive_timeout_seconds("VLLM_OMNI_DLO_DP_WAVE_TIMEOUT", 600.0)
+# A single execute_model call runs the whole denoise loop for one request, so its
+# wall time scales with step count, resolution and accelerator speed - not with the
+# DLO wave cadence above. Budget it separately and let slow hosts raise it.
+_EXECUTE_MODEL_TIMEOUT_S = _positive_timeout_seconds("VLLM_OMNI_EXECUTE_MODEL_TIMEOUT", 3600.0)
 _WORKER_SHUTDOWN_GRACE_S = 15.0
 # TorchNPU runtime finalization can outlast application-level worker cleanup.
 _NPU_WORKER_SHUTDOWN_GRACE_S = 60.0
@@ -476,17 +485,19 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
         t = threading.Thread(target=_monitor, daemon=True, name="diffusion-worker-monitor")
         t.start()
 
-    def _fail_closed_on_dp_wave_timeout(self, exc: TimeoutError) -> None:
-        """Shut down every rank after a partial DP wave times out.
+    def _fail_closed_on_dp_wave_timeout(self, exc: TimeoutError, *, method: str, timeout: float) -> None:
+        """Shut down every rank after a collective RPC times out.
 
-        Once one rank is stuck in a DLO AllGather, that process group cannot be
-        reused safely. Shutting down the executor converts an otherwise
-        permanent request hang into a bounded engine failure and lets the
-        caller restart.
+        A rank that never replied leaves the process group unusable, so the
+        executor converts an otherwise permanent request hang into a bounded
+        engine failure and lets the caller restart. The call site names the RPC
+        and the budget it was given, because the two collectives use different
+        deadlines and a mismatched log hides which one expired.
         """
         logger.error(
-            "DLO DP collective wave timed out after %.1fs; shutting down the worker group: %s",
-            _DLO_DP_WAVE_TIMEOUT_S,
+            "%s timed out after %.1fs; shutting down the worker group: %s",
+            method,
+            timeout,
             exc,
         )
         self._is_failed = True
@@ -584,7 +595,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
             try:
                 results = self.collective_rpc(
                     "execute_model",
-                    timeout=_DLO_DP_WAVE_TIMEOUT_S,
+                    timeout=_EXECUTE_MODEL_TIMEOUT_S,
                     args=(new_reqs, self.od_config, scheduler_output.kv_prefetch_job),
                     unique_reply_rank=None,
                     exec_all_ranks=True,
@@ -605,7 +616,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                         raise RuntimeError(f"Unexpected response type [{i}]: {type(res)!r}")
             except Exception as exc:
                 if isinstance(exc, TimeoutError):
-                    self._fail_closed_on_dp_wave_timeout(exc)
+                    self._fail_closed_on_dp_wave_timeout(exc, method="execute_model", timeout=_EXECUTE_MODEL_TIMEOUT_S)
                 for new_req in new_reqs:
                     runner_outputs.append(
                         RunnerOutput(
@@ -623,7 +634,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 args: tuple = (req, self.od_config, scheduler_output.kv_prefetch_job)
                 if new_req.diffusion_kv_metadata is not None:
                     args += (new_req.diffusion_kv_metadata,)
-                timeout_options: dict[str, Any] = {"timeout": _DLO_DP_WAVE_TIMEOUT_S}
+                timeout_options: dict[str, Any] = {"timeout": _EXECUTE_MODEL_TIMEOUT_S}
                 result = self.collective_rpc(
                     "execute_model",
                     args=args,
@@ -654,7 +665,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                     raise RuntimeError(f"Unexpected response type: {type(result)!r}")
             except Exception as exc:
                 if isinstance(exc, TimeoutError):
-                    self._fail_closed_on_dp_wave_timeout(exc)
+                    self._fail_closed_on_dp_wave_timeout(exc, method="execute_model", timeout=_EXECUTE_MODEL_TIMEOUT_S)
                 runner_outputs.append(
                     RunnerOutput(
                         request_id=new_req.request_id,
@@ -695,13 +706,13 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 args=(scheduler_output, self.od_config),
                 unique_reply_rank=0,
                 exec_all_ranks=True,
-                timeout=_DLO_DP_WAVE_TIMEOUT_S,
+                timeout=_EXECUTE_MODEL_TIMEOUT_S,
             )
         except TimeoutError as exc:
             # A rank that never replied leaves the process group unusable, so
             # tear the worker group down instead of letting the next wave hang
             # on it too. Mirrors the execute_request() contract.
-            self._fail_closed_on_dp_wave_timeout(exc)
+            self._fail_closed_on_dp_wave_timeout(exc, method="execute_model_batch", timeout=_EXECUTE_MODEL_TIMEOUT_S)
             raise
         if isinstance(result, AsyncDiffusionOutput) and result.kind == AsyncOutputKind.COMPUTE_DONE:
             # Propagate async_output_id to per-request RunnerOutputs so the
@@ -757,7 +768,7 @@ class MultiprocDiffusionExecutor(AsyncOutputFutureMixin, DiffusionExecutor):
                 timeout=_DLO_DP_WAVE_TIMEOUT_S,
             )
         except TimeoutError as exc:
-            self._fail_closed_on_dp_wave_timeout(exc)
+            self._fail_closed_on_dp_wave_timeout(exc, method="execute_stepwise", timeout=_DLO_DP_WAVE_TIMEOUT_S)
             raise
 
         if isinstance(result, BaseRunnerOutput):

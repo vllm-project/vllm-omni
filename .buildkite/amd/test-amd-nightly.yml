@@ -2229,6 +2229,9 @@ steps:
         env:
           # Cold AITER compilation took 611s in build 15697; the fixture's outer
           # init_timeout is 1200s. Keep this allowance local to the affected job.
+          # execute_model carries its own deadline now; set both so the RPC wait
+          # keeps the same 900s allowance.
+          VLLM_OMNI_EXECUTE_MODEL_TIMEOUT: "900"
           VLLM_OMNI_DLO_DP_WAVE_TIMEOUT: "900"
         artifact_paths:
           - artifacts/rocm-bagel-sleep/**/*
