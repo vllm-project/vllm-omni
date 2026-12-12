@@ -6,8 +6,7 @@
       {
         "hardware_marks": {
           "res": {
-            "cuda": "H100",
-            "rocm": "MI325"
+            "cuda": "H100"
           },
           "num_cards": 2
         }
