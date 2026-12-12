@@ -375,9 +375,14 @@ Both H100 cases disable the two-rank-only fast path so that the attention
 implementation stays fixed as the card count changes. Both compute the full
 clean KV update for every block with `lingbot_reuse_last_step_kv: false`.
 They retain the original latent frame count, four denoising steps, spatial
-VAE sharding and resident weights. Each case collects its own metrics and
-checks rollout validity. Calibrate separate speed thresholds from matching
-runs. Build 22179 used last-step KV reuse and cannot calibrate either case.
+VAE sharding and resident weights. Each case checks rollout validity and seven metrics
+against its own H100 baseline. At `9476602f8`, Buildkite runs
+[22398](https://buildkite.com/vllm/vllm-omni/builds/22398) on two cards and
+[22400](https://buildkite.com/vllm/vllm-omni/builds/22400) on four cards
+provided the measurements. The JSON stores the measured values rounded to
+six decimal places. The runner applies its 10% tolerance once and fails
+if the hardware has no matching baseline. Build 22179 used last-step KV
+reuse and is excluded.
 
 The existing 2x H100 control `test_lingbot_world_realtime_cuda` keeps its
 compiled BF16 deployment `tests/e2e/accuracy/lingbot_world/configs/usp2_compiled.yaml`
@@ -434,11 +439,11 @@ vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers --omni \
 
 Run the paired H100 cases on the corresponding two- and four-card hosts.
 For the four-card run, substitute `usp4_clean_kv` and `cards_4` in the command.
-For the historical two-card control, use `-k "not clean_kv"` and add
-`--assert-baseline`.
+For the historical two-card control, use `-k "not clean_kv"` and replace
+`--require-baseline` with `--assert-baseline`.
 
 ```bash
-pytest -s -v tests/dfx/perf/scripts/run_benchmark.py -k usp2_clean_kv \
+pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --require-baseline -k usp2_clean_kv \
   --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json \
   -m "full_model and diffusion and cuda and H100 and cards_2" --run-level full_model
 ```

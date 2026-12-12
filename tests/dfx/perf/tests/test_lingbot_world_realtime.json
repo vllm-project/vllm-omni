@@ -159,7 +159,7 @@
   },
   {
     "test_name": "test_lingbot_world_realtime_cuda_usp4_clean_kv",
-    "description": "Collect a separate H100 SP4 series with full clean KV, compiled Ulysses SP-4, online FP8 linears with the camera injectors and C2WS projections kept BF16, fused spatially sharded VAE decode, and 160-token KV superpages. Establish thresholds after measuring this deployment on four H100s.",
+    "description": "4x H100 SP4 with full clean KV, compiled Ulysses SP-4, online FP8 linears with the camera injectors and C2WS projections kept BF16, fused spatially sharded VAE decode, and 160-token KV superpages. The H100 baseline uses Buildkite build 22400 at 9476602f8, one 8-chunk warmup followed by three 40-chunk sessions. Values are direct measurements rounded to six decimals. The runner applies its 10% tolerance once.",
     "mark": [
       {
         "hardware_marks": {
@@ -326,7 +326,18 @@
           }
         },
         "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",
-        "metric_percentiles": "50,95,99"
+        "metric_percentiles": "50,95,99",
+        "baseline": {
+          "H100": {
+            "request_throughput": 0.038469,
+            "mean_e2el_ms": 25994.995419,
+            "mean_video_ttfc_ms": 1658.363165,
+            "min_video_fps": 18.312736,
+            "mean_video_rtf": 0.6539,
+            "mean_video_steady_interval_ms": 611.667291,
+            "p95_video_steady_interval_ms": 781.525072
+          }
+        }
       }
     ]
   },
@@ -430,7 +441,7 @@
   },
   {
     "test_name": "test_lingbot_world_realtime_cuda_usp2_clean_kv",
-    "description": "Collect a separate H100 SP2 series with full clean KV, compiled Ulysses SP-2, online FP8 linears with the camera injectors and C2WS projections kept BF16, fused spatially sharded VAE decode, and 160-token KV superpages. Establish thresholds after measuring this deployment on two H100s.",
+    "description": "2x H100 SP2 with full clean KV, compiled Ulysses SP-2, online FP8 linears with the camera injectors and C2WS projections kept BF16, fused spatially sharded VAE decode, and 160-token KV superpages. The H100 baseline uses Buildkite build 22398 at 9476602f8, one 8-chunk warmup followed by three 40-chunk sessions. Values are direct measurements rounded to six decimals. The runner applies its 10% tolerance once.",
     "mark": [
       {
         "hardware_marks": {
@@ -597,7 +608,18 @@
           }
         },
         "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",
-        "metric_percentiles": "50,95,99"
+        "metric_percentiles": "50,95,99",
+        "baseline": {
+          "H100": {
+            "request_throughput": 0.022107,
+            "mean_e2el_ms": 45233.90053,
+            "mean_video_ttfc_ms": 1940.493267,
+            "min_video_fps": 10.517318,
+            "mean_video_rtf": 1.137905,
+            "mean_video_steady_interval_ms": 1108.019521,
+            "p95_video_steady_interval_ms": 1278.50974
+          }
+        }
       }
     ]
   }

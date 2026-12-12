@@ -4,7 +4,7 @@
 """Tests for DFX runner metadata field exclusion."""
 
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -2133,9 +2133,7 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
             assert config["test_name"] == f"test_lingbot_world_realtime_cuda_usp{cards}_clean_kv"
             assert params["name"] == f"boardwalk42_832x480_chunks40_usp{cards}_clean_kv"
             assert f"recipe={params['name']}" in params["metadata"]
-            assert "baseline" not in params
-        else:
-            assert set(params["baseline"]) == {resource}
+        assert set(params["baseline"]) == {resource}
         monkeypatch.setattr(runner, "get_runtime_resource_label", lambda resource=resource: resource)
         runner.test_performance_benchmark(
             SimpleNamespace(host="localhost", port=8000, model="fixture-model"),
@@ -2170,6 +2168,7 @@ def test_lingbot_clean_kv_cases_match_outside_topology():
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
     clean_kv = {case["test_name"]: case for case in configs if case["test_name"].endswith("_clean_kv")}
     assert set(clean_kv) == {f"test_lingbot_world_realtime_cuda_usp{cards}_clean_kv" for cards in (2, 4)}
+    baselines = []
     for case in clean_kv.values():
         cards = case["mark"][0]["hardware_marks"].pop("num_cards")
         stage = case["server_params"]["stage_overrides"]["0"]
@@ -2177,12 +2176,15 @@ def test_lingbot_clean_kv_cases_match_outside_topology():
         assert stage["parallel_config"].pop("sequence_parallel_size") == cards
         assert stage["parallel_config"].pop("ulysses_degree") == cards
         assert stage["model_config"]["lingbot_sp2_fast_path"] is False
+        assert stage["model_config"]["lingbot_reuse_last_step_kv"] is False
         (params,) = case["benchmark_params"]
+        baselines.append(params.pop("baseline"))
         params["metadata"].remove(f"recipe={params.pop('name')}")
         params["metadata"].remove(f"sequence_parallel_size={cards}")
         del case["description"], case["test_name"]
     first, second = clean_kv.values()
     assert first == second
+    assert baselines[0]["H100"] != baselines[1]["H100"]
 
 
 @pytest.mark.parametrize(
@@ -2339,41 +2341,84 @@ def test_result_record_applies_stage_overrides_to_the_base_topology(tmp_path):
         build_result_record_fields(case, {"result_record": {}})
 
 
-@pytest.mark.parametrize(
-    ("test_name", "label", "bucket"),
-    [
-        ("test_lingbot_world_realtime_cuda_usp4_clean_kv", "H100", None),
-        ("test_lingbot_world_realtime_cuda_usp2_clean_kv", "H100", None),
-        ("test_lingbot_world_realtime_npu_a2_usp8", "910B", "A2"),
-    ],
-)
-def test_lingbot_new_topology_cases_use_their_own_baseline_policy(monkeypatch, test_name, label, bucket):
+@pytest.mark.parametrize("cards", [2, 4])
+@pytest.mark.parametrize("outcome", ["valid", "regression", "missing_baseline", "missing_hardware", "wrong_hardware"])
+def test_lingbot_clean_kv_requires_matching_h100_baseline(monkeypatch, cards, outcome):
+    from tests.dfx.conftest import (
+        PerformanceBaselineRegressionError,
+        load_benchmark_configs,
+        resolve_baseline_for_sweep,
+    )
+    from tests.dfx.perf.scripts import run_benchmark as runner
+
+    configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
+    monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
+    by_name = {case["test_name"]: case for case in configs}
+    test_name = f"test_lingbot_world_realtime_cuda_usp{cards}_clean_kv"
+    (configured_params,) = by_name[test_name]["benchmark_params"]
+    params = dict(configured_params)
+    baseline = params["baseline"]
+    (bf16_params,) = by_name["test_lingbot_world_realtime_cuda"]["benchmark_params"]
+    assert set(baseline) == {"H100"}
+    assert len(baseline["H100"]) == 7
+    assert baseline["H100"].keys() == bf16_params["baseline"]["H100"].keys()
+    assert baseline["H100"] != bf16_params["baseline"]["H100"]
+
+    hardware = {"missing_hardware": None, "wrong_hardware": "H200"}.get(outcome, "H100")
+    if outcome == "missing_baseline":
+        del params["baseline"]
+
+    def benchmark(**kwargs):
+        assert kwargs["test_name"] == test_name
+        assert kwargs["baseline_config"] == params.get("baseline")
+        result = {**_realtime_video_perf_record(), **baseline["H100"], "Hardware": hardware}
+        result["baseline"] = resolve_baseline_for_sweep(kwargs["baseline_config"], sweep_index=kwargs["sweep_index"])
+        if outcome == "regression":
+            result["mean_video_rtf"] *= 2
+        return result
+
+    monkeypatch.setattr(runner, "run_benchmark", benchmark)
+    monkeypatch.setattr(runner, "get_runtime_resource_label", lambda: hardware or "H100")
+    expected = {
+        "valid": nullcontext(),
+        "regression": pytest.raises(PerformanceBaselineRegressionError, match="mean_video_rtf"),
+        "missing_baseline": pytest.raises(AssertionError, match="No matching baseline for hardware 'H100'"),
+        "missing_hardware": pytest.raises(AssertionError, match="No matching baseline for hardware None"),
+        "wrong_hardware": pytest.raises(AssertionError, match="No matching baseline for hardware 'H200'"),
+    }
+    with expected[outcome]:
+        runner.test_performance_benchmark(
+            SimpleNamespace(host="localhost", port=8000, model="fixture-model"),
+            {"test_name": test_name, "params": params},
+            pytestconfig=PytestOptions(assert_baseline=False, require_baseline=True),
+        )
+
+
+def test_lingbot_npu_usp8_gates_on_a2_baseline(monkeypatch):
     from tests.dfx.conftest import load_benchmark_configs, resolve_baseline_for_sweep
     from tests.dfx.perf.scripts import run_benchmark as runner
 
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
     monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
+    test_name = "test_lingbot_world_realtime_npu_a2_usp8"
     case = next(row for row in configs if row["test_name"] == test_name)
     (params,) = case["benchmark_params"]
 
     def benchmark(**kwargs):
         result = {**_realtime_video_perf_record(), "Hardware": kwargs["resource_label"]}
         baseline = kwargs["baseline_config"]
-        if bucket is None:
-            assert baseline is None
-        else:
-            assert baseline == params["baseline"]
-            assert set(baseline) == {bucket}
-            result.update(params["baseline"][bucket])
-            result["baseline"] = resolve_baseline_for_sweep(baseline, sweep_index=kwargs["sweep_index"])
+        assert baseline == params["baseline"]
+        assert set(baseline) == {"A2"}
+        result.update(params["baseline"]["A2"])
+        result["baseline"] = resolve_baseline_for_sweep(baseline, sweep_index=kwargs["sweep_index"])
         return result
 
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
-    monkeypatch.setattr(runner, "get_runtime_resource_label", lambda: label)
+    monkeypatch.setattr(runner, "get_runtime_resource_label", lambda: "910B")
     runner.test_performance_benchmark(
         SimpleNamespace(host="localhost", port=8000, model="fixture-model"),
         {"test_name": test_name, "params": params},
-        pytestconfig=PytestOptions(assert_baseline=bucket is not None),
+        pytestconfig=PytestOptions(),
     )
 
 
