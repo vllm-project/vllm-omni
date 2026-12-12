@@ -107,3 +107,6 @@ Expected: `image (640, 640) RGB` and `video,49,832,480`.
 - Model card: <https://huggingface.co/nvidia/Cosmos3-Edge>
 - Pipeline: [`pipeline_cosmos3.py`](../../vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py)
 - Edge transformer: [`transformer_cosmos3_edge.py`](../../vllm_omni/diffusion/models/cosmos3/transformer_cosmos3_edge.py)
+
+For a trained LIBERO policy checkpoint and incremental action delivery, see
+[Cosmos3-Edge action streaming](Cosmos3-Edge-Action-Streaming.md).
