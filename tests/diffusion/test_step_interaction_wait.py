@@ -9,8 +9,9 @@ from tests.diffusion.test_diffusion_engine_rpc_routing import _make_engine_with_
 from tests.diffusion.test_diffusion_scheduler import _make_step_request
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.diffusion_engine import DiffusionExecutionMode
-from vllm_omni.diffusion.sched import DiffusionRequestStatus, StepScheduler
+from vllm_omni.diffusion.sched import DiffusionRequestStatus, DiffusionSchedulerOutput, StepScheduler
 from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput, StepWait
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
@@ -167,3 +168,143 @@ def test_failed_interaction_rpc_does_not_wake(monkeypatch):
         task.future.result()
     assert scheduler.get_execution_wait_timeout(1e12) is None
     assert scheduler._request_progress["held"].interaction_generation == 0
+
+
+def _shaped_step_request(
+    req_id: str,
+    *,
+    height: int = 512,
+    width: int = 512,
+    allow_mixed_step_phases: bool = True,
+):
+    req = _make_step_request(
+        req_id,
+        sampling_params=OmniDiffusionSamplingParams(
+            num_inference_steps=4,
+            height=height,
+            width=width,
+        ),
+    )
+    req.allow_mixed_step_phases = allow_mixed_step_phases
+    return req
+
+
+def _multi_slot_held_scheduler(wait: StepWait | None = None) -> StepScheduler:
+    scheduler = StepScheduler()
+    scheduler.initialize(OmniDiffusionConfig(max_num_seqs=2, diffusion_attention_schedule=None))
+    scheduler.add_request(_shaped_step_request("held"))
+    scheduler.update_from_output(scheduler.schedule(), _chunk(StepWait() if wait is None else wait))
+    return scheduler
+
+
+@pytest.mark.parametrize("timeout_seconds", [None, 10.0])
+@pytest.mark.parametrize("mismatch", ["sampling_params", "step_phase"])
+def test_incompatible_waiting_head_does_not_wake_for_compatible_tail(
+    monkeypatch,
+    timeout_seconds: float | None,
+    mismatch: str,
+) -> None:
+    monkeypatch.setattr("vllm_omni.diffusion.sched.step_scheduler.time.monotonic", lambda: 100.0)
+    scheduler = _multi_slot_held_scheduler(StepWait(timeout_seconds))
+    if mismatch == "sampling_params":
+        scheduler.add_request(_shaped_step_request("incompat", height=1024, width=1024))
+    else:
+        scheduler.add_request(_shaped_step_request("incompat", allow_mixed_step_phases=False))
+    scheduler.add_request(_shaped_step_request("compat"))
+
+    expected_timeout = None if timeout_seconds is None else 7.5
+    assert scheduler.get_execution_wait_timeout(102.5) == expected_timeout
+    assert scheduler.schedule().is_empty is True
+
+    scheduler.finish_requests("incompat", DiffusionRequestStatus.FINISHED_ABORTED)
+    assert scheduler.schedule().scheduled_request_ids == ["compat"]
+
+
+def test_compatible_waiting_head_wakes_immediately() -> None:
+    scheduler = _multi_slot_held_scheduler()
+    scheduler.add_request(_shaped_step_request("compat"))
+    assert scheduler.get_execution_wait_timeout(1e12) == 0.0
+    assert scheduler.schedule().scheduled_request_ids == ["compat"]
+
+
+@pytest.mark.parametrize("head_compatible", [True, False])
+def test_stale_waiting_head_skipped_without_key_error(head_compatible: bool) -> None:
+    scheduler = _multi_slot_held_scheduler()
+    scheduler._waiting.append("stale")
+    assert scheduler.get_execution_wait_timeout(1e12) is None
+    if head_compatible:
+        scheduler.add_request(_shaped_step_request("compat"))
+        assert scheduler.get_execution_wait_timeout(1e12) == 0.0
+        assert scheduler.schedule().scheduled_request_ids == ["compat"]
+        assert "stale" not in scheduler._waiting
+    else:
+        scheduler.add_request(_shaped_step_request("incompat", height=1024, width=1024))
+        scheduler.add_request(_shaped_step_request("compat"))
+        assert scheduler.get_execution_wait_timeout(1e12) is None
+        assert scheduler.schedule().is_empty is True
+        assert "stale" not in scheduler._waiting
+
+
+def test_pending_kv_finished_requests_wake_immediately() -> None:
+    scheduler = _scheduler()
+    scheduler.update_from_output(scheduler.schedule(), _chunk())
+    assert scheduler.get_execution_wait_timeout(1e12) is None
+    scheduler._kv_finished_request_ids.add("finished-kv")
+    assert scheduler.get_execution_wait_timeout(1e12) == 0.0
+    assert scheduler.schedule().kv_finished_request_ids == {"finished-kv"}
+    assert scheduler.get_execution_wait_timeout(1e12) is None
+
+
+def test_engine_sleeps_when_incompatible_waiting_head_blocks_compatible_tail(monkeypatch) -> None:
+    scheduler = _multi_slot_held_scheduler()
+    scheduler.add_request(_shaped_step_request("incompat", height=1024, width=1024))
+    scheduler.add_request(_shaped_step_request("compat"))
+
+    engine = _make_engine_with_loop(None, scheduler=scheduler, start_loop=False)
+    engine.execution_mode = DiffusionExecutionMode.STEP_BATCH
+    engine._request_cancellations = None
+
+    sleeping = threading.Event()
+    resumed = threading.Event()
+    observed_timeouts: list[float | None] = []
+    executions: list[DiffusionSchedulerOutput] = []
+    schedule_calls = 0
+
+    orig_schedule = scheduler.schedule
+
+    def observe_schedule():
+        nonlocal schedule_calls
+        schedule_calls += 1
+        return orig_schedule()
+
+    condition_wait = engine._cv.wait
+
+    def observe_wait(timeout=None):
+        observed_timeouts.append(timeout)
+        sleeping.set()
+        return condition_wait(timeout)
+
+    monkeypatch.setattr(scheduler, "schedule", observe_schedule)
+    monkeypatch.setattr(engine._cv, "wait", observe_wait)
+
+    def execute(output):
+        executions.append(output)
+        resumed.set()
+        return BatchRunnerOutput.from_list([_chunk(StepWait())])
+
+    engine.execute_fn = execute
+    engine._loop_started = True
+    engine.worker_thread = threading.Thread(target=engine._busy_loop, daemon=True)
+    engine.worker_thread.start()
+    try:
+        assert sleeping.wait(2.0), f"Engine spun instead of waiting (schedule_calls={schedule_calls})"
+        assert schedule_calls == 0
+        assert observed_timeouts and observed_timeouts[0] is None
+
+        engine.collective_rpc("submit_interaction", args=("held", {"event": {"prompt": "new"}}), timeout=5)
+        assert resumed.wait(5)
+        assert len(executions) == 1
+        assert executions[0].scheduled_request_ids == ["held"]
+        assert executions[0].step_resumes == {"held": "interaction"}
+    finally:
+        _stop_engine(engine)
