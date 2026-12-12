@@ -14,7 +14,7 @@ from vllm_omni.entrypoints.async_omni import AsyncOmni
 
 @pytest.mark.advanced_model
 @pytest.mark.omni
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.asyncio
 async def test_cache_resets_invalidate_real_engine_and_allow_repeated_multimodal_inputs():
     deploy_config = modify_stage_config(

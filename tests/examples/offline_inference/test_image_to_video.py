@@ -20,10 +20,19 @@ from tests.helpers.mark import hardware_marks
 
 pytestmark = [
     pytest.mark.usefixtures("clean_gpu_memory_between_tests"),
-    pytest.mark.full_model,
     pytest.mark.example,
     *hardware_marks(res={"cuda": ["H100", "B200"]}),
 ]
+
+# Wan2.2 doc snippets stay full_model on CUDA nightly.
+# HunyuanVideo-1.5 and other non-Wan snippets are slow (weekly).
+_NIGHTLY_WAN_DOC_SNIPPETS = frozenset(
+    {
+        "quick_start_002",  # Wan2.2-TI2V-5B
+        "more_cli_examples_001",  # Wan2.2-I2V-A14B
+        "more_cli_examples_002",  # Wan2.2-TI2V-5B
+    }
+)
 
 I2V_SCRIPT = EXAMPLES / "offline_inference" / "image_to_video" / "image_to_video.py"
 README_PATH = I2V_SCRIPT.with_name("README.md")
@@ -106,12 +115,18 @@ README_SNIPPETS = ReadmeSnippet.extract_readme_snippets(README_PATH, skipif=_ski
         pytest.param(
             snippet,
             id=snippet.test_id,
-            marks=hardware_marks(res={"rocm": "MI325"})
-            if (
-                snippet.language == "bash"
-                and models_in_snippet(snippet.language, snippet.code) == (_MI325_CLI_MODELS.get(snippet.test_id),)
-            )
-            else (),
+            marks=[
+                *(
+                    hardware_marks(res={"rocm": "MI325"})
+                    if (
+                        snippet.language == "bash"
+                        and models_in_snippet(snippet.language, snippet.code)
+                        == (_MI325_CLI_MODELS.get(snippet.test_id),)
+                    )
+                    else ()
+                ),
+                pytest.mark.full_model if snippet.test_id in _NIGHTLY_WAN_DOC_SNIPPETS else pytest.mark.slow,
+            ],
         )
         for snippet in README_SNIPPETS
     ],

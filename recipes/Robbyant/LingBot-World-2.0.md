@@ -51,7 +51,19 @@ counts must be `9 + 12k` for a non-negative integer `k`; for example, 129 frames
 produce eleven AR blocks. Both camera files must contain the same number of
 source frames, at least as many as requested and at most 4096. The runtime
 consumes only the prefix needed by the request. Longer rollouts also require
-sufficient device memory.
+sufficient device memory. Finite requests have a 512 MiB limit per rank
+for the FP32 initial noise buffer. Reduce the frame count if the pipeline
+rejects a request over this limit. Conditioning and KV caches use additional
+memory.
+
+Finite offline and stepwise requests draw their complete initial noise
+before denoising and take one slice per chunk. Re-noising uses the same
+generator. The request owns a temporary FP32 buffer proportional to its
+latent frame count (about 18.8 MiB per rank for the 201-frame, 464×832
+Example 03 workload). The buffer is released after use or request cleanup.
+Interactive ticks draw one block at a time because the rollout length is
+unknown. The same seed can therefore yield different outputs for finite
+requests and interactive ticks.
 
 ## Experimental KV writeback reuse
 

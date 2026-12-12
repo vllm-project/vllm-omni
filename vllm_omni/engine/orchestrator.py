@@ -4486,11 +4486,15 @@ class Orchestrator(OrchestratorBase):
         )
 
     def _native_mrv2_receiver_stage(self, final_stage_id: int) -> int | None:
-        """First downstream stage up to ``final_stage_id`` that receives on MRv2's native data plane."""
+        """First downstream stage without native streaming-session support on MRv2.
+
+        A stage whose pipeline declares ``supports_duplex_mrv2`` owns a V2
+        streaming-prompt implementation, so resumable prompts may cross it.
+        """
         for stage_id in range(1, min(final_stage_id, len(self.stage_pools) - 1) + 1):
             vllm_config = getattr(self.stage_pools[stage_id], "stage_vllm_config", None)
             model_config = getattr(vllm_config, "model_config", None)
-            if uses_native_mrv2_data_plane(model_config):
+            if uses_native_mrv2_data_plane(model_config) and not getattr(model_config, "supports_duplex_mrv2", False):
                 return stage_id
         return None
 

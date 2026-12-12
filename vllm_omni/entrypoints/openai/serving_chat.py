@@ -166,7 +166,7 @@ from vllm_omni.outputs.output_metadata import DiffusionMetadataMapping, Diffusio
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.audio import audio_chunk_pcm_bytes, audio_chunk_sample_rate
 from vllm_omni.utils.speakers import (
-    get_supported_speakers_from_hf_config,
+    get_supported_speakers,
     set_prompt_speaker,
     validate_requested_speaker,
 )
@@ -633,7 +633,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if self._supported_speakers is not None:
             return self._supported_speakers
         try:
-            self._supported_speakers = get_supported_speakers_from_hf_config(self.model_config.hf_config)
+            self._supported_speakers = get_supported_speakers(self.model_config)
             return self._supported_speakers
         except Exception as e:
             logger.warning("Could not load speakers from model config: %s", e)
