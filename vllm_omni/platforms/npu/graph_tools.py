@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -48,10 +49,22 @@ class NPUExactGraphRunner:
         component_name: str = "device graph",
         disable_config_hint: str = "disable graph capture",
         use_shared_pool: bool = True,
+        attention_update_workers: int = 0,
+        kv_capacity: int = 0,
     ) -> None:
         self.max_graphs = max(0, int(max_graphs))
         self.component_name = component_name
         self.disable_config_hint = disable_config_hint
+        if attention_update_workers < 0 or (attention_update_workers and (kv_capacity < 1 or max_graphs < 2)):
+            raise ValueError(
+                "Attention prefetch requires nonnegative workers, two graph slots and positive KV capacity"
+            )
+        self._attention_update_workers = attention_update_workers
+        self._kv_capacity = kv_capacity
+        self._prepared: tuple[int, int] | None = None
+        self._pending_updates: tuple[Future, ...] = ()
+        self._attention_streams: tuple[torch.Stream, ...] = ()
+        self._update_pool: ThreadPoolExecutor | None = None
         self._use_shared_pool = use_shared_pool
         self._enabled = self.max_graphs > 0
         self._frozen = False
@@ -113,7 +126,21 @@ class NPUExactGraphRunner:
         npu = torch.npu
         static_inputs = tuple(value.detach().clone() for value in inputs)
         npu.synchronize()
-        graph = npu.NPUGraph()
+        if self._attention_update_workers:
+            from vllm_ascend.compilation.updatable_graph import UpdatableGraph
+
+            graph = UpdatableGraph()
+            if not self._attention_streams:
+                self._attention_streams = tuple(
+                    npu.Stream(device=inputs[0].device) for _ in range(self._attention_update_workers)
+                )
+                self._update_pool = ThreadPoolExecutor(
+                    max_workers=len(self._attention_streams),
+                    initializer=npu.set_device,
+                    initargs=(inputs[0].device,),
+                )
+        else:
+            graph = npu.NPUGraph()
         if self._graph_pool is None:
             if self._use_shared_pool:
                 from vllm.platforms import current_platform
@@ -133,6 +160,8 @@ class NPUExactGraphRunner:
                 self._graph_pool = torch.npu.graph_pool_handle()
         with torch.inference_mode(), npu.graph(graph, pool=self._graph_pool):
             static_outputs = compute(*static_inputs)
+        if self._attention_update_workers and not graph.tasks:
+            raise RuntimeError("No attention tasks registered during graph capture")
         npu.synchronize()
         return CapturedDeviceGraph(
             graph=graph,
@@ -146,7 +175,14 @@ class NPUExactGraphRunner:
         inputs: tuple[torch.Tensor, ...],
         constants: tuple[object, ...],
         compute: Callable[..., tuple[torch.Tensor, ...]],
+        *,
+        kv_length: int | None = None,
     ) -> tuple[torch.Tensor, ...]:
+        """Prefetch mode requires serial single-token calls on one device/stream.
+
+        Register attention tasks with providers resolving the supplied one-element
+        KV length list. Call finish_request() before releasing the request buffers.
+        """
         if self._failed_keys:
             raise RuntimeError(
                 f"{self.component_name} cannot continue after a failed NPUGraph capture; "
@@ -155,16 +191,24 @@ class NPUExactGraphRunner:
         if not self._eligible(inputs):
             return compute(*inputs)
 
-        key = (
+        key: tuple[object, ...] = (
             operation,
             constants,
             tuple(_tensor_signature(value) for value in inputs),
         )
+        if self._attention_update_workers:
+            if kv_length is None or not 1 <= kv_length <= self._kv_capacity:
+                raise ValueError("Expected a valid KV length for attention prefetch")
+            slot = kv_length % 2
+            alternate = self._graphs.get((*key, 1 - slot))
+            key = (*key, slot)
         graph = self._graphs.get(key)
         if graph is not None:
             self._hits += 1
             if self._hits == 1:
                 logger.info("%s started NPUGraph replay", self.component_name)
+            if self._attention_update_workers:
+                return self._replay_with_attention_updates(graph, alternate, inputs, kv_length)
             return graph.replay(inputs)
         if self._frozen:
             return compute(*inputs)
@@ -212,3 +256,52 @@ class NPUExactGraphRunner:
             operation,
         )
         return eager_outputs
+
+    def _submit_attention(self, graph, kv_length):
+        length = [kv_length]
+        tasks = tuple(task.bind(task.provider.resolve(length)) for task in graph.graph.tasks)
+        streams = self._attention_streams
+        pool = self._update_pool
+        assert pool is not None
+        self._pending_updates = tuple(
+            pool.submit(self._update_tasks, graph.graph, stream, tasks[i :: len(streams)])
+            for i, stream in enumerate(streams[: len(tasks)])
+        )
+
+    def _join_attention(self):
+        futures, self._pending_updates = self._pending_updates, ()
+        try:
+            for future in futures:
+                future.result()
+        except Exception:
+            wait(futures)
+            self._failed_keys.add(("attention update",))
+            raise
+
+    def finish_request(self):
+        self._prepared = None
+        try:
+            self._join_attention()
+        finally:
+            for stream in self._attention_streams:
+                stream.synchronize()
+
+    def _replay_with_attention_updates(self, graph, alternate, inputs, kv_length):
+        self._join_attention()
+        replay_done = torch.npu.current_stream().record_event()
+        for stream in self._attention_streams:
+            stream.wait_event(replay_done)
+        if self._prepared != (id(graph), kv_length):
+            self._submit_attention(graph, kv_length)
+            self.finish_request()
+        self._prepared = None
+        outputs = graph.replay(inputs)
+        if alternate is not None and kv_length < self._kv_capacity:
+            self._submit_attention(alternate, kv_length + 1)
+            self._prepared = (id(alternate), kv_length + 1)
+        return outputs
+
+    @staticmethod
+    @torch.inference_mode()
+    def _update_tasks(graph, stream, tasks):
+        graph.update(stream, tasks)
