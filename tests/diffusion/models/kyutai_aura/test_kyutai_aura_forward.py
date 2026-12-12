@@ -140,13 +140,16 @@ def test_importing_config_does_not_load_the_pipeline():
     subprocess.run([sys.executable, "-c", code], check=True)
 
 
-def test_native_resolver_runs_without_soxr_and_pyav():
-    """Resolving any other model must not need the AURA pipeline's soxr and PyAV."""
+def test_native_resolver_does_not_load_the_pipeline():
+    """Resolving a model that is not Kyutai AURA loads no AURA pipeline, transformer or audio module."""
+    package = "vllm_omni.diffusion.models.kyutai_aura"
+    heavy = (module.__name__, f"{package}.transformer", f"{package}.audio")
     code = (
         "import sys\n"
-        "sys.modules['soxr'] = None\n"
-        "sys.modules['av'] = None\n"
         "from vllm_omni.diffusion.utils.hf_utils import resolve_native_diffusion_model_class\n"
         "assert resolve_native_diffusion_model_class('/nonexistent/model') is None\n"
+        f"assert {package + '.config'!r} in sys.modules\n"
+        f"loaded = [name for name in {heavy!r} if name in sys.modules]\n"
+        "assert not loaded, loaded\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True)
