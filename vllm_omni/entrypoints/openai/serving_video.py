@@ -704,7 +704,9 @@ class OmniOpenAIServingVideo:
         metadata = multimodal_output.get("metadata") if isinstance(multimodal_output, dict) else {}
         common_metadata = metadata.get("common") if isinstance(metadata, dict) else {}
         action_only = bool(isinstance(common_metadata, dict) and common_metadata.get("action_only_output"))
-        videos = [{"action_only_output": True}] if action_only else self._extract_video_outputs(result)
+        videos: list[DiffusionPayloadValue] = (
+            [{"action_only_output": True}] if action_only else self._extract_video_outputs(result)
+        )
         audios = self._extract_audio_outputs(result, expected_count=len(videos))
         actions = self._extract_action_outputs(result, expected_count=len(videos))
         audio_sample_rate = self._resolve_audio_sample_rate(result)
@@ -909,7 +911,7 @@ class OmniOpenAIServingVideo:
             return
 
         gen_params.lora_request = lora_requests
-        gen_params.lora_scale = lora_scales
+        gen_params.lora_scale = cast(float | list[float], lora_scales)
 
     async def _run_generation(
         self,
@@ -970,8 +972,9 @@ class OmniOpenAIServingVideo:
     def _normalize_video_outputs(videos: DiffusionPayloadValue | None) -> list[DiffusionPayloadValue]:
         if videos is None:
             return []
-        if hasattr(videos, "ndim") and videos.ndim == 5:
-            return [videos[i] for i in range(videos.shape[0])]
+        if hasattr(videos, "ndim") and getattr(videos, "ndim") == 5:
+            array = cast(Any, videos)
+            return [array[i] for i in range(array.shape[0])]
         if isinstance(videos, list):
             if not videos:
                 return []
@@ -1125,19 +1128,24 @@ class OmniOpenAIServingVideo:
             raw_action_dim=cls._coerce_optional_int(action_metadata.get("raw_action_dim")),
             action_mode=str(action_mode) if action_mode is not None else None,
             domain_id=cls._coerce_optional_int(action_metadata.get("domain_id")),
+            policy_profile=action_metadata.get("policy_profile"),
+            denoise_steps=cls._coerce_optional_int(action_metadata.get("denoise_steps")),
+            requested_denoise_steps=cls._coerce_optional_int(action_metadata.get("requested_denoise_steps")),
+            policy_timing=action_metadata.get("policy_timing"),
+            timing_contract=action_metadata.get("timing_contract"),
         )
 
     @staticmethod
     def _index_action(action: DiffusionPayloadValue, index: int) -> DiffusionPayloadValue | None:
         try:
-            return action[index]
+            return cast(Any, action)[index]
         except (IndexError, KeyError, TypeError):
             return None
 
     @classmethod
     def _to_jsonable(cls, value: DiffusionPayloadValue) -> DiffusionPayloadValue:
         if hasattr(value, "detach"):
-            value = value.detach()
+            value = cast(Any, value).detach()
         if hasattr(value, "cpu"):
             value = value.cpu()
         if hasattr(value, "tolist"):
@@ -1176,7 +1184,7 @@ class OmniOpenAIServingVideo:
             return None
         try:
             value = value.item() if hasattr(value, "item") else value
-            return int(value)
+            return int(cast(int | float | str | bytes, value))
         except (TypeError, ValueError):
             return None
 
