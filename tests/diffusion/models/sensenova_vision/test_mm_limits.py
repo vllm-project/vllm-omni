@@ -134,6 +134,15 @@ def test_view_window_clips_patches_and_skips_decode(mocker):
     assert layouts == [ScheduledViews([(0, 3)], (64, 48), 5), None]
 
 
+def test_understanding_positions_use_bagel_image_token():
+    model = object.__new__(OmniSenseNovaVisionForConditionalGeneration)
+    model._image_token_id = 7
+    tokens = [3, 7, 7, 7, 4, 7, 7, 5]
+    positions, delta = model.get_mrope_input_positions(tokens, [])
+    assert positions.tolist() == [[0, 1, 1, 1, 2, 3, 3, 4]]
+    assert len(tokens) + delta == 5
+
+
 def test_img2img_caption_decode_continues_compressed_positions():
     model = object.__new__(OmniSenseNovaVisionForConditionalGeneration)
     model._img2img_token_id = 2

@@ -346,12 +346,6 @@ class OmniSenseNovaVisionForConditionalGeneration(OmniBagelForConditionalGenerat
         self._apply_sensenova_vision_config_defaults(config)
         super().__init__(vllm_config=vllm_config, prefix=prefix)
 
-        tok = getattr(self, "_probe_tokenizer", None) or getattr(self, "tokenizer", None)
-        if tok is not None:
-            self._img2text_token_id = int(tok.convert_tokens_to_ids("<|image_pad|>"))
-        else:
-            self._img2text_token_id = -1
-
     @staticmethod
     def _apply_sensenova_vision_config_defaults(config) -> None:
         """Force SenseNovaVision checkpoint defaults on the HF config in place."""
