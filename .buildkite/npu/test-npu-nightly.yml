@@ -270,7 +270,7 @@ steps:
 
       - label: ":sound: TTS · VoxCPM2 Test - A3"
         key: nightly-tts-voxcpm2-npu
-        source_file_dependencies: tts_voxcpm2_function
+        source_file_dependencies: [tts_voxcpm2_function, ci_npu]
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
         timeout_in_minutes: 60

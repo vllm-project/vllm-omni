@@ -14,6 +14,7 @@ os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
 
 import pytest
 
+from tests.helpers.assertions import assert_wav_sample_rate
 from tests.helpers.mark import hardware_test
 from tests.helpers.runtime import OmniServerParams
 from tests.helpers.stage_config import get_deploy_config_path
@@ -22,15 +23,10 @@ MODEL = os.environ.get("VOXCPM2_MODEL", "openbmb/VoxCPM2")
 DEFAULT_AUDIO_SPEECH_TIMEOUT_S = 300.0
 MAX_CONCURRENT = 4
 
-# VoxCPM2's vocoder emits 48 kHz audio.
-_OUTPUT_SAMPLE_RATE = 48_000
+OUTPUT_SAMPLE_RATE = 48_000
 # ~0.5 s of 48 kHz mono PCM_16 in WAV (~48k payload + header).
 _MIN_AUDIO_BYTES = 40_000
 
-# ASR for the ``advanced_model`` transcript assertion. Default to openai-whisper's
-# ``small`` so the CUDA/ROCm lanes keep their existing backend; the A3 Nightly job
-# sets ``VOXCPM2_TRANSCRIPT_MODEL=openai/whisper-small`` to load Whisper from the
-# image's HF cache instead of the OpenAI CDN.
 TRANSCRIPT_MODEL = os.environ.get("VOXCPM2_TRANSCRIPT_MODEL", "small")
 
 
@@ -73,12 +69,13 @@ def test_text_to_audio_001(omni_server, online_client) -> None:
         "stream": False,
         "timeout": DEFAULT_AUDIO_SPEECH_TIMEOUT_S,
         "response_format": "wav",
-        "sample_rate": _OUTPUT_SAMPLE_RATE,
         "voice": "default",
         "min_audio_bytes": _MIN_AUDIO_BYTES,
         "transcript_model": TRANSCRIPT_MODEL,
     }
-    online_client.send_audio_speech_request(request_config, request_num=MAX_CONCURRENT)
+    responses = online_client.send_audio_speech_request(request_config, request_num=MAX_CONCURRENT)
+    for response in responses:
+        assert_wav_sample_rate(response.audio_bytes, OUTPUT_SAMPLE_RATE)
 
 
 @pytest.mark.slow
@@ -101,9 +98,10 @@ def test_text_to_audio_002(omni_server, online_client) -> None:
         "stream_format": "audio",
         "timeout": DEFAULT_AUDIO_SPEECH_TIMEOUT_S,
         "response_format": "wav",
-        "sample_rate": _OUTPUT_SAMPLE_RATE,
         "voice": "default",
         "min_audio_bytes": _MIN_AUDIO_BYTES,
         "transcript_model": TRANSCRIPT_MODEL,
     }
-    online_client.send_audio_speech_request(request_config)
+    responses = online_client.send_audio_speech_request(request_config)
+    for response in responses:
+        assert_wav_sample_rate(response.audio_bytes, OUTPUT_SAMPLE_RATE)
