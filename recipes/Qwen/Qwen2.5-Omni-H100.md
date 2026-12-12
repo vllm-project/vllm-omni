@@ -188,7 +188,8 @@ curl http://localhost:8091/v1/chat/completions \
   }'
 ```
 
-Expect `choices[0].message.content` plus audio in the multimodal payload.
+Expect text in `choices[0].message.content` and speech in
+`choices[0].message.audio`.
 
 The weekly CUDA [online suite](../../tests/e2e/online_serving/test_qwen2_5_omni_expansion.py)
 uses two L4 GPUs. Its CI configuration places Code2Wav on GPU 1 with Talker.
