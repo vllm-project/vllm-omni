@@ -2,6 +2,14 @@
 
 ## Summary
 
+- Vendor: Physical Intelligence (checkpoint redistributed by LeRobot)
+- Model: `lerobot/pi05_base`
+- Task: Vision-Language-Action, camera images, state and an instruction to a
+  `[50, 32]` action chunk
+- Mode: online serving over the OpenPI realtime robot API
+- Hardware: 1x AMD Instinct MI325X, single device, no interconnect
+- Maintainer: Community
+
 This recipe serves [`lerobot/pi05_base`](https://huggingface.co/lerobot/pi05_base)
 over the OpenPI realtime websocket (`/v1/realtime/robot/openpi`) on one AMD
 Instinct MI325X (`gfx942`, 256 GiB). The model, deploy config, request format
@@ -12,6 +20,27 @@ code path; the runs below were not repeated on it.
 ROCm runs the same eager PyTorch path as CUDA. `float32` runs with the stock
 `vllm_omni/deploy/pi05.yaml`, and `bfloat16` only changes its `dtype` key. No
 ROCm-specific setting is required.
+
+## Supported model contract
+
+The contract is the one of the [CUDA recipe](./Pi05.md) and
+`vllm_omni/deploy/pi05.yaml`; the table lists what was run on the MI325X.
+
+| Task | Entrypoint | Input | Output |
+| --- | --- | --- | --- |
+| Policy inference | `vllm serve --omni`, OpenPI websocket `/v1/realtime/robot/openpi` | 1 to 3 camera frames at 224×224, state of up to 32 dims, one instruction of up to 200 tokens | one `[50, 32]` action chunk per observation, 10 denoising steps |
+
+Deployment profile: 1x MI325X, `float32` or `bfloat16`, eager, batch 1.
+
+## Supported features
+
+| Feature | Status on MI325X | Guide |
+| --- | --- | --- |
+| `float32` | Tested | |
+| `bfloat16` | Tested | |
+| 1, 2 and 3 cameras | Tested | [CUDA recipe](./Pi05.md#verification) |
+| Concurrency above 1 | Not tested | |
+| MEM observation memory, RTC real-time chunking | Not implemented on any platform; checkpoints that declare them are rejected | [CUDA recipe](./Pi05.md#when-to-use-this-recipe) |
 
 ## Environment
 
