@@ -530,8 +530,21 @@ class SenseNovaVisionPipeline(SenseNovaVisionSingleStageMixin, BagelPipeline):
         # ``key_values_lens`` the same way (``inferencer.py:164-166``).
         gen_cache.key_values_lens = [kv_len]
 
+        # The worker may supply an accelerator generator. Keep the reference
+        # CPU noise stream and advance one request-local generator across views.
+        generator = params.generator
+        if isinstance(generator, list):
+            if len(generator) != 1:
+                raise ValueError("recon3d expects one generator for the packed scene")
+            generator = generator[0]
+        if generator is not None and generator.device.type != "cpu":
+            generator = torch.Generator(device="cpu").manual_seed(generator.initial_seed())
+        elif generator is None and params.seed is not None:
+            generator = torch.Generator(device="cpu").manual_seed(params.seed)
+
         # The per-view entries build the packed indexes / RoPE / position ids.
         generation_input = self.bagel.prepare_vae_latent(
+            generator=generator,
             curr_kvlens=kv_lens,
             curr_rope=view_ropes,
             image_sizes=[image_shape] * num_views,
@@ -638,9 +651,6 @@ class SenseNovaVisionPipeline(SenseNovaVisionSingleStageMixin, BagelPipeline):
         if use_cfg_img:
             cfg_branch_inputs["cfg_img_packed_position_ids"] = _cfg_pids(cfg_img_context)
             cfg_branch_caches["cfg_img_past_key_values"] = cfg_img_context["past_key_values"]
-
-        if params.seed is not None:
-            torch.Generator(device=self.device.type).manual_seed(params.seed)
 
         with torch.autocast(
             device_type=self.device.type,
