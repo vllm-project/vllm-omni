@@ -1423,7 +1423,12 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                     # Produced after sampling on the producer stream; copy only
                     # once its completion event has been observed.
                     extra_outputs, extra_ready = extra_multimodal_outputs
-                    copy_stream.wait_event(extra_ready)
+                    if isinstance(extra_ready, torch.cuda.Event):
+                        # torch.Stream.wait_event(torch.cuda.Event) is a no-op in
+                        # PyTorch 2.14+ when vLLM 0.35 supplies a generic torch.Stream.
+                        extra_ready.wait(copy_stream)
+                    else:
+                        copy_stream.wait_event(extra_ready)
                     self._mm_snapshot = _merge_payload_trees(
                         self._mm_snapshot,
                         _async_copy_mm(

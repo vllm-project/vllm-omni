@@ -1478,6 +1478,93 @@ def test_stream_audio_numpy_direct_first_cancel_and_mixed_fallback():
 
 
 @pytest.mark.cpu
+def test_stream_audio_chunk_ramp_and_compact_row_indices() -> None:
+    from vllm_omni.worker_v2.streaming_audio import StreamingAudioBuffer, StreamingAudioOutput
+
+    spf = 4
+    buf = StreamingAudioBuffer(samples_per_frame=spf, chunk_frames=6, chunk_ramp=(1, 2, 4))
+    req = buf.add("r0")
+    emitted_frame_counts: list[int] = []
+    # Push 14 frames one by one: ramp thresholds are 1, 2, 4, then steady 6, then final tail 1.
+    for step in range(14):
+        pcm = np.full((spf,), float(step), dtype=np.float32)
+        chunk = req.push(pcm, ended=(step == 13))
+        if chunk is not None:
+            emitted_frame_counts.append(chunk.numel() // spf)
+    assert emitted_frame_counts == [1, 2, 4, 6, 1]
+
+    # Direct first-frame delivery advances emitted_chunks so next threshold is ramp[1] == 2.
+    req2 = buf.add("r1")
+    req2.accept_first_audio()
+    assert req2.push(np.ones((spf,), dtype=np.float32), ended=False) is None  # first frame stripped
+    assert req2.push(np.ones((spf,), dtype=np.float32), ended=False) is None  # 1/2 pending
+    chunk2 = req2.push(np.ones((spf,), dtype=np.float32), ended=False)  # 2/2 -> emit
+    assert chunk2 is not None and chunk2.numel() == 2 * spf
+
+    # Compact row_indices path maps [bsz, spf] directly without needing [num_tokens, spf].
+    req3 = buf.add("r2")
+    out = StreamingAudioOutput(
+        wav=torch.arange(2 * spf, dtype=torch.float32).reshape(2, spf),
+        valid=torch.tensor([1, 1], dtype=torch.int8),
+        sample_rate=torch.tensor(24000, dtype=torch.int32),
+        event=None,
+        query_start_loc=np.array([0, 100, 101], dtype=np.int32),
+        requests=[None, req3],
+        length_end=np.array([False, False]),
+        row_indices=[None, 1],
+    )
+    payloads = out.get_output()
+    assert payloads[0] is None
+    assert payloads[1] is not None
+    torch.testing.assert_close(payloads[1]["model_outputs"], torch.arange(spf, 2 * spf, dtype=torch.float32))
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_stream_audio_to_cpu_waits_for_cuda_event_on_generic_torch_stream() -> None:
+    """Regression: torch.Stream.wait_event(torch.cuda.Event) is a no-op in PyTorch 2.14+."""
+    from vllm_omni.worker_v2.omni_ar_model_runner import _async_copy_tensor
+    from vllm_omni.worker_v2.streaming_audio import StreamingAudioBuffer, StreamingAudioOutput
+
+    buf = StreamingAudioBuffer(samples_per_frame=1920, chunk_frames=1)
+    req = buf.add("r0")
+    side = torch.cuda.Stream()
+    copy_stream = torch.Stream("cuda")
+    scratch = torch.zeros((2048, 2048), device="cuda")
+    wav = torch.zeros((1, 1920), device="cuda", dtype=torch.float32)
+    valid = torch.tensor([1], device="cuda", dtype=torch.int8)
+    side.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side):
+        for _ in range(15):
+            scratch = scratch @ scratch
+        wav.fill_(0.5)
+        done = torch.cuda.Event()
+        done.record(side)
+
+    out = StreamingAudioOutput(
+        wav=wav,
+        valid=valid,
+        sample_rate=torch.tensor(24000, dtype=torch.int32),
+        event=done,
+        query_start_loc=np.array([0, 1], dtype=np.int32),
+        requests=[req],
+        length_end=np.array([False]),
+        row_indices=[0],
+    )
+    prev = torch.cuda.current_stream()
+    try:
+        torch.cuda.set_stream(copy_stream)
+        cpu_out = out.to_cpu(copy_stream, lambda t: _async_copy_tensor(t, copy_stream=copy_stream, pin_memory=True))
+        copy_done = torch.cuda.Event(blocking=True)
+        copy_done.record(copy_stream)
+    finally:
+        torch.cuda.set_stream(prev)
+    copy_done.synchronize()
+    payloads = cpu_out.get_output()
+    assert payloads[0] is not None
+    torch.testing.assert_close(payloads[0]["model_outputs"], torch.full((1920,), 0.5))
+
+
+@pytest.mark.cpu
 def test_stream_audio_prefill_length_end_reaches_output(mocker) -> None:
     from vllm.v1.worker.gpu.input_batch import InputBatch
     from vllm.v1.worker.gpu.states import RequestState
@@ -1512,6 +1599,42 @@ def test_stream_audio_prefill_length_end_reaches_output(mocker) -> None:
     output = eager.prepare_audio_output(batch, states, mm)
     assert output.get_output()[0]["model_outputs"].numel() == 4
     assert "model_outputs" not in mm
+
+
+@pytest.mark.cpu
+def test_stream_audio_chunked_prefill_first_step_does_not_leak_sentinel(mocker) -> None:
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.states import RequestState
+
+    from vllm_omni.worker_v2.model_states.mtp_model_state import MTPState
+
+    owner = mocker.Mock()
+    owner.vllm_config.model_config.max_model_len = 4096
+    owner._embed_dim = 0
+    owner.device = torch.device("cpu")
+    owner.model.has_talker_mtp = False
+    owner.model.stream_decoder = mocker.Mock(spf=1920)
+    owner.model.stream_chunk_frames = 25
+    owner.model.stream_chunk_ramp = (1, 2, 4, 8)
+    eager = MTPState(owner)
+    assert eager._audio_buffer is None
+    batch = InputBatch.__new__(InputBatch)
+    batch.num_reqs, batch.req_ids = 1, ["long-prompt"]
+    batch.num_computed_tokens_np = np.array([0])
+    batch.num_scheduled_tokens = np.array([512])
+    batch.idx_mapping_np = np.array([0])
+    batch.query_start_loc_np = np.array([0, 512])
+    states = RequestState.__new__(RequestState)
+    states.max_seq_len = np.array([4096])
+    mm = {
+        "model_outputs": torch.empty((0, 1920), dtype=torch.float32),
+        "meta": {"codec_frame_valid": torch.zeros(512, dtype=torch.bool)},
+        "sr": [torch.tensor(24000, dtype=torch.int32)],
+    }
+    output = eager.prepare_audio_output(batch, states, mm)
+    assert output is not None
+    assert "model_outputs" not in mm
+    assert output.get_output() == [None]
 
 
 @pytest.mark.cpu
