@@ -48,6 +48,32 @@ with maintainers on the quality criteria.
 
 ## Extending platform support
 
+### Experimental H3 video encoder empty spatial padding
+
+The H3 encoder skips its all-zero spatial `F.pad` for every supported runtime
+when the loaded convolution has the validated temporal-only padding contract
+`(1, 0, 0)`. The skipped operation is an identity copy, so the optimization is
+device-independent. The temporal pad is still required because the
+convolution's complete padding configuration is not zero. Downsampling's outer
+nonzero right/bottom spatial pad and the original Conv3D forward also remain in
+place.
+
+Installation binds only the loaded `EncoderFCN3D`'s concrete
+`SpatialParallelConv3d`, after checking its padding on CPU. Eager,
+contiguous NCDHW FP32 video tensors use the path on CPU, CUDA, and NPU. T=1
+images retain the checkpoint path, avoiding overlap with the separate image
+convolution optimization. Nonzero spatial padding, changed checkpoint
+contracts, spatial parallelism, strided tensors, training, gradients, autocast,
+hooks, and compilation retain the original method. Decoder and quant_conv
+modules are untouched.
+
+CPU tests cover actual padding/convolution results, the removal of the empty
+pad call, the retained outer spatial and temporal pads, and fallbacks. Direct
+padding, VAE output, and end-to-end evidence recorded with the PR was measured
+on the earlier candidate SHA `8c6f7b8aeef01413d772f58b6f9b07e8f3d4e194`.
+
+### Platform qualification
+
 Validation and improvements for other platforms are welcome. A contribution
 should keep the model-facing installation path unchanged and add a complete
 operator-set entry with conservative fallback behavior. Please include:
