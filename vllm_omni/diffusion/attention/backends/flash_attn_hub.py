@@ -225,13 +225,16 @@ class FlashAttentionHubImpl(AttentionImpl[AttentionMetadata]):
                 query_ranges=None if attn_metadata is None else attn_metadata.query_ranges,
             )
 
-        if attention_mask is not None and torch.any(~attention_mask):
-            return self._forward_varlen_masked(
-                query,
-                key,
-                value,
-                attention_mask,
-            )
+        if attention_mask is not None:
+            if attention_mask.dtype is not torch.bool:
+                attention_mask = attention_mask.to(torch.bool)
+            if torch.any(~attention_mask):
+                return self._forward_varlen_masked(
+                    query,
+                    key,
+                    value,
+                    attention_mask,
+                )
 
         if self.flash_attn_func is not None:
             out = self.flash_attn_func(
@@ -393,13 +396,16 @@ class FlashAttention3HubImpl(AttentionImpl[AttentionMetadata]):
                 query_ranges=None if attn_metadata is None else attn_metadata.query_ranges,
             )
 
-        if attention_mask is not None and torch.any(~attention_mask):
-            return self._forward_varlen_masked(
-                query,
-                key,
-                value,
-                attention_mask,
-            )
+        if attention_mask is not None:
+            if attention_mask.dtype is not torch.bool:
+                attention_mask = attention_mask.to(torch.bool)
+            if torch.any(~attention_mask):
+                return self._forward_varlen_masked(
+                    query,
+                    key,
+                    value,
+                    attention_mask,
+                )
 
         if self.flash_attn_func is not None:
             out = self.flash_attn_func(

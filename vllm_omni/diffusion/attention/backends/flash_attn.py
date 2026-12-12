@@ -1010,6 +1010,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
 
         use_masked_path = False
         if attention_mask is not None:
+            if attention_mask.dtype is not torch.bool:
+                attention_mask = attention_mask.to(torch.bool)
             use_masked_path = (
                 torch.any(~attention_mask)
                 if metadata_plan.mask_mode is MaskMode.UNKNOWN
@@ -1281,13 +1283,16 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
                 max_seqlen_k=metadata_plan.extra["max_seqlen_k"],
             )
 
-        if attention_mask is not None and torch.any(~attention_mask):
-            return self._forward_varlen_masked(
-                query,
-                key,
-                value,
-                attention_mask,
-            )
+        if attention_mask is not None:
+            if attention_mask.dtype is not torch.bool:
+                attention_mask = attention_mask.to(torch.bool)
+            if torch.any(~attention_mask):
+                return self._forward_varlen_masked(
+                    query,
+                    key,
+                    value,
+                    attention_mask,
+                )
 
         return self._forward_varlen_dense(
             query,
