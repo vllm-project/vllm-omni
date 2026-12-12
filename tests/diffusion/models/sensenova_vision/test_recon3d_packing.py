@@ -467,6 +467,46 @@ def test_forward_recon3d_collapses_to_single_packed_sequence() -> None:
     assert len(out.output["payload"]["image"]) == 3
 
 
+@pytest.mark.parametrize("step", [False, True])
+def test_request_scoped_final_decode(step):
+    pipeline = _raw_pipeline()
+    latent = torch.full((4, 12), 1.25)
+    pipeline.language_model = SimpleNamespace(vocab_size=10)
+    pipeline.bagel.max_latent_size = 2
+    pipeline.bagel.config = SimpleNamespace(llm_config=SimpleNamespace(num_hidden_layers=1))
+    pipeline.bagel.prepare_vae_latent = lambda **kw: {
+        key: torch.tensor([0]) for key in ("packed_text_ids", "packed_position_ids", "packed_vae_position_ids")
+    }
+    pipeline.bagel.prepare_vae_latent_cfg = lambda **kw: {"cfg_packed_position_ids": torch.tensor([0])}
+    pipeline.bagel.generate_image = lambda **kw: ([latent], None, None, None)
+    for output_type in ("raw_tensor", None):
+        req = _recon3d_request(mode="dense_perception")
+        params = req.sampling_params
+        params.kv_metadata["image_shape"] = [4, 4]
+        params.output_type = output_type
+        if step:
+            state = SimpleNamespace(
+                latents=latent,
+                sampling=params,
+                extra={
+                    "bagel_image_shape": (4, 4),
+                    "bagel_trajectory_latents": [],
+                    "bagel_trajectory_timesteps": [],
+                    "bagel_trajectory_log_probs": [],
+                    "bagel_think_text": None,
+                },
+            )
+            output = pipeline.post_decode(state)
+        else:
+            output = pipeline.forward(req)
+        image = output.output["payload"]["image"]
+        if output_type:
+            assert isinstance(image, np.ndarray) and image.dtype == np.float32
+            np.testing.assert_array_equal(image, np.full((4, 4, 3), 1.25))
+        else:
+            assert isinstance(image, Image.Image)
+
+
 def _raw_pipeline() -> SenseNovaVisionPipeline:
     """Build a SenseNovaVisionPipeline instance without loading weights."""
     pipeline = object.__new__(SenseNovaVisionPipeline)
