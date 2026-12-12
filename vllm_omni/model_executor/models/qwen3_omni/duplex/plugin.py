@@ -54,7 +54,7 @@ from vllm_omni.model_executor.models.qwen3_omni.duplex.tools_utils import (
     chat_template_tools,
 )
 from vllm_omni.utils.speakers import (
-    get_supported_speakers_from_hf_config,
+    get_supported_speakers,
     validate_requested_speaker,
 )
 
@@ -565,7 +565,7 @@ class Qwen3OmniDuplexPlugin(DuplexModelPlugin):
         try:
             # The stage-0 config carries the full Omni hf_config; the speaker
             # names live in ``talker_config.speaker_id``.
-            self._supported_speakers = get_supported_speakers_from_hf_config(model_config.hf_config)
+            self._supported_speakers = get_supported_speakers(model_config)
         except Exception:
             logger.warning("Qwen duplex could not read the checkpoint's speaker list", exc_info=True)
             self._supported_speakers = set()
