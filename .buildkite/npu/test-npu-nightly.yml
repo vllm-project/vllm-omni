@@ -646,3 +646,13 @@ steps:
           - export ACC_BENCH_RESULT_DIR=tests/e2e/accuracy/results
           - buildkite-agent artifact download "tests/e2e/accuracy/results/lingbot_world/npu-capture/**" . --step lingbot-npu-nightly-accuracy-data || echo "Accuracy data download failed; each test will validate its required inputs"
           - pytest -sv tests/e2e/accuracy/lingbot_world/test_precision.py tests/e2e/accuracy/lingbot_world/test_wbench.py tests/e2e/accuracy/lingbot_world/test_vbench.py --lingbot-profile=tests/e2e/accuracy/lingbot_world/configs/npu.json --lingbot-generation=tests/e2e/accuracy/results/lingbot_world/npu-capture --lingbot-output=tests/e2e/accuracy/results/lingbot_world/npu --run-level full_model
+      - label: ":full_moon: Diffusion X2V · LingBot World A2 VAE Comparison"
+        key: lingbot-a2-vae-comparison
+        depends_on: image-build-a2
+        source_file_dependencies: [tests/e2e/accuracy/lingbot_world/compare_a2_vae.py]
+        mirror_hardwares: a2b3_npu_4
+        timeout_in_minutes: 300
+        artifact_paths:
+          - "tests/e2e/accuracy/results/lingbot_world/npu-a2-vae-comparison/**/*"
+        commands:
+          - python tests/e2e/accuracy/lingbot_world/compare_a2_vae.py
