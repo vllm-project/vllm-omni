@@ -213,10 +213,24 @@ class OmniModelState(DefaultModelState):
         # Talker's codec_embedding dim may differ from hf_text_config.hidden_size; probe real dim.
         self._embed_dim = self._get_embed_dim(model, device) if self.has_preprocess else 0
 
+        encoder_runner = getattr(self, "encoder_runner", None)
+        if (
+            encoder_runner is not None
+            and getattr(model, "encoder_cudagraph_single_replay", False)
+            and encoder_runner.cudagraph_manager is not None
+        ):
+            from vllm_omni.worker.encoder_cudagraph import SingleReplayEncoderCudaGraphManager
+
+            # V2 creates its default manager during state init, before capture.
+            # Opted-in encoders must replay or fall back as one whole group.
+            encoder_runner.cudagraph_manager = (
+                SingleReplayEncoderCudaGraphManager(vllm_config, device, self.dtype, model)
+                if device.type == "cuda"
+                else None
+            )
         # A preprocess model may also take native multimodal inputs (MiniCPM-o's
         # duplex Thinker serves media chat). The encoder runner rewrites every
         # active row of its buffer each step, so that buffer is the static one.
-        encoder_runner = getattr(self, "encoder_runner", None)
         encoder_embeds = getattr(encoder_runner, "inputs_embeds", None)
         self.preprocess_keeps_mm_inputs = bool(
             self.has_preprocess
