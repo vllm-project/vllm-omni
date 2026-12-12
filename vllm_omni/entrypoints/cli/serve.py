@@ -34,6 +34,7 @@ from vllm_omni.entrypoints.api_server_shared_dir import (
     create_api_server_shared_dir,
     remove_api_server_shared_dir,
 )
+from vllm_omni.entrypoints.cli.additional_config_guard import misplaced_omni_fields
 from vllm_omni.entrypoints.cli.logo import log_logo
 from vllm_omni.entrypoints.openai.api_server import (
     omni_run_server,
@@ -129,6 +130,68 @@ def _parse_watermark_config(value: str) -> WatermarkConfig:
         return WatermarkConfig.from_dict(config)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _omni_diffusion_field_names() -> tuple[frozenset[str], frozenset[str]]:
+    """Return Omni field names for the top level and for nested ``parallel_config``.
+
+    A key named after any Omni diffusion field is misplaced in either place;
+    the nested set is intentionally the union, so ``parallel_config.vae_use_tiling``
+    is reported too.
+    """
+    from dataclasses import fields
+
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+
+    parallel_fields = frozenset(config_field.name for config_field in fields(DiffusionParallelConfig))
+    top_level_fields = frozenset(config_field.name for config_field in fields(OmniDiffusionConfig)) | parallel_fields
+    nested_fields = top_level_fields | parallel_fields
+    return top_level_fields, nested_fields
+
+
+def _warn_on_misplaced_omni_config(
+    args: argparse.Namespace,
+    parser: argparse.ArgumentParser | None = None,
+) -> None:
+    """Warn when ``--additional-config`` names Omni diffusion fields.
+
+    ``--additional-config`` is forwarded unchanged to the platform plugin via
+    ``VllmConfig.additional_config``. It is not an overlay for Omni's diffusion
+    configuration, so a key such as ``vae_patch_parallel_size`` is accepted by
+    the parser but never reaches ``DiffusionParallelConfig``.
+    """
+    additional_config = getattr(args, "additional_config", None)
+    if not isinstance(additional_config, Mapping) or not additional_config:
+        return
+
+    top_level_fields, parallel_fields = _omni_diffusion_field_names()
+
+    paths = misplaced_omni_fields(
+        additional_config,
+        top_level_fields=top_level_fields,
+        parallel_fields=parallel_fields,
+    )
+    if not paths:
+        return
+
+    flag_by_dest: dict[str, str] = {}
+    if parser is not None:
+        for action in parser._actions:
+            long_options = [option for option in action.option_strings if option.startswith("--")]
+            if long_options:
+                flag_by_dest.setdefault(action.dest, long_options[0])
+
+    suggestions = []
+    for path in paths:
+        flag = flag_by_dest.get(path.rsplit(".", maxsplit=1)[-1])
+        suggestions.append(f"{path} -> {flag}" if flag is not None else f"{path} -> stage/deploy config")
+
+    logger.warning(
+        "--additional-config is forwarded to the platform plugin and does not "
+        "configure Omni diffusion options. These fields have no effect there: "
+        "%s.",
+        "; ".join(suggestions),
+    )
 
 
 def _ensure_vllm_platform():
@@ -331,6 +394,8 @@ class OmniServeCommand(CLISubcommand):
         # vLLM equivalents on the command line would silently disagree with
         # those sources of truth, so reject them at parse time.
         if getattr(args, "omni", False):
+            _warn_on_misplaced_omni_config(args, getattr(self, "_parser", None))
+
             explicit_cli_keys: set[str] = getattr(args, "_cli_explicit_keys", set()) or set()
             prohibited_with_omni: dict[str, str] = {
                 "data_parallel_size": "--data-parallel-size",
@@ -1443,6 +1508,7 @@ class OmniServeCommand(CLISubcommand):
         # sandboxed globals dict via ``DummySelf``) doesn't fail on a NameError.
         type(self)._parser = serve_parser
 
+        self._parser = serve_parser
         return serve_parser
 
 
