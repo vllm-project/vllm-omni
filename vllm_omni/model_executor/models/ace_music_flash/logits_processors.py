@@ -23,6 +23,7 @@ import numpy as np
 from vllm.v1.worker.gpu.sample.logits_processor.interface import LogitsProcessor
 
 from .constants import (
+    EOS_TOKEN_ID,
     MAX_WINDOW_PENALTY_WIDTH,
     PENALTY_EXTRA_ARG,
     STAGE_HISTORY_EXTRA_ARG,
@@ -36,8 +37,13 @@ def _requested_vocab_limit(sampling_params: Any) -> int:
     return int(value or 0)
 
 
+def _requested_min_token(sampling_params: Any) -> int:
+    extra = sampling_params.extra_args or {}
+    return int(EOS_TOKEN_ID) if extra.get("ace_stage") == "music" else 0
+
+
 class TextVocabLimitLogitsProcessor(LogitsProcessor):
-    """Mask logits at IDs ``>= ace_vocab_limit`` (0 disables masking)."""
+    """Enforce stage token bounds: ``>= ace_vocab_limit`` (ABC) and ``< EOS_TOKEN_ID`` (music)."""
 
     def __init__(self, vllm_config: Any, req_states: Any) -> None:
         import torch
@@ -46,11 +52,16 @@ class TextVocabLimitLogitsProcessor(LogitsProcessor):
         self.max_num_reqs = req_states.max_num_reqs
         self._use_pinned = self.device.type == "cuda"
         self.host = np.zeros(self.max_num_reqs, dtype=np.int64)
+        self.min_host = np.zeros(self.max_num_reqs, dtype=np.int64)
         self._pinned = [
+            torch.zeros(self.max_num_reqs, dtype=torch.int64, pin_memory=self._use_pinned) for _ in range(2)
+        ]
+        self._pinned_min = [
             torch.zeros(self.max_num_reqs, dtype=torch.int64, pin_memory=self._use_pinned) for _ in range(2)
         ]
         self._pinned_slot = 0
         self.limits = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=self.device)
+        self.min_tokens = torch.zeros(self.max_num_reqs, dtype=torch.int64, device=self.device)
         self._columns: torch.Tensor | None = None
         self.dirty = False
 
@@ -61,9 +72,11 @@ class TextVocabLimitLogitsProcessor(LogitsProcessor):
 
     def add_request(self, req_idx: int, sampling_params: Any) -> bool:
         limit = _requested_vocab_limit(sampling_params)
+        min_token = _requested_min_token(sampling_params)
         self.host[req_idx] = limit
+        self.min_host[req_idx] = min_token
         self.dirty = True
-        return limit > 0
+        return limit > 0 or min_token > 0
 
     def apply_staged_writes(self) -> None:
         if not self.dirty:
@@ -72,30 +85,60 @@ class TextVocabLimitLogitsProcessor(LogitsProcessor):
         buf = self._pinned[self._pinned_slot]
         buf.numpy()[:] = self.host
         self.limits.copy_(buf, non_blocking=self._use_pinned)
+        min_buf = self._pinned_min[self._pinned_slot]
+        min_buf.numpy()[:] = self.min_host
+        self.min_tokens.copy_(min_buf, non_blocking=self._use_pinned)
         self.dirty = False
 
     def apply(self, logits: Any, ctx: Any) -> Any:
         import torch
 
         active_limits = self.host[ctx.idx_mapping_np]
-        if not active_limits.any():
+        active_mins = self.min_host[ctx.idx_mapping_np]
+        has_limits = bool(active_limits.any())
+        has_mins = bool(active_mins.any())
+        if not has_limits and not has_mins:
             return logits
 
         vocab_size = logits.shape[-1]
-        # Fast path: when every active request in the batch uses the same
-        # positive limit (the common case for ABC generation), fill the tail
-        # slice directly without allocating a [B, vocab_size] boolean mask.
-        first_limit = int(active_limits[0])
-        if first_limit > 0 and bool((active_limits == first_limit).all()):
-            if first_limit < vocab_size:
-                logits[:, first_limit:].fill_(float("-inf"))
-            return logits
+        if has_limits:
+            first_limit = int(active_limits[0])
+            if first_limit > 0 and bool((active_limits == first_limit).all()):
+                if first_limit < vocab_size:
+                    logits[:, first_limit:].fill_(float("-inf"))
+            else:
+                pos_limits = active_limits[active_limits > 0]
+                if bool((pos_limits == pos_limits[0]).all()):
+                    lim = int(pos_limits[0])
+                    if lim < vocab_size:
+                        row_mask = self.limits[ctx.expanded_idx_mapping] > 0
+                        logits[:, lim:].masked_fill_(row_mask[:, None], float("-inf"))
+                else:
+                    if self._columns is None or self._columns.shape[0] < vocab_size:
+                        self._columns = torch.arange(vocab_size, device=logits.device, dtype=torch.int64)
+                    limits = self.limits[ctx.expanded_idx_mapping]
+                    mask = (limits[:, None] > 0) & (self._columns[:vocab_size][None, :] >= limits[:, None])
+                    logits.masked_fill_(mask, float("-inf"))
 
-        if self._columns is None or self._columns.shape[0] < vocab_size:
-            self._columns = torch.arange(vocab_size, device=logits.device, dtype=torch.int64)
-        limits = self.limits[ctx.expanded_idx_mapping]
-        mask = (limits[:, None] > 0) & (self._columns[:vocab_size][None, :] >= limits[:, None])
-        logits.masked_fill_(mask, float("-inf"))
+        if has_mins:
+            first_min = int(active_mins[0])
+            if first_min > 0 and bool((active_mins == first_min).all()):
+                bound = min(first_min, vocab_size)
+                if bound > 0:
+                    logits[:, :bound].fill_(float("-inf"))
+            else:
+                pos_mins = active_mins[active_mins > 0]
+                bound = min(int(pos_mins[0]), vocab_size)
+                if bool((pos_mins == pos_mins[0]).all()):
+                    if bound > 0:
+                        row_mask = self.min_tokens[ctx.expanded_idx_mapping] > 0
+                        logits[:, :bound].masked_fill_(row_mask[:, None], float("-inf"))
+                else:
+                    if self._columns is None or self._columns.shape[0] < vocab_size:
+                        self._columns = torch.arange(vocab_size, device=logits.device, dtype=torch.int64)
+                    mins = self.min_tokens[ctx.expanded_idx_mapping]
+                    mask = (mins[:, None] > 0) & (self._columns[:vocab_size][None, :] < mins[:, None])
+                    logits.masked_fill_(mask, float("-inf"))
         return logits
 
 

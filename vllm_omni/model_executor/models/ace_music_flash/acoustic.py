@@ -221,11 +221,13 @@ class AceMusicFlashAcousticForConditionalGeneration(nn.Module):
     @staticmethod
     def _extract_condition(info: dict[str, Any], meta: dict[str, Any]) -> dict[str, Any] | None:
         raw = _meta_str(meta.get("ace_condition_json")) or _meta_str(info.get("meta.ace_condition_json"))
-        if raw is None:
-            raw = _meta_str(info.get("ace_condition_json"))
         if not raw:
             return None
-        parsed = json.loads(raw)
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            logger.warning("Ignoring malformed ace_condition_json payload: %s", exc)
+            return None
         return parsed if isinstance(parsed, dict) else None
 
     def _render_available(

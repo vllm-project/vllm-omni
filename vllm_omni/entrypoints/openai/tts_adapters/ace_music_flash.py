@@ -57,6 +57,20 @@ if TYPE_CHECKING:
     from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 
 
+_INTERNAL_EXTRA_ARGS = frozenset(
+    {
+        "ace_stage",
+        "ace_condition_json",
+        "ace_music_token_start",
+        "ace_music_token_end",
+        VOCAB_LIMIT_EXTRA_ARG,
+        PENALTY_EXTRA_ARG,
+        WINDOW_EXTRA_ARG,
+        STAGE_HISTORY_EXTRA_ARG,
+    }
+)
+
+
 @register_tts_adapter
 class AceMusicFlashAdapter(ARTTSAdapter):
     """Caption (``instructions``) + lyrics (``input``) -> 48 kHz stereo song."""
@@ -93,7 +107,14 @@ class AceMusicFlashAdapter(ARTTSAdapter):
         if request.duration_seconds is not None:
             if not 0.08 <= float(request.duration_seconds) <= MAX_DURATION_SECONDS:
                 return f"'duration_seconds' must be in [0.08, {MAX_DURATION_SECONDS}]"
-        return None
+        extra = request.extra_params or {}
+        score = extra.get("score")
+        if score is not None and not isinstance(score, str):
+            return "'extra_params.score' must be a string"
+        plan = extra.get("plan")
+        if plan is not None and not isinstance(plan, str):
+            return "'extra_params.plan' must be a string"
+        return self._validate_max_new_tokens(request)
 
     async def _run_text_stage(
         self,
@@ -102,12 +123,7 @@ class AceMusicFlashAdapter(ARTTSAdapter):
         stage1_sampling_params: SamplingParams | None,
         request_id: str,
     ) -> list[int]:
-        """Run Stage 0 only (output_modalities=['text']) for plan or ABC score sub-stages.
-
-        Streaming ``/v1/audio/speech`` requests coerce ``sampling_params_list[0].output_kind``
-        to ``DELTA`` before calling ``adapter.build()``. Force ``FINAL_ONLY`` here so the
-        complete ``<think>...</think>`` or ``<abc>...</abc>`` token sequence is returned intact.
-        """
+        """Run Stage 0 only (output_modalities=['text']) for plan or ABC score sub-stages."""
         engine = self.ctx.engine_client
         assert engine is not None
         sp0 = copy.deepcopy(sampling_params)
@@ -248,10 +264,6 @@ class AceMusicFlashAdapter(ARTTSAdapter):
             abc_score=abc_score,
         )
         music_prompt_ids = tok.encode(music_prompt, add_special_tokens=False)
-        # Match upstream stages.py:326-327: when duration_seconds is omitted
-        # (duration_policy="model"), allow the LM to generate full natural length
-        # up to MAX_DURATION_SECONDS until natural EOS instead of truncating at
-        # the planner's rough estimate.
         if request.max_new_tokens is not None:
             max_music_tokens = int(request.max_new_tokens)
         elif requested_duration is not None:
@@ -305,7 +317,7 @@ class AceMusicFlashAdapter(ARTTSAdapter):
         sp0.top_p = float(music_cfg["top_p"])
         sp0.stop_token_ids = sorted(stop_token_ids(tok))
         sp0.detokenize = False
-        extra = dict(sp0.extra_args or {})
+        extra = {k: v for k, v in (sp0.extra_args or {}).items() if k not in _INTERNAL_EXTRA_ARGS}
         extra.update(
             {
                 "ace_stage": "music",

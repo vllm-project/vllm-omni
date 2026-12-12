@@ -450,3 +450,242 @@ def test_dspark_music_tail_math_parity() -> None:
     assert torch.isneginf(cache[:, 0, :offset]).all()
     assert torch.equal(full_combined.argmax(dim=-1), (tail_base[:, 0] + tail_bias).argmax(dim=-1) + offset)
     assert EOS_TOKEN_ID == 248044
+
+
+def test_ar2acoustic_terminal_flush_at_256_257_and_768() -> None:
+    from vllm_omni.model_executor.models.ace_music_flash.acoustic import AceMusicFlashAcousticForConditionalGeneration
+    from vllm_omni.model_executor.stage_input_processors.ace_music_flash import ar2acoustic_async_chunk
+
+    first_tok = 248077
+
+    class _MockDiT:
+        device = torch.device("cpu")
+
+        def generate(self, tokens, condition, ref, **kwargs):
+            del condition, ref, kwargs
+            return torch.zeros((len(tokens), 128), dtype=torch.float32), None
+
+    class _MockDecoder:
+        def decode(self, latent, *, start_sample: int = 0):
+            total = int(latent.shape[0]) * SAMPLES_PER_FRAME
+            return torch.ones((max(0, total - start_sample), 2), dtype=torch.float32)
+
+    def _run_sequence(req_id: str, step_counts: list[tuple[int, bool]]) -> tuple[int, int, int]:
+        model = AceMusicFlashAcousticForConditionalGeneration.__new__(AceMusicFlashAcousticForConditionalGeneration)
+        nn.Module.__init__(model)
+        model.dit = _MockDiT()  # type: ignore[assignment]
+        model.decoder = _MockDecoder()  # type: ignore[assignment]
+        model._loaded = True
+        model._states = {}
+        model.dit_steps = 1
+        model.dit_sampler = "euler"
+        model.redo_frames = 16
+        model.fixed_window = False
+        model.full_context = False
+
+        tm = SimpleNamespace(request_payload={})
+        sp = SimpleNamespace(
+            seed=7,
+            extra_args={
+                "ace_stage": "music",
+                "ace_music_token_start": first_tok,
+                "ace_music_token_end": first_tok + 32767,
+            },
+        )
+        req = SimpleNamespace(
+            external_req_id=req_id,
+            sampling_params=sp,
+            additional_information={
+                "ace_condition_json": ['{"caption":"pop","lyrics":"[Instrumental]","duration_seconds":10}']
+            },
+            output_token_ids=[],
+            is_finished=lambda: False,
+        )
+
+        total_samples = 0
+        for count, finished in step_counts:
+            req.output_token_ids = [first_tok + (i % 100) for i in range(count)]
+            req.is_finished = lambda f=finished: f
+            payload = ar2acoustic_async_chunk(tm, None, req, is_finished=finished)
+            if payload is None:
+                continue
+            if finished and count > 0:
+                assert payload.codes is not None and payload.codes.audio is not None
+                assert payload.codes.audio.ndim == 2 and payload.codes.audio.numel() > 0
+            info: dict = {"meta": payload.meta.to_dict()} if payload.meta is not None else {}
+            if payload.codes is not None and payload.codes.audio is not None:
+                info["codes"] = {"audio": payload.codes.audio}
+            out = model.forward(runtime_additional_information=[info])
+            pcm = out.multimodal_outputs["model_outputs"][0]
+            total_samples += int(pcm.shape[-1])
+
+        st = model._states[req_id]
+        return total_samples, st.decoded_windows, len(st.music_tokens)
+
+    # Exact first-window boundary (256 codes): chunk 0 holds pending, terminal flush releases all 256 frames.
+    samples_256, wins_256, frames_256 = _run_sequence("req-256", [(256, False), (256, True)])
+    assert (frames_256, wins_256) == (256, 1)
+    assert samples_256 == 256 * SAMPLES_PER_FRAME - CODEC_TAIL
+
+    # 257 codes emitted in one DSpark step before terminal callback (empty delta on finish).
+    samples_257a, wins_257a, frames_257a = _run_sequence("req-257a", [(257, False), (257, True)])
+    assert (frames_257a, wins_257a) == (257, 2)
+    assert samples_257a == 257 * SAMPLES_PER_FRAME - CODEC_TAIL
+
+    # 257 codes split 256 + 1 across chunks.
+    samples_257b, wins_257b, frames_257b = _run_sequence("req-257b", [(256, False), (257, True)])
+    assert (frames_257b, wins_257b) == (257, 2)
+    assert samples_257b == 257 * SAMPLES_PER_FRAME - CODEC_TAIL
+
+    # Second-window boundary (768 codes): releases both stable 512 frames and final pending 256 frames.
+    samples_768, wins_768, frames_768 = _run_sequence("req-768", [(256, False), (768, False), (768, True)])
+    assert (frames_768, wins_768) == (768, 2)
+    assert samples_768 == 768 * SAMPLES_PER_FRAME - CODEC_TAIL
+
+    # Zero-code finished request emits meta-only payload without crashing.
+    tm0 = SimpleNamespace(request_payload={})
+    req0 = SimpleNamespace(
+        external_req_id="req-0",
+        sampling_params=SimpleNamespace(seed=1, extra_args={"ace_stage": "music"}),
+        additional_information=None,
+        output_token_ids=[],
+        is_finished=lambda: True,
+    )
+    payload0 = ar2acoustic_async_chunk(tm0, None, req0, is_finished=True)
+    assert payload0 is not None and payload0.codes is None and payload0.meta is not None and payload0.meta.last_chunk
+
+
+def test_condition_isolation_serialized_info_and_malformed_json() -> None:
+    from vllm_omni.engine.serialization import serialize_additional_information
+    from vllm_omni.model_executor.models.ace_music_flash.acoustic import AceMusicFlashAcousticForConditionalGeneration
+    from vllm_omni.model_executor.stage_input_processors.ace_music_flash import _extract_condition_json
+
+    server_cond = '{"caption":"server-owned","lyrics":"[Instrumental]","duration_seconds":12}'
+    wire_info = serialize_additional_information({"ace_condition_json": [server_cond]})
+    req = SimpleNamespace(
+        additional_information=wire_info,
+        sampling_params=SimpleNamespace(extra_args={"ace_condition_json": "{not json"}),
+    )
+    assert _extract_condition_json(req) == server_cond
+
+    # Client extra_args must never inject condition when additional_information is absent.
+    req_no_info = SimpleNamespace(
+        additional_information=None,
+        sampling_params=SimpleNamespace(extra_args={"ace_condition_json": '{"caption":"client"}'}),
+    )
+    assert _extract_condition_json(req_no_info) is None
+
+    # Malformed condition JSON in Stage 1 must not raise and kill the engine.
+    assert (
+        AceMusicFlashAcousticForConditionalGeneration._extract_condition({}, {"ace_condition_json": "{not json"})
+        is None
+    )
+
+
+def test_mixed_batch_music_below_eos_mask() -> None:
+    import numpy as np
+
+    from vllm_omni.model_executor.models.ace_music_flash.constants import EOS_TOKEN_ID, VOCAB_LIMIT_EXTRA_ARG
+    from vllm_omni.model_executor.models.ace_music_flash.logits_processors import TextVocabLimitLogitsProcessor
+
+    req_states = SimpleNamespace(device=torch.device("cpu"), max_num_reqs=4)
+    vlp = TextVocabLimitLogitsProcessor(None, req_states)
+    assert vlp.add_request(0, SimpleNamespace(extra_args={"ace_stage": "music"})) is True
+    assert vlp.add_request(1, SimpleNamespace(extra_args={"ace_stage": "abc", VOCAB_LIMIT_EXTRA_ARG: 8})) is True
+    assert vlp.add_request(2, SimpleNamespace(extra_args={"ace_stage": "plan"})) is False
+    vlp.apply_staged_writes()
+
+    # Use a compact vocab size by overriding the stored min_token to verify both uniform and mixed masks.
+    vlp.min_host[0] = 6
+    vlp.min_tokens[0] = 6
+
+    # Mixed batch: music (2 spec rows), abc (1 row), plan (1 row).
+    ctx_mixed = SimpleNamespace(
+        idx_mapping_np=np.array([0, 1, 2]),
+        expanded_idx_mapping=torch.tensor([0, 0, 1, 2]),
+    )
+    out = vlp.apply(torch.ones((4, 12)), ctx_mixed)
+    assert torch.isneginf(out[0, :6]).all() and torch.isfinite(out[0, 6:]).all()
+    assert torch.isneginf(out[1, :6]).all() and torch.isfinite(out[1, 6:]).all()
+    assert torch.isfinite(out[2, :8]).all() and torch.isneginf(out[2, 8:]).all()
+    assert torch.isfinite(out[3]).all()
+
+    # Uniform music batch (e.g. TP > 1 fallback).
+    ctx_music = SimpleNamespace(idx_mapping_np=np.array([0]), expanded_idx_mapping=torch.tensor([0]))
+    out_m = vlp.apply(torch.ones((1, 12)), ctx_music)
+    assert torch.isneginf(out_m[0, :6]).all() and torch.isfinite(out_m[0, 6:]).all()
+    assert int(vlp.add_request(3, SimpleNamespace(extra_args={"ace_stage": "music"}))) == 1
+    assert int(vlp.min_host[3]) == EOS_TOKEN_ID
+
+
+def test_adapter_validation_and_internal_extra_args_stripping() -> None:
+    from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
+    from vllm_omni.entrypoints.openai.tts_adapters.ace_music_flash import AceMusicFlashAdapter
+    from vllm_omni.model_executor.models.ace_music_flash.constants import (
+        MAX_CODE_NEW_TOKENS,
+        VOCAB_LIMIT_EXTRA_ARG,
+    )
+
+    adapter = AceMusicFlashAdapter(SimpleNamespace(engine_client=None, server=None))  # type: ignore[arg-type]
+
+    base_kwargs = {"input": "[Instrumental]", "instructions": "upbeat synthpop"}
+    assert adapter.validate(OpenAICreateSpeechRequest(**base_kwargs)) is None
+    assert adapter.validate(OpenAICreateSpeechRequest(**base_kwargs, max_new_tokens=1)) is not None
+    assert (
+        adapter.validate(OpenAICreateSpeechRequest(**base_kwargs, max_new_tokens=MAX_CODE_NEW_TOKENS + 1)) is not None
+    )
+    assert adapter.validate(OpenAICreateSpeechRequest(**base_kwargs, max_new_tokens=256)) is None
+    assert adapter.validate(OpenAICreateSpeechRequest(**base_kwargs, extra_params={"score": 123})) is not None
+    assert adapter.validate(OpenAICreateSpeechRequest(**base_kwargs, extra_params={"plan": ["bad"]})) is not None
+    assert adapter.validate(OpenAICreateSpeechRequest(**base_kwargs, extra_params={"score": "X:1\n</abc>"})) is None
+
+    # Client-supplied internal keys must be stripped before reaching Stage 0.
+    class _StubTok:
+        def convert_tokens_to_ids(self, token: str) -> int:
+            return {"<|endoftext|>": 248044, "<|im_end|>": 248046}[token]
+
+    adapter._cached_tokenizer = _StubTok()  # type: ignore[assignment]
+    adapter._music_range = (248077, 280844)
+    sp0 = SimpleNamespace(
+        max_tokens=100,
+        seed=1,
+        temperature=1.0,
+        top_k=10,
+        top_p=0.9,
+        stop_token_ids=[],
+        detokenize=True,
+        extra_args={
+            "ace_condition_json": "{not json",
+            VOCAB_LIMIT_EXTRA_ARG: -1,
+            "ace_stage": "plan",
+            "user_passthrough": "ok",
+        },
+    )
+    sp1 = SimpleNamespace(max_tokens=100, seed=1)
+    updated = adapter.apply_sampling_overrides(
+        [sp0, sp1],
+        OpenAICreateSpeechRequest(**base_kwargs),
+        prompt={"additional_information": {"ace_music_max_tokens": [300], "ace_seed": [42]}},
+    )
+    extra0 = updated[0].extra_args
+    assert "ace_condition_json" not in extra0
+    assert VOCAB_LIMIT_EXTRA_ARG not in extra0
+    assert extra0["ace_stage"] == "music"
+    assert extra0["user_passthrough"] == "ok"
+    assert updated[0].max_tokens == 300
+
+
+def test_config_factory_model_fallback_limited_to_registered_pipelines(tmp_path) -> None:
+    import json
+
+    from vllm_omni.config.config_factory import OmniConfigFactory
+
+    ace_dir = tmp_path / "custom_ace_dir"
+    ace_dir.mkdir()
+    (ace_dir / "config.json").write_text(json.dumps({"model": "ace-music-v1-flash"}), encoding="utf-8")
+    assert OmniConfigFactory.get_model_type(str(ace_dir)) == "ace_music_v1_flash"
+
+    other_dir = tmp_path / "qwen3_tts"
+    other_dir.mkdir()
+    (other_dir / "config.json").write_text(json.dumps({"model": "unrelated-string"}), encoding="utf-8")
+    assert OmniConfigFactory.get_model_type(str(other_dir)) == "qwen3_tts"

@@ -540,9 +540,8 @@ class AceMusicFlashARForConditionalGeneration(Qwen3_5ForConditionalGeneration):
     """Looped Qwen3.5-2B Stage 0 AR model for ACE Music V1 Flash.
 
     Preserves vLLM's native compiled ``Qwen3_5Model`` forward path so CUDA graph
-    capture (``FULL_DECODE_ONLY``), prefix caching (``mamba_cache_mode="align"``),
-    quantized kernels (MXFP8/FP8/INT8/INT4), and DSpark speculative decoding work
-    out of the box.
+    capture (``FULL_DECODE_ONLY``), prefix caching, quantized kernels
+    (MXFP8/FP8/INT8/INT4), and DSpark speculative decoding work out of the box.
     """
 
     # Hybrid GDN + full attention uses multiple KV cache groups; Stage 0 -> Stage 1
@@ -770,9 +769,6 @@ class AceMusicFlashARForConditionalGeneration(Qwen3_5ForConditionalGeneration):
             self._clear_loop_state()
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
-        # 100% mathematically lossless BF16 music-tail lm_head slicing:
-        # Activates only when TP=1 and AceMusicFlashModelState verified every request
-        # scheduled in the *current* step is in the "music" stage.
         if self._ace_current_step_all_music:
             if self._tp_world_size is None:
                 from vllm.distributed import get_tensor_model_parallel_world_size

@@ -4,13 +4,13 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 import torch
 from vllm.logger import init_logger
 
 from vllm_omni.data_entry_keys import CodesStruct, MetaStruct, OmniPayloadStruct
+from vllm_omni.engine.serialization import deserialize_additional_information
 from vllm_omni.inputs.data import OmniTokensPrompt
 from vllm_omni.model_executor.models.ace_music_flash.constants import (
     MUSIC_TOKEN_END,
@@ -20,7 +20,6 @@ from vllm_omni.model_executor.models.ace_music_flash.timeline import CONTEXT, HO
 
 logger = init_logger(__name__)
 
-# Contiguous 32,768 music-token ID range in ACE-Music-V1-Flash tokenizer (<|00000|> .. <|32767|>).
 _STATE_KEY = "_ace_music_flash_async_state"
 
 
@@ -38,19 +37,16 @@ def _extract_raw_music_codes(token_ids: list[int], first: int, last: int) -> lis
 
 def _extract_condition_json(request: Any) -> str | None:
     add_info = getattr(request, "additional_information", None)
-    if isinstance(add_info, dict):
-        val = add_info.get("ace_condition_json")
-        if isinstance(val, (list, tuple)) and val:
-            val = val[0]
-        if isinstance(val, str) and val:
-            return val
-    extra = getattr(getattr(request, "sampling_params", None), "extra_args", None) or {}
-    cond = extra.get("ace_condition_json")
-    if isinstance(cond, str) and cond:
-        return cond
-    if isinstance(cond, dict):
-        return json.dumps(cond, ensure_ascii=False)
-    return None
+    if add_info is None:
+        return None
+    if not isinstance(add_info, dict):
+        add_info = deserialize_additional_information(add_info)
+    if not isinstance(add_info, dict):
+        return None
+    val = add_info.get("ace_condition_json")
+    if isinstance(val, (list, tuple)) and val:
+        val = val[0]
+    return val if isinstance(val, str) and val else None
 
 
 def _forwarder_state(transfer_manager: Any, request_id: str) -> dict[str, Any]:
@@ -113,10 +109,19 @@ def ar2acoustic_async_chunk(
     seed = getattr(getattr(request, "sampling_params", None), "seed", None)
     cond_json = _extract_condition_json(request) if chunk_seq == 0 else None
 
+    num_processed = sent_frames
+    payload_codes = delta_codes
+    if not payload_codes and finished and total_frames > 0:
+        # Repeat the last already-sent code with span_start=total_frames-1 so Stage 1's
+        # scheduler still schedules a final forward() pass to flush Timeline.pending/tail;
+        # acoustic.py deduplicates via num_processed_tokens without appending duplicates.
+        payload_codes = [all_codes[-1]]
+        num_processed = total_frames - 1
+
     finished_flag = torch.tensor(finished, dtype=torch.bool)
     meta = MetaStruct(
         chunk_seq=chunk_seq,
-        num_processed_tokens=sent_frames,
+        num_processed_tokens=num_processed,
         codec_chunk_frames=len(delta_codes),
         last_chunk=finished,
         stream_finished=finished_flag,
@@ -125,16 +130,13 @@ def ar2acoustic_async_chunk(
         audio_seed=int(seed) if isinstance(seed, int) else 42,
         ace_condition_json=cond_json,
     )
-    if not delta_codes:
+    if not payload_codes:
         return OmniPayloadStruct(meta=meta)
 
-    codes_tensor = torch.tensor(delta_codes, dtype=torch.long).unsqueeze(1)  # [T, 1] rank-2
+    codes_tensor = torch.tensor(payload_codes, dtype=torch.long).unsqueeze(1)
     return OmniPayloadStruct(codes=CodesStruct(audio=codes_tensor), meta=meta)
 
 
-# Signal OmniARScheduler + ChunkTransferAdapter to invoke ar2acoustic_async_chunk on
-# token-only decode steps with full output_token_ids history so Stage 1 starts decoding
-# Window 0 immediately at 256 frames (true async-chunk streaming & 2-GPU overlap).
 ar2acoustic_async_chunk.requires_token_updates = True  # type: ignore[attr-defined]
 ar2acoustic_async_chunk._requires_full_token_history = True  # type: ignore[attr-defined]
 

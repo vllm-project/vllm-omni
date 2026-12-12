@@ -24,7 +24,6 @@ stages:
     gpu_memory_utilization: 0.45
     dtype: bfloat16
     mamba_ssm_cache_dtype: float32
-    mamba_cache_mode: align
     max_model_len: 24576
     max_num_batched_tokens: 16384
     enable_prefix_caching: true
