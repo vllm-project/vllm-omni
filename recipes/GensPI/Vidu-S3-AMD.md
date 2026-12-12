@@ -15,6 +15,8 @@ ROCm uses the same Triton kernels and PyTorch scaled dot-product attention as
 CUDA. On `gfx942` the INT8 GEMM selects its own launch configuration
 automatically; no ROCm-specific setting is required.
 
+On MI325X, `model_config={"avatar_cuda_graph": True}` makes Avatar Mini about 5% faster with byte-identical output and about 15 GB more peak memory; `refiner_cuda_graph` gives no further gain.
+
 ## Environment
 
 The runs used an image built from `docker/Dockerfile.rocm`, which rebuilds

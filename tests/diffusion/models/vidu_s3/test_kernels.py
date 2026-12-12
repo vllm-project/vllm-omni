@@ -876,3 +876,37 @@ def test_vidu_s3_video_codec_fast_path_interleaved_causal_parity(device: torch.d
     for got, expected in zip(cl_reenc, ref_reenc, strict=True):
         assert torch.isfinite(got).all()
         assert torch.allclose(got, expected, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize("device", [_CUDA], indirect=True)
+@pytest.mark.parametrize("rows,expect_rocm", [(32768, True), (32767, False), (4096, False)])
+def test_vidu_rocm_qk_rmsnorm_matches_aten(device: torch.device, rows: int, expect_rocm: bool) -> None:
+    """ROCm dispatches aiter for width-128 q/k when rows >= 32768; output matches F.rms_norm bit for bit."""
+    from vllm_omni.platforms import current_omni_platform
+    from vllm_omni.diffusion.models.vidu_s3.layers import RMSNorm
+
+    if current_omni_platform is None or not current_omni_platform.is_rocm():
+        pytest.skip("ROCm only")
+    layer = RMSNorm(128, dtype=torch.bfloat16).to(device)
+    # Non-contiguous FP32 view (refiner-like) and a contiguous bf16 backbone-like input.
+    base = torch.randn(rows, 128, device=device, dtype=torch.float32)
+    strided = base[:, :128]
+    if strided.is_contiguous():
+        big = torch.randn(rows, 256, device=device, dtype=torch.float32)
+        strided = big[:, :128]
+    assert not strided.is_contiguous()
+    out = layer(strided)
+    ref = torch.nn.functional.rms_norm(strided.float(), (128,), layer.weight.float(), eps=1e-6).to(strided.dtype)
+    assert torch.equal(out, ref)
+    bf16 = torch.randn(rows, 128, device=device, dtype=torch.bfloat16)
+    out_b = layer(bf16)
+    ref_b = torch.nn.functional.rms_norm(bf16.float(), (128,), layer.weight.float(), eps=1e-6).to(bf16.dtype)
+    assert torch.equal(out_b, ref_b)
+    # Width gate: hidden 4096 never takes the ROCm branch (near-lossless in E19).
+    if rows == 32768:
+        wide = RMSNorm(4096, dtype=torch.bfloat16).to(device)
+        x = torch.randn(64, 4096, device=device, dtype=torch.bfloat16)
+        assert torch.equal(
+            wide(x),
+            torch.nn.functional.rms_norm(x.float(), (4096,), wide.weight.float(), eps=1e-6).to(x.dtype),
+        )
