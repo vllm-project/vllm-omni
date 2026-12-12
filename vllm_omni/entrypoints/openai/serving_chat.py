@@ -4,6 +4,7 @@
 import asyncio
 import base64
 import json
+import logging
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
@@ -140,6 +141,8 @@ from vllm_omni.entrypoints.openai.protocol.audio import (
     CreateAudio,
 )
 from vllm_omni.entrypoints.openai.protocol.images import (
+    _INT64_MAX,
+    _INT64_MIN,
     ImageData,
     ImageEditARDeltaChunk,
     ImageEditImageChunk,
@@ -172,6 +175,33 @@ from vllm_omni.utils.speakers import (
 )
 
 logger = init_logger(__name__)
+
+_IMAGE_REQUEST_LOG_FIELDS = (
+    "n",
+    "num_outputs_per_prompt",
+    "seed",
+    "temperature",
+    "top_p",
+    "top_k",
+    "max_tokens",
+    "height",
+    "width",
+    "num_frames",
+    "num_inference_steps",
+    "guidance_scale",
+    "true_cfg_scale",
+    "layers",
+)
+_DEFAULT_PROMPT_LOG_LEN = 200
+
+
+def _is_loggable_number(value: Any) -> bool:
+    """Return True for an int within int64 range or a float (bools excluded)."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return _INT64_MIN <= value <= _INT64_MAX
+    return isinstance(value, float)
 
 
 async def _identity_async(value: Any) -> Any:
@@ -3713,6 +3743,37 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         return engine, gen_prompt, gen_params, pil_images
 
+    def _log_image_request(
+        self,
+        request_id: str,
+        prompt: str,
+        sampling_params_list: list[SamplingParams | OmniDiffusionSamplingParams],
+    ) -> None:
+        """Log an image request under its ID with an allowlisted parameter summary.
+
+        The summary holds the bounded numeric values of ``_IMAGE_REQUEST_LOG_FIELDS``
+        for each stage. Like the speech request logs, it is INFO with
+        ``--enable-log-requests`` and DEBUG otherwise; handlers built by
+        ``for_diffusion()`` have no request logger and always use DEBUG. With a
+        request logger, the prompt is also logged at DEBUG, truncated to
+        ``--max-log-len`` (200 characters when unset) minus the log prefix, as
+        the speech and audio request logs do.
+        """
+        request_logger = getattr(self, "request_logger", None)
+        level = logging.DEBUG if request_logger is None else logging.INFO
+        if not logger.isEnabledFor(level):
+            return
+        if request_logger is not None:
+            max_log_len = request_logger.max_log_len
+            cap = max_log_len if isinstance(max_log_len, int) else _DEFAULT_PROMPT_LOG_LEN
+            base_len = len(f"Request {request_id} details: prompt: ")
+            logger.debug("Request %s details: prompt: %r.", request_id, prompt[: max(cap - base_len, 0)])
+        params = [
+            {name: value for name in _IMAGE_REQUEST_LOG_FIELDS if _is_loggable_number(value := getattr(sp, name, None))}
+            for sp in sampling_params_list
+        ]
+        logger.log(level, "Received request %s: params: %s.", request_id, params)
+
     async def generate_diffusion_images(
         self,
         *,
@@ -3781,6 +3842,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 sampling_params_list = [gen_params]
 
             sampling_params_list = coerce_param_message_types(sampling_params_list, stream)
+            self._log_image_request(request_id, prompt, sampling_params_list)
             result_generator = diffusion_engine.generate(
                 prompt=engine_prompt,
                 sampling_params_list=sampling_params_list,
