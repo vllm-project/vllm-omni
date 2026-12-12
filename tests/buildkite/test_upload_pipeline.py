@@ -1085,6 +1085,39 @@ def test_shared_helper_dependencies_preserve_broad_and_mixed_routing(
     assert {step["key"] for step in _iter_steps(rendered)} == expected_keys
 
 
+@pytest.mark.parametrize(
+    "changed_path,expected_group",
+    [
+        ("vllm_omni/outputs/omni_request_output.py", "omni_mammoth_moda2_image_contract"),
+        ("vllm_omni/diffusion/utils/image_output.py", "omni_mammoth_moda2_image_contract"),
+        ("vllm_omni/model_extras/registry.py", "omni_mammoth_moda2_fp8"),
+        ("vllm_omni/model_executor/models/mammoth_moda2/model.py", "omni_mammoth_moda2_fp8"),
+    ],
+)
+def test_mammoth_fp8_routes_shared_image_changes_to_cpu(
+    monkeypatch: pytest.MonkeyPatch, changed_path: str, expected_group: str
+) -> None:
+    monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
+    doc = yaml.safe_load(NIGHTLY_YAML.read_text(encoding="utf-8"))
+    labels = {
+        step["label"]: step["source_file_dependencies"]
+        for step in _iter_steps(doc)
+        if step.get("source_file_dependencies")
+        in (
+            "omni_mammoth_moda2_image_contract",
+            "omni_mammoth_moda2_fp8",
+        )
+    }
+    rendered = _render_test_pipeline(doc, [changed_path], pipeline_path=NIGHTLY_YAML)
+    selected = [step for step in _iter_steps(rendered) if step.get("label") in labels]
+    assert [labels[step["label"]] for step in selected] == [expected_group]
+    if expected_group == "omni_mammoth_moda2_image_contract":
+        step = selected[0]
+        assert step["agents"]["queue"] == "l4-k8s"
+        container = step["plugins"][0]["kubernetes"]["podSpec"]["containers"][0]
+        assert container["image"].endswith("$BUILDKITE_COMMIT")
+
+
 @pytest.mark.parametrize("platform,download_exit", [("cuda", 0), ("npu", 0), ("npu", 1)])
 @pytest.mark.parametrize("pytest_exit", [0, 1])
 def test_lingbot_recording_commands_preserve_independent_checks_and_failure_status(
