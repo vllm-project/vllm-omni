@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 from numpy.typing import NDArray
 from tokenizers import Tokenizer
+from vllm.config import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 from vllm.multimodal.media import MediaConnector
@@ -59,6 +60,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     COLOCATED_NPU_DUPLEX_KEY,
     COLOCATED_NPU_DUPLEX_PLACEMENT_KEY,
     MiniCPMODuplexPlacement,
+    supports_colocated_npu_duplex_preparation,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.capabilities import (
     minicpmo45_native_capabilities,
@@ -1083,8 +1085,39 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
         thinker.runtime_config.additional_config = extra or None
         if reason is None:
             logger.info("MiniCPM-o duplex preparation eligible on device %s; the Thinker checks for 910B1", device)
+            self._configure_colocated_thinker_graphs(thinker, int(device))
         else:
             logger.info("MiniCPM-o duplex preparation disabled: %s", reason)
+
+    @staticmethod
+    def _configure_colocated_thinker_graphs(thinker: StageConfigType, device: int) -> None:
+        """Upgrade the stock Thinker graph profile on the validated Duplex topology.
+
+        A single-card duplex Thinker re-prefills the session on every append, so
+        prefill is on the critical path. FULL graphs with captured prefill
+        token buckets keep those steps on the graph instead of replaying the
+        decode-only profile, which measured as the largest stage-0 win.
+        """
+        compilation = thinker.compilation_config
+        if (
+            thinker.model_config.enforce_eager
+            or compilation is None
+            or compilation.cudagraph_mode is not CUDAGraphMode.FULL_DECODE_ONLY
+            or compilation.prefill_cudagraph_capture_token_sizes is not None
+            or not supports_colocated_npu_duplex_preparation()
+        ):
+            return
+        # 0.35 rejects the deprecated cudagraph_capture_sizes being set
+        # alongside the new prefill/decode capture fields, and replace()
+        # re-validates the whole config while that deprecated field is still
+        # None. Assign the two fields we own instead: the config is only
+        # consumed after this hook, so nothing observes a half-updated object.
+        compilation.cudagraph_mode = CUDAGraphMode.FULL
+        compilation.prefill_cudagraph_capture_token_sizes = [80, 96, 160, 240, 320, 400]
+        logger.info(
+            "MiniCPM-o single-card Duplex Thinker: FULL graphs with prefill buckets %s",
+            thinker.compilation_config.prefill_cudagraph_capture_token_sizes,
+        )
 
     def validate_client_extra_body(self, extra_body: object) -> None:
         reject_private_runtime_keys(
