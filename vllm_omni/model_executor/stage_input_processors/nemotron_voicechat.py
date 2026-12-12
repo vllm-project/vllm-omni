@@ -135,6 +135,55 @@ def thinker2talker_token_only(
     return inputs
 
 
+#: Session- and epoch-scoped timeline state that survives Stage-0 request
+#: replacement. The Stage-0 model clears entries through
+#: ``release_session_state`` at duplex session teardown.
+_NVC_TIMELINE_CARRY: dict[tuple[str, int], dict[str, Any]] = {}
+
+
+def _nvc_carry_key(request_id: str) -> tuple[str, int]:
+    """Return the session and epoch that own a duplex Stage-0 request."""
+    from vllm_omni.engine.duplex.contracts import parse_duplex_resource_request_id
+
+    fields = parse_duplex_resource_request_id(request_id)
+    if fields is None:
+        return request_id, -1
+    return fields.session_id, fields.epoch
+
+
+def _carry_timeline_state(transfer_manager: Any, request_id: str) -> dict[str, Any] | None:
+    """Restore timeline state from a predecessor request in the same session.
+
+    The duplex fast path (#11222) ends the old Stage-0 request when the tool
+    call is published. The producer's per-request state resets, and the talker
+    sees the new request's tokens at positions it already processed -- forcing
+    a full Stage-1 re-prefill that costs ~3 seconds. Carrying the timeline
+    across the boundary lets the talker continue from the position it left
+    off at.
+    """
+    carried = _NVC_TIMELINE_CARRY.get(_nvc_carry_key(request_id))
+    if carried is None:
+        return None
+    existing = transfer_manager.request_payload.get(request_id)
+    if isinstance(existing, dict) and existing.get("nvc_timeline_len", -1) >= 0:
+        return None
+    return dict(carried)
+
+
+def _save_timeline_state(request_id: str, state: dict[str, Any]) -> None:
+    """Save timeline state for the next request in this session and epoch."""
+    _NVC_TIMELINE_CARRY[_nvc_carry_key(request_id)] = {
+        "nvc_timeline_len": state.get("nvc_timeline_len", -1),
+        "nvc_duplex_text_tokens": state.get("nvc_duplex_text_tokens", ()),
+    }
+
+
+def _clear_timeline_state_for_session(session_id: str) -> None:
+    """Drop every epoch's carry state at duplex session teardown."""
+    for key in [key for key in _NVC_TIMELINE_CARRY if key[0] == session_id]:
+        _NVC_TIMELINE_CARRY.pop(key, None)
+
+
 def thinker2talker_async_chunk(
     transfer_manager: Any,
     multimodal_output: Any = None,
@@ -173,6 +222,19 @@ def thinker2talker_async_chunk(
         # with NeMo's offline recipe.
         logical_prompt_len = 1
         previous = list(state.get("nvc_duplex_text_tokens", ())) if isinstance(state, dict) else []
+        if not previous:
+            carried_state = _carry_timeline_state(transfer_manager, request_id)
+            if carried_state is not None:
+                previous = list(carried_state.get("nvc_duplex_text_tokens", ()))
+                # Seed the live request's state before ``last_len`` is read so
+                # the native talker continues from the predecessor's timeline
+                # position. Keep the current request ID: connector routing and
+                # the code2wav cache key both use the live external request ID.
+                if not isinstance(state, dict):
+                    state = {}
+                state["nvc_timeline_len"] = carried_state.get("nvc_timeline_len", -1)
+                state["nvc_duplex_text_tokens"] = previous
+                transfer_manager.request_payload[request_id] = state
         if has_step_snapshot:
             generated = previous + generated_delta
         elif generated_now[: len(previous)] == previous and len(generated_now) > len(previous):
@@ -217,10 +279,13 @@ def thinker2talker_async_chunk(
         timeline = timeline[:ship_len]
     elif len(timeline) <= last_len and not is_finished:
         return None
-    transfer_manager.request_payload[request_id] = {
+    new_state = {
         "nvc_timeline_len": len(timeline),
         "nvc_duplex_text_tokens": generated if is_duplex else (),
     }
+    transfer_manager.request_payload[request_id] = new_state
+    if is_duplex:
+        _save_timeline_state(request_id, new_state)
 
     # Offline timelines are frame-locked: the thinker emits exactly max_tokens
     # tokens (ignore_eos), so the FINAL timeline length is known up front.
