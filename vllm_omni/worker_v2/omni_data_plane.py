@@ -773,20 +773,28 @@ class OmniRunnerDataPlane(OmniConnectorModelRunnerMixin):
                 payload = self._materialize_full_payload_entry(accumulated)[0] if accumulated is not None else None
             if self._async_chunk and isinstance(payload, dict):
                 payload = unflatten_payload(payload)
-            token_only_producer = bool(
-                getattr(getattr(self, "_custom_process_func", None), "_requires_full_token_history", False)
-            )
-            if payload is None and not state.finished and not token_only_producer:
+            # Token-only processors dispatch without a payload: full-history
+            # producers on every step, token-update producers on new tokens.
+            processor = getattr(self, "_custom_process_func", None)
+            full_token_history = getattr(processor, "_requires_full_token_history", False) is True
+            requires_token_updates = getattr(processor, "requires_token_updates", False) is True
+            token_update = full_token_history or bool(self._async_chunk and sampled and requires_token_updates)
+            if payload is None and not state.finished and not token_update:
                 continue
             include_token_history = bool(
-                token_only_producer
+                full_token_history
                 or not self._async_chunk
                 or state.resumable
                 or self._put_req_chunk.get(state.external_req_id, 0) == 0
             )
+            # Token-update consumers (CosyVoice3) take the final step's tokens
+            # from the sampled ids; the others expect None once finished.
+            sampled_token_ids = sampled
+            if state.finished and not requires_token_updates:
+                sampled_token_ids = None
             snapshot = state.snapshot(
                 include_token_history=include_token_history,
-                sampled_token_ids=sampled if not state.finished else None,
+                sampled_token_ids=sampled_token_ids,
                 perf_chunk=(perf_chunks or {}).get(req_id),
             )
             if req_id in getattr(self, "_uncommitted_payloads", ()):
