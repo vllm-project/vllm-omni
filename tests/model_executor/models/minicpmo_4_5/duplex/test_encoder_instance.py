@@ -16,6 +16,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance import
     _publish,
     _receive,
     _send,
+    _stage_vision_inputs,
 )
 
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
@@ -70,3 +71,14 @@ def test_failed_cuda_ipc_export_releases_slot_and_clears_error(monkeypatch):
         lib.cudaGetLastError.assert_called_once_with()
         lib.cudaFree.assert_called_once_with(lib.cudaMalloc.return_value)
     lib.cudaFree.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "pixels",
+    [[torch.ones(9)], [torch.ones(1), torch.ones(1, dtype=torch.bfloat16)], []],
+)
+def test_ineligible_vision_inputs_leave_ipc_slot_untouched(pixels):
+    slot = torch.full((32,), 17, dtype=torch.uint8)
+    frames = [{"pixel_values": [pixels], "tgt_sizes": []}]
+    assert _stage_vision_inputs(frames, slot, None) is None
+    assert (slot == 17).all()
