@@ -658,9 +658,16 @@ class ModelChannel:
                     resumable=resumable,
                     input_capacity=append_plan.input_capacity,
                 )
-                if remaining_transcription_input is not None:
-                    self._input_transcriptions[request_id] = remaining_transcription_input
-                submission_result = await self._ctx.stage_port.submit(submission)
+                weight_sync = self._ctx.manager.weight_sync_fence
+                weight_sync.begin_submit(session.session_id)
+                submitted = False
+                try:
+                    if remaining_transcription_input is not None:
+                        self._input_transcriptions[request_id] = remaining_transcription_input
+                    submission_result = await self._ctx.stage_port.submit(submission)
+                    submitted = True
+                finally:
+                    weight_sync.end_submit(session.session_id, submitted=submitted)
             except BaseException:
                 if input_note is not None and session.actions is not None:
                     session.actions.discard_input_annotation(fence.epoch, input_note)

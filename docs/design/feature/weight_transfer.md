@@ -82,6 +82,23 @@ AR workers inherit upstream worker methods. Diffusion workers expose the same
 methods and delegate to upstream WTE, with guards against invalid call ordering.
 The trainer must quiesce generation for the entire update session.
 
+With duplex sessions the quiesce has a sequence, because a session that appended
+data samples from the weights its KV was computed under:
+
+1. Stop opening sessions and close the open ones.
+2. Wait until `DuplexOmni.duplex_weight_sync_state()["sessions"]` is empty.
+3. `start_weight_update()`.
+4. `update_weights(update_info)` once per chunk.
+5. `finish_weight_update()`.
+6. Resume.
+
+`DuplexOmni` enforces it: steps 3 to 5 and `add_lora` / `remove_lora` raise
+`weight_sync_sessions_open` while a session that appended data is open, and new
+session input is refused with `weight_sync_in_progress` meanwhile. The fence is
+in-process only, and `pause_generation` holds `generate()` but reaches no duplex
+session, so an adapter's `abort_all_requests` does not fence sessions either; see
+[Training readiness](duplex_action_capture.md#training-readiness).
+
 The WTE is constructed after the active pipeline is loaded. Custom pipeline
 replacement closes the previous engine and binds a new one to the replacement
 model; replacement during an active update is rejected. Normal RL publications
@@ -96,6 +113,12 @@ Dense updates are not transactional. A failed chunk can leave partially updated 
 meta tensors; resetting the target does not roll back model values. Stop training
 and recreate the rollout after a failed update. There is no automatic rollback
 or atomic commit across stages.
+
+A duplex engine keeps refusing session input with `weight_sync_in_progress` after
+a failed `update_weights` or `finish_weight_update`, and refuses the other weight
+calls with `weight_sync_dirty`, until a later `start_weight_update` succeeds.
+Nothing is rolled back: a full start, update and finish loads complete weights
+again.
 
 ## Merged adapter sessions
 
@@ -214,4 +237,5 @@ full OpenAI server CLI startup or HTTP generation.
 | `diffusion/model_loader/diffusers_loader.py` | Metadata capture during model construction |
 | `diffusion/worker/diffusion_worker.py` | WTE lifecycle and active pipeline binding |
 | `entrypoints/async_omni.py` | Stage selection and error propagation |
+| `entrypoints/duplex_omni.py`, `engine/duplex/session/weight_sync_fence.py` | Session weight-sync fence over the duplex entry points |
 | `entrypoints/serve/weight_transfer_api.py` | HTTP control routes |

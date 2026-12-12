@@ -30,7 +30,7 @@ from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, field
 from fractions import Fraction
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, Literal, TypeVar, cast
 
 import pybase64 as base64
 import torch
@@ -160,8 +160,32 @@ logger = init_logger(__name__)
 #: response continuations spawned by its output's handler before the
 #: acknowledgement goes out without them (``_on_stage_progress``).
 CONTINUATION_SETTLE_TIMEOUT_S = 1.0
+#: How long a client close waits for submitted audio to reach the action
+#: ledger before it seals, and how long when nothing has been recorded yet.
+GRACEFUL_CLOSE_FLUSH_TIMEOUT_S = 5.0
+GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S = 2.0
 
 _OffloadT = TypeVar("_OffloadT")
+
+
+def capture_flush_status(recorded: int, unclaimed: int, *, elapsed: float) -> Literal["wait", "ready", "incomplete"]:
+    """Whether a capture close may seal: ``wait``, ``ready`` or ``incomplete``.
+
+    ``recorded`` is the units in the open scope, ``unclaimed`` the submitted
+    input notes no unit has claimed and ``elapsed`` the seconds waited so far.
+    ``ready`` once nothing is outstanding, or at ``GRACEFUL_CLOSE_FLUSH_TIMEOUT_S``
+    with one note still open after something was recorded (a partial unit the
+    model never sampled). ``incomplete`` at ``GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S``
+    with nothing recorded, or at the flush timeout with more than that one note
+    missing.
+    """
+    if unclaimed <= 0:
+        return "ready"
+    if recorded == 0 and elapsed >= GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S:
+        return "incomplete"
+    if elapsed >= GRACEFUL_CLOSE_FLUSH_TIMEOUT_S:
+        return "ready" if recorded > 0 and unclaimed <= 1 else "incomplete"
+    return "wait"
 
 
 @dataclass(frozen=True, slots=True)
@@ -919,8 +943,36 @@ class DuplexSessionRunner:
 
     @property
     def closing(self) -> bool:
-        """Whether an irreversible close has begun (commands and control ops are refused)."""
-        return self.run.closing or self.session.state != DuplexSessionState.OPEN
+        """Whether new commands are refused: a capture drain or an irreversible close has begun."""
+        return self.run.draining or self.run.closing or self.session.state != DuplexSessionState.OPEN
+
+    async def flush_capture_before_close(self) -> None:
+        """Let submitted audio reach the action ledger before the close seals it.
+
+        New commands are refused meanwhile (``closing``); ``run.closing`` stays
+        false so the mailbox still ingests the stage outputs in flight. Returns
+        at once without a ledger or with capture off, and stops waiting once
+        another path has begun the close.
+        """
+        session = self.session
+        if session.actions is None or not session.config.action_capture:
+            return
+        self.run.draining = True
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        while not self.run.closing:
+            recorded, unclaimed = session.actions.capture_account(session.epoch)
+            status = capture_flush_status(recorded, unclaimed, elapsed=loop.time() - started)
+            if status != "wait":
+                if status == "incomplete":
+                    logger.error(
+                        "action_capture_incomplete session=%s: %d unit(s) recorded, %d submitted unit(s) unrecorded",
+                        session.session_id,
+                        recorded,
+                        unclaimed,
+                    )
+                return
+            await asyncio.sleep(0.01)
 
     async def close(self, reason: str, *, emit_closed: bool = True) -> None:
         """Graceful close: cancel work, release the data plane, emit ``session.closed``.
@@ -1108,7 +1160,7 @@ class DuplexSessionRunner:
             if self._input_clock is not None and item.wire_type in ACKNOWLEDGED_INPUTS
             else None
         )
-        if self.run.closing or session.state == DuplexSessionState.CLOSED:
+        if self.closing:
             # A clocked input's acknowledgement went out with the teardown.
             self._release_admission(item)
             return
@@ -1458,12 +1510,15 @@ class DuplexSessionRunner:
                 self.ctx.history_calibration.request_ready()
 
     async def _on_close_command(self, reason: str) -> None:
-        # A close requested through the ordered command stream (the client's
-        # ``session.close``) tears the runner down here; the manager then
-        # aborts the stage requests, frees the admission slot and emits
-        # ``session.closed`` exactly like a close through the control RPC.
-        # Mark the session closing before the first await so a concurrent
-        # resume / touch / command is refused instead of racing the teardown.
+        """End the session like the control RPC does, refusing what follows the command first.
+
+        With capture on, the manager drains the ledger before sealing, which the
+        worker cannot await.
+        """
+        if self.session.actions is not None and self.session.config.action_capture:
+            self.run.draining = True
+            self.manager.close_from_runner(self, reason)
+            return
         self._begin_close(reason)
         await self.close(reason, emit_closed=False)
         self.manager.close_from_runner(self, reason)
@@ -3224,6 +3279,8 @@ class DuplexSessionRunner:
         older_abort_ids = [request_id for request_id in abort_ids if request_id not in cancelled_ids]
         if older_abort_ids:
             session.release_resources_for_request_ids(older_abort_ids)
+        if self.run.closing and session.actions is not None and session.actions.has_open_scope:
+            session.actions.seal_for_close()
         new_epoch, old_playback, retired = self._advance_epoch()
         self.manager.invalidate_output(session.session_id, old_response_id, through_epoch=old_epoch)
         for response_id, _, _ in draining_cancels:

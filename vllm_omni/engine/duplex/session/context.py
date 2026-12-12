@@ -50,6 +50,10 @@ class DuplexRunState:
 
     #: An irreversible close has begun: commands and control ops are refused.
     closing: bool = False
+    #: A close is waiting for admitted audio to reach the action ledger. New
+    #: commands are refused, but ``closing`` stays false so the mailbox keeps
+    #: ingesting the stage outputs in flight.
+    draining: bool = False
     #: ``session.closed`` / ``session.expired`` already left the runner.
     closed_emitted: bool = False
     #: The terminal event is deferred to the manager, which emits it after the

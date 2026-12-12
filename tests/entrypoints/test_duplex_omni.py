@@ -6,12 +6,16 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
 import pytest
+from vllm.lora.request import LoRARequest
 
+from tests.engine.duplex.test_process_engine import fake_factory
 from tests.entrypoints.test_omni_entrypoints import FakeAsyncOmniEngine
 from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
 from vllm_omni.engine.duplex import commands
@@ -29,7 +33,10 @@ from vllm_omni.engine.duplex.messages import (
     DuplexSessionError,
     DuplexSessionEventMessage,
 )
+from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
+from vllm_omni.engine.duplex.session.weight_sync_fence import DuplexWeightSyncFence, DuplexWeightSyncInProgressError
 from vllm_omni.engine.messages import ErrorMessage
+from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.duplex_omni import DuplexOmni, DuplexSessionHandle
 from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
 
@@ -64,6 +71,8 @@ class FakeDuplexEngine(FakeAsyncOmniEngine):
         self.commands: list[tuple[str, commands.DuplexCommand]] = []
         self.open_error: DuplexSessionError | None = None
         self.close_error: DuplexSessionError | None = None
+        #: The real fence: the overrides under test are the engine's frontend.
+        self.duplex_weight_sync_fence = DuplexWeightSyncFence()
 
     def _result(self, operation: str, session_id: str, **fields: Any) -> DuplexControlResultMessage:
         return DuplexControlResultMessage(control_id="c", operation=operation, session_id=session_id, ok=True, **fields)
@@ -565,3 +574,197 @@ async def test_an_abandoned_resume_keeps_replaying_across_repeated_timeouts(monk
         assert engine.detach_generations == [1]
     finally:
         omni.shutdown()
+
+
+# --------------------------------------------------------------------------- #
+# Weight-sync fence                                                           #
+# --------------------------------------------------------------------------- #
+
+_LORA = LoRARequest("adapter", 7, "/nonexistent")
+_WEIGHT_SYNC_CALLS: dict[str, tuple[Any, ...]] = {
+    "start_weight_update": ("update-1",),
+    "update_weights": ({"chunk": 0},),
+    "finish_weight_update": ("weights-1",),
+    "add_lora": (_LORA,),
+    "remove_lora": (7,),
+}
+
+
+def _patch_weight_sync_base(
+    monkeypatch: pytest.MonkeyPatch,
+    omni: DuplexOmni,
+    *,
+    fail: frozenset[str] = frozenset(),
+    probe: Callable[[], bool | None] | None = None,
+) -> dict[str, list[tuple[tuple[Any, ...], bool | None]]]:
+    """Stand in for ``AsyncOmni``'s weight-sync methods: record ``(args, fence armed during the call)``."""
+
+    def armed() -> bool:
+        return omni.duplex_weight_sync_state()["armed"]
+
+    observe = armed if probe is None else probe
+    calls: dict[str, list[tuple[tuple[Any, ...], bool | None]]] = {}
+    for name in _WEIGHT_SYNC_CALLS:
+
+        async def method(self: AsyncOmni, *args: Any, name: str = name) -> bool:
+            calls[name].append((args, observe()))
+            if name in fail:
+                raise RuntimeError("boom")
+            return True
+
+        calls[name] = []
+        monkeypatch.setattr(AsyncOmni, name, method)
+    return calls
+
+
+def _appending(engine: FakeDuplexEngine, session_id: str) -> None:
+    """One completed stage submit for ``session_id``: the model channel's own sequence."""
+    engine.duplex_weight_sync_fence.begin_submit(session_id)
+    engine.duplex_weight_sync_fence.end_submit(session_id, submitted=True)
+
+
+@pytest.mark.asyncio
+async def test_weight_sync_entry_points_refuse_while_a_session_has_appended_data(monkeypatch) -> None:
+    """Each fenced entry point raises ``weight_sync_sessions_open``, reaches no base method, and disarms."""
+    omni, engine = _make_omni(monkeypatch)
+    calls = _patch_weight_sync_base(monkeypatch, omni)
+    try:
+        handle = await omni.open_session()
+        _appending(engine, handle.session_id)
+        for name, args in _WEIGHT_SYNC_CALLS.items():
+            with pytest.raises(DuplexSessionError) as excinfo:
+                await getattr(omni, name)(*args)
+            error = excinfo.value
+            assert (error.code, error.retryable, error.session_id) == ("weight_sync_sessions_open", True, None)
+            assert name in str(error)
+            assert handle.session_id in str(error)
+        assert calls == {name: [] for name in _WEIGHT_SYNC_CALLS}
+        assert omni.duplex_weight_sync_state() == {"armed": False, "dirty": False, "sessions": [handle.session_id]}
+    finally:
+        omni.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_allowed_weight_sync_calls_forward_to_the_base_with_the_fence_armed(monkeypatch) -> None:
+    """No session appended data: each call reaches ``AsyncOmni`` with its arguments, the fence armed across it."""
+    omni, engine = _make_omni(monkeypatch)
+    calls = _patch_weight_sync_base(monkeypatch, omni)
+    try:
+        await omni.start_weight_update("update-1")
+        await omni.start_weight_update()
+        await omni.update_weights({"chunk": 0})
+        await omni.update_weights({"chunk": 1})
+        await omni.finish_weight_update("weights-1")
+        assert await omni.add_lora(_LORA) is True
+        assert await omni.remove_lora(7) is True
+        assert calls == {
+            "start_weight_update": [(("update-1",), True), ((None,), True)],
+            "update_weights": [(({"chunk": 0},), True), (({"chunk": 1},), True)],
+            "finish_weight_update": [(("weights-1",), True)],
+            "add_lora": [((_LORA,), True)],
+            "remove_lora": [((7,), True)],
+        }
+        assert omni.duplex_weight_sync_state() == {"armed": False, "dirty": False, "sessions": []}
+    finally:
+        omni.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("operation", "marks_dirty"),
+    [
+        ("start_weight_update", False),
+        ("update_weights", True),
+        ("finish_weight_update", True),
+        ("add_lora", False),
+        ("remove_lora", False),
+    ],
+)
+async def test_only_a_failed_weight_write_leaves_the_fence_dirty(
+    monkeypatch: pytest.MonkeyPatch, operation: str, marks_dirty: bool
+) -> None:
+    omni, engine = _make_omni(monkeypatch)
+    _patch_weight_sync_base(monkeypatch, omni, fail=frozenset({operation}))
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            await getattr(omni, operation)(*_WEIGHT_SYNC_CALLS[operation])
+        assert omni.duplex_weight_sync_state() == {"armed": False, "dirty": marks_dirty, "sessions": []}
+    finally:
+        omni.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_a_dirty_fence_refuses_weight_writes_and_appends_until_a_start_succeeds(monkeypatch) -> None:
+    """A failed ``finish_weight_update`` mixes the weights: writes and appends are refused; a start is the remedy."""
+    omni, engine = _make_omni(monkeypatch)
+    calls = _patch_weight_sync_base(monkeypatch, omni, fail=frozenset({"finish_weight_update"}))
+    try:
+        with pytest.raises(RuntimeError, match="boom"):
+            await omni.finish_weight_update()
+        for name in ("add_lora", "update_weights", "finish_weight_update", "remove_lora"):
+            with pytest.raises(DuplexSessionError) as excinfo:
+                await getattr(omni, name)(*_WEIGHT_SYNC_CALLS[name])
+            assert (excinfo.value.code, excinfo.value.retryable) == ("weight_sync_dirty", True)
+            assert f"run start_weight_update again before {name}" in str(excinfo.value)
+        with pytest.raises(DuplexWeightSyncInProgressError) as excinfo:
+            engine.duplex_weight_sync_fence.begin_submit("duplex-append")
+        assert isinstance(excinfo.value, DuplexInputCapacityError), "the append owner's recoverable class"
+        assert "start_weight_update" in str(excinfo.value)
+        assert calls["finish_weight_update"] == [((None,), True)]
+        assert all(calls[name] == [] for name in calls if name != "finish_weight_update")
+
+        await omni.start_weight_update("retry")
+        assert omni.duplex_weight_sync_state() == {"armed": False, "dirty": False, "sessions": []}
+        engine.duplex_weight_sync_fence.begin_submit("duplex-append")
+        engine.duplex_weight_sync_fence.end_submit("duplex-append", submitted=False)
+        assert await omni.add_lora(_LORA) is True
+    finally:
+        omni.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_duplex_weight_sync_state_reads_the_fence(monkeypatch) -> None:
+    omni, engine = _make_omni(monkeypatch)
+    try:
+        fence = engine.duplex_weight_sync_fence
+        assert omni.duplex_weight_sync_state() == {"armed": False, "dirty": False, "sessions": []}
+        _appending(engine, "duplex-b")
+        fence.begin_submit("duplex-a")
+        fence.arm()
+        fence.mark_dirty()
+        assert omni.duplex_weight_sync_state() == {"armed": True, "dirty": True, "sessions": ["duplex-a", "duplex-b"]}
+        fence.disarm()
+        fence.clear_dirty()
+        fence.end_submit("duplex-a", submitted=False)
+        fence.forget("duplex-b")
+        assert omni.duplex_weight_sync_state() == {"armed": False, "dirty": False, "sessions": []}
+    finally:
+        omni.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_the_process_backend_syncs_unfenced_with_one_warning_per_process(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """No in-process manager: the fenced calls proceed and are logged once; the read is refused."""
+    monkeypatch.setattr("vllm_omni.entrypoints.duplex_omni._ProcessWorkerRuntime", fake_factory)
+    omni = DuplexOmni("fake", duplex_engine_backend_as_process=True, init_timeout=30)
+    calls = _patch_weight_sync_base(monkeypatch, omni, probe=lambda: None)
+    try:
+        with caplog.at_level(logging.WARNING, logger="vllm_omni.entrypoints.duplex_omni"):
+            await omni.start_weight_update()
+            await omni.update_weights({"chunk": 0})
+            await omni.add_lora(_LORA)
+        warnings = [record.getMessage() for record in caplog.records if "weight-sync fence" in record.getMessage()]
+        assert len(warnings) == 1
+        assert "ProcessDuplexEngineClient" in warnings[0]
+        assert [name for name, entries in calls.items() if entries] == [
+            "start_weight_update",
+            "update_weights",
+            "add_lora",
+        ]
+        with pytest.raises(DuplexSessionError) as excinfo:
+            omni.duplex_weight_sync_state()
+        assert excinfo.value.code == "unsupported_operation"
+    finally:
+        await omni.aclose()

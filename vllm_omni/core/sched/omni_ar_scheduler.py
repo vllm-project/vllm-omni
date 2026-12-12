@@ -1460,7 +1460,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             prefill_admission_deferred=prefill_admission_deferred,
         )
         original_max_num_active_reqs = self.max_num_active_reqs
-        self.max_num_active_reqs = step.limit
+        self.max_num_active_reqs = step.limit + self._duplex_stage0_parked_headroom()
         text_input_waits = None
         scheduled_any = False
         original_token_budget = self.max_num_scheduled_tokens if coalescing_enabled else None
@@ -2889,6 +2889,27 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if ends_with_own_row(emitted, terminal.position, terminal.token_id):
             terminal.row_emitted = True
 
+    def _is_duplex_stage0(self) -> bool:
+        """Whether this scheduler is stage 0 of a duplex deployment."""
+        config = self.vllm_config.model_config
+        if getattr(config, "session_mode", "turn") != "duplex":
+            return False
+        return getattr(config, "stage_id", 0) == 0
+
+    def _duplex_stage0_parked_headroom(self) -> int:
+        """Parked duplex stage-0 sessions to leave out of this step's admission count.
+
+        Upstream adds ``num_waiting_for_streaming_input`` to ``len(running)``
+        before comparing with ``max_num_active_reqs``, because a parked request
+        keeps its model-runner row. On duplex stage 0 a park lists the request in
+        ``reset_preempted_req_ids`` instead: the runner frees the row before its
+        next add while the scheduler keeps the KV blocks, and the session's next
+        input re-adds it through ``scheduled_new_reqs``.
+        """
+        if not self._is_duplex_stage0():
+            return 0
+        return self.num_waiting_for_streaming_input
+
     def _handle_stopped_request(self, request: Request) -> bool:
         """Keep terminal sessions out of admission after context overflow."""
         overflow = getattr(self, "_streaming_context_overflow", None)
@@ -2903,6 +2924,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             self._finish_overflowed_streaming_session(request)
             return True
         if not finished:
+            if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ and self._is_duplex_stage0():
+                self.reset_preempted_req_ids.add(request.request_id)
             # This path admits resumed sessions because Omni overrides the
             # upstream update_from_output path that normally does so.
             self._enqueue_waiting_request(request)
