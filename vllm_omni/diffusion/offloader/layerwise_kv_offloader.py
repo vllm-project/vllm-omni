@@ -400,15 +400,28 @@ class LayerwiseKVOffloader:
                 device=self.device,
             )
         if self.device.type != "cpu":
-            try:
-                self._copy_stream = current_omni_platform.Stream()
-            except Exception as exc:
+            host_pinned = self._host_pool.is_pinned() and (
+                self._host_scale_pool is None or self._host_scale_pool.is_pinned()
+            )
+            if not host_pinned:
                 _log.warning(
-                    "%s could not create an asynchronous copy stream; falling back to synchronous layerwise H2D: %s",
+                    "%s host pool is unpinned on %s; disabling asynchronous copy stream and "
+                    "using synchronous layerwise H2D transfers without compute overlap",
                     self._log_prefix,
-                    exc,
+                    self.device,
                 )
                 self._copy_stream = None
+            else:
+                try:
+                    self._copy_stream = current_omni_platform.Stream()
+                except Exception as exc:
+                    _log.warning(
+                        "%s could not create an asynchronous copy stream; "
+                        "falling back to synchronous layerwise H2D: %s",
+                        self._log_prefix,
+                        exc,
+                    )
+                    self._copy_stream = None
         staging_bytes = self.device_staging_bytes
         self.stats.device_staging_bytes = staging_bytes
         self.stats.max_device_staging_bytes = max(
@@ -621,17 +634,13 @@ class LayerwiseKVOffloader:
         return payload[0], payload[1]
 
     def _record_consumed(self, slot: int, compute_stream: _AsyncStream | None) -> None:
-        if compute_stream is not None:
-            consumed: _StreamEvent = current_omni_platform.Event()
-            consumed.record(compute_stream)
-            self._consumed_events[slot] = consumed
-        elif self._copy_stream is not None:
-            stream = current_omni_platform.current_stream()
-            consumed = current_omni_platform.Event()
-            consumed.record(stream)
-            self._consumed_events[slot] = consumed
-        else:
+        if compute_stream is None and self._copy_stream is None:
             self._consumed_events[slot] = None
+            return
+        stream = compute_stream if compute_stream is not None else current_omni_platform.current_stream()
+        consumed: _StreamEvent = current_omni_platform.Event()
+        consumed.record(stream)
+        self._consumed_events[slot] = consumed
 
     def _finish_layer(self, slot: int, compute_stream: _AsyncStream | None) -> None:
         self._record_consumed(slot, compute_stream)

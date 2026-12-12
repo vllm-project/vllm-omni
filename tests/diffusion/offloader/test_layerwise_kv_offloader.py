@@ -4,18 +4,40 @@
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
+import logging
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
+from types import ModuleType
 
 import pytest
 import torch
 
-import vllm_omni.diffusion.offloader.layerwise_kv_offloader as kv_offloader_module
-from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.kv_offload_config import ReferenceKVConfig, parse_reference_kv_config
-from vllm_omni.diffusion.models.minimax_h3.reference_isolation_cache import create_isolated_reference_cache
-from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
-from vllm_omni.diffusion.offloader import LayerwiseKVOffloader, LayerwiseKVOffloadStats
+
+
+def _load_kv_offloader_module() -> ModuleType:
+    module_name = "vllm_omni.diffusion.offloader.layerwise_kv_offloader"
+    try:
+        return importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        if exc.name != "diffusers":
+            raise
+    module_path = Path(__file__).resolve().parents[3] / "vllm_omni/diffusion/offloader/layerwise_kv_offloader.py"
+    spec = importlib.util.spec_from_file_location(module_name, module_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+kv_offloader_module = _load_kv_offloader_module()
+LayerwiseKVOffloader = kv_offloader_module.LayerwiseKVOffloader
+LayerwiseKVOffloadStats = kv_offloader_module.LayerwiseKVOffloadStats
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
 
@@ -54,11 +76,13 @@ class _FakeAsyncPlatform:
         self.trace: list[tuple[str, str, int]] = []
         self.compute_stream = _FakeStream("compute", self.trace)
         self.copy_streams: list[_FakeStream] = []
+        self.stream_init_attempts = 0
         self._next_event_id = 0
         self._fail_stream_init = fail_stream_init
         self._fail_event_at = fail_event_at
 
     def Stream(self) -> _FakeStream:
+        self.stream_init_attempts += 1
         if self._fail_stream_init:
             raise RuntimeError("simulated stream init failure")
         stream = _FakeStream(f"copy{len(self.copy_streams)}", self.trace)
@@ -127,9 +151,6 @@ def test_parse_reference_kv_config_defaults_and_new_options():
         pin_memory=False,
     )
 
-    od_cfg = OmniDiffusionConfig(kv_offload_config=custom_raw)
-    assert od_cfg.kv_offload_config == custom_raw
-
 
 @pytest.mark.parametrize(
     "raw,match",
@@ -145,8 +166,32 @@ def test_parse_reference_kv_config_defaults_and_new_options():
 def test_parse_reference_kv_config_rejects_invalid_ring_and_pin(raw, match):
     with pytest.raises(ValueError, match=match):
         parse_reference_kv_config(raw)
-    with pytest.raises(ValueError, match=match):
-        OmniDiffusionConfig(kv_offload_config=raw)
+
+
+def test_omni_diffusion_config_validates_reference_kv_options():
+    pytest.importorskip("diffusers")
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    custom_raw = {
+        "mode": "on",
+        "kv_refresh_interval": 0,
+        "kv_host_quantization": "int8",
+        "ring_size": 3,
+        "pin_memory": False,
+    }
+    od_cfg = OmniDiffusionConfig(kv_offload_config=custom_raw)
+    assert od_cfg.kv_offload_config == custom_raw
+
+    for raw, match in [
+        ({"mode": "on", "ring_size": 1}, "ring_size must be an integer equal to 2 or 3"),
+        ({"mode": "on", "ring_size": 4}, "ring_size must be an integer equal to 2 or 3"),
+        ({"mode": "on", "ring_size": True}, "ring_size must be an integer equal to 2 or 3"),
+        ({"mode": "on", "pin_memory": 1}, "pin_memory must be a boolean"),
+        ({"mode": "on", "pin_memory": "true"}, "pin_memory must be a boolean"),
+        ({"mode": "on", "extra": 1}, "unknown kv_offload_config keys"),
+    ]:
+        with pytest.raises(ValueError, match=match):
+            OmniDiffusionConfig(kv_offload_config=raw)
 
 
 @pytest.mark.parametrize("ring_size", [2, 3])
@@ -491,6 +536,7 @@ def test_async_stream_init_and_prefetch_failures_fall_back_to_sync(monkeypatch):
     init_fail_platform = _FakeAsyncPlatform(fail_stream_init=True)
     monkeypatch.setattr(kv_offloader_module, "current_omni_platform", init_fail_platform)
     original_empty = torch.empty
+    original_is_pinned = torch.Tensor.is_pinned
 
     def _cpu_backed_empty(*args: object, **kwargs: object) -> torch.Tensor:
         if "device" in kwargs:
@@ -498,6 +544,7 @@ def test_async_stream_init_and_prefetch_failures_fall_back_to_sync(monkeypatch):
         return original_empty(*args, **kwargs)
 
     monkeypatch.setattr(torch, "empty", _cpu_backed_empty)
+    monkeypatch.setattr(torch.Tensor, "is_pinned", lambda _self: True)
     pairs = _make_layer_kvs(3, (4, 2, 8), dtype=torch.float32)
     init_fail_offloader = LayerwiseKVOffloader(
         num_layers=3,
@@ -508,12 +555,14 @@ def test_async_stream_init_and_prefetch_failures_fall_back_to_sync(monkeypatch):
     for idx, (k, v) in enumerate(pairs):
         init_fail_offloader.write_layer(idx, k, v)
     init_fail_offloader.begin_pass()
+    assert init_fail_platform.stream_init_attempts == 1
     assert init_fail_offloader._copy_stream is None
     for idx in range(3):
         got_k, got_v = init_fail_offloader.read_layer(idx)
         assert torch.equal(got_k, pairs[idx][0])
         assert torch.equal(got_v, pairs[idx][1])
     init_fail_offloader.end_pass()
+    monkeypatch.setattr(torch.Tensor, "is_pinned", original_is_pinned)
     monkeypatch.setattr(torch, "empty", original_empty)
 
     fake_platform = _FakeAsyncPlatform(fail_event_at=2)
@@ -534,7 +583,52 @@ def test_async_stream_init_and_prefetch_failures_fall_back_to_sync(monkeypatch):
     assert fake_platform.copy_streams[0].sync_count == 1
 
 
+def test_unpinned_non_cpu_warns_and_uses_sync_h2d(monkeypatch, caplog):
+    fake_platform = _FakeAsyncPlatform()
+    monkeypatch.setattr(kv_offloader_module, "current_omni_platform", fake_platform)
+    original_empty = torch.empty
+
+    def _cpu_backed_empty(*args: object, **kwargs: object) -> torch.Tensor:
+        if "device" in kwargs:
+            kwargs = {**kwargs, "device": "cpu"}
+        return original_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", _cpu_backed_empty)
+    pairs = _make_layer_kvs(3, (4, 2, 8), dtype=torch.float32)
+    offloader = LayerwiseKVOffloader(
+        num_layers=3,
+        device=torch.device("meta"),
+        ring_size=2,
+        pin_memory=False,
+    )
+    for idx, (k, v) in enumerate(pairs):
+        offloader.write_layer(idx, k, v)
+
+    with caplog.at_level(logging.WARNING, logger=kv_offloader_module._log.name):
+        offloader.begin_pass()
+
+    assert any("unpinned" in rec.message and "synchronous layerwise H2D" in rec.message for rec in caplog.records)
+    assert fake_platform.stream_init_attempts == 0
+    assert offloader._copy_stream is None
+    assert not offloader._has_pending_async_reads
+    for idx in range(3):
+        got_k, got_v = offloader.read_layer(idx)
+        assert torch.equal(got_k, pairs[idx][0])
+        assert torch.equal(got_v, pairs[idx][1])
+    offloader.end_pass()
+    assert offloader.stats.ready_wait_layers == 0
+    assert not offloader._has_pending_async_reads
+
+
 def test_minimax_h3_tier2_refresh_reuse_skip_and_isolation_compat():
+    try:
+        from vllm_omni.diffusion.models.minimax_h3.reference_isolation_cache import create_isolated_reference_cache
+        from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache import MiniMaxH3ReferenceKVTier2State
+    except ModuleNotFoundError as exc:
+        if exc.name and exc.name.startswith("vllm_omni"):
+            raise
+        pytest.skip(f"optional diffusion dependency unavailable: {exc.name}")
+
     num_layers = 4
     seq_len = 10
     ref_rows = 4

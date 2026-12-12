@@ -1221,7 +1221,8 @@ class OmniServeCommand(CLISubcommand):
             default=None,
             help="Diffusion reference-KV cache offload as JSON: mode=on, "
             "kv_refresh_interval (default 2), kv_host_quantization=none|fp8|int8, "
-            "ring_size=2|3 (default 2), pin_memory=true|false (default true). "
+            "ring_size=2|3 (default 2), pin_memory=true|false (default true; "
+            "false uses pageable host memory and synchronous H2D copies without compute overlap). "
             "Reference projections are skipped on reuse steps where supported. "
             "Omit to keep the existing attention path.",
         )
