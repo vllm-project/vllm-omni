@@ -102,7 +102,9 @@ diffusion loader builds one `HostWeightPlan`. A direct-checkpoint mmap plan is
 accepted only when preflight proves all of the following:
 
 - every required DiT parameter and persistent buffer has exactly one source;
-- runtime names, checkpoint keys, shapes, and dtypes match;
+- runtime names, checkpoint keys, and shapes match, and dtypes match unless a
+  loader-owned adapter transform converts the checkpoint dtype to the runtime
+  dtype;
 - the runtime topology is TP1 without HSDP or online quantization;
 - the model does not require a load-time weight transformation (for example,
   fused LoRA adapters such as VDN-H3); and
@@ -144,8 +146,12 @@ Chunk packing applies only when the effective weight-sharding group has more
 than one rank; rank-local mmap retains its bounded staging path.
 
 Packing preserves each parameter and buffer's physical layout, including
-strides. Loader-provided transforms may change strides but must preserve dtype
-and shape; invalid transforms raise before the source weights are released.
+strides. Loader-provided transforms may change strides but must preserve shape.
+A transform that changes dtype is applied when the plan is realized, so that
+tensor is a materialized host copy rather than an mmap view and costs host
+memory for its full size; transforms that keep the dtype stay deferred to
+bounded staging. Invalid transforms raise before the source weights are
+released.
 
 ```text
 Compute:    [Block N]             [Block N+1]          [Block N+2]

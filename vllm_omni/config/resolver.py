@@ -17,7 +17,7 @@ from vllm_omni.config.omni_config import VllmOmniConfig
 from vllm_omni.config.stage_config import NON_STAGE_OVERRIDE_FIELDS, SERVE_CLI_SCOPE_KEY, PipelineConfig
 from vllm_omni.config.weight_sharing import WeightSharingConfig
 from vllm_omni.diffusion.data import resolve_model_class_name
-from vllm_omni.diffusion.registry import DiffusionModelRegistry, resolve_native_single_file
+from vllm_omni.diffusion.registry import DiffusionModelRegistry, native_single_file_hooks, resolve_native_single_file
 from vllm_omni.diffusion.utils.hf_utils import is_diffusion_model
 
 logger = init_logger(__name__)
@@ -248,6 +248,9 @@ def resolve_omni_config(
             strategy_specs=strategy_specs,
         )
     if structured_config is not None:
+        hooks = native_single_file_hooks(native_single_file_model) if is_native_single_file else None
+        if hooks is not None:
+            hooks.rewrite_single_file_stage_sources(structured_config, normalized_overrides.get("custom_pipeline_args"))
         return _build_registered_resolution(structured_config)
 
     _apply_generic_stage_overrides(normalized_overrides, filtered_stage_overrides)

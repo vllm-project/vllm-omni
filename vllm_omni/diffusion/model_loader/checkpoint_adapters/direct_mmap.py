@@ -95,7 +95,9 @@ class _MiniMaxH3DirectMmapAdapter:
                 fuse=_fuse_rows,
                 expected_shapes=gate_expected,
             )
-        transform = None
+        transform: Callable[[torch.Tensor], torch.Tensor] | None = None
+        model = getattr(self.pipeline, runtime_name.split(".", 1)[0], None)
+        single_file = not getattr(model, "_grouped_qkv_weights", True)
         suffix = ".qkv_proj.weight"
         if runtime_name.endswith(suffix):
             from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import (
@@ -110,12 +112,15 @@ class _MiniMaxH3DirectMmapAdapter:
                     f"MiniMax-H3 direct-mmap adapter expected attention at {attention_path!r}, "
                     f"got {type(attention).__name__}"
                 )
-            transform = partial(
-                _reorder_grouped_qkv_to_qkv,
-                num_query_groups=attention.total_num_heads,
-                heads_per_group=1,
-                head_dim=attention.head_dim,
-            )
+            if not single_file:
+                transform = partial(
+                    _reorder_grouped_qkv_to_qkv,
+                    num_query_groups=attention.total_num_heads,
+                    heads_per_group=1,
+                    head_dim=attention.head_dim,
+                )
+        if single_file and target.dtype == torch.float32:
+            transform = torch.Tensor.float
         return DirectMmapTensorPolicy(
             allow_custom_loader=True,
             transform=transform,
