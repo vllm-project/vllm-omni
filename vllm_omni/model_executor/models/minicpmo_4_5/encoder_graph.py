@@ -4,6 +4,8 @@
 
 import torch
 
+_NPU_ENCODER_MIN_FREE_BYTES = 1 << 30
+
 
 def make_encoder_graph(forward, vllm_config):
     from vllm_omni.platforms import current_omni_platform
@@ -14,7 +16,11 @@ def make_encoder_graph(forward, vllm_config):
         extra = vllm_config.additional_config or {}
         if not extra.get("encoder_enable_npu_graph", False):
             return None
-        return EncoderNPUGraph(forward, max_graphs=int(extra.get("encoder_max_npu_graphs", 4)))
+        return EncoderNPUGraph(
+            forward,
+            max_graphs=int(extra.get("encoder_max_npu_graphs", 4)),
+            min_free_bytes=int(extra.get("encoder_min_free_bytes", _NPU_ENCODER_MIN_FREE_BYTES)),
+        )
     config = vllm_config.model_config.hf_config
     if not getattr(config, "encoder_cuda_graph", True):
         return None
@@ -69,9 +75,10 @@ class EncoderNPUGraph:
     Each stream owns a runner/pool, with one shared graph-count budget.
     """
 
-    def __init__(self, forward, *, max_graphs=4):
+    def __init__(self, forward, *, max_graphs=4, min_free_bytes=_NPU_ENCODER_MIN_FREE_BYTES):
         self.forward = forward
         self.max_graphs = max(0, max_graphs)
+        self.min_free_bytes = max(0, int(min_free_bytes))
         self._graph_runners = NPUEncoderGraphRunners(
             max_graphs=self.max_graphs,
             component_name="MiniCPM encoder",
@@ -80,6 +87,7 @@ class EncoderNPUGraph:
 
     def precapture_unmasked(self, weight: torch.Tensor, hidden_size: int, shapes: tuple[tuple[int, int], ...]) -> int:
         """Spend existing graph slots on representative unmasked vision shapes."""
+        from vllm_omni.platforms import current_omni_platform
         from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
 
         if (
@@ -89,9 +97,13 @@ class EncoderNPUGraph:
             or torch.npu.is_current_stream_capturing()
         ):
             return 0
+        if self.min_free_bytes and current_omni_platform.get_free_memory(weight.device) < self.min_free_bytes:
+            return 0
         before = self._graph_runners.captures
         for batch, patches in shapes:
             if self._graph_runners.captures >= self.max_graphs:
+                break
+            if self.min_free_bytes and current_omni_platform.get_free_memory(weight.device) < self.min_free_bytes:
                 break
             self(weight.new_zeros((batch, patches, hidden_size)), None)
         return self._graph_runners.captures - before

@@ -1891,13 +1891,9 @@ class WholeEulerCFMGraphWrapper:
             )
         else:
             for row, source in enumerate(att_rows[start:stop]):
-                # A mixed-reference batch right-pads shorter histories. Their
-                # remaining arena columns are excluded by the per-row mask.
                 row_offset = int(source.shape[-2])
                 target = static_att_rows[:, :, :, :, row, :, :row_offset]
                 if isinstance(source, SegmentedAttCache):
-                    # Segmented rows concatenate read-only slices of several
-                    # tensors; each part is copied into its own arena span.
                     source.copy_to(target)
                     continue
                 spans = source.spans() if isinstance(source, (StreamingAttCache, PromptBackedAttCache)) else (source,)
@@ -2762,9 +2758,6 @@ class WholeEulerCFMGraphWrapper:
             return None
         stream_history = x.is_cuda and not self.att_slots and discard_history is not None and pad_frames == 0
         if att_rows is not None:
-            # A refused slot replay can leave resident rows; the arena path reads
-            # tensors. Segmented rows stay live: they are read part by part in
-            # ``_fill_static_inputs`` and extended by the segmented output branch.
             att_rows = _materialize_replay_rows(att_rows, keep_streaming=stream_history)
         segment_att_rows = (
             valid_lengths is not None and x.device.type == "npu" and self.segmented_att_copy_max_bytes > 0
@@ -2862,9 +2855,6 @@ class WholeEulerCFMGraphWrapper:
         )
         if entries is None:
             return None
-        # Segmented rows own no single buffer (they span several read-only
-        # parts) and are never updated in place, so they stay out of the
-        # sharing count.
         owners = Counter(row.data_ptr() for row in (att_rows or ()) if hasattr(row, "data_ptr"))
 
         start = 0
@@ -2899,12 +2889,6 @@ class WholeEulerCFMGraphWrapper:
                 _copy_frame_segments(out_att_rows[:, :, :, :, start:stop], att_src, segments)
             else:
                 for row in range(rows):
-                    # A terminal row hands its input cache back untouched; the
-                    # caller drops that state. The NPU segmented path flags it
-                    # through ``discard_att_rows`` and the CUDA streaming path
-                    # through ``discard_history``; both mean the same thing here.
-                    # The caller's own object is returned, not the materialized
-                    # copy, so a shared prompt row stays shared.
                     discard = (discard_att_rows is not None and discard_att_rows[start + row]) or (
                         discard_history is not None and discard_history[start + row]
                     )

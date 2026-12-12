@@ -124,8 +124,6 @@ def _trim_streaming_cache(cache: torch.Tensor, prompt_len: int) -> torch.Tensor:
     if len(ranges) == 1:
         return cache
     if isinstance(cache, SegmentedAttCache):
-        # Keep the segmented form: the parts are separate slices, and catting
-        # them here would copy the whole history on every chunk.
         return SegmentedAttCache(
             tuple(part for start, length in ranges for part in cache.frames(start, length)),
             max_copy_bytes=cache.max_copy_bytes,
@@ -3130,9 +3128,6 @@ class BatchedToken2Wav(nn.Module):
                 valid_lengths=hidden_lengths,
                 att_keep=(max(prompt_lengths), _CACHE_TRIM_SUFFIX),
                 prompt_lengths=prompt_lengths,
-                # The NPU path hands terminal rows back through the segmented
-                # cache contract; the CUDA path keeps the graph's streaming
-                # history live and flags the same rows as discarded.
                 discard_att_rows=discard_att_rows,
                 **({"discard_history": last_chunks} if discard_final else {}),
             )
