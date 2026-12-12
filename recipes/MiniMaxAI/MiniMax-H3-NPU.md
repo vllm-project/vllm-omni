@@ -54,14 +54,16 @@ MiniMax-H3/
 The recommended deployment uses the official vLLM-Omni NPU images, which ship
 the matching vLLM / vLLM-Ascend / vLLM-Omni stack (see
 [NPU installation](../../docs/getting_started/installation/npu.md)). Pick the
-image matching the hardware — `quay.io/ascend/vllm-omni:v0.29.0` for
-Atlas 800I A2, `quay.io/ascend/vllm-omni:v0.29.0-a3` for Atlas 800I A3 — and
+image matching the hardware — `quay.io/ascend/vllm-omni:v0.34.0` for
+Atlas 800I A2, `quay.io/ascend/vllm-omni:v0.34.0-a3` for Atlas 800I A3 — and
 check the
 [tag list](https://quay.io/repository/ascend/vllm-omni?tab=tags) for newer
-releases:
+releases. These tags are deployment recommendations, not the images every
+performance table was measured on: the A2 table below still reflects
+vLLM-Omni 0.28.0.
 
 ```bash
-export IMAGE=quay.io/ascend/vllm-omni:v0.29.0-a3
+export IMAGE=quay.io/ascend/vllm-omni:v0.34.0-a3
 export CONTAINER_NAME=h3
 
 docker run -it -u root --name ${CONTAINER_NAME} \
@@ -135,7 +137,8 @@ pip3 install . --no-build-isolation
 T2VA and FL2VA share one set of weights; the Ref2VA weights differ. Select
 the task partition at startup with **`--task-type`** (`fl2va` or `ref2va`).
 When unset, only the T2VA/FL2VA weights are loaded. All remaining flags are
-task-agnostic.
+task-agnostic; the [Ref2VA variant](#ref2va-variant) below shows the launch
+command used for the Ref2VA rows in the A3 benchmark table.
 
 ### Recommended lossless configuration (Atlas 800I A2 / A3)
 
@@ -225,6 +228,41 @@ vllm serve "${MODEL}" \
 Online INT8 quantization can be combined with distributed layerwise offload
 while AllGather is enabled. Keep AllGather enabled for SP>1; use
 `--dlo-no-use-allgather` only when collective communication is unavailable.
+
+### Ref2VA variant
+
+The examples above select the T2VA/FL2VA partition. The Ref2VA rows in the
+A3 benchmark table need the Ref2VA partition and a longer wave timeout: export
+`VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200` in the **server** environment before
+launching, because the 600 s default times out on the 15 s Ref2VA case. The
+flag set is otherwise the same as the recommended lossless/lossy
+configurations; only `--task-type` changes to `ref2va`:
+
+```bash
+export VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200
+
+vllm serve "${MODEL}" \
+  --omni \
+  --host 0.0.0.0 \
+  --port "${PORT}" \
+  --trust-remote-code \
+  --task-type ref2va \
+  --num-gpus 8 \
+  --usp 8 \
+  --ring 1 \
+  --text-encoder-tp-size 8 \
+  --vae-parallel-mode tile \
+  --vae-use-tiling \
+  --vae-patch-parallel-size 8 \
+  --enable-distributed-layerwise-offload \
+  --enable-diffusion-pipeline-profiler \
+  --diffusion-attention-backend FLASH_ATTN
+```
+
+Add the lossy flags from the recommended lossy configuration for the lossy
+Ref2VA rows. The Ref2VA request reuses the T2VA/FL2VA contract plus repeated
+`input_references` fields (reference video and audio); see the
+[HTTP API examples](#http-api-examples) and the GPU recipe.
 
 ### Optional optimizations
 
@@ -600,9 +638,12 @@ model loading, and video generation. See [measurement details](https://github.co
 
 ## Benchmarks (Atlas 800I A2 / A3)
 
-Measured with `--enable-diffusion-pipeline-profiler` on vLLM-Omni 0.28.0:
-lossless rows use the recommended lossless configuration, lossy rows the
-recommended lossy configuration. Memory figures are per device.
+Measured with `--enable-diffusion-pipeline-profiler`. The A2 table is on
+vLLM-Omni 0.28.0 and is kept as historical; the A3 table is re-measured on
+`quay.io/ascend/vllm-omni:v0.34.0-a3`, image digest
+`sha256:584e105786b352505427ef81b9080b90267e12114462221f3db41b7988eb044b`.
+Lossless rows use the recommended lossless configuration, lossy rows the
+recommended lossy configuration.
 
 ### Atlas 800I A2
 
@@ -619,19 +660,30 @@ recommended lossy configuration. Memory figures are per device.
 
 ### Atlas 800I A3
 
-| Task | Resolution | Frames | Duration (s) | Config | E2E (s) | DiT total (s) | DiT per-step (s) | DiT steps | Text encode (s) | Ref video encode (s) | Ref audio encode (s) | VAE decode (s) | Ref preprocess (s) | Post-process (s) | CPU MP4 (s) | Resident weights (GB) | Peak memory (GB) |
-| ---- | ---- | ---- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| t2va | 1344x768 | 124 | 5 | lossless | 114.19 | 105.87 | 2.16 | 49 | 0.48 | NA | NA | 6.56 | NA | 0.001 | 0.46 | 3.49 | 24.7 |
-| t2va | 1344x768 | 362 | 15 | lossless | 599.29 | 580.38 | 11.84 | 49 | 1.83 | NA | NA | 14.95 | NA | 0.001 | 1.02 | 3.49 | 36.21 |
-| t2va | 1344x768 | 124 | 5 | lossy | 84.82 | 77.47 | 1.58 | 49 | 0.57 | NA | NA | 6.23 | NA | 0.001 | 0.61 | 2.63 | 22.47 |
-| t2va | 1344x768 | 362 | 15 | lossy | 401.43 | 383.56 | 7.82 | 49 | 1.72 | NA | NA | 14.83 | NA | 0.001 | 1.14 | 2.63 | 35.11 |
-| ref2va | 1344x768 | 124 | 5 | lossless | 355.53 | 311.86 | 6.36 | 49 | 1.89 | 12.37 | 0.24 | 5.55 | 2.49 | 0.001 | 0.43 | 3.49 | 23.45 |
-| ref2va | 1344x768 | 362 | 15 | lossless | 2339.56 | 2277.61 | 46.47 | 49 | 5.61 | 34.46 | 0.36 | 13.61 | 6.83 | 0.001 | 1.11 | 3.49 | 36.28 |
-| ref2va | 1344x768 | 124 | 5 | lossy | 306.82 | 247.72 | 5.05 | 49 | 1.88 | 12.71 | 0.24 | 5.24 | 2.45 | 0.001 | 0.54 | 2.63 | 22.57 |
-| ref2va | 1344x768 | 362 | 15 | lossy | 1695.26 | 1634.58 | 33.35 | 49 | 5.57 | 33.27 | 0.36 | 13.51 | 6.96 | 0.001 | 1.22 | 2.63 | 35.58 |
+Re-measured on vLLM-Omni 0.34.0 (`quay.io/ascend/vllm-omni:v0.34.0-a3`),
+8 dies on four cards. `NA` marks stages that do not run on the sync path:
+`Ref audio encode` is part of `Ref video encode`; `Ref preprocess` and
+`Post-process` only execute in the stepwise path. Ref2VA rows need
+`VLLM_OMNI_DLO_DP_WAVE_TIMEOUT=7200` (the 600 s default times out). Peak
+memory is the per-die absolute process memory sampled at ~2 s, no baseline
+subtraction. The raw per-request timings and playable T2VA/Ref2VA samples
+behind this table are in the
+[measurement record](https://github.com/DarkMatter9527/vllm-omni/releases/download/evidence-h3-video-a3-v0340-v2/minimax-h3-video-a3-v0340-evidence.zip),
+which also keeps a 5 s lossless Ref2VA clip and a summary CSV that tags the
+early failed attempts as `status=failed`.
 
-These numbers describe the validated shapes rather than a general throughput
-guarantee.
+| Task | Resolution | Frames | Duration (s) | Config | E2E (s) | DiT total (s) | DiT per-step (s) | DiT steps | Text encode (s) | Ref video encode (s) | Ref audio encode (s) | VAE decode (s) | Ref preprocess (s) | Post-process (s) | CPU MP4 (s) | Resident weights (GB) | Peak memory (GiB/die) |
+| ---- | ---- | ---- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| t2va | 1344x768 | 124 | 5 | lossless | 118.71 | 107.31 | 2.19 | 49 | 0.36 | NA | NA | 9.48 | NA | NA | 1.56 | 2.74 | 21.73 |
+| t2va | 1344x768 | 362 | 15 | lossless | 594.55 | 573.87 | 11.71 | 49 | 0.43 | NA | NA | 17.44 | NA | NA | 2.81 | 2.74 | 22.36 |
+| t2va | 1344x768 | 124 | 5 | lossy | 91.02 | 77.56 | 1.58 | 49 | 0.40 | NA | NA | 9.00 | NA | NA | 4.05 | 2.00 | 20.84 |
+| t2va | 1344x768 | 362 | 15 | lossy | 402.55 | 380.42 | 7.76 | 49 | 0.46 | NA | NA | 17.54 | NA | NA | 4.11 | 2.00 | 21.78 |
+| ref2va | 1344x768 | 124 | 5 | lossless | 385.65 | 359.70 | 7.34 | 49 | 1.01 | 11.03 | NA | 8.86 | NA | NA | 5.05 | 5.62 | 19.04 |
+| ref2va | 1344x768 | 362 | 15 | lossless | 1189.53 | 1132.09 | 23.10 | 49 | 1.24 | 8.43 | NA | 18.95 | NA | NA | 28.82 | 5.62 | 20.08 |
+| ref2va | 1344x768 | 124 | 5 | lossy | 323.40 | 296.74 | 6.06 | 49 | 1.04 | 7.55 | NA | 11.17 | NA | NA | 6.90 | 4.89 | 18.31 |
+| ref2va | 1344x768 | 362 | 15 | lossy | 916.92 | 862.93 | 17.61 | 49 | 1.34 | 8.36 | NA | 18.48 | NA | NA | 25.80 | 4.89 | 19.13 |
+
+These numbers describe the validated shapes rather than a general throughput guarantee.
 
 ## Experimental reference-KV offload
 
