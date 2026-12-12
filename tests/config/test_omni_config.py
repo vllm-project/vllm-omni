@@ -2152,7 +2152,10 @@ def test_vllm_omni_stage_config_public_fields_use_typed_stage_realizations():
     }
     assert "diffusion_config" not in public_fields
     assert {f.name for f in fields(VllmOmniDiffusionStageConfig)} == public_fields | {"diffusion_config"}
-    assert {f.name for f in fields(VllmOmniARStageConfig)} == public_fields
+    assert {f.name for f in fields(VllmOmniARStageConfig)} == public_fields | {
+        "aux_output_config",
+        "enable_return_routed_experts",
+    }
     assert {f.name for f in fields(VllmOmniGenerationStageConfig)} == public_fields
 
 

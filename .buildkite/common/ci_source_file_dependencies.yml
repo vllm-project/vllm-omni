@@ -750,6 +750,8 @@ source_file_dependencies:
     - tests/e2e/features/rlhf_test/qwen3_omni_merge_probe.py
     - .buildkite/amd/scripts/assert-pytest-collection.sh
     - .buildkite/amd/scripts/run-qwen3-omni-rocm-nightly.sh
+    - tests/e2e/offline_inference/routed_experts_probe.py
+    - tests/e2e/offline_inference/test_ar_routed_experts.py
     - tests/e2e/offline_inference/test_qwen3_omni.py
     - tests/e2e/offline_inference/test_qwen3_omni_colocate_async.py
     - tests/e2e/offline_inference/test_qwen3_omni_autoround_w4a16_expansion.py
