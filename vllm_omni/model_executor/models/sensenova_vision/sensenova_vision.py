@@ -16,6 +16,7 @@ for the ViT stage, exactly like upstream ``reconstruct_3d``.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -23,7 +24,7 @@ from transformers import BatchFeature
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.multimodal import MULTIMODAL_REGISTRY
-from vllm.multimodal.inputs import MultiModalKwargsItems
+from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 from vllm.multimodal.parse import ImageEmbeddingItems, ImageProcessorItems, MultiModalDataItems
 from vllm.multimodal.processing import PromptReplacement, PromptUpdateDetails
 from vllm.transformers_utils.processors.bagel import BagelProcessorKwargs
@@ -239,9 +240,26 @@ class OmniSenseNovaVisionProcessingInfo(OmniBagelProcessingInfo):
 class OmniSenseNovaVisionMultiModalProcessor(OmniBagelMultiModalProcessor):
     """Placeholder sizing locked to ``_sensenova_*_resize_dims``."""
 
-    def _mm_kwargs_for_bagel_img2img_hf(self, mm_kwargs):
-        # Preserve target_h/target_w for recon3d view sizing.
-        return dict(mm_kwargs)
+    def apply(self, inputs, timing_ctx):
+        count = inputs.mm_data_items.get_all_counts().get("img2img", 0)
+        if count:
+            kwargs = dict(inputs.hf_processor_mm_kwargs, img2img_recon3d=count > 1)
+            inputs = replace(inputs, hf_processor_mm_kwargs=kwargs)
+        return super().apply(inputs, timing_ctx)
+
+    def _apply_hf_processor_main(self, mm_items, hf_kwargs):
+        kwargs = dict(hf_kwargs)
+        count = mm_items.get_all_counts().get("img2img", 0)
+        recon = kwargs.pop("img2img_recon3d", count > 1)
+        result = super()._apply_hf_processor_main(mm_items, kwargs)
+        if count:
+            result["img2img_recon3d"] = torch.full((count,), recon, dtype=torch.bool)
+        return result
+
+    def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
+        fields = super()._get_mm_fields_config(hf_inputs, hf_processor_mm_kwargs)
+        fields["img2img_recon3d"] = MultiModalFieldConfig.batched("img2img", keep_on_cpu=True)
+        return fields
 
     def _get_prompt_updates(
         self,
@@ -445,7 +463,10 @@ class OmniSenseNovaVisionForConditionalGeneration(OmniBagelForConditionalGenerat
     def _parse_and_validate_multimodal_inputs(self, **kwargs):
         if kwargs.get("pixel_values_img2img") is not None:
             kwargs.setdefault("vit_pixel_values_img2img", None)
-        return super()._parse_and_validate_multimodal_inputs(**kwargs)
+        inputs = super()._parse_and_validate_multimodal_inputs(**kwargs)
+        if "img2img" in inputs and "img2img_recon3d" in kwargs:
+            inputs["img2img"]["recon3d"] = kwargs["img2img_recon3d"]
+        return inputs
 
     def get_img2img_encoded_size(self, height: int, width: int, num_images: int) -> tuple[int, int]:
         _, _, height, width = _sensenova_img2img_token_counts(height, width, num_images=num_images)
@@ -466,29 +487,9 @@ class OmniSenseNovaVisionForConditionalGeneration(OmniBagelForConditionalGenerat
     def _process_img2img_input(self, multimodal_input):
         """img2img path: VAE encode at VAE dims; ViT encode at ViT-of-VAE dims."""
         pixel_values = _image_tensors(multimodal_input["pixel_values"])
-        num_images = len(pixel_values)
+        flags = multimodal_input.get("recon3d", [False] * len(pixel_values))
         p = self.latent_patch_size
         timestep = 0
-
-        # Upstream runs the ViT transform on the VAE-transformed image.  A
-        # request conditioning on more than one img2img image (multi-view
-        # recon3d) swaps in the upstream per-task recon3d transforms for every
-        # view -- ``recon3d_vae_transform`` (``ImageTransform(512, 256, 16)``)
-        # for the VAE stage and ``recon3d_vit_transform``
-        # (``ImageTransform(448, 224, 14)``) for the ViT stage -- exactly like
-        # upstream ``reconstruct_3d``.  The resized (h_px, w_px) then flows
-        # through the BAGEL model state into ``kv_metadata["image_shape"]``,
-        # so the DiT decodes at the same recon3d VAE grid.
-        # ``get_img2img_replacement`` applies the same gate so placeholder
-        # token counts keep matching these embeds.
-        if num_images > 1:
-            vae_resize = self._resize_to_recon3d_vae
-            vit_resize = self._resize_to_recon3d_vit
-        else:
-            vae_resize = self._resize_to_stride
-            vit_resize = self._resize_for_vit
-        vae_resized = [vae_resize(pv[None]) for pv in pixel_values]
-        vit_embeddings_tuple = [self._encode_vit(vit_resize(pv)[0]) for pv in vae_resized]
 
         marker_ids = torch.tensor(
             [self._start_of_image_id, self._end_of_image_id],
@@ -497,8 +498,10 @@ class OmniSenseNovaVisionForConditionalGeneration(OmniBagelForConditionalGenerat
         start_embed, end_embed = self.language_model.model.embed_tokens(marker_ids).split(1)
 
         results = []
-        for i in range(num_images):
-            single_pv = vae_resized[i]
+        for pv, recon in zip(pixel_values, flags, strict=True):
+            single_pv = self._resize_to_recon3d_vae(pv[None]) if recon else self._resize_to_stride(pv[None])
+            vit_input = self._resize_to_recon3d_vit(single_pv) if recon else self._resize_for_vit(single_pv)
+            vit_emb = self._encode_vit(vit_input[0])
             h_px, w_px = single_pv.shape[2:]
 
             padded_latent = self.vae.encode(single_pv)
@@ -521,7 +524,7 @@ class OmniSenseNovaVisionForConditionalGeneration(OmniBagelForConditionalGenerat
                 timestep_embeds = self.time_embedder(packed_timesteps.to(padded_latent))
             vae_embeds = self.vae2llm(latent) + timestep_embeds + pos_embed
 
-            vit_emb = vit_embeddings_tuple[i].to(vae_embeds.dtype)
+            vit_emb = vit_emb.to(vae_embeds.dtype)
             se = start_embed.to(vae_embeds.dtype)
             ee = end_embed.to(vae_embeds.dtype)
             combined = torch.cat([se, vae_embeds, ee, se, vit_emb, ee], dim=0)
