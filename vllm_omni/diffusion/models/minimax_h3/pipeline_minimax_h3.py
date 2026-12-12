@@ -1091,15 +1091,6 @@ class MiniMaxH3Pipeline(
     ) -> PikaSpec | DmadSpec | None:
         spec = self._active_renoise_spec(sampling)
         if spec is not None:
-            if sampling.timesteps is not None or sampling.sigmas is not None:
-                raise OmniClientError(
-                    f"{spec.name} uses its released grid and does not accept custom timesteps or sigmas"
-                )
-            if any(
-                scale not in (None, 1.0)
-                for scale in (sampling.guidance_scale, sampling.guidance_scale_2, sampling.true_cfg_scale)
-            ):
-                raise OmniClientError(f"{spec.name} requires CFG 1")
             try:
                 spec.check_request(
                     sampling, task, step_execution=bool(getattr(self.od_config, "step_execution", False))

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 
 from .packed_tokens import minimax_h3_patchify_video_latent
+from .student_sampling import check_student_sampling
 
 if TYPE_CHECKING:
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -48,31 +49,9 @@ class PikaSpec:
         supported = {"ref2va"} if self.task == "ref2va" else {"t2va", "fl2va"}
         if task not in supported:
             raise ValueError(f"Pika {self.task} adapter cannot serve task={task}")
-        scale = sampling.lora_scale
-        if isinstance(scale, list):
-            scale = [value for value in scale if value != 0.0]
-            if len(scale) != 1:
-                raise ValueError(f"{self.name} requires a single adapter scale")
-            scale = scale[0]
-        if float(scale) != 1.0:
-            raise ValueError("Pika H3 Flex requires lora_scale=1 (or 0 to disable the adapter)")
-        steps = sampling.num_inference_steps
-        if steps is not None and steps != 6:
-            raise ValueError("Pika H3 Flex requires num_inference_steps=6, counting transformer forwards")
-        if step_execution and steps is None:
-            raise ValueError("Pika H3 Flex step execution requires explicit num_inference_steps=6")
-        extra = sampling.extra_args or {}
-        for key, value in (("flow_shift", 12.0), ("audio_flow_shift", 3.0)):
-            if float(extra.get(key, value)) != value:
-                raise ValueError(f"Pika H3 Flex requires {key}={value:g}")
-        if extra.get("long_video_mode", "full") != "full" or extra.get("continuation_prompts") is not None:
-            raise ValueError("Pika H3 Flex supports full clips; continuation is not supported")
-        if extra.get("audio_mode", "native") != "native":
-            raise ValueError("Pika H3 Flex requires audio_mode=native")
-        if extra.get("sampler", "euler") != "euler":
-            raise ValueError("Pika H3 Flex selects its own re-noising sampler; remove the sampler override")
-        if extra.get("continue_from") is not None:
-            raise ValueError("Pika H3 Flex does not support continue_from")
+        check_student_sampling(
+            sampling, name=self.name, steps=self.denoise_steps, audio_shift=3.0, step_execution=step_execution
+        )
 
 
 def read_pika_spec(path: str | Path) -> tuple[Path, PikaSpec] | None:
