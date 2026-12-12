@@ -825,7 +825,8 @@ class TestStreamingVideoOutputWebSocket:
             assert ws.receive_json()["stopped"] is False
         engine.abort.assert_not_called()
 
-    def test_streaming_session_emits_final_encoder_delta_before_done(self, mocker: MockerFixture):
+    @pytest.mark.parametrize("empty_terminal", [False, True])
+    def test_streaming_session_emits_final_encoder_delta_before_done(self, mocker: MockerFixture, empty_terminal):
         """A non-empty encoder close delta is delivered as the final binary chunk."""
 
         async def mock_generate(*_args, **_kwargs):
@@ -833,8 +834,10 @@ class TestStreamingVideoOutputWebSocket:
                 request_id="req-ws",
                 images=[_fake_video_frames(2)],
                 final_output_type="image",
-                finished=True,
+                finished=not empty_terminal,
             )
+            if empty_terminal:
+                yield OmniRequestOutput.from_diffusion(request_id="req-ws", images=[], finished=True)
 
         app, _handler, engine_client = _build_test_app(
             mocker=mocker,

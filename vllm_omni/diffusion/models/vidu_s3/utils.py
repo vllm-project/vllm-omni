@@ -35,6 +35,7 @@ from vllm_omni.platforms import current_omni_platform
 
 _GPU_DEVICE_TYPES = frozenset({"cuda", "musa"})
 _ASCEND_AVATAR_ACCELERATION = ContextVar("vidu_ascend_avatar_acceleration", default=False)
+_ASCEND_AVATAR_STAGE_PARALLEL = ContextVar("vidu_ascend_avatar_stage_parallel", default=False)
 
 
 def resolve_gpu_device(
@@ -59,13 +60,19 @@ def resolve_gpu_device(
 
 
 @contextmanager
-def ascend_avatar_acceleration() -> Iterator[None]:
+def ascend_avatar_acceleration(*, stage_parallel: bool = False) -> Iterator[None]:
     """Select the accelerated Ascend kernels for the current Avatar request."""
     token = _ASCEND_AVATAR_ACCELERATION.set(True)
+    stage_token = _ASCEND_AVATAR_STAGE_PARALLEL.set(stage_parallel)
     try:
         yield
     finally:
+        _ASCEND_AVATAR_STAGE_PARALLEL.reset(stage_token)
         _ASCEND_AVATAR_ACCELERATION.reset(token)
+
+
+def ascend_stage_parallel(device: torch.device) -> bool:
+    return device.type == "npu" and _ASCEND_AVATAR_STAGE_PARALLEL.get()
 
 
 def ascend_fast_mode(device: torch.device) -> bool:
@@ -240,6 +247,7 @@ class ViduS3AvatarRefinerRequest:
     reference_latent: Tensor | None = None
     latent_start: int = 0
     seed: int = 0
+    upscaled_latent: Tensor | None = None
 
 
 @dataclass

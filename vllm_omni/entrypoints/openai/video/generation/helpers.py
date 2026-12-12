@@ -1298,7 +1298,7 @@ async def _parse_video_form(
         or getattr(getattr(handler, "_engine_client", None), "stage_configs", None)
     )
     for stage in stage_configs or ():
-        if _stage_diffusion_model_class_name(stage) == "ViduS3Pipeline":
+        if _stage_diffusion_model_class_name(stage) in ("ViduS3Pipeline", "ViduS3AscendAvatarPipeline"):
             raise HTTPException(
                 status_code=HTTPStatus.BAD_REQUEST.value,
                 detail="Vidu S3 does not support HTTP /v1/videos; use /v1/realtime/video or offline Omni.",

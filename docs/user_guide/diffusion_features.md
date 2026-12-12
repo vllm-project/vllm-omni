@@ -264,15 +264,17 @@ The following tables show which models support each feature:
 > distributed layerwise offload combine with all three; HSDP does not reduce memory
 > together with distributed layerwise offload, so use one or the other.
 >
-> 7\. Vidu S3 supports one topology per variant: Mini uses Ulysses only
+> 7\. The standard Vidu S3 profiles use variant-specific topologies. Mini uses Ulysses only
 > (`ulysses_degree` 1, 2 or 4, no ring or allgather), Pro uses TP4 over four
 > GPUs, and any other parallel axis is rejected at construction. Both variants
 > ship pre-quantized checkpoints (Mini INT8 W8A8, Pro W4A8), so the Quantization
-> column is ❌: vLLM-Omni's online quantization knobs do not apply. The realtime
+> column is ❌: vLLM-Omni's online quantization knobs do not apply. The GPU realtime
 > profiles run one active session with AR-Diffusion paged KV and stream each
 > generated window through `/v1/realtime/video`. See the
 > [H200 realtime recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-H200.md)
 > and the [RTX 5090 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md).
+> The [Ascend 910B2C Avatar Mini profile](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-Ascend-910B2C.md)
+> uses request-mode streaming with four Backbone ranks and four Refiner and LightVAE ranks.
 
 > **Step execution note:** Helios supports single-request step execution only;
 > use `max_num_seqs=1`.

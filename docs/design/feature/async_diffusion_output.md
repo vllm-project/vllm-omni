@@ -204,8 +204,9 @@ Client streaming (`streaming_output=True`):
 
 - Step-capable pipelines automatically enable Stepwise.
 - Request-only pipelines keep Request execution. Intermediate `CHUNK_READY`
-  media is emitted only when the pipeline binds the request chunk emitter
-  (currently CausVid); other request pipelines still return a single final.
+  media is emitted when the pipeline binds the request chunk emitter. CausVid
+  and the Ascend 910B2C Vidu S3 Avatar Mini profile emit intermediate chunks.
+  Other request pipelines return a single final.
 - CausVid streaming always uses `async_chunk_decode`. That path requires a
   vertical topology or single-rank layer PP (`S=1`, `G=1`) and a non-tiled
   single-owner VAE. Layer PP with `S=1` and `G>1`, or tiled/distributed VAE,
