@@ -682,6 +682,10 @@ source_file_dependencies:
   diffusion_quantization:
     - benchmarks/diffusion/quantization_quality.py
     - tests/diffusion/quantization/
+    - vllm_omni/diffusion/models/cosmos3/pipeline_cosmos3.py
+    - vllm_omni/diffusion/models/cosmos3/mixed_precision/
+    - vllm_omni/diffusion/models/cosmos3/qkv_fusion.py
+    - vllm_omni/diffusion/models/cosmos3/transformer_cosmos3.py
     - vllm_omni/diffusion/quantization/
     - vllm_omni/diffusion/models/cosmos3/mixed_precision/
 

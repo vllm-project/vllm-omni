@@ -131,6 +131,11 @@ class ModelOptFp8CheckpointAdapter:
             candidate = self._checkpoint_key_mapper(name)
             if candidate in self._loadable_tensors:
                 return candidate, candidate
+            if candidate is not None and candidate != name:
+                for packed in self._weights_mapper.apply_list([candidate]):
+                    if packed in self._loadable_tensors:
+                        # The loader still needs the remapped logical shard name.
+                        return packed, candidate
 
         for candidate in self._weights_mapper.apply_list([name]):
             if candidate != name and candidate in self._loadable_tensors:
@@ -207,6 +212,8 @@ class ModelOptFp8CheckpointAdapter:
         self,
         tensor: torch.Tensor,
         target_name: str | None,
+        *,
+        packed_shard: bool,
     ) -> torch.dtype | None:
         if target_name is None or not self._is_fp8_tensor(tensor):
             return None
@@ -266,7 +273,9 @@ class ModelOptFp8CheckpointAdapter:
                 yield from self._handle_scale_tensor(name, output_name, tensor, target_name, state)
                 continue
 
-            target_dtype = self._target_dtype_for_dequantization(tensor, target_name)
+            target_dtype = self._target_dtype_for_dequantization(
+                tensor, target_name, packed_shard=output_name != target_name
+            )
             if target_dtype is not None:
                 tensor = self._maybe_dequantize_or_defer_weight(name, output_name, tensor, target_dtype, state)
                 if tensor is None:
@@ -299,7 +308,9 @@ class ModelOptNvFp4CheckpointAdapter(ModelOptFp8CheckpointAdapter):
         base_name = weight_name[: -len(".weight")]
         return base_name + ".weight_scale", base_name + ".weight_scale_2"
 
-    def _is_packed_nvfp4_for_full_precision_target(self, tensor: torch.Tensor, target_name: str | None) -> bool:
+    def _is_packed_nvfp4_for_full_precision_target(
+        self, tensor: torch.Tensor, target_name: str | None, *, packed_shard: bool
+    ) -> bool:
         # Models may intentionally keep some layers in full precision (for
         # example AdaLN modulation linears) even when the checkpoint stores
         # them as packed NVFP4. The checkpoint tensor is the global uint8
@@ -315,7 +326,9 @@ class ModelOptNvFp4CheckpointAdapter(ModelOptFp8CheckpointAdapter):
         local_rows, local_cols = target.shape
         if local_cols != packed_cols * 2:
             return False
-        if packed_rows == local_rows:
+        # A packed destination owns several logical output shards. Its loader
+        # validates and partitions each shard's rows after dequantization.
+        if packed_shard or packed_rows == local_rows:
             return True
         tp_size = getattr(target, "tp_size", None)
         # output_dim 0 is the row axis that ColumnParallelLinear shards.
@@ -331,10 +344,14 @@ class ModelOptNvFp4CheckpointAdapter(ModelOptFp8CheckpointAdapter):
         self,
         tensor: torch.Tensor,
         target_name: str | None,
+        *,
+        packed_shard: bool,
     ) -> torch.dtype | None:
-        if target_name is not None and self._is_packed_nvfp4_for_full_precision_target(tensor, target_name):
+        if target_name is not None and self._is_packed_nvfp4_for_full_precision_target(
+            tensor, target_name, packed_shard=packed_shard
+        ):
             return self._loadable_tensors[target_name].dtype
-        return super()._target_dtype_for_dequantization(tensor, target_name)
+        return super()._target_dtype_for_dequantization(tensor, target_name, packed_shard=packed_shard)
 
     def _get_missing_nvfp4_scale(self, weight_name: str, state: _AdaptState) -> str | None:
         for scale_name in self._get_nvfp4_scale_names(weight_name):

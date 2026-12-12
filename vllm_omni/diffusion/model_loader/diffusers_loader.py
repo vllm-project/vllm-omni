@@ -4,6 +4,7 @@ import contextlib
 import dataclasses
 import fnmatch
 import glob
+import inspect
 import json
 import os
 import re
@@ -231,6 +232,10 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         weight_name_patterns: tuple[str, ...] | None = None
         """Optional tensor-name globs applied before safetensor materialization."""
 
+        _prepared_weights: tuple[str, list[str], bool] | None = dataclasses.field(
+            default=None, init=False, repr=False, compare=False
+        )
+
     counter_before_loading_weights: float = 0.0
     counter_after_loading_weights: float = 0.0
 
@@ -397,6 +402,18 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
         return str(hf_folder), hf_weights_files, use_safetensors
 
+    def prepare_source(self, source: "ComponentSource") -> tuple[str, list[str], bool]:
+        """Resolve a component once when construction needs to inspect its checkpoint."""
+        if source._prepared_weights is None:
+            source._prepared_weights = self._prepare_weights(
+                source.model_or_path,
+                source.subfolder,
+                source.revision,
+                source.fall_back_to_pt,
+                source.allow_patterns_overrides,
+            )
+        return source._prepared_weights
+
     @staticmethod
     def _notify_weight_source_resolved(
         model: nn.Module | None, prefix: str, weights_dir: str, weight_files: Sequence[str] | None
@@ -411,13 +428,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         model: nn.Module | None = None,
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
-        hf_folder, hf_weights_files, use_safetensors = self._prepare_weights(
-            source.model_or_path,
-            source.subfolder,
-            source.revision,
-            source.fall_back_to_pt,
-            source.allow_patterns_overrides,
-        )
+        hf_folder, hf_weights_files, use_safetensors = self.prepare_source(source)
+        source._prepared_weights = None
         self._notify_weight_source_resolved(model, source.prefix, hf_folder, hf_weights_files)
         use_multithread = (
             use_safetensors
@@ -1493,7 +1505,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             # tracked by CuMemAllocator.
             model_cls = _resolve_custom_pipeline_cls(custom_pipeline_name)
             with set_current_diffusion_config(self.od_config):
-                model = model_cls(od_config=self.od_config)
+                kwargs = (
+                    {"checkpoint_loader": self}
+                    if "checkpoint_loader" in inspect.signature(model_cls).parameters
+                    else {}
+                )
+                model = model_cls(od_config=self.od_config, **kwargs)
             # HSDP normally defers GPU placement to apply_hsdp_to_model to keep peak
             # load-time memory on CPU. Online quantization (e.g. fp8) runs CUDA-only
             # kernels inside load_weights via the layerwise loader, so when a quant
@@ -1508,7 +1525,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             with device_ctx:
                 if load_format == "default":
                     model_init_kwargs = {"backbone_meta": True} if backbone_meta else None
-                    model = initialize_model(self.od_config, model_init_kwargs=model_init_kwargs)
+                    model = initialize_model(self.od_config, model_init_kwargs=model_init_kwargs, loader=self)
                 elif load_format == "diffusers":
                     model = DiffusersAdapterPipeline(od_config=self.od_config, device=target_device)
                 else:
