@@ -109,3 +109,59 @@ Borrowed views keep the unlinked mapping alive until their last user releases
 it. CUDA registration/copy failures fail the request; if CUDA cleanup cannot be
 confirmed, the worker retains the mapping for safety and must be restarted before
 further registered-SHM transfers.
+
+## MiniMax-H3 chunked MP4 output
+
+MiniMax-H3 can tune its worker-side MP4 consumer through `additional_config`.
+These options apply when the effective request uses `preencode_mp4=true`, in
+both the full pipeline and the independent decoder stage:
+
+```bash
+--additional-config '{"video_mp4_output":{"max_pending":4,"transfer_slots":4,"max_pending_bytes":268435456,"single_chunk":true,"finish_overlap":true}}'
+```
+
+| Option | Default | Behavior |
+| --- | --- | --- |
+| `max_pending` | Existing decode argument, normally `2` | Positive number of chunks allowed in each encoder queue |
+| `transfer_slots` | `2` | Number of pinned D2H slots; `0` selects blocking copies |
+| `max_pending_bytes` | `268435456` | Positive byte budget for chunks held by an active transfer ring |
+| `single_chunk` | `false` | Quantize a single pending tensor directly, avoiding its concatenation copy |
+| `finish_overlap` | `false` | Close encoder input before leaving the decoder scope, then join the mux worker after decoder offload |
+
+The single-chunk path retains the same non-mutating quantization and layout.
+Several pending chunks still concatenate in their original order. With an
+active transfer ring, the byte budget bounds transferred raw frames, not the
+final MP4 container; one chunk larger than the budget is admitted into an
+empty ring. When `transfer_slots=0` or ring initialization falls back to
+blocking copies, only the encoder queue's `max_pending` chunk-count limit
+applies. `max_pending_bytes` does not limit that path's raw-frame bytes.
+
+Two-phase finishing still waits for all D2H leases to reach the encoders before
+decoder offload. Encoding may continue during offload; final output is returned
+only after muxing finishes. A permanently resident VAE has no weight offload
+to hide, so this setting does not imply a speedup for that configuration.
+Larger queues also do not guarantee lower latency and require more memory.
+After the session closes input, `start()` and `push()` reject further work.
+Repeated successful `begin_finish()` and `finish()` calls remain idempotent.
+
+Omit `video_mp4_output` to retain the existing defaults, or set both optimization
+booleans to `false`. Audio-first muxing, crop, continuation trimming, frame
+counts and output-rank ownership keep their existing contracts. These options
+do not select FFmpeg or segmented encoding backends.
+
+The shared encoder borrows packed RGB buffers when their row stride is positive
+and their pixel/channel strides are `(3, 1)`; other layouts keep the copying
+constructor. The chunk remains owned until the encoder's consumption callback.
+RGB-to-YUV conversion and codec settings are unchanged.
+
+The recorded-frame consumer benchmark runs without loading a VAE:
+
+```bash
+python benchmarks/diffusion/chunked_mp4.py --input recorded-frames.pt \
+  --device cpu --transfer-slots 0 --single-chunk --output consumer.json
+```
+
+The input is a normalized floating BCTHW tensor, or a dictionary containing a
+`prequant` tensor. `--output` writes per-sample MP4s beside the JSON timing and
+checksum record, after the timed region. This benchmark measures consumption
+and encoding; VAE decode, audio and weight offload are outside its scope.

@@ -3015,6 +3015,10 @@ class MiniMaxH3Pipeline(
             decode_to_mp4 as decode_chunks_to_mp4,
         )
 
+        from .mp4_output import resolve_h3_mp4_output
+
+        od_config = getattr(self, "od_config", None)
+        mp4_output = resolve_h3_mp4_output(getattr(od_config, "additional_config", None), max_pending=max_pending)
         session = None
         decode_failed = False
         try:
@@ -3032,7 +3036,10 @@ class MiniMaxH3Pipeline(
                     audio_waveforms=[audio_np],
                     audio_sample_rate=MINIMAX_H3_AUDIO_SAMPLE_RATE,
                     batch_frames=batch_frames,
-                    max_pending=max_pending,
+                    max_pending=mp4_output.max_pending,
+                    transfer_slots=mp4_output.transfer_slots,
+                    max_pending_bytes=mp4_output.max_pending_bytes,
+                    single_chunk=mp4_output.single_chunk,
                     video_codec_options=video_codec_options,
                     crop=(height, width),
                     skip_frames=0 if trim is None else int(trim["frames"]),
@@ -3063,9 +3070,17 @@ class MiniMaxH3Pipeline(
                     dtype=self.video_vae.decode_dtype,
                     enabled=True,
                 ):
-                    videos = decode_chunks_to_mp4(
-                        self.video_vae, video_latent, session=session, frame_counts=frame_counts
-                    )
+                    if mp4_output.finish_overlap:
+                        self.video_vae.decode_with_chunks(video_latent, on_chunk=session.push)
+                        session.begin_finish()
+                    else:
+                        videos = decode_chunks_to_mp4(
+                            self.video_vae, video_latent, session=session, frame_counts=frame_counts
+                        )
+            if mp4_output.finish_overlap:
+                videos = session.finish()
+                if frame_counts is not None:
+                    frame_counts.extend(session.frame_counts)
         except BaseException:
             decode_failed = True
             if session is not None:
