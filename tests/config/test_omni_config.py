@@ -151,20 +151,34 @@ def test_hunyuan_ar_platform_runner_defaults(platform, deploy_name, pipeline_key
 
 @pytest.mark.parametrize("platform", ["npu", "cuda", "xpu"])
 def test_hunyuan_ar_a2_graph_profile(platform):
-    base = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / "hunyuan_image3_ar.yaml"), platform)
-    graph = _apply_platform_overrides(load_deploy_config(_DEPLOY_DIR / "hunyuan_image3_ar_a2_graph.yaml"), platform)
+    base = _apply_platform_overrides(
+        load_deploy_config(_DEPLOY_DIR / "hunyuan_image3_ar.yaml"),
+        platform=platform,
+    )
+    graph = _apply_platform_overrides(
+        load_deploy_config(_DEPLOY_DIR / "hunyuan_image3_ar_a2_graph.yaml"),
+        platform=platform,
+    )
     if platform != "npu":
         assert graph.stages == base.stages
         return
     assert base.stages[0].enforce_eager is True
+    assert base.stages[0].compilation_config is None
     stage = graph.stages[0]
     assert stage.enforce_eager is False
+    assert stage.devices == "0,1,2,3"
     assert stage.tensor_parallel_size == 4
+    assert stage.max_num_seqs == 8
+    assert stage.max_model_len == 4096
+    assert stage.max_num_batched_tokens == 2048
+    assert stage.gpu_memory_utilization == 0.90
+    assert stage.skip_mm_profiling is True
     assert stage.compilation_config == {
         "mode": "VLLM_COMPILE",
         "cudagraph_mode": "FULL",
         "cudagraph_capture_sizes": [1, 2, 4, 8],
     }
+    assert stage.engine_extras["limit_mm_per_prompt"] == {"image": 0}
     assert stage.engine_extras["additional_config"]["ascend_compilation_config"] == {
         "enable_npugraph_ex": False,
         "enable_static_kernel": False,
