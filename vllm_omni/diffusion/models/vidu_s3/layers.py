@@ -13,6 +13,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from .kernels.gemm import expand_w4a8_weight, int8_weight_linear, w4a8_linear
 from .utils import ascend_fast_mode
 
 if TYPE_CHECKING:
@@ -298,12 +299,17 @@ class W4A8Linear(nn.Module):
         self.register_buffer("inv_smooth", torch.empty(padded, dtype=torch.float32))
         self.bias = nn.Parameter(torch.empty(out_features, dtype=dtype)) if bias else None
 
-    def forward(self, x: Tensor) -> Tensor:
-        from .kernels.gemm import w4a8_linear
+    def use_int8_weight(self) -> None:
+        """Hold the weight expanded to INT8 for a cuBLAS product: same bits, twice the bytes."""
+        self.weight = expand_w4a8_weight(self.weight, self.group_scale)
+        self.group_scale = None
 
+    def forward(self, x: Tensor) -> Tensor:
         if x.shape[-1] != self.in_features:
             raise ValueError(f"Expected {self.in_features} input channels, got {x.shape[-1]}")
-        if self.weight.dtype == torch.int32:
+        if self.weight.dtype == torch.int8:
+            out = int8_weight_linear(x, self.weight, self.channel_scale, self.inv_smooth)
+        elif self.weight.dtype == torch.int32:
             from vllm_omni.platforms.npu.models.vidu_s3 import native_g16_linear
 
             out_channels = self.group_scale.shape[-2]

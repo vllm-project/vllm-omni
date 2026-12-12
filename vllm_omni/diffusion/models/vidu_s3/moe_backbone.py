@@ -184,6 +184,12 @@ class ViduS3MoEBackbone(nn.Module):
             self.final_layer.precompute_adaln(embeddings)
         self.timestep_embed = None
         self.to(self.device, non_blocking=precompute_device.type == "npu").eval().requires_grad_(False)
+        if current_omni_platform.is_cuda():
+            # The video-stream projections are the large dense products; a
+            # cuBLAS INT8 product on the expanded weight gives the same bits.
+            for block in self.vidu_blocks:
+                block.self_attention.x_qkv.use_int8_weight()
+                block.self_attention.x_proj.use_int8_weight()
         self.reset()
 
     def reset(self) -> None:

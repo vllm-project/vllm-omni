@@ -563,6 +563,78 @@ def _packed_matmul_into(
     )
 
 
+@triton.jit
+def _scale_accumulator(
+    ACCUMULATOR,
+    ROW_SCALE,
+    CHANNEL_SCALE,
+    OUTPUT,
+    M,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """The packed kernel's epilogue, applied to an INT32 product computed elsewhere."""
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    valid = (rows[:, None] < M) & (columns[None, :] < N)
+    offsets = rows[:, None].to(tl.int64) * N + columns[None, :]
+    accumulator = tl.load(ACCUMULATOR + offsets, valid, other=0)
+    row_scale = tl.load(ROW_SCALE + rows, rows < M, other=0)
+    channel_scale = tl.load(CHANNEL_SCALE + columns, columns < N, other=0)
+    output = (accumulator.to(tl.float32) * row_scale[:, None]) * channel_scale[None, :]
+    tl.store(OUTPUT + offsets, output, valid)
+
+
+def expand_w4a8_weight(weight: Tensor, group_scale: Tensor) -> Tensor:
+    """Return the INT8 ``[N, padded K]`` matrix the packed W4A8 kernel multiplies by.
+
+    Each K128 block keeps columns 0..63 in low nibbles and 64..127 in high
+    nibbles. A value is its sign-magnitude nibble times the G16 integer scale,
+    narrowed to INT8 the same way the packed kernel narrows it.
+    """
+    n, half = weight.shape
+    padded_k = 2 * half
+    packed = weight.view(n, padded_k // 128, 64)
+    nibble = torch.cat((packed & 15, packed >> 4), dim=-1).reshape(n, padded_k).to(torch.int32)
+    scale = group_scale.to(torch.int32).repeat_interleave(16, dim=1)
+    magnitude = (nibble & 7) * scale
+    return torch.where((nibble & 8) != 0, -magnitude, magnitude).to(torch.int8)
+
+
+def int8_weight_linear(x: Tensor, weight: Tensor, channel_scale: Tensor, inv_smooth: Tensor) -> Tensor:
+    """``w4a8_linear`` on a weight from ``expand_w4a8_weight``, with the product in cuBLAS.
+
+    The rows are quantized by the same kernel, the INT32 product is exact in
+    any order, and the epilogue repeats the packed kernel's, so the result has
+    the same bits.
+    """
+    k, n = x.shape[-1], weight.shape[0]
+    flat = x.reshape(-1, k).contiguous()
+    m = flat.shape[0]
+    output = torch.empty((m, n), device=x.device, dtype=x.dtype)
+    if m:
+        with current_omni_platform.device(x.device):
+            quantized, row_scale = _w4a8_quantize_rows(flat, inv_smooth)
+            if m <= 16:
+                # cuBLASLt INT8 needs more than 16 rows; zero rows leave the others unchanged.
+                quantized = torch.cat((quantized, quantized.new_zeros((32 - m, quantized.shape[1]))))
+            accumulator = torch._int_mm(quantized, weight.t())
+            _scale_accumulator[(triton.cdiv(m, 64), triton.cdiv(n, 128))](
+                accumulator,
+                row_scale,
+                channel_scale,
+                output,
+                m,
+                n,
+                64,
+                128,
+                num_warps=8,
+                enable_fp_fusion=False,
+            )
+    return output.reshape(*x.shape[:-1], n)
+
+
 def w4a8_linear(
     x: Tensor,
     weight: Tensor,

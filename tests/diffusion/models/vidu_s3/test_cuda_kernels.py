@@ -107,6 +107,19 @@ def test_w4a8_linear_does_not_depend_on_the_tile(monkeypatch, m, k, n):
     assert outputs[0].float().abs().mean().item() > 0
 
 
+@pytest.mark.parametrize(("m", "k", "n"), [(774, 4096, 12288), (3096, 4096, 4096), (25, 4096, 1024), (7, 128, 256)])
+def test_int8_weight_linear_matches_the_packed_kernel_bit_for_bit(m, k, n):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    generator = torch.Generator().manual_seed(0)
+    weight, group_scale, channel_scale = _random_w4a8(generator, n, k=k)
+    inv_smooth = (torch.rand(k, generator=generator) + 0.5).to("cuda")
+    x = torch.randn((m, k), generator=generator).to("cuda", torch.bfloat16)
+    packed = gemm.w4a8_linear(x, weight, group_scale, channel_scale, inv_smooth)
+    expanded = gemm.expand_w4a8_weight(weight, group_scale)
+    assert torch.equal(gemm.int8_weight_linear(x, expanded, channel_scale, inv_smooth), packed)
+
+
 @pytest.mark.parametrize("tokens", [1024, 3096])
 @pytest.mark.parametrize(("k", "n"), [(4096, 512), (512, 4096)])
 def test_grouped_w4a8_does_not_depend_on_the_tile(monkeypatch, tokens, k, n):

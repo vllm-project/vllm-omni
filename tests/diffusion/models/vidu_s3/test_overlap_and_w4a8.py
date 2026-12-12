@@ -9,7 +9,7 @@ import torch
 from vllm.triton_utils import HAS_TRITON
 
 from vllm_omni.diffusion.models.vidu_s3.dense_refiner import RefinerAttention
-from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import W4A8_TILES, _prune_w4a8_tiles
+from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import W4A8_TILES, _prune_w4a8_tiles, expand_w4a8_weight
 from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import GROUPED_TILES, _prune_grouped_tiles
 from vllm_omni.diffusion.models.vidu_s3.utils import (
     heads_to_sequence_async,
@@ -80,3 +80,21 @@ def test_grouped_tiles_skip_the_single_step_k_loop(padded_k: int) -> None:
         assert (0, 64, 128, 4, 3) in kept
     else:
         assert all(block_k == 64 for _, _, block_k, _, _ in kept)
+
+
+def test_expand_w4a8_weight_follows_the_packed_kernel_addressing() -> None:
+    """Each INT8 value is the nibble the packed kernel reads for (n, k), signed and scaled by its group."""
+    n, padded_k = 5, 256
+    generator = torch.Generator().manual_seed(0)
+    weight = torch.randint(0, 256, (n, padded_k // 2), generator=generator, dtype=torch.uint8)
+    group_scale = torch.randint(0, 256, (n, padded_k // 16), generator=generator, dtype=torch.uint8)
+    expected = torch.empty((n, padded_k), dtype=torch.int8)
+    for row in range(n):
+        for k in range(padded_k):
+            byte = int(weight[row, (k // 128) * 64 + k % 64])
+            nibble = (byte >> (((k % 128) // 64) * 4)) & 15
+            magnitude = (nibble & 7) * int(group_scale[row, k // 16])
+            value = -magnitude if nibble & 8 else magnitude
+            # Narrowing keeps the low byte, like the kernel's int32 -> int8 cast.
+            expected[row, k] = (value + 128) % 256 - 128
+    assert torch.equal(expand_w4a8_weight(weight, group_scale), expected)
