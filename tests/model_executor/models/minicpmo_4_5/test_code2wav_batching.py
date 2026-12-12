@@ -13,18 +13,19 @@ import pytest
 import torch
 import torch.nn as nn
 
-import vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav as batched_token2wav_module
-from vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav import (
+import vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav as token2wav_module
+from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import (
+    AttSlotPool,
+    WholeEulerCFMGraphWrapper,
+    WholeEulerExecutionArena,
+    _pack_att_cache,
+)
+from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import (
     BatchedToken2Wav,
     PromptFeatures,
     _token2wav_sdpa_context,
     plan_token2wav_encode_slices,
     relpos_encode_token_budget,
-)
-from vllm_omni.model_executor.models.minicpmo_4_5.cuda_graph_wrapper import (
-    AttSlotPool,
-    WholeEulerExecutionArena,
-    _pack_att_cache,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import (
     MiniCPMO45Code2Wav,
@@ -73,6 +74,31 @@ def _eager_blocks_forward_chunk(
         att_out[:, 1] = value
         return output
     return estimator.blocks_forward_chunk(inputs, time_embedding, mask, cnn_cache, packed_in, cnn_out, att_out)
+
+
+def test_npu_clone_oom_allows_lazy_whole_euler_capture():
+    graph = SimpleNamespace(device=SimpleNamespace(type="npu"), enabled=True)
+    x = Mock()
+    x.clone.side_effect = torch.OutOfMemoryError("clone")
+
+    def capture(features):
+        return WholeEulerCFMGraphWrapper._record(
+            graph, (), SimpleNamespace(x=x), None, None, graph_batch=1, where="prompt"
+        )
+
+    backend = SimpleNamespace(
+        _whole_euler_graph_wrapper=graph,
+        precapture_hift=lambda: 0,
+        prepare_prompt=lambda *args: object(),
+        precapture_whole_euler=capture,
+        precapture_flow_encoder=Mock(return_value=0),
+        precapture_chunk_encoder=lambda features: 0,
+    )
+    model = SimpleNamespace(backend=backend, _normalized_default_prompt=lambda: (None, "prompt"))
+    MiniCPMO45Code2Wav._precapture_default_prompt(model)
+    x.clone.assert_called_once()
+    backend.precapture_flow_encoder.assert_called_once()
+    assert graph.enabled and not getattr(graph, "_failed", False)
 
 
 def test_encoder_precapture_failure_is_not_reported_as_lazy_fallback():
@@ -260,6 +286,7 @@ def test_cfm_fused_body_default_respects_platform_and_precision(monkeypatch, cud
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: cuda)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
     monkeypatch.delenv("MINICPMO_CODE2WAV_TF32", raising=False)
     if env is not None:
@@ -274,11 +301,37 @@ def test_cfm_fused_body_default_respects_platform_and_precision(monkeypatch, cud
     assert model._cfm_graph_config["row_offset_merge"] is False
 
 
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        ({}, False),
+        ({"token2wav_float16": True}, True),
+        ({"cfm_float16": True}, True),
+        ({"cfm_fused_body": True}, True),
+        ({"cfm_fused_body": False, "token2wav_float16": True}, False),
+    ],
+)
+def test_cfm_fused_body_defaults_on_for_rocm_fp16(monkeypatch, extra, expected):
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
+    monkeypatch.setenv("MINICPMO_CODE2WAV_TF32", "off")
+    config = _config()
+    config.model_config.stage_connector_config["extra"].update(extra)
+
+    model = MiniCPMO45Code2Wav(vllm_config=config)
+
+    assert model._cfm_graph_config["fused_body"] is expected
+
+
 @pytest.mark.parametrize("extra,expected", [({}, True), ({"cfm_fused_body": False}, False)])
 def test_cfm_fused_body_defaults_on_for_npu(monkeypatch, extra, expected):
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
     monkeypatch.delenv("MINICPMO_CODE2WAV_TF32", raising=False)
     # NPU fusion does not use TF32, so the TF32 opt-out must not disable it.
@@ -1017,13 +1070,19 @@ def test_ragged_diffusion_batches_eight_rows_and_preserves_exact_results():
 
 def test_npu_patch_preserves_ragged_estimator_contract():
     script = r"""
+import sys
+
 import torch
+
+# Model import and NPU patching must work without loading vocoder assets.
+core_module = "vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav"
+sys.modules[core_module] = None
+from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
 
 from tests.model_executor.models.minicpmo_4_5.test_code2wav_batching import (
     _FakeToken2Wav,
     _enable_fake_ragged_kernel,
 )
-from vllm_omni.model_executor.models.minicpmo_4_5.batched_token2wav import BatchedToken2Wav
 import vllm_omni.platforms.npu.models.minicpmo_4_5_code2wav as npu_patch
 
 
@@ -1033,6 +1092,7 @@ class _FailGraphRunner:
 
 
 npu_patch.apply_minicpmo_4_5_code2wav_patch()
+del sys.modules[core_module]
 adapter = BatchedToken2Wav(_FakeToken2Wav())
 _enable_fake_ragged_kernel(adapter)
 prompt = adapter.prepare_prompt("shared", "/fake/prompt.wav")
@@ -1069,7 +1129,7 @@ def test_decode_cfm_enters_platform_sdpa_context(monkeypatch):
         entered.append("exit")
 
     monkeypatch.setattr(
-        batched_token2wav_module,
+        token2wav_module,
         "_token2wav_sdpa_context",
         lambda _device: recording_context(),
     )
@@ -1592,8 +1652,9 @@ def test_bfloat16_estimator_attention_cache_materializes_only_current_timestep()
     assert token2wav.flow.decoder.estimator.attention_cache_dtypes[-2:] == [torch.float32, torch.float32]
 
 
-def test_bfloat16_estimator_attention_cache_materializes_each_timestep():
-    adapter = BatchedToken2Wav(_FakeToken2Wav(), bfloat16_attention_cache=True)
+@pytest.mark.parametrize("options,dtype", [({}, torch.float32), ({"bfloat16_attention_cache": True}, torch.bfloat16)])
+def test_estimator_attention_cache_materializes_each_timestep(options, dtype):
+    adapter = BatchedToken2Wav(_FakeToken2Wav(), **options)
 
     _, estimator_cnn, estimator_att = adapter._decode_cfm(
         torch.tensor([[[1.0, 2.0]], [[3.0, 4.0]]]),
@@ -1604,24 +1665,7 @@ def test_bfloat16_estimator_attention_cache_materializes_each_timestep():
     )
 
     assert estimator_cnn.dtype == torch.float32
-    assert estimator_att.dtype == torch.bfloat16
-    # ``(n_t, depth, 2, rows, heads, frames, head_dim)`` on the split layout.
-    assert estimator_att.shape[:4] == (2, 1, 2, 4)
-
-
-def test_float32_estimator_attention_cache_materializes_each_timestep():
-    adapter = BatchedToken2Wav(_FakeToken2Wav())
-
-    _, estimator_cnn, estimator_att = adapter._decode_cfm(
-        torch.tensor([[[1.0, 2.0]], [[3.0, 4.0]]]),
-        torch.ones((2, 1)),
-        torch.zeros((2, 1, 2)),
-        cnn_cache=None,
-        att_cache=None,
-    )
-
-    assert estimator_cnn.dtype == torch.float32
-    assert estimator_att.dtype == torch.float32
+    assert estimator_att.dtype == dtype
     # ``(n_t, depth, 2, rows, heads, frames, head_dim)`` on the split layout.
     assert estimator_att.shape[:4] == (2, 1, 2, 4)
 
@@ -1646,7 +1690,8 @@ def test_model_preserves_output_slots_and_prefers_runtime_codes():
     assert token2wav.flow.encoder.calls[-1] == 2
 
 
-def test_code2wav_projects_duplex_metadata_to_final_audio_output():
+@pytest.mark.parametrize("text_without_audio", [False, True])
+def test_code2wav_projects_duplex_metadata_to_final_audio_output(text_without_audio):
     model, token2wav = _model()
     segment = _info("duplex", 0, [10, 11])
     segment_text_utf8 = torch.tensor(list(b"hello"), dtype=torch.uint8)
@@ -1657,12 +1702,14 @@ def test_code2wav_projects_duplex_metadata_to_final_audio_output():
             "llm_output_text_utf8": segment_text_utf8,
             "tts_is_last_chunk": True,
             "turn_end": False,
+            "text_without_audio": text_without_audio,
         }
     )
 
     segment_output = _forward(model, [segment])
 
     assert segment_output.multimodal_outputs["meta.turn_end"][0].item() is False
+    assert segment_output.multimodal_outputs["meta.text_without_audio"][0].item() is text_without_audio
     # A Talker unit boundary only drains pending codec tokens. The official
     # streaming path keeps Token2wav open until the assistant turn ends.
     assert token2wav.flow.encoder.last_chunk_calls[-1] is False
@@ -1687,6 +1734,7 @@ def test_code2wav_projects_duplex_metadata_to_final_audio_output():
     assert payload["meta.duplex_audio_cache_epoch"][0].item() == final["meta"]["cache_epoch"]
     assert payload["meta.duplex_audio_chunk_seq"][0].item() == 1
     assert payload["meta.turn_end"][0].item() is True
+    assert payload["meta.text_without_audio"][0].item() is text_without_audio
     assert token2wav.flow.encoder.last_chunk_calls[-1] is True
     assert "duplex" not in model._states
 
@@ -1814,15 +1862,8 @@ def test_runtime_prompt_files_are_isolated_between_model_instances(tmp_path, mon
     second_model, _ = _model(runtime_prompt_cache_size=0)
     reference = torch.tensor([0.0, 0.25, -0.25, 0.0])
 
-    def runtime_ref_info(request_id: str):
-        info = _info(request_id, 0, [10, 11])
-        info["codes"]["ref"] = reference
-        info["meta"]["ref_audio_sr"] = 16000
-        info["meta"].pop("prompt_cache_id")
-        return info
-
-    _forward(first_model, [runtime_ref_info("voice-a")], request_ids=["internal-a"])
-    _forward(second_model, [runtime_ref_info("voice-b")], request_ids=["internal-b"])
+    _forward(first_model, [_runtime_ref_info("voice-a", reference)], request_ids=["internal-a"])
+    _forward(second_model, [_runtime_ref_info("voice-b", reference)], request_ids=["internal-b"])
 
     first_key = first_model._request_prompt_keys["internal-a"]
     second_key = second_model._request_prompt_keys["internal-b"]
@@ -2224,7 +2265,7 @@ def _padded_decode_adapter(bucket_frames: int) -> tuple[BatchedToken2Wav, int, i
 def test_setup_cache_misses_when_cfm_graph_padding_is_disabled(monkeypatch, disable_during_setup, grouped):
     adapter, _, _ = _padded_decode_adapter(bucket_frames=16)
     adapter.flow.decoder.rand_noise = torch.randn(1, 1, 400)
-    prompt = batched_token2wav_module.PromptFeatures(
+    prompt = token2wav_module.PromptFeatures(
         cache_key=("voice", "voice.wav"),
         # The fake encoder consumes one of the three appended lookahead tokens.
         speech_tokens=torch.full((1, 298), 5, dtype=torch.long),
@@ -2609,7 +2650,7 @@ def test_decode_replays_encoder_graph_in_capture_autocast(monkeypatch, ragged, a
 
 @pytest.mark.parametrize("graph_hit", [True, False])
 def test_cfm_padding_mask_is_deferred_until_graph_fallback(monkeypatch, graph_hit):
-    from vllm_omni.model_executor.models.minicpmo_4_5.cuda_graph_wrapper import _build_capture_mask
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import _build_capture_mask
 
     adapter = BatchedToken2Wav(_FakeToken2Wav())
     adapter._cfm_graph_bucket_frames = 4
@@ -2801,3 +2842,44 @@ def test_grouped_reference_setup_preserves_order_and_ownership(capacity):
     before = result[2].flow_cache["estimator_att_cache"].clone()
     result[0].flow_cache["estimator_att_cache"].fill_(123)
     torch.testing.assert_close(result[2].flow_cache["estimator_att_cache"], before, rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA prompt history")
+def test_active_prompt_setup_expires_with_the_last_request_prefix():
+    import gc
+    import weakref
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import PromptBackedAttCache
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2WavState
+
+    adapter = BatchedToken2Wav(_FakeToken2Wav(), setup_cache_size=1)
+    prompt = torch.ones(1, 1, 1, 1, 1, 4, 1, device="cuda")
+    base = BatchedToken2WavState({"estimator_att_cache": prompt}, {})
+    key = (("voice-a", "/a.wav"), 0)
+    adapter._remember_setup(key, base, prompt.device)
+    history = PromptBackedAttCache.prepend(prompt, prompt[..., :1, :])
+    request = BatchedToken2WavState({"estimator_att_cache": history}, {}, base.origin_for_history(history))
+    other = BatchedToken2WavState({"estimator_att_cache": prompt.clone()}, {})
+    adapter._remember_setup((("voice-b", "/b.wav"), 0), other, prompt.device)
+    assert len(adapter._setup_cache) == 1 and key not in adapter._setup_cache
+    assert adapter._ready_setup(key) is base
+    assert request.origin_for_history(history) is base
+    assert request.origin_for_history(other.flow_cache["estimator_att_cache"]) is None
+    assert adapter._ready_setup((key[0], 16)) is None
+    held = weakref.ref(base)
+    del base, request
+    gc.collect()
+    assert held() is None and adapter._ready_setup(key) is None
+    assert len(adapter._setup_cache) == 1
+
+
+@pytest.mark.parametrize("lengths", [(5, 5, 5), (5, 2, 4)])
+def test_pad_hidden_rows_preserves_request_order_and_owns_output(lengths):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import _pad_hidden_rows
+
+    rows = [torch.full((1, length, 8), float(index + 1)) for index, length in enumerate(lengths)]
+    out = _pad_hidden_rows(rows, list(lengths))
+    expected = torch.nn.utils.rnn.pad_sequence([row[0] for row in rows], batch_first=True)
+    for row in rows:
+        row.zero_()
+    torch.testing.assert_close(out, expected, rtol=0, atol=0)

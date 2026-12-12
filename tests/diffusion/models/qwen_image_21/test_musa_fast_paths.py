@@ -12,7 +12,7 @@ from torch.nn import functional as F
 
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.layers import exact_bf16_rope_musa as musa_rope
-from vllm_omni.diffusion.layers import vae_norm_epilogue, vae_rms_norm, vae_rms_norm_musa
+from vllm_omni.diffusion.layers import vae_norm_epilogue, vae_rms_norm
 from vllm_omni.diffusion.models.qwen_image_21 import autoencoder_kl_qwenimage21 as vae
 from vllm_omni.diffusion.models.qwen_image_21 import qwen_image_21_transformer as transformer
 
@@ -286,38 +286,22 @@ def _vae_norm_reference(norm: vae.QwenImage21RMS_norm, x: torch.Tensor) -> torch
 @torch.no_grad()
 def test_cpu_vae_norm_keeps_the_reference_path(monkeypatch):
     monkeypatch.setattr(vae, "rms_norm_fastpath", _forbidden("the Wan VAE norm fast path"))
-    monkeypatch.setattr(vae, "rms_norm_fastpath_musa", _forbidden("the MUSA VAE norm fast path"))
     norm = vae.QwenImage21RMS_norm(16, images=False).to(torch.bfloat16)
     x = torch.randn(1, 16, 1, 8, 8, generator=torch.Generator().manual_seed(6)).to(torch.bfloat16)
     torch.testing.assert_close(norm(x), _vae_norm_reference(norm, x), rtol=0, atol=0)
 
 
-@pytest.mark.cpu
-@torch.no_grad()
-def test_musa_vae_norm_declines_off_the_musa_platform(monkeypatch):
-    device = Mock(spec=torch.device, type="musa")
-    norm = vae.QwenImage21RMS_norm(8, images=False).to(torch.bfloat16)
-    x = _on_musa(torch.empty(1, 8, 1, 4, 4, dtype=torch.bfloat16), device)
-    launch = Mock()
-    monkeypatch.setattr(vae_norm_epilogue, "rms_norm_scale", launch)
-    # On MUSA, the dense input takes the epilogue.
-    monkeypatch.setattr(vae_rms_norm_musa, "_HAS_MUSA_KERNEL", True)
-    assert vae_rms_norm_musa.rms_norm_fastpath_musa(norm, x) is launch.return_value.view.return_value
-    # Elsewhere the helper returns None so the caller takes the reference forward.
-    monkeypatch.setattr(vae_rms_norm_musa, "_HAS_MUSA_KERNEL", False)
-    assert vae_rms_norm_musa.rms_norm_fastpath_musa(norm, x) is None
-
-
 @hardware_test(res={"musa": "S5000"}, num_cards=1)
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 @pytest.mark.parametrize("channels_last", [False, True])
 @torch.no_grad()
 def test_musa_vae_norm_matches_the_native_norm(monkeypatch, channels_last, dtype):
+    """Verify QwenImage21RMS_norm dispatches through the shared fast path on MUSA without probing."""
     _require_musa()
     generator = torch.Generator().manual_seed(7)
     norm = vae.QwenImage21RMS_norm(96, images=False).to("musa", dtype)
     norm.gamma.copy_((1 + 0.1 * torch.randn(96, 1, 1, 1, generator=generator)).to("musa", dtype))
-    x = (torch.randn(1, 96, 1, 256, 256, generator=generator) * 3).to("musa", dtype)
+    x = (torch.randn(1, 96, 1, 64, 64, generator=generator) * 3).to("musa", dtype)
     if channels_last:
         x = x.squeeze(2).contiguous(memory_format=torch.channels_last).unsqueeze(2)
     launch = vae_norm_epilogue.rms_norm_scale
@@ -327,13 +311,84 @@ def test_musa_vae_norm_matches_the_native_norm(monkeypatch, channels_last, dtype
         calls.append(args)
         return launch(*args, **kwargs)
 
+    shared = vae.rms_norm_fastpath
+    shared_taken = []
+
+    def counted_shared(module: vae.QwenImage21RMS_norm, tensor: torch.Tensor) -> torch.Tensor | None:
+        out = shared(module, tensor)
+        shared_taken.append(out is not None)
+        return out
+
     monkeypatch.setattr(vae_norm_epilogue, "rms_norm_scale", counted_launch)
-    # The MUSA path neither goes through the Wan fast path nor probes the reduction.
-    monkeypatch.setattr(vae, "rms_norm_fastpath", _forbidden("the Wan VAE norm fast path"))
+    monkeypatch.setattr(vae, "rms_norm_fastpath", counted_shared)
     monkeypatch.setattr(vae_rms_norm, "_fp32_norm_probe", _forbidden("the reduction probe"))
-    torch.testing.assert_close(norm(x), _vae_norm_reference(norm, x), rtol=0, atol=0)
-    # The epilogue kernel takes the dense layout; channels-last inputs take the reference forward.
+    actual = norm(x)
+    direct = torch.linalg.vector_norm(x, dim=1, keepdim=True, dtype=torch.float32).clamp_min(1e-12)
+    expected_exact = (x.float() / direct).to(x.dtype) * norm.scale * norm.gamma + norm.bias
+    torch.testing.assert_close(actual, expected_exact, rtol=0, atol=0)
+    torch.testing.assert_close(actual, _vae_norm_reference(norm, x), rtol=1e-2, atol=1e-2)
+    assert shared_taken == [True]
     assert len(calls) == (0 if channels_last else 1)
     rows = x.contiguous().view(1, 96, -1)
     denom = rows.float().norm(p=2, dim=1, keepdim=True)
     assert launch(rows, denom, norm.gamma.reshape(-1), norm.scale, silu=True) is None
+
+
+@hardware_test(res={"musa": "S5000"}, num_cards=1)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@torch.no_grad()
+def test_musa_qwen_image_21_vae_fastpath_lossless_and_channels_last(dtype: torch.dtype):
+    """Verify lossless bitwise parity and channels_last closeness on MUSA for Qwen-Image-2.1 VAE."""
+    _require_musa()
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
+        install_wan_vae_encoder_fastpath,
+        install_wan_vae_fastpath,
+        uninstall_wan_vae_encoder_fastpath,
+        uninstall_wan_vae_fastpath,
+    )
+
+    torch.manual_seed(0)
+
+    def _make_tiny_vae() -> vae.AutoencoderKLQwenImage21:
+        return vae.AutoencoderKLQwenImage21(
+            base_dim=16,
+            decoder_base_dim=16,
+            z_dim=4,
+            dim_mult=[1, 2, 2],
+            num_res_blocks=1,
+            temperal_downsample=[False, False],
+            is_residual=True,
+            in_channels=4,
+            out_channels=4,
+            latents_mean=[0.0] * 4,
+            latents_std=[1.0] * 4,
+            scale_factor_spatial=None,
+            scale_factor_temporal=None,
+        )
+
+    reference = _make_tiny_vae().to("musa", dtype).eval()
+    candidate = _make_tiny_vae().to("musa", dtype).eval()
+    candidate.load_state_dict(reference.state_dict())
+
+    gen = torch.Generator().manual_seed(11)
+    latents = torch.randn(1, 4, 1, 6, 8, generator=gen).to("musa", dtype)
+    image = torch.randn(1, 4, 1, 24, 32, generator=gen).to("musa", dtype)
+
+    expected_dec = reference.decode(latents, return_dict=False)[0]
+    expected_enc = reference.encode(image, return_dict=False)[0].mode()
+
+    assert install_wan_vae_fastpath(candidate, level="lossless").installed
+    assert install_wan_vae_encoder_fastpath(candidate, level="lossless").installed
+    _ = candidate.decode(latents, return_dict=False)[0]
+    actual_dec = candidate.decode(latents, return_dict=False)[0]
+    _ = candidate.encode(image, return_dict=False)[0].mode()
+    actual_enc = candidate.encode(image, return_dict=False)[0].mode()
+    torch.testing.assert_close(actual_dec, expected_dec, rtol=0, atol=0)
+    torch.testing.assert_close(actual_enc, expected_enc, rtol=0, atol=0)
+
+    uninstall_wan_vae_fastpath(candidate)
+    uninstall_wan_vae_encoder_fastpath(candidate)
+    assert install_wan_vae_fastpath(candidate, level="channels_last").installed
+    cl_dec = candidate.decode(latents, return_dict=False)[0]
+    tol = 2e-2 if dtype is torch.bfloat16 else 5e-3 if dtype is torch.float16 else 2e-3
+    torch.testing.assert_close(cl_dec.float(), expected_dec.float(), rtol=tol, atol=tol)

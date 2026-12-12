@@ -31,6 +31,7 @@ logger = logging.getLogger(__name__)
 # Bench-side stems (also used as RequestFuncOutput attribute names)
 # ============================================================================
 AUDIO_TTFP = "audio_ttfp"
+AUDIO_ICL = "audio_icl"
 AUDIO_DURATION = "audio_duration"
 AUDIO_RTF = "audio_rtf"
 AUDIO_FRAMES = "audio_frames"
@@ -44,6 +45,9 @@ MEAN_AUDIO_TTFP_MS = f"mean_{AUDIO_TTFP}_ms"
 MEDIAN_AUDIO_TTFP_MS = f"median_{AUDIO_TTFP}_ms"
 STD_AUDIO_TTFP_MS = f"std_{AUDIO_TTFP}_ms"
 PERCENTILES_AUDIO_TTFP_MS = f"percentiles_{AUDIO_TTFP}_ms"
+MEAN_AUDIO_ICL_MS = f"mean_{AUDIO_ICL}_ms"
+MEDIAN_AUDIO_ICL_MS = f"median_{AUDIO_ICL}_ms"
+PERCENTILES_AUDIO_ICL_MS = f"percentiles_{AUDIO_ICL}_ms"
 TOTAL_AUDIO_DURATION_S = f"total_{AUDIO_DURATION}_s"
 TOTAL_AUDIO_FRAMES = f"total_{AUDIO_FRAMES}"
 AUDIO_THROUGHPUT = "audio_throughput"
@@ -133,6 +137,7 @@ MEDIAN_PEAK_MEMORY_MB = f"median_{PEAK_MEMORY_MB}"
 STD_PEAK_MEMORY_MB = f"std_{PEAK_MEMORY_MB}"
 PERCENTILES_PEAK_MEMORY_MB = f"percentiles_{PEAK_MEMORY_MB}"
 
+STAGE_ICL_MS = "stage_icl_ms"
 STAGE_DURATIONS_MEAN = "stage_durations_mean"
 STAGE_DURATIONS_P50 = "stage_durations_p50"
 STAGE_DURATIONS_P99 = "stage_durations_p99"
@@ -170,6 +175,10 @@ VLLM_QUEUED_MS = "vllm_queued_ms"
 VLLM_PREFILL_MS = "vllm_prefill_ms"
 VLLM_DECODE_MS = "vllm_decode_ms"
 VLLM_NUM_PREEMPTIONS = "vllm_num_preemptions"
+ORCHESTRATOR_DISPATCH_WAIT_MS = "orchestrator_dispatch_wait_ms"
+ORCHESTRATOR_DISPATCH_WAIT_MAX_MS = "orchestrator_dispatch_wait_max_ms"
+ORCHESTRATOR_DISPATCH_BATCHES = "orchestrator_dispatch_batches"
+ORCHESTRATOR_SNAPSHOT = "orchestrator_snapshot"
 NUM_TOKENS_IN = "num_tokens_in"
 NUM_TOKENS_OUT = "num_tokens_out"
 AUDIO_SAMPLE_RATE = "audio_sample_rate"
@@ -181,6 +190,7 @@ AUDIO_SAMPLE_RATE = "audio_sample_rate"
 NUM_REQUESTS_RUNNING = METRIC_PREFIX + "num_requests_running"
 NUM_REQUESTS_WAITING = METRIC_PREFIX + "num_requests_waiting"
 E2E_REQUEST_LATENCY_S = METRIC_PREFIX + "e2e_request_latency_s"
+IDLE_WAKE_WAIT_S = METRIC_PREFIX + "idle_wake_wait_s"
 
 # Per-finished_reason Counter; finished_reason ∈ {stop, length, abort, ...}.
 # Aborts include client disconnect / cancellation paths. Counter auto-suffixes
@@ -194,7 +204,9 @@ GENERATION_TOKENS = METRIC_PREFIX + "generation_tokens"
 # Session placement families are registered only when the opt-in policy emits.
 DUPLEX_RESERVED_SESSIONS = METRIC_PREFIX + "duplex_reserved_sessions"
 DUPLEX_ADMISSION_REJECTED = METRIC_PREFIX + "duplex_admission_rejected"
-DUPLEX_ADMISSION_REJECT_REASONS = frozenset({"global_capacity_exhausted", "replica_capacity_exhausted", "unknown"})
+DUPLEX_ADMISSION_REJECT_REASONS = frozenset(
+    {"global_capacity_exhausted", "replica_capacity_exhausted", "replica_unavailable", "unknown"}
+)
 
 
 # ============================================================================
@@ -215,6 +227,13 @@ REALTIME_VAD_ACTIVE_SESSIONS = METRIC_PREFIX + "realtime_vad_active_sessions"
 REALTIME_VAD_INFERENCE_LATENCY_S = METRIC_PREFIX + "realtime_vad_inference_latency_s"
 REALTIME_VAD_ENDPOINT_DELAY_S = METRIC_PREFIX + "realtime_vad_endpoint_delay_s"
 REALTIME_VAD_ERRORS = METRIC_PREFIX + "realtime_vad_errors"
+
+# OpenAI Live (/v1/live/sessions) serving metrics.
+LIVE_ACTIVE_SESSIONS = METRIC_PREFIX + "live_active_sessions"
+LIVE_REJECTED_SESSIONS = METRIC_PREFIX + "live_rejected_sessions"
+LIVE_AUDIO_SECONDS = METRIC_PREFIX + "live_audio_seconds"
+LIVE_CONTEXT_TRIMS = METRIC_PREFIX + "live_context_trims"
+LIVE_ERRORS = METRIC_PREFIX + "live_errors"
 
 
 # ============================================================================

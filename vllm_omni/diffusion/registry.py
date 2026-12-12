@@ -38,6 +38,7 @@ _DIFFUSION_MODELS = {
     # arch:(mod_folder, mod_relname, cls_name)
     "DuoPipeline": ("duo", "pipeline", "DuoPipeline"),
     "DuoCodecPipeline": ("duo", "codec", "DuoCodecPipeline"),
+    "ViduS3Pipeline": ("vidu_s3", "pipeline_vidu_s3", "ViduS3Pipeline"),
     "HyNomasPipeline": ("hy_nomas", "pipeline_hy_nomas", "HyNomasPipeline"),
     "HyNomasModularPipeline": ("hy_nomas", "pipeline_hy_nomas", "HyNomasPipeline"),
     "SeedVR2Pipeline": ("seedvr2", "pipeline_seedvr2", "SeedVR2Pipeline"),
@@ -251,6 +252,11 @@ _DIFFUSION_MODELS = {
         "pipeline",
         "MingImageDiffusionPipeline",
     ),
+    "Motubrain2Pipeline": (
+        "motubrain2",
+        "pipeline_motubrain2",
+        "Motubrain2Pipeline",
+    ),
     "SanaWmPipeline": (
         "sana_wm",
         "pipeline_sana_wm",
@@ -260,6 +266,11 @@ _DIFFUSION_MODELS = {
         "internvla_a1",
         "pipeline_internvla_a1",
         "InternVLAA1Pipeline",
+    ),
+    "Alpamayo2EdgePipeline": (
+        "alpamayo2_edge",
+        "pipeline_alpamayo2_edge",
+        "Alpamayo2EdgePipeline",
     ),
     "Alpamayo2SuperPipeline": (
         "alpamayo2_super",
@@ -299,6 +310,16 @@ _DIFFUSION_MODELS = {
         "video_depth_anything",
         "pipeline_video_depth_anything",
         "VideoDepthAnythingPipeline",
+    ),
+    "DepthAnything3Pipeline": (
+        "depth_anything_3",
+        "pipeline_depth_anything_3",
+        "DepthAnything3Pipeline",
+    ),
+    "Sam3DBodyPipeline": (
+        "sam3d_body",
+        "pipeline_sam3d_body",
+        "Sam3DBodyPipeline",
     ),
     "LongCatImageEditPipeline": (
         "longcat_image",
@@ -416,6 +437,11 @@ _DIFFUSION_MODELS = {
         "pipeline_magi2",
         "Magi2Pipeline",
     ),
+    "KyutaiAuraPipeline": (
+        "kyutai_aura",
+        "pipeline_kyutai_aura",
+        "KyutaiAuraPipeline",
+    ),
     "OmniVoicePipeline": (
         "omnivoice",
         "pipeline_omnivoice",
@@ -445,6 +471,11 @@ _DIFFUSION_MODELS = {
         "cosmos3_nano_sim_bimanual",
         "pipeline_cosmos3_nano_sim_bimanual",
         "Cosmos3NanoSimBimanualPipeline",
+    ),
+    "Cosmos3NanoSimAutoPipeline": (
+        "cosmos3_nano_sim_auto",
+        "pipeline_cosmos3_nano_sim_auto",
+        "Cosmos3NanoSimAutoPipeline",
     ),
     "DiffusersAdapterPipeline": (
         "diffusers_adapter",
@@ -554,27 +585,28 @@ def supports_mixfusion(od_config: OmniDiffusionConfig) -> bool:
 
 
 _NO_CACHE_ACCELERATION = {
+    # Motubrain owns checkpoint-specific cache decisions inside its native denoising loop.
+    "Motubrain2Pipeline",
     # Praxis-1 jointly denoises video and actions in its own Euler window loop.
     "Praxis1Pipeline",
+    # Kyutai AURA runs 4 causal steps per chunk over its own rolling K/V history.
+    "KyutaiAuraPipeline",
     # Pipelines that do not support cache acceleration (cache_dit / tea_cache).
     "NextStep11Pipeline",
     "AnimaPipeline",
     "LTX2TextToAudioPipeline",
+    "Alpamayo2EdgePipeline",
+    "Alpamayo2SuperPipeline",
     # π0 is a flow-matching VLA with a self-contained sample_actions loop and no
     # DiT-style ``.transformer`` block list, so cache_dit / tea_cache cannot apply
     # to it; list it here so a stray cache_backend override disables gracefully
     # instead of erroring.
     "Pi0Pipeline",
     "Pi05Pipeline",
-    # Alpamayo 2 Super's action expert likewise runs its own Euler loop over a
-    # transferred KV prefix, with no DiT block list.
-    "Alpamayo2SuperPipeline",
     # SAM3 is a single forward pass with no denoising steps to cache.
     "Sam3Model",
     "Sam3VideoModel",
     "LingBotWorldCausalDMDPipeline",
-    # Cache-DiT has not been validated with the model-local FlexAttention mask.
-    "Cosmos3MultiviewPipeline",
     "Cosmos3NanoSimBimanualPipeline",
     "TaoMateH3Pipeline",
     # PDD release: one fused output head per step, nothing to cache or skip.
@@ -588,6 +620,8 @@ _NO_CACHE_ACCELERATION = {
     # branch) across denoising steps, which conflicts with cache_dit / tea_cache
     # step-skipping hooks.
     "QwenImage21Pipeline",
+    # Four-step causal student with a paged KV ring; step-skipping caches do not apply.
+    "Cosmos3NanoSimAutoPipeline",
 }
 
 
@@ -661,6 +695,11 @@ def initialize_model(
         if hasattr(model, "vae") and hasattr(model.vae, "use_tiling"):
             model.vae.use_tiling = od_config.vae_use_tiling
 
+        from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
+
+        if isinstance(getattr(model, "vae", None), DistributedAutoencoderKLWan):
+            model.vae.spatial_temporal_chunk_size = od_config.vae_spatial_temporal_chunk_size
+
         if is_distributed_vae:
             model.vae.set_parallel_size(vae_pp_size, mode=vae_mode)
 
@@ -691,7 +730,7 @@ def _apply_vae_fast_paths_if_enabled(model, od_config: OmniDiffusionConfig) -> N
 
     Controlled by ``vae_fast_path`` and ``vae_encode_fast_path`` (``off`` / ``lossless`` / ``channels_last``).
     Each VAE gets the fast path registered for it in :mod:`vllm_omni.diffusion.vae_fast_path` (built in: every
-    Wan-family VAE, on CUDA and XPU). Failures never abort model loading.
+    Wan-family VAE, on CUDA, XPU and MUSA). Failures never abort model loading.
     """
     from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
 
@@ -783,6 +822,7 @@ def _apply_mixfusion_if_enabled(model, od_config: OmniDiffusionConfig) -> None:
 
 
 _DIFFUSION_POST_PROCESS_FUNCS = {
+    "ViduS3Pipeline": "get_vidu_s3_post_process_func",
     "PhysisWanPipeline": "get_wan22_post_process_func",
     "PhysisH3Pipeline": "get_wan22_post_process_func",
     "PhysisLTXPipeline": "get_wan22_post_process_func",
@@ -855,6 +895,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "SanaVideoPipeline": "get_sana_video_post_process_func",
     "SanaImageToVideoPipeline": "get_sana_video_i2v_post_process_func",
     "Magi2Pipeline": "get_magi2_post_process_func",
+    "KyutaiAuraPipeline": "get_kyutai_aura_post_process_func",
     "SeedVR2Pipeline": "get_seedvr2_post_process_func",
     "OmniVoicePipeline": "get_omnivoice_post_process_func",
     "SenseNovaU1Pipeline": "get_sensenova_u1_post_process_func",
@@ -862,6 +903,7 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "Cosmos3OmniPipeline": "get_cosmos3_post_process_func",
     "Cosmos3MultiviewPipeline": "get_cosmos3_multiview_post_process_func",
     "Cosmos3NanoSimBimanualPipeline": "get_cosmos3_post_process_func",
+    "Cosmos3NanoSimAutoPipeline": "get_cosmos3_nano_sim_auto_post_process_func",
     "HiDreamO1ImagePipeline": "get_hidream_o1_image_post_process_func",
     "StableDiffusionXLPipeline": "get_sdxl_image_post_process_func",
     "Krea2Pipeline": "get_krea2_post_process_func",
@@ -882,6 +924,7 @@ _DIFFUSION_IR_OP_PRIORITY_FUNCS = {
     "Cosmos3OmniPipeline": "get_cosmos3_ir_op_priority_func",
     "Cosmos3MultiviewPipeline": "get_cosmos3_ir_op_priority_func",
     "Cosmos3NanoSimBimanualPipeline": "get_cosmos3_ir_op_priority_func",
+    "Cosmos3NanoSimAutoPipeline": "get_cosmos3_ir_op_priority_func",
 }
 
 _DIFFUSION_PRE_PROCESS_FUNCS = {
@@ -923,6 +966,7 @@ _DIFFUSION_PRE_PROCESS_FUNCS = {
     "Cosmos3OmniPipeline": "get_cosmos3_pre_process_func",
     "Cosmos3MultiviewPipeline": "get_cosmos3_multiview_pre_process_func",
     "Cosmos3NanoSimBimanualPipeline": "get_cosmos3_nano_sim_bimanual_pre_process_func",
+    "Cosmos3NanoSimAutoPipeline": "get_cosmos3_nano_sim_auto_pre_process_func",
     "MammothModa2DiTPipeline": "get_mammoth_moda2_pre_process_func",
     "Kandinsky6TI2VAPipeline": "get_kandinsky6_pre_process_func",
     "Flux3Pipeline": "get_flux3_pre_process_func",

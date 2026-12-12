@@ -105,6 +105,7 @@ STRUCTURED_PAYLOAD_KEYS = frozenset(
         "segmentation",
         "video_segmentation",
         "video_depth",
+        "video_bodies",
         # Point-cloud output served alongside video (Cosmos3 and similar).
         "lidar",
         # Duo's packed AV latents and the Codec stage's decoded packets. Without

@@ -2,12 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Guard the lazy import of the optional Mooncake connectors.
 
-``mooncake`` is only needed when a stage selects a Mooncake connector, but an
-eager re-export in ``vllm_omni.distributed.omni_connectors`` used to load it in
-every process that imported ``vllm_omni`` -- including the short-lived
-subprocesses vLLM spawns to inspect model architectures, where a broken
-``mooncake`` build aborts the interpreter and surfaces as
-``Model architectures [...] failed to be inspected``.
+An eager re-export in ``vllm_omni.distributed.omni_connectors`` used to load
+the native KV connector in every process that imported ``vllm_omni``,
+including the subprocesses that vLLM uses to inspect model architectures.
+vLLM can also probe the optional Mooncake EP backend for CUDA fused MoE.
+That independent probe must not load the KV connector.
 """
 
 import subprocess
@@ -37,43 +36,33 @@ def _run(code: str) -> subprocess.CompletedProcess:
     )
 
 
-def test_import_vllm_omni_does_not_load_mooncake():
+@pytest.mark.parametrize("module_name", ["vllm_omni", "vllm_omni.distributed"])
+def test_import_keeps_mooncake_connectors_lazy(module_name):
     proc = _run(
-        """
+        f"""
+        import importlib
         import sys
 
-        import vllm_omni
+        ep_probe = {{"mooncake", "mooncake._ep", "mooncake.ep"}}
+        connector_modules = (".mooncake_store_connector", ".mooncake_transfer_engine_connector")
+        attempted_imports = []
 
-        leaked = [
-            m
-            for m in sys.modules
-            if m == "mooncake"
-            or m.startswith("mooncake.")
-            or m.endswith((".mooncake_store_connector", ".mooncake_transfer_engine_connector"))
-        ]
-        assert not leaked, f"importing vllm_omni pulled in a Mooncake connector: {leaked}"
-        print("OK")
-        """
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert "OK" in proc.stdout
+        def is_connector(name):
+            return name.endswith(connector_modules) or (
+                name.startswith("mooncake.") and name not in ep_probe
+            )
 
+        class WatchConnectorImports:
+            def find_spec(self, fullname, path=None, target=None):
+                if is_connector(fullname):
+                    attempted_imports.append(fullname)
 
-def test_import_distributed_does_not_load_mooncake():
-    proc = _run(
-        """
-        import sys
-
-        import vllm_omni.distributed
-
-        leaked = [
-            m
-            for m in sys.modules
-            if m == "mooncake"
-            or m.startswith("mooncake.")
-            or m.endswith((".mooncake_store_connector", ".mooncake_transfer_engine_connector"))
-        ]
-        assert not leaked, f"importing vllm_omni.distributed pulled in a Mooncake connector: {leaked}"
+        sys.meta_path.insert(0, WatchConnectorImports())
+        importlib.import_module({module_name!r})
+        leaked = [name for name in sys.modules if is_connector(name)]
+        assert not attempted_imports and not leaked, (
+            f"importing {module_name} attempted Mooncake connectors {{attempted_imports}} and loaded {{leaked}}"
+        )
         print("OK")
         """
     )
