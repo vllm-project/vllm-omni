@@ -695,12 +695,13 @@ class LingBotAttentionBlock(nn.Module):
         modulation = self.modulation.unsqueeze(1) + timestep_projection.float()
         shift_msa, scale_msa, gate_msa, shift_ffn, scale_ffn, gate_ffn = modulation.chunk(6, dim=2)
 
-        # The opt-in NPU graph implements BF16 residual boundaries. Its eager
-        # fallback must compute the same operations when a lease is unavailable.
+        # Ascend norm3 requires the residual to match its BF16 affine parameters,
+        # including in eager mode when no post-attention graph is installed.
         use_leased_attention = hasattr(self, "_lingbot_leased_post_attention")
+        preserve_residual_dtype = hidden_states.device.type == "npu" or use_leased_attention
         residual_dtype = hidden_states.dtype
         hidden_grid = hidden_states.unflatten(1, (num_frames, tokens_per_frame))
-        norm_input = hidden_states.float() if use_leased_attention else hidden_states
+        norm_input = hidden_states.float() if preserve_residual_dtype else hidden_states
         normalized = self.norm1(norm_input).float().unflatten(1, (num_frames, tokens_per_frame))
         normalized = (normalized * (1 + scale_msa) + shift_msa).flatten(1, 2).to(self.self_attn.norm_q.weight.dtype)
         if use_leased_attention:
@@ -729,14 +730,14 @@ class LingBotAttentionBlock(nn.Module):
             if lease is None:
                 hidden_grid = hidden_grid + attention_output.unflatten(1, (num_frames, tokens_per_frame)) * gate_msa
                 hidden_states = hidden_grid.flatten(1, 2)
-                if use_leased_attention:
+                if preserve_residual_dtype:
                     hidden_states = hidden_states.to(residual_dtype)
                 if camera_scale is None:
                     camera_scale, camera_shift = (
                         self.camera_modulation(camera_hidden_states) if camera_modulation is None else camera_modulation
                     )
                 hidden_states = (1 + camera_scale) * hidden_states + camera_shift
-                if use_leased_attention:
+                if preserve_residual_dtype:
                     hidden_states = hidden_states.to(residual_dtype)
                 cross_normalized = self.norm3(hidden_states)
             else:
@@ -746,12 +747,12 @@ class LingBotAttentionBlock(nn.Module):
             hidden_states = hidden_states + attention_output
 
         hidden_grid = hidden_states.unflatten(1, (num_frames, tokens_per_frame))
-        norm_input = hidden_states.float() if use_leased_attention else hidden_states
+        norm_input = hidden_states.float() if preserve_residual_dtype else hidden_states
         normalized = self.norm2(norm_input).float().unflatten(1, (num_frames, tokens_per_frame))
         normalized = (normalized * (1 + scale_ffn) + shift_ffn).flatten(1, 2).to(self.self_attn.norm_q.weight.dtype)
         ffn_output = self.ffn(normalized).unflatten(1, (num_frames, tokens_per_frame))
         hidden_states = (hidden_grid + ffn_output * gate_ffn).flatten(1, 2)
-        if use_leased_attention:
+        if preserve_residual_dtype:
             hidden_states = hidden_states.to(residual_dtype)
         return hidden_states, cast(LingBotAttentionCache, cross_cache)
 

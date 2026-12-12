@@ -124,6 +124,8 @@ if TYPE_CHECKING:
 LINGBOT_DMD_TIMESTEP_INDICES = (0, 250, 500, 750)
 _CAMERA_SPATIAL_FOLD = 8
 _MAX_PIXEL_AREA = 480 * 832
+# Per request and rank. Covers 4096 source frames at the maximum supported area.
+_MAX_INITIAL_NOISE_BYTES = 512 * 1024 * 1024
 _MAX_SOURCE_IMAGE_PIXELS = 4096 * 4096
 _MAX_SEQUENCE_LENGTH = 512
 # Distinct prompts whose text encodes are kept. One entry is a single padded
@@ -1654,6 +1656,22 @@ class LingBotWorldCausalDMDPipeline(
             self._prompt_embeds_cache.popitem(last=False)
         return prompt_embeds
 
+    def _finite_noise_shape(self, inputs: _LingBotRequestInputs) -> tuple[int, int, int, int, int]:
+        shape = (
+            1,
+            self.transformer.config.out_channels,
+            inputs.num_latent_frames,
+            inputs.height // self.vae_scale_factor_spatial,
+            inputs.width // self.vae_scale_factor_spatial,
+        )
+        required = math.prod(shape) * torch.float32.itemsize
+        if required > _MAX_INITIAL_NOISE_BYTES:
+            raise ValueError(
+                f"LingBot initial noise requires {required} bytes, exceeding the per-request limit of "
+                f"{_MAX_INITIAL_NOISE_BYTES} bytes. Reduce num_frames or resolution."
+            )
+        return shape
+
     def forward(self, req: DiffusionRequestBatch) -> DiffusionOutput:
         inputs = self._parse_request(req)
         if inputs.camera_action_script is not None:
@@ -1680,6 +1698,7 @@ class LingBotWorldCausalDMDPipeline(
                 "LingBot realtime ticks currently require output_type='latent'; "
                 "stateful streaming VAE decode is a separate integration step."
             )
+        noise_shape = self._finite_noise_shape(inputs) if tick is None else None
         session_state: _LingBotARSessionState | None = None
         if tick is not None:
             if tick.prompt is not None and " ".join(tick.prompt.split()) != " ".join(inputs.prompt.split()):
@@ -1788,12 +1807,12 @@ class LingBotWorldCausalDMDPipeline(
         # deliberately retain their online, one-block-at-a-time RNG contract.
         initial_noise = (
             randn_tensor(
-                (1, self.transformer.config.out_channels, *condition.shape[2:]),
+                noise_shape,
                 generator=inputs.generator,
                 device=self.device,
                 dtype=torch.float32,
             )
-            if tick is None
+            if noise_shape is not None
             else None
         )
         generated_blocks: list[torch.Tensor] = []
@@ -2113,6 +2132,7 @@ class LingBotWorldCausalDMDPipeline(
                 "camera_action_script must contain one action list per generated chunk; "
                 f"got {len(inputs.camera_action_script)} chunks for {total_chunks} requested chunks."
             )
+        noise_shape = self._finite_noise_shape(inputs)
         dtype = self.transformer.dtype
         prompt_embeds = self.encode_prompt(
             inputs.prompt,
@@ -2149,13 +2169,7 @@ class LingBotWorldCausalDMDPipeline(
             "inputs": inputs,
             # Request-owned only: no future horizon is allocated for AR ticks.
             "initial_noise": randn_tensor(
-                (
-                    1,
-                    self.transformer.config.out_channels,
-                    inputs.num_latent_frames,
-                    inputs.height // self.vae_scale_factor_spatial,
-                    inputs.width // self.vae_scale_factor_spatial,
-                ),
+                noise_shape,
                 generator=inputs.generator,
                 device=self.device,
                 dtype=torch.float32,

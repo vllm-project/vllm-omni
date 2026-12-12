@@ -80,7 +80,8 @@ def test_fp64_rotary_matches_official_complex_rotation_after_model_bfloat16_cast
 
 
 @pytest.mark.parametrize("input_dtype", [torch.bfloat16, torch.float32])
-def test_block_keeps_non_bfloat16_representable_residual(input_dtype):
+@pytest.mark.parametrize("ascend", [False, True])
+def test_block_residual_precision_without_lease(input_dtype, ascend):
     module = attention_tests._load_module()
     model = _tiny_model(module, num_layers=1).bfloat16()
     block = model.blocks[0]
@@ -107,12 +108,25 @@ def test_block_keeps_non_bfloat16_representable_residual(input_dtype):
     block.cross_attn = CrossAttention()
     block.ffn = FeedForward()
     block.norm3 = nn.Identity()
-    block.camera_modulation = lambda value: (torch.zeros_like(value), torch.zeros_like(value))
+    # Each increment rounds away separately in BF16, but their sum would not.
+    camera_shift = 0.003 if ascend and input_dtype == torch.bfloat16 else 0.0
+    block.camera_modulation = lambda value: (torch.zeros_like(value), torch.full_like(value.float(), camera_shift))
     with torch.no_grad():
         block.modulation.zero_()
     hidden = torch.ones(1, 4, dim, dtype=input_dtype)
+    if ascend:
+        # Exercise the eager NPU branch with CPU storage and no graph installed.
+        class AscendTensor(torch.Tensor):
+            @property
+            def device(self):
+                return SimpleNamespace(type="npu")
+
+        hidden = hidden.as_subclass(AscendTensor)
     norm_dtypes = []
-    block.norm1.register_forward_hook(lambda layer, inputs, output: norm_dtypes.append(output.dtype))
+    cross_dtypes = []
+    block.norm3.register_forward_pre_hook(lambda layer, inputs: cross_dtypes.append(inputs[0].dtype))
+    for norm in (block.norm1, block.norm2):
+        norm.register_forward_pre_hook(lambda layer, inputs: norm_dtypes.append(inputs[0].dtype))
     projection = torch.zeros(1, 1, 6, dim)
     projection[:, :, 2] = 0.001
     actual, _ = block(
@@ -127,7 +141,12 @@ def test_block_keeps_non_bfloat16_representable_residual(input_dtype):
         update_cache=False,
         rotary_emb=(torch.ones(4, 1), torch.zeros(4, 1)),
     )
-    assert norm_dtypes == [input_dtype]
+    assert norm_dtypes == [torch.float32 if ascend else input_dtype, torch.float32]
+    assert cross_dtypes == [input_dtype if ascend else torch.float32]
+    if ascend and input_dtype == torch.bfloat16:
+        assert actual.dtype == torch.bfloat16
+        assert torch.equal(actual, hidden)
+        return
     assert actual.dtype == torch.float32
     torch.testing.assert_close(actual, torch.full_like(actual, 1.001), rtol=0, atol=0)
     assert not torch.equal(actual, actual.bfloat16().float())

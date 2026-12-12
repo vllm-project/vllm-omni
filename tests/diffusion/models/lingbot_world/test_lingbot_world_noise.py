@@ -59,9 +59,27 @@ def _pipeline():
     return pipeline, transformer
 
 
+@pytest.mark.parametrize("stepwise", [False, True])
+def test_finite_noise_budget_checked_before_conditioning(monkeypatch, stepwise):
+    pipeline, _ = _pipeline()
+    # Two blocks of FP32 noise at the fixture's 2x2 latent resolution.
+    required = 16 * 6 * 2 * 2 * 4
+    monkeypatch.setattr(base.lingbot_pipeline, "_MAX_INITIAL_NOISE_BYTES", required - 1)
+    monkeypatch.setattr(pipeline, "encode_prompt", lambda *a, **kw: pytest.fail("started conditioning"))
+    with pytest.raises(ValueError, match=rf"initial noise.*{required} bytes.*{required - 1} bytes"):
+        if stepwise:
+            state = base._stepwise_state(num_frames=21, seed=42)
+            with pipeline.bind_ar_diffusion_state(state.request_id, base._FakeARState(state.request_id)):
+                pipeline.prepare_encode(state)
+        else:
+            pipeline(base._request(sampling=_sampling(2, 42)))
+
+
 @pytest.mark.parametrize("chunks", [1, 2, 17])
 @pytest.mark.parametrize("seed", [17, 42])
-def test_finite_request_and_stepwise_match_native_initial_renoise_and_next_draw(chunks, seed):
+def test_finite_request_and_stepwise_match_native_initial_renoise_and_next_draw(chunks, seed, monkeypatch):
+    # An exact fit must preserve both the native draw order and the generator state.
+    monkeypatch.setattr(base.lingbot_pipeline, "_MAX_INITIAL_NOISE_BYTES", 16 * chunks * 3 * 2 * 2 * 4)
     expected_initial, expected_output, expected_state = _reference(seed, chunks, finite=True)
     request_pipeline, request_transformer = _pipeline()
     sampling = _sampling(chunks, seed)
@@ -102,7 +120,8 @@ def test_finite_request_and_stepwise_match_native_initial_renoise_and_next_draw(
 
 
 @pytest.mark.parametrize("seed", [17, 42])
-def test_two_unknown_horizon_ticks_keep_legacy_incremental_generator_state(seed):
+def test_two_unknown_horizon_ticks_keep_legacy_incremental_generator_state(seed, monkeypatch):
+    monkeypatch.setattr(base.lingbot_pipeline, "_MAX_INITIAL_NOISE_BYTES", 1)
     expected_initial, expected_output, expected_state = _reference(seed, 2, finite=False)
     pipeline, transformer = _pipeline()
     ar_state = base._FakeARState("world-1")

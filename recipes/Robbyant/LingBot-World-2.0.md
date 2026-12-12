@@ -51,7 +51,10 @@ counts must be `9 + 12k` for a non-negative integer `k`; for example, 129 frames
 produce eleven AR blocks. Both camera files must contain the same number of
 source frames, at least as many as requested and at most 4096. The runtime
 consumes only the prefix needed by the request. Longer rollouts also require
-sufficient device memory.
+sufficient device memory. Finite requests have a 512 MiB limit per rank
+for the FP32 initial noise buffer. Reduce the frame count if the pipeline
+rejects a request over this limit. Conditioning and KV caches use additional
+memory.
 
 Finite offline and stepwise requests draw their complete initial noise
 before denoising and take one slice per chunk. Re-noising uses the same
