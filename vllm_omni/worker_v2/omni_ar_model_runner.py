@@ -34,7 +34,7 @@ from vllm.v1.worker.gpu.spec_decode.utils import get_drafter_hidden_states
 from vllm.v1.worker.workspace import use_workspace_lane
 
 from vllm_omni.core.sched.omni_scheduling_coordinator import uses_native_qwen3_omni_resumable
-from vllm_omni.data_entry_keys import OmniPayload, flatten_payload
+from vllm_omni.data_entry_keys import OmniPayload, flatten_payload, returns_stage_payload
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
     OmniKVTransferManager,
 )
@@ -555,6 +555,9 @@ class OmniARModelRunner(OmniGPUModelRunner):
             multimodal_outputs=multimodal_outputs if publish_multimodal else None,
             input_batch=input_batch if publish_multimodal else None,
             async_chunk=async_chunk,
+            final_stage_req_ids=(
+                self._final_stage_request_ids(input_batch.req_ids) if need_pooler and async_chunk else frozenset()
+            ),
             engine_output_type=engine_output_type,
             # Connector senders drop the orchestrator pooler. Stage 0 still
             # partitions latent off the client channel and publishes it once
@@ -876,6 +879,30 @@ class OmniARModelRunner(OmniGPUModelRunner):
             pooler.append(flatten_payload(payload))
         return pooler
 
+    def _final_stage_request_ids(self, req_ids: list[str]) -> frozenset[str]:
+        """Snapshot requests without a downstream consumer before state cleanup."""
+        buffers = getattr(getattr(self.model_state, "intermediate_buffer", None), "buffers", {})
+        if not buffers:
+            return frozenset()
+        stage_id = getattr(self.model_config, "stage_id", 0)
+        req_id_to_index = self.req_states.req_id_to_index
+        final_req_ids = set()
+        for req_id in req_ids:
+            req_index = req_id_to_index.get(req_id)
+            if req_index is None:
+                continue
+            try:
+                info = buffers[req_index]
+                if not isinstance(info, dict) or returns_stage_payload(info):
+                    continue
+                final_stage = info.get("omni_final_stage_id")
+                if final_stage is not None and not isinstance(final_stage, bool) and int(final_stage) <= stage_id:
+                    final_req_ids.add(req_id)
+            except (KeyError, IndexError, TypeError, ValueError):
+                # Missing or malformed metadata must not discard a payload.
+                continue
+        return frozenset(final_req_ids)
+
     @staticmethod
     def _build_async_chunk_outputs_from_mm(
         mm_outputs: dict[str, Any],
@@ -888,6 +915,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
         engine_output_type: str = "audio",
         finalize_pooler_payload: Any | None = None,
         client_output_keys: tuple[str, ...] = (),
+        final_stage_req_ids: frozenset[str] = frozenset(),
     ) -> tuple[list[dict[str, Any] | None] | None, list[dict[str, Any] | None] | None]:
         """Build async-chunk payloads without materializing hidden on CPU.
 
@@ -931,7 +959,7 @@ class OmniARModelRunner(OmniGPUModelRunner):
             if finalize_pooler_payload is not None:
                 flat = flatten_payload(finalize_pooler_payload(flat, multimodal_outputs=mm_outputs, idx=i))
             inter_stage, client_mm = partition_flat_payload(flat, client_output_keys)
-            inter_stage_list.append(inter_stage or None)
+            inter_stage_list.append(None if req_id in final_stage_req_ids else inter_stage or None)
             client_mm_list.append(client_mm or None)
 
         return (
@@ -1265,6 +1293,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         request_errors: tuple[torch.Tensor, str] | None = None,
         num_rejected_tokens: torch.Tensor | None = None,
         hidden_state_slices: dict[str, torch.Tensor] | None = None,
+        final_stage_req_ids: frozenset[str] = frozenset(),
     ):
         self.model_runner_output = model_runner_output
         self.sampler_output = sampler_output
@@ -1272,6 +1301,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
         self.pending_aux_output = pending_aux_output
         self.copy_event = copy_event if copy_event is not None else torch.cuda.Event(blocking=True)
         self._async_chunk = bool(async_chunk)
+        self._final_stage_req_ids = frozenset(final_stage_req_ids)
         self._engine_output_type = engine_output_type
         # None preserves the historical split whenever async_chunk is on.
         # Callers that keep an orchestrator bridge pass False.
@@ -1525,6 +1555,12 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                     pooler_client is not None and len(pooler_client) != self._num_reqs
                 ):
                     raise ValueError("Model-owned output snapshot does not match the request batch")
+                if self._final_stage_req_ids:
+                    filtered_inter = [
+                        None if (i < len(self._req_ids) and self._req_ids[i] in self._final_stage_req_ids) else payload
+                        for i, payload in enumerate(pooler_inter)
+                    ]
+                    pooler_inter = None if all(item is None for item in filtered_inter) else filtered_inter
             elif self._streaming_audio is None:
                 # In-stage PCM already owns its request partition. Building
                 # generic code payloads here would immediately discard them.
@@ -1539,6 +1575,7 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                     self._engine_output_type,
                     self._finalize_pooler_payload,
                     self._client_output_keys,
+                    self._final_stage_req_ids,
                 )
             if self._streaming_audio is not None:
                 pooler_inter, pooler_client = None, self._streaming_audio.get_output()
