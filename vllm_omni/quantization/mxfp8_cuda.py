@@ -17,6 +17,6 @@ class CUDAMxfp8OnlineLinearMethod(VllmMxfp8OnlineLinearMethod):
 
     def __init__(self) -> None:
         capability = current_platform.get_device_capability()
-        if not current_platform.is_cuda() or capability is None or capability.to_int() not in (100, 103, 107):
-            raise NotImplementedError("CUDA diffusion MXFP8 requires SM100, SM103 or SM107")
+        if not current_platform.is_cuda() or capability is None or capability.to_int() not in (100, 103, 107, 120, 121):
+            raise NotImplementedError("CUDA diffusion MXFP8 requires SM100, SM103, SM107, SM120 or SM121")
         super().__init__()

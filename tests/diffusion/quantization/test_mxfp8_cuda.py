@@ -30,14 +30,14 @@ from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config
 from vllm_omni.quantization import build_quant_config
 from vllm_omni.quantization.mxfp8_cuda import CUDAMxfp8OnlineLinearMethod
 
-pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": "B200"})]
+pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, *hardware_marks(res={"cuda": ["B200", "RTX5090"]})]
 
 
 @pytest.fixture
 def cuda_mxfp8():
     capability = current_platform.get_device_capability()
-    if not current_platform.is_cuda() or capability is None or capability.to_int() not in (100, 103, 107):
-        pytest.skip("Requires SM100, SM103 or SM107")
+    if not current_platform.is_cuda() or capability is None or capability.to_int() not in (100, 103, 107, 120, 121):
+        pytest.skip("Requires SM100, SM103, SM107, SM120 or SM121")
     config = build_quant_config("mxfp8", ignored_layers=["skip"])
     od_config = OmniDiffusionConfig(model="test", dtype=torch.bfloat16, quantization_config=config)
     vllm_config = create_diffusion_vllm_config(torch.device("cuda:0"), od_config)
@@ -80,7 +80,12 @@ def test_cuda_mxfp8_online_linear(cuda_mxfp8, dtype, shape, bias):
     finalize_layerwise_processing(layer, model_config=None)
     assert layer.weight.dtype == torch.float8_e4m3fn
     assert layer.weight_scale.dtype == torch.uint8
-    assert type(layer.quant_method.kernel).__name__ == "FlashInferCutedslMxfp8LinearKernel"
+    expected_kernel = (
+        "FlashInferCutlassMxfp8LinearKernel"
+        if current_platform.is_device_capability_family(120)
+        else "FlashInferCutedslMxfp8LinearKernel"
+    )
+    assert type(layer.quant_method.kernel).__name__ == expected_kernel
     actual = layer(inputs)[0]
     assert actual.shape == (*shape[:-1], 256)
     assert actual.dtype == dtype
