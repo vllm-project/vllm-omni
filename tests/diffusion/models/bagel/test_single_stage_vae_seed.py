@@ -39,7 +39,6 @@ def _pipeline(vae_draws: list[torch.Tensor]) -> BagelPipeline:
     bagel.prepare_prompts.side_effect = lambda **kwargs: _step_inputs()
 
     def update_vae(vae, past_key_values, **kwargs):
-        # Stands in for the posterior sample: mean + std * randn_like(mean).
         vae_draws.append(torch.randn(8))
         return past_key_values
 
@@ -90,7 +89,7 @@ def test_vae_sample_follows_the_request_seed_not_the_previous_request():
 
     torch.manual_seed(1)
     _img2img(pipeline, seed=42)
-    torch.manual_seed(2)  # a previous request with another seed
+    torch.manual_seed(2)
     torch.randn(100)
     _img2img(pipeline, seed=42)
     _img2img(pipeline, seed=7)

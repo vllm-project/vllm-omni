@@ -911,8 +911,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 # detect image-generation requests and apply their own prompt
                 # rewrites (e.g. query-token expansion, placeholder injection).
                 mm_processor_kwargs["modalities"] = ["img2img"] if is_img2img else ["image"]
-                # Seed the source image's VAE posterior sample with the request
-                # seed, as /v1/images/edits does, so img2img is reproducible.
                 image_seed = extra_body.get("seed")
                 if image_seed is None:
                     image_seed = getattr(request, "seed", None)

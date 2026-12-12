@@ -20,6 +20,7 @@ import torch
 from PIL import Image
 from vllm.exceptions import VLLMValidationError
 from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem, PlaceholderRange
+from vllm.multimodal.utils import strip_covered_mm_data
 
 from vllm_omni.diffusion.models.bagel.autoencoder import AutoEncoderParams
 from vllm_omni.model_executor.mm_request_rng import MM_RNG_ITEM_KEY, RequestRNGProvider, supports_mm_request_rng
@@ -35,6 +36,7 @@ from vllm_omni.model_executor.models.bagel.bagel import (
     VAEEncoder,
 )
 from vllm_omni.model_executor.stage_input_processors.bagel import expand_cfg_prompts, expand_cfg_prompts_think
+from vllm_omni.worker_v2.mm_request_rng import MMRequestRNGState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -50,9 +52,6 @@ TINY_AE = AutoEncoderParams(
     scale_factor=0.3611,
     shift_factor=0.1159,
 )
-
-
-# ---------------------------------------------------------------- processor
 
 
 def _hf_processor(calls: list[dict]) -> OmniBagelProcessor:
@@ -144,9 +143,6 @@ def test_invalid_seed_is_rejected(seed):
         processor.apply(inputs, None)
 
 
-# -------------------------------------------------------------------- model
-
-
 def _model() -> OmniBagelForConditionalGeneration:
     model = OmniBagelForConditionalGeneration.__new__(OmniBagelForConditionalGeneration)
     torch.nn.Module.__init__(model)
@@ -202,7 +198,6 @@ def test_seeded_latent_follows_the_seed_not_the_global_rng():
 
     assert torch.equal(first, second)
     assert not torch.equal(first, other)
-    # The seeded draw leaves the worker's global RNG alone.
     torch.manual_seed(1)
     _seeded_latent(model, pixels, 42, "d")
     assert torch.equal(torch.get_rng_state(), global_state)
@@ -264,7 +259,43 @@ def test_rng_items_must_accompany_seeds():
         model._img2img_rng_items({MM_RNG_ITEM_KEY: torch.tensor([[3, 0]])}, 1)
 
 
-# --------------------------------------------------------------- companions
+def _readmitted(feature: MultiModalFeatureSpec) -> list[MultiModalFeatureSpec]:
+    return strip_covered_mm_data([feature], num_computed_tokens=1, uses_mrope=False)
+
+
+def test_readmission_after_prefix_hit_keeps_the_seeded_plan():
+    model = _model()
+    state = MMRequestRNGState(model)
+    feature = _feature(32, 48, 42)
+    state.add_request("req", [feature])
+    plan = state.plans["req"]
+
+    stripped = _readmitted(feature)
+    assert stripped[0].data is None
+    state.add_request("req", stripped)
+
+    assert state.plans["req"] is plan and plan.seed == 42 and list(plan.specs) == [0]
+
+
+def test_prefix_hit_admission_takes_the_seed_once_the_image_must_be_encoded():
+    model = _model()
+    state = MMRequestRNGState(model)
+    feature = _feature(32, 48, 42)
+    state.add_request("req", _readmitted(feature))
+    assert state.plans["req"].seed is None
+
+    state.add_request("req", [feature])
+
+    assert state.plans["req"].seed == 42 and list(state.plans["req"].specs) == [0]
+
+
+def test_readmission_with_another_seed_is_still_rejected():
+    model = _model()
+    state = MMRequestRNGState(model)
+    state.add_request("req", [_feature(32, 48, 42)])
+
+    with pytest.raises(ValueError, match="plan changed"):
+        state.add_request("req", [_feature(32, 48, 7)])
 
 
 @pytest.mark.parametrize("expand", [expand_cfg_prompts, expand_cfg_prompts_think])

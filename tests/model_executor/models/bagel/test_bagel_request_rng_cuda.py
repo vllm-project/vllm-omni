@@ -27,7 +27,7 @@ def test_seeded_cuda_latent_is_reproducible_and_matches_the_plan(dtype):
     model.vae.to(device="cuda", dtype=dtype)
     pixels = (torch.rand(3, 64, 96) * 2 - 1).to(device="cuda", dtype=dtype)
 
-    torch.manual_seed(1)  # also seeds the CUDA default generator
+    torch.manual_seed(1)
     first = cpu_cases._seeded_latent(model, pixels, 42, "a")
     torch.manual_seed(2)
     torch.randn(1000, device="cuda")

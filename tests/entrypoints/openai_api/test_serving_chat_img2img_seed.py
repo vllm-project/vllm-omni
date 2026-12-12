@@ -18,6 +18,8 @@ from PIL import Image
 from vllm import SamplingParams
 
 from tests.entrypoints.openai_api import test_serving_chat_ar_cap as harness
+from vllm_omni.entrypoints.openai.protocol.chat_completion import OmniChatCompletionRequest
+from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -34,11 +36,18 @@ class _CapturingEngine(harness._EngineStub):
         return super().generate(**kwargs)
 
 
-def _run(monkeypatch, *, reference_images, extra_body, request_seed=None) -> dict[str, Any]:
+def _run(monkeypatch, *, reference_images, extra_body=None, request_seed=None, request=None) -> dict[str, Any]:
     captured: dict[str, Any] = {}
     engine = _CapturingEngine(captured)
     chat = harness._build_chat(monkeypatch, engine)
-    monkeypatch.setattr(chat, "_normalize_diffusion_request_args", lambda request: ({}, dict(extra_body)))
+    if request is None:
+        monkeypatch.setattr(chat, "_normalize_diffusion_request_args", lambda request: ({}, dict(extra_body)))
+    else:
+        monkeypatch.setattr(
+            chat,
+            "_normalize_diffusion_request_args",
+            OmniOpenAIServingChat._normalize_diffusion_request_args.__get__(chat),
+        )
     monkeypatch.setattr(
         chat, "_extract_diffusion_prompt_and_images_from_messages", lambda messages: ("add a hat", reference_images)
     )
@@ -47,8 +56,9 @@ def _run(monkeypatch, *, reference_images, extra_body, request_seed=None) -> dic
         "_build_sampling_params_list_from_request",
         lambda request: [SamplingParams(max_tokens=4353), SamplingParams()],
     )
-    request = harness._chat_request(["image"])
-    request.seed = request_seed
+    if request is None:
+        request = harness._chat_request(["image"])
+        request.seed = request_seed
     asyncio.run(chat._create_chat_completion(request, None))
     return captured["prompt"]
 
@@ -75,3 +85,16 @@ def test_chat_text2img_does_not_set_a_vae_seed(monkeypatch):
     prompt = _run(monkeypatch, reference_images=[], extra_body={"seed": 42})
 
     assert prompt["mm_processor_kwargs"] == {"modalities": ["image"]}
+
+
+def test_root_seed_of_a_real_request_reaches_the_vae_sample(monkeypatch):
+    request = OmniChatCompletionRequest(
+        model="bagel",
+        messages=[{"role": "user", "content": "add a hat"}],
+        modalities=["image"],
+        seed=42,
+    )
+
+    prompt = _run(monkeypatch, reference_images=[_png_b64()], request=request)
+
+    assert prompt["mm_processor_kwargs"]["vae_generator_seed"] == 42

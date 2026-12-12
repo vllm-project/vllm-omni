@@ -6,14 +6,12 @@ from dataclasses import replace
 from math import isqrt
 from typing import Any
 
-import numpy as np
 import torch
 import torch.nn as nn
 from transformers import BatchFeature
 from transformers.image_transforms import to_pil_image
 from vllm.config import VllmConfig
 from vllm.config.multimodal import BaseDummyOptions
-from vllm.exceptions import VLLMValidationError
 from vllm.inputs import ModalityData, MultiModalDataDict
 from vllm.model_executor.layers.layernorm import RMSNorm as VllmRMSNorm
 from vllm.model_executor.layers.linear import (
@@ -67,13 +65,14 @@ from vllm_omni.diffusion.models.bagel.image_transforms import (
     vit_size,
 )
 from vllm_omni.diffusion.models.bagel.pipeline_bagel import default_ae_params
-from vllm_omni.model_executor.mm_request_rng import MM_RNG_ITEM_KEY, RandomDrawSpec, RequestRNGProvider
+from vllm_omni.model_executor.mm_request_rng import (
+    MM_RNG_ITEM_KEY,
+    RandomDrawSpec,
+    RequestRNGProvider,
+    validate_vae_generator_seed,
+)
 
-# Request seed for the posterior sample of each img2img source image. Set by
-# the serving layer in mm_processor_kwargs, carried per image to the encoder.
 VAE_GENERATOR_SEED = "vae_generator_seed"
-# (height, width) of each seeded img2img VAE input. Kept on CPU with the seed
-# so the worker can plan the draw even when the pixels were already released.
 VAE_PIXEL_HW = "vae_pixel_hw_img2img"
 
 
@@ -266,17 +265,10 @@ class OmniBagelDataParser(MultiModalDataParser):
 class OmniBagelMultiModalProcessor(BaseMultiModalProcessor[OmniBagelProcessingInfo]):
     IMG2IMG_PLACEHOLDER = "<|fim_middle|>"
 
-    @staticmethod
-    def _validate_vae_generator_seed(seed: object) -> int:
-        # The per-image transport field is torch.long.
-        if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)) or not -(2**63) <= seed < 2**63:
-            raise VLLMValidationError("BAGEL vae_generator_seed must be a signed 64-bit integer")
-        return int(seed)
-
     def apply(self, inputs, timing_ctx):
         seed = inputs.hf_processor_mm_kwargs.get(VAE_GENERATOR_SEED)
         if seed is not None:
-            self._validate_vae_generator_seed(seed)
+            validate_vae_generator_seed(seed, "BAGEL")
         num_img2img = inputs.mm_data_items.get_all_counts().get("img2img", 0)
         if num_img2img:
             token_id = self.info.get_tokenizer().get_vocab().get(self.IMG2IMG_PLACEHOLDER)
@@ -464,7 +456,6 @@ class VAEEncoder(nn.Module):
         return self.sample_latent(self.encoder(x), generator=generator)
 
     def sample_latent(self, moments: torch.Tensor, generator: torch.Generator | None = None) -> torch.Tensor:
-        """Sample the posterior given the encoder's mean/log-variance moments."""
         z = self.reg(moments, generator=generator)
         return self.scale_factor * (z - self.shift_factor)
 
@@ -515,9 +506,6 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
         ],
     }
 
-    # The posterior sample of each img2img source image is drawn from a
-    # per-request generator seeded with the request seed (MRv2 request RNG),
-    # so it does not depend on the worker's global RNG or on earlier requests.
     supports_mm_request_rng = True
     mm_rng_seed_field = VAE_GENERATOR_SEED
     _mm_rng_provider: RequestRNGProvider | None = None
@@ -691,7 +679,6 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
         self._mm_rng_provider = provider
 
     def _vae_draw_spec(self, height: int, width: int) -> RandomDrawSpec:
-        """Shape, dtype and device of the posterior noise for one source image."""
         weight = self.vae.encoder.conv_out.weight
         if height % self.downsample or width % self.downsample:
             raise ValueError("img2img source dimensions must align with the VAE downsample factor")
@@ -714,7 +701,6 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
 
     @staticmethod
     def advance_mm_rng(generator: torch.Generator, spec: RandomDrawSpec) -> None:
-        # Consume exactly what DiagonalGaussian draws for this image.
         torch.randn(spec.shape, generator=generator, dtype=spec.dtype, device=spec.device)
 
     def _parse_and_validate_multimodal_inputs(self, **kwargs: object) -> dict:
@@ -784,7 +770,6 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
         return tuple(results)
 
     def _img2img_rng_items(self, multimodal_input, num_images: int) -> list[tuple[int, int]] | None:
-        """Return the request RNG item of each image, or None for unseeded input."""
         seeds = multimodal_input.get(VAE_GENERATOR_SEED)
         rng_items = multimodal_input.get(MM_RNG_ITEM_KEY)
         if seeds is None:
@@ -804,7 +789,6 @@ class OmniBagelForConditionalGeneration(BagelForConditionalGeneration):
             return self.vae.encode(pixel_values)
         moments = self.vae.encoder(pixel_values)
         mean = moments.chunk(2, dim=self.vae.reg.chunk_dim)[0]
-        # The provider checks the actual posterior against the admission plan.
         spec = RandomDrawSpec(tuple(mean.shape), mean.dtype, mean.device)
         with self._mm_rng_provider.sample(*rng_item, spec) as generator:
             return self.vae.sample_latent(moments, generator=generator)

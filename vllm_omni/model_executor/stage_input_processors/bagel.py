@@ -54,12 +54,6 @@ def frame_prompt(prompt: dict[str, Any] | str, sampling_params_list: Any) -> dic
 
 
 def _with_source_image(companion: dict[str, Any], prompt: dict[str, Any], mm_data: Any) -> dict[str, Any]:
-    """Attach the source image of *prompt* to an img2img companion prompt.
-
-    The companion inherits the request's ``vae_generator_seed`` so that its
-    posterior sample of the source image is the same as the main request's;
-    the CFG branches are then all built from one latent, as in BAGEL.
-    """
     companion["multi_modal_data"] = mm_data
     seed = (prompt.get("mm_processor_kwargs") or {}).get("vae_generator_seed")
     if seed is not None:

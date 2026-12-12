@@ -74,6 +74,13 @@ The draw plan is `(1, z_channels, H / 8, W / 8)` in the VAE weight dtype; the en
 checks the actual posterior mean against it. BAGEL accepts one `img2img` image
 per request, so it needs no prefix chaining of image hashes.
 
+BAGEL is not an M-RoPE model, so `strip_covered_mm_data` drops the whole item,
+seed and size included, when a prefix-cache hit covers the image on admission or
+on resumption after preemption. No encoder run is then scheduled for that image.
+Admission therefore keeps the request's existing plan when the seed field was
+stripped with the inputs, and takes the seeded plan when a later admission
+carries the data again. A different seed or plan with data present is still rejected.
+
 `/v1/chat/completions` and `/v1/images/edits` both set `vae_generator_seed` for img2img.
 The `__cfg_text` and think-mode `__cfg_img` companions that carry the source image
 inherit it. Each companion is a separate request whose stream starts at the
