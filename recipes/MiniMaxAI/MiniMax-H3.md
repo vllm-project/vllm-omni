@@ -694,6 +694,13 @@ As on CUDA, H3 is CFG-distilled, so keep `--cfg-parallel-size` at 1, and the H3 
 supports only its native `tile` mode. `--text-encoder-tp-size` is validated on
 gfx942; on gfx950 it was not exercised.
 
+### Eight MI350X GPUs
+
+Use `--num-gpus 8 --usp 8 --ring 1` for eight-way Ulysses. With BF16
+FLASH_ATTN backed by AITER, the dense FL2VA path automatically selects
+`perm210` for the qualified 37,760-row layouts with seven local heads.
+Other shapes and AITER code-object revisions use the normal backend.
+
 ### Validated ROCm evidence
 
 vLLM-Omni with MiniMax H3 support, BF16. gfx942 rows measured with the
