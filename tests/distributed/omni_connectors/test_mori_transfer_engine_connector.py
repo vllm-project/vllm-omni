@@ -509,6 +509,27 @@ class TestModuleContract:
 
 
 class TestConstructorValidation:
+    @pytest.fixture(autouse=True)
+    def _close_connectors(self, monkeypatch: pytest.MonkeyPatch):
+        """Close every connector this test builds instead of leaving it to ``__del__``.
+
+        ``MoriTransferEngineConnector.__init__`` creates a real ``zmq.Context`` and a
+        ``ThreadPoolExecutor`` even when the test replaces the mori bindings, and the only other
+        teardown path is ``OmniConnectorBase.__del__`` -> ``close()``, whose failures CPython
+        prints as "Exception ignored" instead of failing the test.
+        """
+        built: list[MoriTransferEngineConnector] = []
+        original_init = MoriTransferEngineConnector.__init__
+
+        def tracking_init(connector: MoriTransferEngineConnector, *args: Any, **kwargs: Any) -> None:
+            original_init(connector, *args, **kwargs)
+            built.append(connector)
+
+        monkeypatch.setattr(MoriTransferEngineConnector, "__init__", tracking_init)
+        yield
+        for connector in built:
+            connector.close()
+
     def test_rejects_invalid_backend_type(self, fake_mori: type[FakeIOEngine], fake_pool: FakePoolTensor) -> None:
         with pytest.raises(ValueError, match="Invalid backend_type"):
             MoriTransferEngineConnector({"role": "receiver", "backend_type": "nvlink"})
@@ -646,6 +667,7 @@ class TestConstructorValidation:
         assert started.is_set()
         assert connector.can_put is True
         assert connector._bind_error is None
+        connector.close()
 
     def test_sender_bind_error_is_fatal(
         self,
