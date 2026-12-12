@@ -74,12 +74,12 @@ def test_r2_01_marker_selection_contract(marks: set[str], selected: bool) -> Non
     assert expression.evaluate(marks.__contains__) is selected
 
 
-def test_r2_01_is_nonblocking_single_gpu_coverage() -> None:
+def test_r2_01_is_blocking_single_gpu_coverage() -> None:
     step = _find_step(R2_01_LABEL)
 
     assert step["agent_pool"] == "mi300_1"
     assert step["parallelism"] == 3
-    assert step["grade"] == "NonBlocking"
+    assert step["grade"] == "Blocking"
     assert step["timeout_in_minutes"] == 50
     assert step["mirror_hardwares"] == ["amdproduction"]
     assert step["artifact_paths"] == ["artifacts/rocm-r2-01/**/*"]

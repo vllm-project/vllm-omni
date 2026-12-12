@@ -110,7 +110,11 @@ def test_qwen3_omni_nightly_job_contracts() -> None:
         artifact = expected["artifact"]
         assert isinstance(artifact, str)
         assert step["agent_pool"] == expected["pool"]
-        assert step["depends_on"] == "amd-build"
+        if label == "Qwen3-Omni Async-Chunk Perf":
+            assert step["depends_on"] == nightly["Qwen3-Omni No-Async-Chunk Perf"]["key"]
+            assert step["allow_dependency_failure"] is True
+        else:
+            assert step["depends_on"] == "amd-build"
         assert step["mirror_hardwares"] == ["amdproduction"]
         assert step["grade"] == ("Blocking" if label == "Qwen3-Omni Multi-Replica Correctness" else "NonBlocking")
         assert step["timeout_in_minutes"] == expected["timeout"]
