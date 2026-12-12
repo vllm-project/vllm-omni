@@ -435,8 +435,10 @@ Four GPUs override only the device list, sequence parallel size and Ulysses degr
 Both H100 cases use the SM90 fast path with selective FP8, SageAttention,
 grouped width-sharded VAE decoding and 160-token pages. Each three-latent
 block runs four probes and a full clean KV update with last-step reuse off.
-The new series collect separate baselines. Earlier standard attention runs
-do not measure this path.
+Each case checks seven metrics against its own H100 measurement from
+[build 22405](https://buildkite.com/vllm/vllm-omni/builds/22405) on two cards and
+[build 22406](https://buildkite.com/vllm/vllm-omni/builds/22406) on four cards.
+The runner applies the 10% tolerance once and fails if the matching baseline is missing.
 
 The existing 2x H100 control `test_lingbot_world_realtime_cuda` keeps its
 compiled BF16 deployment `tests/e2e/accuracy/lingbot_world/configs/usp2_compiled.yaml`
@@ -493,11 +495,12 @@ vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers --omni \
 
 Run the paired H100 cases on the corresponding two- and four-card hosts.
 For the four-card run, substitute `usp4_fast_clean_kv` and `cards_4` in the command.
-For the historical two-card control, use `-k "not clean_kv"` and add `--assert-baseline`.
+For the historical two-card control, use `-k "not clean_kv"` and replace
+`--require-baseline` with `--assert-baseline`.
 
 ```bash
 bash .buildkite/cuda/scripts/install_lingbot_sage.sh
-pytest -s -v tests/dfx/perf/scripts/run_benchmark.py -k usp2_fast_clean_kv \
+pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --require-baseline -k usp2_fast_clean_kv \
   --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json \
   -m "full_model and diffusion and cuda and H100 and cards_2" --run-level full_model
 ```

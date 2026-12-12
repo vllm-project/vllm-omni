@@ -675,7 +675,7 @@ def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
         assert fast["test_name"] != reference["test_name"]
         control = reference["benchmark_params"][0]
         candidate = fast["benchmark_params"][0]
-        assert "H100" in control["baseline"] and "baseline" not in candidate
+        assert control["baseline"]["H100"] != candidate["baseline"]["H100"]
         assert control["name"] != candidate["name"]
         assert f"recipe={candidate['name']}" in candidate["metadata"]
         assert reference["server_params"]["serve_args"]["deploy-config"].endswith("/usp2_compiled.yaml")

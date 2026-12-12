@@ -495,7 +495,7 @@ steps:
         commands:
           - bash .buildkite/cuda/scripts/install_lingbot_sage.sh
           - export BENCHMARK_DIR=tests/dfx/perf/results
-          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json -k usp2_fast_clean_kv -m "full_model and diffusion and cuda and H100 and cards_2" --run-level full_model
+          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --require-baseline --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json -k usp2_fast_clean_kv -m "full_model and diffusion and cuda and H100 and cards_2" --run-level full_model
       - label: ":full_moon: Diffusion X2V · LingBot World Perf Test · 4-GPU Fast Clean KV"
         key: lingbot-cuda-nightly-performance-4gpu-fast
         source_file_dependencies: lingbot_world_perf
@@ -506,7 +506,7 @@ steps:
         commands:
           - bash .buildkite/cuda/scripts/install_lingbot_sage.sh
           - export BENCHMARK_DIR=tests/dfx/perf/results
-          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json -k usp4_fast_clean_kv -m "full_model and diffusion and cuda and H100 and cards_4" --run-level full_model
+          - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --require-baseline --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json -k usp4_fast_clean_kv -m "full_model and diffusion and cuda and H100 and cards_4" --run-level full_model
       - label: ":full_moon: Diffusion X2V · LingBot World Accuracy Test"
         key: lingbot-cuda-nightly-accuracy
         source_file_dependencies: lingbot_world_accuracy

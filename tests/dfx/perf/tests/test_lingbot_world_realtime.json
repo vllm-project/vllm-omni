@@ -159,7 +159,7 @@
   },
   {
     "test_name": "test_lingbot_world_realtime_cuda_usp4_fast_clean_kv",
-    "description": "4x H100 SM90 fast path with three latents per block, full clean KV and no last-step reuse. Collect a new baseline for this topology.",
+    "description": "4x H100 SM90 fast path with three latents per block, full clean KV and no last-step reuse. The H100 baseline uses Buildkite build 22406 at 757fb6855, one 8-chunk warmup followed by three 40-chunk sessions. Values are direct measurements rounded to six decimals. The runner applies its 10% tolerance once.",
     "mark": [
       {
         "hardware_marks": {
@@ -232,7 +232,18 @@
           }
         },
         "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",
-        "metric_percentiles": "50,95,99"
+        "metric_percentiles": "50,95,99",
+        "baseline": {
+          "H100": {
+            "request_throughput": 0.045952,
+            "mean_e2el_ms": 21761.556699,
+            "mean_video_ttfc_ms": 1526.973085,
+            "min_video_fps": 21.835784,
+            "mean_video_rtf": 0.547404,
+            "mean_video_steady_interval_ms": 521.035477,
+            "p95_video_steady_interval_ms": 528.214587
+          }
+        }
       }
     ]
   },
@@ -336,7 +347,7 @@
   },
   {
     "test_name": "test_lingbot_world_realtime_cuda_usp2_fast_clean_kv",
-    "description": "2x H100 SM90 fast path with three latents per block, full clean KV and no last-step reuse. Collect a new baseline for this topology.",
+    "description": "2x H100 SM90 fast path with three latents per block, full clean KV and no last-step reuse. The H100 baseline uses Buildkite build 22405 at 757fb6855, one 8-chunk warmup followed by three 40-chunk sessions. Values are direct measurements rounded to six decimals. The runner applies its 10% tolerance once.",
     "mark": [
       {
         "hardware_marks": {
@@ -400,7 +411,18 @@
           }
         },
         "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",
-        "metric_percentiles": "50,95,99"
+        "metric_percentiles": "50,95,99",
+        "baseline": {
+          "H100": {
+            "request_throughput": 0.027007,
+            "mean_e2el_ms": 37027.639928,
+            "mean_video_ttfc_ms": 1660.752963,
+            "min_video_fps": 12.874918,
+            "mean_video_rtf": 0.931463,
+            "mean_video_steady_interval_ms": 916.410595,
+            "p95_video_steady_interval_ms": 925.738686
+          }
+        }
       }
     ]
   }
