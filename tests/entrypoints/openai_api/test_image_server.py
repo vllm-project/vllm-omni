@@ -984,9 +984,9 @@ def test_multistage_generate_logs_request_summary(async_omni_test_client, caplog
     assert "'width': 128" in message
     assert "'height': 256" in message
     assert "'seed': 7" in message
-    assert "'num_frames': 1" in message  # effective defaults are logged, as in vLLM
+    assert "'num_frames': 1" in message
     assert "a cat" not in message
-    assert "INJECTED" not in message  # free-form request strings are not logged
+    assert "INJECTED" not in message
     for raw_field in ("latents", "generator", "generator_device", "extra_step_kwargs", "extra_args", "kv_metadata"):
         assert f"'{raw_field}':" not in message
 
@@ -1005,14 +1005,15 @@ def test_multistage_generate_debug_prompt_log_is_bounded(async_omni_test_client,
         )
     assert response.status_code == 200
 
-    messages = [
-        record.getMessage()
+    records = [
+        record
         for record in caplog.records
         if record.levelno == logging.DEBUG and "img_gen-trace-123" in record.getMessage()
     ]
-    assert len(messages) == 1
-    assert "a cat" in messages[0]
-    assert len(messages[0]) <= (max_log_len or 200) + 3  # %r quotes and the trailing period
+    assert len(records) == 1
+    request_id, logged_prompt = records[0].args
+    assert logged_prompt.startswith("a cat")
+    assert len(f"Request {request_id} details: prompt: ") + len(logged_prompt) <= (max_log_len or 200)
 
 
 def test_multistage_generate_log_summary_drops_unvalidated_extra_values(async_omni_test_client, caplog):
