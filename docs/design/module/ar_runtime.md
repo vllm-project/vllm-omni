@@ -231,7 +231,9 @@ own their storage independently of subsequent slot reuse.
 ## Request-local model errors
 
 MRV2 model states can return an owned, step-local failure mask from
-`get_request_errors()`. `OmniAsyncOutput` copies it alongside the other output
+`get_request_errors()`, with either one reason for every failed row or a
+per-request reason mapping, so a model's own error text reaches its request.
+`OmniAsyncOutput` copies the mask alongside the other output
 tensors and resolves request IDs after the copy completes. Before handing
 outputs to the native data plane, it removes failed rows' tokens and audio
 payloads. The scheduler then marks only those requests `FINISHED_ERROR`, frees
