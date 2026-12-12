@@ -775,6 +775,15 @@ class MiniMaxH3DiTModel(nn.Module):
     # Set by enable_vdn for a VDN-H3 checkpoint.
     vdn_config: VDNConfig | None = None
 
+    @property
+    def inductor_compile_options(self) -> dict[str, bool]:
+        """Keep eager BF16 rounding in compiled blocks on ROCm.
+
+        Without it, the compiled ROCm output drifts from the official reference
+        that eager execution matches.
+        """
+        return {"emulate_precision_casts": True} if current_omni_platform.is_rocm() else {}
+
     @staticmethod
     def _is_transformer_block(name: str, module: nn.Module) -> bool:
         del module

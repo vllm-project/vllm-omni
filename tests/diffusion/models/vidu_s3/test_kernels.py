@@ -12,6 +12,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 _ASCEND = pytest.param("npu", marks=hardware_marks(res={"npu": "A2"}, num_cards=1))
 _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1))
+# SM90 CUTLASS INT8 and SM89+ FP8 kernels have no ROCm implementation.
+_NVIDIA_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
 _shared_devices = pytest.mark.parametrize("device", [_ASCEND, _CUDA], indirect=True)
 
 
@@ -250,7 +252,7 @@ def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
         (96, 3, 128, 128),
     ],
 )
-@pytest.mark.parametrize("device", [_CUDA], indirect=True)
+@pytest.mark.parametrize("device", [_NVIDIA_CUDA], indirect=True)
 def test_vidu_sm90_int8_matches_triton_bit_for_bit(
     device: torch.device, rows: int, groups: int, group_size: int, cols: int
 ) -> None:
@@ -271,7 +273,7 @@ def test_vidu_sm90_int8_matches_triton_bit_for_bit(
 
 
 @pytest.mark.parametrize("swiglu", [False, True])
-@pytest.mark.parametrize("device", [_CUDA], indirect=True)
+@pytest.mark.parametrize("device", [_NVIDIA_CUDA], indirect=True)
 def test_vidu_fp8_linear_matches_reference(device: torch.device, swiglu: bool) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels.int8_sm90 import fp8_linear_supported
     from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
