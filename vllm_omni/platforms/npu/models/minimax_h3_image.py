@@ -1,6 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""NPU H3 image VAE graphs with scoped runtime settings and opt-in batching."""
+"""NPU H3 image VAE graphs with scoped runtime settings and opt-in batching.
+
+Tile batching changes which tiles share a decoder call, not how that call is
+submitted, so it is admissible with the native kernels as well as with graph
+replay. Graph replay stays an independent choice.
+"""
 
 from __future__ import annotations
 
@@ -91,6 +96,15 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     encoder_batch = additional.get("npu_vae_encoder_batch", 1)
     stream_count = additional.get("npu_vae_tile_streams", 1)
     batch_size = additional.get("npu_vae_tile_batch", 1)
+    # Decoder batching and stream scheduling are selected the same way whether
+    # or not graphs are admitted, so reject an unusable pair before a run that
+    # would otherwise drop the request silently.
+    if type(stream_count) is not int or not 1 <= stream_count <= 8:
+        raise ValueError("npu_vae_tile_streams must be an integer in [1, 8]")
+    if type(batch_size) is not int or batch_size not in (1, 2, 4, 8, 16, 32):
+        raise ValueError("npu_vae_tile_batch must be 1, 2, 4, 8, 16, or 32")
+    if batch_size > 1 and stream_count > 1:
+        raise ValueError("VAE tile batching and multiple streams must be evaluated independently")
     if enabled:
         if encoder_precision not in {"fp32", "fp16", "bf16"}:
             raise ValueError("npu_vae_encoder_precision must be fp32, fp16, or bf16")
@@ -98,12 +112,6 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
             raise ValueError("npu_vae_encoder_batch must be 1, 2, 4, 8, or 16")
         if encoder_batch > 1 and encoder_precision == "fp32":
             raise ValueError("Batched VAE encoder currently requires reduced precision")
-        if type(stream_count) is not int or not 1 <= stream_count <= 8:
-            raise ValueError("npu_vae_tile_streams must be an integer in [1, 8]")
-        if type(batch_size) is not int or batch_size not in (1, 2, 4, 8, 16, 32):
-            raise ValueError("npu_vae_tile_batch must be 1, 2, 4, 8, 16, or 32")
-        if batch_size > 1 and stream_count > 1:
-            raise ValueError("VAE tile batching and multiple streams must be evaluated independently")
 
     if deterministic or enabled or disable_internal_format or disable_jit_compile:
         original_forward = model.forward
@@ -125,6 +133,10 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
 
         model.forward = MethodType(runtime_forward, model)
     if not enabled:
+        # Multi-stream scheduling needs captured replicas, but batching only
+        # needs the decoder's own batch dimension, so it still applies here.
+        if batch_size > 1:
+            _install_native_tile_batching(model.vae, batch_size)
         return
     vae = model.vae
     if getattr(vae, "_h3_npu_tile_graph_installed", False):
@@ -154,15 +166,7 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
                 return encoder_runner.run("encode", (pixels,), (), lambda value: (original_encode(value),))[0]
 
         def map_encode_tiles(tiles):
-            if not tiles:
-                return []
-            if any(tile.shape[0] != 1 or tile.shape[1:] != tiles[0].shape[1:] for tile in tiles):
-                return [encode_moments(vae, tile) for tile in tiles]
-            outputs = []
-            for start in range(0, len(tiles), encoder_batch):
-                packed = torch.cat(tiles[start : start + encoder_batch], dim=0)
-                outputs.extend(encode_moments(vae, packed).split(1, dim=0))
-            return outputs
+            return _batched_tile_map(tiles, encoder_batch, lambda batch: encode_moments(vae, batch), require_npu=False)
 
         if encoder_batch > 1:
             setattr(encode_moments, "map", map_encode_tiles)
@@ -206,20 +210,17 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
         if tiles[0].device.type != "npu":
             return [original_tile(tile) for tile in tiles]
         if batch_size > 1:
-            if any(tile.shape[0] != 1 or tile.shape[1:] != tiles[0].shape[1:] for tile in tiles):
-                return [original_tile(tile) for tile in tiles]
-            if runner is None:
-                runner = NPUExactGraphRunner(
-                    max_graphs=8,
-                    component_name="MiniMax H3 batched VAE tiles",
-                    disable_config_hint="set npu_vae_tile_batch=1",
-                )
-            outputs = []
-            for start in range(0, len(tiles), batch_size):
-                packed = torch.cat(tiles[start : start + batch_size], dim=0)
-                decoded = runner.run("decode_batch", (packed,), (), lambda value: (original_tile(value),))[0]
-                outputs.extend(decoded.split(1, dim=0))
-            return outputs
+            def decode_batch(packed):
+                nonlocal runner
+                if runner is None:
+                    runner = NPUExactGraphRunner(
+                        max_graphs=8,
+                        component_name="MiniMax H3 batched VAE tiles",
+                        disable_config_hint="set npu_vae_tile_batch=1",
+                    )
+                return runner.run("decode_batch", (packed,), (), lambda value: (original_tile(value),))[0]
+
+            return _batched_tile_map(tiles, batch_size, decode_batch, fallback_fn=original_tile)
         if streams_runner is None:
             streams_runner = _NPUTileGraphs(original_tile, autocast_dtype=torch.bfloat16)
             streams_runner.replicas = stream_count
@@ -230,6 +231,56 @@ def apply_minimax_h3_image_graphs(model: nn.Module, od_config: OmniDiffusionConf
     vae.prepare_decoder_weights = MethodType(prepare, vae)
     vae._decode_tile = MethodType(decode_tile, vae)
     vae._h3_npu_tile_graph_installed = True
+
+
+def _batched_tile_map(
+    tiles: list[torch.Tensor],
+    batch_size: int,
+    batch_fn,
+    *,
+    fallback_fn=None,
+    require_npu: bool = True,
+) -> list[torch.Tensor]:
+    if not tiles:
+        return []
+    single_fn = batch_fn if fallback_fn is None else fallback_fn
+    if (require_npu and tiles[0].device.type != "npu") or any(
+        tile.shape[0] != 1 or tile.shape[1:] != tiles[0].shape[1:] for tile in tiles
+    ):
+        return [single_fn(tile) for tile in tiles]
+    outputs = []
+    for start in range(0, len(tiles), batch_size):
+        packed = torch.cat(tiles[start : start + batch_size], dim=0)
+        outputs.extend(batch_fn(packed).split(1, dim=0))
+    return outputs
+
+
+def _install_native_tile_batching(vae: nn.Module, batch_size: int) -> None:
+    """Decode up to ``batch_size`` equal tiles per call without capturing graphs.
+
+    The released 4096-pixel canvas splits into 441 tiles of 256 pixels, and one
+    tile gives the ViT decoder a few hundred rows of work per projection, which
+    leaves most of the device idle. Concatenating independent tiles on the
+    decoder's own batch dimension raises that row count without changing any
+    tile's attention context, the tile geometry or the overlap blending.
+
+    Results can still differ from single-tile decoding, because a wider
+    projection accumulates in a different order, so this stays opt-in with the
+    same admissible sizes as the captured path.
+    """
+    if getattr(vae, "_h3_npu_tile_batch_installed", False):
+        return
+    original_tile = vae._decode_tile
+
+    def decode_tile(module, z):
+        return original_tile(z)
+
+    def map_tiles(tiles):
+        return _batched_tile_map(tiles, batch_size, original_tile)
+
+    setattr(decode_tile, "map", map_tiles)
+    vae._decode_tile = MethodType(decode_tile, vae)
+    vae._h3_npu_tile_batch_installed = True
 
 
 class _NPUTileGraphs:
