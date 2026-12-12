@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import importlib.util
 import sys
 import types
 from dataclasses import replace
@@ -531,3 +532,28 @@ def test_cuda_mismatched_dtypes_are_rejected(fake_spas_cuda):
     with pytest.raises(ValueError, match="dtypes must match"):
         impl.forward_cuda(query, query, value)
     assert fake_spas_cuda == []
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("spas_sage_attn") is None or not torch.cuda.is_available(),
+    reason="requires the SpargeAttn CUDA extension on a CUDA device",
+)
+def test_cuda_short_kv_real_kernel_matches_sdpa():
+    # Verifies the claim that K/V shorter than one kernel K block is safe: the
+    # kernel only asserts on the query length. Runs the real upstream kernel
+    # through forward_cuda and compares with dense attention.
+    impl = SpargeAttentionImpl(8, 128, 0.125)
+    query = torch.randn(1, 512, 8, 128, device="cuda", dtype=torch.bfloat16)
+    for kv_len in (1, 16, 63, 64, 96, 127):
+        key = torch.randn(1, kv_len, 8, 128, device="cuda", dtype=torch.bfloat16)
+        value = torch.randn(1, kv_len, 8, 128, device="cuda", dtype=torch.bfloat16)
+        output = impl.forward_cuda(query, key, value)
+        reference = torch.nn.functional.scaled_dot_product_attention(
+            query.transpose(1, 2).float(),
+            key.transpose(1, 2).float(),
+            value.transpose(1, 2).float(),
+            scale=impl.softmax_scale,
+        ).transpose(1, 2)
+        assert torch.isfinite(output).all()
+        relative_l2 = (output.float() - reference).norm() / reference.norm()
+        assert relative_l2 < 0.1, f"kv_len={kv_len} relative L2 {relative_l2.item():.4f}"

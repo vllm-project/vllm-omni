@@ -55,7 +55,8 @@ _MISSING_SM90_KERNEL = (
 _SUPPORTED_DTYPES = (torch.float16, torch.bfloat16)
 _SUPPORTED_HEAD_SIZES = (64, 128)
 # SpargeAttn's CUDA kernels tile the query sequence and assert Q has at least
-# 128 rows; K/V lengths are free (the kernel pads its own V staging buffer).
+# 128 rows; K/V lengths are free (the kernel pads its own V staging buffer, and
+# K/V down to one row is covered by test_cuda_short_kv_real_kernel_matches_sdpa).
 _CUDA_MIN_SEQ_LEN = 128
 
 
