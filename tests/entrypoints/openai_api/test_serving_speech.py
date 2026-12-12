@@ -3200,6 +3200,60 @@ class TestTTSMethods:
         assert prompt_a["additional_information"]["ref_audio_cache_key"] == "key_aaa"
         assert prompt_b["additional_information"]["ref_audio_cache_key"] == "key_bbb"
 
+    @pytest.mark.parametrize(
+        ("name", "value"),
+        [
+            pytest.param("num_inference_steps", None, id="steps-null"),
+            pytest.param("num_inference_steps", [], id="steps-list"),
+            pytest.param("num_inference_steps", {}, id="steps-object"),
+            pytest.param("num_inference_steps", 10**400, id="steps-overflow"),
+            pytest.param("guidance_scale", None, id="guidance-null"),
+            pytest.param("guidance_scale", [], id="guidance-list"),
+            pytest.param("guidance_scale", {}, id="guidance-object"),
+            pytest.param("sway", None, id="sway-null"),
+            pytest.param("sway", [], id="sway-list"),
+            pytest.param("sway", {}, id="sway-object"),
+            pytest.param("guidance_scale", 10**400, id="guidance-overflow"),
+            pytest.param("sway", 10**400, id="sway-overflow"),
+            pytest.param("t_grid", [0, 10**400], id="grid-overflow"),
+            pytest.param("vae_sample", None, id="vae-null"),
+            pytest.param("vae_sample", "false", id="vae-string"),
+            pytest.param("vae_sample", 0, id="vae-zero"),
+            pytest.param("vae_sample", 1, id="vae-one"),
+            pytest.param("vae_sample", [], id="vae-list"),
+            pytest.param("vae_sample", {}, id="vae-object"),
+        ],
+    )
+    def test_auk_invalid_parameters_return_bad_request(self, speech_server, mocker, name, value):
+        from vllm_omni.entrypoints.openai.tts_adapters.auk import AuKAdapter
+
+        server = speech_server
+        server._tts_model_type = "auk"
+        server.engine_client.default_sampling_params_list = [
+            SamplingParams(max_tokens=1),
+            OmniDiffusionSamplingParams(num_inference_steps=32, guidance_scale=2.0),
+        ]
+        server._adapter = AuKAdapter(SpeechServingContext(server=server, engine_client=server.engine_client))
+        mocker.patch.object(server, "_check_model", new=mocker.AsyncMock(return_value=None))
+        args = api_server_module.make_arg_parser(FlexibleArgumentParser()).parse_args([])
+        upstream_app = api_server_module.build_openai_app(args, ("generate",))
+        app = FastAPI(exception_handlers=upstream_app.exception_handlers)
+        app.include_router(api_server_module.router)
+        app.state.api_server_count = 1
+        app.state.args = args
+        app.state.openai_serving_speech = server
+
+        with TestClient(app) as client:
+            response = client.post(
+                "/v1/audio/speech",
+                json={"input": "Say hello.", "duration_seconds": 1, "extra_params": {name: value}},
+            )
+
+        assert response.status_code == HTTPStatus.BAD_REQUEST, response.text
+        assert response.json()["error"]["type"] == "BadRequestError"
+        assert f"extra_params.{name}" in response.json()["error"]["message"]
+        server.engine_client.generate.assert_not_called()
+
     @pytest.mark.asyncio
     async def test_higgs_v2_cache_salt_changes_for_same_shaped_reference_audio(self, speech_server, mocker):
         """Higgs v2 must salt identical placeholder prompts by resolved audio content."""
