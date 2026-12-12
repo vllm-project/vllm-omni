@@ -247,6 +247,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             Capture and replay the refiner transformer blocks with
             GraphedForward; incompatible with stage_residency="cpu_offload"
             (default: False).
+        pro_cuda_graph (bool):
+            Capture and replay the Pro MoE backbone transformer blocks with
+            GraphedForward over preallocated static KV buffers; only valid for
+            the ``pro`` variant and incompatible with
+            ``stage_residency="cpu_offload"`` or step-dependent attention
+            schedules (default: False).
     """
 
     supports_request_batch: ClassVar[bool] = False
@@ -327,11 +333,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         self.avatar_cuda_graph = cfg.get("avatar_cuda_graph", False)
         if type(self.avatar_cuda_graph) is not bool:
             raise ValueError("model_config.avatar_cuda_graph must be a boolean")
-        if self.avatar_cuda_graph:
-            if self.variant != "mini" or self.task != "avatar":
-                raise ValueError("model_config.avatar_cuda_graph is only supported for avatar-mini")
-            if self.stage_residency == "cpu_offload":
-                raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
+        if self.avatar_cuda_graph and (self.variant != "mini" or self.task != "avatar"):
+            raise ValueError("model_config.avatar_cuda_graph is only supported for avatar-mini")
+        self.pro_cuda_graph = cfg.get("pro_cuda_graph", False)
+        if type(self.pro_cuda_graph) is not bool:
+            raise ValueError("model_config.pro_cuda_graph must be a boolean")
+        if self.pro_cuda_graph and self.variant != "pro":
+            raise ValueError("model_config.pro_cuda_graph is only supported for the pro variant")
+        self._validate_cuda_graph_config(od_config, attn_cfg)
         self.refiner_cuda_graph = cfg.get("refiner_cuda_graph", False)
         if type(self.refiner_cuda_graph) is not bool:
             raise ValueError("model_config.refiner_cuda_graph must be a boolean")
@@ -462,6 +471,50 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         self.loaded = True
 
+    def _active_cuda_graph_flag(self) -> str | None:
+        for name in ("avatar_cuda_graph", "pro_cuda_graph"):
+            if getattr(self, name, False):
+                return name
+        return None
+
+    def _reject_cpu_offload_cuda_graph(self) -> None:
+        flag = self._active_cuda_graph_flag()
+        if flag is not None and getattr(self, "stage_residency", "auto") == "cpu_offload":
+            raise ValueError(f"model_config.{flag} cannot be combined with stage_residency='cpu_offload'")
+
+    def _validate_cuda_graph_config(self, od_config: OmniDiffusionConfig | None, attn_cfg) -> None:
+        flag = self._active_cuda_graph_flag()
+        if flag is None:
+            return
+        self._reject_cpu_offload_cuda_graph()
+        from vllm_omni.diffusion.graph import _step_dependent_attention
+
+        if (od_config is not None and _step_dependent_attention(od_config) is not None) or getattr(
+            attn_cfg, "strategy", None
+        ) is not None:
+            raise ValueError(f"model_config.{flag} cannot be combined with step-dependent attention schedules")
+
+    def release_captured_graphs(self) -> None:
+        """Drop captured CUDA graphs and scratch KV buffers on loaded stages."""
+        seen: set[int] = set()
+        for component in (
+            self.backbone,
+            self.refiner,
+            self.resident_models.get("backbone"),
+            self.resident_models.get("refiner"),
+        ):
+            if component is None or id(component) in seen:
+                continue
+            seen.add(id(component))
+            release = getattr(component, "release_captured_graphs", None)
+            if callable(release):
+                release()
+                continue
+            for attr in ("refiner_graph", "avatar_graph", "avatar_cond_graph", "pro_graph"):
+                graph = getattr(component, attr, None)
+                if graph is not None and hasattr(graph, "clear"):
+                    graph.clear()
+
     def agree_on_residency(self, group) -> bool:
         """Whether every rank's device has room for the resident stage models.
 
@@ -475,7 +528,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if self.device.type != "cuda":
             return False
         try:
-            extra_working_bytes = (AVATAR_GRAPH_POOL_BYTES if self.avatar_cuda_graph else 0) + (
+            extra_working_bytes = (AVATAR_GRAPH_POOL_BYTES if self._active_cuda_graph_flag() is not None else 0) + (
                 REFINER_GRAPH_POOL_BYTES if self.refiner_cuda_graph else 0
             )
             if extra_working_bytes:
@@ -505,22 +558,24 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         )
 
     def load_backbone(self) -> nn.Module:
+        self._reject_cpu_offload_cuda_graph()
         if self.variant == "pro":
             from .moe_backbone import ViduS3MoEBackbone
 
             with set_current_diffusion_config(self.od_config):
-                return ViduS3MoEBackbone(
+                backbone = ViduS3MoEBackbone(
                     path=self.checkpoint.backbone,
                     device=self.device,
                     task=self.task,
                     tp_group=get_world_group().device_group,
                 )
+            if getattr(self, "pro_cuda_graph", False):
+                backbone.enable_cuda_graph()
+            return backbone
         from .dense_backbone import ViduS3DenseBackbone
 
         sp_group = get_sp_group()
         cp_group = sp_group.device_group if sp_group.world_size > 1 else None
-        if getattr(self, "avatar_cuda_graph", False) and getattr(self, "stage_residency", "auto") == "cpu_offload":
-            raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
         with set_current_diffusion_config(self.od_config):
             backbone = ViduS3DenseBackbone(
                 path=self.checkpoint.backbone,
@@ -574,8 +629,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             if self.stage_residency == "auto":
                 _, total_bytes = current_omni_platform.get_device_memory(self.device)
                 self.stage_residency = "resident" if total_bytes >= 64 * 1024**3 else "cpu_offload"
-            if self.avatar_cuda_graph and self.stage_residency == "cpu_offload":
-                raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
+            self._reject_cpu_offload_cuda_graph()
             if self.refiner_cuda_graph and self.stage_residency == "cpu_offload":
                 raise ValueError(
                     "model_config.refiner_cuda_graph cannot be combined with stage_residency='cpu_offload'"
@@ -622,6 +676,18 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             graph_kv_bytes = (
                 4 * layers * heads * head_size * (static_kv_tokens + cond_kv_tokens) + AVATAR_GRAPH_POOL_BYTES
             )
+        elif getattr(self, "pro_cuda_graph", False):
+            if avatar:
+                static_kv_tokens = (
+                    (limit + frames) * self.ar_grid_tokens
+                    + HEAD_AUDIO
+                    + (segments + 1) * BODY_AUDIO
+                    + 3 * self.ar_grid_tokens
+                    + MAX_TEXT_TOKENS
+                )
+            else:
+                static_kv_tokens = (limit + 2) * self.ar_grid_tokens + 2 * self.ar_grid_tokens + MAX_TEXT_TOKENS
+            graph_kv_bytes = 4 * layers * heads * head_size * static_kv_tokens + AVATAR_GRAPH_POOL_BYTES
         refiner_graph_bytes = REFINER_GRAPH_POOL_BYTES if getattr(self, "refiner_cuda_graph", False) else 0
         return ARDiffusionKVCacheSpec(
             num_layers=layers,

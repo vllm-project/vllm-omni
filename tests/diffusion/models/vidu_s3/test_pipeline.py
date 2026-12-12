@@ -2102,3 +2102,315 @@ def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatc
         )
     )
     assert default_pipe.sm90_int8_kernel is False
+
+
+def test_pro_cuda_graph_pipeline_flags_and_lifecycle(tmp_path, monkeypatch):
+    from vllm_omni.diffusion.data import AttentionConfig, AttentionSpec, SkipSoftmaxSpec
+    from vllm_omni.diffusion.models.vidu_s3 import moe_backbone
+
+    root = _make_model_index(
+        tmp_path,
+        variants=("avatar-mini", "editing-mini", "avatar-pro", "editing-pro"),
+    )
+
+    for bad_cfg, match in [
+        ({"model_variant": "avatar-pro", "pro_cuda_graph": 1}, "pro_cuda_graph"),
+        ({"model_variant": "editing-mini", "pro_cuda_graph": True}, "pro variant"),
+        ({"model_variant": "avatar-mini", "pro_cuda_graph": True}, "pro variant"),
+    ]:
+        task = "avatar" if "avatar" in bad_cfg["model_variant"] else "editing"
+        tp_size = 4 if "pro" in bad_cfg["model_variant"] else 1
+        with pytest.raises(ValueError, match=match):
+            ViduS3Pipeline(
+                od_config=OmniDiffusionConfig(
+                    model=str(root),
+                    model_class_name="ViduS3Pipeline",
+                    task_type=task,
+                    dtype=torch.bfloat16,
+                    enforce_eager=True,
+                    parallel_config=DiffusionParallelConfig(tensor_parallel_size=tp_size),
+                    model_config=bad_cfg,
+                )
+            )
+
+    for variant, task in (("editing-pro", "editing"), ("avatar-pro", "avatar")):
+        with pytest.raises(ValueError, match="cpu_offload"):
+            ViduS3Pipeline(
+                od_config=OmniDiffusionConfig(
+                    model=str(root),
+                    model_class_name="ViduS3Pipeline",
+                    task_type=task,
+                    dtype=torch.bfloat16,
+                    enforce_eager=True,
+                    parallel_config=DiffusionParallelConfig(tensor_parallel_size=4),
+                    model_config={"model_variant": variant, "stage_residency": "cpu_offload", "pro_cuda_graph": True},
+                )
+            )
+        sched_od = OmniDiffusionConfig(
+            model=str(root),
+            model_class_name="ViduS3Pipeline",
+            task_type=task,
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            parallel_config=DiffusionParallelConfig(tensor_parallel_size=4),
+            model_config={"model_variant": variant, "pro_cuda_graph": True},
+        )
+        sched_od.diffusion_attention_schedule = "fake-schedule"
+        with pytest.raises(ValueError, match="step-dependent attention"):
+            ViduS3Pipeline(od_config=sched_od)
+
+        skip_od = OmniDiffusionConfig(
+            model=str(root),
+            model_class_name="ViduS3Pipeline",
+            task_type=task,
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            parallel_config=DiffusionParallelConfig(tensor_parallel_size=4),
+            diffusion_attention_config=AttentionConfig(
+                per_role={
+                    "vidu_s3.backbone": AttentionSpec(
+                        backend="TRTLLM_ATTN",
+                        skip_softmax=SkipSoftmaxSpec(threshold=0.5, disabled_until_timestep=0.25),
+                    )
+                }
+            ),
+            model_config={"model_variant": variant, "pro_cuda_graph": True},
+        )
+        with pytest.raises(ValueError, match="step-dependent attention"):
+            ViduS3Pipeline(od_config=skip_od)
+
+        strategy_od = OmniDiffusionConfig(
+            model=str(root),
+            model_class_name="ViduS3Pipeline",
+            task_type=task,
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            parallel_config=DiffusionParallelConfig(tensor_parallel_size=4),
+            model_config={"model_variant": variant, "pro_cuda_graph": True},
+        )
+        strategy_od.diffusion_attention_config = SimpleNamespace(default=None, per_role={}, strategy="vsa")
+        with pytest.raises(ValueError, match="step-dependent attention"):
+            ViduS3Pipeline(od_config=strategy_od)
+
+    events: list[tuple[str, object]] = []
+
+    class _FakeMoE:
+        def __init__(self, **kwargs):
+            events.append(("moe_init", tuple(sorted(kwargs.keys()))))
+
+        def enable_cuda_graph(self):
+            events.append(("pro_graph", True))
+
+        def reset(self):
+            events.append(("moe_reset", True))
+
+        def release_captured_graphs(self):
+            events.append(("moe_release", True))
+
+    fake_group = SimpleNamespace(world_size=1, device_group=None)
+    monkeypatch.setattr("vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3.get_world_group", lambda: fake_group)
+    monkeypatch.setattr(moe_backbone, "ViduS3MoEBackbone", _FakeMoE)
+
+    pro_pipe = ViduS3Pipeline(
+        od_config=OmniDiffusionConfig(
+            model=str(root),
+            model_class_name="ViduS3Pipeline",
+            task_type="editing",
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            parallel_config=DiffusionParallelConfig(tensor_parallel_size=4),
+            model_config={"model_variant": "editing-pro", "stage_residency": "resident", "pro_cuda_graph": True},
+        )
+    )
+    pro_pipe.backbone = pro_pipe.load_backbone()
+    pro_pipe.refiner = SimpleNamespace(
+        refiner_graph=SimpleNamespace(clear=lambda: events.append(("refiner_clear", True)))
+    )
+    pro_pipe.release_captured_graphs()
+    assert events == [
+        ("moe_init", ("device", "path", "task", "tp_group")),
+        ("pro_graph", True),
+        ("moe_release", True),
+        ("refiner_clear", True),
+    ]
+
+    events.clear()
+    pro_pipe.keep_models_resident = True
+    resident_backbone = pro_pipe.stage_model("backbone")
+    pro_pipe.resident_models["refiner"] = SimpleNamespace(
+        refiner_graph=SimpleNamespace(clear=lambda: events.append(("refiner_clear", True)))
+    )
+    pro_pipe.backbone = None
+    pro_pipe.refiner = None
+    events.clear()
+    pro_pipe.release_captured_graphs()
+    assert events == [("moe_release", True), ("refiner_clear", True)]
+
+    events.clear()
+    pro_pipe.backbone = resident_backbone
+    pro_pipe.release_captured_graphs()
+    assert events == [("moe_release", True), ("refiner_clear", True)]
+    pro_pipe.resident_models.clear()
+    pro_pipe.backbone = None
+
+    events.clear()
+    pro_pipe_off = ViduS3Pipeline(
+        od_config=OmniDiffusionConfig(
+            model=str(root),
+            model_class_name="ViduS3Pipeline",
+            task_type="editing",
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            parallel_config=DiffusionParallelConfig(tensor_parallel_size=4),
+            model_config={"model_variant": "editing-pro", "pro_cuda_graph": False},
+        )
+    )
+    pro_pipe_off.load_backbone()
+    assert events == [("moe_init", ("device", "path", "task", "tp_group"))]
+
+    seen_kw: list[dict] = []
+    vae_path = root / "vae.pth"
+    vae_path.write_bytes(b"\x00")
+    monkeypatch.setattr(
+        pipeline_vidu_s3,
+        "models_fit_resident",
+        lambda checkpoint, device, vae, **kwargs: (seen_kw.append(kwargs), True)[1],
+    )
+    monkeypatch.setattr(pipeline_vidu_s3.ViduS3Pipeline, "wan_vae_path", lambda self: vae_path)
+    pro_pipe.device = torch.device("cuda", 0)
+    assert pro_pipe.agree_on_residency(SimpleNamespace(world_size=1)) is True
+    assert seen_kw[-1] == {"extra_working_bytes": pipeline_vidu_s3.AVATAR_GRAPH_POOL_BYTES}
+    pro_pipe_off.device = torch.device("cuda", 0)
+    assert pro_pipe_off.agree_on_residency(SimpleNamespace(world_size=1)) is True
+    assert seen_kw[-1] == {}
+
+    auto_pipe = ViduS3Pipeline(
+        od_config=OmniDiffusionConfig(
+            model=str(root),
+            model_class_name="ViduS3Pipeline",
+            task_type="editing",
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            step_execution=True,
+            streaming_output=True,
+            engine_backend=pipeline_vidu_s3.AR_ENGINE,
+            parallel_config=DiffusionParallelConfig(tensor_parallel_size=4),
+            model_config={"model_variant": "editing-pro", "stage_residency": "auto", "pro_cuda_graph": True},
+        )
+    )
+    loaded_any: list[str] = []
+    monkeypatch.setattr(auto_pipe, "ensure_loaded", lambda: None)
+    monkeypatch.setattr(auto_pipe, "load_vae", lambda: loaded_any.append("vae"))
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3.current_omni_platform.get_device_memory",
+        lambda _dev: (0, 32 * 1024**3),
+    )
+    with pytest.raises(ValueError, match="cpu_offload"):
+        auto_pipe.load_weights([])
+    assert loaded_any == []
+
+    monkeypatch.setattr(
+        "vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3.resolve_checkpoint",
+        lambda path, sub: (
+            {"num_attention_heads": 24, "hidden_size": 3072, "num_layers": 30, "caption_length": 256},
+            path,
+        ),
+    )
+    av_pro_on = ViduS3Pipeline(
+        od_config=OmniDiffusionConfig(
+            model=str(root),
+            model_class_name="ViduS3Pipeline",
+            task_type="avatar",
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            parallel_config=DiffusionParallelConfig(tensor_parallel_size=4),
+            model_config={"model_variant": "avatar-pro", "pro_cuda_graph": True},
+        )
+    )
+    av_pro_off = ViduS3Pipeline(
+        od_config=OmniDiffusionConfig(
+            model=str(root),
+            model_class_name="ViduS3Pipeline",
+            task_type="avatar",
+            dtype=torch.bfloat16,
+            enforce_eager=True,
+            parallel_config=DiffusionParallelConfig(tensor_parallel_size=4),
+            model_config={"model_variant": "avatar-pro", "pro_cuda_graph": False},
+        )
+    )
+    layers, head_size, grid = 30, 3072 // 24, pro_pipe.ar_grid_tokens
+    _, edit_limit = pipeline_vidu_s3.CACHE_FRAME_LIMITS["editing"]
+    edit_static = (edit_limit + 2) * grid + 2 * grid + pipeline_vidu_s3.MAX_TEXT_TOKENS
+    assert (
+        pro_pipe.ar_diffusion_kv_cache_spec().model_owned_state_bytes_per_session
+        - pro_pipe_off.ar_diffusion_kv_cache_spec().model_owned_state_bytes_per_session
+    ) == 4 * layers * (24 // 4) * head_size * edit_static + pipeline_vidu_s3.AVATAR_GRAPH_POOL_BYTES
+
+    _, av_limit = pipeline_vidu_s3.CACHE_FRAME_LIMITS["avatar"]
+    av_segments = 1 + (av_limit - 1) // pipeline_vidu_s3.BODY_FRAMES
+    av_static = (
+        (av_limit + pipeline_vidu_s3.BODY_FRAMES) * grid
+        + pipeline_vidu_s3.HEAD_AUDIO
+        + (av_segments + 1) * pipeline_vidu_s3.BODY_AUDIO
+        + 3 * grid
+        + pipeline_vidu_s3.MAX_TEXT_TOKENS
+    )
+    assert (
+        av_pro_on.ar_diffusion_kv_cache_spec().model_owned_state_bytes_per_session
+        - av_pro_off.ar_diffusion_kv_cache_spec().model_owned_state_bytes_per_session
+    ) == 4 * layers * (24 // 4) * head_size * av_static + pipeline_vidu_s3.AVATAR_GRAPH_POOL_BYTES
+
+
+@pytest.mark.parametrize(
+    ("capability", "padded_k", "expected_k"),
+    [
+        ((8, 0), 64, 64),
+        ((8, 0), 128, 64),
+        ((8, 0), 256, 128),
+        ((9, 0), 256, 128),
+        ((12, 0), 256, 64),
+        ((12, 1), 512, 64),
+    ],
+)
+def test_w4a8_tiles_and_safe_block_k_across_arches(monkeypatch, capability, padded_k, expected_k):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm, moe_gemm
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev: capability)
+    cuda0 = torch.device("cuda", 0)
+    assert gemm._safe_block_k(cuda0, padded_k) == expected_k
+    assert gemm._w4a8_tile(8, 128, padded_k, cuda0) == (16, 128, expected_k, 4, 2)
+    assert gemm._w4a8_tile(32, 128, padded_k, cuda0) == (32, 128, expected_k, 4, 2)
+    assert gemm._w4a8_tile(64, 64, padded_k, cuda0) == (32, 64, expected_k, 4, 2)
+    assert gemm._w4a8_tile(65, 128, padded_k, cuda0) == (64, 128, expected_k, 4, 2)
+    assert moe_gemm._grouped_w4a8_tile(64, padded_k, cuda0) == (64, expected_k, 4, 2)
+    assert moe_gemm._grouped_w4a8_tile(128, padded_k, cuda0) == (128, expected_k, 4, 2)
+
+    musa0 = _DeviceDouble("musa", 0)
+    assert gemm._safe_block_k(musa0, padded_k) == 64
+    assert gemm._w4a8_tile(65, 128, padded_k, musa0) == (16, 64, 64, 4, 1)
+    assert moe_gemm._grouped_w4a8_tile(128, padded_k, musa0) == (64, 64, 4, 1)
+
+
+def test_pro_rms_norm_cpu_fallback_validation_and_gelu_error():
+    from vllm_omni.diffusion.models.vidu_s3.kernels import fused, gemm
+
+    gen = torch.Generator().manual_seed(5)
+    x = torch.randn((3, 5, 12), generator=gen, dtype=torch.bfloat16)
+    w = torch.randn((12,), generator=gen, dtype=torch.bfloat16)
+    res = torch.randn((3, 5, 12), generator=gen, dtype=torch.bfloat16)
+    norm_fp32 = (x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)).to(torch.bfloat16)
+    torch.testing.assert_close(fused.pro_rms_norm(x, w), (norm_fp32.float() * w.float()).to(torch.bfloat16))
+    torch.testing.assert_close(fused.pro_rms_norm_mul(x, w), norm_fp32 * w)
+    torch.testing.assert_close(fused.pro_add_rms_norm_mul(res, x, w), res + norm_fp32 * w)
+    with pytest.raises(ValueError, match="Expected scale shape"):
+        fused.pro_rms_norm_mul(x, w[:-1])
+    with pytest.raises(ValueError, match="Residual must match"):
+        fused.pro_add_rms_norm_mul(res[:, :, :-1], x, w)
+    with pytest.raises(ValueError, match="accelerator"):
+        gemm.gelu_w4a8_linear(
+            torch.ones((2, 128), dtype=torch.bfloat16),
+            torch.zeros((128, 64), dtype=torch.uint8),
+            torch.ones((128, 8), dtype=torch.uint8),
+            torch.ones(128),
+            torch.ones(128),
+        )

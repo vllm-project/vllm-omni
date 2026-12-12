@@ -527,3 +527,683 @@ def test_refiner_cuda_graph_matches_eager_on_capture_and_replay(quantized: bool,
     assert torch.allclose(graphed1, eager1, atol=1e-2, rtol=1e-2)
     assert torch.allclose(graphed2, eager2, atol=1e-2, rtol=1e-2)
     assert not torch.equal(graphed1, graphed2)
+
+
+def _pack_w4a8_matrix(out_dim: int, in_dim: int, generator: torch.Generator, *, poison_tail: bool = False):
+    padded = (in_dim + 127) // 128 * 128
+    signed = torch.randint(-7, 8, (out_dim, padded), generator=generator, dtype=torch.int32)
+    groups = torch.randint(1, 17, (out_dim, padded // 16), generator=generator, dtype=torch.uint8)
+    nibbles = (signed.abs() + 8 * (signed < 0)).reshape(out_dim, -1, 128)
+    packed = (nibbles[..., :64] + 16 * nibbles[..., 64:]).reshape(out_dim, -1).to(torch.uint8)
+    channel = torch.rand(out_dim, generator=generator) * 0.002 + 2e-4
+    smooth = torch.rand(padded, generator=generator) + 0.25
+    if poison_tail and padded > in_dim:
+        smooth[in_dim:] = float("nan")
+    return packed, groups, channel, smooth
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize(("m", "k", "n"), [(19, 128, 128), (77, 153, 192), (300, 512, 384)])
+def test_w4a8_linear_does_not_depend_on_the_tile(monkeypatch, dtype, m, k, n):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
+
+    gen = torch.Generator().manual_seed(7)
+    x = torch.randn((m, k), generator=gen).to("cuda", dtype)
+    packed, gs, cs, smooth = _pack_w4a8_matrix(n, k, gen, poison_tail=True)
+    args = tuple(t.to("cuda") for t in (packed, gs, cs, smooth))
+
+    outputs = []
+    for bm, bn in ((16, 64), (32, 128), (64, 128), (128, 64)):
+        monkeypatch.setattr(
+            gemm,
+            "_w4a8_tile",
+            lambda _m, _n, padded_k, device, bm=bm, bn=bn: (bm, bn, gemm._safe_block_k(device, padded_k), 4, 2),
+        )
+        outputs.append(gemm.w4a8_linear(x, *args))
+    assert all(torch.equal(outputs[0], other) for other in outputs[1:])
+    assert torch.isfinite(outputs[0]).all()
+    assert outputs[0].float().abs().mean().item() > 1e-3
+
+    empty = gemm.w4a8_linear(x[:0], *args)
+    assert empty.shape == (0, n) and empty.dtype == dtype
+
+
+@pytest.mark.parametrize(("k", "n"), [(128, 64), (153, 192), (4096, 256), (16320, 128)])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_gelu_w4a8_linear_matches_eager_with_nan_smooth_tail(k: int, n: int, dtype: torch.dtype):
+    from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import gelu_w4a8_linear, w4a8_linear
+    from vllm_omni.diffusion.models.vidu_s3.layers import W4A8Linear
+
+    def _unpack_ref(packed: torch.Tensor, gs: torch.Tensor, k_orig: int) -> torch.Tensor:
+        out_dim, padded_groups_2 = packed.shape
+        blocks = padded_groups_2 // 64
+        low = packed.view(out_dim, blocks, 64) & 0xF
+        high = (packed.view(out_dim, blocks, 64) >> 4) & 0xF
+        nibbles = torch.cat((low, high), dim=-1)
+        mag = (nibbles & 7).to(torch.int32)
+        signed = torch.where((nibbles & 8) != 0, -mag, mag)
+        scales = gs.to(torch.int32).repeat_interleave(16, dim=-1).view(out_dim, blocks, 128)
+        return (signed * scales).reshape(out_dim, blocks * 128)[:, :k_orig]
+
+    gen = torch.Generator().manual_seed(41)
+    layer = W4A8Linear(k, n, bias=True, dtype=dtype).to("cuda").eval().requires_grad_(False)
+    packed, gs, cs, smooth = _pack_w4a8_matrix(n, k, gen, poison_tail=True)
+    layer.weight.copy_(packed)
+    layer.group_scale.copy_(gs)
+    layer.channel_scale.copy_(cs)
+    layer.inv_smooth.copy_(smooth)
+    layer.bias.copy_(torch.randn(n, generator=gen, dtype=dtype) * 0.1)
+
+    m = 96 if k <= 153 else 8
+    x = (torch.randn((m, k), generator=gen) * 1.5).to("cuda", dtype)
+    w_int = _unpack_ref(packed.cpu(), gs.cpu(), k).to("cuda")
+    sm_valid = smooth[:k].to("cuda")
+
+    def _oracle(t: torch.Tensor, *, apply_gelu: bool) -> torch.Tensor:
+        t_in = F.gelu(t) if apply_gelu else t
+        scaled = t_in.float() * sm_valid
+        row_s = scaled.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8) * (1.0 / 127.0)
+        q = (scaled / row_s).round().clamp(-127, 127).to(torch.int32)
+        out_f = (q.to(torch.float64) @ w_int.t().to(torch.float64)).float() * row_s * cs.to("cuda")[None, :]
+        return out_f.to(dtype)
+
+    tol = 1e-5 if dtype == torch.float32 else (1e-2 if dtype == torch.bfloat16 else 4e-3)
+    w_actual = w4a8_linear(x, layer.weight, layer.group_scale, layer.channel_scale, layer.inv_smooth)
+    torch.testing.assert_close(w_actual, _oracle(x, apply_gelu=False), rtol=tol, atol=tol)
+
+    x_3d = torch.randn((2, m, k * 2), generator=gen).to("cuda", dtype)[:, :, ::2]
+    x_3d[:, 1] = float("nan")
+    out_3d = gelu_w4a8_linear(x_3d, layer.weight, layer.group_scale, layer.channel_scale, layer.inv_smooth)
+    assert out_3d.shape == (2, m, n)
+    assert torch.isfinite(out_3d[:, 0]).all()
+    torch.testing.assert_close(out_3d[:, 0], _oracle(x_3d[:, 0], apply_gelu=True), rtol=tol, atol=tol)
+
+    actual = layer.forward_gelu(x)
+    assert torch.isfinite(actual).all()
+    torch.testing.assert_close(actual, _oracle(x, apply_gelu=True) + layer.bias, rtol=tol, atol=tol)
+    torch.testing.assert_close(actual, layer(F.gelu(x)), rtol=tol, atol=tol)
+
+    empty = layer.forward_gelu(x[:0])
+    assert empty.shape == (0, n) and empty.dtype == dtype
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+@pytest.mark.parametrize(("rows", "dim"), [(0, 128), (17, 12), (17, 96), (17, 153), (17, 512), (64, 4096)])
+def test_pro_fused_rms_norm_and_adaln_matches_eager(dtype: torch.dtype, rows: int, dim: int):
+    from vllm_omni.diffusion.models.vidu_s3.kernels.fused import pro_add_rms_norm_mul, pro_rms_norm, pro_rms_norm_mul
+
+    def eager_norm(t: torch.Tensor, w: torch.Tensor | None) -> torch.Tensor:
+        fp32 = t.float()
+        n = (fp32 * torch.rsqrt(fp32.square().mean(dim=-1, keepdim=True) + 1e-6)).to(t.dtype)
+        return n if w is None else n * w.to(t.dtype)
+
+    gen = torch.Generator().manual_seed(31)
+    x_full = (torch.randn((2, rows, dim * 2), generator=gen) * 1.5).to("cuda", dtype)
+    res_full = torch.randn((2, rows, dim * 2), generator=gen).to("cuda", dtype)
+    w_full = torch.randn(dim * 2, generator=gen).to("cuda", dtype)
+    x = x_full[:, :, ::2]
+    res = res_full[:, :, ::2]
+    w = w_full[::2]
+
+    rtol = 1e-5 if dtype == torch.float32 else 4e-3
+    tol = 1e-5 if dtype == torch.float32 else 4e-3
+    torch.testing.assert_close(pro_rms_norm(x, None), eager_norm(x, None), rtol=rtol, atol=tol)
+    torch.testing.assert_close(pro_rms_norm(x, w), eager_norm(x, w), rtol=rtol, atol=tol)
+    torch.testing.assert_close(pro_rms_norm_mul(x, w), eager_norm(x, None) * w, rtol=rtol, atol=tol)
+    torch.testing.assert_close(pro_add_rms_norm_mul(res, x, w), res + eager_norm(x, None) * w, rtol=rtol, atol=tol)
+    if rows > 0 and dtype == torch.bfloat16:
+        w_f32 = w_full[::2].float()
+        torch.testing.assert_close(
+            pro_rms_norm_mul(x, w_f32), eager_norm(x, None) * w_f32.to(dtype), rtol=4e-3, atol=4e-3
+        )
+        from vllm_omni.diffusion.models.vidu_s3.layers import RMSNorm as MiniRMSNorm
+
+        edge_x = torch.randn((2, 16), generator=gen).to("cuda", torch.bfloat16) * 3.1
+        edge_w = torch.full((16,), 0.375, device="cuda", dtype=torch.bfloat16)
+        pro_out = pro_rms_norm(edge_x, edge_w)
+        mini_layer = MiniRMSNorm(16).to("cuda", torch.bfloat16)
+        mini_layer.weight.data.copy_(edge_w)
+        assert not torch.equal(pro_out, mini_layer(edge_x))
+
+
+@pytest.mark.parametrize("task", ["editing", "avatar"])
+@torch.inference_mode()
+def test_pro_cuda_graph_avatar_and_editing_parity_reset_and_resize(task: str):
+    import math
+
+    from vllm_omni.diffusion.models.vidu_s3.layers import CaptionEmbedding, TimestepEmbedding
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import (
+        FinalLayer,
+        MoEBlock,
+        RMSNorm,
+        ViduS3MoEBackbone,
+    )
+    from vllm_omni.diffusion.models.vidu_s3.utils import ViduS3AvatarBackboneRequest, ViduS3EditingBackboneRequest
+
+    device, dtype = torch.device("cuda", 0), torch.bfloat16
+    hidden, heads, ffn, cond_ffn, experts, exp_ffn, top_k = 256, 4, 256, 256, 8, 128, 2
+    channels, text_dim, dac_ch, speech_ch = 16, 32, 8, 8
+    avatar = task == "avatar"
+
+    def _fill_w4(mod: torch.nn.Module, gen: torch.Generator) -> None:
+        from vllm_omni.diffusion.models.vidu_s3.layers import GroupedW4A8Linear, W4A8Linear
+
+        for sub in mod.modules():
+            if isinstance(sub, W4A8Linear):
+                w, gs, cs, sm = _pack_w4a8_matrix(sub.weight.shape[0], sub.in_features, gen)
+                sub.weight.copy_(w)
+                sub.group_scale.copy_(gs)
+                sub.channel_scale.copy_(cs)
+                sub.inv_smooth.copy_(sm)
+            elif isinstance(sub, GroupedW4A8Linear):
+                e_cnt, n_out = sub.weight.shape[0], sub.weight.shape[1]
+                parts = [_pack_w4a8_matrix(n_out, sub.in_features, gen) for _ in range(e_cnt)]
+                sub.weight.copy_(torch.stack([p[0] for p in parts]))
+                sub.group_scale.copy_(torch.stack([p[1] for p in parts]))
+                sub.channel_scale.copy_(torch.stack([p[2] for p in parts]))
+                sub.inv_smooth.copy_(torch.stack([p[3] for p in parts]))
+
+    def _fill_scaled(mod: torch.nn.Module, gen: torch.Generator) -> None:
+        _fill(mod, gen)
+        for name, param in mod.named_parameters():
+            if param.ndim >= 2 and not name.endswith(".weight_scale"):
+                param.data.mul_(1.0 / math.sqrt(param.shape[1]))
+
+    def _build(seed: int, timesteps: tuple[float, ...] = (0.0, 0.75, 1.0), depth: int = 3) -> ViduS3MoEBackbone:
+        gen = torch.Generator().manual_seed(seed)
+        m = object.__new__(ViduS3MoEBackbone)
+        torch.nn.Module.__init__(m)
+        m.task = task
+        m.device = device
+        m.dtype = dtype
+        m.num_heads = heads
+        m.tp_group = None
+        m.dac_channels = dac_ch if avatar else 0
+        m.speech_channels = speech_ch if avatar else 0
+        m.rope_interpolate_factor = 1.0
+        m.timesteps = timesteps
+        m.timestep_indices = {t: idx for idx, t in enumerate(m.timesteps)}
+        m.sink_frames = 4 if avatar else 1
+        m.cache_frames = 7 if avatar else 3
+        m.patch_embed = torch.nn.Sequential(torch.nn.Linear(channels, hidden, dtype=dtype), RMSNorm(hidden))
+        m.a_embed = (
+            torch.nn.Sequential(torch.nn.Linear(dac_ch + speech_ch, hidden, dtype=dtype), RMSNorm(hidden))
+            if avatar
+            else None
+        )
+        m.c_embed = CaptionEmbedding(text_dim, hidden, 32, dtype=dtype, buffer_dtype=torch.float32)
+        m.timestep_embed = TimestepEmbedding(hidden, dtype=dtype)
+        m.vidu_blocks = torch.nn.ModuleList(
+            MoEBlock(
+                hidden,
+                heads,
+                ffn=ffn,
+                condition_ffn=cond_ffn,
+                num_experts=experts,
+                expert_hidden_size=exp_ffn,
+                top_k=top_k,
+                reference_embeddings=4 if avatar else 0,
+                avatar=avatar,
+                first=i == 0,
+                last=i == depth - 1,
+                tp_group=None,
+            )
+            for i in range(depth)
+        )
+        m.final_layer = FinalLayer(hidden, channels)
+        _fill_scaled(m, gen)
+        _fill_w4(m, gen)
+        times = torch.tensor(m.timesteps, dtype=torch.float32, device="cpu")
+        embs = tuple(m.timestep_embed(t.reshape(1).to(dtype)) for t in times)
+        for blk in m.vidu_blocks:
+            blk.precompute_adaln(embs)
+        m.final_layer.precompute_adaln(embs)
+        m.timestep_embed = None
+        m.to(device).eval().requires_grad_(False)
+        for blk in m.vidu_blocks:
+            if hasattr(blk.x_mlp, "router"):
+                blk.x_mlp.router.refresh_fp32_gate()
+        m.reset()
+        return m
+
+    baseline = _build(55)
+    baseline._uses_native_moe_blocks = lambda: False
+    static_eager = _build(55)
+    graphed = _build(55)
+    graphed.enable_cuda_graph()
+    assert graphed.pro_graph is not None
+
+    inp = torch.Generator().manual_seed(66)
+    prompt = torch.randn((1, 5, text_dim), generator=inp, dtype=dtype)
+    prompt2 = torch.randn((1, 5, text_dim), generator=inp, dtype=dtype)
+    if avatar:
+        from vllm_omni.diffusion.models.vidu_s3.kv_history import BODY_AUDIO, HEAD_AUDIO
+
+        dac = torch.randn((1, dac_ch, HEAD_AUDIO + 5 * BODY_AUDIO), generator=inp, dtype=dtype)
+        speech = torch.randn((1, speech_ch, HEAD_AUDIO + 5 * BODY_AUDIO), generator=inp, dtype=dtype)
+        head_32 = torch.randn((1, channels, 1, 2, 2), generator=inp, dtype=torch.float32)
+        ref_32 = torch.randn((1, channels, 1, 2, 2), generator=inp, dtype=torch.float32)
+        reqs = [
+            ViduS3AvatarBackboneRequest(
+                mode="prefill" if i == 0 else "decode",
+                cond_video_latent=head_32 if i == 0 else None,
+                resolution=(32, 32),
+                seed=21,
+                prompt=prompt if i == 0 else (prompt2 if i == 3 else None),
+                prompt_mask=None,
+                audio_ref=dac[:, :, :HEAD_AUDIO]
+                if i == 0
+                else dac[:, :, HEAD_AUDIO + (i - 1) * BODY_AUDIO : HEAD_AUDIO + i * BODY_AUDIO],
+                speech_cond=speech[:, :, :HEAD_AUDIO]
+                if i == 0
+                else speech[:, :, HEAD_AUDIO + (i - 1) * BODY_AUDIO : HEAD_AUDIO + i * BODY_AUDIO],
+                references=(ref_32,),
+                cache_references=True,
+            )
+            for i in range(6)
+        ]
+    else:
+        ref_32 = torch.randn((1, channels, 1, 2, 2), generator=inp, dtype=torch.float32)
+        src_32 = torch.randn((1, channels, 5, 2, 2), generator=inp, dtype=torch.float32)
+        reqs = [
+            ViduS3EditingBackboneRequest(
+                mode="prefill" if i == 0 else "decode",
+                source_latent=src_32[:, :, i : i + 1],
+                seed=21,
+                reference_latents=(ref_32,) if i == 0 else (),
+                prompt=prompt if i == 0 else None,
+                prompt_mask=None,
+            )
+            for i in range(5)
+        ]
+
+    for idx, r in enumerate(reqs):
+        cap_before = graphed.pro_graph.captures
+        rep_before = graphed.pro_graph.replays
+        b_out = baseline.infer(r)
+        s_out = static_eager.infer(r)
+        g_out = graphed.infer(r)
+        torch.testing.assert_close(g_out, s_out, atol=1e-4, rtol=1e-4)
+        rel_base = (s_out.float() - b_out.float()).norm().item() / max(b_out.float().norm().item(), 1e-8)
+        assert rel_base < 1.5e-2
+        if (avatar and idx <= 1) or (not avatar and idx == 0):
+            assert graphed.pro_graph.captures == 0 and graphed.pro_graph.replays == 0
+        if idx == 4 and not avatar:
+            assert graphed.pro_graph.captures == cap_before
+            assert graphed.pro_graph.replays == rep_before + 2
+        if avatar and idx == 5:
+            assert graphed.pro_graph.captures == cap_before
+            assert graphed.pro_graph.replays == rep_before + 2
+
+    assert graphed.pro_graph.enabled is True
+    assert graphed.pro_graph.eager_calls == 0
+    assert graphed.pro_graph.captures > 0 and graphed.pro_graph.replays > 0
+    caps_1 = graphed.pro_graph.captures
+    replays_1 = graphed.pro_graph.replays
+
+    graphed.reset()
+    static_eager.reset()
+    baseline.reset()
+    assert static_eager._pro_static_kv_bufs is None and static_eager._pro_edit_static_kv_bufs is None
+    for r in reqs:
+        s_out = static_eager.infer(r)
+        g_out = graphed.infer(r)
+        b_out = baseline.infer(r)
+        torch.testing.assert_close(g_out, s_out, atol=1e-4, rtol=1e-4)
+        assert (s_out.float() - b_out.float()).norm().item() / max(b_out.float().norm().item(), 1e-8) < 1.5e-2
+    assert graphed.pro_graph.captures == caps_1
+    assert graphed.pro_graph.replays > replays_1
+
+    gen_before = graphed._kv_buf_gen
+    clear_sizes: list[int] = []
+    orig_clear = graphed.pro_graph.clear
+    graphed.pro_graph.clear = lambda: (clear_sizes.append(graphed.pro_graph.num_graphs), orig_clear())
+    if avatar:
+        head_48 = torch.randn((1, channels, 1, 3, 3), generator=inp, dtype=torch.float32)
+        reqs_48 = [
+            ViduS3AvatarBackboneRequest(
+                mode="prefill" if i == 0 else "decode",
+                cond_video_latent=head_48 if i == 0 else None,
+                resolution=(48, 48),
+                seed=23,
+                prompt=prompt if i == 0 else None,
+                prompt_mask=None,
+                audio_ref=dac[:, :, :HEAD_AUDIO]
+                if i == 0
+                else dac[:, :, HEAD_AUDIO + (i - 1) * BODY_AUDIO : HEAD_AUDIO + i * BODY_AUDIO],
+                speech_cond=speech[:, :, :HEAD_AUDIO]
+                if i == 0
+                else speech[:, :, HEAD_AUDIO + (i - 1) * BODY_AUDIO : HEAD_AUDIO + i * BODY_AUDIO],
+                references=(),
+            )
+            for i in range(5)
+        ]
+    else:
+        ref_48 = torch.randn((1, channels, 1, 3, 3), generator=inp, dtype=torch.float32)
+        src_48 = torch.randn((1, channels, 5, 3, 3), generator=inp, dtype=torch.float32)
+        reqs_48 = [
+            ViduS3EditingBackboneRequest(
+                mode="prefill" if i == 0 else "decode",
+                source_latent=src_48[:, :, i : i + 1],
+                seed=23,
+                reference_latents=(ref_48,) if i == 0 else (),
+                prompt=prompt if i == 0 else None,
+                prompt_mask=None,
+            )
+            for i in range(5)
+        ]
+    graphed.reset()
+    static_eager.reset()
+    baseline.reset()
+    cap_before_last_48 = 0
+    for idx, r in enumerate(reqs_48):
+        if idx == len(reqs_48) - 1:
+            cap_before_last_48 = graphed.pro_graph.captures
+        s_out = static_eager.infer(r)
+        g_out = graphed.infer(r)
+        b_out = baseline.infer(r)
+        torch.testing.assert_close(g_out, s_out, atol=1e-4, rtol=1e-4)
+        assert (s_out.float() - b_out.float()).norm().item() / max(b_out.float().norm().item(), 1e-8) < 1.5e-2
+    assert len(clear_sizes) == 1 and clear_sizes[0] > 0
+    assert graphed._kv_buf_gen > gen_before
+    assert graphed.pro_graph.captures == cap_before_last_48
+    assert graphed.pro_graph.eager_calls == 0
+
+    gen_at_48 = graphed._kv_buf_gen
+    graphed.reset()
+    static_eager.reset()
+    for r in reqs[:3]:
+        torch.testing.assert_close(graphed.infer(r), static_eager.infer(r), atol=1e-4, rtol=1e-4)
+    assert graphed._kv_buf_gen == gen_at_48
+    graphed.to("cpu")
+    assert graphed.pro_graph.num_graphs == 0
+    assert graphed._pro_static_kv_bufs is None and graphed._pro_edit_static_kv_bufs is None
+
+    if not avatar:
+        s1 = _build(77, (0.0, 1.0))
+        g1 = _build(77, (0.0, 1.0))
+        g1.enable_cuda_graph()
+        for r in reqs[:3]:
+            torch.testing.assert_close(g1.infer(r), s1.infer(r), atol=1e-4, rtol=1e-4)
+        assert g1.pro_graph.captures == 2 and g1.pro_graph.replays == 2
+
+        b1 = _build(79, (0.0, 1.0), depth=1)
+        b1._uses_native_moe_blocks = lambda: False
+        s1_d1 = _build(79, (0.0, 1.0), depth=1)
+        out_b1 = b1.infer(reqs[0])
+        out_s1 = s1_d1.infer(reqs[0])
+        assert (out_s1.float() - out_b1.float()).norm().item() / max(out_b1.float().norm().item(), 1e-8) < 1.5e-2
+
+
+@pytest.mark.parametrize("kind", ["pro_editing", "pro_avatar"])
+@torch.inference_mode()
+def test_pro_ar_kv_paged_history_parity_and_graph_replay(kind: str):
+    from tests.diffusion.ar_diffusion.test_segmented_kv import make_cache, make_state
+    from vllm_omni.diffusion.models.vidu_s3.kv_history import BODY_AUDIO, HEAD_AUDIO
+    from vllm_omni.diffusion.models.vidu_s3.layers import (
+        CaptionEmbedding,
+        GroupedW4A8Linear,
+        TimestepEmbedding,
+        W4A8Linear,
+    )
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import (
+        FinalLayer as MoEFinalLayer,
+    )
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import (
+        MoEBlock,
+        ViduS3MoEBackbone,
+    )
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import RMSNorm as MoERMSNorm
+    from vllm_omni.diffusion.models.vidu_s3.utils import ViduS3AvatarBackboneRequest, ViduS3EditingBackboneRequest
+    from vllm_omni.experimental.ar_diffusion.capability import ARDiffusionSegmentedKVSpec
+
+    device, dtype = torch.device("cuda", 0), torch.bfloat16
+    hidden, heads, channels, text_dim = 256, 4, 16, 32
+    head_dim = hidden // heads
+    avatar = kind == "pro_avatar"
+
+    def _make_pro(seed: int) -> ViduS3MoEBackbone:
+        gen = torch.Generator().manual_seed(seed)
+        m = object.__new__(ViduS3MoEBackbone)
+        torch.nn.Module.__init__(m)
+        m.task, m.device, m.dtype, m.num_heads = "avatar" if avatar else "editing", device, dtype, heads
+        m.tp_group = None
+        m.dac_channels, m.speech_channels, m.rope_interpolate_factor = (8 if avatar else 0), (8 if avatar else 0), 1.0
+        m.timesteps = (0.0, 0.75, 1.0)
+        m.timestep_indices = {t: i for i, t in enumerate(m.timesteps)}
+        m.sink_frames, m.cache_frames = (4, 7) if avatar else (1, 3)
+        m.patch_embed = torch.nn.Sequential(torch.nn.Linear(channels, hidden, dtype=dtype), MoERMSNorm(hidden))
+        m.a_embed = (
+            torch.nn.Sequential(torch.nn.Linear(16, hidden, dtype=dtype), MoERMSNorm(hidden)) if avatar else None
+        )
+        m.c_embed = CaptionEmbedding(text_dim, hidden, 32, dtype=dtype, buffer_dtype=torch.float32)
+        m.timestep_embed = TimestepEmbedding(hidden, dtype=dtype)
+        m.vidu_blocks = torch.nn.ModuleList(
+            MoEBlock(
+                hidden,
+                heads,
+                ffn=256,
+                condition_ffn=256,
+                num_experts=8,
+                expert_hidden_size=128,
+                top_k=2,
+                reference_embeddings=4 if avatar else 0,
+                avatar=avatar,
+                first=i == 0,
+                last=i == 1,
+                tp_group=None,
+            )
+            for i in range(2)
+        )
+        m.final_layer = MoEFinalLayer(hidden, channels)
+        _fill(m, gen)
+        for sub in m.modules():
+            if isinstance(sub, W4A8Linear):
+                w, gs, cs, sm = _pack_w4a8_matrix(sub.weight.shape[0], sub.in_features, gen)
+                sub.weight.copy_(w)
+                sub.group_scale.copy_(gs)
+                sub.channel_scale.copy_(cs)
+                sub.inv_smooth.copy_(sm)
+            elif isinstance(sub, GroupedW4A8Linear):
+                parts = [_pack_w4a8_matrix(sub.weight.shape[1], sub.in_features, gen) for _ in range(8)]
+                sub.weight.copy_(torch.stack([p[0] for p in parts]))
+                sub.group_scale.copy_(torch.stack([p[1] for p in parts]))
+                sub.channel_scale.copy_(torch.stack([p[2] for p in parts]))
+                sub.inv_smooth.copy_(torch.stack([p[3] for p in parts]))
+        times = torch.tensor(m.timesteps, dtype=torch.float32)
+        embs = tuple(m.timestep_embed(t.reshape(1).to(dtype)) for t in times)
+        for blk in m.vidu_blocks:
+            blk.precompute_adaln(embs)
+        m.final_layer.precompute_adaln(embs)
+        m.timestep_embed = None
+        m.to(device).eval().requires_grad_(False)
+        for blk in m.vidu_blocks:
+            if hasattr(blk.x_mlp, "router"):
+                blk.x_mlp.router.refresh_fp32_gate()
+        m.reset()
+        return m
+
+    unpaged, paged_m = _make_pro(103), _make_pro(103)
+    paged_m.enable_cuda_graph()
+    graph = paged_m.pro_graph
+    seg_spec = (
+        ARDiffusionSegmentedKVSpec(16, 128, 4, 48, 1, 176)
+        if avatar
+        else ARDiffusionSegmentedKVSpec(16, 32, 3, 16, 1, 48)
+    )
+
+    pool = make_cache(
+        num_layers=2,
+        num_kv_heads=heads,
+        head_size=head_dim,
+        dtype=dtype,
+        available_bytes=64 << 20,
+        device=device,
+        segmented=seg_spec,
+    )
+    owner = make_state(pool)
+    ar_kv = owner.segmented("main")
+
+    inp = torch.Generator().manual_seed(77)
+    prompt = torch.randn((1, 5, text_dim), generator=inp, dtype=dtype)
+    if kind == "pro_avatar":
+        dac = torch.randn((1, 8, HEAD_AUDIO + 5 * BODY_AUDIO), generator=inp, dtype=dtype)
+        speech = torch.randn((1, 8, HEAD_AUDIO + 5 * BODY_AUDIO), generator=inp, dtype=dtype)
+        head = torch.randn((1, channels, 1, 2, 2), generator=inp, dtype=torch.float32)
+        ref = torch.randn((1, channels, 1, 2, 2), generator=inp, dtype=torch.float32)
+        reqs = [
+            ViduS3AvatarBackboneRequest(
+                mode="prefill" if i == 0 else "decode",
+                cond_video_latent=head if i == 0 else None,
+                resolution=(32, 32),
+                seed=5,
+                prompt=prompt if i == 0 else None,
+                prompt_mask=None,
+                audio_ref=dac[:, :, :HEAD_AUDIO]
+                if i == 0
+                else dac[:, :, HEAD_AUDIO + (i - 1) * BODY_AUDIO : HEAD_AUDIO + i * BODY_AUDIO],
+                speech_cond=speech[:, :, :HEAD_AUDIO]
+                if i == 0
+                else speech[:, :, HEAD_AUDIO + (i - 1) * BODY_AUDIO : HEAD_AUDIO + i * BODY_AUDIO],
+                references=(ref,),
+            )
+            for i in range(6)
+        ]
+    else:
+        ref = torch.randn((1, channels, 1, 2, 2), generator=inp, dtype=torch.float32)
+        src = torch.randn((1, channels, 5, 2, 2), generator=inp, dtype=torch.float32)
+        reqs = [
+            ViduS3EditingBackboneRequest(
+                mode="prefill" if i == 0 else "decode",
+                source_latent=src[:, :, i : i + 1],
+                seed=5,
+                reference_latents=(ref,) if i == 0 else (),
+                prompt=prompt if i == 0 else None,
+                prompt_mask=None,
+            )
+            for i in range(5)
+        ]
+
+    for idx, req in enumerate(reqs):
+        cap_before = graph.captures
+        rep_before = graph.replays
+        ref_out = unpaged.infer(req)
+        got_out = paged_m.infer(req, ar_kv=ar_kv)
+        torch.testing.assert_close(got_out, ref_out, atol=1e-4, rtol=1e-4)
+        if idx == len(reqs) - 1:
+            assert graph.captures == cap_before
+            assert graph.replays == rep_before + 2
+    assert graph.eager_calls == 0
+
+
+@torch.inference_mode()
+def test_moe_uneven_sequence_sharding(monkeypatch):
+    import math
+
+    from vllm_omni.diffusion.models.vidu_s3 import moe_backbone
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import temporal_rotary, video_rotary
+    from vllm_omni.diffusion.models.vidu_s3.layers import GroupedW4A8Linear, W4A8Linear
+    from vllm_omni.diffusion.models.vidu_s3.utils import sequence_counts
+
+    hidden, heads = 256, 4
+    device, dtype = torch.device("cuda", 0), torch.bfloat16
+    counts = (3, 2, 2, 2)
+
+    class _FakePG4:
+        pass
+
+    pg4 = _FakePG4()
+    monkeypatch.setattr("torch.distributed.get_world_size", lambda g=None: 4 if g is pg4 else 1)
+    monkeypatch.setattr("torch.distributed.get_rank", lambda g=None: 0)
+    monkeypatch.setattr(
+        "torch.distributed.all_reduce",
+        lambda tensor, group=None: tensor.mul_(4) if group is pg4 else None,
+    )
+    assert sequence_counts(9, pg4) == counts
+
+    gen = torch.Generator().manual_seed(17)
+
+    def _fake_split(t, g):
+        return t[: counts[0]] if g is pg4 else t
+
+    def _fake_gather(t, c, g):
+        if g is not pg4:
+            return t
+        if c == counts:
+            return torch.cat([t, t[:2].repeat(3, 1)], dim=0)
+        x_part, s_part = t[: counts[0]], t[counts[0] :]
+        return torch.cat([x_part, s_part, torch.cat([x_part[:2], s_part[:2]], dim=0).repeat(3, 1)], dim=0)
+
+    def _fake_to_seq(t, c, g):
+        return t[: counts[0]].repeat(1, 4, 1) if g is pg4 else t
+
+    vrope = video_rotary([(1, 3, 3)], 0, hidden // heads, device, mode="pow")
+    sseg = temporal_rotary(1, 1, hidden // heads, device, mode="pow", dtype=dtype)
+    buf = (torch.empty((25, 1, 64), device=device, dtype=dtype), torch.empty((25, 1, 64), device=device, dtype=dtype))
+
+    monkeypatch.setattr(moe_backbone, "split_sequence", _fake_split)
+    monkeypatch.setattr(moe_backbone, "gather_sequence", _fake_gather)
+    monkeypatch.setattr(moe_backbone, "heads_to_sequence", _fake_to_seq)
+    monkeypatch.setattr(moe_backbone, "reduce_scatter_sequence", lambda t, c, g: t[: c[0]].mul(4) if g is pg4 else t)
+    for is_first in (True, False):
+        mblk = moe_backbone.MoEBlock(
+            hidden,
+            heads,
+            ffn=256,
+            condition_ffn=256,
+            num_experts=8,
+            expert_hidden_size=128,
+            top_k=2,
+            reference_embeddings=0,
+            avatar=False,
+            first=is_first,
+            last=False,
+            tp_group=pg4,
+        )
+        mblk.register_buffer("x_modulation", torch.empty(3, 4, hidden, dtype=dtype), persistent=False)
+        mblk.register_buffer("c_modulation", torch.empty(4, hidden, dtype=dtype), persistent=False)
+        _fill(mblk, gen)
+        for name, param in mblk.named_parameters():
+            if param.is_floating_point() and param.ndim >= 2 and not name.endswith(".weight_scale"):
+                param.data.mul_(1.0 / math.sqrt(param.shape[1]))
+        for sub in mblk.modules():
+            if isinstance(sub, W4A8Linear):
+                w, gs, cs, sm = _pack_w4a8_matrix(sub.weight.shape[0], sub.in_features, gen)
+                sub.weight.copy_(w)
+                sub.group_scale.copy_(gs)
+                sub.channel_scale.copy_(cs)
+                sub.inv_smooth.copy_(sm)
+            elif isinstance(sub, GroupedW4A8Linear):
+                parts = [_pack_w4a8_matrix(sub.weight.shape[1], sub.in_features, gen) for _ in range(8)]
+                sub.weight.copy_(torch.stack([p[0] for p in parts]))
+                sub.group_scale.copy_(torch.stack([p[1] for p in parts]))
+                sub.channel_scale.copy_(torch.stack([p[2] for p in parts]))
+                sub.inv_smooth.copy_(torch.stack([p[3] for p in parts]))
+        mblk.to(device).eval()
+        if hasattr(mblk.x_mlp, "router"):
+            mblk.x_mlp.router.refresh_fp32_gate()
+        x3 = torch.randn((counts[0], hidden), generator=gen).to(device, dtype)
+        src3 = torch.randn((counts[0], hidden), generator=gen).to(device, dtype)
+        x9 = _fake_gather(x3, counts, pg4)
+        src9 = _fake_gather(src3, counts, pg4)
+        mpos = moe_backbone.EditingPositions(vrope, vrope, sseg, 1)
+        mcond = moe_backbone.EditingConditions(
+            torch.randn((4, 1, 64), generator=gen).to(device, dtype),
+            torch.randn((4, 1, 64), generator=gen).to(device, dtype),
+            torch.randn((3, 1, 64), generator=gen).to(device, dtype),
+            torch.randn((3, 1, 64), generator=gen).to(device, dtype),
+        )
+        ref_vo, ref_so, ref_cur = mblk.editing(x3, src3, 2, mcond, mpos, (), False)
+        mpkv = mblk.self_attention.prepare_static_editing_kv(mcond, (), mpos, 9, buffers=buf)
+        vo, so, cur = mblk.editing_static(x9, src9, 2, mpkv, mpos, video_counts=counts, cache_sink=False, write=True)
+        assert vo.shape == (9, hidden) and so.shape == (9, hidden) and cur[0].shape == (9, 1, 64)
+        assert (vo[: counts[0]].float() - ref_vo.float()).norm().item() / max(ref_vo.float().norm().item(), 1e-8) < 2e-2
+        assert (so[: counts[0]].float() - ref_so.float()).norm().item() / max(ref_so.float().norm().item(), 1e-8) < 2e-2
+        torch.testing.assert_close(cur[0], ref_cur[0], atol=1e-3, rtol=1e-3)
+        torch.testing.assert_close(cur[1], ref_cur[1], atol=1e-3, rtol=1e-3)
+        if not is_first:
+            rep_out = mblk.x_mlp(x9, counts=None)
+            shard_out = mblk.x_mlp(x3, counts=counts)
+            assert rep_out.shape == (9, hidden)
+            assert shard_out.shape == (counts[0], hidden)
+            torch.testing.assert_close(shard_out, rep_out[: counts[0]], atol=1e-3, rtol=1e-3)

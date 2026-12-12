@@ -27,17 +27,15 @@ from vllm.triton_utils import tldevice as libdevice
 from vllm_omni.platforms import current_omni_platform
 
 from ..utils import is_gpu_tensor
+from .gemm import _safe_block_k
 
 
-def _safe_block_k(device: torch.device) -> int:
-    """Return 64 on Blackwell (sm_120+) or MUSA (mp_31 SQMMA) for Triton compatibility."""
+def _grouped_w4a8_tile(n: int, padded_k: int, device: torch.device) -> tuple[int, int, int, int]:
+    """Return ``(block_n, block_k, warps, stages)`` for grouped W4A8 MoE matmuls."""
+    block_k = _safe_block_k(device, padded_k)
     if device.type == "musa":
-        return 64
-    if device.type == "cuda":
-        major, _ = torch.cuda.get_device_capability(device)
-        if major >= 12:
-            return 64
-    return 128
+        return 64, block_k, 4, 1
+    return 128 if n >= 128 else 64, block_k, 4, 2
 
 
 class ExpertRouting(NamedTuple):
@@ -350,12 +348,12 @@ def grouped_w4a8_linear(
     if rows:
         is_musa = x.device.type == "musa"
         block_m = expert_tile_rows(rows, experts, x.device)
+        block_n, block_k, warps, stages = _grouped_w4a8_tile(n, padded_k, x.device)
         row_tiles = min(rows, triton.cdiv(rows, block_m) + experts - 1)
-        col_tiles = triton.cdiv(n, 64)
+        col_tiles = triton.cdiv(n, block_n)
         grid = (col_tiles, row_tiles) if block_m == 64 else (row_tiles, col_tiles)
         with current_omni_platform.device(x.device):
             quantized, row_scale = _quantize_grouped_rows(x, inv_smooth, routing, padded_k, gather)
-            block_k = _safe_block_k(x.device)
             _grouped_matmul[grid](
                 quantized,
                 row_scale,
@@ -370,11 +368,11 @@ def grouped_w4a8_linear(
                 padded_k,
                 experts.bit_length(),
                 block_m,
-                64,
+                block_n,
                 block_k,
                 is_musa,
-                num_warps=4,
-                num_stages=1 if is_musa else 3,
+                num_warps=warps,
+                num_stages=stages,
                 enable_fp_fusion=False,
             )
     return output
