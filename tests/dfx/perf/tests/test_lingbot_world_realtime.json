@@ -158,8 +158,8 @@
     ]
   },
   {
-    "test_name": "test_lingbot_world_realtime_cuda_usp4",
-    "description": "Recorded-data recipe on 4 H100 devices (Ulysses SP-4, spatially sharded VAE decode, compiled): three 40-chunk boardwalk-42 measured rollouts after one separate 8-chunk warmup. This case enables four opt-in options that change the output, so it is not bit-identical to the default path: online FP8 linear layers with the 80 camera-injector layers and both C2WS projections kept BF16 (quantization_config.ignored_layers), last-step KV reuse (lingbot_reuse_last_step_kv), the fused VAE decode fast path (lingbot_vae_decode_fast_path: fused) and 160-token KV superpages (ar_diffusion_kv_config.superpage_tokens). It checks speed only, not output quality. H100 baseline references vllm-omni Buildkite build 22179 with these options active (commit ddc5b6add, recorded request_throughput 0.0394, mean_e2el_ms 25410.0409, mean_video_ttfc_ms 2045.4397, min_video_fps 16.6199, mean_video_rtf 0.6392, mean_video_steady_interval_ms 580.3918, p95_video_steady_interval_ms 955.1222): request_throughput and min_video_fps are measured x 0.90, latency, interval and RTF are measured x 1.10, rounded to 4 decimals. mean_video_ttfc_ms is the exception: it uses measured x 1.25 because the first measured session is slower and the run mean varied from 1825 to 2349 ms across earlier default-path builds 21993, 22017 and 22051. This single run is a reference measurement, not validation of later revisions.",
+    "test_name": "test_lingbot_world_realtime_cuda_usp4_clean_kv",
+    "description": "Collect a separate H100 SP4 series with full clean KV, compiled Ulysses SP-4, online FP8 linears with the camera injectors and C2WS projections kept BF16, fused spatially sharded VAE decode, and 160-token KV superpages. Establish thresholds after measuring this deployment on four H100s.",
     "mark": [
       {
         "hardware_marks": {
@@ -275,7 +275,7 @@
           },
           "model_config": {
             "lingbot_sp2_fast_path": false,
-            "lingbot_reuse_last_step_kv": true,
+            "lingbot_reuse_last_step_kv": false,
             "lingbot_vae_decode_fast_path": "fused",
             "ar_diffusion_kv_config": {
               "superpage_tokens": 160
@@ -286,7 +286,7 @@
     },
     "benchmark_params": [
       {
-        "name": "boardwalk42_832x480_chunks40",
+        "name": "boardwalk42_832x480_chunks40_usp4_clean_kv",
         "dataset_name": "realtime-video",
         "backend": "realtime-video",
         "endpoint": "/v1/realtime/video",
@@ -308,7 +308,7 @@
         "realtime_video_image": "https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
         "realtime_video_flow_shift": 5.0,
         "metadata": [
-          "recipe=boardwalk42_832x480_chunks40",
+          "recipe=boardwalk42_832x480_chunks40_usp4_clean_kv",
           "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2",
           "deploy_config=vllm_omni/deploy/lingbot_world_v2_stepwise.yaml",
           "workload_image=https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
@@ -323,17 +323,6 @@
           "dataset_name": "test_lingbot_world_realtime.json",
           "model_config_fields": {
             "lingbot_vae_spatial_sharding": true
-          }
-        },
-        "baseline": {
-          "H100": {
-            "request_throughput": 0.0354,
-            "mean_e2el_ms": 27951.045,
-            "mean_video_ttfc_ms": 2556.7996,
-            "min_video_fps": 14.9579,
-            "mean_video_rtf": 0.7031,
-            "mean_video_steady_interval_ms": 638.431,
-            "p95_video_steady_interval_ms": 1050.6344
           }
         },
         "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",
@@ -432,6 +421,179 @@
             "mean_video_rtf": 2.0404,
             "mean_video_steady_interval_ms": 1929.4237,
             "p95_video_steady_interval_ms": 3352.8019
+          }
+        },
+        "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",
+        "metric_percentiles": "50,95,99"
+      }
+    ]
+  },
+  {
+    "test_name": "test_lingbot_world_realtime_cuda_usp2_clean_kv",
+    "description": "Collect a separate H100 SP2 series with full clean KV, compiled Ulysses SP-2, online FP8 linears with the camera injectors and C2WS projections kept BF16, fused spatially sharded VAE decode, and 160-token KV superpages. Establish thresholds after measuring this deployment on two H100s.",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "cuda": "H100"
+          },
+          "num_cards": 2
+        }
+      },
+      "full_model",
+      "diffusion"
+    ],
+    "server_params": {
+      "model": "robbyant/lingbot-world-v2-14b-causal-fast-diffusers",
+      "serve_args": {
+        "deploy-config": "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml",
+        "revision": "59cccf49f2d2dd27418ae7a04b82b10868d455c2"
+      },
+      "stage_overrides": {
+        "0": {
+          "devices": "0,1",
+          "enforce_eager": false,
+          "parallel_config": {
+            "sequence_parallel_size": 2,
+            "ulysses_degree": 2
+          },
+          "quantization_config": {
+            "method": "fp8",
+            "ignored_layers": [
+              "transformer.blocks.0.cam_injector_layer1",
+              "transformer.blocks.0.cam_injector_layer2",
+              "transformer.blocks.1.cam_injector_layer1",
+              "transformer.blocks.1.cam_injector_layer2",
+              "transformer.blocks.2.cam_injector_layer1",
+              "transformer.blocks.2.cam_injector_layer2",
+              "transformer.blocks.3.cam_injector_layer1",
+              "transformer.blocks.3.cam_injector_layer2",
+              "transformer.blocks.4.cam_injector_layer1",
+              "transformer.blocks.4.cam_injector_layer2",
+              "transformer.blocks.5.cam_injector_layer1",
+              "transformer.blocks.5.cam_injector_layer2",
+              "transformer.blocks.6.cam_injector_layer1",
+              "transformer.blocks.6.cam_injector_layer2",
+              "transformer.blocks.7.cam_injector_layer1",
+              "transformer.blocks.7.cam_injector_layer2",
+              "transformer.blocks.8.cam_injector_layer1",
+              "transformer.blocks.8.cam_injector_layer2",
+              "transformer.blocks.9.cam_injector_layer1",
+              "transformer.blocks.9.cam_injector_layer2",
+              "transformer.blocks.10.cam_injector_layer1",
+              "transformer.blocks.10.cam_injector_layer2",
+              "transformer.blocks.11.cam_injector_layer1",
+              "transformer.blocks.11.cam_injector_layer2",
+              "transformer.blocks.12.cam_injector_layer1",
+              "transformer.blocks.12.cam_injector_layer2",
+              "transformer.blocks.13.cam_injector_layer1",
+              "transformer.blocks.13.cam_injector_layer2",
+              "transformer.blocks.14.cam_injector_layer1",
+              "transformer.blocks.14.cam_injector_layer2",
+              "transformer.blocks.15.cam_injector_layer1",
+              "transformer.blocks.15.cam_injector_layer2",
+              "transformer.blocks.16.cam_injector_layer1",
+              "transformer.blocks.16.cam_injector_layer2",
+              "transformer.blocks.17.cam_injector_layer1",
+              "transformer.blocks.17.cam_injector_layer2",
+              "transformer.blocks.18.cam_injector_layer1",
+              "transformer.blocks.18.cam_injector_layer2",
+              "transformer.blocks.19.cam_injector_layer1",
+              "transformer.blocks.19.cam_injector_layer2",
+              "transformer.blocks.20.cam_injector_layer1",
+              "transformer.blocks.20.cam_injector_layer2",
+              "transformer.blocks.21.cam_injector_layer1",
+              "transformer.blocks.21.cam_injector_layer2",
+              "transformer.blocks.22.cam_injector_layer1",
+              "transformer.blocks.22.cam_injector_layer2",
+              "transformer.blocks.23.cam_injector_layer1",
+              "transformer.blocks.23.cam_injector_layer2",
+              "transformer.blocks.24.cam_injector_layer1",
+              "transformer.blocks.24.cam_injector_layer2",
+              "transformer.blocks.25.cam_injector_layer1",
+              "transformer.blocks.25.cam_injector_layer2",
+              "transformer.blocks.26.cam_injector_layer1",
+              "transformer.blocks.26.cam_injector_layer2",
+              "transformer.blocks.27.cam_injector_layer1",
+              "transformer.blocks.27.cam_injector_layer2",
+              "transformer.blocks.28.cam_injector_layer1",
+              "transformer.blocks.28.cam_injector_layer2",
+              "transformer.blocks.29.cam_injector_layer1",
+              "transformer.blocks.29.cam_injector_layer2",
+              "transformer.blocks.30.cam_injector_layer1",
+              "transformer.blocks.30.cam_injector_layer2",
+              "transformer.blocks.31.cam_injector_layer1",
+              "transformer.blocks.31.cam_injector_layer2",
+              "transformer.blocks.32.cam_injector_layer1",
+              "transformer.blocks.32.cam_injector_layer2",
+              "transformer.blocks.33.cam_injector_layer1",
+              "transformer.blocks.33.cam_injector_layer2",
+              "transformer.blocks.34.cam_injector_layer1",
+              "transformer.blocks.34.cam_injector_layer2",
+              "transformer.blocks.35.cam_injector_layer1",
+              "transformer.blocks.35.cam_injector_layer2",
+              "transformer.blocks.36.cam_injector_layer1",
+              "transformer.blocks.36.cam_injector_layer2",
+              "transformer.blocks.37.cam_injector_layer1",
+              "transformer.blocks.37.cam_injector_layer2",
+              "transformer.blocks.38.cam_injector_layer1",
+              "transformer.blocks.38.cam_injector_layer2",
+              "transformer.blocks.39.cam_injector_layer1",
+              "transformer.blocks.39.cam_injector_layer2",
+              "transformer.c2ws_hidden_states_layer1",
+              "transformer.c2ws_hidden_states_layer2"
+            ]
+          },
+          "model_config": {
+            "lingbot_sp2_fast_path": false,
+            "lingbot_reuse_last_step_kv": false,
+            "lingbot_vae_decode_fast_path": "fused",
+            "ar_diffusion_kv_config": {
+              "superpage_tokens": 160
+            }
+          }
+        }
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "boardwalk42_832x480_chunks40_usp2_clean_kv",
+        "dataset_name": "realtime-video",
+        "backend": "realtime-video",
+        "endpoint": "/v1/realtime/video",
+        "num_prompts": 3,
+        "max_concurrency": 1,
+        "num_warmups": 1,
+        "realtime_video_num_chunks": 40,
+        "realtime_video_warmup_num_chunks": 8,
+        "realtime_video_warmup_chunks": 6,
+        "realtime_video_width": 832,
+        "realtime_video_height": 480,
+        "realtime_video_fps": 16,
+        "realtime_video_target_fps": 12,
+        "realtime_video_seed": 42,
+        "realtime_video_camera_pattern": "forward",
+        "realtime_video_prompt": "The camera moves through a wooden boardwalk in a green wetland.",
+        "realtime_video_first_chunk_timeout": 900,
+        "realtime_video_chunk_timeout": 120,
+        "realtime_video_image": "https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
+        "realtime_video_flow_shift": 5.0,
+        "metadata": [
+          "recipe=boardwalk42_832x480_chunks40_usp2_clean_kv",
+          "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2",
+          "deploy_config=vllm_omni/deploy/lingbot_world_v2_stepwise.yaml",
+          "workload_image=https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
+          "workload_seed=42",
+          "workload_geometry=832x480",
+          "measured_chunks=40",
+          "session_warmup_chunks=8",
+          "attention_warmup_chunks=6",
+          "sequence_parallel_size=2"
+        ],
+        "result_record": {
+          "dataset_name": "test_lingbot_world_realtime.json",
+          "model_config_fields": {
+            "lingbot_vae_spatial_sharding": true
           }
         },
         "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",

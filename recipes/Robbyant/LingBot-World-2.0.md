@@ -359,29 +359,32 @@ tested commit.
 
 ### Multi-card realtime perf-test deployments
 
-Two DFX realtime perf cases cover the larger topologies. Each case baseline
-derives from one primary recorded Buildkite measurement (three 40-chunk
-sessions at concurrency 1 after an 8-chunk warmup session): build 22179 at
-`ddc5b6add` for 4x H100, with the four options below active, and build 13872
-at `90551671b` for 8x910B. Most limits are the measured value x 0.90
-(throughput, FPS) or x 1.10 (latency, interval, RTF); the case descriptions in
-`tests/dfx/perf/tests/test_lingbot_world_realtime.json` list the exceptions.
-Mean TTFC uses x 1.25 in both cases, and the 8x910B p95 chunk-interval limit
-is the worse value from a retry of the build 13872 job (2682 ms) x 1.25. Treat
-these runs as reference measurements for those commits and hardware, not as a
-guarantee for later revisions.
+The H100 scaling comparison uses two cases from
+`tests/dfx/perf/tests/test_lingbot_world_realtime.json`. Both use
+`vllm_omni/deploy/lingbot_world_v2_stepwise.yaml` with the same stage overrides
+apart from the device list and Ulysses degree. The runner passes the overrides
+to the server through `--stage-overrides`.
 
-Both cases start from the stepwise deploy
-`vllm_omni/deploy/lingbot_world_v2_stepwise.yaml` and set their topology with
-the case's `server_params.stage_overrides`, which the perf runner passes to the
-server as `--stage-overrides`. The existing 2x H100 case
-`test_lingbot_world_realtime_cuda` retains the compiled BF16 SP2 deploy
-`tests/e2e/accuracy/lingbot_world/configs/usp2_compiled.yaml` and its baseline.
-
-| Case | Hardware | Stage overrides on the stepwise deploy | Resulting settings |
+| Case | Devices | Ulysses degree | Attention |
 | --- | --- | --- | --- |
-| `test_lingbot_world_realtime_cuda_usp4` | 4x H100 | `devices: "0,1,2,3"`, `enforce_eager: false`, `parallel_config: {sequence_parallel_size: 4, ulysses_degree: 4}`, `quantization_config: {method: fp8, ignored_layers: [<80 camera injectors and 2 C2WS projections>]}`, `model_config: {lingbot_sp2_fast_path: false, lingbot_reuse_last_step_kv: true, lingbot_vae_decode_fast_path: fused, ar_diffusion_kv_config: {superpage_tokens: 160}}` | Ulysses SP=4, TP=1, compiled, `lingbot_vae_spatial_sharding: true`, KV `gpu_memory_fraction: 0.6`, BF16 with online FP8 linears (camera/C2WS layers kept BF16), last-step KV reuse, fused VAE decode, 160-token KV superpages, resident weights |
-| `test_lingbot_world_realtime_npu_a2_usp8` | 8x Ascend 910B (A2) | `devices: "0,...,7"`, `enable_multithread_weight_load: false`, `diffusion_offload_config: null`, `parallel_config: {sequence_parallel_size: 8, ulysses_degree: 8}`, `model_config.ar_diffusion_kv_config: {gpu_memory_fraction: 0.1, warmup_cudagraph: false}` | Ulysses SP=8, TP=1, eager, `lingbot_vae_spatial_sharding: true`, BF16, resident weights |
+| `test_lingbot_world_realtime_cuda_usp2_clean_kv` | `0,1` | 2 | Standard |
+| `test_lingbot_world_realtime_cuda_usp4_clean_kv` | `0,1,2,3` | 4 | Standard |
+| `test_lingbot_world_realtime_npu_a2_usp8` | `0,...,7` | 8 | Ascend |
+
+Both H100 cases disable the two-rank-only fast path so that the attention
+implementation stays fixed as the card count changes. Both compute the full
+clean KV update for every block with `lingbot_reuse_last_step_kv: false`.
+They retain the original latent frame count, four denoising steps, spatial
+VAE sharding and resident weights. Each case collects its own metrics and
+checks rollout validity. Calibrate separate speed thresholds from matching
+runs. Build 22179 used last-step KV reuse and cannot calibrate either case.
+
+The existing 2x H100 control `test_lingbot_world_realtime_cuda` keeps its
+compiled BF16 deployment `tests/e2e/accuracy/lingbot_world/configs/usp2_compiled.yaml`
+and speed gate. The 8x Ascend 910B3 baseline comes from Buildkite NPU build
+13872 at `90551671b`. Throughput and FPS use a factor of 0.90, and latency,
+interval and RTF use 1.10 except for mean TTFC and P95 interval. Those use
+1.25, with the worse of the two attempts supplying the P95 interval.
 
 `devices` is the rank-to-card map inside the reserved set, so it stays
 `0,...,N-1` whichever physical cards are visible. The LingBot pipeline requires
@@ -392,30 +395,13 @@ checkpoint revision `59cccf49f2d2dd27418ae7a04b82b10868d455c2` and use the
 existing workload: 832x480, concurrency 1,
 three prompts of 40 measured chunks after an 8-chunk session warmup, seed 42.
 
-The 4x H100 case also enables four opt-in options that change the generated
-output, so its video is not bit-identical to the default path and its numbers
-measure the optimized configuration, not the default one:
+Both H100 cases use compiled execution with CUDA graph warmup, a KV memory
+fraction of 0.6, 160-token KV superpages and fused VAE decode. Online FP8
+linear layers keep the 80 camera injectors and both C2WS projections in BF16.
+The separate warmup session absorbs compilation and graph capture. These
+performance cases have no quality gate.
 
-- online FP8 linear layers (`quantization_config.method: fp8`), with the 80
-  `transformer.blocks.<i>.cam_injector_layer1/2` layers and
-  `transformer.c2ws_hidden_states_layer1/2` listed in `ignored_layers` so the
-  camera path stays BF16 (the exclusion list from
-  [Online FP8 linear layers](#online-fp8-linear-layers-experimental));
-- last-step KV reuse (`lingbot_reuse_last_step_kv: true`, see
-  [Experimental KV writeback reuse](#experimental-kv-writeback-reuse));
-- the fused VAE decode fast path (`lingbot_vae_decode_fast_path: fused`);
-- 160-token KV superpages (`ar_diffusion_kv_config.superpage_tokens: 160`, the
-  FlashAttention 3 key tile on H100).
-
-The perf case checks speed only; it does not gate output quality for these
-options. The 8x910B case keeps all four at their defaults: the FP8 path uses a
-CUDA kernel and superpages require FlashAttention 3/4.
-
-On 4x H100, `enforce_eager: false` selects the compiled block runner (regional
-`torch.compile` with CUDA graph step marking), so the first session pays the
-compile and capture cost; the case's separate warmup session absorbs it.
-
-The 8x910B overrides differ from the CUDA case for these reasons:
+The 8x910B case uses the following settings.
 
 - The stepwise deploy already runs eager (`enforce_eager: true`), which the NPU
   needs: the NPU platform has no torch-inductor support.
@@ -446,13 +432,15 @@ vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers --omni \
   --stage-overrides '{"0": {"devices": "0,1,2,3,4,5,6,7", "enable_multithread_weight_load": false, "diffusion_offload_config": null, "parallel_config": {"sequence_parallel_size": 8, "ulysses_degree": 8}, "model_config": {"ar_diffusion_kv_config": {"gpu_memory_fraction": 0.1, "warmup_cudagraph": false}}}}'
 ```
 
-Run a case on a host with the matching cards:
+Run the paired H100 cases on the corresponding two- and four-card hosts.
+For the four-card run, substitute `usp4_clean_kv` and `cards_4` in the command.
+For the historical two-card control, use `-k "not clean_kv"` and add
+`--assert-baseline`.
 
 ```bash
-pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline \
+pytest -s -v tests/dfx/perf/scripts/run_benchmark.py -k usp2_clean_kv \
   --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json \
-  -m "full_model and diffusion and cuda and H100 and cards_4" --run-level full_model
-# 8x910B: -m "full_model and diffusion and npu and A2 and cards_8"
+  -m "full_model and diffusion and cuda and H100 and cards_2" --run-level full_model
 ```
 
 Each result record reports `dataset_name: test_lingbot_world_realtime.json`
@@ -460,7 +448,7 @@ Each result record reports `dataset_name: test_lingbot_world_realtime.json`
 the card count, platform, parallel sizes, dtype, step count, and VAE sharding
 flag as typed fields. These fields describe the launched topology: the record
 applies the case's `stage_overrides` to the deploy file before reading them,
-and stores the overrides (including the 4x H100 case's `quantization_config`
+and stores the overrides (including each H100 scaling case's `quantization_config`
 and option flags) next to `deploy_config`. The record also carries
 `enforce_eager`. The existing 2x H100 and 4x A2 cases in the same file also set
 `result_record`, so their records get the same `dataset_name` label,
@@ -468,8 +456,8 @@ and option flags) next to `deploy_config`. The record also carries
 
 ## Current limitations
 
-- The 4x H100 and 8x Ascend 910B benchmark cases exercise Ulysses SP4 and
-  SP8 for speed measurements only. They provide no functional support
+- The paired H100 and 8x Ascend 910B benchmark cases exercise Ulysses SP2,
+  SP4 and SP8 for speed measurements only. They provide no functional support
   guarantee or quality gate for either topology.
 - Only the 14B causal-fast checkpoint is supported.
 - The tick control plane is internal; the public transport is the stepwise
