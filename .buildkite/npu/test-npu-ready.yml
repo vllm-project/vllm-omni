@@ -20,6 +20,7 @@ steps:
           - >-
             pytest -s -v
             tests/platforms/npu/test_qwen3_omni_model_state.py
+            tests/platforms/npu/test_minicpmo_talker_static_kernel.py
             tests/platforms/npu/test_npu_generation_forward_context.py
             tests/platforms/npu/test_code2wav_graph_wrapper.py
             -m 'core_model and cpu'
