@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Unit tests for Vidu S3 async collective helpers and Refiner USP chunking."""
+"""Unit tests for Vidu S3 async collective helpers, Refiner USP chunking, and W4A8 tile pruning."""
 
 from __future__ import annotations
 
 import pytest
 import torch
+from vllm.triton_utils import HAS_TRITON
 
 from vllm_omni.diffusion.models.vidu_s3.dense_refiner import RefinerAttention
+from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import W4A8_TILES, _prune_w4a8_tiles
+from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import GROUPED_TILES, _prune_grouped_tiles
 from vllm_omni.diffusion.models.vidu_s3.utils import (
     heads_to_sequence_async,
     sequence_to_heads_async,
@@ -36,3 +39,44 @@ def test_async_collectives_noop_when_group_none() -> None:
     x = torch.randn(10, 4, 8)
     assert torch.equal(sequence_to_heads_async(x, (10,), None).wait(), x)
     assert torch.equal(heads_to_sequence_async(x, (10,), None).wait(), x)
+
+
+def _tile(config) -> tuple[int, ...]:
+    kwargs = config.kwargs
+    return (kwargs.get("BLOCK_M", 0), kwargs["BLOCK_N"], kwargs["BLOCK_K"], config.num_warps, config.num_stages)
+
+
+needs_triton = pytest.mark.skipif(not HAS_TRITON, reason="tile candidates are triton.Config objects")
+
+
+@needs_triton
+@pytest.mark.parametrize(
+    ("rows", "padded_k", "previous"),
+    [
+        (4096, 4096, (64, 128, 128, 8, 3)),
+        (1024, 4096, (64, 128, 128, 8, 3)),
+        (64, 1024, (64, 64, 128, 4, 3)),
+        (64, 4096, (32, 64, 128, 4, 3)),
+        (32, 4096, (16, 64, 128, 4, 3)),
+        (256, 128, (64, 128, 64, 8, 3)),
+    ],
+)
+def test_w4a8_tiles_keep_the_previous_choice(rows: int, padded_k: int, previous: tuple[int, ...]) -> None:
+    """Tuning starts from the old hand-written tile and never offers an invalid one."""
+    kept = [_tile(config) for config in _prune_w4a8_tiles(W4A8_TILES, {"ROW_BUCKET": rows, "PADDED_K": padded_k})]
+    assert previous in kept
+    for block_m, _, block_k, _, _ in kept:
+        assert block_m <= max(16, rows)
+        assert block_k <= padded_k
+        assert not block_k == padded_k == 128
+
+
+@needs_triton
+@pytest.mark.parametrize("padded_k", [128, 512, 4096])
+def test_grouped_tiles_skip_the_single_step_k_loop(padded_k: int) -> None:
+    kept = [_tile(config) for config in _prune_grouped_tiles(GROUPED_TILES, {"PADDED_K": padded_k})]
+    assert (0, 64, 64, 4, 3) in kept
+    if padded_k > 128:
+        assert (0, 64, 128, 4, 3) in kept
+    else:
+        assert all(block_k == 64 for _, _, block_k, _, _ in kept)

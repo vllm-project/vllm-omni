@@ -9,10 +9,9 @@ Blackwell (sm_120) note
 Triton 3.x (through at least 3.8) fails in ``TritonGPUReduceDataDuplication``
 when ``BLOCK_K == PADDED_K == 128`` and the K dimension is consumed in a single
 unrolled step under the specific nibble-addressing pattern used here.  The
-failure is a Triton compiler bug, not a logical defect.  The workaround is to
-set ``BLOCK_K = 64`` so the K loop runs two iterations; the kernel emits
-identical results and passes on all tested architectures.  Whenever the device
-capability is (12, x) we therefore override ``BLOCK_K`` to 64 at dispatch time.
+failure is a Triton compiler bug, not a logical defect.  The tile candidates
+therefore never pair ``BLOCK_K = 128`` with ``PADDED_K = 128``; MUSA keeps
+``BLOCK_K = 64`` for its SQMMA path.
 """
 
 from __future__ import annotations
@@ -27,17 +26,6 @@ from vllm.triton_utils import tldevice as libdevice
 from vllm_omni.platforms import current_omni_platform
 
 from ..utils import is_gpu_tensor
-
-
-def _safe_block_k(device: torch.device) -> int:
-    """Return 64 on Blackwell (sm_120+) or MUSA (mp_31 SQMMA) for Triton compatibility."""
-    if device.type == "musa":
-        return 64
-    if device.type == "cuda":
-        major, _ = torch.cuda.get_device_capability(device)
-        if major >= 12:
-            return 64
-    return 128
 
 
 class ExpertRouting(NamedTuple):
@@ -201,6 +189,7 @@ def _grouped_matmul(
     OUTPUT,
     ROW_OFFSETS,
     TILE_OFFSETS,
+    ROW_BUCKET,  # autotune key only: power-of-two bucket of the routed rows
     EXPERTS: tl.constexpr,
     N: tl.constexpr,
     PADDED_K: tl.constexpr,
@@ -261,6 +250,43 @@ def _grouped_matmul(
             result,
             (rows[:, None] < last_row) & (columns[None, :] < N),
         )
+
+
+def _prune_grouped_tiles(configs, named_args, **kwargs):
+    """Skip K tiles wider than the expert input and the Triton ``BLOCK_K == PADDED_K == 128`` bug."""
+    padded_k = named_args["PADDED_K"]
+    kept = []
+    for config in configs:
+        block_k = config.kwargs["BLOCK_K"]
+        if block_k > padded_k or block_k == padded_k == 128:
+            continue
+        kept.append(config)
+    return kept
+
+
+# BLOCK_M is fixed by the routing tile table, so only the column and K tiles
+# are tuned. The first two are the previous fixed choices (BLOCK_K 128, or 64
+# on sm_120). The INT32 dot is exact, so every candidate returns the same bits.
+GROUPED_TILES = [
+    triton.Config({"BLOCK_N": bn, "BLOCK_K": bk}, num_warps=w, num_stages=st)
+    for bn, bk, w, st in (
+        (64, 128, 4, 3),
+        (64, 64, 4, 3),
+        (128, 128, 4, 3),
+        (128, 128, 8, 3),
+        (128, 64, 4, 4),
+        (128, 64, 8, 3),
+        (256, 64, 8, 3),
+        (64, 128, 4, 4),
+        (64, 64, 4, 4),
+    )
+]
+
+_grouped_matmul_tuned = triton.autotune(
+    configs=GROUPED_TILES,
+    key=["ROW_BUCKET", "EXPERTS", "N", "PADDED_K", "BLOCK_M"],
+    prune_configs_by={"early_config_prune": _prune_grouped_tiles},
+)(_grouped_matmul)
 
 
 def _quantize_grouped_rows(
@@ -348,33 +374,62 @@ def grouped_w4a8_linear(
         )
         return output
     if rows:
-        is_musa = x.device.type == "musa"
         block_m = expert_tile_rows(rows, experts, x.device)
         row_tiles = min(rows, triton.cdiv(rows, block_m) + experts - 1)
-        col_tiles = triton.cdiv(n, 64)
-        grid = (col_tiles, row_tiles) if block_m == 64 else (row_tiles, col_tiles)
+        row_bucket = triton.next_power_of_2(rows)
         with current_omni_platform.device(x.device):
             quantized, row_scale = _quantize_grouped_rows(x, inv_smooth, routing, padded_k, gather)
-            block_k = _safe_block_k(x.device)
-            _grouped_matmul[grid](
-                quantized,
-                row_scale,
-                weight,
-                group_scale,
-                channel_scale,
-                output,
-                routing.row_offsets,
-                routing.tile_offsets,
-                experts,
-                n,
-                padded_k,
-                experts.bit_length(),
-                block_m,
-                64,
-                block_k,
-                is_musa,
-                num_warps=4,
-                num_stages=1 if is_musa else 3,
-                enable_fp_fusion=False,
-            )
+            if x.device.type == "musa":
+                col_tiles = triton.cdiv(n, 64)
+                if block_m == 64:
+                    grid = (col_tiles, row_tiles)
+                else:
+                    grid = (row_tiles, col_tiles)
+                _grouped_matmul[grid](
+                    quantized,
+                    row_scale,
+                    weight,
+                    group_scale,
+                    channel_scale,
+                    output,
+                    routing.row_offsets,
+                    routing.tile_offsets,
+                    row_bucket,
+                    experts,
+                    n,
+                    padded_k,
+                    experts.bit_length(),
+                    block_m,
+                    64,
+                    64,
+                    True,
+                    num_warps=4,
+                    num_stages=1,
+                    enable_fp_fusion=False,
+                )
+            else:
+
+                def grid(meta):
+                    col_tiles = triton.cdiv(n, meta["BLOCK_N"])
+                    if block_m == 64:
+                        return (col_tiles, row_tiles)
+                    return (row_tiles, col_tiles)
+
+                _grouped_matmul_tuned[grid](
+                    quantized,
+                    row_scale,
+                    weight,
+                    group_scale,
+                    channel_scale,
+                    output,
+                    routing.row_offsets,
+                    routing.tile_offsets,
+                    row_bucket,
+                    experts,
+                    n,
+                    padded_k,
+                    experts.bit_length(),
+                    block_m,
+                    enable_fp_fusion=False,
+                )
     return output
