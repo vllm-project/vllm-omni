@@ -950,6 +950,17 @@ def _init_chat_services(
     state.online_renderer.warmup()
 
 
+def _init_safety_checker(state: State, args: Namespace) -> None:
+    """Set ``state.safety_checker``: loaded when ``--safety-checker`` is on, else ``None``."""
+    state.safety_checker = None
+    if getattr(args, "safety_checker", False):
+        # Fail at startup rather than serving unfiltered images without a working checker.
+        checker = SafetyChecker()
+        checker.ensure_loaded()
+        state.safety_checker = checker
+        logger.info("NSFW safety checker enabled")
+
+
 async def omni_init_app_state(
     engine_client: EngineClient,
     state: State,
@@ -1003,12 +1014,7 @@ async def omni_init_app_state(
     state.engine_client = engine_client
     state.log_stats = not args.disable_log_stats
     state.args = args
-    state.safety_checker = None
-    if getattr(args, "safety_checker", False):
-        # Fail at startup rather than serving unfiltered images without a working checker.
-        state.safety_checker = SafetyChecker()
-        state.safety_checker.ensure_loaded()
-        logger.info("NSFW safety checker enabled")
+    _init_safety_checker(state, args)
     state.sleeping_stages = set()
 
     # For omni models

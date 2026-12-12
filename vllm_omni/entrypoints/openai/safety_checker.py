@@ -16,6 +16,7 @@ from vllm_omni.errors import GuardrailViolationError
 logger = init_logger(__name__)
 
 DEFAULT_MODEL = "Falconsai/nsfw_image_detection"
+NSFW_LABEL = "nsfw"
 NSFW_THRESHOLD = 0.5
 
 
@@ -41,7 +42,14 @@ class SafetyChecker:
             from transformers import pipeline
 
             logger.info("Loading safety checker model: %s", self._model_name)
-            self._pipeline = pipeline("image-classification", model=self._model_name, device="cpu")
+            loaded = pipeline("image-classification", model=self._model_name, device="cpu")
+            # A model without this label would score every image 0.0 and let it through.
+            if NSFW_LABEL not in loaded.model.config.id2label.values():
+                raise ValueError(
+                    f"Safety checker model {self._model_name!r} has no {NSFW_LABEL!r} label "
+                    f"(labels: {sorted(loaded.model.config.id2label.values())})"
+                )
+            self._pipeline = loaded
 
     def check_images(self, images: list[PIL.Image.Image]) -> list[tuple[bool, float]]:
         """Return an ``(is_safe, nsfw_score)`` pair for each image."""
@@ -53,7 +61,9 @@ class SafetyChecker:
             predictions = [predictions]
         results = []
         for labels in predictions:
-            nsfw_score = next((item["score"] for item in labels if item["label"] == "nsfw"), 0.0)
+            nsfw_score = next((item["score"] for item in labels if item["label"] == NSFW_LABEL), None)
+            if nsfw_score is None:
+                raise RuntimeError(f"Safety checker output has no {NSFW_LABEL!r} label: {labels}")
             results.append((nsfw_score < self._threshold, nsfw_score))
         return results
 
