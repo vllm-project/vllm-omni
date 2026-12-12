@@ -37,6 +37,7 @@ def _inputs(shape: tuple[int, int, int, int]):
     return query, key, freqs_cos, freqs_sin
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="NVIDIA CUDA required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
@@ -63,6 +64,7 @@ def test_fused_qk_rope_is_bit_exact(shape):
     assert torch.equal(actual_key, expected_key)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="NVIDIA CUDA required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
@@ -118,6 +120,7 @@ def test_failed_runtime_key_cache_is_bounded():
     assert (fused_rope._FAILED_KEYS_MAX_SIZE,) in fused_rope._FAILED_KEYS
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="NVIDIA CUDA required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
@@ -139,6 +142,7 @@ def test_compile_path_does_not_launch_fused_kernel(monkeypatch):
         assert fused_rope.try_fused_qk_rotary_emb(query, key, freqs_cos, freqs_sin) is None
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="NVIDIA CUDA required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")
@@ -166,6 +170,7 @@ def test_gradient_inputs_do_not_launch_fused_kernel(monkeypatch, requires_grad_i
     )
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.skipif(not current_omni_platform.is_cuda(), reason="NVIDIA CUDA required")
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton required")

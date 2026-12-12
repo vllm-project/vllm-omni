@@ -4653,6 +4653,76 @@ _PAUSE_MESSAGE = "Generation is paused. Please retry after it resumes."
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("session_owned", "stage_id"), [(True, 0), (False, 0), (True, 1)])
+async def test_input_identity_survives_speaking_unit_decode_but_not_next_segment(mocker, session_owned, stage_id):
+    pools = _build_stage_pools([[FakeStageClient()] for _ in range(stage_id + 1)])
+    mocker.patch.object(pools[stage_id], "process_llm_raw_outputs", new_callable=mocker.AsyncMock, return_value=[])
+    orchestrator = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=asyncio.Queue(),
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=[],
+        stage_metadata=[stage_metadata_for_client(i, pool.stage_client) for i, pool in enumerate(pools)],
+    )
+    orchestrator.stage_pools = pools
+    state = OrchestratorRequestState(request_id="speaking", session_owned=session_owned)
+    state.streaming.enabled = True
+    orchestrator.request_states[state.request_id] = state
+    mocker.patch.object(orchestrator, "_handle_kv_ready_raw_outputs", new_callable=mocker.AsyncMock)
+    mocker.patch.object(
+        orchestrator, "_apply_raw_terminal_stage_finish", new_callable=mocker.AsyncMock, return_value=False
+    )
+    key = "meta.duplex_input_item_id_utf8"
+    identity = torch.tensor(list(b"committed-input"), dtype=torch.uint8)
+
+    async def deliver(metadata, *, finished=False, pooling=None, generation_tokens=None):
+        raw = EngineCoreOutputs(
+            outputs=[
+                OmniEngineCoreOutput(
+                    request_id=state.request_id,
+                    new_token_ids=[1],
+                    multimodal_output=metadata,
+                    pooling_output=pooling,
+                    is_segment_finished=finished,
+                    num_generation_tokens=generation_tokens,
+                )
+            ]
+        )
+        await orchestrator._process_llm_stage_outputs(stage_id, 0, raw, set())
+        return state.streaming.segment(stage_id).output_metadata
+
+    prefill = await deliver({key: identity, "latent": torch.ones(16, 8)})
+    if not session_owned or stage_id != 0:
+        assert prefill == {}
+        assert await deliver({"ordinary": 1}, finished=True, generation_tokens=7) == {"ordinary": 1}
+        return
+    assert set(prefill) == {key}  # Do not retain the model's activation buffer.
+    assert (await deliver({}))[key] is identity
+    finished = await deliver({}, finished=True, generation_tokens=7)
+    assert finished[key] is identity
+    assert finished["segment_output_token_count"] == 7
+    assert await deliver({}, finished=True, generation_tokens=1) == {"segment_output_token_count": 1}
+
+    # A batched step republishes this decoding row's buffer payload, which
+    # may be empty or describe a later append; the unit keeps its identity.
+    await deliver({key: identity})
+    cleared = torch.empty(0, dtype=torch.uint8)
+    later = torch.tensor(list(b"later-input"), dtype=torch.uint8)
+    assert (await deliver({key: cleared}))[key] is identity
+    assert (await deliver({key: later}, finished=True))[key] is identity
+    # The next unit starts a new segment and may clear the identity.
+    assert (await deliver({key: cleared}, finished=True))[key] is cleared
+
+    # A placeholder can arrive before the new unit's actual prefill.
+    await deliver({key: cleared})
+    assert (await deliver(None, pooling={key: later}))[key] is later
+    assert (await deliver({key: identity}, finished=True))[key] is later
+
+    # An empty client-side value can also coincide with a valid MRv2 pooling ID.
+    assert (await deliver({key: cleared}, pooling={key: later}, finished=True))[key] is later
+
+
+@pytest.mark.asyncio
 async def test_raw_stage_error_prefers_request_error_message(mocker):
     pools = _build_stage_pools([[FakeStageClient()], [FakeStageClient()]])
     for pool in pools:
@@ -5249,7 +5319,7 @@ async def test_qwen3_omni_dflash_resumable_admission(
                 supports_native_mrv2_data_plane=runner in {"v2-native", "v2-mixed"},
                 async_chunk=async_chunk,
             ),
-            speculative_config=SimpleNamespace(use_dflash=lambda: method == "dflash") if method else None,
+            speculative_config=SimpleNamespace(method=method) if method else None,
         ),
     )
     downstream_config = (
@@ -5296,6 +5366,77 @@ async def test_qwen3_omni_dflash_resumable_admission(
         assert "streaming (resumable) input is not supported with Qwen3-Omni DFlash" in error.error
         assert "req" not in orchestrator.request_states
         assert pool.get_bound_replica_id("req") is None
+        assert not artifact_dir.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("supports_duplex_mrv2", [True, False])
+async def test_resumable_admission_requires_native_streaming_receiver(
+    mocker, tmp_path, supports_duplex_mrv2: bool
+) -> None:
+    artifact_dir = tmp_path / "request-artifacts"
+    artifact_dir.mkdir()
+    entry_pool = StagePool(
+        0,
+        FakeStageClient(),
+        stage_vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="minicpmo"),
+                use_v2_model_runner=True,
+                supports_native_mrv2_data_plane=True,
+                async_chunk=True,
+            ),
+            speculative_config=None,
+        ),
+    )
+    downstream_pool = StagePool(
+        1,
+        FakeStageClient(),
+        stage_vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_config=SimpleNamespace(model_type="minicpmo"),
+                use_v2_model_runner=True,
+                supports_native_mrv2_data_plane=True,
+                supports_duplex_mrv2=supports_duplex_mrv2,
+                async_chunk=True,
+            )
+        ),
+    )
+    output_queue: asyncio.Queue = asyncio.Queue()
+    orchestrator = Orchestrator(
+        request_async_queue=asyncio.Queue(),
+        output_async_queue=output_queue,
+        rpc_async_queue=asyncio.Queue(),
+        stage_pools=[entry_pool, downstream_pool],
+        stage_metadata=[],
+        async_chunk=True,
+    )
+    mocker.patch.object(orchestrator, "_prewarm_async_chunk_stages", new_callable=mocker.AsyncMock)
+    dispatch = mocker.patch.object(entry_pool, "submit_initial", new_callable=mocker.AsyncMock, return_value=0)
+    await orchestrator._handle_add_request(
+        StageSubmissionMessage(
+            type="add_request",
+            request_id="req",
+            prompt=SimpleNamespace(sampling_params=SamplingParams(), resumable=True),
+            original_prompt={},
+            output_prompt_text=None,
+            sampling_params_list=[SamplingParams(), SamplingParams()],
+            final_stage_id=1,
+            preprocess_ms=0,
+            request_timestamp=0,
+            enqueue_ts=0,
+            request_artifact_dirs=[str(artifact_dir)],
+        )
+    )
+    if supports_duplex_mrv2:
+        dispatch.assert_awaited_once()
+        assert artifact_dir.exists()
+    else:
+        dispatch.assert_not_awaited()
+        error = output_queue.get_nowait()
+        assert isinstance(error, ErrorMessage)
+        assert error.status_code == 400 and error.fatal is False
+        assert "supports turn-based requests only" in error.error
         assert not artifact_dir.exists()
 
 
