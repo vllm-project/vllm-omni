@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable, Mapping
+from importlib.util import find_spec
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -42,6 +43,30 @@ if TYPE_CHECKING:
     from vllm_omni.distributed.omni_connectors.utils.kv_utils import LayerKV
 
 logger = init_logger(__name__)
+
+
+def _exclude_talker_static_kernel_op(excluded_op: str) -> None:
+    if find_spec("vllm_ascend.compilation.static_kernel") is not None:
+        from vllm_ascend.compilation import static_kernel
+
+        blacklist = getattr(static_kernel, "STATIC_KERNEL_BLACKLIST", None)
+        if blacklist is not None:
+            if excluded_op not in blacklist:
+                static_kernel.STATIC_KERNEL_BLACKLIST = (*blacklist, excluded_op)
+            return
+
+    from vllm_ascend.compilation import compiler_interface
+
+    set_blacklist = getattr(compiler_interface, "_set_static_kernel_blacklist", None)
+    if set_blacklist is None:
+        logger.warning("vLLM-Ascend has no static-kernel blacklist hook for the Talker exclusion %s", excluded_op)
+        return
+
+    def set_talker_blacklist(blacklist: list[str]) -> None:
+        set_blacklist(blacklist if excluded_op in blacklist else [*blacklist, excluded_op])
+        logger.info("MiniCPM-o Talker static kernel keeps %s on the default path", excluded_op)
+
+    compiler_interface._set_static_kernel_blacklist = set_talker_blacklist
 
 
 def _bound_kv_caches_for_transfer(
@@ -305,15 +330,7 @@ class NPUOmniARModelRunner(NPUOmniV2RunnerMixin, OmniARModelRunner, NPUModelRunn
         architectures = getattr(getattr(cfg, "model_config", None), "architectures", None) or []
         excluded_op = os.environ.get("MINICPMO_TALKER_STATIC_EXCLUDED_OP")
         if excluded_op and getattr(getattr(cfg, "model_config", None), "model_stage", None) == "tts":
-            from vllm_ascend.compilation import compiler_interface
-
-            set_blacklist = compiler_interface._set_static_kernel_blacklist
-
-            def set_talker_blacklist(blacklist):
-                set_blacklist([*blacklist, excluded_op])
-                logger.info("MiniCPM-o Talker static kernel keeps %s on the default path", excluded_op)
-
-            compiler_interface._set_static_kernel_blacklist = set_talker_blacklist
+            _exclude_talker_static_kernel_op(excluded_op)
         if (
             any("MiniCPMO45" in str(a) for a in architectures)
             and os.environ.get("VLLM_OMNI_STATIC_SHAPE_V2", "1") == "1"
