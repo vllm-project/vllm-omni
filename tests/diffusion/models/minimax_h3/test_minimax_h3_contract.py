@@ -26,7 +26,6 @@ from vllm_omni.diffusion.data import (
     AttentionScheduleConfig,
     OmniDiffusionConfig,
 )
-from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3
 from vllm_omni.diffusion.models.minimax_h3.lora import TurboSpec, parse_turbo_filename
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3Attention
 from vllm_omni.diffusion.models.minimax_h3.quality_policy import MINIMAX_H3_HIGH_CACHE_KEY, MiniMaxH3QualityPolicy
@@ -610,7 +609,6 @@ def _write_partition_index(path, *, partition, tasks):
     )
 
 
-@pytest.mark.skip(reason="upstream utility was removed from this branch")
 def test_modular_diffusers_index_is_resolved_generically(tmp_path):
     from vllm_omni.config.resolver import resolve_omni_config
     from vllm_omni.diffusion.data import OmniDiffusionConfig, resolve_model_class_name
@@ -637,7 +635,7 @@ def test_modular_diffusers_index_is_resolved_generically(tmp_path):
         strategy_config_path=None,
     )
     assert resolved.config_path is None
-    assert resolved.stage_by_id(0).engine_args.model_class_name == "MiniMaxH3ModularPipeline"
+    assert resolved.stage_by_id(0).diffusion_config.model_class_name == "MiniMaxH3ModularPipeline"
 
     config = OmniDiffusionConfig(model=str(tmp_path))
     config.enrich_config()
@@ -1445,14 +1443,17 @@ def _scheduled_od_config(default=None, **fields):
     )
 
 
-def _allow_cpu_empty_cache(monkeypatch) -> None:
-    """CPU platform objects may leave empty_cache unset; the forward still calls it at stage boundaries."""
-    monkeypatch.setattr(pipeline_minimax_h3.current_omni_platform, "empty_cache", lambda: None, raising=False)
+def test_stage_cache_release_uses_accelerator_allocator(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as mod
+
+    empty_cache = Mock()
+    monkeypatch.setattr(mod.current_omni_platform, "empty_cache", empty_cache, raising=False)
+    mod.MiniMaxH3Pipeline._release_stage_cache(SimpleNamespace(device=torch.device("cuda")))
+    empty_cache.assert_called_once_with()
 
 
-def test_forward_checks_the_attention_schedule_against_the_actual_step_count(monkeypatch):
+def test_forward_checks_the_attention_schedule_against_the_actual_step_count():
     """The distilled table's four steps bound the schedule; num_inference_steps is omitted."""
-    _allow_cpu_empty_cache(monkeypatch)
     diffuse_calls: list[dict[str, Any]] = []
     pipeline = _distilled_pipeline(diffuse_calls, {"fl2va": [1.0, 0.7, 0.4, 0.15, 0.0], "ref2va": None})
     pipeline.od_config = _scheduled_od_config()
@@ -1476,10 +1477,9 @@ def test_prepare_encode_checks_the_attention_schedule_before_any_step():
         pipeline.prepare_encode(state)
 
 
-def test_inherited_default_range_past_the_sequence_end_is_not_rejected(monkeypatch):
+def test_inherited_default_range_past_the_sequence_end_is_not_rejected():
     """A service default serves requests of any length, so a default range that ends after this
     request's four distilled steps applies up to the last step instead of failing the request."""
-    _allow_cpu_empty_cache(monkeypatch)
     diffuse_calls: list[dict[str, Any]] = []
     pipeline = _distilled_pipeline(diffuse_calls, {"fl2va": [1.0, 0.7, 0.4, 0.15, 0.0], "ref2va": None})
     pipeline.od_config = _scheduled_od_config(default=[{"start": 2, "end": 6, "profile": "sparse"}])
@@ -1501,9 +1501,8 @@ class _RecordingCacheDiTRuntime(RequestScopedCacheDiTRuntime):
 
 
 @pytest.mark.parametrize("schedule_kind", ["step", "sigma-request", "sigma-default"])
-def test_forward_rejects_an_attention_schedule_with_request_scoped_cache_dit(monkeypatch, schedule_kind):
+def test_forward_rejects_an_attention_schedule_with_request_scoped_cache_dit(schedule_kind):
     """A schedule is rejected before Cache-DiT is prepared when the quality plan installs it."""
-    _allow_cpu_empty_cache(monkeypatch)
     diffuse_calls: list[dict[str, Any]] = []
     pipeline = _distilled_pipeline(diffuse_calls, {"fl2va": None, "ref2va": None})
     pipeline.od_config = _scheduled_od_config()
@@ -1536,10 +1535,9 @@ def test_forward_rejects_an_attention_schedule_with_request_scoped_cache_dit(mon
     assert len(diffuse_calls) == count
 
 
-def test_cache_dit_rejection_names_both_schedule_fields(monkeypatch):
+def test_cache_dit_rejection_names_both_schedule_fields():
     """An empty list of one kind keeps the service default of the other, so the Cache-DiT rejection
     asks for both fields to be emptied, and a request that follows it runs with Cache-DiT."""
-    _allow_cpu_empty_cache(monkeypatch)
     diffuse_calls: list[dict[str, Any]] = []
     pipeline = _distilled_pipeline(diffuse_calls, {"fl2va": None, "ref2va": None})
     pipeline.od_config = _scheduled_od_config()
@@ -2651,11 +2649,12 @@ def test_distributed_layerwise_resident_blocks_can_be_skipped():
     controller.offload_resident_layers.assert_not_called()
 
 
-@pytest.mark.skip(reason="encoder layerwise API is not part of this branch")
 def test_encoder_layerwise_offload_keeps_tp_blocks_rank_local(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3.encoder import (
         MiniMaxH3Qwen3VLEncoder,
     )
+    from vllm_omni.diffusion.offloader.layerwise_backend import enable_plan_encoder_layerwise_offload
+    from vllm_omni.diffusion.offloader.plan_resolver import BlockStack, ResolvedComponent
 
     class Stack(torch.nn.Module):
         def __init__(self, count):
@@ -2669,7 +2668,7 @@ def test_encoder_layerwise_offload_keeps_tp_blocks_rank_local(monkeypatch):
 
     hooks = []
 
-    def fake_apply(block, next_block, device, stream, pin_memory):
+    def fake_apply(block, next_block, device, stream, pin_memory, *, materialization_probe_tensor):
         hook = SimpleNamespace(
             block=block,
             next_block=next_block,
@@ -2686,17 +2685,21 @@ def test_encoder_layerwise_offload_keeps_tp_blocks_rank_local(monkeypatch):
         "vllm_omni.diffusion.offloader.layerwise_backend.apply_block_hook",
         fake_apply,
     )
-    monkeypatch.setattr(
-        "vllm_omni.platforms.current_omni_platform.Stream",
-        Mock(return_value="copy-stream"),
-    )
     encoder = object.__new__(MiniMaxH3Qwen3VLEncoder)
     torch.nn.Module.__init__(encoder)
     encoder.device_target = torch.device("cpu")
     encoder.vision = Stack(2)
     encoder.text_model = TextStack(3)
 
-    encoder.enable_omni_layerwise_offload(pin_memory=False)
+    stacks = (BlockStack(tuple(encoder.vision.blocks)), BlockStack(tuple(encoder.text_model.layers)))
+    component = ResolvedComponent("text_encoder", encoder, selected=True, stacks=stacks, on_demand=True)
+    assert enable_plan_encoder_layerwise_offload(
+        component, device=encoder.device_target, stream=Mock(), pin_memory=False
+    )
+    for stack in stacks:
+        ring = [hook for hook in hooks if hook.block in stack.blocks]
+        assert {hook.next_block for hook in ring} == set(stack.blocks)
+        assert all(hook._prev_hook.next_block is hook.block for hook in ring)
 
     assert len(hooks) == 5
     assert all(hook._prev_hook is not None for hook in hooks)
