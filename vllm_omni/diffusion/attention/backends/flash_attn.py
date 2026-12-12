@@ -10,6 +10,7 @@ from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
+from packaging.version import Version
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.backends.abstract import (
@@ -128,6 +129,35 @@ if not hasattr(torch.ops.vllm_omni, "fa4_selected_attention"):
 _fa4_selected_attention_op = torch.ops.vllm_omni.fa4_selected_attention
 
 
+# flash-attn-4 releases before 4.0.0b42 route SM 8.x and SM 12.x to
+# FlashAttentionForwardSm80, which accepts block_sparse_tensors and silently
+# computes dense attention (Dao-AILab/flash-attention#2897, fixed in #3060).
+_FA4_SPARSE_MIN_VERSION = "4.0.0b42"
+_FA4_SPARSE_SILENT_DENSE_MAJORS = (8, 12)
+
+
+def validate_fa4_sparse_capability(
+    dependency_version: str, capability: tuple[int, int] | None
+) -> None:
+    """Reject FA4 block-sparse execution that would silently compute dense attention.
+
+    On SM 8.x and SM 12.x, flash-attn-4 releases before 4.0.0b42 ignore
+    ``block_sparse_tensors`` without raising, so the caller would record
+    support and keep returning dense results. Fail explicitly instead.
+    """
+    if capability is None or capability[0] not in _FA4_SPARSE_SILENT_DENSE_MAJORS:
+        return
+    if Version(dependency_version) < Version(_FA4_SPARSE_MIN_VERSION):
+        raise ValueError(
+            f"FA4 block-sparse attention is not supported on SM {capability[0]}.x "
+            f"with flash-attn-4 {dependency_version}: releases before "
+            f"{_FA4_SPARSE_MIN_VERSION} silently ignore block_sparse_tensors and "
+            "compute dense attention on SM 8.x and SM 12.x. Upgrade flash-attn-4 "
+            f"to >={_FA4_SPARSE_MIN_VERSION}, run on Hopper (SM 9.x) or datacenter "
+            "Blackwell (SM 10.x), or choose another attention backend."
+        )
+
+
 class FA4SparseAdapter(BlockSparseAdapter):
     """Provider-specific preparation and sparse metadata conversion only."""
 
@@ -147,7 +177,16 @@ class FA4SparseAdapter(BlockSparseAdapter):
     @classmethod
     def _run(cls, query, key, value, indices, scale, block_size, counts):
         """Pass the logical sparse geometry directly to FA4, without retile conversion."""
-        flash_attn_func, sparse_type, _ = cls._load_api()
+        flash_attn_func, sparse_type, dependency_version = cls._load_api()
+        if query.device.type == "cuda":
+            validate_fa4_sparse_capability(
+                dependency_version,
+                current_omni_platform.get_device_capability(
+                    query.device.index
+                    if query.device.index is not None
+                    else torch.accelerator.current_device_index()
+                ),
+            )
         sparse = sparse_type(
             mask_block_cnt=counts,
             mask_block_idx=indices,
@@ -191,6 +230,15 @@ class FA4SparseAdapter(BlockSparseAdapter):
         # FA4 tile compatibility is intentionally deferred to execute() with
         # actual Q/K/V; see docs/design/feature/fa4_subblock_poc.md.
         _, _, self.dependency_version = self._load_api()
+        if device.type == "cuda":
+            validate_fa4_sparse_capability(
+                self.dependency_version,
+                current_omni_platform.get_device_capability(
+                    device.index
+                    if device.index is not None
+                    else torch.accelerator.current_device_index()
+                ),
+            )
 
     def execute(
         self,
