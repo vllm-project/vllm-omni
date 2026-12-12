@@ -453,6 +453,7 @@ def test_dspark_music_tail_math_parity() -> None:
 
 
 def test_ar2acoustic_terminal_flush_at_256_257_and_768() -> None:
+    from vllm_omni.data_entry_keys import to_dict
     from vllm_omni.model_executor.models.ace_music_flash.acoustic import AceMusicFlashAcousticForConditionalGeneration
     from vllm_omni.model_executor.stage_input_processors.ace_music_flash import ar2acoustic_async_chunk
 
@@ -512,10 +513,7 @@ def test_ar2acoustic_terminal_flush_at_256_257_and_768() -> None:
             if finished and count > 0:
                 assert payload.codes is not None and payload.codes.audio is not None
                 assert payload.codes.audio.ndim == 2 and payload.codes.audio.numel() > 0
-            info: dict = {"meta": payload.meta.to_dict()} if payload.meta is not None else {}
-            if payload.codes is not None and payload.codes.audio is not None:
-                info["codes"] = {"audio": payload.codes.audio}
-            out = model.forward(runtime_additional_information=[info])
+            out = model.forward(runtime_additional_information=[to_dict(payload)])
             pcm = out.multimodal_outputs["model_outputs"][0]
             total_samples += int(pcm.shape[-1])
 
@@ -641,6 +639,8 @@ def test_adapter_validation_and_internal_extra_args_stripping() -> None:
 
     # Client-supplied internal keys must be stripped before reaching Stage 0.
     class _StubTok:
+        eos_token_id = 248044
+
         def convert_tokens_to_ids(self, token: str) -> int:
             return {"<|endoftext|>": 248044, "<|im_end|>": 248046}[token]
 
@@ -678,14 +678,14 @@ def test_adapter_validation_and_internal_extra_args_stripping() -> None:
 def test_config_factory_model_fallback_limited_to_registered_pipelines(tmp_path) -> None:
     import json
 
-    from vllm_omni.config.config_factory import OmniConfigFactory
+    from vllm_omni.config.config_factory import StageConfigFactory
 
     ace_dir = tmp_path / "custom_ace_dir"
     ace_dir.mkdir()
     (ace_dir / "config.json").write_text(json.dumps({"model": "ace-music-v1-flash"}), encoding="utf-8")
-    assert OmniConfigFactory.get_model_type(str(ace_dir)) == "ace_music_v1_flash"
+    assert StageConfigFactory.get_model_type(str(ace_dir)) == "ace_music_v1_flash"
 
     other_dir = tmp_path / "qwen3_tts"
     other_dir.mkdir()
     (other_dir / "config.json").write_text(json.dumps({"model": "unrelated-string"}), encoding="utf-8")
-    assert OmniConfigFactory.get_model_type(str(other_dir)) == "qwen3_tts"
+    assert StageConfigFactory.get_model_type(str(other_dir)) == "qwen3_tts"
