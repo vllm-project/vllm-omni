@@ -681,6 +681,9 @@ AR_MERGED_LORA_REGISTRY: dict[str, MergedLoRARegistryEntry] = {
     "VoxtralTTSAudioTokenizer": _not_capable(_NON_LLM_STAGE),
     "VoxtralTTSForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
     "Yue2ForCausalLM": _not_capable(_PENDING_AR_MAPPING),
+    "Zonos2Code2WavForConditionalGeneration": _not_capable(_NON_LLM_STAGE),
+    "Zonos2ForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
+    "Zonos2TalkerForConditionalGeneration": _not_capable(_PENDING_AR_MAPPING),
 }
 
 
