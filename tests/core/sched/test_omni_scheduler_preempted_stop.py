@@ -7,9 +7,9 @@ from vllm.config import CacheConfig, DeviceConfig, SchedulerConfig, VllmConfig
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
 from vllm.v1.engine import FinishReason
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputManager
@@ -48,9 +48,20 @@ def _scheduler(mocker, cls=OmniARAsyncScheduler):
     )
     config.cache_config = CacheConfig(block_size=16, enable_prefix_caching=False)
     config.cache_config.num_gpu_blocks = 16
-    register_all_kvcache_specs(config)
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16)
-    cache = KVCacheConfig(num_blocks=16, kv_cache_tensors=[], kv_cache_groups=[KVCacheGroupSpec(["layer"], spec)])
+    spec = AttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.float16)
+    layer = FullAttentionManager.layer_config(spec)
+    cache = KVCacheConfig(
+        num_blocks=16,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup(
+                dict.fromkeys(["layer"], layer.spec),
+                layer.manager_config,
+                layer.spec.block_size,
+                layer.spec.dcp_sharded,
+            )
+        ],
+    )
     return cls(config, cache, StructuredOutputManager(config), block_size=16)
 
 
@@ -99,6 +110,36 @@ def test_preempted_stream_resumes(queued_update, mocker):
     assert resumed.num_scheduled_tokens == {"stream": 6}
     assert request.status == RequestStatus.RUNNING
     assert scheduler.running == [request] and not _waiting(scheduler)
+
+
+@pytest.mark.parametrize("queued_update", [False, True])
+def test_preempted_stream_resumes_in_async_kv_waiting(queued_update, mocker):
+    scheduler = _scheduler(mocker)
+    request, in_flight = _preempt_ar_step(scheduler)
+    scheduler.async_kv_waiting.add_request(scheduler.waiting.pop_request())
+    if queued_update:
+        scheduler.add_request(_request([20, 21]))
+    scheduler.scheduler_config.max_num_inflight_kv_loads = 1
+    connector = mocker.Mock(spec=["may_load_async", "get_kv_connector_stats", "take_events"])
+    connector.may_load_async.return_value = True
+    connector.get_kv_connector_stats.return_value = None
+    connector.take_events.return_value = None
+    scheduler.connector = connector
+
+    remove_spy = mocker.spy(scheduler.async_kv_waiting, "remove_requests")
+    enqueue_spy = mocker.spy(scheduler, "_enqueue_waiting_request")
+    scheduler.update_from_output(in_flight, _output([99]))
+
+    remove_spy.assert_called_once_with({request})
+    enqueue_spy.assert_called_once_with(request)
+    assert list(scheduler.async_kv_waiting) == [request]
+    assert not scheduler.waiting and not scheduler.kv_holding_waiting
+    if queued_update:
+        assert request.status == RequestStatus.WAITING
+        assert not scheduler.deferred_waiting
+    else:
+        assert request.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+        assert scheduler.deferred_waiting == {request}
 
 
 @pytest.mark.parametrize("end", ["nonresumable", "sentinel", "overflow"])
