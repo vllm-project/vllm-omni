@@ -71,33 +71,59 @@ def test_wait_for_metadata_stops_at_deadline(monkeypatch):
 
 
 @pytest.mark.parametrize("async_chunk", [False, True])
-def test_three_stage_incoming_and_outgoing_endpoints(nixl_connector_cls, async_chunk):
+@pytest.mark.parametrize(
+    ("host", "sender_host"),
+    [("127.0.0.1", None), (None, None), (" AUTO ", None), ("127.0.0.1", " AUTO ")],
+)
+def test_three_stage_incoming_and_outgoing_endpoints(nixl_connector_cls, monkeypatch, async_chunk, host, sender_host):
+    from vllm_omni.distributed.omni_connectors.utils import initialization
     from vllm_omni.distributed.omni_connectors.utils.config import ConnectorSpec, OmniTransferConfig
-    from vllm_omni.distributed.omni_connectors.utils.initialization import resolve_connector_spec
+    from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClient
     from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
 
+    monkeypatch.setattr(nixl_connector_cls, "_get_local_ip", staticmethod(lambda: "127.0.0.1"))
+    monkeypatch.setattr(initialization, "resolve_local_host", lambda: "127.0.0.1")
+    contact_host = "127.0.0.2" if sender_host else "127.0.0.1"
+    monkeypatch.setattr(StageEngineCoreClient, "_resolve_contact_host", lambda self: contact_host)
     config = OmniTransferConfig(
         connectors={
-            ("0", "1"): ConnectorSpec(name="NixlConnector", extra={"host": "127.0.0.1", "zmq_port": PORT}),
-            ("1", "2"): ConnectorSpec(name="NixlConnector", extra={"host": "127.0.0.1", "zmq_port": PORT + 10}),
+            ("0", "1"): ConnectorSpec(
+                name="NixlConnector", extra={"host": host, "sender_host": sender_host, "zmq_port": PORT}
+            ),
+            ("1", "2"): ConnectorSpec(
+                name="NixlConnector", extra={"host": host, "sender_host": sender_host, "zmq_port": PORT + 10}
+            ),
         }
     )
     connectors = []
+    endpoints = []
     try:
         for stage in range(3):
             spec = get_stage_connector_spec(config, stage, async_chunk)
-            resolved = resolve_connector_spec(ConnectorSpec(**spec), stage_id=stage, role=spec["extra"]["role"])
+            resolved = initialization.resolve_connector_spec(
+                ConnectorSpec(**spec), stage_id=stage, role=spec["extra"]["role"]
+            )
             connectors.append(nixl_connector_cls(resolved.extra))
+            if stage < 2:
+                client = object.__new__(StageEngineCoreClient)
+                client.stage_id = stage
+                client.replica_id = 0
+                client.vllm_config = types.SimpleNamespace(
+                    model_config=types.SimpleNamespace(stage_connector_config=spec)
+                )
+                sender = client._build_payload_sender_info()
+                assert sender is not None
+                endpoints.append({"source_host": sender["host"], "source_port": sender["zmq_port"]})
         first, middle, last = connectors
         assert middle._sender_zmq_port == PORT
         assert middle._serving_handshake
         assert middle._zmq_port == PORT + 11
         first.put("0", "1", "incoming", torch.ones(1))
-        incoming = _wait_for_metadata(middle, "incoming")
+        incoming = _wait_for_metadata(middle, "incoming", endpoints[0])
         assert incoming["sender_zmq_port"] == PORT
         assert incoming["generation"] == first._published["incoming"]["generation"]
         middle.put("1", "2", "outgoing", torch.ones(1))
-        outgoing = _wait_for_metadata(last, "outgoing")
+        outgoing = _wait_for_metadata(last, "outgoing", endpoints[1])
         assert outgoing["sender_zmq_port"] == PORT + 11
         assert outgoing["generation"] == middle._published["outgoing"]["generation"]
     finally:
@@ -206,9 +232,14 @@ def test_manager_receiver_preserves_explicit_standalone_sender(producer, need_re
             receiver.close()
 
 
-def test_middle_stage_advertises_its_outgoing_replica_endpoint():
+@pytest.mark.parametrize(
+    ("sender_host", "expected_host"),
+    [(None, "10.0.0.2"), (" AUTO ", "10.0.0.2"), ("10.0.0.3", "10.0.0.3")],
+)
+def test_middle_stage_advertises_its_outgoing_replica_endpoint(monkeypatch, sender_host, expected_host):
     from vllm_omni.engine.stage_engine_core_client import StageEngineCoreClient
 
+    monkeypatch.setattr(StageEngineCoreClient, "_resolve_contact_host", lambda self: "192.0.2.20")
     client = object.__new__(StageEngineCoreClient)
     client.stage_id = 1
     client.replica_id = 3
@@ -221,12 +252,17 @@ def test_middle_stage_advertises_its_outgoing_replica_endpoint():
                     "host": "10.0.0.1",
                     "zmq_port": 47000,
                     "from_stage": 0,
-                    "outgoing": {"host": "10.0.0.2", "zmq_port": 48000, "from_stage": 1},
+                    "outgoing": {
+                        "host": "10.0.0.2",
+                        "sender_host": sender_host,
+                        "zmq_port": 48000,
+                        "from_stage": 1,
+                    },
                 },
             }
         )
     )
-    assert client._build_payload_sender_info() == {"host": "10.0.0.2", "zmq_port": 51073}
+    assert client._build_payload_sender_info() == {"host": expected_host, "zmq_port": 51073}
 
 
 @pytest.mark.parametrize("direct", [False, True])
@@ -620,10 +656,12 @@ def test_agent_uses_strict_thread_synchronization(producer):
     assert producer._agent.config["sync_mode"] == "strict"
 
 
-def test_handshake_serves_metadata_when_caller_has_none(producer, consumer):
+@pytest.mark.parametrize("forwarded_host", [None, " AUTO ", "*", "0.0.0.0", "::"])
+def test_handshake_uses_configured_endpoint_without_concrete_metadata(producer, consumer, forwarded_host):
     _, _, published = producer.put("0", "1", "req-1", torch.arange(4, dtype=torch.float32))
 
-    resolved = _wait_for_metadata(consumer, "req-1")
+    metadata = None if forwarded_host is None else {"source_host": forwarded_host, "source_port": PORT}
+    resolved = _wait_for_metadata(consumer, "req-1", metadata)
 
     # msgpack has no tuple type, so region descriptors arrive as lists; get()
     # re-tuples them before handing them to NIXL.
@@ -641,7 +679,8 @@ def test_legacy_metadata_without_generation_skips_the_handshake(consumer):
     assert consumer._resolve_metadata("req-2", direct) is direct
 
 
-def test_source_endpoint_metadata_overrides_configured_sender(consumer, monkeypatch):
+@pytest.mark.parametrize("sender_host", [None, " AUTO "])
+def test_source_endpoint_metadata_overrides_configured_sender(consumer, monkeypatch, sender_host):
     queried = []
     expected = {"schema_version": 1, "kind": "tensors", "tensor_specs": []}
 
@@ -653,7 +692,12 @@ def test_source_endpoint_metadata_overrides_configured_sender(consumer, monkeypa
 
     resolved = consumer._resolve_metadata(
         "req-tp4-rank3",
-        {"source_host": "10.0.0.3", "source_port": PORT + 3 * 16},
+        {
+            "sender_host": sender_host,
+            "sender_zmq_port": PORT,
+            "source_host": "10.0.0.3",
+            "source_port": PORT + 3 * 16,
+        },
     )
 
     assert resolved is expected
