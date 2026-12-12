@@ -235,6 +235,32 @@ The gradio script supports the following arguments:
 - `--port`: Port for Gradio server (default: 7861)
 - `--share`: Share the Gradio demo publicly (creates a public link)
 
+## Thinker speculative decoding
+
+Thinker (Stage 0) supports opt-in speculative decoding on Model Runner V2 while
+keeping Talker (Stage 1) and Code2Wav (Stage 2) on their standard execution
+paths. Only accepted Thinker hidden-state rows are accumulated for the Talker
+full-payload handoff, including under async scheduling.
+
+Launch with the bundled EAGLE-3 overlay for `Qwen/Qwen2.5-Omni-7B`:
+
+```bash
+vllm serve Qwen/Qwen2.5-Omni-7B --omni --port 8091 \
+    --deploy-config vllm_omni/deploy/qwen2_5_omni_eagle3.yaml
+```
+
+For a zero-extra-weight alternative (`ngram_gpu`), override Stage 0's
+`speculative_config`:
+
+```bash
+vllm serve Qwen/Qwen2.5-Omni-7B --omni --port 8091 \
+    --stage-overrides '{"0":{"speculative_config":{"method":"ngram_gpu","num_speculative_tokens":5,"prompt_lookup_min":1,"prompt_lookup_max":4}}}'
+```
+
+The default `qwen2_5_omni.yaml` leaves speculative decoding disabled. Set
+`VLLM_BATCH_INVARIANT=1` when checking deterministic same-seed greedy parity
+against non-speculative decoding.
+
 ## Example materials
 
 ??? abstract "gradio_demo.py"

@@ -1295,6 +1295,153 @@ def test_rejected_rows_trim_latent_and_ledger_together_and_spare_prefill(monkeyp
 
 
 @pytest.mark.cpu
+def test_full_payload_token_ranges_uses_gpu_computed_tokens_under_async_spec(monkeypatch):
+    """Async speculative steps must use GPU pre-step token counts, not stale CPU upper bounds."""
+    from vllm_omni.worker.omni_connector_model_runner_mixin import OmniConnectorModelRunnerMixin
+
+    monkeypatch.setattr(torch.cuda, "set_stream", lambda _stream: None)
+
+    class _Accumulator(OmniConnectorModelRunnerMixin):
+        def __init__(self) -> None:
+            self._pending_full_payload_send = {}
+            self._custom_process_func = None
+
+    acc = _Accumulator()
+    steps = [
+        (0, 0, 10, 0, list(range(0, 10))),
+        (10, 10, 4, 2, [10, 11, 990, 991]),
+        (14, 12, 4, 0, [12, 13, 14, 15]),
+        (16, 16, 4, 2, [16, 17, 992, 993]),
+    ]
+    for cpu_computed, gpu_computed, sched, rejected, row_vals in steps:
+        hidden = torch.tensor(row_vals, dtype=torch.float32).reshape(sched, 1)
+        batch = SimpleNamespace(
+            query_start_loc_np=np.array([0, sched]),
+            num_scheduled_tokens=np.array([sched]),
+            num_computed_tokens_np=np.array([cpu_computed], dtype=np.int32),
+            num_reqs=1,
+            num_tokens_after_padding=sched,
+        )
+        out = _async_output(
+            req_ids=["r0"],
+            sampler_output=SamplerOutput(
+                sampled_token_ids=torch.ones(1, 4, dtype=torch.long),
+                logprobs_tensors=None,
+                num_nans=None,
+                num_sampled=torch.tensor([sched - rejected]),
+                num_rejected=torch.tensor([rejected]),
+            ),
+            num_sampled_tokens=torch.tensor([sched - rejected]),
+            num_rejected_tokens=torch.tensor([rejected]),
+            num_computed_tokens_gpu=torch.tensor([gpu_computed], dtype=torch.int32),
+            text_hidden=hidden,
+            input_batch=batch,
+            async_chunk=False,
+        ).get_output()
+        acc.accumulate_full_payload_output(
+            "r0",
+            out.inter_stage_outputs[0],
+            request=None,
+            token_range=out.full_payload_token_ranges["r0"],
+        )
+
+    materialized, _ = acc._materialize_full_payload_entry(acc._pending_full_payload_send["r0"])
+    assert materialized["hidden"].flatten().tolist() == list(range(18))
+
+
+@pytest.mark.cpu
+def test_sample_tokens_snapshots_gpu_computed_tokens_before_postprocess(monkeypatch) -> None:
+    """sample_tokens gathers req_states.num_computed_tokens.gpu by idx_mapping before postprocess mutates it."""
+    runner = OmniARModelRunner.__new__(OmniARModelRunner)
+    input_batch = SimpleNamespace(
+        req_ids=["a", "b"],
+        num_reqs=2,
+        seq_lens=torch.tensor([14, 22]),
+        idx_mapping=torch.tensor([1, 0]),
+        query_start_loc=torch.tensor([0, 4, 8]),
+        query_start_loc_np=np.array([0, 4, 8]),
+        num_scheduled_tokens=np.array([4, 4]),
+        num_computed_tokens_np=np.array([99, 88], dtype=np.int32),
+        num_tokens_after_padding=8,
+    )
+    hidden = torch.zeros(8, 2)
+    runner.execute_model_state = SimpleNamespace(
+        input_batch=input_batch,
+        hidden_states=hidden,
+        finished_req_ids=set(),
+        ec_connector_output=None,
+        attn_metadata="attn",
+        slot_mappings_by_layer="slots",
+        aux_hidden_states=None,
+        dp_sync_state=None,
+        num_spec_tokens_to_schedule=3,
+    )
+    runner._kv_extracted_req_ids = runner._last_aux_output = runner._last_multimodal_outputs = None
+    runner.is_last_pp_rank, runner.pp_handler, runner.check_ep_fault = True, None, False
+    runner.aux_output_connector = None
+    runner.model_config = SimpleNamespace(async_chunk=False, model_stage="thinker", engine_output_type="latent")
+    runner.vllm_config = SimpleNamespace(
+        model_config=runner.model_config,
+        kv_transfer_config=None,
+    )
+    runner.model = SimpleNamespace(compute_logits=lambda h: h)
+    runner.model_state = SimpleNamespace(
+        postprocess_model_output=MagicMock(return_value=(hidden, None)),
+        supports_mm_inputs=False,
+    )
+    computed_gpu = torch.tensor([12, 20], dtype=torch.int32)
+    runner.req_states = SimpleNamespace(
+        all_token_ids=SimpleNamespace(gpu=torch.zeros(2, 24)),
+        num_computed_tokens=SimpleNamespace(gpu=computed_gpu),
+        prompt_len=SimpleNamespace(np=np.array([10, 10]), gpu=torch.tensor([10, 10])),
+        draft_tokens=torch.zeros(2, 3, dtype=torch.long),
+        last_sampled_tokens="last",
+        next_prefill_tokens="next",
+    )
+    runner.main_stream = runner.output_copy_stream = MagicMock()
+    runner.eplb = runner._finalize_native_data_plane_output = runner._reserve_native_data_plane_outputs = MagicMock()
+    runner.sampler = SimpleNamespace(
+        sampling_states=SimpleNamespace(temperature=SimpleNamespace(gpu="temp"), seeds=SimpleNamespace(gpu="seeds"))
+    )
+    num_sampled, num_rejected = torch.tensor([2, 4]), torch.tensor([2, 0])
+    runner.sample = MagicMock(
+        return_value=(SimpleNamespace(sampled_token_ids=torch.zeros(2, 4, dtype=torch.long)), num_sampled, num_rejected)
+    )
+    runner.prompt_logprobs_worker = SimpleNamespace(
+        compute_prompt_logprobs=MagicMock(return_value={}),
+        compute_prompt_token_id_logprobs=MagicMock(return_value={}),
+    )
+
+    def _mutate_computed(*_args) -> None:
+        computed_gpu.fill_(999)
+
+    runner.postprocess_sampled = MagicMock(side_effect=_mutate_computed)
+    runner.kv_connector = SimpleNamespace(post_forward=MagicMock(return_value=None))
+    runner.num_speculative_steps = 3
+    runner._draft_workspace_lane = 1
+    runner.adaptive_verification = None
+    runner.draft_tokens_handler = MagicMock()
+    runner.speculator = MagicMock(spec=["propose", "supports_mm_inputs"])
+    runner.speculator.supports_mm_inputs = False
+    runner.speculator.propose.return_value = torch.zeros(2, 3, dtype=torch.long)
+
+    captured: dict[str, torch.Tensor | None] = {}
+
+    def _capture_async_output(**kwargs):
+        captured["num_computed_tokens_gpu"] = kwargs["num_computed_tokens_gpu"]
+        return SimpleNamespace(copy_event=MagicMock())
+
+    monkeypatch.setattr(omni_ar_model_runner, "OmniAsyncOutput", _capture_async_output)
+
+    runner.sample_tokens(None)
+
+    assert runner.postprocess_sampled.called
+    assert computed_gpu.tolist() == [999, 999]
+    assert captured["num_computed_tokens_gpu"] is not None
+    assert captured["num_computed_tokens_gpu"].tolist() == [20, 12]
+
+
+@pytest.mark.cpu
 def test_finalized_full_payload_latent_ledger_is_accumulated_once(monkeypatch):
     from tests.engine.test_output_processor_text_and_payload import (
         _Detokenizer,
