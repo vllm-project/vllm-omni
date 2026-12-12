@@ -10,7 +10,7 @@ from tests.model_executor.models.qwen3_omni.test_qwen3_omni_code2wav_time_major 
     reference_waveform,
 )
 
-pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4"}, num_cards=1)]
+pytestmark = [pytest.mark.core_model, *hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)]
 
 
 def _cuda_code2wav(monkeypatch, dtype: torch.dtype):

@@ -12,6 +12,8 @@ pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 _ASCEND = pytest.param("npu", marks=hardware_marks(res={"npu": "A2"}, num_cards=1))
 _CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1))
+# SM90 CUTLASS INT8 and SM89+ FP8 kernels have no ROCm implementation.
+_NVIDIA_CUDA = pytest.param("cuda", marks=hardware_marks(res={"cuda": "L4"}, num_cards=1))
 _shared_devices = pytest.mark.parametrize("device", [_ASCEND, _CUDA], indirect=True)
 
 
@@ -239,3 +241,61 @@ def test_vidu_pro_routed_w4a8(device: torch.device) -> None:
     actual = torch.empty(expected.shape, dtype=x.dtype, device=device)
     shuffle_weighted_sum(routed, actual, routing.reverse_indices, weights.to(device))
     torch.testing.assert_close(actual.cpu(), expected.to(x.dtype), rtol=0.008, atol=0.004)
+
+
+@pytest.mark.parametrize(
+    ("rows", "groups", "group_size", "cols"),
+    [
+        (17, 4, 64, 128),
+        (96, 4, 64, 128),
+        (17, 3, 128, 128),
+        (96, 3, 128, 128),
+    ],
+)
+@pytest.mark.parametrize("device", [_NVIDIA_CUDA], indirect=True)
+def test_vidu_sm90_int8_matches_triton_bit_for_bit(
+    device: torch.device, rows: int, groups: int, group_size: int, cols: int
+) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels import int8_sm90
+    from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
+
+    if int8_sm90.prepare_sm90_module(device) is None:
+        pytest.skip("Requires SM90 CUDA GPU with CUTLASS headers and nvcc")
+    k = groups * group_size
+    generator = torch.Generator().manual_seed(rows + groups + group_size)
+    x = torch.randn(rows, k, generator=generator, dtype=torch.bfloat16, device="cpu").to(device)
+    weight = torch.randint(-127, 128, (cols, k), generator=generator, dtype=torch.int8, device="cpu").to(device)
+    weight_scale = (torch.rand(cols, groups, generator=generator, dtype=torch.float32) * 0.02 + 1e-4).to(device)
+
+    sm90_out = int8_linear(x, weight, weight_scale, use_sm90=True)
+    triton_out = int8_linear(x, weight, weight_scale, use_sm90=False)
+    assert torch.equal(sm90_out.view(torch.uint16), triton_out.view(torch.uint16))
+
+
+@pytest.mark.parametrize("swiglu", [False, True])
+@pytest.mark.parametrize("device", [_NVIDIA_CUDA], indirect=True)
+def test_vidu_fp8_linear_matches_reference(device: torch.device, swiglu: bool) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.int8_sm90 import fp8_linear_supported
+    from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
+
+    if not fp8_linear_supported(device):
+        pytest.skip("Requires NVIDIA SM89+ CUDA GPU")
+    k, n = 256, 128
+    generator = torch.Generator().manual_seed(42 + int(swiglu))
+    layer = Int8Linear(k, n, group_size=64).to(device)
+    layer.weight.copy_(torch.randint(-127, 128, (n, k), generator=generator, dtype=torch.int8).to(device))
+    layer.weight_scale.copy_((torch.rand(n, k // 64, generator=generator) * 0.02 + 1e-4).to(device))
+    w_ref = (layer.weight.float().view(n, k // 64, 64) * layer.weight_scale.unsqueeze(-1)).view(n, k)
+
+    x = torch.randn(32, 2 * k if swiglu else k, generator=generator, dtype=torch.bfloat16).to(device)
+    if swiglu:
+        gate, up = x.float().chunk(2, dim=-1)
+        x_ref = torch.nn.functional.silu(gate) * up
+    else:
+        x_ref = x.float()
+    expected = (x_ref @ w_ref.t()).to(torch.bfloat16)
+
+    layer.enable_fp8_linear()
+    actual = layer(x, swiglu=swiglu)
+    rel_err = (actual.float() - expected.float()).norm() / expected.float().norm()
+    assert rel_err < 0.05

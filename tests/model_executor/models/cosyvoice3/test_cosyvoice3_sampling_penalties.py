@@ -23,6 +23,7 @@ class _Uva:
         pass
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4", "xpu": "B60"}, num_cards=1)
 def test_generated_only_penalty_writes_skip_prompt_and_keep_resumed_outputs():
     from vllm_omni.model_executor.models.cosyvoice3.cosyvoice3 import _generated_only_penalty_writes
@@ -112,6 +113,7 @@ def _sample(sampler, logits, pos, fused):
     return sampled
 
 
+@pytest.mark.nvidia_only
 @_requires_nvidia_cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("fused", [True, False])
@@ -142,6 +144,7 @@ def test_ras_mrv2_sample_rejects_recent_repeats_on_device(fused):
     assert sampled[1:] == [7, 7, 7]
 
 
+@pytest.mark.nvidia_only
 @_requires_nvidia_cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("fused", [True, False])
@@ -170,6 +173,7 @@ def test_ras_mrv2_sample_draws_from_top_p_capped_by_top_k(fused):
     assert abs((high == 0).float().mean().item() - 4 / 9) < 0.04
 
 
+@pytest.mark.nvidia_only
 @_requires_nvidia_cuda
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 def test_fused_ras_replacement_follows_the_remaining_distribution():
