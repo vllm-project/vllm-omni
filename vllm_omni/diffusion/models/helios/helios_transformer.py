@@ -714,22 +714,26 @@ class HeliosTransformer3DModel(nn.Module):
 
         # Uneven sharding is only safe when the history sequence would otherwise
         # be padded and the exchange supports variable local lengths.
+        # Gate on per-component divisibility, not the total: a run whose
+        # components are individually non-divisible but whose total divides
+        # world_size (e.g. 5+7 history tokens at ws=4) would otherwise silently
+        # fall back to the legacy per-component pad, whose replicated tokens
+        # attend as duplicate keys on every rank and bias the output.
+        any_component_indivisible = any(h.shape[1] % world_size != 0 for h, _ in history)
         if (
             get_ulysses_mode(default="strict") != "strict"
-            and 0 < history_seq_len
             and history_seq_len >= world_size
-            and history_seq_len % world_size != 0
+            and any_component_indivisible
         ):
             return self._sp_split_sequence_uneven(
                 current_hidden, current_rotary, history, history_seq_len, world_size, get_sequence_parallel_rank()
             )
 
-        if history_seq_len % world_size != 0:
+        if any_component_indivisible:
             logger.info_once(
-                "Helios: history tokens (%d) are not divisible by sequence_parallel_size (%d); "
+                "Helios: some history components are not divisible by sequence_parallel_size (%d); "
                 "replicating each component's last token to pad. Set ulysses_mode='advanced_uaa' "
                 "to split unevenly instead (exact, no duplicated attention keys).",
-                history_seq_len,
                 world_size,
             )
 
@@ -769,22 +773,18 @@ class HeliosTransformer3DModel(nn.Module):
         current_hidden = current_hidden[:, rank * chunk : (rank + 1) * chunk].contiguous()
         current_rotary = current_rotary[:, rank * chunk : (rank + 1) * chunk].contiguous()
 
-        if history:
-            history_hidden = torch.cat([h for h, _ in history], dim=1)
-            history_rotary = torch.cat([r for _, r in history], dim=1)
-        else:
-            history_hidden = current_hidden[:, :0]
-            history_rotary = current_rotary[:, :0]
+        # The caller's gate guarantees ``history`` is non-empty and
+        # ``history_seq_len >= world_size``, so every rank receives at least one
+        # history token from ``_uneven_shard_bounds``; no empty-shard fallback.
+        history_hidden = torch.cat([h for h, _ in history], dim=1)
+        history_rotary = torch.cat([r for _, r in history], dim=1)
 
         start, end = _uneven_shard_bounds(history_seq_len, world_size, rank)
         history_hidden = history_hidden[:, start:end].contiguous()
         history_rotary = history_rotary[:, start:end].contiguous()
 
-        if history_hidden.shape[1]:
-            hidden_states = torch.cat([history_hidden, current_hidden], dim=1)
-            rotary_emb = torch.cat([history_rotary, current_rotary], dim=1)
-        else:
-            hidden_states, rotary_emb = current_hidden, current_rotary
+        hidden_states = torch.cat([history_hidden, current_hidden], dim=1)
+        rotary_emb = torch.cat([history_rotary, current_rotary], dim=1)
         return hidden_states, rotary_emb, chunk, end - start
 
     def _sp_split_seq(self, x: torch.Tensor) -> torch.Tensor:
