@@ -9,6 +9,7 @@ The capture/replay machinery itself is ``GraphedForward``'s and is covered by
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -21,7 +22,13 @@ import vllm_omni.diffusion.cuda_graph as cuda_graph_mod
 import vllm_omni.diffusion.distributed.utils as dist_utils
 import vllm_omni.diffusion.graph as graph_mod
 from vllm_omni.diffusion.cuda_graph import GraphedForward, copy_into
-from vllm_omni.diffusion.data import AttentionConfig, AttentionScheduleConfig, AttentionSpec, SkipSoftmaxSpec
+from vllm_omni.diffusion.data import (
+    AttentionConfig,
+    AttentionScheduleConfig,
+    AttentionSpec,
+    AttnQuantSpec,
+    SkipSoftmaxSpec,
+)
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.graph import (
     DENOISE_GRAPH_MAX_ENTRIES,
@@ -55,6 +62,8 @@ def platform(monkeypatch) -> SimpleNamespace:
     fake.is_graph_capturing = lambda: fake.outer_capture
     fake.get_graphed_forward_cls = lambda: fake.graph_cls
     monkeypatch.setattr(graph_mod, "current_omni_platform", fake)
+    # Isolate runners left alive by reference cycles in other tests.
+    monkeypatch.setattr(graph_mod, "_RUNNERS", weakref.WeakSet())
     monkeypatch.setattr(cuda_graph_mod, "current_omni_platform", fake)
     monkeypatch.setattr(dist_utils, "get_local_device", lambda: torch.device("cpu"))
     return fake
@@ -226,6 +235,7 @@ def test_build_runner_stays_eager_when_unsafe(platform, overrides, refusal):
     [
         {"diffusion_kv_cache_dtype": "fp8", "diffusion_kv_cache_skip_step_indices": ()},
         {"diffusion_kv_cache_skip_step_indices": (1,)},
+        {"diffusion_attention_config": AttentionConfig(per_role={"self": {"name": "block_sparse"}})},
         {"diffusion_kv_cache_dtype": "auto", "diffusion_kv_cache_skip_step_indices": (1,)},
         {
             "diffusion_attention_config": AttentionConfig(
@@ -233,10 +243,46 @@ def test_build_runner_stays_eager_when_unsafe(platform, overrides, refusal):
             )
         },
     ],
-    ids=["no-skip-steps", "skip-steps-without-kv-quant", "skip-steps-with-auto-kv", "ungated-skip-softmax"],
+    ids=[
+        "no-skip-steps",
+        "skip-steps-without-kv-quant",
+        "fixed-block-sparse",
+        "skip-steps-with-auto-kv",
+        "ungated-skip-softmax",
+    ],
 )
 def test_build_runner_allows_step_independent_attention(platform, overrides):
     assert build_denoise_graph_runner(_od_config(**overrides), _affine, "T") is not None
+
+
+@pytest.mark.parametrize("scope", ["default", "per_role"])
+@pytest.mark.parametrize("precision", ["fp8", "mxfp8", "mxfp4"])
+@pytest.mark.parametrize("global_dtype", [None, "auto", "float"])
+@pytest.mark.parametrize("skip_steps", [(), (1,)])
+def test_build_runner_respects_spec_quant_skip_steps(platform, scope, precision, global_dtype, skip_steps):
+    spec = AttentionSpec(backend="FLASH_ATTN", quant=AttnQuantSpec(precision=precision))
+    attention_config = AttentionConfig(**{scope: spec if scope == "default" else {"self": spec}})
+    config = _od_config(
+        diffusion_attention_config=attention_config,
+        diffusion_kv_cache_dtype=global_dtype,
+        diffusion_kv_cache_skip_step_indices=skip_steps,
+    )
+
+    runner = build_denoise_graph_runner(config, _affine, "T")
+
+    assert (runner is None) == bool(skip_steps)
+
+
+@pytest.mark.parametrize("scope", ["default", "per_role"])
+def test_build_runner_allows_quant_options_without_precision(platform, scope):
+    spec = AttentionSpec(backend="FLASH_ATTN", quant=AttnQuantSpec(fp8_fa_mode="C8V16_TILING512"))
+    attention_config = AttentionConfig(**{scope: spec if scope == "default" else {"self": spec}})
+    config = _od_config(
+        diffusion_attention_config=attention_config,
+        diffusion_kv_cache_skip_step_indices=(1,),
+    )
+
+    assert build_denoise_graph_runner(config, _affine, "T") is not None
 
 
 @pytest.mark.parametrize(

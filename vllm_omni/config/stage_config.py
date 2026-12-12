@@ -8,7 +8,7 @@ import functools
 import math
 import re
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, dataclass, field, fields
 from enum import Enum
 from pathlib import Path
@@ -20,6 +20,7 @@ from vllm.logger import init_logger
 from vllm.v1.core.sched.scheduler import Scheduler as VLLMScheduler
 
 from vllm_omni.config.endpoint_policy import EndpointRestriction
+from vllm_omni.config.live_session import LiveSessionConfig, LiveSessionDeployConfig
 from vllm_omni.config.speech_cache import SpeechCacheConfig
 from vllm_omni.config.weight_sharing import WeightSharingConfig, parse_weight_sharing
 from vllm_omni.config.yaml_util import create_config, load_yaml_config, to_dict
@@ -41,10 +42,18 @@ _RUNTIME_ONLY_OVERRIDE_FIELDS = frozenset(
     }
 )
 
+_STAGE_RUNNER_FIELDS = (
+    "use_v2_model_runner",
+    "supports_native_mrv2_data_plane",
+    "supports_duplex_mrv2",
+    "supports_live_sessions",
+)
+
 _TOPOLOGY_OWNED_ENGINE_FIELDS = frozenset(
     {
         "requires_full_payload_input",
         "scheduling_metadata_adapter",
+        "scheduler_window_policy",
     }
 )
 
@@ -67,8 +76,19 @@ def on_streaming_updates(
     return mark
 
 
-def _normalize_stage_backend_fields(stage: StageDeployConfig) -> None:
-    """Normalize promoted backends and enforce their precedence over extras."""
+def _warn_retired_model_runner(location: str) -> None:
+    logger.warning_once(
+        "Ignoring the retired `model_runner` setting in %s; LLM stages always use Model Runner V2.",
+        location,
+    )
+
+
+def _normalize_stage_engine_fields(stage: StageDeployConfig) -> None:
+    """Normalize stage engine arguments after parsing YAML or platform overrides."""
+    # Older deploy files may put the retired selector among flat or nested
+    # stage arguments. Never forward it to the engine.
+    if stage.engine_extras.pop("model_runner", None) is not None:
+        _warn_retired_model_runner(f"stage {stage.stage_id}")
     kernels = {
         name: getattr(stage, name) for name in ("moe_backend", "linear_backend") if getattr(stage, name) is not None
     }
@@ -101,7 +121,9 @@ def _normalize_stage_backend_fields(stage: StageDeployConfig) -> None:
                 )
 
 
-def pipeline_cfg_resolver(config_type: type[PretrainedConfig]):
+def pipeline_cfg_resolver(
+    config_type: type[PretrainedConfig] | tuple[type[PretrainedConfig], ...],
+):
     """Wraps a resolver such that we return None if a hf_config of the wrong type is provided."""
 
     def resolver_builder(func):
@@ -433,6 +455,14 @@ class StagePipelineConfig:
     sync_process_input_func: str | None = None
     supports_native_mrv2_data_plane: bool = False
     supports_duplex_mrv2: bool = False
+    # Sampling keys this stage's V2 runner does not
+    # support. Checked against ``default_sampling_params`` at deploy-merge time
+    # and request sampling at the frontend admission boundary. An unsupported
+    # default fails at startup, while an unsupported
+    # request fails before it can enter the engine queue. Keys whose
+    # engine-default value is neutral (e.g. repetition_penalty=1.0) pass; any
+    # non-neutral value fails.
+    mrv2_unsupported_sampling_params: tuple[str, ...] = ()
     # Rewrites the Stage-0 view of a raw prompt before vLLM input processing.
     # The callable receives ``(prompt, sampling_params_list)``; downstream
     # stages continue to receive the original prompt. It also runs on
@@ -456,6 +486,14 @@ class StagePipelineConfig:
     # returns a flat ``{name: Tensor | scalar}`` dict (or ``None``) sent under
     # ``ASYNC_CHUNK_PREWARM_NS`` so the stage can warm up before chunk 0.
     async_chunk_prewarm_payload_func: str | None = None
+    # Set on a stage whose model can decode the first audio frame itself from
+    # a duplicate of a downstream codec. The launcher calls the connector-spec
+    # hook with ``(stage_config, spec, local_stages, edge_spec)``; it returns
+    # the stage's connector spec and sets ``first_frame_codec_stage_id`` when
+    # the duplicate is eligible. The finalize hook is then called with the
+    # stage's and codec's replica plans before workers start.
+    first_frame_connector_spec_func: str | None = None
+    first_frame_finalize_func: str | None = None
     omni_kv_config: dict[str, Any] | None = None
     scheduler_cls: str | None = None
     # Model subdirectory indirections: for multi-component HF repos where the
@@ -481,7 +519,11 @@ class StagePipelineConfig:
     # Optional model-owned adapter for runner payload metadata that affects
     # scheduling. The scheduler only receives its typed effects.
     scheduling_metadata_adapter: str | None = None
+    # Optional scheduler-side streaming window policy, owned by this stage.
+    scheduler_window_policy: str | None = None
     extras: dict[str, Any] = field(default_factory=dict)
+    # Set by a model whose stage cannot start on the current runner.
+    unsupported_runner_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -531,6 +573,9 @@ class PipelineConfig:
     duplex_runtime_extension: str | None = None
     duplex_serving_adapter: str | None = None
     duplex_control_enabled: bool = False
+    # OpenAI Live (``/v1/live/sessions``) capabilities. Served only when the
+    # deploy config also carries a ``live_session_config`` object.
+    live_session_config: LiveSessionConfig | None = None
     # Bundled deploy defaults for this concrete pipeline topology. The file is
     # loaded from vllm_omni/deploy; None uses DeployConfig defaults.
     default_deploy_config_name: str | None = None
@@ -579,6 +624,11 @@ class PipelineConfig:
         # pipeline without one can never emit a result, so every request hangs.
         if not any(s.final_output for s in self.stages):
             errors.append("No terminal stage (stage with final_output=True)")
+        if self.live_session_config is not None:
+            errors.extend(self.live_session_config.get_validation_errors())
+            for stage_id in self.live_session_config.logits_processor:
+                if stage_id not in stage_id_set:
+                    errors.append(f"live_session_config.logits_processor references non-existent stage {stage_id}")
         return errors
 
 
@@ -603,9 +653,6 @@ class StageDeployConfig:
 
     # False opts this stage out of pipeline-wide async chunking.
     async_chunk: bool | None = None
-    # Overrides the deploy-level ``model_runner`` for this stage, so a pipeline
-    # can run e.g. its LLM stage on v1 and its codec stages on MRv2.
-    model_runner: Literal["v1", "v2"] | None = None
 
     # Inter-stage connector wiring and request defaults.
     output_connectors: dict[str, str] | None = None
@@ -619,7 +666,8 @@ class StageDeployConfig:
     # Parallelism, scheduler, and memory-capacity controls.
     tensor_parallel_size: int | None = None
     enable_expert_parallel: bool | None = None
-    gpu_memory_utilization: float | None = None
+    # A deploy mapping selects a platform default before engine args are built.
+    gpu_memory_utilization: float | dict[str, float] | None = None
     max_num_seqs: int | None = None
     max_num_batched_tokens: int | None = None
     max_model_len: int | None = None
@@ -635,6 +683,9 @@ class StageDeployConfig:
     async_scheduling: bool | None = None
     disable_hybrid_kv_cache_manager: bool | None = None
     mm_processor_cache_gb: float | None = None
+    # AR-stage DiT-load-aware scheduling: when True, the AR scheduler
+    # reorders its waiting queue by task type + downstream DiT load.
+    dit_load_aware: bool | None = None
     # Hybrid-mamba stages (e.g. the NemotronVoiceChat thinker's NemotronH
     # backbone) pin the SSM state dtype; projected onto vLLM CacheConfig.
     mamba_ssm_cache_dtype: str | None = None
@@ -653,7 +704,8 @@ class StageDeployConfig:
     # Diffusion parallel_config deploy/runtime override fields.
     ulysses_degree: int | None = None
     ulysses_mode: str | None = None
-    ulysses_a2a_permute: bool | None = None
+    ulysses_overlap_chunks: int | None = None
+    ulysses_a2a_backend: str | None = None
     ring_degree: int | None = None
     allgather_degree: int | None = None
     sequence_parallel_size: int | None = None
@@ -665,6 +717,7 @@ class StageDeployConfig:
     hsdp_data_parallel: bool | None = None
     hsdp_shard_size: int | None = None
     hsdp_replicate_size: int | None = None
+    hsdp_shard_layers: int | None = None
 
     # Diffusion model loading and adapter construction.
     model_class_name: str | None = None
@@ -690,6 +743,10 @@ class StageDeployConfig:
     # today). Independent of compilation_config.cudagraph_mode;
     # enforce_eager=True also disables it.
     enable_cuda_graph_decode: bool | None = None
+    # Opt-in retention of captured decode-graph entries across requests
+    # (Qwen-Image-2.1). None defers to the transformer default (disabled);
+    # enabling trades VRAM for recapture latency.
+    cuda_graph_persistent_decode: bool | None = None
     diffusion_use_graph: bool | None = None
     diffusion_graph_release_after_denoise: bool | None = None
     fa_deterministic: bool | None = None
@@ -698,12 +755,14 @@ class StageDeployConfig:
     cache_config: dict[str, Any] | None = None
     video_output_transport: dict[str, Any] | None = None
     enable_cache_dit_summary: bool | None = None
+    enable_execution_summary: bool | None = None
     step_execution: bool | None = None
     vae_use_slicing: bool | None = None
     vae_use_tiling: bool | None = None
     vae_stack_tiles: bool | None = None
     vae_fast_path: str | None = None
     vae_encode_fast_path: str | None = None
+    vae_spatial_temporal_chunk_size: int | None = None
     boundary_ratio: float | None = None
     flow_shift: float | None = None
     diffusion_kv_cache_dtype: str | None = None
@@ -724,6 +783,7 @@ class StageDeployConfig:
     enable_layerwise_offload: bool | None = None
 
     enable_distributed_layerwise_offload: bool | None = None
+    enable_submodule_offload: bool | None = None
     dlo_use_allgather: bool | None = None
     dlo_chunk_size_mb: int | None = None
     dlo_resident_layers: int | None = None
@@ -746,7 +806,24 @@ class StageDeployConfig:
     engine_extras: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        _normalize_stage_backend_fields(self)
+        _validate_gpu_memory_utilization_mapping(self.gpu_memory_utilization, stage_id=self.stage_id)
+        _normalize_stage_engine_fields(self)
+
+
+def _validate_gpu_memory_utilization_mapping(utilization: Any, *, stage_id: int) -> None:
+    """Validate all platform budgets before selecting one."""
+    if not isinstance(utilization, dict):
+        return
+    field_name = f"stage {stage_id}: gpu_memory_utilization"
+    if not utilization:
+        raise ValueError(f"{field_name} mapping must not be empty")
+    for platform, budget in utilization.items():
+        if not isinstance(platform, str) or not platform.strip() or platform != platform.strip():
+            raise ValueError(
+                f"{field_name} mapping keys must be non-empty strings without surrounding whitespace, got {platform!r}"
+            )
+        if isinstance(budget, bool) or not isinstance(budget, (int, float)) or not 0 < budget <= 1:
+            raise ValueError(f"{field_name}[{platform!r}] must be a number in (0, 1], got {budget!r}")
 
 
 @dataclass(frozen=True)
@@ -811,12 +888,17 @@ class DuplexSessionRuntimeConfig:
     # ``session.stats.get`` (RFC #8325). Off: nothing is recorded or attached.
     # Single-host only: stage and API timestamps share one CLOCK_MONOTONIC.
     collect_stats: bool = False
+    # Deployment veto on per-session action capture; the opt-in is the
+    # per-session knob, so the gate defaults to true.
+    allow_action_capture: bool = True
 
     def __post_init__(self) -> None:
         if not isinstance(self.model_custom_options, dict):
             raise ValueError("duplex_session.model_custom_options must be a mapping")
         if not isinstance(self.collect_stats, bool):
             raise ValueError("duplex_session.collect_stats must be a boolean")
+        if not isinstance(self.allow_action_capture, bool):
+            raise ValueError("duplex_session.allow_action_capture must be a boolean")
         if self.replica_policy not in ("legacy", "least_sessions"):
             raise ValueError("duplex_session.replica_policy must be 'legacy' or 'least_sessions'")
         if self.max_sessions_per_replica is not None and (
@@ -932,13 +1014,14 @@ class DeployConfig:
     async_chunk: bool | None = None
     weight_sharing: WeightSharingConfig | None = None
     session_mode: str = "turn"
-    model_runner: Literal["v1", "v2"] = "v2"
     # Stage-1 active stream slots; 0 preserves legacy all-stream cycling.
     active_stream_window: int = 0
     # Experimental local NVIDIA MPS; disabled unless a deploy explicitly opts in.
     cuda_mps: bool = False
     duplex_session: DuplexSessionRuntimeConfig = field(default_factory=DuplexSessionRuntimeConfig)
     speech_cache: SpeechCacheConfig = field(default_factory=SpeechCacheConfig)
+    # Enables /v1/live/sessions when present.
+    live_session_config: LiveSessionDeployConfig | None = None
     connectors: dict[str, Any] | None = None
     edges: list[dict[str, Any]] | None = None
     stages: list[StageDeployConfig] = field(default_factory=list)
@@ -962,7 +1045,6 @@ class DeployConfig:
 _STAGE_RESERVED_KEYS = frozenset(
     {
         "async_chunk",
-        "model_runner",
         "stage_id",
         "devices",
         "num_replicas",
@@ -974,6 +1056,7 @@ _STAGE_RESERVED_KEYS = frozenset(
         "engine_extras",
         "engine_args",
         "runtime",
+        "dit_load_aware",
     }
 )
 
@@ -1043,9 +1126,6 @@ def _parse_stage_deploy(stage_data: dict[str, Any]) -> StageDeployConfig:
             else:
                 flat_args[k] = v
 
-    stage_runner = stage_data.get("model_runner")
-    if stage_runner is not None and stage_runner not in ("v1", "v2"):
-        raise ValueError(f"stage {stage_data['stage_id']}: model_runner must be 'v1' or 'v2', got {stage_runner!r}")
     kwargs: dict[str, Any] = {
         "stage_id": stage_data["stage_id"],
         "devices": devices,
@@ -1057,7 +1137,7 @@ def _parse_stage_deploy(stage_data: dict[str, Any]) -> StageDeployConfig:
             kwargs[name] = flat_args.pop(name)
 
     kwargs["async_chunk"] = stage_data.get("async_chunk")
-    kwargs["model_runner"] = stage_runner
+    kwargs["dit_load_aware"] = stage_data.get("dit_load_aware")
     kwargs["output_connectors"] = stage_data.get("output_connectors")
     kwargs["input_connectors"] = stage_data.get("input_connectors")
     kwargs["default_sampling_params"] = stage_data.get("default_sampling_params")
@@ -1093,6 +1173,27 @@ def _deep_merge_stage(base: dict, overlay: dict) -> dict:
     return _merge_config_fields(base, overlay, deep_merge_keys=_DEEP_MERGE_KEYS)
 
 
+def _merge_platform_stage(base: dict, overlay: dict) -> dict:
+    """Apply child engine extras after both spellings of the parent's settings."""
+    extras = overlay.get("engine_extras") or {}
+    if not isinstance(extras, dict):
+        return _deep_merge_stage(base, overlay)
+
+    base = base.copy()
+    inherited = dict(base.get("engine_extras") or {})
+    for key in ("hf_overrides", "additional_config"):
+        if key in base and (key in extras or (key in overlay and key in inherited)):
+            flat = base.pop(key)
+            if key == "additional_config":
+                flat = _overlay_platform_settings(inherited.get(key), flat)
+            inherited[key] = flat
+        if extras.get(key) == {} or overlay.get(key) == {}:
+            inherited.pop(key, None)
+    if inherited or isinstance(base.get("engine_extras"), dict):
+        base["engine_extras"] = inherited
+    return _deep_merge_stage(base, overlay)
+
+
 def _get_recursively_merged_dict(original: dict, update: dict) -> dict:
     """Recursively merge two dicts, returning a new dict."""
     merged = original.copy()
@@ -1114,16 +1215,67 @@ def _get_recursively_merged_dict(original: dict, update: dict) -> dict:
     return merged
 
 
+_LEGACY_REPLICA_ROUTE_KEY = "minicpmo_vocoder_replica_route"
+_REPLICA_ROUTE_KEY = "replica_routing_policy"
+
+
+def _normalize_replica_route_aliases(settings: dict | None) -> dict | None:
+    """Fold the legacy vocoder route key into its canonical spelling.
+
+    Each layer is normalized on its own, *before* any merge, so a child
+    ``minicpmo_vocoder_replica_route: null`` still clears an inherited
+    ``adaptive_secondary`` instead of hiding behind the other key. Within one
+    layer a populated canonical value wins; an absent or null canonical value
+    defers to the legacy key, matching StagePool's raw lookup order.
+    """
+    if not isinstance(settings, dict) or _LEGACY_REPLICA_ROUTE_KEY not in settings:
+        return settings
+    normalized = dict(settings)
+    legacy = normalized.pop(_LEGACY_REPLICA_ROUTE_KEY)
+    if normalized.get(_REPLICA_ROUTE_KEY) is None:
+        normalized[_REPLICA_ROUTE_KEY] = legacy
+    return normalized
+
+
+_ROUTE_ALIAS_SETTINGS_KEYS = ("additional_config", "additional_config_defaults")
+_ROUTE_ALIAS_NESTED_KEYS = ("engine_extras", "engine_args")
+
+
+def _normalize_stage_route_aliases(stage: dict) -> dict:
+    """Normalize both spellings of a stage's additional_config in place-copy.
+
+    Every ``additional_config`` / ``additional_config_defaults`` layer -- the
+    stage top level and the same keys nested in ``engine_extras`` or
+    ``engine_args`` -- is normalized on its own, so each layer is clean before
+    inheritance merges it into another.
+    """
+    stage = dict(stage)
+    for settings_key in _ROUTE_ALIAS_SETTINGS_KEYS:
+        if settings_key in stage:
+            stage[settings_key] = _normalize_replica_route_aliases(stage[settings_key])
+        for key in _ROUTE_ALIAS_NESTED_KEYS:
+            nested = stage.get(key)
+            if isinstance(nested, dict) and settings_key in nested:
+                stage[key] = {
+                    **nested,
+                    settings_key: _normalize_replica_route_aliases(nested[settings_key]),
+                }
+    return stage
+
+
 def _merge_stage_lists(
     base_stages: list[dict[str, Any]] | None,
     overlay_stages: list[dict[str, Any]] | None,
+    *,
+    merge_stage: Callable[[dict, dict], dict] = _deep_merge_stage,
 ) -> list[dict[str, Any]]:
     """Merge two ``stages:`` lists by ``stage_id`` (overlay wins per field)."""
-    by_id: dict[int, dict[str, Any]] = {s["stage_id"]: s for s in (base_stages or [])}
+    by_id: dict[int, dict[str, Any]] = {s["stage_id"]: _normalize_stage_route_aliases(s) for s in (base_stages or [])}
     for overlay_stage in overlay_stages or []:
+        overlay_stage = _normalize_stage_route_aliases(overlay_stage)
         sid = overlay_stage["stage_id"]
         if sid in by_id:
-            by_id[sid] = _deep_merge_stage(by_id[sid], overlay_stage)
+            by_id[sid] = merge_stage(by_id[sid], overlay_stage)
         else:
             by_id[sid] = overlay_stage
     return list(by_id.values())
@@ -1133,7 +1285,9 @@ def _merge_platforms(
     base: dict[str, Any] | None,
     overlay: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
-    """Merge platform blocks by stage ID and named connector definition."""
+    """Deep-merge two ``platforms:`` blocks per-platform, stages by stage_id,
+    connectors by name. An overlay cannot clear a platform's inherited
+    connectors; omitted keys keep the base connector restores."""
     if not base and not overlay:
         return None
     base = base or {}
@@ -1142,11 +1296,13 @@ def _merge_platforms(
     for plat in set(base) | set(overlay):
         bp = base.get(plat) or {}
         op = overlay.get(plat) or {}
-        merged_plat = {**bp, **{k: v for k, v in op.items() if k != "stages"}}
-        merged_plat["stages"] = _merge_stage_lists(bp.get("stages"), op.get("stages"))
-        connectors = _merge_connectors(bp.get("connectors"), op.get("connectors"))
-        if connectors is not None:
-            merged_plat["connectors"] = connectors
+        merged_plat = {**bp, **{k: v for k, v in op.items() if k not in ("stages", "connectors")}}
+        merged_plat["stages"] = _merge_stage_lists(
+            bp.get("stages"), op.get("stages"), merge_stage=_merge_platform_stage
+        )
+        merged_conns = _merge_connectors(bp.get("connectors"), op.get("connectors"))
+        if merged_conns is not None:
+            merged_plat["connectors"] = merged_conns
         merged[plat] = merged_plat
     return merged
 
@@ -1204,10 +1360,8 @@ def load_deploy_config(path: str | Path) -> DeployConfig:
     if not isinstance(speech_cache, dict):
         raise ValueError("speech_cache must be a mapping")
     stages = [_parse_stage_deploy(s) for s in raw_dict.get("stages", [])]
-
-    model_runner = raw_dict.get("model_runner", "v2")
-    if model_runner not in ("v1", "v2"):
-        raise ValueError(f"model_runner must be one of ('v1', 'v2'), got {model_runner!r}")
+    if "model_runner" in raw_dict:
+        _warn_retired_model_runner(f"deploy config {path}")
 
     if not isinstance(raw_dict.get("cuda_mps", False), bool):
         raise ValueError("cuda_mps must be a boolean")
@@ -1219,8 +1373,12 @@ def load_deploy_config(path: str | Path) -> DeployConfig:
         "cuda_mps": raw_dict.get("cuda_mps", False),
         "async_chunk": raw_dict.get("async_chunk"),
         "session_mode": raw_dict.get("session_mode", "turn"),
-        "model_runner": model_runner,
         "duplex_session": DuplexSessionRuntimeConfig(**(raw_dict.get("duplex_session") or {})),
+        "live_session_config": (
+            LiveSessionDeployConfig.from_dict(raw_dict["live_session_config"])
+            if raw_dict.get("live_session_config") is not None
+            else None
+        ),
         "connectors": raw_dict.get("connectors", None),
         "edges": raw_dict.get("edges", None),
         "stages": stages,
@@ -1262,41 +1420,121 @@ def _extract_platform_overrides(ps: dict[str, Any]) -> PlatformOverrides:
     return PlatformOverrides(overrides, ps.get("devices"), ps.get("env"))
 
 
-# Why a platform still rejects Model Runner V2. CUDA API aliases alone do not
-# adapt a platform worker, so an entry is removed only with the real integration.
-# NPU AR stages use the Ascend V2 runner (attention metadata and input state).
-# Platforms whose workers still force the V1 runner; XPU and NPU build the omni V2 runners.
-_MRV2_UNSUPPORTED_PLATFORMS: dict[str, str] = {}
+# Engine-default (neutral) values for sampling params a v2 stage may list as
+# unsupported: a default equal to the engine default is a no-op and passes.
+# Unlisted keys have no scalar neutral; an empty value (None, [], {}) passes.
+# logprobs/prompt_logprobs stay unlisted: 0 still requests the sampled
+# token's logprob, and the request path rejects any explicit value.
+_MRV2_NEUTRAL_SAMPLING_VALUES: dict[str, Any] = {
+    "frequency_penalty": 0.0,
+    "presence_penalty": 0.0,
+    "repetition_penalty": 1.0,
+    "min_tokens": 0,
+    "min_p": 0.0,
+}
+_MRV2_EXPLICIT_SAMPLING_PARAMS = frozenset({"logprobs", "prompt_logprobs"})
+
+
+def get_unsupported_mrv2_sampling_params(
+    params: Mapping[str, Any] | Any,
+    unsupported: Collection[str],
+) -> tuple[str, ...]:
+    """Return unsupported MRV2 sampling keys that are active in *params*.
+
+    The same neutral-value rules apply to deploy defaults and request objects.
+    ``logprobs`` and ``prompt_logprobs`` are presence-sensitive: even zero
+    explicitly requests log-probabilities and therefore cannot be treated as a
+    neutral value.
+    """
+    bad: list[str] = []
+    for key in unsupported:
+        value = params.get(key) if isinstance(params, Mapping) else getattr(params, key, None)
+        if key in _MRV2_EXPLICIT_SAMPLING_PARAMS:
+            invalid = value is not None
+        elif key in _MRV2_NEUTRAL_SAMPLING_VALUES:
+            invalid = value not in (_MRV2_NEUTRAL_SAMPLING_VALUES[key], None, [], {})
+        else:
+            # Collection-valued options (allowed_token_ids, bad_words, and
+            # logit_bias) are neutral when empty; any populated value is active.
+            invalid = bool(value)
+        if invalid:
+            bad.append(key)
+    return tuple(sorted(set(bad)))
+
+
+def _overlay_platform_settings(inherited: dict | None, explicit: dict | None) -> dict | None:
+    """A populated scheduler map overrides individual settings. An empty map clears them."""
+    inherited = _normalize_replica_route_aliases(inherited)
+    explicit = _normalize_replica_route_aliases(explicit)
+    if isinstance(inherited, dict) and explicit:
+        return _get_recursively_merged_dict(inherited, explicit)
+    return explicit
+
+
+def _resolve_platform_engine_defaults(shared: dict, overrides: dict) -> dict:
+    """Consume the defaults and resolve their fields in shared, nested, then flat precedence order."""
+    resolved = {}
+    nested = overrides.get("engine_extras") or {}
+    layers = (nested, overrides)
+    hf_defaults = overrides.pop("hf_overrides_defaults", None)
+    if hf_defaults is not None and not isinstance(hf_defaults, dict):
+        raise ValueError("hf_overrides_defaults must be a mapping")
+    duplicate_keys = nested.keys() & overrides.keys()
+    if (
+        hf_defaults is not None
+        or "hf_overrides" in duplicate_keys
+        or any(layer.get("hf_overrides") == {} for layer in layers)
+    ):
+        # Each explicit HF map selects the entire overlay, including an empty map.
+        hf = shared.get("hf_overrides", hf_defaults)
+        resolved["hf_overrides"] = overrides.get("hf_overrides", nested.get("hf_overrides", hf))
+    defaults = overrides.pop("additional_config_defaults", None)
+    if defaults is not None and not isinstance(defaults, dict):
+        raise ValueError("additional_config_defaults must be a mapping")
+    if (
+        defaults is not None
+        or "additional_config" in duplicate_keys
+        or any(layer.get("additional_config") == {} for layer in layers)
+    ):
+        settings: dict | None = _get_recursively_merged_dict(
+            _normalize_replica_route_aliases(defaults) or {},
+            _normalize_replica_route_aliases(shared.get("additional_config")) or {},
+        )
+        for layer in layers:
+            if "additional_config" in layer:
+                settings = _overlay_platform_settings(settings, layer["additional_config"])
+        resolved["additional_config"] = settings
+    return resolved
 
 
 def _apply_platform_overrides(
     deploy: DeployConfig,
     platform: str | None = None,
 ) -> DeployConfig:
-    """Merge platform-specific runner and stage overrides into deploy config."""
+    """Merge platform-specific overrides into deploy config."""
     if platform is None:
         from vllm_omni.platforms import current_omni_platform
 
         device_name = current_omni_platform.device_name
         platform = device_name.lower() if device_name is not None else None
     platform_section = (deploy.platforms or {}).get(platform) if platform is not None else None
-    if platform_section is not None and "connectors" in platform_section:
-        deploy.connectors = _merge_connectors(deploy.connectors, platform_section["connectors"])
+    platform_connectors = platform_section.get("connectors") if platform_section else None
+    if platform_connectors is not None:
+        if not isinstance(platform_connectors, dict):
+            raise ValueError("platform connectors must be a mapping of connector name to overrides")
+        for conn_name, override in platform_connectors.items():
+            if not deploy.connectors or conn_name not in deploy.connectors:
+                raise ValueError(f"platform connectors override references unknown connector {conn_name!r}")
+            if not isinstance(override, dict):
+                raise ValueError(f"platform connectors override for {conn_name!r} must be a mapping")
+        deploy.connectors = _merge_connectors(deploy.connectors, platform_connectors)
     if platform_section is not None and "cuda_mps" in platform_section:
         cuda_mps = platform_section["cuda_mps"]
         if not isinstance(cuda_mps, bool):
             raise ValueError("platform cuda_mps must be a boolean")
         deploy.cuda_mps = cuda_mps
     if platform_section is not None and "model_runner" in platform_section:
-        model_runner = platform_section["model_runner"]
-        if model_runner not in ("v1", "v2"):
-            raise ValueError(f"platform model_runner must be one of ('v1', 'v2'), got {model_runner!r}")
-        deploy.model_runner = model_runner
-        if model_runner == "v1":
-            # A platform's V1 fallback also covers stages that opt into V2.
-            for stage in deploy.stages:
-                if stage.model_runner == "v2":
-                    stage.model_runner = None
+        _warn_retired_model_runner(f"platforms.{platform}")
     platform_stages = platform_section.get("stages", []) if platform_section else []
     base_by_id = {s.stage_id: s for s in deploy.stages}
 
@@ -1305,6 +1543,8 @@ def _apply_platform_overrides(
         if base is None:
             continue
         po = _extract_platform_overrides(ps)
+        _validate_gpu_memory_utilization_mapping(po.overrides.get("gpu_memory_utilization"), stage_id=base.stage_id)
+        resolved_defaults = _resolve_platform_engine_defaults(base.engine_extras, po.overrides)
         if po.devices is not None:
             base.devices = po.devices
         if po.env is not None:
@@ -1337,20 +1577,16 @@ def _apply_platform_overrides(
                 setattr(base, key, val)
             else:
                 base.engine_extras[key] = val
+        base.engine_extras.update(resolved_defaults)
         # Platform overlays run after construction and can reintroduce nested
         # backend extras. Reapply normalization and first-class precedence.
-        _normalize_stage_backend_fields(base)
+        _normalize_stage_engine_fields(base)
 
-    # Validate the final values, including stage entries from the platform
-    # overlay. A global V2 default may still apply to omitted pipeline stages.
+    # Resolve per-platform memory defaults after explicit platform overrides.
     for stage in deploy.stages:
-        if stage.model_runner is not None and stage.model_runner not in ("v1", "v2"):
-            raise ValueError(f"stage {stage.stage_id}: model_runner must be 'v1' or 'v2', got {stage.model_runner!r}")
-    uses_v2 = deploy.model_runner == "v2" or any(stage.model_runner == "v2" for stage in deploy.stages)
-    if uses_v2 and platform is not None:
-        reason = _MRV2_UNSUPPORTED_PLATFORMS.get(platform)
-        if reason is not None:
-            raise NotImplementedError(f"Model Runner V2 is not supported on {platform.upper()}: {reason}.")
+        utilization = stage.gpu_memory_utilization
+        if isinstance(utilization, dict):
+            stage.gpu_memory_utilization = utilization.get(platform or "default", utilization.get("default"))
 
     return deploy
 
@@ -1369,31 +1605,34 @@ def _resolve_execution_mode(
     return _EXECUTION_TYPE_TO_STAGE_WORKER.get(execution_type, (StageType.LLM, None))
 
 
-def resolve_stage_model_runner(deploy: DeployConfig, stage: StageDeployConfig | None) -> str:
-    """The stage's own ``model_runner`` if set, else the deploy-level one."""
-    runner = getattr(stage, "model_runner", None) if stage is not None else None
-    selected = runner or deploy.model_runner
-    if selected != "v2":
-        raise ValueError("Model Runner V1 is not supported with vLLM 0.34; select model_runner: v2")
-    return selected
+def validate_stage_runner_overrides(stage_id: int, overrides: Mapping[str, Any]) -> None:
+    for key in _STAGE_RUNNER_FIELDS:
+        if key in overrides:
+            raise ValueError(
+                f"stage {stage_id}: {key!r} must not be set via engine_extras or CLI overrides; "
+                "the pipeline defines its runner and transport capabilities."
+            )
 
 
-def validate_native_mrv2_session(deploy: DeployConfig, ps: StagePipelineConfig, stage_runner: str) -> None:
-    """Reject session modes a downstream MRv2 native-data-plane stage lacks.
+def resolve_stage_runner_args(deploy: DeployConfig, ps: StagePipelineConfig) -> dict[str, bool]:
+    """Resolve the stage's runner and transport capabilities for both config projections."""
+    if ps.unsupported_runner_reason:
+        raise ValueError(f"stage {ps.stage_id} ({ps.model_stage}): {ps.unsupported_runner_reason}")
+    validate_native_mrv2_session(deploy, ps)
+    return {
+        "use_v2_model_runner": ps.execution_type is not StageExecutionType.DIFFUSION,
+        "supports_native_mrv2_data_plane": ps.supports_native_mrv2_data_plane,
+    }
 
-    Streaming-session prompt replacement exists only in the V1 chunk adapter,
-    so a stage that receives from an upstream stage on MRv2 supports
-    turn-based sessions only unless it explicitly declares supports_duplex_mrv2.
-    """
-    if stage_runner != "v2" or not ps.supports_native_mrv2_data_plane or not ps.input_sources:
+
+def validate_native_mrv2_session(deploy: DeployConfig, ps: StagePipelineConfig) -> None:
+    """Reject session modes a downstream MRv2 native-data-plane stage lacks."""
+    if not ps.supports_native_mrv2_data_plane or not ps.input_sources:
         return
     if deploy.session_mode == "duplex" and ps.supports_duplex_mrv2:
         return
     if deploy.session_mode != "turn":
-        raise ValueError(
-            f"stage {ps.stage_id}: model_runner v2 supports session_mode 'turn' only, got "
-            f"{deploy.session_mode!r}; this stage does not support streaming sessions with Model Runner V2."
-        )
+        raise ValueError(f"stage {ps.stage_id} supports session_mode 'turn' only, got {deploy.session_mode!r}")
 
 
 def resolve_stage_async_chunk(deploy: DeployConfig, stage: StageDeployConfig | None) -> bool:
@@ -1418,6 +1657,43 @@ def _select_processor_funcs(
     return input_proc, next_stage_proc
 
 
+def live_session_capacity(deploy: DeployConfig) -> int | None:
+    """A Live deployment's ``max_sessions``; None when Live is off."""
+    live = deploy.live_session_config
+    return live.max_sessions if live is not None else None
+
+
+def streaming_session_capacity(deploy: DeployConfig) -> int:
+    """Capacity of model-owned per-session streaming state (codec rows)."""
+    if deploy.session_mode == "duplex":
+        return deploy.duplex_session.worker_max_sessions
+    live = live_session_capacity(deploy)
+    return live if live is not None else 1
+
+
+def add_live_session_logits_processor(
+    engine_args: dict[str, Any],
+    stage_id: int,
+    pipeline: PipelineConfig,
+    deploy: DeployConfig,
+) -> None:
+    """Fold the model's Live logits processor into the stage's engine args.
+
+    Only on Live deployments, so chat deployments of the same model keep their
+    sampling untouched.
+    """
+    live = pipeline.live_session_config
+    if deploy.live_session_config is None or live is None:
+        return
+    fqcn = live.logits_processor.get(stage_id)
+    if not fqcn:
+        return
+    processors = list(engine_args.get("logits_processors") or [])
+    if fqcn not in processors:
+        processors.append(fqcn)
+    engine_args["logits_processors"] = processors
+
+
 def _build_engine_args(
     ps: StagePipelineConfig,
     ds: StageDeployConfig | None,
@@ -1433,6 +1709,7 @@ def _build_engine_args(
     """
     engine_args: dict[str, Any] = {"model_arch": ps.model_arch or pipeline.model_arch or None}
     engine_args["retains_state_across_chunks"] = ps.retains_state_across_chunks
+    engine_args["has_downstream_stages"] = any(ps.stage_id in other.input_sources for other in pipeline.stages)
     if ps.supports_pending_generation:
         engine_args["supports_pending_generation"] = True
     if ps.execution_type == StageExecutionType.DIFFUSION and ps.model_arch:
@@ -1471,31 +1748,26 @@ def _build_engine_args(
                 continue
             engine_args[k] = v
         engine_args.update(ds.engine_extras)
+    add_live_session_logits_processor(engine_args, ps.stage_id, pipeline, deploy)
     engine_args["async_chunk"] = resolve_stage_async_chunk(deploy, ds)
     engine_args["session_mode"] = deploy.session_mode
-    if deploy.session_mode == "duplex":
-        # Session placement caps model-owned state per replica. Legacy deploys
-        # retain the global admission limit as their worker capacity.
-        engine_args["duplex_max_sessions"] = deploy.duplex_session.worker_max_sessions
+    if deploy.session_mode == "duplex" or live_session_capacity(deploy) is not None:
+        # Session placement caps model-owned state per replica, and the engine
+        # admission limit is also the authoritative capacity for model-owned
+        # streaming state. Propagate it to every stage instead of making
+        # individual models duplicate the value in connector extras.
+        engine_args["duplex_max_sessions"] = streaming_session_capacity(deploy)
     # The runner selection is a deploy-topology decision owned by the
     # ``model_runner`` field; do not let an opaque ``engine_extras`` entry
     # silently veto or force it per stage.
     if ds is not None:
-        for reserved in ("use_v2_model_runner", "supports_native_mrv2_data_plane"):
-            if reserved in ds.engine_extras:
-                raise ValueError(
-                    f"stage {ds.stage_id}: {reserved!r} must not be set via engine_extras; "
-                    "it is derived from the deploy-level `model_runner` field and the "
-                    "pipeline's `supports_native_mrv2_data_plane` declaration."
-                )
-    stage_runner = resolve_stage_model_runner(deploy, ds)
-    validate_native_mrv2_session(deploy, ps, stage_runner)
-    # This flag selects the LLM runner; diffusion stages own their runner.
-    engine_args["use_v2_model_runner"] = stage_runner == "v2" and ps.execution_type is not StageExecutionType.DIFFUSION
-    engine_args["supports_native_mrv2_data_plane"] = bool(ps.supports_native_mrv2_data_plane)
+        validate_stage_runner_overrides(ps.stage_id, ds.engine_extras)
+    engine_args.update(resolve_stage_runner_args(deploy, ps))
+    engine_args["supports_duplex_mrv2"] = bool(ps.supports_duplex_mrv2)
+    engine_args["supports_live_sessions"] = live_session_capacity(deploy) is not None
     if engine_args["use_v2_model_runner"] and not ps.supports_native_mrv2_data_plane:
         logger.warning(
-            "Stage %s (%s) selects model_runner=v2 without declaring "
+            "Stage %s (%s) uses Model Runner V2 without declaring "
             "supports_native_mrv2_data_plane. It will use the legacy transport path; "
             "MRV2 support for this pipeline has not been validated. "
             "Validate its V2 hooks before deployment.",
@@ -1510,6 +1782,8 @@ def _build_engine_args(
     if ps.execution_type is StageExecutionType.LLM_AR and ps.recompute_preemption != "allow":
         engine_args["recompute_preemption"] = ps.recompute_preemption
     engine_args["scheduling_metadata_adapter"] = ps.scheduling_metadata_adapter
+    if ps.scheduler_window_policy is not None:
+        engine_args["scheduler_window_policy"] = ps.scheduler_window_policy
     return engine_args
 
 
@@ -1526,16 +1800,25 @@ def merge_sampling_constraints(
     return {**(sampling_params or {}), **resolved_constraints}
 
 
+def resolve_stage_sampling_defaults(ps: StagePipelineConfig, ds: StageDeployConfig | None) -> dict[str, Any]:
+    """Merge stage defaults and enforce the model's sampling limits on the effective values."""
+    params = merge_sampling_constraints(ds.default_sampling_params if ds is not None else None, ps.sampling_constraints)
+    bad = get_unsupported_mrv2_sampling_params(params, ps.mrv2_unsupported_sampling_params)
+    if bad:
+        raise ValueError(
+            f"stage {ps.stage_id}: default_sampling_params {bad} are not supported by this model's "
+            "Model Runner V2 path; remove the unsupported parameters"
+        )
+    return params
+
+
 def _build_extras(
     ps: StagePipelineConfig,
     ds: StageDeployConfig | None,
 ) -> dict[str, Any]:
     """Assemble ``yaml_extras`` (sampling + connectors + pipeline extras)."""
     extras: dict[str, Any] = {}
-    sampling = merge_sampling_constraints(
-        ds.default_sampling_params if ds is not None else None,
-        ps.sampling_constraints,
-    )
+    sampling = resolve_stage_sampling_defaults(ps, ds)
     if sampling:
         extras["default_sampling_params"] = sampling
     if ds is not None and ds.default_pooling_params:
@@ -1552,6 +1835,12 @@ def _build_extras(
         extras["cfg_kv_collect_func"] = ps.cfg_kv_collect_func
     if ps.async_chunk_prewarm_payload_func:
         extras["async_chunk_prewarm_payload_func"] = ps.async_chunk_prewarm_payload_func
+    if ps.first_frame_connector_spec_func:
+        extras["first_frame_connector_spec_func"] = ps.first_frame_connector_spec_func
+    if ps.first_frame_finalize_func:
+        extras["first_frame_finalize_func"] = ps.first_frame_finalize_func
+    if ps.mrv2_unsupported_sampling_params:
+        extras["mrv2_unsupported_sampling_params"] = tuple(ps.mrv2_unsupported_sampling_params)
     if ps.extras:
         extras.update(ps.extras)
     return extras
@@ -1611,6 +1900,49 @@ def _resolve_pipeline_async_chunk_enabled(
     return supports_async_chunk and not has_kv_transfer_cfg
 
 
+def derive_dtps_config(
+    pipeline: PipelineConfig,
+    deploy_by_id: dict[int, StageDeployConfig],
+    ar_stage_id: int,
+    stage_deploy: StageDeployConfig | None,
+) -> dict[str, Any] | None:
+    """Derive DTPS config for an AR stage.
+
+    DTPS is only supported for a single AR→DiT topology (one AR stage
+    feeding exactly one downstream DIFFUSION stage). Returns ``None`` if
+    DTPS is disabled, or a dict carrying the AR↔DiT pairing and DTPS
+    parameters if enabled.
+    """
+    dit_load_aware = bool(stage_deploy.dit_load_aware) if stage_deploy is not None else False
+    if not dit_load_aware:
+        return None
+    dit_stages = [
+        s
+        for s in pipeline.stages
+        if s.execution_type == StageExecutionType.DIFFUSION and ar_stage_id in (s.input_sources or ())
+    ]
+    if not dit_stages:
+        logger.warning(
+            "[OmniDTPS] dit_load_aware on AR stage %d has no downstream DIFFUSION; ignoring.",
+            ar_stage_id,
+        )
+        return None
+    if len(dit_stages) > 1:
+        logger.warning(
+            "[OmniDTPS] dit_load_aware on AR stage %d has multiple downstream DIFFUSION stages; "
+            "DTPS only supports single AR→DiT topology. ignoring.",
+            ar_stage_id,
+        )
+        return None
+    dit_ds = deploy_by_id.get(dit_stages[0].stage_id)
+    threshold = (getattr(dit_ds, "max_num_seqs", None) or 1) + 1
+    return {
+        "ar_stage_id": ar_stage_id,
+        "dit_stage_id": dit_stages[0].stage_id,
+        "threshold": threshold,
+    }
+
+
 def validate_stage_async_chunk_edges(pipeline: PipelineConfig, deploy: DeployConfig) -> None:
     stages = {stage.stage_id: stage for stage in pipeline.stages}
     deploy_by_id = {stage.stage_id: stage for stage in deploy.stages}
@@ -1660,6 +1992,9 @@ def merge_pipeline_deploy(
         )
         if ps.execution_type == StageExecutionType.LLM_AR:
             engine_args["async_scheduling"] = sched_cls is OmniARAsyncScheduler
+            _dtps_config = derive_dtps_config(pipeline, deploy_by_id, ps.stage_id, ds)
+            if _dtps_config is not None:
+                engine_args["dit_load_aware_config"] = _dtps_config
         extras = _build_extras(ps, ds)
         runtime: dict[str, Any] = {"process": True}
         if ds is not None:
@@ -1727,6 +2062,7 @@ class StageConfig:
         # Start with YAML engine_args defaults
         engine_args: dict[str, Any] = dict(self.yaml_engine_args)
         runtime_overrides = dict(self.runtime_overrides)
+        validate_stage_runner_overrides(self.stage_id, runtime_overrides)
 
         # Overlay topology-level fields
         engine_args["model_stage"] = self.model_stage

@@ -69,6 +69,11 @@ class _FakePool:
     def live_replica_ids(self) -> list[int]:
         return [0]
 
+    route_by_reference = False
+
+    def select_code2wav_replica(self, request_id: str) -> int | None:
+        return None
+
     async def submit_initial(
         self,
         request_id,
@@ -77,7 +82,9 @@ class _FakePool:
         prompt_text=None,
         expected_replica_id=None,
         requested_replica_id=None,
+        pinned_replica_id=None,
     ):
+        self.pin = pinned_replica_id
         self.submitted.append(request)
         return 0
 
@@ -293,6 +300,33 @@ async def test_prewarmed_native_stop_keeps_only_required_downstream_requests_ope
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("entry_stage_id", [0, 1])
+@pytest.mark.parametrize("flattened", [False, True])
+async def test_prewarm_does_not_forward_the_entry_stage_input_stream(entry_stage_id, flattened) -> None:
+    orchestrator = _orchestrator()
+    prompt = _prompt(None)
+    stream = {"token_ids": [31, 32], "final": False}
+    stream_info = (
+        {f"input_stream.{key}": value for key, value in stream.items()} if flattened else {"input_stream": stream}
+    )
+    prompt["additional_information"].update(stream_info)
+    req_state = OrchestratorRequestState(
+        request_id="req",
+        prompt=prompt,
+        sampling_params_list=_sampling_params(),
+        entry_stage_id=entry_stage_id,
+        final_stage_id=2,
+    )
+
+    assert await orchestrator._prewarm_async_chunk_stages("req", _stage0(resumable=False), req_state)
+
+    assert prompt["additional_information"] == {"global_request_id": ["req"], **stream_info}
+    for stage in orchestrator.stage_pools[entry_stage_id + 1 :]:
+        (placeholder,) = stage.submitted
+        assert deserialize_additional_information(placeholder.additional_information) == {"global_request_id": ["req"]}
+
+
+@pytest.mark.asyncio
 async def test_add_request_attaches_payload_once_and_streaming_update_does_not(mocker) -> None:
     waveform = _waveform()
     payload_func = mocker.Mock(wraps=code2wav_prewarm_payload)
@@ -366,7 +400,7 @@ async def test_prewarm_drops_deferred_multimodal_data_from_wire_payload() -> Non
 
     orchestrator = _orchestrator()
     image = Image.new("RGB", (4, 4), color=(12, 34, 56))
-    prompt = {
+    prompt: dict[str, Any] = {
         "prompt": "Please transcribe this speech.",
         "additional_information": {
             "tts_speaker": "vivian",
@@ -428,3 +462,19 @@ async def test_duplex_session_submit_prewarms_bypassed_nonzero_entry_stage(mocke
 
     prewarm.assert_awaited_once()
     assert prewarm.await_args.args[0] == "bypass-req"
+
+
+@pytest.mark.asyncio
+async def test_reference_route_pins_prewarmed_turn(mocker):
+    orchestrator = _orchestrator(code2wav_prewarm_payload)
+    pool = orchestrator.stage_pools[2]
+    pool.route_by_reference = True
+    pool.select_reference_replica = mocker.Mock(return_value=1)
+    state = OrchestratorRequestState(
+        request_id="req", prompt=_prompt(_waveform()), sampling_params_list=_sampling_params(), final_stage_id=2
+    )
+    assert await orchestrator._prewarm_async_chunk_stages(
+        "req", _stage0(resumable=False), state, attach_prewarm_payload=True
+    )
+    pool.select_reference_replica.assert_called_once()
+    assert pool.pin == 1

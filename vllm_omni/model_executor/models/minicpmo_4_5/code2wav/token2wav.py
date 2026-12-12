@@ -15,8 +15,9 @@ from collections import OrderedDict
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, cast
+from weakref import WeakValueDictionary
 
 import numpy as np
 import torch
@@ -35,11 +36,13 @@ from .dit_fused import (
     supports_fused_body,
     tiled_attention_supported,
 )
-from .flow_encoder_graph import FlowEncoderGraphs
+from .flow_encoder_graph import FlowEncoderGraphs, TerminalFlowGraph, prepare_flow_positions
 from .graphs import (
     CFMGraphWrapper,
     HiFTGraphWrapper,
+    PromptBackedAttCache,
     ResidentAttCache,
+    StreamingAttCache,
     WholeEulerCFMGraphWrapper,
     _att_keep_ranges,
     _copy_frame_segments,
@@ -119,7 +122,23 @@ def _trim_streaming_cache(cache: torch.Tensor, prompt_len: int) -> torch.Tensor:
     ranges = _att_keep_ranges(int(cache.shape[-2]), (prompt_len, _CACHE_TRIM_SUFFIX))
     if len(ranges) == 1:
         return cache
+    if isinstance(cache, (PromptBackedAttCache, StreamingAttCache)):
+        cache = cache.materialize()
     return torch.cat([cache[..., start : start + length, :] for start, length in ranges], dim=-2)
+
+
+def _pad_hidden_rows(rows: list[torch.Tensor], lengths: list[int]) -> torch.Tensor:
+    width = max(lengths)
+    if min(lengths) == width:
+        return torch.cat(rows)
+    out = rows[0].new_zeros((len(rows), width, rows[0].shape[-1]))
+    destinations = [out[i : i + 1, :n] for i, n in enumerate(lengths)]
+    if out.is_cuda and torch.version.hip is None:
+        torch._foreach_copy_(destinations, rows)
+    else:
+        for destination, source in zip(destinations, rows, strict=True):
+            destination.copy_(source)
+    return out
 
 
 def relpos_encode_token_budget(
@@ -305,12 +324,20 @@ class PromptFeatures:
     speech_tokens: torch.Tensor
     speaker_embedding: torch.Tensor
     mels: torch.Tensor
+    projected_speaker: torch.Tensor | None = None
 
 
 @dataclass(frozen=True)
 class BatchedToken2WavState:
     flow_cache: dict[str, torch.Tensor]
     hift_cache: dict[str, torch.Tensor]
+    prompt_origin: BatchedToken2WavState | None = None
+
+    def origin_for_history(self, history) -> BatchedToken2WavState | None:
+        origin = self.prompt_origin if self.prompt_origin is not None else self
+        if isinstance(history, PromptBackedAttCache) and history.prompt is origin.flow_cache.get("estimator_att_cache"):
+            return origin
+        return None
 
 
 def _undecorate_dynamo(module: nn.Module, method: str) -> None:
@@ -455,6 +482,11 @@ class MiniCPMO45Token2wav:
         if not isinstance(speaker, CampplusTorch) or speaker.device.type != "cuda":
             logger.info("MiniCPM-o: skipping speaker CUDA graphs; selected speaker is not CUDA Torch CAM++")
             return False
+        from vllm_omni.model_executor.models.indextts2.utils.campplus.layers import CAMLayer
+
+        for module in speaker.model.modules():
+            if isinstance(module, CAMLayer):
+                module._segment_gates = True
         self._core._spk_model = SpeakerCudaGraph(speaker, vllm_config)
         return True
 
@@ -492,6 +524,7 @@ class BatchedToken2Wav(nn.Module):
         chunk_encoder_graph_config: Mapping[str, Any] | None = None,
         bfloat16_attention_cache: bool = False,
         setup_cache_size: int = 1,
+        setup_host_cache_size: int = 0,
         cfm_tf32: bool = False,
         encoder_graph_config: Mapping[str, Any] | None = None,
         cfm_float16: bool = False,
@@ -541,6 +574,13 @@ class BatchedToken2Wav(nn.Module):
         if initial_frames:
             token_widths.add(left_context + initial_frames)
         self._chunk_encoder_token_widths = tuple(sorted(width for width in token_widths if width > 0))
+        self._chunk_encoder_steady_width = left_context + chunk_frames
+        self._precapture_encoder_tails = bool(encoder_cfg.get("precapture_tails", False))
+        self._padded_flow_history = int(encoder_cfg.get("padded_flow_history", 0))
+        self._padded_flow_continuations = bool(encoder_cfg.get("padded_flow_continuations", False))
+        self._padded_flow_encoder = None
+        self._terminal_flow_graph = None
+        self._tail_encoder_graph: FlowEncoderGraphs | None = None
         self._chunk_encoder_graph = (
             FlowEncoderGraphs(
                 functools.partial(self._encode_chunk_eager, last_chunk=False),
@@ -560,6 +600,8 @@ class BatchedToken2Wav(nn.Module):
         encoder = getattr(self.flow, "encoder", None)
         if encoder is not None:
             _undecorate_dynamo(encoder, "forward_chunk")
+            if flow_parameter is not None and flow_parameter.device.type == "cuda" and torch.version.hip is None:
+                prepare_flow_positions(encoder)
         self._encoder_graphs = self._build_encoder_graphs(encoder_graph_config or {}, connector_config or {})
         hift_parameter = next(self.hift.parameters(), None)
         if hift_parameter is not None and hift_parameter.device.type == "cuda":
@@ -721,6 +763,9 @@ class BatchedToken2Wav(nn.Module):
                         )
                         else None,
                         row_offsets=self._row_offset_merge,
+                        max_companions=3
+                        if cfm_graph_cfg.get("max_companions") is None
+                        else int(cfm_graph_cfg["max_companions"]),
                     )
                     logger.info(
                         "Whole-Euler CFM device graph enabled "
@@ -770,7 +815,15 @@ class BatchedToken2Wav(nn.Module):
         self._timestep_freqs: dict[tuple[Any, ...], torch.Tensor] = {}
         self._prompt_features: dict[tuple[str, str], PromptFeatures] = {}
         self._setup_cache_size = setup_cache_size
+        self._setup_host_cache_size = int(setup_host_cache_size)
+        if self._setup_host_cache_size < 0 or (self._setup_host_cache_size and setup_cache_size == 0):
+            raise ValueError("Host setup cache needs a nonnegative budget and at least one device slot")
+        self._setup_host_cache = OrderedDict()
         self._setup_cache: OrderedDict[tuple[tuple[str, str], int], BatchedToken2WavState] = OrderedDict()
+        self._active_setups: WeakValueDictionary[tuple[tuple[str, str], int], BatchedToken2WavState] = (
+            WeakValueDictionary()
+        )
+        self._active_setup_hits = 0
 
     def _sync_solve_timing(self, device: torch.device) -> None:
         """Drain ``device`` before/after a timed solve.
@@ -871,6 +924,16 @@ class BatchedToken2Wav(nn.Module):
             self._cpu_prefetch_submitted_logged = True
         return True
 
+    def _store_reference(self, key: tuple[str, str], speech_tokens, speaker_embedding, mels) -> PromptFeatures:
+        feature = PromptFeatures(key, speech_tokens, speaker_embedding, mels)
+        self._prompt_features[key] = feature
+        return feature
+
+    def _store_batched_references(self, keys, codes, embeddings, prompts, up_rate: int) -> None:
+        prompts = F.pad(prompts, (0, 0, 0, codes.shape[1] * up_rate - prompts.shape[1]), mode="replicate")
+        for row, key in enumerate(keys):
+            self._store_reference(key, codes[row : row + 1], embeddings[row : row + 1], prompts[row : row + 1])
+
     def prepare_prompt(self, prompt_cache_id: str, prompt_wav: str) -> PromptFeatures:
         cache_key = (prompt_cache_id, prompt_wav)
         cached = self._prompt_features.get(cache_key)
@@ -893,14 +956,89 @@ class BatchedToken2Wav(nn.Module):
                             self._cpu_prefetch_consumed_logged = True
             finally:
                 torch.set_default_dtype(previous_dtype)
-            cached = PromptFeatures(
-                cache_key=cache_key,
-                speech_tokens=values[0],
-                speaker_embedding=values[2],
-                mels=values[3],
-            )
-            self._prompt_features[cache_key] = cached
+            cached = self._store_reference(cache_key, values[0], values[2], values[3])
         return cached
+
+    def _prepare_normalized_cuda_references(self, keys):
+        from .reference_dsp import read_normalized_references, reference_dsp_24k
+
+        device = self.speech_window.device
+        core = self._token2wav._core
+        if any(key in getattr(self, "_cpu_prompt_futures", {}) for key in keys):
+            return False
+        waves = read_normalized_references(keys)
+        if waves is None:
+            return False
+        mel, lengths, speaker, prompt = reference_dsp_24k(waves, device)
+        codes, _, stream = core._s3_cuda_graph.submit(mel, lengths)
+        embeddings = core._spk_model.encode_batch(speaker)
+        if stream is not None:
+            torch.cuda.current_stream(device).wait_stream(stream)
+        self._store_batched_references(keys, codes, embeddings, prompt, core.flow.up_rate)
+        return True
+
+    def prepare_prompt_batch(self, keys: list[tuple[str, str]], maximum: int) -> None:
+        """Populate the existing prompt cache using equal-shape CUDA reference batches."""
+        from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import _S3_MAX_FRAMES, _h2d_async
+
+        from .reference_audio_graph import SpeakerCudaGraph
+
+        missing = [key for key in dict.fromkeys(keys) if key not in self._prompt_features]
+        if not missing or maximum < 2 or self.speech_window.device.type != "cuda":
+            return
+        core = self._token2wav._core
+        if core._s3_cuda_graph is None or not isinstance(core._spk_model, SpeakerCudaGraph):
+            return
+        previous_dtype = torch.get_default_dtype()
+        try:
+            torch.set_default_dtype(torch.float32)
+            with _autocast_disabled(self.speech_window.device):
+                for start in range(0, len(missing), maximum):
+                    group = missing[start : start + maximum]
+                    if torch.version.hip is None and self._prepare_normalized_cuda_references(group):
+                        continue
+                    if len(group) == 1:
+                        continue
+                    if getattr(self, "_reference_frontend_workers", None) is None:
+                        self._reference_frontend_workers = ThreadPoolExecutor(
+                            max_workers=maximum, thread_name_prefix="minicpm-ref-frontend"
+                        )
+                    futures = [
+                        getattr(self, "_cpu_prompt_futures", {}).pop(key, None)
+                        or self._reference_frontend_workers.submit(core._prepare_prompt_cpu, key[1])
+                        for key in group
+                    ]
+                    inputs = []
+                    for future, key in zip(futures, group, strict=True):
+                        cpu = future.result()
+                        if cpu is None:
+                            cpu = core._prepare_prompt_cpu(key[1])
+                        inputs.append(cpu)
+                    shapes = {tuple(t.shape for t in item) for item in inputs}
+                    if len(shapes) != 1 or inputs[0][0].shape[-1] > _S3_MAX_FRAMES:
+                        for key, cpu in zip(group, inputs, strict=True):
+                            values = core._prepare_prompt(key[1], cpu_features=cpu)
+                            self._store_reference(key, values[0], values[2], values[3])
+                        continue
+                    mel, length, fbank, prompt = zip(*inputs, strict=True)
+                    device = self.speech_window.device
+                    codes, _ = core._quantize_s3_graph(
+                        _h2d_async(torch.cat(mel), device), _h2d_async(torch.cat(length), device)
+                    )
+                    embeddings = core._spk_model.encode_batch(_h2d_async(torch.stack(fbank), device))
+                    self._store_batched_references(
+                        group, codes, embeddings, _h2d_async(torch.stack(prompt), device), core.flow.up_rate
+                    )
+        finally:
+            torch.set_default_dtype(previous_dtype)
+
+    def close(self) -> None:
+        """Release background reference-feature workers."""
+        for attr in ("_reference_frontend_workers", "_cpu_prompt_pool"):
+            pool = getattr(self, attr, None)
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
+                setattr(self, attr, None)
 
     def evict_prompt(self, prompt_cache_id: str, prompt_wav: str) -> None:
         """Release all cached artifacts associated with one prompt."""
@@ -913,9 +1051,10 @@ class BatchedToken2Wav(nn.Module):
             except Exception:
                 logger.debug("Abandoned reference extraction failed", exc_info=True)
         self._prompt_features.pop(prompt_key, None)
-        for setup_key in list(self._setup_cache):
-            if setup_key[0] == prompt_key:
-                self._setup_cache.pop(setup_key)
+        for cache in (getattr(self, "_active_setups", {}), self._setup_cache, self._setup_host_cache):
+            for setup_key in tuple(cache):
+                if setup_key[0] == prompt_key:
+                    cache.pop(setup_key, None)
 
     @staticmethod
     def _repeat_prompt(features: PromptFeatures, batch_size: int) -> tuple[torch.Tensor, ...]:
@@ -936,18 +1075,26 @@ class BatchedToken2Wav(nn.Module):
             return projected.expand(speakers.shape[0], -1).contiguous()
         return self.flow.spk_embed_affine_layer(F.normalize(speakers, dim=1))
 
+    def _project_prompt_speaker(self, feature: PromptFeatures) -> torch.Tensor:
+        if feature.projected_speaker is not None:
+            return feature.projected_speaker
+        projected = self._project_speakers(feature.speaker_embedding)
+        if self._prompt_features.get(feature.cache_key) is feature:
+            self._prompt_features[feature.cache_key] = replace(feature, projected_speaker=projected)
+        return projected
+
     def _batch_conditioning(
         self, features: PromptFeatures | list[PromptFeatures], batch_size: int
     ) -> tuple[list[int], torch.Tensor]:
         if isinstance(features, PromptFeatures):
             with self._autocast(features.speaker_embedding.device):
-                projected = self._project_speakers(features.speaker_embedding.expand(batch_size, -1))
+                projected = self._project_prompt_speaker(features).expand(batch_size, -1).contiguous()
             return [int(features.mels.shape[1])] * batch_size, projected
         if len(features) != batch_size:
             raise ValueError("conditioning and token batches must have the same size")
         # Project each voice with M=1, matching independent generation's rounding.
         with self._autocast(features[0].speaker_embedding.device):
-            projected = torch.cat([self._project_speakers(feature.speaker_embedding) for feature in features])
+            projected = torch.cat([self._project_prompt_speaker(feature) for feature in features])
         return [int(feature.mels.shape[1]) for feature in features], projected
 
     def _cfm_autocast(self, device: torch.device):
@@ -1055,6 +1202,160 @@ class BatchedToken2Wav(nn.Module):
         )
         return self.flow.encoder_proj(hidden), new_cnn, new_att
 
+    def _forward_padded_flow_encoder(
+        self, tokens, convolution, low_history, high_history, lengths, valid_lengths, offsets, *, terminal_only=False
+    ) -> tuple[torch.Tensor, ...] | torch.Tensor:
+        encoder = self.flow.encoder
+        lookahead = encoder.pre_lookahead_layer
+        stride = encoder.up_layer.stride
+        width = tokens.shape[1]
+        history = high_history.shape[3]
+        x, _, _ = encoder.embed(self.flow.input_embedding(tokens), None)
+        real_tokens = torch.arange(width, device=x.device)[None, :] < lengths[:, None]
+        embedded = torch.where(real_tokens[..., None], x, 0.0)
+        x = F.pad(embedded, (0, 0, 0, lookahead.pre_lookahead_len))
+        cnn_low = F.leaky_relu(lookahead.conv1(x.transpose(1, 2).contiguous()))
+        x = lookahead.conv2(torch.cat((convolution[:, :, :2], cnn_low), dim=2))
+        x = x.transpose(1, 2).contiguous() + embedded
+
+        low_end = history // stride + width
+        positions = encoder.embed.position_encoding(offset=None, size=low_end)
+        columns = torch.arange(low_end, device=x.device)[None, None, :]
+        mask = (columns >= (offsets // stride)[:, None, None]) & (
+            columns < (history // stride + valid_lengths)[:, None, None]
+        )
+        next_low = []
+        for layer, previous in zip(encoder.encoders, low_history, strict=True):
+            x, _, updated, _ = layer(x, mask, positions, att_cache=previous)
+            if not terminal_only:
+                next_low.append(updated)
+
+        upsample = encoder.up_layer
+        cnn_high = F.interpolate(x.transpose(1, 2).contiguous(), scale_factor=upsample.scale_factor, mode="nearest")
+        x = upsample.conv(torch.cat((convolution[:, :, 2:], cnn_high), dim=2))
+        x, _, _ = encoder.up_embed(x.transpose(1, 2).contiguous(), None)
+        high_end = history + width * stride
+        positions = encoder.embed.position_encoding(offset=None, size=high_end)
+        columns = torch.arange(high_end, device=x.device)[None, None, :]
+        mask = (columns >= offsets[:, None, None]) & (columns < (history + valid_lengths * stride)[:, None, None])
+        next_high = []
+        for layer, previous in zip(encoder.up_encoders, high_history, strict=True):
+            x, _, updated, _ = layer(x, mask, positions, att_cache=previous)
+            if not terminal_only:
+                next_high.append(updated)
+        x = encoder.after_norm(x) if encoder.normalize_before else x
+        hidden = self.flow.encoder_proj(x)
+        if terminal_only:
+            return hidden
+        return hidden, cnn_low, cnn_high, torch.stack(next_low), torch.stack(next_high)
+
+    def _encode_padded_flow_chunks(
+        self,
+        tokens: list[torch.Tensor],
+        states: list[BatchedToken2WavState],
+        last_chunks: list[bool],
+    ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+        runner = self._padded_flow_encoder
+        assert runner is not None and 1 <= len(tokens) == len(states) <= 4
+        real_rows = len(tokens)
+        tokens = tokens + [tokens[-1]] * (4 - real_rows)
+        states = states + [states[-1]] * (4 - real_rows)
+        last_chunks = last_chunks + [last_chunks[-1]] * (4 - real_rows)
+        split = len(self.flow.encoder.encoders)
+        history = self._padded_flow_history
+        width = self._chunk_encoder_steady_width
+        caches = [state.flow_cache["conformer_att_cache"] for state in states]
+        lengths = [int(value.numel()) for value in tokens]
+        lookahead = self.flow.encoder.pre_lookahead_layer.pre_lookahead_len
+        valid_lengths = [
+            length if last else length - lookahead for length, last in zip(lengths, last_chunks, strict=True)
+        ]
+        offsets = [history - int(cache.shape[3]) for cache in caches]
+
+        padded = torch.stack([F.pad(value, (0, width - length)) for value, length in zip(tokens, lengths, strict=True)])
+        convolution = torch.cat([state.flow_cache["conformer_cnn_cache"] for state in states])
+        low = torch.cat(
+            [
+                F.pad(cache[:split, :, :, : cache.shape[3] // 2], (0, 0, offset // 2, 0))
+                for cache, offset in zip(caches, offsets, strict=True)
+            ],
+            dim=1,
+        )
+        high = torch.cat(
+            [F.pad(cache[split:], (0, 0, offset, 0)) for cache, offset in zip(caches, offsets, strict=True)],
+            dim=1,
+        )
+        with self._autocast(padded.device):
+            hidden, cnn_low, cnn_high, low, high = runner.run(
+                "padded_flow_chunks",
+                (
+                    padded,
+                    convolution,
+                    low,
+                    high,
+                    index_to_device(lengths, padded.device),
+                    index_to_device(valid_lengths, padded.device),
+                    index_to_device(offsets, padded.device),
+                ),
+                (),
+                self._forward_padded_flow_encoder,
+            )
+        result = []
+        for row in range(real_rows):
+            length, offset = valid_lengths[row], offsets[row]
+            lower = low[:, row : row + 1, :, offset // 2 : history // 2 + length].repeat(1, 1, 1, 2, 1)
+            upper = high[:, row : row + 1, :, offset : history + length * 2]
+            convolution = torch.cat(
+                (
+                    cnn_low[row : row + 1, :, length - 2 : length],
+                    cnn_high[row : row + 1, :, length * 2 - 4 : length * 2],
+                ),
+                dim=2,
+            )
+            result.append((hidden[row : row + 1, : length * 2], convolution, torch.cat((lower, upper))))
+        return result
+
+    def _precapture_padded_flow_encoder(self, cnn: torch.Tensor, att: torch.Tensor) -> int:
+        history = self._padded_flow_history
+        if not history or self._padded_flow_encoder is not None or self._upsample_stride() != 2:
+            return 0
+        from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
+
+        runner = NPUExactGraphRunner(
+            max_graphs=1,
+            component_name="MiniCPM-o padded mixed-chunk Flow Encoder",
+            disable_config_hint="remove code2wav_encoder_padded_flow_history",
+        )
+        if not runner.is_supported():
+            return 0
+        rows = 4
+        split = len(self.flow.encoder.encoders)
+        width = self._chunk_encoder_steady_width
+        tokens = torch.zeros((rows, width), device=att.device, dtype=torch.long)
+        convolution = cnn.expand(rows, -1, -1).contiguous()
+        probe = att.new_zeros((att.shape[0], 1, att.shape[2], history, att.shape[4]))
+        self._ensure_relpos_pe(tokens, probe)
+        self._padded_flow_position_tables = self._encoder_position_tables()
+        low = att.new_zeros((split, rows, att.shape[2], history // 2, att.shape[4]))
+        high = att.new_zeros((att.shape[0] - split, rows, att.shape[2], history, att.shape[4]))
+        runner.run(
+            "padded_flow_chunks",
+            (
+                tokens,
+                convolution,
+                low,
+                high,
+                tokens.new_full((rows,), width),
+                tokens.new_full((rows,), width),
+                tokens.new_zeros(rows),
+            ),
+            (),
+            self._forward_padded_flow_encoder,
+        )
+        runner.freeze()
+        self._padded_flow_encoder = runner
+        return runner.stats["captures"]
+
     def _flow_supports_graphs(self) -> bool:
         flow_parameter = next(self.flow.parameters(), None)
         return flow_parameter is not None and flow_parameter.device.type in {"cuda", "npu"}
@@ -1105,13 +1406,19 @@ class BatchedToken2Wav(nn.Module):
         return graphs
 
     def _graph_encode(
-        self, tokens: torch.Tensor, states: list[BatchedToken2WavState], copy: bool = False
+        self, tokens: torch.Tensor, states: list[BatchedToken2WavState], copy: bool = False, *, last_chunk: bool = False
     ) -> tuple[torch.Tensor, ...] | None:
-        """A continuation chunk's encoder outputs from its graph: views rewritten by the next replay, or copies."""
-        if self._encoder_graphs is None or self.flow.training or torch.is_grad_enabled():
+        """Encoder outputs from the matching arena, valid until its next replay."""
+        if last_chunk:
+            graphs = getattr(self, "_tail_encoder_graph", None)
+            if len(states) != 1:
+                return None
+        else:
+            graphs = self._encoder_graphs
+        if graphs is None or self.flow.training or torch.is_grad_enabled():
             return None
         flows = [state.flow_cache for state in states]
-        outputs = self._encoder_graphs.run(
+        outputs = graphs.run(
             tokens, [flow["conformer_cnn_cache"] for flow in flows], [flow["conformer_att_cache"] for flow in flows]
         )
         return tuple(value.clone() for value in outputs) if outputs is not None and copy else outputs
@@ -1191,16 +1498,83 @@ class BatchedToken2Wav(nn.Module):
             (*att.shape[:3], max(key[2] for key in keys), att.shape[4]), dtype=att.dtype, device=att.device
         )
         self._ensure_relpos_pe(probe, probe_att)
+        layouts = {
+            "cnn_shape": tuple(cnn.shape[1:]),
+            "att_layout": (int(att.shape[0]), int(att.shape[2]), int(att.shape[4])),
+            "hidden_dim": int(self.flow.encoder_proj.out_features),
+            "dtype": att.dtype,
+            "device": att.device,
+            "cnn_dtype": cnn.dtype,
+        }
         with self._autocast(att.device):
-            captured = graph.capture(
-                keys,
-                cnn_shape=tuple(cnn.shape[1:]),
-                att_layout=(int(att.shape[0]), int(att.shape[2]), int(att.shape[4])),
-                hidden_dim=int(self.flow.encoder_proj.out_features),
-                dtype=att.dtype,
-                device=att.device,
-                cnn_dtype=cnn.dtype,
-            )
+            if (
+                att.is_cuda
+                and torch.version.hip is None
+                and len(keys) >= 2
+                and self.flow.encoder.__class__.__module__.startswith("cosyvoice2.")
+                and self._upsample_stride() == 2
+                and self._chunk_encoder_steady_width > 0
+                and cnn.shape[-1] == 6
+            ):
+                try:
+                    self._terminal_flow_graph = TerminalFlowGraph(
+                        self._forward_padded_flow_encoder,
+                        cnn=cnn,
+                        att=att,
+                        split=len(self.flow.encoder.encoders),
+                        rows=max(graph.rows),
+                        width=self._chunk_encoder_steady_width,
+                        history=max(key[2] for key in keys),
+                        position_tables=self._encoder_position_tables,
+                    )
+                except torch.OutOfMemoryError:
+                    logger.info("Insufficient memory for masked final-chunk encoder graph")
+                else:
+                    keys = keys[:-1]
+                    logger.info("MiniCPM-o reserved one existing encoder graph slot for terminal chunks")
+            if getattr(self, "_terminal_flow_graph", None) is not None and len(keys) >= 2:
+                prompt_width = int(features.speech_tokens.shape[1]) + lookahead
+                probe_prompt = torch.zeros((max(graph.rows), prompt_width), dtype=torch.long, device=att.device)
+                try:
+                    prompt_captured = graph.capture_prompt(probe_prompt, self._encoder_position_tables())
+                except torch.OutOfMemoryError:
+                    prompt_captured = False
+                if prompt_captured:
+                    keys = keys[:-1]
+                    logger.info(
+                        "MiniCPM-o reserved an encoder graph slot for exact prompt shape %s", tuple(probe_prompt.shape)
+                    )
+            captured = graph.capture(keys, **layouts)
+            if att.device.type == "npu":
+                captured_padded_flow = self._precapture_padded_flow_encoder(cnn, att)
+                if captured_padded_flow:
+                    logger.info("MiniCPM-o Flow Encoder prepared a padded mixed-chunk graph")
+            if att.device.type == "npu" and self._precapture_encoder_tails:
+                # Finalization zero-pads right context in the real encoder and
+                # emits all supplied token frames. Keep tail shapes and storage
+                # distinct from the continuation arena.
+                tails = FlowEncoderGraphs(
+                    functools.partial(self._encode_chunk_eager, last_chunk=True),
+                    upsample=graph.upsample,
+                    held_tensors=self._encoder_position_tables,
+                    terminal=True,
+                )
+                self._tail_encoder_graph = tails
+                steady = int(features.mels.shape[1]) + _CACHE_TRIM_SUFFIX
+                initial = int(att.shape[3])
+                first_full = min(initial + graph.output_frames(max(widths)), steady)
+                tail_keys = [
+                    (1, width, history)
+                    for history in sorted({first_full, steady})
+                    for width in range(1, max(widths) + 1)
+                ]
+                tail_count = tails.capture(tail_keys, **layouts)
+                logger.info(
+                    "Flow encoder precaptured %d exact NPU tail graphs (history %s, buffers %.1f MiB)",
+                    tail_count,
+                    sorted({first_full, steady}),
+                    tails.storage_bytes() / 2**20,
+                )
         if captured:
             graph.capture_on_request = graph.capture_after_precapture
             self._encoder_graphs = graph
@@ -1314,7 +1688,7 @@ class BatchedToken2Wav(nn.Module):
             # split input cache, hand over a packed shadow of the output
             # buffer and fold the packed result back -- the same exchange the
             # eager branch and the Whole-Euler bridge below perform.
-            result, _, packed_att = self._cfm_graph_wrapper.replay(
+            result, cnn_out, packed_att = self._cfm_graph_wrapper.replay(
                 estimator_input,
                 time_embedding,
                 graph_cnn,
@@ -1624,6 +1998,8 @@ class BatchedToken2Wav(nn.Module):
         valid_lengths: list[int] | None = None,
         att_keep: tuple[int, int] | None = None,
         prompt_lengths: list[int] | None = None,
+        discard_history: list[bool] | None = None,
+        prompt_rows: bool = False,
     ) -> tuple[
         torch.Tensor,
         torch.Tensor,
@@ -1754,6 +2130,12 @@ class BatchedToken2Wav(nn.Module):
                 valid_lengths=valid_lengths,
                 att_keep=att_keep,
                 prompt_lengths=prompt_lengths,
+                **(
+                    {"discard_history": discard_history, "trim_masked_queries": True}
+                    if discard_history is not None
+                    else {}
+                ),
+                **({"prompt_rows": True} if prompt_rows and x.is_cuda else {}),
             )
             if whole_euler_result is not None:
                 if solve_timing:
@@ -2149,6 +2531,7 @@ class BatchedToken2Wav(nn.Module):
                 cnn_cache=None,
                 att_cache=None,
                 att_keep=(int(prompt_mels.shape[1]), _CACHE_TRIM_SUFFIX),
+                **({"prompt_rows": True} if prompt_tokens.is_cuda else {}),
             )
         flow_cache = {
             "conformer_cnn_cache": conformer_cnn,
@@ -2180,7 +2563,41 @@ class BatchedToken2Wav(nn.Module):
 
     def has_cached_setup(self, features: PromptFeatures) -> bool:
         """Whether :meth:`setup_batch` would hit its cache now; read-only."""
-        return self._setup_cache_key(features) in self._setup_cache
+        key = self._setup_cache_key(features)
+        return key in self._setup_cache or key in self._setup_host_cache or key in self._active_setups
+
+    def _ready_setup(self, key):
+        cached = self._setup_cache.get(key)
+        if cached is not None:
+            self._setup_cache.move_to_end(key)
+            return cached
+        active = self._active_setups.get(key)
+        if active is not None:
+            self._active_setup_hits += 1
+            if self._active_setup_hits in (1, 32, 128):
+                logger.info("MiniCPM-o reused %d active reference setups", self._active_setup_hits)
+        return active
+
+    def _remember_setup(self, key, state, device):
+        if self._setup_cache_size <= 0:
+            return
+        self._setup_cache[key] = state
+        while len(self._setup_cache) > self._setup_cache_size:
+            self._setup_cache.popitem(last=False)
+        if device.type == "cuda":
+            self._active_setups[key] = state
+
+    @staticmethod
+    def _copy_setup_state(state: BatchedToken2WavState, device: torch.device) -> BatchedToken2WavState:
+        def copy(tensors):
+            output = {}
+            for k, v in tensors.items():
+                dst = torch.empty_like(v, device=device, pin_memory=device.type == "cpu")
+                dst.copy_(v, non_blocking=True)
+                output[k] = dst
+            return output
+
+        return BatchedToken2WavState(copy(state.flow_cache), copy(state.hift_cache))
 
     def setup_batch(self, features: PromptFeatures, batch_size: int) -> list[BatchedToken2WavState]:
         """Initial states for ``batch_size`` requests sharing one prompt.
@@ -2197,15 +2614,24 @@ class BatchedToken2Wav(nn.Module):
         # Capture the policy before setup: graph capture may disable the wrapper
         # after padding has already been chosen for these initial states.
         cache_key = self._setup_cache_key(features)
-        state = self._setup_cache.get(cache_key)
-        if state is not None:
-            self._setup_cache.move_to_end(cache_key)
-        else:
-            (state,) = self._create_initial_states(features, 1)
-            if self._setup_cache_size > 0:
-                self._setup_cache[cache_key] = state
-                while len(self._setup_cache) > self._setup_cache_size:
-                    self._setup_cache.popitem(last=False)
+        state = self._ready_setup(cache_key)
+        if state is None:
+            host_entry = self._setup_host_cache.get(cache_key)
+            if host_entry is not None:
+                self._setup_host_cache.move_to_end(cache_key)
+                host_state, ready, device = host_entry
+                torch.npu.current_stream(device).wait_event(ready)
+                state = self._copy_setup_state(host_state, device)
+            else:
+                (state,) = self._create_initial_states(features, 1)
+                device = features.mels.device
+                if self._setup_host_cache_size and device.type == "npu":
+                    pinned = self._copy_setup_state(state, torch.device("cpu"))
+                    ready = torch.npu.current_stream(device).record_event()
+                    self._setup_host_cache[cache_key] = (pinned, ready, device)
+                    while len(self._setup_host_cache) > self._setup_host_cache_size:
+                        self._setup_host_cache.popitem(last=False)
+            self._remember_setup(cache_key, state, features.mels.device)
         return [state] * batch_size
 
     def setup_prompts(self, features: list[PromptFeatures], max_batch: int) -> list[BatchedToken2WavState]:
@@ -2216,9 +2642,8 @@ class BatchedToken2Wav(nn.Module):
         groups: dict[tuple, list[int]] = {}
         for row, feature in enumerate(features):
             key = self._setup_cache_key(feature)
-            cached = self._setup_cache.get(key)
+            cached = self._ready_setup(key)
             if cached is not None:
-                self._setup_cache.move_to_end(key)
                 states[row] = cached
             else:
                 signature = tuple(
@@ -2245,10 +2670,7 @@ class BatchedToken2Wav(nn.Module):
                     created = self._create_initial_states(combined, len(group))
                 for row, state, cache_key in zip(selected, created, cache_keys, strict=True):
                     states[row] = state
-                    if self._setup_cache_size > 0:
-                        self._setup_cache[cache_key] = state
-                        while len(self._setup_cache) > self._setup_cache_size:
-                            self._setup_cache.popitem(last=False)
+                    self._remember_setup(cache_key, state, features[row].mels.device)
         assert all(state is not None for state in states)
         return cast(list[BatchedToken2WavState], states)
 
@@ -2363,7 +2785,11 @@ class BatchedToken2Wav(nn.Module):
             )
             # Replay must use the same autocast context as startup capture.
             # A captured encoder graph stacks the conformer caches into its own inputs.
-            graphed = None if last_chunk or flush_encoder else self._graph_encode(tokens, states)
+            graphed = (
+                self._graph_encode(tokens, states, last_chunk=True)
+                if last_chunk or flush_encoder
+                else self._graph_encode(tokens, states)
+            )
             flow_cache = self._stack_flow_cache(states, include_conformer=graphed is None)
             # A graph's shared results are read below and copied per row by _split_flow_cache.
             hidden, conformer_cnn, conformer_att = graphed or self._encode_chunk(
@@ -2465,6 +2891,7 @@ class BatchedToken2Wav(nn.Module):
         states: list[BatchedToken2WavState],
         *,
         last_chunks: list[bool],
+        discard_final: bool = False,
     ) -> tuple[list[torch.Tensor], list[BatchedToken2WavState]]:
         batch_size = len(tokens)
         if batch_size != len(states) or batch_size != len(last_chunks):
@@ -2526,7 +2953,53 @@ class BatchedToken2Wav(nn.Module):
         hidden_rows: list[torch.Tensor | None] = [None] * batch_size
         conformer_cnn_rows: list[torch.Tensor | None] = [None] * batch_size
         conformer_att_rows: list[torch.Tensor | None] = [None] * batch_size
+        terminal = getattr(self, "_terminal_flow_graph", None)
+        if discard_final and terminal is not None and not self.flow.training and not torch.is_grad_enabled():
+            with self._autocast(tokens[0].device):
+                if terminal.compatible():
+                    final_rows = [
+                        row
+                        for row, final in enumerate(last_chunks)
+                        if final and terminal.accepts(tokens[row], states[row])
+                    ]
+                    for start in range(0, len(final_rows), terminal.rows):
+                        group = final_rows[start : start + terminal.rows]
+                        for row, hidden in zip(group, terminal.run(tokens, states, group), strict=True):
+                            hidden_rows[row] = hidden
+        if self._padded_flow_encoder is not None:
+            terminal_rows = []
+            continuation_rows = []
+            width_cap = self._chunk_encoder_steady_width
+            exact_graphs = self._encoder_graphs
+            for (_, att_shape, width, last_chunk), rows in encoder_groups.items():
+                history = att_shape[3]
+                fits_history = history > 0 and history <= self._padded_flow_history and history % 2 == 0
+                if not fits_history or not 2 <= width <= width_cap:
+                    continue
+                if last_chunk:
+                    terminal_rows.extend(rows)
+                elif (
+                    self._padded_flow_continuations
+                    and width == width_cap
+                    and (exact_graphs is None or (len(rows), width, history) not in exact_graphs.graphs)
+                ):
+                    continuation_rows.extend(rows)
+            terminal_batches = [terminal_rows[start : start + 4] for start in range(0, len(terminal_rows), 4)]
+            continuation_batches = [
+                continuation_rows[start : start + 4]
+                for start in range(0, len(continuation_rows), 4)
+                if len(continuation_rows) - start >= 2
+            ]
+            for rows in terminal_batches + continuation_batches:
+                outputs = self._encode_padded_flow_chunks(
+                    [tokens[row] for row in rows], [states[row] for row in rows], [last_chunks[row] for row in rows]
+                )
+                for row, (hidden, cnn, att) in zip(rows, outputs, strict=True):
+                    hidden_rows[row], conformer_cnn_rows[row], conformer_att_rows[row] = hidden, cnn, att
         for (*_, last_chunk), rows in encoder_groups.items():
+            rows = [row for row in rows if hidden_rows[row] is None]
+            if not rows:
+                continue
             group_states = [states[row] for row in rows]
             group_tokens = torch.stack([tokens[row] for row in rows], dim=0)
             with self._autocast(group_tokens.device):
@@ -2540,18 +3013,18 @@ class BatchedToken2Wav(nn.Module):
                     },
                 )
                 # With several groups the next replay rewrites the shared graph results, so they are copied.
-                graphed = (
-                    None if last_chunk else self._graph_encode(group_tokens, group_states, len(encoder_groups) > 1)
-                )
+                copy_outputs = len(encoder_groups) > 1
+                graphed = None if last_chunk else self._graph_encode(group_tokens, group_states, copy_outputs)
                 # The encoder reads only the conformer caches.
-                group_cache = {} if graphed else self._stack_flow_cache(group_states)
-                hidden, conformer_cnn, conformer_att = graphed or self._encode_chunk(
-                    group_tokens,
-                    last_chunk=last_chunk,
-                    cnn_cache=group_cache["conformer_cnn_cache"],
-                    att_cache=group_cache["conformer_att_cache"],
-                    precaptured_checked=True,
-                )
+                if graphed is None:
+                    graphed = self._encode_chunk(
+                        group_tokens,
+                        last_chunk=last_chunk,
+                        cnn_cache=torch.cat([state.flow_cache["conformer_cnn_cache"] for state in group_states]),
+                        att_cache=torch.cat([state.flow_cache["conformer_att_cache"] for state in group_states], dim=1),
+                        precaptured_checked=True,
+                    )
+                hidden, conformer_cnn, conformer_att = graphed
             for group_row, row in enumerate(rows):
                 hidden_rows[row] = hidden[group_row : group_row + 1]
                 conformer_cnn_rows[row] = conformer_cnn[group_row : group_row + 1]
@@ -2564,10 +3037,7 @@ class BatchedToken2Wav(nn.Module):
             )
         resolved_hidden = cast(list[torch.Tensor], hidden_rows)
         hidden_lengths = [int(value.shape[1]) for value in resolved_hidden]
-        max_hidden_length = max(hidden_lengths)
-        padded_hidden = resolved_hidden[0].new_zeros((batch_size, max_hidden_length, int(resolved_hidden[0].shape[2])))
-        for row, hidden in enumerate(resolved_hidden):
-            padded_hidden[row, : int(hidden.shape[1])].copy_(hidden[0])
+        padded_hidden = _pad_hidden_rows(resolved_hidden, hidden_lengths)
 
         flow_cache = self._stack_flow_cache(states, include_conformer=False)
         prompt_lengths, projected_speakers = self._batch_conditioning(features, batch_size)
@@ -2590,6 +3060,7 @@ class BatchedToken2Wav(nn.Module):
                 valid_lengths=hidden_lengths,
                 att_keep=(max(prompt_lengths), _CACHE_TRIM_SUFFIX),
                 prompt_lengths=prompt_lengths,
+                **({"discard_history": last_chunks} if discard_final else {}),
             )
         self._watchdog.phase(
             "decode/cache_materialization",
@@ -2598,16 +3069,20 @@ class BatchedToken2Wav(nn.Module):
         assert isinstance(estimator_att, list)
         new_flow: list[dict[str, torch.Tensor]] = []
         for row, row_estimator_att in enumerate(estimator_att):
+            if discard_final and last_chunks[row]:
+                new_flow.append(states[row].flow_cache)
+                continue
             conformer_cnn = conformer_cnn_rows[row]
             conformer_att = conformer_att_rows[row]
             assert conformer_cnn is not None and conformer_att is not None
             # A graphed solve already trimmed the estimator cache; trimming is idempotent.
             row_estimator_att = _trim_streaming_cache(row_estimator_att, prompt_lengths[row])
-            conformer_att = _trim_streaming_cache(conformer_att, prompt_lengths[row])
+            trimmed_att = _trim_streaming_cache(conformer_att, prompt_lengths[row])
+            owned_att = trimmed_att.clone() if trimmed_att is conformer_att else trimmed_att
             new_flow.append(
                 {
                     "conformer_cnn_cache": conformer_cnn.detach().clone(),
-                    "conformer_att_cache": conformer_att.detach().clone(),
+                    "conformer_att_cache": owned_att.detach(),
                     "estimator_cnn_cache": torch.cat(
                         (
                             estimator_cnn[:, :, row : row + 1],
@@ -2631,6 +3106,7 @@ class BatchedToken2Wav(nn.Module):
                 tuple(states[row].hift_cache["speech"].shape),
             )
             vocoder_groups.setdefault(key, []).append(row)
+
         for (hidden_length, last_chunk, *_), rows in vocoder_groups.items():
             group_states = [states[row] for row in rows]
             old_mel = self._hift_cache_batch(group_states, "mel")
@@ -2671,12 +3147,30 @@ class BatchedToken2Wav(nn.Module):
                     "ragged_rows": rows,
                 },
             )
+            batch_snapshot = emitted.is_cuda and len(rows) > 1
+            if batch_snapshot:
+                emitted = emitted.float()
+                if not (discard_final and last_chunk):
+                    next_hift = {name: value.detach().clone() for name, value in next_hift.items()}
             for group_row, row in enumerate(rows):
                 audios[row] = emitted[group_row].reshape(-1).to(dtype=torch.float32)
+                if discard_final and last_chunk:
+                    next_states[row] = states[row]
+                    continue
                 next_states[row] = BatchedToken2WavState(
                     flow_cache=new_flow[row],
+                    prompt_origin=(
+                        states[row].origin_for_history(new_flow[row]["estimator_att_cache"])
+                        if discard_final and self._setup_cache_size > 0
+                        else None
+                    ),
                     hift_cache={
-                        name: value[group_row : group_row + 1].detach().clone() for name, value in next_hift.items()
+                        name: (
+                            value[group_row : group_row + 1]
+                            if batch_snapshot
+                            else value[group_row : group_row + 1].detach().clone()
+                        )
+                        for name, value in next_hift.items()
                     },
                 )
 

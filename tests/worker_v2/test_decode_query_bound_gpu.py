@@ -11,7 +11,8 @@ from transformers import Qwen2Config
 from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.compilation import CUDAGraphMode
 from vllm.v1.attention.backends.flash_attn import FlashAttentionBackend, FlashAttentionImpl
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup
 from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
 from vllm.v1.worker.utils import AttentionGroup
 
@@ -31,6 +32,7 @@ class _AttentionScales:
     _v_scale_float: float = 1.0
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("graph_mode", [CUDAGraphMode.FULL_AND_PIECEWISE, CUDAGraphMode.FULL_DECODE_ONLY])
 def test_full_decode_graph_matches_fa3_aot_schedule(graph_mode, tmp_path):
@@ -53,9 +55,23 @@ def test_full_decode_graph_matches_fa3_aot_schedule(graph_mode, tmp_path):
     c.compilation_config.cudagraph_mode = graph_mode
     c.compilation_config.max_cudagraph_capture_size = 128
     c.attention_config.flash_attn_version = 3
-    spec = FullAttentionSpec(block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
-    kvconfig = KVCacheConfig(num_blocks=1024, kv_cache_tensors=[], kv_cache_groups=[KVCacheGroupSpec(["attn"], spec)])
+    spec = AttentionSpec(block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
+    kvconfig = KVCacheConfig(
+        num_blocks=1024,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroup(
+                {"attn": spec},
+                FullAttentionManager.config(),
+                spec.block_size,
+                spec.dcp_sharded,
+            )
+        ],
+    )
     state = OmniModelState.__new__(OmniModelState)
+    # Upstream DefaultModelState.prepare_attn reads mm_prefix_ranges
+    # (None is the disabled-feature default).
+    state.mm_prefix_ranges = None
     state.vllm_config = c
     state.model_config = c.model_config
     state.supports_mm_inputs = False

@@ -310,6 +310,42 @@ def _native_duplex_row_meta(info_dict: Mapping[str, Any]) -> tuple[bool, int, in
     )
 
 
+def _native_duplex_output_metadata(infos: Sequence[object]) -> dict[str, list[torch.Tensor]]:
+    """One copy of the native fence and text fields for each request in the output."""
+    native_duplex_flags: list[torch.Tensor] = []
+    duplex_epochs: list[torch.Tensor] = []
+    duplex_turn_ids: list[torch.Tensor] = []
+    condition_seqs: list[torch.Tensor] = []
+    segment_texts_utf8: list[torch.Tensor] = []
+    turn_end_flags: list[torch.Tensor] = []
+    speech_flush_flags: list[torch.Tensor] = []
+    text_without_audio_flags: list[torch.Tensor] = []
+    for info in infos:
+        info_dict = info if isinstance(info, dict) else {}
+        native_duplex, epoch, turn_id, segment_text, turn_end = _native_duplex_row_meta(info_dict)
+        native_duplex_flags.append(torch.tensor(native_duplex, dtype=torch.bool))
+        duplex_epochs.append(torch.tensor(epoch, dtype=torch.long))
+        duplex_turn_ids.append(torch.tensor(turn_id, dtype=torch.long))
+        meta_info = info_dict.get("meta") if isinstance(info_dict.get("meta"), Mapping) else {}
+        condition_seq = meta_info.get("streaming_condition_seq")
+        condition_seqs.append(torch.tensor(condition_seq if isinstance(condition_seq, int) else -1, dtype=torch.long))
+        segment_texts_utf8.append(torch.tensor(list(segment_text.encode("utf-8")), dtype=torch.uint8))
+        turn_end_flags.append(torch.tensor(turn_end, dtype=torch.bool))
+        speech_flush_flags.append(torch.tensor(bool(meta_info.get(SPEECH_FLUSH_KEY)), dtype=torch.bool))
+        text_without_audio_flags.append(torch.tensor(bool(meta_info.get(TEXT_WITHOUT_AUDIO_KEY)), dtype=torch.bool))
+
+    return {
+        "native_duplex": native_duplex_flags,
+        "duplex_epoch": duplex_epochs,
+        "duplex_turn_id": duplex_turn_ids,
+        "streaming_condition_seq": condition_seqs,
+        "llm_output_text_utf8": segment_texts_utf8,
+        "turn_end": turn_end_flags,
+        SPEECH_FLUSH_KEY: speech_flush_flags,
+        TEXT_WITHOUT_AUDIO_KEY: text_without_audio_flags,
+    }
+
+
 def _restore_weight_norm_weight(weight_g: torch.Tensor, weight_v: torch.Tensor) -> torch.Tensor:
     """Materialize ``weight_norm(..., dim=0)`` checkpoint parameters."""
     return torch._weight_norm(weight_v, weight_g, dim=0)
@@ -571,8 +607,7 @@ def _cuda_kstep_upload(model: Any, workspace: Any, name: str, row: int, values: 
         host = torch.empty(target.shape, dtype=target.dtype, pin_memory=target.is_cuda)
         staging[key] = host
     if isinstance(values, (list, tuple)):
-        for index, value in enumerate(values):
-            host.view(-1)[index] = value
+        host.view(-1)[: len(values)].copy_(torch.as_tensor(values, dtype=host.dtype, device="cpu"))
     else:
         host.fill_(values)
     target.copy_(host, non_blocking=False)
@@ -1280,6 +1315,21 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         config: MiniCPMOConfig = vllm_config.model_config.hf_config
         self.config = config
         self.vllm_config = vllm_config
+        self._enforce_eager = vllm_config.model_config.enforce_eager
+        self._native_backbone_graphs = None
+        if (
+            not self._enforce_eager
+            and getattr(config, "duplex_talker_backbone_graph", False) is True
+            and current_omni_platform.is_cuda()
+        ):
+            from .duplex.talker_backbone import NativeTalkerGraphs
+
+            self._native_backbone_graphs = NativeTalkerGraphs(vllm_config.scheduler_config.max_num_seqs)
+            logger.info(
+                "MiniCPM-o Talker backbone CUDA graph cache allows up to %d bound views (max_num_seqs=%d)",
+                self._native_backbone_graphs.max_buckets,
+                vllm_config.scheduler_config.max_num_seqs,
+            )
         self._request_audio_states: dict[str, dict[str, Any]] = {}
         # Mirrors upstream TTSStreamingGenerator._chunk_info: one committed
         # condition plus, during a rollover, one immutable recompute recipe.
@@ -1416,6 +1466,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         frames = talker_kstep_frames(
             getattr(model_cfg, "model_stage", None),
             getattr(vllm_config, "speculative_config", None),
+            model_config=model_cfg,
         )
         if frames > 0:
             logger.info("[minicpmo] Talker multi-frame decode armed: %d codec frames per step", frames)
@@ -1501,6 +1552,31 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         # ends a sentence: <text_eos> tells the Talker no more text follows, as
         # the last chunk of TTSStreamingGenerator.generate_with_buffer does.
         return torch.cat([condition, self._boundary_embeddings()], dim=0)
+
+    def _live_condition_embeddings(self, live: Mapping[str, Any]) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """One Live unit's Talker condition, as MiniCPMODuplex builds it
+        (``_convert_results_to_tts_input``): per spoken token its text
+        embedding plus its normalized projected thinker hidden state, then
+        ``audio_bos``. A unit with no conditioning tokens is ``audio_bos``
+        alone, and the Talker still continues the turn's audio."""
+        device = self.emb_text.weight.device
+        dtype = self.emb_text.weight.dtype
+        raw_ids, raw_hidden = live.get("token_ids"), live.get("hidden_states")
+        token_ids = torch.as_tensor([] if raw_ids is None else raw_ids, dtype=torch.long).reshape(-1)
+        hidden_states = torch.as_tensor([] if raw_hidden is None else raw_hidden, dtype=torch.float32)
+        audio_bos = self.emb_text(torch.tensor([self._tts_bos_id], device=device, dtype=torch.long))
+        if token_ids.numel() == 0:
+            return token_ids, hidden_states, audio_bos
+        if hidden_states.ndim != 2 or hidden_states.shape[0] != token_ids.shape[0]:
+            raise ValueError(
+                "MiniCPM-o Live Talker condition length mismatch: "
+                f"token_ids={tuple(token_ids.shape)} hidden_states={tuple(hidden_states.shape)}"
+            )
+        text_embeds = self.emb_text(to_device_nonblocking(token_ids, device))
+        hidden_embeds = self.projector_semantic(to_device_nonblocking(hidden_states, device).to(dtype=dtype))
+        if self._normalize:
+            hidden_embeds = F.normalize(hidden_embeds, p=2, dim=-1)
+        return token_ids, hidden_states, torch.cat([text_embeds + hidden_embeds, audio_bos], dim=0)
 
     def _build_streaming_recompute_embeddings(
         self,
@@ -1676,46 +1752,58 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         request_id = _request_key(info_dict, 0)
 
         if is_prefill or first_call:
-            token_ids, hidden_states = get_tts_handoff(info_dict)
-            hidden_states = unpack_handoff_tensor(hidden_states)
-            # Cross-process stage transport serializes CPU tensors as lists.
-            # Normalize both local tensor handoffs and transported payloads
-            # before validating/building the Talker condition.
-            if isinstance(token_ids, (list, tuple)):
-                token_ids = torch.as_tensor(token_ids, dtype=torch.long)
-            if isinstance(hidden_states, (list, tuple)):
-                hidden_states = torch.as_tensor(hidden_states, dtype=torch.float32)
-            if not isinstance(token_ids, torch.Tensor) or not isinstance(hidden_states, torch.Tensor):
-                available = sorted(key for key in info_dict if not key.startswith("_"))
-                raise ValueError(
-                    "MiniCPM-o Talker requires tensor tts_token_ids and "
-                    "tts_hidden_states conditioning; "
-                    f"received token_ids={type(token_ids).__name__}, "
-                    f"hidden_states={type(hidden_states).__name__}, "
-                    f"available_keys={available}"
-                )
-            # An empty condition means the thinker chose not to speak: finish the
-            # request up front so it emits zero audio codes instead of killing
-            # the stage engine.
-            native_duplex = bool(info_dict.get("native_duplex", False))
-            meta = info_dict.get("meta")
-            speech_flush = native_duplex and isinstance(meta, Mapping) and bool(meta.get(SPEECH_FLUSH_KEY))
-            empty_condition = (token_ids.numel() == 0 or hidden_states.numel() == 0) and not speech_flush
-            if empty_condition:
-                logger.warning_once(
-                    "MiniCPM-o Talker received an empty condition (request %s); this request produces no audio.",
-                    info_dict.get("request_id"),
-                )
-            drain_kind = _turn_end_drain_kind(native_duplex, meta if isinstance(meta, Mapping) else None)
-            if speech_flush:
-                full_embeds = self.emb_text(index_to_device([self._tts_bos_id], self.emb_text.weight.device))
+            live = info_dict.get("minicpmo_live")
+            live_budget: tuple[int, int] | None = None
+            if isinstance(live, Mapping):
+                # /v1/live/sessions: one unit's condition and codec budget per
+                # handoff (stage_input_processors llm2tts).
+                token_ids, hidden_states, full_embeds = self._live_condition_embeddings(live)
+                live_budget = (int(live["codec_max"]), int(live["codec_min"]))
+                empty_condition = False
+                native_duplex = False
+                meta = info_dict.get("meta")
+                drain_kind = _DRAIN_NONE
             else:
-                full_embeds = self._build_condition_embeddings(
-                    token_ids,
-                    hidden_states,
-                    native_duplex=native_duplex,
-                    close_text=drain_kind == _DRAIN_UNTIL_SILENT,
-                )
+                token_ids, hidden_states = get_tts_handoff(info_dict)
+                hidden_states = unpack_handoff_tensor(hidden_states)
+                # Cross-process stage transport serializes CPU tensors as lists.
+                # Normalize both local tensor handoffs and transported payloads
+                # before validating/building the Talker condition.
+                if isinstance(token_ids, (list, tuple)):
+                    token_ids = torch.as_tensor(token_ids, dtype=torch.long)
+                if isinstance(hidden_states, (list, tuple)):
+                    hidden_states = torch.as_tensor(hidden_states, dtype=torch.float32)
+                if not isinstance(token_ids, torch.Tensor) or not isinstance(hidden_states, torch.Tensor):
+                    available = sorted(key for key in info_dict if not key.startswith("_"))
+                    raise ValueError(
+                        "MiniCPM-o Talker requires tensor tts_token_ids and "
+                        "tts_hidden_states conditioning; "
+                        f"received token_ids={type(token_ids).__name__}, "
+                        f"hidden_states={type(hidden_states).__name__}, "
+                        f"available_keys={available}"
+                    )
+                # An empty condition means the thinker chose not to speak: finish the
+                # request up front so it emits zero audio codes instead of killing
+                # the stage engine.
+                native_duplex = bool(info_dict.get("native_duplex", False))
+                meta = info_dict.get("meta")
+                speech_flush = native_duplex and isinstance(meta, Mapping) and bool(meta.get(SPEECH_FLUSH_KEY))
+                empty_condition = (token_ids.numel() == 0 or hidden_states.numel() == 0) and not speech_flush
+                if empty_condition:
+                    logger.warning_once(
+                        "MiniCPM-o Talker received an empty condition (request %s); this request produces no audio.",
+                        info_dict.get("request_id"),
+                    )
+                drain_kind = _turn_end_drain_kind(native_duplex, meta if isinstance(meta, Mapping) else None)
+                if speech_flush:
+                    full_embeds = self.emb_text(index_to_device([self._tts_bos_id], self.emb_text.weight.device))
+                else:
+                    full_embeds = self._build_condition_embeddings(
+                        token_ids,
+                        hidden_states,
+                        native_duplex=native_duplex,
+                        close_text=drain_kind == _DRAIN_UNTIL_SILENT,
+                    )
             if native_duplex:
                 full_embeds = self._build_streaming_recompute_embeddings(
                     full_embeds,
@@ -1764,7 +1852,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                     f"tts_ids={token_ids.shape[0]} tts_hidden={hidden_states.shape[0]} "
                     f"prompt_len={info_dict.get('_omni_prompt_len')}"
                 )
-            if native_duplex:
+            if live_budget is not None:
+                max_tokens, min_tokens = live_budget
+            elif native_duplex:
                 max_tokens, min_tokens = _native_duplex_chunk_budget(meta if isinstance(meta, Mapping) else None)
             else:
                 # MiniCPMTTS.generate()'s max_new_token, clamped to what the
@@ -1792,32 +1882,23 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 request_states = {}
                 self._request_audio_states = request_states
             request_states[request_id] = state
-            if native_duplex:
-                # A new duplex condition starts a fresh codec segment: drop the
-                # sampler's device-side caches for this request so the next
-                # decode rebuilds them from this condition's state (step, EOS
-                # floor, limits) instead of resuming the previous segment's.
+            if native_duplex or live_budget is not None:
+                # A new duplex condition, or a new Live unit's re-prefill,
+                # starts a fresh codec segment: drop the sampler's device-side
+                # caches for this request so the next decode rebuilds them from
+                # this condition's state (step, EOS floor, limits) instead of
+                # resuming the previous segment's.
                 # The repetition-penalty window is carried through the state
                 # and ``codes`` above, so only the counters and the cached
                 # input tensors reset.
+                if isinstance(condition_seq, int) and not isinstance(condition_seq, bool):
+                    self._reset_host_codec_segment(request_id, condition_seq, new_turn=bool(meta.get("turn_start")))
                 codec_states = getattr(self, "_request_codec_device_states", None)
                 if isinstance(codec_states, dict):
                     codec_states.pop(request_id, None)
                 codec_inputs = getattr(self, "_request_codec_device_inputs", None)
                 if isinstance(codec_inputs, dict):
                     codec_inputs.pop(request_id, None)
-                host_states = getattr(self, "_request_host_codec_states", None)
-                host_state = host_states.get(request_id) if isinstance(host_states, dict) else None
-                if (
-                    host_state is not None
-                    and isinstance(condition_seq, int)
-                    and not isinstance(condition_seq, bool)
-                    and host_state.get("condition_seq") != condition_seq
-                ):
-                    # Finishing one segment must not stop the next; retries of
-                    # the same segment must preserve its finished state.
-                    host_state["finished"] = False
-                    host_state["condition_seq"] = condition_seq
             empty_codes = torch.empty(0, dtype=torch.long, device="cpu")
             return (
                 input_ids,
@@ -1851,6 +1932,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if isinstance(device_last, torch.Tensor):
             code = device_last.to(device=self.emb_code[0].weight.device, dtype=torch.long).reshape(1)
             return input_ids, self.emb_code[0](code), {}
+        if self._k_step_frames and input_ids.device.type == "npu" and isinstance(state, dict):
+            # Host codec feedback can use a row of the embedding without a gather.
+            last_code = state.get("last_code")
+            weight = self.emb_code[0].weight
+            if isinstance(last_code, int) and 0 <= last_code < weight.shape[0]:
+                return input_ids, weight.narrow(0, last_code, 1), {}
         k_last = state.get("last_code") if isinstance(state, dict) else None
         if isinstance(k_last, int) and k_last >= 0:
             code = torch.tensor(
@@ -1950,6 +2037,36 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         embeds = self.emb_code[0](codes)
         return input_ids, embeds, empty, empty, updates
 
+    def write_kstep_frame_embeddings(
+        self,
+        inputs_embeds: torch.Tensor,
+        spans: list[tuple[int, int]],
+        infos: list[dict[str, Any]],
+        frame: int,
+    ) -> bool:
+        if inputs_embeds.device.type != "npu" or len(spans) < 2 or len(spans) != len(infos):
+            return False
+        width = int(spans[0][1]) - int(spans[0][0])
+        first = int(spans[0][0]) + frame
+        if width <= frame or first < 0 or first + (len(spans) - 1) * width >= inputs_embeds.shape[0]:
+            return False
+        sampled_ids = []
+        for row, ((start, end), info) in enumerate(zip(spans, infos)):
+            if int(start) + frame != first + row * width or int(end) - int(start) != width:
+                return False
+            if not isinstance(info, dict) or info.get("_omni_is_prefill", False):
+                return False
+            state = self._request_audio_states.get(_request_key(info, row))
+            if not isinstance(state, dict) or state.get("finished") or "_gpu_slot" in state:
+                return False
+            code = state.get("_kstep_last_code")
+            if not isinstance(code, torch.Tensor) or code.device != inputs_embeds.device or code.numel() != 1:
+                return False
+            sampled_ids.append(code.reshape(1))
+        last = first + (len(spans) - 1) * width
+        inputs_embeds[first : last + 1 : width].copy_(self.emb_code[0](torch.cat(sampled_ids)))
+        return True
+
     def mrv2_custom_sampler(self, sampler: Any) -> tuple[Any, Any]:
         talker_sampler = _install_mrv2_talker_sampler(sampler, self)
         spec_config = getattr(self.vllm_config, "speculative_config", None)
@@ -1958,17 +2075,16 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if self._mrv2_turn_drafts():
             return talker_sampler, MiniCPMO45TalkerRejectionSampler(sampler, spec_config, self)
         if self._k_step_frames > 0:
-            if self._mrv2_duplex_session() or current_omni_platform.is_cuda():
+            if self._mrv2_duplex_session() or current_omni_platform.is_cuda() or current_omni_platform.is_npu():
                 return talker_sampler, None
             raise NotImplementedError(
-                "MiniCPM-o 4.5 Talker (model_runner: v2) K-step frames require "
-                "session_mode: duplex; remove the stage-1 speculative_config "
-                "from turn sessions"
+                "MiniCPM-o 4.5 Talker K-step frames in turn sessions require CUDA or Ascend; "
+                "remove the stage-1 speculative_config on this platform"
             )
         # Any other stage-1 draft method would verify draft rows without the
         # Talker's codec-window penalty and forced EOS: fail closed.
         raise NotImplementedError(
-            "MiniCPM-o 4.5 Talker (model_runner: v2) verifies draft codes in "
+            "MiniCPM-o 4.5 Talker verifies draft codes in "
             "turn sessions only; remove the stage-1 speculative_config for "
             "duplex sessions without the K-step frame loop"
         )
@@ -2008,7 +2124,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if not self._mrv2_turn_drafts():
             raise NotImplementedError(
                 "MiniCPM-o 4.5 Talker drafters that read its hidden layers (DSpark) need "
-                "turn sessions with the Talker on model_runner: v2"
+                "turn sessions with the native Talker runner"
             )
         self.tts_model._set_aux_hidden_state_layers(layers)
 
@@ -2090,19 +2206,28 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         native_duplex_batch = any(
             isinstance(info, dict) and info.get("native_duplex") is True for info in model_intermediate_buffer
         )
+        live_batch = any(
+            isinstance(info, dict) and isinstance(info.get("minicpmo_live"), Mapping)
+            for info in model_intermediate_buffer
+        )
         remaining = int(self._tts_config.max_position_embeddings) - prompt_len
-        if not native_duplex_batch:
+        if not native_duplex_batch and not live_batch:
             limit = torch.clamp(remaining, min=1, max=_OFFLINE_CODEC_MAX_NEW_TOKENS) - 1
             self._mrv2_forced_eos = empty | eos_input | (step >= limit)
             self._mrv2_masked_eos = None
         else:
             if num_rows != num_reqs:
-                raise NotImplementedError("MiniCPM-o native duplex Talker does not verify draft codes")
+                raise NotImplementedError("MiniCPM-o duplex/Live Talker does not verify draft codes")
             limits, minimums, drains = [], [], []
             for i in range(num_reqs):
                 info = model_intermediate_buffer[i] if i < len(model_intermediate_buffer) else {}
                 info_dict = info if isinstance(info, dict) else {}
-                if info_dict.get("native_duplex") is True:
+                live = info_dict.get("minicpmo_live")
+                if isinstance(live, Mapping):
+                    limits.append(int(live["codec_max"]) - 1)
+                    minimums.append(int(live["codec_min"]))
+                    drains.append(_DRAIN_NONE)
+                elif info_dict.get("native_duplex") is True:
                     meta = info_dict.get("meta") if isinstance(info_dict.get("meta"), dict) else {}
                     max_tok, min_tok = _native_duplex_chunk_budget(meta)
                     limits.append(max_tok - 1)
@@ -2150,43 +2275,13 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             self._mrv2_decode_rows_logged = True
             logger.info("MiniCPM-o Talker: MRv2 device-side codec output active (no host read of sampled ids)")
 
-        meta_outputs: dict[str, Any] = {"codec_frame_valid": frame_valid}
+        meta_outputs: dict[str, Any] = {
+            "codec_frame_valid": frame_valid,
+            **self._live_output_meta(model_intermediate_buffer),
+        }
         if native_duplex_batch:
-            native_duplex_flags: list[torch.Tensor] = []
-            duplex_epochs: list[torch.Tensor] = []
-            duplex_turn_ids: list[torch.Tensor] = []
-            condition_seqs: list[torch.Tensor] = []
-            segment_texts_utf8: list[torch.Tensor] = []
-            turn_end_flags: list[torch.Tensor] = []
-            speech_flush_flags: list[torch.Tensor] = []
-            text_without_audio_flags: list[torch.Tensor] = []
-            for info in model_intermediate_buffer:
-                info_dict = info if isinstance(info, dict) else {}
-                native_duplex, epoch, turn_id, segment_text, turn_end = _native_duplex_row_meta(info_dict)
-                meta_info = info_dict.get("meta") if isinstance(info_dict.get("meta"), dict) else {}
-                condition_seq = meta_info.get("streaming_condition_seq", -1)
-                condition_seqs.append(
-                    torch.tensor(condition_seq if isinstance(condition_seq, int) else -1, dtype=torch.long)
-                )
-                native_duplex_flags.append(torch.tensor(native_duplex, dtype=torch.bool))
-                duplex_epochs.append(torch.tensor(epoch, dtype=torch.long))
-                duplex_turn_ids.append(torch.tensor(turn_id, dtype=torch.long))
-                segment_texts_utf8.append(torch.tensor(list(segment_text.encode("utf-8")), dtype=torch.uint8))
-                turn_end_flags.append(torch.tensor(turn_end, dtype=torch.bool))
-                speech_flush_flags.append(torch.tensor(bool(meta_info.get(SPEECH_FLUSH_KEY)), dtype=torch.bool))
-                text_without_audio_flags.append(
-                    torch.tensor(bool(meta_info.get(TEXT_WITHOUT_AUDIO_KEY)), dtype=torch.bool)
-                )
-            meta_outputs["native_duplex"] = native_duplex_flags
-            meta_outputs["duplex_epoch"] = duplex_epochs
-            meta_outputs["duplex_turn_id"] = duplex_turn_ids
-            meta_outputs["streaming_condition_seq"] = condition_seqs
-            # Key matching Stage 2 and tts2code2wav_async_chunk expectations:
-            meta_outputs["llm_output_text_utf8"] = segment_texts_utf8
-            meta_outputs["native_duplex_segment_text"] = segment_texts_utf8
-            meta_outputs["turn_end"] = turn_end_flags
-            meta_outputs[SPEECH_FLUSH_KEY] = speech_flush_flags
-            meta_outputs[TEXT_WITHOUT_AUDIO_KEY] = text_without_audio_flags
+            meta_outputs.update(_native_duplex_output_metadata(model_intermediate_buffer))
+            meta_outputs["native_duplex_segment_text"] = meta_outputs["llm_output_text_utf8"]
 
         return OmniOutput(
             text_hidden_states=hidden,
@@ -2527,12 +2622,27 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
     def prepare_cuda_kstep(self, hidden: torch.Tensor, frames: int, **kwargs: Any) -> TalkerCudaKStepState | None:
         """Bind a decode batch outside capture; unsupported sampling uses the native path."""
         _flush_cuda_kstep_host_pending(self)
+        if getattr(self, "_enforce_eager", False):
+            return None
         infos = kwargs.get("model_intermediate_buffer") or []
         spans = kwargs.get("request_token_spans") or []
         eligible = kwargs.get("request_sample_eligible", [True] * len(infos))
+        backbone = getattr(self, "_native_backbone_graphs", None)
+        if backbone is not None:
+            backbone.pending = None
+            backbone.current = None
+            if hidden.is_cuda and infos and len(infos) == len(spans) and all(eligible):
+                if all(isinstance(info, dict) and info.get("native_duplex") is True for info in infos):
+                    backbone.pending = hidden
         if not infos or len(spans) != len(infos) or not all(eligible):
             return None
-        if any(not isinstance(info, dict) or info.get("native_duplex") for info in infos):
+        if not all(isinstance(info, dict) for info in infos):
+            return None
+        native = any(info.get("native_duplex") for info in infos)
+        if native and not (
+            getattr(getattr(self, "config", None), "duplex_talker_nonterminal_graph", False) is True
+            and all(info.get("native_duplex") is True for info in infos)
+        ):
             return None
         if any(int(end) - int(start) != 1 for start, end in spans):
             return None
@@ -2540,6 +2650,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         remaining = kwargs.get("request_max_tokens_remaining")
         states = []
         request_ids = []
+        native_valid_counts = [] if native else None
         for index, info in enumerate(infos):
             request_id = _request_key(info, index)
             state = self._request_audio_states.get(request_id)
@@ -2564,8 +2675,30 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 )
             ):
                 return None
+            if native_valid_counts is not None:
+                # During a continuation every sampled stop ID is masked up to
+                # the floor. The only possible stop in this block is therefore
+                # the known condition ceiling, whose final token does not emit.
+                step = _codec_int_param(state, "step", 0)
+                ceiling = _codec_int_param(state, "max_tokens", self._codec_max_tokens)
+                floor = _codec_int_param(state, "min_tokens", self._codec_min_tokens)
+                meta = info.get("meta") if isinstance(info.get("meta"), Mapping) else {}
+                if (
+                    state.get("finished")
+                    or step + 1 >= ceiling
+                    or min(step + frames, ceiling) > floor
+                    or meta.get(SPEECH_FLUSH_KEY)
+                    or meta.get(TEXT_WITHOUT_AUDIO_KEY)
+                    or _native_duplex_row_meta(info)[-1]
+                ):
+                    return None
+                native_valid_counts.append(min(frames, ceiling - step - 1))
             states.append(state)
             request_ids.append(request_id)
+        if native_valid_counts:
+            logger.info_once("MiniCPM-o native duplex Talker admitted a fixed-width nonterminal codec block")
+            if min(native_valid_counts) < frames:
+                logger.info_once("MiniCPM-o native duplex Talker admitted a block ending at its condition ceiling")
         key = (len(infos), int(frames), hidden.device, hidden.dtype)
         cache = getattr(self, "_cuda_kstep_workspaces", None)
         if cache is None:
@@ -2597,8 +2730,14 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             slots.append(entry.slot)
             if entry.signature != signature:
                 history = list(signature[2])
-                if not history:
+                if native or not history:
                     codes = state.get("codes")
+                    if native and not isinstance(codes, torch.Tensor):
+                        codes = (infos[index].get("audio_codes") or {}).get("accumulated")
+                    if native:
+                        # The sampling penalty includes codes retained from the
+                        # previous streaming condition as well as this request.
+                        history = []
                     if isinstance(codes, torch.Tensor) and codes.numel():
                         history = codes.reshape(-1)[-HISTORY_WINDOW:].tolist()
                 refresh.append((entry.slot, signature, [int(token) for token in history]))
@@ -2674,7 +2813,10 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             for graph_generator, request_generator in zip(graph_generators, generators)
         )
         self._cuda_kstep_rng_offsets = tuple(g.get_offset() if g is not None else None for g in generators)
+        self._cuda_kstep_native_valid_counts = native_valid_counts
         self._cuda_kstep_binding = (workspace, infos, states, request_ids)
+        if backbone is not None:
+            backbone.pending = None
         return workspace
 
     def cuda_kstep_frame(self, hidden: torch.Tensor, frame: int) -> tuple[torch.Tensor, torch.Tensor]:
@@ -2761,6 +2903,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         finished_flags: list[torch.Tensor] = []
         emits = workspace.emits
         tokens = workspace.tokens
+        native_valid_counts = getattr(self, "_cuda_kstep_native_valid_counts", None)
         for row, (info, state) in enumerate(zip(infos, states)):
             # Keep the full width and let the consumer crop via the
             # ``meta.codec_frame_valid`` contract; masked_select would need a
@@ -2775,24 +2918,35 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             # Prefill seeds ``codes`` on the host. Trim before transferring
             # the retained window to the device that emits ``delta``.
             old_codes = old_codes.reshape(-1)[-HISTORY_WINDOW:].to(delta.device, non_blocking=True)
-            state["codes"] = torch.cat((old_codes, delta.reshape(-1)))[-HISTORY_WINDOW:]
+            # For a native continuation the emitted prefix length is known before
+            # replay. Padded tokens must not seed a later condition's penalty.
+            current = delta if native_valid_counts is None else delta[: native_valid_counts[row]]
+            current = current.reshape(-1)
+            state["codes"] = torch.cat((old_codes, current))[-HISTORY_WINDOW:]
             # ``last_tokens`` keeps the pre-step id when nothing emits, so the
             # unconditional snapshot matches the host loop's ``if emitted``
             # without a device->host read.
             state["_kstep_last_code"] = last_snapshot[row : row + 1].clone()
             info["audio_state"] = state
-            info["audio_codes"] = {"current": delta.reshape(-1), "accumulated": state["codes"]}
+            info["audio_codes"] = {"current": current, "accumulated": state["codes"]}
             deltas.append(delta)
             valids.append(valid)
             finished_flags.append(finished_snapshot[row : row + 1].clone())
         # compute_logits expects request-major [B*K, 2] control rows.
         stop = workspace.stops.transpose(0, 1).reshape(-1, 1).long()
         self.batch_stop_logits = hidden.new_full((stop.shape[0], 2), float("-inf")).scatter_(1, stop, 0.0)
+        meta_outputs: dict[str, Any] = {"finished": finished_flags, "codec_frame_valid": valids}
+        if infos and infos[0].get("native_duplex") is True:
+            meta_outputs.update(_native_duplex_output_metadata(infos))
+        # The fused graph skips make_omni_output, so it must carry the same
+        # Live rows: without them tts2code2wav_async_chunk cannot tell a unit
+        # segment end from the request end and would retire the codec stream.
+        meta_outputs.update(MiniCPMO45OmniTTSForConditionalGeneration._live_output_meta(infos))
         return OmniOutput(
             text_hidden_states=hidden,
             multimodal_outputs={
                 "codes": {"audio": deltas},
-                "meta": {"finished": finished_flags, "codec_frame_valid": valids},
+                "meta": meta_outputs,
             },
         )
 
@@ -2839,6 +2993,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 f"remaining-token budgets for {len(infos)} requests"
             )
         emit_duplex_metadata = any(isinstance(info, dict) and info.get("native_duplex") is True for info in infos)
+        duplex_meta = _native_duplex_output_metadata(infos) if emit_duplex_metadata else {}
 
         # Hoisted out of the per-request loop: this is the same dict for every
         # row of the frame, and the loop runs rows x frames times per step.
@@ -2849,14 +3004,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         stop_rows: list[torch.Tensor] = []
         codec_deltas: list[torch.Tensor] = []
         terminal_flags: list[torch.Tensor] = []
-        native_duplex_flags: list[torch.Tensor] = []
-        duplex_epochs: list[torch.Tensor] = []
-        duplex_turn_ids: list[torch.Tensor] = []
-        condition_seqs: list[torch.Tensor] = []
-        segment_texts_utf8: list[torch.Tensor] = []
-        turn_end_flags: list[torch.Tensor] = []
-        speech_flush_flags: list[torch.Tensor] = []
-        text_without_audio_flags: list[torch.Tensor] = []
         row_continue, row_stop, flag_false, flag_true, empty_delta = self._step_constants(hidden)
         # Keep one batched projection, but omit rows that exit without sampling.
         projection_rows: list[int] = []
@@ -2887,34 +3034,34 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 continue
             projection_indices[index] = len(projection_rows)
             projection_rows.append(end - 1)
+        host_sampling = current_omni_platform.is_npu()
+        if host_sampling:
+            empty_delta = self._host_sample_empty_delta
         head_logits_all = None
         if projection_rows:
+            first_row = projection_rows[0]
+            last_row = projection_rows[-1]
+            row_stride = projection_rows[1] - first_row if len(projection_rows) > 1 else 1
             if len(projection_rows) == 1:
-                # A slice avoids the H2D copy and stream sync for an index tensor on NPU.
-                row = projection_rows[0]
-                head_logits_all = self.head_code[0](hidden[row : row + 1]).float()
+                projected_hidden = hidden[first_row : first_row + 1]
+            elif (
+                hidden.device.type == "npu"
+                and 0 <= first_row <= last_row < hidden.shape[0]
+                and row_stride > 0
+                and all(row == first_row + index * row_stride for index, row in enumerate(projection_rows))
+            ):
+                # Uniform K-step spans give a regularly spaced row per request.
+                # A view avoids uploading a host-built index tensor every frame.
+                projected_hidden = hidden[first_row : last_row + 1 : row_stride]
             else:
                 frame_rows = torch.tensor(projection_rows, device=hidden.device, dtype=torch.long)
-                head_logits_all = self.head_code[0](hidden.index_select(0, frame_rows)).float()
+                projected_hidden = hidden.index_select(0, frame_rows)
+            head_logits_all = self.head_code[0](projected_hidden).float()
+            if host_sampling:
+                # Each NumPy sampler consumes a distinct row of this host buffer.
+                # Copy all logits at once so the frame waits for the device once.
+                head_logits_all = head_logits_all.detach().cpu()
         for index, info in enumerate(infos):
-            info_dict = info if isinstance(info, dict) else {}
-            if emit_duplex_metadata:
-                native_duplex, epoch, turn_id, segment_text, turn_end = _native_duplex_row_meta(info_dict)
-                native_duplex_flags.append(torch.tensor(native_duplex, dtype=torch.bool))
-                duplex_epochs.append(torch.tensor(epoch, dtype=torch.long))
-                duplex_turn_ids.append(torch.tensor(turn_id, dtype=torch.long))
-                meta_info = info_dict.get("meta") if isinstance(info_dict.get("meta"), Mapping) else {}
-                condition_seq = meta_info.get("streaming_condition_seq")
-                condition_seqs.append(
-                    torch.tensor(condition_seq if isinstance(condition_seq, int) else -1, dtype=torch.long)
-                )
-                segment_texts_utf8.append(torch.tensor(list(segment_text.encode("utf-8")), dtype=torch.uint8))
-                turn_end_flags.append(torch.tensor(turn_end, dtype=torch.bool))
-                speech_flush_flags.append(torch.tensor(bool(meta_info.get(SPEECH_FLUSH_KEY)), dtype=torch.bool))
-                text_without_audio_flags.append(
-                    torch.tensor(bool(meta_info.get(TEXT_WITHOUT_AUDIO_KEY)), dtype=torch.bool)
-                )
-
             if not isinstance(info, dict):
                 stop_rows.append(row_continue)
                 codec_deltas.append(empty_delta)
@@ -2960,10 +3107,11 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             codes = state.get("codes")
             if not isinstance(codes, torch.Tensor):
                 codes = (info.get("audio_codes", {}) or {}).get("accumulated")
+            history_device = torch.device("cpu") if host_sampling else hidden.device
             if not isinstance(codes, torch.Tensor):
-                codes = torch.empty(0, dtype=torch.long, device=hidden.device)
+                codes = torch.empty(0, dtype=torch.long, device=history_device)
             else:
-                codes = codes.to(device=hidden.device, dtype=torch.long).reshape(-1)
+                codes = codes.to(device=history_device, dtype=torch.long).reshape(-1)
             step = _codec_int_param(state, "step", 0)
             # Note: a turn-end chunk drains the way state["turn_end_drain"]
             # says (see _DRAIN_*), with the same criteria the single-frame
@@ -3002,7 +3150,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             assert head_logits_all is not None
             projection_index = projection_indices[index]
             frame_logits = head_logits_all[projection_index : projection_index + 1]
-            if current_omni_platform.is_npu():
+            if host_sampling:
                 # NPU: host-side codec sampling (PR #9990's path). The host
                 # sampler owns the eos/stop/limit transition, so no pending
                 # row is queued; the delta and state commit immediately.
@@ -3017,7 +3165,13 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                     eos_window_masked=eos_window_masked,
                     lg_dev=frame_logits.reshape(-1),
                 )
-                sampled = torch.tensor(host_id, dtype=torch.long, device=hidden.device).reshape(())
+                # The host already knows the token index. Take a view into
+                # persistent device IDs instead of uploading a scalar per row.
+                ids = getattr(self, "_host_sample_device_ids", None)
+                if ids is None or ids.device != hidden.device or ids.numel() != head_logits_all.shape[-1]:
+                    ids = torch.arange(head_logits_all.shape[-1], dtype=torch.long, device=hidden.device)
+                    self._host_sample_device_ids = ids
+                sampled = ids.narrow(0, host_id, 1).reshape(())
                 sampled_id = int(host_id)
                 full_ids = state.get("codec_full_ids")
                 if isinstance(full_ids, list):
@@ -3028,9 +3182,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 emit_frame = bool(host_emit)
                 state["finished"] = finished
                 if emit_frame:
-                    codes = torch.cat([codes[-(HISTORY_WINDOW - 1) :], sampled.reshape(1)])
-                    delta = sampled.reshape(1, 1)
+                    # The host sampler and connector both consume CPU
+                    # history. Keep the device shadow for batched feedback.
+                    delta = torch.tensor([[sampled_id]], dtype=torch.long)
+                    codes = torch.cat([codes[-(HISTORY_WINDOW - 1) :], delta.reshape(1)])
                     state["last_code"] = sampled_id
+                    state["_kstep_last_code"] = sampled.reshape(1)
                     histories = getattr(self, "_request_codec_history", None)
                     if not isinstance(histories, dict):
                         histories = {}
@@ -3154,20 +3311,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             "codec_frame_valid": [
                 torch.ones(delta.shape[0], dtype=torch.bool, device=delta.device) for delta in codec_deltas
             ],
+            **self._live_output_meta(infos),
         }
-        if emit_duplex_metadata:
-            meta_outputs.update(
-                {
-                    "native_duplex": native_duplex_flags,
-                    "duplex_epoch": duplex_epochs,
-                    "duplex_turn_id": duplex_turn_ids,
-                    "streaming_condition_seq": condition_seqs,
-                    "llm_output_text_utf8": segment_texts_utf8,
-                    "turn_end": turn_end_flags,
-                    SPEECH_FLUSH_KEY: speech_flush_flags,
-                    TEXT_WITHOUT_AUDIO_KEY: text_without_audio_flags,
-                }
-            )
+        meta_outputs.update(duplex_meta)
         multimodal_outputs: dict[str, Any] = {
             "codes": {"audio": codec_deltas},
             "meta": meta_outputs,
@@ -3180,6 +3326,37 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
     # This model always emits exactly one codec frame per query position, which
     # is what makes a multi-frame step decomposable into per-frame calls.
     supports_multi_frame_decode = True
+
+    def terminal_kstep_tail(
+        self, hidden: torch.Tensor, infos: list[dict[str, Any]]
+    ) -> tuple[OmniOutput, torch.Tensor] | None:
+        """Return the stop rows for an HTTP batch with no live codec request."""
+        states = self._request_audio_states
+        if not infos or any(
+            not isinstance(info, dict)
+            or info.get("native_duplex")
+            or not states.get(_request_key(info, row), {}).get("finished")
+            for row, info in enumerate(infos)
+        ):
+            return None
+        _, stop, _, finished, _ = self._step_constants(hidden)
+        empty_delta = self._host_sample_empty_delta
+        empty_valid = empty_delta.reshape(-1).bool()
+        meta_outputs: dict[str, Any] = {
+            "finished": [finished] * len(infos),
+            "codec_frame_valid": [empty_valid] * len(infos),
+        }
+        meta_outputs.update(MiniCPMO45OmniTTSForConditionalGeneration._live_output_meta(infos))
+        return (
+            OmniOutput(
+                text_hidden_states=hidden,
+                multimodal_outputs={
+                    "codes": {"audio": [empty_delta] * len(infos)},
+                    "meta": meta_outputs,
+                },
+            ),
+            stop.expand(len(infos), -1),
+        )
 
     def take_batch_stop_logits(self) -> torch.Tensor | None:
         """Hand over this frame's stop rows and clear them.
@@ -3567,8 +3744,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         host scalars, replacing the per-frame eager micro-kernel chain (and
         its packed.cpu() sync) that the device samplers drive.
 
-        ``lg_dev`` optionally carries the next-row head result queued by the
-        caller after the previous row's D2H. Otherwise submit the head here.
+        ``lg_dev`` optionally carries the row projected by the caller, on
+        either the host or the device. Otherwise submit the head here.
 
         The draw uses a per-request python random.Random seeded from the
         same codec_seed the device path derives its NPU generator from: the
@@ -3660,8 +3837,8 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         # The frame loop advances state["step"] (and passes it here) in
         # lockstep with the device state's own counter, so trust the caller.
         hstate["step"] = int(step)
-        # Device: project + one D2H of the raw logits row; the numpy chain (~0.9 ms/frame
-        # cheaper than CPU torch ops) then overlaps the pre-submitted next head.
+        # A CPU row was already transferred with the rest of the batch.
+        # Standalone callers still project or transfer one row here.
         lg = (
             (lg_dev if lg_dev is not None else self.head_code[0](hidden_state).float().reshape(-1).detach())
             .cpu()
@@ -3746,6 +3923,22 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 bins[sampled_id] = bins.get(sampled_id, 0) + 1
         return sampled_id, finished, emit
 
+    def _reset_host_codec_segment(self, request_id: str, condition_seq: int, *, new_turn: bool) -> None:
+        host_states = getattr(self, "_request_host_codec_states", None)
+        state = host_states.get(request_id) if host_states is not None else None
+        if state is None or state["condition_seq"] == condition_seq:
+            return
+        # K-step keeps host sampling state for the request, across native
+        # duplex conditions. Codec EOS stops the current condition only.
+        # Keep the seeded draw stream and within-turn repetition history.
+        state["finished"] = False
+        state["step"] = 0
+        state["condition_seq"] = condition_seq
+        state.pop("params", None)
+        if new_turn:
+            state["history"].clear()
+            state["bins"].clear()
+
     def _step_constants(self, hidden: torch.Tensor):
         """Constant per-step tensors, cached per (device, dtype).
 
@@ -3767,6 +3960,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 ),
             )
             self._step_constants_cache = cache
+            self._host_sample_empty_delta = torch.empty((0, 1), dtype=torch.long)
         return cache[1]
 
     def set_batch_stop_logits(self, logits: torch.Tensor | None) -> None:
@@ -3891,12 +4085,32 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         self._flush_deferred_cleanup()
         if input_ids is None and inputs_embeds is None:
             return self._dummy_hidden_states(input_ids, positions, inputs_embeds)
+        backbone = getattr(self, "_native_backbone_graphs", None)
+        if backbone is not None and input_ids is None and intermediate_tensors is None and inputs_embeds is not None:
+            output = backbone.forward(self.tts_model, positions, inputs_embeds)
+            if output is not None:
+                return output
         return self.tts_model(
             input_ids=input_ids,
             positions=positions,
             intermediate_tensors=intermediate_tensors,
             inputs_embeds=inputs_embeds,
         )
+
+    @staticmethod
+    def _live_output_meta(infos: Sequence[Any]) -> dict[str, list[torch.Tensor]]:
+        """/v1/live/sessions rows: tts2code2wav_async_chunk flushes each unit
+        and resets Token2Wav at a turn end."""
+        live_infos = [info.get("minicpmo_live") if isinstance(info, dict) else None for info in infos]
+        if not any(isinstance(live, Mapping) for live in live_infos):
+            return {}
+        return {
+            "minicpmo_live": [torch.tensor(isinstance(live, Mapping), dtype=torch.bool) for live in live_infos],
+            "live_turn_end": [
+                torch.tensor(isinstance(live, Mapping) and bool(live.get("turn_end")), dtype=torch.bool)
+                for live in live_infos
+            ],
+        }
 
     def _kstep_quiet_run_closes(self, state: dict, confirmed: list[int] | None) -> bool:
         """Whether the until-silent drain has gathered enough quiet frames.

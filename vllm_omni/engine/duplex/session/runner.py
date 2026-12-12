@@ -33,8 +33,10 @@ from fractions import Fraction
 from typing import TYPE_CHECKING, TypeVar, cast
 
 import pybase64 as base64
+import torch
 from vllm.logger import init_logger
 
+from vllm_omni.engine import CONTEXT_LENGTH_EXCEEDED
 from vllm_omni.engine.duplex.commands import (
     AckPlayback,
     AppendAudio,
@@ -63,6 +65,7 @@ from vllm_omni.engine.duplex.config import (
     DuplexOverlapPolicy,
     DuplexPlaybackCommitPolicy,
     DuplexSessionState,
+    DuplexTurnState,
     ResponseCreateOptions,
     effective_function_call_retry_policy,
     input_clocked,
@@ -77,6 +80,7 @@ from vllm_omni.engine.duplex.contracts import (
 from vllm_omni.engine.duplex.events import (
     DuplexEvent,
     InputCleared,
+    OutputAudioCleared,
     PlaybackAcknowledged,
     ResponseDone,
     SessionExpired,
@@ -142,6 +146,7 @@ from vllm_omni.engine.duplex.turn_detection import (
 )
 from vllm_omni.metrics.stats import StageRequestStats
 from vllm_omni.protocol.duplex import CONVERTIBLE_INPUT_FORMATS, convert_input_audio_with_rate
+from vllm_omni.protocol.duplex.action_records import STATUS_TRUNCATED_CLOSE, STATUS_TRUNCATED_INTERRUPTION
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
@@ -339,7 +344,7 @@ class DuplexSessionRunner:
         )
         self.out = SessionEmitter(self.ctx, promote_deferred_overlap=self._promote_deferred_overlap_later)
         self.memory = SessionMemoryRuntime(self.ctx, post=self._post_memory_event, wake=self._wake_memory)
-        calibration = plugin.history_calibrator(manager.runtime_config)
+        calibration = plugin.history_calibrator(manager.runtime_config) if session.capabilities.emits_audio else None
         if calibration is not None:
             self.ctx.history_calibration = HistoryCalibration(
                 session,
@@ -354,6 +359,7 @@ class DuplexSessionRunner:
             self.out,
             close_from_runtime=self._close_from_runtime,
             schedule_silence_continuation=self._schedule_silence_continuation,
+            silence_continuation_enabled=self._silence_continuation_enabled,
             abort_request=self._abort_request_background,
         )
         self.control = SessionControl(
@@ -362,6 +368,8 @@ class DuplexSessionRunner:
             self.model,
             wait_for_append_tail=self._wait_for_append_tail,
         )
+        self._resident_stage0_segments = 0
+        self._resident_tts_drained_at_turn: int | None = 0
         #: Unit tracking of an input-clocked session (``extra_body.clock == "input"``,
         #: fixed at session creation); ``None`` for every other session.
         self._input_clock: InputClock | None = None
@@ -442,6 +450,21 @@ class DuplexSessionRunner:
             return
         self._mailbox.put_nowait(_RefusedInput(clock.admit_input(command.wire_type, refused=code)))
 
+    def submit_capture_step(self, stage_id: int, request_id: str, context: DuplexOutputContext) -> None:
+        """Queue one step's action-capture payload for ledger ingest, nothing else."""
+        self._mailbox.put_nowait(
+            StageOutput(
+                stage_id=stage_id,
+                output=None,
+                metrics=None,
+                request_id=request_id,
+                context=context,
+                decision=None,
+                project_output=False,
+                capture_only=True,
+            )
+        )
+
     def on_stage_output(
         self,
         stage_id: int,
@@ -478,11 +501,34 @@ class DuplexSessionRunner:
             return True
         decision: DuplexOutputDecision | None = None
         project = False
-        if stage_id < context.final_stage_id:
+        if stage_id < context.final_stage_id or (stage_id == 0 and self.run.interruption_pending):
             decision = self.model.decide_output(stage_id, output, context, streaming_context=streaming_context)
             # Optional mid-pipeline projection: client sees this stage; TTS still runs.
             if decision is None:
                 project = self.model.project_intermediate_output(stage_id, output, context)
+        if (
+            stage_id == 0
+            and context.segment_finished
+            and self.session.capabilities.supports_input_processing_ack
+            and context.identity.fence.epoch == self.session.epoch
+            and not self.run.closing
+            and self.session.state == DuplexSessionState.OPEN
+        ):
+            encoded_item_id = context.segment_output_metadata.get("meta.duplex_input_item_id_utf8")
+            if isinstance(encoded_item_id, torch.Tensor) and encoded_item_id.numel():
+                item_id = bytes(encoded_item_id.reshape(-1).tolist()).decode("utf-8")
+                self._mailbox.put_nowait(
+                    _Internal(
+                        "input_processed",
+                        {
+                            "epoch": self.session.epoch,
+                            "item_id": item_id,
+                            "model_listen": decision is not None and decision.metadata.get("model_listen") is True,
+                            "model_turn_id": context.model_turn_id,
+                            "final_stage0_output": output if context.final_stage_id == 0 and decision is None else None,
+                        },
+                    )
+                )
         if self.session.capabilities.supports_concurrent_turn_requests and self.model.release_concurrent_turn_requests(
             stage_id, output, context, streaming_context=streaming_context
         ):
@@ -492,8 +538,13 @@ class DuplexSessionRunner:
             self.run.concurrent_turn_requests_released = True
         progress = self._input_clock_progress(stage_id, output, decision, context)
         consume = decision is not None or stage_id >= context.final_stage_id
+        if stage_id == 0 and not consume:
+            self._note_resident_stage0_end(request_id, context, forwarded=True)
         project_intermediate = self.plugin.projects_intermediate_outputs and stage_id == 0
         project_output = consume or project or project_intermediate
+        # Every capture-stage delivery must reach the mailbox: the ledger ingests
+        # there and a missing payload is only detectable there.
+        ingest_capture = self.session.config.action_capture and stage_id in self.plugin.action_capture_stage_ids()
         if not project_output:
             # Stage0 text without a direct decision feeds the TTS stage as before.
             # Its metrics still have to reach the client: before sessions moved
@@ -502,7 +553,7 @@ class DuplexSessionRunner:
             # take. Hand them to the session instead of dropping them, on the
             # mailbox so they stay ordered with this session's other work.
             self._stash_stage_metrics(stage_id, metrics, output)
-            if not input_transcript:
+            if not input_transcript and not ingest_capture:
                 if progress is not None and not self.run.closing and self.session.state != DuplexSessionState.CLOSED:
                     # Behind everything this output put on the mailbox.
                     self._mailbox.put_nowait(progress)
@@ -534,6 +585,19 @@ class DuplexSessionRunner:
             self._mailbox.put_nowait(progress)
         # Projection-only must still forward to the next stage (return False).
         return consume
+
+    def _note_resident_stage0_end(self, request_id: str, context: DuplexOutputContext, *, forwarded: bool) -> None:
+        if (
+            context.segment_finished
+            and context.identity.fence.epoch == self.session.epoch
+            and request_id == self.manager.stage_request_id(context.identity.fence, stage_id=0)
+        ):
+            self._resident_stage0_segments += 1
+            if forwarded:
+                # Direct LISTENs leave any preceding Talker handoff outstanding.
+                self._resident_tts_drained_at_turn = (
+                    None if context.model_turn_id is None else context.model_turn_id + 1
+                )
 
     # ------------------------------------------------------------------ #
     # Input clock (``extra_body.clock == "input"``)                       #
@@ -789,10 +853,13 @@ class DuplexSessionRunner:
         session = self.session
         if session.state == DuplexSessionState.CLOSED:
             return
-        self._emit_error(
-            "runtime_data_plane_stream_failed",
-            f"Stage-{stage_id} input processor failed: {type(exc).__name__}: {exc}",
-        )
+        reason = str(exc)
+        if reason.partition(":")[0] == CONTEXT_LENGTH_EXCEEDED:
+            code = CONTEXT_LENGTH_EXCEEDED
+            self._emit_error(code, reason)
+        else:
+            code = "runtime_data_plane_stream_failed"
+            self._emit_error(code, f"Stage-{stage_id} input processor failed: {type(exc).__name__}: {exc}")
         draining_response_id = (
             session.response_id_for_request(request_id)
             if isinstance(request_id, str) and session.is_draining_request(request_id)
@@ -812,6 +879,7 @@ class DuplexSessionRunner:
                 session.request_resources.pop((stage_id, request_id), None)
         elif response_id == session.active_response_id:
             session.end_response(commit_text=False)
+            session.release_zero_audio_response(response_id)
             settle_response_runtime(self.plugin, session, committed=False, response_id=response_id, release_owner=True)
         self.emit(
             {
@@ -821,7 +889,7 @@ class DuplexSessionRunner:
                 "epoch": session.epoch,
                 "committed": False,
                 "status": "failed",
-                "status_details": {"type": "failed", "reason": "runtime_data_plane_stream_failed"},
+                "status_details": {"type": "failed", "reason": code},
                 "playback": playback,
             }
         )
@@ -916,7 +984,7 @@ class DuplexSessionRunner:
         self.tasks.active_response_task = None
         if session.active_response_id is not None:
             closing_response_id = session.active_response_id
-            session.end_response(commit_text=False)
+            session.end_response(commit_text=False, seal_status=STATUS_TRUNCATED_CLOSE)
             settle_response_runtime(self.plugin, session, committed=False, response_id=closing_response_id)
         self._cleanup_duplex_session_state()
         session.close()
@@ -932,6 +1000,8 @@ class DuplexSessionRunner:
             active_response_task.cancel()
             await asyncio.gather(active_response_task, return_exceptions=True)
         self.session.close()
+        # shutdown clears runners without the normal close path; stash first.
+        self.manager._stash_terminal_action_records(self.session)
         await self._stop_worker()
 
     # ------------------------------------------------------------------ #
@@ -1004,6 +1074,12 @@ class DuplexSessionRunner:
     async def _handle_item(self, item: DuplexCommand | StageOutput | StageProgress | _RefusedInput | _Internal) -> None:
         session = self.session
         if isinstance(item, StageOutput):
+            if item.capture_only:
+                await self.model.on_stage_output_item(item)
+                return
+            if item.stage_id == 0 and (item.context.final_stage_id == 0 or item.decision is not None):
+                # The clear ahead of a direct/final result still sees pending input.
+                self._note_resident_stage0_end(item.request_id, item.context, forwarded=False)
             if self.model.is_input_transcription(item.request_id) and not await self._wait_for_append_tail():
                 await self.model.finish_input_transcription(item, abandon=True)
                 return
@@ -1057,6 +1133,18 @@ class DuplexSessionRunner:
             self._on_get_session_stats(command)
 
     async def _on_internal(self, item: _Internal) -> None:
+        if item.kind == "interruption_submit_failed":
+            # A rejected predecessor can prevent the control from reaching
+            # Stage 0. Its LISTEN will never arrive; retire the stream before
+            # another reply can escape suppression. A later epoch owns itself.
+            if (
+                not self.run.closing
+                and self.session.state == DuplexSessionState.OPEN
+                and self.session.epoch == item.payload["epoch"]
+                and self.run.interruption_pending
+            ):
+                await self._on_cancel({"type": "input.cancel"}, reason="interruption_control_failed")
+            return
         if item.kind == "input_clock_settle":
             task = item.payload.get("task")
             if isinstance(task, asyncio.Task):
@@ -1066,6 +1154,44 @@ class DuplexSessionRunner:
             self._on_input_clock_expire()
             return
         if self.memory.handle_event(item.kind, item.payload):
+            return
+        if item.kind == "input_processed":
+            if (
+                item.payload.get("epoch") == self.session.epoch
+                and not self.run.closing
+                and self.session.state == DuplexSessionState.OPEN
+            ):
+                output = item.payload.get("final_stage0_output")
+                model_listen = (
+                    self.plugin.data_plane.final_stage0_is_listen(output)
+                    if output is not None
+                    else item.payload["model_listen"]
+                )
+                processed = {
+                    "type": "input.processed",
+                    "session_id": self.session.session_id,
+                    "epoch": self.session.epoch,
+                    "item_id": item.payload["item_id"],
+                    "model_listen": model_listen,
+                }
+                if not model_listen:
+                    producer_turn = item.payload.get("model_turn_id")
+                    turn = producer_turn
+                    if output is not None:
+                        # The final Thinker projects this snapshot next, on the same mailbox.
+                        turn = self.session.active_response_turn_id
+                        if turn is None:
+                            turn = self.session.turn_id
+                    if turn is not None:
+                        processed["model_turn_id"] = turn
+                        if (
+                            not self.run.interruption_pending
+                            and self.session.active_response_id is not None
+                            and self.session.active_response_turn_id == turn
+                            and producer_turn in (None, turn)
+                        ):
+                            processed["response_id"] = self.session.active_response_id
+                self.emit(processed)
             return
         if item.kind == "stage_metrics":
             stage_metrics = item.payload.get("stage_metrics")
@@ -1189,8 +1315,22 @@ class DuplexSessionRunner:
                 if not await self._submit_buffered_media():
                     return
                 session.mark_user_input_activity()
+                payload: dict[str, object] = {
+                    "type": "text",
+                    "text": command.text,
+                    "force_listen": command.force_listen is True,
+                }
+                if (
+                    command.force_listen is not True
+                    and session.active_response_id is None
+                    and (
+                        self.run.interruption_pending
+                        or self.run.interrupted_through_turn == (session.epoch, session.turn_id - 1)
+                    )
+                ):
+                    payload["opens_after_interruption"] = True
                 task = await self._start_append(
-                    {"type": "text", "text": command.text, "force_listen": command.force_listen is True},
+                    payload,
                     final=False,
                     precreate_response=command.force_listen is not True,
                 )
@@ -1293,6 +1433,8 @@ class DuplexSessionRunner:
                         self.plugin.on_history_item_deleted(state=self.model_state, item_id=command.item_id)
                     )
         elif isinstance(command, TruncateItem):
+            if not self.control.check_audio_truncate_support(event_id=command.event_id):
+                return
             control = resolve_truncate_item(
                 projector, command, has_audio=self.session.history_item_has_audio(command.item_id)
             )
@@ -1469,6 +1611,10 @@ class DuplexSessionRunner:
         new_epoch, old_playback = helpers.advance_barge_in_epoch(session)
         retired = True
         if new_epoch != old_epoch:
+            self.run.pending_interruptions = 0
+            self.run.interrupted_through_turn = None
+            self._resident_stage0_segments = 0
+            self._resident_tts_drained_at_turn = 0
             self.tool_calls.invalidate_epoch(new_epoch)
             if not closing_before:
                 retired = self._retire_pending_function_output()
@@ -1677,11 +1823,13 @@ class DuplexSessionRunner:
         playback_was_active = helpers.assistant_playback_active(self.session)
         model_state.audio_buffer.clear_force_listen()
         session.reset_overlap_speech()
+        cancel_reason = str(decision.get("cancel_reason") or "barge_in")
+        if await self._interrupt_resident_response(reason=cancel_reason):
+            return not self.run.closing
         model_state.input_since_commit = False
         model_state.speech_since_commit = False
         had_append = await self.tasks.cancel_append_tasks()
         had_stream = self.run.stream_request_id is not None
-        cancel_reason = str(decision.get("cancel_reason") or "barge_in")
         cancelled = await self._cancel_active_response(
             self.tasks.active_response_task,
             reason=cancel_reason,
@@ -1744,6 +1892,30 @@ class DuplexSessionRunner:
         self.tasks.active_response_task = None
         return True
 
+    def _drop_frame_on_fast_path(self) -> bool:
+        """Consume one client append without submitting it while the model is on the fast path.
+
+        A fast-path append already supplies the model's next 80 ms frame, so a
+        real frame would queue a second unit for the same step. It is never
+        buffered, appended or replayed. Input-clocked sessions never enter
+        this path: their real input must drive every model step.
+        """
+        if (
+            not self.run.fast_path_active
+            or not self._silence_continuation_enabled()
+            or self.run.fast_path_config_generation != self.session.config_generation
+            or self.session.active_request_id is None
+        ):
+            self.run.fast_path_active = False
+            return False
+        self.run.fast_path_dropped_frames += 1
+        logger.debug(
+            "Duplex session %s: dropped client frame #%d while the model decodes a tool call",
+            self.session.session_id,
+            self.run.fast_path_dropped_frames,
+        )
+        return True
+
     async def _on_append_audio(
         self,
         event: dict[str, object],
@@ -1751,6 +1923,8 @@ class DuplexSessionRunner:
         release_queued_input: Callable[[], None] | None = None,
     ) -> None:
         """Prepare audio, then replace its admission charge with a PCM reservation."""
+        if self._drop_frame_on_fast_path():
+            return
         session = self.session
         session.mark_user_input_activity()
         audio = event.get("audio") or event.get("data")
@@ -1838,8 +2012,9 @@ class DuplexSessionRunner:
             for segment, _ in detected:
                 # Turn detection hands back base64 segments; audio it did not split
                 # (no detector) is still the decoded bytes, encoded here for the plugin.
-                if isinstance(segment.get("audio"), bytes):
-                    segment["audio"] = base64.b64encode(segment["audio"]).decode("ascii")
+                segment_audio = segment.get("audio")
+                if isinstance(segment_audio, bytes):
+                    segment["audio"] = base64.b64encode(segment_audio).decode("ascii")
         with ExitStack() as unprocessed:
             releases: list[Callable[[], None] | None] = [None] * len(detected)
             charges = [0] * len(detected)
@@ -2150,10 +2325,10 @@ class DuplexSessionRunner:
         # reached the stage; before_append skips silence that has not started.
         self.model_state.pending_silence_owner_id = None
 
-    def _real_input_waiting(self) -> bool:
+    def _real_input_waiting(self, *, include_queued: bool = True) -> bool:
         self._clear_completed_pending_silence()
         buffer = self.model_state.audio_buffer
-        if self._pending_input_appends > 0 or buffer.has_reserved():
+        if (include_queued and self._pending_input_appends > 0) or buffer.has_reserved():
             return True
         if self.run.partial_input_continuation_turn == (self.session.epoch, self.session.active_response_turn_id):
             # Text can release a reply without an audio commit. Keep partial PCM
@@ -2270,7 +2445,7 @@ class DuplexSessionRunner:
             out=self.out,
             model=self.model,
             fail_session=self._fail_session_from_append,
-            payload=payload,
+            payload={**payload, "_native_explicit_reply": True} if precreate_response and final else payload,
             epoch=append_epoch,
             request_id=request_id,
             final=final,
@@ -2493,11 +2668,17 @@ class DuplexSessionRunner:
         response_owned: bool,
         expected_epoch: int | None,
         expected_model_turn_id: int | None,
+        fast_path: bool = False,
     ) -> bool:
         session = self.session
         model_state = self.model_state
         if not self._silence_continuation_enabled():
             return False
+        if fast_path and (
+            not self.run.fast_path_active or self.run.fast_path_config_generation != session.config_generation
+        ):
+            return False
+        config_generation = session.config_generation
         # Captured before every await. A continuation that stores the slot
         # while this one waits is newer, even when both saw append_tail None
         # or the same already-finished task.
@@ -2521,7 +2702,7 @@ class DuplexSessionRunner:
             if pending_silence is not None and not pending_silence.done():
                 return False
         append_tail = self.tasks.append_tail
-        if (append_tail is None or append_tail.done()) and self._real_input_waiting():
+        if not fast_path and (append_tail is None or append_tail.done()) and self._real_input_waiting():
             self._defer_silence_continuation(
                 expected_epoch=expected_epoch,
                 expected_response_id=response_id,
@@ -2535,21 +2716,27 @@ class DuplexSessionRunner:
         # accepted between the snapshot and this continuation's submission
         # re-anchors the chain; _still_valid() then skips the stale unit.
         anchor = model_state.last_native_submit_monotonic
-        # Align the next silence unit to submission_time_N + chunk_period and
-        # sleep only the remaining budget. The deadline is stored by the
-        # acceptance callback when the append actually submits, so skipped or
-        # stale continuations never advance the clock.
-        delay_s, next_silence_deadline = compute_silence_continuation_deadline(
-            chunk_period_s=chunk_period_s,
-            now=time.monotonic(),
-            last_submit=anchor,
-            current_deadline=model_state.silence_deadline_monotonic,
-        )
+        if fast_path:
+            # The model is decoding back to back: nothing to wait for and no
+            # paced deadline to keep. The client frames this step replaces are
+            # dropped, so a real append cannot have moved the anchor either.
+            delay_s, next_silence_deadline = 0.0, 0.0
+        else:
+            # Align the next silence unit to submission_time_N + chunk_period and
+            # sleep only the remaining budget. The deadline is stored by the
+            # acceptance callback when the append actually submits, so skipped or
+            # stale continuations never advance the clock.
+            delay_s, next_silence_deadline = compute_silence_continuation_deadline(
+                chunk_period_s=chunk_period_s,
+                now=time.monotonic(),
+                last_submit=anchor,
+                current_deadline=model_state.silence_deadline_monotonic,
+            )
         if delay_s > 0:
             await asyncio.sleep(delay_s)
         # A session.update may have turned continuation off while this one waited.
         disabled = not self._silence_continuation_enabled()
-        waiting_for_input = (append_tail is None or append_tail.done()) and self._real_input_waiting()
+        waiting_for_input = not fast_path and (append_tail is None or append_tail.done()) and self._real_input_waiting()
         tail_moved = self.tasks.append_tail is not append_tail
         stale = self.model.silence_continuation_is_stale(
             request_id=request_id,
@@ -2577,33 +2764,41 @@ class DuplexSessionRunner:
             return False
 
         def _still_valid() -> bool:
-            return (
+            if fast_path and (not self.run.fast_path_active or session.config_generation != config_generation):
+                return False
+            if not self._silence_continuation_enabled():
                 # Still allowed: a session.update may have turned continuation off
                 # while this unit waited behind the append in flight.
-                self._silence_continuation_enabled()
+                return False
+            if not fast_path:
                 # The anchor changed (a real append was accepted) after this
-                # continuation was planned; the unit is outdated.
-                and model_state.last_native_submit_monotonic == anchor
-                and not self._real_input_waiting()
-                and not self.model.silence_continuation_is_stale(
-                    request_id=request_id,
-                    response_id=response_id,
-                    response_owned=response_owned,
-                    expected_epoch=expected_epoch,
-                    expected_model_turn_id=expected_model_turn_id,
-                )
+                # continuation was planned; the unit is outdated. A fast-path
+                # unit owns the frame, so its own append is the only claimant.
+                if model_state.last_native_submit_monotonic != anchor or self._real_input_waiting():
+                    return False
+            return not self.model.silence_continuation_is_stale(
+                request_id=request_id,
+                response_id=response_id,
+                response_owned=response_owned,
+                expected_epoch=expected_epoch,
+                expected_model_turn_id=expected_model_turn_id,
             )
 
+        append_accepted = False
+
         def _on_append_accepted(submit_time: float) -> None:
-            # Commit timing state once the runtime accepts the append. If the
-            # submission is more than one chunk period past the planned
-            # deadline, the schedule is stale: restart from the actual
-            # submission. Small delays keep the planned cadence so ordinary
-            # jitter does not accumulate as drift.
+            nonlocal append_accepted
+            append_accepted = True
+            # Commit timing state once the runtime accepts the append.
             model_state.last_native_submit_monotonic = submit_time
-            model_state.silence_deadline_monotonic = (
-                submit_time + chunk_period_s if submit_time > next_silence_deadline else next_silence_deadline
-            )
+            if not fast_path:
+                # If the submission is more than one chunk period past the
+                # planned deadline, the schedule is stale: restart from the
+                # actual submission. Small delays keep the planned cadence so
+                # ordinary jitter does not accumulate as drift.
+                model_state.silence_deadline_monotonic = (
+                    submit_time + chunk_period_s if submit_time > next_silence_deadline else next_silence_deadline
+                )
             # This unit is encoded outside the PCM buffer, so the buffer would
             # otherwise still treat the next speech as the 1035 ms first window.
             note_audio_window = getattr(model_state.audio_buffer, "note_audio_window_started", None)
@@ -2618,6 +2813,12 @@ class DuplexSessionRunner:
             on_append_accepted=_on_append_accepted,
             before_append=_still_valid,
         )
+        if fast_path:
+            # Creating a wire-order task is not acceptance: its validity guard
+            # or the preceding append can still refuse it. A refused fast unit
+            # must release client input instead of leaving the session dropping.
+            await task
+            return append_accepted
         return task is not None
 
     # ------------------------------------------------------------------ #
@@ -2667,14 +2868,14 @@ class DuplexSessionRunner:
             and not model_state.committed_audio_consume_started
         )
 
-    async def _on_cancel(self, event: dict[str, object]) -> None:
+    async def _on_cancel(self, event: dict[str, object], *, reason: str | None = None) -> None:
         session = self.session
         model_state = self.model_state
         event_type = str(event.get("type"))
         if event_type == "barge_in" and not session.capabilities.supports_barge_in:
             self._emit_events([helpers.barge_in_unsupported_error()])
             return
-        cancel_reason = (
+        cancel_reason = reason or (
             "output_audio_buffer_clear"
             if event_type == "output_audio_buffer.clear"
             else "client_cancelled"
@@ -2705,6 +2906,12 @@ class DuplexSessionRunner:
                     event_id=event.get("realtime_event_id"),
                 )
                 return
+        # A client cancel seals ``truncated_cancel``; other epoch advances interrupt.
+        # Set only once the cancel is accepted: a rejected cancel seals nothing.
+        if event_type == "response.cancel":
+            session.capture_epoch_cause = "truncated_cancel"
+        if event_type != "input.cancel" and await self._interrupt_resident_response(reason=cancel_reason):
+            return
         had_unbuffered_append = model_state.input_since_commit and not model_state.audio_buffer.has_pending()
         self.memory.cancel_interaction()
         playback_was_active = helpers.assistant_playback_active(self.session)
@@ -2840,12 +3047,82 @@ class DuplexSessionRunner:
         if self.ctx.history_calibration is not None:
             self.ctx.history_calibration.request_ready()
 
+    def _resident_output_drained(self) -> bool:
+        session = self.session
+        playback = session.playback
+        audio_ms = max(playback.sent_ms, playback.generated_ms)
+        if (
+            session.turn_state not in (DuplexTurnState.IDLE, DuplexTurnState.USER_SPEAKING)
+            or playback.committed_ms < audio_ms
+            or helpers.response_in_progress(session, self.tasks)
+            or self.run.interruption_pending
+            or self.tasks.append_tasks
+            # A clear only observes inputs preceding it in the session mailbox.
+            or self._real_input_waiting(include_queued=False)
+            or self.model_state.committed_audio_payload is not None
+            or self._deferred_silence is not None
+            or any(t.get_name() == "duplex-continue" and not t.done() for t in self._background_tasks)
+        ):
+            return False
+        if self._resident_stage0_segments == session.input_seq and session.input_seq > 0:
+            return (
+                self._resident_tts_drained_at_turn is not None and session.turn_id >= self._resident_tts_drained_at_turn
+            )
+        # A terminal from the only accepted input also proves that input drained
+        # when it reached the session before its Stage 0 notification.
+        return (
+            self._resident_stage0_segments == 0
+            and session.input_seq == 1
+            and session.turn_state == DuplexTurnState.IDLE
+            and session.last_response_id is not None
+            and session.turn_id > 0
+        )
+
+    async def _interrupt_resident_response(self, *, reason: str) -> bool:
+        """Stop playback and enqueue the model's ordered resident control, if supported."""
+        session = self.session
+        if not (
+            self.out.auto_responds()
+            and session.capabilities.supports_core_resumable_request
+            and (self.run.stream_request_id is not None or session.active_request_id is not None)
+            and (payload := self.plugin.interruption_payload()) is not None
+        ):
+            return False
+        if reason == "output_audio_buffer_clear" and self._resident_output_drained():
+            # The resident request outlives playback. Clearing a drained
+            # reply only owes the client its acknowledgement.
+            self._emit_events([OutputAudioCleared(response_id=session.last_response_id)])
+            return True
+        self.run.pending_interruptions += 1
+        self.model_state.clear_continuation()
+        self._deferred_silence = None
+        self.memory.cancel_interaction()
+        cancelled = await self._cancel_active_response(
+            self.tasks.active_response_task, reason=reason, preserve_request=True
+        )
+        if not cancelled and reason == "output_audio_buffer_clear":
+            # Input can still be in flight after the failed response released its binding.
+            self._emit_events([OutputAudioCleared(response_id=session.last_response_id)])
+        # Already accepted units finish before this control, and subsequent
+        # client input follows it. Cancelling their submit tasks would
+        # compensate by aborting the resident KV.
+        epoch = session.epoch
+        task = await self._start_append(payload, final=False)
+
+        def settle_control(done: asyncio.Task[bool]) -> None:
+            if done.cancelled() or done.exception() is not None or not done.result():
+                self._mailbox.put_nowait(_Internal("interruption_submit_failed", {"epoch": epoch}))
+
+        task.add_done_callback(settle_control)
+        return True
+
     async def _cancel_active_response(
         self,
         active_task: asyncio.Task[None] | None,
         *,
         reason: str,
         notify: bool = True,
+        preserve_request: bool = False,
     ) -> bool:
         session = self.session
         has_running_task = active_task is not None and not active_task.done()
@@ -2863,12 +3140,25 @@ class DuplexSessionRunner:
             old_response_id = session.last_response_id
         committed_ms = session.playback.committed_ms
         audio_started = session.playback.generated_ms > 0 or session.playback.sent_ms > 0
-        # Barge-in / cancel aborts prior TTS; clear the concurrent-turn release.
+        # Cancelling the reply clears the concurrent-turn release.
         self.run.concurrent_turn_requests_released = False
+        # The model is no longer filling the call this cancel tears down, so
+        # client frames are appended again instead of dropped.
+        self.run.fast_path_active = False
+        self.run.fast_path_dropped_frames = 0
         should_commit = self.model.should_commit_response_to_history(session, old_response_id)
+        # The terminating funnel owns the scope's status; ``barge_in`` then finds
+        # no open scope to seal.
+        if self.run.closing:
+            seal_status = STATUS_TRUNCATED_CLOSE
+        else:
+            seal_status = session.capture_epoch_cause or STATUS_TRUNCATED_INTERRUPTION
+        session.capture_epoch_cause = None
         committed_message = session.end_response(
             commit_text=should_commit,
             playback_commit_policy=DuplexPlaybackCommitPolicy.ACK_ONLY.value,
+            preserve_request=preserve_request,
+            seal_status=seal_status,
         )
         committed = committed_message is not None
         if old_response_id is not None:
@@ -2884,6 +3174,7 @@ class DuplexSessionRunner:
                     )
                     or committed
                 )
+        session.release_zero_audio_response(old_response_id)
         # Settle once, after every history write. A new user input may prevent
         # end_response from committing while the reserved older item still can.
         # Cancelling before audio starts releases the tool pair for a retry.
@@ -2894,6 +3185,22 @@ class DuplexSessionRunner:
             response_id=old_response_id,
             release_owner=not committed and committed_ms == 0 and not audio_started,
         )
+        if preserve_request:
+            old_playback = session.playback.as_dict()
+            session.clear_playback_cursor()
+            self.emit(
+                {
+                    "type": "audio.cancelled",
+                    "session_id": session.session_id,
+                    "response_id": old_response_id,
+                    "reason": reason,
+                    "cancelled_epoch": old_epoch,
+                    "epoch": old_epoch,
+                    "committed_ms": committed_ms,
+                    "playback": old_playback,
+                }
+            )
+            return True
         draining_cancels: list[tuple[str, int, dict[str, int]]] = []
         seen_responses: set[str] = set()
         if isinstance(old_response_id, str) and old_response_id:
@@ -3000,19 +3307,22 @@ class DuplexSessionRunner:
     # Commit / response.create                                           #
     # ------------------------------------------------------------------ #
 
-    def _apply_response_create_options(self, response_payload: dict[str, object]) -> str | None:
+    def _apply_response_create_options(self, response_payload: dict[str, object]) -> DuplexConfigError | None:
         session = self.session
         try:
             options = ResponseCreateOptions.from_realtime(
                 response_payload,
                 private_runtime_config_keys=self.plugin.private_runtime_config_keys,
+                capabilities=session.capabilities,
             )
         except DuplexConfigError as exc:
-            return exc.code
+            return exc
         try:
             session.reserve_response_options(options)
-        except Exception:
-            return "response_already_active"
+        except DuplexConfigError as exc:
+            return exc
+        except RuntimeError as exc:
+            return DuplexConfigError(str(exc), code="response_already_active")
         return None
 
     def _reserve_commit_prefixes(self) -> list[PcmAppendReservation]:
@@ -3182,6 +3492,7 @@ class DuplexSessionRunner:
                 committed=committed,
                 realtime_item_id=realtime_item_id,
                 transcript=event.get("transcript"),
+                submitted_payload=flushed if should_create_response else None,
             )
         )
         operation_id = commit_reservation.operation_id if commit_reservation is not None else uuid.uuid4().hex
@@ -3489,6 +3800,7 @@ class DuplexSessionRunner:
                 committed=committed,
                 realtime_item_id=realtime_item_id,
                 transcript=event.get("transcript"),
+                submitted_payload=final_payload,
             )
         )
         if final_payload is not None:
@@ -3580,14 +3892,11 @@ class DuplexSessionRunner:
             if isinstance(response_payload, dict):
                 response_options_error = self._apply_response_create_options(response_payload)
                 if response_options_error is not None:
-                    error_message = (
-                        "The selected native duplex runtime does not support generation "
-                        "overrides for instructions, voice, temperature, max tokens, tools, or "
-                        "tool_choice."
-                        if response_options_error == "unsupported_native_response_options"
-                        else "response.create cannot reserve options while another response is active."
+                    self._emit_error(
+                        response_options_error.code,
+                        str(response_options_error),
+                        event_id=event.get("realtime_event_id"),
                     )
-                    self._emit_error(response_options_error, error_message, event_id=event.get("realtime_event_id"))
                     return
         if event_type == "input_audio_buffer.commit":
             has_pending_audio = (
