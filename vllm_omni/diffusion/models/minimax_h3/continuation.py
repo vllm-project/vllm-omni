@@ -16,7 +16,7 @@ import torch
 from vllm.logger import init_logger
 
 from vllm_omni.errors import OmniClientError
-from vllm_omni.model_executor.models.minimax_h3.long_video import resolve_long_video_mode
+from vllm_omni.model_executor.models.minimax_h3.long_video import resolve_continuation as _resolve_continuation
 
 from .packed_tokens import minimax_h3_pack_audio_latent, minimax_h3_patchify_video_latent
 
@@ -66,25 +66,8 @@ class LatentPrefix:
     overlap_frames: int
 
 
-# Later FL2VA windows no longer carry the first frame. With the Turbo 4-step adapter
-# its look survives the join for windows up to 209 frames and is lost at 277.
-_DEFAULT_WINDOW_FRAMES = {"fl2va": 141}
-
-
 def resolve_continuation(extra: Mapping[str, Any], *, task: str, step_execution: bool) -> tuple[int, int] | None:
-    mode = resolve_long_video_mode(extra, task)
-    if mode == "full":
-        return None
-    if step_execution:
-        raise OmniClientError("MiniMax H3 continuation requires request execution (not step execution)")
-    window = extra.get("continuation_window_frames", _DEFAULT_WINDOW_FRAMES.get(task, 277))
-    overlap = extra.get("continuation_overlap_frames", 22)
-    for name, value in (("window", window), ("overlap", overlap)):
-        if isinstance(value, bool) or not isinstance(value, int) or value < 5 or value % 17 != 5:
-            raise OmniClientError(f"MiniMax H3 continuation {name} must be an integer on the 17n+5 frame grid")
-    if not 107 <= window <= 345 or overlap >= window:
-        raise OmniClientError("MiniMax H3 continuation window must be 107..345 frames and exceed its overlap")
-    return window, overlap
+    return _resolve_continuation(extra, task=task, step_execution=step_execution)
 
 
 def continuation_uses_timeline_guides(task: str) -> bool:
