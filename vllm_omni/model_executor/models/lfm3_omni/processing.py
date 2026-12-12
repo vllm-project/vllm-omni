@@ -4,6 +4,7 @@
 
 import math
 from collections.abc import Mapping
+from functools import cached_property
 
 import torch
 from transformers.video_utils import VideoMetadata
@@ -16,6 +17,8 @@ from vllm.multimodal.processing import (
     PromptReplacement,
     PromptUpdateDetails,
 )
+
+from .reference import reference_module
 
 
 class Lfm3VideoItems(VideoProcessorItems):
@@ -44,6 +47,19 @@ class Lfm3DataParser(MultiModalDataParser):
 
 
 class Lfm3OmniProcessingInfo(BaseProcessingInfo):
+    # Checkpoint module and class of the processor.
+    _reference_processor = ("processing_lfm3_omni", "Lfm3OmniProcessor")
+
+    @cached_property
+    def _reference_processor_cls(self):
+        module, name = self._reference_processor
+        return getattr(reference_module(self.ctx.model_config, module, name), name)
+
+    def get_hf_processor(self, **kwargs):
+        # vLLM prefers its own class of the same name, which lacks the
+        # checkpoint's attributes, so name the checkpoint's class.
+        return self.ctx.get_hf_processor(self._reference_processor_cls, **kwargs)
+
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"image": None, "audio": None, "video": None}
 

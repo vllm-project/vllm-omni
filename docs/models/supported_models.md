@@ -11,9 +11,7 @@ For deployment recipes (TTS and multimodal), see [recipes.vllm.ai](https://recip
 ## List of Supported Models
 
 With vLLM 0.34, the Drama 3 / Fish-Omni profile resolves both stages to Model
-Runner V2. End-to-end serving on this profile is unvalidated. Configuration
-loading rejects the LFM3-Omni and LFM3-Audio profiles because V2 warmup
-cannot initialize their temporal stage. See the
+Runner V2. End-to-end serving on this profile is unvalidated. See the
 [Model Runner V2 coverage notes](../configuration/stage_configs.md#model-runner-v2).
 
 <style>
@@ -25,8 +23,8 @@ th {
 
 | Architecture | Models | Example HF Models | NVIDIA GPU | AMD GPU | Ascend NPU | Intel GPU | Recipe |
 | -------------- | -------- | ------------------- | ------------ | --------- | ----- | ----------- | -------- |
-| `Lfm3AudioForConditionalGeneration` | LFM3-Audio-2B (unavailable with Model Runner V2) | `LiquidAI/LFM3-Audio-2B` | | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/LiquidAI/LFM3-Audio-2B.md) |
-| `Lfm3OmniForConditionalGeneration` | LFM3-Omni-2B (unavailable with Model Runner V2) | `LiquidAI/LFM3-Omni-2B` | | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/LiquidAI/LFM3-Omni-2B.md) |
+| `Lfm3AudioForConditionalGeneration` | LFM3-Audio-2B | `LiquidAI/LFM3-Audio-2B` | ✅︎ | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/LiquidAI/LFM3-Audio-2B.md) |
+| `Lfm3OmniForConditionalGeneration` | LFM3-Omni-2B | `LiquidAI/LFM3-Omni-2B` | ✅︎ | | | | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/LiquidAI/LFM3-Omni-2B.md) |
 | `Qwen3OmniMoeForConditionalGeneration` | Qwen3-Omni | `Qwen/Qwen3-Omni-30B-A3B-Instruct` | ✅︎ | | | ✅︎ | [Repository](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Qwen/Qwen3-Omni.md) |
 | `Qwen2_5OmniForConditionalGeneration` | Qwen2.5-Omni | `Qwen/Qwen2.5-Omni-7B`, `Qwen/Qwen2.5-Omni-3B` | ✅︎ | ✅︎ | ✅︎ | ✅︎ | — |
 | `MingFlashOmniForConditionalGeneration` + `MingImagePipeline` | Ming-flash-omni-2.0 (omni-speech + imagegen<sup>1</sup>) | `Jonathan1909/Ming-flash-omni-2.0` | ✅︎ | | | ✅︎ | — |

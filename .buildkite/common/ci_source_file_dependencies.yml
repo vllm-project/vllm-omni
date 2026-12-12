@@ -127,6 +127,7 @@ x-lfm3: &lfm3
   - vllm_omni/model_executor/models/lfm3_audio/
   - vllm_omni/model_executor/stage_input_processors/lfm3_omni.py
   - vllm_omni/deploy/lfm3_omni.yaml
+  - vllm_omni/deploy/lfm3_omni_text.yaml
   - vllm_omni/deploy/lfm3_audio.yaml
   - vllm_omni/entrypoints/openai/tts_adapters/lfm3_omni.py
 
