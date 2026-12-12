@@ -52,7 +52,7 @@ from vllm_omni.config.omni_config import (
     BaseVllmOmniStageConfig,
     VllmOmniDiffusionStageConfig,
 )
-from vllm_omni.config.stage_config import StageType
+from vllm_omni.config.stage_config import DiffusionStageRole, StageType, resolve_diffusion_stage_role
 from vllm_omni.config.watermarking import WatermarkConfig
 from vllm_omni.diffusion.data import OmniDiffusionConfig, validate_diffusion_sleep
 from vllm_omni.distributed.omni_connectors.utils.config import (
@@ -2187,6 +2187,24 @@ def build_diffusion_config(
     )
     od_config = OmniDiffusionConfig(**{name: value for name, value in diffusion_kwargs.items() if value is not None})
 
+    stage_devices = _get_attr_or_item(metadata.runtime_cfg, "devices", None)
+    if stage_devices == "cpu":
+        stage_role = resolve_diffusion_stage_role(
+            od_config.stage_role,
+            getattr(od_config, "model_stage", None),
+        )
+        if stage_role != DiffusionStageRole.ENCODE:
+            raise ValueError(
+                f"Stage {metadata.stage_id} uses CPU execution, which is currently supported only for "
+                f"diffusion encode stages; got stage_role={stage_role.value!r}"
+            )
+        if od_config.parallel_config.world_size != 1:
+            raise ValueError(
+                f"Stage {metadata.stage_id} uses CPU execution, which currently requires world_size=1; "
+                f"got {od_config.parallel_config.world_size}"
+            )
+        od_config.execution_device = "cpu"
+
     for dimension in ("height", "width"):
         value = getattr(metadata.default_sampling_params, dimension, None)
         if isinstance(value, int) and value > 0:
@@ -2197,6 +2215,12 @@ def build_diffusion_config(
         od_config.ray_worker_env = {str(key): str(value) for key, value in runtime_env.items()}
 
     num_devices_per_stage = od_config.parallel_config.world_size
+    if od_config.execution_device == "cpu":
+        od_config.num_gpus = num_devices_per_stage
+        if metadata.cfg_kv_collect_func is not None:
+            od_config.cfg_kv_collect_func = metadata.cfg_kv_collect_func
+        return od_config
+
     device_control_env = current_omni_platform.device_control_env_var
     visible_devices_str = os.environ.get(device_control_env) if device_control_env else None
     physical_devices: list[str | int]
