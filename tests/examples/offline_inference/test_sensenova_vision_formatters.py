@@ -320,6 +320,23 @@ def test_recon3d_one_fim_per_view():
     assert p["modalities"] == ["img2img"]
 
 
+def test_caption_deploy_config(tmp_path):
+    from examples.offline_inference.sensenova_vision.end2end import _select_deploy_config
+    from vllm_omni.model_executor.models.sensenova_vision.cfg_expand import expand_sensenova_cfg_prompts_think
+
+    assert _select_deploy_config("mixed", None).endswith("sensenova_vision_think.yaml")
+    (prompt,) = _format_mixed_prompts(["caption it"], Image.new("RGB", (32, 32)))
+    companions = expand_sensenova_cfg_prompts_think(prompt, None)
+    assert companions and all(c.sampling_params_override == {"max_tokens": 1} for c in companions)
+    assert _select_deploy_config("img2img", None).endswith("sensenova_vision.yaml")
+    single = "vllm_omni/deploy/sensenova_vision_single_stage.yaml"
+    assert _select_deploy_config("mixed", single) == single
+    custom = tmp_path / "custom.yaml"
+    custom.write_text("stages: []\n")
+    with pytest.raises(ValueError, match="mixed"):
+        _select_deploy_config("mixed", str(custom))
+
+
 def test_mixed_prompt_carries_official_caption_text():
     """The mixed/caption_generate user segment must be the FULL official caption
     prompt (minus only <image>), matching upstream generate()'s enqueue."""
