@@ -941,11 +941,12 @@ def _image_from_tensor(value: torch.Tensor) -> Image.Image:
 
 
 def _encode_guide_frames(guide: MiniMaxH3TimelineGuide, video_vae: Any, height: int, width: int) -> torch.Tensor | None:
+    """Encode guide frames with checkpoint geometry and validate their packed rows."""
     if guide.frames is None:
         return None
     frames = guide.frames.detach().cpu().to(torch.uint8).contiguous()
     if guide.is_clip:
-        rows, shape = video_vae.encode_video(np.asarray(frames.numpy()))
+        rows, shape = video_vae.encode_video(frames.numpy(), reference=False)
         latent_t = int(shape[0])
     else:
         rows = video_vae.encode_image(_image_from_tensor(frames[0]))
@@ -1008,11 +1009,11 @@ def encode_media(
     emit_conditioning: bool,
     component_scope: Callable[[Any], AbstractContextManager[Any]] = nullcontext,
 ) -> MiniMaxH3EncoderMediaConditioning | None:
-    """Run codecs on participating ranks; only the output rank runs audio.
+    """Run codecs in their residency scopes and return conditioning on the output rank.
 
-    The caller selects participating ranks and configures the VAE process group.
-    Every visual participant must call this function with the same references.
-    Component scopes allow the diffusion runner to stage one codec at a time.
+    The caller configures the video VAE group. All visual participants must
+    process the same media in the same order. Only the rank with
+    ``emit_conditioning`` encodes audio and returns conditioning.
     """
     # Validate before the non-leader return so all participants reject bad input.
     audio_inputs = _effective_audio_inputs(
@@ -1038,13 +1039,13 @@ def encode_media(
                 visual_rows.append(video_vae.encode_image(image))
                 visual_shapes.append((1, image.height // 16, image.width // 16))
             for value in media.videos:
-                frames = np.asarray(value.detach().cpu().to(torch.uint8).contiguous().numpy())
+                frames = value.detach().cpu().to(torch.uint8).contiguous().numpy()
                 rows, shape = video_vae.encode_video(frames)
                 visual_rows.append(rows)
                 visual_shapes.append(tuple(int(item) for item in shape))
             if media.video_edit is not None:
-                frames = np.asarray(media.video_edit.detach().cpu().to(torch.uint8).contiguous().numpy())
-                rows, shape = video_vae.encode_video(frames)
+                frames = media.video_edit.detach().cpu().to(torch.uint8).contiguous().numpy()
+                rows, shape = video_vae.encode_video(frames, reference=False)
                 shape = tuple(int(item) for item in shape)
                 expected_shape = (media.latent_t, media.height // 16, media.width // 16)
                 expected_rows = media.latent_t * (media.height // 32) * (media.width // 32)
