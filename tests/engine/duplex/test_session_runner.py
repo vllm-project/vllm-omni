@@ -3981,7 +3981,7 @@ async def test_adopted_session_update_publishes_when_the_snapshot_fails(monkeypa
         del self
         raise RuntimeError("snapshot exploded")
 
-    h = await open_harness()
+    h = await open_harness(extra_body={"realtime_turn_detection": {"type": "server_vad", "threshold": 0.75}})
     monkeypatch.setattr(
         "vllm_omni.engine.duplex.session.engine_session.DuplexEngineSession.as_public_dict",
         explode,
@@ -3990,6 +3990,7 @@ async def test_adopted_session_update_publishes_when_the_snapshot_fails(monkeypa
         events = await h.run(commands.UpdateSession(patch=_accepted_format_patch(), event_id="evt-pub"))
         assert types(events) == ["session.updated"]
         assert h.session.config.temperature == 0.3
+        assert events[0].session["turn_detection"]["threshold"] == 0.75
         assert all(getattr(event, "code", None) != "internal_error" for event in events)
         _assert_serving_applies_adopted_session(events[0].session)
     finally:
@@ -4008,7 +4009,7 @@ async def test_adopted_session_update_publishes_when_replace_fails(monkeypatch: 
         del self, config
         raise RuntimeError("replace exploded")
 
-    h = await open_harness()
+    h = await open_harness(extra_body={"realtime_turn_detection": {"type": "server_vad", "threshold": 0.75}})
     monkeypatch.setattr(
         "vllm_omni.engine.duplex.session.engine_session.DuplexEngineSession.replace_config",
         explode,
@@ -4019,6 +4020,7 @@ async def test_adopted_session_update_publishes_when_replace_fails(monkeypatch: 
         assert types(events) == ["session.updated"]
         assert h.session.config.temperature == temperature
         assert events[0].session.get("temperature") != 0.3
+        assert events[0].session["turn_detection"]["threshold"] == 0.75
         assert all(getattr(event, "code", None) != "internal_error" for event in events)
         envelope = RealtimeEnvelope()
         envelope.apply_accepted_session(events[0].session)
@@ -4248,14 +4250,115 @@ async def test_publish_failure_after_replace_carries_the_accepted_payload(monkey
             raise RuntimeError("emit exploded")
         original(self, payload)
 
-    h = await open_harness()
+    h = await open_harness(extra_body={"realtime_turn_detection": {"type": "server_vad", "threshold": 0.75}})
     monkeypatch.setattr(SessionEmitter, "emit", flaky)
     try:
         events = await h.run(commands.UpdateSession(patch=_accepted_format_patch(), event_id="evt-emit"))
         assert calls["n"] == 1
         assert types(events) == ["session.updated"]
         assert h.session.config.temperature == 0.3
+        assert events[0].session["turn_detection"]["threshold"] == 0.75
         _assert_serving_applies_adopted_session(events[0].session)
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("disable_nested", [False, True])
+@pytest.mark.asyncio
+async def test_session_updated_keeps_effective_turn_detection_across_unrelated_updates(
+    nested: bool, disable_nested: bool
+) -> None:
+    from vllm_omni.engine.duplex.realtime_commands import translate_realtime_command
+
+    h = await open_harness()
+    try:
+        detector_fields = {"type": "server_vad", "threshold": 0.65}
+        patch: dict[str, object] = {"turn_detection": detector_fields}
+        if nested:
+            patch = {
+                "audio": {"input": {"format": {"type": "audio/pcm", "rate": 16000}, "turn_detection": detector_fields}}
+            }
+        events = await h.run(commands.UpdateSession(patch=patch))
+        assert types(events) == ["session.updated"]
+        original = events[0].session["turn_detection"]
+        assert original["type"] == "server_vad" and original["threshold"] == 0.65
+        detector = h.runner.control._detector
+        assert detector is not None
+
+        events = await h.run(commands.UpdateSession(patch={"temperature": 0.25}))
+        assert types(events) == ["session.updated"]
+        snapshot = events[0].session
+        assert snapshot["turn_detection"] == original
+        assert h.runner.control._detector is detector
+        if nested:
+            assert snapshot["audio"]["input"]["turn_detection"] == original
+            assert snapshot["audio"]["input"]["format"] == {"type": "audio/pcm", "rate": 16000}
+
+        mixed_update = {"turn_detection": original, "extra_body": {"overlap_policy": " listen_only "}}
+        events = await h.run(translate_realtime_command({"type": "session.update", "session": mixed_update}))
+        assert find(events, "error").code == "unsupported_turn_detection"
+        assert h.session.config.overlap_policy == "barge_in_on_speech"
+        assert h.runner.control._detector is detector
+
+        events = await h.run(commands.UpdateSession(patch={"overlap_policy": "listen_only"}))
+        assert types(events) == ["session.updated"]
+        assert events[0].session["overlap_policy"] == "listen_only"
+        assert events[0].session["turn_detection"] == original
+        assert h.runner.control._detector is detector
+
+        echo = events[0].to_realtime()["session"]
+        await h.run(append_audio(samples=160))
+        assert h.runner.model_state.audio_buffer.has_pending()
+        events = await h.run(translate_realtime_command({"type": "session.update", "session": echo}))
+        assert types(events) == ["session.updated"]
+        assert events[0].session["overlap_policy"] == "listen_only"
+        assert events[0].session["turn_detection"] == original
+        assert h.runner.control._detector is detector
+        assert h.runner.model_state.audio_buffer.has_pending()
+
+        conflicting_echo = {
+            "turn_detection": original,
+            "overlap_policy": "listen_only",
+            "extra_body": {"overlap_policy": "barge_in_on_speech"},
+        }
+        events = await h.run(commands.UpdateSession(patch=conflicting_echo))
+        assert find(events, "error").code == "unsupported_turn_detection"
+        assert h.session.config.overlap_policy == "listen_only"
+        assert h.runner.control._detector is detector
+
+        changed = {"turn_detection": {**original, "threshold": 0.75}, "overlap_policy": "listen_only"}
+        events = await h.run(translate_realtime_command({"type": "session.update", "session": changed}))
+        assert find(events, "error").code == "unsupported_turn_detection"
+        assert h.runner.control._detector is detector
+
+        events = await h.run(
+            commands.UpdateSession(
+                patch={"extra_body": {"realtime_turn_detection": {"type": "server_vad", "threshold": 0.9}}}
+            )
+        )
+        assert find(events, "error").code == "unsupported_turn_detection"
+        assert h.runner.control._detector is detector
+
+        disable_patch: dict[str, object] = {"turn_detection": None}
+        if disable_nested:
+            disable_patch = {"audio": {"input": {"turn_detection": None}}}
+        events = await h.run(commands.UpdateSession(patch=disable_patch))
+        assert find(events, "error").code == "unsupported_turn_detection"
+        assert h.runner.control._detector is detector
+        assert h.runner.model_state.audio_buffer.has_pending()
+        await h.run(commands.ClearInput())
+        h.runner.control._detector = None
+        events = await h.run(translate_realtime_command({"type": "session.update", "session": echo}))
+        assert find(events, "error").code == "unsupported_turn_detection"
+        assert h.session.as_public_dict()["turn_detection"] == original
+        events = await h.run(commands.UpdateSession(patch=disable_patch))
+        assert types(events) == ["session.updated"]
+        snapshot = events[0].session
+        assert snapshot["turn_detection"] is None
+        assert h.runner.control._detector is None
+        if nested or disable_nested:
+            assert snapshot["audio"]["input"]["turn_detection"] is None
     finally:
         await close_harness(h)
 
@@ -4927,6 +5030,10 @@ async def test_semantic_vad_is_not_started_for_an_auto_responding_session() -> N
     h = await open_harness(auto_response=True, extra_body={"realtime_turn_detection": {"type": "semantic_vad"}})
     try:
         assert h.runner.control._detector is None
+        assert h.session.as_public_dict()["turn_detection"] is None
+        events = await h.run(commands.UpdateSession(patch={"temperature": 0.25}))
+        assert types(events) == ["session.updated"]
+        assert events[0].session["turn_detection"] is None
     finally:
         await close_harness(h)
 

@@ -680,7 +680,10 @@ class DuplexSessionConfig:
             DUPLEX_REALTIME_CAPABILITIES,
             duplex_response_format,
         )
-        from vllm_omni.engine.duplex.turn_detection import normalize_turn_detection_session_payload
+        from vllm_omni.engine.duplex.turn_detection import (
+            normalize_turn_detection_session_payload,
+            validate_realtime_turn_detection,
+        )
         from vllm_omni.protocol.duplex import (
             RealtimeInputDefaults,
             input_audio_transcription_config,
@@ -691,13 +694,10 @@ class DuplexSessionConfig:
         )
 
         payload: dict[str, object] = dict(session_payload)
-        # One session check for every consumer (ENTRY-INV-002): the same
-        # capability object ``translate_realtime_command`` uses, so a session
-        # object is accepted or refused identically whichever door it came in.
         rejection = validate_session_payload(payload, capabilities=DUPLEX_REALTIME_CAPABILITIES)
         if rejection is not None:
             raise DuplexConfigError(rejection.message, code=rejection.code, param=rejection.param)
-        normalize_turn_detection_session_payload(payload)
+        has_public_detector, _ = normalize_turn_detection_session_payload(payload)
         defaults = RealtimeInputDefaults().with_session_payload(payload)
         payload.update(realtime_overlap_fields(payload))
 
@@ -706,6 +706,16 @@ class DuplexSessionConfig:
         audio_output = audio_config.get("output") if isinstance(audio_config, dict) else None
         extra_body_payload = payload.get("extra_body")
         extra_body: dict[str, object] = dict(extra_body_payload) if isinstance(extra_body_payload, dict) else {}
+        if not has_public_detector and "realtime_turn_detection" in extra_body:
+            invalid_detector = validate_realtime_turn_detection(
+                {"turn_detection": extra_body["realtime_turn_detection"]}
+            )
+            if invalid_detector is not None:
+                raise DuplexConfigError(
+                    invalid_detector,
+                    code="unsupported_turn_detection",
+                    param="extra_body.realtime_turn_detection",
+                )
         if TOOL_RESULT_TIMEOUT_KEY in payload:
             # Accepted at the top level like ``idle_timeout_s``; an invalid value
             # is rejected by ``resolve_tool_result_timeout_s``, never ignored.
@@ -953,9 +963,15 @@ class DuplexSessionConfig:
                         code="function_call_policy_update_unsupported",
                         param=key,
                     )
-        if isinstance(payload.get("extra_body"), dict):
-            self.extra_body.update(payload["extra_body"])
-            extra = payload["extra_body"]
+        if isinstance(extra_body_patch, dict):
+            extra = extra_body_patch
+            if "realtime_turn_detection" in extra:
+                raise DuplexConfigError(
+                    "Set turn_detection on the realtime session or its audio.input object",
+                    code="unsupported_turn_detection",
+                    param="extra_body.realtime_turn_detection",
+                )
+            self.extra_body.update(extra)
             if isinstance(extra.get("overlap_policy"), str):
                 self.overlap_policy = self._normalize_overlap_policy(str(extra["overlap_policy"]))
             if isinstance(extra.get("playback_commit_policy"), str):

@@ -26,6 +26,7 @@ existing importers. The canonical definitions are in
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import partial
 from typing import cast
 
 from vllm_omni.engine.duplex.commands import (
@@ -84,7 +85,9 @@ from vllm_omni.protocol.duplex import (
 )
 
 
-def _validate_duplex_turn_detection(session_payload: Mapping[str, object]) -> str | None:
+def _validate_duplex_turn_detection(
+    session_payload: Mapping[str, object], *, allow_listen_only_with_detector: bool = False
+) -> str | None:
     """The duplex engine's answer for ``turn_detection`` on a session object.
 
     Imported lazily: the validator lives with the Silero VAD backend, and a
@@ -92,12 +95,17 @@ def _validate_duplex_turn_detection(session_payload: Mapping[str, object]) -> st
     """
     from vllm_omni.engine.duplex.turn_detection import validate_realtime_turn_detection
 
-    return validate_realtime_turn_detection(session_payload)
+    return validate_realtime_turn_detection(
+        session_payload, allow_listen_only_with_detector=allow_listen_only_with_detector
+    )
 
 
 #: What the duplex engine can serve, for the shared session-object validator.
 DUPLEX_REALTIME_CAPABILITIES = RealtimeProtocolCapabilities(
     validate_turn_detection=_validate_duplex_turn_detection,
+)
+_DUPLEX_REALTIME_UPDATE_CAPABILITIES = RealtimeProtocolCapabilities(
+    validate_turn_detection=partial(_validate_duplex_turn_detection, allow_listen_only_with_detector=True),
 )
 
 
@@ -163,7 +171,7 @@ def translate_realtime_command(
     if event_type == "session.update":
         session = payload.get("session")
         session_payload: Mapping[str, object] = session if isinstance(session, dict) else payload
-        rejection = validate_session_payload(session_payload, capabilities=DUPLEX_REALTIME_CAPABILITIES)
+        rejection = validate_session_payload(session_payload, capabilities=_DUPLEX_REALTIME_UPDATE_CAPABILITIES)
         if rejection is not None:
             raise DuplexCommandError(rejection.message, code=rejection.code, event_id=event_id)
         return UpdateSession(event_id=event_id, patch=dict(session_payload))

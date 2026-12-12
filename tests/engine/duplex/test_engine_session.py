@@ -819,6 +819,10 @@ def test_from_realtime_validates_turn_detection():
         DuplexSessionConfig.from_realtime({"overlap_policy": "barge_in_on_speech"})
     assert excinfo.value.code == "unsupported_turn_detection"
 
+    with pytest.raises(DuplexConfigError) as excinfo:
+        DuplexSessionConfig.from_realtime({"turn_detection": {"type": "server_vad"}, "overlap_policy": "listen_only"})
+    assert excinfo.value.code == "unsupported_turn_detection"
+
     server_vad = DuplexSessionConfig.from_realtime({"turn_detection": {"type": "server_vad"}})
     assert server_vad.overlap_policy == DuplexOverlapPolicy.BARGE_IN_ON_SPEECH.value
     assert server_vad.extra_body["realtime_turn_detection"]["threshold"] == 0.5
@@ -826,6 +830,87 @@ def test_from_realtime_validates_turn_detection():
     model_owned = DuplexSessionConfig.from_realtime({"turn_detection": None})
     assert model_owned.overlap_policy == DuplexOverlapPolicy.LISTEN_ONLY.value
     assert model_owned.extra_body["realtime_turn_detection"] is None
+
+
+def test_from_realtime_rejects_vad_threshold_outside_float_range():
+    with pytest.raises(DuplexConfigError) as excinfo:
+        DuplexSessionConfig.from_realtime({"turn_detection": {"type": "server_vad", "threshold": 10**400}})
+    assert excinfo.value.code == "unsupported_turn_detection"
+
+
+def test_from_realtime_honors_nested_turn_detection_disable():
+    config = DuplexSessionConfig.from_realtime(
+        {"audio": {"input": {"turn_detection": None}}, "turn_detection": {"type": "server_vad"}}
+    )
+    assert config.overlap_policy == DuplexOverlapPolicy.LISTEN_ONLY.value
+    assert config.extra_body["realtime_turn_detection"] is None
+
+
+def test_from_realtime_rejects_a_conflicting_secondary_overlap_policy():
+    with pytest.raises(DuplexConfigError) as excinfo:
+        DuplexSessionConfig.from_realtime(
+            {"turn_detection": None, "extra_body": {"overlap_policy": "barge_in_on_speech"}}
+        )
+    assert excinfo.value.code == "unsupported_turn_detection"
+
+
+def test_from_realtime_validates_legacy_turn_detection():
+    body = {"overlap_policy": "listen_only", "realtime_turn_detection": {"type": "server_vad", "threshold": 0.75}}
+    config = DuplexSessionConfig.from_realtime({"extra_body": body})
+    assert config.overlap_policy == "listen_only"
+    assert config.extra_body["realtime_turn_detection"]["threshold"] == 0.75
+
+    body["realtime_turn_detection"] = {"type": "server_vad", "interrupt_response": False}
+    with pytest.raises(DuplexConfigError) as excinfo:
+        DuplexSessionConfig.from_realtime({"extra_body": body})
+    assert excinfo.value.code == "unsupported_turn_detection"
+    assert excinfo.value.param == "extra_body.realtime_turn_detection"
+
+    config = DuplexSessionConfig.from_realtime({"extra_body": body, "audio": {"input": {"turn_detection": None}}})
+    assert config.extra_body["realtime_turn_detection"] is None
+
+
+@pytest.mark.parametrize("detector_type", ["server_vad", "semantic_vad"])
+def test_public_snapshot_uses_supported_detector_fields(detector_type):
+    private = {"type": detector_type, "local_marker": b"typed-only"}
+    session = _session(
+        config=DuplexSessionConfig(
+            extra_body={
+                "realtime_turn_detection": private,
+                "realtime_audio": {"input": {"turn_detection": private}},
+            }
+        )
+    )
+
+    snapshot = session.as_public_dict()
+    public = snapshot["turn_detection"]
+    assert public["type"] == detector_type
+    assert set(public) == (
+        {"type", "create_response", "interrupt_response", "eagerness"}
+        if detector_type == "semantic_vad"
+        else {
+            "type",
+            "create_response",
+            "interrupt_response",
+            "threshold",
+            "prefix_padding_ms",
+            "silence_duration_ms",
+            "min_speech_duration_ms",
+        }
+    )
+    assert snapshot["audio"]["input"]["turn_detection"] == public
+    assert session.config.extra_body["realtime_turn_detection"] == private
+
+
+@pytest.mark.parametrize("extra_key", ["realtime_audio", "realtime_session_payload"])
+def test_public_snapshot_does_not_advertise_unvalidated_nested_turn_detection(extra_key):
+    audio: dict[str, object] = {"input": {"turn_detection": {"type": "server_vad"}}}
+    extra_value: dict[str, object] = audio if extra_key == "realtime_audio" else {"audio": audio}
+    session = _session(config=DuplexSessionConfig(extra_body={extra_key: extra_value}))
+
+    snapshot = session.as_public_dict()
+    assert snapshot["turn_detection"] is None
+    assert snapshot["audio"]["input"]["turn_detection"] is None
 
 
 def test_from_realtime_maps_wire_fields_and_stores_realtime_keys_in_extra_body():

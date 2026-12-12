@@ -51,6 +51,7 @@ from vllm_omni.engine.duplex.session.lease import (
     DuplexLeaseState,
 )
 from vllm_omni.engine.duplex.session.perf_ledger import SessionPerfLedger
+from vllm_omni.engine.duplex.turn_detection import set_realtime_turn_detection_snapshot
 from vllm_omni.metrics.stats import (
     DUPLEX_STAGE_TABLE_EXCLUDE,
     OrchestratorAggregator,
@@ -2419,8 +2420,6 @@ class DuplexEngineSession:
         if realtime_noise_reduction is not None:
             payload["input_audio_noise_reduction"] = realtime_noise_reduction
         realtime_audio = _copy_mapping(extra_body.get("realtime_audio"))
-        if realtime_audio is not None:
-            payload["audio"] = realtime_audio
         realtime_tracing = extra_body.get("realtime_tracing")
         if isinstance(realtime_tracing, str):
             payload["tracing"] = realtime_tracing
@@ -2433,6 +2432,9 @@ class DuplexEngineSession:
             for key, value in copied_session.items():
                 if key not in payload and key != "extra_body":
                     payload[key] = value
+        if realtime_audio is not None:
+            payload["audio"] = realtime_audio
+        set_realtime_turn_detection_snapshot(payload, extra_body.get("realtime_turn_detection"))
         return payload
 
 
