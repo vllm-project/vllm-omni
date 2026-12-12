@@ -49,6 +49,7 @@ from vllm_omni.model_executor.models.sensenova_vision.cfg_expand import IMG2IMG_
 from vllm_omni.model_executor.models.sensenova_vision.configuration_sensenova_vision import (
     SENSENOVA_VISION_PREPROCESSOR_CONFIG as _SENSENOVA_VISION_PREPROCESSOR_CONFIG,
 )
+from vllm_omni.model_executor.models.sensenova_vision.prompt_utils import resolve_mode
 from vllm_omni.outputs.output_metadata import DiffusionMetadata, DiffusionPayload, DiffusionPayloadValue
 
 if TYPE_CHECKING:
@@ -792,20 +793,8 @@ class SenseNovaVisionPipeline(SenseNovaVisionSingleStageMixin, BagelPipeline):
         if params is None:
             return
 
-        mode = None
         prompt = req.prompts[0] if req.prompts else None
-        if isinstance(prompt, dict):
-            mode = prompt.get("mode") or prompt.get("sensenova_vision_mode")
-
-        if not mode:
-            # No explicit mode: text-only output uses understanding-style
-            # defaults, otherwise use "generate" image defaults.
-            modalities = prompt.get("modalities", []) if isinstance(prompt, dict) else []
-            if "text" in modalities and "image" not in modalities:
-                mode = "understanding"
-            else:
-                mode = "generate"
-
+        mode = resolve_mode(prompt, params)
         defaults = SenseNovaVisionGenParams.from_base_params(mode)
         extra_args = dict(getattr(params, "extra_args", None) or {})
 
@@ -820,7 +809,7 @@ class SenseNovaVisionPipeline(SenseNovaVisionSingleStageMixin, BagelPipeline):
         extra_args.setdefault("max_think_tokens", defaults.max_think_token_n)
         extra_args.setdefault("do_sample", defaults.do_sample)
         extra_args.setdefault("text_temperature", defaults.text_temperature)
-        extra_args.setdefault("sensenova_vision_mode", mode)
+        extra_args["sensenova_vision_mode"] = mode
         if defaults.extra:
             for k, v in defaults.extra.items():
                 extra_args.setdefault(k, v)

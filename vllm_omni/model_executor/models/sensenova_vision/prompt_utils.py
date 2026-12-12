@@ -126,7 +126,7 @@ def bridge_think_text_to_image(
     still passes ``prompt`` through.
     """
     text = _extract_stage0_text(source_outputs)
-    if text and sampling_params is not None and _mode_surfaces_text(prompt):
+    if text and sampling_params is not None and resolve_mode(prompt, sampling_params) in THINK_TEXT_MODES:
         extra = getattr(sampling_params, "extra_args", None)
         if extra is None:
             extra = {}
@@ -140,17 +140,18 @@ def bridge_think_text_to_image(
     return prompt
 
 
-def _mode_surfaces_text(prompt: Any | None) -> bool:
-    """Whether the request's mode should lift AR text into the DiT output.
-
-    Only thinking modes (``caption_generate`` / ``think_*``) surface AR text;
-    dense / edit / generate / understanding modes decode no meaningful text (or
-    a 1-token artifact when AR ``max_tokens`` is clamped), so they must not.
-    """
-    if not isinstance(prompt, dict):
-        return False
-    mode = prompt.get("mode") or prompt.get("sensenova_vision_mode")
-    return mode in THINK_TEXT_MODES
+def resolve_mode(prompt: Any, sampling_params: Any) -> str:
+    """Resolve prompt and serving selectors before applying any task defaults."""
+    fields = prompt if isinstance(prompt, dict) else {}
+    extra = getattr(sampling_params, "extra_args", None) or {}
+    selectors = fields.get("mode"), fields.get("sensenova_vision_mode"), extra.get("sensenova_vision_mode")
+    modes = [mode for mode in selectors if mode]
+    if modes:
+        if any(mode != modes[0] for mode in modes):
+            raise ValueError(f"Conflicting SenseNova-Vision modes: {modes}")
+        return modes[0]
+    modalities = fields.get("modalities") or ()
+    return "understanding" if "text" in modalities and "image" not in modalities else "generate"
 
 
 def _extract_stage0_text(source_outputs: list[Any]) -> str | None:
@@ -172,6 +173,7 @@ def _extract_stage0_text(source_outputs: list[Any]) -> str | None:
 
 
 __all__ = [
+    "resolve_mode",
     "build_think_prompt",
     "bridge_think_text_to_image",
     "THINK_TEXT_MODES",
