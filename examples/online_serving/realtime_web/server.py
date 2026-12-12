@@ -379,8 +379,8 @@ def build_app(
         raise ValueError(f"Unknown profile: {profile}")
     if turn_mode not in {"manual", "vad", "semantic_vad"}:
         raise ValueError(f"Unknown turn mode: {turn_mode}")
-    if turn_mode == "semantic_vad" and profile != "qwen3-turn":
-        raise ValueError("--semantic-vad requires --profile qwen3-turn")
+    if turn_mode == "semantic_vad" and profile not in {"qwen3-turn", "aura-ptt"}:
+        raise ValueError("--semantic-vad requires --profile qwen3-turn or aura-ptt")
     if profile == "qwen3-turn" and ref_audio:
         raise ValueError("Qwen3 profile does not accept --ref-audio")
     if profile == "aura-ptt" and ref_audio:
@@ -452,6 +452,7 @@ def build_app(
             async with websockets.connect(
                 backend_url,
                 max_size=64 * 1024 * 1024,
+                ping_interval=None,
             ) as backend:
                 tool_followups = {
                     "count": 0,
@@ -522,7 +523,7 @@ def main(default_profile: str = "minicpm-native", tool_executor: ToolExecutor | 
         dest="turn_mode",
         action="store_const",
         const="semantic_vad",
-        help="Qwen3 semantic turn detection (requires the Smart Turn artifact).",
+        help="Semantic turn detection for Qwen3 or AURA (requires the Smart Turn artifact).",
     )
     parser.set_defaults(turn_mode="manual")
     parser.add_argument("--speech-input", action="store_true", help="Enable JoyAI microphone input (ASR deployment).")

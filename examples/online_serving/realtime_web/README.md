@@ -11,6 +11,8 @@ This implements [RFC #7222](https://github.com/vllm-project/vllm-omni/issues/722
 | `qwen3-turn --vad` | Server detects trailing silence; speech interrupts replies | Sampled frames with each spoken turn | Yes |
 | `qwen3-turn --semantic-vad` | Silero detects pauses; Smart Turn checks completion; speech interrupts replies | Sampled frames with each spoken turn | Yes |
 | `aura-ptt` | Hold **Hold to talk**; release commits. Hold also stops local playback | Sticky frames with speech; vision-follow every 2 frames only while unlocked (locked from PTT release until text-final / listen) | Yes |
+| `aura-ptt --vad` | Server detects trailing silence; speech interrupts replies | Sticky frames with each spoken turn; no vision-follow | Yes |
+| `aura-ptt --semantic-vad` | Silero detects pauses; Smart Turn checks completion; speech interrupts replies | Sticky frames with each spoken turn | Yes |
 | `joyai-turn` | Latest observation once per second while idle, or **Send observation**; waits for response completion and playback | Camera frames without audio input | Yes |
 | `joyai-turn --speech-input` | Hold to talk; release commits speech, then camera observations resume while idle | Latest frame with speech and camera-only observations | Yes |
 | `joyai-turn --speech-input --vad` | Server detects trailing silence; speech interrupts replies | Latest frame with each utterance; no automatic camera-only commits | Yes |
@@ -57,6 +59,15 @@ Or select the profile on the shared host:
 
 ```bash
 python -m examples.online_serving.realtime_web --profile aura-ptt \
+    --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --port 7862
+```
+
+`--vad` switches the same profile to Silero server VAD (pause ~500 ms to
+commit). Keep **Camera** on. The backend yaml must set
+`duplex_session.server_vad_model_path`.
+
+```bash
+python -m examples.online_serving.realtime_web --profile aura-ptt --vad \
     --ws-backend ws://127.0.0.1:8099 --model aurateam/AURA --port 7862
 ```
 
@@ -339,9 +350,10 @@ This Qwen3 UI profile requires the server-VAD deployment above.
 
 - `--backend` / `--ws-backend`: backend WebSocket origin (not the full `/v1/realtime` URL).
 - `--model`: override the wrapper's model name.
-- `--manual` / `--vad` / `--semantic-vad`: Qwen turn control; manual turns are
-  the default. `--vad` uses Silero only; `--semantic-vad` requires `qwen3-turn`
-  and both Silero and Smart Turn artifacts (see [Semantic VAD](#semantic-vad-silero--smart-turn)).
+- `--manual` / `--vad` / `--semantic-vad`: turn control; manual turns are
+  the default. `--vad` uses Silero only; `--semantic-vad` is for `qwen3-turn`
+  or `aura-ptt` and needs both Silero and Smart Turn artifacts (see
+  [Semantic VAD](#semantic-vad-silero--smart-turn)).
 - `--public-realtime-url`: optional browser-visible WebSocket URL; otherwise the
   static host proxies `/v1/realtime` on the same origin.
 - `--host`, `--port`: UI bind address and port (default port 7862).

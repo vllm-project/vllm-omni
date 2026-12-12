@@ -114,10 +114,11 @@ def decide(
     if not is_speech:
         frames = payload.get("video_frames")
         has_vision = isinstance(frames, list) and any(isinstance(frame, str) and frame for frame in frames)
-        if has_vision and session.capabilities.allows_video_without_audio():
-            # Same exception as the idle turn-mode path: video without speech is
-            # is_speech=False + a frame. Dropping it while TTS is still playing
-            # leaves Stage0 unsubmitted (empty llm).
+        has_pcm = bool(payload.get("audio") or event.get("audio"))
+        # Video-only observations still follow while TTS plays. A sticky JPEG on
+        # a mic chunk is not vision-follow: buffering that PCM commits speaker
+        # echo as the next user turn, and AURA answers <|silent|>.
+        if has_vision and session.capabilities.allows_video_without_audio() and not has_pcm:
             return {
                 "action": "listen",
                 "reason": "vision_follow",
@@ -166,15 +167,24 @@ def decide(
     if policy == DuplexOverlapPolicy.BARGE_IN_ON_SPEECH.value:
         speech_started = vad_speech_started(event, payload)
         if speech_started is False:
+            if vad_speech_active(event, payload) or vad_speech_stopped(event, payload):
+                return {
+                    "action": "listen",
+                    "reason": "server_vad_utterance_active",
+                    "duration_ms": duration_ms,
+                    "overlap_speech_ms": session.overlap_speech_ms,
+                    "buffer_audio": True,
+                    "defer_runtime_append": False,
+                    "force_listen": True,
+                    "preserve_realtime_input": True,
+                }
+            session.reset_overlap_speech()
             return {
-                "action": "listen",
-                "reason": "server_vad_utterance_active",
+                "action": "drop",
+                "reason": "silence_or_noise",
                 "duration_ms": duration_ms,
                 "overlap_speech_ms": session.overlap_speech_ms,
-                "buffer_audio": True,
-                "defer_runtime_append": False,
-                "force_listen": True,
-                "preserve_realtime_input": True,
+                "buffer_audio": False,
             }
         return {
             "action": "barge_in",
@@ -230,6 +240,24 @@ def vad_speech_started(event: Mapping[str, object], payload: Mapping[str, object
         if isinstance(vad, Mapping) and isinstance(vad.get("speech_started"), bool):
             return bool(vad["speech_started"])
     return None
+
+
+def vad_speech_active(event: Mapping[str, object], payload: Mapping[str, object]) -> bool:
+    for source in (event, payload):
+        vad = source.get("vad")
+        if isinstance(vad, Mapping) and vad.get("speech_active") is True:
+            return True
+        if source.get("speech_active") is True:
+            return True
+    return False
+
+
+def vad_speech_stopped(event: Mapping[str, object], payload: Mapping[str, object]) -> bool:
+    for source in (event, payload):
+        vad = source.get("vad")
+        if isinstance(vad, Mapping) and vad.get("speech_stopped") is True:
+            return True
+    return False
 
 
 def event_requests_barge_in(event: Mapping[str, object]) -> bool:

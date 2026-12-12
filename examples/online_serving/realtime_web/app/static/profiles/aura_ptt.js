@@ -13,30 +13,43 @@
     return parts.join('');
   }
 
-  profiles['aura-ptt'] = () => ({
+  profiles['aura-ptt'] = (config = {}) => {
+    const semantic = config.turnMode === 'semantic_vad';
+    const vad = config.turnMode === 'vad' || semantic;
+    const hint = 'Check the AURA duplex serve (run_duplex_smoke_serve.sh) and --ws-backend port.';
+    const vadHint = hint + ' --vad needs duplex_session.server_vad_model_path (Silero ONNX) on the backend.';
+    const semanticHint = hint + ' --semantic-vad needs duplex_session.semantic_vad_model_path (Smart Turn ONNX) on the backend.';
+    return {
     title: 'AURA Realtime',
-    eyebrow: 'Push-to-talk duplex',
-    policy: 'Hold to talk • release to commit',
-    description:
-      'Hold to talk, release to send. Camera stays on whether you speak or not. '
-    + 'Holding the button stops local playback.',
-    waiting: 'Ready',
+    eyebrow: semantic ? 'Semantic VAD duplex' : vad ? 'Server VAD duplex' : 'Push-to-talk duplex',
+    policy: semantic ? 'Speak and pause • semantic commit' : vad ? 'Speak and pause • server commits' : 'Hold to talk • release to commit',
+    description: semantic
+      ? 'Pause to send your turn; speak again to interrupt. Complete turns wait about 1.2 s before the semantic check; incomplete turns may wait up to 4 s. Between utterances the camera still submits, so the model can speak first (same vision-follow as PTT, video-only so it does not fight VAD). Requires Silero and the pre-downloaded Smart Turn artifact.'
+      : vad
+      ? 'Speak, then pause about 500 ms to send. Keep talking to interrupt the reply. Between utterances the camera still submits, so the model can speak first (same vision-follow as PTT, video-only so it does not fight Silero). Requires Silero server VAD on the backend.'
+      : 'Hold to talk, release to send. Camera stays on whether you speak or not. Holding the button stops local playback.',
+    waiting: vad ? 'Waiting for you' : 'Ready',
     camera: true,
+    cameraMaxDimension: 448,
     // Display only. Shared CSS puts .camera-preview-large on its own row.
     // Other profiles keep the 96×72 preview in index.html.
     cameraPreviewLarge: true,
     playbackAck: true,
     clientCommit: false,
-    pushToTalk: true,
+    pushToTalk: !vad,
     stickyCamera: true,
+    requireVideoFrames: true,
+    autoCamera: vad,
     // OmniInteract / Native AURA clock: 2 fps. Other profiles omit this and stay at 1 s.
     cameraIntervalMs: 500,
+    // Idle camera observations. PTT uses silent PCM + commit; VAD uses
+    // video-only + an explicit commit so Silero does not treat the pad as a turn.
     visionFollowWhileSpeaking: true,
     // Pitch-preserving time-stretch. 1 keeps the shared worklet's 1:1 copy.
     playbackSpeed: 1,
     // First codec packet is 8 frames (0.64s). Wait for a second packet unless
     // the turn already finished inside the first one (drain starts immediately).
-    holdPlaybackUntilSecondChunk: true,
+    holdPlaybackUntilSecondChunk: !vad,
     // Grounding boxes are 0–1000 on the frame the model saw. The page draws
     // them; Talker never receives the tokens.
     presentAssistantText(text) {
@@ -61,7 +74,9 @@
       };
     },
     deduplicateTranscript: true,
+    // Match Qwen3 --vad: mic stays open during TTS (halfDuplex false).
     halfDuplex: false,
+    waitForResponseDone: vad,
     closeSession: true,
     reconnectEachTurn: false,
     readyEvent: 'session.updated',
@@ -79,25 +94,67 @@
     initialMessages(config, instructions) {
       const session = {
         modalities: ['audio', 'text'],
-        extra_body: { auto_response: true },
+        // auto_response=true is MiniCPM-style continuous decode. Combined with
+        // server_vad it suppresses VAD commits (_maybe_commit_vad_turn).
+        extra_body: { auto_response: !vad },
       };
+      if (vad) {
+        session.audio = {
+          input: {
+            format: { type: 'audio/pcm', rate: 16000 },
+            turn_detection: semantic
+              ? {
+                  type: 'semantic_vad',
+                  eagerness: 'auto',
+                  create_response: true,
+                  interrupt_response: true,
+                }
+              : {
+                  type: 'server_vad',
+                  threshold: 0.5,
+                  prefix_padding_ms: 300,
+                  silence_duration_ms: 500,
+                  create_response: true,
+                  interrupt_response: true,
+                },
+          },
+        };
+        session.overlap_policy = 'barge_in_on_speech';
+      }
       if (instructions) session.instructions = instructions;
       return [{ type: 'session.update', session }];
     },
     append(audio, frame, opts) {
-      const isSpeech = !opts || opts.isSpeech !== false;
       const event = {
         type: 'input_audio_buffer.append',
         audio,
         format: 'pcm16',
         sample_rate_hz: 16000,
-        is_speech: isSpeech,
       };
+      // VAD owns speech; a sticky is_speech=true makes every chunk look like
+      // barge-in overlap while TTS is still playing.
+      if (!vad) event.is_speech = !opts || opts.isSpeech !== false;
       const frames = Array.isArray(frame) ? frame.filter(Boolean) : (frame ? [frame] : []);
       if (frames.length) event.video_frames = frames;
       return event;
     },
-    commitMessages: () => [{ type: 'input_audio_buffer.commit', create_response: true }],
+    visionFollowAppend(frames) {
+      const event = {
+        type: 'input_audio_buffer.append',
+        format: 'pcm16',
+        sample_rate_hz: 16000,
+        is_speech: false,
+      };
+      const list = Array.isArray(frames) ? frames.filter(Boolean) : (frames ? [frames] : []);
+      if (list.length) event.video_frames = list;
+      return event;
+    },
+    commitMessages: (opts) => {
+      if (!vad || (opts && opts.visionFollow)) {
+        return [{ type: 'input_audio_buffer.commit', create_response: true }];
+      }
+      return [];
+    },
     ack(responseId, playedMs) {
       return {
         type: 'playback.ack',
@@ -108,6 +165,13 @@
       };
     },
     mapEvent(event) {
+      if (vad && event.type === 'input_audio_buffer.speech_started') return { kind: 'interrupt', userSpeech: true };
+      if (vad && event.type === 'input_audio_buffer.speech_stopped') return { kind: 'vadIdle' };
+      if (vad && (event.type === 'output_audio_buffer.cleared' ||
+          (event.type === 'response.done' && event.response?.status === 'cancelled'))) {
+        return { kind: 'interrupt', responseId: event.response_id || event.response?.id || null };
+      }
+      if (vad && event.type === 'input_audio_buffer.committed') return { kind: 'begin' };
       if (event.type === 'response.listen') return { kind: 'listen' };
       // A call-only response: the UI server runs the tool and sends the
       // result + response.create, so this done must not reopen vision-follow.
@@ -145,8 +209,19 @@
           responseId: event.response_id || event.response?.id || null,
         };
       }
-      return profiles.event(event);
+      const action = profiles.event(event);
+      if (action.kind === 'error' && action.code === 'server_vad_initialization_failed') {
+        action.message = 'Server VAD could not load Silero. Set duplex_session.server_vad_model_path and restart vllm serve.';
+      } else if (action.kind === 'error' && action.code === 'semantic_vad_unavailable') {
+        return {
+          ...action,
+          fatal: true,
+          message: 'Semantic VAD could not load Smart Turn. Set duplex_session.semantic_vad_model_path and restart vllm serve; or restart this UI with --vad for Silero-only turns. ' + action.message,
+        };
+      }
+      return action;
     },
-    connectionHint: 'Check the AURA duplex serve (run_duplex_smoke_serve.sh) and --ws-backend port.',
-  });
+    connectionHint: semantic ? semanticHint : vad ? vadHint : hint,
+  };
+  };
 })(globalThis);

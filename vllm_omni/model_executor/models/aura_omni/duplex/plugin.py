@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 import pybase64 as base64
+from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
 from vllm.sampling_params import SamplingParams
 
@@ -53,6 +54,7 @@ from vllm_omni.model_executor.stage_input_processors.aura_omni import (
 # v1 id, kept for callers that compare against the Qwen3-VL silent token.
 # The live family is ``AuraDuplexPlugin._profile``, chosen from stage stop ids.
 AURA_SILENT_TOKEN_ID = AURA_V1.silent_id
+logger = init_logger(__name__)
 
 _PRIVATE_KEYS = frozenset(
     {
@@ -551,7 +553,15 @@ class AuraDuplexPlugin(DuplexModelPlugin):
             return
         from vllm_omni.model_executor.models.aura_omni.duplex.history import get_or_create_session_history
 
-        get_or_create_session_history(session_id).commit_turn(assistant_text or SILENT_TEXT)
+        history = get_or_create_session_history(session_id)
+        history.commit_turn(assistant_text or SILENT_TEXT)
+        logger.info(
+            "[aura-history] commit session=%s msgs=%d pending=%s text=%r",
+            session_id,
+            len(history.messages),
+            history.pending_user,
+            (assistant_text or "")[:80],
+        )
 
     def release_concurrent_turn_requests(
         self,
