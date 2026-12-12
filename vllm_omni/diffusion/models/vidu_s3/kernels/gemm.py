@@ -480,11 +480,13 @@ W4A8_TILES = [
 ]
 
 # The INT32 dot is exact and the FP32 epilogue is per element, so every
-# candidate returns the same bits: the tile only changes speed.
+# candidate returns the same bits: the tile only changes speed. The choices are
+# kept in Triton's disk cache, so a restarted server does not tune again.
 _packed_matmul_tuned = triton.autotune(
     configs=W4A8_TILES,
     key=["ROW_BUCKET", "N", "PADDED_K"],
     prune_configs_by={"early_config_prune": _prune_w4a8_tiles},
+    cache_results=True,
 )(_packed_matmul)
 
 

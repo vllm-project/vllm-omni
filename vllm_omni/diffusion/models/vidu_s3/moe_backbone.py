@@ -19,7 +19,7 @@ from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
 from vllm_omni.platforms import current_omni_platform
 
-from .kernels.moe_gemm import ExpertRouting, dispatch
+from .kernels.moe_gemm import ExpertRouting, dispatch, expert_tuning_rows
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
 from .kernels.shuffle_weighted_sum import shuffle_weighted_sum
 from .kv_history import BODY_FRAMES, CACHE_FRAME_LIMITS, ViduS3PagedHistory
@@ -201,6 +201,50 @@ class ViduS3MoEBackbone(nn.Module):
         self.avatar_reference_cache: list[AvatarReferenceKV] = []
         self.references = ()
         self.static_conditions = ()
+
+    @torch.inference_mode()
+    def warm_up_gemm_tiles(self, *, dense_rows: int, expert_tokens: int) -> None:
+        """Autotune the W4A8 tiles before the first request instead of during it.
+
+        The tuned kernels key on the power-of-two bucket of their rows, so one
+        product per bucket tunes every layer of the same shape. ``dense_rows``
+        bounds the dense products and ``expert_tokens`` the tokens routed to
+        the experts; larger shapes still tune on first use.
+        """
+        if self.device.type != "cuda":
+            return
+        dense: dict[tuple[int, int], W4A8Linear] = {}
+        grouped: dict[tuple[int, int, int], GroupedW4A8Linear] = {}
+        top_k = 1
+        for module in self.modules():
+            # x_qkv and x_proj hold an INT8 weight for cuBLAS and are not tuned.
+            if isinstance(module, W4A8Linear) and module.weight.dtype == torch.uint8:
+                dense.setdefault((module.weight.shape[0], module.in_features), module)
+            elif isinstance(module, MoE):
+                top_k = max(top_k, module.router.top_k)
+                for linear in (module.experts.linear_fc1, module.experts.linear_fc2):
+                    experts, out_features, _ = linear.weight.shape
+                    grouped.setdefault((experts, out_features, linear.in_features), linear)
+        for linear in dense.values():
+            bucket = 1
+            while bucket < 2 * dense_rows:
+                # The dense kernel takes the row count as a plain argument, and
+                # Triton compiles multiples of 16 apart from other counts. One
+                # row fewer stays in the bucket, so it compiles the tuned tile
+                # for the other counts without tuning again.
+                if bucket >= 16:
+                    row_counts = (bucket, bucket - 1)
+                else:
+                    row_counts = (bucket,)
+                for rows in row_counts:
+                    linear(torch.randn(rows, linear.in_features, device=self.device, dtype=self.dtype))
+                bucket *= 2
+        for linear in grouped.values():
+            experts = linear.weight.shape[0]
+            for rows in expert_tuning_rows(expert_tokens * top_k, experts):
+                indices = torch.randint(experts, (rows, 1), device=self.device, dtype=torch.int32)
+                x = torch.randn(rows, linear.in_features, device=self.device, dtype=self.dtype)
+                linear(x, dispatch(indices, experts))
 
     @torch.inference_mode()
     def infer(

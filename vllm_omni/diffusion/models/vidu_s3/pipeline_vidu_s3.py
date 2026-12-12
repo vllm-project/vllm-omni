@@ -47,6 +47,7 @@ import io
 import json
 import os
 import subprocess
+import time
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -582,6 +583,16 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 )
             self.vae = self.load_vae()
             self.backbone = self.load_backbone()
+            if self.variant == "pro":
+                # The first avatar chunk carries one latent frame more than the
+                # body chunks; editing chunks and conditions are smaller.
+                chunk_tokens = (BODY_FRAMES + 1) * self.ar_grid_tokens
+                started = time.perf_counter()
+                self.backbone.warm_up_gemm_tiles(
+                    dense_rows=max(chunk_tokens, MAX_TEXT_TOKENS),
+                    expert_tokens=chunk_tokens,
+                )
+                logger.info("Vidu S3 tuned the Pro W4A8 tiles in %.1f s", time.perf_counter() - started)
             if self.stage_residency == "cpu_offload":
                 self.backbone.to("cpu")
             self.refiner = self.load_refiner()

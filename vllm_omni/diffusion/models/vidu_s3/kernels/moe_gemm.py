@@ -44,6 +44,25 @@ def expert_tile_rows(rows: int, experts: int, device: torch.device | None = None
     return 32 if rows >= 16 * experts else 16
 
 
+def expert_tuning_rows(limit: int, experts: int) -> list[int]:
+    """Routed row counts that reach every grouped-GEMM autotune key up to ``limit`` rows.
+
+    The key holds the power-of-two bucket of the rows and the ``BLOCK_M`` that
+    ``expert_tile_rows`` picks. ``BLOCK_M`` grows with the rows and its
+    thresholds are three times apart, so a bucket, which spans a factor of two,
+    holds at most two tiles: one at each end.
+    """
+    rows_list = []
+    bucket = 1
+    while bucket < 2 * limit:
+        low = bucket // 2 + 1
+        rows_list.append(low)
+        if bucket != low and expert_tile_rows(bucket, experts) != expert_tile_rows(low, experts):
+            rows_list.append(bucket)
+        bucket *= 2
+    return rows_list
+
+
 @triton.jit
 def _expert_bucket(raw_id, num_experts: tl.constexpr):
     active = (raw_id >= 0) & (raw_id < num_experts)
@@ -286,6 +305,7 @@ _grouped_matmul_tuned = triton.autotune(
     configs=GROUPED_TILES,
     key=["ROW_BUCKET", "EXPERTS", "N", "PADDED_K", "BLOCK_M"],
     prune_configs_by={"early_config_prune": _prune_grouped_tiles},
+    cache_results=True,
 )(_grouped_matmul)
 
 

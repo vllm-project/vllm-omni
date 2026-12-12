@@ -10,7 +10,12 @@ from vllm.triton_utils import HAS_TRITON
 
 from vllm_omni.diffusion.models.vidu_s3.dense_refiner import RefinerAttention
 from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import W4A8_TILES, _prune_w4a8_tiles, expand_w4a8_weight
-from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import GROUPED_TILES, _prune_grouped_tiles
+from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import (
+    GROUPED_TILES,
+    _prune_grouped_tiles,
+    expert_tile_rows,
+    expert_tuning_rows,
+)
 from vllm_omni.diffusion.models.vidu_s3.utils import (
     heads_to_sequence_async,
     sequence_to_heads_async,
@@ -80,6 +85,19 @@ def test_grouped_tiles_skip_the_single_step_k_loop(padded_k: int) -> None:
         assert (0, 64, 128, 4, 3) in kept
     else:
         assert all(block_k == 64 for _, _, block_k, _, _ in kept)
+
+
+def _grouped_key(rows: int, experts: int) -> tuple[int, int]:
+    return 1 << (rows - 1).bit_length(), expert_tile_rows(rows, experts)
+
+
+@pytest.mark.parametrize(("limit", "experts"), [(1, 8), (100, 8), (4608 * 8, 256), (20000, 256)])
+def test_expert_tuning_rows_reach_every_autotune_key(limit: int, experts: int) -> None:
+    """Warm-up rows must cover the (row bucket, BLOCK_M) key of every routed row count up to the limit."""
+    tuned = expert_tuning_rows(limit, experts)
+    tuned_keys = {_grouped_key(rows, experts) for rows in tuned}
+    assert len(tuned_keys) == len(tuned)
+    assert {_grouped_key(rows, experts) for rows in range(1, limit + 1)} <= tuned_keys
 
 
 def test_expand_w4a8_weight_follows_the_packed_kernel_addressing() -> None:
