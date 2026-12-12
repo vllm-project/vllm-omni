@@ -606,7 +606,7 @@ source_file_dependencies:
     - vllm_omni/diffusion/models/
 
   diffusion_ring_ce:
-    - tests/diffusion/attention/test_ring_ce_transport.py
+    - tests/diffusion/attention/
     - tests/helpers/mark.py
     - tests/conftest.py
     - vllm_omni/diffusion/attention/backends/ring/
@@ -683,6 +683,7 @@ source_file_dependencies:
     - benchmarks/diffusion/quantization_quality.py
     - tests/diffusion/quantization/
     - vllm_omni/diffusion/quantization/
+    - vllm_omni/diffusion/models/cosmos3/mixed_precision/
 
   diffusion_sparse_fa4:
     - *sparse_fa4
@@ -690,10 +691,25 @@ source_file_dependencies:
   diffusion_attention_recipes:
     - recipes/attention/
 
-  diffusion_sparse_models:
+  diffusion_sparse_models: &diffusion_sparse_models
     - *sparse_fa4
     - tests/diffusion/models/cosmos3/
     - tests/diffusion/models/minimax_h3/
+
+  # Diffusion · Attention & Model Test with H100: sparse Hopper jobs plus Hy-Nomas FP8 and SANA-WM.
+  diffusion_model_test_h100:
+    - *diffusion_sparse_models
+    - recipes/attention/
+    - requirements/
+    - docker/Dockerfile.ci
+    - tests/diffusion/models/hy_nomas/
+    - tests/diffusion/models/sana_wm/
+    - vllm_omni/diffusion/model_loader/
+    - vllm_omni/diffusion/models/hy_nomas/
+    - vllm_omni/diffusion/models/sana_wm/
+    - vllm_omni/diffusion/vllm_config.py
+    - vllm_omni/platforms/cuda/
+    - vllm_omni/quantization/
 
   # --- models ---
   # --- omni / tts jobs ---
