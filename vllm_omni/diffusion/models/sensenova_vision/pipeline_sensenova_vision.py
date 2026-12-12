@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import os
 from copy import copy
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -41,6 +40,7 @@ from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.model_executor.models.sensenova_vision.cfg_expand import IMG2IMG_PLACEHOLDER
 from vllm_omni.model_executor.models.sensenova_vision.prompt_utils import resolve_mode
+from vllm_omni.model_executor.models.sensenova_vision.tasks import SenseNovaVisionGenParams
 from vllm_omni.outputs.output_metadata import DiffusionMetadata, DiffusionPayload, DiffusionPayloadValue
 
 if TYPE_CHECKING:
@@ -49,154 +49,6 @@ if TYPE_CHECKING:
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 logger = init_logger(__name__)
-
-
-@dataclass
-class SenseNovaVisionGenParams:
-    """SenseNovaVision per-mode generation parameters (BASE_PARAMS equivalents)."""
-
-    num_timesteps: int = 50
-    timestep_shift: float = 3.0
-    cfg_text_scale: float = 4.0
-    cfg_img_scale: float = 1.0
-    cfg_interval: tuple[float, float] = (0.4, 1.0)
-    cfg_renorm_min: float = 1.0
-    cfg_renorm_type: str = "global"
-    # SenseNovaVision-specific additive flags (not consumed by the BAGEL core).
-    think: bool = False
-    understanding_output: bool = False
-    max_think_token_n: int = 1000
-    do_sample: bool = False
-    text_temperature: float = 0.3
-    extra: dict[str, object] = field(default_factory=dict)
-
-    @classmethod
-    def from_base_params(cls, mode: str) -> SenseNovaVisionGenParams:
-        """Build defaults for a SenseNovaVision inference mode.
-
-        Mirrors ``BASE_PARAMS`` in
-        ``SenseNova-Vision/inference/sensenova_vision.py``.
-        """
-        base = dict(_BASE_PARAMS.get(mode, {}))
-        cfg_interval = base.pop("cfg_interval", (0.4, 1.0))
-        if not isinstance(cfg_interval, (tuple, list)) or len(cfg_interval) != 2:
-            cfg_interval = (0.4, 1.0)
-        cfg_interval = (float(cfg_interval[0]), float(cfg_interval[1]))
-        return cls(
-            num_timesteps=int(base.pop("num_timesteps", 50)),
-            timestep_shift=float(base.pop("timestep_shift", 3.0)),
-            cfg_text_scale=float(base.pop("cfg_text_scale", 4.0)),
-            cfg_img_scale=float(base.pop("cfg_img_scale", 1.0)),
-            cfg_interval=cfg_interval,
-            cfg_renorm_min=float(base.pop("cfg_renorm_min", 1.0)),
-            cfg_renorm_type=str(base.pop("cfg_renorm_type", "global")),
-            think=bool(base.pop("think", False)),
-            understanding_output=bool(base.pop("understanding_output", False)),
-            max_think_token_n=int(base.pop("max_think_token_n", 1000)),
-            do_sample=bool(base.pop("do_sample", False)),
-            text_temperature=float(base.pop("text_temperature", 0.3)),
-            extra=base,
-        )
-
-
-# Per-mode defaults, transcribed verbatim from
-# SenseNova-Vision/inference/sensenova_vision.py (BASE_PARAMS).
-_BASE_PARAMS: dict[str, dict[str, object]] = {
-    "generate": {
-        "cfg_text_scale": 4.0,
-        "cfg_img_scale": 1.0,
-        "cfg_interval": [0.4, 1.0],
-        "timestep_shift": 3.0,
-        "num_timesteps": 50,
-        "cfg_renorm_min": 1.0,
-        "cfg_renorm_type": "global",
-    },
-    "think_generate": {
-        "max_think_token_n": 1000,
-        "do_sample": False,
-        "cfg_text_scale": 4.0,
-        "cfg_img_scale": 1.0,
-        "cfg_interval": [0.4, 1.0],
-        "timestep_shift": 3.0,
-        "num_timesteps": 50,
-        "cfg_renorm_min": 1.0,
-        "cfg_renorm_type": "global",
-        "think": True,
-    },
-    "caption_generate": {
-        "max_think_token_n": 8192,
-        "do_sample": False,
-        "cfg_text_scale": 4.0,
-        "cfg_img_scale": 1.0,
-        "cfg_interval": [0.0, 1.0],
-        "timestep_shift": 4.0,
-        "num_timesteps": 50,
-        "cfg_renorm_min": 1.0,
-        "cfg_renorm_type": "global",
-        "think": True,  # `caption` serve same purpose as `think` flag in og repo.
-        # "caption": True,
-    },
-    "dense_perception": {
-        "cfg_text_scale": 4.0,
-        "cfg_img_scale": 1.0,
-        "cfg_interval": [0.0, 1.0],
-        "timestep_shift": 4.0,
-        "num_timesteps": 50,
-        "cfg_renorm_min": 1.0,
-        "cfg_renorm_type": "text_channel",
-    },
-    "edit": {
-        "cfg_text_scale": 4.0,
-        "cfg_img_scale": 2.0,
-        "cfg_interval": [0.0, 1.0],
-        "timestep_shift": 4.0,
-        "num_timesteps": 50,
-        "cfg_renorm_min": 1.0,
-        "cfg_renorm_type": "text_channel",
-    },
-    "think_edit": {
-        "max_think_token_n": 1000,
-        "do_sample": False,
-        "cfg_text_scale": 4.0,
-        "cfg_img_scale": 2.0,
-        "cfg_interval": [0.4, 1.0],
-        "timestep_shift": 3.0,
-        "num_timesteps": 50,
-        "cfg_renorm_min": 0.0,
-        "cfg_renorm_type": "text_channel",
-        "think": True,
-    },
-    "understanding": {
-        "max_think_token_n": 8192,
-        "do_sample": False,
-        "understanding_output": True,
-    },
-    "think_understanding": {
-        "max_think_token_n": 8192,
-        "do_sample": False,
-        "understanding_output": True,
-        "think": True,
-    },
-    "dense_detection": {
-        "max_think_token_n": 8192,
-        "do_sample": False,
-        "understanding_output": True,
-    },
-    "dense_OCR": {
-        "max_think_token_n": 20000,
-        "do_sample": False,
-        "understanding_output": True,
-    },
-    "recon3d": {
-        "cfg_text_scale": 1.0,
-        "cfg_img_scale": 1.0,
-        "cfg_interval": [0.0, 1.0],
-        "timestep_shift": 4.0,
-        "num_timesteps": 50,
-        "cfg_renorm_min": 1.0,
-        "cfg_renorm_type": "text_channel",
-    },
-}
 
 
 def get_sensenova_vision_post_process_func(od_config: OmniDiffusionConfig):
@@ -742,7 +594,7 @@ class SenseNovaVisionPipeline(SenseNovaVisionSingleStageMixin, BagelPipeline):
             extra_args = getattr(req.sampling_params, "extra_args", None) or {}
             # Only lift an AR-supplied caption for thinking modes.  ``think``
             # is injected by ``_apply_mode_defaults`` from the mode's
-            # ``_BASE_PARAMS``; dense/edit/generate modes are False, so a stray
+            # the mode defaults; dense/edit/generate modes are False, so a stray
             # 1-token AR decode (max_tokens=1) must never surface as text.
             if extra_args.get("think"):
                 candidate = extra_args.get("text_output")
@@ -788,9 +640,6 @@ class SenseNovaVisionPipeline(SenseNovaVisionSingleStageMixin, BagelPipeline):
         extra_args.setdefault("do_sample", defaults.do_sample)
         extra_args.setdefault("text_temperature", defaults.text_temperature)
         extra_args["sensenova_vision_mode"] = mode
-        if defaults.extra:
-            for k, v in defaults.extra.items():
-                extra_args.setdefault(k, v)
 
         params.extra_args = extra_args
         if params.num_inference_steps is None:

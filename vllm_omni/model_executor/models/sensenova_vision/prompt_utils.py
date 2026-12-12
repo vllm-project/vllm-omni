@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Prompt construction + AR->DiT text bridging helpers for the SenseNova-Vision think topology.
+"""Prompt construction + AR->DiT text bridging helpers for SenseNova-Vision.
 
-The ``sensenova_vision_think`` pipeline splits raw text into a system (think)
+The two-stage pipeline can split raw text into a system (think)
 segment and a user segment so the AR (Thinker) stage decodes ``<thinking>``
 tokens before the KV cache is handed to the DiT stage.  This module centralises
 the two glue pieces that topology needs but that do not belong in the frozen
@@ -45,6 +45,8 @@ from typing import Any
 
 from vllm.logger import init_logger
 
+from vllm_omni.model_executor.models.sensenova_vision.tasks import THINK_TEXT_MODES
+
 # Single source of truth for the think system prompts (shared with the AR
 # stage's prompt-expansion module so the two stages never drift apart).
 from vllm_omni.model_executor.stage_input_processors.bagel import (
@@ -62,21 +64,6 @@ _IM_END = "<|im_end|>"
 # Mode marker that selects the VLM (understanding) system prompt instead of the
 # image-generation one.
 _THINK_UNDERSTANDING_MODE = "think_understanding"
-
-# Modes whose AR text is a real decoded caption/thought that should be lifted
-# into the DiT output as ``text_output``.  These correspond to the
-# ``_BASE_PARAMS`` modes that set ``think: True`` (caption_generate /
-# think_generate / think_edit / think_understanding).  All other modes decode
-# no meaningful AR text (or, when AR max_tokens is clamped to 1, a junk
-# artifact), so their stage-0 text must NOT be surfaced.
-THINK_TEXT_MODES = frozenset(
-    {
-        "caption_generate",
-        "think_generate",
-        "think_edit",
-        "think_understanding",
-    }
-)
 
 
 def build_think_prompt(content: str, mode: str = "generate") -> str:

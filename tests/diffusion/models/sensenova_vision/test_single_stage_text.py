@@ -108,6 +108,20 @@ def test_online_client_sampling_overrides(mocker):
     assert "max_tokens" not in post.call_args.kwargs["json"]
 
 
+def test_mode_defaults_are_request_local():
+    from vllm_omni.model_executor.models.sensenova_vision.tasks import THINK_TEXT_MODES, SenseNovaVisionGenParams
+
+    assert THINK_TEXT_MODES == {"caption_generate", "think_generate", "think_edit", "think_understanding"}
+    assert SenseNovaVisionGenParams.from_base_params("unknown") == SenseNovaVisionGenParams()
+    for mode, limit in [("dense_OCR", 20000), ("caption_generate", 8192), ("think_edit", 1000)]:
+        for overrides in ({"cfg_text_scale": 0.0, "max_think_tokens": 37}, {}):
+            params = OmniDiffusionSamplingParams(extra_args=overrides.copy())
+            req = SimpleNamespace(prompts=[{"mode": mode}], requests=[SimpleNamespace(sampling_params=params)])
+            _pipeline()._apply_mode_defaults(req)
+            assert params.extra_args["cfg_text_scale"] == overrides.get("cfg_text_scale", 4.0)
+            assert params.extra_args["max_think_tokens"] == overrides.get("max_think_tokens", limit)
+
+
 def test_request_mode_conflict():
     params = OmniDiffusionSamplingParams(extra_args={"sensenova_vision_mode": "edit"})
     req = SimpleNamespace(prompts=[{"mode": "recon3d"}], requests=[SimpleNamespace(sampling_params=params)])
