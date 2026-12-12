@@ -55,6 +55,34 @@ def test_fused_sample_kernel_preserves_signed_zero_cutoff_ties(top_k):
     torch.testing.assert_close(next_input, table[expected])
 
 
+@pytest.mark.parametrize("top_k", [0, 1, 2, 3])
+@torch.inference_mode()
+def test_fused_sample_fp32_temperature_matches_reference(top_k):
+    from vllm_omni.model_executor.models.qwen3_tts.fused_code_predictor import _cp_sample_kernel
+
+    logits = torch.tensor(
+        [[0.8984375, 0.90234375, -0.0, 0.0], [0.90234375, 0.90234375, 0.0, -torch.inf]],
+        device="cuda",
+        dtype=torch.bfloat16,
+    )
+    logits = logits.repeat_interleave(4, dim=0)
+    uniform = torch.eye(4, device="cuda").repeat(2, 1).mul(0.98).add(0.01)
+    inv_temperature = 1.0 / 0.9
+    expected_scores = logits.float() * inv_temperature
+    if top_k:
+        cutoff = expected_scores.topk(top_k).values[:, -1:]
+        expected_scores = expected_scores.masked_fill(expected_scores < cutoff, -torch.inf)
+    expected = (expected_scores - torch.log(-torch.log(uniform))).argmax(-1)
+
+    codes = torch.empty(len(logits), 2, dtype=torch.int64, device="cuda")
+    dummy = torch.empty(1, dtype=logits.dtype, device="cuda")
+    _cp_sample_kernel[(len(logits),)](
+        logits, uniform, uniform.stride(0), codes, 1, 2, dummy, dummy, inv_temperature,
+        V=4, TOPK=top_k, HID=1, HAS_NEXT=False, FP32_TEMPERATURE=True, num_warps=1,
+    )  # fmt: skip
+    torch.testing.assert_close(codes[:, 1], expected)
+
+
 @torch.inference_mode()
 def test_fused_predictor_warmup_with_capacity_one():
     from vllm_omni.model_executor.models.qwen3_tts.configuration_qwen3_tts import (

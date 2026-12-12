@@ -175,7 +175,21 @@ class GPUARWorker(OmniWorkerMixin, OmniGPUWorkerBase):
         warm_up_moe_prefill_kernels(self)
         warm_up_triton_attention_prefill(self)
         register_top_k_top_p_warmup(self)
-        return super().compile_or_warm_up_model()
+        result = super().compile_or_warm_up_model()
+        replica_id = os.environ.get("VLLM_OMNI_REPLICA_ID", "0")
+        if (
+            replica_id != "0"
+            and self.device_config.device_type == "cuda"
+            and getattr(self.model_config, "model_stage", None) == "qwen3_tts"
+            and getattr(self.model_config, "stage_id", None) == 0
+            and getattr(self.model_config, "engine_output_type", None) == "audio"
+            and getattr(self.model_config, "final_output", False)
+            and self.parallel_config.distributed_executor_backend == "uni"
+            and self.parallel_config.world_size == 1
+            and self.parallel_config.data_parallel_size == 1
+        ):
+            set_random_seed(self.model_config.seed, data_parallel_index=int(replica_id))
+        return result
 
     def handle_sleep_task(self, task: OmniSleepTask | dict) -> OmniACK | None:
         """
