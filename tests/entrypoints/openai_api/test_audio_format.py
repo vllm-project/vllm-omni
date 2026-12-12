@@ -94,6 +94,27 @@ class TestCreateAudio:
         if forbidden_prefix is not None:
             assert not response.audio_data.startswith(forbidden_prefix)
 
+    @pytest.mark.parametrize("sample_rate", [22050, 44100])
+    def test_opus_resamples_unsupported_rates(self, mixin, sample_rate):
+        response = mixin.create_audio(
+            CreateAudio(
+                audio_tensor=np.zeros(sample_rate, dtype=np.float32),
+                sample_rate=sample_rate,
+                response_format="opus",
+                speed=1.0,
+                base64_encode=False,
+            )
+        )
+
+        assert response.media_type == "audio/ogg"
+        assert response.audio_metadata is not None
+        assert response.audio_metadata.sample_rate_hz == 48000
+        assert response.audio_metadata.frame_count == 48000
+        with soundfile.SoundFile(BytesIO(response.audio_data)) as audio_file:
+            assert audio_file.subtype == "OPUS"
+            assert audio_file.samplerate == 48000
+            assert audio_file.frames == pytest.approx(48000, abs=960)
+
     def test_unsupported_format_falls_back_to_default(self, mixin, audio_tensor):
         audio_obj = CreateAudio(
             audio_tensor=audio_tensor,

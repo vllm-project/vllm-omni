@@ -43,7 +43,7 @@ from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.config.speech_cache import SpeechCacheConfig
 from vllm_omni.config.stage_config import StagePipelineConfig
-from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin, StreamingAudioResampler
+from vllm_omni.entrypoints.openai.audio_utils_mixin import OPUS_SAMPLE_RATES, AudioMixin, StreamingAudioResampler
 from vllm_omni.entrypoints.openai.errors import InvalidPresetVoiceReferenceError, InvalidVoiceReferenceError
 from vllm_omni.entrypoints.openai.protocol.audio import (
     AudioResponse,
@@ -1548,6 +1548,9 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                     f"supported rates: {rates}"
                 )
             return "sample_rate is not supported by the current TTS model"
+        if request.response_format == "opus" and request.sample_rate not in OPUS_SAMPLE_RATES:
+            rates = ", ".join(str(rate) for rate in sorted(OPUS_SAMPLE_RATES))
+            return f"sample_rate={request.sample_rate} cannot be encoded as opus; opus rates: {rates}"
         return None
 
     def _validate_ref_audio_format(self, ref_audio: str | list[str] | None) -> str | None:
