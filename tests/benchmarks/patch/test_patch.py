@@ -1585,7 +1585,7 @@ async def test_export_off_rejects_header_only_and_partial_frame_streams(mocker: 
 
 
 @pytest.mark.asyncio
-async def test_unparseable_wav_header_fails_the_request(mocker: MockerFixture, monkeypatch):
+async def test_unparsable_wav_header_fails_the_request(mocker: MockerFixture, monkeypatch):
     monkeypatch.delenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", raising=False)
     header = bytearray(64)
     header[0:4] = b"RIFF"
@@ -1606,7 +1606,7 @@ async def test_unparseable_wav_header_fails_the_request(mocker: MockerFixture, m
     out = await async_request_openai_audio_speech(request_input, mock_session)
 
     assert out.success is False
-    assert "unparseable WAV header" in out.error
+    assert "unparsable WAV header" in out.error
 
 
 @pytest.mark.asyncio

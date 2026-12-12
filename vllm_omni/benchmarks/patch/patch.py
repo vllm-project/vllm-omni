@@ -3354,7 +3354,7 @@ async def async_request_openai_audio_speech(
                 if wav_accounting is not None:
                     if wav_accounting.sample_rate <= 0 or wav_accounting.block_align <= 0:
                         raise ValueError(
-                            "Audio stream returned an unparseable WAV header "
+                            "Audio stream returned an unparsable WAV header "
                             f"(Content-Type={response.headers.get('Content-Type')!r})"
                         )
                     sample_rate = wav_accounting.sample_rate
