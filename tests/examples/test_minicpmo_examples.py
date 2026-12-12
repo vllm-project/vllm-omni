@@ -35,6 +35,7 @@ import yaml
 from vllm import SamplingParams
 
 from vllm_omni.config.config_factory import StageConfigFactory
+from vllm_omni.entrypoints import offline_multimodal
 from vllm_omni.entrypoints.omni_base import OmniBase
 from vllm_omni.entrypoints.openai.stage_params import to_sampling_params_list
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
@@ -108,7 +109,7 @@ class _RecordingOmni:
 
 def test_offline_end2end_passes_one_params_per_stage_and_keeps_talker_defaults(tmp_path, monkeypatch):
     with _load_example("_minicpmo_offline_end2end", MINICPMO_OFFLINE_DIR / "end2end.py") as end2end:
-        monkeypatch.setattr(end2end, "Omni", _RecordingOmni)
+        monkeypatch.setattr(offline_multimodal, "Omni", _RecordingOmni)
         monkeypatch.setattr(
             sys,
             "argv",
@@ -120,6 +121,7 @@ def test_offline_end2end_passes_one_params_per_stage_and_keeps_talker_defaults(t
     (omni,) = _RecordingOmni.instances
     resolved = omni.resolved
     assert resolved is not None and len(resolved) == 3
+    assert resolved[0].repetition_penalty == 1.1
     defaults = _deploy_stage_defaults()
     # The Talker samples codec tokens; its deploy limits must survive the example.
     _assert_keeps_deploy_defaults(resolved[1], defaults[1])

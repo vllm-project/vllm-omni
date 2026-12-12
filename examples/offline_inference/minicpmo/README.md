@@ -7,7 +7,7 @@ GPU).
 
 ## Setup
 
-- Install talker deps: `pip install stepaudio2-minicpmo`
+- Install Code2Wav deps: `pip install step-audio2==1.0.0` (provides `cosyvoice2`; do not co-install `stepaudio2-minicpmo`)
 - `--trust-remote-code` is always passed by `end2end.py` (required for MiniCPMO)
 - See [pipeline and deploy configuration docs](https://docs.vllm.ai/projects/vllm-omni/en/latest/configuration/stage_configs/) for memory tuning
 
@@ -84,7 +84,7 @@ python end2end.py --query-type text \
 - Output WAV is **24 kHz mono**.
 - Placeholders in the prompt are MiniCPM-style:
   `(<image>./</image>)`, `(<audio>./</audio>)`, `(<video>./</video>)`.
-- The default deploy puts all three stages on one GPU; `minicpmo_4_5_2gpu.yaml`
+- The default deploy puts all three stages on one GPU; `minicpmo_4_5_2device.yaml`
   and `minicpmo_4_5_3gpu.yaml` spread them over two or three GPUs. Async
   chunking is on in the bundled YAMLs.
 - `end2end.py` overrides only the Thinker's sampling params; the Talker and

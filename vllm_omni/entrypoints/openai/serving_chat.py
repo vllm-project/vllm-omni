@@ -7,6 +7,7 @@ import json
 import time
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from io import BytesIO
@@ -37,6 +38,7 @@ from vllm_omni.entrypoints.openai.diffusion_request_utils import (
     normalize_diffusion_request_args,
 )
 from vllm_omni.entrypoints.openai.protocol.chat_completion import (
+    OmniChatCompletionRequest,
     OmniChatCompletionResponse,
     OmniChatCompletionResponseChoice,
     OmniChatCompletionResponseStreamChoice,
@@ -97,7 +99,7 @@ from vllm.entrypoints.serve.engine.protocol import (
     ErrorResponse,
     UsageInfo,
 )
-from vllm.entrypoints.serve.engine.typing import ChatLikeRequest
+from vllm.entrypoints.serve.engine.types import ChatLikeRequest
 from vllm.entrypoints.serve.utils.api_utils import should_include_usage
 from vllm.entrypoints.serve.utils.tool_calls_utils import maybe_filter_parallel_tool_calls
 from vllm.inputs import PromptType
@@ -126,6 +128,7 @@ from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
 from vllm_omni.entrypoints.openai.image_api_utils import (
+    encode_image_base64,
     encode_image_base64_with_compression,
     validate_layered_layers,
 )
@@ -160,6 +163,7 @@ from vllm_omni.errors import OmniClientError
 from vllm_omni.lora.request import LoRARequest
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.outputs.output_metadata import DiffusionMetadataMapping, DiffusionMetadataValue
+from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.audio import audio_chunk_pcm_bytes, audio_chunk_sample_rate
 from vllm_omni.utils.speakers import (
     get_supported_speakers_from_hf_config,
@@ -393,8 +397,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
     ) -> list[Any]:
         """Keep completion-only text handoffs coherent under ``stream=true``.
 
-        MiniCPM-o and synchronous Ming3 talkers need completed thinker text;
-        the async Ming3 bridge instead consumes the running token stream.
+        MiniCPM-o and synchronous Ming3 hand off to the Talker on completion.
+        CUDA and Ascend Turn can stream text deltas while retaining that full handoff.
         """
         if not output_modalities or "audio" not in output_modalities:
             return sampling_params_list
@@ -409,7 +413,15 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             model_arch, model_stage = self._stage_model_metadata(stage)
             if model_arch == "MiniCPMO45OmniForConditionalGeneration":
                 if model_stage == "llm":
-                    sp.output_kind = RequestOutputKind.FINAL_ONLY
+                    model_config = getattr(self.engine_client, "model_config", None)
+                    if (
+                        "text" in output_modalities
+                        and getattr(model_config, "session_mode", None) == "turn"
+                        and (current_omni_platform.is_npu() or current_omni_platform.is_cuda())
+                    ):
+                        sp.output_kind = RequestOutputKind.DELTA
+                    else:
+                        sp.output_kind = RequestOutputKind.FINAL_ONLY
                 elif model_stage == "tts":
                     sp.output_kind = RequestOutputKind.DELTA
             elif model_arch == "BailingMoeV3AudioForConditionalGeneration" and model_stage == "thinker":
@@ -1114,7 +1126,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         # Keep OMNI compatibility args wired while delegating rendering
         # to the upstream async renderer pipeline.
-        default_template_kwargs = merge_kwargs(
+        resolved_template_kwargs = merge_kwargs(
             default_template_kwargs,
             dict(
                 tools=tool_dicts,
@@ -1125,17 +1137,29 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 tokenize=isinstance(renderer.tokenizer, MistralTokenizer),
             ),
         )
-
         tok_params = request.build_tok_params(self.model_config)
         mm_config = self.model_config.multimodal_config
         chat_params = request.build_chat_params(
             default_template,
             default_template_content_format,
         ).with_defaults(
-            default_template_kwargs,
+            resolved_template_kwargs,
             default_media_io_kwargs=(mm_config.media_io_kwargs if mm_config else None),
             default_mm_processor_kwargs=getattr(request, "mm_processor_kwargs", None),
         )
+        # HF templates such as MiMo-Audio's use output modalities to select
+        # model task tokens. Apply this server-owned value after request-level
+        # chat_template_kwargs so clients cannot select a task that disagrees
+        # with the public request. Mistral's renderer does not accept arbitrary
+        # template variables.
+        if not isinstance(renderer.tokenizer, MistralTokenizer):
+            chat_params = replace(
+                chat_params,
+                chat_template_kwargs={
+                    **chat_params.chat_template_kwargs,
+                    "vllm_omni_output_modalities": getattr(request, "modalities", None),
+                },
+            )
 
         deferred_multi_modal_data: dict[str, Any] | None = None
         if entry_stage_id == 0 and self._needs_multistage_multimodal_split():
@@ -3236,11 +3260,9 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         # Convert images to base64
         image_contents = []
+        output_compression = request.output_compression if isinstance(request, OmniChatCompletionRequest) else None
         for img in images:
-            with BytesIO() as buffer:
-                img.save(buffer, format="PNG")
-                img_bytes = buffer.getvalue()
-            img_base64 = base64.b64encode(img_bytes).decode("utf-8")
+            img_base64 = encode_image_base64(img, output_compression=output_compression)
             image_contents.append(
                 {
                     "type": "image_url",
@@ -3434,8 +3456,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             mm_processor_kwargs["target_w"] = width
         if seed is not None and engine_prompt_data is not None:
             mm_processor_kwargs["vae_generator_seed"] = int(seed)
-        if mm_processor_kwargs:
-            engine_prompt["mm_processor_kwargs"] = mm_processor_kwargs
+        # Always pass the output modalities to the MM processor, as the chat
+        # image-generation path does, so model-specific processors (e.g.
+        # Ming-Image) can detect image-generation requests and apply their
+        # image-generation template. This must not depend on size or seed:
+        # /v1/images/generations without ``size`` and /v1/images/edits with
+        # ``size=auto`` carry neither.
+        mm_processor_kwargs["modalities"] = list(modalities)
+        engine_prompt["mm_processor_kwargs"] = mm_processor_kwargs
         if engine_prompt_data is not None:
             engine_prompt["multi_modal_data"] = engine_prompt_data
 
@@ -3536,7 +3564,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 if lora_body and isinstance(lora_body, (dict, list)):
                     try:
                         lora_reqs, lora_scales = parse_lora_requests(lora_body)
-                        if lora_reqs:
+                        if lora_reqs and lora_scales is not None:
                             default_stage_params.lora_request = lora_reqs
                             default_stage_params.lora_scale = lora_scales
                     except Exception as e:  # pragma: no cover - safeguard
@@ -3563,12 +3591,42 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         return engine_prompt, sampling_params_list
 
+    @staticmethod
+    def _snapshot_edit_reference(image: Image.Image) -> Image.Image:
+        """Detach the current frame with the same pixels and metadata as the edit PNG."""
+        image.load()
+        # Saving a single PNG drops JPEG density and WebP animation metadata.
+        # Pillow also populates the animation fields for single-frame WebP.
+        if image.mode in ("L", "LA", "RGB", "RGBA") and image.info.keys() <= {
+            "jfif",
+            "jfif_version",
+            "jfif_unit",
+            "jfif_density",
+            "dpi",
+            "loop",
+            "background",
+            "timestamp",
+            "duration",
+        }:
+            frame = image.copy()
+            frame.info.clear()
+            frame.format = "PNG"
+            return frame
+
+        # Let Pillow handle palette depths, transparency, profiles and uncommon modes.
+        with BytesIO() as buffer:
+            image.save(buffer, format="PNG", compress_level=0)
+            buffer.seek(0)
+            frame = open_image(buffer)
+            frame.load()
+            return frame
+
     def _prepare_diffusion_image_request(
         self,
         *,
         prompt: str,
         extra_body: dict[str, Any] | None = None,
-        reference_images: list[str] | None = None,
+        reference_images: Sequence[str | Image.Image] | None = None,
     ) -> tuple[Any, OmniTextPrompt, OmniDiffusionSamplingParams, list[Image.Image]] | ErrorResponse:
         if extra_body is None:
             extra_body = {}
@@ -3585,9 +3643,12 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         lora_body = extra_body.get("lora")
 
         pil_images: list[Image.Image] = []
-        for img_b64 in reference_images:
+        for reference in reference_images:
+            if isinstance(reference, Image.Image):
+                pil_images.append(self._snapshot_edit_reference(reference))
+                continue
             try:
-                img_bytes = base64.b64decode(img_b64)
+                img_bytes = base64.b64decode(reference)
                 pil_images.append(open_image(BytesIO(img_bytes)))
             except Exception as e:
                 logger.warning("Failed to decode reference image: %s", e)
@@ -3620,7 +3681,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if lora_body and isinstance(lora_body, (dict, list)):
             try:
                 lora_reqs, lora_scales = parse_lora_requests(lora_body)
-                if lora_reqs:
+                if lora_reqs and lora_scales is not None:
                     gen_params.lora_request = lora_reqs
                     gen_params.lora_scale = lora_scales
             except Exception as e:  # pragma: no cover - safeguard
@@ -3657,7 +3718,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         *,
         prompt: str,
         extra_body: dict[str, Any] | None = None,
-        reference_images: list[str] | None = None,
+        reference_images: Sequence[str | Image.Image] | None = None,
         request_id: str | None = None,
         arrival_time: float | None = None,
         stream: bool = False,
@@ -4035,7 +4096,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 if lora_body and isinstance(lora_body, (dict, list)):
                     try:
                         lora_reqs, lora_scales = parse_lora_requests(lora_body)
-                        if lora_reqs:
+                        if lora_reqs and lora_scales is not None:
                             gen_params.lora_request = lora_reqs
                             gen_params.lora_scale = lora_scales
                     except Exception as exc:  # pragma: no cover - safeguard
@@ -4192,10 +4253,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     else:
                         flat_images.append(item)
 
+                output_compression = (
+                    request.output_compression if isinstance(request, OmniChatCompletionRequest) else None
+                )
                 for img in flat_images:
-                    with BytesIO() as buffer:
-                        img.save(buffer, format="PNG")
-                        img_base64 = base64.b64encode(buffer.getvalue()).decode("utf-8")
+                    img_base64 = encode_image_base64(img, output_compression=output_compression)
                     image_contents.append(
                         {
                             "type": "image_url",

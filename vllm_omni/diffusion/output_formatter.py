@@ -92,7 +92,9 @@ def _metadata_from_legacy_payload(payload: dict[str, DiffusionPayloadValue]) -> 
 
 
 # Structured (non-media) payloads travel in ``multimodal_output`` under their own key.
-STRUCTURED_PAYLOAD_KEYS = frozenset({"actions", "trajectory", "segmentation", "video_segmentation", "video_depth"})
+STRUCTURED_PAYLOAD_KEYS = frozenset(
+    {"actions", "trajectory", "segmentation", "video_segmentation", "video_depth", "video_bodies"}
+)
 
 
 def _infer_primary_payload_key(payload: DiffusionPayload) -> str | None:

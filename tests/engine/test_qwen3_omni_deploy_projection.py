@@ -10,11 +10,24 @@ sampling objects exist without a GPU or a Qwen weight download.
 """
 
 import copy
+import os
+import sys
 from dataclasses import fields
 
 import pytest
+import vllm.config.compilation as vllm_compilation_config
+import vllm.config.lora as vllm_lora_config
+import vllm.config.model as vllm_model_config
+import vllm.config.parallel as vllm_parallel_config
+import vllm.config.vllm as vllm_config_module
+import vllm.engine.arg_utils as vllm_arg_utils
+import vllm.platforms
+import vllm.triton_utils
 from transformers import LlamaConfig, Qwen3OmniMoeConfig
 from vllm import SamplingParams
+from vllm.platforms import current_platform
+from vllm.platforms.cpu import CpuPlatform
+from vllm.platforms.interface import Platform, UnspecifiedPlatform
 
 from tests.helpers.stage_config import get_deploy_config_path
 from vllm_omni.config.omni_config import (
@@ -34,6 +47,7 @@ from vllm_omni.engine.stage_init_utils import (
     extract_stage_metadata_from_omni_stage_config,
 )
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.interface import UnspecifiedOmniPlatform
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -57,6 +71,7 @@ _PROJECTED_SAMPLING_KEYS = (
 _STAND_IN_DROPPED_ARGS = (
     "model_arch",
     "hf_config_name",
+    "custom_process_next_stage_input_func",
     "hf_overrides",
     "hf_config_path",
     "tokenizer",
@@ -88,12 +103,25 @@ _DEPLOY_ENGINE_KEYS = tuple(_ENGINE_VALUE_ATTRS)
 _EXPLICIT_STAGE_KEYS = frozenset(_DEPLOY_ENGINE_KEYS) | {"default_sampling_params"}
 
 
-def _production_resolution(monkeypatch: pytest.MonkeyPatch):
-    """Resolve the packaged production deploy as CUDA would, with no checkpoint.
+def _production_resolution(monkeypatch: pytest.MonkeyPatch, platform: str):
+    """Resolve the packaged production deploy for the selected platform.
 
     ``raw`` is the deploy dict before dataclass defaults are applied.
     """
-    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(current_omni_platform, "device_name", platform)
+    if isinstance(current_omni_platform, UnspecifiedOmniPlatform):
+        # The stand-in builds engine config without starting a worker.
+        monkeypatch.setattr(
+            current_omni_platform, "get_omni_ar_worker_cls", lambda: "vllm_omni.worker.gpu_ar_worker.GPUARWorker"
+        )
+        monkeypatch.setattr(
+            current_omni_platform,
+            "get_omni_generation_worker_cls",
+            lambda: "vllm_omni.worker.gpu_generation_worker.GPUGenerationWorker",
+        )
+    if current_platform.is_unspecified() and not current_platform.device_type:
+        # Supply a device for config construction without changing platform behavior.
+        monkeypatch.setattr(current_platform, "device_type", "cpu")
     pipeline = resolve_pipeline_config("qwen3_omni_moe", Qwen3OmniMoeConfig(enable_audio_output=True))
     assert pipeline is not None
     deploy_path = get_deploy_config_path("qwen3_omni_moe.yaml")
@@ -106,7 +134,7 @@ def _production_resolution(monkeypatch: pytest.MonkeyPatch):
     return raw, config.stage_configs
 
 
-def _explicit_stage_settings(raw_deploy: dict, stage_id: int, platform: str = "cuda") -> dict:
+def _explicit_stage_settings(raw_deploy: dict, stage_id: int, platform: str) -> dict:
     """YAML values the projection asserts read. Omitted keys are absent.
 
     Stage entries, that platform's overlay, and pipeline-wide keys are
@@ -139,6 +167,12 @@ def _explicit_stage_settings(raw_deploy: dict, stage_id: int, platform: str = "c
     for name in PIPELINE_WIDE_ENGINE_FIELDS:
         if name in _EXPLICIT_STAGE_KEYS and name in raw_deploy and name not in explicit:
             explicit[name] = raw_deploy[name]
+    budgets = explicit.get("gpu_memory_utilization")
+    if isinstance(budgets, dict):
+        if platform in budgets or "default" in budgets:
+            explicit["gpu_memory_utilization"] = budgets.get(platform, budgets.get("default"))
+        else:
+            explicit.pop("gpu_memory_utilization")
     return explicit
 
 
@@ -185,15 +219,20 @@ def _project_vllm_config(stage, model_dir: str):
     assert not unexpected, f"stage {stage.stage_id} silently dropped engine args {unexpected}"
     kwargs["model"] = model_dir
     kwargs["skip_tokenizer_init"] = True
-    return OmniEngineArgs(**kwargs).create_engine_config()
+    args = OmniEngineArgs(**kwargs)
+    assert args.async_scheduling == stage.scheduler_config.async_scheduling
+    return args.create_engine_config()
 
 
+@pytest.mark.parametrize(("platform", "thinker_budget"), [("cuda", 0.92), ("rocm", 0.9)])
 def test_production_deploy_projects_into_vllm_config_and_sampling(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
+    platform: str,
+    thinker_budget: float,
 ) -> None:
     """Resolved stage settings reach ``VllmConfig`` and normalized sampling params."""
-    raw_deploy, resolved_stages = _production_resolution(monkeypatch)
+    raw_deploy, resolved_stages = _production_resolution(monkeypatch, platform)
     assert len(resolved_stages) == 3
     thinker, talker, code2wav = resolved_stages
     assert isinstance(thinker, VllmOmniARStageConfig)
@@ -208,15 +247,22 @@ def test_production_deploy_projects_into_vllm_config_and_sampling(
     assert code2wav.connector_config.input_connectors == {"from_stage_1": "connector_of_shared_memory"}
 
     for stage in resolved_stages:
-        explicit = _explicit_stage_settings(raw_deploy, stage.stage_id)
+        explicit = _explicit_stage_settings(raw_deploy, stage.stage_id, platform)
         vllm_config = _project_vllm_config(stage, _stand_in_model_dir(tmp_path, stage))
+        if stage is thinker:
+            assert stage.cache_config.gpu_memory_utilization == thinker_budget
+            assert vllm_config.cache_config.gpu_memory_utilization == thinker_budget
         for name in _DEPLOY_ENGINE_KEYS:
             stage_value = _engine_value(stage, name)
             vllm_value = _engine_value(vllm_config, name)
+            # The upstream CPU platform turns off async scheduling at materialization.
+            cpu_async_scheduling = name == "async_scheduling" and current_platform.is_cpu()
             if name == "enforce_eager":
                 # Unset on the CUDA production thinker/talker. ``ModelConfig``
                 # stores False; the stage may still be None. Do not require ``is``.
                 assert bool(vllm_value) == bool(stage_value)
+            elif cpu_async_scheduling:
+                assert vllm_value is False
             elif stage_value is not None:
                 assert vllm_value == stage_value
             if name not in explicit:
@@ -228,7 +274,8 @@ def test_production_deploy_projects_into_vllm_config_and_sampling(
                     assert bool(stage_value) == bool(yaml_value)
             else:
                 assert stage_value == yaml_value
-                assert vllm_value == yaml_value
+                if not cpu_async_scheduling:
+                    assert vllm_value == yaml_value
 
         runtime_params = extract_stage_metadata_from_omni_stage_config(stage).default_sampling_params
         deploy_sampling = explicit.get("default_sampling_params") or {}
@@ -237,3 +284,55 @@ def test_production_deploy_projects_into_vllm_config_and_sampling(
         assert expected.items() <= (stage.model_config.default_sampling_params or {}).items()
         normalized = SamplingParams(**expected)
         assert all(getattr(runtime_params, name) == getattr(normalized, name) for name in expected)
+
+
+@pytest.mark.parametrize(
+    ("platform_kind", "expected_is_cpu", "expected_vllm_async"),
+    [
+        ("cpu", True, False),
+        ("unspecified_cpu_device", False, True),
+    ],
+)
+def test_async_scheduling_projection_distinguishes_cpu_platform_from_unspecified(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    platform_kind: str,
+    expected_is_cpu: bool,
+    expected_vllm_async: bool,
+) -> None:
+    """Real CpuPlatform forces async_scheduling=False, whereas UnspecifiedPlatform with device_type='cpu' does not."""
+    fake_platform: Platform
+    if platform_kind == "cpu":
+        fake_platform = CpuPlatform()
+    else:
+        fake_platform = UnspecifiedPlatform()
+        monkeypatch.setattr(fake_platform, "device_type", "cpu")
+
+    for module in (
+        vllm.platforms,
+        vllm_config_module,
+        vllm_model_config,
+        vllm_parallel_config,
+        vllm_compilation_config,
+        vllm_lora_config,
+        vllm_arg_utils,
+        sys.modules[__name__],
+    ):
+        monkeypatch.setattr(module, "current_platform", fake_platform)
+    monkeypatch.setattr(vllm.triton_utils, "HAS_TRITON", True)
+
+    saved_environ = os.environ.copy()
+    try:
+        _, resolved_stages = _production_resolution(monkeypatch, "cuda")
+        thinker = resolved_stages[0]
+        assert thinker.scheduler_config.async_scheduling is True
+        assert current_platform.is_cpu() is expected_is_cpu
+
+        vllm_config = _project_vllm_config(thinker, _stand_in_model_dir(tmp_path, thinker))
+        assert vllm_config.device_config.device_type == "cpu"
+        assert vllm_config.scheduler_config.async_scheduling is expected_vllm_async
+    finally:
+        for key in list(os.environ):
+            if key not in saved_environ:
+                os.environ.pop(key, None)
+        os.environ.update(saved_environ)

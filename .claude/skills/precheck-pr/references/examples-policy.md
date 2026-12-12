@@ -5,14 +5,17 @@ existing backlog. Run this check on every PR in quick and full modes.
 
 ## Scope
 
-Set the merge base as in the main workflow, then list Python paths introduced
-by the PR, including additions, copies, and renames:
+Use the comparison base and candidate head from the calling workflow. With a
+committed candidate, use those SHAs as `BASE_SHA` and `HEAD_SHA` to list Python
+paths introduced by the PR, including additions, copies, and renames.
 
 ```bash
-BASE="$(git merge-base HEAD origin/main)"
 git diff --name-status --diff-filter=ACR --find-renames --find-copies \
-  "${BASE}"...HEAD -- 'examples/**/*.py'
+  "${BASE_SHA}...${HEAD_SHA}" -- 'examples/**/*.py'
 ```
+
+For a frozen local review that includes uncommitted work, use the changed
+paths from that review snapshot.
 
 Inspect destination paths for copies and renames. Existing model-specific files
 that are only modified or deleted are grandfathered and must not be reported.
