@@ -2179,7 +2179,7 @@ def test_pro_cuda_graph_pipeline_flags_and_lifecycle(tmp_path, monkeypatch):
         with pytest.raises(ValueError, match="step-dependent attention"):
             ViduS3Pipeline(od_config=skip_od)
 
-        strat_od = OmniDiffusionConfig(
+        strategy_od = OmniDiffusionConfig(
             model=str(root),
             model_class_name="ViduS3Pipeline",
             task_type=task,
@@ -2188,9 +2188,9 @@ def test_pro_cuda_graph_pipeline_flags_and_lifecycle(tmp_path, monkeypatch):
             parallel_config=DiffusionParallelConfig(tensor_parallel_size=4),
             model_config={"model_variant": variant, "pro_cuda_graph": True},
         )
-        strat_od.diffusion_attention_config = SimpleNamespace(default=None, per_role={}, strategy="vsa")
+        strategy_od.diffusion_attention_config = SimpleNamespace(default=None, per_role={}, strategy="vsa")
         with pytest.raises(ValueError, match="step-dependent attention"):
-            ViduS3Pipeline(od_config=strat_od)
+            ViduS3Pipeline(od_config=strategy_od)
 
     events: list[tuple[str, object]] = []
 

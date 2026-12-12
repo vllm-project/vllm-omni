@@ -1587,10 +1587,10 @@ class MoEAttention(nn.Module):
         else:
             ck, cv = caption_kv
 
-        hak = hav = None
+        hist_ak = hist_av = None
         if history:
-            hak = apply_rotary(torch.cat([part[2] for part in history]), pos.history_audio)
-            hav = torch.cat([part[3] for part in history])
+            hist_ak = apply_rotary(torch.cat([part[2] for part in history]), pos.history_audio)
+            hist_av = torch.cat([part[3] for part in history])
 
         aq, raw_ak, av = self.a_qkv(audio).unflatten(-1, shape).unbind(-2)
         ak_norm = self.a_k_layernorm(raw_ak)
@@ -1599,9 +1599,9 @@ class MoEAttention(nn.Module):
         audio_out = None
         if self.c_proj is not None:
             aq = apply_rotary(self.a_q_layernorm(aq), pos.audio)
-            if hak is not None:
-                ak_cat = torch.cat((hak, ak, ck))
-                av_cat = torch.cat((hav, av, cv))
+            if hist_ak is not None:
+                ak_cat = torch.cat((hist_ak, ak, ck))
+                av_cat = torch.cat((hist_av, av, cv))
             else:
                 ak_cat = torch.cat((ak, ck))
                 av_cat = torch.cat((av, cv))
@@ -1632,7 +1632,7 @@ class MoEAttention(nn.Module):
             caption_out,
             audio_out,
             ref_out,
-            AvatarConditions(rk, rv, ak, av, hak, hav, ck, cv),
+            AvatarConditions(rk, rv, ak, av, hist_ak, hist_av, ck, cv),
             (ak_norm, av),
         )
 
