@@ -133,13 +133,32 @@ class DistributedAutoencoderKLHunyuan(AutoencoderKLConv3D, DistributedVaeMixin):
             broadcast_result=True,
         )
 
+    def attach_vae_tile_runner(self, runner) -> None:
+        """Opt into the shared tile runner (RFC #10537).
+
+        Serving attaches via ``vae_tile_serving.setup_hunyuan_vae_tile_runner``
+        when ``--vae-tile-batch-size`` / ``--vae-tile-graph`` opt in. Component
+        tests may attach a prepared ``VaeTileRunner`` explicitly.
+        """
+        self.vae_tile_runner = runner
+
     def spatial_tiled_decode(self, z: torch.Tensor):
+        runner = getattr(self, "vae_tile_runner", None)
         if not self.is_distributed_enabled():
-            return super().spatial_tiled_decode(z)
+            if runner is None:
+                return super().spatial_tiled_decode(z)
+            tasks, grid = self.tile_split(z)
+            outputs = dict(runner.run(tasks))
+            return self.tile_merge({task.grid_coord: outputs[task.tile_id] for task in tasks}, grid)
 
         logger.debug("Decode running with distributed executor")
         return self.distributed_executor.execute(
             z,
-            DistributedOperator(split=self.tile_split, exec=self.tile_exec, merge=self.tile_merge),
+            DistributedOperator(
+                split=self.tile_split,
+                exec=self.tile_exec,
+                merge=self.tile_merge,
+                exec_many=runner.run if runner is not None else None,
+            ),
             broadcast_result=True,
         )
