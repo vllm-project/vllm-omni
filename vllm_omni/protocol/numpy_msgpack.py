@@ -6,6 +6,7 @@ Emit OpenPI-compatible markers; accept both those and legacy vLLM markers.
 Object, structured and complex dtypes are rejected in both directions.
 """
 
+from collections.abc import Iterable
 from typing import Any
 
 import msgpack
@@ -14,6 +15,7 @@ import numpy as np
 
 MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
 _MISSING = object()
+_NAT_INT64 = -(1 << 63)
 
 
 def _pack_numpy(obj: Any) -> Any:
@@ -27,6 +29,12 @@ def _pack_numpy(obj: Any) -> Any:
             b"data": obj.tobytes(),
             b"dtype": obj.dtype.str,
             b"shape": obj.shape,
+        }
+    if isinstance(obj, np.datetime64 | np.timedelta64):
+        return {
+            b"__npgeneric__": True,
+            b"data": int(obj.view("i8")),
+            b"dtype": obj.dtype.str,
         }
     if isinstance(obj, np.generic):
         return {
@@ -49,6 +57,14 @@ def _decode_marker_text(value: Any) -> str:
 
 def _is_truthy_marker(value: Any) -> bool:
     return value is True or value == 1
+
+
+def _decode_temporal_scalar(data: Any, dtype_obj: np.dtype[Any]) -> Any:
+    if data is None or (isinstance(data, int) and not isinstance(data, bool) and data == _NAT_INT64):
+        return np.asarray("NaT", dtype=dtype_obj)[()]
+    if isinstance(data, bool) or not isinstance(data, int | str):
+        raise ValueError(f"Unsupported temporal scalar data for {dtype_obj}: {type(data).__name__}")
+    return np.asarray(data, dtype=dtype_obj)[()]
 
 
 def _decode_vllm_numpy_marker(obj: dict[Any, Any]) -> Any:
@@ -100,6 +116,8 @@ def _decode_openpi_numpy_marker(obj: dict[Any, Any]) -> Any:
         dtype_obj = np.dtype(_decode_marker_text(dtype))
         if dtype_obj.kind in ("V", "O", "c"):
             raise ValueError(f"Unsupported dtype: {dtype_obj}")
+        if dtype_obj.kind in ("M", "m"):
+            return _decode_temporal_scalar(data, dtype_obj)
         return dtype_obj.type(data)
 
     return _MISSING
@@ -137,10 +155,11 @@ def unpack(data: bytes) -> Any:
             raise ValueError("Robot request exceeds container element budget")
         return _unpack_numpy(value) if isinstance(value, dict) else value
 
-    def mapping(pairs: list) -> Any:
-        container(pairs)
-        result = dict(pairs)
-        if len(result) != len(pairs):
+    def mapping(pairs: Iterable[tuple[Any, Any]]) -> Any:
+        items = pairs if isinstance(pairs, list) else list(pairs)
+        container(items)
+        result = dict(items)
+        if len(result) != len(items):
             raise ValueError("Duplicate MessagePack map keys")
         return _unpack_numpy(result)
 
