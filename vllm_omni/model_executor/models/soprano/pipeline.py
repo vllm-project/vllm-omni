@@ -12,6 +12,7 @@ SOPRANO_PIPELINE = PipelineConfig(
         StagePipelineConfig(
             stage_id=0,
             model_stage="soprano_ar",
+            supports_native_mrv2_data_plane=True,
             model_arch="SopranoForCausalLM",
             owns_tokenizer=True,
             engine_output_type="latent",
@@ -24,6 +25,7 @@ SOPRANO_PIPELINE = PipelineConfig(
         StagePipelineConfig(
             stage_id=1,
             model_stage="soprano_decoder",
+            supports_native_mrv2_data_plane=True,
             model_arch="SopranoDecoderForGeneration",
             execution_type=StageExecutionType.LLM_GENERATION,
             input_sources=(0,),

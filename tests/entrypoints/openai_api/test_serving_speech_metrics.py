@@ -9,10 +9,12 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
+from pytest_mock import MockerFixture
 
 from vllm_omni.entrypoints.openai import serving_speech as speech_module
 from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
+from vllm_omni.entrypoints.openai.tts_adapters.base import TTSModelAdapter
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -311,18 +313,11 @@ async def test_streaming_speech_does_not_finalize_continuity_on_error(monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_streaming_speech_does_not_finalize_continuity_on_validation_error(monkeypatch):
+async def test_streaming_speech_does_not_finalize_continuity_on_validation_error(monkeypatch, mocker: MockerFixture):
     metrics = _MetricsStub()
-
-    def reject_generation(_tts_params, **_kwargs):
-        raise RuntimeError("generation validation failed")
-
-    adapter = SimpleNamespace(
-        validates_generation=True,
-        validate_generation=reject_generation,
-        validate_stream_audio=lambda **_kwargs: None,
-        validate_stream_output=lambda _output: None,
-    )
+    adapter = mocker.create_autospec(TTSModelAdapter, instance=True)
+    adapter.validates_generation = True
+    adapter.validate_generation.side_effect = RuntimeError("generation validation failed")
     serving = _serving(metrics, adapter=adapter)
     monkeypatch.setattr("vllm_omni.entrypoints.openai.serving_speech.time.time", lambda: 100.25)
 
@@ -476,13 +471,17 @@ async def test_stream_chunk_validation_prevents_clean_success(mocker, fail_first
 
     adapter = mocker.Mock(spec=TTSModelAdapter)
     adapter.validates_generation = False
-    failure = TTSGenerationError("decoder reported a bad tail")
-    adapter.validate_stream_output.side_effect = [failure] if fail_first else [None, failure]
+    adapter.collect_response_metadata.side_effect = lambda output, metadata: metadata.update(
+        audio_synthesis_error=output.get("audio_synthesis_error", False)
+    )
+    failed = _result(0)
+    failed.multimodal_output["audio_synthesis_error"] = True
+    results = [failed] if fail_first else [_result(), failed]
     metrics = _MetricsStub()
     serving = _serving(metrics, adapter=adapter)
     chunks = []
-    with pytest.raises(TTSGenerationError, match="bad tail"):
-        async for chunk in serving._generate_audio_chunks(_generate(_result(), _result()), request_id="bad-chunk"):
+    with pytest.raises(TTSGenerationError, match="failed to synthesize"):
+        async for chunk in serving._generate_audio_chunks(_generate(*results), request_id="bad-chunk"):
             chunks.append(chunk)
     assert len(chunks) == (0 if fail_first else 1)
     assert metrics.completed == 0

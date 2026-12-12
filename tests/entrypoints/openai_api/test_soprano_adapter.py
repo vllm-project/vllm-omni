@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import soundfile as sf
 import torch
+from pydantic import ValidationError
 from vllm import SamplingParams
 from vllm.outputs import CompletionOutput
 
@@ -74,15 +75,19 @@ def test_default_voice_is_only_the_checkpoint_voice(voice):
         ({"max_new_tokens": 513}, "max_new_tokens"),
         ({"seed": -1}, "seed"),
         ({"extra_params": {"ignore_eos": True}}, "extra_params"),
-        ({"extra_params": {"temperature": float("nan")}}, "finite"),
         ({"extra_params": {"top_p": 1.1}}, "sampling"),
         ({"extra_params": {"top_k": 1.5}}, "integer"),
-        ({"extra_params": {"repetition_penalty": 0}}, "sampling"),
     ],
 )
 def test_reject_matrix(kwargs, fragment):
     error = validate_tts_request(adapter(), OpenAICreateSpeechRequest(input="Hello.", **kwargs))
     assert error is not None and fragment in error
+
+
+@pytest.mark.parametrize("extra", [{"temperature": float("nan")}, {"repetition_penalty": 0}])
+def test_invalid_sampling_is_rejected_by_request_schema(extra):
+    with pytest.raises(ValidationError, match="finite"):
+        OpenAICreateSpeechRequest(input="Hello.", extra_params=extra)
 
 
 def test_empty_text_and_valid_sampling_overrides():
@@ -97,7 +102,7 @@ def test_empty_text_and_valid_sampling_overrides():
     assert a.validate(r) is None
     original = [SamplingParams(max_tokens=512, repetition_penalty=1.0)]
     changed = a.apply_sampling_overrides(original, r)
-    assert changed[0].max_tokens == 8 and changed[0].repetition_penalty == 1.2
+    assert changed[0].max_tokens == 8
     assert original[0].max_tokens == 512 and original[0].repetition_penalty == 1.0
 
 
@@ -157,7 +162,8 @@ def mock_output(failed=False):
 
 
 @pytest.fixture
-def server(mocker):
+def server(mocker, monkeypatch, tmp_path):
+    monkeypatch.setenv("SPEAKER_SAMPLES_DIR", str(tmp_path))
     pytest.importorskip("inflect")
     pytest.importorskip("unidecode")
     engine = mocker.MagicMock()
@@ -187,14 +193,15 @@ def server(mocker):
     result.shutdown()
 
 
-def test_shared_request_path_preserves_seed_sampling_and_prompt(server):
+@pytest.mark.asyncio
+async def test_shared_request_path_preserves_seed_sampling_and_prompt(server):
     request = OpenAICreateSpeechRequest(
         input="Hello.",
         seed=44,
         max_new_tokens=8,
         extra_params={"temperature": 0.4, "top_p": 0.9, "top_k": 20, "repetition_penalty": 1.1},
     )
-    asyncio.run(server._prepare_speech_generation(request))
+    await asyncio.wait_for(server._prepare_speech_generation(request), timeout=5)
     kwargs = server.engine_client.generate.call_args.kwargs
     assert kwargs["prompt"]["prompt_token_ids"] == [3, 1, 14, 2]
     params = kwargs["sampling_params_list"][0]
@@ -215,7 +222,7 @@ def test_shared_request_path_preserves_seed_sampling_and_prompt(server):
         defaults.top_k,
         defaults.repetition_penalty,
     ) == (None, 512, 0.3, 0.95, 50, 1.2)
-    asyncio.run(server._prepare_speech_generation(OpenAICreateSpeechRequest(input="Hello.")))
+    await asyncio.wait_for(server._prepare_speech_generation(OpenAICreateSpeechRequest(input="Hello.")), timeout=5)
     next_params = server.engine_client.generate.call_args.kwargs["sampling_params_list"][0]
     assert (
         next_params.seed,
@@ -254,8 +261,8 @@ def test_streaming_protocols_require_native_async_deployment(mocker, stream_form
 
 def test_stream_failures_cannot_be_encoded_as_successful_pcm():
     a = adapter()
-    with pytest.raises(TTSGenerationError, match="streaming synthesis failed"):
-        a.validate_stream_output({"audio_synthesis_error": [torch.tensor([True])]})
-    a.validate_stream_output({"audio_synthesis_error": [torch.tensor([False])]})
+    metadata: dict = {}
+    a.collect_response_metadata({"audio_synthesis_error": torch.tensor([False, True])}, metadata)
+    assert metadata["audio_synthesis_error"] is True
     with pytest.raises(TTSGenerationError, match="no playable audio"):
         a.validate_stream_audio(has_audio=False)

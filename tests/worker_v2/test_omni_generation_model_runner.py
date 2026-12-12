@@ -52,6 +52,10 @@ def _make_runner(model_output, num_reqs=1, prompt_len=10):
     runner = object.__new__(OmniGenerationModelRunner)
     runner._retains_state_across_chunks = False
     runner._remove_request = MagicMock()
+    # The pin's GPUModelRunner.__init__ always builds a DraftTokensHandler and
+    # its _remove_request discards through it; tests that bind the real method
+    # need the attribute on this bypass-__init__ stub.
+    runner.draft_tokens_handler = SimpleNamespace(discard=MagicMock())
     from vllm_omni.worker_v2.staged_writes import StagedWrites
 
     runner._staged_writes = StagedWrites()
@@ -149,9 +153,7 @@ def test_cached_chunk_updates_request_and_model_state_with_or_without_slot(slot_
     )
     cached = OmniCachedRequestData(
         req_ids=["req"],
-        resumed_req_ids=set(),
         new_token_ids=[[]],
-        all_token_ids={"req": [1]},
         new_block_ids=[()],
         num_computed_tokens=[0],
         num_output_tokens=[0],
@@ -165,7 +167,6 @@ def test_cached_chunk_updates_request_and_model_state_with_or_without_slot(slot_
         total_num_scheduled_tokens=1,
         scheduled_spec_decode_tokens={},
         scheduled_encoder_inputs={},
-        num_common_prefix_blocks=[0],
         finished_req_ids=set(),
         free_encoder_mm_hashes=[],
     )
@@ -288,7 +289,7 @@ def test_sample_tokens_cpu_sync_owns_outputs_and_runs_connector_last():
     result = OmniGenerationModelRunner.sample_tokens(runner)
     assert isinstance(result, OmniModelRunnerOutput)
     # Reserve precedes finalize; connector runs after token state is applied.
-    runner._reserve_native_data_plane_outputs.assert_called_once_with(["req-0"])
+    runner._reserve_native_data_plane_outputs.assert_called_once_with(result)
     runner.kv_connector.post_forward.assert_called_once_with({"finished"})
     waveform.fill_(-1)
     assert torch.equal(result.multimodal_outputs[0]["codes.audio"], torch.arange(4, dtype=torch.float32))
@@ -350,7 +351,7 @@ def test_generation_aux_output_copies_and_materializes_without_sampling(monkeypa
     monkeypatch.setattr(torch.cuda, "Event", lambda **kw: CopyEvent())
     monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
     monkeypatch.setattr(module, "_async_copy_mm", lambda *a, **kw: {})
-    output = OmniModelRunnerOutput(["req-0"], {"req-0": 0}, [[]])
+    output = OmniModelRunnerOutput(req_ids=["req-0"], sampled_token_ids=[[]])
     result = module.OmniGenerationAsyncOutput(
         model_runner_output=output,
         multimodal_outputs={},
@@ -471,7 +472,6 @@ def test_prewarm_runs_after_finish_and_only_on_consecutive_idle_steps(cached):
         scheduled_cached_reqs=cached_reqs,
         scheduled_spec_decode_tokens={},
         scheduled_encoder_inputs={},
-        num_common_prefix_blocks=[0],
         finished_req_ids={"req"},
         free_encoder_mm_hashes=[],
         pending_request_prewarms=prewarms,
@@ -525,3 +525,110 @@ def test_optional_prefetch_failure_is_logged_once_and_can_retry(monkeypatch):
     assert log.warning.call_count == 1
     assert log.debug.call_count == 1
     runner._call_optional_model_hook("absent")
+
+
+def test_flat_generation_snapshot_partitions_ragged_audio_and_scalar_columns():
+    audio = [torch.empty(0), torch.arange(3, dtype=torch.float32), torch.ones(1)]
+    epoch = torch.tensor([6, 2, -1], dtype=torch.int32)
+    flags = torch.tensor([True, False, True])
+    snapshot = {"model_outputs": audio, "meta.duplex_epoch": epoch, "meta.turn_end": flags}
+    rows = OmniGenerationModelRunner._build_pooler_output_from_cpu(snapshot, 3)
+    for i, row in enumerate(rows):
+        assert torch.equal(row["model_outputs"], audio[i])
+        assert torch.equal(row["meta.duplex_epoch"], epoch[i])
+        assert torch.equal(row["meta.turn_end"], flags[i])
+    rows[0]["meta.duplex_epoch"].fill_(9)
+    assert rows[1]["meta.duplex_epoch"].item() == 2
+
+    snapshot["meta"] = {"broadcast": torch.tensor(17), "turn": epoch}
+    rows = OmniGenerationModelRunner._build_pooler_output_from_cpu(snapshot, 3)
+    assert [row["meta.turn"].item() for row in rows] == [9, 2, -1]
+    assert all(row["meta.broadcast"].item() == 17 for row in rows)
+
+
+@pytest.mark.parametrize("parked", [False, True], ids=["running", "streaming-wait"])
+@pytest.mark.parametrize(
+    "finished_status",
+    ["FINISHED_STOPPED", "FINISHED_ABORTED", "FINISHED_ERROR"],
+    ids=["finish", "abort", "error"],
+)
+def test_terminal_requests_clear_soprano_failures(parked, finished_status):
+    # Resolve these types after vllm_omni's request/status patch is imported.
+    from collections import defaultdict
+    from unittest.mock import Mock
+
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.core.sched.output import SchedulerOutput
+    from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
+    from vllm.v1.request import Request, RequestStatus
+
+    from vllm_omni.core.sched.omni_generation_scheduler import OmniGenerationScheduler
+    from vllm_omni.model_executor.models.soprano.soprano_decoder import SopranoDecoderForGeneration
+    from vllm_omni.model_executor.models.soprano.streaming import DecoderWindow
+
+    terminal_status = RequestStatus[finished_status]
+    # Run the real scheduler finish/free path and the V2 runner's
+    # finish_requests path. Only memory allocation and device work are CPU stubs.
+    requests = {
+        rid: Request(
+            request_id=rid, prompt_token_ids=[1], sampling_params=SamplingParams(max_tokens=2), pooling_params=None
+        )
+        for rid in ["failed", "active"]
+    }
+    for request in requests.values():
+        request.status = RequestStatus.WAITING_FOR_STREAMING_REQ if parked else RequestStatus.RUNNING
+    # __new__ skips constructor setup. These fields mirror the state read by
+    # OmniSchedulerMixin.finish_requests (queue cleanup) and vLLM Scheduler's
+    # _free_request/_free_request_blocks. If those paths gain a field dependency,
+    # update this CPU fixture; an AttributeError here can mean missing setup.
+    scheduler = object.__new__(OmniGenerationScheduler)
+    scheduler.requests = requests.copy()
+    scheduler.running = [] if parked else list(requests.values())
+    scheduler.waiting = create_request_queue(SchedulingPolicy.FCFS)
+    scheduler.kv_holding_waiting = create_request_queue(SchedulingPolicy.FCFS)
+    scheduler.async_kv_waiting = create_request_queue(SchedulingPolicy.FCFS)
+    scheduler._parked_reserved_blocks = 0
+    scheduler._parked_reservations = {}
+    scheduler._kv_transfer_req_ids = set()
+    scheduler.deferred_waiting = set(requests.values()) if parked else set()
+    scheduler.num_waiting_for_streaming_input = len(requests) if parked else 0
+    scheduler._outputs_awaiting_stage_payload = {}
+    scheduler.chunk_transfer_adapter = None
+    scheduler.input_coordinator = None
+    scheduler._inflight_prefills = set()
+    scheduler._kv_fetch_stages = None
+    scheduler.connector = scheduler.ec_connector = scheduler.aux_output_connector = None
+    scheduler.encoder_cache_manager = Mock(spec=["free"])
+    scheduler._pending_encoder_input_ids = {}
+    scheduler.kv_cache_manager = Mock(spec=["free"])
+    scheduler.defer_block_free = False
+    scheduler.finished_req_ids = set()
+    scheduler.finished_req_ids_dict = defaultdict(set)
+
+    finished = scheduler.finish_requests(requests, terminal_status)
+    assert {request.request_id for request in finished} == set(requests)
+    assert all(request.status == terminal_status for request in finished)
+    assert scheduler.finished_req_ids == set(requests)
+    assert not scheduler.requests and not scheduler.running and not scheduler.deferred_waiting
+    assert scheduler.num_waiting_for_streaming_input == 0
+    assert scheduler.kv_cache_manager.free.call_count == len(requests)
+
+    model = object.__new__(SopranoDecoderForGeneration)
+    torch.nn.Module.__init__(model)
+    peer = DecoderWindow(4)
+    model._streams = {"active": DecoderWindow(4), "peer": peer}
+    model._failed_streams = {"failed"}
+    runner = object.__new__(OmniGenerationModelRunner)
+    runner.model = model
+    runner.model_state = Mock()
+    runner.req_states = Mock(req_id_to_index={"peer": 0})
+    runner.pooling_runner = None
+    runner.speculator = None
+    runner._mm_rng_state = None
+    runner._remove_request = Mock()
+    scheduled = SchedulerOutput.make_empty()
+    scheduled.finished_req_ids = scheduler.finished_req_ids
+
+    runner.finish_requests(scheduled)
+    assert not model._failed_streams
+    assert model._streams == {"peer": peer}

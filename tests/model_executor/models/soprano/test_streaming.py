@@ -209,7 +209,7 @@ def test_prefill_decode_and_terminal_predictor_ownership(eos):
         request.finished = True
         result = ar_to_decoder_async_chunk(transfer, {"hidden": states(1, 999)}, request, new_token_ids=(3,))
     assert torch.equal(result.hidden_states.output, torch.stack([prefill[-1], states(1, 90)[0]]))
-    assert bool(result.meta.stream_finished)
+    assert bool(result.meta.finished) and bool(result.meta.stream_finished)
     assert result.additional_information["soprano_truncated"] is not eos
     assert ar_to_decoder_async_chunk(transfer, None, request, new_token_ids=()) is None
 
@@ -275,7 +275,9 @@ def test_unhandled_decoder_error_still_reclaims_request_state():
 def test_pending_state_remains_bounded_after_a_handoff_error():
     transfer = Transfer()
     request = Request(output_token_ids=[20])
-    assert ar_to_decoder_async_chunk(transfer, None, request, new_token_ids=(20,)) is None
+    failed = ar_to_decoder_async_chunk(transfer, None, request, new_token_ids=(20,))
+    assert failed.additional_information["soprano_error"]
+    assert not bool(failed.meta.stream_finished)
     for _ in range(20):
         assert ar_to_decoder_async_chunk(transfer, {"hidden": states(1)}, request, new_token_ids=(20,)) is None
     assert transfer.request_payload["request"]["soprano"]["pending"] == []

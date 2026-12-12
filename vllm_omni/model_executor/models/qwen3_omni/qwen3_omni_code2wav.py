@@ -30,6 +30,7 @@ from vllm.model_executor.models.utils import (  # type: ignore
 )
 
 from vllm_omni.model_executor.models.common.snake_activation import SnakeBeta
+from vllm_omni.model_executor.models.qwen3_omni.codec_config import codec_kernel_options
 from vllm_omni.model_executor.models.qwen3_omni.quantization import (
     Qwen3OmniNestedSupportsQuant,
 )
@@ -162,15 +163,18 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         self.config: Qwen3OmniMoeCode2WavConfig = vllm_config.model_config.hf_config
         connector = getattr(vllm_config.model_config, "stage_connector_config", None)
         extra = connector.get("extra", {}) if isinstance(connector, dict) else getattr(connector, "extra", {})
-        # Both the separate stage and the Talker's first-frame copy receive
-        # this connector config. Keep algorithm selection consistent between
-        # them, and leave other models' cuDNN settings unchanged.
-        self._cudnn_benchmark = (extra or {}).get("codec_cudnn_benchmark", False)
+        kernel_options = codec_kernel_options(extra or {})
+        self._cudnn_benchmark = kernel_options["codec_cudnn_benchmark"]
         if not isinstance(self._cudnn_benchmark, bool):
             raise ValueError("codec_cudnn_benchmark must be a boolean")
-        cudnn_fp32_fallback = (extra or {}).get("codec_cudnn_fp32_fallback", True)
+        cudnn_fp32_fallback = kernel_options["codec_cudnn_fp32_fallback"]
         if not isinstance(cudnn_fp32_fallback, bool):
             raise ValueError("codec_cudnn_fp32_fallback must be a boolean")
+        time_major_conv = kernel_options["codec_time_major_conv"]
+        if not isinstance(time_major_conv, bool):
+            raise ValueError("codec_time_major_conv must be a boolean")
+        if time_major_conv and not kernel_options["codec_fused_snake"]:
+            raise ValueError("codec_time_major_conv requires codec_fused_snake")
 
         # Calculate total upsampling factor
         self.total_upsample = np.prod(self.config.upsample_rates + self.config.upsampling_ratios)
@@ -220,12 +224,16 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         ]
         self.decoder = nn.ModuleList(decoder)
         # Keep existing V1 and non-CUDA decoder blocks unchanged.
-        if (
-            (extra or {}).get("codec_fused_snake", False)
+        fused_snake = (
+            kernel_options["codec_fused_snake"]
             and current_omni_platform.is_cuda()
             and torch.device(vllm_config.device_config.device).type == "cuda"
-        ):
+        )
+        if fused_snake:
             use_fused_snake(self.decoder)
+        self._time_major_conv = time_major_conv and fused_snake
+        if time_major_conv and not fused_snake:
+            logger.warning("codec_time_major_conv is CUDA-only; keeping the reference Code2Wav decoder")
 
         if cudnn_fp32_fallback:
             self._apply_cudnn_dtype_workaround(vllm_config)
@@ -235,6 +243,13 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
         self._cudagraph_wrapper = None
         # Captured row counts per graph size; empty keeps one padded decode per batch.
         self._streaming_batch_sizes: dict[int, list[int]] = {}
+        # Set the non-streaming limit independently of graph enablement so
+        # enforce_eager deployments retain the same activation bound.
+        self._max_decode_rows: int | None = None
+        if current_omni_platform.is_npu():
+            from vllm_omni.platforms.npu.models.code2wav_graph import MAX_CODE2WAV_NON_STREAMING_BATCH_SIZE
+
+            self._max_decode_rows = MAX_CODE2WAV_NON_STREAMING_BATCH_SIZE
 
     def _apply_cudnn_dtype_workaround(self, vllm_config: VllmConfig) -> None:
         """Promote this decoder on the exact stack reported in issue #8935."""
@@ -274,6 +289,39 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
                 count += 1
         if count > 0:
             logger.info("Precomputed exp caches for %d SnakeBeta activations", count)
+
+    _time_major_stack = None
+
+    def disable_time_major_conv(self) -> None:
+        """Drop the time-major stack and its GEMM-layout weight copies."""
+        self._time_major_stack = None
+
+    def enable_time_major_conv(self) -> None:
+        """Run the upsample + decoder convs time-major: one tensor-core GEMM per conv.
+
+        No-op unless ``codec_time_major_conv`` is set. Call after
+        precompute_snake_caches() and before CUDA graph capture. The stack keeps
+        GEMM-layout weight copies, so call it again after every weight reload.
+        """
+        self._time_major_stack = None
+        if not self._time_major_conv:
+            return
+        from vllm.triton_utils import HAS_TRITON
+
+        if not HAS_TRITON and next(self.parameters()).is_cuda:
+            logger.warning("codec_time_major_conv requires Triton on CUDA; keeping the reference Code2Wav decoder")
+            return
+        from vllm_omni.model_executor.models.qwen3_tts.tokenizer_12hz.time_major_stack import (
+            TimeMajorConvStack,
+        )
+
+        self._time_major_stack = TimeMajorConvStack(self)
+        logger.info("Qwen3-Omni Code2Wav: time-major (GEMM) conv stack enabled")
+
+    def release_cudagraph(self) -> None:
+        self._cudagraph_enabled = False
+        self._cudagraph_wrapper = None
+        self._streaming_batch_sizes.clear()
 
     def enable_cudagraph(
         self,
@@ -358,8 +406,7 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
                 codec_left_context_frames=codec_left_context_frames,
             )
         except Exception:
-            self._cudagraph_wrapper = None
-            self._cudagraph_enabled = False
+            self.release_cudagraph()
             raise
         self._cudagraph_wrapper = wrapper
         self._cudagraph_enabled = True
@@ -410,7 +457,11 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
 
         # Stage 1: Code Embedding
         # Add offset to separate layer vocabularies, then embed and average
-        hidden = self.code_embedding(codes + self.code_offset).mean(1)
+        embedded_codes = self.code_embedding(codes + self.code_offset)
+        # vLLM batch-invariant reductions may return FP32 for low-precision
+        # input. Preserve the embedding/transformer dtype at this boundary.
+        hidden = embedded_codes.mean(1).to(embedded_codes.dtype)
+        del embedded_codes
         # Shape: [batch, seq_len, hidden_size]
 
         # Stage 2: Pre-Transformer (add temporal context)
@@ -432,6 +483,7 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
             )
             if (
                 self._cudnn_benchmark
+                and self._time_major_stack is None
                 and hidden.is_cuda
                 and torch.version.hip is None
                 and not torch.cuda.is_current_stream_capturing()
@@ -442,6 +494,8 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
             return self._decode_waveform(hidden)
 
     def _decode_waveform(self, hidden: torch.Tensor) -> torch.Tensor:
+        if self._time_major_stack is not None:
+            return self._time_major_stack(hidden).clamp(min=-1.0, max=1.0)
         # Stage 3: Upsampling
         hidden = hidden.permute(0, 2, 1)  # [batch, hidden_size, seq_len]
         for blocks in self.upsample:
@@ -483,6 +537,23 @@ class Qwen3OmniMoeCode2Wav(nn.Module, Qwen3OmniNestedSupportsQuant):
                 codes. For ``batch_size == 1``, this is a list containing a
                 single tensor with shape ``[1, waveform_len]``.
         """
+        max_rows = self._max_decode_rows
+        if max_rows is not None and codes.shape[0] > max_rows:
+            # Keep temporal chunking and short-output trimming unchanged.
+            # Bound eager execution too, including uncaptured tail windows.
+            return [
+                wav
+                for start in range(0, codes.shape[0], max_rows)
+                for wav in self.chunked_decode(
+                    codes[start : start + max_rows],
+                    chunk_size=chunk_size,
+                    left_context_size=left_context_size,
+                    seq_token_counts=(
+                        seq_token_counts[start : start + max_rows] if seq_token_counts is not None else None
+                    ),
+                )
+            ]
+
         # Use CUDA graph wrapper for chunk-level decode when available
         if self._cudagraph_enabled and self._cudagraph_wrapper is not None:
             batch_wav = self._cudagraph_wrapper.chunked_decode_with_cudagraph(codes, chunk_size, left_context_size)

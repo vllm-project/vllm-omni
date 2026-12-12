@@ -23,8 +23,8 @@ if TYPE_CHECKING:
     import torch
     from torch.utils.hooks import RemovableHandle
 
-    from vllm_omni.worker.gpu_ar_model_runner import GPUARModelRunner
-    from vllm_omni.worker.gpu_generation_model_runner import GPUGenerationModelRunner
+    from vllm_omni.worker_v2.omni_ar_model_runner import OmniARModelRunner
+    from vllm_omni.worker_v2.omni_generation_model_runner import OmniGenerationModelRunner
 
 pytestmark = [pytest.mark.advanced_model, pytest.mark.tts]
 MODEL = os.environ.get("SOPRANO_MODEL_PATH", "ekwek/Soprano-1.1-80M")
@@ -34,7 +34,7 @@ class FixedTokenCapture:
     """Test-owned extension using the existing collective RPC surface."""
 
     # The existing extension mechanism supplies the runner dynamically.
-    model_runner: "GPUARModelRunner | GPUGenerationModelRunner"
+    model_runner: "OmniARModelRunner | OmniGenerationModelRunner"
     _original_logits: "Callable[..., torch.Tensor]"
     _contract_rows: list[dict[str, Any]]
     _contract_hooks: list["RemovableHandle"]
@@ -92,7 +92,6 @@ class FixedTokenCapture:
 def native_precision_environment():
     with pytest.MonkeyPatch.context() as patch:
         patch.setenv("TRITON_F32_DEFAULT", "ieee")
-        patch.setenv("VLLM_USE_V2_MODEL_RUNNER", "0")
         yield
 
 

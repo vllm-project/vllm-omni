@@ -16,8 +16,8 @@ from __future__ import annotations
 import inspect
 import threading
 import types
-from collections.abc import Callable, Iterable
-from dataclasses import replace
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 import numpy as np
@@ -26,8 +26,9 @@ import torch.nn as nn
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
-from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.model_states.default import DefaultModelState
@@ -35,6 +36,7 @@ from vllm.v1.worker.gpu.model_states.interface import ModelSpecificAttnMetadata
 from vllm.v1.worker.gpu.states import RequestState
 from vllm.v1.worker.utils import AttentionGroup
 
+from vllm_omni.model_executor.models.interfaces import requires_request_sample_eligibility
 from vllm_omni.model_executor.models.output_templates import OmniOutput, OwnedBatchTensor
 from vllm_omni.utils.device_copy import index_to_device
 from vllm_omni.worker_v2.model_states.intermediate_buffer import (
@@ -54,7 +56,7 @@ def _default_mrope_positions(
     self_model: Any,
     input_tokens: list[int],
     mm_features: list,
-) -> tuple[np.ndarray, int]:
+) -> tuple[torch.Tensor, int]:
     """Return 3D sequential positions with zero delta.
 
     For non-vision Omni models (e.g. TTS Talker), all 3 M-RoPE
@@ -63,8 +65,10 @@ def _default_mrope_positions(
     """
     n = len(input_tokens)
     row = _SEQUENTIAL_POSITIONS[:n] if n <= _SEQUENTIAL_POSITIONS.shape[0] else np.arange(n, dtype=np.int32)
-    # A read-only view of one row; RopeState copies it into its staged writes.
-    return np.broadcast_to(row, (3, n)), 0
+    # A read-only broadcast view; the pin's RopeState.init_prefill_positions
+    # consumes torch rows (``prefill_positions[i].numpy()``), so the shim must
+    # return a tensor like upstream's own mrope models.
+    return torch.from_numpy(np.broadcast_to(row, (3, n))), 0
 
 
 _SEQUENTIAL_POSITIONS = np.arange(1 << 16, dtype=np.int32)
@@ -75,12 +79,16 @@ def _make_safe_get_rope(orig_get_rope):
     from vllm.v1.worker.gpu.mm.rope import RopeState
 
     def _safe_get_rope(model_config: Any, mdl: Any, **kwargs: Any) -> Any:
+        needs_mrope = bool(getattr(model_config, "uses_mrope", False))
+        if needs_mrope and getattr(mdl, "precomputed_mrope_decode", False) is True:
+            from vllm_omni.worker_v2.model_states.precomputed_rope import PrecomputedDecodeRopeState
+
+            return PrecomputedDecodeRopeState(num_dims=model_config.mrope_num_dims, **kwargs)
         try:
             result = orig_get_rope(model_config, mdl, **kwargs)
         except AssertionError:
             result = None
 
-        needs_mrope = bool(getattr(model_config, "uses_mrope", False))
         if result is not None and (not needs_mrope or getattr(result, "num_dims", 0) >= 3):
             return result
         if not needs_mrope:
@@ -90,6 +98,20 @@ def _make_safe_get_rope(orig_get_rope):
         return RopeState(num_dims=3, **kwargs)
 
     return _safe_get_rope
+
+
+@dataclass
+class RequestLifecycleUpdate:
+    """Runner transitions before admitting the step's new requests.
+
+    Reset clears both model-owned state and the native slot, allowing the same
+    ID to enter a new phase. Release only frees the native slot; model-owned
+    work remains alive until the scheduler reports a real finish or abort.
+    Neither transition completes the scheduler's request.
+    """
+
+    reset_req_ids: set[str] = field(default_factory=set)
+    release_req_ids: set[str] = field(default_factory=set)
 
 
 class OmniModelState(DefaultModelState):
@@ -103,6 +125,22 @@ class OmniModelState(DefaultModelState):
     _has_mtp = False
     preprocess_keeps_mm_inputs = False
     _supports_prefill_token_mask = False
+    _forward_metadata_names: frozenset[str] | None = None
+
+    def get_request_lifecycle(self, scheduler_output: SchedulerOutput) -> RequestLifecycleUpdate | None:
+        """Translate model-specific scheduling metadata without accessing the runner."""
+        return None
+
+    def finalize_runner_output(
+        self, output: ModelRunnerOutput | AsyncModelRunnerOutput, *, idle: bool
+    ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
+        """Finalize one AR step on the worker thread, including no-forward steps.
+
+        Called in inference mode after sampling or on a no-forward return,
+        never during dummy execution. Implementations may publish work that outlives
+        native slots. Preserve deferred output unless synchronization is needed.
+        """
+        return output
 
     def __init__(
         self,
@@ -143,6 +181,27 @@ class OmniModelState(DefaultModelState):
                 super().__init__(vllm_config, model, encoder_cache, device)
             finally:
                 _default_mod.get_rope_state = orig_get_rope
+        # Resolve the model contract before capture_model temporarily wraps
+        # forward with *args/**kwargs. Both real and dummy inputs use it.
+        try:
+            forward = getattr(model, "forward", None)
+            parameters = None if forward is None else inspect.signature(forward).parameters.values()
+        except Exception:
+            # Signature probing is optional, including for raising descriptors.
+            # Preserve passthrough here; exceptions from model execution still
+            # propagate normally.
+            self._forward_metadata_names = None
+        else:
+            self._forward_metadata_names = (
+                None
+                if parameters is None
+                or any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters)
+                else frozenset(
+                    parameter.name
+                    for parameter in parameters
+                    if parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+                )
+            )
         max_num_reqs = self.scheduler_config.max_num_seqs
         self.intermediate_buffer = OmniIntermediateBuffer(max_num_reqs)
         self.has_preprocess: bool = getattr(model, "has_preprocess", False)
@@ -192,9 +251,16 @@ class OmniModelState(DefaultModelState):
         self._mtp_state.set_first_audio_sink(sink)
 
     def close_first_audio_sender(self) -> None:
+        # An aborted request may still be decoding on the side stream.
+        stream = self._mtp_state.first_audio_stream
+        if stream is not None:
+            stream.synchronize()
+            self._mtp_state.first_audio_stream = None
         sender = self._mtp_state.first_audio_sender
         if sender is not None:
             sender.close()
+            self._mtp_state.first_audio_sender = None
+        self._mtp_state._first_audio_valid = None
 
     def post_sample(
         self,
@@ -224,7 +290,7 @@ class OmniModelState(DefaultModelState):
         The runner copies the mask with its other outputs and only reads it
         after D2H completes. A failure terminates that request, not the batch.
         """
-        return None
+        return getattr(self, "_preprocess_error", None)
 
     def on_requests_finished(self, req_ids: set[str]) -> None:
         self._mtp_state.finish_audio(req_ids)
@@ -244,8 +310,8 @@ class OmniModelState(DefaultModelState):
         """Adapt existing V1 hooks once, outside the per-step hot path.
 
         Keep the V2 hook precedence for models with an optimized implementation.
-        Both hooks return the same five values; only the embedding argument is
-        optional in the original contract. Errors inside a hook propagate.
+        Both hooks share the return contract; only the embedding argument is
+        optional in the original one. Errors inside a hook propagate.
         """
         hook = getattr(model, "preprocess_decode_batch_mrv2", None)
         if not callable(hook):
@@ -285,7 +351,18 @@ class OmniModelState(DefaultModelState):
     # ------------------------------------------------------------------
 
     def add_request(self, req_index: int, new_req_data: NewRequestData) -> None:
-        super().add_request(req_index, new_req_data)
+        if getattr(self.model, "precomputed_mrope_decode", False) is True:
+            from vllm_omni.worker_v2.model_states.precomputed_rope import use_request_target_size
+
+            rope_req = new_req_data
+            prompt = new_req_data.prompt_token_ids
+            if prompt is not None and len(new_req_data.prefill_token_ids) > len(prompt):
+                # Replayed output tokens already have positions in the original decode grid.
+                rope_req = replace(new_req_data, prefill_token_ids=prompt)
+            with use_request_target_size(new_req_data.sampling_params):
+                super().add_request(req_index, rope_req)
+        else:
+            super().add_request(req_index, new_req_data)
         self.intermediate_buffer.add_request(req_index, new_req_data)
         self._mtp_state.resume_audio(new_req_data.req_id, req_index)
         self._initialize_upstream_warmup_buffer(req_index, new_req_data.req_id)
@@ -427,6 +504,26 @@ class OmniModelState(DefaultModelState):
             self.prompt_embeds_state.apply(input_batch, req_states.num_computed_tokens.gpu, inputs_embeds)
         return inputs_embeds[: input_batch.num_tokens_after_padding]
 
+    def _add_forward_metadata(
+        self,
+        model_inputs: dict[str, Any],
+        buffers: list[dict[str, Any]],
+        seq_token_counts: list[int],
+    ) -> None:
+        # PIECEWISE replay and graph capture call the model directly, bypassing
+        # the runner's eager filter. Restrict only metadata owned by this state;
+        # upstream inputs and preprocess/postprocess buffer ownership stay intact.
+        metadata = {
+            "model_intermediate_buffer": buffers,
+            "runtime_additional_information": buffers,
+            "seq_token_counts": seq_token_counts,
+        }
+        model_inputs.update(
+            (name, value)
+            for name, value in metadata.items()
+            if self._forward_metadata_names is None or name in self._forward_metadata_names
+        )
+
     def prepare_inputs(self, input_batch: InputBatch, req_states: RequestState) -> dict[str, Any]:
         # Forward-only stages have no preprocess hook. Honor their declared
         # GPU inputs before gathering the model's runtime view, so payload
@@ -438,9 +535,9 @@ class OmniModelState(DefaultModelState):
             )
         base = super().prepare_inputs(input_batch, req_states)
         buffer_list = self.intermediate_buffer.gather(input_batch)
-        base["model_intermediate_buffer"] = buffer_list
-        base["runtime_additional_information"] = buffer_list
-        base["seq_token_counts"] = np.asarray(input_batch.num_scheduled_tokens[: input_batch.num_reqs]).tolist()
+        self._add_forward_metadata(
+            base, buffer_list, np.asarray(input_batch.num_scheduled_tokens[: input_batch.num_reqs]).tolist()
+        )
         # Return static inputs_embeds so FULL graph replay uses the same
         # tensor address that was captured.  Preprocess fills it in-place.
         if self._static_inputs_embeds is not None:
@@ -450,16 +547,14 @@ class OmniModelState(DefaultModelState):
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
         base = super().prepare_dummy_inputs(num_reqs, num_tokens)
         dummy_buffer: list[dict[str, Any]] = [{} for _ in range(num_reqs)]
-        base["model_intermediate_buffer"] = dummy_buffer
-        base["runtime_additional_information"] = dummy_buffer
         if num_reqs > 0:
             per_req = num_tokens // num_reqs
             remainder = num_tokens % num_reqs
             counts = [per_req] * num_reqs
             counts[-1] += remainder
-            base["seq_token_counts"] = counts
         else:
-            base["seq_token_counts"] = []
+            counts = []
+        self._add_forward_metadata(base, dummy_buffer, counts)
         # Return static inputs_embeds for FULL graph capture so the graph
         # captures this tensor's address.
         if self._static_inputs_embeds is not None:
@@ -632,6 +727,7 @@ class OmniModelState(DefaultModelState):
         in-place. Decode rows consume cached frame embeddings; MTP itself runs
         after token sampling through post_sample.
         """
+        self._preprocess_error = None
         if not self.has_preprocess:
             return
 
@@ -714,8 +810,11 @@ class OmniModelState(DefaultModelState):
             num_computed_tokens = None
             if req_states is not None:
                 prompt_len = self._get_req_state_value(getattr(req_states, "prompt_len", None), req_idx)
+                num_computed_field = getattr(req_states, "num_computed_tokens_np", None)
+                if num_computed_field is None:
+                    num_computed_field = getattr(req_states, "num_computed_tokens", None)
                 num_computed_tokens = self._get_req_state_value(
-                    getattr(req_states, "num_computed_tokens", None),
+                    num_computed_field,
                     req_idx,
                 )
             if num_computed_tokens is None:
@@ -806,20 +905,31 @@ class OmniModelState(DefaultModelState):
                 batch_ids = input_ids.index_select(0, batch_offsets)
                 batch_embeds = embeds.index_select(0, batch_offsets)
 
-            new_ids, new_embeds, batch_hidden, batch_text_step, updates_by_req = batch_decode_preprocess(
+            result = batch_decode_preprocess(
                 input_ids=batch_ids,
                 input_embeds=batch_embeds,
                 req_infos=[entry[4] for entry in decode_entries],
             )
+            # preprocess_phase_contract.md: hooks return five values with
+            # talker_mtp and (input_ids, inputs_embeds, updates) without it.
+            batch_text_step: torch.Tensor | None = None
+            if len(result) == 5:
+                new_ids, new_embeds, batch_hidden, batch_text_step, updates_by_req = result
+                if batch_hidden.shape[0] != batch_size or batch_text_step.shape[0] != batch_size:
+                    raise RuntimeError(
+                        "Batched Omni preprocess changed the request axis: "
+                        f"expected={batch_size} hidden={batch_hidden.shape[0]} "
+                        f"text_step={batch_text_step.shape[0]}"
+                    )
+            elif len(result) == 3 and not self._has_mtp:
+                new_ids, new_embeds, updates_by_req = result
+            else:
+                expected = "five values" if self._has_mtp else "three or five values"
+                raise RuntimeError(f"Batched Omni preprocess must return {expected}, got {len(result)}")
             if len(updates_by_req) != batch_size:
                 raise RuntimeError(
                     "Batched Omni preprocess returned the wrong update count: "
                     f"expected={batch_size} actual={len(updates_by_req)}"
-                )
-            if batch_hidden.shape[0] != batch_size or batch_text_step.shape[0] != batch_size:
-                raise RuntimeError(
-                    "Batched Omni preprocess changed the request axis: "
-                    f"expected={batch_size} hidden={batch_hidden.shape[0]} text_step={batch_text_step.shape[0]}"
                 )
 
             if self._preprocess_result_needs_writeback(batch_ids, new_ids):
@@ -845,7 +955,7 @@ class OmniModelState(DefaultModelState):
                     decode_mtp_rows.append((i, start))
                 batched_indices.add(i)
                 self.intermediate_buffer.update(req_idx, updates, gpu_keys)
-            if self._has_mtp:
+            if batch_text_step is not None and self._has_mtp:
                 text_step_batches.append(batch_text_step.reshape(batch_size, -1))
 
         for i, req_idx, start, n_tok, info, _is_prefill in preprocess_entries:
@@ -855,6 +965,14 @@ class OmniModelState(DefaultModelState):
             ids_slice = input_ids[start : start + n_tok]
             emb_slice = embeds[start : start + n_tok]
             new_ids, new_emb, updates = self.model.preprocess(ids_slice, emb_slice, **info)
+            if error := updates.pop("request_error", None):
+                if self._preprocess_error is None:
+                    self._preprocess_error = (
+                        torch.zeros(input_batch.num_reqs, dtype=torch.bool, device=input_ids.device),
+                        "Model prefill could not restore accepted session context",
+                    )
+                self._preprocess_error[0][i] = True
+                logger.error("Request %s failed during prefill: %s", input_batch.req_ids[i], error)
 
             # Write back in-place
             seg = min(n_tok, new_ids.shape[0])
@@ -894,6 +1012,43 @@ class OmniModelState(DefaultModelState):
         if self._has_mtp:
             self._mtp_state.record_inputs(input_batch, embeds)
 
+    @staticmethod
+    def _sample_keep_mask(input_batch: InputBatch) -> np.ndarray:
+        """Rows whose sample is kept this step: decode or a finishing prefill chunk.
+
+        Official ``InputBatch`` sets ``is_prefilling_np`` to
+        ``num_computed_prefill_tokens_np < prefill_len_np``. Under that invariant
+        and non-negative scheduled counts, this mask equals
+        ``computed + scheduled >= prefill_len_np``. The OR is still the shared
+        rule so eligibility cannot drop a decode-flagged row that
+        ``publish_sampled_embeddings`` would keep, even if a caller sets the
+        phase flag independently of the counts. This is a runner-wide keep mask,
+        not a MiniMax-H3-only prefill contract. Those arrays are already in
+        batch order, and ``prefill_len_np`` includes codec tokens replayed after
+        preemption. Missing arrays raise ``AttributeError``; a short array
+        raises ``ValueError`` rather than defaulting a slot or reading another
+        request's counts.
+        """
+        num_reqs = input_batch.num_reqs
+        computed = np.asarray(input_batch.num_computed_prefill_tokens_np[:num_reqs])
+        scheduled = np.asarray(input_batch.num_scheduled_tokens[:num_reqs])
+        prefill_len = np.asarray(input_batch.prefill_len_np[:num_reqs])
+        is_prefilling = np.asarray(input_batch.is_prefilling_np[:num_reqs], dtype=np.bool_)
+        if not (
+            computed.shape[0] == num_reqs
+            and scheduled.shape[0] == num_reqs
+            and prefill_len.shape[0] == num_reqs
+            and is_prefilling.shape[0] == num_reqs
+        ):
+            raise ValueError(
+                "sample keep mask requires batch-ordered arrays of length "
+                f"num_reqs={num_reqs}: computed={computed.shape[0]} "
+                f"scheduled={scheduled.shape[0]} prefill_len={prefill_len.shape[0]} "
+                f"is_prefilling={is_prefilling.shape[0]}"
+            )
+        finishing = computed + scheduled >= prefill_len
+        return ~is_prefilling | finishing
+
     def publish_sampled_embeddings(
         self, input_batch: InputBatch, sampled_token_ids: torch.Tensor
     ) -> tuple[dict[str, Any], torch.cuda.Event] | None:
@@ -913,10 +1068,7 @@ class OmniModelState(DefaultModelState):
             return None
         if sampled_token_ids.reshape(num_reqs, -1).shape[1] != 1:
             return None  # speculative steps sample several tokens per row
-        computed = input_batch.num_computed_prefill_tokens_np[:num_reqs]
-        scheduled = np.asarray(input_batch.num_scheduled_tokens[:num_reqs])
-        finishing = computed + scheduled >= input_batch.prefill_len_np[:num_reqs]
-        kept = ~input_batch.is_prefilling_np[:num_reqs] | finishing
+        kept = self._sample_keep_mask(input_batch)
         rows = np.flatnonzero(kept).tolist()
         device = sampled_token_ids.device
         # Preserve the empty per-row prefill marker even when every request
@@ -936,11 +1088,18 @@ class OmniModelState(DefaultModelState):
     # Post-forward: per-request postprocess
     # ------------------------------------------------------------------
 
-    def run_postprocess(self, hidden_states: torch.Tensor, input_batch: InputBatch) -> None:
+    def run_postprocess(
+        self,
+        hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        multimodal_outputs: Any | None = None,
+    ) -> None:
         """Per-request postprocess after model forward.
 
         Extracts per-request updates from hidden_states and writes them
         back to the intermediate buffer (e.g. ``last_talker_hidden``).
+        Models that declare ``postprocess_requires_multimodal_outputs`` also
+        receive the current step's structured output.
         """
         if not self.has_postprocess:
             return
@@ -1015,9 +1174,53 @@ class OmniModelState(DefaultModelState):
             n_tok = int(input_batch.num_scheduled_tokens[i])
             h_slice = hidden_states[start : start + n_tok]
             info = {key: value for key, value in buf.items() if isinstance(key, str) and key != "hidden_states"}
+            if getattr(self.model, "postprocess_requires_multimodal_outputs", False):
+                info["multimodal_outputs"] = multimodal_outputs
+                # Structured outputs preserve the current batch row.  Passing
+                # that row explicitly keeps model feedback aligned even when
+                # an earlier request has no live buffer or is a warmup row.
+                info["_omni_batch_row"] = i
             updates = self.model.postprocess(h_slice, **info)
             if updates:
                 self.intermediate_buffer.update(req_idx, updates, gpu_keys)
+
+    def _request_sample_eligible(
+        self,
+        input_batch: InputBatch,
+        buffer_list: Sequence[Any],
+    ) -> list[bool]:
+        """Per-request sample eligibility for models that opt into the runner contract.
+
+        Warmup dummy requests are never eligible: they do not pass through
+        stage input processors, so request metadata such as the MiniMax H3
+        encoder payload is absent. That warmup filter is applied only here,
+        after the shared keep mask.
+
+        Real requests reuse ``_sample_keep_mask``: the same
+        ``~is_prefilling_np | finishing`` rule as ``publish_sampled_embeddings``.
+        Those arrays are already in batch order, and ``prefill_len_np`` includes
+        codec tokens replayed after preemption. On a well-formed official
+        ``InputBatch``, this agrees with the V1
+        ``num_computed + scheduled >= num_tokens`` rule without a second
+        ``idx_mapping_np`` / ``RequestState`` lookup. Missing arrays or a
+        buffer/batch length mismatch fail loudly rather than defaulting a
+        slot to eligible or silently reading another request's counts.
+        """
+        num_reqs = input_batch.num_reqs
+        if len(buffer_list) != num_reqs:
+            raise ValueError(
+                "request sample eligibility requires one gathered buffer per batch "
+                f"row: num_buffers={len(buffer_list)} num_reqs={num_reqs}"
+            )
+        kept = self._sample_keep_mask(input_batch)
+        eligible: list[bool] = []
+        for batch_idx, info in enumerate(buffer_list):
+            req_id = info.get("req_id") if isinstance(info, Mapping) else None
+            if isinstance(req_id, str) and is_warmup_request(req_id):
+                eligible.append(False)
+                continue
+            eligible.append(bool(kept[batch_idx]))
+        return eligible
 
     # ------------------------------------------------------------------
     # Output post-processing
@@ -1059,6 +1262,18 @@ class OmniModelState(DefaultModelState):
                     "model_intermediate_buffer": buffer_list,
                     "request_token_spans": self._request_token_spans(input_batch),
                 }
+                if requires_request_sample_eligibility(self.model):
+                    make_output_kwargs["request_sample_eligible"] = self._request_sample_eligible(
+                        input_batch, buffer_list
+                    )
+                logits_index = input_batch.logits_indices
+                if getattr(self.model, "postprocess_requires_multimodal_outputs", False):
+                    if logits_index.shape[0] != input_batch.num_reqs:
+                        raise RuntimeError(
+                            "Structured per-request postprocess requires exactly one logits row per request: "
+                            f"num_logits={logits_index.shape[0]} num_reqs={input_batch.num_reqs}"
+                        )
+                make_output_kwargs["logits_index"] = logits_index
                 make_output_kwargs["runtime_additional_information"] = buffer_list
                 model_output = self.model.make_omni_output(model_output, **make_output_kwargs)
 

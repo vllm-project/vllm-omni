@@ -37,7 +37,8 @@ def events(monkeypatch) -> list[str]:
     monkeypatch.setattr(runtime, "OmniServer", FakeServer)
     monkeypatch.setattr(runtime, "release_audio_transcriber", lambda: calls.append("release"))
     monkeypatch.setattr(
-        "tests.helpers.stage_config.stage_config_path_for_run_level",
+        runtime,
+        "stage_config_path_for_run_level",
         lambda path, run_level: None,
     )
     return calls

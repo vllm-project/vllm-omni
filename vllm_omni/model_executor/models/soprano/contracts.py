@@ -12,6 +12,14 @@ SAMPLE_RATE = 32000
 SAMPLES_PER_INTERVAL = 2048
 
 
+def any_audio_flag(value: object) -> bool:
+    if isinstance(value, list):
+        return any(any_audio_flag(item) for item in value)
+    if isinstance(value, torch.Tensor):
+        return bool(value.any())
+    return bool(value) if value is not None else False
+
+
 def select_predictors(hidden: torch.Tensor, prompt_length: int, sampled_ids: Sequence[int]) -> torch.Tensor:
     """Keep s_j only when sampled y_j != EOS; s_0 is the prompt's last row.
 

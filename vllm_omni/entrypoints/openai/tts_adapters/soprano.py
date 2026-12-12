@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import copy
 import math
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
@@ -21,6 +20,7 @@ from vllm_omni.entrypoints.openai.tts_adapters.base import (
     apply_max_new_tokens,
     resolve_stage_model_path,
 )
+from vllm_omni.model_executor.models.soprano.contracts import any_audio_flag
 
 if TYPE_CHECKING:
     from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
@@ -131,24 +131,13 @@ class SopranoAdapter(ARTTSAdapter):
         )
 
     def apply_sampling_overrides(self, sampling_params_list, request, prompt=None, request_id=None) -> list:
-        params = apply_max_new_tokens(sampling_params_list, request)
-        if (penalty := (request.extra_params or {}).get("repetition_penalty")) is not None:
-            params = copy.deepcopy(params)
-            params[0].repetition_penalty = penalty
-        return params
+        return apply_max_new_tokens(sampling_params_list, request)
 
     def collect_response_metadata(self, audio_output: Mapping[str, Any], collect: dict) -> None:
         for key in ("audio_truncated", "audio_synthesis_error"):
             value = audio_output.get(key)
             if value is not None:
-                values = value if isinstance(value, list) else [value]
-                collect[key] = any(bool(item) for item in values)
-
-    def validate_stream_output(self, audio_output: Mapping[str, Any]) -> None:
-        status: dict[str, bool] = {}
-        self.collect_response_metadata(audio_output, status)
-        if status.get("audio_synthesis_error"):
-            raise TTSGenerationError("Soprano streaming synthesis failed; no successful audio tail was produced")
+                collect[key] = collect.get(key, False) or any_audio_flag(value)
 
     def validate_stream_audio(self, *, has_audio: bool) -> None:
         if not has_audio:

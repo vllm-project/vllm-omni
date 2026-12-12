@@ -3,14 +3,14 @@
 
 from __future__ import annotations
 
-import ast
-import inspect
 from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+
+from tests.model_executor.models.minicpmo_4_5.helpers import stage0_vision_runtime as _stage0_vision_runtime
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -102,86 +102,96 @@ def test_minicpmo_model_hook_turn_end_latch_forces_silence_to_listen():
     assert torch.isneginf(logits[0, 8:]).all()
 
 
-def test_minicpmo_model_hook_pending_speech_after_turn_eos_allows_silence_sampling():
-    state = SimpleNamespace(
-        current_turn_ended=True,
-        last_terminator_token=9,
-        pending_terminator_token=None,
-        pending_speech_context=True,
-    )
-    model, row = _minicpmo_duplex_policy_case(state, {"is_speech": False})
+@pytest.mark.parametrize(
+    ("state_fields", "payload", "scores", "expected_state"),
+    [
+        pytest.param(
+            {
+                "current_turn_ended": True,
+                "last_terminator_token": 9,
+                "pending_terminator_token": None,
+                "pending_speech_context": True,
+            },
+            {"is_speech": False},
+            {7: 30.0, 10: 20.0},
+            {"pending_speech_context": True},
+            id="pending_speech_after_turn_eos_allows_silence_sampling",
+        ),
+        pytest.param(
+            {
+                "current_turn_ended": True,
+                "last_terminator_token": 9,
+                "pending_terminator_token": None,
+                "pending_speech_context": False,
+            },
+            {"is_speech": True},
+            {7: 30.0, 8: -2.0, 10: 20.0},
+            {"current_turn_ended": True, "last_terminator_token": None, "pending_speech_context": False},
+            id="speech_row_does_not_create_pending_context",
+        ),
+        pytest.param(
+            {"current_turn_ended": False, "last_terminator_token": None, "pending_terminator_token": None},
+            {"is_speech": True},
+            {7: 30.0, 8: -2.0, 10: 20.0},
+            {},
+            id="mid_turn_speech_preserves_logits_for_post_sample_redirect",
+        ),
+        pytest.param(
+            {"current_turn_ended": False, "last_terminator_token": 8, "pending_terminator_token": 8},
+            {"is_speech": True, "new_user_turn": True, "force_speak": True},
+            {7: 5.0, 10: 20.0},
+            {"current_turn_ended": False, "last_terminator_token": None},
+            id="ignores_serving_new_user_turn_marker",
+        ),
+    ],
+)
+def test_minicpmo_model_hook_leaves_logits_unchanged(state_fields, payload, scores, expected_state):
+    state = SimpleNamespace(**state_fields)
+    model, row = _minicpmo_duplex_policy_case(state, dict(payload))
     logits = torch.zeros((1, 16), dtype=torch.float32)
-    logits[0, 7] = 30.0
-    logits[0, 10] = 20.0
+    for token_id, score in scores.items():
+        logits[0, token_id] = score
     original_logits = logits.clone()
 
     model.prepare_duplex_sampling(logits, SimpleNamespace(), (row,))
 
     assert torch.equal(logits, original_logits)
-    assert state.pending_speech_context is True
+    for name, value in expected_state.items():
+        assert getattr(state, name) is value
 
 
-def test_minicpmo_model_hook_speech_row_does_not_create_pending_context():
-    state = SimpleNamespace(
-        current_turn_ended=True,
-        last_terminator_token=9,
-        pending_terminator_token=None,
-        pending_speech_context=False,
-    )
-    model, row = _minicpmo_duplex_policy_case(state, {"is_speech": True})
-    logits = torch.zeros((1, 16), dtype=torch.float32)
-    logits[0, 7] = 30.0
-    logits[0, 8] = -2.0
-    logits[0, 10] = 20.0
-    original_logits = logits.clone()
-
-    model.prepare_duplex_sampling(logits, SimpleNamespace(), (row,))
-
-    assert state.current_turn_ended is True
-    assert state.last_terminator_token is None
-    assert state.pending_speech_context is False
-    assert torch.equal(logits, original_logits)
-
-
-def test_minicpmo_model_hook_old_response_output_does_not_clear_pending_speech_context():
-    state = SimpleNamespace(
-        current_turn_ended=False,
-        last_terminator_token=None,
-        pending_terminator_token=None,
-        pending_speech_context=True,
-    )
-    model, row = _minicpmo_duplex_policy_case(state, {"is_speech": True})
+@pytest.mark.parametrize(
+    ("state_fields", "payload", "sampled_token", "pending_speech_context"),
+    [
+        pytest.param(
+            {"current_turn_ended": False, "last_terminator_token": None, "pending_terminator_token": None},
+            {"is_speech": True},
+            10,
+            True,
+            id="old_response_output_does_not_clear_pending_speech_context",
+        ),
+        pytest.param(
+            {"current_turn_ended": True, "last_terminator_token": 7, "pending_terminator_token": 7},
+            {"is_speech": False},
+            8,
+            False,
+            id="new_response_output_clears_pending_speech_context",
+        ),
+    ],
+)
+def test_minicpmo_model_hook_response_output(state_fields, payload, sampled_token, pending_speech_context):
+    state = SimpleNamespace(**state_fields, pending_speech_context=True)
+    model, row = _minicpmo_duplex_policy_case(state, dict(payload))
     model._minicpmo45_duplex_row_sessions = {0: row.session_id}
     model._minicpmo45_duplex_row_payloads = {0: row.payload}
 
     model._record_minicpmo45_duplex_terminator(
         0,
-        10,
+        sampled_token,
         {"listen_token_id": 7, "chunk_eos_token_id": -1, "chunk_tts_eos_token_id": -1, "turn_eos_token_id": 9},
     )
 
-    assert state.pending_speech_context is True
-    assert state.current_turn_ended is False
-
-
-def test_minicpmo_model_hook_new_response_output_clears_pending_speech_context():
-    state = SimpleNamespace(
-        current_turn_ended=True,
-        last_terminator_token=7,
-        pending_terminator_token=7,
-        pending_speech_context=True,
-    )
-    model, row = _minicpmo_duplex_policy_case(state, {"is_speech": False})
-    model._minicpmo45_duplex_row_sessions = {0: row.session_id}
-    model._minicpmo45_duplex_row_payloads = {0: row.payload}
-
-    model._record_minicpmo45_duplex_terminator(
-        0,
-        8,
-        {"listen_token_id": 7, "chunk_eos_token_id": -1, "chunk_tts_eos_token_id": -1, "turn_eos_token_id": 9},
-    )
-
-    assert state.pending_speech_context is False
+    assert state.pending_speech_context is pending_speech_context
     assert state.current_turn_ended is False
 
 
@@ -288,50 +298,10 @@ def test_minicpmo_model_hook_same_speech_row_second_step_does_not_rearm_pending_
     assert torch.equal(next_logits, original_next_logits)
 
 
-def test_minicpmo_model_hook_mid_turn_speech_preserves_logits_for_post_sample_redirect():
-    state = SimpleNamespace(
-        current_turn_ended=False,
-        last_terminator_token=None,
-        pending_terminator_token=None,
-    )
-    model, row = _minicpmo_duplex_policy_case(state, {"is_speech": True})
-    logits = torch.zeros((1, 16), dtype=torch.float32)
-    logits[0, 7] = 30.0
-    logits[0, 8] = -2.0
-    logits[0, 10] = 20.0
-    original_logits = logits.clone()
-
-    model.prepare_duplex_sampling(logits, SimpleNamespace(), (row,))
-
-    assert torch.equal(logits, original_logits)
-
-
-def test_minicpmo_model_hook_ignores_serving_new_user_turn_marker():
-    state = SimpleNamespace(
-        current_turn_ended=False,
-        last_terminator_token=8,
-        pending_terminator_token=8,
-    )
-    model, row = _minicpmo_duplex_policy_case(
-        state,
-        {"is_speech": True, "new_user_turn": True, "force_speak": True},
-    )
-    logits = torch.zeros((1, 16), dtype=torch.float32)
-    logits[0, 7] = 5.0
-    logits[0, 10] = 20.0
-    original_logits = logits.clone()
-    model.prepare_duplex_sampling(logits, SimpleNamespace(), (row,))
-
-    assert state.current_turn_ended is False
-    assert state.last_terminator_token is None
-    assert torch.equal(logits, original_logits)
-
-
-def test_generic_ar_runner_builds_typed_duplex_sampling_rows():
+def test_duplex_helper_builds_typed_sampling_rows():
     from vllm_omni.model_executor.duplex_sampling import DuplexSamplingHelper
-    from vllm_omni.worker.gpu_ar_model_runner import GPUARModelRunner
 
-    runner = GPUARModelRunner.__new__(GPUARModelRunner)
+    runner = SimpleNamespace()
     runner.input_batch = SimpleNamespace(req_ids=["req-duplex", "req-plain"])
     runner.model_intermediate_buffer = {
         "req-duplex": {
@@ -360,102 +330,6 @@ def test_generic_ar_runner_builds_typed_duplex_sampling_rows():
     assert rows[0].seq == 4
     assert rows[0].payload == {"is_speech": True}
     assert rows[0].max_tokens == 32
-
-
-def test_generic_ar_runner_skips_duplex_rows_without_model_hook():
-    from vllm_omni.worker.gpu_ar_model_runner import GPUARModelRunner
-
-    runner = GPUARModelRunner.__new__(GPUARModelRunner)
-    runner.input_batch = SimpleNamespace(
-        sampling_metadata=object(),
-        update_async_output_token_ids=lambda: None,
-    )
-    runner.model = SimpleNamespace(sample=lambda *_args, **_kwargs: None, prefer_model_sampler=False)
-    runner.sampler = lambda **_kwargs: "standard-sampler"
-    runner._duplex_sampling_helper = SimpleNamespace(
-        active_request_ids={"req-duplex"},
-        rows=lambda *_args: pytest.fail("duplex rows built without a model hook"),
-    )
-
-    assert runner._sample(torch.zeros((1, 4)), spec_decode_metadata=None) == "standard-sampler"
-
-
-def test_plain_model_hook_resolution_does_not_allocate_duplex_tracking():
-    from vllm_omni.worker.gpu_ar_model_runner import GPUARModelRunner
-
-    runner = GPUARModelRunner.__new__(GPUARModelRunner)
-    runner.model = SimpleNamespace()
-    runner._duplex_sampling_hook = None
-    runner._duplex_sampling_hook_resolved = False
-
-    assert runner._resolve_duplex_sampling_hook() is None
-    assert not hasattr(runner, "_duplex_sampling_helper")
-
-
-def test_minicpmo_non_duplex_sample_skips_duplex_row_scan():
-    from vllm_omni.worker.gpu_ar_model_runner import GPUARModelRunner
-
-    calls = []
-    runner = GPUARModelRunner.__new__(GPUARModelRunner)
-    runner.requests = {}
-    runner.input_batch = SimpleNamespace(
-        sampling_metadata=SimpleNamespace(output_token_ids=[]),
-        update_async_output_token_ids=lambda: None,
-    )
-    runner.model = SimpleNamespace(
-        sample=lambda *_args, **_kwargs: "model-sampler",
-        prefer_model_sampler=True,
-        skips_model_sampler_output_token_history=True,
-        prepare_duplex_sampling=lambda *_args: calls.append("prepare"),
-    )
-    runner.sampler = SimpleNamespace()
-    runner._duplex_sampling_helper = SimpleNamespace(
-        active_request_ids=set(),
-        hook_active=False,
-        rows=lambda *_args: pytest.fail("non-duplex MiniCPM scanned request rows"),
-    )
-
-    assert runner._sample(torch.zeros((1, 4)), spec_decode_metadata=None) == "model-sampler"
-    # The empty row set is still published: the model then skips its per-row prompt scan.
-    assert calls == ["prepare"]
-
-
-def test_minicpmo_duplex_sample_clears_stale_rows_once_without_scanning():
-    from vllm_omni.worker.gpu_ar_model_runner import GPUARModelRunner
-
-    calls = []
-    runner = GPUARModelRunner.__new__(GPUARModelRunner)
-    runner.requests = {}
-    runner.input_batch = SimpleNamespace(
-        sampling_metadata=SimpleNamespace(output_token_ids=[]),
-        update_async_output_token_ids=lambda: None,
-    )
-    runner.model = SimpleNamespace(
-        sample=lambda *_args, **_kwargs: "model-sampler",
-        prefer_model_sampler=True,
-        skips_model_sampler_output_token_history=True,
-        prepare_duplex_sampling=lambda _logits, _metadata, rows: calls.append(rows),
-    )
-    runner.sampler = SimpleNamespace()
-    runner._duplex_sampling_helper = SimpleNamespace(
-        active_request_ids=set(),
-        hook_active=True,
-        rows=lambda *_args: pytest.fail("duplex cleanup scanned request rows"),
-    )
-
-    assert runner._sample(torch.zeros((1, 4)), spec_decode_metadata=None) == "model-sampler"
-    assert runner._sample(torch.zeros((1, 4)), spec_decode_metadata=None) == "model-sampler"
-    assert calls == [(), ()]
-
-
-def test_generic_ar_runner_has_no_minicpmo_sampler_state_or_typeerror_probe():
-    from vllm_omni.worker.gpu_ar_model_runner import GPUARModelRunner
-
-    source = inspect.getsource(GPUARModelRunner)
-
-    assert "_minicpmo45_duplex_row" not in source
-    assert "_minicpmo45_native_duplex_token_ids" not in source
-    assert 'if "duplex_rows" not in str(exc)' not in source
 
 
 def test_minicpmo_model_cleans_session_state_when_request_finishes():
@@ -502,10 +376,24 @@ def test_minicpmo_stage0_routes_duplex_metadata_per_batched_request():
     torch.nn.Module.__init__(model)
     model.model_stage = "llm"
     model.thinker = _Thinker()
-    output = model.forward(
+    batch = SimpleNamespace(
+        req_ids=["req-a", "req-b"],
+        num_reqs=2,
         input_ids=torch.tensor([1, 2, 3, 4]),
-        positions=torch.arange(4),
-        runtime_additional_information=[
+        positions=torch.tensor([0, 1, 1, 2]),
+        is_prefilling_np=np.array([True, True]),
+        num_computed_prefill_tokens_np=np.array([0, 1]),
+        num_scheduled_tokens=np.array([2, 2]),
+        prefill_len_np=np.array([2, 3]),
+    )
+    hidden = model.forward(input_ids=batch.input_ids, positions=batch.positions)
+    assert isinstance(hidden, torch.Tensor)
+    # MRv2 attaches request metadata from the live batch after forward/replay.
+    output = model.make_omni_output_mrv2(
+        hidden,
+        input_batch=batch,
+        req_states=None,
+        model_intermediate_buffer=[
             {
                 "global_request_id": ["req-a"],
                 "duplex": {
@@ -523,6 +411,10 @@ def test_minicpmo_stage0_routes_duplex_metadata_per_batched_request():
         ],
     )
 
+    assert output.text_hidden_states is hidden
+    assert output.multimodal_outputs["latent"] is hidden
+    torch.testing.assert_close(output.multimodal_outputs["latent_input_ids"], batch.input_ids[:, None])
+    torch.testing.assert_close(output.multimodal_outputs["latent_positions"], batch.positions[:, None])
     prompt_rows = output.multimodal_outputs["duplex_prompt_token_ids"]
     listen_rows = output.multimodal_outputs["meta"]["listen_token_id"]
     assert to_payload_element(prompt_rows, 0, 0, 2) == [101, 102]
@@ -659,6 +551,7 @@ def _transformers_processor_stub(auto_processor):
 def test_minicpmo_stage0_loads_processor_from_hf_id(monkeypatch):
     import sys
 
+    from vllm_omni.model_executor.models.minicpmo_4_5 import processor as processor_module
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
         MiniCPMO45Stage0DuplexRuntime,
     )
@@ -690,6 +583,9 @@ def test_minicpmo_stage0_loads_processor_from_hf_id(monkeypatch):
         ),
     )
 
+    # Import the owner before stubbing transformers so teardown restores the
+    # real class even when this test is the module's first importer.
+    monkeypatch.setattr(processor_module, "AutoImageProcessor", _AutoImageProcessor)
     loaded = MiniCPMO45Stage0DuplexRuntime._load_processor_from_path(model_id)
 
     assert loaded is processor
@@ -790,48 +686,52 @@ def test_minicpmo_stage0_loaded_processor_validates_special_tokens(monkeypatch):
     }
 
 
-def test_minicpmo_stage0_data_plane_prefill_matches_official_unit_format():
-    import torch
+class _Stage0DataPlaneStageModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embed = torch.nn.Embedding(256, 2)
 
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
-        MiniCPMO45Stage0DuplexRuntime,
-        _MiniCPMO45Stage0SessionState,
-    )
+    def get_input_embeddings(self):
+        return self.embed
 
-    class _StageModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.embed = torch.nn.Embedding(256, 2)
+    def get_audio_hidden_states(self, _data):
+        return [torch.tensor([[0.5, 0.5]], dtype=torch.float32)]
 
-        def get_input_embeddings(self):
-            return self.embed
 
-        def get_audio_hidden_states(self, _data):
-            return [torch.tensor([[0.5, 0.5]], dtype=torch.float32)]
+def _stage0_data_plane_runtime(stage_model=None, processor=None, *, encode_ids: tuple[int, ...] = ()):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
 
+    token_ids = {
+        "<unit>": 1,
+        "</unit>": 2,
+        "<|listen|>": 3,
+        "<|speak|>": 4,
+        "<|tts_bos|>": 5,
+        "<|tts_eos|>": 6,
+        "<|tts_pad|>": 7,
+        "<|chunk_eos|>": 8,
+        "<|chunk_tts_eos|>": 9,
+        "<|turn_eos|>": 10,
+        "<|audio|>": 11,
+    }
     runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    runtime.stage_model = _StageModel()
+    runtime.stage_model = _Stage0DataPlaneStageModel() if stage_model is None else stage_model
     runtime.thinker = runtime.stage_model
     runtime.tokenizer = SimpleNamespace(
         unk_token_id=0,
-        convert_tokens_to_ids=lambda token: {
-            "<unit>": 1,
-            "</unit>": 2,
-            "<|listen|>": 3,
-            "<|speak|>": 4,
-            "<|tts_bos|>": 5,
-            "<|tts_eos|>": 6,
-            "<|tts_pad|>": 7,
-            "<|chunk_eos|>": 8,
-            "<|chunk_tts_eos|>": 9,
-            "<|turn_eos|>": 10,
-            "<|audio|>": 11,
-        }.get(token, 0),
-        encode=lambda text, add_special_tokens=False: [201, 5],
+        convert_tokens_to_ids=lambda token: token_ids.get(token, 0),
+        encode=lambda text, add_special_tokens=False: list(encode_ids),
     )
-    runtime.processor = SimpleNamespace(get_streaming_chunk_size=lambda: 4)
+    runtime.processor = SimpleNamespace(get_streaming_chunk_size=lambda: 4) if processor is None else processor
     runtime.device = "cpu"
     runtime._init_token_ids()
+    return runtime
+
+
+def test_minicpmo_stage0_data_plane_prefill_matches_official_unit_format():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
+
+    runtime = _stage0_data_plane_runtime(encode_ids=(201, 5))
     state = _MiniCPMO45Stage0SessionState(session_id="sid-data-plane-prefill")
 
     # Official duplex format: each unit is <unit> + audio embeddings with no
@@ -872,8 +772,8 @@ def test_minicpmo_stage0_history_collection_starts_with_session_config(mode):
 @pytest.mark.parametrize("mode", ["basic", "context"])
 @pytest.mark.parametrize("buffered", [False, True])
 def test_minicpmo_stage0_multi_chunk_append_matches_scheduler_window(mode, buffered):
-    from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import prepare_stage0_window
 
     runtime = _stage0_vision_runtime()
     state = _MiniCPMO45Stage0SessionState(session_id="multi-chunk-window", window_enabled=True)
@@ -881,9 +781,7 @@ def test_minicpmo_stage0_multi_chunk_append_matches_scheduler_window(mode, buffe
         # Keep the tiny fake processor's initial chunk unpadded to model carry.
         runtime._pad_first_audio_chunk_if_needed = lambda *args: None
         assert runtime._stage_prefill_embeddings_only(state, np.zeros(2, dtype=np.float32), seq=0)["success"] is False
-    first = runtime._stage_prefill_embeddings_only(
-        state, np.zeros(6 if buffered else 8, dtype=np.float32), seq=1, final=buffered
-    )
+    first = runtime._stage_prefill_embeddings_only(state, np.zeros(6 if buffered else 8, dtype=np.float32), seq=1)
     assert first["input_token_ids"] == [1, 11, 2, 1, 11]
     assert state.window_units == []
     assert state.pending_window_unit.token_ids == first["input_token_ids"]
@@ -907,9 +805,7 @@ def test_minicpmo_stage0_multi_chunk_append_matches_scheduler_window(mode, buffe
             }
         }
         update = SimpleNamespace(prompt_token_ids=[3, 2, 1, 11], model_intermediate_buffer=info)
-        planned = OmniARScheduler._prepare_minicpmo45_stage0_window(
-            session, update, segment_output_ids=[44], completed_terminator=3
-        )
+        planned = prepare_stage0_window(session, update, segment_output_ids=[44], completed_terminator=3)
         result = runtime._stage_prefill_embeddings_only(
             state, np.zeros(4, dtype=np.float32), seq=seq, stage0_window=info["duplex"]["stage0_window"]
         )
@@ -1022,57 +918,28 @@ def test_minicpmo_stage0_window_uses_accepted_output_not_async_sampler_history(p
     assert 41 not in result["input_token_ids"]
 
 
-def _stage0_vision_runtime():
-    import torch
-
+@pytest.mark.parametrize("pending_terminator", [None, 3, 99])
+def test_minicpmo_stage0_without_window_reconciles_accepted_terminator(pending_terminator):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
-        MiniCPMO45Stage0DuplexRuntime,
+        _MiniCPMO45Stage0SessionState,
     )
 
-    class _StageModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.embed = torch.nn.Embedding(256, 2)
-
-        def get_input_embeddings(self):
-            return self.embed
-
-        def get_audio_hidden_states(self, _data):
-            return [torch.tensor([[0.5, 0.5]], dtype=torch.float32)]
-
-    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    runtime.stage_model = _StageModel()
-    runtime.thinker = runtime.stage_model
-    runtime.tokenizer = SimpleNamespace(
-        unk_token_id=0,
-        convert_tokens_to_ids=lambda token: {
-            "<unit>": 1,
-            "</unit>": 2,
-            "<|listen|>": 3,
-            "<|speak|>": 4,
-            "<|tts_bos|>": 5,
-            "<|tts_eos|>": 6,
-            "<|tts_pad|>": 7,
-            "<|chunk_eos|>": 8,
-            "<|chunk_tts_eos|>": 9,
-            "<|turn_eos|>": 10,
-            "<|audio|>": 11,
-            "<image>": 12,
-            "</image>": 13,
-            "<slice>": 14,
-            "</slice>": 15,
-        }.get(token, 0),
-        encode=lambda text, add_special_tokens=False: [201, 5],
+    runtime = _stage0_vision_runtime()
+    state = _MiniCPMO45Stage0SessionState(session_id="sid-no-window", window_enabled=False)
+    runtime._stage_prefill_embeddings_only(state, None, video_frames=[object()], seq=1)
+    # Emulate a late async sample overwriting the accepted listen boundary.
+    state.pending_terminator_token = pending_terminator
+    result = runtime._stage_prefill_embeddings_only(
+        state,
+        None,
+        video_frames=[object()],
+        seq=2,
+        stage0_window={"completed_token_ids": [], "completed_terminator_token_id": 3},
     )
-    runtime.processor = SimpleNamespace(get_streaming_chunk_size=lambda: 4)
-    runtime.device = "cpu"
-    runtime._init_token_ids()
-    # One 2-row block per frame keeps the expected token_ids readable; the real
-    # resampler emits VISION_EMBEDS_PER_FRAME rows per slice.
-    runtime._stage_vision_embeddings = lambda frames: [
-        [torch.full((2, 2), float(index), dtype=torch.float32)] for index in range(len(frames))
-    ]
-    return runtime
+    assert result["input_token_ids"][:3] == [3, 2, 1]  # listen, </unit>, <unit>
+    assert result["stage0_window_replaced"] is False
+    assert state.pending_terminator_token is None
+    assert not state.window_units
 
 
 def _minicpmo_seeded_silence_sampling_case(initial_user_text: str | None, *, force_listen_count: int = 0):
@@ -1176,9 +1043,7 @@ def test_minicpmo_seeded_text_survives_explicit_initial_listen():
 
 @pytest.mark.parametrize("initial_text", [None, "", "Please say hello.", "请说你好。"])
 @pytest.mark.parametrize("speech_envelope", [False, True])
-def test_minicpmo_seeded_context_keeps_assistant_turn_open_until_eos(initial_text, speech_envelope, mocker):
-    from vllm.v1.sample.metadata import SamplingMetadata
-
+def test_minicpmo_seeded_context_keeps_assistant_turn_open_until_eos(initial_text, speech_envelope):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
 
     runtime = _stage0_vision_runtime()
@@ -1192,7 +1057,7 @@ def test_minicpmo_seeded_context_keeps_assistant_turn_open_until_eos(initial_tex
     logits = torch.zeros((1, 16), dtype=torch.float32)
     logits[0, 10] = 20.0
     original_logits = logits.clone()
-    sampling_metadata = mocker.Mock(spec=SamplingMetadata)
+    sampling_metadata = object()  # This policy hook does not consume sampler metadata.
     model.prepare_duplex_sampling(logits, sampling_metadata, (row,))
     token_ids = model._minicpmo45_native_duplex_token_ids_cache
     sampled = model._finalize_minicpmo45_native_duplex_sample(0, 7, token_ids)
@@ -1330,47 +1195,9 @@ def test_minicpmo_stage0_reports_frames_that_close_no_unit_instead_of_dropping_t
 
 
 def test_minicpmo_stage0_speech_append_sets_pending_context_once():
-    import torch
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
 
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
-        MiniCPMO45Stage0DuplexRuntime,
-        _MiniCPMO45Stage0SessionState,
-    )
-
-    class _StageModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.embed = torch.nn.Embedding(256, 2)
-
-        def get_input_embeddings(self):
-            return self.embed
-
-        def get_audio_hidden_states(self, _data):
-            return [torch.tensor([[0.5, 0.5]], dtype=torch.float32)]
-
-    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    runtime.stage_model = _StageModel()
-    runtime.thinker = runtime.stage_model
-    runtime.tokenizer = SimpleNamespace(
-        unk_token_id=0,
-        convert_tokens_to_ids=lambda token: {
-            "<unit>": 1,
-            "</unit>": 2,
-            "<|listen|>": 3,
-            "<|speak|>": 4,
-            "<|tts_bos|>": 5,
-            "<|tts_eos|>": 6,
-            "<|tts_pad|>": 7,
-            "<|chunk_eos|>": 8,
-            "<|chunk_tts_eos|>": 9,
-            "<|turn_eos|>": 10,
-            "<|audio|>": 11,
-        }.get(token, 0),
-        encode=lambda text, add_special_tokens=False: [],
-    )
-    runtime.processor = SimpleNamespace(get_streaming_chunk_size=lambda: 4)
-    runtime.device = "cpu"
-    runtime._init_token_ids()
+    runtime = _stage0_data_plane_runtime()
     state = _MiniCPMO45Stage0SessionState(session_id="sid-speech-append")
 
     result = runtime._stage_prefill_embeddings_only(
@@ -1438,47 +1265,9 @@ def test_minicpmo_stage0_speech_append_sets_pending_context_once():
 
 
 def test_minicpmo_stage0_failed_append_does_not_set_pending_speech_context():
-    import torch
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
 
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
-        MiniCPMO45Stage0DuplexRuntime,
-        _MiniCPMO45Stage0SessionState,
-    )
-
-    class _StageModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.embed = torch.nn.Embedding(256, 2)
-
-        def get_input_embeddings(self):
-            return self.embed
-
-        def get_audio_hidden_states(self, _data):
-            return [torch.tensor([[0.5, 0.5]], dtype=torch.float32)]
-
-    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    runtime.stage_model = _StageModel()
-    runtime.thinker = runtime.stage_model
-    runtime.tokenizer = SimpleNamespace(
-        unk_token_id=0,
-        convert_tokens_to_ids=lambda token: {
-            "<unit>": 1,
-            "</unit>": 2,
-            "<|listen|>": 3,
-            "<|speak|>": 4,
-            "<|tts_bos|>": 5,
-            "<|tts_eos|>": 6,
-            "<|tts_pad|>": 7,
-            "<|chunk_eos|>": 8,
-            "<|chunk_tts_eos|>": 9,
-            "<|turn_eos|>": 10,
-            "<|audio|>": 11,
-        }.get(token, 0),
-        encode=lambda text, add_special_tokens=False: [],
-    )
-    runtime.processor = SimpleNamespace(get_streaming_chunk_size=lambda: 4)
-    runtime.device = "cpu"
-    runtime._init_token_ids()
+    runtime = _stage0_data_plane_runtime()
     state = _MiniCPMO45Stage0SessionState(session_id="sid-failed-speech")
 
     result = runtime._stage_prefill_embeddings_only(
@@ -1604,53 +1393,16 @@ def test_minicpmo_stage0_feature_extractor_is_isolated_per_session():
     assert processor_a.audio_processor is not processor_b.audio_processor
 
 
-def test_minicpmo_stage0_data_plane_next_append_reinjects_previous_listen():
-    import torch
+@pytest.mark.parametrize("terminator", [pytest.param(3, id="listen"), pytest.param(10, id="turn-eos")])
+def test_minicpmo_stage0_data_plane_next_append_reinjects_previous_terminator(terminator):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
 
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
-        MiniCPMO45Stage0DuplexRuntime,
-        _MiniCPMO45Stage0SessionState,
-    )
-
-    class _StageModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.embed = torch.nn.Embedding(256, 2)
-
-        def get_input_embeddings(self):
-            return self.embed
-
-        def get_audio_hidden_states(self, data):
-            return [torch.tensor([[0.5, 0.5]], dtype=torch.float32)]
-
-    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    runtime.stage_model = _StageModel()
-    runtime.thinker = runtime.stage_model
-    runtime.tokenizer = SimpleNamespace(
-        unk_token_id=0,
-        convert_tokens_to_ids=lambda token: {
-            "<unit>": 1,
-            "</unit>": 2,
-            "<|listen|>": 3,
-            "<|speak|>": 4,
-            "<|tts_bos|>": 5,
-            "<|tts_eos|>": 6,
-            "<|tts_pad|>": 7,
-            "<|chunk_eos|>": 8,
-            "<|chunk_tts_eos|>": 9,
-            "<|turn_eos|>": 10,
-            "<|audio|>": 11,
-        }.get(token, 0),
-        encode=lambda text, add_special_tokens=False: [],
-    )
-    runtime.processor = SimpleNamespace(get_streaming_chunk_size=lambda: 4)
-    runtime.device = "cpu"
-    runtime._init_token_ids()
+    runtime = _stage0_data_plane_runtime()
     state = _MiniCPMO45Stage0SessionState(
         session_id="sid-new-speech-prefill",
         audio_chunk_idx=1,
-        pending_terminator_token=3,
-        last_terminator_token=3,
+        pending_terminator_token=terminator,
+        last_terminator_token=terminator,
         current_turn_ended=True,
     )
 
@@ -1661,120 +1413,18 @@ def test_minicpmo_stage0_data_plane_next_append_reinjects_previous_listen():
     )
 
     assert result["success"] is True
-    assert result["input_token_ids"] == [3, 2, 1, 11]
+    assert result["input_token_ids"] == [terminator, 2, 1, 11]
     assert state.pending_terminator_token is None
-    assert state.last_terminator_token == 3
-    assert state.current_turn_ended is True
-
-
-def test_minicpmo_stage0_data_plane_turn_eos_closes_previous_unit():
-    import torch
-
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
-        MiniCPMO45Stage0DuplexRuntime,
-        _MiniCPMO45Stage0SessionState,
-    )
-
-    class _StageModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.embed = torch.nn.Embedding(256, 2)
-
-        def get_input_embeddings(self):
-            return self.embed
-
-        def get_audio_hidden_states(self, data):
-            return [torch.tensor([[0.5, 0.5]], dtype=torch.float32)]
-
-    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    runtime.stage_model = _StageModel()
-    runtime.thinker = runtime.stage_model
-    runtime.tokenizer = SimpleNamespace(
-        unk_token_id=0,
-        convert_tokens_to_ids=lambda token: {
-            "<unit>": 1,
-            "</unit>": 2,
-            "<|listen|>": 3,
-            "<|speak|>": 4,
-            "<|tts_bos|>": 5,
-            "<|tts_eos|>": 6,
-            "<|tts_pad|>": 7,
-            "<|chunk_eos|>": 8,
-            "<|chunk_tts_eos|>": 9,
-            "<|turn_eos|>": 10,
-            "<|audio|>": 11,
-        }.get(token, 0),
-        encode=lambda text, add_special_tokens=False: [],
-    )
-    runtime.processor = SimpleNamespace(get_streaming_chunk_size=lambda: 4)
-    runtime.device = "cpu"
-    runtime._init_token_ids()
-    state = _MiniCPMO45Stage0SessionState(
-        session_id="sid-new-user-turn-prefill",
-        audio_chunk_idx=1,
-        pending_terminator_token=10,
-        last_terminator_token=10,
-        current_turn_ended=True,
-    )
-
-    result = runtime._stage_prefill_embeddings_only(
-        state,
-        np.zeros(4, dtype=np.float32),
-        seq=2,
-    )
-
-    assert result["success"] is True
-    assert result["input_token_ids"] == [10, 2, 1, 11]
-    assert state.pending_terminator_token is None
-    assert state.last_terminator_token == 10
+    assert state.last_terminator_token == terminator
     assert state.current_turn_ended is True
 
 
 def test_minicpmo_stage0_data_plane_model_owned_turn_boundary_preserves_audio_cache():
-    import torch
-
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
-        MiniCPMO45Stage0DuplexRuntime,
-        _MiniCPMO45Stage0SessionState,
-    )
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
 
     stale_cache = object()
-
-    class _StageModel(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.embed = torch.nn.Embedding(256, 2)
-            self.audio_past_key_values = stale_cache
-
-        def get_input_embeddings(self):
-            return self.embed
-
-        def get_audio_hidden_states(self, data):
-            return [torch.tensor([[0.5, 0.5]], dtype=torch.float32)]
-
-    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    runtime.stage_model = _StageModel()
-    runtime.thinker = runtime.stage_model
-    runtime.tokenizer = SimpleNamespace(
-        unk_token_id=0,
-        convert_tokens_to_ids=lambda token: {
-            "<unit>": 1,
-            "</unit>": 2,
-            "<|listen|>": 3,
-            "<|speak|>": 4,
-            "<|tts_bos|>": 5,
-            "<|tts_eos|>": 6,
-            "<|tts_pad|>": 7,
-            "<|chunk_eos|>": 8,
-            "<|chunk_tts_eos|>": 9,
-            "<|turn_eos|>": 10,
-            "<|audio|>": 11,
-        }.get(token, 0),
-        encode=lambda text, add_special_tokens=False: [],
-    )
-    runtime.processor = SimpleNamespace(get_streaming_chunk_size=lambda: 4)
-    runtime.device = "cpu"
-    runtime._init_token_ids()
+    runtime = _stage0_data_plane_runtime()
+    runtime.thinker.audio_past_key_values = stale_cache
     state = _MiniCPMO45Stage0SessionState(
         session_id="sid-new-user-turn-audio-cache",
         audio_chunk_idx=1,
@@ -1796,28 +1446,19 @@ def test_minicpmo_stage0_data_plane_model_owned_turn_boundary_preserves_audio_ca
 
 
 def test_minicpmo_stage0_data_plane_final_first_chunk_does_not_add_silence_unit():
-    import torch
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
 
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
-        MiniCPMO45Stage0DuplexRuntime,
-        _MiniCPMO45Stage0SessionState,
-    )
-
-    class _StageModel(torch.nn.Module):
+    class _StageModel(_Stage0DataPlaneStageModel):
         first_chunk_ms = 10
         sample_rate = 1000
 
         def __init__(self):
             super().__init__()
             self.seen_audio = None
-            self.embed = torch.nn.Embedding(256, 2)
-
-        def get_input_embeddings(self):
-            return self.embed
 
         def get_audio_hidden_states(self, data):
             self.seen_audio = np.asarray(data["audio_features"], dtype=np.float32)
-            return [torch.tensor([[0.5, 0.5]], dtype=torch.float32)]
+            return super().get_audio_hidden_states(data)
 
     class _MelProcessor:
         sample_rate = 1000
@@ -1825,39 +1466,16 @@ def test_minicpmo_stage0_data_plane_final_first_chunk_does_not_add_silence_unit(
         def get_config(self):
             return {"effective_first_chunk_ms": 10}
 
-    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    runtime.stage_model = _StageModel()
-    runtime.thinker = runtime.stage_model
-    runtime.tokenizer = SimpleNamespace(
-        unk_token_id=0,
-        convert_tokens_to_ids=lambda token: {
-            "<unit>": 1,
-            "</unit>": 2,
-            "<|listen|>": 3,
-            "<|speak|>": 4,
-            "<|tts_bos|>": 5,
-            "<|tts_eos|>": 6,
-            "<|tts_pad|>": 7,
-            "<|chunk_eos|>": 8,
-            "<|chunk_tts_eos|>": 9,
-            "<|turn_eos|>": 10,
-            "<|audio|>": 11,
-        }.get(token, 0),
-        encode=lambda text, add_special_tokens=False: [],
+    runtime = _stage0_data_plane_runtime(
+        _StageModel(),
+        SimpleNamespace(_streaming_mel_processor=_MelProcessor(), get_streaming_chunk_size=lambda: 10),
     )
-    runtime.processor = SimpleNamespace(
-        _streaming_mel_processor=_MelProcessor(),
-        get_streaming_chunk_size=lambda: 10,
-    )
-    runtime.device = "cpu"
-    runtime._init_token_ids()
     state = _MiniCPMO45Stage0SessionState(session_id="sid-first-chunk-padding")
 
     result = runtime._stage_prefill_embeddings_only(
         state,
         np.arange(8, dtype=np.float32),
         seq=1,
-        final=True,
     )
 
     assert result["success"] is True
@@ -1870,27 +1488,12 @@ def test_minicpmo_stage0_data_plane_final_first_chunk_does_not_add_silence_unit(
 
 
 def test_minicpmo_stage0_final_does_not_promote_first_chunk_alignment_tail_to_unit():
-    import torch
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import _MiniCPMO45Stage0SessionState
 
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
-        MiniCPMO45Stage0DuplexRuntime,
-        _MiniCPMO45Stage0SessionState,
-    )
-
-    class _StageModel(torch.nn.Module):
+    class _StageModel(_Stage0DataPlaneStageModel):
         first_chunk_ms = 10
         chunk_ms = 8
         sample_rate = 1000
-
-        def __init__(self):
-            super().__init__()
-            self.embed = torch.nn.Embedding(256, 2)
-
-        def get_input_embeddings(self):
-            return self.embed
-
-        def get_audio_hidden_states(self, _data):
-            return [torch.tensor([[0.5, 0.5]], dtype=torch.float32)]
 
     class _MelProcessor:
         sample_rate = 1000
@@ -1910,29 +1513,7 @@ def test_minicpmo_stage0_final_does_not_promote_first_chunk_alignment_tail_to_un
             self._streaming_mel_processor.is_first = False
             return {"audio_features": audio, "audio_feature_lens": [[len(audio)]]}
 
-    runtime = MiniCPMO45Stage0DuplexRuntime.__new__(MiniCPMO45Stage0DuplexRuntime)
-    runtime.stage_model = _StageModel()
-    runtime.thinker = runtime.stage_model
-    runtime.tokenizer = SimpleNamespace(
-        unk_token_id=0,
-        convert_tokens_to_ids=lambda token: {
-            "<unit>": 1,
-            "</unit>": 2,
-            "<|listen|>": 3,
-            "<|speak|>": 4,
-            "<|tts_bos|>": 5,
-            "<|tts_eos|>": 6,
-            "<|tts_pad|>": 7,
-            "<|chunk_eos|>": 8,
-            "<|chunk_tts_eos|>": 9,
-            "<|turn_eos|>": 10,
-            "<|audio|>": 11,
-        }.get(token, 0),
-        encode=lambda text, add_special_tokens=False: [],
-    )
-    runtime.processor = _Processor()
-    runtime.device = "cpu"
-    runtime._init_token_ids()
+    runtime = _stage0_data_plane_runtime(_StageModel(), _Processor())
     state = _MiniCPMO45Stage0SessionState(session_id="sid-first-chunk-alignment-tail")
 
     first = runtime._stage_prefill_embeddings_only(state, np.zeros(8, dtype=np.float32), seq=1)
@@ -1941,7 +1522,6 @@ def test_minicpmo_stage0_final_does_not_promote_first_chunk_alignment_tail_to_un
         state,
         np.zeros(8, dtype=np.float32),
         seq=3,
-        final=True,
     )
 
     assert first["input_token_ids"].count(1) == 1
@@ -1990,7 +1570,7 @@ def test_minicpmo_stage0_runtime_uses_loaded_vllm_embed_tokens_when_get_input_em
 
 
 def test_minicpmo_remote_config_patch_handles_nested_and_dict_configs():
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.compat import (
+    from vllm_omni.model_executor.models.minicpmo_4_5.config import (
         patch_minicpmo_remote_config,
     )
 
@@ -2036,58 +1616,40 @@ def test_minicpmo_stage0_short_audio_buffers_without_context_mutation():
     assert state.context_embeds == []
 
 
-def test_minicpmo_stage0_native_sampler_penalizes_repeated_text_token():
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
-        MiniCPMO45OmniForConditionalGeneration,
-    )
+class _NativeDuplexTokenizer:
+    eos_token_id = 151705
+    unk_token_id = -1
+    bad_token_ids: list[int] = []
+    all_special_ids: list[int] = []
 
-    class _Tokenizer:
-        eos_token_id = 151705
-        unk_token_id = -1
-        bad_token_ids = []
-        all_special_ids = []
-
-        def convert_tokens_to_ids(self, token):
-            return {
-                "<unit>": 151683,
-                "</unit>": 151684,
-                "<|listen|>": 151705,
-                "<|speak|>": 151706,
-                "<|tts_bos|>": 151703,
-                "<|tts_eos|>": 151704,
-                "<|tts_pad|>": 151722,
-                "<|chunk_eos|>": 151718,
-                "<|chunk_tts_eos|>": 151721,
-                "<|turn_eos|>": 151717,
-            }.get(token, -1)
-
-    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
-    model.model_stage = "llm"
-    model.thinker = SimpleNamespace(get_tokenizer=lambda: _Tokenizer())
-    vocab_size = 151723
-    repeated = 198
-    alternative = 1234
-    logits = torch.full((1, vocab_size), -100.0)
-    logits[0, repeated] = 20.0
-    logits[0, alternative] = 19.5
-    sampling_metadata = SimpleNamespace(
-        all_greedy=False,
-        all_random=True,
-        temperature=torch.tensor([1.0]),
-        top_k=torch.tensor([1]),
-        top_p=torch.tensor([1.0]),
-        generators={},
-        prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[[repeated] * 8],
-    )
-
-    sampled = model.sample(logits, sampling_metadata)
-
-    assert sampled is not None
-    assert sampled.sampled_token_ids.tolist() == [[alternative]]
+    def convert_tokens_to_ids(self, token):
+        return {
+            "<unit>": 151683,
+            "</unit>": 151684,
+            "<|listen|>": 151705,
+            "<|speak|>": 151706,
+            "<|tts_bos|>": 151703,
+            "<|tts_eos|>": 151704,
+            "<|tts_pad|>": 151722,
+            "<|chunk_eos|>": 151718,
+            "<|chunk_tts_eos|>": 151721,
+            "<|turn_eos|>": 151717,
+        }.get(token, -1)
 
 
-def test_minicpmo_stage0_native_sampler_penalizes_text_from_prior_chunk():
+class _NativeDuplexTextTokenizer(_NativeDuplexTokenizer):
+    def __init__(self, text: str | dict[int, str], all_special_ids: tuple[int, ...] = ()):
+        self.text = text
+        self.all_special_ids = list(all_special_ids)
+
+    def decode(self, ids, skip_special_tokens=True):
+        del skip_special_tokens
+        if isinstance(self.text, str):
+            return self.text
+        return "".join(self.text.get(int(token_id), "") for token_id in ids)
+
+
+def _native_duplex_model(tokenizer=None, *, session_tokens: list[int] | None = None, **attrs):
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
         _MiniCPMO45Stage0SessionState,
     )
@@ -2095,115 +1657,152 @@ def test_minicpmo_stage0_native_sampler_penalizes_text_from_prior_chunk():
         MiniCPMO45OmniForConditionalGeneration,
     )
 
-    class _Tokenizer:
-        eos_token_id = 151705
-        unk_token_id = -1
-        bad_token_ids = []
-        all_special_ids = []
-
-        def convert_tokens_to_ids(self, token):
-            return {
-                "<unit>": 151683,
-                "</unit>": 151684,
-                "<|listen|>": 151705,
-                "<|speak|>": 151706,
-                "<|tts_bos|>": 151703,
-                "<|tts_eos|>": 151704,
-                "<|tts_pad|>": 151722,
-                "<|chunk_eos|>": 151718,
-                "<|chunk_tts_eos|>": 151721,
-                "<|turn_eos|>": 151717,
-            }.get(token, -1)
-
+    tokenizer = tokenizer or _NativeDuplexTokenizer()
     model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
     model.model_stage = "llm"
-    model.thinker = SimpleNamespace(get_tokenizer=lambda: _Tokenizer())
-    session_key = "sid-cross-chunk-repetition"
-    state = _MiniCPMO45Stage0SessionState(session_id=session_key)
-    state.generated_tokens = [198] * 8
-    model._minicpmo45_duplex_data_plane_helper = SimpleNamespace(sessions={session_key: state})
-    model._minicpmo45_duplex_row_sessions = {0: session_key}
-
-    vocab_size = 151723
-    repeated = 198
-    alternative = 1234
-    logits = torch.full((1, vocab_size), -100.0)
-    logits[0, repeated] = 20.0
-    logits[0, alternative] = 19.5
-    sampling_metadata = SimpleNamespace(
-        all_greedy=False,
-        all_random=True,
-        temperature=torch.tensor([1.0]),
-        top_k=torch.tensor([1]),
-        top_p=torch.tensor([1.0]),
-        generators={},
-        prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[[]],
-    )
-
-    sampled = model.sample(logits, sampling_metadata)
-
-    assert sampled is not None
-    assert sampled.sampled_token_ids.tolist() == [[alternative]]
+    model.thinker = SimpleNamespace(get_tokenizer=lambda: tokenizer)
+    if session_tokens is not None:
+        state = _MiniCPMO45Stage0SessionState(session_id="sid-native")
+        state.generated_tokens = list(session_tokens)
+        model._minicpmo45_duplex_data_plane_helper = SimpleNamespace(sessions={"sid-native": state})
+        model._minicpmo45_duplex_row_sessions = {0: "sid-native"}
+    for name, value in attrs.items():
+        setattr(model, name, value)
+    return model
 
 
-def test_minicpmo_stage0_native_sampler_matches_official_negative_logit_penalty():
-    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
-        _MiniCPMO45Stage0SessionState,
-    )
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
-        MiniCPMO45OmniForConditionalGeneration,
-    )
-
-    class _Tokenizer:
-        eos_token_id = 151705
-        unk_token_id = -1
-        bad_token_ids = []
-        all_special_ids = []
-
-        def convert_tokens_to_ids(self, token):
-            return {
-                "<unit>": 151683,
-                "</unit>": 151684,
-                "<|listen|>": 151705,
-                "<|speak|>": 151706,
-                "<|tts_bos|>": 151703,
-                "<|tts_eos|>": 151704,
-                "<|tts_pad|>": 151722,
-                "<|chunk_eos|>": 151718,
-                "<|chunk_tts_eos|>": 151721,
-                "<|turn_eos|>": 151717,
-            }.get(token, -1)
-
-    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
-    model.model_stage = "llm"
-    model.thinker = SimpleNamespace(get_tokenizer=lambda: _Tokenizer())
-    session_key = "sid-negative-logit-repetition"
-    state = _MiniCPMO45Stage0SessionState(session_id=session_key)
-    repeated = 198
-    alternative = 1234
-    state.generated_tokens = [repeated]
-    model._minicpmo45_duplex_data_plane_helper = SimpleNamespace(sessions={session_key: state})
-    model._minicpmo45_duplex_row_sessions = {0: session_key}
-
+def _native_duplex_logits(scores: dict[int, float]):
     logits = torch.full((1, 151723), -100.0)
-    logits[0, repeated] = -1.0
-    logits[0, alternative] = -0.97
-    sampling_metadata = SimpleNamespace(
-        all_greedy=False,
-        all_random=True,
-        temperature=torch.tensor([1.0]),
+    for token_id, score in scores.items():
+        logits[0, token_id] = score
+    return logits
+
+
+def _native_duplex_sampling_metadata(output_token_ids: list[int], *, greedy: bool = True):
+    return SimpleNamespace(
+        all_greedy=greedy,
+        all_random=not greedy,
+        temperature=torch.tensor([0.0 if greedy else 1.0]),
         top_k=torch.tensor([1]),
         top_p=torch.tensor([1.0]),
         generators={},
         prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[[]],
+        output_token_ids=[output_token_ids],
     )
 
-    sampled = model.sample(logits, sampling_metadata)
+
+def _native_sampler_case(case_id: str, *, greedy: bool, scores, output_token_ids, expected, **model_kwargs):
+    return pytest.param(model_kwargs, greedy, scores, output_token_ids, expected, id=case_id)
+
+
+@pytest.mark.parametrize(
+    ("model_kwargs", "greedy", "scores", "output_token_ids", "expected"),
+    [
+        _native_sampler_case(
+            "penalizes_repeated_text_token",
+            greedy=False,
+            scores={198: 20.0, 1234: 19.5},
+            output_token_ids=[198] * 8,
+            expected=1234,
+        ),
+        _native_sampler_case(
+            "penalizes_text_from_prior_chunk",
+            greedy=False,
+            session_tokens=[198] * 8,
+            scores={198: 20.0, 1234: 19.5},
+            output_token_ids=[],
+            expected=1234,
+        ),
+        _native_sampler_case(
+            "matches_official_negative_logit_penalty",
+            greedy=False,
+            session_tokens=[198],
+            scores={198: -1.0, 1234: -0.97},
+            output_token_ids=[],
+            expected=198,
+        ),
+        _native_sampler_case(
+            "does_not_override_model_at_punctuation",
+            greedy=False,
+            tokenizer=_NativeDuplexTextTokenizer({200: "我", 201: "喜", 202: "欢", 203: "。"}),
+            min_new_speak_tokens_before_chunk_boundary=4,
+            max_new_speak_tokens_per_chunk=64,
+            scores={1234: 20.0},
+            output_token_ids=[151706, 200, 201, 202, 203],
+            expected=1234,
+        ),
+        _native_sampler_case(
+            "does_not_cut_before_natural_boundary_minimum",
+            greedy=False,
+            tokenizer=_NativeDuplexTextTokenizer("。"),
+            min_new_speak_tokens_before_chunk_boundary=4,
+            max_new_speak_tokens_per_chunk=64,
+            scores={1234: 20.0},
+            output_token_ids=[151706, 200, 201, 202],
+            expected=1234,
+        ),
+        _native_sampler_case(
+            "preserves_model_chunk_eos_decision",
+            greedy=True,
+            scores={151718: 30.0, 1234: 20.0},
+            output_token_ids=[151706, 200, 201],
+            expected=151718,
+        ),
+        _native_sampler_case(
+            "preserves_early_model_turn_eos_decision",
+            greedy=True,
+            min_new_speak_tokens_before_chunk_boundary=8,
+            scores={151717: 30.0, 1234: 20.0},
+            output_token_ids=[151706, 200, 201],
+            expected=151717,
+        ),
+        _native_sampler_case(
+            "char_cap_does_not_override_special_token",
+            greedy=True,
+            tokenizer=_NativeDuplexTextTokenizer(
+                "已经超过二十八个字符的当前语音分段文本", all_special_ids=(151706, 151717)
+            ),
+            scores={151717: 30.0},
+            output_token_ids=[151706, 200, 201],
+            expected=151717,
+        ),
+        _native_sampler_case(
+            "preserves_model_chunk_eos",
+            greedy=False,
+            min_new_speak_tokens_before_chunk_boundary=8,
+            max_new_speak_tokens_per_chunk=64,
+            scores={151718: 30.0, 1234: 20.0},
+            output_token_ids=[151706, 200, 201, 202],
+            expected=151718,
+        ),
+        _native_sampler_case(
+            "cuts_before_request_length_cap",
+            greedy=False,
+            tokenizer=_NativeDuplexTextTokenizer("没有自然边界"),
+            max_new_speak_tokens_per_chunk=64,
+            _minicpmo45_duplex_row_max_tokens={0: 20},
+            scores={1234: 20.0},
+            output_token_ids=[151706] + [200] * 18,
+            expected=151718,
+        ),
+        _native_sampler_case(
+            "ignores_pending_placeholders",
+            greedy=False,
+            scores={198: 20.0, 1234: 19.5},
+            output_token_ids=[-1, -1, -1],
+            expected=198,
+        ),
+    ],
+)
+def test_minicpmo_stage0_native_sampler(model_kwargs, greedy, scores, output_token_ids, expected):
+    model = _native_duplex_model(**model_kwargs)
+
+    sampled = model.sample(
+        _native_duplex_logits(scores), _native_duplex_sampling_metadata(list(output_token_ids), greedy=greedy)
+    )
 
     assert sampled is not None
-    assert sampled.sampled_token_ids.tolist() == [[repeated]]
+    assert sampled.sampled_token_ids.tolist() == [[expected]]
 
 
 def test_minicpmo_stage0_records_bounded_model_policy_history():
@@ -2244,135 +1843,14 @@ def test_minicpmo_stage0_records_bounded_model_policy_history():
     assert state.generated_tokens == [*expected_history[len(token_ids) :], *token_ids.values()]
 
 
-def test_minicpmo_stage0_native_sampler_does_not_override_model_at_punctuation():
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
-        MiniCPMO45OmniForConditionalGeneration,
-    )
-
-    class _Tokenizer:
-        eos_token_id = 151705
-        unk_token_id = -1
-        bad_token_ids = []
-        all_special_ids = []
-
-        text = {
-            200: "我",
-            201: "喜",
-            202: "欢",
-            203: "。",
-        }
-
-        def convert_tokens_to_ids(self, token):
-            return {
-                "<unit>": 151683,
-                "</unit>": 151684,
-                "<|listen|>": 151705,
-                "<|speak|>": 151706,
-                "<|tts_bos|>": 151703,
-                "<|tts_eos|>": 151704,
-                "<|tts_pad|>": 151722,
-                "<|chunk_eos|>": 151718,
-                "<|chunk_tts_eos|>": 151721,
-                "<|turn_eos|>": 151717,
-            }.get(token, -1)
-
-        def decode(self, ids, skip_special_tokens=True):
-            del skip_special_tokens
-            return "".join(self.text.get(int(token_id), "") for token_id in ids)
-
-    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
-    model.model_stage = "llm"
-    model.thinker = SimpleNamespace(get_tokenizer=lambda: _Tokenizer())
-    model.min_new_speak_tokens_before_chunk_boundary = 4
-    model.max_new_speak_tokens_per_chunk = 64
-    vocab_size = 151723
-    alternative = 1234
-    logits = torch.full((1, vocab_size), -100.0)
-    logits[0, alternative] = 20.0
-    sampling_metadata = SimpleNamespace(
-        all_greedy=False,
-        all_random=True,
-        temperature=torch.tensor([1.0]),
-        top_k=torch.tensor([1]),
-        top_p=torch.tensor([1.0]),
-        generators={},
-        prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[[151706, 200, 201, 202, 203]],
-    )
-
-    sampled = model.sample(logits, sampling_metadata)
-
-    assert sampled is not None
-    assert sampled.sampled_token_ids.tolist() == [[alternative]]
-
-
-def test_minicpmo_stage0_native_sampler_does_not_cut_before_natural_boundary_minimum():
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
-        MiniCPMO45OmniForConditionalGeneration,
-    )
-
-    class _Tokenizer:
-        eos_token_id = 151705
-        unk_token_id = -1
-        bad_token_ids = []
-        all_special_ids = []
-
-        def convert_tokens_to_ids(self, token):
-            return {
-                "<unit>": 151683,
-                "</unit>": 151684,
-                "<|listen|>": 151705,
-                "<|speak|>": 151706,
-                "<|tts_bos|>": 151703,
-                "<|tts_eos|>": 151704,
-                "<|tts_pad|>": 151722,
-                "<|chunk_eos|>": 151718,
-                "<|chunk_tts_eos|>": 151721,
-                "<|turn_eos|>": 151717,
-            }.get(token, -1)
-
-        def decode(self, ids, skip_special_tokens=True):
-            del ids, skip_special_tokens
-            return "。"
-
-    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
-    model.model_stage = "llm"
-    model.thinker = SimpleNamespace(get_tokenizer=lambda: _Tokenizer())
-    model.min_new_speak_tokens_before_chunk_boundary = 4
-    model.max_new_speak_tokens_per_chunk = 64
-    vocab_size = 151723
-    alternative = 1234
-    logits = torch.full((1, vocab_size), -100.0)
-    logits[0, alternative] = 20.0
-    sampling_metadata = SimpleNamespace(
-        all_greedy=False,
-        all_random=True,
-        temperature=torch.tensor([1.0]),
-        top_k=torch.tensor([1]),
-        top_p=torch.tensor([1.0]),
-        generators={},
-        prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[[151706, 200, 201, 202]],
-    )
-
-    sampled = model.sample(logits, sampling_metadata)
-
-    assert sampled is not None
-    assert sampled.sampled_token_ids.tolist() == [[alternative]]
-
-
 def test_minicpmo_stage0_native_sampler_does_not_rewrite_model_punctuation():
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
-        MiniCPMO45OmniForConditionalGeneration,
-    )
+    class _Tokenizer(_NativeDuplexTextTokenizer):
+        def encode(self, text, add_special_tokens=False):
+            del add_special_tokens
+            return {"。": [1773]}.get(text, [])
 
-    class _Tokenizer:
-        eos_token_id = 151705
-        unk_token_id = -1
-        bad_token_ids = []
-        all_special_ids = []
-
-        text = {
+    tokenizer = _Tokenizer(
+        {
             108386: "你",
             104256: "好",
             3837: "，",
@@ -2384,364 +1862,36 @@ def test_minicpmo_stage0_native_sampler_does_not_rewrite_model_punctuation():
             1773: "。",
             99218: "么",
         }
-
-        def convert_tokens_to_ids(self, token):
-            return {
-                "<unit>": 151683,
-                "</unit>": 151684,
-                "<|listen|>": 151705,
-                "<|speak|>": 151706,
-                "<|tts_bos|>": 151703,
-                "<|tts_eos|>": 151704,
-                "<|tts_pad|>": 151722,
-                "<|chunk_eos|>": 151718,
-                "<|chunk_tts_eos|>": 151721,
-                "<|turn_eos|>": 151717,
-            }.get(token, -1)
-
-        def encode(self, text, add_special_tokens=False):
-            del add_special_tokens
-            return {"。": [1773]}.get(text, [])
-
-        def decode(self, ids, skip_special_tokens=True):
-            del skip_special_tokens
-            return "".join(self.text.get(int(token_id), "") for token_id in ids)
-
-    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
-    model.model_stage = "llm"
-    model.thinker = SimpleNamespace(get_tokenizer=lambda: _Tokenizer())
-    model.min_new_speak_tokens_before_chunk_boundary = 4
-    model.max_new_speak_tokens_per_chunk = 64
-    vocab_size = 151723
+    )
+    model = _native_duplex_model(
+        tokenizer, min_new_speak_tokens_before_chunk_boundary=4, max_new_speak_tokens_per_chunk=64
+    )
     period = 1773
     continuation = 99218
-    logits = torch.full((1, vocab_size), -100.0)
-    logits[0, period] = 30.0
-    logits[0, continuation] = 20.0
-    sampling_metadata = SimpleNamespace(
-        all_greedy=False,
-        all_random=True,
-        temperature=torch.tensor([1.0]),
-        top_k=torch.tensor([1]),
-        top_p=torch.tensor([1.0]),
-        generators={},
-        prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[[151706, 108386, 104256, 3837, 100644, 99172, 100281, 27442, 99217]],
-    )
+    output_token_ids = [151706, 108386, 104256, 3837, 100644, 99172, 100281, 27442, 99217]
 
-    sampled = model.sample(logits, sampling_metadata)
+    sampled = model.sample(
+        _native_duplex_logits({period: 30.0, continuation: 20.0}),
+        _native_duplex_sampling_metadata(output_token_ids, greedy=False),
+    )
 
     assert sampled is not None
     assert sampled.sampled_token_ids.tolist() == [[period]]
-
-
-def test_minicpmo_stage0_native_sampler_preserves_model_chunk_eos_decision():
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
-        MiniCPMO45OmniForConditionalGeneration,
-    )
-
-    class _Tokenizer:
-        eos_token_id = 151705
-        unk_token_id = -1
-        bad_token_ids = []
-        all_special_ids = []
-
-        def convert_tokens_to_ids(self, token):
-            return {
-                "<unit>": 151683,
-                "</unit>": 151684,
-                "<|listen|>": 151705,
-                "<|speak|>": 151706,
-                "<|tts_bos|>": 151703,
-                "<|tts_eos|>": 151704,
-                "<|tts_pad|>": 151722,
-                "<|chunk_eos|>": 151718,
-                "<|chunk_tts_eos|>": 151721,
-                "<|turn_eos|>": 151717,
-            }.get(token, -1)
-
-    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
-    model.model_stage = "llm"
-    model.thinker = SimpleNamespace(get_tokenizer=lambda: _Tokenizer())
-    logits = torch.full((1, 151723), -100.0)
-    logits[0, 151718] = 30.0
-    logits[0, 1234] = 20.0
-    sampling_metadata = SimpleNamespace(
-        all_greedy=True,
-        all_random=False,
-        temperature=torch.tensor([0.0]),
-        top_k=torch.tensor([1]),
-        top_p=torch.tensor([1.0]),
-        generators={},
-        prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[[151706, 200, 201]],
-    )
-
-    sampled = model.sample(logits, sampling_metadata)
-
-    assert sampled is not None
-    assert sampled.sampled_token_ids.tolist() == [[151718]]
-
-
-def test_minicpmo_stage0_native_sampler_preserves_early_model_turn_eos_decision():
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
-        MiniCPMO45OmniForConditionalGeneration,
-    )
-
-    class _Tokenizer:
-        eos_token_id = 151705
-        unk_token_id = -1
-        bad_token_ids = []
-        all_special_ids = []
-
-        def convert_tokens_to_ids(self, token):
-            return {
-                "<unit>": 151683,
-                "</unit>": 151684,
-                "<|listen|>": 151705,
-                "<|speak|>": 151706,
-                "<|tts_bos|>": 151703,
-                "<|tts_eos|>": 151704,
-                "<|tts_pad|>": 151722,
-                "<|chunk_eos|>": 151718,
-                "<|chunk_tts_eos|>": 151721,
-                "<|turn_eos|>": 151717,
-            }.get(token, -1)
-
-    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
-    model.model_stage = "llm"
-    model.thinker = SimpleNamespace(get_tokenizer=lambda: _Tokenizer())
-    model.min_new_speak_tokens_before_chunk_boundary = 8
-    logits = torch.full((1, 151723), -100.0)
-    logits[0, 151717] = 30.0
-    logits[0, 1234] = 20.0
-    sampling_metadata = SimpleNamespace(
-        all_greedy=True,
-        all_random=False,
-        temperature=torch.tensor([0.0]),
-        top_k=torch.tensor([1]),
-        top_p=torch.tensor([1.0]),
-        generators={},
-        prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[[151706, 200, 201]],
-    )
-
-    sampled = model.sample(logits, sampling_metadata)
-
-    assert sampled is not None
-    assert sampled.sampled_token_ids.tolist() == [[151717]]
-
-
-def test_minicpmo_stage0_native_sampler_char_cap_does_not_override_special_token():
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
-        MiniCPMO45OmniForConditionalGeneration,
-    )
-
-    class _Tokenizer:
-        eos_token_id = 151705
-        unk_token_id = -1
-        bad_token_ids = []
-        all_special_ids = [151706, 151717]
-
-        def convert_tokens_to_ids(self, token):
-            return {
-                "<unit>": 151683,
-                "</unit>": 151684,
-                "<|listen|>": 151705,
-                "<|speak|>": 151706,
-                "<|tts_bos|>": 151703,
-                "<|tts_eos|>": 151704,
-                "<|tts_pad|>": 151722,
-                "<|chunk_eos|>": 151718,
-                "<|chunk_tts_eos|>": 151721,
-                "<|turn_eos|>": 151717,
-            }.get(token, -1)
-
-        def decode(self, ids, skip_special_tokens=True):
-            del skip_special_tokens
-            return "已经超过二十八个字符的当前语音分段文本"
-
-    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
-    model.model_stage = "llm"
-    model.thinker = SimpleNamespace(get_tokenizer=lambda: _Tokenizer())
-    logits = torch.full((1, 151723), -100.0)
-    logits[0, 151717] = 30.0
-    sampling_metadata = SimpleNamespace(
-        all_greedy=True,
-        all_random=False,
-        temperature=torch.tensor([0.0]),
-        top_k=torch.tensor([1]),
-        top_p=torch.tensor([1.0]),
-        generators={},
-        prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[[151706, 200, 201]],
-    )
-
-    sampled = model.sample(logits, sampling_metadata)
-
-    assert sampled is not None
-    assert sampled.sampled_token_ids.tolist() == [[151717]]
-
-
-def test_minicpmo_stage0_native_sampler_preserves_model_chunk_eos():
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
-        MiniCPMO45OmniForConditionalGeneration,
-    )
-
-    class _Tokenizer:
-        eos_token_id = 151705
-        unk_token_id = -1
-        bad_token_ids = []
-        all_special_ids = []
-
-        def convert_tokens_to_ids(self, token):
-            return {
-                "<unit>": 151683,
-                "</unit>": 151684,
-                "<|listen|>": 151705,
-                "<|speak|>": 151706,
-                "<|tts_bos|>": 151703,
-                "<|tts_eos|>": 151704,
-                "<|tts_pad|>": 151722,
-                "<|chunk_eos|>": 151718,
-                "<|chunk_tts_eos|>": 151721,
-                "<|turn_eos|>": 151717,
-            }.get(token, -1)
-
-    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
-    model.model_stage = "llm"
-    model.thinker = SimpleNamespace(get_tokenizer=lambda: _Tokenizer())
-    model.min_new_speak_tokens_before_chunk_boundary = 8
-    model.max_new_speak_tokens_per_chunk = 64
-    vocab_size = 151723
-    logits = torch.full((1, vocab_size), -100.0)
-    logits[0, 151718] = 30.0
-    logits[0, 1234] = 20.0
-    sampling_metadata = SimpleNamespace(
-        all_greedy=False,
-        all_random=True,
-        temperature=torch.tensor([1.0]),
-        top_k=torch.tensor([1]),
-        top_p=torch.tensor([1.0]),
-        generators={},
-        prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[[151706, 200, 201, 202]],
-    )
-
-    sampled = model.sample(logits, sampling_metadata)
-
-    assert sampled is not None
-    assert sampled.sampled_token_ids.tolist() == [[151718]]
 
 
 def test_minicpmo_stage0_native_sampler_keeps_hard_chunk_cap():
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
         MiniCPMO45DuplexPolicy,
     )
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
-        MiniCPMO45OmniForConditionalGeneration,
+
+    model = _native_duplex_model(_NativeDuplexTextTokenizer("没有自然边界"))
+    output_token_ids = [200] * (MiniCPMO45DuplexPolicy.DEFAULT_MAX_NEW_SPEAK_TOKENS_PER_CHUNK - 1)
+
+    sampled = model.sample(
+        _native_duplex_logits({1234: 20.0}), _native_duplex_sampling_metadata(output_token_ids, greedy=False)
     )
-
-    class _Tokenizer:
-        eos_token_id = 151705
-        unk_token_id = -1
-        bad_token_ids = []
-        all_special_ids = []
-
-        def convert_tokens_to_ids(self, token):
-            return {
-                "<unit>": 151683,
-                "</unit>": 151684,
-                "<|listen|>": 151705,
-                "<|speak|>": 151706,
-                "<|tts_bos|>": 151703,
-                "<|tts_eos|>": 151704,
-                "<|tts_pad|>": 151722,
-                "<|chunk_eos|>": 151718,
-                "<|chunk_tts_eos|>": 151721,
-                "<|turn_eos|>": 151717,
-            }.get(token, -1)
-
-        def decode(self, ids, skip_special_tokens=True):
-            del ids, skip_special_tokens
-            return "没有自然边界"
-
-    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
-    model.model_stage = "llm"
-    model.thinker = SimpleNamespace(get_tokenizer=lambda: _Tokenizer())
-    vocab_size = 151723
-    alternative = 1234
-    logits = torch.full((1, vocab_size), -100.0)
-    logits[0, alternative] = 20.0
-    sampling_metadata = SimpleNamespace(
-        all_greedy=False,
-        all_random=True,
-        temperature=torch.tensor([1.0]),
-        top_k=torch.tensor([1]),
-        top_p=torch.tensor([1.0]),
-        generators={},
-        prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[[200] * (MiniCPMO45DuplexPolicy.DEFAULT_MAX_NEW_SPEAK_TOKENS_PER_CHUNK - 1)],
-    )
-
-    sampled = model.sample(logits, sampling_metadata)
 
     assert MiniCPMO45DuplexPolicy.DEFAULT_MAX_NEW_SPEAK_TOKENS_PER_CHUNK == 20
-    assert sampled is not None
-    assert sampled.sampled_token_ids.tolist() == [[151718]]
-
-
-def test_minicpmo_stage0_native_sampler_cuts_before_request_length_cap():
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
-        MiniCPMO45OmniForConditionalGeneration,
-    )
-
-    class _Tokenizer:
-        eos_token_id = 151705
-        unk_token_id = -1
-        bad_token_ids = []
-        all_special_ids = []
-
-        def convert_tokens_to_ids(self, token):
-            return {
-                "<unit>": 151683,
-                "</unit>": 151684,
-                "<|listen|>": 151705,
-                "<|speak|>": 151706,
-                "<|tts_bos|>": 151703,
-                "<|tts_eos|>": 151704,
-                "<|tts_pad|>": 151722,
-                "<|chunk_eos|>": 151718,
-                "<|chunk_tts_eos|>": 151721,
-                "<|turn_eos|>": 151717,
-            }.get(token, -1)
-
-        def decode(self, ids, skip_special_tokens=True):
-            del ids, skip_special_tokens
-            return "没有自然边界"
-
-    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
-    model.model_stage = "llm"
-    model.thinker = SimpleNamespace(get_tokenizer=lambda: _Tokenizer())
-    model.max_new_speak_tokens_per_chunk = 64
-    model._minicpmo45_duplex_row_max_tokens = {0: 20}
-    vocab_size = 151723
-    alternative = 1234
-    logits = torch.full((1, vocab_size), -100.0)
-    logits[0, alternative] = 20.0
-    sampling_metadata = SimpleNamespace(
-        all_greedy=False,
-        all_random=True,
-        temperature=torch.tensor([1.0]),
-        top_k=torch.tensor([1]),
-        top_p=torch.tensor([1.0]),
-        generators={},
-        prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[[151706] + [200] * 18],
-    )
-
-    sampled = model.sample(logits, sampling_metadata)
-
     assert sampled is not None
     assert sampled.sampled_token_ids.tolist() == [[151718]]
 
@@ -2750,29 +1900,9 @@ def test_minicpmo_stage0_native_sampler_cuts_on_decoded_text_length():
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
         MiniCPMO45DuplexPolicy,
     )
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
-        MiniCPMO45OmniForConditionalGeneration,
-    )
 
-    class _Tokenizer:
-        eos_token_id = 151705
-        unk_token_id = -1
-        bad_token_ids = []
+    class _Tokenizer(_NativeDuplexTokenizer):
         all_special_ids = [151706, 151718, 151717, 151705]
-
-        def convert_tokens_to_ids(self, token):
-            return {
-                "<unit>": 151683,
-                "</unit>": 151684,
-                "<|listen|>": 151705,
-                "<|speak|>": 151706,
-                "<|tts_bos|>": 151703,
-                "<|tts_eos|>": 151704,
-                "<|tts_pad|>": 151722,
-                "<|chunk_eos|>": 151718,
-                "<|chunk_tts_eos|>": 151721,
-                "<|turn_eos|>": 151717,
-            }.get(token, -1)
 
         def decode(self, ids, skip_special_tokens=True):
             token_text = {
@@ -2783,27 +1913,15 @@ def test_minicpmo_stage0_native_sampler_cuts_on_decoded_text_length():
             special = set(self.all_special_ids) if skip_special_tokens else set()
             return "".join(token_text.get(int(token_id), "") for token_id in ids if int(token_id) not in special)
 
-    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
-    model.model_stage = "llm"
-    model.thinker = SimpleNamespace(get_tokenizer=lambda: _Tokenizer())
-    vocab_size = 151723
+    model = _native_duplex_model(_Tokenizer(), max_speak_chars_per_chunk=28)
     candidate = 202
-    logits = torch.full((1, vocab_size), -100.0)
-    logits[0, candidate] = 20.0
-    sampling_metadata = SimpleNamespace(
-        all_greedy=True,
-        all_random=False,
-        temperature=torch.tensor([0.0]),
-        top_k=torch.tensor([1]),
-        top_p=torch.tensor([1.0]),
-        generators={},
-        prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[[151706, 200, 201]],
-    )
+    logits = _native_duplex_logits({candidate: 20.0})
+    sampling_metadata = _native_duplex_sampling_metadata([151706, 200, 201])
 
     sampled = model.sample(logits, sampling_metadata)
 
-    assert MiniCPMO45DuplexPolicy.DEFAULT_MAX_SPEAK_CHARS_PER_CHUNK == 28
+    assert MiniCPMO45DuplexPolicy.DEFAULT_MAX_SPEAK_CHARS_PER_CHUNK == 0
+    assert model.max_speak_chars_per_chunk == 28
     assert sampled is not None
     # Keep the complete token that reaches the soft character target.
     assert sampled.sampled_token_ids.tolist() == [[candidate]]
@@ -2812,103 +1930,13 @@ def test_minicpmo_stage0_native_sampler_cuts_on_decoded_text_length():
     assert sampled.sampled_token_ids.tolist() == [[151718]]
 
 
-def test_minicpmo_stage0_native_sampler_ignores_pending_placeholders():
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
-        MiniCPMO45OmniForConditionalGeneration,
-    )
-
-    class _Tokenizer:
-        eos_token_id = 151705
-        unk_token_id = -1
-        bad_token_ids = []
-        all_special_ids = []
-
-        def convert_tokens_to_ids(self, token):
-            return {
-                "<unit>": 151683,
-                "</unit>": 151684,
-                "<|listen|>": 151705,
-                "<|speak|>": 151706,
-                "<|tts_bos|>": 151703,
-                "<|tts_eos|>": 151704,
-                "<|tts_pad|>": 151722,
-                "<|chunk_eos|>": 151718,
-                "<|chunk_tts_eos|>": 151721,
-                "<|turn_eos|>": 151717,
-            }.get(token, -1)
-
-    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
-    model.model_stage = "llm"
-    model.thinker = SimpleNamespace(get_tokenizer=lambda: _Tokenizer())
-    vocab_size = 151723
-    newline = 198
-    alternative = 1234
-    logits = torch.full((1, vocab_size), -100.0)
-    logits[0, newline] = 20.0
-    logits[0, alternative] = 19.5
-    sampling_metadata = SimpleNamespace(
-        all_greedy=False,
-        all_random=True,
-        temperature=torch.tensor([1.0]),
-        top_k=torch.tensor([1]),
-        top_p=torch.tensor([1.0]),
-        generators={},
-        prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[[-1, -1, -1]],
-    )
-
-    sampled = model.sample(logits, sampling_metadata)
-
-    assert sampled is not None
-    assert sampled.sampled_token_ids.tolist() == [[newline]]
-
-
 def test_minicpmo_stage0_native_sampler_converts_mid_turn_listen_to_tts_bos():
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
-        MiniCPMO45OmniForConditionalGeneration,
-    )
-
-    class _Tokenizer:
-        eos_token_id = 151705
-        unk_token_id = -1
-        bad_token_ids = []
-        all_special_ids = []
-
-        def convert_tokens_to_ids(self, token):
-            return {
-                "<unit>": 151683,
-                "</unit>": 151684,
-                "<|listen|>": 151705,
-                "<|speak|>": 151706,
-                "<|tts_bos|>": 151703,
-                "<|tts_eos|>": 151704,
-                "<|tts_pad|>": 151722,
-                "<|chunk_eos|>": 151718,
-                "<|chunk_tts_eos|>": 151721,
-                "<|turn_eos|>": 151717,
-            }.get(token, -1)
-
     state = SimpleNamespace(current_turn_ended=False)
-    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
-    model.model_stage = "llm"
-    model.thinker = SimpleNamespace(get_tokenizer=lambda: _Tokenizer())
+    model = _native_duplex_model()
     model._minicpmo45_duplex_row_sessions = {0: ("sid-native", 0)}
     model._minicpmo45_duplex_data_plane_helper = SimpleNamespace(sessions={("sid-native", 0): state})
-    vocab_size = 151723
-    logits = torch.full((1, vocab_size), -100.0)
-    logits[0, 151705] = 30.0
-    sampling_metadata = SimpleNamespace(
-        all_greedy=True,
-        all_random=False,
-        temperature=torch.tensor([0.0]),
-        top_k=torch.tensor([1]),
-        top_p=torch.tensor([1.0]),
-        generators={},
-        prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[[]],
-    )
 
-    sampled = model.sample(logits, sampling_metadata)
+    sampled = model.sample(_native_duplex_logits({151705: 30.0}), _native_duplex_sampling_metadata([]))
 
     assert sampled is not None
     assert sampled.sampled_token_ids.tolist() == [[151703]]
@@ -2916,52 +1944,13 @@ def test_minicpmo_stage0_native_sampler_converts_mid_turn_listen_to_tts_bos():
 
 
 def test_minicpmo_stage0_native_sampler_forced_listen_yields_floor():
-    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
-        MiniCPMO45OmniForConditionalGeneration,
-    )
-
-    class _Tokenizer:
-        eos_token_id = 151705
-        unk_token_id = -1
-        bad_token_ids = []
-        all_special_ids = []
-
-        def convert_tokens_to_ids(self, token):
-            return {
-                "<unit>": 151683,
-                "</unit>": 151684,
-                "<|listen|>": 151705,
-                "<|speak|>": 151706,
-                "<|tts_bos|>": 151703,
-                "<|tts_eos|>": 151704,
-                "<|tts_pad|>": 151722,
-                "<|chunk_eos|>": 151718,
-                "<|chunk_tts_eos|>": 151721,
-                "<|turn_eos|>": 151717,
-            }.get(token, -1)
-
     state = SimpleNamespace(current_turn_ended=False)
-    model = MiniCPMO45OmniForConditionalGeneration.__new__(MiniCPMO45OmniForConditionalGeneration)
-    model.model_stage = "llm"
-    model.thinker = SimpleNamespace(get_tokenizer=lambda: _Tokenizer())
+    model = _native_duplex_model()
     model._minicpmo45_duplex_row_sessions = {0: ("sid-native", 0)}
     model._minicpmo45_duplex_row_payloads = {0: {"force_listen": True}}
     model._minicpmo45_duplex_data_plane_helper = SimpleNamespace(sessions={("sid-native", 0): state})
-    vocab_size = 151723
-    logits = torch.full((1, vocab_size), -100.0)
-    logits[0, 151705] = 30.0
-    sampling_metadata = SimpleNamespace(
-        all_greedy=True,
-        all_random=False,
-        temperature=torch.tensor([0.0]),
-        top_k=torch.tensor([1]),
-        top_p=torch.tensor([1.0]),
-        generators={},
-        prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[[]],
-    )
 
-    sampled = model.sample(logits, sampling_metadata)
+    sampled = model.sample(_native_duplex_logits({151705: 30.0}), _native_duplex_sampling_metadata([]))
     model._commit_minicpmo45_duplex_pending_samples()  # the runner commits before the next step
 
     assert sampled is not None
@@ -3019,152 +2008,6 @@ def test_minicpmo_stage0_session_context_includes_resolved_ref_audio():
     assert len(state.context_embeds) == 6
 
 
-# ---------------------------------------------------------------------------
-# Cross-platform wiring: every AR model runner must reach the duplex hook.
-#
-# GPUARModelRunner and NPUARModelRunner are siblings -- neither inherits the
-# other's _sample -- so the NPU runner once copied GPU _sample without the
-# prepare_duplex_sampling call. Parse source instead of importing NPUARModelRunner:
-# that class needs vllm_ascend, which CPU test images do not have.
-# ---------------------------------------------------------------------------
-
-_REQUIRED_DUPLEX_CALLS = {
-    "__init__": "_init_duplex_sampling_state",
-    "load_model": "_resolve_duplex_sampling_hook",
-    "_update_states": "_update_duplex_sampling_states",
-    "_sample": "_apply_duplex_sampling",
-}
-
-_MODEL_SAMPLER_CALL = "call_model_sampler"
-
-
-def _repo_root():
-    from pathlib import Path
-
-    return Path(__file__).parents[2]
-
-
-def _ar_runner_sources():
-    root = _repo_root()
-    paths = [root / "vllm_omni/worker/gpu_ar_model_runner.py"]
-    paths.extend(sorted(root.glob("vllm_omni/platforms/*/worker/*_ar_model_runner.py")))
-    return paths
-
-
-def _ar_runner_classdefs():
-    root = _repo_root()
-    found = {}
-    for path in _ar_runner_sources():
-        module = ast.parse(path.read_text())
-        for node in module.body:
-            if isinstance(node, ast.ClassDef) and node.name.endswith("ARModelRunner"):
-                found[node.name] = (node, str(path.relative_to(root)))
-    assert found, "no AR model runners discovered; the glob in _ar_runner_sources() is stale"
-    return found
-
-
-def _method_calls(method):
-    calls: dict[str, int] = {}
-    for node in ast.walk(method):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            calls.setdefault(node.func.attr, node.lineno)
-    return calls
-
-
-def _wires_duplex_sampling_directly(classdef) -> bool:
-    bases = {base.id for base in classdef.bases if isinstance(base, ast.Name)}
-    if "DuplexSamplingRunnerMixin" not in bases:
-        return False
-    methods = {node.name: node for node in classdef.body if isinstance(node, ast.FunctionDef)}
-    return all(
-        method_name in methods and required_call in _method_calls(methods[method_name])
-        for method_name, required_call in _REQUIRED_DUPLEX_CALLS.items()
-    )
-
-
-def test_every_ar_runner_reaches_the_duplex_sampling_hook():
-    classdefs = _ar_runner_classdefs()
-    wired = {name for name, (classdef, _path) in classdefs.items() if _wires_duplex_sampling_directly(classdef)}
-
-    for class_name, (classdef, path) in sorted(classdefs.items()):
-        if class_name in wired:
-            continue
-        base_names = {base.id for base in classdef.bases if isinstance(base, ast.Name)}
-        assert base_names & wired, (
-            f"{path}::{class_name} neither wires the duplex sampling hook nor derives from a "
-            f"runner that does (wired runners: {sorted(wired)}).  Inherit DuplexSamplingRunnerMixin "
-            f"and call {sorted(_REQUIRED_DUPLEX_CALLS.values())} from "
-            f"{sorted(_REQUIRED_DUPLEX_CALLS)} respectively."
-        )
-
-
-@pytest.mark.parametrize("class_name", ["GPUARModelRunner", "NPUARModelRunner"])
-def test_ar_runner_calls_every_duplex_sampling_hook_site(class_name: str):
-    classdefs = _ar_runner_classdefs()
-    assert class_name in classdefs, f"{class_name} not found by _ar_runner_sources()"
-    classdef, path = classdefs[class_name]
-
-    bases = {base.id for base in classdef.bases if isinstance(base, ast.Name)}
-    assert "DuplexSamplingRunnerMixin" in bases, (
-        f"{path}::{class_name} must inherit DuplexSamplingRunnerMixin so the duplex "
-        f"sampling hook is wired the same way on every platform"
-    )
-
-    methods = {node.name: node for node in classdef.body if isinstance(node, ast.FunctionDef)}
-    for method_name, required_call in _REQUIRED_DUPLEX_CALLS.items():
-        method = methods.get(method_name)
-        assert method is not None, f"{path}::{class_name}.{method_name} is missing; it must call {required_call}"
-        calls = _method_calls(method)
-        assert required_call in calls, f"{path}::{class_name}.{method_name} must call self.{required_call}"
-
-
-@pytest.mark.parametrize("class_name", ["GPUARModelRunner", "NPUARModelRunner"])
-def test_ar_runner_applies_duplex_sampling_before_the_model_sampler(class_name: str):
-    classdef, path = _ar_runner_classdefs()[class_name]
-    sample = next(node for node in classdef.body if isinstance(node, ast.FunctionDef) and node.name == "_sample")
-
-    apply_lineno = _method_calls(sample).get("_apply_duplex_sampling")
-    sampler_lineno = next(
-        (
-            node.lineno
-            for node in ast.walk(sample)
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == _MODEL_SAMPLER_CALL
-        ),
-        None,
-    )
-    assert apply_lineno is not None, f"{path}::{class_name}._sample must call self._apply_duplex_sampling"
-    assert sampler_lineno is not None, (
-        f"{path}::{class_name}._sample no longer calls {_MODEL_SAMPLER_CALL}(); update _MODEL_SAMPLER_CALL "
-        f"so the ordering check keeps testing something"
-    )
-    assert apply_lineno < sampler_lineno, (
-        f"{path}::{class_name}._sample calls self._apply_duplex_sampling at line {apply_lineno}, after "
-        f"{_MODEL_SAMPLER_CALL}() at line {sampler_lineno}.  The hook masks the logits and publishes the "
-        f"row -> session map the sampler reads, so running it afterwards is a silent no-op."
-    )
-
-
-class _NativeDuplexTokenizer:
-    eos_token_id = 151705
-    unk_token_id = -1
-    bad_token_ids: list[int] = []
-    all_special_ids: list[int] = []
-
-    def convert_tokens_to_ids(self, token):
-        return {
-            "<unit>": 151683,
-            "</unit>": 151684,
-            "<|listen|>": 151705,
-            "<|speak|>": 151706,
-            "<|tts_bos|>": 151703,
-            "<|tts_eos|>": 151704,
-            "<|tts_pad|>": 151722,
-            "<|chunk_eos|>": 151718,
-            "<|chunk_tts_eos|>": 151721,
-            "<|turn_eos|>": 151717,
-        }.get(token, -1)
-
-
 def _native_duplex_model_with_state():
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import (
         _MiniCPMO45Stage0SessionState,
@@ -3183,19 +2026,6 @@ def _native_duplex_model_with_state():
     model._minicpmo45_duplex_row_payloads = {0: {"is_speech": True}}
     model._minicpmo45_active_duplex_rows = [0]
     return model, state
-
-
-def _native_duplex_sampling_metadata(output_token_ids: list[int]):
-    return SimpleNamespace(
-        all_greedy=True,
-        all_random=False,
-        temperature=torch.tensor([0.0]),
-        top_k=torch.tensor([1]),
-        top_p=torch.tensor([1.0]),
-        generators={},
-        prompt_token_ids=torch.tensor([[151683] * 16]),
-        output_token_ids=[output_token_ids],
-    )
 
 
 @pytest.mark.parametrize("terminator", [151718, 151721, 151705])

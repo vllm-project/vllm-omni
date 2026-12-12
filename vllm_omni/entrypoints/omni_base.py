@@ -20,6 +20,7 @@ from vllm.transformers_utils.repo_utils import file_or_path_exists
 from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
+from vllm_omni.config.omni_config import VllmOmniDiffusionStageConfig
 from vllm_omni.config.stage_config import merge_sampling_constraints
 from vllm_omni.config.watermarking import WatermarkConfig
 from vllm_omni.engine.messages import (
@@ -39,6 +40,7 @@ from vllm_omni.metrics.stats import OrchestratorAggregator
 from vllm_omni.metrics.transfer import OmniTransferMetrics
 from vllm_omni.metrics.utils import (
     extract_queue_wait_s,
+    iter_request_output_items,
     normalize_failure_reason,
     observe_stage_workload_metrics,
 )
@@ -77,7 +79,7 @@ def _weak_shutdown_engine(engine: OmniEngineBase) -> None:
         pass
 
 
-def omni_snapshot_download(model_id: str) -> str:
+def omni_snapshot_download(model_id: str, *, revision: str | None = None) -> str:
     if os.path.exists(model_id):
         return model_id
 
@@ -98,13 +100,15 @@ def omni_snapshot_download(model_id: str) -> str:
     if envs.VLLM_USE_MODELSCOPE:
         from modelscope.hub.snapshot_download import snapshot_download
 
+        if revision is not None:
+            return snapshot_download(model_id, revision=revision)
         return snapshot_download(model_id)
 
     # Modular Diffusers repositories describe independently loadable
     # components. Let the selected pipeline download only its component
     # sources instead of eagerly materializing the entire repository.
     try:
-        if file_or_path_exists(model_id, "modular_model_index.json", revision=None):
+        if file_or_path_exists(model_id, "modular_model_index.json", revision=revision):
             return model_id
     except (huggingface_hub.errors.GatedRepoError, huggingface_hub.errors.RepositoryNotFoundError):
         # Preserve the more helpful errors raised by the full-download path.
@@ -115,6 +119,7 @@ def omni_snapshot_download(model_id: str) -> str:
             model_name_or_path=model_id,
             cache_dir=None,
             allow_patterns=["*"],
+            revision=revision,
             require_all=True,
         )
     except huggingface_hub.errors.GatedRepoError:
@@ -201,8 +206,8 @@ class OmniBase(PDDisaggregationMixin):
 
         if "log_requests" in kwargs:
             raise TypeError("`log_requests` has been removed in Omni/AsyncOmni. Use `log_stats`.")
-        model = omni_snapshot_download(model)
-        self.__dict__["_name"] = self.__class__.__name__
+        model = omni_snapshot_download(model, revision=kwargs.get("revision"))
+        self._initialize_output_state()
         self.model = model
         self.log_stats = log_stats
         self.collect_stage_metrics = collect_stage_metrics
@@ -240,8 +245,16 @@ class OmniBase(PDDisaggregationMixin):
         # value on ``engine.async_chunk``; mirror it here so ``--no-async-chunk``
         # (explicit ``False``) is not fallen-back-through by ``or``.
         self.async_chunk = bool(getattr(self.engine, "async_chunk", False))
+        self.enable_execution_summary = any(
+            (
+                stage.diffusion_config.enable_execution_summary
+                if isinstance(stage, VllmOmniDiffusionStageConfig)
+                else getattr(getattr(stage, "engine_args", None), "enable_execution_summary", False)
+            )
+            is True
+            for stage in self.engine.stage_configs
+        )
 
-        self.request_states: dict[str, ClientRequestState] = {}
         self.mod_metrics = OmniModalityMetrics(model_name=model, log_stats=log_stats)
 
         self.default_sampling_params_list = self.engine.default_sampling_params_list
@@ -262,6 +275,11 @@ class OmniBase(PDDisaggregationMixin):
 
         # PD disaggregation state (detects if a prefill/decode stage pair is configured)
         self._init_pd_state()
+
+    def _initialize_output_state(self) -> None:
+        """Bookkeeping shared by generation and session-only frontends."""
+        self.__dict__["_name"] = self.__class__.__name__
+        self.request_states: dict[str, ClientRequestState] = {}
 
     def _create_engine(self, **engine_kwargs: Any) -> OmniEngineBase:
         """Construct this entrypoint's engine (``AsyncOmniEngine`` for turn-based use)."""
@@ -418,6 +436,7 @@ class OmniBase(PDDisaggregationMixin):
             return
 
         req_state.failure_recorded = True
+        req_state.failure_reason = reason
         prom.request_failed()
         prom.inc_requests_failed(normalize_failure_reason(reason))
 
@@ -452,6 +471,10 @@ class OmniBase(PDDisaggregationMixin):
                 # Emit per-request orchestrator timing (including e2e_total_ms)
                 # before dropping request state.
                 req_state.metrics.log_timing_summary()
+            if self.enable_execution_summary:
+                req_state.metrics.log_execution_summary(
+                    request_id, req_state.external_request_id, req_state.failure_reason
+                )
         except Exception:
             logger.exception(
                 "[%s] Failed to build/log summary for req=%s",
@@ -658,7 +681,7 @@ class OmniBase(PDDisaggregationMixin):
             req_state = self.request_states.get(req_id)
             consumed = req_state.consumed_metric_message_ids if req_state is not None else None
             if consumed is not None and msg_id not in consumed:
-                metrics.accumulate_diffusion_metrics(stage_meta.stage_type, req_id, engine_outputs)
+                metrics.accumulate_diffusion_metrics(stage_meta.stage_type, req_id, engine_outputs, stage_id=stage_id)
                 metrics.on_stage_metrics(stage_id, req_id, _m, output_type)
                 consumed.add(msg_id)
                 if peak_memory_mb > 0:
@@ -702,7 +725,7 @@ class OmniBase(PDDisaggregationMixin):
                 e2e_seconds = now - req_start_ts.get(req_id, wall_start_ts)
                 # Extract finished_reason from upstream CompletionOutput so
                 # the per-reason completion Counter is labelled correctly.
-                completion_outputs = getattr(engine_outputs, "outputs", None) or []
+                completion_outputs = iter_request_output_items(engine_outputs)
                 fr = (getattr(completion_outputs[0], "finish_reason", None) if completion_outputs else None) or "stop"
                 self.prom_metrics.request_succeeded(
                     e2e_seconds,

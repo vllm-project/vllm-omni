@@ -15,7 +15,7 @@ from vllm_omni.model_executor.models.soprano.contracts import select_predictors
 logger = init_logger(__name__)
 
 
-def ar_to_decoder_async_chunk(transfer_manager, multimodal_output, request, is_finished=False, new_token_ids=()):
+def ar_to_decoder_async_chunk(transfer_manager, multimodal_output, request, is_finished=False, new_token_ids=None):
     """Send bounded predictor deltas through the existing async connector.
 
     The AR runner copies scheduled CUDA rows to owned CPU storage before its
@@ -37,6 +37,10 @@ def ar_to_decoder_async_chunk(transfer_manager, multimodal_output, request, is_f
     extra = config.get("extra", config)
     chunk_size = 4
     finished = bool(is_finished or request.is_finished())
+    if new_token_ids is None:
+        # Native V2 snapshots carry the tokens accepted with this payload.
+        new_token_ids = getattr(request, "sampled_token_ids", ())
+    had_error = state["error"] is not None
     try:
         chunk_size = int(extra.get("soprano_chunk_size", 4))
         if not 1 <= chunk_size <= 64:
@@ -59,18 +63,24 @@ def ar_to_decoder_async_chunk(transfer_manager, multimodal_output, request, is_f
     except (ValueError, TypeError) as exc:
         state["error"] = state["error"] or str(exc)
         state["pending"].clear()
-    if not finished and (state["error"] or len(state["pending"]) < chunk_size):
-        return None
+    if not finished:
+        if state["error"] is not None:
+            if had_error:
+                return None
+        elif len(state["pending"]) < chunk_size:
+            return None
     rows = state["pending"]
     hidden = torch.stack(rows) if rows else torch.empty(0, 512, dtype=torch.float32)
     state["pending"] = []
     state["terminal"] = finished
     if finished:
         logger.debug("Soprano AR terminal req=%s monotonic_ns=%d", key, perf_counter_ns())
+    last_token = request.output_token_ids[-1] if request.output_token_ids else None
     return OmniPayloadStruct(
         codes=CodesStruct(audio=torch.tensor([0], dtype=torch.long)),
         hidden_states=HiddenStatesStruct(output=hidden, output_shape=list(hidden.shape)),
         meta=MetaStruct(
+            finished=torch.tensor(finished),
             stream_finished=torch.tensor(finished),
             replace_runtime_additional_information=True,
         ),
@@ -78,7 +88,7 @@ def ar_to_decoder_async_chunk(transfer_manager, multimodal_output, request, is_f
             "soprano_stream": True,
             "soprano_chunk_size": chunk_size,
             "soprano_error": state["error"],
-            "soprano_truncated": finished and bool(request.output_token_ids and request.output_token_ids[-1] != 3),
+            "soprano_truncated": finished and last_token is not None and last_token != 3,
         },
     )
 

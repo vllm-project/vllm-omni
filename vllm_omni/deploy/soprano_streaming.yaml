@@ -1,7 +1,6 @@
 # C1 streaming baseline. Launch with TRITON_F32_DEFAULT=ieee.
 # Both stages share GPU0; no graph pools or prefix cache.
 pipeline: soprano
-model_runner: v1
 async_chunk: true
 dtype: float32
 trust_remote_code: false

@@ -11,10 +11,14 @@ from vllm.logger import init_logger
 from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 from vllm.sequence import IntermediateTensors
 
+from vllm_omni.model_executor.models.output_templates import OmniOutput
+
 logger = init_logger(__name__)
 
 
 class SopranoForCausalLM(Qwen3ForCausalLM):
+    have_multimodal_outputs = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         cfg = vllm_config.model_config.hf_config
         if (cfg.hidden_size, cfg.vocab_size, cfg.eos_token_id) != (512, 8192, 3):
@@ -44,6 +48,12 @@ class SopranoForCausalLM(Qwen3ForCausalLM):
         # Omni's request metadata is consumed by the runner/processor, not the
         # Qwen3 layers. Do not pass it through to the native strict signature.
         return super().forward(input_ids, positions, intermediate_tensors, inputs_embeds)
+
+    def make_omni_output(self, hidden_states: torch.Tensor, **kwargs: object) -> OmniOutput:
+        # MRv2 publishes only multimodal payloads on the async connector.
+        # The full-payload path already accumulates the runner's text hidden.
+        payload = {"hidden": hidden_states} if self.vllm_config.model_config.async_chunk else {}
+        return OmniOutput(text_hidden_states=hidden_states, multimodal_outputs=payload)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         audit = []

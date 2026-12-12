@@ -5,25 +5,22 @@ import pytest
 import torch
 from transformers import Qwen3Config
 from vllm import SamplingParams
-from vllm.v1.worker.gpu_input_batch import CachedRequestState
 
 from vllm_omni.model_executor.models.soprano.contracts import select_predictors, transform_prompt
 from vllm_omni.model_executor.stage_input_processors.soprano import ar_to_decoder_full_payload
+from vllm_omni.worker_v2.omni_data_plane import _NativeRequestState
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 def request_snapshot(prompt_ids, sampled_ids):
-    return CachedRequestState(
-        req_id="internal",
+    state = _NativeRequestState(
+        request_id="internal",
+        external_req_id="external",
         prompt_token_ids=prompt_ids,
         output_token_ids=sampled_ids,
-        mm_features=[],
-        sampling_params=SamplingParams(),
-        generator=None,
-        block_ids=([],),
-        num_computed_tokens=0,
     )
+    return state.snapshot(include_token_history=True)
 
 
 @pytest.mark.parametrize(
@@ -105,3 +102,9 @@ def test_omni_metadata_does_not_change_native_forward(monkeypatch):
     instance = object.__new__(SopranoForCausalLM)
     assert instance.forward("tokens", "positions", model_intermediate_buffer=[{}]) == "native-result"
     assert observed == [("tokens", "positions", None, None)]
+
+
+def test_normalize_time_with_hours_minutes_and_seconds():
+    from vllm_omni.model_executor.models.soprano.text_normalizer import clean_text
+
+    assert clean_text("Meet at 1:30:45.") == "meet at one thirty forty-five."

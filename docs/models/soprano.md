@@ -19,7 +19,7 @@ Shared entrypoints are documented in the [offline TTS hub](../user_guide/example
   `soprano_streaming.yaml` adds async PCM/WAV and SSE. The served model alias
   names the API endpoint model; it does not identify the pipeline.
 - Set `TRITON_F32_DEFAULT=ieee` before Python starts. Both packaged profiles
-  use eager FP32, v1 runner, one sequence per stage on GPU0, a 64 MiB AR KV
+  use eager FP32, Model Runner V2, one sequence per stage on GPU0, a 64 MiB AR KV
   cache, no CUDA graph pool, no prefix caching and no chunked prefill.
 - The pinned checkpoint uses untied input/output embeddings. Stage 0 audits
   the native AR weights; stage 1 loads `decoder.pth` strictly without reading

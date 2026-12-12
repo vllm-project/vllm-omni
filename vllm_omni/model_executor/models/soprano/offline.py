@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Protocol
 
 import torch
 
-from vllm_omni.model_executor.models.soprano.contracts import SAMPLE_RATE
+from vllm_omni.model_executor.models.soprano.contracts import SAMPLE_RATE, any_audio_flag
 from vllm_omni.model_executor.models.soprano.text import prepare_prompts
 
 if TYPE_CHECKING:
@@ -46,12 +46,6 @@ def prepare_inputs(text: str, tokenizer: Tokenizer) -> list[dict[str, list[int]]
     return inputs
 
 
-def _flag(value) -> bool:
-    if isinstance(value, list):
-        return any(_flag(item) for item in value)
-    return bool(value) if value is not None else False
-
-
 def synthesize(
     engine: "Omni",
     text: str,
@@ -75,7 +69,7 @@ def synthesize(
             raise SopranoSynthesisError("Soprano did not return exactly one completed audio request")
         output = audio_outputs[0]
         mm = output.outputs[0].multimodal_output
-        if mm is None or _flag(mm.get("audio_synthesis_error")):
+        if mm is None or any_audio_flag(mm.get("audio_synthesis_error")):
             raise SopranoSynthesisError(f"Soprano synthesis failed for request {output.request_id}")
         chunks = mm.get("audio")
         if chunks is None:
@@ -90,5 +84,5 @@ def synthesize(
             raise SopranoSynthesisError("Soprano returned an unexpected sample rate")
         waves.append(wave)
         request_ids.append(output.request_id)
-        truncated |= _flag(mm.get("audio_truncated"))
+        truncated |= any_audio_flag(mm.get("audio_truncated"))
     return SopranoAudio(torch.cat(waves), SAMPLE_RATE, tuple(request_ids), truncated)

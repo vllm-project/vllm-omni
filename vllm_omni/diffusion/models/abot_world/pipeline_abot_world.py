@@ -8,7 +8,7 @@ import math
 import os
 import warnings
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -22,15 +22,23 @@ from torch import nn
 from transformers import AutoTokenizer, UMT5Config, UMT5EncoderModel
 from vllm.distributed import get_tensor_model_parallel_world_size
 
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import ARDiffusionChunkMetadata, DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
+from vllm_omni.diffusion.distributed.autoencoders.streaming_decode import (
+    StreamingDecodeState,
+    SupportsStreamingDecode,
+)
+from vllm_omni.diffusion.distributed.autoencoders.wan_streaming_decode import WanStreamingDecoder
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import set_forward_context_denoise_step_idx
+from vllm_omni.diffusion.interaction.mixin import InteractionMixin
+from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import retrieve_latents
-from vllm_omni.diffusion.offloader.config import offload_enabled
+from vllm_omni.diffusion.offloader import sequential_offload_component
+from vllm_omni.diffusion.offloader.config import OffloadStrategy, offload_enabled, resolve_offload
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.input_batch import InputBatch
@@ -41,17 +49,14 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionKVBranchSpec,
     ARDiffusionKVCacheSpec,
 )
-from vllm_omni.experimental.ar_diffusion.streaming_decode import StreamingDecodeState, WanStreamingDecoder
-from vllm_omni.experimental.ar_diffusion.tick_protocol import (
-    ARDiffusionChunkMetadata,
-    ARDiffusionTickRequest,
-)
 
 from .abot_world_transformer import (
     ABotAttentionCache,
     ABotTransformerCache,
     ABotWorldCausalTransformer3DModel,
 )
+from .actions import CAMERA_ACTION_SCRIPT_KEY, PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY
+from .interaction import ABotCameraSession
 from .taew2_2 import TAEW2Decoder
 
 if TYPE_CHECKING:
@@ -62,19 +67,20 @@ if TYPE_CHECKING:
     )
 
 ABOT_DMD_TIMESTEPS = (1000, 750, 500, 250)
-_WINDOW_FRAMES = 21
 _MAX_RAW_FRAMES = 117
 _MAX_SEQUENCE_LENGTH = 512
+_IRIS_GLOBAL_TOKENS = 384
 _REFERENCE_RESOLUTION = 512
+_REF_NUM_SLOTS = 5
 _MAX_SOURCE_IMAGE_PIXELS = 4096 * 4096
 _DEFAULT_HEIGHT = 512
 _DEFAULT_WIDTH = 832
+_IRIS_HEIGHT = 704
+_IRIS_WIDTH = 1280
 _PAGED_KV_BLOCK_ALIGNMENT = 16
 _SOURCE_IMAGE_ERROR = (
     "Unable to load multi_modal_data.image; expected a decodable image within 4096 * 4096 source pixels."
 )
-_PREPROCESSED_ACTION_KEY = "_abot_camera_actions"
-_PREPROCESSED_ACTION_SCRIPT_KEY = "_abot_camera_action_script"
 _ACTION_CONTROL_DIM = 32
 
 
@@ -128,6 +134,11 @@ def _paged_kv_tokens_per_frame(
     return tokens_per_frame
 
 
+def _reference_tokens(*, vae_scale_factor: int, patch_height: int) -> int:
+    """DiT tokens of all reference slots; each slot is a square ``_REFERENCE_RESOLUTION`` image."""
+    return _REF_NUM_SLOTS * (_REFERENCE_RESOLUTION // vae_scale_factor // patch_height) ** 2
+
+
 def _validate_latent_channel_contract(
     *,
     vae_z_dim: int,
@@ -166,8 +177,7 @@ def _validate_latent_tensor(
 class _ABotRequestInputs:
     prompt: str
     image: PIL.Image.Image | torch.Tensor
-    reference_images: tuple[PIL.Image.Image | torch.Tensor, ...] | None
-    camera_actions: tuple[tuple[str, ...], ...] | None
+    reference_images: tuple[PIL.Image.Image | torch.Tensor | None, ...] | None
     camera_action_script: tuple[tuple[tuple[str, ...], ...], ...] | None
     height: int
     width: int
@@ -178,16 +188,6 @@ class _ABotRequestInputs:
     max_sequence_length: int
     flow_shift: float
     generator: torch.Generator
-
-
-@dataclass
-class _ABotARSessionState:
-    next_chunk_index: int = 0
-    prompt: str | None = None
-    generator_state: torch.Tensor | None = None
-    first_frame_latent: torch.Tensor | None = None
-    current_actions: tuple[tuple[str, ...], ...] | None = None
-    prompt_embeds: torch.Tensor | None = None
 
 
 def _resolve_local_model_path(model: str) -> str:
@@ -252,44 +252,6 @@ def _convert_wan_umt5_encoder_state_dict(
     unexpected = set(source) - consumed
     if unexpected:
         raise KeyError(f"Unexpected keys in Wan UMT5 encoder checkpoint: {sorted(unexpected)[:10]}")
-    return converted
-
-
-def _fix_wan22_residual_vae_keys(
-    source: dict[str, torch.Tensor], converted: dict[str, torch.Tensor]
-) -> dict[str, torch.Tensor]:
-    """Restore Wan2.2 residual block nesting lost by Diffusers' converter."""
-    converted = {
-        key: value
-        for key, value in converted.items()
-        if not key.startswith(("encoder.down_blocks.", "decoder.up_blocks.", "decoder.upsamples."))
-    }
-    tail_replacements = {
-        "residual.0.": "norm1.",
-        "residual.2.": "conv1.",
-        "residual.3.": "norm2.",
-        "residual.6.": "conv2.",
-        "shortcut.": "conv_shortcut.",
-    }
-
-    for key, value in source.items():
-        parts = key.split(".")
-        if len(parts) < 6:
-            continue
-        if parts[:2] == ["encoder", "downsamples"] and parts[3] == "downsamples":
-            block, layer, tail = parts[2], int(parts[4]), ".".join(parts[5:])
-            component = f"resnets.{layer}" if layer < 2 else "downsampler"
-            prefix = f"encoder.down_blocks.{block}.{component}."
-        elif parts[:2] == ["decoder", "upsamples"] and parts[3] == "upsamples":
-            block, layer, tail = parts[2], int(parts[4]), ".".join(parts[5:])
-            component = f"resnets.{layer}" if layer < 3 else "upsampler"
-            prefix = f"decoder.up_blocks.{block}.{component}."
-        else:
-            continue
-        for old, new in tail_replacements.items():
-            tail = tail.replace(old, new)
-        converted[prefix + tail] = value
-
     return converted
 
 
@@ -383,12 +345,14 @@ def get_abot_world_pre_process_func(
             raise ValueError("multi_modal_data.image must be a PIL image, tensor, or file path.")
 
         reference_images = multi_modal_data.get("reference_images")
-        resolved_refs: list[PIL.Image.Image | torch.Tensor] = []
+        resolved_refs: list[PIL.Image.Image | torch.Tensor | None] = []
         if reference_images is not None:
             if not isinstance(reference_images, (list, tuple)):
                 raise ValueError("multi_modal_data.reference_images must be a list.")
             for ref in reference_images:
-                if isinstance(ref, (str, os.PathLike)):
+                if ref is None:
+                    resolved_refs.append(None)
+                elif isinstance(ref, (str, os.PathLike)):
                     resolved_refs.append(_load_source_image(ref))
                 elif isinstance(ref, PIL.Image.Image):
                     resolved_refs.append(_decode_source_image(ref))
@@ -397,21 +361,8 @@ def get_abot_world_pre_process_func(
                 else:
                     raise ValueError("Each reference image must be a PIL image, tensor, or file path.")
 
-        tick = ARDiffusionTickRequest.from_extra_args(getattr(request.sampling_params, "extra_args", None) or {})
-        camera_actions = None
-        if tick is not None:
-            camera_controls = [c for c in tick.controls if c.track == "camera"]
-            if camera_controls:
-                from vllm_omni.diffusion.models.abot_world.actions import (
-                    ABOT_CAMERA_ACTION_SCHEMA,
-                    parse_abot_camera_action_frames,
-                )
-
-                if camera_controls[0].schema == ABOT_CAMERA_ACTION_SCHEMA:
-                    camera_actions = parse_abot_camera_action_frames(camera_controls[0].data, expected_frames=3)
-
         extra_args = dict(getattr(request.sampling_params, "extra_args", None) or {})
-        camera_action_script = extra_args.get("camera_action_script")
+        camera_action_script = extra_args.get(CAMERA_ACTION_SCRIPT_KEY)
         if camera_action_script is not None:
             from vllm_omni.diffusion.models.abot_world.actions import parse_abot_camera_action_script
 
@@ -423,8 +374,7 @@ def get_abot_world_pre_process_func(
             updated_mmd["reference_images"] = tuple(resolved_refs)
         updated_prompt["multi_modal_data"] = updated_mmd
         request.prompt = updated_prompt
-        extra_args[_PREPROCESSED_ACTION_KEY] = camera_actions
-        extra_args[_PREPROCESSED_ACTION_SCRIPT_KEY] = camera_action_script
+        extra_args[PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY] = camera_action_script
         request.sampling_params.extra_args = extra_args
         return request
 
@@ -458,15 +408,18 @@ class ABotWorldCausalPipeline(
     SupportsComponentDiscovery,
     ProgressBarMixin,
     DiffusionPipelineProfilerMixin,
+    InteractionMixin,
 ):
     """ABot-World I2V causal DMD pipeline."""
 
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
+    _module_offload: bool = False
     _vae_modules: ClassVar[list[str]] = ["vae"]
     dummy_run_num_frames: ClassVar[int] = 0
     _AR_BRANCH = "main"
     _AR_TEXT_CACHE = "text"
+    _AR_REF_CACHE = "ref"
     supports_step_execution: ClassVar[bool] = True
     _PROFILER_TARGETS = [
         "prepare_encode",
@@ -488,6 +441,7 @@ class ABotWorldCausalPipeline(
         self._vae_backend = model_config.get("abot_vae", "wan")
         _validate_local_model_files(model_path, vae_backend=self._vae_backend)
         managed_offload = offload_enabled(od_config)
+        self._module_offload = resolve_offload(od_config).strategy is OffloadStrategy.MODEL_LEVEL
 
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
@@ -510,6 +464,7 @@ class ABotWorldCausalPipeline(
 
         # Both decoders use the original Wan image encoder and latent contract.
         self.vae_encoder = self._load_vae(model_path, dtype)
+        self._streaming_decoder: SupportsStreamingDecode
         if self._vae_backend == "taew2_2":
             self.vae = TAEW2Decoder(os.path.join(model_path, "taew2_2.pth"), dtype).to(self.device)
             self._streaming_decoder = self.vae
@@ -535,7 +490,6 @@ class ABotWorldCausalPipeline(
         self._ar_height = int(model_config.get("ar_diffusion_height", _DEFAULT_HEIGHT))
         self._ar_width = int(model_config.get("ar_diffusion_width", _DEFAULT_WIDTH))
         self._ar_diffusion_kv_state: ARDiffusionKVState | None = None
-        self._ar_sessions: dict[str, _ABotARSessionState] = {}
 
         self.setup_diffusion_pipeline_profiler(
             profiler_targets=[
@@ -592,137 +546,10 @@ class ABotWorldCausalPipeline(
 
     @staticmethod
     def _load_vae_from_local_pth(vae_pth: str, dtype: torch.dtype) -> DistributedAutoencoderKLWan:
-        """Convert the original Wan2.2 VAE checkpoint to Diffusers names."""
-        from diffusers.loaders.single_file_utils import convert_wan_vae_to_diffusers
-
-        # Wan2.2 TI2V patchifies RGB into 12 pixel-space channels (3 * 2 * 2),
-        # while its actual latent width is z_dim=48. Do not substitute the
-        # 16-channel Wan2.1 VAE here.
-        vae_config = {
-            "_class_name": "AutoencoderKLWan",
-            "base_dim": 160,
-            "decoder_base_dim": 256,
-            "z_dim": 48,
-            "dim_mult": [1, 2, 4, 4],
-            "num_res_blocks": 2,
-            "attn_scales": [],
-            "temperal_downsample": [False, True, True],
-            "dropout": 0.0,
-            "in_channels": 12,
-            "out_channels": 12,
-            "patch_size": 2,
-            "scale_factor_temporal": 4,
-            "scale_factor_spatial": 16,
-            "is_residual": True,
-            "latents_mean": [
-                -0.2289,
-                -0.0052,
-                -0.1323,
-                -0.2339,
-                -0.2799,
-                0.0174,
-                0.1838,
-                0.1557,
-                -0.1382,
-                0.0542,
-                0.2813,
-                0.0891,
-                0.1570,
-                -0.0098,
-                0.0375,
-                -0.1825,
-                -0.2246,
-                -0.1207,
-                -0.0698,
-                0.5109,
-                0.2665,
-                -0.2108,
-                -0.2158,
-                0.2502,
-                -0.2055,
-                -0.0322,
-                0.1109,
-                0.1567,
-                -0.0729,
-                0.0899,
-                -0.2799,
-                -0.1230,
-                -0.0313,
-                -0.1649,
-                0.0117,
-                0.0723,
-                -0.2839,
-                -0.2083,
-                -0.0520,
-                0.3748,
-                0.0152,
-                0.1957,
-                0.1433,
-                -0.2944,
-                0.3573,
-                -0.0548,
-                -0.1681,
-                -0.0667,
-            ],
-            "latents_std": [
-                0.4765,
-                1.0364,
-                0.4514,
-                1.1677,
-                0.5313,
-                0.4990,
-                0.4818,
-                0.5013,
-                0.8158,
-                1.0344,
-                0.5894,
-                1.0901,
-                0.6885,
-                0.6165,
-                0.8454,
-                0.4978,
-                0.5759,
-                0.3523,
-                0.7135,
-                0.6804,
-                0.5833,
-                1.4146,
-                0.8986,
-                0.5659,
-                0.7069,
-                0.5338,
-                0.4889,
-                0.4917,
-                0.4069,
-                0.4999,
-                0.6866,
-                0.4093,
-                0.5709,
-                0.6065,
-                0.6415,
-                0.4944,
-                0.5726,
-                1.2042,
-                0.5458,
-                1.6887,
-                0.3971,
-                1.0600,
-                0.3943,
-                0.5537,
-                0.5444,
-                0.4089,
-                0.7468,
-                0.7744,
-            ],
-        }
         state_dict = torch.load(vae_pth, map_location="cpu", weights_only=True)
         if isinstance(state_dict, dict) and isinstance(state_dict.get("state_dict"), dict):
             state_dict = state_dict["state_dict"]
-        converted = _fix_wan22_residual_vae_keys(state_dict, convert_wan_vae_to_diffusers(state_dict))
-        with torch.device("meta"):
-            vae = DistributedAutoencoderKLWan.from_config(vae_config)
-        vae.load_state_dict(converted, strict=True, assign=True)
-        vae = vae.to(dtype=dtype)
+        vae = DistributedAutoencoderKLWan.from_wan22_state_dict(state_dict).to(dtype=dtype)
         vae.init_distributed()
         return vae
 
@@ -776,17 +603,21 @@ class ABotWorldCausalPipeline(
             * self._ar_width
             * self.transformer.dtype.itemsize
         )
+        cross_attention = [ARDiffusionCrossAttentionKVSpec(self._AR_TEXT_CACHE, _MAX_SEQUENCE_LENGTH)]
+        if cfg.use_relative_rope:
+            ref_tokens = _reference_tokens(vae_scale_factor=spatial, patch_height=patch_h)
+            cross_attention.append(ARDiffusionCrossAttentionKVSpec(self._AR_REF_CACHE, ref_tokens))
         return ARDiffusionKVCacheSpec(
             num_layers=int(cfg.num_layers),
             num_kv_heads=num_local_heads,
             head_size=int(cfg.attention_head_dim),
             tokens_per_frame=tokens_per_frame,
             frames_per_block=self._num_frame_per_block,
-            window_frames=_WINDOW_FRAMES,
+            window_frames=int(cfg.local_attn_size),
             sink_frames=0,
             kv_branches=(ARDiffusionKVBranchSpec(self._AR_BRANCH, 0),),
             session_capacity=2,
-            cross_attention=(ARDiffusionCrossAttentionKVSpec(self._AR_TEXT_CACHE, _MAX_SEQUENCE_LENGTH),),
+            cross_attention=tuple(cross_attention),
             model_owned_state_bytes_per_session=condition_bytes + vae_cache_bytes,
         )
 
@@ -806,7 +637,6 @@ class ABotWorldCausalPipeline(
         self.close_ar_diffusion_session(session_id)
 
     def close_ar_diffusion_session(self, session_id: str) -> None:
-        self._ar_sessions.pop(session_id, None)
         state = self._streaming_decode_states.pop(session_id, None)
         if state is not None:
             state.release()
@@ -849,7 +679,7 @@ class ABotWorldCausalPipeline(
             raise ValueError("source image pixel count must not exceed 4096 * 4096.")
 
         ref_raw = multi_modal_data.get("reference_images")
-        reference_images: tuple[PIL.Image.Image | torch.Tensor, ...] | None = None
+        reference_images: tuple[PIL.Image.Image | torch.Tensor | None, ...] | None = None
         if ref_raw is not None:
             resolved = []
             for r in ref_raw:
@@ -857,18 +687,21 @@ class ABotWorldCausalPipeline(
                     raise ValueError("file-path reference images must be materialized by pre-process.")
                 resolved.append(r)
             reference_images = tuple(resolved)
-        if reference_images:
+        relative = bool(self.transformer.config.use_relative_rope)
+        if reference_images and not relative:
             raise NotImplementedError(
-                "ABot-World reference_images conditioning is not implemented; provide only multi_modal_data.image."
+                "reference_images conditioning needs an Iris checkpoint (use_relative_rope); "
+                "provide only multi_modal_data.image."
             )
+        if reference_images and len(reference_images) > _REF_NUM_SLOTS:
+            raise ValueError(f"reference_images accepts at most {_REF_NUM_SLOTS} images.")
 
         extra_args = getattr(sampling, "extra_args", None) or {}
-        camera_actions = extra_args.get(_PREPROCESSED_ACTION_KEY)
-        camera_action_script = extra_args.get(_PREPROCESSED_ACTION_SCRIPT_KEY)
+        camera_action_script = extra_args.get(PREPROCESSED_CAMERA_ACTION_SCRIPT_KEY)
         flow_shift = _positive_finite_flow_shift(extra_args.get("flow_shift", 5.0))
 
-        height = getattr(sampling, "height", None) or _DEFAULT_HEIGHT
-        width = getattr(sampling, "width", None) or _DEFAULT_WIDTH
+        height = getattr(sampling, "height", None) or (_IRIS_HEIGHT if relative else _DEFAULT_HEIGHT)
+        width = getattr(sampling, "width", None) or (_IRIS_WIDTH if relative else _DEFAULT_WIDTH)
         if isinstance(height, bool) or not isinstance(height, int) or height <= 0:
             raise ValueError(f"height must be a positive integer, got {height!r}.")
         if isinstance(width, bool) or not isinstance(width, int) or width <= 0:
@@ -882,20 +715,33 @@ class ABotWorldCausalPipeline(
             patch_width=patch_size[2],
         )
 
-        num_frames = getattr(sampling, "num_frames", None) or 9
+        num_frames = getattr(sampling, "num_frames", None)
+        if num_frames is None or num_frames == 1:
+            num_frames = 13 if relative else 9
         if isinstance(num_frames, bool) or not isinstance(num_frames, int) or num_frames <= 0:
             raise ValueError(f"num_frames must be a positive integer, got {num_frames!r}.")
-        if num_frames > _MAX_RAW_FRAMES and not bool(getattr(self.od_config, "step_execution", False)):
-            raise ValueError(f"num_frames must not exceed {_MAX_RAW_FRAMES}.")
+        if (
+            num_frames > _MAX_RAW_FRAMES
+            and not bool(getattr(self.od_config, "step_execution", False))
+            and getattr(sampling, "output_type", None) != "latent"
+        ):
+            raise ValueError(f"num_frames must not exceed {_MAX_RAW_FRAMES} when decoding to pixels.")
         if (num_frames - 1) % self.vae_scale_factor_temporal:
             raise ValueError(f"(num_frames - 1) must be divisible by {self.vae_scale_factor_temporal}.")
         num_latent_frames = (num_frames - 1) // self.vae_scale_factor_temporal + 1
         rope_max_seq_len = int(getattr(self.transformer.config, "rope_max_seq_len", num_latent_frames))
         if num_latent_frames > rope_max_seq_len:
             raise ValueError(f"num_latent_frames must not exceed RoPE horizon {rope_max_seq_len}.")
-        if num_latent_frames % self._num_frame_per_block:
+        generated_frames = num_latent_frames - 1 if relative else num_latent_frames
+        if generated_frames <= 0 or generated_frames % self._num_frame_per_block:
             raise ValueError(
-                f"num_latent_frames ({num_latent_frames}) must be divisible by {self._num_frame_per_block}."
+                f"{generated_frames} generated latent frames must be divisible by {self._num_frame_per_block}."
+            )
+        total_chunks = generated_frames // self._num_frame_per_block
+        if camera_action_script is not None and len(camera_action_script) != total_chunks:
+            raise ValueError(
+                "camera_action_script must contain one action chunk per generated chunk; "
+                f"got {len(camera_action_script)} for {total_chunks} chunks."
             )
 
         max_sequence_length = getattr(sampling, "max_sequence_length", None) or _MAX_SEQUENCE_LENGTH
@@ -909,7 +755,6 @@ class ABotWorldCausalPipeline(
             prompt=prompt.strip(),
             image=image,
             reference_images=reference_images,
-            camera_actions=camera_actions,
             camera_action_script=camera_action_script,
             height=height,
             width=width,
@@ -924,13 +769,20 @@ class ABotWorldCausalPipeline(
 
     # ── Image / VAE helpers ──────────────────────────────────────────────
 
-    def _prepare_image_tensor(self, image: PIL.Image.Image | torch.Tensor, *, height: int, width: int) -> torch.Tensor:
+    def _prepare_image_tensor(
+        self, image: PIL.Image.Image | torch.Tensor, *, height: int, width: int, source: bool = False
+    ) -> torch.Tensor:
+        iris_source = source and bool(self.transformer.config.use_relative_rope)
         if isinstance(image, PIL.Image.Image):
             image = PIL.ImageOps.fit(
                 image.convert("RGB"),
                 (width, height),
-                method=PIL.Image.Resampling.LANCZOS,
+                method=PIL.Image.Resampling.BICUBIC if iris_source else PIL.Image.Resampling.LANCZOS,
             )
+            if iris_source:
+                pixels = torch.from_numpy(np.asarray(image, dtype=np.uint8).copy()).permute(2, 0, 1).unsqueeze(0)
+                pixels = pixels.to(device=self.device, dtype=torch.bfloat16).mul_(2.0 / 255.0).sub_(1.0)
+                return pixels.to(dtype=torch.float32)
             arr = np.asarray(image, dtype=np.float32).copy()
             t = torch.from_numpy(arr).permute(2, 0, 1).unsqueeze(0) / 255.0
         else:
@@ -998,10 +850,16 @@ class ABotWorldCausalPipeline(
         return VideoProcessor(vae_scale_factor=16).postprocess_video(frames, output_type=output_type)
 
     def _encode_first_frame(
-        self, image: PIL.Image.Image | torch.Tensor, height: int, width: int, dtype: torch.dtype
+        self,
+        image: PIL.Image.Image | torch.Tensor,
+        height: int,
+        width: int,
+        dtype: torch.dtype,
+        *,
+        source: bool = False,
     ) -> torch.Tensor:
         """VAE-encode the first frame image into a single 48-channel latent frame."""
-        img = self._prepare_image_tensor(image, height=height, width=width)
+        img = self._prepare_image_tensor(image, height=height, width=width, source=source)
         video = img.unsqueeze(2)  # [1, 3, 1, H, W]
         self.vae_encoder.to(self.device)
         try:
@@ -1020,6 +878,48 @@ class ABotWorldCausalPipeline(
         )
         mean, std = self._vae_latent_stats(latent)
         return ((latent - mean) / std).to(dtype=dtype)
+
+    def _encode_references(
+        self, references: tuple[PIL.Image.Image | torch.Tensor | None, ...] | None, dtype: torch.dtype
+    ) -> dict[str, torch.Tensor]:
+        """Encode reference images into ``ref_latents`` [1, slots, C, 1, h, w] and ``ref_mask`` [1, slots].
+
+        Slots without an image stay zero and masked; they still occupy cache and RoPE positions.
+        """
+        size = _REFERENCE_RESOLUTION
+        latents, mask = [], torch.zeros(1, _REF_NUM_SLOTS, device=self.device, dtype=dtype)
+        for slot in range(_REF_NUM_SLOTS):
+            image = references[slot] if references and slot < len(references) else None
+            if image is None:
+                latents.append(
+                    torch.zeros(
+                        1,
+                        int(self.transformer.config.in_channels),
+                        1,
+                        size // self.vae_scale_factor_spatial,
+                        size // self.vae_scale_factor_spatial,
+                        device=self.device,
+                        dtype=dtype,
+                    )
+                )
+                continue
+            if isinstance(image, PIL.Image.Image):
+                image = image.convert("RGB").resize((size, size), PIL.Image.Resampling.BICUBIC)
+            latents.append(self._encode_first_frame(image, size, size, dtype))
+            mask[0, slot] = 1
+        return {"ref_latents": torch.stack(latents, dim=1), "ref_mask": mask}
+
+    def _draw_noise(self, shape: tuple[int, ...], generator: torch.Generator) -> torch.Tensor:
+        """Draw noise of ``shape`` [B, C, F, H, W].
+
+        Iris draws it as the official stream does, bf16 in [B, F, C, H, W] order, so one seed gives the official
+        values. ABot-World-0 keeps its fp32 draw.
+        """
+        if not self.transformer.config.use_relative_rope:
+            return randn_tensor(shape, generator=generator, device=self.device, dtype=torch.float32)
+        b, c, f, h, w = shape
+        noise = randn_tensor((b, f, c, h, w), generator=generator, device=self.device, dtype=torch.bfloat16)
+        return noise.transpose(1, 2).float().contiguous()
 
     def _build_action_tensor(
         self,
@@ -1047,6 +947,18 @@ class ABotWorldCausalPipeline(
         return t.to(dtype=dtype)
 
     def encode_prompt(self, prompt: str, *, max_sequence_length: int, dtype: torch.dtype) -> torch.Tensor:
+        if not self.transformer.config.use_relative_rope:
+            return self._encode_text(prompt, max_sequence_length=max_sequence_length, dtype=dtype)
+        local_length = max_sequence_length - _IRIS_GLOBAL_TOKENS
+        return torch.cat(
+            [
+                self._encode_text(prompt, max_sequence_length=_IRIS_GLOBAL_TOKENS, dtype=dtype),
+                self._encode_text("", max_sequence_length=local_length, dtype=dtype),
+            ],
+            dim=1,
+        )
+
+    def _encode_text(self, prompt: str, *, max_sequence_length: int, dtype: torch.dtype) -> torch.Tensor:
         text_inputs = self.tokenizer(
             [" ".join(prompt.strip().split())],
             padding="max_length",
@@ -1064,34 +976,30 @@ class ABotWorldCausalPipeline(
 
     # ── Generation ───────────────────────────────────────────────────────
 
-    def _ar_text_caches(
-        self,
-        prompt_embeds: torch.Tensor,
-        *,
-        invalidate: bool,
-    ) -> list[ABotAttentionCache]:
+    def _ar_text_caches(self, prompt_embeds: torch.Tensor) -> list[ABotAttentionCache]:
         state = self._ar_diffusion_kv_state
         if state is None:
             raise RuntimeError("ABot AR text cache requested without a bound state.")
-        if invalidate:
-            state.clear_cross_attention()
         if not state.is_cross_attention_populated(self._AR_BRANCH, self._AR_TEXT_CACHE):
-            projected_text = self.transformer.text_embedding(prompt_embeds)
+            # These projections bypass transformer.forward and its offload hook.
+            residency = sequential_offload_component(self.transformer) if self._module_offload else nullcontext()
+            with residency:
+                projected_text = self.transformer.text_embedding(prompt_embeds)
 
-            def layer_kv() -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
-                for block in self.transformer.blocks:
-                    cross_attention = block.cross_attn
-                    key = cross_attention.norm_k(cross_attention.k(projected_text)).unflatten(
-                        2,
-                        (cross_attention.num_local_heads, cross_attention.head_dim),
-                    )
-                    value = cross_attention.v(projected_text).unflatten(
-                        2,
-                        (cross_attention.num_local_heads, cross_attention.head_dim),
-                    )
-                    yield key, value
+                def layer_kv() -> Iterator[tuple[torch.Tensor, torch.Tensor]]:
+                    for block in self.transformer.blocks:
+                        cross_attention = block.cross_attn
+                        key = cross_attention.norm_k(cross_attention.k(projected_text)).unflatten(
+                            2,
+                            (cross_attention.num_local_heads, cross_attention.head_dim),
+                        )
+                        value = cross_attention.v(projected_text).unflatten(
+                            2,
+                            (cross_attention.num_local_heads, cross_attention.head_dim),
+                        )
+                        yield key, value
 
-            state.populate_cross_attention(self._AR_BRANCH, self._AR_TEXT_CACHE, layer_kv())
+                state.populate_cross_attention(self._AR_BRANCH, self._AR_TEXT_CACHE, layer_kv())
         return [
             ABotAttentionCache(
                 key=layer["k"],
@@ -1103,12 +1011,24 @@ class ABotWorldCausalPipeline(
             for layer in state.get_cross_attention_kv(self._AR_BRANCH, self._AR_TEXT_CACHE)
         ]
 
+    def _ar_reference_caches(self) -> list[ABotAttentionCache]:
+        state = self._ar_diffusion_kv_state
+        if state is None:
+            raise RuntimeError("ABot AR reference cache requested without a bound state.")
+        layers = state.get_cross_attention_kv(self._AR_BRANCH, self._AR_REF_CACHE)
+        tokens = int(layers[0]["k"].shape[1])
+        return [
+            ABotAttentionCache(key=layer["k"], value=layer["v"], end=tokens, absolute_end=tokens, last_start=0)
+            for layer in layers
+        ]
+
     def _ar_transformer_cache(
         self,
         *,
         latent: torch.Tensor,
         cross_attention: list[ABotAttentionCache],
         commit_current: bool,
+        reference: list[ABotAttentionCache] | None = None,
     ) -> ABotTransformerCache:
         state = self._ar_diffusion_kv_state
         if state is None:
@@ -1124,6 +1044,7 @@ class ABotWorldCausalPipeline(
                 commit_current=commit_current,
             ),
             cross_attention=cross_attention,
+            reference=reference,
         )
 
     def _generate_block(
@@ -1139,7 +1060,9 @@ class ABotWorldCausalPipeline(
         cache: ABotTransformerCache | None,
         ar_cross_attention: list[ABotAttentionCache] | None,
         progress_bar: TqdmProgressBar[Any],
+        ref_kwargs: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
+        ref_kwargs = ref_kwargs or {}
         out_channels = int(self.transformer.config.out_channels)
         current_latents = noise_latent
         replace_first = start_frame == 0 and first_frame_latent is not None
@@ -1178,15 +1101,14 @@ class ABotWorldCausalPipeline(
                 start_frame=start_frame,
                 update_cache=False,
                 action_condition=action_condition,
+                **ref_kwargs,
             )
             flow_pred = flow_pred[:, :out_channels]
 
             x0 = current_latents - sigma * flow_pred.float()
             if step_idx + 1 < len(schedule):
                 next_sigma = schedule[step_idx + 1][1]
-                noise = randn_tensor(
-                    current_latents.shape, generator=generator, device=self.device, dtype=torch.float32
-                )
+                noise = self._draw_noise(current_latents.shape, generator)
                 current_latents = (1.0 - next_sigma) * x0 + next_sigma * noise
             else:
                 current_latents = x0
@@ -1214,6 +1136,7 @@ class ABotWorldCausalPipeline(
             start_frame=start_frame,
             update_cache=True,
             action_condition=action_condition,
+            **ref_kwargs,
         )
         if ar_cross_attention is not None:
             state = self._ar_diffusion_kv_state
@@ -1239,16 +1162,10 @@ class ABotWorldCausalPipeline(
             ]
         )
         inputs = self._parse_request(req)
-        if ARDiffusionTickRequest.from_extra_args(state.sampling.extra_args) is not None:
-            raise ValueError("ABot step execution does not accept AR-Diffusion ticks.")
         if (inputs.height, inputs.width) != (self._ar_height, self._ar_width):
             raise ValueError("ABot stepwise resolution must match the fixed AR cache geometry.")
-        total_chunks = inputs.num_latent_frames // inputs.num_frame_per_block
-        if inputs.camera_action_script is not None and len(inputs.camera_action_script) != total_chunks:
-            raise ValueError(
-                "camera_action_script must contain one action chunk per generated chunk; "
-                f"got {len(inputs.camera_action_script)} for {total_chunks} chunks."
-            )
+        relative = bool(self.transformer.config.use_relative_rope)
+        total_chunks = (inputs.num_latent_frames - int(relative)) // inputs.num_frame_per_block
         dtype = self.transformer.dtype
         prompt_embeds = self.encode_prompt(inputs.prompt, max_sequence_length=inputs.max_sequence_length, dtype=dtype)
         state.prompt_embeds = prompt_embeds
@@ -1259,38 +1176,80 @@ class ABotWorldCausalPipeline(
         state.chunk_num_steps = len(ABOT_DMD_TIMESTEPS)
         state.extra = {
             "inputs": inputs,
-            "first_frame_latent": self._encode_first_frame(inputs.image, inputs.height, inputs.width, dtype),
+            "first_frame_latent": self._encode_first_frame(
+                inputs.image, inputs.height, inputs.width, dtype, source=True
+            ),
             "schedule": _build_shifted_flow_schedule(flow_shift=inputs.flow_shift),
             "dtype": dtype,
+            "ref_kwargs": self._encode_references(inputs.reference_images, dtype) if relative else {},
         }
-        self._ar_text_caches(prompt_embeds, invalidate=False)
-        self._prepare_next_chunk(state)
         return state
+
+    def _prefill_source_frame(
+        self,
+        state: StepRequestState,
+        text_caches: list[ABotAttentionCache],
+        actions: tuple[tuple[str, ...], ...] | None,
+    ) -> None:
+        """Commit the clean source frame with the reference tokens, as request mode does before block one.
+
+        The source frame carries the first chunk's first-frame action, as the official prefill does, so this runs
+        once that chunk's actions are known. The reference K/V this call computes are published to the session's
+        reference cache for every later call.
+        """
+        kv_state = self._ar_diffusion_kv_state
+        assert kv_state is not None
+        inputs: _ABotRequestInputs = state.extra["inputs"]
+        first_frame = state.extra["first_frame_latent"]
+        holders = [
+            ABotAttentionCache(key=first_frame.new_empty(0), value=first_frame.new_empty(0))
+            for _ in self.transformer.blocks
+        ]
+        cache = self._ar_transformer_cache(
+            latent=first_frame, cross_attention=text_caches, commit_current=True, reference=holders
+        )
+        _ = self.transformer(
+            hidden_states=first_frame.to(dtype=self.transformer.dtype),
+            timestep=torch.zeros((1, 1), device=self.device, dtype=torch.float32),
+            encoder_hidden_states=state.prompt_embeds,
+            cache=cache,
+            start_frame=0,
+            update_cache=True,
+            action_condition=self._build_action_tensor(
+                actions[:1] if actions else None, 1, inputs.height, inputs.width, state.extra["dtype"]
+            ),
+            **state.extra["ref_kwargs"],
+        )
+        kv_state.populate_cross_attention(
+            self._AR_BRANCH, self._AR_REF_CACHE, ((holder.key, holder.value) for holder in holders)
+        )
+        kv_state.commit_paged_context(self._AR_BRANCH)
 
     def _prepare_next_chunk(self, state: StepRequestState) -> None:
         inputs: _ABotRequestInputs = state.extra["inputs"]
         block_frames = inputs.num_frame_per_block
-        start_frame = state.chunk_index * block_frames
-        actions = (
-            inputs.camera_action_script[state.chunk_index]
-            if inputs.camera_action_script is not None
-            else inputs.camera_actions
-        )
+        relative = bool(self.transformer.config.use_relative_rope)
+        start_frame = state.chunk_index * block_frames + int(relative)
+        camera = state.interaction_sessions.get("camera")
+        live_actions = camera.chunk_actions if isinstance(camera, ABotCameraSession) else None
+        if inputs.camera_action_script is not None:
+            if live_actions is not None:
+                raise ValueError("Cannot use mid-generation camera interaction together with camera_action_script.")
+            actions = inputs.camera_action_script[state.chunk_index]
+        else:
+            actions = live_actions
         state.extra["start_frame"] = start_frame
         state.extra["action_condition"] = self._build_action_tensor(
             actions, block_frames, inputs.height, inputs.width, state.extra["dtype"]
         )
-        state.extra["ar_cross_attention"] = self._ar_text_caches(
-            cast(torch.Tensor, state.prompt_embeds),
-            invalidate=False,
-        )
+        state.extra["ar_cross_attention"] = self._ar_text_caches(cast(torch.Tensor, state.prompt_embeds))
+        if relative and state.chunk_index == 0:
+            self._prefill_source_frame(state, state.extra["ar_cross_attention"], actions)
+        state.extra["ar_reference"] = self._ar_reference_caches() if relative else None
         latent_h = inputs.height // self.vae_scale_factor_spatial
         latent_w = inputs.width // self.vae_scale_factor_spatial
-        state.latents = randn_tensor(
-            (1, int(self.transformer.config.out_channels), block_frames, latent_h, latent_w),
-            generator=inputs.generator,
-            device=self.device,
-            dtype=torch.float32,
+        state.latents = self._draw_noise(
+            (1, int(self.transformer.config.out_channels), block_frames, latent_h, latent_w), inputs.generator
         )
         state.timesteps = torch.tensor(
             [timestep for timestep, _ in state.extra["schedule"]], device=self.device, dtype=torch.float32
@@ -1326,6 +1285,7 @@ class ABotWorldCausalPipeline(
             latent=latents,
             cross_attention=state.extra["ar_cross_attention"],
             commit_current=False,
+            reference=state.extra.get("ar_reference"),
         )
         flow_pred = self.transformer(
             hidden_states=latents.to(dtype=self.transformer.dtype),
@@ -1335,6 +1295,7 @@ class ABotWorldCausalPipeline(
             start_frame=start_frame,
             update_cache=False,
             action_condition=state.extra["action_condition"],
+            **state.extra.get("ref_kwargs", {}),
         )
         return flow_pred[:, : int(self.transformer.config.out_channels)]
 
@@ -1349,12 +1310,7 @@ class ABotWorldCausalPipeline(
         x0 = latents - sigma * noise_pred.float()
         if step + 1 < len(schedule):
             next_sigma = schedule[step + 1][1]
-            noise = randn_tensor(
-                latents.shape,
-                generator=state.extra["inputs"].generator,
-                device=self.device,
-                dtype=torch.float32,
-            )
+            noise = self._draw_noise(latents.shape, state.extra["inputs"].generator)
             state.latents = (1.0 - next_sigma) * x0 + next_sigma * noise
         else:
             state.latents = x0
@@ -1372,6 +1328,8 @@ class ABotWorldCausalPipeline(
         if start_frame == 0:
             latents[:, :, 0] = extra["first_frame_latent"][:, :, 0]
         self._commit_stepwise_kv(state, latents)
+        if state.chunk_index == 0 and self.transformer.config.use_relative_rope:
+            latents = torch.cat((extra["first_frame_latent"].to(dtype=latents.dtype), latents), dim=2)
 
         inputs: _ABotRequestInputs = extra["inputs"]
         if inputs.output_type == "latent":
@@ -1382,8 +1340,6 @@ class ABotWorldCausalPipeline(
         completed_chunk = state.chunk_index
         state.chunk_index += 1
         finished = state.request_denoise_completed
-        if not finished:
-            self._prepare_next_chunk(state)
         return DiffusionOutput(
             output={
                 "payload": payload,
@@ -1392,7 +1348,6 @@ class ABotWorldCausalPipeline(
                         session_id=state.request_id,
                         request_id=state.request_id,
                         chunk_index=completed_chunk,
-                        applied_event_ids=(),
                     ).to_dict()
                 },
             },
@@ -1402,6 +1357,32 @@ class ABotWorldCausalPipeline(
             finished=finished,
         )
 
+    def peek_chunk_media(self, state: StepRequestState) -> ChunkMediaSpec:
+        """Expose the next chunk's decoded frame count and latent block size."""
+        num_latent_frames = self._num_frame_per_block
+        num_media_frames = num_latent_frames * self.vae_scale_factor_temporal
+        if state.chunk_index == 0:
+            if self.transformer.config.use_relative_rope:
+                num_media_frames += 1
+            else:
+                num_media_frames -= self.vae_scale_factor_temporal - 1
+        fps = state.sampling.fps
+        if fps is None or float(fps) <= 0:
+            # Key actions are applied per chunk, not paced against wall-clock frames;
+            # a unit chunk duration keeps the media spec valid without sampling.fps.
+            fps = float(num_media_frames)
+        return ChunkMediaSpec(
+            num_media_frames=num_media_frames,
+            fps=float(fps),
+            num_latent_frames=num_latent_frames,
+        )
+
+    def prepare_next_chunk(self, state: StepRequestState) -> None:
+        """Prepare the next AR block after chunk-boundary interaction apply."""
+        if state.request_denoise_completed:
+            return
+        self._prepare_next_chunk(state)
+
     def _commit_stepwise_kv(self, state: StepRequestState, latents: torch.Tensor) -> None:
         extra = state.extra
         start_frame = int(extra["start_frame"])
@@ -1409,6 +1390,7 @@ class ABotWorldCausalPipeline(
             latent=latents,
             cross_attention=extra["ar_cross_attention"],
             commit_current=True,
+            reference=extra.get("ar_reference"),
         )
         _ = self.transformer(
             hidden_states=latents.to(dtype=self.transformer.dtype),
@@ -1418,170 +1400,90 @@ class ABotWorldCausalPipeline(
             start_frame=start_frame,
             update_cache=True,
             action_condition=extra["action_condition"],
+            **extra.get("ref_kwargs", {}),
         )
         assert self._ar_diffusion_kv_state is not None
         self._ar_diffusion_kv_state.commit_paged_context(self._AR_BRANCH)
 
     def forward(self, req: DiffusionRequestBatch) -> DiffusionOutput:
+        if self._ar_diffusion_kv_state is not None:
+            raise ValueError(
+                "ABot request mode does not run under ARDiffusionEngine session binding; "
+                "enable step execution for AR-Diffusion serving."
+            )
         inputs = self._parse_request(req)
-        tick = ARDiffusionTickRequest.from_extra_args(req.sampling_params.extra_args)
-        if tick is not None and self._ar_diffusion_kv_state is None:
-            raise RuntimeError("ABot typed ticks require ARDiffusionEngine session binding.")
-        if tick is None and self._ar_diffusion_kv_state is not None:
-            raise ValueError("ABot ARDiffusionEngine requests must carry ar_diffusion_tick.")
-
-        session_state: _ABotARSessionState | None = None
-        if tick is not None:
-            if (inputs.height, inputs.width) != (self._ar_height, self._ar_width):
-                raise ValueError("ABot AR-Diffusion resolution must match fixed cache geometry.")
-            session_state = self._ar_sessions.setdefault(tick.session_id, _ABotARSessionState())
-            if tick.chunk_index != session_state.next_chunk_index:
-                raise ValueError(
-                    "ABot realtime chunks must be contiguous: "
-                    f"got {tick.chunk_index}, expected {session_state.next_chunk_index}."
-                )
         schedule = _build_shifted_flow_schedule(flow_shift=inputs.flow_shift)
         dtype = self.transformer.dtype
         out_channels = int(self.transformer.config.out_channels)
         block_frames = inputs.num_frame_per_block
 
-        if (
-            session_state is not None
-            and session_state.prompt == inputs.prompt
-            and session_state.prompt_embeds is not None
-        ):
-            prompt_embeds = session_state.prompt_embeds
-        else:
-            prompt_embeds = self.encode_prompt(
-                inputs.prompt, max_sequence_length=inputs.max_sequence_length, dtype=dtype
-            )
+        prompt_embeds = self.encode_prompt(inputs.prompt, max_sequence_length=inputs.max_sequence_length, dtype=dtype)
         latent_h = inputs.height // self.vae_scale_factor_spatial
         latent_w = inputs.width // self.vae_scale_factor_spatial
 
-        if tick is None:
-            # ── Offline: full video generation ──
-            first_frame_cond = self._encode_first_frame(inputs.image, inputs.height, inputs.width, dtype)
-            cache = self.transformer.allocate_cache(
-                batch_size=1,
-                latent_height=latent_h,
-                latent_width=latent_w,
-                device=self.device,
-                dtype=dtype,
+        first_frame_cond = self._encode_first_frame(inputs.image, inputs.height, inputs.width, dtype, source=True)
+        relative = bool(self.transformer.config.use_relative_rope)
+        ref_kwargs: dict[str, torch.Tensor] = {}
+        ref_tokens = 0
+        if relative:
+            ref_kwargs = self._encode_references(inputs.reference_images, dtype)
+            ref_tokens = _reference_tokens(
+                vae_scale_factor=self.vae_scale_factor_spatial, patch_height=self.transformer.config.patch_size[1]
             )
-            total_steps = (inputs.num_latent_frames // block_frames) * len(ABOT_DMD_TIMESTEPS)
-            generated_blocks: list[torch.Tensor] = []
+        cache = self.transformer.allocate_cache(
+            batch_size=1,
+            latent_height=latent_h,
+            latent_width=latent_w,
+            device=self.device,
+            dtype=dtype,
+            ref_tokens=ref_tokens,
+        )
+        first_block_start = 1 if relative else 0
+        total_steps = ((inputs.num_latent_frames - first_block_start) // block_frames) * len(ABOT_DMD_TIMESTEPS)
+        generated_blocks: list[torch.Tensor] = []
 
-            with self.progress_bar(total=total_steps) as progress_bar:
-                for local_start in range(0, inputs.num_latent_frames, block_frames):
-                    stop = local_start + block_frames
-                    block_actions = (
-                        inputs.camera_actions[local_start:stop] if inputs.camera_actions is not None else None
-                    )
-                    block_action = self._build_action_tensor(
-                        block_actions,
-                        block_frames,
-                        inputs.height,
-                        inputs.width,
-                        dtype,
-                    )
-
-                    noise = randn_tensor(
-                        (1, out_channels, block_frames, latent_h, latent_w),
-                        generator=inputs.generator,
-                        device=self.device,
-                        dtype=torch.float32,
-                    )
-                    generated_blocks.append(
-                        self._generate_block(
-                            noise_latent=noise,
-                            prompt_embeds=prompt_embeds,
-                            first_frame_latent=first_frame_cond,
-                            action_condition=block_action,
-                            start_frame=local_start,
-                            schedule=schedule,
-                            generator=inputs.generator,
-                            cache=cache,
-                            ar_cross_attention=None,
-                            progress_bar=progress_bar,
-                        )
-                    )
-        else:
-            # ── Realtime: single block ──
-            assert session_state is not None
-            prompt_changed = session_state.prompt is not None and session_state.prompt != inputs.prompt
-            if session_state.first_frame_latent is None:
-                session_state.first_frame_latent = self._encode_first_frame(
-                    inputs.image,
-                    inputs.height,
-                    inputs.width,
-                    dtype,
-                )
-            # First frame only applies to the very first chunk
-            ff_latent = session_state.first_frame_latent if tick.chunk_index == 0 else None
-
-            _, _, _, latent_h_block, latent_w_block = session_state.first_frame_latent.shape
-            block_action = self._build_action_tensor(
-                inputs.camera_actions,
-                block_frames,
-                inputs.height,
-                inputs.width,
-                dtype,
+        script = inputs.camera_action_script
+        if relative:
+            _ = self.transformer(
+                hidden_states=first_frame_cond.to(dtype=self.transformer.dtype),
+                timestep=torch.zeros((1, 1), device=self.device, dtype=torch.float32),
+                encoder_hidden_states=prompt_embeds,
+                cache=cache,
+                start_frame=0,
+                update_cache=True,
+                action_condition=self._build_action_tensor(
+                    script[0][:1] if script else None, 1, inputs.height, inputs.width, dtype
+                ),
+                **ref_kwargs,
             )
-            if session_state.generator_state is not None:
-                inputs.generator.set_state(session_state.generator_state)
 
-            noise = randn_tensor(
-                (1, out_channels, block_frames, latent_h_block, latent_w_block),
-                generator=inputs.generator,
-                device=self.device,
-                dtype=torch.float32,
-            )
-            ar_cross_attention = self._ar_text_caches(prompt_embeds, invalidate=prompt_changed)
-            total_steps = len(ABOT_DMD_TIMESTEPS)
-            cond_start = tick.chunk_index * block_frames
-            with self.progress_bar(total=total_steps) as progress_bar:
-                generated_blocks = [
+        with self.progress_bar(total=total_steps) as progress_bar:
+            for block, local_start in enumerate(range(first_block_start, inputs.num_latent_frames, block_frames)):
+                noise = self._draw_noise((1, out_channels, block_frames, latent_h, latent_w), inputs.generator)
+                generated_blocks.append(
                     self._generate_block(
                         noise_latent=noise,
                         prompt_embeds=prompt_embeds,
-                        first_frame_latent=ff_latent,
-                        action_condition=block_action,
-                        start_frame=cond_start,
+                        first_frame_latent=first_frame_cond,
+                        action_condition=self._build_action_tensor(
+                            script[block] if script else None, block_frames, inputs.height, inputs.width, dtype
+                        ),
+                        start_frame=local_start,
                         schedule=schedule,
                         generator=inputs.generator,
-                        cache=None,
-                        ar_cross_attention=ar_cross_attention,
+                        cache=cache,
+                        ar_cross_attention=None,
                         progress_bar=progress_bar,
+                        ref_kwargs=ref_kwargs,
                     )
-                ]
+                )
 
+        if relative:
+            generated_blocks.insert(0, first_frame_cond.to(dtype=generated_blocks[0].dtype))
         generated_latents = torch.cat(generated_blocks, dim=2)
-        if tick is None:
-            cache = None
+        cache = None
 
-        if tick is not None:
-            assert session_state is not None
-            _validate_latent_tensor(
-                generated_latents,
-                expected_channels=int(self.vae.config.z_dim),
-                source="ABot transformer",
-            )
-            if inputs.output_type == "latent":
-                payload = {"latents": generated_latents}
-            else:
-                frames = self._decode_session_chunk(generated_latents, tick.session_id)
-                payload = {"video": self._format_video(frames, inputs.output_type)}
-            session_state.prompt = inputs.prompt
-            session_state.prompt_embeds = prompt_embeds
-            session_state.generator_state = inputs.generator.get_state()
-            session_state.current_actions = inputs.camera_actions
-            session_state.next_chunk_index += 1
-
-            output = {
-                "payload": payload,
-                "metadata": {"ar_diffusion": ARDiffusionChunkMetadata.from_tick(tick).to_dict()},
-            }
-        elif inputs.output_type == "latent":
+        if inputs.output_type == "latent":
             output = generated_latents
         else:
             _validate_latent_tensor(

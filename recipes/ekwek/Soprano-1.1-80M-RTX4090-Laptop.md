@@ -76,12 +76,12 @@ export SOPRANO_MODEL_DIR="$PWD/.local-soprano/models/Soprano-1.1-80M"
 export SOPRANO_OUTPUT_DIR="$PWD/.local-soprano/artifacts/12-docs/output"
 mkdir -p "$SOPRANO_OUTPUT_DIR"
 export TRITON_F32_DEFAULT=ieee HF_HUB_OFFLINE=1
-export VLLM_USE_V2_MODEL_RUNNER=0 VLLM_WORKER_MULTIPROC_METHOD=spawn
+export VLLM_WORKER_MULTIPROC_METHOD=spawn
 export OMP_NUM_THREADS=2
 ```
 
 The FP32 native attention contract requires `TRITON_F32_DEFAULT=ieee` before
-Python starts. The YAML selects the v1 runner and disables graphs, prefix cache
+Python starts. The deployment uses Model Runner V2 and disables graphs, prefix cache
 and chunked prefill. These settings do not establish cross-engine bitwise parity.
 
 ## Offline WAV

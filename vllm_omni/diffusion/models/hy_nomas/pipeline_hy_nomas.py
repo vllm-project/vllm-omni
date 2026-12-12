@@ -5,22 +5,26 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
+from glob import escape as escape_glob
 from itertools import groupby
 from pathlib import Path
 from typing import Any, ClassVar
 
 import numpy as np
 import torch
+import torch.distributed as dist
 from omegaconf import DictConfig
 from torch import nn
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from vllm.logger import init_logger
 from vllm.utils.torch_utils import set_default_torch_dtype
 
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.compile import regionally_compile
+from vllm_omni.diffusion.data import ARDiffusionChunkMetadata, DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_sp_group
+from vllm_omni.diffusion.distributed.ulysses_transport import require_default_ulysses_transport
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.interaction.mixin import InteractionMixin
 from vllm_omni.diffusion.interaction.types import ChunkMediaSpec
@@ -37,7 +41,16 @@ from vllm_omni.diffusion.models.hy_nomas.configuration_hy_nomas import (
     REQUIRED_FILES,
     HyNomasARConfig,
 )
+from vllm_omni.diffusion.models.hy_nomas.decoder import PixelUMMDecoder
 from vllm_omni.diffusion.models.hy_nomas.history import HyNomasHistoryFrame, action_tails, recent_history
+from vllm_omni.diffusion.models.hy_nomas.history_archive import HyNomasHistoryArchive
+from vllm_omni.diffusion.models.hy_nomas.history_sampling import (
+    ARCHIVED_HISTORY_MODES,
+    history_frame_indices,
+    select_history,
+    selected_layers,
+    selected_mask,
+)
 from vllm_omni.diffusion.models.hy_nomas.hy_nomas_transformer import (
     build_transformer,
     load_component_weights,
@@ -45,8 +58,6 @@ from vllm_omni.diffusion.models.hy_nomas.hy_nomas_transformer import (
     validate_sequence_parallelism,
 )
 from vllm_omni.diffusion.models.hy_nomas.interaction import HyNomasInteractionSession, validate_camera_payload
-from vllm_omni.diffusion.models.hy_nomas.pixelumm import PixelUMMDCAELatentDecoder
-from vllm_omni.diffusion.models.hy_nomas.pixelumm_model import DCAEVPixelUMMDecoder, GenExpertArch
 from vllm_omni.diffusion.models.hy_nomas.processing_hy_nomas import (
     action_conditioning,
     normalize_request,
@@ -55,6 +66,7 @@ from vllm_omni.diffusion.models.hy_nomas.processing_hy_nomas import (
 )
 from vllm_omni.diffusion.models.hy_nomas.scheduler import EulerSolver
 from vllm_omni.diffusion.models.hy_nomas.text_encoder import TextEncoder
+from vllm_omni.diffusion.models.hy_nomas.undo import HyNomasUndoCheckpoint, archived_layers, archived_rows
 from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
 from vllm_omni.diffusion.offloader.config import (
     DIT_COMPONENT,
@@ -77,7 +89,7 @@ from vllm_omni.experimental.ar_diffusion.capability import (
     ARDiffusionSegmentedKVSpec,
 )
 from vllm_omni.experimental.ar_diffusion.kv_cache.state import ARDiffusionKVState
-from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionChunkMetadata, ARDiffusionTickRequest
+from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 
 logger = init_logger(__name__)
@@ -109,30 +121,24 @@ def read_component_config(root: Path, component: str, filename: str, class_name:
     return config
 
 
-def build_decoder(config: dict[str, Any], device: torch.device) -> nn.Module:
-    arch = GenExpertArch(**{name: config[name] for name in GenExpertArch.__dataclass_fields__})
-    local_pixels = config["local_attention_tile_pixels"]
-    if type(local_pixels) is not int or local_pixels < 0 or local_pixels % 16:
-        raise ValueError("Hy-Nomas local_attention_tile_pixels must be a nonnegative multiple of 16.")
+def build_decoder(config: dict[str, Any], device: torch.device, *, fp8_checkpoint: Path | None = None) -> nn.Module:
+    """Construct the native decoder with BF16 activations and optional serialized FP8 weights."""
+    kwargs = {name: value for name, value in config.items() if not name.startswith("_")}
     with set_default_torch_dtype(torch.bfloat16), torch.device(device):
-        decoder = DCAEVPixelUMMDecoder(arch, local_attention_tile=local_pixels // 16)
-    vae = PixelUMMDCAELatentDecoder(
-        decoder,
-        **{
-            name: config[name]
-            for name in (
-                "denoising_step_list",
-                "num_steps",
-                "seed",
-                "temporal_window_latents",
-                "temporal_overlap_latents",
-                "decoder_tile_pixels",
-                "decoder_tile_overlap_pixels",
-                "tail_hold_latents",
-            )
-        },
-    )
-    return vae.to(device=device, dtype=torch.bfloat16).eval().requires_grad_(False)
+        vae = PixelUMMDecoder(**kwargs, fp8_checkpoint=fp8_checkpoint)
+    return vae.eval().requires_grad_(False)
+
+
+def _validate_compile(config: object) -> bool:
+    if getattr(config, "enforce_eager", False):
+        return False
+    if (g := getattr(config, "diffusion_compile_granularity", "regional")) != "regional":
+        err = (
+            "Hy-Nomas does not support full transformer compilation; "
+            "use diffusion_compile_granularity='regional' or enforce_eager=True."
+        )
+        raise ValueError(err if g == "full" else f"Unsupported Hy-Nomas diffusion_compile_granularity: {g!r}")
+    return True
 
 
 def validate_config(config: OmniDiffusionConfig) -> None:
@@ -148,8 +154,9 @@ def validate_config(config: OmniDiffusionConfig) -> None:
         raise ValueError("Hy-Nomas only supports Ulysses SP, without TP, PP, DP, CFG parallelism or HSDP.")
     if 16 % parallel.ulysses_degree:
         raise ValueError("Hy-Nomas ulysses_degree must divide its 16 attention heads.")
-    if parallel.ulysses_mode != "strict" or parallel.ulysses_a2a_permute:
+    if parallel.ulysses_mode != "strict":
         raise ValueError("Hy-Nomas requires strict Ulysses SP.")
+    require_default_ulysses_transport(parallel, "Hy-Nomas")
     if parallel.vae_patch_parallel_size != 1 or parallel.text_encoder_tp_size != 1 or parallel.enable_expert_parallel:
         raise ValueError("Hy-Nomas does not support VAE, text encoder or expert parallelism.")
     if config.dtype != torch.bfloat16:
@@ -157,28 +164,55 @@ def validate_config(config: OmniDiffusionConfig) -> None:
     if config.cache_backend not in (None, "none"):
         raise ValueError("Hy-Nomas does not support a diffusion cache backend.")
     if config.quantization_config is not None or config.lora_path:
-        raise ValueError("Hy-Nomas currently supports the unquantized distilled checkpoint without LoRA.")
+        raise ValueError(
+            "Hy-Nomas requires an unquantized DiT without LoRA. Use pixelumm_fp8_checkpoint for FP8 decoding."
+        )
     if config.flow_shift not in (None, 5.0):
         raise ValueError("Hy-Nomas requires flow_shift=5.")
-    if not config.enforce_eager and config.diffusion_compile_granularity == "full":
-        raise ValueError("Hy-Nomas does not support full transformer compilation; use enforce_eager=True.")
+    _validate_compile(config)
     if resolve_offload_strategy(config) not in (OffloadStrategy.NONE, OffloadStrategy.MODEL_LEVEL):
         raise ValueError("Hy-Nomas supports module CPU offload; layer offload is not supported.")
     custom = config.custom_pipeline_args or {}
-    allowed = {"text_encoder", *(f"ar_{name}" for name in HyNomasARConfig.__dataclass_fields__)}
+    allowed = {
+        "text_encoder",
+        "decoder_parallel_mode",
+        "pixelumm_fp8_checkpoint",
+        *(f"ar_{name}" for name in HyNomasARConfig.__dataclass_fields__),
+    }
     if custom.keys() - allowed:
         raise ValueError(f"Unsupported Hy-Nomas custom_pipeline_args: {sorted(custom.keys() - allowed)}")
+    if "pixelumm_fp8_checkpoint" in custom:
+        path = custom["pixelumm_fp8_checkpoint"]
+        if not isinstance(path, str) or not path.endswith(".safetensors") or not Path(path).expanduser().is_file():
+            raise ValueError("pixelumm_fp8_checkpoint must name a local safetensors file on every worker")
+    decoder_mode = custom.get("decoder_parallel_mode", "none")
+    if decoder_mode not in ("none", "window"):
+        raise ValueError("Hy-Nomas decoder_parallel_mode must be none or window.")
+    if decoder_mode == "window" and parallel.ulysses_degree <= 1:
+        raise ValueError("Hy-Nomas window decoder parallelism requires more than one Ulysses rank.")
     HyNomasARConfig.from_args(custom)
     if config.step_execution and not config.streaming_output:
         raise ValueError("Hy-Nomas step execution requires streaming_output=true.")
-    if config.step_execution and config.engine_backend not in (
-        "ar_diffusion",
-        "vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine",
-    ):
-        raise ValueError("Hy-Nomas step execution requires the ARDiffusionEngine backend.")
+    if config.step_execution:
+        from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
+        from vllm_omni.experimental.ar_diffusion.runner import ARDiffusionModelRunner
+
+        runner_cls = DiffusionEngine.resolve_model_runner_class(
+            engine_backend=getattr(config, "engine_backend", None),
+            diffusion_model_runner_cls=getattr(config, "diffusion_model_runner_cls", None),
+        )
+        if not issubclass(runner_cls, ARDiffusionModelRunner):
+            raise ValueError("Hy-Nomas step execution requires ARDiffusionModelRunner.")
     text_encoder = custom.get("text_encoder")
     if "text_encoder" in custom and (not isinstance(text_encoder, str) or not text_encoder.strip()):
         raise ValueError("Hy-Nomas text_encoder must be a nonempty model ID or local path.")
+
+
+def _as_versioned_tensor(tensor: torch.Tensor) -> torch.Tensor:
+    if not tensor.is_inference():
+        return tensor
+    with torch.inference_mode(False), torch.no_grad():
+        return torch.empty_like(tensor).copy_(tensor)
 
 
 @dataclass
@@ -199,6 +233,8 @@ class HyNomasSession:
     offline_cache: list[dict[str, torch.Tensor]] | None = None
     noise_generator: torch.Generator | None = None
     history_frames: list[HyNomasHistoryFrame] = field(default_factory=list)
+    history_archive: HyNomasHistoryArchive | None = None
+    undo: HyNomasUndoCheckpoint | None = None
 
 
 class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
@@ -214,13 +250,16 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         super().__init__()
         del prefix
         validate_config(od_config)
+        self.od_config = od_config
         self.device = get_local_device()
         if self.device.type != "cuda":
             raise ValueError("Hy-Nomas requires CUDA.")
+        self.decoder_parallel_mode = (od_config.custom_pipeline_args or {}).get("decoder_parallel_mode", "none")
         self.initialize_ar(od_config.custom_pipeline_args or {})
         self.sp_size = od_config.parallel_config.ulysses_degree
         self.target_dtype = torch.bfloat16
         self._cpu_offload = False
+        self._vae_offloaded = False
         root = Path(od_config.model)
         text_encoder_override = (od_config.custom_pipeline_args or {}).get("text_encoder")
         if not root.is_dir():
@@ -265,15 +304,25 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         text_encoder = text_encoder_override or str(root / "text_encoder")
         validate_sequence_parallelism(self.sp_size)
         self.args = build_model_config(self.sp_size)
+        fp8_file = (od_config.custom_pipeline_args or {}).get("pixelumm_fp8_checkpoint")
+        fp8_path = Path(fp8_file).expanduser().absolute() if fp8_file else None
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
                 model_or_path=od_config.model,
-                subfolder=component,
+                subfolder="transformer",
                 revision=od_config.revision,
-                prefix=prefix,
+                prefix="transformer.",
                 fall_back_to_pt=False,
-            )
-            for component, prefix in (("transformer", "transformer."), ("decoder", "vae."))
+            ),
+            DiffusersPipelineLoader.ComponentSource(
+                model_or_path=str(fp8_path.parent) if fp8_path else od_config.model,
+                subfolder=None if fp8_path else "decoder",
+                revision=None if fp8_path else od_config.revision,
+                prefix="vae.",
+                fall_back_to_pt=False,
+                allow_patterns_overrides=[escape_glob(str(fp8_path))] if fp8_path else None,
+                weight_name_patterns=("decoder.*",) if fp8_path else None,
+            ),
         ]
         self.transformer = build_transformer(self.args, self.device, transformer_config)
         self.text_encoder = (
@@ -285,7 +334,17 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
             .eval()
             .requires_grad_(False)
         )
-        self.vae = build_decoder(decoder_config, self.device)
+        self.vae = build_decoder(decoder_config, self.device, fp8_checkpoint=fp8_path)
+        # Error propagation must not allocate device memory after an OOM.
+        self._sp_error_status = (
+            torch.empty(1, dtype=torch.int32, device=next(self.vae.parameters()).device) if self.sp_size > 1 else None
+        )
+        if self.decoder_parallel_mode == "window":
+            group = get_sp_group().ulysses_group
+            if dist.get_global_rank(group, 0) != 0:
+                raise ValueError("Hy-Nomas decoder output rank must match the executor's global rank 0.")
+            self.vae.configure_distributed_decode(group, output_rank=0)
+            logger.info("Hy-Nomas PixelUMM window decoding enabled with SP%d and output rank 0.", self.sp_size)
         self.s_ratio = self.vae.spatial_compression_ratio
         self.patch_size = self.transformer.patch_size
         self.in_channels = self.transformer.config.in_channels
@@ -303,8 +362,15 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
             if component in components:
                 raise ValueError(f"Duplicate Hy-Nomas component weight stream: {component}")
             components.add(component)
-            loader = load_transformer_weights if component == "transformer" else load_component_weights
-            names = loader(getattr(self, component), ((name.partition(".")[2], value) for name, value in entries))
+            module = getattr(self, component)
+            stream = ((name.partition(".")[2], value) for name, value in entries)
+            if component == "transformer":
+                names = load_transformer_weights(module, stream)
+            elif hasattr(module, "load_weights"):
+                # The native decoder stacks the checkpoint's q/k/v and gate/up projections.
+                names = module.load_weights(stream)
+            else:
+                names = load_component_weights(module, stream)
             loaded.update(f"{component}.{name}" for name in names)
         if components != {"transformer", "vae"}:
             raise ValueError(
@@ -314,7 +380,10 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         return loaded
 
     def setup_compile(self) -> None:
-        raise NotImplementedError("Hy-Nomas uses forward_with_cache; set enforce_eager=True.")
+        if _validate_compile(od_config := getattr(self, "od_config", None)):
+            dynamic = True if od_config is None else getattr(od_config, "diffusion_compile_dynamic", True)
+            opts = {"triton.cudagraphs": False, "triton.cudagraph_trees": False}
+            regionally_compile(self.transformer, dynamic=dynamic, options=opts)
 
     @contextmanager
     def _component_context(self, module: nn.Module):
@@ -373,11 +442,24 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
             offload_encoder_modules=selected,
         )
         self._cpu_offload = True
+        # Only the all-components profile stages the VAE; naming dit/text_encoder
+        # leaves it resident even though the pipeline as a whole is "offloaded".
+        self._vae_offloaded = offload_components is None
 
     def disable_omni_model_cpu_offload(self) -> None:
         if self._cpu_offload:
             remove_sequential_offload([self.transformer, self.text_encoder, self.vae])
             self._cpu_offload = False
+            self._vae_offloaded = False
+
+    def _streaming_decode_to_cpu(self) -> bool:
+        """Send decoded windows to the host only when the VAE is staged.
+
+        ``create_streaming_decode_session(to_cpu=True)`` copies every decoded
+        window to the host, so the quantize and the pinned staging can only run
+        on the device when the VAE keeps its rolling buffers resident.
+        """
+        return self._vae_offloaded
 
     def _encode_prompt(self, prompt: str) -> dict[str, torch.Tensor | None]:
         with self._component_context(self.text_encoder):
@@ -414,25 +496,39 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
             config.width // self.s_ratio // self.patch_size[2]
         )
         text_tokens = int(self.args.text_len)
-        recent = config.history_mode == "recent"
+        recent = config.history_mode != "full"
+        sampled = config.history_mode in ARCHIVED_HISTORY_MODES
         retained = (
             config.history_latent_frames * frame_tokens
             if recent
             else config.max_latent_frames * frame_tokens + config.max_segments * text_tokens
         )
+        if sampled:
+            # One text block per represented segment, at most one per selected frame.
+            retained += min(config.history_latent_frames, config.max_total_segments) * text_tokens
         pending_frames = min(
             config.max_chunk_latent_frames,
             config.max_total_latent_frames if recent else config.max_latent_frames,
         )
         pending = pending_frames * frame_tokens + text_tokens
+        retained_segments = config.history_latent_frames if recent else config.max_latent_frames
+        pending_segments = pending_frames if recent else 1
+        if sampled or config.enable_undo:
+            pending = max(pending, retained)
+            pending_segments = max(pending_segments, retained_segments)
         window = int(self.vae.temporal_window_latents)
         decoder_frames = 3 * window + pending_frames
         spatial = (config.height // self.s_ratio) * (config.width // self.s_ratio)
         noise_frames = pending_frames if recent else config.max_latent_frames
-        model_bytes = (
-            spatial * (noise_frames * self.in_channels + decoder_frames * self.transformer.config.out_channels) * 2
-        )
-        model_bytes += config.height * config.width * 3 * 4 * (4 * decoder_frames)
+        decoder_bytes = spatial * decoder_frames * self.transformer.config.out_channels * 2
+        decoder_bytes += config.height * config.width * 3 * 4 * (4 * decoder_frames)
+        model_bytes = spatial * noise_frames * self.in_channels * 2
+        model_bytes += decoder_bytes * (2 if config.enable_undo else 1)
+        if self.decoder_parallel_mode == "window":
+            # Reserve space for gathered tensors and tiles awaiting merging.
+            ys, xs, tile_h, tile_w = self.vae._tile_grid(config.height // self.s_ratio, config.width // self.s_ratio)
+            tile_bytes = 3 * (4 * window) * (tile_h * self.s_ratio) * (tile_w * self.s_ratio) * 2
+            model_bytes += (self.sp_size + len(ys) * len(xs)) * tile_bytes
         model_bytes += (
             text_tokens * 3584 * 2 + (config.max_total_latent_frames if recent else config.max_latent_frames) * 512
         )
@@ -448,9 +544,9 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
             segmented=ARDiffusionSegmentedKVSpec(
                 block_size=256,
                 max_retained_tokens=retained,
-                max_retained_segments=config.history_latent_frames if recent else config.max_latent_frames,
+                max_retained_segments=retained_segments,
                 max_pending_tokens=pending,
-                max_pending_segments=pending_frames if recent else 1,
+                max_pending_segments=pending_segments,
                 initial_staging_tokens=retained + pending,
             ),
             model_owned_state_bytes_per_session=model_bytes,
@@ -467,10 +563,102 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
             self._ar_state = None
 
     def reset_ar_diffusion_session(self, session_id: str) -> None:
-        self._ar_sessions.pop(session_id, None)
+        session = self._ar_sessions.pop(session_id, None)
+        if session is not None and session.history_archive is not None:
+            session.history_archive.clear()
 
     def close_ar_diffusion_session(self, session_id: str) -> None:
         self.reset_ar_diffusion_session(session_id)
+
+    @torch.no_grad()
+    def undo_last_ar_diffusion_segment(
+        self, session_id: str, expected_chunk_index: int, state: ARDiffusionKVState | None
+    ) -> int | None:
+        if not self.ar_config.enable_undo:
+            return None
+        session = self._ar_sessions.get(session_id)
+        checkpoint = session.undo if session is not None else None
+        cache = None
+        error = None
+        try:
+            if (
+                state is None
+                or session is None
+                or checkpoint is None
+                or checkpoint.chunk_index != expected_chunk_index
+                or session.tick_index != expected_chunk_index + 1
+            ):
+                raise ValueError("No Hy-Nomas checkpoint for the requested segment.")
+            archive = session.history_archive
+            if (
+                archive is None
+                or archive.frames != session.latent_frames
+                or len(archive.records) < len(checkpoint.records)
+                or any(current is not previous for current, previous in zip(archive.records, checkpoint.records))
+            ):
+                raise ValueError("Hy-Nomas undo history is no longer available.")
+            cache = state.segmented("cond")
+            current = set(cache.handles)
+            missing = [frame for frame in checkpoint.history_frames if frame.handle not in current]
+            restored = (
+                cache.stage_replacement(
+                    [frame.handle.num_tokens for frame in missing],
+                    archived_layers(archived_rows(checkpoint.records, missing), self.num_double_blocks),
+                )
+                if missing
+                else ()
+            )
+            remap = dict(zip((frame.handle for frame in missing), restored, strict=True))
+            frames = [
+                replace(frame, handle=remap.get(frame.handle, frame.handle)) for frame in checkpoint.history_frames
+            ]
+            retained = tuple(frame.handle for frame in frames)
+            if restored:
+                cache.validate_commit(retain=retained)
+            tails = action_tails(frames)
+            generator = torch.Generator(device="cpu").set_state(checkpoint.generator_state)
+            noise_generator = torch.Generator(device="cpu").set_state(checkpoint.noise_state)
+            boundary = None
+            if self.sp_size > 1:
+                boundary = torch.tensor(
+                    [checkpoint.emitted_frames, -checkpoint.emitted_frames],
+                    dtype=torch.int64,
+                    device=self.device,
+                )
+        except Exception as exc:
+            error = exc
+        try:
+            self._check_sp_error(error, "undo preparation")
+        except Exception as exc:
+            if cache is not None:
+                cache.rollback()
+            logger.debug("Hy-Nomas undo was rejected during preparation: %s", exc)
+            return None
+        assert cache is not None and checkpoint is not None and session is not None and archive is not None
+        if boundary is not None:
+            dist.all_reduce(boundary, op=dist.ReduceOp.MIN, group=get_sp_group().device_group)
+            if boundary[0].item() != -boundary[1].item():
+                cache.rollback()
+                return None
+        if restored:
+            cache.commit(retain=retained)
+        else:
+            cache.retain(retained)
+        archive.records = checkpoint.records
+        archive.payload_bytes = checkpoint.archive_bytes
+        archive.frames = checkpoint.latent_frames
+        session.history_frames = frames
+        session.history_mask = checkpoint.history_mask
+        session.action_tails = tails
+        session.generator = generator
+        session.noise_generator = noise_generator
+        session.decoder = checkpoint.decoder
+        session.latent_frames = checkpoint.latent_frames
+        session.segments = checkpoint.segments
+        session.emitted_frames = checkpoint.emitted_frames
+        session.tick_index = checkpoint.chunk_index
+        session.undo = None
+        return session.emitted_frames
 
     def _bound(self) -> ARDiffusionKVState:
         if self._ar_state is None:
@@ -484,6 +672,10 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
 
     @torch.no_grad()
     def prepare_encode(self, state: StepRequestState, **kwargs: Any) -> StepRequestState:
+        with self._decoder_guard("request preparation"):
+            return self._prepare_encode_local(state, **kwargs)
+
+    def _prepare_encode_local(self, state: StepRequestState, **kwargs: Any) -> StepRequestState:
         del kwargs
         bound = self._ar_state
         tick = ARDiffusionTickRequest.from_extra_args(state.sampling.extra_args)
@@ -498,7 +690,7 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         if frame_tokens % self.sp_size:
             raise OmniClientError("Hy-Nomas spatial tokens per frame must be divisible by ulysses_degree.")
         frames = (request.num_frames - 1) // 4 + 1
-        recent = bound is not None and config.history_mode == "recent"
+        recent = bound is not None and config.history_mode != "full"
         total_limit = config.max_total_latent_frames if recent else config.max_latent_frames
         if bound is not None and frames > total_limit:
             raise OmniClientError("Hy-Nomas request exceeds the deployed total latent-frame limit.")
@@ -538,12 +730,22 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
                 request.seed,
                 noise,
                 generator,
-                self.vae.create_streaming_decode_session() if bound is not None else None,
-                torch.empty((1, 0), dtype=torch.bool, device=self.device),
+                # A staged VAE has no resident budget for the decoder's rolling
+                # buffers; a resident VAE keeps the decode on the device so the
+                # quantize and the transfer stay uint8.
+                self.vae.create_streaming_decode_session(to_cpu=self._streaming_decode_to_cpu(), _synchronize=False)
+                if bound is not None
+                else None,
+                _as_versioned_tensor(torch.empty((1, 0), dtype=torch.bool, device=self.device)),
             )
             if recent:
                 session.noise_generator = torch.Generator(device="cpu").manual_seed(request.seed)
                 session.generator = torch.Generator(device="cpu").manual_seed(request.seed ^ 0x4E4F4D4153)
+                if config.history_archive_max_bytes:
+                    session.history_archive = HyNomasHistoryArchive(
+                        max_bytes=config.history_archive_max_bytes,
+                        max_frames=config.history_archive_max_frames,
+                    )
             if bound is not None:
                 self._ar_sessions[bound.session_id] = session
             else:
@@ -591,13 +793,35 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         session = self._session()
         request = state.extra["hy_nomas_request"]
         chunk = state.extra["hy_nomas_chunks"][state.chunk_index]
+        tick = state.extra["hy_nomas_tick"]
+        if self.ar_config.enable_undo and tick is not None and not tick.close_session:
+            error = None
+            try:
+                archive = session.history_archive
+                assert archive is not None and session.noise_generator is not None
+                state.extra["hy_nomas_undo"] = HyNomasUndoCheckpoint(
+                    chunk_index=session.tick_index,
+                    latent_frames=session.latent_frames,
+                    segments=session.segments,
+                    emitted_frames=session.emitted_frames,
+                    decoder=session.decoder.fork(),
+                    generator_state=session.generator.get_state(),
+                    noise_state=session.noise_generator.get_state(),
+                    history_mask=session.history_mask,
+                    history_frames=tuple(session.history_frames),
+                    records=archive.records,
+                    archive_bytes=archive.payload_bytes,
+                )
+            except Exception as exc:
+                error = exc
+            self._check_sp_error(error, "undo checkpoint")
         text = state.extra.get("hy_nomas_prompt_override", request.prompts[chunk.segment])
         segment_key = (chunk.segment, state.extra.get("hy_nomas_prompt_version", 0))
         first = segment_key != state.extra["hy_nomas_segment_key"]
         if first:
             segment_limit = (
                 self.ar_config.max_total_segments
-                if self.ar_config.history_mode == "recent"
+                if self.ar_config.history_mode != "full"
                 else self.ar_config.max_segments
             )
             if self._ar_state is not None and session.segments >= segment_limit:
@@ -607,7 +831,7 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
             # The reference owns padding and action-token coordinates. The
             # generic batcher must not trim that conditioning to mask.sum().
             state.prompt_embeds_mask = None
-            state.extra["hy_nomas_text_mask"] = encoded["text_mask"]
+            state.extra["hy_nomas_text_mask"] = _as_versioned_tensor(encoded["text_mask"])
             state.txt_seq_lens = [int(state.prompt_embeds.shape[1])]
             if state.txt_seq_lens[0] > int(self.args.text_len):
                 raise OmniClientError("Hy-Nomas prompt exceeds the deployed text token limit.")
@@ -631,7 +855,8 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         state.extra["hy_nomas_intra_offsets"] = [offsets] if offsets is not None and windows is not None else None
         state.extra["hy_nomas_intra_windows"] = windows
         state.extra["hy_nomas_cache_text"] = first or (
-            session.noise_generator is not None
+            self.ar_config.history_mode == "recent"
+            and session.noise_generator is not None
             and not any(frame.text_tokens and frame.segment == session.segments for frame in session.history_frames)
         )
         start = state.extra["hy_nomas_request_latent_start"] + chunk.start
@@ -686,6 +911,7 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         state.extra["hy_nomas_camera_mask"] = (
             torch.zeros(1, dtype=torch.bool, device=self.device) if camera_off else None
         )
+        state.extra["hy_nomas_chunk_masks"] = None
 
     def _forward_chunk(
         self, state: StepRequestState, latents: torch.Tensor, timestep: torch.Tensor, *, commit: bool
@@ -715,12 +941,25 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
                 {name: tensor[:, : history + current_tokens] for name, tensor in layer.items()}
                 for layer in session.offline_cache
             ]
-        mask = torch.cat(
-            (session.history_mask, torch.zeros((1, current_tokens), device=self.device, dtype=torch.bool)), 1
-        )
-        for segment, start, end in session.action_tails:
-            if segment != state.extra["hy_nomas_segment_id"]:
-                mask[:, start:end] = False
+        mask, mask_list = state.extra.get("hy_nomas_chunk_masks") or (None, None)
+        if (
+            mask is None
+            or mask_list is None
+            or mask.shape != (1, history + current_tokens)
+            or mask.device != self.device
+            or len(mask_list) != self.num_double_blocks
+            or any(item is not mask for item in mask_list)
+        ):
+            mask = _as_versioned_tensor(
+                torch.cat(
+                    (session.history_mask, torch.zeros((1, current_tokens), device=self.device, dtype=torch.bool)), 1
+                )
+            )
+            for segment, start, end in session.action_tails:
+                if segment != state.extra["hy_nomas_segment_id"]:
+                    mask[:, start:end] = False
+            mask_list = [mask] * self.num_double_blocks
+            state.extra["hy_nomas_chunk_masks"] = (mask, mask_list)
         if latents.shape[1] < self.in_channels:
             latents = torch.cat(
                 (
@@ -732,6 +971,7 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         pending = ()
         error = None
         recent = cache is not None and self.ar_config.history_mode == "recent"
+        sampled = cache is not None and self.ar_config.history_mode in ARCHIVED_HISTORY_MODES
         if commit and cache is not None:
             lengths = (
                 [image_tokens // latents.shape[2]] * (latents.shape[2] - 1)
@@ -746,6 +986,7 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
             try:
                 self._check_sp_error(error, "KV allocation")
             except BaseException:
+                state.extra["hy_nomas_chunk_masks"] = None
                 cache.rollback()
                 raise
         try:
@@ -766,7 +1007,7 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
                     global_frame_counter=session.latent_frames,
                     guidance=None,
                     cache_txt=first,
-                    cache_mask_list=[mask] * self.num_double_blocks,
+                    cache_mask_list=mask_list,
                     camera_embedding=state.extra["hy_nomas_camera"],
                     camera_has_mask=state.extra["hy_nomas_camera_mask"],
                     intra_seg_txt_offsets=state.extra["hy_nomas_intra_offsets"],
@@ -803,22 +1044,70 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
                             retained = tuple(frame.handle for frame in frames)
                         for layer in range(self.num_double_blocks):
                             cache.stage(layer)
-                        cache.validate_commit(retain=retained)
+                        if not sampled:
+                            cache.validate_commit(retain=retained)
+                        if session.history_archive is not None:
+                            session.history_archive.stage(
+                                cache.pending_layer_views(),
+                                mask[:, history:],
+                                frame_start=session.latent_frames,
+                                frame_count=latents.shape[2],
+                                tokens_per_frame=image_tokens // latents.shape[2],
+                                segment=state.extra["hy_nomas_segment_id"],
+                                text_tokens=state.prompt_embeds.shape[1] if first else 0,
+                                action_start=state.extra["hy_nomas_action_start"] if first else -1,
+                            )
+                        if sampled:
+                            assert session.history_archive is not None
+                            positions = history_frame_indices(
+                                session.latent_frames + latents.shape[2],
+                                self.ar_config.history_latent_frames,
+                                self.ar_config.history_mode,
+                                gamma=self.ar_config.history_temporal_gamma,
+                            )
+                            selected = select_history(session.history_archive.staged_records, positions)
+                            rebuilt_mask = selected_mask(selected).to(self.device)
+                            # The archive owns the clean chunk now. Reuse its unpublished
+                            # pages for the replacement, without releasing committed history.
+                            cache.rollback()
+                            retained = cache.stage_replacement(
+                                [frame.num_tokens for frame in selected],
+                                selected_layers(selected, self.num_double_blocks),
+                            )
+                            frames = [
+                                HyNomasHistoryFrame(
+                                    handle,
+                                    frame.position,
+                                    frame.video.segment,
+                                    frame.text_tokens,
+                                    frame.text.action_start if frame.text else -1,
+                                )
+                                for handle, frame in zip(retained, selected)
+                            ]
                     except Exception as exc:
                         error = exc
                     self._check_sp_error(error, "KV staging")
                     cache.commit(retain=retained)
-                    if recent:
+                    if session.history_archive is not None:
+                        session.history_archive.publish()
+                    if recent or sampled:
                         session.history_frames = frames
-                        session.history_mask = torch.cat((session.history_mask, mask[:, history:]), 1)[:, cut:].clone()
+                        session.history_mask = _as_versioned_tensor(
+                            rebuilt_mask
+                            if sampled
+                            else torch.cat((session.history_mask, mask[:, history:]), 1)[:, cut:].clone()
+                        )
                         session.action_tails = action_tails(frames)
                 elif written != current_tokens:
                     raise RuntimeError("Hy-Nomas clean forward wrote an unexpected KV token count.")
-                if not recent:
-                    session.history_mask = torch.cat((session.history_mask, mask[:, history:].clone()), 1)
+                if not recent and not sampled:
+                    session.history_mask = _as_versioned_tensor(
+                        torch.cat((session.history_mask, mask[:, history:].clone()), 1)
+                    )
                 action_start = state.extra["hy_nomas_action_start"]
                 if (
                     not recent
+                    and not sampled
                     and first
                     and action_start is not None
                     and 0 <= action_start < state.prompt_embeds.shape[1]
@@ -830,19 +1119,42 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
                             history + current_tokens,
                         )
                     )
+                state.extra["hy_nomas_chunk_masks"] = None
             return prediction
         except BaseException:
-            if commit and cache is not None:
-                cache.rollback()
+            if commit:
+                state.extra["hy_nomas_chunk_masks"] = None
+                if cache is not None:
+                    cache.rollback()
+                    if session.history_archive is not None:
+                        session.history_archive.rollback()
             raise
 
     def _check_sp_error(self, error: Exception | None, operation: str) -> None:
         if self.sp_size > 1:
-            failed = torch.tensor([error is not None], dtype=torch.int32, device=self.device)
+            failed = self._sp_error_status
+            if failed is None:
+                raise RuntimeError("Hy-Nomas SP error status is not initialized")
+            failed.fill_(int(error is not None))
             if get_sp_group().all_reduce(failed).item() and error is None:
                 error = RuntimeError(f"Hy-Nomas {operation} failed on another SP rank.")
         if error is not None:
             raise error
+
+    @contextmanager
+    def _decoder_guard(self, operation: str) -> Iterator[None]:
+        if self.decoder_parallel_mode == "none":
+            yield
+            return
+        error = None
+        try:
+            yield
+        except Exception as exc:
+            error = exc
+        self._check_sp_error(error, operation)
+
+    def _decoder_is_output_rank(self) -> bool:
+        return self.decoder_parallel_mode == "none" or get_sp_group().ulysses_rank == 0
 
     @torch.no_grad()
     def denoise_step(
@@ -872,34 +1184,61 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         state.step_in_chunk += 1
         state.step_index += 1
 
+    @staticmethod
+    def _to_host(frames: torch.Tensor) -> np.ndarray:
+        """Return one quantized chunk as HWC uint8, staged through pinned memory.
+
+        A blocking ``.cpu()`` into pageable memory runs at roughly 2 GB/s.
+        Copying into a freshly allocated pinned buffer with a recorded event
+        reaches PCIe speed, and allocating per chunk leaves the returned array
+        the sole owner, so no lease or reuse protocol is needed.
+        """
+        if frames.device.type != "cuda":
+            return frames.cpu().numpy()
+        host = torch.empty(frames.shape, dtype=frames.dtype, pin_memory=True)
+        host.copy_(frames, non_blocking=True)
+        done = torch.cuda.Event()
+        done.record()
+        done.synchronize()
+        return host.numpy()
+
     def _decode_chunk(
         self, session: HyNomasSession, latents: torch.Tensor, *, pixel_frames: int, finish: bool
     ) -> np.ndarray:
         error = None
         video = None
         try:
-            with self._component_context(self.vae):
-                session.decoder.final_segment = finish
-                pixels = session.decoder.push(self._prepare_vae_decode_latents(latents), pixel_frames=pixel_frames)
+            with ExitStack() as stack:
+                with self._decoder_guard("PixelUMM preparation"):
+                    stack.enter_context(self._component_context(self.vae))
+                    if (
+                        self.decoder_parallel_mode == "window"
+                        and session.decoder.committed_pixel_frames != session.emitted_frames
+                    ):
+                        raise RuntimeError("Hy-Nomas decoder and session frame positions disagree.")
+                    session.decoder.final_segment = finish
+                    decode_latents = self._prepare_vae_decode_latents(latents)
+                with self._decoder_guard("PixelUMM push"):
+                    pixels = session.decoder.push(decode_latents, pixel_frames=pixel_frames)
                 if finish:
-                    tail = session.decoder.finish()
-                    if tail.numel():
-                        pixels = torch.cat((pixels, tail), 2) if pixels.numel() else tail
+                    with self._decoder_guard("PixelUMM finish"):
+                        tail = session.decoder.finish()
+                        if tail.numel():
+                            pixels = torch.cat((pixels, tail), 2) if pixels.numel() else tail
             if pixels.numel():
                 pixels = (pixels * 0.5 + 0.5).clamp(0, 1)
-                video = pixels[0].permute(1, 2, 3, 0).float().mul(255).round().to(torch.uint8).cpu().numpy()
+                frames = pixels[0].permute(1, 2, 3, 0).float().mul(255).round().to(torch.uint8).contiguous()
+                video = self._to_host(frames)
             else:
                 video = np.empty((0, session.height, session.width, 3), dtype=np.uint8)
+            if self.decoder_parallel_mode == "window":
+                committed = session.decoder.committed_pixel_frames - session.emitted_frames
+                expected = committed if self._decoder_is_output_rank() else 0
+                if committed < 0 or len(video) != expected:
+                    raise RuntimeError("Hy-Nomas decoder output does not match its committed frame positions.")
         except Exception as exc:
             error = exc
-        # PixelUMM runs independently on each SP rank. All peers must reject
-        # a failed decode before any of them enters the next DiT collective.
-        if self.sp_size > 1:
-            failed = torch.tensor([error is not None], dtype=torch.int32, device=self.device)
-            if get_sp_group().all_reduce(failed).item() and error is None:
-                error = RuntimeError("Hy-Nomas PixelUMM decoding failed on another SP rank.")
-        if error is not None:
-            raise error
+        self._check_sp_error(error, "PixelUMM decoding")
         assert video is not None
         return video
 
@@ -935,7 +1274,10 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
             pixel_frames=chunk.pixel_frames,
             finish=state.request_denoise_completed and state.extra["hy_nomas_finish"],
         )
-        session.emitted_frames += len(video)
+        if self.decoder_parallel_mode == "window":
+            session.emitted_frames = session.decoder.committed_pixel_frames
+        else:
+            session.emitted_frames += len(video)
         tick = state.extra["hy_nomas_tick"]
         identity = (
             ARDiffusionChunkMetadata.from_tick(tick)
@@ -948,6 +1290,7 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
         )
         if state.request_denoise_completed:
             session.tick_index += 1
+            session.undo = state.extra.get("hy_nomas_undo")
         return DiffusionOutput(
             output={
                 "payload": {"video": video},
@@ -969,6 +1312,10 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
                         "segments": session.segments,
                         "history_tokens": session.history_mask.shape[1],
                         "history_mode": self.ar_config.history_mode,
+                        "archive_payload_bytes": session.history_archive.payload_bytes
+                        if session.history_archive
+                        else 0,
+                        "archive_latent_frames": session.history_archive.frames if session.history_archive else 0,
                         "sampling_version": "incremental_v1" if session.noise_generator is not None else "legacy_v1",
                     },
                 },
@@ -1005,24 +1352,46 @@ class HyNomasPipeline(nn.Module, InteractionMixin, SupportsComponentDiscovery):
                 output.output["metadata"]["stream"]["frame_start"] = frame_start
                 return output
             inputs = state.extra["hy_nomas_request"]
-            with self._component_context(self.vae):
-                video = self.vae.decode(self._prepare_vae_decode_latents(torch.cat(chunks, dim=2))).sample
-            video = (video[:, :, : inputs.num_frames] * 0.5 + 0.5).clamp(0, 1)
-            expected = (1, 3, inputs.num_frames, inputs.height, inputs.width)
-            if tuple(video.shape) != expected:
-                raise RuntimeError(f"Hy-Nomas returned video shape {tuple(video.shape)}; expected {expected}.")
-            return DiffusionOutput(
-                media=DiffusionMediaOutput(
-                    video=VideoMediaOutput(
-                        tensor=video,
-                        spec=VideoTensorSpec(
-                            layout=VideoTensorLayout.BCTHW,
-                            encoding=VideoTensorEncoding.NORMALIZED_FLOAT,
-                            value_range=VideoValueRange.ZERO_TO_ONE,
-                        ),
-                    )
-                )
-            )
+            error = None
+            result = None
+            try:
+                with self._decoder_guard("offline PixelUMM residency"):
+                    with ExitStack() as stack:
+                        with self._decoder_guard("offline PixelUMM preparation"):
+                            stack.enter_context(self._component_context(self.vae))
+                            decode_latents = self._prepare_vae_decode_latents(torch.cat(chunks, dim=2))
+                        with self._decoder_guard("offline PixelUMM decode"):
+                            video = self.vae.decode(decode_latents).sample
+                with self._decoder_guard("offline PixelUMM output"):
+                    if self._decoder_is_output_rank():
+                        video = (video[:, :, : inputs.num_frames] * 0.5 + 0.5).clamp(0, 1)
+                        expected = (1, 3, inputs.num_frames, inputs.height, inputs.width)
+                        if tuple(video.shape) != expected:
+                            raise RuntimeError(
+                                f"Hy-Nomas returned video shape {tuple(video.shape)}; expected {expected}."
+                            )
+                        result = DiffusionOutput(
+                            media=DiffusionMediaOutput(
+                                video=VideoMediaOutput(
+                                    tensor=video,
+                                    spec=VideoTensorSpec(
+                                        layout=VideoTensorLayout.BCTHW,
+                                        encoding=VideoTensorEncoding.NORMALIZED_FLOAT,
+                                        value_range=VideoValueRange.ZERO_TO_ONE,
+                                    ),
+                                )
+                            )
+                        )
+                    else:
+                        result = DiffusionOutput()
+            except Exception as exc:
+                error = exc
+            if self.decoder_parallel_mode == "window":
+                self._check_sp_error(error, "offline PixelUMM decoding")
+            elif error is not None:
+                raise error
+            assert result is not None
+            return result
         finally:
             if self._ar_state is None:
                 self._offline_session = None

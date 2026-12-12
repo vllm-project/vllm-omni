@@ -176,9 +176,7 @@ def _expand_time(m):
     else:
         hours, minutes, seconds = match
         if int(hours) != 0:
-            # Preserve upstream's formatting (including its set representation
-            # for a nonzero, non-leading-zero minute in this branch).
-            spoken_minutes = "oh oh" if minutes == "00" else f"oh {minutes}" if minutes.startswith("0") else {minutes}
+            spoken_minutes = "oh oh" if minutes == "00" else f"oh {minutes}" if minutes.startswith("0") else minutes
             spoken_seconds = "" if seconds == "00" else f"oh {seconds}" if seconds.startswith("0") else seconds
             return f"{hours} {spoken_minutes} {spoken_seconds}"
         elif minutes != "00":
