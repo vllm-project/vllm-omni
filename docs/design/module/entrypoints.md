@@ -103,6 +103,15 @@ protocol helpers are not a shared model-integration API. The scaffold cases in
 retain coverage for this service's lifecycle behavior. Shared native duplex
 integrations use `engine/duplex`.
 
+Cosmos3's LIBERO policy service issues request-scoped action channel tokens.
+The diffusion worker constructs callback URLs from its administrator-configured
+`VLLM_OMNI_COSMOS3_ACTION_CALLBACK_BASE_URL` and a validated token. Public video
+metadata cannot supply a callback URL or override this origin. Callback HTTP
+redirects are rejected. The policy registry rejects unknown or expired tokens.
+See the [Ascend recipe](../../serving/cosmos3_action_streaming.md) and
+`tests/diffusion/models/cosmos3/test_callback_destination.py` for the contract and
+regression coverage.
+
 ## Contract status
 
 This document describes current entrypoint responsibilities plus the boundary

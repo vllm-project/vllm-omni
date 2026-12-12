@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-omni-cosmos3-client"
+version = "0.1.0"
+description = "Standalone Cosmos3 HTTP and streaming action client"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+license = {text = "Apache-2.0 AND OpenMDW-1.1"}
+dependencies = ["numpy>=1.24,<2", "pillow>=10", "pybase64>=1.5.0", "requests>=2.28", "urllib3>=2.2,<3"]
+
+[project.scripts]
+vllm-omni-cosmos3-client = "vllm_omni_cosmos3_client.__main__:main"
+
+[project.entry-points."vllm_omni.client_plugins"]
+cosmos3 = "vllm_omni_cosmos3_client.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["vllm_omni_cosmos3_client*"]
+
+[tool.ruff]
+line-length = 120

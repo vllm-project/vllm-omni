@@ -68,3 +68,5 @@ request where available without embedding user payloads.
 
 Test disabled overhead, repeated start and stop, cleanup, multi-rank trace
 naming, and each supported profiler backend.
+
+Cosmos3 per-request worker spans are disabled by default. The LIBERO benchmark launchers explicitly opt in with `COSMOS3_EXECUTION_TIMING=1`; other Cosmos3 consumers can enable the same diagnostic without changing model sampling behavior.

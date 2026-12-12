@@ -38,6 +38,55 @@ steps:
           - "pytest -sv tests/ -m 'core_model and cpu' -n 4 --dist loadgroup"
         mirror_hardwares: l4_1
 
+      - label: "Cosmos3 · core CPU contracts"
+        timeout_in_minutes: 15
+        source_file_dependencies:
+          - vllm_omni/diffusion/models/cosmos3/
+          - vllm_omni/diffusion/worker/diffusion_worker.py
+          - vllm_omni/platforms/
+          - tests/diffusion/models/cosmos3/
+          - tests/platforms/test_rocm_diffusion_worker_env.py
+        artifact_paths:
+          - artifacts/cosmos3-core/*
+        commands:
+          - mkdir -p artifacts/cosmos3-core
+          - git rev-parse HEAD > artifacts/cosmos3-core/head.txt
+          - python -m pip freeze > artifacts/cosmos3-core/packages.txt
+          - pytest -sv tests/diffusion/models/cosmos3/ tests/platforms/test_rocm_diffusion_worker_env.py -m 'core_model and cpu' --run-level core_model --junitxml=artifacts/cosmos3-core/junit.xml
+        mirror_hardwares: l4_1
+
+      - label: "Cosmos3 · policy HTTP CPU contracts"
+        timeout_in_minutes: 15
+        source_file_dependencies:
+          - vllm_omni/entrypoints/cosmos3/
+          - vllm_omni/entrypoints/openai/protocol/videos.py
+          - vllm_omni/entrypoints/openai/serving_video.py
+          - tests/entrypoints/cosmos3/
+        artifact_paths:
+          - artifacts/cosmos3-server/*
+        commands:
+          - mkdir -p artifacts/cosmos3-server
+          - git rev-parse HEAD > artifacts/cosmos3-server/head.txt
+          - python -m pip freeze > artifacts/cosmos3-server/packages.txt
+          - pytest -sv tests/entrypoints/cosmos3/ -m 'core_model and cpu' --run-level core_model --junitxml=artifacts/cosmos3-server/junit.xml
+        mirror_hardwares: l4_1
+
+      - label: "Cosmos3 · standalone client CPU regressions"
+        timeout_in_minutes: 15
+        source_file_dependencies:
+          - plugins/cosmos3_client/
+          - tests/plugins/cosmos3_client/
+        artifact_paths:
+          - artifacts/cosmos3-client/*
+        commands:
+          - mkdir -p artifacts/cosmos3-client
+          - git rev-parse HEAD > artifacts/cosmos3-client/head.txt
+          - python3 -m venv --system-site-packages .venv-cosmos3-tests
+          - .venv-cosmos3-tests/bin/python -m pip install ./plugins/cosmos3_client
+          - .venv-cosmos3-tests/bin/python -m pip freeze > artifacts/cosmos3-client/packages.txt
+          - COSMOS3_TEST_INSTALLED_CLIENT=1 .venv-cosmos3-tests/bin/python -m pytest -sv tests/plugins/cosmos3_client/ -m 'core_model and cpu' --run-level core_model --junitxml=artifacts/cosmos3-client/junit.xml
+        mirror_hardwares: l4_1
+
       # AMD READY R2-01 is non-blocking, so fail the change that moves its
       # pinned collection here. Some parametrizations need a visible GPU.
       - label: "Simple · ROCm R2-01 Collection Count"

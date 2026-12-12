@@ -34,3 +34,8 @@ def _single_rank_tensor_parallel(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(parameter, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(transformer_cosmos3, "get_tensor_model_parallel_world_size", lambda: 1)
     monkeypatch.setattr(transformer_cosmos3_edge, "get_tensor_model_parallel_world_size", lambda: 1)
+
+
+@pytest.fixture(autouse=True)
+def cosmos3_worker_callback_origin(monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_COSMOS3_ACTION_CALLBACK_BASE_URL", "http://127.0.0.1:8101")
