@@ -279,6 +279,21 @@ def test_native_resumable_publishes_only_scheduler_commits(plane, reserve_output
     assert terminal_payload is None
 
 
+def test_prewarmed_non_resumable_receiver_publishes_terminal_without_a_step(plane, monkeypatch):
+    from vllm_omni.core.sched.output import OmniChunkRecvHandle
+
+    monkeypatch.setattr(plane, "register_chunk_recv", lambda handle: None)
+    plane.register_receivers([OmniChunkRecvHandle(request_id="internal", external_req_id="external")])
+
+    assert plane.request_terminal({"internal"}) == 1
+    [(terminal, terminal_payload)] = plane.record.batches[-1]
+    assert terminal.is_finished()
+    assert terminal.external_req_id == "external"
+    assert terminal_payload is None
+    assert "internal" not in plane._native_requests
+    assert not plane._native_terminal_pending
+
+
 def test_tp_follower_does_not_hold_resumable_outputs(raw_plane):
     from vllm_omni.core.sched.output import OmniChunkCommit
 
@@ -1094,6 +1109,7 @@ def test_abort_before_first_chunk_cleans_receiver_state():
         "_chunk_ready_req_ids",
         "_chunk_finished_req_ids",
         "_chunk_stream_completed",
+        "_recv_input_req_ids",
         "_stage_recv_req_ids",
         "_full_payload_pending_broadcast_req_ids",
         "_async_chunk_updated_req_ids",

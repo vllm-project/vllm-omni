@@ -104,6 +104,16 @@ def test_ramp_finish_on_chunk_boundary_leaves_the_marker_to_the_transport():
     assert q3.talker2code2wav_async_chunk(manager, finish, request, is_finished=True) is None
 
 
+@pytest.mark.parametrize("ramp", [None, _RAMP])
+def test_finish_without_any_frame_sends_explicit_empty_codes(ramp):
+    manager = _manager() if ramp is None else _manager(codec_chunk_ramp=ramp)
+    payload = q3.talker2code2wav_async_chunk(manager, None, _request(), is_finished=True)
+
+    assert payload is not None
+    assert payload.codes.audio.numel() == 0
+    assert bool(payload.meta.finished)
+
+
 def test_without_ramp_the_initial_chunk_setting_is_unchanged():
     chunks = _stream(_manager(), 29 + 3)
 

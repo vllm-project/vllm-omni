@@ -1583,6 +1583,8 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                     # before the recv thread publishes it to the local cache.
                     payload_data = self._accumulate_payload(external_req_id, payload_data)
                     payload_consumable = incoming_payload_consumable
+                    if incoming_payload_consumable:
+                        self._recv_input_req_ids.add(req_id)
                 if segment_finished:
                     self._paused_chunk_receivers.add(req_id)
                     self._pending_load_reqs.pop(req_id, None)
@@ -1618,6 +1620,13 @@ class _OmniConnectorPayloadTransportMixin(_OmniConnectorRuntimeMixin):
                 ):
                     # A boundary-only message must retire without decoding a dummy codec frame.
                     update = replace(update or SchedulingMetadataUpdate(), prompt_token_ids=())
+                if (
+                    self._model_mode == "ar"
+                    and is_finished
+                    and req_id not in self._recv_input_req_ids
+                    and not getattr(self, "_native_resumable", False)
+                ):
+                    update = replace(update or SchedulingMetadataUpdate(), terminal_without_input=True)
                 if update is not None:
                     previous = self._local_request_metadata.get(req_id)
                     if previous is not None and previous.replace_prompt:
