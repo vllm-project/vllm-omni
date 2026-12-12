@@ -132,8 +132,10 @@ AllGather fails at startup with guidance to use `rank-local`. This makes SP
 AllGather available to replicated encoders without silently corrupting an
 encoder-TP layout.
 
-`resident_layers` remains a DiT-only setting and currently requires the DiT
-transfer to be `rank-local`.
+`resident_layers` remains a DiT-only setting and is supported with either DiT
+transfer. With `rank-local` it uses the pinned resident group; with multi-rank
+`allgather` it keeps the complete gathered weights of the selected leading
+blocks for the denoising stage and releases them before VAE decode.
 
 ## MiniMax-H3-Image exact AdaLN staging
 

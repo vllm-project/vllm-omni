@@ -2291,6 +2291,13 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             )
             if retain_allgather:
                 self._allgather_resident_hooks.extend(hooks[: stack.resident_head])
+                logger.info(
+                    "Keeping %d leading blocks resident on %s with AllGather buffers; "
+                    "streaming the complete %d-block ring",
+                    stack.resident_head,
+                    component.path,
+                    len(streaming),
+                )
         if self._resident_blocks:
             if len(resident_eligibility) > 1:
                 # Residents with different host backings cannot share one
