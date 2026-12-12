@@ -277,7 +277,7 @@ The following tables show which models support each feature:
 
 > **Step execution note:** Helios supports single-request step execution only;
 > use `max_num_seqs=1`. Self-Forcing streams one AR block per chunk only with
-> `self_forcing_stepwise.yaml` (ARDiffusionEngine, `max_num_seqs=1`); its four
+> `self_forcing_stepwise.yaml` (`ARDiffusionModelRunner`, `max_num_seqs=1`); its four
 > fixed DMD steps leave nothing for TeaCache or Cache-DiT to skip.
 **Frame Interpolation Support**
 

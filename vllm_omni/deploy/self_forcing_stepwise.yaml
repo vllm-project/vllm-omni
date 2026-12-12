@@ -20,7 +20,8 @@ stages:
     max_num_seqs: 1
     enforce_eager: true
     model_class_name: SelfForcingPipeline
-    engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine
+    # Self-Forcing uses the AR-Diffusion runner for paged KV cache.
+    diffusion_model_runner_cls: vllm_omni.experimental.ar_diffusion.runner.ARDiffusionModelRunner
     step_execution: true
     streaming_output: true
     default_sampling_params:

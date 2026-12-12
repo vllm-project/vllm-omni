@@ -259,8 +259,8 @@ def test_step_execution_refuses_a_vae_that_would_tile_its_geometry() -> None:
 
 
 @pytest.mark.cpu
-def test_stepwise_deploy_streams_the_default_geometry_on_the_ar_diffusion_engine() -> None:
-    """Without the AR-Diffusion engine no session is bound and every streamed request fails."""
+def test_stepwise_deploy_streams_the_default_geometry_on_the_ar_diffusion_runner() -> None:
+    """Without the AR-Diffusion runner no session is bound and every streamed request fails."""
     from tests.helpers.stage_config import get_deploy_config_path
     from vllm_omni.config.stage_config import load_deploy_config
     from vllm_omni.diffusion.models.self_forcing.pipeline_self_forcing import (

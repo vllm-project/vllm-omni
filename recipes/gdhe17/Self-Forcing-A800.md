@@ -35,7 +35,7 @@ blocks as they finish when latency to the first frames matters.
 | Profile | Devices | Precision | Path |
 | --- | --- | --- | --- |
 | Request mode | 1x A800 80GB | bf16 | `Omni`, shared `text_to_video.py`, or `vllm serve --omni` with `POST /v1/videos` |
-| Streaming | 1x A800 80GB | bf16 | `self_forcing_stepwise.yaml` (`ARDiffusionEngine` step execution) behind `AsyncOmni` or `WS /v1/realtime/video` |
+| Streaming | 1x A800 80GB | bf16 | `self_forcing_stepwise.yaml` (`ARDiffusionModelRunner` step execution) behind `AsyncOmni` or `WS /v1/realtime/video` |
 
 ## References
 
