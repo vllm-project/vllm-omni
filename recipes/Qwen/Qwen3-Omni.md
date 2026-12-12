@@ -77,16 +77,62 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
     "2": {"max_num_seqs": 4}
   }'
 
-# Enable CUDA graphs for the thinker's image encoder
-vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091 \
-  --stage-overrides '{"0": {"compilation_config": {"cudagraph_mm_encoder": true}}}'
 ```
 
-Model Runner V2 can replay eligible image inputs from CUDA graphs. To tune
-capture sizes, set `encoder_cudagraph_token_budgets` and
-`encoder_cudagraph_max_vision_items_per_batch` in the same
-`compilation_config`. Each captured budget uses memory on the Thinker's GPU.
-Audio and video run eagerly.
+### Encoder graphs
+
+The thinker can replay its vision (image and video) and audio encoders from
+captured graphs (`cudagraph_mm_encoder`). Omni Model Runner V2 installs the
+single-replay manager and enforces the bounds below. A plain
+`vllm serve` without `--omni` does not, and the thinker rejects the flag there.
+
+NPU (Ascend, not 310P) turns encoder graphs on by default and keeps
+`cudagraph_mode: PIECEWISE`. The worker reserves those graphs before it sizes
+the KV cache. CUDA leaves them off, because the reserve can crowd out KV on
+80 GiB cards. To turn them on, save this overlay as `deploy.yaml` and launch
+with `--deploy-config deploy.yaml` (`compilation_config` is replaced as a
+whole, so repeat its other fields):
+
+```yaml
+base_config: /absolute/path/to/vllm_omni/deploy/qwen3_omni_moe.yaml
+platforms:
+  cuda:
+    stages:
+      - stage_id: 0
+        max_model_len: 32768
+        compilation_config:
+          custom_ops: ["+rotary_embedding"]
+          cudagraph_mm_encoder: true
+          encoder_cudagraph_token_budgets: [256, 512, 1024, 2048, 4096]
+          encoder_cudagraph_max_vision_items_per_batch: 16
+          encoder_cudagraph_max_frames_per_batch: 128
+```
+
+This example caps the thinker context at 32,768 tokens. On two A800 80 GB
+cards, the five vision budgets and audio graph left 5.62 GiB for stage-0 KV.
+The 65,536-token profile needed 6.0 GiB and failed startup. The 32,768-token
+overlay started and returned the same greedy image, video and audio replies
+as the graphs-off control in that run. Check the reported KV capacity before
+raising the context limit on a different deployment.
+
+The thinker captures one graph per token budget. Images and video frames share
+the vision graphs. A video longer than one captured budget replays that graph
+on successive frame chunks, because frame attention does not cross frames;
+frames larger than 4096 patches stay eager when video graphs are captured.
+Audio uses whole 13-token chunks of one second each and stops at 104 tokens,
+i.e. up to 8 seconds of audio per step, on both CUDA and NPU. A step's images,
+or its audio clips, replay together when one captured graph holds them all;
+otherwise they run through the eager encoder in one call, as do audio clips
+that are all shorter than one second. Each listed budget rounds down to whole
+audio chunks. Audio also stays eager with `mm_encoder_tp_mode: data` and when
+no listed budget reaches 13 tokens.
+
+Each captured budget adds graph memory, which is reserved before the thinker's
+KV cache is sized. To keep the vision graphs and run audio eagerly, set
+`additional_config: {"audio_encoder_cudagraph": false}` on stage 0; to turn
+encoder graphs off, set `cudagraph_mm_encoder: false`. Padded replays can round
+differently from eager execution, so validate accuracy on your backend and
+workload.
 
 ### Stage-based launch (one stage per process)
 

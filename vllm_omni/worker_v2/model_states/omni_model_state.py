@@ -202,6 +202,18 @@ class OmniModelState(DefaultModelState):
                     if parameter.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
                 )
             )
+
+        # Apply the model's replay bounds before V2 captures the encoder graphs.
+        if getattr(model, "encoder_cudagraph_single_replay", False):
+            from vllm_omni.worker.encoder_cudagraph import install_single_replay_encoder_manager
+
+            install_single_replay_encoder_manager(
+                model,
+                vllm_config,
+                device,
+                self.dtype,
+                getattr(self, "encoder_runner", None),
+            )
         max_num_reqs = self.scheduler_config.max_num_seqs
         self.intermediate_buffer = OmniIntermediateBuffer(max_num_reqs)
         self.has_preprocess: bool = getattr(model, "has_preprocess", False)
