@@ -77,6 +77,25 @@ def test_request_mode(source, mode, key, expected):
     assert _pipeline()._is_recon3d(req) == (mode == "recon3d")
 
 
+def test_online_client_sampling_overrides(mocker):
+    from examples.online_serving.sensenova_vision import openai_chat_client as client
+    from vllm_omni.entrypoints.openai.diffusion_request_utils import normalize_diffusion_request_args
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+    from vllm_omni.model_extras.registry import get_extra_body_params
+
+    post = mocker.patch.object(client.requests, "post")
+    post.return_value.json.return_value = {"choices": []}
+    knobs = dict(cfg_text_scale=0.0, cfg_img_scale=3.0, timestep_shift=8, max_think_tokens=30)
+    client.generate("caption", modality="mixed", seed=0, num_inference_steps=5, **knobs)
+    extras, common = normalize_diffusion_request_args(
+        root=post.call_args.kwargs["json"],
+        serving_root_fields=OmniOpenAIServingChat._diffusion_serving_root_fields,
+        registered_extra_fields=get_extra_body_params("SenseNovaVisionPipeline"),
+    )
+    assert extras == {"sensenova_vision_mode": "caption_generate", **knobs}
+    assert common["seed"] == 0 and common["num_inference_steps"] == 5
+
+
 def test_request_mode_conflict():
     params = OmniDiffusionSamplingParams(extra_args={"sensenova_vision_mode": "edit"})
     req = SimpleNamespace(prompts=[{"mode": "recon3d"}], requests=[SimpleNamespace(sampling_params=params)])

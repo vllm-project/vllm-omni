@@ -121,8 +121,13 @@ def generate(
     else:
         payload["modalities"] = ["text"]
 
+    extras = dict(kwargs.pop("extra_args", None) or {})
     for key, val in kwargs.items():
-        if val is not None and val is not False:
+        if val is None:
+            continue
+        if key in {"cfg_text_scale", "cfg_img_scale", "timestep_shift", "max_think_tokens"}:
+            extras[key] = val
+        else:
             payload[key] = val
 
     # The OpenAI serving layer carries this model-specific selector to the
@@ -139,7 +144,7 @@ def generate(
         "multi-img2text": "understanding",
         "mixed": "caption_generate",
     }
-    payload["extra_args"] = {"sensenova_vision_mode": mode_by_modality[modality]}
+    payload["extra_args"] = {**extras, "sensenova_vision_mode": mode_by_modality[modality]}
 
     try:
         print(f"Sending {modality} request to {server_url}...")
