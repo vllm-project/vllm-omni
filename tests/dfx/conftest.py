@@ -17,6 +17,7 @@ from typing import Any, TypeGuard
 
 import pytest
 
+from tests.helpers.gpu_telemetry import GpuTelemetrySampler, format_summary_line
 from tests.helpers.hardware import _safe_filename_token, hardware_json_value
 from tests.helpers.hardware import get_runtime_resource_label as get_runtime_resource_label
 from tests.helpers.mark import get_hardware_mark_list, hardware_marks
@@ -1173,12 +1174,6 @@ def run_benchmark(
             result_filename,
         ]
     )
-    process = subprocess.Popen(
-        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1, universal_newlines=True
-    )
-
-    if process.stdout is None or process.stderr is None:
-        raise RuntimeError("Failed to capture benchmark process output streams")
 
     def _forward_stream(stream) -> None:
         try:
@@ -1187,13 +1182,25 @@ def run_benchmark(
         finally:
             stream.close()
 
-    stdout_thread = threading.Thread(target=_forward_stream, args=(process.stdout,))
-    stderr_thread = threading.Thread(target=_forward_stream, args=(process.stderr,))
-    stdout_thread.start()
-    stderr_thread.start()
-    stdout_thread.join()
-    stderr_thread.join()
-    returncode = process.wait()
+    # Sample GPU clocks / utilization / throttle reasons for the duration of the
+    # case so a perf-gate failure can be classified as node vs code.
+    with GpuTelemetrySampler() as telemetry:
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1, universal_newlines=True
+        )
+
+        if process.stdout is None or process.stderr is None:
+            raise RuntimeError("Failed to capture benchmark process output streams")
+
+        stdout_thread = threading.Thread(target=_forward_stream, args=(process.stdout,))
+        stderr_thread = threading.Thread(target=_forward_stream, args=(process.stderr,))
+        stdout_thread.start()
+        stderr_thread.start()
+        stdout_thread.join()
+        stderr_thread.join()
+        returncode = process.wait()
+    gpu_telemetry = telemetry.summary()
+    print(format_summary_line(gpu_telemetry))
 
     if "--result-dir" in command:
         index = command.index("--result-dir")
@@ -1227,6 +1234,7 @@ def run_benchmark(
     if random_output_len is not None:
         result["random_output_len"] = random_output_len
     result["Hardware"] = hardware_json_value(resource_label)
+    result["gpu_telemetry"] = gpu_telemetry
     result["branch"] = os.environ.get("BUILDKITE_BRANCH", "")
     result["test_name"] = test_name
     if benchmark_params_name:

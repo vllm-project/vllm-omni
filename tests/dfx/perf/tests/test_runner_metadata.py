@@ -557,6 +557,46 @@ def test_paired_omni_benchmark_reuses_server_and_preserves_case_metadata(tmp_pat
         active_context.close()
 
 
+def test_run_benchmark_persists_gpu_telemetry(tmp_path, monkeypatch):
+    """Every perf record carries ``gpu_telemetry``, also when sampling is off or unavailable."""
+    import io
+
+    from tests.dfx import conftest as dfx_conftest
+
+    result_dir = tmp_path / "results"
+    result_dir.mkdir()
+    monkeypatch.setenv("BENCHMARK_DIR", str(result_dir))
+    monkeypatch.setenv("DFX_PERF_GPU_TELEMETRY_INTERVAL", "0")
+
+    class _FakePopen:
+        def __init__(self, command, **kwargs):
+            self.stdout = io.StringIO("")
+            self.stderr = io.StringIO("")
+            out = Path(command[command.index("--result-dir") + 1]) / command[command.index("--result-filename") + 1]
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps({"completed": 3, "request_throughput": 0.01}), encoding="utf-8")
+
+        def wait(self):
+            return 0
+
+    monkeypatch.setattr(dfx_conftest.subprocess, "Popen", _FakePopen)
+
+    result = dfx_conftest.run_benchmark(
+        args=["--host", "127.0.0.1", "--port", "8000"],
+        test_name="test_gpu_telemetry_record",
+        flow=1,
+        dataset_name="random-mm",
+        num_prompt=3,
+        resource_label="H100",
+    )
+
+    assert result["gpu_telemetry"]["available"] is False
+    assert "disabled" in result["gpu_telemetry"]["reason"]
+    assert result["completed"] == 3
+    persisted = json.loads(result.result_path.read_text(encoding="utf-8"))
+    assert persisted["gpu_telemetry"] == result["gpu_telemetry"]
+
+
 def test_run_benchmark_persists_distinct_benchmark_params_name(tmp_path, monkeypatch):
     """Two benchmark_params under one test_name must keep distinct saved identity."""
     import io
