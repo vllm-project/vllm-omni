@@ -3,6 +3,8 @@
 
 """Inference-only CUDA fusion of the Ring output and log-sum-exp update."""
 
+from functools import cache
+
 import torch
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
@@ -69,6 +71,11 @@ if HAS_TRITON and torch.version.hip is None and current_platform.is_cuda():
         tl.store(merged_lse_ptr + merged_lse_offset, merged_lse, valid_row)
 
 
+@cache
+def _is_sm80(device_index: int) -> bool:
+    return current_omni_platform.get_device_capability(device_index) == DeviceCapability(8, 0)
+
+
 def try_fused_ring_merge(
     out: torch.Tensor,
     lse: torch.Tensor,
@@ -119,10 +126,7 @@ def try_fused_ring_merge(
     batch, sequence, heads, head_dim = out.shape
     rows = batch * sequence * heads
     block_rows = 4
-    num_warps = 4
-    if head_dim == 128 and rows >= 16_384:
-        if current_omni_platform.get_device_capability(device_index) == DeviceCapability(8, 0):
-            num_warps = 1
+    num_warps = 1 if head_dim == 128 and rows >= 16_384 and _is_sm80(device_index) else 4
     _ring_merge_kernel[(triton.cdiv(rows, block_rows),)](
         out,
         lse,
