@@ -915,7 +915,7 @@ _SOPRANO_SPEECH = [
         ({"sample_rate": 24000}, "sample_rate"),
         ({"max_new_tokens": 513}, "512"),
         ({"extra_params": {"ignore_eos": True}}, "extra_params"),
-        ({"extra_params": {"top_p": 1.1}}, "sampling"),
+        ({"extra_params": {"top_p": 1.1}}, "top_p"),
         (
             {
                 "input": "This sentence is long enough to stand alone. The next sentence is also long enough to stand alone."
