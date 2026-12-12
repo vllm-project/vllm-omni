@@ -217,7 +217,7 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
         from vllm.platforms import current_platform
 
         super().__init__(stage_model, **kwargs)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         resources = ExitStack()
         self._directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="minicpmo-ec-", dir="/dev/shm"))
         self._consumer = _connector(self._directory, "ec_consumer")
@@ -228,7 +228,7 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
             self._process = subprocess.Popen(
                 [sys.executable, "-m", __name__, str(child.fileno())], pass_fds=(child.fileno(),)
             )
-        self.close = weakref.finalize(self, _close_worker, self._channel, self._process, resources)
+        self._finalize = weakref.finalize(self, _close_worker, self._channel, self._process, resources)
         try:
             mc = stage_model.vllm_config.model_config
             device_index = current_platform.current_device()
@@ -276,6 +276,10 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
             self.close()
             raise
 
+    def close(self):
+        with self._lock:
+            self._finalize()
+
     def _reply(self):
         if not self._channel.poll(600):
             self.close()
@@ -287,6 +291,8 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
 
     def _call(self, operation, payload):
         with self._lock:
+            if self._channel.closed:
+                raise OSError("MiniCPM-o encoder channel is closed")
             if operation == "vision" and self._ipc_buffer is not None:
                 descriptor = _stage_vision_inputs(payload, self._ipc_buffer, self._input_stream)
                 if descriptor is not None:
