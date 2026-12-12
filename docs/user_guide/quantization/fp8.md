@@ -165,7 +165,7 @@ FlashInfer.
 
 | Model | HF models | Online | Pre-calibrated | Recommendation | `ignored_layers` | Text-Encoder quantization |
 | ------- | ----------- | :-------: | :------: | ---------------- | ------------------ | ------------------ |
-| Qwen-Image | `Qwen/Qwen-Image`, `Qwen/Qwen-Image-2512` | Yes | Yes | Skip sensitive image-stream MLPs when quality regresses | Full prefixes for `img_mlp` linears | |
+| Qwen-Image | `Qwen/Qwen-Image`, `Qwen/Qwen-Image-2512` | Yes | Yes | Skip sensitive image-stream MLP projections if quality regresses | One full runtime prefix per `img_mlp` projection | |
 | Qwen-Image-2.1 | `Qwen/Qwen-Image-2.1` | Yes | Not validated | Skip image-stream MLPs for best fidelity; all-layer FP8 is loadable. On H200 (1024×1024, teapot prompt) DiT FP8-all is ~30.4 GB / 6.06 s vs BF16 ~36.9 GB / 7.34 s (~33 dB vs BF16). Text encoder FP8 covers the language model only — the vision tower and LM head stay BF16 | `img_mlp` | ✅︎ (language model only) |
 | Wan2.2 | Wan2.2 diffusion pipelines | Not validated | Not validated | Validate against BF16 before documenting as supported | TBD | |
 | LTX-2 | `Lightricks/LTX-2` | Yes | Not validated | Transformer only; use dynamic phase LoRA for ordinary two-stage | None | |
@@ -200,6 +200,11 @@ model-specific guide says otherwise.
 | MammothModa2 | DiT stage (`stage_id: 1`) only           | Validated online FP8 | Use `quantization: fp8` on stage 1; run the AR stage in BF16                    |
 
 ## Configuration
+
+The Qwen-Image Python and CLI examples exclude only the first projection of
+`img_mlp` in block 0. To exclude the second projection in the same block,
+also list `transformer_blocks.0.img_mlp.net.2`. For other blocks, list each
+projection with its block index.
 
 Python API:
 

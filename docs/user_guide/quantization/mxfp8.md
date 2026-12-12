@@ -260,9 +260,10 @@ omni = Omni(model="<autoround-mxfp8-model>")
 | `is_checkpoint_mxfp8_serialized` | bool | `False` | `True` for offline pre-quantized checkpoints; auto-set from `config.json` when using the preprocessing script |
 | `ignored_layers` | list[str] | `[]` | Full runtime layer prefixes to keep in BF16 by default (e.g. `blocks.0.attn1.to_out` for Wan2.2) |
 
-Use each layer's full prefix unless the model recipe documents a different
-match mode. For example, the Wan2.2 prefix above selects one output
-projection in block 0.
+Wan2.2 loads the checkpoint weight `blocks.0.attn1.to_out.0.weight` as
+`blocks.0.attn1.to_out.weight`. For this projection, set `ignored_layers`
+to `["blocks.0.attn1.to_out"]`. The default exact match uses the runtime
+layer name, so `blocks.0.attn1.to_out.0` would miss this layer.
 
 ## Validation and Notes
 
