@@ -1282,6 +1282,39 @@ P99 IMAGE_GENERATION (ms):               2734.65
 
 Use the same pattern with `--endpoint /v1/images/edits` or `--endpoint /v1/videos` (and model-specific `--extra-body` as needed). Pure image/video runs omit the Text Result section when there is no generated text.
 
+Example (`/v1/videos`, Wan2.2 text-to-video served with `vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers --omni --port 8091`). No separate benchmark script is needed.
+
+The random dataset builds its prompts with a tokenizer. This Diffusers checkpoint keeps its tokenizer files under `tokenizer/`, not at the repository root, so `--model` alone cannot load it. Download that folder to a local snapshot first and pass it with `--tokenizer`, as the Qwen-Image example above does:
+
+```bash
+hf download Wan-AI/Wan2.2-T2V-A14B-Diffusers \
+  --include "tokenizer/*" \
+  --local-dir ~/models/Wan-AI/Wan2.2-T2V-A14B-Diffusers
+```
+
+Then run the benchmark:
+
+```bash
+vllm bench serve --omni \
+  --endpoint /v1/videos \
+  --base-url http://127.0.0.1:8091 \
+  --dataset-name random \
+  --model Wan-AI/Wan2.2-T2V-A14B-Diffusers \
+  --tokenizer ~/models/Wan-AI/Wan2.2-T2V-A14B-Diffusers/tokenizer \
+  --num-prompts 4 \
+  --max-concurrency 1 \
+  --random-input-len 64 \
+  --random-output-len 1 \
+  --ignore-eos \
+  --percentile-metrics e2el \
+  --extra-body '{
+    "num_inference_steps": 20,
+    "seed": 42
+  }'
+```
+
+`/v1/videos` is polled as an async job, so the reported e2el includes the poll interval (see the note below).
+
 `/v1/images/edits` defaults to **non-streaming JSON** (`stream=false`) so single-stage edit models are not rejected by the server. For multi-stage pipelines that need SSE (AR TTFT / image chunks), pass `"stream": true` in `--extra-body`.
 
 `/v1/videos` is an async job API: the client creates a job, then polls until `completed`/`failed`. Measured **e2el** therefore includes client poll sleep and any overshoot after the job actually finishes. Tune polling via `--extra-body`:
