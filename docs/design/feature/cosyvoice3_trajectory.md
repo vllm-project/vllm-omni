@@ -27,8 +27,7 @@ directory. The request accepts a bounded ID using letters, digits, underscores
 and hyphens. An unavailable route configuration, unsupported stage or missing
 trajectory returns 404. Invalid trajectory data returns 400.
 
-Offline, run
-`python examples/offline_inference/text_to_speech/cosyvoice3/replay.py trajectory.safetensors`.
+For Python usage, see the [offline replay recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/FunAudioLLM/CosyVoice3-Trajectory-Replay.md).
 Both paths build the same mixed prompt. Prefix positions use saved embeddings
 and zero placeholder IDs. Generated positions use the Talker's speech
 embedding table. The deployment enables `enable_prompt_embeds`. Replay runs
