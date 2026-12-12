@@ -6,15 +6,18 @@
 #
 # Differences from duo_dmd.yaml all follow from causal-base not being the DMD
 # release: Euler-equivalent `causal` sampling at flow shift 1.0 and 50 steps
-# (what realization/complete.json records), no staged 4NFE adapter because the
-# bundle folds it into the backbone, and no online FP8 conversion.
+# (what realization/complete.json records), a separately exported rank-128
+# LoRA adapter from realization/dcp/ (export via upstream apps/duo/duo_dcp.py
+# and pass via adapter_path with adapter_format="torchtitan_split_qkv"; do not
+# set backbone_includes_adapter=True), and no online FP8 conversion.
 #
 # The Realization backbone ships a Diffusers-style config.json carrying only
-# `_class_name`. Add `model_type` and a single `architectures` entry pointing at
-# DuoPipeline, or the native loader cannot route the checkpoint:
+# `_class_name`. Add ONLY a single `architectures` entry pointing at
+# DuoPipeline — do NOT add `model_type` (e.g. `minimax_h3_dit`), because
+# `AutoConfig` rejects unknown Transformers architectures before the diffusion
+# loader reads `architectures` (see examples/offline_inference/duo/load_check.py):
 #
-#   {"_class_name": "MiniMaxH3DiTModel", "model_type": "minimax_h3_dit",
-#    "architectures": ["DuoPipeline"], ...}
+#   {"_class_name": "MiniMaxH3DiTModel", "architectures": ["DuoPipeline"], ...}
 pipeline: duo
 async_chunk: false
 trust_remote_code: true

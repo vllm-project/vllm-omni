@@ -268,12 +268,12 @@ class DuoPipeline(nn.Module):
     def _load_fixed_adapter(self):
         adapter = self.options.get("adapter_path")
         if not adapter:
-            # The released causal-base bundle ships the adapter already folded
-            # into the backbone; `realization/complete.json` records that as
-            # "mode": "lora" and no staged adapter file exists. The DMD release
-            # is the one that ships a separate adapter. Require an explicit
-            # opt-in so a genuinely missing adapter still fails loudly instead
-            # of silently running an untrained projection path.
+            # Require an explicit opt-in when omitting adapter_path so a
+            # genuinely missing adapter fails loudly instead of silently running
+            # an untrained projection path. Set backbone_includes_adapter=True
+            # only for checkpoints whose LoRA weights have already been folded
+            # into the backbone weights (the released causal-base bundle keeps
+            # the trained LoRA in realization/dcp/ rather than folding it).
             if self.options.get("backbone_includes_adapter", False):
                 if getattr(self.transformer, "_realization_base_loaded", False) is not True:
                     raise ValueError("Backbone-includes-adapter requires a fully loaded base")
