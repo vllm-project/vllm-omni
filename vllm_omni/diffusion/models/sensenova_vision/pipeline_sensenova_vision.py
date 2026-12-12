@@ -16,10 +16,9 @@ weight-compatible with the BAGEL integration.  This pipeline subclasses
 
 from __future__ import annotations
 
-import json
 import os
-import tempfile
-from dataclasses import dataclass, field, replace
+from copy import copy
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -40,15 +39,7 @@ from vllm_omni.diffusion.models.sensenova_vision.transforms_sensenova_vision imp
 )
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
-
-# BAGEL-compatible image-processor recipe lives in the model-executor
-# SenseNova-Vision layer as the single canonical copy shared by the AR stage
-# (vllm_omni/engine/arg_utils.py) and this DiT stage so the two stages stay
-# in lockstep.
 from vllm_omni.model_executor.models.sensenova_vision.cfg_expand import IMG2IMG_PLACEHOLDER
-from vllm_omni.model_executor.models.sensenova_vision.configuration_sensenova_vision import (
-    SENSENOVA_VISION_PREPROCESSOR_CONFIG as _SENSENOVA_VISION_PREPROCESSOR_CONFIG,
-)
 from vllm_omni.model_executor.models.sensenova_vision.prompt_utils import resolve_mode
 from vllm_omni.outputs.output_metadata import DiffusionMetadata, DiffusionPayload, DiffusionPayloadValue
 
@@ -271,13 +262,8 @@ class SenseNovaVisionPipeline(SenseNovaVisionSingleStageMixin, BagelPipeline):
     differ; these are applied in :meth:`__init__` and per-request mode
     defaults are applied in :meth:`forward` via ``extra_args``.
 
-    The checkpoint does not ship a ``preprocessor_config.json`` (BAGEL does),
-    which the BAGEL core needs for ``SiglipImageProcessor``.  When it is
-    missing, :meth:`__init__` patches a temp directory with a generated
-    BAGEL-compatible ``preprocessor_config.json`` plus symlinks to every
-    checkpoint file and points a copy of ``od_config`` at it.
-
-     :meth:`__init__` constructs
+    Only the AR processor needs ``preprocessor_config.json``. The diffusion
+    stage reads the checkpoint directly. :meth:`__init__` constructs
     :class:`~vllm_omni.diffusion.models.sensenova_vision.tokenization_sensenova_vision.VLLMSenseNovaVisionTokenizer`
     in-process from the checkpoint path and passes it to the BAGEL core via
     the ``tokenizer`` kwarg.  This is required because the BAGEL core
@@ -308,28 +294,10 @@ class SenseNovaVisionPipeline(SenseNovaVisionSingleStageMixin, BagelPipeline):
         else:
             model_path = download_weights_from_hf_specific(model, od_config.revision, ["*"])
 
-        # Fallback strictly for checkpoints that do not ship a
-        # preprocessor_config.json (SenseNova-Vision-7B-MoT). BAGEL checkpoints
-        # ship the file and never reach this path.
-        if not os.path.isfile(os.path.join(model_path, "preprocessor_config.json")):
-            patched_dir = tempfile.mkdtemp(prefix="sensenova_vision_preprocessor_")
-            for entry in os.listdir(model_path):
-                src = os.path.join(model_path, entry)
-                dst = os.path.join(patched_dir, entry)
-                if not os.path.lexists(dst):
-                    os.symlink(src, dst)
-            with open(os.path.join(patched_dir, "preprocessor_config.json"), "w", encoding="utf-8") as f:
-                json.dump(_SENSENOVA_VISION_PREPROCESSOR_CONFIG, f)
-            # Keep the patched dir alive for the lifetime of the pipeline
-            # (it is referenced by self.od_config.model / weights sources).
-            self._sensenova_vision_patched_dir = patched_dir
-            logger.info(
-                "SenseNova-Vision: checkpoint %s lacks preprocessor_config.json; "
-                "patched %s and pointed the diffusion stage at it",
-                model_path,
-                patched_dir,
-            )
-            od_config = replace(od_config, model=patched_dir)
+        # Share one resolved snapshot with the inherited config and weight loaders.
+        model_path = os.path.abspath(model_path)
+        od_config = copy(od_config)
+        od_config.model = model_path
 
         # Construct the custom tokenizer in-process and inject it into the BAGEL
         # core.  ``VLLMSenseNovaVisionTokenizer`` loads the base vocab and the
