@@ -59,9 +59,10 @@ from vllm_omni.diffusion.models.lingbot_world.camera import (
     load_camera_trajectory,
     resolve_trusted_action_directory,
 )
-from vllm_omni.diffusion.models.lingbot_world.dmd_block import ARBlockContext, LingBotDMDBlockRunner
+from vllm_omni.diffusion.models.lingbot_world.dmd_block import ARBlockContext, LingBotDMDBlockRunner, LingBotDMDStep
 from vllm_omni.diffusion.models.lingbot_world.transformer import (
     CameraModulationCache,
+    CameraProjectionHistory,
     CausalLingBotWorldTransformer3DModel,
     LingBotAttentionCache,
     LingBotTransformerCache,
@@ -119,9 +120,11 @@ if TYPE_CHECKING:
         ARDiffusionKVState,
     )
 
-LINGBOT_DMD_TIMESTEPS = (1000, 750, 500, 250)
+LINGBOT_DMD_TIMESTEP_INDICES = (0, 250, 500, 750)
 _CAMERA_SPATIAL_FOLD = 8
 _MAX_PIXEL_AREA = 480 * 832
+# Per request and rank. Covers 4096 source frames at the maximum supported area.
+_MAX_INITIAL_NOISE_BYTES = 512 * 1024 * 1024
 _MAX_SOURCE_IMAGE_PIXELS = 4096 * 4096
 _MAX_SEQUENCE_LENGTH = 512
 # Distinct prompts whose text encodes are kept. One entry is a single padded
@@ -181,6 +184,15 @@ class _LingBotRequestInputs:
 
 
 @dataclass
+class _ConditionPrefix:
+    """Outputs of one all-zero block at a stable causal encoder boundary."""
+
+    layers: int
+    slots: int
+    outputs: list[torch.Tensor]
+
+
+@dataclass
 class _LingBotARSessionState:
     """Model-owned state; attention tensors remain runner-owned."""
 
@@ -199,6 +211,8 @@ class _LingBotARSessionState:
     # The condition the encoder settles on once its history has stopped
     # changing; see ``_next_condition_chunk``.
     condition_fixed_point: torch.Tensor | None = None
+    condition_prefix: _ConditionPrefix | None = None
+    camera_history: CameraProjectionHistory | None = None
     camera_tail: CameraTrajectory | None = None
     camera_pitch: float = 0.0
 
@@ -218,20 +232,29 @@ def _positive_finite_flow_shift(value: Any) -> float:
 def _build_shifted_flow_schedule(
     *,
     flow_shift: float,
-) -> tuple[tuple[float, float], ...]:
-    """Map checkpoint DMD labels to request-local warped timestep/sigma pairs."""
+) -> tuple[LingBotDMDStep, ...]:
+    """Select the causal-fast checkpoint's four native training-lattice steps.
 
-    # The checkpoint labels index the unshifted [1, ..., 1 / N] training
-    # lattice. Apply the request's flow shift before using the value both as
-    # the transformer timestep and the sampling sigma.
-    base_sigmas = torch.tensor(LINGBOT_DMD_TIMESTEPS, dtype=torch.float64) / 1000
-    shifted_numerators = flow_shift * base_sigmas
-    shifted_sigmas = shifted_numerators / ((1.0 - base_sigmas) + shifted_numerators)
-    warped_timesteps = shifted_sigmas * 1000
-    return tuple(
-        (float(timestep), float(sigma))
-        for timestep, sigma in zip(warped_timesteps.tolist(), shifted_sigmas.tolist(), strict=True)
-    )
+    The reference samples scheduler indices 0/250/500/750 after shifting a
+    1000-point lattice. Its integer timestep can occur more than once:
+    flow inversion selects the first match, while add_noise selects the
+    scheduler's second match. Keep those coefficients distinct.
+    """
+    scheduler = FlowUniPCMultistepScheduler(num_train_timesteps=1000, shift=1.0)
+    scheduler.set_timesteps(1000, device="cpu", shift=flow_shift)
+    steps = []
+    for index in LINGBOT_DMD_TIMESTEP_INDICES:
+        timestep = scheduler.timesteps[index]
+        inversion_index = int((scheduler.timesteps - timestep).abs().argmin().item())
+        noise_index = scheduler.index_for_timestep(timestep)
+        steps.append(
+            LingBotDMDStep(
+                int(timestep.item()),
+                float(scheduler.sigmas[inversion_index].item()),
+                float(scheduler.sigmas[noise_index].item()),
+            )
+        )
+    return tuple(steps)
 
 
 def _validate_scheduler_config(config: dict[str, Any]) -> None:
@@ -319,6 +342,48 @@ def _source_image_fingerprint(path: str | os.PathLike[str]) -> tuple[str, int, i
     return resolved, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
+def _prefix_slots_equal(before: list[torch.Tensor | None], after: list[torch.Tensor | None]) -> bool:
+    for a, b in zip(before, after, strict=True):
+        if a is None or b is None or a.shape != b.shape or a.dtype != b.dtype or a.stride() != b.stride():
+            return False
+        bits = {torch.bfloat16: torch.int16, torch.float16: torch.int16, torch.float32: torch.int32}[a.dtype]
+        if not torch.equal(a.view(bits), b.view(bits)):
+            return False
+    return True
+
+
+def _encode_zero_group(
+    encoder: nn.Module,
+    zeros: torch.Tensor,
+    cache: list[torch.Tensor | None],
+    index: int,
+    prefix: _ConditionPrefix | None,
+    candidates: dict[int, _ConditionPrefix],
+) -> torch.Tensor:
+    """WanEncoder3d.forward for four fresh zero frames after the opening block."""
+    if prefix is None:
+        x = encoder.conv_in(zeros, cache[0])
+        cache[0] = zeros[:, :, -CACHE_T:].clone()
+        feat_idx, skip = [1], 0
+    else:
+        x = prefix.outputs[index]
+        feat_idx, skip = [prefix.slots], prefix.layers
+    for i, layer in enumerate(encoder.down_blocks, 1):
+        if i <= skip:
+            continue
+        x = layer(x, feat_cache=cache, feat_idx=feat_idx)
+        if isinstance(layer, WanResample) and layer.mode == "downsample3d":
+            candidates.setdefault(i, _ConditionPrefix(i, feat_idx[0], [])).outputs.append(x)
+    x = encoder.mid_block(x, feat_cache=cache, feat_idx=feat_idx)
+    x = encoder.nonlinearity(encoder.norm_out(x))
+    slot = feat_idx[0]
+    previous = cache[slot]
+    if previous is None or x.shape[2] != 1 or CACHE_T != 2:
+        raise RuntimeError("Unexpected Wan condition encoder history.")
+    cache[slot] = torch.cat([previous[:, :, -1:], x], dim=2)
+    return encoder.conv_out(x, previous)
+
+
 def _encoder_caches_identical(
     before: list[torch.Tensor | None] | None, after: list[torch.Tensor | None] | None
 ) -> bool:
@@ -326,6 +391,8 @@ def _encoder_caches_identical(
     if before is None or after is None or len(before) != len(after):
         return False
     for x, y in zip(before, after, strict=True):
+        if x is y and x is not None:
+            continue
         if x is None or y is None:
             if x is not y:
                 return False
@@ -334,7 +401,7 @@ def _encoder_caches_identical(
     return True
 
 
-def _uint8_frames(video: torch.Tensor) -> np.ndarray:
+def _uint8_frames(video: torch.Tensor, *, ring: bool = False) -> np.ndarray:
     """Turn one decoded block ``(1, 3, F, H, W)`` in ``[-1, 1]`` into ``(F, H, W, 3)`` uint8 on the host.
 
     This is the arithmetic ``VideoProcessor.postprocess_video`` applies for
@@ -349,6 +416,10 @@ def _uint8_frames(video: torch.Tensor) -> np.ndarray:
     # the decoder dtype, then widen, scale and round.
     frames = (video[0] / 2 + 0.5).clamp(0, 1).permute(1, 2, 3, 0)
     frames = frames.float().mul_(255).round_().to(torch.uint8)
+    if ring:
+        from vllm_omni.diffusion.ipc import LingBotRingRGB
+
+        return frames.contiguous().cpu().numpy().view(LingBotRingRGB)
     pixels = frames.cpu().numpy()
     frame_count, height, width, channels = pixels.shape
     # A planar GPU result stays planar after the host copy. NumPy's generic
@@ -650,6 +721,16 @@ class LingBotWorldCausalDMDPipeline(
         share_first_block = model_config.get("lingbot_share_first_block_kv", False)
         if not isinstance(share_first_block, bool):
             raise ValueError("model_config.lingbot_share_first_block_kv must be a bool.")
+        self._sp2_fast_path = model_config.get("lingbot_sp2_fast_path", model_config.get("lingbot_sp_fast_path", False))
+        if not isinstance(self._sp2_fast_path, bool):
+            raise ValueError("model_config.lingbot_sp_fast_path must be a bool.")
+        self.supports_dynamic_lora = not self._sp2_fast_path
+        if self._sp2_fast_path and (reuse_last_step_kv or share_first_block):
+            raise ValueError("LingBot SP fast path requires clean K/V commits without first-block sharing.")
+        if self._sp2_fast_path and getattr(od_config, "lora_path", None):
+            raise ValueError("LingBot SP fast path does not support LoRA.")
+        if self._sp2_fast_path and getattr(od_config, "weight_transfer_config", None) is not None:
+            raise ValueError("LingBot SP fast path does not support weight transfer.")
         if share_first_block and (reuse_last_step_kv or not od_config.enforce_eager):
             raise ValueError("First-block K/V sharing currently requires eager execution and clean-x0 K/V commits.")
         first_block_limit = model_config.get("lingbot_first_block_kv_cpu_limit_bytes", 4 << 30)
@@ -769,6 +850,31 @@ class LingBotWorldCausalDMDPipeline(
         self.vae_scale_factor_spatial = int(getattr(self.vae.config, "scale_factor_spatial", 8))
         self._ar_height = int(model_config.get("ar_diffusion_height", 480))
         self._ar_width = int(model_config.get("ar_diffusion_width", 832))
+        sequence_parallel_size = int(getattr(parallel_config, "sequence_parallel_size", 1) or 1)
+        self._sp2_gather_installed = False
+        if self._sp2_fast_path:
+            if (
+                managed_component_placement
+                or (self._ar_height, self._ar_width) != (480, 832)
+                or sequence_parallel_size not in (2, 4)
+                or getattr(parallel_config, "ulysses_degree", 1) != sequence_parallel_size
+                or getattr(parallel_config, "ring_degree", 1) != 1
+                or getattr(parallel_config, "tensor_parallel_size", 1) != 1
+                or self.device.type != "cuda"
+                or not od_config.step_execution
+                or od_config.distributed_executor_backend not in (None, "mp")
+                or not torch.distributed.is_initialized()
+                or torch.distributed.get_world_size() != sequence_parallel_size
+            ):
+                raise ValueError(
+                    "LingBot SP fast path requires resident CUDA MP SP2 or SP4 TP1 step execution at 480x832."
+                )
+            from vllm_omni.experimental.ar_diffusion.kv_cache import sage_sp2
+
+            sage_sp2.validate_runtime(self.device)
+            self._lingbot_reply_rank = torch.distributed.get_rank() == 0
+            logger.info("LingBot SP%d ring RGB enabled: reply=%s", sequence_parallel_size, self._lingbot_reply_rank)
+            logger.info("LingBot SP camera history enabled slots=%d", CameraProjectionHistory.capacity)
         self._ar_diffusion_kv_state: ARDiffusionKVState | None = None
         # The loaded text encoder and transformer projections are immutable in
         # normal inference. Weight or adapter mutation must advance this token.
@@ -787,11 +893,28 @@ class LingBotWorldCausalDMDPipeline(
         vae_sharding = model_config.get("lingbot_vae_spatial_sharding", True)
         if not isinstance(vae_sharding, bool):
             raise ValueError("lingbot_vae_spatial_sharding must be a boolean.")
-        sequence_parallel_size = int(getattr(parallel_config, "sequence_parallel_size", 1) or 1)
         if sequence_parallel_size > 1 and vae_sharding:
             self._install_sharded_vae_decode(sequence_parallel_size)
         fast_path_level = _vae_decode_fast_path(model_config)
-        if fast_path_level is not None:
+        if self._sp2_fast_path:
+            if (
+                self._vae_shard_world_size != sequence_parallel_size
+                or self._vae_shard_split_dim != "width"
+                or self.vae.dtype != torch.bfloat16
+                or self.vae_scale_factor_temporal != 4
+                or getattr(self.vae.config, "patch_size", None) is not None
+                or fast_path_level != "fused"
+            ):
+                raise ValueError("LingBot SP fast path requires fused width-sharded BF16 Wan decode.")
+            self._sp2_group_decode_logged = False
+            from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import install_wan_vae_encoder_fastpath
+
+            report = install_wan_vae_encoder_fastpath(self.vae, level="channels_last", allow_unpatched=True)
+            if not report.installed or not report.channels_last or not report.patched.get("WanResidualBlock"):
+                raise RuntimeError(f"LingBot Wan encoder fast path unavailable: {report}")
+            logger.info("LingBot World VAE encode fast path installed: fused %s", report.patched)
+            self._install_sp2_wan_decoder()
+        elif fast_path_level is not None:
             # Install after sharding so its conv wrappers get persistent buffers. The VAE parameters
             # already use the stage dtype, so no autocast parameter cast is needed.
             counts = install_wan_decoder_fast_path(self.vae, conv_dtype=None, level=fast_path_level)
@@ -814,6 +937,18 @@ class LingBotWorldCausalDMDPipeline(
 
     def ar_diffusion_kv_cache_spec(self) -> ARDiffusionKVCacheSpec:
         """Describe the fixed worker-local cache geometry for realtime ticks."""
+        if self._sp2_fast_path and not self._sp2_gather_installed:
+            from vllm_omni.diffusion.models.lingbot_world.aten_fp8 import install
+
+            if len(self.transformer.blocks) != 40 or self.transformer.config.num_frames_per_block != 3:
+                raise ValueError("FP8 QKV gather requires 40 layers and three latent frames per block.")
+            for block in self.transformer.blocks:
+                block.self_attn.install_sp2_qkv()
+            installed = install(self.transformer)
+            self._sp2_gather_installed = True
+            logger.info("LingBot SP FP8 QKV gather installed: layers=40 aten_fast_accum=True")
+            logger.info("LingBot fixed FP8 columns installed layers=%d", installed)
+            logger.info("LingBot ATen FP8 installed: mode=all layers=%d", installed)
         patch_frames, patch_height, patch_width = self.transformer.config.patch_size
         if patch_frames != 1:
             raise ValueError("LingBot AR-Diffusion requires temporal patch size 1.")
@@ -833,6 +968,7 @@ class LingBotWorldCausalDMDPipeline(
         if recent_window_frames <= 0:
             raise ValueError("LingBot AR-Diffusion cache needs a positive recent window after reserving sink frames.")
         condition_latent_frames = int(self.transformer.config.num_frames_per_block)
+
         condition_channels = self.vae_scale_factor_temporal + int(self.transformer.config.out_channels)
         element_size = torch.empty((), dtype=self.transformer.dtype).element_size()
         condition_bytes_per_session = (
@@ -850,6 +986,9 @@ class LingBotWorldCausalDMDPipeline(
             * int(self.transformer.config.attention_head_dim)
             * element_size
         )
+        if getattr(self, "_sp2_fast_path", False):
+            snapshot_bytes = camera_bytes_per_session // (2 * int(self.transformer.config.num_layers))
+            camera_bytes_per_session = CameraProjectionHistory.capacity * (camera_bytes_per_session + snapshot_bytes)
         memory_config = getattr(self, "_worldkv_config", None)
         memory_bytes = 0
         if memory_config is not None:
@@ -887,10 +1026,26 @@ class LingBotWorldCausalDMDPipeline(
                 memory_bytes
                 + condition_bytes_per_session
                 + camera_bytes_per_session
+                + self._condition_prefix_bytes()
                 + 2 * self._condition_encoder_cache_bytes()  # Committed and in-flight histories.
                 + self._streaming_decode_bytes_per_session()
             ),
         )
+
+    def _condition_prefix_bytes(self) -> int:
+        """Bound outputs at both temporal downsamplers, including a possible promotion."""
+        if not getattr(self, "_sp2_fast_path", False):
+            return 0
+        h, w = self._ar_height, self._ar_width
+        frames = self.vae_scale_factor_temporal * self.transformer.config.num_frames_per_block
+        elements = 0
+        for layer in self.vae.encoder.down_blocks:
+            if isinstance(layer, WanResample):
+                h, w = h // 2, w // 2
+                if layer.mode == "downsample3d":
+                    frames //= 2
+                    elements += frames * layer.time_conv.out_channels * h * w
+        return elements * torch.empty((), dtype=self.vae.dtype).element_size()
 
     def _condition_encoder_cache_bytes(self) -> int:
         """Bound one Wan encoder history from its per-convolution input grids."""
@@ -974,6 +1129,10 @@ class LingBotWorldCausalDMDPipeline(
             state.encoder_cache = None
             state.pending_encoder_cache = None
             state.condition_fixed_point = None
+            state.condition_prefix = None
+            if state.camera_history is not None:
+                state.camera_history.clear()
+                state.camera_history = None
 
     def reset_ar_diffusion_session(self, session_id: str) -> None:
         self._release_condition_encoder_state(session_id)
@@ -987,6 +1146,8 @@ class LingBotWorldCausalDMDPipeline(
         if req.num_reqs != 1 or len(req.prompts) != 1:
             raise ValueError("LingBot World supports a single prompt request, not request batching.")
         sampling = req.sampling_params
+        if getattr(self, "_sp2_fast_path", False) and getattr(sampling, "lora_request", None) is not None:
+            raise ValueError("LingBot SP fast path does not support LoRA.")
         if int(sampling.num_outputs_per_prompt or 1) != 1:
             raise ValueError("LingBot World requires num_outputs_per_prompt=1.")
         generator = getattr(sampling, "generator", None)
@@ -1099,11 +1260,11 @@ class LingBotWorldCausalDMDPipeline(
 
         num_inference_steps = getattr(sampling, "num_inference_steps", None)
         if num_inference_steps is None:
-            num_inference_steps = len(LINGBOT_DMD_TIMESTEPS)
-        if num_inference_steps != len(LINGBOT_DMD_TIMESTEPS):
+            num_inference_steps = len(LINGBOT_DMD_TIMESTEP_INDICES)
+        if num_inference_steps != len(LINGBOT_DMD_TIMESTEP_INDICES):
             raise ValueError(
                 "num_inference_steps must be 4 for LingBot World causal DMD "
-                f"timesteps {list(LINGBOT_DMD_TIMESTEPS)}, got {num_inference_steps}."
+                f"scheduler indices {list(LINGBOT_DMD_TIMESTEP_INDICES)}, got {num_inference_steps}."
             )
 
         num_frames = getattr(sampling, "num_frames", None)
@@ -1258,6 +1419,7 @@ class LingBotWorldCausalDMDPipeline(
         """
         if start_frame == 0:
             session_state.condition_fixed_point = None
+            session_state.condition_prefix = None
         elif session_state.condition_fixed_point is not None:
             assert session_state.encoder_cache is not None
             # The history is unchanged by construction; the pending copy is
@@ -1267,10 +1429,12 @@ class LingBotWorldCausalDMDPipeline(
             inputs,
             start_frame=start_frame,
             encoder_cache=session_state.encoder_cache,
+            prefix_state=session_state if start_frame and getattr(self, "_sp2_fast_path", False) else None,
             dtype=dtype,
         )
         if start_frame > 0 and _encoder_caches_identical(session_state.encoder_cache, pending_cache):
             session_state.condition_fixed_point = condition.clone()
+            session_state.condition_prefix = None
         return condition, pending_cache
 
     @torch.no_grad()
@@ -1281,6 +1445,7 @@ class LingBotWorldCausalDMDPipeline(
         start_frame: int,
         encoder_cache: list[torch.Tensor | None] | None,
         dtype: torch.dtype,
+        prefix_state: _LingBotARSessionState | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor | None]]:
         """Continue the causal encoder without modifying its committed history."""
         if getattr(self.vae.config, "patch_size", None) is not None or self.vae_scale_factor_temporal != 4:
@@ -1317,12 +1482,20 @@ class LingBotWorldCausalDMDPipeline(
         )
         context = getattr(self.vae, "_execution_context", None)
         encoded_frames = []
+        candidates: dict[int, _ConditionPrefix] = {}
         with context() if callable(context) else nullcontext():
             for index in range(block_frames):
                 # Match Wan's encode loop: one opening pixel frame, then four
                 # fresh zero pixel frames per subsequent latent frame.
                 pixel_frames = image if start_frame == 0 and index == 0 else zeros
-                encoded_frames.append(self.vae.encoder(pixel_frames, feat_cache=pending_cache, feat_idx=[0]))
+                if prefix_state is None:
+                    encoded_frames.append(self.vae.encoder(pixel_frames, feat_cache=pending_cache, feat_idx=[0]))
+                else:
+                    encoded_frames.append(
+                        _encode_zero_group(
+                            self.vae.encoder, zeros, pending_cache, index, prefix_state.condition_prefix, candidates
+                        )
+                    )
             # The posterior projection is pointwise in time. GPU bitwise parity
             # with the whole-clip projection still requires the real-weight gate.
             moments = self.vae.quant_conv(torch.cat(encoded_frames, dim=2))
@@ -1343,6 +1516,16 @@ class LingBotWorldCausalDMDPipeline(
             first_frame=start_frame == 0,
             dtype=dtype,
         )
+        if prefix_state is not None:
+            assert encoder_cache is not None
+            start = prefix_state.condition_prefix.slots if prefix_state.condition_prefix is not None else 0
+            for candidate in candidates.values():
+                end = candidate.slots
+                if not _prefix_slots_equal(encoder_cache[start:end], pending_cache[start:end]):
+                    break
+                prefix_state.condition_prefix = candidate
+                start = end
+                logger.info("LingBot condition prefix settled layers=%d frame=%d", candidate.layers, start_frame)
         return condition, pending_cache
 
     def _prepare_camera(
@@ -1434,6 +1617,8 @@ class LingBotWorldCausalDMDPipeline(
 
     def advance_first_block_projection_revision(self) -> None:
         """Retire cross-request self K/V after changing any DiT projection dependency."""
+        if getattr(self, "_sp2_gather_installed", False):
+            raise RuntimeError("Gathered QKV requires immutable transformer weights. Restart after weight changes.")
         runner = getattr(self, "_dmd_block_runner", None)
         if runner is not None:
             runner.invalidate_first_block_kv()
@@ -1539,9 +1724,10 @@ class LingBotWorldCausalDMDPipeline(
         cache: LingBotTransformerCache | None,
         ar_cross_attention: list[LingBotAttentionCache] | None,
         start_frame: int,
-        schedule: tuple[tuple[float, float], ...],
+        schedule: tuple[LingBotDMDStep, ...],
         generator: torch.Generator,
         progress_bar: TqdmProgressBar[Any],
+        initial_latents: torch.Tensor | None = None,
         camera_pose: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self._dmd_blocks.generate_block(
@@ -1554,6 +1740,7 @@ class LingBotWorldCausalDMDPipeline(
             schedule=schedule,
             generator=generator,
             progress_bar=progress_bar,
+            initial_latents=initial_latents,
             camera_pose=camera_pose,
         )
 
@@ -1639,6 +1826,22 @@ class LingBotWorldCausalDMDPipeline(
             self._prompt_embeds_cache.popitem(last=False)
         return prompt_embeds
 
+    def _finite_noise_shape(self, inputs: _LingBotRequestInputs) -> tuple[int, int, int, int, int]:
+        shape = (
+            1,
+            self.transformer.config.out_channels,
+            inputs.num_latent_frames,
+            inputs.height // self.vae_scale_factor_spatial,
+            inputs.width // self.vae_scale_factor_spatial,
+        )
+        required = math.prod(shape) * torch.float32.itemsize
+        if required > _MAX_INITIAL_NOISE_BYTES:
+            raise ValueError(
+                f"LingBot initial noise requires {required} bytes, exceeding the per-request limit of "
+                f"{_MAX_INITIAL_NOISE_BYTES} bytes. Reduce num_frames or resolution."
+            )
+        return shape
+
     def forward(self, req: DiffusionRequestBatch) -> DiffusionOutput:
         inputs = self._parse_request(req)
         if inputs.camera_action_script is not None:
@@ -1665,6 +1868,7 @@ class LingBotWorldCausalDMDPipeline(
                 "LingBot realtime ticks currently require output_type='latent'; "
                 "stateful streaming VAE decode is a separate integration step."
             )
+        noise_shape = self._finite_noise_shape(inputs) if tick is None else None
         session_state: _LingBotARSessionState | None = None
         if tick is not None:
             if tick.prompt is not None and " ".join(tick.prompt.split()) != " ".join(inputs.prompt.split()):
@@ -1768,8 +1972,21 @@ class LingBotWorldCausalDMDPipeline(
                 )
                 trajectory = interpolate_camera_trajectory(trajectory, inputs.num_latent_frames)
             retrieval_poses = trajectory.poses
+        # A finite rollout draws the native [C, T, H, W] noise before any
+        # per-block re-noising. Ticks have no declared rollout endpoint and
+        # deliberately retain their online, one-block-at-a-time RNG contract.
+        initial_noise = (
+            randn_tensor(
+                noise_shape,
+                generator=inputs.generator,
+                device=self.device,
+                dtype=torch.float32,
+            )
+            if noise_shape is not None
+            else None
+        )
         generated_blocks: list[torch.Tensor] = []
-        total_steps = (inputs.num_latent_frames // block_frames) * len(LINGBOT_DMD_TIMESTEPS)
+        total_steps = (inputs.num_latent_frames // block_frames) * len(LINGBOT_DMD_TIMESTEP_INDICES)
         first_start_frame = tick.chunk_index * block_frames if tick is not None else 0
         with self.progress_bar(total=total_steps) as progress_bar:
             # Phase 3: generate left-to-right in latent-frame blocks. The
@@ -1793,6 +2010,9 @@ class LingBotWorldCausalDMDPipeline(
                         schedule=schedule,
                         generator=inputs.generator,
                         progress_bar=progress_bar,
+                        initial_latents=(
+                            initial_noise[:, :, local_start_frame:stop_frame] if initial_noise is not None else None
+                        ),
                         **(
                             {"camera_pose": retrieval_poses[local_start_frame + block_frames // 2]}
                             if retrieval_poses is not None
@@ -1800,6 +2020,7 @@ class LingBotWorldCausalDMDPipeline(
                         ),
                     )
                 )
+        del initial_noise
         generated_latents = torch.cat(generated_blocks, dim=2)
         # The direct/offline cache is request-local and no longer needed once
         # all latent blocks have been generated. Release it before VAE decode
@@ -1900,6 +2121,20 @@ class LingBotWorldCausalDMDPipeline(
         self._vae_shard_split_dim = _VAE_SHARD_SPLIT_DIM
         self._vae_shard_world_size = world_size
         logger.info("LingBot World VAE decode sharded along %s across %d ranks.", _VAE_SHARD_SPLIT_DIM, world_size)
+
+    def _install_sp2_wan_decoder(self) -> None:
+        """Bind the shared Wan decoder optimizations inside the existing halo wrappers."""
+        from vllm_omni.diffusion.distributed.autoencoders.wan_spatial_shard import WanDistCausalConv3d, WanDistConv2d
+        from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import install_wan_vae_fastpath
+
+        report = install_wan_vae_fastpath(self.vae, level="channels_last")
+        required = ("WanResidualBlock", "WanResample", "WanDistCausalConv3d", "WanDistConv2d")
+        if not report.installed or not report.channels_last or not all(report.patched.get(key) for key in required):
+            raise RuntimeError(f"LingBot SP Wan decoder fast path unavailable: {report}")
+        for module in self.vae.decoder.modules():
+            if isinstance(module, (WanDistCausalConv3d, WanDistConv2d)):
+                module.reuse_input_buffer = True
+        logger.info("LingBot World VAE decode fast path installed: fused SP Wan channels_last %s", report.patched)
 
     def _streaming_decoder(self) -> WanStreamingDecoder | None:
         """The session-owned streaming decoder, or ``None`` on a VAE that cannot stream.
@@ -2010,6 +2245,10 @@ class LingBotWorldCausalDMDPipeline(
             from vllm_omni.diffusion.models.lingbot_world.pixel_output import planar_pixels_to_host
 
             return planar_pixels_to_host(video)
+        if getattr(self, "_sp2_fast_path", False):
+            if not self._lingbot_reply_rank:
+                return None
+            return _uint8_frames(video, ring=True)
         return _uint8_frames(video)
 
     def _streaming_decode_chunk(
@@ -2038,6 +2277,16 @@ class LingBotWorldCausalDMDPipeline(
                         output_format="planar_uint8" if pixel_policy.planar_uint8 else "video",
                         produce_output=pixel_policy.produce_output,
                     )
+            if getattr(self, "_sp2_fast_path", False) and state.started:
+                if vae_latents.shape != (1, 16, 3, 60, 104) or torch.is_grad_enabled():
+                    raise ValueError("Expected a three-latent 480x832 LingBot inference block.")
+                video = decoder.decode_chunk(vae_latents, state, group_continuation=True)
+                if video.shape != (1, 3, 12, 480, 832):
+                    raise RuntimeError("Grouped LingBot continuation did not produce twelve complete frames.")
+                if not self._sp2_group_decode_logged:
+                    logger.info("LingBot SP grouped Wan continuation active: 3 latents, 12 frames")
+                    self._sp2_group_decode_logged = True
+                return video
             return decoder.decode_chunk(vae_latents, state)
         except Exception:
             # A half-advanced cache cannot be resumed: the session's next chunk
@@ -2081,6 +2330,7 @@ class LingBotWorldCausalDMDPipeline(
                 "camera_action_script must contain one action list per generated chunk; "
                 f"got {len(inputs.camera_action_script)} chunks for {total_chunks} requested chunks."
             )
+        noise_shape = self._finite_noise_shape(inputs)
         dtype = self.transformer.dtype
         prompt_embeds = self.encode_prompt(
             inputs.prompt,
@@ -2112,9 +2362,16 @@ class LingBotWorldCausalDMDPipeline(
         state.step_index = 0
         state.step_in_chunk = 0
         state.total_chunks = total_chunks
-        state.chunk_num_steps = len(LINGBOT_DMD_TIMESTEPS)
+        state.chunk_num_steps = len(LINGBOT_DMD_TIMESTEP_INDICES)
         state.extra = {
             "inputs": inputs,
+            # Request-owned only: no future horizon is allocated for AR ticks.
+            "initial_noise": randn_tensor(
+                noise_shape,
+                generator=inputs.generator,
+                device=self.device,
+                dtype=torch.float32,
+            ),
             "schedule": _build_shifted_flow_schedule(flow_shift=inputs.flow_shift),
             "dtype": dtype,
             "block_frames": block_frames,
@@ -2247,7 +2504,9 @@ class LingBotWorldCausalDMDPipeline(
         # cannot open the reuse window around them the way generate_block
         # does around its own loop. Holding the cache here makes the window
         # span exactly this block, per request.
-        extra["camera_cache"] = CameraModulationCache()
+        if getattr(self, "_sp2_fast_path", False) and session_state.camera_history is None:
+            session_state.camera_history = CameraProjectionHistory()
+        extra["camera_cache"] = CameraModulationCache(session_state.camera_history)
         extra["camera_tail"] = camera_tail
         extra["start_frame"] = start_frame
         extra["ar_cross_attention"] = self._ar_text_caches(
@@ -2255,22 +2514,15 @@ class LingBotWorldCausalDMDPipeline(
             invalidate=False,
             condition_revision=(inputs.prompt, int(inputs.max_sequence_length), str(state.prompt_embeds.dtype)),
         )
-        state.latents = randn_tensor(
-            (
-                1,
-                self.transformer.config.out_channels,
-                condition.shape[2],
-                condition.shape[3],
-                condition.shape[4],
-            ),
-            generator=generator,
-            device=self.device,
-            dtype=torch.float32,
-        )
+        state.latents = extra["initial_noise"][:, :, start_frame:stop_frame]
+        if stop_frame == inputs.num_latent_frames:
+            # The final view survives only until its first denoise transition;
+            # neither the session nor completed request retains this buffer.
+            extra.pop("initial_noise")
         state.timesteps = torch.tensor(
-            [timestep for timestep, _ in extra["schedule"]],
+            [step.timestep for step in extra["schedule"]],
             device=self.device,
-            dtype=torch.float32,
+            dtype=torch.int64,
         )
         state.step_in_chunk = 0
         state.step_index = 0
@@ -2312,7 +2564,7 @@ class LingBotWorldCausalDMDPipeline(
             cache=None,
             ar=ar_context,
             start_frame=int(extra["start_frame"]),
-            timestep_value=float(schedule[step_in_chunk][0]),
+            timestep_value=schedule[step_in_chunk].timestep,
             step_index=step_in_chunk,
             camera_cache=extra["camera_cache"],
             camera_pose=extra.get("retrieval_pose"),
@@ -2329,11 +2581,11 @@ class LingBotWorldCausalDMDPipeline(
             raise ValueError("LingBot World requires the runner-provided torch.Generator.")
         schedule = extra["schedule"]
         step_in_chunk = state.step_in_chunk
-        next_sigma = schedule[step_in_chunk + 1][1] if step_in_chunk + 1 < len(schedule) else None
+        next_sigma = schedule[step_in_chunk + 1].noise_sigma if step_in_chunk + 1 < len(schedule) else None
         state.latents = self._dmd_blocks.apply_transition(
             latents,
             noise_pred,
-            schedule[step_in_chunk][1],
+            schedule[step_in_chunk].sigma,
             next_sigma=next_sigma,
             generator=generator,
         )
@@ -2429,6 +2681,8 @@ class LingBotWorldCausalDMDPipeline(
         self._prepare_next_chunk(state)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if getattr(self, "_sp2_gather_installed", False):
+            raise RuntimeError("Gathered QKV does not support reloading weights.")
         loader = AutoWeightsLoader(self)
         loaded = cast(set[str], loader.load_weights(weights))
         self.advance_conditioning_projection_revision()

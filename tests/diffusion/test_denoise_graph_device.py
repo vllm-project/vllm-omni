@@ -34,7 +34,7 @@ def _graph_config() -> SimpleNamespace:
     )
 
 
-@hardware_test(res={"cuda": "L4", "xpu": "B60"})
+@hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"})
 @torch.inference_mode()
 def test_step_replay_matches_eager_across_shapes_and_invalidation():
     device = torch.device(current_omni_platform.device_type, 0)
@@ -64,7 +64,7 @@ def test_step_replay_matches_eager_across_shapes_and_invalidation():
     assert (stats["captures"], stats["eager_calls"]) == (5, 0)
 
 
-@hardware_test(res={"cuda": "L4", "xpu": "B60"})
+@hardware_test(res={"cuda": "L4", "xpu": "B60", "rocm": "MI325"})
 @torch.inference_mode()
 def test_tensor_only_inside_nested_dict_is_captured_and_replayed():
     device = torch.device(current_omni_platform.device_type, 0)

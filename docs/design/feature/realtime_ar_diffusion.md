@@ -246,6 +246,10 @@ For LingBot World v2:
 - `lingbot_world/pipeline.py` constructs conditioning, owns small non-KV session state, and
   produces one block plus the standard metadata envelope.
 
+For finite LingBot requests, each rank checks the full FP32 initial noise
+shape against a 512 MiB per-request budget before encoding the prompt.
+Open-ended ticks draw one block at a time and do not allocate a rollout buffer.
+
 ## Ulysses sequence parallelism
 
 LingBot supports pure Ulysses sequence parallelism for both direct and
@@ -264,12 +268,35 @@ uses each shard's global token offset, including shards that split a frame. Only
 `ulysses_mode="strict"` is supported; `advanced_uaa`, Ring, and AllGather-KV modes
 remain unsupported for this model.
 
+### LingBot SM90 serving profile
+
+On CUDA, the stepwise YAML enables `lingbot_sp_fast_path` for two or four
+Ulysses ranks. It exchanges quantized hidden tokens before
+projecting each rank's QKV heads. The cache manager still owns the original
+BF16 pages and selects the full visible window. The compiled attention operator
+receives the valid length separately from capacity. The two steady layouts
+(28,088 and 28,096 tokens) use temporary SageAttention operands. Window growth
+uses standard paged attention. Four probes precede the clean writeback.
+
+The session owns up to four camera projection entries. All ranks must agree
+on a bitwise match of the local camera tokens. Rotary tables remain specific
+to the current frame offset. The first VAE decode initializes the temporal
+history one latent at a time. Later calls decode all three latents together
+and retain the causal history. All ranks participate in the spatial collectives
+before rank zero sends the RGB chunk through the local result queue.
+See the [SM90 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Robbyant/LingBot-World-2.0.md#experimental-sm90-serving)
+for constraints and dependencies.
+
 ## NPU host lengths
 
 On NPU, LingBot passes the singleton forward's valid query and KV lengths
 from the CPU-owned forward context into paged attention after preparation.
 Direct replay uses the visible tensor shapes. The NPU custom op declares
 the KV pools as mutable inputs.
+
+LingBot preserves the input residual dtype after self-attention, camera
+modulation and the FFN on Ascend. This keeps BF16 residuals compatible with
+the cross-attention LayerNorm in both eager and leased execution.
 
 ## Non-goals
 

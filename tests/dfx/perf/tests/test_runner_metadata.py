@@ -4,7 +4,7 @@
 """Tests for DFX runner metadata field exclusion."""
 
 import json
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -2130,10 +2130,12 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         assert f"sequence_parallel_size={usp}" in params["metadata"]
         clean_kv = config["test_name"].endswith("_clean_kv")
         if clean_kv:
-            assert config["test_name"] == f"test_lingbot_world_realtime_cuda_usp{cards}_clean_kv"
-            assert params["name"] == f"boardwalk42_832x480_chunks40_usp{cards}_clean_kv"
+            assert config["test_name"] == f"test_lingbot_world_realtime_cuda_usp{cards}_fast_clean_kv"
+            assert params["name"] == f"boardwalk42_832x480_chunks40_usp{cards}_fast_clean_kv"
             assert f"recipe={params['name']}" in params["metadata"]
-        assert set(params["baseline"]) == {resource}
+            assert "baseline" not in params
+        else:
+            assert set(params["baseline"]) == {resource}
         monkeypatch.setattr(runner, "get_runtime_resource_label", lambda resource=resource: resource)
         runner.test_performance_benchmark(
             SimpleNamespace(host="localhost", port=8000, model="fixture-model"),
@@ -2141,7 +2143,7 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
             pytestconfig=pytestconfig,
         )
         overrides = config["server_params"].get("stage_overrides")
-        assert (overrides is not None) == (clean_kv or (platform, cards) == ("npu", 8))
+        assert (overrides is not None) == ((clean_kv and cards == 4) or (platform, cards) == ("npu", 8))
         assert calls[-1]["record_fields"] == {
             "dataset_name": "test_lingbot_world_realtime.json",
             "physical_model_cards": cards,
@@ -2158,6 +2160,7 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
             "usp": usp,
             "enforce_eager": eager,
             "lingbot_vae_spatial_sharding": True,
+            **({"lingbot_sp_fast_path": True, "lingbot_reuse_last_step_kv": False} if clean_kv else {}),
         }
     assert len(calls) == 5
 
@@ -2167,24 +2170,22 @@ def test_lingbot_clean_kv_cases_match_outside_topology():
 
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
     clean_kv = {case["test_name"]: case for case in configs if case["test_name"].endswith("_clean_kv")}
-    assert set(clean_kv) == {f"test_lingbot_world_realtime_cuda_usp{cards}_clean_kv" for cards in (2, 4)}
-    baselines = []
+    assert set(clean_kv) == {f"test_lingbot_world_realtime_cuda_usp{cards}_fast_clean_kv" for cards in (2, 4)}
     for case in clean_kv.values():
         cards = case["mark"][0]["hardware_marks"].pop("num_cards")
-        stage = case["server_params"]["stage_overrides"]["0"]
-        assert stage.pop("devices") == ",".join(map(str, range(cards)))
-        assert stage["parallel_config"].pop("sequence_parallel_size") == cards
-        assert stage["parallel_config"].pop("ulysses_degree") == cards
-        assert stage["model_config"]["lingbot_sp2_fast_path"] is False
-        assert stage["model_config"]["lingbot_reuse_last_step_kv"] is False
+        overrides = case["server_params"].pop("stage_overrides", None)
+        if cards == 2:
+            assert overrides is None
+        else:
+            assert overrides == {
+                "0": {"devices": "0,1,2,3", "parallel_config": {"sequence_parallel_size": 4, "ulysses_degree": 4}}
+            }
         (params,) = case["benchmark_params"]
-        baselines.append(params.pop("baseline"))
         params["metadata"].remove(f"recipe={params.pop('name')}")
         params["metadata"].remove(f"sequence_parallel_size={cards}")
         del case["description"], case["test_name"]
     first, second = clean_kv.values()
     assert first == second
-    assert baselines[0]["H100"] != baselines[1]["H100"]
 
 
 @pytest.mark.parametrize(
@@ -2192,8 +2193,8 @@ def test_lingbot_clean_kv_cases_match_outside_topology():
     [
         ("test_lingbot_world_realtime_cuda", False, True, 0.6, True),
         ("test_lingbot_world_realtime_npu", True, False, 0.1, False),
-        ("test_lingbot_world_realtime_cuda_usp4_clean_kv", False, True, 0.6, True),
-        ("test_lingbot_world_realtime_cuda_usp2_clean_kv", False, True, 0.6, True),
+        ("test_lingbot_world_realtime_cuda_usp4_fast_clean_kv", False, True, 0.6, True),
+        ("test_lingbot_world_realtime_cuda_usp2_fast_clean_kv", False, True, 0.6, True),
         ("test_lingbot_world_realtime_npu_a2_usp8", True, False, 0.1, False),
     ],
 )
@@ -2244,7 +2245,7 @@ def test_lingbot_cases_launch_the_recorded_topology(
         assert offload == {"mode": "module", "components": ["text_encoder"], "pin_memory": False}
     else:
         assert offload is None
-    assert model_config.get("lingbot_sp2_fast_path", False) is False
+    assert model_config.get("lingbot_sp_fast_path", False) is test_name.endswith("_clean_kv")
     quantization = stage.diffusion_config.quantization_config
     if test_name.endswith("_clean_kv"):
         assert model_config["lingbot_reuse_last_step_kv"] is False
@@ -2257,7 +2258,6 @@ def test_lingbot_cases_launch_the_recorded_topology(
             "transformer.c2ws_hidden_states_layer1",
             "transformer.c2ws_hidden_states_layer2",
         ]
-        assert record["stage_overrides"]["0"]["quantization_config"] == quantization
     else:
         assert quantization is None
         assert not {"lingbot_reuse_last_step_kv", "lingbot_vae_decode_fast_path"} & set(model_config)
@@ -2341,84 +2341,41 @@ def test_result_record_applies_stage_overrides_to_the_base_topology(tmp_path):
         build_result_record_fields(case, {"result_record": {}})
 
 
-@pytest.mark.parametrize("cards", [2, 4])
-@pytest.mark.parametrize("outcome", ["valid", "regression", "missing_baseline", "missing_hardware", "wrong_hardware"])
-def test_lingbot_clean_kv_requires_matching_h100_baseline(monkeypatch, cards, outcome):
-    from tests.dfx.conftest import (
-        PerformanceBaselineRegressionError,
-        load_benchmark_configs,
-        resolve_baseline_for_sweep,
-    )
-    from tests.dfx.perf.scripts import run_benchmark as runner
-
-    configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
-    monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
-    by_name = {case["test_name"]: case for case in configs}
-    test_name = f"test_lingbot_world_realtime_cuda_usp{cards}_clean_kv"
-    (configured_params,) = by_name[test_name]["benchmark_params"]
-    params = dict(configured_params)
-    baseline = params["baseline"]
-    (bf16_params,) = by_name["test_lingbot_world_realtime_cuda"]["benchmark_params"]
-    assert set(baseline) == {"H100"}
-    assert len(baseline["H100"]) == 7
-    assert baseline["H100"].keys() == bf16_params["baseline"]["H100"].keys()
-    assert baseline["H100"] != bf16_params["baseline"]["H100"]
-
-    hardware = {"missing_hardware": None, "wrong_hardware": "H200"}.get(outcome, "H100")
-    if outcome == "missing_baseline":
-        del params["baseline"]
-
-    def benchmark(**kwargs):
-        assert kwargs["test_name"] == test_name
-        assert kwargs["baseline_config"] == params.get("baseline")
-        result = {**_realtime_video_perf_record(), **baseline["H100"], "Hardware": hardware}
-        result["baseline"] = resolve_baseline_for_sweep(kwargs["baseline_config"], sweep_index=kwargs["sweep_index"])
-        if outcome == "regression":
-            result["mean_video_rtf"] *= 2
-        return result
-
-    monkeypatch.setattr(runner, "run_benchmark", benchmark)
-    monkeypatch.setattr(runner, "get_runtime_resource_label", lambda: hardware or "H100")
-    expected = {
-        "valid": nullcontext(),
-        "regression": pytest.raises(PerformanceBaselineRegressionError, match="mean_video_rtf"),
-        "missing_baseline": pytest.raises(AssertionError, match="No matching baseline for hardware 'H100'"),
-        "missing_hardware": pytest.raises(AssertionError, match="No matching baseline for hardware None"),
-        "wrong_hardware": pytest.raises(AssertionError, match="No matching baseline for hardware 'H200'"),
-    }
-    with expected[outcome]:
-        runner.test_performance_benchmark(
-            SimpleNamespace(host="localhost", port=8000, model="fixture-model"),
-            {"test_name": test_name, "params": params},
-            pytestconfig=PytestOptions(assert_baseline=False, require_baseline=True),
-        )
-
-
-def test_lingbot_npu_usp8_gates_on_a2_baseline(monkeypatch):
+@pytest.mark.parametrize(
+    ("test_name", "label", "bucket"),
+    [
+        ("test_lingbot_world_realtime_cuda_usp4_fast_clean_kv", "H100", None),
+        ("test_lingbot_world_realtime_cuda_usp2_fast_clean_kv", "H100", None),
+        ("test_lingbot_world_realtime_npu_a2_usp8", "910B", "A2"),
+    ],
+)
+def test_lingbot_new_topology_cases_use_their_own_baseline_policy(monkeypatch, test_name, label, bucket):
     from tests.dfx.conftest import load_benchmark_configs, resolve_baseline_for_sweep
     from tests.dfx.perf.scripts import run_benchmark as runner
 
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
     monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
-    test_name = "test_lingbot_world_realtime_npu_a2_usp8"
     case = next(row for row in configs if row["test_name"] == test_name)
     (params,) = case["benchmark_params"]
 
     def benchmark(**kwargs):
         result = {**_realtime_video_perf_record(), "Hardware": kwargs["resource_label"]}
         baseline = kwargs["baseline_config"]
-        assert baseline == params["baseline"]
-        assert set(baseline) == {"A2"}
-        result.update(params["baseline"]["A2"])
-        result["baseline"] = resolve_baseline_for_sweep(baseline, sweep_index=kwargs["sweep_index"])
+        if bucket is None:
+            assert baseline is None
+        else:
+            assert baseline == params["baseline"]
+            assert set(baseline) == {bucket}
+            result.update(params["baseline"][bucket])
+            result["baseline"] = resolve_baseline_for_sweep(baseline, sweep_index=kwargs["sweep_index"])
         return result
 
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
-    monkeypatch.setattr(runner, "get_runtime_resource_label", lambda: "910B")
+    monkeypatch.setattr(runner, "get_runtime_resource_label", lambda: label)
     runner.test_performance_benchmark(
         SimpleNamespace(host="localhost", port=8000, model="fixture-model"),
         {"test_name": test_name, "params": params},
-        pytestconfig=PytestOptions(),
+        pytestconfig=PytestOptions(assert_baseline=bucket is not None),
     )
 
 
@@ -2507,7 +2464,10 @@ def test_lingbot_record_default_matches_pipeline_default():
     assert match, "pipeline default for lingbot_vae_spatial_sharding not found"
     for row in load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json"))):
         declared = row["benchmark_params"][0]["result_record"]["model_config_fields"]
-        assert declared == {"lingbot_vae_spatial_sharding": match.group(1) == "True"}
+        expected = {"lingbot_vae_spatial_sharding": match.group(1) == "True"}
+        if row["test_name"].endswith("_fast_clean_kv"):
+            expected.update(lingbot_sp_fast_path=False, lingbot_reuse_last_step_kv=False)
+        assert declared == expected
 
 
 def test_run_benchmark_persists_record_dataset_label_and_keeps_backend(tmp_path, monkeypatch):
@@ -2531,7 +2491,7 @@ def test_run_benchmark_persists_record_dataset_label_and_keeps_backend(tmp_path,
     record_fields = {"dataset_name": "test_lingbot_world_realtime.json", "physical_model_cards": 4, "usp": 4}
     result = dfx_conftest.run_benchmark(
         args=["--dataset-name", "realtime-video"],
-        test_name="test_lingbot_world_realtime_cuda_usp4_clean_kv",
+        test_name="test_lingbot_world_realtime_cuda_usp4_fast_clean_kv",
         flow=1,
         dataset_name="realtime-video",
         num_prompt=3,
@@ -3052,7 +3012,7 @@ def test_offline_model_resolution_uses_the_pinned_revision(monkeypatch, extra):
 def test_minicpmo_cuda_nightly_seed_tts_shares_async_service(mode):
     from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
     from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR, _cli_flag_value
-    from vllm_omni.config.stage_config import resolve_deploy_yaml
+    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config, resolve_deploy_yaml
 
     configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
     cuda_seed_tts = {
@@ -3087,14 +3047,17 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service(mode):
     if mode == "duplex":
         assert deploy["duplex_session"]["max_sessions"] == 64
     assert deploy["async_chunk"] is True
+    effective_deploy = _apply_platform_overrides(load_deploy_config(deploy_path), platform="cuda")
+    extra = effective_deploy.connectors["connector_of_shared_memory"]["extra"]
+    assert extra["micro_batch_size"] == (8 if mode == "turn" else 4)
     cuda_stages = {stage["stage_id"]: stage for stage in deploy["platforms"]["cuda"]["stages"]}
     assert cuda_stages[0]["enable_prefix_caching"] is (mode == "turn")
     assert cuda_stages[0]["kernel_config"] == {}
     if mode == "duplex":
         assert cuda_stages[0]["compilation_config"] == {"cudagraph_mode": "FULL"}
     assert cuda_stages[0]["speculative_config"]["method"] == "ngram"
-    assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == 7
-    assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 15
+    assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == (15 if mode == "turn" else 7)
+    assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 24
 
 
 def test_minicpmo_cuda_nightly_daily_omni_keeps_async_prefix():

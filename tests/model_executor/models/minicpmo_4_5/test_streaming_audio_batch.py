@@ -322,7 +322,7 @@ def test_isolated_graph_rejects_reentry_and_fences_work_on_error(mocker):
     assert replay.call_count == stream.record_event.call_count == 2
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @torch.inference_mode()
 def test_camera_and_audio_append_matches_serial_eager_on_cuda(monkeypatch):
     if not torch.cuda.is_available():

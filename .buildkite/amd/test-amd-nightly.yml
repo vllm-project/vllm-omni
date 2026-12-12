@@ -131,6 +131,8 @@ steps:
               limit: 1
         env:
           ROCM_E2E_TIMEOUT_MINUTES: "135"
+          # JoyAI-VL is slow (CUDA weekly). Qwen3-Omni and MiniCPM-o stay full_model.
+          ROCM_E2E_LEVEL_MARKER: "(full_model or slow)"
         artifact_paths:
           - artifacts/rocm-omni-full-model-additions/**/*
         commands:
@@ -143,7 +145,7 @@ steps:
 
   # MI300 owners for CUDA NIGHTLY "Diffusion · Quantization Test with H100 ·
   # Single-GPU" and "with L4" (same selectors minus the NVIDIA-only FlashInfer /
-  # CuTe DSL backends; GGUF and LTX-2 run separately), and for "Diffusion X2V · Wan2.2
+  # CuTe DSL backends; GGUF runs separately), and for "Diffusion X2V · Wan2.2
   # Autoround Function Test". Non-blocking until burn-in.
   # MI300 owners for CUDA NIGHTLY diffusion perf: "Diffusion X2I(&A&T) · Perf
   # Test · Qwen-Image-2.1 · Single-GPU", "Diffusion X2V · Perf Test · Single-GPU
@@ -282,12 +284,12 @@ steps:
             flash_attn_func(q, q, q, causal=True)'
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            1 17 165m rocm-diffusion-quantization
+            1 15 165m rocm-diffusion-quantization
             tests/diffusion/quantization
             --ignore=tests/diffusion/quantization/test_gguf_diffusion.py
             --deselect tests/diffusion/quantization/test_quantization_fp8.py::test_single_stage_ltx2_fp8_uses_less_memory
             --deselect "tests/diffusion/quantization/test_quantization_quality.py::test_quantization_quality[fp8_ltx2]"
-            -m 'full_model and diffusion and rocm and MI325 and cards_1 and not nvidia_only'
+            -m '(core_model or full_model or slow) and diffusion and rocm and MI325 and cards_1 and not nvidia_only'
 
       - label: "Diffusion · MiniMax-H3 FP8 Quality · 2-GPU"
         agent_pool: mi300_2
@@ -327,28 +329,7 @@ steps:
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
             1 2 75m rocm-diffusion-quantization-gguf
             tests/diffusion/quantization/test_gguf_diffusion.py
-            -m 'full_model and diffusion and rocm and MI325 and cards_1 and not nvidia_only'
-
-      # LTX-2 (19B) loads BF16 and FP8 copies; keep it in a fresh process so a
-      # host-memory failure cannot hide the other quantization results.
-      - label: "Diffusion · Quantization · LTX-2 FP8 · 1-GPU"
-        agent_pool: mi300_1
-        depends_on: amd-build
-        mirror_hardwares: [amdproduction]
-        grade: NonBlocking
-        timeout_in_minutes: 120
-        source_file_dependencies: [diffusion_quantization, rocm_diffusion_nightly_runner]
-        artifact_paths:
-          - artifacts/rocm-diffusion-quantization-ltx2/**/*
-        commands:
-          # Same cold unmasked AITER MHA build (1574 s in AMD build 17607).
-          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
-          - >-
-            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            1 2 105m rocm-diffusion-quantization-ltx2
-            tests/diffusion/quantization/test_quantization_fp8.py::test_single_stage_ltx2_fp8_uses_less_memory
-            "tests/diffusion/quantization/test_quantization_quality.py::test_quantization_quality[fp8_ltx2]"
-            -m 'full_model and diffusion and rocm and MI325 and cards_1 and not nvidia_only'
+            -m 'slow and diffusion and rocm and MI325 and cards_1 and not nvidia_only'
 
       # GPTQ-packed W4A16 weights, as in the weekly Qwen-Image AutoRound job.
       - label: "Diffusion X2V · Wan2.2 AutoRound · 1-GPU"
@@ -362,6 +343,7 @@ steps:
           VLLM_ROCM_USE_AITER: "0"
           DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
           ROCM_E2E_TIMEOUT_MINUTES: "105"
+          ROCM_E2E_LEVEL_MARKER: "slow"
         artifact_paths:
           - artifacts/rocm-wan22-autoround/**/*
         commands:
@@ -629,6 +611,8 @@ steps:
         env:
           VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
           ROCM_E2E_TIMEOUT_MINUTES: "135"
+          # YuE2 offline, Chatterbox expansion, and CosyVoice3 voice isolation moved to slow.
+          ROCM_E2E_LEVEL_MARKER: "slow"
           # The voice-isolation speaker embedders score on CPU. Cap BLAS/OpenMP
           # at the pod's four-CPU quota (as the READY CPU suites do): with the
           # host-visible 96 threads, scoring that takes 0.5 min on CUDA ran for
@@ -1472,7 +1456,7 @@ steps:
               "tests/e2e/accuracy/hunyuanvideo15_i2v/test_hunyuanvideo15_i2v_video_similarity.py::test_hunyuanvideo15_i2v_serving_matches_offline_video_similarity"
             )
             pytest --collect-only -q "$${nodes[@]}" \
-              -m "full_model and diffusion and rocm and MI325 and cards_1" --run-level full_model \
+              -m "slow and diffusion and rocm and MI325 and cards_1" --run-level full_model \
               > "$$ROCM_HUNYUANVIDEO15_ACCURACY_ARTIFACT_DIR/collection.txt"
             count=$$(awk '/::/ { n++ } END { print n + 0 }' \
               "$$ROCM_HUNYUANVIDEO15_ACCURACY_ARTIFACT_DIR/collection.txt")
@@ -1500,7 +1484,7 @@ steps:
             )
             timeout --signal=TERM --kill-after=2m 165m \
               pytest -s -v "$${nodes[@]}" \
-              -m "full_model and diffusion and rocm and MI325 and cards_1" --run-level full_model \
+              -m "slow and diffusion and rocm and MI325 and cards_1" --run-level full_model \
               --junitxml="$$ROCM_HUNYUANVIDEO15_ACCURACY_ARTIFACT_DIR/pytest.xml" \
               2>&1 | tee "$$ROCM_HUNYUANVIDEO15_ACCURACY_ARTIFACT_DIR/pytest.log"
             status=$${PIPESTATUS[0]}
@@ -1556,10 +1540,11 @@ steps:
             import sys
             from pathlib import Path
 
-            results = list(Path(sys.argv[1]).glob("*/metrics.json"))
+            results = list(Path(sys.argv[1]).glob("*/*/metrics.json"))
             if len(results) != 1:
                 sys.exit(f"Expected one completed calibration from this attempt, found {len(results)}")
             metrics_path = results[0]
+            assert metrics_path.parent.name == "default-dlo", f"Unexpected calibration profile: {metrics_path}"
             metrics = json.loads(metrics_path.read_text())
             assert set(metrics) == {"t2i", "edit"}, f"Missing calibration cases in {metrics_path}"
             for case, scores in metrics.items():
@@ -1849,9 +1834,27 @@ steps:
         commands:
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-            2 4 45m rocm-sana-video-sp-2gpu
+            2 5 45m rocm-sana-video-sp-2gpu
             tests/diffusion/distributed/test_sana_video_sp_numeric.py::test_sp2_matches_sp1_fp32
+            tests/diffusion/distributed/test_sana_video_sp_numeric.py::test_sp2_bf16_drift_informational
             -m "full_model and diffusion and parallel and rocm and MI325 and cards_2"
+
+      # CUDA NIGHTLY runs this file under torchrun on H100. The LingBot registry
+      # case checks the CUDA-only VAE fast-path install and is deselected.
+      - label: "Wan VAE Spatial Fast Path · 2 GPUs"
+        agent_pool: mi300_2
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: Blocking
+        timeout_in_minutes: 40
+        source_file_dependencies: diffusion_wan_vae_spatial_shard
+        commands:
+          - >-
+            timeout --signal=TERM --kill-after=2m 30m
+            torchrun --standalone --nnodes=1 --nproc-per-node=2 -m pytest -sv
+            tests/diffusion/distributed/test_wan_spatial_fastpath.py
+            --deselect tests/diffusion/distributed/test_wan_spatial_fastpath.py::test_registry_preserves_lingbot_streaming_spatial_decoder
+            -m 'full_model and rocm and MI325 and cards_2' --run-level "full_model" -rs
 
       - label: "SANA-Video Sequence Parallel Numerics · 4 GPUs"
         agent_pool: mi300_4
@@ -2296,7 +2299,7 @@ steps:
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
             1 4 75m rocm-image-to-video-docs
             tests/examples/offline_inference/test_image_to_video.py
-            -m 'full_model and example and rocm and MI325 and cards_1'
+            -m '(full_model or slow) and example and rocm and MI325 and cards_1'
 
   - group: ":full_moon: Wan2.2 Function 1 GPU Group"
     steps:

@@ -148,6 +148,16 @@ def _ulysses_state() -> tuple[int, int, torch.distributed.ProcessGroup | None]:
     )
 
 
+def _reverse_sp2(output: torch.Tensor, group: torch.distributed.ProcessGroup, sp_size: int = 2) -> torch.Tensor:
+    """Exchange token shards and concatenate heads in source-rank order."""
+    _, tokens, heads, width = output.shape
+    local_tokens = tokens // sp_size
+    send = output.reshape(sp_size, local_tokens, heads, width).contiguous()
+    received = torch.empty_like(send)
+    torch.distributed.all_to_all_single(received, send, group=group)
+    return received.transpose(0, 1).contiguous().view(1, local_tokens, sp_size * heads, width)
+
+
 class _LingBotSPPrepare(nn.Module):
     """Expand frame conditioning only when Ulysses shards the token sequence."""
 
@@ -157,17 +167,85 @@ class _LingBotSPPrepare(nn.Module):
         camera_hidden_states: torch.Tensor,
         timestep_projection: torch.Tensor,
         rotary_emb: tuple[torch.Tensor, torch.Tensor],
+        gather_sp2: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         num_frames = timestep_projection.shape[1]
         if hidden_states.shape[1] % num_frames:
             raise ValueError("LingBot token count must be divisible by the latent frame count.")
         tokens_per_frame = hidden_states.shape[1] // num_frames
-        if get_sp_group().ulysses_world_size > 1:
+        sp_size = get_sp_group().ulysses_world_size
+        if sp_size > 1:
+            if (
+                gather_sp2
+                and sp_size in (2, 4)
+                and num_frames == 3
+                and tokens_per_frame == 1560
+                and hidden_states.is_cuda
+            ):
+                tokens_per_frame = sp_size
             timestep_projection = (
                 timestep_projection.unsqueeze(2).expand(-1, -1, tokens_per_frame, -1, -1).flatten(1, 2)
             )
         cosine, sine = rotary_emb
         return hidden_states, camera_hidden_states, timestep_projection, cosine, sine
+
+
+def _linear_fp32(layer: nn.Linear, value: torch.Tensor) -> torch.Tensor:
+    """Official FP32 subgraph, preserving the loaded checkpoint parameter values."""
+    with torch.autocast(value.device.type, enabled=False):
+        return F.linear(value.float(), layer.weight.float(), None if layer.bias is None else layer.bias.float())
+
+
+class _LingBotRotaryEmbedding(nn.Module):
+    """Official complex128 rotation on CUDA/CPU, with the existing rotary implementation on other devices."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.wan_rotary = RotaryEmbeddingWan(is_neox_style=False, half_head_dim=True)
+
+    def forward(self, value: torch.Tensor, cosine: torch.Tensor, sine: torch.Tensor) -> torch.Tensor:
+        if value.device.type not in ("cpu", "cuda"):
+            return self.wan_rotary(value, cosine, sine)
+        with torch.autocast(value.device.type, enabled=False):
+            pairs = value.double().unflatten(-1, (-1, 2)).contiguous()
+            frequencies = torch.complex(cosine.double(), sine.double())[None, :, None, :]
+            rotated = torch.view_as_real(torch.view_as_complex(pairs) * frequencies).flatten(-2)
+        return rotated.to(dtype=value.dtype)
+
+
+def _qkv_rank_rows(rows: torch.Tensor, rank: int, sp_size: int = 2) -> torch.Tensor:
+    """Select the rank's rows from each Q, K and V projection."""
+    return rows.unflatten(0, (3, sp_size, -1))[:, rank].contiguous().flatten(0, 1)
+
+
+def _gather_sp2(value: torch.Tensor, group: torch.distributed.ProcessGroup, sp_size: int = 2) -> torch.Tensor:
+    out = value.new_empty((sp_size * value.shape[0], *value.shape[1:]))
+    torch.distributed.all_gather_into_tensor(out, value, group=group)
+    return out
+
+
+def _repeated_sp2_camera(camera: torch.Tensor, attention: LingBotSelfAttention) -> bool:
+    """Verify the camera groups to be deduplicated on every rank."""
+    groups = camera.unflatten(1, (3, -1)).view(torch.int16)
+    group, rank, sp_size = attention.ulysses_group, attention.ulysses_rank, attention.ulysses_world_size
+    reference = _gather_sp2(groups[:, 0].view(camera.dtype).contiguous(), group, sp_size).view(torch.int16)
+    match = (groups[:, 1] == reference[(rank - 1) % sp_size]).all() & (
+        groups[:, 2] == reference[(rank - 2) % sp_size]
+    ).all()
+    consensus = match.to(torch.int32)
+    torch.distributed.all_reduce(consensus, op=torch.distributed.ReduceOp.MIN, group=group)
+    return bool(consensus.item())
+
+
+def _compact_sp2_camera(block: LingBotAttentionBlock, camera: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Project each rank's distinct camera group and restore local token order."""
+    width = camera.shape[1] // 3
+    attention = block.self_attn
+    rank, sp_size = attention.ulysses_rank, attention.ulysses_world_size
+    local = torch.stack(block.camera_modulation(camera[:, :width]))
+    projected = _gather_sp2(local, attention.ulysses_group, sp_size).unflatten(0, (sp_size, 2))
+    scale, shift = torch.cat([projected[(rank - slot) % sp_size] for slot in range(3)], dim=2).unbind(0)
+    return scale, shift
 
 
 class LingBotSelfAttention(nn.Module):
@@ -221,7 +299,7 @@ class LingBotSelfAttention(nn.Module):
         )
         self.norm_q = _LingBotRMSNorm(self.tp_inner_dim, eps)
         self.norm_k = _LingBotRMSNorm(self.tp_inner_dim, eps)
-        self.rotary_embedding = RotaryEmbeddingWan(is_neox_style=False, half_head_dim=True)
+        self.rotary_embedding = _LingBotRotaryEmbedding()
         self.attn = Attention(
             num_heads=self.num_sp_heads,
             head_size=self.head_dim,
@@ -315,21 +393,93 @@ class LingBotSelfAttention(nn.Module):
             cache.sink_end = next_sink_end
         return next_key, next_value
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        *,
-        cache: LingBotAttentionCache | ARDiffusionPagedLayerInputs | None,
-        current_start: int,
-        rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
-        sink_tokens: int,
-        update_cache: bool = True,
-        _projection_lease: Lease | None = None,
-        worldkv_layer: tuple[WorldKV, int] | None = None,
-    ) -> torch.Tensor:
+    @torch.no_grad()
+    def install_sp2_qkv(self) -> None:
+        """Prepare immutable, head-local slabs after online weight processing."""
+        from vllm import envs
+
+        qkv = self.qkv
+        method = qkv.quant_method
+        kernel = getattr(method, "fp8_linear", None)
+        sp_size = self.ulysses_world_size
+        if (
+            sp_size not in (2, 4)
+            or self.ulysses_group is None
+            or not 0 <= self.ulysses_rank < sp_size
+            or self.num_local_heads != 40
+            or self.head_dim != 128
+            or qkv.tp_size != 1
+            or not qkv.weight.is_cuda
+            or qkv.weight.dtype != torch.float8_e4m3fn
+            or qkv.weight.shape != (5120, 15360)
+            or qkv.weight.stride(0) != 1
+            or qkv.bias is None
+            or qkv.bias.dtype != torch.bfloat16
+            or qkv.bias.shape != (15360,)
+            or qkv.weight_scale.numel() != 1
+            or qkv.weight_scale.dtype != torch.float32
+            or getattr(qkv, "input_scale", None) is not None
+            or type(method).__name__ != "Fp8PerTensorOnlineLinearMethod"
+            or type(kernel).__name__ != "CutlassFP8ScaledMMLinearKernel"
+            or getattr(qkv, "requires_unquantized_input", False)
+            or envs.VLLM_BATCH_INVARIANT
+        ):
+            raise ValueError(
+                f"SP{sp_size} gather needs native dynamic online FP8 CUTLASS weights, got "
+                f"{type(method).__name__}/{type(kernel).__name__}, {qkv.weight.dtype} {tuple(qkv.weight.shape)}."
+            )
+        from vllm.model_executor.layers.quantization.utils.quant_utils import kFp8DynamicTokenSym
+
+        if kernel.config.activation_quant_key != kFp8DynamicTokenSym:
+            raise ValueError(f"SP{sp_size} gather requires per-token FP8 activation scaling.")
+        rows = _qkv_rank_rows(qkv.weight.t().view(torch.uint8), self.ulysses_rank, sp_size)
+        self.register_buffer("_sp2_weight", rows.view(qkv.weight.dtype).t(), persistent=False)
+        self.register_buffer("_sp2_bias", _qkv_rank_rows(qkv.bias, self.ulysses_rank, sp_size), persistent=False)
+        column_scale = qkv.weight_scale.reshape(1, 1).expand(1, rows.shape[0]).contiguous()
+        self.register_buffer("_sp2_scale", column_scale, persistent=False)
+
+    def _gathered_qkv(
+        self, hidden_states: torch.Tensor, rotary_emb: tuple[torch.Tensor, torch.Tensor]
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        from vllm import _custom_ops as ops
+
+        group = self.ulysses_group
+        sp_size = self.ulysses_world_size
+        x, scale = ops.scaled_fp8_quant(hidden_states[0], use_per_token_if_dynamic=True)
+        x = _gather_sp2(x.view(torch.uint8), group, sp_size).view(x.dtype)
+        scale = _gather_sp2(scale, group, sp_size)
+        qkv = torch._scaled_mm(
+            x,
+            self._sp2_weight,
+            scale,
+            self._sp2_scale,
+            bias=self._sp2_bias,
+            out_dtype=torch.bfloat16,
+            use_fast_accum=True,
+        )
+        query, key, value = qkv.chunk(3, dim=-1)
+        sums = torch.stack((query.float().square().sum(-1), key.float().square().sum(-1)))
+        torch.distributed.all_reduce(sums, group=group)
+        cosine, sine = rotary_emb
+
+        def normalize_rotate(x: torch.Tensor, total: torch.Tensor, norm: _LingBotRMSNorm) -> torch.Tensor:
+            weight = norm.weight.chunk(sp_size)[self.ulysses_rank]
+            rms = torch.sqrt(total[:, None] / self.tp_inner_dim + norm.eps)
+            y = (x.float() / rms * weight.float()).to(x.dtype)
+            return self.rotary_embedding(y.view(1, -1, self.num_sp_heads, self.head_dim), cosine, sine)
+
+        return (
+            normalize_rotate(query, sums[0], self.norm_q),
+            normalize_rotate(key, sums[1], self.norm_k),
+            value.view(1, -1, self.num_sp_heads, self.head_dim),
+        )
+
+    def _stock_qkv(
+        self, hidden_states: torch.Tensor, rotary_emb: tuple[torch.Tensor, torch.Tensor] | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # Project logical [B, S, D] tokens into TP-local
         # [B, S, num_local_heads, head_dim].
-        qkv, _ = self.qkv(hidden_states)
+        qkv, _ = self.qkv(hidden_states.to(dtype=self.norm_q.weight.dtype))
         query, key, value = qkv.split((self.tp_inner_dim, self.tp_inner_dim, self.tp_inner_dim), dim=-1)
         query = self.norm_q(query)
         key = self.norm_k(key)
@@ -355,6 +505,31 @@ class LingBotSelfAttention(nn.Module):
                 group=self.ulysses_group,
             )
             query, key, value = qkv.unbind(2)
+        return query, key, value
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        cache: LingBotAttentionCache | ARDiffusionPagedLayerInputs | None,
+        current_start: int,
+        rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+        sink_tokens: int,
+        update_cache: bool = True,
+        _projection_lease: Lease | None = None,
+        worldkv_layer: tuple[WorldKV, int] | None = None,
+    ) -> torch.Tensor:
+        gather_sp2 = hasattr(self, "_sp2_weight") and isinstance(cache, ARDiffusionPagedLayerInputs)
+        sp_size = self.ulysses_world_size
+        if gather_sp2:
+            local_tokens = 4680 // sp_size
+            if hidden_states.shape != (1, local_tokens, 5120) or hidden_states.dtype != torch.bfloat16:
+                raise ValueError(f"SP{sp_size} gather requires {local_tokens} local BF16 tokens of width 5120.")
+            if rotary_emb is None or any(table.shape != (4680, 64) for table in rotary_emb):
+                raise ValueError(f"SP{sp_size} gather requires the global rotary tables.")
+            query, key, value = self._gathered_qkv(hidden_states, rotary_emb)
+        else:
+            query, key, value = self._stock_qkv(hidden_states, rotary_emb)
 
         if worldkv_layer is not None:
             memory, layer = worldkv_layer
@@ -430,7 +605,10 @@ class LingBotSelfAttention(nn.Module):
                 all_to_all_4D(output, 1, 2, self.ulysses_group, _output_destination=destination)
                 _projection_lease.mark_projection_written()
                 return _projection_lease.finish()[0]
-            output = SeqAllToAll4D.apply(self.ulysses_group, output, 1, 2, False)
+            if gather_sp2 and output.is_cuda and output.shape == (1, 4680, self.num_sp_heads, self.head_dim):
+                output = _reverse_sp2(output, self.ulysses_group, sp_size)
+            else:
+                output = SeqAllToAll4D.apply(self.ulysses_group, output, 1, 2, False)
         return self.o(output.flatten(2, 3))
 
 
@@ -525,7 +703,7 @@ class LingBotCrossAttention(nn.Module):
         *,
         cache: LingBotAttentionCache | None,
     ) -> tuple[torch.Tensor, LingBotAttentionCache]:
-        query = self.norm_q(self.q(hidden_states))
+        query = self.norm_q(self.q(hidden_states.to(dtype=self.norm_q.weight.dtype)))
         query = query.unflatten(2, (self.num_local_heads, self.head_dim))
 
         # Text K/V is constant within a request and is projected once per layer.
@@ -664,18 +842,32 @@ class LingBotAttentionBlock(nn.Module):
         num_frames = timestep_projection.shape[1]
         if num_frames == 0 or token_count % num_frames:
             raise ValueError("LingBot timestep projection must align with hidden tokens.")
-        if self.self_attn.ulysses_world_size > 1 and num_frames != token_count:
-            raise ValueError("LingBot Ulysses requires one timestep projection per local token.")
-        # Without SP, broadcast per frame. With SP, each entry represents one token.
+        sp_size = self.self_attn.ulysses_world_size
+        grouped_timestep = (
+            hasattr(self.self_attn, "_sp2_weight")
+            and isinstance(self_cache, ARDiffusionPagedLayerInputs)
+            and sp_size in (2, 4)
+            and token_count == 4680 // sp_size
+            and num_frames == 3
+            and hidden_states.is_cuda
+        )
+        if sp_size > 1 and num_frames != token_count and not grouped_timestep:
+            raise ValueError("LingBot Ulysses requires one timestep projection per local token or frame group.")
         tokens_per_frame = token_count // num_frames
         # Timestep, camera, and text remain separate conditioning paths.
         modulation = self.modulation.unsqueeze(1) + timestep_projection.float()
         shift_msa, scale_msa, gate_msa, shift_ffn, scale_ffn, gate_ffn = modulation.chunk(6, dim=2)
 
+        # Ascend norm3 requires the residual to match its BF16 affine parameters,
+        # including in eager mode when no post-attention graph is installed.
+        use_leased_attention = hasattr(self, "_lingbot_leased_post_attention")
+        preserve_residual_dtype = hidden_states.device.type == "npu" or use_leased_attention
+        residual_dtype = hidden_states.dtype
         hidden_grid = hidden_states.unflatten(1, (num_frames, tokens_per_frame))
-        normalized = self.norm1(hidden_states.float()).unflatten(1, (num_frames, tokens_per_frame))
-        normalized = (normalized * (1 + scale_msa) + shift_msa).flatten(1, 2).to(hidden_states.dtype)
-        if hasattr(self, "_lingbot_leased_post_attention"):
+        norm_input = hidden_states.float() if preserve_residual_dtype else hidden_states
+        normalized = self.norm1(norm_input).float().unflatten(1, (num_frames, tokens_per_frame))
+        normalized = (normalized * (1 + scale_msa) + shift_msa).flatten(1, 2).to(self.self_attn.norm_q.weight.dtype)
+        if use_leased_attention:
             from vllm_omni.diffusion.models.lingbot_world.leased_post_attention import acquire
 
             camera_scale, camera_shift = (
@@ -700,12 +892,16 @@ class LingBotAttentionBlock(nn.Module):
             )
             if lease is None:
                 hidden_grid = hidden_grid + attention_output.unflatten(1, (num_frames, tokens_per_frame)) * gate_msa
-                hidden_states = hidden_grid.flatten(1, 2).to(hidden_states.dtype)
+                hidden_states = hidden_grid.flatten(1, 2)
+                if preserve_residual_dtype:
+                    hidden_states = hidden_states.to(residual_dtype)
                 if camera_scale is None:
                     camera_scale, camera_shift = (
                         self.camera_modulation(camera_hidden_states) if camera_modulation is None else camera_modulation
                     )
-                hidden_states = ((1 + camera_scale) * hidden_states + camera_shift).to(hidden_states.dtype)
+                hidden_states = (1 + camera_scale) * hidden_states + camera_shift
+                if preserve_residual_dtype:
+                    hidden_states = hidden_states.to(residual_dtype)
                 cross_normalized = self.norm3(hidden_states)
             else:
                 _, hidden_states, cross_normalized = lease.consume()
@@ -714,10 +910,13 @@ class LingBotAttentionBlock(nn.Module):
             hidden_states = hidden_states + attention_output
 
         hidden_grid = hidden_states.unflatten(1, (num_frames, tokens_per_frame))
-        normalized = self.norm2(hidden_states.float()).unflatten(1, (num_frames, tokens_per_frame))
-        normalized = (normalized * (1 + scale_ffn) + shift_ffn).flatten(1, 2).to(hidden_states.dtype)
+        norm_input = hidden_states.float() if preserve_residual_dtype else hidden_states
+        normalized = self.norm2(norm_input).float().unflatten(1, (num_frames, tokens_per_frame))
+        normalized = (normalized * (1 + scale_ffn) + shift_ffn).flatten(1, 2).to(self.self_attn.norm_q.weight.dtype)
         ffn_output = self.ffn(normalized).unflatten(1, (num_frames, tokens_per_frame))
-        hidden_states = (hidden_grid + ffn_output * gate_ffn).flatten(1, 2).to(hidden_states.dtype)
+        hidden_states = (hidden_grid + ffn_output * gate_ffn).flatten(1, 2)
+        if preserve_residual_dtype:
+            hidden_states = hidden_states.to(residual_dtype)
         return hidden_states, cast(LingBotAttentionCache, cross_cache)
 
 
@@ -782,7 +981,7 @@ class _LingBotHead(nn.Module):
         num_frames = timestep_embedding.shape[1]
         modulation = self.modulation.unsqueeze(1) + timestep_embedding.unsqueeze(2).float()
         shift, scale = modulation.chunk(2, dim=2)
-        normalized = self.norm(hidden_states.float())
+        normalized = self.norm(hidden_states).float()
         if tokens_per_frame is None:
             normalized = normalized.unflatten(1, (num_frames, -1))
             normalized = (normalized * (1 + scale) + shift).flatten(1, 2)
@@ -794,8 +993,7 @@ class _LingBotHead(nn.Module):
             scale = scale.squeeze(2).index_select(1, frames)
             shift = shift.squeeze(2).index_select(1, frames)
             normalized = normalized * (1 + scale) + shift
-        normalized = normalized.to(hidden_states.dtype)
-        return self.head(normalized)
+        return _linear_fp32(self.head, normalized)
 
 
 def _sinusoidal_embedding(dim: int, timestep: torch.Tensor) -> torch.Tensor:
@@ -813,16 +1011,54 @@ def _sinusoidal_embedding(dim: int, timestep: torch.Tensor) -> torch.Tensor:
 
 def _rope_axis(max_seq_len: int, dim: int, *, start: int = 0) -> tuple[torch.Tensor, torch.Tensor]:
     if dim == 0:
-        empty = torch.empty(max_seq_len, 0, dtype=torch.float32)
+        empty = torch.empty(max_seq_len, 0, device="cpu", dtype=torch.float64)
         return empty, empty.clone()
     if dim % 2:
         raise ValueError(f"RoPE axis dimension must be even, got {dim}.")
     frequencies = 1.0 / torch.pow(
         10000,
-        torch.arange(0, dim, 2, dtype=torch.float64) / dim,
+        torch.arange(0, dim, 2, device="cpu", dtype=torch.float64) / dim,
     )
-    phase = torch.outer(torch.arange(start, start + max_seq_len, dtype=torch.float64), frequencies)
-    return phase.cos().float(), phase.sin().float()
+    phase = torch.outer(torch.arange(start, start + max_seq_len, device="cpu", dtype=torch.float64), frequencies)
+    frequencies = torch.polar(torch.ones_like(phase), phase)
+    return frequencies.real, frequencies.imag
+
+
+class CameraProjectionHistory:
+    """A bounded history of camera-only projections for one immutable session."""
+
+    capacity = 4
+
+    def __init__(self) -> None:
+        self._slots: list[tuple[torch.Tensor, dict[int, tuple[torch.Tensor, torch.Tensor]]]] = []
+
+    def clear(self) -> None:
+        self._slots.clear()
+
+    def populate(
+        self,
+        cache: CameraModulationCache,
+        camera: torch.Tensor,
+        group: torch.distributed.ProcessGroup,
+        layers: int,
+    ) -> bool:
+        if self._slots:
+            bits = camera.view(torch.int16)
+            matches = torch.stack(
+                [
+                    (bits == snapshot).all() if len(entries) == layers else bits.new_zeros((), dtype=torch.bool)
+                    for snapshot, entries in self._slots
+                ]
+            ).to(torch.int32)
+            torch.distributed.all_reduce(matches, op=torch.distributed.ReduceOp.MIN, group=group)
+            for index, match in enumerate(matches.tolist()):
+                if match:
+                    cache.entries.update(self._slots[index][1])
+                    return True
+        if len(self._slots) == self.capacity:
+            self._slots.pop(0)
+        self._slots.append((camera.view(torch.int16).clone(), cache.entries))
+        return False
 
 
 class CameraModulationCache:
@@ -835,9 +1071,10 @@ class CameraModulationCache:
     block, ``generate_block`` one per loop, and nothing here checks the camera tensor for change.
     """
 
-    __slots__ = ("entries", "prepared")
+    __slots__ = ("entries", "history", "prepared")
 
-    def __init__(self) -> None:
+    def __init__(self, history: CameraProjectionHistory | None = None) -> None:
+        self.history = history
         self.entries: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self.prepared: tuple[tuple, tuple[torch.Tensor, torch.Tensor], torch.Tensor] | None = None
 
@@ -997,8 +1234,11 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         height_dim = width_dim = 2 * (attention_head_dim // 6)
         for axis, axis_dim in (("temporal", temporal_dim), ("height", height_dim), ("width", width_dim)):
             cosine, sine = _rope_axis(rope_max_seq_len, axis_dim)
-            self.register_buffer(f"_rope_{axis}_cosine", cosine, persistent=False)
-            self.register_buffer(f"_rope_{axis}_sine", sine, persistent=False)
+            # Keep canonical CPU tables outside model dtype casts and the
+            # device allocator used for model weights.
+            setattr(self, f"_rope_{axis}_cosine", cosine)
+            setattr(self, f"_rope_{axis}_sine", sine)
+        self._rope_device_tables: tuple[torch.device, torch.dtype, tuple[torch.Tensor, ...]] | None = None
         # One static-address buffer per shape for the per-token timestep
         # projection; see _stage_timestep_projection.
         self._timestep_projection_buffers: dict[tuple[tuple[int, ...], torch.dtype, torch.device], torch.Tensor] = {}
@@ -1140,16 +1380,34 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if height > self.config.rope_max_seq_len or width > self.config.rope_max_seq_len:
             raise ValueError("Spatial RoPE positions exceed rope_max_seq_len.")
-        if start_frame + frames <= self._rope_temporal_cosine.shape[0]:
-            temporal_cosine = self._rope_temporal_cosine[start_frame : start_frame + frames]
-            temporal_sine = self._rope_temporal_sine[start_frame : start_frame + frames]
+        table_dtype = torch.float64 if device.type in ("cpu", "cuda") else dtype
+        cached_tables = self._rope_device_tables
+        if cached_tables is None or cached_tables[:2] != (device, table_dtype):
+            tables = (
+                self._rope_temporal_cosine,
+                self._rope_temporal_sine,
+                self._rope_height_cosine,
+                self._rope_height_sine,
+                self._rope_width_cosine,
+                self._rope_width_sine,
+            )
+            if table_dtype != torch.float64:
+                tables = tuple(table.float() for table in tables)
+            cached_tables = device, table_dtype, tuple(table.to(device=device, dtype=table_dtype) for table in tables)
+            self._rope_device_tables = cached_tables
+        temporal_cosine, temporal_sine, height_cosine, height_sine, width_cosine, width_sine = cached_tables[2]
+        if start_frame + frames <= temporal_cosine.shape[0]:
+            temporal_cosine = temporal_cosine[start_frame : start_frame + frames]
+            temporal_sine = temporal_sine[start_frame : start_frame + frames]
         else:
             # Keep absolute positions and checkpoint frequencies, computing only
             # this block instead of growing a table for the whole session.
-            temporal_dim = self._rope_temporal_cosine.shape[1] * 2
+            temporal_dim = temporal_cosine.shape[1] * 2
             temporal_cosine, temporal_sine = _rope_axis(frames, temporal_dim, start=start_frame)
-            temporal_cosine = temporal_cosine.to(self._rope_temporal_cosine)
-            temporal_sine = temporal_sine.to(self._rope_temporal_sine)
+            if table_dtype != torch.float64:
+                temporal_cosine, temporal_sine = temporal_cosine.float(), temporal_sine.float()
+            temporal_cosine = temporal_cosine.to(device=device, dtype=table_dtype)
+            temporal_sine = temporal_sine.to(device=device, dtype=table_dtype)
 
         def expand_axis(table: torch.Tensor, axis: str) -> torch.Tensor:
             if axis == "temporal":
@@ -1161,22 +1419,22 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         cosine = torch.cat(
             (
                 expand_axis(temporal_cosine, "temporal"),
-                expand_axis(self._rope_height_cosine, "height"),
-                expand_axis(self._rope_width_cosine, "width"),
+                expand_axis(height_cosine, "height"),
+                expand_axis(width_cosine, "width"),
             ),
             dim=-1,
         )
         sine = torch.cat(
             (
                 expand_axis(temporal_sine, "temporal"),
-                expand_axis(self._rope_height_sine, "height"),
-                expand_axis(self._rope_width_sine, "width"),
+                expand_axis(height_sine, "height"),
+                expand_axis(width_sine, "width"),
             ),
             dim=-1,
         )
         return (
-            cosine.reshape(frames * height * width, -1).to(device=device, dtype=dtype),
-            sine.reshape(frames * height * width, -1).to(device=device, dtype=dtype),
+            cosine.reshape(frames * height * width, -1).to(device=device, dtype=table_dtype),
+            sine.reshape(frames * height * width, -1).to(device=device, dtype=table_dtype),
         )
 
     def _validate_inputs(
@@ -1252,9 +1510,16 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         else:
             raise ValueError("timestep must be scalar, rank 1 [batch], or rank 2 [batch, frames].")
 
-        frequency_embedding = _sinusoidal_embedding(self.config.freq_dim, timestep.reshape(-1)).to(dtype=dtype)
-        timestep_embedding = self.time_embedding(frequency_embedding).unflatten(0, (batch_size, frames))
-        timestep_projection = self.time_projection(timestep_embedding).unflatten(2, (6, self.dim))
+        # The native checkpoint keeps sinusoid generation in FP64 and both
+        # time MLPs in FP32, even when the attention projections use BF16.
+        frequency_embedding = _sinusoidal_embedding(self.config.freq_dim, timestep.reshape(-1)).float()
+        with torch.autocast(timestep.device.type, enabled=False):
+            timestep_embedding = _linear_fp32(self.time_embedding[0], frequency_embedding)
+            timestep_embedding = self.time_embedding[1](timestep_embedding)
+            timestep_embedding = _linear_fp32(self.time_embedding[2], timestep_embedding)
+            timestep_embedding = timestep_embedding.unflatten(0, (batch_size, frames))
+            timestep_projection = _linear_fp32(self.time_projection[1], self.time_projection[0](timestep_embedding))
+            timestep_projection = timestep_projection.unflatten(2, (6, self.dim))
         return timestep_embedding, timestep_projection
 
     def _unpatchify(
@@ -1321,6 +1586,12 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         update_cache: bool,
         camera_modulation_cache: CameraModulationCache | None = None,
     ) -> torch.Tensor:
+        if (
+            torch.compiler.is_compiling()
+            and camera_modulation_cache is not None
+            and camera_modulation_cache.history is not None
+        ):
+            raise RuntimeError("Camera history requires eager execution or regional block compilation.")
         if not isinstance(update_cache, bool):
             raise ValueError("update_cache must be a boolean.")
         batch_size, frames, height, width, patch_frames = self._validate_inputs(
@@ -1404,7 +1675,12 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                 action_len=0,
                 query_len=hidden_states.shape[1],
             )
-            cache.self_attention = [layer_context.to_layer_inputs() for layer_context in cache.self_attention]
+            if hasattr(self.blocks[0].self_attn, "_sp2_weight"):
+                cache.self_attention = [
+                    layer_context.to_layer_inputs(sp2_fast_path=True) for layer_context in cache.self_attention
+                ]
+            else:
+                cache.self_attention = [layer_context.to_layer_inputs() for layer_context in cache.self_attention]
             if hidden_states.device.type == "npu":
                 # prepare() already owns these exact valid lengths on the CPU.
                 # Keep them forward-local: max_seq_len includes padded capacity.
@@ -1416,19 +1692,32 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
         rope_dim = rotary_emb[0].shape[-1]
         if global_tokens % sp_size:
             raise ValueError("LingBot Ulysses requires the token count to be divisible by its degree.")
+        gather_sp2 = hasattr(self.blocks[0].self_attn, "_sp2_weight") and isinstance(
+            cache.self_attention[0], ARDiffusionPagedLayerInputs
+        )
         hidden_states, camera_hidden_states, timestep_projection, cosine, sine = self.sp_prepare(
             hidden_states,
             camera_hidden_states,
             timestep_projection,
             rotary_emb,
+            gather_sp2,
         )
         if sp_size > 1:
             local_tokens = global_tokens // sp_size
             expected_hidden = (batch_size, local_tokens, hidden_dim)
+            local_groups = local_tokens
+            if (
+                gather_sp2
+                and sp_size in (2, 4)
+                and patched_frames == 3
+                and tokens_per_frame == 1560
+                and hidden_states.is_cuda
+            ):
+                local_groups = 3
             if (
                 hidden_states.shape != expected_hidden
                 or camera_hidden_states.shape != expected_hidden
-                or timestep_projection.shape != (batch_size, local_tokens, 6, hidden_dim)
+                or timestep_projection.shape != (batch_size, local_groups, 6, hidden_dim)
                 or cosine.shape != (local_tokens, rope_dim)
                 or sine.shape != (local_tokens, rope_dim)
             ):
@@ -1437,7 +1726,29 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
                     f"expected {local_tokens} tokens per rank. Check SP hook registration and input dimensions."
                 )
         timestep_projection = self._stage_timestep_projection(timestep_projection)
-        rotary_emb = (cosine, sine)
+        if not gather_sp2:
+            rotary_emb = (cosine, sine)
+        compact_camera = False
+        if (
+            gather_sp2
+            and prepared is None
+            and camera_modulation_cache is not None
+            and not camera_modulation_cache.entries
+            and not torch.is_grad_enabled()
+            and sp_size in (2, 4)
+            and patched_frames == 3
+            and tokens_per_frame == 1560
+            and camera_hidden_states.shape == (1, 4680 // sp_size, 5120)
+            and camera_hidden_states.dtype == torch.bfloat16
+            and camera_hidden_states.is_cuda
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            history = camera_modulation_cache.history
+            hit = history is not None and history.populate(
+                camera_modulation_cache, camera_hidden_states, self.blocks[0].self_attn.ulysses_group, len(self.blocks)
+            )
+            if not hit:
+                compact_camera = _repeated_sp2_camera(camera_hidden_states, self.blocks[0].self_attn)
         # Phase 3: each layer receives its own cache entry. Text K/V is passed
         # only when absent; the returned cache is stored for subsequent DMD
         # steps and causal blocks in this request. A caller-held camera cache
@@ -1447,7 +1758,11 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             if camera_modulation_cache is not None:
                 camera_modulation = camera_modulation_cache.entries.get(index)
                 if camera_modulation is None:
-                    camera_modulation = block.camera_modulation(camera_hidden_states)
+                    camera_modulation = (
+                        _compact_sp2_camera(block, camera_hidden_states)
+                        if compact_camera
+                        else block.camera_modulation(camera_hidden_states)
+                    )
                     camera_modulation_cache.entries[index] = camera_modulation
             hidden_states, cross_cache = block(
                 hidden_states,
@@ -1502,6 +1817,10 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             if name not in params:
                 raise KeyError(f"Unexpected LingBot model weight name: {checkpoint_name}")
             param = params[name]
+            if name.startswith(("time_embedding.", "time_projection.", "head.head.")):
+                # A later partial reload must still pass through native stage
+                # precision after the first load promoted these parameters.
+                loaded_weight = loaded_weight.to(dtype=self.patch_embedding.weight.dtype)
             weight_loader = getattr(param, "weight_loader", default_weight_loader)
             if shard_id is None:
                 weight_loader(param, loaded_weight)
@@ -1515,4 +1834,10 @@ class CausalLingBotWorldTransformer3DModel(nn.Module):
             # model parameter they populated, matching Wan's loader contract.
             loaded.add(checkpoint_name)
             loaded.add(name)
+        # Match the native FP32 autocast islands without repeatedly materializing
+        # the large time-projection weight on every probe. Loading first retains
+        # exactly the checkpoint values selected by the stage's BF16 contract.
+        self.time_embedding.float()
+        self.time_projection.float()
+        self.head.head.float()
         return loaded

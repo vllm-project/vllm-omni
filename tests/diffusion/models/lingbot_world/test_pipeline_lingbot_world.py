@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import gc
+import json
 import os
 import weakref
 from pathlib import Path
@@ -94,11 +95,6 @@ class _FakePretrained:
         self.to_calls = getattr(self, "to_calls", [])
         self.to_calls.append((args, kwargs))
         return self
-
-
-class _FakeScheduler:
-    def __init__(self, **kwargs):
-        self.config = SimpleNamespace(**kwargs)
 
 
 class _FakeTransformerFactory:
@@ -221,7 +217,7 @@ class _StubCausalDecoder:
             index = feat_idx[0]
             feat_cache[index] = x.detach().clone()
             feat_idx[0] = index + 1
-        num_frames = 1 if first_chunk else 4
+        num_frames = 1 if first_chunk else 4 * x.shape[2]
         return x.new_zeros(x.shape[0], 3, num_frames, x.shape[-2] * 8, x.shape[-1] * 8)
 
 
@@ -451,7 +447,6 @@ def _stub_pipeline_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
         "UMT5EncoderModel": _FakePretrained,
         "AutoWeightsLoader": _AutoWeightsLoader,
         "DistributedAutoencoderKLWan": _StubVAE,
-        "FlowUniPCMultistepScheduler": _FakeScheduler,
         "CausalLingBotWorldTransformer3DModel": _FakeTransformerFactory,
         "get_local_device": lambda: torch.device("cpu"),
         "prefetch_subfolders": prefetch_subfolders,
@@ -611,6 +606,90 @@ def test_session_admission_budgets_camera_modulation_per_rank(sp_size: int) -> N
     pipeline.transformer.config.num_layers = 1
     one_layer = pipeline.ar_diffusion_kv_cache_spec().model_owned_state_bytes_per_session
     assert forty_layers - one_layer == 2 * 39 * (4680 // sp_size) * 5120 * 2
+
+
+def test_camera_history_budget_and_release() -> None:
+    module = _load_pipeline_module()
+    pipeline = _pipeline(module)
+    pipeline._ar_height, pipeline._ar_width = 480, 832
+    pipeline.od_config.parallel_config.ulysses_degree = 2
+    pipeline.transformer.config.num_layers = 40
+    pipeline.transformer.config.num_attention_heads = 40
+    pipeline.transformer.config.attention_head_dim = 128
+    pipeline.transformer._dtype = torch.bfloat16
+    baseline = pipeline.ar_diffusion_kv_cache_spec().model_owned_state_bytes_per_session
+    pipeline._sp2_gather_installed = True
+    pipeline._sp2_fast_path = True
+    enabled = pipeline.ar_diffusion_kv_cache_spec().model_owned_state_bytes_per_session
+    assert enabled - baseline == (3 * 2 * 40 + 4) * 2340 * 5120 * 2
+
+    history = module.CameraProjectionHistory()
+    cache = module.CameraModulationCache(history)
+    camera = torch.zeros((1, 6, 8), dtype=torch.bfloat16)
+    assert not history.populate(cache, camera, None, 1)
+    cache.entries[0] = (camera, camera)
+    session = module._LingBotARSessionState(camera_history=history)
+    pipeline._ar_sessions["test"] = session
+    pipeline.close_ar_diffusion_session("test")
+    assert session.camera_history is None and not history._slots
+
+
+def test_camera_history_requires_exact_sp2_match(monkeypatch: pytest.MonkeyPatch) -> None:
+    module = _load_pipeline_module()
+    history = module.CameraProjectionHistory()
+    camera = torch.zeros((1, 6, 8), dtype=torch.bfloat16)
+    group = object()
+    peer_match = True
+
+    def consensus(matches, *, op, group):
+        assert op == torch.distributed.ReduceOp.MIN
+        if not peer_match:
+            matches.zero_()
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", consensus)
+
+    def probe(hit, *, complete=True):
+        cache = module.CameraModulationCache(history)
+        assert history.populate(cache, camera, group, 2) is hit
+        assert cache.prepared is None
+        if hit:
+            assert set(cache.entries) == {0, 1}
+            assert torch.equal(cache.entries[0][0].view(torch.int16), camera.view(torch.int16))
+        else:
+            assert not cache.entries
+            cache.entries[0] = (camera.clone(), camera.clone())
+            if complete:
+                cache.entries[1] = cache.entries[0]
+
+    probe(False, complete=False)
+    probe(False)
+    probe(True)
+    camera[0, 0, 0] = -0.0
+    probe(False)
+    peer_match = False
+    probe(False)
+    peer_match = True
+    for value in range(1, 5):
+        camera.fill_(value)
+        probe(False)
+    for value in range(1, 5):
+        camera.fill_(value)
+        probe(True)
+    camera.zero_()
+    probe(False)
+
+
+def test_camera_history_rejects_full_transformer_compile(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.diffusion.models.lingbot_world.transformer import CausalLingBotWorldTransformer3DModel
+
+    module = _load_pipeline_module()
+    history = module.CameraProjectionHistory()
+    cache = module.CameraModulationCache(history)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    with pytest.raises(RuntimeError, match="regional block compilation"):
+        CausalLingBotWorldTransformer3DModel._forward(
+            None, None, None, None, None, cache=None, start_frame=0, update_cache=False, camera_modulation_cache=cache
+        )
 
 
 def test_preprocess_materializes_external_inputs_before_worker_execution(tmp_path: Path) -> None:
@@ -779,6 +858,111 @@ def _record_shard_install(monkeypatch, module, *, world_size: int):
     monkeypatch.setattr(module, "install_wan_spatial_shard_decode", install)
     monkeypatch.setattr(module.LingBotWorldCausalDMDPipeline, "_vae_shard_group", lambda self: (group, world_size))
     return installs, group
+
+
+@pytest.mark.parametrize(("enabled", "legacy"), [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("degree", [2, 4])
+def test_sp_fast_path_installs_once_only_when_requested(monkeypatch, enabled: bool, legacy: bool, degree: int) -> None:
+    from vllm_omni.diffusion.distributed.autoencoders import wan_vae_fastpath
+    from vllm_omni.diffusion.models.lingbot_world import aten_fp8
+    from vllm_omni.experimental.ar_diffusion.kv_cache import sage_sp2
+
+    config = _ulysses_config(degree)
+    config.model_config.update(ar_diffusion_height=480, ar_diffusion_width=832)
+    config.step_execution = True
+    config.distributed_executor_backend = "mp"
+    _record_shard_install(monkeypatch, lingbot_pipeline, world_size=degree)
+    monkeypatch.setattr(lingbot_pipeline, "get_local_device", lambda: torch.device("cuda"))
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: degree)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda: 0)
+    monkeypatch.setattr(_StubVAE, "dtype", torch.bfloat16)
+    installs = []
+    monkeypatch.setattr(sage_sp2, "validate_runtime", lambda device: installs.append(device))
+
+    def install_encoder(vae, **kwargs):
+        installs.append("encoder")
+        return SimpleNamespace(installed=True, channels_last=True, patched={"WanResidualBlock": 1})
+
+    monkeypatch.setattr(wan_vae_fastpath, "install_wan_vae_encoder_fastpath", install_encoder)
+    monkeypatch.setattr(
+        lingbot_pipeline.LingBotWorldCausalDMDPipeline,
+        "_install_sp2_wan_decoder",
+        lambda self: installs.append("decoder"),
+    )
+
+    def install_aten(transformer):
+        installs.append("aten")
+        return 200
+
+    monkeypatch.setattr(aten_fp8, "install", install_aten)
+    if legacy:
+        config.model_config.update(lingbot_sp_fast_path=True, lingbot_sp2_fast_path=False)
+    if enabled:
+        config.model_config.update(lingbot_sp_fast_path=True, lingbot_vae_decode_fast_path="fused")
+    pipeline = _pipeline(lingbot_pipeline, od_config=config)
+    assert pipeline._sp2_fast_path is enabled
+    assert pipeline.supports_dynamic_lora is (not enabled)
+    assert not pipeline._reuse_last_step_kv
+    calls = []
+    blocks = nn.ModuleList([nn.Identity() for _ in range(40)])
+    for index, block in enumerate(blocks):
+        block.self_attn = SimpleNamespace(num_sp_heads=40 // degree, install_sp2_qkv=lambda i=index: calls.append(i))
+        block.cross_attn = _StubCrossAttention()
+    pipeline.transformer.blocks = blocks
+    pipeline.transformer.config.num_layers = 40
+    pipeline.ar_diffusion_kv_cache_spec()
+    pipeline.ar_diffusion_kv_cache_spec()
+    assert calls == (list(range(40)) if enabled else [])
+    assert installs == ([torch.device("cuda"), "encoder", "decoder", "aten"] if enabled else [])
+    if enabled:
+        with pytest.raises(RuntimeError, match="reloading weights"):
+            pipeline.load_weights([])
+
+
+@pytest.mark.parametrize(
+    "override, error",
+    [
+        ({"lingbot_sp_fast_path": "true"}, "must be a bool"),
+        ({"lingbot_reuse_last_step_kv": True}, "clean K/V commits"),
+        ({"lingbot_share_first_block_kv": True}, "clean K/V commits"),
+        ({"ar_diffusion_width": 848}, "480x832"),
+    ],
+)
+def test_sp2_fast_path_rejects_incompatible_deployments(override, error) -> None:
+    config = _ulysses_config(2)
+    config.model_config.update(ar_diffusion_height=480, ar_diffusion_width=832, lingbot_sp_fast_path=True)
+    config.model_config.update(override)
+    with pytest.raises(ValueError, match=error):
+        _pipeline(lingbot_pipeline, od_config=config)
+
+
+def test_sp2_fast_path_rejects_static_lora() -> None:
+    config = _od_config(lora_path="adapter")
+    config.model_config["lingbot_sp_fast_path"] = True
+    with pytest.raises(ValueError, match="LingBot SP fast path does not support LoRA"):
+        _pipeline(lingbot_pipeline, od_config=config)
+
+
+def test_sp2_fast_path_rejects_lora_weight_transfer() -> None:
+    config = _od_config(weight_transfer_config={"backend": "omni_lora_ipc"})
+    config.model_config["lingbot_sp_fast_path"] = True
+    with pytest.raises(ValueError, match="LingBot SP fast path does not support weight transfer"):
+        _pipeline(lingbot_pipeline, od_config=config)
+
+
+@pytest.mark.parametrize("stepwise", [False, True])
+def test_sp2_fast_path_rejects_request_lora(stepwise: bool) -> None:
+    pipeline = _pipeline(lingbot_pipeline)
+    pipeline._sp2_fast_path = True
+    state = _stepwise_state()
+    state.sampling.lora_request = object()
+    with pytest.raises(ValueError, match="LingBot SP fast path does not support LoRA"):
+        if stepwise:
+            with pipeline.bind_ar_diffusion_state(state.request_id, _FakeARState(state.request_id)):
+                pipeline.prepare_encode(state)
+        else:
+            pipeline(_request(sampling=state.sampling))
 
 
 def test_a_multi_rank_deployment_shards_the_decoder_across_the_ulysses_ranks(monkeypatch) -> None:
@@ -1548,41 +1732,41 @@ def test_fixed_dmd_transition_and_cache_commit_trace(reuse_last_step_kv: bool) -
 
     generator = torch.Generator(device="cpu").manual_seed(17)
     current = torch.randn((1, 16, 3, 2, 2), generator=generator)
-    warped_schedule = (
-        (1000.0, 1.0),
-        (937.5, 0.9375),
-        (2500.0 / 3.0, 5.0 / 6.0),
-        (625.0, 0.625),
-    )
-    for index, (_, sigma) in enumerate(warped_schedule):
-        x0 = current - sigma
-        if index + 1 < len(module.LINGBOT_DMD_TIMESTEPS):
-            next_sigma = warped_schedule[index + 1][1]
+    fixture = Path(__file__).with_name("fixtures") / "lingbot_world_official_dmd_schedule.json.fixture"
+    warped_schedule = json.loads(fixture.read_text())["schedules"]["5"]
+    for index, step in enumerate(warped_schedule):
+        sigma = step["x0_sigma_first_match"]
+        x0 = (current.double() - sigma).float()
+        if index + 1 < len(module.LINGBOT_DMD_TIMESTEP_INDICES):
+            next_sigma = warped_schedule[index + 1]["renoise_sigma_second_match"]
             noise = torch.randn(current.shape, generator=generator)
             current = (1.0 - next_sigma) * x0 + next_sigma * noise
         else:
             current = x0
     torch.testing.assert_close(result.output, current)
 
-    expected_timesteps = [timestep for timestep, _ in warped_schedule]
+    expected_timesteps = [step["timestep"] for step in warped_schedule]
     if not reuse_last_step_kv:
         expected_timesteps.append(0.0)
     torch.testing.assert_close(
-        torch.cat([call["timestep"] for call in transformer.calls]), torch.tensor(expected_timesteps)
+        torch.cat([call["timestep"] for call in transformer.calls]),
+        torch.tensor(expected_timesteps, dtype=torch.int64 if reuse_last_step_kv else torch.float32),
     )
     commit_flags = [False] * (len(expected_timesteps) - 1) + [True]
     assert [call["update_cache"] for call in transformer.calls] == commit_flags
     assert [call["start_frame"] for call in transformer.calls] == [0] * len(expected_timesteps)
     assert len({call["cache_id"] for call in transformer.calls}) == 1
-    committed_latent = result.output + warped_schedule[-1][1] if reuse_last_step_kv else result.output
+    committed_latent = (
+        result.output + warped_schedule[-1]["x0_sigma_first_match"] if reuse_last_step_kv else result.output
+    )
     torch.testing.assert_close(transformer.calls[-1]["hidden_states"][:, :16], committed_latent)
 
 
 @pytest.mark.parametrize(
     ("flow_shift", "expected_timesteps"),
     [
-        (5.0, (1000.0, 937.5, 2500.0 / 3.0, 625.0)),
-        (2.5, (1000.0, 15000.0 / 17.0, 5000.0 / 7.0, 5000.0 / 11.0)),
+        (5.0, (999.0, 937.0, 833.0, 624.0)),
+        (2.5, (999.0, 881.0, 713.0, 454.0)),
     ],
 )
 def test_request_flow_shift_warps_transformer_timesteps(flow_shift: float, expected_timesteps) -> None:
@@ -1598,7 +1782,7 @@ def test_request_flow_shift_warps_transformer_timesteps(flow_shift: float, expec
 
     torch.testing.assert_close(
         torch.cat([call["timestep"] for call in transformer.calls[:4]]),
-        torch.tensor(expected_timesteps),
+        torch.tensor(expected_timesteps, dtype=torch.int64),
     )
 
 
@@ -1615,7 +1799,7 @@ def test_request_tiny_positive_flow_shift_keeps_schedule_finite() -> None:
 
     timesteps = torch.cat([call["timestep"] for call in transformer.calls[:4]])
     assert torch.isfinite(timesteps).all()
-    assert timesteps[0].item() == 1000.0
+    assert timesteps[0].item() == 0.0
 
 
 def test_request_flow_shift_override_has_precedence_without_mutating_scheduler() -> None:
@@ -1764,7 +1948,7 @@ def test_multi_chunk_generation_uses_one_request_local_cache_and_decodes_accumul
     assert result.output.shape == (1, 3, 21, 16, 16)
     assert len(transformer.calls) == 10
     assert [call["start_frame"] for call in transformer.calls] == [0] * 5 + [3] * 5
-    expected_timesteps = torch.tensor([1000.0, 937.5, 2500.0 / 3.0, 625.0, 0.0] * 2)
+    expected_timesteps = torch.tensor([999.0, 937.0, 833.0, 624.0, 0.0] * 2)
     torch.testing.assert_close(
         torch.cat([call["timestep"] for call in transformer.calls]),
         expected_timesteps,
@@ -2219,6 +2403,47 @@ def test_condition_encoder_stops_at_its_fixed_point_and_restarts_with_the_sessio
     assert encoder_calls[-3:] == [blocks] * 3
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@torch.inference_mode()
+def test_condition_prefix_matches_all_causal_history_slots(monkeypatch: pytest.MonkeyPatch, dtype: torch.dtype) -> None:
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import install_wan_vae_encoder_fastpath
+
+    pipeline = _tiny_condition_pipeline(monkeypatch)
+    pipeline.vae.to(dtype)
+    assert install_wan_vae_encoder_fastpath(pipeline.vae, level="channels_last", allow_unpatched=True).installed
+    inputs = pipeline._parse_request(_request(sampling=_SamplingParams(num_frames=141)))
+    reference = lingbot_pipeline._LingBotARSessionState()
+    candidate = lingbot_pipeline._LingBotARSessionState()
+    seen = set()
+    for index in range(12):
+        pipeline._sp2_fast_path = False
+        assert pipeline._condition_prefix_bytes() == 0
+        expected, original = pipeline._next_condition_chunk(
+            inputs, start_frame=index * 3, session_state=reference, dtype=dtype
+        )
+        pipeline._sp2_fast_path = True
+        result, proposed = pipeline._next_condition_chunk(
+            inputs, start_frame=index * 3, session_state=candidate, dtype=dtype
+        )
+        prefix = candidate.condition_prefix
+        if prefix is not None and prefix.layers not in seen:
+            seen.add(prefix.layers)
+            assert len(prefix.outputs) == 3
+            assert sum(t.untyped_storage().nbytes() for t in prefix.outputs) <= pipeline._condition_prefix_bytes()
+            result, proposed = pipeline._next_condition_chunk(
+                inputs, start_frame=index * 3, session_state=candidate, dtype=dtype
+            )
+        assert lingbot_pipeline._prefix_slots_equal([expected], [result])
+        for a, b in zip(original, proposed, strict=True):
+            if a is None or b is None:
+                assert a is b
+            else:
+                assert lingbot_pipeline._prefix_slots_equal([a], [b])
+        reference.encoder_cache, candidate.encoder_cache = original, proposed
+    assert len(seen) == 2
+    assert candidate.condition_fixed_point is not None and candidate.condition_prefix is None
+
+
 def test_condition_encoder_fixed_point_is_released_with_the_session(monkeypatch: pytest.MonkeyPatch) -> None:
     pipeline = _tiny_condition_pipeline(monkeypatch)
     pipeline._ar_diffusion_kv_state = object()
@@ -2611,7 +2836,7 @@ def test_stepwise_progress_metadata_and_commit_trace(reuse_last_step_kv: bool) -
 
 
 @pytest.mark.parametrize("num_chunks", [2, 12])
-def test_stepwise_matches_tick_transformer_trace_and_latents(num_chunks) -> None:
+def test_finite_stepwise_and_online_ticks_share_control_and_commit_trace(num_chunks) -> None:
     module = _load_pipeline_module()
     transformer = _RecordingTransformer()
     pipeline = _pipeline(module, transformer=transformer)
@@ -2651,10 +2876,12 @@ def test_stepwise_matches_tick_transformer_trace_and_latents(num_chunks) -> None
 
     assert [call["update_cache"] for call in transformer.calls] == [call["update_cache"] for call in tick_calls]
     assert [call["start_frame"] for call in transformer.calls] == [call["start_frame"] for call in tick_calls]
+    # Finite requests draw the full native C/T noise layout first. Ticks have
+    # no declared endpoint and retain online draws, so same-seed latents differ.
     for tick_latent, output in zip(tick_latents, stepwise_outputs, strict=True):
-        torch.testing.assert_close(output.output["payload"]["latents"], tick_latent)
+        assert not torch.equal(output.output["payload"]["latents"], tick_latent)
     for step_call, tick_call in zip(transformer.calls, tick_calls, strict=True):
-        torch.testing.assert_close(step_call["hidden_states"], tick_call["hidden_states"])
+        torch.testing.assert_close(step_call["hidden_states"][:, 16:], tick_call["hidden_states"][:, 16:])
         torch.testing.assert_close(step_call["camera_hidden_states"], tick_call["camera_hidden_states"])
     assert stepwise_state.extra["condition"].shape[2] == 3
     assert pipeline.vae.encode_inputs == []
@@ -3405,6 +3632,38 @@ def test_streamed_chunk_is_uint8_frames_whatever_pixel_output_type_was_asked(mon
     assert [type(video) for video in videos] == [np.ndarray, np.ndarray]
     assert [video.dtype for video in videos] == [np.uint8, np.uint8]
     assert [video.shape for video in videos] == [(9, 16, 16, 3), (12, 16, 16, 3)]
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("layout", [torch.contiguous_format, torch.channels_last_3d])
+def test_ring_rgb_matches_native_bytes(dtype, layout) -> None:
+    from vllm_omni.diffusion.ipc import LingBotRingRGB
+
+    video = torch.randn(1, 3, 12, 16, 32, generator=torch.Generator().manual_seed(42), dtype=dtype)
+    video[0, :, 0, 0, :4] = torch.tensor([-1.0, 1.0, 0.0, 1 / 255 - 1.0])
+    video = video.contiguous(memory_format=layout)
+    expected = lingbot_pipeline._uint8_frames(video)
+    actual = lingbot_pipeline._uint8_frames(video, ring=True)
+    assert isinstance(actual, LingBotRingRGB)
+    assert actual.flags.c_contiguous and actual.dtype == np.uint8
+    np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("reply", [True, False])
+@torch.inference_mode()
+def test_ring_rgb_both_ranks_advance_streaming_decode(reply) -> None:
+    pipeline = _streaming_pipeline(lingbot_pipeline)
+    pipeline._sp2_fast_path = True
+    pipeline._sp2_group_decode_logged = False
+    pipeline._lingbot_reply_rank = reply
+    latents = torch.zeros(1, 16, 3, 60, 104)
+    frames = [pipeline._decode_chunk_to_pixels(latents, session_id="test") for _ in range(2)]
+    assert pipeline._streaming_decode_states["test"].frames_decoded == 6
+    assert pipeline.vae.decoder.first_chunk_flags == [True, False, False, False]
+    if reply:
+        assert [video.shape[0] for video in frames] == [9, 12]
+    else:
+        assert frames == [None, None]
 
 
 def test_uint8_frames_match_the_pil_conversion_byte_for_byte() -> None:

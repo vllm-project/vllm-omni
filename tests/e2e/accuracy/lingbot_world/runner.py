@@ -128,6 +128,17 @@ def checked_assets(settings: dict[str, Any]) -> tuple[Path, dict[str, Path]]:
 
 
 def _capture(model: Path, destination: Path, settings: dict[str, Any]) -> None:
+    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
+
+    deploy = load_deploy_config(ROOT / settings["deploy_config"])
+    (stage,) = _apply_platform_overrides(deploy, platform=settings["platform"]).stages
+    config = stage.engine_extras["model_config"]
+    height, width = config["ar_diffusion_height"], config["ar_diffusion_width"]
+    if (height, width) != (settings["height"], settings["width"]):
+        raise RegressionError("Precision workload geometry differs from the deployment")
+    dtype = stage.engine_extras.get("dtype", deploy.dtype)
+    if dtype != "bfloat16" or settings["precision"] != dtype:
+        raise RegressionError("The fixed Wan VAE precision baseline requires a bfloat16 deployment")
     subprocess.run(
         [
             sys.executable,
@@ -137,9 +148,9 @@ def _capture(model: Path, destination: Path, settings: dict[str, Any]) -> None:
             "--output",
             str(destination),
             "--height",
-            str(settings["height"]),
+            str(height),
             "--width",
-            str(settings["width"]),
+            str(width),
         ],
         check=True,
         timeout=settings["precision_timeout_s"],
