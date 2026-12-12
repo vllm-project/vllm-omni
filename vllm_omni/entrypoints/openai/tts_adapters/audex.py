@@ -24,6 +24,20 @@ AUDEX_CFG_SCALE_MAX = 10.0
 _AUDEX_INTERNAL_CFG_KEYS = ("cfg_role", "cfg_pair_id", "cfg_null_prompt")
 
 
+def reject_empty_audex_audio(has_audio: bool) -> None:
+    """Fail an Audex request whose thinker emitted zero or invalid codec tokens.
+
+    That output reaches serving as empty audio. ``has_audio`` is whether the
+    generation produced any audio samples. When it is false, raises
+    ``ValueError``, so a stream ends with an error instead of completing with
+    zero audio bytes and a non-streaming request is rejected instead of
+    returning an empty WAV. Shared by the ``audex`` (TTS) and ``audex_tta``
+    (text-to-audio) adapters.
+    """
+    if not has_audio:
+        raise ValueError("Audex produced no audio (the thinker emitted zero or invalid codec tokens)")
+
+
 @register_tts_adapter
 class AudexAdapter(ARTTSAdapter):
     """Plain English TTS: single built-in voice, no reference audio, optional CFG."""
@@ -107,6 +121,14 @@ class AudexAdapter(ARTTSAdapter):
     ) -> PreparedRequest:
         prompt = {"prompt": build_cond_prompt(request.input)}
         return PreparedRequest(prompt=prompt, tts_params={}, model_type="audex")
+
+    def validate_stream_audio(self, *, has_audio: bool) -> None:
+        """Raise ``ValueError`` if the stream produced no audio."""
+        reject_empty_audex_audio(has_audio)
+
+    def validate_nonstreaming_audio(self, *, has_audio: bool) -> None:
+        """Raise ``ValueError`` if the final waveform is empty."""
+        reject_empty_audex_audio(has_audio)
 
     def apply_sampling_overrides(
         self,
