@@ -152,7 +152,7 @@ selecting VSA does not turn a native checkpoint into a distilled model.
 
 ## Verify routing and fallback
 
-VSA is a CUDA-only, explicitly selected backend. The FastVideo provider requires
+Select VSA explicitly. On CUDA, the FastVideo provider requires
 the `fastvideo-kernel` package and currently supports non-causal self-attention
 with equal query and key/value sequence lengths. Unsupported shapes, masks,
 dtypes, sequence-parallel execution, or kernel failures fall back to
@@ -205,6 +205,29 @@ edge blocks are normal; ARK's per-K-block valid lengths
 softmax. Startup fails with an actionable error when the installed ARK build
 cannot mask those tails, because the padded keys would otherwise change the
 attention weights.
+
+## FastH3 on MUSA
+
+For an MTT S5000 (MP31), install a MATE build exposing
+`mate.twin_vsa.twin_vsa` and a matching MUSA compiler. This experimental
+path requires BF16, head dimension 128, a single request and 64-token
+FastH3 tiles. MATE accepts 1–128 heads and 1–4096 tiles per call, including
+the prefix. Wan, FastH3 Omni tile128 and Sage precision are unsupported.
+Use the following diffusion attention configuration with a tile64 FastH3
+checkpoint.
+
+```yaml
+default:
+  backend: FASTVIDEO_VSA
+  fastvideo_vsa_provider: twinvsa
+```
+
+Check the first forward for `H3 VSA executing provider=twinvsa`. MATE
+compiles on first use and plans each call from the current mask. Allow
+space for head-major Q/K/V copies and the planner workspace. Missing
+kernel support or an incompatible device fails explicit selection.
+`auto` does not select TwinVSA. The tile64 FastH3 startup check for
+`auto` on MUSA still requires the FastVideo kernel.
 
 ## Automatic provider selection
 
@@ -266,7 +289,7 @@ either `diffusion_attention_config.default` or a `per_role` entry alongside
 for its separate SM120 default and overrides.
 
 Set `fastvideo_vsa_provider` to `fastvideo`, `flashinfer`, `cudnn`, `triton`,
-or `xpu` to choose a fixed provider. Explicit FlashInfer selection requires
+`xpu`, or `twinvsa` to choose a fixed provider. Explicit FlashInfer selection requires
 compatible hardware and installed kernels. Logs show the selected provider and
 precision. GPU testing covers SM120; the B70 ARK BF16 kernel and synthetic H3
 routing are validated, with full-model qualification pending. SM121 BF16

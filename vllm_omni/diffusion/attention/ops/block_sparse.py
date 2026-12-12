@@ -182,6 +182,13 @@ def resolve_block_sparse_provider(
     """
     if block_size not in (64, 128):
         raise ValueError("block_size must be 64 or 128")
+    if provider == "twinvsa":
+        from .twin_vsa import require_twin_vsa
+
+        if precision != "bf16" or dtype != torch.bfloat16 or head_size != 128 or block_size != 64:
+            raise ValueError("TwinVSA requires BF16, head dimension 128 and 64-token blocks")
+        require_twin_vsa(device)
+        return provider
     if provider == "xpu":
         from .ark_block_sparse import require_ark_sparse
 
@@ -322,6 +329,13 @@ def block_sparse_attn_bshd(
     """
     if block_size not in (64, 128):
         raise ValueError("block_size must be 64 or 128")
+    if provider == "twinvsa":
+        from .twin_vsa import twin_vsa_bshd
+
+        resolve_block_sparse_provider(provider, precision, query.device, query.dtype, query.size(-1), block_size)
+        if block_sizes is None or not math.isclose(softmax_scale, 128**-0.5, rel_tol=1e-6):
+            raise ValueError("TwinVSA requires valid token counts and the standard attention scale")
+        return twin_vsa_bshd(query, key, value, block_map, block_sizes)
     if provider == "xpu":
         from .ark_block_sparse import ark_block_sparse_attention
 
