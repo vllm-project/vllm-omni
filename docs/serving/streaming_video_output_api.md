@@ -125,6 +125,9 @@ metadata followed by an empty binary frame (`byte_length: 0`). This preserves
 source counts and interaction events. Empty binary frames add no media to the
 stream and do not indicate completion; wait for `session.done`.
 
+A control reply waits until both frames have been sent. If the connection drops
+between them, the server stops sending and aborts unfinished generation.
+
 An append-only decoder can produce a generation chunk with no stable frames
 yet. Its metadata is still sent with `num_frames=0` and `byte_length=0`, followed
 by an empty binary frame. This preserves chunk positions and interaction

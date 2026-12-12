@@ -985,6 +985,15 @@ def _build_handler_for_async_tests(
     return handler, engine_client, ws
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [0, -1])
+async def test_nonpositive_video_start_timeout_expires_immediately(mocker, timeout):
+    handler = OmniStreamingVideoOutputHandler(mocker.MagicMock(), start_timeout=timeout)
+    ws = _MockVideoOutputWebSocket([])
+    await asyncio.wait_for(handler.handle_session(ws), 1)
+    assert ws.sent_json == [{"type": "error", "message": "Timeout waiting for session.start"}]
+
+
 class TestStreamingVideoOutputStallTimeout:
     """Stall-timeout and session.ping behavior."""
 
@@ -1885,6 +1894,72 @@ async def test_blocked_media_send_does_not_block_playback_or_stop(mocker: Mocker
         session.cancel()
         await asyncio.gather(session, return_exceptions=True)
     assert not (asyncio.all_tasks() - tasks_before)
+
+
+@pytest.mark.asyncio
+async def test_disconnect_between_metadata_and_bytes_stops_writes(mocker: MockerFixture):
+    metadata_sent = asyncio.Event()
+    aborted = asyncio.Event()
+
+    async def generate(*_args, **_kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id="req-ws", images=[_fake_video_frames(2)], final_output_type="image", finished=True
+        )
+
+    handler, engine, ws = _build_handler_for_async_tests(mocker, mock_generate=generate)
+    receive_start = ws.receive_text
+    send = ws.send_json
+
+    async def receive():
+        if not ws.sent:
+            return await receive_start()
+        await metadata_sent.wait()
+        raise WebSocketDisconnect(code=1001)
+
+    async def send_json(payload):
+        await send(payload)
+        if payload["type"] == "video.chunk_metadata":
+            metadata_sent.set()
+            await aborted.wait()
+
+    mocker.patch.object(ws, "receive_text", receive)
+    mocker.patch.object(ws, "send_json", send_json)
+    engine.abort = mocker.AsyncMock(side_effect=lambda *_, **__: aborted.set())
+    await asyncio.wait_for(handler.handle_session(ws), 2)
+
+    assert [item["type"] if isinstance(item, dict) else item for item in ws.sent] == [
+        "video.start",
+        "video.chunk_metadata",
+    ]
+    assert aborted.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("failure", "error_reply"),
+    [
+        (RuntimeError('Cannot call "send" once a close message has been sent.'), False),
+        (BrokenPipeError(), False),
+        (RuntimeError("unrelated send failure"), True),
+    ],
+)
+async def test_binary_send_failure_only_reports_errors_on_an_open_socket(mocker: MockerFixture, failure, error_reply):
+    async def generate(*_args, **_kwargs):
+        yield OmniRequestOutput.from_diffusion(
+            request_id="req-ws", images=[_fake_video_frames(2)], final_output_type="image", finished=True
+        )
+
+    handler, engine, ws = _build_handler_for_async_tests(mocker, mock_generate=generate)
+    send_bytes = mocker.patch.object(ws, "send_bytes", side_effect=failure)
+    await asyncio.wait_for(handler.handle_session(ws), 2)
+
+    send_bytes.assert_awaited_once()
+    expected = ["video.start", "video.chunk_metadata"]
+    if error_reply:
+        expected.append("error")
+        assert ws.sent_json[-1]["message"] == str(failure)
+    assert [item["type"] for item in ws.sent_json] == expected
+    engine.abort.assert_awaited_once()
 
 
 @pytest.mark.asyncio

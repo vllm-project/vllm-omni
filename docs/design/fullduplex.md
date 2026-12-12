@@ -827,6 +827,9 @@ vllm_omni/
   advance the epoch, and tracked tasks re-check the epoch after each `await`.
   Native MiniCPM interruption retains the request and epoch; an ordered
   control unit and model-turn filtering isolate cancelled output instead.
+- A closed WebSocket detected while sending a control reply follows the same
+  disconnect path as a failed read. Once the client has its resume token,
+  a resumable session can reconnect during the engine lease grace period.
 - **Resume identity** is `(session_id, resume_token, expected_lease_generation)`:
   the token belongs to the attachment registry, the lease generation is the
   engine-side compare-and-swap.
