@@ -239,6 +239,22 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
             topk_by_region,
             logical_blocks,
         )
+        if (
+            self.provider == "auto"
+            and provider == "flashinfer"
+            and self.precision == "bf16"
+            and block_size == 64
+            and query.shape[0] == 1
+            and query.shape[2:] == (56, 128)
+            and 256 <= logical_blocks <= 512
+            and 0 < prefix_blocks <= 8
+            and topk_by_region[0] <= 64
+            and math.isclose(self.softmax_scale, 128**-0.5, rel_tol=0, abs_tol=1e-6)
+        ):
+            from vllm_omni.diffusion.attention.ops.cluster_vsa import can_use_cluster_vsa
+
+            if can_use_cluster_vsa(query.device):
+                provider = "clustervsa"
         output = block_sparse_attn_bshd(
             q_tiled,
             k_tiled,
@@ -249,6 +265,7 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
             provider=provider,
             precision=self.precision,
             block_size=block_size,
+            prefix_blocks=prefix_blocks,
         )
         logger.info_once(
             "H3 VSA executing provider=%s precision=%s block_size=%d", provider, self.precision, block_size
@@ -323,7 +340,7 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
             # recover the request.
             if isinstance(exc, torch.AcceleratorError):
                 raise
-            if requires_sparse or not self.fallback_on_error:
+            if requires_sparse or self.provider == "clustervsa" or not self.fallback_on_error:
                 raise
             return self._fallback(
                 original_query, original_key, original_value, attn_metadata, f"VSA-H3 kernel failed: {exc}"

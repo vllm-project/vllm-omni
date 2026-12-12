@@ -217,6 +217,7 @@ include = ["vllm_omni*"]
     "benchmarks/realtime_video/*.json",
     "deploy/*.md",
     "deploy/*.yaml",
+    "diffusion/attention/ops/cluster_vsa_sm120.cu",
     "diffusion/models/hy_nomas/camera_trajectories.json",
     "model_executor/models/aura_omni/duplex/*.pcm",
     "model_executor/models/covo_audio/speaker_prompt/*.npy",

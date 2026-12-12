@@ -201,8 +201,31 @@ to retain checkpoint semantics.
 
 MiniMax-H3 supplies `MiniMaxH3VSAImpl` through `impl_overrides`.
 `models/minimax_h3/attention/fastvideo_h3.py` owns its prefix layout, video tiling, and
-learned compression gate. Pooling, block-map construction, and tile64 provider
-calls are shared through `attention/ops/block_sparse.py`.
+learned compression gate. Pooling, block-map construction, and tile64/tile128
+provider calls are shared through `attention/ops/block_sparse.py`.
+
+### ClusterVSA scheduling on SM120
+
+H3 knows the number of dense prefix blocks only after tiling. It passes that
+count in logical tiles as a scheduling hint. The boolean map still defines
+which keys participate, including for prefix queries. An explicit provider
+wins over the shape-dependent [automatic selection](../../user_guide/diffusion/attention_backends/fastvideo_vsa.md#clustervsa-on-sm120).
+
+For each head a 128-thread CTA covers 64 queries. Each warp owns 16 rows,
+uses a ballot to scan the boolean map in groups of 32 keys and visits only
+selected blocks. TMA loads directly from BSHD. Q reuses the K buffer and
+advances its barrier phase once before the KV loop. The next K transfer
+overlaps softmax and PV, and the next V transfer overlaps QK. Logical
+tile128 uses two physical query tiles and both halves of each selected KV
+tile under a single softmax per query. Valid sizes mask keys only.
+
+Dense prefix rows can have much longer KV loops than video rows. ClusterVSA
+splits each prefix row's KV range over four CTAs. After PV, the two BF16
+tile buffers hold the FP32 partial output. The CTAs synchronize, rescale
+their local sums and outputs to the same maximum via distributed shared
+memory, and write disjoint output rows. A second barrier keeps peer storage
+alive through the last read. Empty partitions participate with zero weight.
+Video rows use independent CTAs. Both launches run on the calling stream.
 
 ## CosyVoice3 Ascend graph region
 

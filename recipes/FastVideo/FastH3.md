@@ -17,7 +17,7 @@ adapter variant and the installed hardware:
 | Variant | Backend | Hardware requirements |
 | --- | --- | --- |
 | Dense | `FLASH_ATTN`, or another H3-compatible dense backend | Follow that backend's GPU and build requirements |
-| VSA | `FASTVIDEO_VSA`, BF16 | FastVideo tile64 on compatible CUDA GPUs; automatic FlashInfer selection on SM120/SM121 when available |
+| VSA | `FASTVIDEO_VSA`, BF16 | FastVideo tile64 on compatible CUDA GPUs, FlashInfer on SM120/SM121 when available, [ClusterVSA](../../docs/user_guide/diffusion/attention_backends/fastvideo_vsa.md#clustervsa-on-sm120) for eligible SM120 shapes |
 
 The command below uses eight GPUs. GPU memory, interconnect, and output size
 determine suitable parallel settings.
