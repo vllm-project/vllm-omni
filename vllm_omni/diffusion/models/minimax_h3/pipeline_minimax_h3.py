@@ -41,7 +41,7 @@ from vllm_omni.diffusion.cache.cachedit import (
 from vllm_omni.diffusion.cache.prompt_embed_cache import PromptEmbedCache
 from vllm_omni.diffusion.cache.teacache.hook import TeaCacheHook
 from vllm_omni.diffusion.cancellation import check_request_cancellation
-from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+from vllm_omni.diffusion.data import AttentionSpec, DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import get_world_group, init_world_group
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.forward_context import (
@@ -834,6 +834,7 @@ class MiniMaxH3Pipeline(
     # ``None`` means this module's ``MiniMaxH3DiTModel`` (resolved at call time);
     # a derived pipeline may point this at a subclass.
     _transformer_cls: ClassVar[type[MiniMaxH3DiTModel] | None] = None
+    _rocm_h3_grouped_fmha: bool = False
     load_vae_decoder: bool = True
     supports_request_cancellation: ClassVar[bool] = True
     supports_cpu_load_with_online_quantization = staticmethod(supports_h3_vae_mxfp8_cpu_load)
@@ -1208,6 +1209,14 @@ class MiniMaxH3Pipeline(
         # default step ranges and the latent_refine default, a pair _prepare_encoder_conditioning_inputs
         # rejects; fail here instead of on every such request.
         service_schedule = od_config.diffusion_attention_schedule
+        profiles = service_schedule.profiles.values() if service_schedule is not None else ()
+        self._rocm_h3_grouped_fmha = any(
+            isinstance(spec, AttentionSpec)
+            and spec.rocm_h3_grouped_fmha is not None
+            and spec.rocm_h3_grouped_fmha.enabled
+            for config in (od_config.diffusion_attention_config, *profiles)
+            for spec in (config.default, *config.per_role.values())
+        )
         additional_config = od_config.additional_config or {}
         file_backed = additional_config.get("minimax_h3_file_backed_offload", False)
         if not isinstance(file_backed, bool):
@@ -2613,6 +2622,7 @@ class MiniMaxH3Pipeline(
             text_embeddings=text_embeddings,
             token_tags=tags,
             device=self.device,
+            rocm_h3_grouped_fmha=self._rocm_h3_grouped_fmha,
         )
 
         if control_rows is not None:
@@ -2701,6 +2711,7 @@ class MiniMaxH3Pipeline(
                 text_embeddings=base_text_embeddings,
                 token_tags=base_tags,
                 device=self.device,
+                rocm_h3_grouped_fmha=self._rocm_h3_grouped_fmha,
             )
             if int(base_branch.update_mask.sum()) != int(branch.update_mask.sum()):
                 raise ValueError("base branch target row count differs from the full branch")
