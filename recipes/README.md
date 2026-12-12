@@ -104,6 +104,7 @@ for RTX 4090, RTX 5090, DGX Spark, and RTX PRO 6000 Blackwell.
 | [`Microsoft/VibeVoice-1.5B-H100.md`](./Microsoft/VibeVoice-1.5B-H100.md) | Offline single-speaker TTS with optional voice clone (eager) | 1x H100 80GB |
 | [`MiniMaxAI/Pika-H3-Flex.md`](./MiniMaxAI/Pika-H3-Flex.md) | Pika BF16 adapters and merged NVFP4 QAD six-step drafts | NVFP4 draft validated on 1x B200 |
 | [`Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md`](./Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md) | Default IC up3 refinement after a Pika draft | 1x B200 (124 frames, up3 validated) |
+| [`Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md`](./Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md) | IC up3 refinement from 768p to 3840x2160 | 1x B300, 124 frames |
 | [`MiniMaxAI/DMAD-H3.md`](./MiniMaxAI/DMAD-H3.md) | Original DMAD four/eight-step T2VA students | Historical CUDA evidence; current checkout needs GPU requalification |
 | [`MiniMaxAI/MiniMax-H3.md`](./MiniMaxAI/MiniMax-H3.md) | T2VA, FL2VA, image+audio Ref2VA, and multi-video Ref2VA serving | 1x GPU with CPU offload / 4x B300 |
 | [`MiniMaxAI/MiniMax-H3-Image-AMD.md`](./MiniMaxAI/MiniMax-H3-Image-AMD.md) | Six-step text-to-image and image editing HTTP serving | 1x–8x AMD Instinct MI325X or MI350X (measured) |
