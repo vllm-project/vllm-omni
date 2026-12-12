@@ -230,8 +230,13 @@ def _target_size(prompt: Mapping[str, Any], sampling_params: Any | None) -> tupl
         mm_processor_kwargs = {}
     default_h = _coerce_dim(getattr(sampling_params, "height", None), DEFAULT_TARGET_SIZE)
     default_w = _coerce_dim(getattr(sampling_params, "width", None), DEFAULT_TARGET_SIZE)
-    height = _coerce_dim(mm_processor_kwargs.get("target_h"), _coerce_dim(prompt.get("height"), default_h))
-    width = _coerce_dim(mm_processor_kwargs.get("target_w"), _coerce_dim(prompt.get("width"), default_w))
+    target_h, target_w = mm_processor_kwargs.get("target_h"), mm_processor_kwargs.get("target_w")
+    if not (isinstance(target_h, int) and isinstance(target_w, int)):
+        h, w = mm_processor_kwargs.get("height"), mm_processor_kwargs.get("width")
+        if isinstance(h, int) and isinstance(w, int):
+            target_h, target_w = h, w
+    height = _coerce_dim(target_h, _coerce_dim(prompt.get("height"), default_h))
+    width = _coerce_dim(target_w, _coerce_dim(prompt.get("width"), default_w))
     return height, width
 
 
