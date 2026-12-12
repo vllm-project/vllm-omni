@@ -325,32 +325,6 @@ class OmniServeCommand(CLISubcommand):
             if omni_dp_size_local != 1 and (args.stage_id is None or is_frontend_only(args.stage_id)):
                 raise ValueError("--omni-dp-size-local != 1 requires a numeric --stage-id")
 
-        # vLLM CLI args that omni does not honor: parallelism comes from the
-        # per-stage YAML (parallel_config:, enable_expert_parallel:) and the
-        # process-local replica count from --omni-dp-size-local. Passing the
-        # vLLM equivalents on the command line would silently disagree with
-        # those sources of truth, so reject them at parse time.
-        if getattr(args, "omni", False):
-            explicit_cli_keys: set[str] = getattr(args, "_cli_explicit_keys", set()) or set()
-            prohibited_with_omni: dict[str, str] = {
-                "data_parallel_size": "--data-parallel-size",
-                "data_parallel_size_local": "--data-parallel-size-local",
-                "data_parallel_address": "--data-parallel-address",
-                "data_parallel_rpc_port": "--data-parallel-rpc-port",
-                "data_parallel_start_rank": "--data-parallel-start-rank",
-                "data_parallel_backend": "--data-parallel-backend",
-                "enable_expert_parallel": "--enable-expert-parallel",
-            }
-            offenders = sorted(flag for dest, flag in prohibited_with_omni.items() if dest in explicit_cli_keys)
-            if offenders:
-                raise ValueError(
-                    "The following CLI args are not supported under --omni: "
-                    f"{', '.join(offenders)}. Configure parallelism through the "
-                    "per-stage YAML (`--deploy-config`) "
-                    "and replica count via the per-stage `num_replicas` config field "
-                    "(single-runtime) or `--omni-dp-size-local` (headless / multi-runtime)."
-                )
-
         lora_backend = getattr(args, "lora_backend", None)
         lora_path = getattr(args, "lora_path", None)
         if lora_backend == "distill" and not lora_path:
@@ -386,6 +360,39 @@ class OmniServeCommand(CLISubcommand):
                 raise ValueError("--api-server-count > 1 is not supported for diffusion models")
             logger.info("Detected diffusion model: %s", model)
             return
+
+        # vLLM CLI args that the stage-based omni runtime does not honor:
+        # parallelism comes from the per-stage YAML (parallel_config:,
+        # enable_expert_parallel:) and the process-local replica count from
+        # --omni-dp-size-local. Passing the vLLM equivalents on the command line
+        # would silently disagree with those sources of truth, so reject them at
+        # parse time. This runs after the diffusion early return above because
+        # diffusion's single-stage fallback feeds these same flags into
+        # DiffusionParallelConfig (StageConfigFactory.create_default_diffusion).
+        if getattr(args, "omni", False):
+            # ``explicit_keys`` is what TrackingNamespace records; there is no
+            # ``_cli_explicit_keys`` attribute, so reading that name always fell
+            # back to the empty set and this guard never fired.
+            explicit_cli_keys: set[str] = getattr(args, "explicit_keys", set()) or set()
+            prohibited_with_omni: dict[str, str] = {
+                "data_parallel_size": "--data-parallel-size",
+                "data_parallel_size_local": "--data-parallel-size-local",
+                "data_parallel_address": "--data-parallel-address",
+                "data_parallel_rpc_port": "--data-parallel-rpc-port",
+                "data_parallel_start_rank": "--data-parallel-start-rank",
+                "data_parallel_backend": "--data-parallel-backend",
+                "enable_expert_parallel": "--enable-expert-parallel",
+            }
+            offenders = sorted(flag for dest, flag in prohibited_with_omni.items() if dest in explicit_cli_keys)
+            if offenders:
+                raise ValueError(
+                    "The following CLI args are not supported under --omni: "
+                    f"{', '.join(offenders)}. Configure parallelism through the "
+                    "per-stage YAML (`--deploy-config`) "
+                    "and replica count via the per-stage `num_replicas` config field "
+                    "(single-runtime) or `--omni-dp-size-local` (headless / multi-runtime)."
+                )
+
         validate_parsed_serve_args(args)
 
     def subparser_init(self, subparsers: argparse._SubParsersAction) -> FlexibleArgumentParser:
