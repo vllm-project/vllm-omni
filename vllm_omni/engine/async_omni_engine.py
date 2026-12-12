@@ -341,8 +341,8 @@ class AsyncOmniEngine(OmniEngineBase):
         output_prompt_text: Any = None
         _preprocess_ms = 0.0
         if entry_stage_id:
-            # The request bypasses stage 0: its prompt stays raw for the entry
-            # stage's input processor (Orchestrator._build_entry_stage_request).
+            # Bypass stage 0. Pass raw chat prompts or already rendered ASR inputs
+            # to the entry stage's processor (Orchestrator._build_entry_stage_request).
             for item in prompt if isinstance(prompt, list) else [prompt]:
                 inject_global_id(item, request_id)
             output_prompt_text = prompt_text
@@ -481,6 +481,7 @@ class AsyncOmniEngine(OmniEngineBase):
             yield_stage_id=yield_stage_id,
             entry_stage_id=entry_stage_id,
             lora_request=lora_request,
+            data_parallel_rank=data_parallel_rank,
             requested_replica_id=requested_replica_id,
         )
 

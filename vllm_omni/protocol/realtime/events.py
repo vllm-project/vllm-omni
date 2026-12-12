@@ -10,7 +10,7 @@ live here, away from whoever owns the session. The stateful part (response and
 item ids, content-part bookkeeping) is consumed when the events are
 *constructed*, by the consumer.
 
-This module holds the 30 events OpenAI's Realtime API defines. vLLM-Omni's own
+This module holds events defined by OpenAI's Realtime API. vLLM-Omni's own
 additions to the wire (listen/speak turn-taking, playback acknowledgement,
 session resume) are a separate vocabulary in
 ``vllm_omni.protocol.duplex.events``, so a consumer that only speaks GA does
@@ -375,14 +375,25 @@ class ItemTruncated(RealtimeEvent):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class InputTranscriptionCompleted(RealtimeEvent):
     wire_type = "conversation.item.input_audio_transcription.completed"
+    optional_wire_fields = frozenset({"usage"})
 
     item_id: str | None = None  # type: ignore[assignment]
     content_index: int = 0
     transcript: str = ""
+    usage: Mapping[str, object] | None = None
 
     @property
     def text(self) -> str | None:
         return self.transcript
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class InputTranscriptionFailed(RealtimeEvent):
+    wire_type = "conversation.item.input_audio_transcription.failed"
+
+    item_id: str | None = None  # type: ignore[assignment]
+    content_index: int = 0
+    error: Mapping[str, object] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -440,6 +451,7 @@ __all__ = [
     "InputCleared",
     "InputCommitted",
     "InputTranscriptionCompleted",
+    "InputTranscriptionFailed",
     "ItemAdded",
     "ItemCreated",
     "ItemDeleted",

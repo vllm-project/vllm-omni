@@ -1975,6 +1975,37 @@ async def test_multistage_app_state_key_snapshot(
         assert state.openai_serving_responses is None
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage,native", [(False, False), (False, True), (True, True)])
+async def test_multistage_transcription_and_translation_services(multistage_handler, mocker, stage, native):
+    engine = _FakeEngineClient(
+        stage_configs=[object(), object()],
+        vllm_config=SimpleNamespace(
+            lora_config=None, model_config=SimpleNamespace(), parallel_config=SimpleNamespace(_api_process_rank=0)
+        ),
+        supported_tasks=("generate", "transcription") if native else ("generate",),
+    )
+    engine.transcription_stage = api_server.TranscriptionStage(1, object(), object()) if stage else None
+    recognizer = mocker.patch.object(api_server, "SameModelTranscriber")
+    adapter = mocker.patch.object(api_server, "OmniServingTranscription")
+    state = State()
+    await api_server.omni_init_app_state(engine, state, _minimal_args())
+    if stage:
+        assert state.same_model_transcriber is recognizer.return_value
+        assert state.openai_serving_transcription is adapter.return_value
+        assert state.openai_serving_translation is None
+    elif native:
+        assert state.same_model_transcriber is None
+        assert state.openai_serving_transcription.args[0] is state.openai_serving_translation.args[0] is engine
+    else:
+        assert (
+            state.same_model_transcriber
+            is state.openai_serving_transcription
+            is state.openai_serving_translation
+            is None
+        )
+
+
 _CHAT_HANDLERS = {"openai_serving_chat", "openai_serving_chat_batch"}
 _MODALITY_HANDLERS = _CHAT_HANDLERS | {
     "openai_serving_speech",

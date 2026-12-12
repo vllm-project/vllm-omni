@@ -85,6 +85,8 @@ __all__ = [
     "DuplexSessionClosedError",
     "ErrorEvent",
     "EventCollector",
+    "InputTranscriptionCompleted",
+    "InputTranscriptionFailed",
     "ListenDecision",
     "ReconnectPolicy",
     "ResponseCreated",
@@ -440,6 +442,14 @@ class TranscriptDelta(DuplexEvent):
     pass
 
 
+class InputTranscriptionCompleted(DuplexEvent):
+    """Final recognition of a committed input, not assistant text."""
+
+
+class InputTranscriptionFailed(DuplexEvent):
+    """Item-scoped failure; does not fail the response stream."""
+
+
 class TextDelta(DuplexEvent):
     pass
 
@@ -503,6 +513,8 @@ _EVENT_TYPES: dict[str, type[DuplexEvent]] = {
     "response.done": ResponseDone,
     "response.output_audio.delta": AudioDelta,
     "response.output_audio_transcript.delta": TranscriptDelta,
+    "conversation.item.input_audio_transcription.completed": InputTranscriptionCompleted,
+    "conversation.item.input_audio_transcription.failed": InputTranscriptionFailed,
     "response.text.delta": TextDelta,
     "response.output_text.delta": TextDelta,
     "response.listen": ListenDecision,

@@ -40,6 +40,7 @@ from vllm_omni.protocol.realtime.events import (
     FunctionCallArgumentsDone,
     InputCleared,
     InputTranscriptionCompleted,
+    InputTranscriptionFailed,
     ItemAdded,
     ItemCreated,
     ItemDone,
@@ -431,9 +432,9 @@ def error_event(
     )
 
 
-#: The complete event vocabulary a duplex client may receive: 20 Tier 1
-#: classes re-exported unchanged, the 10 Tier 2 ones defined above, and 14
-#: Tier 3 ones. A duplex consumer imports from here and never reaches past
+#: The complete event vocabulary a duplex client may receive: Tier 1 classes
+#: re-exported unchanged alongside the Tier 2 and Tier 3 events defined above.
+#: A duplex consumer imports from here and never reaches past
 #: this module into ``vllm_omni.protocol.realtime``.
 __all__ = [
     # Tier 1 --- re-exported from ``vllm_omni.protocol.realtime.events``.
@@ -444,6 +445,7 @@ __all__ = [
     "FunctionCallArgumentsDone",
     "InputCleared",
     "InputTranscriptionCompleted",
+    "InputTranscriptionFailed",
     "ItemAdded",
     "ItemCreated",
     "ItemDone",

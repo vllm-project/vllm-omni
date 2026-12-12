@@ -1181,7 +1181,11 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         req_state: OrchestratorRequestState,
         stage_metrics: Any,
     ) -> None:
-        plan = self.plugin.plan_partial_stage_output(self, stage_id, replica_id, output, req_state)
+        # Partial plans may mutate sentence-TTS state. A request confined to
+        # its entry stage has no consumer for that plan.
+        plan = None
+        if req_state.final_stage_id > req_state.entry_stage_id:
+            plan = self.plugin.plan_partial_stage_output(self, stage_id, replica_id, output, req_state)
         deferred: PartialStageForward | None = None
         if plan is not None:
             source_stage_id = self._partial_forward_source_stage(plan, stage_id)

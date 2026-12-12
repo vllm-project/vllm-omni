@@ -1443,6 +1443,24 @@ async def test_turn_plugin_processes_multimodal_prompt_before_stage_submission(m
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stage_id", [0, 1])
+async def test_single_stage_request_bypasses_partial_planner(mocker, stage_id):
+    orchestrator, *_ = _build(stages=3)
+    planner = mocker.patch.object(orchestrator.plugin, "plan_partial_stage_output")
+    route = mocker.patch.object(Orchestrator, "_route_output")
+    state = OrchestratorRequestState(
+        request_id="asr",
+        entry_stage_id=stage_id,
+        final_stage_id=stage_id,
+        sampling_params_list=[_SamplingStub() for _ in range(3)],
+    )
+    output = _StageView(request_id="asr", finished=True, text="recognized")
+    await orchestrator._route_output(stage_id, 0, output, state, None)
+    planner.assert_not_called()
+    route.assert_awaited_once_with(stage_id, 0, output, state, None)
+
+
+@pytest.mark.asyncio
 async def test_sentence_partial_does_not_legacy_forward_the_full_stage_output() -> None:
     from vllm_omni.engine.duplex.plugin import PartialStageForward
 

@@ -36,12 +36,16 @@ from vllm_omni.protocol.realtime.formats import (
 )
 
 __all__ = [
+    "MAX_PENDING_TRANSCRIPTIONS",
+    "TRANSCRIPTION_TIMEOUT_S",
     "RealtimeInputDefaults",
+    "TranscriptionEmptyError",
     "apply_realtime_session_defaults",
     "input_audio_transcription_config",
     "json_safe_realtime_payload",
     "realtime_max_output_tokens",
     "realtime_overlap_fields",
+    "transcription_update",
 ]
 
 
@@ -163,6 +167,33 @@ def input_audio_transcription_config(session_payload: Mapping[str, object]) -> d
         return None
     transcription = audio_input.get("transcription")
     return transcription if isinstance(transcription, dict) else None
+
+
+MAX_PENDING_TRANSCRIPTIONS = 32
+TRANSCRIPTION_TIMEOUT_S = 300
+
+
+class TranscriptionEmptyError(ValueError):
+    """Recognition finished without words for a required clip."""
+
+
+def transcription_update(payload: Mapping[str, object]) -> tuple[bool, dict[str, object] | None]:
+    """Return whether the update specifies input transcription and its settings.
+
+    An omitted field leaves the settings unchanged; an explicit null disables transcription.
+    """
+    audio = payload.get("audio")
+    audio_input = audio.get("input") if isinstance(audio, Mapping) else None
+    nested = isinstance(audio_input, Mapping) and "transcription" in audio_input
+    flat = "input_audio_transcription" in payload
+    if not flat and not nested:
+        return False, None
+    value = audio_input["transcription"] if nested else payload["input_audio_transcription"]
+    if nested and flat and value != payload["input_audio_transcription"]:
+        raise ValueError("Conflicting input transcription settings")
+    if value is not None and not isinstance(value, dict):
+        raise ValueError("Input transcription must be an object or null")
+    return True, value
 
 
 def realtime_max_output_tokens(value: object) -> int | None:

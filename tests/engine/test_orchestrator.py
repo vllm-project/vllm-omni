@@ -649,6 +649,7 @@ async def _enqueue_add_request(
     yield_stage_id: int | None = None,
     entry_stage_id: int = 0,
     lora_request: LoRARequest | None = None,
+    data_parallel_rank: int | None = None,
     request_artifact_dirs: list[str] | None = None,
 ) -> None:
     orchestrator_fixture.request_sync_q.put_nowait(
@@ -667,6 +668,7 @@ async def _enqueue_add_request(
             enqueue_ts=time.perf_counter(),
             entry_stage_id=entry_stage_id,
             lora_request=lora_request,
+            data_parallel_rank=data_parallel_rank,
             request_artifact_dirs=request_artifact_dirs,
         )
     )
@@ -1158,7 +1160,7 @@ async def test_add_request_bypassing_stage0_enters_at_stage1(orchestrator_factor
     processed_prompts: list[Any] = []
 
     def process_inputs(*, request_id, prompt, params, **kwargs):
-        processed_prompts.append((prompt, kwargs.get("lora_request")))
+        processed_prompts.append((prompt, kwargs.get("lora_request"), kwargs.get("data_parallel_rank")))
         return _processed_request(request_id, params)
 
     orchestrator_fixture.orchestrator._stage_input_processors[1] = SimpleNamespace(
@@ -1175,10 +1177,11 @@ async def test_add_request_bypassing_stage0_enters_at_stage1(orchestrator_factor
             final_stage_id=1,
             entry_stage_id=1,
             lora_request=lora,
+            data_parallel_rank=1,
         )
 
         await _wait_for(lambda: len(stage1.add_request_calls) == 1)
-        assert processed_prompts == [(raw_prompt, lora)]
+        assert processed_prompts == [(raw_prompt, lora, 1)]
         assert stage1.add_request_calls[0][0].prompt_token_ids == [4, 5, 6]
         stage1.push_engine_core_outputs(_engine_core_outputs("stage1-raw", 1.0))
 

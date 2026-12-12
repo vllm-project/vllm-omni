@@ -35,6 +35,7 @@ from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.commands import DuplexCommand
 from vllm_omni.engine.duplex.config import DuplexSessionConfig, DuplexSessionState
 from vllm_omni.engine.duplex.contracts import (
+    CommittedAudioRecognizer,
     DuplexFence,
     DuplexOutputContext,
     DuplexRequestIdentity,
@@ -290,6 +291,7 @@ async def open_harness(
     log_stats: bool = False,
     plugin: DuplexModelPlugin | None = None,
     model: str = "openbmb/MiniCPM-o-4_5",
+    recognizer: CommittedAudioRecognizer | None = None,
     action_capture: bool = False,
     seed: int | None = None,
 ) -> Harness:
@@ -324,7 +326,11 @@ async def open_harness(
     )
     await manager.handle(
         OpenDuplexSessionMessage(
-            control_id="c-open", session_id=SESSION_ID, session_config=config, output_buffer=output_buffer
+            control_id="c-open",
+            session_id=SESSION_ID,
+            session_config=config,
+            output_buffer=output_buffer,
+            recognizer=recognizer,
         )
     )
     result = await asyncio.wait_for(results.get(), timeout=2.0)
@@ -757,6 +763,69 @@ async def test_aura_asr_transcript_does_not_project_as_assistant_output(camera_u
         assert _stage_metrics_of(delta)["0"]["num_tokens_out"] == 5
     finally:
         await h.manager.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_failed_commit_recognition_owns_the_outcome_even_after_captions_are_disabled(mocker) -> None:
+    from PIL import Image
+
+    from vllm_omni.model_executor.models.aura_omni.duplex.plugin import AuraDuplexPlugin
+
+    # A pass-through ASR stage can also report a transcript for this recording.
+    # Fail the independent job so a pre-existing transcript cannot mask a duplicate.
+    plugin = AuraDuplexPlugin(_fake_encode_audio)
+    recognizer = mocker.Mock(spec=CommittedAudioRecognizer)
+    recognizer.settings.side_effect = dict
+    recognizer.recognize.side_effect = RuntimeError("recognition failed")
+    h = await open_harness(plugin=plugin, stage_count=4, auto_response=True, recognizer=recognizer)
+    try:
+        (ack,) = await h.run(commands.UpdateSession(patch={"input_audio_transcription": {"language": "en"}}))
+        assert ack.type == "session.updated" and ack.session["input_audio_transcription"] == {"language": "en"}
+
+        image = io.BytesIO()
+        Image.new("RGB", (8, 8), "red").save(image, format="PNG")
+        appended = await h.run(replace(append_audio(1600), video_frames=(b64(image.getvalue()),)))
+        assert "error" not in types(appended), appended
+
+        events = await h.run(commands.Commit(final=True, create_response=True))
+        committed = find(events, "input_audio_buffer.committed")
+        failure = find(events, "conversation.item.input_audio_transcription.failed")
+        assert failure.item_id == committed.item_id
+        assert failure.error["code"] == "transcription_error"
+        recognizer.recognize.assert_awaited_once()
+        (ack,) = await h.run(commands.UpdateSession(patch={"input_audio_transcription": None}))
+        assert ack.type == "session.updated" and ack.session["input_audio_transcription"] is None
+
+        (submission,) = h.port.submissions
+        request_id = submission.context.request_id
+        assert submission.prompt["additional_information"]["realtime_item_id"] == committed.item_id
+        output = SimpleNamespace(
+            request_id=request_id,
+            finished=True,
+            outputs=[SimpleNamespace(text="late words", token_ids=[], multimodal_output={})],
+            multimodal_output={},
+        )
+        transcript = plugin.user_transcript(stage_id=0, output=output, prompt=submission.prompt, finished=True)
+        assert transcript == "late words"
+        context = DuplexOutputContext(
+            identity=DuplexRequestIdentity(session_id=SESSION_ID, fence=submission.context.fence),
+            final_stage_id=3,
+            segment_finished=True,
+        )
+        assert not h.runner.on_stage_output(
+            0,
+            output,
+            None,
+            request_id=request_id,
+            context=context,
+            input_transcript=transcript,
+            input_item_id=committed.item_id,
+        )
+        await h.settle()
+        assert [e for e in h.events if e.type.startswith("conversation.item.input_audio_transcription.")] == [failure]
+        assert "transcript" not in h.session.input_audio_part(committed.item_id)
+    finally:
+        await close_harness(h)
 
 
 @pytest.mark.asyncio
@@ -1467,13 +1536,22 @@ async def test_commit_without_audio_is_rejected() -> None:
 
 
 @pytest.mark.asyncio
-async def test_empty_silent_commit_acks_without_opening_response() -> None:
+@pytest.mark.parametrize("captions", [False, True])
+async def test_empty_silent_commit_acks_without_opening_response(mocker, captions) -> None:
     """#3: empty is_speech=False commit keeps the silent-ack pair, even auto-respond."""
-    h = await open_harness(auto_response=True)
+    recognizer = mocker.Mock(spec=CommittedAudioRecognizer)
+    recognizer.settings.side_effect = dict
+    h = await open_harness(auto_response=True, recognizer=recognizer if captions else None)
     try:
+        if captions:
+            updates = await h.run(commands.UpdateSession(patch={"input_audio_transcription": {"language": "en"}}))
+            assert types(updates) == ["session.updated"]
+        (error,) = await h.run(commands.Commit())
+        assert error.code == "input_audio_buffer_empty"
         # resolve_commit only admits empty silent commits after non-speech was seen.
         projector = h.runner._require_projector()
         projector.input_audio_buffer_had_non_speech = True
+        projector.pending_commit_item_ids.append("other-commit")
         events = await h.run(commands.Commit())
         assert "error" not in types(events), types(events)
         assert "input_audio_buffer.committed" in types(events), types(events)
@@ -1483,6 +1561,15 @@ async def test_empty_silent_commit_acks_without_opening_response() -> None:
         committed = next(event for event in events if event.type == "input_audio_buffer.committed")
         assert committed.details.get("empty") is True
         assert committed.details.get("no_response") is True
+        assert projector.pending_commit_item_ids == ["other-commit"]
+        terminals = [event for event in events if event.type.startswith("conversation.item.input_audio_transcription.")]
+        if captions:
+            (failed,) = terminals
+            assert failed.item_id == committed.item_id != "other-commit"
+            assert failed.error["code"] == "transcription_empty"
+        else:
+            assert not terminals
+        recognizer.recognize.assert_not_called()
         assert h.port.submissions == []
     finally:
         await close_harness(h)

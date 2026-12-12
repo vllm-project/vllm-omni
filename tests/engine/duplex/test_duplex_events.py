@@ -276,6 +276,31 @@ def _types(events: list[DuplexEvent]) -> list[str]:
     return [event.type for event in events]
 
 
+@pytest.mark.parametrize("role", ["user", "system", "assistant"])
+def test_input_audio_stays_private_in_item_events_and_retrieval(role):
+    state = RealtimeProjectionState(session_id="duplex-proj", model="test-model")
+    item = {
+        "type": "message",
+        "role": role,
+        "status": "completed",
+        "content": [{"type": "input_audio", "audio": "AQI=", "transcript": "hello"}, {"type": "audio", "data": "AwQ="}],
+    }
+    events = project_internal_event(state, {"type": "conversation.item.created", "item": item})
+    stored = {**item, "id": "recording"}
+    events.extend(project_internal_event(state, {"type": "conversation.item.created", "item": stored}))
+    events.extend(project_internal_event(state, {"type": "conversation.item.retrieved", "item": stored}))
+    events.extend(retrieve_item_events(state, {"item_id": "recording"}))
+
+    for event in events:
+        assert event.to_realtime()["item"]["content"] == [
+            {"type": "input_audio", "transcript": "hello"},
+            {"type": "audio"},
+        ]
+    parts = state.conversation_items["recording"]["content"]
+    assert parts[0]["audio"] == "AQI="
+    assert parts[1]["data"] == "AwQ="
+
+
 def test_projection_of_the_main_internal_event_sequence():
     state = RealtimeProjectionState(session_id="duplex-proj", model="test-model", initial_session_update=True)
     pcm = base64.b64encode(b"\x00\x10" * 8).decode("ascii")

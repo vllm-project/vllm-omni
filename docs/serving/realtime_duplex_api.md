@@ -34,6 +34,13 @@ and images. It does not discard old turns or substitute transcripts for their
 media. Playback acknowledgement, interruption handling and explicit deletion
 still determine which source records are effective.
 
+A client can instead answer one retained user recording. Put that item's ID in
+`response.metadata.input_item_id`. Qwen supports this for the default
+`full_history` policy and the explicit original-message `recent` policy. The
+experimental `bounded_recent` and `incremental` policies do not. The client
+sequence, including a later tool follow-up, is under
+[Optional input transcription](#optional-input-transcription).
+
 !!! note "Qwen default history policy changed"
     The default changes from `recent` to `full_history`. Existing deployments
     that need the previous automatic clipping must explicitly configure `recent`.
@@ -71,6 +78,112 @@ only the model-input view and do not delete client-addressable source items.
 For budget-based clipping or incremental compression, explicitly select
 `bounded_recent` or `incremental`. Configuration, policy hooks and resource
 behavior are described in [Qwen history policies](../design/fullduplex.md#experimental-qwen-history-policy).
+
+### Optional input transcription
+
+Input transcription is an opt-in caption of the original committed recording on
+this native Duplex path. It is not on by default, and `session.type` remains
+`realtime`. Do not select it with `session.type: "transcription"`: that selects
+a transcription-only Turn session, not native Duplex. It replaces answers with a
+streamed transcript and rejects `response.create`. See
+[Input processing and turn detection](realtime_openai_duplex_api.md#input-processing-and-turn-detection).
+Assistant speech has its own `response.output_audio_transcript.*` events. None
+of these replaces the user's recording with text.
+
+On `session.update`, send either nested `audio.input.transcription` or flat
+`input_audio_transcription`. The two spellings must agree when both are present:
+
+```json
+{
+  "type": "session.update",
+  "session": {
+    "audio": {
+      "input": {
+        "transcription": {
+          "model": "served-model",
+          "language": "en",
+          "prompt": "optional hint"
+        }
+      }
+    }
+  }
+}
+```
+
+With a native recognizer, `model` defaults to the served model when omitted. A
+supplied `model` must be that served model. `language` and `prompt` are the only
+other accepted fields, and `language` must be one the stage supports. A new
+object replaces the previous settings. Omitting the object preserves the current
+setting. Explicit `null` disables captions for future commits only; commits and
+answers still proceed. An unknown model, unsupported language, conflicting
+spelling, or any other field is rejected. There is no fallback to generic
+prompted recognition when native recognition fails.
+
+Realtime recognition is private in-process engine generation on the same loaded
+qualifying stage. It is not a call to `/v1/audio/transcriptions`. An optional
+HTTP transcription service can share that recognizer. The matrix below is the
+native Duplex caption path versus HTTP, not the turn-based handler. The table
+applies to ordinary in-process deployments. Same-model non-streaming requests accept
+`response_format` `json` or `text`, but both return JSON with `text` and duration
+`usage`, not bare text.
+
+| Deployment                                                   | Native Duplex input captions   | HTTP                                                                                   |
+| ------------------------------------------------------------ | ------------------------------ | -------------------------------------------------------------------------------------- |
+| Qualifying transcription-capable comprehension/text stage    | Private same-model recognition | Same-model `/v1/audio/transcriptions`; transcription only, no timestamps or translation |
+| No such stage, but a native transcription task is advertised | Not available                  | Native `/v1/audio/transcriptions` and `/v1/audio/translations`                         |
+| Neither                                                      | Not available                  | Neither service                                                                        |
+
+A session-only process backend has no same-model path. Do not infer either
+service from a duplex model that is not in this table. The
+[turn-based handler](realtime_openai_duplex_api.md#input-processing-and-turn-detection)
+can still caption with a generic prompt on the already loaded conversational
+model when no qualifying stage is present. It uses this same private recognizer
+when a stage does qualify. The
+[Qwen3-Omni example](../user_guide/examples/online_serving/qwen3_omni.md#optional-realtime-input-transcription)
+records that model's native setup.
+
+To let server VAD segment audio without starting the answer, set
+`turn_detection.create_response` to false and turn
+`extra_body.auto_response` off. VAD still commits; do not also send
+`input_audio_buffer.commit`. In auto-responding sessions, VAD reports speech
+boundaries but does not commit the turn. To commit manually, disable turn
+detection and send the commit yourself. A commit with no buffered audio and no preceding non-speech
+is rejected as `input_audio_buffer_empty` and creates no item. Silence or noise
+is not that empty commit: it needs preceding non-speech, then an accepted
+non-speech commit. When transcription is enabled, that accepted commit produces
+`conversation.item.input_audio_transcription.failed` with `transcription_empty`.
+This is not a classifier over the waveform: audio the server accepts as a
+recording can still reach recognition, and a quiet waveform does not by itself
+guarantee an empty result. Recognition that returns no words emits the same
+correlated failure. If the committed item already carries a transcript, that
+text is the caption outcome and recognition does not emit a second result.
+
+Read `item_id` from `input_audio_buffer.committed`. The item is announced before
+the terminal recognition event. `response.create` is not required for
+recognition. Native Duplex does not stream caption deltas. A successful caption
+is `conversation.item.input_audio_transcription.completed`, whose `transcript`
+field holds the full text. Correlate `.completed` or `.failed` by `item_id` and
+`content_index` using that commit. The caption is independent of
+`response.output_audio_transcript.*`. To answer that recording immediately:
+
+```json
+{
+  "type": "response.create",
+  "response": { "metadata": { "input_item_id": "item_9b2d" } }
+}
+```
+
+Recognition and the answer proceed independently. The caption does not replace
+the recording, add an assistant turn, or start the Talker. A later tool
+follow-up can name the same retained original audio. Qwen accepts that target
+under default `full_history` or explicit `recent`, not under experimental
+`bounded_recent` or `incremental`. The request keeps prior context, system
+instructions, and the target's own tool and assistant continuation, and excludes
+later unrelated user turns. A deleted, unavailable, or hard-truncated target
+fails. Retention of the recording is not guaranteed.
+
+Negotiated native input follows the session format and is normally 16 kHz
+`pcm_f32le`. The turn-based handler uses 24 kHz mono PCM16.
 
 ### Qwen3-Omni voice selection
 
@@ -473,11 +586,14 @@ vllm-omni serve openbmb/MiniCPM-o-4_5 \
 
 `vllm_omni/deploy/minicpmo_4_5.yaml` declares `session_mode: duplex` and
 `duplex_session.max_sessions: 16`. Because the MiniCPM-o 4.5 pipeline declares a
-`duplex_plugin`, `vllm-omni serve` runs it through `DuplexOmni`: the server
-mounts `ws://<host>:8099/v1/realtime?duplex=1` (this page; `ws://<host>:8099/v1/duplex`
-is an alias of the same route), `POST /v1/chat/completions`, `/v1/models` and
-`/health`, and nothing else. The remaining turn-based HTTP routes (speech,
-batch, embeddings, video, ...) are not served in duplex mode.
+`duplex_plugin`, `vllm-omni serve` runs this example through `DuplexOmni`: the
+server mounts `ws://<host>:8099/v1/realtime?duplex=1` (this page;
+`ws://<host>:8099/v1/duplex` is an alias of the same route),
+`POST /v1/chat/completions`, `/v1/models` and `/health`. This example does not
+serve the remaining turn-based HTTP routes, including speech, batch,
+embeddings and video. Whether another duplex deployment exposes transcription
+depends on the [capability matrix](#optional-input-transcription), not on this
+example.
 
 `/v1/chat/completions` uses the ordinary chat service on the same engine
 when the plugin declares `supports_chat_completions`. HTTP chat requests do
@@ -664,13 +780,6 @@ Pass `extra_body={"sliding_window_mode": "off"}` to retain the full history.
 The `"context"` mode instead retains `context_max_units` (24) recent units
 plus up to `context_previous_max_tokens` (500) tokens of earlier model text.
 The window configuration is fixed when the session is created.
-
-Pass `extra_body={"allow_speech_interruption": true}` (default `false`) to let a
-sampled listen on a unit that carries the user's speech end the model's turn
-instead of being rewritten to `tts_bos` and, with `auto_response`, close the
-active response after any speech the unit still carries has drained, whether or
-not the unit also holds an earlier `<|turn_eos|>`; it is fixed
-when the session is created.
 
 In automatic MiniCPM duplex sessions (`extra_body.auto_response=true`),
 `response.cancel`, `output_audio_buffer.clear`, and explicit or speech-overlap
@@ -1794,7 +1903,7 @@ work unmodified. The overlap falls into the three tiers used by the event catalo
 | Direction | Messages |
 | --- | --- |
 | Client → server | `session.update`, `input_audio_buffer.append` / `.commit` / `.clear`, `conversation.item.create` / `.retrieve` / `.truncate` / `.delete`, `response.create`, `response.cancel`, `output_audio_buffer.clear` (OpenAI: WebRTC-only; here also a WebSocket event) |
-| Server → client | `error` (same `{type, code, message, event_id, param}` envelope and the same classes `invalid_request_error` / `server_error` / `rate_limit_error`), `session.created`, `session.updated`, `input_audio_buffer.committed` / `.cleared` / `.speech_started` / `.speech_stopped`, `conversation.item.created` / `.added` / `.done` / `.deleted` / `.retrieved` / `.truncated`, `conversation.item.input_audio_transcription.completed`, `response.created`, `response.done`, `response.output_item.added` / `.done`, `response.content_part.added` / `.done`, `response.output_audio.delta` / `.done`, `response.output_audio_transcript.delta` / `.done`, `response.output_text.delta` / `.done`, `response.function_call_arguments.delta` / `.done`, `rate_limits.updated`, `output_audio_buffer.cleared` |
+| Server → client | `error` (same `{type, code, message, event_id, param}` envelope and the same classes `invalid_request_error` / `server_error` / `rate_limit_error`), `session.created`, `session.updated`, `input_audio_buffer.committed` / `.cleared` / `.speech_started` / `.speech_stopped`, `conversation.item.created` / `.added` / `.done` / `.deleted` / `.retrieved` / `.truncated`, `conversation.item.input_audio_transcription.completed` / `.failed` (optional input caption; see [Optional input transcription](#optional-input-transcription)), `response.created`, `response.done`, `response.output_item.added` / `.done`, `response.content_part.added` / `.done`, `response.output_audio.delta` / `.done`, `response.output_audio_transcript.delta` / `.done`, `response.output_text.delta` / `.done`, `response.function_call_arguments.delta` / `.done`, `rate_limits.updated`, `output_audio_buffer.cleared` |
 | Session fields | `model`, `modalities` / `output_modalities`, `instructions`, `voice`, `input_audio_format` / `output_audio_format` (beta spelling) **and** `audio.input.format` / `audio.output.format` objects (GA spelling), `turn_detection.server_vad {threshold, prefix_padding_ms, silence_duration_ms}`, `input_audio_transcription`, `input_audio_noise_reduction`, `tools`, `tool_choice`, `temperature`, `top_p`, `top_k`, `max_response_output_tokens`, `speed`, `tracing` |
 | Object shapes | `realtime.session`, `realtime.item`, `realtime.response`; item content parts `input_text` / `input_audio` / `output_text` / `output_audio`; `function_call` and `function_call_output` items; `previous_item_id` chaining; `output_index` / `content_index` addressing |
 | Sequencing | `response.created → output_item.added → content_part.added → deltas → *.done → content_part.done → output_item.done → response.done → rate_limits.updated`; `speech_started → speech_stopped → committed` |
@@ -1979,7 +2088,8 @@ formats (`pcm16`, `pcm_s16le`, `s16le`, `pcm_f32le`, `g711_ulaw`,
 | `conversation.item.added` | 2 | Item entered history (GA spelling). OpenAI name; carries `previous_item_id` and echoes the originating event. |
 | `conversation.item.created` | 2 | Same as `conversation.item.added` in the beta spelling; both are emitted. |
 | `conversation.item.done` | 2 | Item finalized (GA spelling). |
-| `conversation.item.input_audio_transcription.completed` | 1 | Transcript of a committed user audio item (model-produced). |
+| `conversation.item.input_audio_transcription.completed` | 1 | Supplied text produces a caption even if recognition is off. Otherwise, only enabled recognition can produce a caption later. |
+| `conversation.item.input_audio_transcription.failed` | 1 | Optional caption failed. An enabled commit after preceding non-speech, or recognition with no words, uses `transcription_empty`. Not sent for an empty buffer with no preceding non-speech. |
 | `conversation.item.deleted` | 2 | Reply to `conversation.item.delete` (echoes the request under `event`). |
 | `conversation.item.retrieved` | 1 | Reply to `conversation.item.retrieve`. |
 | `conversation.item.truncated` | 2 | Reply to `conversation.item.truncate` (echoes the request under `event`). |
@@ -2270,13 +2380,19 @@ alias form accepted by the runner (`input.commit`)
 {"type": "input.commit", "final": true}
 ```
 
-silence/noise declaration (no runtime append; answered with `response.listen`)
+silence/noise declaration (no runtime append, but only after preceding
+non-speech; answered with `response.listen`). This is not an empty-buffer
+commit. A commit with no buffered audio and no preceding non-speech is rejected
+as `input_audio_buffer_empty`.
 
 ```json
 {"type": "input_audio_buffer.commit", "final": true, "is_speech": false}
 ```
 
-`S→C` commit fan-out (in this order)
+`S→C` commit fan-out (in this order). The `.completed` event below is included
+only because this item already carries transcript text. Without supplied text,
+enabled recognition emits `.completed` or `.failed` later, after `item.done`.
+When captions are off, neither terminal caption event is required.
 
 ```json
 {
@@ -2892,7 +3008,7 @@ them out into typed events before they reach a client.
 
 | Internal event | Realtime projection |
 | --- | --- |
-| `input.committed` | `conversation.item.added` / `conversation.item.created`, `input_audio_buffer.committed`, `conversation.item.input_audio_transcription.completed`, `conversation.item.done` |
+| `input.committed` | `conversation.item.added` / `.created`, `input_audio_buffer.committed`, `conversation.item.done`, and the conditional input-caption result below |
 | `input.cancelled` | `input_audio_buffer.cleared` |
 | `response.output_audio.delta` (with `audio_transcript`) | optional `response.speak`, then `response.output_audio.delta` and `response.output_audio_transcript.delta` |
 | `response.output_audio.done` / `response.output_text.done` | `response.output_audio.done` / `response.output_text.done` |
@@ -2902,13 +3018,25 @@ them out into typed events before they reach a client.
 | `playback.acknowledged` | `playback.acknowledged` (wrapped verbatim under `event`) |
 | `session.resumed`, `session.replaced`, `session.expired`, `session.resync_required`, `session.heartbeat_ack` | passed through unchanged |
 
+An `input.committed` projection adds
+`conversation.item.input_audio_transcription.completed` before `item.done` only
+when the item already contains transcript text. That supplied text is the
+caption outcome, so recognition does not emit another result for the item.
+Without supplied text, enabled recognition yields `.completed` or `.failed`
+later. When captions are off, neither event is required. An accepted silent or
+no-speech commit, which requires preceding non-speech rather than an empty
+buffer, adds `.failed` with `transcription_empty` when transcription is enabled.
+A commit with no buffered audio and no preceding non-speech is rejected as
+`input_audio_buffer_empty` and creates no item. Recognition that later yields no
+words emits its own correlated `.failed` event with the same code.
+
 ## Known Limitations
 
-- Several surfaces are capability-gated per model (see *Capability
-  negotiation by model* above): PersonaPlex does not support session resume,
-  barge-in, or audio truncation; Nemotron VoiceChat does not support barge-in
-  or audio truncation; camera frames are consumed only by MiniCPM-o 4.5; tool
-  calls are produced only by Nemotron VoiceChat.
+- Several surfaces are capability-gated per model (see _Capability negotiation
+  by model_ above): PersonaPlex does not support session resume, barge-in, or
+  audio truncation; Nemotron VoiceChat does not support barge-in or audio
+  truncation; camera frames are consumed only by MiniCPM-o 4.5; tool calls are
+  produced by Qwen3-Omni and Nemotron VoiceChat (`tool_mode: declared`).
 - MiniCPM-o accepts incremental text through `input.text.append` as described
   above. `conversation.item.create` with an `input_text` part followed by
   `response.create` still requires `supports_text_only_turn`; MiniCPM-o rejects
@@ -2918,9 +3046,12 @@ them out into typed events before they reach a client.
 - `turn_detection` supports `server_vad` and, for turn-based sessions,
   `semantic_vad`, both with `interrupt_response=true`; `interrupt_response=false`
   is not supported.
-- `input_audio_transcription` and `input_audio_noise_reduction` are accepted
-  and echoed but no separate transcription or noise-reduction stage runs;
-  transcripts come from the model.
+- `input_audio_noise_reduction` is accepted for client compatibility, but no
+  separate noise-reduction stage runs.
+- Optional input transcription is private in-process recognition, not an HTTP
+  call. Availability follows the
+  [capability matrix](#optional-input-transcription). It is independent of
+  assistant `response.output_audio_transcript.*` events.
 - `rate_limits.updated` is emitted for compatibility only and always carries
   an empty list.
 - Session capacity is bounded by `duplex_session.max_sessions` in the deploy
@@ -2930,7 +3061,12 @@ them out into typed events before they reach a client.
   (`rate_limit_error`).
 - A duplex deployment serves the websocket route and, when supported by the
   model, ordinary `/v1/chat/completions` requests on the same engine without a
-  session per request (see [Start the Server](#start-the-server)). Other
-  turn-based HTTP routes report "not available" in duplex mode. To use the
-  ordinary online serving stack, select `session_mode: turn` as described in
+  session per request (see [Start the Server](#start-the-server)). It can also
+  serve `/v1/audio/transcriptions`, and native `/v1/audio/translations` only
+  in the no-stage case, as the
+  [capability matrix](#optional-input-transcription) distinguishes. The
+  MiniCPM example above does not add those routes. Other turn-based HTTP
+  routes still report "not available" in duplex mode. To use the ordinary
+  online serving stack, select
+  `session_mode: turn` as described in
   [Full Duplex](full_duplex_api.md#enable-full-duplex).

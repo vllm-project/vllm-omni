@@ -336,6 +336,7 @@ class SessionControl:
                 audio_started=audio_started,
             )
             candidate_config = candidate_config.with_output_capabilities(session.capabilities)
+            session.validate_transcription(candidate_config)
         except DuplexConfigError as exc:
             self._out.emit_error(exc.code, str(exc) or "session.update was rejected", event_id=realtime_event_id)
             return

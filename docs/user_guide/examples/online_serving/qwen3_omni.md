@@ -160,6 +160,32 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Thinking --omni --port 8091 \
 For an installed package, substitute the path to `qwen3_omni_thinking.jinja`
 inside its `vllm_omni/transformers_utils/chat_templates` directory.
 
+### Optional Realtime input transcription
+
+Qwen3-Omni can caption a committed user recording while retaining that recording
+for the answer. Captions are off by default. On an ordinary `realtime` session,
+enable them with nested `audio.input.transcription` or flat
+`input_audio_transcription`. The two spellings must agree. Name this served
+model, or omit the model and let the server use it. Leave the object out to
+preserve the current setting, or send `null` to disable captions for later
+commits only. The commits and their answers still proceed. Recognition is
+private in-process generation, not a call to `/v1/audio/transcriptions`.
+
+On native Duplex, the same-model path needs a qualifying transcription-capable
+comprehension/text stage and the ordinary in-process backend. Targeted answers
+from the retained recording are available under the default `full_history`
+policy and an explicitly configured `recent` policy, not under experimental
+`bounded_recent` or `incremental`. Native duplex input is normally the
+negotiated 16 kHz `pcm_f32le`. Session settings, commit results, and that
+targeting sequence are in
+[Optional input transcription](../../../serving/realtime_duplex_api.md#optional-input-transcription).
+
+The turn-based handler uses 24 kHz mono PCM16. It can caption with the already
+loaded conversational model when no qualifying stage is present, and it does
+not apply the native history-policy limits above. Its settings and commit
+correlation are in
+[Input processing and turn detection](../../../serving/realtime_openai_duplex_api.md#input-processing-and-turn-detection).
+
 ### Launch individual stages (stage-based CLI)
 
 Adopt the stage-based CLI architecture to independently instantiate execution processes per functional stage.

@@ -380,7 +380,7 @@ class BailingMoeV3AudioForConditionalGeneration(
         )
 
     @classmethod
-    def post_process_output(cls, text: str) -> str:
+    def post_process_output(cls, text: str, model_config: ModelConfig | None = None) -> str:
         return text.split("\t", 1)[1] if "\t" in text else text
 
     @classmethod
