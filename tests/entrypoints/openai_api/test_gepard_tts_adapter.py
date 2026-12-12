@@ -257,19 +257,23 @@ def test_gepard_prepare_uses_prompt_builder(gepard_server) -> None:
     assert prompt["prompt_token_ids"] == build_gepard_prompt_ids([11, 12, 13], config=GepardConfig())
 
 
-@pytest.mark.parametrize(
-    ("response_format", "media_type"),
-    [("wav", "audio/wav"), ("pcm", "audio/pcm"), ("flac", "audio/flac"), ("mp3", "audio/mpeg"), ("opus", "audio/ogg")],
-)
-def test_gepard_mocked_engine_encodes_response_formats(gepard_server, response_format: str, media_type: str) -> None:
-    audio, actual_media_type = asyncio.run(
+@pytest.mark.parametrize("response_format", ["wav", "pcm", "flac", "mp3", "opus"])
+def test_gepard_mocked_engine_encodes_response_formats(gepard_server, response_format: str) -> None:
+    audio, media_type = asyncio.run(
         gepard_server._generate_audio_bytes(
             OpenAICreateSpeechRequest(input="Hello from Gepard.", response_format=response_format)
         )
     )
     assert isinstance(audio, (bytes, str))
     assert len(audio) > 0
-    assert actual_media_type == media_type
+    expected_media_type = {
+        "wav": "audio/wav",
+        "pcm": "audio/pcm",
+        "flac": "audio/flac",
+        "mp3": "audio/mpeg",
+        "opus": "audio/ogg",
+    }
+    assert media_type == expected_media_type[response_format]
 
 
 def test_gepard_streaming_rejects_non_pcm_wav() -> None:
