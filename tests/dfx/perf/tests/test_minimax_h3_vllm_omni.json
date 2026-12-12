@@ -60,9 +60,9 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": 0.0267,
-            "mean_e2el_ms": 38325.2,
-            "mean_peak_memory_mb": 46034.6667
+            "request_throughput": 0.0312,
+            "mean_e2el_ms": 32200.1865,
+            "mean_peak_memory_mb": 45849.0159
           }
         }
       }
@@ -138,9 +138,9 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": 0.0248,
-            "mean_e2el_ms": 38138.5,
-            "mean_peak_memory_mb": 46339.3333
+            "request_throughput": 0.0291,
+            "mean_e2el_ms": 34412.9662,
+            "mean_peak_memory_mb": 46151.1111
           }
         }
       }
@@ -216,9 +216,9 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": 0.0155,
-            "mean_e2el_ms": 76815.3987,
-            "mean_peak_memory_mb": 46830.0
+            "request_throughput": 0.0179,
+            "mean_e2el_ms": 55667.4863,
+            "mean_peak_memory_mb": 46818.8571
           }
         }
       }
@@ -289,8 +289,8 @@
         },
         "baseline": {
           "H100": {
-            "request_throughput": 0.0263,
-            "mean_e2el_ms": 38208.9,
+            "request_throughput": 0.0297,
+            "mean_e2el_ms": 33687.5571,
             "mean_peak_memory_mb": 29538.6667
           }
         }
@@ -354,6 +354,78 @@
           "seed": 42,
           "flow_shift": 12.0,
           "extra_params": "{\"task\":\"t2va\",\"duration\":8.7,\"aspect_ratio\":\"16:9\",\"audio_flow_shift\":3.0}"
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": 0.0061,
+            "mean_e2el_ms": 166492.47,
+            "mean_peak_memory_mb": 19656.56
+          }
+        }
+      }
+    ]
+  },
+  {
+    "test_name": "test_minimax_h3_t2v_resident_50step_4npu_a3",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "npu": "A3"
+          },
+          "num_cards": 4
+        }
+      },
+      "full_model",
+      "diffusion"
+    ],
+    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request) on 4 cards with the DiT resident, the adaLN weights kept on the host and the text encoder layer-offloaded, USP4, encoder-TP4 and VAE-PP4 tile on Ascend, serving through the MindIE-SD (mindiesd) ascend_laser_attention operator path",
+    "server_params": {
+      "model": "MiniMaxAI/MiniMax-H3",
+      "serve_args": {
+        "trust-remote-code": true,
+        "task-type": "fl2va",
+        "num-gpus": 4,
+        "usp": 4,
+        "ring": 1,
+        "text-encoder-tp-size": 4,
+        "diffusion-attention-backend": "FLASH_ATTN",
+        "vae-patch-parallel-size": 4,
+        "vae-parallel-mode": "tile",
+        "vae-use-tiling": true,
+        "diffusion-offload-config": {
+          "mode": "layer",
+          "components": ["text_encoder"]
+        },
+        "cache-config": {
+          "minimax_h3_adaln_cache": true,
+          "minimax_h3_adaln_offload": true
+        },
+        "enforce-eager": true,
+        "stage-init-timeout": 1800,
+        "init-timeout": 1800,
+        "enable-diffusion-pipeline-profiler": true
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "1344x768_duration5_steps50",
+        "dataset_name": "custom",
+        "dataset_path": "tests/assets/minimax_h3/perf_t2va.jsonl",
+        "skip_tokenizer_init": true,
+        "disable_shuffle": true,
+        "endpoint": "/v1/videos",
+        "num_prompts": 3,
+        "max_concurrency": 1,
+        "num_warmups": 1,
+        "percentile_metrics": "e2el",
+        "extra_body": {
+          "width": 1344,
+          "height": 768,
+          "num_inference_steps": 50,
+          "seed": 1101,
+          "flow_shift": 12.0,
+          "extra_params": "{\"task\":\"t2va\",\"duration\":5.0,\"aspect_ratio\":\"16:9\",\"audio_flow_shift\":3.0}"
         }
       }
     ]
@@ -426,6 +498,13 @@
           "seed": 42,
           "flow_shift": 12.0,
           "extra_params": "{\"task\":\"ref2va\",\"duration\":5.0,\"aspect_ratio\":\"16:9\",\"audio_flow_shift\":3.0}"
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": 0.0142,
+            "mean_e2el_ms": 69823.506,
+            "mean_peak_memory_mb": 18996.32
+          }
         }
       }
     ]
@@ -701,6 +780,130 @@
           "seed": 42,
           "flow_shift": 12.0,
           "extra_params": "{\"task\":\"t2va\",\"duration\":8.7,\"aspect_ratio\":\"16:9\",\"audio_flow_shift\":3.0}"
+        }
+      }
+    ]
+  },
+  {
+    "test_name": "test_minimax_h3_t2v_partial_hsdp_4gpu",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "cuda": [
+              "H100",
+              "B200"
+            ]
+          },
+          "num_cards": 4
+        }
+      },
+      "full_model",
+      "diffusion"
+    ],
+    "description": "MiniMax-H3 T2VA with partial HSDP sharding (first 18 of 50 DiT blocks sharded, the rest resident) on 4 GPUs",
+    "server_params": {
+      "model": "MiniMaxAI/MiniMax-H3",
+      "serve_args": {
+        "trust-remote-code": true,
+        "task-type": "fl2va",
+        "num-gpus": 4,
+        "usp": 4,
+        "ring": 1,
+        "use-hsdp": true,
+        "hsdp-shard-size": 4,
+        "text-encoder-tp-size": 4,
+        "vae-patch-parallel-size": 4,
+        "vae-parallel-mode": "tile",
+        "vae-use-tiling": true,
+        "stage-init-timeout": 1800,
+        "init-timeout": 1800,
+        "enable-diffusion-pipeline-profiler": true,
+        "hsdp-shard-layers": 18
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "1344x768_frames209_steps8",
+        "dataset_name": "custom",
+        "dataset_path": "tests/assets/minimax_h3/perf_t2va.jsonl",
+        "skip_tokenizer_init": true,
+        "disable_shuffle": true,
+        "endpoint": "/v1/videos",
+        "num_prompts": 3,
+        "max_concurrency": 1,
+        "num_warmups": 1,
+        "percentile_metrics": "e2el",
+        "extra_body": {
+          "width": 1344,
+          "height": 768,
+          "num_inference_steps": 8,
+          "num_frames": 209,
+          "fps": 24,
+          "seed": 1101,
+          "flow_shift": 12.0,
+          "extra_params": "{\"task\":\"t2va\",\"duration\":8.7,\"aspect_ratio\":\"16:9\",\"audio_flow_shift\":3.0}"
+        }
+      }
+    ]
+  },
+  {
+    "test_name": "test_minimax_h3_t2v_partial_hsdp_50step_4gpu",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "cuda": [
+              "H100",
+              "B200"
+            ]
+          },
+          "num_cards": 4
+        }
+      },
+      "full_model",
+      "diffusion"
+    ],
+    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request), with partial HSDP sharding (first 18 of 50 DiT blocks sharded, the rest resident) on 4 GPUs",
+    "server_params": {
+      "model": "MiniMaxAI/MiniMax-H3",
+      "serve_args": {
+        "trust-remote-code": true,
+        "task-type": "fl2va",
+        "num-gpus": 4,
+        "usp": 4,
+        "ring": 1,
+        "use-hsdp": true,
+        "hsdp-shard-size": 4,
+        "text-encoder-tp-size": 4,
+        "vae-patch-parallel-size": 4,
+        "vae-parallel-mode": "tile",
+        "vae-use-tiling": true,
+        "stage-init-timeout": 1800,
+        "init-timeout": 1800,
+        "enable-diffusion-pipeline-profiler": true,
+        "hsdp-shard-layers": 18
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "1344x768_duration5_steps50",
+        "dataset_name": "custom",
+        "dataset_path": "tests/assets/minimax_h3/perf_t2va.jsonl",
+        "skip_tokenizer_init": true,
+        "disable_shuffle": true,
+        "endpoint": "/v1/videos",
+        "num_prompts": 3,
+        "max_concurrency": 1,
+        "num_warmups": 1,
+        "percentile_metrics": "e2el",
+        "extra_body": {
+          "width": 1344,
+          "height": 768,
+          "num_inference_steps": 50,
+          "seed": 1101,
+          "flow_shift": 12.0,
+          "extra_params": "{\"task\":\"t2va\",\"duration\":5.0,\"aspect_ratio\":\"16:9\",\"audio_flow_shift\":3.0}"
         }
       }
     ]

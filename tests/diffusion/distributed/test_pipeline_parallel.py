@@ -33,7 +33,7 @@ from vllm_omni.diffusion.distributed.pipeline_parallel import AsyncLatents, Pipe
 from vllm_omni.platforms import current_omni_platform
 
 _TWO_GPU = hardware_marks(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_cards=2)
-_L4_THREE_GPU = hardware_marks(res={"cuda": ["L4", "B200"]}, num_cards=3)
+_THREE_GPU = hardware_marks(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_cards=3)
 _FOUR_GPU = hardware_marks(res={"cuda": ["L4", "B200"], "rocm": "MI325"}, num_cards=4)
 
 DeviceKind = Literal["cpu", "cuda"]
@@ -829,7 +829,7 @@ _GPU_PREDICT_NOISE_CASES = [
         100,
         1e-2,
         1e-2,
-        marks=_L4_THREE_GPU,
+        marks=_THREE_GPU,
         id="pp3-no_cfg-bfloat16",
     ),
 ]

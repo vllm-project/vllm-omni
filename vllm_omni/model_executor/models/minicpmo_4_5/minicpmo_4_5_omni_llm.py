@@ -2890,6 +2890,11 @@ class MiniCPMOMultiModalDataParser(MultiModalDataParser):
         return super()._parse_audio_data(data)
 
 
+# Request-level mm_processor_kwargs consumed by this processor, never
+# forwarded to the HF processor.
+_REQUEST_ONLY_MM_KWARGS = frozenset({"use_tts", "live_duplex_unit"})
+
+
 class MiniCPMO45OmniLLMMultiModalProcessor(BaseMultiModalProcessor[MiniCPMO45OmniLLMProcessingInfo]):
     """Multimodal processor for MiniCPM-o thinker stage."""
 
@@ -3098,7 +3103,7 @@ class MiniCPMO45OmniLLMMultiModalProcessor(BaseMultiModalProcessor[MiniCPMO45Omn
             self,
             prompts,
             mm_data,
-            {key: value for key, value in mm_kwargs.items() if key != "use_tts"},
+            {key: value for key, value in mm_kwargs.items() if key not in _REQUEST_ONLY_MM_KWARGS},
             out_keys=out_keys,
         )
 
@@ -3172,6 +3177,9 @@ class MiniCPMO45OmniLLMMultiModalProcessor(BaseMultiModalProcessor[MiniCPMO45Omn
         ]
 
         audio_placeholder = self.info.audio_pattern
+        # OpenAI Live duplex units carry bare audio embeddings after <unit>,
+        # without the chat format's <|audio_start|>/<|audio_end|> markers.
+        live_duplex_unit = bool(hf_processor_mm_kwargs.get("live_duplex_unit", False))
 
         def get_audio_replacement(item_idx: int):
             audios = mm_items.get_items("audio", (MiniCPMOAudioEmbeddingItems, AudioProcessorItems))
@@ -3183,7 +3191,10 @@ class MiniCPMO45OmniLLMMultiModalProcessor(BaseMultiModalProcessor[MiniCPMO45Omn
             else:
                 audio_len = audios.get_audio_length(item_idx)
 
-            return _select_unk_positions(self.get_audio_prompt_texts(audio_len))
+            text = self.get_audio_prompt_texts(audio_len)
+            if live_duplex_unit:
+                text = text.replace("<|audio_start|>", "").replace("<|audio_end|>", "")
+            return _select_unk_positions(text)
 
         return [
             *base_updates,
@@ -3355,8 +3366,6 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         multimodal_config = vllm_config.model_config.multimodal_config
 
         self.config = config
-        # Duplex session cap of this deployment; sizes the audio-encoder graph
-        # grid when ``duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions``.
         self._duplex_max_sessions = int(getattr(vllm_config.model_config, "duplex_max_sessions", 1) or 1)
         self._enforce_eager = bool(vllm_config.model_config.enforce_eager)
         # The packed vision path still needs the CUDA graph opt-out after
@@ -3432,11 +3441,10 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             architectures=[llm_arch],
         )
 
+        extra = vllm_config.additional_config or {}
+        per_request_rope = extra.get("enable_per_request_rope", extra.get("minicpmo_request_rope", False))
         self.rope_row_offsets: torch.Tensor | None
-        if (
-            current_omni_platform.is_npu()
-            and (vllm_config.additional_config or {}).get("minicpmo_request_rope") is True
-        ):
+        if current_omni_platform.is_npu() and per_request_rope is True:
             self._init_request_rope(vllm_config)
         else:
             self.rope_row_offsets = None
@@ -3444,7 +3452,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         embed_dim = self.llm.config.hidden_size
 
         # Initialize 3D Resampler
-        self.resampler_max_frames = int((vllm_config.additional_config or {}).get("minicpmo_resampler_max_frames", 0))
+        self.resampler_max_frames = int(extra.get("minicpmo_resampler_max_frames", 0))
         if self.vpm is not None:
             vision_dim = self.vpm.embed_dim
             self.resampler = Resampler(
@@ -3960,7 +3968,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             final_audio_embeds.append(target_audio_embeds)
         return final_audio_embeds
 
-    def supports_streaming_audio_batch(self) -> bool:
+    def supports_streaming_audio_batch(self, *, native_cache: bool = False) -> bool:
         """Whether ``get_audio_embedding_streaming_batch`` can serve this encoder."""
         if self.apm is None or self.audio_projection_layer is None or self.audio_avg_pooler is None:
             return False
@@ -3971,6 +3979,13 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         if reason is not None:
             logger.info("MiniCPM-o streaming audio encoder stays per-session: %s", reason)
             return False
+        if native_cache:
+            weight = self.apm.conv1.weight
+            return (
+                weight.device.type == "npu"
+                and weight.dtype == torch.bfloat16
+                and self.apm.config._attn_implementation == "sdpa"
+            )
         return requested is not None or self.apm.conv1.weight.device.type in ("cuda", "cpu")
 
     def build_streaming_audio_graph_encoder(self, *, unit_frames: int) -> bool:
@@ -3984,9 +3999,9 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             logger.info("MiniCPM-o streaming audio encoder CUDA graph needs a CUDA device; staying eager")
             return False
         batch_sizes = getattr(config, "duplex_audio_encoder_cuda_graph_batch_sizes", None)
-        if getattr(config, "duplex_audio_encoder_cuda_graph_batch_sizes_from_sessions", False) is True:
-            # Overrides the explicit list: the grid follows duplex max_sessions.
-            batch_sizes = streaming_audio.batch_sizes_for_sessions(getattr(self, "_duplex_max_sessions", 1))
+        max_sessions = getattr(self, "_duplex_max_sessions", None)
+        if batch_sizes is None and max_sessions is not None:
+            batch_sizes = streaming_audio.batch_sizes_for_sessions(max_sessions)
         allocated = torch.accelerator.memory_allocated(self.apm.conv1.weight.device)
         try:
             wrapper = streaming_audio.StreamingAudioGraphEncoder(
@@ -3999,6 +4014,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
                 cache_buckets=getattr(config, "duplex_audio_encoder_cuda_graph_cache_buckets", None),
                 page_positions=self._duplex_audio_kv_page_positions(),
                 pinned_h2d=getattr(config, "duplex_audio_encoder_pinned_h2d", False) is True,
+                isolated_pool=getattr(config, "duplex_overlap_encoders", False) is True,
             )
             wrapper.capture()
         except Exception:
@@ -4007,11 +4023,12 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         self._duplex_audio_cuda_graph_encoder = wrapper
         logger.info(
             "Captured MiniCPM-o streaming audio encoder CUDA graphs: unit_frames=%d batch_sizes=%s "
-            "cache_buckets=%s pinned_h2d=%s, took %.2f GiB",
+            "cache_buckets=%s pinned_h2d=%s isolated_pool=%s, took %.2f GiB",
             unit_frames,
             wrapper.batch_sizes,
             wrapper.cache_buckets,
             wrapper.pinned_h2d,
+            wrapper.isolated_pool,
             (torch.accelerator.memory_allocated(self.apm.conv1.weight.device) - allocated) / (1 << 30),
         )
         return True
@@ -4019,6 +4036,8 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
     def get_audio_embedding_streaming_batch(
         self,
         chunks: Sequence[Any],
+        *,
+        native_cache: bool = False,
     ) -> tuple[list[torch.Tensor | None], list[Any]]:
         """Batched ``get_audio_embedding_streaming`` (embeddings, updated caches); graphs take steady rows."""
         graph = getattr(self, "_duplex_audio_cuda_graph_encoder", None)
@@ -4031,6 +4050,7 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
             chunks,
             pool_step=int(self.config.audio_pool_step),
             page_positions=self._duplex_audio_kv_page_positions(),
+            native_cache=native_cache,
         )
 
     def _duplex_audio_kv_page_positions(self) -> int:
