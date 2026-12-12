@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Text preprocessing utilities for the Voxtral TTS demo.
 
 Provides text normalization and cleanup before sending input to the TTS model,
@@ -39,7 +42,7 @@ _DASH_LIKE_CLASS = re.escape(_DASH_LIKE_CHARS)
 _CURRENCY_CHARS = "$€£¥₹¢"
 _MULTI_HYPHEN_RE = re.compile(rf"[{_DASH_LIKE_CLASS}]{{2,}}")
 _STANDALONE_HYPHEN_RE = re.compile(rf"(?<=\s)[{_DASH_LIKE_CLASS}](?=\s)")
-_TERMINAL_PUNCT = ".!?\u2026\u061f\u3002\uff01\uff1f"
+_TERMINAL_PUNCT = ".!?\u2026\u061f\u06d4\u3002\uff01\uff1f"
 
 _PARENTHETICAL_RE = re.compile(r"\s*\(([^()]+)\)\s*")
 _SIMPLE_NUMERIC_PAREN_CONTENT_RE = re.compile(r"^\s*[$€£¥₹¢]?\s*[+\-−–]?\d+(?:[.,]\d+)?\s*%?\s*$")

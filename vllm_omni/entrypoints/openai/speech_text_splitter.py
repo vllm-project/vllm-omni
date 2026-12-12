@@ -7,8 +7,8 @@ Default serving still synthesizes one request per ``input.done`` (see
 per-boundary requests so incremental STT/LLM clients can start audio before
 the full utterance arrives.
 
-Terminators cover Latin, CJK, Indic danda, and Arabic question/semicolon marks
-so Hindi and similar scripts are not stuck waiting for ``.`` / ``?``.
+Terminators cover Latin, CJK, Indic danda, and Arabic-script marks (including
+the Urdu full stop) so Hindi, Urdu, and similar scripts are not stuck waiting for ``.`` / ``?``.
 """
 
 from __future__ import annotations
@@ -16,7 +16,9 @@ from __future__ import annotations
 # ASCII punctuation is ambiguous (abbreviations, decimals, thousands
 # separators), so it only closes a unit when whitespace or a flush follows.
 # Script-specific marks below are unambiguous and close a unit as soon as the
-# character after them is known.
+# character after them is known, except the Urdu full stop, which is gated like
+# ASCII punctuation because it also appears inside initialisms (`ایم۔اے`) and
+# numbers (`3۔5`).
 _ASCII_SENTENCE_TERMINATORS = frozenset(".!?")
 _ASCII_CLAUSE_TERMINATORS = _ASCII_SENTENCE_TERMINATORS | frozenset(",;")
 _SCRIPT_SENTENCE_TERMINATORS = frozenset(
@@ -37,8 +39,11 @@ _SCRIPT_CLAUSE_TERMINATORS = _SCRIPT_SENTENCE_TERMINATORS | {
     "؛",  # Arabic semicolon
 }
 
-_SENTENCE_TERMINATORS = _ASCII_SENTENCE_TERMINATORS | _SCRIPT_SENTENCE_TERMINATORS
-_CLAUSE_TERMINATORS = _ASCII_CLAUSE_TERMINATORS | _SCRIPT_CLAUSE_TERMINATORS
+_URDU_FULL_STOP = frozenset("۔")
+_WHITESPACE_GATED_TERMINATORS = _ASCII_CLAUSE_TERMINATORS | _URDU_FULL_STOP
+
+_SENTENCE_TERMINATORS = _ASCII_SENTENCE_TERMINATORS | _SCRIPT_SENTENCE_TERMINATORS | _URDU_FULL_STOP
+_CLAUSE_TERMINATORS = _ASCII_CLAUSE_TERMINATORS | _SCRIPT_CLAUSE_TERMINATORS | _URDU_FULL_STOP
 
 # Trailing characters that belong to the unit they close, so `Wait...` and
 # `He said "Hello."` stay one TTS request instead of several.
@@ -138,16 +143,20 @@ def extract_complete_units(
             continue
 
         # Absorb the punctuation/closing-delimiter run so `Wait...` emits once.
+        boundary = ch
         run_end = i + 1
         while run_end < length and buffer[run_end] in _RUN_CHARS:
+            # An Urdu full stop must not mask the first existing boundary.
+            if boundary in _URDU_FULL_STOP and buffer[run_end] in terminators:
+                boundary = buffer[run_end]
             run_end += 1
 
         if run_end >= length and not flush:
             # The run may still grow; re-examine this terminator next feed.
             return units, buffer[last_split:], i - last_split
 
-        ascii_terminator = ch in _ASCII_CLAUSE_TERMINATORS
-        if run_end < length and ascii_terminator and not buffer[run_end].isspace():
+        needs_whitespace = boundary in _WHITESPACE_GATED_TERMINATORS
+        if run_end < length and needs_whitespace and not buffer[run_end].isspace():
             i = run_end
             continue
 
