@@ -542,28 +542,39 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
         _, _, _, height, width = z.shape
         ranks = min(int(self.distributed_executor.parallel_size), int(self.distributed_executor.world_size))
         rows, cols = self._crop_grid(height, width, ranks, overlap // 2)
-        stride_h, stride_w = -(-height // rows), -(-width // cols)
-        return self._tile_split_fixed(
-            z,
-            tile_sample_min=((stride_h + overlap) * ratio, (stride_w + overlap) * ratio),
-            tile_sample_stride=(stride_h * ratio, stride_w * ratio),
-        )
+        # Tile starts come from the grid's partition boundaries, not a ceil-divided uniform stride:
+        # a uniform stride can yield fewer tiles than the grid (49 latents over 8 columns at stride
+        # 7 gives 7 tiles), leaving ranks idle. Tile (i, j) covers its partition plus ``overlap``
+        # latents past its end, so the next tile blends over the same rows/columns as the fixed split.
+        row_bounds, col_bounds = self._partition(height, rows), self._partition(width, cols)
+        _, _, num_frames, _, _ = z.shape
+        tasks: list[TileTask] = []
+        for i in range(rows):
+            h0, h1 = row_bounds[i], min(height, row_bounds[i + 1] + overlap)
+            for j in range(cols):
+                w0, w1 = col_bounds[j], min(width, col_bounds[j + 1] + overlap)
+                frames = [z[:, :, k : k + 1, h0:h1, w0:w1] for k in range(num_frames)]
+                tasks.append(TileTask(len(tasks), (i, j), frames, workload=(h1 - h0) * (w1 - w0)))
+        tile_spec = {
+            "sample_height": height * ratio,
+            "sample_width": width * ratio,
+            "blend_height": overlap * ratio,
+            "blend_width": overlap * ratio,
+            # Per-row / per-column kept extents (pixels); tile_merge uses them instead of one stride.
+            "tile_sample_strides_height": [(row_bounds[i + 1] - row_bounds[i]) * ratio for i in range(rows)],
+            "tile_sample_strides_width": [(col_bounds[j + 1] - col_bounds[j]) * ratio for j in range(cols)],
+        }
+        return tasks, GridSpec(split_dims=(3, 4), grid_shape=(rows, cols), tile_spec=tile_spec, output_dtype=self.dtype)
 
-    def _tile_split_fixed(
-        self,
-        z: torch.Tensor,
-        tile_sample_min: tuple[int, int] | None = None,
-        tile_sample_stride: tuple[int, int] | None = None,
-    ) -> tuple[list[TileTask], GridSpec]:
-        """Split ``z`` into overlapping tiles of ``tile_sample_min`` pixels at ``tile_sample_stride``.
+    @staticmethod
+    def _partition(size: int, parts: int) -> list[int]:
+        """``parts + 1`` boundaries splitting ``size`` into near-equal, non-empty parts (``parts <= size``)."""
+        return [round(i * size / parts) for i in range(parts + 1)]
 
-        Both default to the VAE's own (diffusers') tile size and stride.
-        """
-        min_h, min_w = tile_sample_min or (self.tile_sample_min_height, self.tile_sample_min_width)
-        stride_sample_h, stride_sample_w = tile_sample_stride or (
-            self.tile_sample_stride_height,
-            self.tile_sample_stride_width,
-        )
+    def _tile_split_fixed(self, z: torch.Tensor) -> tuple[list[TileTask], GridSpec]:
+        """Split ``z`` into the VAE's own (diffusers') overlapping fixed-size tiles."""
+        min_h, min_w = self.tile_sample_min_height, self.tile_sample_min_width
+        stride_sample_h, stride_sample_w = self.tile_sample_stride_height, self.tile_sample_stride_width
         _, _, num_frames, height, width = z.shape
         sample_height = height * self.spatial_compression_ratio
         sample_width = width * self.spatial_compression_ratio
@@ -645,8 +656,7 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
         halo = wan_vae_crop_halo()
         ranks = min(int(self.distributed_executor.parallel_size), int(self.distributed_executor.world_size))
         rows, cols = self._crop_grid(height, width, ranks, halo)
-        row_bounds = [round(i * height / rows) for i in range(rows + 1)]
-        col_bounds = [round(j * width / cols) for j in range(cols + 1)]
+        row_bounds, col_bounds = self._partition(height, rows), self._partition(width, cols)
         tasks: list[TileTask] = []
         offsets = {}
         for i in range(rows):
@@ -843,6 +853,10 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
     def tile_merge(self, coord_tensor_map: dict[tuple[int, ...], torch.Tensor], grid_spec: GridSpec) -> torch.Tensor:
         """Merge decoded tiles into a full image."""
         grid_h, grid_w = grid_spec.grid_shape
+        spec = grid_spec.tile_spec
+        # Per-rank tiles keep a different extent per row/column; fixed tiles share one stride.
+        keep_h = spec.get("tile_sample_strides_height") or [spec.get("tile_sample_stride_height")] * grid_h
+        keep_w = spec.get("tile_sample_strides_width") or [spec.get("tile_sample_stride_width")] * grid_w
         result_rows = []
         self.clear_cache()
         for i in range(grid_h):
@@ -850,23 +864,13 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
             for j in range(grid_w):
                 tile = coord_tensor_map[(i, j)]
                 if i > 0:
-                    tile = self.blend_v(coord_tensor_map[(i - 1, j)], tile, grid_spec.tile_spec["blend_height"])
+                    tile = self.blend_v(coord_tensor_map[(i - 1, j)], tile, spec["blend_height"])
                 if j > 0:
-                    tile = self.blend_h(coord_tensor_map[(i, j - 1)], tile, grid_spec.tile_spec["blend_width"])
-                result_row.append(
-                    tile[
-                        :,
-                        :,
-                        :,
-                        : grid_spec.tile_spec["tile_sample_stride_height"],
-                        : grid_spec.tile_spec["tile_sample_stride_width"],
-                    ]
-                )
+                    tile = self.blend_h(coord_tensor_map[(i, j - 1)], tile, spec["blend_width"])
+                result_row.append(tile[:, :, :, : keep_h[i], : keep_w[j]])
             result_rows.append(torch.cat(result_row, dim=-1))
 
-        dec = torch.cat(result_rows, dim=3)[
-            :, :, :, : grid_spec.tile_spec["sample_height"], : grid_spec.tile_spec["sample_width"]
-        ]
+        dec = torch.cat(result_rows, dim=3)[:, :, :, : spec["sample_height"], : spec["sample_width"]]
 
         if self.config.patch_size is not None:
             dec = unpatchify(dec, patch_size=self.config.patch_size)
