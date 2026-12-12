@@ -331,3 +331,42 @@ The default start timeout is 10 seconds and the server reports a stall after
 about 60 seconds without generation progress or a `session.ping`. See the
 [streaming video generation example](https://github.com/vllm-project/vllm-omni/tree/main/examples/online_serving/streaming_video_generation)
 for prompt/camera-update scheduling and browser playback.
+
+## Stall Timeout
+
+A session sends at most one terminal frame: `session.done` or a session-ending
+`error`. On a stall, the server sends one terminal error and no `session.done`:
+
+```json
+{"type": "error", "message": "Stall timeout: no generation progress"}
+```
+
+The engine request is aborted once. A media send already in flight gets a
+2-second grace window, capped by the remaining paced `idle_timeout_s`; if it
+has not finished, it is cancelled and the chunk may be lost. Delivery of
+the error itself is bounded: if the client socket stays blocked, the session
+ends without it.
+
+## Performance Diagnostics
+
+Per-chunk timing is off by default. It is enabled only when stage 0 sets
+`enable_diffusion_pipeline_profiler`. Otherwise no frame carries `perf` and no
+extra timing is taken. When enabled, these frames carry a `perf` object with
+`"schema_version": 1`; times are milliseconds and unavailable values are `null`:
+
+- The first `video.chunk_metadata` of each generation result: `generation_chunk_index`,
+  `stage_durations_ms` (per-stage durations since the previous result),
+  `stage_durations_inclusive`, `encode_queue_ms`, `media_encode_ms`,
+  `peak_memory_mb`, `memory_scope` (`request_peak_reserved_mib`) and
+  `memory_rank`. Further packets from the same result carry only
+  `generation_chunk_index` and `"worker_metrics_emitted": false`.
+- The trailer chunk metadata: `encode_queue_ms` and `trailer_flush_ms`.
+- `session.done` and terminal `error` frames: `chunks_sent`, `trailer_flush_ms`,
+  `send_wait_ms` (per-chunk `transport_chunk_index` and `send_wait_ms`, the first
+  512 chunks only), `send_wait_ms_truncated` and `send_wait_ms_summary`
+  (`count`, `mean`, `p50`, `p95`, `max`; percentiles cover only the retained
+  entries when truncated).
+
+Samples from results that produced no media packet are reported later in
+`pending_samples`. The `realtime-video` benchmark aggregates these fields into
+per-session and pooled `diagnostics` when present.

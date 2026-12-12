@@ -811,6 +811,8 @@ class LingBotWorldCausalDMDPipeline(
             profiler_targets=[
                 "vae.encode",
                 "_prepare_condition_chunk",
+                "denoise_step",
+                "_dmd_blocks.commit_block_kv",
                 "vae.decode",
                 # Streaming decode never reaches vae.decode, so it needs its
                 # own stage or a streamed rollout reports no decode time at
@@ -1526,6 +1528,8 @@ class LingBotWorldCausalDMDPipeline(
                 first_block_kv_cpu_limit_bytes=self._first_block_kv_cpu_limit_bytes,
             )
             self._dmd_block_runner = runner
+        elif runner.transformer is not self.transformer:
+            runner.transformer = self.transformer
         return runner
 
     def _ar_block_context(
