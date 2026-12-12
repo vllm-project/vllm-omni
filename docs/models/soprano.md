@@ -24,11 +24,14 @@ Shared entrypoints are documented in the [offline TTS hub](../user_guide/example
 - The pinned checkpoint uses untied input/output embeddings. Stage 0 audits
   the native AR weights; stage 1 loads `decoder.pth` strictly without reading
   the AR tensor iterator. Re-exported tied-weight variants are unqualified.
-- The production `offline.synthesize` frontend cleans/splits whole English
+- The production `offline.synthesize` frontend cleans and splits English
   utterances, validates all units before submission, and concatenates audio
-  in sentence order. Low-level `Omni.generate` and the Speech API each accept
-  one unit of 1–256 prompt tokens. No silent truncation or hallucination retry
-  is performed. The per-unit generation budget is 1–512 tokens.
+  in sentence order. It and the Speech API validate 1–256 prompt tokens per
+  unit. The Speech API accepts one unit per request. Low-level `Omni.generate`
+  applies the same 1–256 limit to supplied token IDs. Raw text passed directly
+  to `Omni.generate` uses the engine's context budget after normalization.
+  Use `offline.synthesize` for explicit validation before generation.
+  The per-unit generation budget is 1–512 tokens.
 - Predictor zero is the prompt’s last hidden state (`h_prompt`, not `h_y0`).
   EOS excludes the EOS predictor; length stop retains the last valid vector.
   Fewer than two valid predictors is an explicit synthesis failure, never a
