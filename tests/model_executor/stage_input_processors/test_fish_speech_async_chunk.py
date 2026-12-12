@@ -328,6 +328,36 @@ def test_slow_ar_to_dac_async_chunk_reads_mrv2_frames():
     assert len(transfer_manager.code_prompt_token_ids["req"]) == 1
 
 
+def test_mrv2_dac_stream_preserves_each_frame_across_overlapping_windows():
+    from vllm_omni.data_entry_keys import to_dict
+    from vllm_omni.model_executor.models.fish_speech.fish_speech_dac_decoder import FishSpeechDACDecoder
+    from vllm_omni.worker.scheduling_metadata_adapter import DefaultSchedulingMetadataAdapter
+
+    tm = _make_transfer_manager(tensor_payload=True, chunk_frames=25, left_context=25, initial_chunk_frames=4)
+    request = _make_request()
+    adapter = DefaultSchedulingMetadataAdapter(window_codes_as_placeholder=True)
+    decoder = FishSpeechDACDecoder(vllm_config=SimpleNamespace(model_config=SimpleNamespace(model="test")))
+    decoder._codec = SimpleNamespace(decode=lambda codes: codes[:, :1].repeat_interleave(2, dim=-1))
+
+    chunks = []
+    for frame in range(321):
+        step = {
+            "codes": {"audio": torch.full((1, decoder._num_codebooks), frame)},
+            "meta": {"codec_frame_valid": torch.tensor([frame < 320])},
+        }
+        payload = slow_ar_to_dac_decoder_async_chunk(tm, step, request, is_finished=frame == 320)
+        if payload is None:
+            continue
+        info = to_dict(payload)
+        update = adapter.extract(info, model_mode="generation")
+        assert update.prompt_token_ids == (0,)
+        output = decoder(input_ids=torch.tensor(update.prompt_token_ids), runtime_additional_information=[info])
+        chunks.append(output.multimodal_outputs["model_outputs"][0])
+
+    assert bool(payload.meta.finished)
+    torch.testing.assert_close(torch.cat(chunks), torch.arange(320, dtype=torch.float32).repeat_interleave(2))
+
+
 def test_backlog_capacity_falls_back_to_the_stage_scheduler_config():
     transfer_manager = _make_transfer_manager(
         chunk_frames=5,

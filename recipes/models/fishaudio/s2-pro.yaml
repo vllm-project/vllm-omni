@@ -40,7 +40,7 @@ omni:
           }' --output output.wav
 
 dependencies:
-  - note: "vLLM-Omni provides the TTS serving backend and the `--omni` serve path. See the installation guide for pre-built wheels or building from source."
+  - note: "Install the matching vLLM wheel first, following the CUDA source installation guide."
     command: "uv pip install git+https://github.com/vllm-project/vllm-omni.git"
 
 features: {}
@@ -71,15 +71,12 @@ guide: |
   - **Hardware**: a single CUDA GPU. Reference run: 1x A800 80 GB — the model
     loads at ~48.3 GiB and peaks ~48.9 GiB during inference. A two-GPU profile
     (`fish_qwen3_omni_2gpu.yaml`) is available for higher concurrency.
-  - **vLLM-Omni** targeting vLLM 0.34.0.
   - The DAC codec is included in vLLM-Omni.
 
   ## Installation
 
-  ```bash
-  uv venv && source .venv/bin/activate
-  uv pip install git+https://github.com/vllm-project/vllm-omni.git
-  ```
+  Follow the [CUDA source installation guide](https://docs.vllm.ai/projects/vllm-omni/en/latest/getting_started/installation/gpu/#build-wheel-from-source)
+  to install vLLM and vLLM-Omni together.
 
   ### Decode attention
 
