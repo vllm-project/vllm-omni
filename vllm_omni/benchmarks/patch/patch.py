@@ -3287,6 +3287,20 @@ async def async_request_openai_audio_speech(
                         "Audio stream returned no complete PCM frame "
                         f"(Content-Type={response.headers.get('Content-Type')!r})"
                     )
+                trailing_partial = (
+                    server_wav_bytes is not None
+                    and data_payload is not None
+                    and len(data_payload) % (sample_width * channels)
+                )
+                if trailing_partial:
+                    # A trailing partial PCM frame (received bytes that do not
+                    # add up to a complete frame) is not playable audio: reject
+                    # it the way the raw path rejects an incomplete stream,
+                    # instead of exporting a WAV whose last frame is garbage.
+                    raise ValueError(
+                        "Audio stream ended with an incomplete final PCM frame "
+                        f"(Content-Type={response.headers.get('Content-Type')!r})"
+                    )
                 output.audio_frames = total_samples
                 output.audio_duration = (
                     float(total_samples) / float(sample_rate) if total_samples > 0 and sample_rate > 0 else 0.0

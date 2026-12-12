@@ -1436,6 +1436,9 @@ async def test_trailing_riff_metadata_chunk_is_not_playable_audio(
     info_payload = b"INFOIART" + b"vLLM-Omni replay"
     assert len(info_payload) % 2 == 0
     with_metadata = clean + b"LIST" + len(info_payload).to_bytes(4, "little") + info_payload
+    # A valid metadata chunk lives INSIDE the container: the outer RIFF
+    # ChunkSize must cover it, or the fixture is just trailing bytes.
+    with_metadata = with_metadata[:4] + (len(with_metadata) - 8).to_bytes(4, "little") + with_metadata[8:]
 
     monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
     patch._BENCH_AUDIO_SAVE_INDEX = itertools.count(1)
@@ -1471,6 +1474,39 @@ async def test_trailing_riff_metadata_chunk_is_not_playable_audio(
         assert results["metadata"][key] == results["clean"][key], (key, results)
     assert results["metadata"]["frames"] == 12000
     assert results["metadata"]["manifest_frames"] == 12000
+
+    @pytest.mark.asyncio
+    async def test_wav_with_a_trailing_partial_frame_is_rejected(self, mocker):
+        """A finalized WAV whose data chunk ends mid-frame must fail.
+
+        The data chunk declares 24000 bytes but the stream delivers only
+        5: two complete frames plus one stray byte. The stray byte is not
+        playable audio; the raw path rejects an incomplete stream and the
+        WAV path rejects it the same way instead of exporting a garbage
+        frame.
+        """
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(48000)
+            wav_file.writeframes(_pcm_s16le_sine(0.5, 0.25))
+        wav_bytes = buf.getvalue()[:49]
+
+        mock_session = mocker.AsyncMock()
+        mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [wav_bytes[:64], wav_bytes[64:]]))
+        request_input = RequestFuncInput(
+            model="test-model",
+            model_name="test-model",
+            prompt="stray byte check",
+            api_url="http://test.com/v1/audio/speech",
+            prompt_len=10,
+            output_len=20,
+        )
+        output = await async_request_openai_audio_speech(request_input, mock_session)
+
+        assert output.success is False
+        assert "incomplete final PCM frame" in output.error
 
 
 @pytest.mark.asyncio
