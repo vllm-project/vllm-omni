@@ -1,0 +1,25 @@
+{
+  "python": "3.12.13",
+  "packages": {
+    "torch": "2.10.0",
+    "torch_npu": "2.10.0.post7",
+    "vllm": "0.34.0",
+    "vllm_ascend": "0.19.1rc2.dev3635+g19c063b54",
+    "transformers": "5.22.2",
+    "diffusers": "0.42.0"
+  },
+  "checkpoint": "tencent/HunyuanImage-3.0-Instruct",
+  "revision": "2ec2c78bee7d4b94157341fba86c4c2c7b1858b2",
+  "accelerator": "4 x Ascend 910B1",
+  "driver": "25.5.0",
+  "cann_runtime": "9.2.1",
+  "cann_opp": "9.3.0",
+  "vllm_ascend_source": "19c063b5471f90e158e163d27c2e0cc54af1700e",
+  "deterministic_env": {
+    "HCCL_DETERMINISTIC": "strict",
+    "LCCL_DETERMINISTIC": "1",
+    "VLLM_BATCH_INVARIANT": "1"
+  },
+  "timestamp_timezone": "Asia/Shanghai",
+  "day": "2026-12-11"
+}

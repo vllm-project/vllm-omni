@@ -1,0 +1,320 @@
+{
+  "ranks": 2,
+  "cases_per_rank": 12,
+  "all_24_rank_cases_exact": true,
+  "scope": "two-process CPU Gloo transport, Hunyuan routing outputs",
+  "results": [
+    {
+      "rank": 0,
+      "transport": "pcp",
+      "dtype": "torch.bfloat16",
+      "topk": 1,
+      "input_rows": [
+        4,
+        4
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 64,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 0,
+      "transport": "pcp",
+      "dtype": "torch.bfloat16",
+      "topk": 8,
+      "input_rows": [
+        4,
+        4
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 512,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 0,
+      "transport": "pcp",
+      "dtype": "torch.float32",
+      "topk": 1,
+      "input_rows": [
+        4,
+        4
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 64,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 0,
+      "transport": "pcp",
+      "dtype": "torch.float32",
+      "topk": 8,
+      "input_rows": [
+        4,
+        4
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 512,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 0,
+      "transport": "ep_equal",
+      "dtype": "torch.bfloat16",
+      "topk": 1,
+      "input_rows": [
+        4,
+        4
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 64,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 0,
+      "transport": "ep_equal",
+      "dtype": "torch.bfloat16",
+      "topk": 8,
+      "input_rows": [
+        4,
+        4
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 512,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 0,
+      "transport": "ep_equal",
+      "dtype": "torch.float32",
+      "topk": 1,
+      "input_rows": [
+        4,
+        4
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 64,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 0,
+      "transport": "ep_equal",
+      "dtype": "torch.float32",
+      "topk": 8,
+      "input_rows": [
+        4,
+        4
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 512,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 0,
+      "transport": "ep_ragged",
+      "dtype": "torch.bfloat16",
+      "topk": 1,
+      "input_rows": [
+        3,
+        5
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 64,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 0,
+      "transport": "ep_ragged",
+      "dtype": "torch.bfloat16",
+      "topk": 8,
+      "input_rows": [
+        3,
+        5
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 512,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 0,
+      "transport": "ep_ragged",
+      "dtype": "torch.float32",
+      "topk": 1,
+      "input_rows": [
+        3,
+        5
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 64,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 0,
+      "transport": "ep_ragged",
+      "dtype": "torch.float32",
+      "topk": 8,
+      "input_rows": [
+        3,
+        5
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 512,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 1,
+      "transport": "pcp",
+      "dtype": "torch.bfloat16",
+      "topk": 1,
+      "input_rows": [
+        4,
+        4
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 64,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 1,
+      "transport": "pcp",
+      "dtype": "torch.bfloat16",
+      "topk": 8,
+      "input_rows": [
+        4,
+        4
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 512,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 1,
+      "transport": "pcp",
+      "dtype": "torch.float32",
+      "topk": 1,
+      "input_rows": [
+        4,
+        4
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 64,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 1,
+      "transport": "pcp",
+      "dtype": "torch.float32",
+      "topk": 8,
+      "input_rows": [
+        4,
+        4
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 512,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 1,
+      "transport": "ep_equal",
+      "dtype": "torch.bfloat16",
+      "topk": 1,
+      "input_rows": [
+        4,
+        4
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 64,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 1,
+      "transport": "ep_equal",
+      "dtype": "torch.bfloat16",
+      "topk": 8,
+      "input_rows": [
+        4,
+        4
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 512,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 1,
+      "transport": "ep_equal",
+      "dtype": "torch.float32",
+      "topk": 1,
+      "input_rows": [
+        4,
+        4
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 64,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 1,
+      "transport": "ep_equal",
+      "dtype": "torch.float32",
+      "topk": 8,
+      "input_rows": [
+        4,
+        4
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 512,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 1,
+      "transport": "ep_ragged",
+      "dtype": "torch.bfloat16",
+      "topk": 1,
+      "input_rows": [
+        3,
+        5
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 64,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 1,
+      "transport": "ep_ragged",
+      "dtype": "torch.bfloat16",
+      "topk": 8,
+      "input_rows": [
+        3,
+        5
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 512,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 1,
+      "transport": "ep_ragged",
+      "dtype": "torch.float32",
+      "topk": 1,
+      "input_rows": [
+        3,
+        5
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 64,
+      "candidate_route_bytes": 2048
+    },
+    {
+      "rank": 1,
+      "transport": "ep_ragged",
+      "dtype": "torch.float32",
+      "topk": 8,
+      "input_rows": [
+        3,
+        5
+      ],
+      "ids_and_weights_exact": true,
+      "base_route_bytes": 512,
+      "candidate_route_bytes": 2048
+    }
+  ]
+}

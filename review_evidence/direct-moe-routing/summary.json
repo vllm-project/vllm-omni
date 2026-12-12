@@ -1,0 +1,185 @@
+{
+  "reference_sha": "dda822f4a7e1839b34abc09a2cbb4dbee07ee7eb",
+  "reference_receipts": [
+    "fedc18682d4427df58f3976744135081ad872f3716d5f6253930b0ed30755dc1",
+    "8cf929d6f55e5e4310a105eefeef67ea8ffa3e59f6b00538b85b91639581b5e4"
+  ],
+  "comparisons": {
+    "router": {
+      "rows": [
+        {
+          "pair_id": "2026-12-11-A2/router/1",
+          "arm": "base",
+          "label": "router-base-1",
+          "sha": "35a84d83987a68253c4be747bf693878c6b187db",
+          "devices": "4,5,6,7",
+          "samples": [
+            40.129686045349395,
+            41.38419051443045,
+            40.62899091898948
+          ],
+          "median": 40.62899091898948,
+          "outputs": "router-base-1.responses.json",
+          "bench": "router-base-1.json",
+          "benchmark_sha256": "5e9afea061cc2bdfefc3bcb8439c70d6d4707e848f63ee641bd29aeb5a892ae9",
+          "quality": {
+            "full_batches": 5,
+            "batches": 5,
+            "matched_sequences": 40,
+            "total_sequences": 40,
+            "held_out_match": true,
+            "exact": true
+          }
+        },
+        {
+          "pair_id": "2026-12-11-A2/router/1",
+          "arm": "candidate",
+          "label": "router-candidate-1",
+          "sha": "9d8bc2a45511cbaecbd7d3475dee310ca8a2f0a7",
+          "devices": "4,5,6,7",
+          "samples": [
+            40.02033591957044,
+            39.687645462674716,
+            40.08260663854804
+          ],
+          "median": 40.02033591957044,
+          "outputs": "router-candidate-1.responses.json",
+          "bench": "router-candidate-1.json",
+          "benchmark_sha256": "e3f5f11fc6082f7c04c87261d459a7b82ad77cda3e041e8b61fbb32c10f59f9f",
+          "quality": {
+            "full_batches": 5,
+            "batches": 5,
+            "matched_sequences": 40,
+            "total_sequences": 40,
+            "held_out_match": true,
+            "exact": true
+          }
+        },
+        {
+          "pair_id": "2026-12-11-A2/router/2",
+          "arm": "base",
+          "label": "router-base-2",
+          "sha": "35a84d83987a68253c4be747bf693878c6b187db",
+          "devices": "4,5,6,7",
+          "samples": [
+            39.43411320615556,
+            40.08387467710583,
+            40.0470355728746
+          ],
+          "median": 40.0470355728746,
+          "outputs": "router-base-2.responses.json",
+          "bench": "router-base-2.json",
+          "benchmark_sha256": "d62b5e648364e84288f59c528529d3ff05527c48176150e0182edc2a6dd499bb",
+          "quality": {
+            "full_batches": 5,
+            "batches": 5,
+            "matched_sequences": 40,
+            "total_sequences": 40,
+            "held_out_match": true,
+            "exact": true
+          }
+        },
+        {
+          "pair_id": "2026-12-11-A2/router/2",
+          "arm": "candidate",
+          "label": "router-candidate-2",
+          "sha": "9d8bc2a45511cbaecbd7d3475dee310ca8a2f0a7",
+          "devices": "4,5,6,7",
+          "samples": [
+            40.97375185363787,
+            41.73893990839122,
+            41.25328872330286
+          ],
+          "median": 41.25328872330286,
+          "outputs": "router-candidate-2.responses.json",
+          "bench": "router-candidate-2.json",
+          "benchmark_sha256": "c9ceba09f9939de3a47467e788ff50f15f570ba7c6da0501b9cf0ec4faa41d08",
+          "quality": {
+            "full_batches": 5,
+            "batches": 5,
+            "matched_sequences": 40,
+            "total_sequences": 40,
+            "held_out_match": true,
+            "exact": true
+          }
+        },
+        {
+          "pair_id": "2026-12-11-A2/router/3",
+          "arm": "base",
+          "label": "router-base-3",
+          "sha": "35a84d83987a68253c4be747bf693878c6b187db",
+          "devices": "4,5,6,7",
+          "samples": [
+            40.594355862244846,
+            40.16144696518511,
+            39.59638260130476
+          ],
+          "median": 40.16144696518511,
+          "outputs": "router-base-3.responses.json",
+          "bench": "router-base-3.json",
+          "benchmark_sha256": "d0a662d500045654594d181a9076156433e74f5e130b7e4a760a5d12e6936621",
+          "quality": {
+            "full_batches": 5,
+            "batches": 5,
+            "matched_sequences": 40,
+            "total_sequences": 40,
+            "held_out_match": true,
+            "exact": true
+          }
+        },
+        {
+          "pair_id": "2026-12-11-A2/router/3",
+          "arm": "candidate",
+          "label": "router-candidate-3",
+          "sha": "9d8bc2a45511cbaecbd7d3475dee310ca8a2f0a7",
+          "devices": "4,5,6,7",
+          "samples": [
+            39.86146483600318,
+            40.76757861028956,
+            40.389649759260315
+          ],
+          "median": 40.389649759260315,
+          "outputs": "router-candidate-3.responses.json",
+          "bench": "router-candidate-3.json",
+          "benchmark_sha256": "c1d335f6679b45df077a6c30e96a588c6a8c27d1d6996e440e0a7972340b1b8f",
+          "quality": {
+            "full_batches": 5,
+            "batches": 5,
+            "matched_sequences": 40,
+            "total_sequences": 40,
+            "held_out_match": true,
+            "exact": true
+          }
+        }
+      ],
+      "pairs": [
+        {
+          "pair": 1,
+          "base": 40.62899091898948,
+          "candidate": 40.02033591957044,
+          "delta_pct": -1.4980805224344418
+        },
+        {
+          "pair": 2,
+          "base": 40.0470355728746,
+          "candidate": 41.25328872330286,
+          "delta_pct": 3.0120909904385096
+        },
+        {
+          "pair": 3,
+          "base": 40.16144696518511,
+          "candidate": 40.389649759260315,
+          "delta_pct": 0.5682135762514529
+        }
+      ],
+      "complete": true,
+      "base_median": 40.16144696518511,
+      "candidate_median": 40.389649759260315,
+      "gain_pct": 0.5682135762514529,
+      "base_spread_pct": 1.449039788380541,
+      "all_positive": false,
+      "exact": true,
+      "numeric_campaign_gate": false
+    }
+  }
+}
