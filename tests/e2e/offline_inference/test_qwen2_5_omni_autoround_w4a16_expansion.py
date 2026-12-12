@@ -61,7 +61,7 @@ quant_params = [(QUANTIZED_MODEL, stage_config)]
 # ------------------------------------------------------------------
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=4)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=4)
 @pytest.mark.parametrize("omni_runner", quant_params, indirect=True)
 def test_text_to_text(omni_runner, offline_client):
     """Text input → text output with W4A16 quantized Qwen2.5-Omni."""
@@ -79,7 +79,7 @@ def test_text_to_text(omni_runner, offline_client):
 # ------------------------------------------------------------------
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=4)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=4)
 @pytest.mark.parametrize("omni_runner", quant_params, indirect=True)
 def test_audio_to_text(omni_runner, offline_client):
     """Audio input → text output with W4A16 quantized Qwen2.5-Omni."""
@@ -102,7 +102,7 @@ def test_audio_to_text(omni_runner, offline_client):
 # ------------------------------------------------------------------
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=4)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=4)
 @pytest.mark.parametrize("omni_runner", quant_params, indirect=True)
 def test_image_to_text(omni_runner, offline_client):
     """Image input → text output with W4A16 quantized Qwen2.5-Omni."""
@@ -123,7 +123,7 @@ def test_image_to_text(omni_runner, offline_client):
 # ------------------------------------------------------------------
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=4)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=4)
 @pytest.mark.parametrize("omni_runner", quant_params, indirect=True)
 def test_video_to_text(omni_runner, offline_client):
     """Video input → text output with W4A16 quantized Qwen2.5-Omni."""
@@ -144,7 +144,7 @@ def test_video_to_text(omni_runner, offline_client):
 # ------------------------------------------------------------------
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=4)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=4)
 @pytest.mark.parametrize("omni_runner", quant_params, indirect=True)
 def test_mix_to_audio(omni_runner, offline_client):
     """Mixed-modality input → audio output with W4A16 quantized Qwen2.5-Omni."""
