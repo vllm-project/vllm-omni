@@ -65,6 +65,14 @@ The runs used the vLLM-Omni AMD CI image with vLLM-Omni at commit
 | `sensenova/SenseNova-U1.5-8B-MoT` revision | `4bc5fb9bcaebd7d47985c65c1312fd83f674966f` |
 | `sensenova/SenseNova-U1.5-8B-MoT-LoRAs` revision | `ff23360313d9e9b7f290ec4be4fa22863e96c7e3` |
 
+The runs set no ROCm runtime switches: `VLLM_ROCM_USE_AITER` and
+`DIFFUSION_ATTENTION_BACKEND` were left unset, as in the image. The diffusion
+attention backend resolved to `FLASH_ATTN` by platform default, and layers
+that pass a dense 4D mask fall back to SDPA, as the example and server logs
+show. Apart from GPU selection and the Hugging Face cache, the runs set only
+`VLLM_WORKER_MULTIPROC_METHOD=spawn` and, for the expandable-segments LoRA row
+below, the two allocator variables.
+
 See the [ROCm installation guide](../../docs/getting_started/installation/gpu/rocm.inc.md)
 for the container setup (`/dev/kfd` and `/dev/dri` passed through).
 
