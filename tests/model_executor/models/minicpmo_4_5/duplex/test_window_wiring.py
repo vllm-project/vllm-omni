@@ -1609,6 +1609,99 @@ def rollback_runtime():
     return runtime
 
 
+@pytest.mark.parametrize("keep_seq,baseline,use_manager", [(0, [90, 91], False), (0, [], True), (1, [90, 91], False)])
+def test_context_rollback_across_eviction_restores_previous_and_sampling_history(
+    rollback_runtime, mocker, keep_seq, baseline, use_manager
+):
+    rt = rollback_runtime
+    previous_len = 1 + len(baseline) if baseline else 0
+    cfg = {
+        "duplex_window_config": {
+            "sliding_window_mode": "context",
+            "context_max_units": 1,
+            "context_previous_max_tokens": 2,
+        },
+        "duplex_first_append_context_tokens": 1,
+        "duplex_window_previous_marker_token_ids": [7],
+    }
+    first = {"seq": 1, "length": 4, "input_length": 1, "generated_token_ids": [21], "turn_closed": False}
+    session = SimpleNamespace(
+        request_id="duplex-s.dGVzdA.e.0.r.stage0",
+        num_prompt_tokens=6 + previous_len,
+        _minicpmo45_window_open_start=5 + previous_len,
+        _minicpmo45_window_units=[first],
+        _minicpmo45_window_previous_token_ids=baseline,
+        _minicpmo45_window_previous_len=previous_len,
+        model_intermediate_buffer={"duplex": {"seq": 2, "silence_continuation": True}},
+    )
+    duplex = {
+        "data_plane": True,
+        "seq": 3,
+        "silence_continuation": True,
+        "runtime_config": cfg,
+        "playback_rollback_floor_seq": keep_seq,
+    }
+    append = SimpleNamespace(prompt_token_ids=[0] * 3, model_intermediate_buffer={"duplex": duplex})
+    assert prepare_stage0_window(session, append, segment_output_ids=[22])
+
+    def unit(seq, ids, history):
+        return _MiniCPMO45WindowUnit(
+            [rt._embed_token(t) for t in ids], ids, seq=seq, input_len=1, history_before=history
+        )
+
+    worker = _MiniCPMO45Stage0SessionState(
+        session_id="test",
+        window_enabled=True,
+        context_prefix_embeds=[rt._embed_token(8)],
+        context_prefix_token_ids=[8],
+        window_units=[
+            unit(1, [11, 21, rt.chunk_eos_token_id, rt.unit_end_token_id], [80]),
+            unit(2, [12, 22, rt.chunk_eos_token_id, rt.unit_end_token_id], [80, 21]),
+        ],
+        pending_window_unit=unit(3, [13], [80, 21, 22]),
+        generated_tokens=[80, 21, 22, 23],
+    )
+    rt._window_replacement_parts(worker, duplex["stage0_window"])
+    compacted = [*baseline, 21][-2:]
+    assert worker.window_previous_ids == compacted
+    # KV preemption can rebuild the physical prompt between eviction and cancel.
+    rt._window_replacement_parts(
+        worker,
+        {
+            "replace": True,
+            "recompute": True,
+            "mode": "context",
+            "previous_token_ids": compacted,
+            "previous_marker_token_ids": [7],
+            "replacement_prompt_len": len(append.prompt_token_ids),
+        },
+    )
+    session.num_prompt_tokens = len(append.prompt_token_ids)
+    session.model_intermediate_buffer = append.model_intermediate_buffer
+    ctrl = _rollback_update(cfg)
+    ctrl.model_intermediate_buffer["duplex"]["payload"]["rollback_after_seq"] = keep_seq
+    policy = MiniCPMO45SchedulerWindowPolicy()
+    manager = mocker.Mock(spec=MiniCPMO45DuplexWindowManager) if use_manager else None
+    policy.prepare_append(
+        _rollback_scheduler(manager), session, ctrl, segment_output_ids=[23], completed_terminator=rt.chunk_eos_token_id
+    )
+    plan = ctrl.model_intermediate_buffer["duplex"]["stage0_window"]["tail_rollback"]
+    result = rt._build_tail_rollback_prefill(
+        worker, plan, seq=4, append_identity=(0, 4), force_listen=True, start_time=0.0
+    )
+
+    if manager is not None:
+        manager.truncate_tail_blocks.assert_not_called()
+    previous = baseline if keep_seq == 0 else compacted
+    previous_with_marker = [7, *previous] if previous else []
+    assert session._minicpmo45_window_previous_len == len(previous_with_marker)
+    assert not session._minicpmo45_evicted_previous and not worker.evicted_sampling_history
+    assert session._minicpmo45_window_previous_token_ids == worker.window_previous_ids == previous
+    assert worker.generated_tokens == ([80] if keep_seq == 0 else [80, 21])
+    assert result["input_token_ids"] == [8, *previous_with_marker, rt.unit_token_id]
+    assert session._minicpmo45_window_open_start + 1 == len(ctrl.prompt_token_ids) == len(result["input_token_ids"])
+
+
 @pytest.mark.parametrize("in_place", [True, False])
 @pytest.mark.parametrize(
     "invalid_cache", [None, "missing_unit", "short_ids", "short_embeds", "short_closed_embeds", "input_len", "history"]

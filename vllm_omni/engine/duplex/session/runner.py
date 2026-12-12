@@ -1541,6 +1541,7 @@ class DuplexSessionRunner:
             clear_input_buffer(projector)
         self._emit_events([InputCleared()])
         self._release_dropped_deferred_turn("input_cleared")
+        self._maybe_rearm_playback_deferred_silence()
 
     # ------------------------------------------------------------------ #
     # Emission (delegated to SessionEmitter)                             #

@@ -60,6 +60,7 @@ unit in the sink page.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -585,6 +586,7 @@ def prepare_stage0_window(
             session._minicpmo45_window_previous_token_ids = list(carry.get("previous", ()))
     drop_count = 0
     dropped_len = 0
+    checkpoint_count = 0
 
     if mode == "basic":
         eviction = basic_window_eviction(units, projected_len, window)
@@ -600,10 +602,20 @@ def prepare_stage0_window(
         drop_count = max(0, len(units) - max_units)
         dropped_len = sum(int(unit["length"]) for unit in units[:drop_count])
         previous = list(getattr(session, "_minicpmo45_window_previous_token_ids", ()))
+        # Only input identities still owned by the playback ledger can be
+        # rolled back. Preserve their bounded text prefixes, never their KV.
+        checkpoints = getattr(session, "_minicpmo45_evicted_previous", None)
+        if checkpoints is None:
+            checkpoints = session._minicpmo45_evicted_previous = deque()
+        floor = duplex.get("playback_rollback_floor_seq", seq)
+        while checkpoints and checkpoints[0][0] <= floor:
+            checkpoints.popleft()
         for unit in units[:drop_count]:
-            previous.extend(unit["generated_token_ids"])
-        if len(previous) > previous_max:
-            previous = previous[-previous_max:]
+            unit_seq = unit.get("seq")
+            if isinstance(unit_seq, int) and unit_seq > floor:
+                checkpoints.append((unit_seq, previous))
+            previous = (previous + unit["generated_token_ids"])[-previous_max:] if previous_max > 0 else []
+        checkpoint_count = len(checkpoints)
         marker = [
             int(token_id)
             for token_id in runtime_config.get("duplex_window_previous_marker_token_ids", ())
@@ -652,6 +664,8 @@ def prepare_stage0_window(
         "previous_marker_token_ids": marker_ids,
         "replacement_prompt_len": replacement_len,
     }
+    if mode == "context":
+        duplex["stage0_window"]["evicted_checkpoint_count"] = checkpoint_count
     if carried_units:
         duplex["stage0_window"]["carried_units"] = len(carried_units)
         duplex["stage0_window"]["carried_unit_lengths"] = [int(unit["length"]) for unit in carried_units]

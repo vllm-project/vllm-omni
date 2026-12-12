@@ -7,6 +7,7 @@ import base64
 import copy
 import os
 import time
+from collections import deque
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
@@ -230,6 +231,8 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     context_suffix_embeds: list[Any] = field(default_factory=list)
     context_suffix_token_ids: list[int] = field(default_factory=list)
     window_units: list[_MiniCPMO45WindowUnit] = field(default_factory=list)
+    # Sampling history before evicted units still eligible for playback rollback.
+    evicted_sampling_history: deque[tuple[int | None, list[int] | None]] = field(default_factory=deque)
     window_enabled: bool = False
     window_previous_ids: list[int] = field(default_factory=list)
     window_previous_marker: list[int] = field(default_factory=list)
@@ -1185,8 +1188,15 @@ class MiniCPMO45Stage0DuplexRuntime:
         if not isinstance(planned, (list, tuple)) or not rolled_units or len(planned) != len(rolled_units):
             raise _UnrecoverableWindowError("MiniCPM-o tail rollback is missing cached window units")
         restored_history = rolled_units[0].history_before
+        history_seq = tail_rb.get("first_rolled_evicted_seq")
+        if history_seq is not None:
+            restored_history = next(
+                (history for seq, history in state.evicted_sampling_history if seq == history_seq), None
+            )
         if restored_history is None:
-            raise _UnrecoverableWindowError(f"MiniCPM-o tail rollback missing history before seq={rolled_units[0].seq}")
+            raise _UnrecoverableWindowError(
+                f"MiniCPM-o tail rollback missing history before seq={history_seq or rolled_units[0].seq}"
+            )
 
         reclose_ids = [self.turn_eos_token_id, self.listen_token_id, self.unit_end_token_id]
         reclose_embeds = [self._embed_token(tid) for tid in reclose_ids]
@@ -1265,6 +1275,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 f"MiniCPM-o tail rollback length mismatch: ids={len(token_ids)}, "
                 f"embeddings={inputs_embeds.shape[0]}, scheduler={expected}"
             )
+        state.evicted_sampling_history.clear()
         state.generated_tokens = list(restored_history)
         state.window_units = retained_units
         state.carried_window_units.clear()
@@ -1524,6 +1535,14 @@ class MiniCPMO45Stage0DuplexRuntime:
                 "MiniCPM-o Stage-0 window history is shorter than the scheduler drop plan: "
                 f"drop={drop_units}, completed={len(state.window_units)}"
             )
+        # Current-epoch rollback candidates are a suffix of the evicted units.
+        # Keep only host token IDs, including history displaced by the repetition cap.
+        checkpoint_count = stage0_window.get("evicted_checkpoint_count")
+        if isinstance(checkpoint_count, int):
+            for unit in state.window_units[max(0, drop_units - checkpoint_count) : drop_units]:
+                state.evicted_sampling_history.append((unit.seq, unit.history_before))
+            while len(state.evicted_sampling_history) > checkpoint_count:
+                state.evicted_sampling_history.popleft()
         del state.window_units[:drop_units]
 
         mode = stage0_window.get("mode")

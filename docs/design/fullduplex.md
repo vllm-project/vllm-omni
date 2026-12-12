@@ -1064,13 +1064,16 @@ for queue updates and the final validity check before delivery.
   audio immediately. While a response is running, `silence_continuation_max_lead_units`
   (adaptive default `2` once `playback.ack` is observed; `0` or `false` disables)
   bounds how many unacknowledged audio units synthetic silence continuation may
-  run ahead of client playback before pausing until `playback.ack` advances.
+  run ahead of client playback. Once playback catches up, clearing a partial
+  real input also lets a deferred silence continuation resume.
   On interruption, `ModelChannel` resolves `rollback_after_seq` from the
   per-unit audio span ledger against `playback.ack`. The rollback boundary
   stays after the last unit with any acknowledged audio, or any emitted audio
-  before the first acknowledgement. When PCM arrives before the Stage-0
-  decisions, the session matches segments to SPEAK decisions in order. An
-  interruption during that interval preserves the latest input that could have
+  before the first acknowledgement. Each unit enters the ledger before stage
+  submission so early outputs can identify it. A failed submission removes
+  its entry. When PCM arrives before the Stage-0 decisions, the session matches
+  segments to SPEAK decisions in order. An interruption during that interval
+  preserves the latest input that could have
   produced heard PCM, using segment order and the inputs submitted when each
   segment started. Each accepted interruption retires the
   preceding playback ledger. Units carried from an earlier epoch remain
@@ -1080,7 +1083,10 @@ for queue updates and the final validity check before delivery.
   `MiniCPMO45DuplexWindowManager.truncate_tail_blocks` (or falls back to
   `replace_streaming_prompt` when the duplex window manager is absent): unplayed
   `silence_continuation` units and their generated assistant speech leave KV and
-  repetition-penalty history outright, while unplayed real media units replay
+  repetition-penalty history outright. If a context window already folded an
+  unheard unit into its previous-text prefix, the scheduler replaces the
+  prompt and the worker restores the sampling history before that unit.
+  Unplayed real media units still in the window replay
   from their cached Stage-0 pure input embeddings closed with `<|listen|></unit>`
   (`input_length + 2`) without re-running audio or vision encoders. If the worker
   lacks the planned inputs or their sampling-history boundary, it fails the

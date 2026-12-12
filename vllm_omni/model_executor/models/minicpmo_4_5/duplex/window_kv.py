@@ -1212,6 +1212,13 @@ class MiniCPMO45SchedulerWindowPolicy:
 
         resulting_units = [dict(u) for u in plan.resulting_units]
         previous_ids = list(getattr(session, "_minicpmo45_window_previous_token_ids", ()))
+        evicted_seq = None
+        checkpoints = getattr(session, "_minicpmo45_evicted_previous", ())
+        if mode == "context":
+            for unit_seq, previous in checkpoints:
+                if unit_seq > plan.keep_seq:
+                    evicted_seq, previous_ids = unit_seq, list(previous)
+                    break
         marker_ids = [
             int(token_id)
             for token_id in runtime_config.get("duplex_window_previous_marker_token_ids", ())
@@ -1239,7 +1246,10 @@ class MiniCPMO45SchedulerWindowPolicy:
                 previous_ids = previous_ids[-previous_max:] if previous_max > 0 else []
 
         retained_units = resulting_units[drop_units:]
-        if drop_units > 0:
+        rebuild_prefix = drop_units > 0 or (
+            evicted_seq is not None and previous_ids != session._minicpmo45_window_previous_token_ids
+        )
+        if rebuild_prefix:
             if mode == "context":
                 recorded_prefix_len = runtime_config.get("duplex_window_prefix_tokens")
                 prefix_len = preserve_len if recorded_prefix_len is None else int(recorded_prefix_len)
@@ -1286,8 +1296,10 @@ class MiniCPMO45SchedulerWindowPolicy:
             "new_tail_len": plan.new_tail_len,
         }
 
+        if evicted_seq is not None:
+            tail_rollback_spec["first_rolled_evicted_seq"] = evicted_seq
         replacement_len: int | None = None
-        if duplex_mgr is not None and single_manager and drop_units == 0:
+        if duplex_mgr is not None and single_manager and not rebuild_prefix:
             duplex_mgr.truncate_tail_blocks(session.request_id, keep_tokens=plan.cut_pos)
             out_ids = getattr(session, "_output_token_ids", None)
             if out_ids is not None and hasattr(out_ids, "clear"):
@@ -1310,7 +1322,7 @@ class MiniCPMO45SchedulerWindowPolicy:
             update.prompt_token_ids = [scheduler_token_id] * plan.new_tail_len
             tail_rollback_spec["in_place"] = True
         else:
-            if drop_units > 0:
+            if rebuild_prefix:
                 session._minicpmo45_reanchor_sink_end = 0
                 if mode == "context":
                     previous_with_marker = marker_ids + previous_ids if previous_ids else []
@@ -1335,6 +1347,8 @@ class MiniCPMO45SchedulerWindowPolicy:
         if completed_terminator is not None:
             stage0_window["completed_terminator_token_id"] = int(completed_terminator)
         duplex["stage0_window"] = stage0_window
+        if checkpoints:
+            checkpoints.clear()  # The accepted interruption seals this playback ledger.
         session._minicpmo45_window_units = retained_units
         session._minicpmo45_window_open_start = final_open_start
         session._minicpmo45_window_planned = True

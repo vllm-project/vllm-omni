@@ -681,7 +681,28 @@ class ModelChannel:
                     seed=session.config.seed,
                     response_index=session.capture_scope_index(),
                 )
+            # A resident stage can deliver LISTEN, SPEAK or PCM while submit awaits
+            # downstream admission. Give that output its input identity immediately.
+            interruption = isinstance(payload, Mapping) and payload.get("duplex_interruption") is True
+            unit = None
+            if not interruption:
+                unit = self._record_submitted_unit(
+                    epoch=fence.epoch,
+                    seq=reservation.update.seq,
+                    turn_id=reservation.update.turn_id,
+                    silence_continuation=is_silence_continuation,
+                )
             try:
+                if unit is not None:
+                    mib = prompt.get("model_intermediate_buffer")
+                    if isinstance(mib, dict) and isinstance(mib.get("duplex"), dict):
+                        # The window can forget eviction history older than every
+                        # possible playback rollback in this epoch.
+                        floor = self._ctx.run.submitted_unit_ledger[0].seq - 1
+                        prompt["model_intermediate_buffer"] = {
+                            **mib,
+                            "duplex": {**mib["duplex"], "playback_rollback_floor_seq": floor},
+                        }
                 runtime_patch = self._ctx.plugin.runtime_patch_for_submitted_prompt(prompt)
                 submission = DuplexStageSubmission(
                     context=request_context,
@@ -694,6 +715,7 @@ class ModelChannel:
                     self._input_transcriptions[request_id] = remaining_transcription_input
                 submission_result = await self._ctx.stage_port.submit(submission)
             except BaseException:
+                self._discard_submitting_unit(unit)
                 if input_note is not None and session.actions is not None:
                     session.actions.discard_input_annotation(fence.epoch, input_note)
                 if perf is not None and perf_chunk is not None:
@@ -725,14 +747,13 @@ class ModelChannel:
                 update = session.commit_append(reservation)
                 session.bind_stage_request(stage_id, request_id, fence=fence)
                 self._ctx.plugin.commit_append_plan(request_id)
-                self._record_submitted_unit(
-                    epoch=fence.epoch,
-                    seq=update.seq,
-                    turn_id=update.turn_id,
-                    payload=payload,
-                    silence_continuation=is_silence_continuation,
-                )
+                if interruption:
+                    self._ctx.run.submitted_unit_ledger.clear()
+                    self._pending_tts.clear()
+                else:
+                    self.prune_submitted_unit_ledger()
             except BaseException:
+                self._discard_submitting_unit(unit)
                 if input_note is not None and session.actions is not None:
                     session.actions.discard_input_annotation(fence.epoch, input_note)
                 if perf is not None and perf_chunk is not None:
@@ -2525,31 +2546,44 @@ class ModelChannel:
         epoch: int,
         seq: int,
         turn_id: int,
-        payload: object,
         silence_continuation: bool,
-    ) -> None:
+    ) -> SubmittedUnitAudioSpan | None:
         run = self._ctx.run
         if not self._tracks_unit_playback or not self._ctx.session.capabilities.emits_audio:
-            return
+            return None
         ledger = run.submitted_unit_ledger
-        interruption = isinstance(payload, Mapping) and payload.get("duplex_interruption") is True
-        if interruption or (ledger and ledger[0].epoch != epoch):
+        if ledger and ledger[0].epoch != epoch:
             ledger.clear()
             self._pending_tts.clear()
-        if interruption:
-            return
         interrupted = run.interrupted_through_turn
         if interrupted is not None and interrupted[0] == epoch:
             turn_id = max(turn_id, interrupted[1] + 1)
-        ledger.append(
-            SubmittedUnitAudioSpan(
-                epoch=epoch,
-                seq=seq,
-                turn_id=turn_id,
-                silence_continuation=silence_continuation,
-            )
-        )
-        self.prune_submitted_unit_ledger()
+        unit = SubmittedUnitAudioSpan(epoch=epoch, seq=seq, turn_id=turn_id, silence_continuation=silence_continuation)
+        ledger.append(unit)
+        return unit
+
+    def _discard_submitting_unit(self, unit: SubmittedUnitAudioSpan | None) -> None:
+        if unit is None or unit.epoch != self._ctx.session.epoch:
+            return
+        ledger = self._ctx.run.submitted_unit_ledger
+        if unit in ledger:
+            ledger.remove(unit)
+        # A buffered PCM segment can still belong to an older undecided
+        # input. It must never match a retry reusing the rejected sequence.
+        if not self._pending_tts or self._pending_tts[-1].through_seq != unit.seq:
+            return
+        undecided = (u for u in ledger if u.stage0_decided is None and u.seq < unit.seq)
+        candidate = next(undecided, None)
+        retained: deque[_PendingTTSSegment] = deque()
+        for segment in self._pending_tts:
+            if segment.through_seq == unit.seq:
+                if candidate is None or candidate.turn_id > segment.turn_id:
+                    continue
+                segment.through_seq = unit.seq - 1
+            retained.append(segment)
+            if candidate is not None and candidate.seq <= segment.through_seq and candidate.turn_id <= segment.turn_id:
+                candidate = next(undecided, None)
+        self._pending_tts = retained
 
     def prune_submitted_unit_ledger(self) -> None:
         """Evict only settled/acknowledged prefix entries past 128 units."""
