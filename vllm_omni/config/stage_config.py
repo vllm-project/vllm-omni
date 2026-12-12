@@ -857,6 +857,7 @@ class DuplexSessionRuntimeConfig:
     # stays so the deploy configs of the models that are not ported yet still
     # parse, and goes away with the PR that ports the last of them.
     completed_append_cache_size: int = 256
+    default_turn_detection: dict[str, object] | None = None
     server_vad_model_path: str | None = None
     # Local Smart Turn v3.2 ONNX artifact for ``turn_detection: semantic_vad``;
     # null resolves the pinned file from the Hugging Face cache.
@@ -969,6 +970,8 @@ class DuplexSessionRuntimeConfig:
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool):
                 raise ValueError(f"duplex_session.{name} must be a positive integer")
+        if self.default_turn_detection is not None and not isinstance(self.default_turn_detection, dict):
+            raise ValueError("duplex_session.default_turn_detection must be an object or null")
         if self.server_vad_model_path is not None and (
             not isinstance(self.server_vad_model_path, str) or not self.server_vad_model_path.strip()
         ):

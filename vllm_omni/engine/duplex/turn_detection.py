@@ -223,6 +223,7 @@ def normalize_turn_detection_session_payload(
     if field is None:
         return False, None
     if configured is None:
+        session_payload["turn_detection"] = None
         session_payload["overlap_policy"] = "listen_only"
         return True, None
     assert isinstance(configured, dict)

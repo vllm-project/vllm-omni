@@ -133,9 +133,15 @@ The following fields belong under `duplex_session` and apply when
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `max_sessions` | int | `1` | Global session limit, including sessions being opened or closed. |
+| `default_turn_detection` | dict \| null | `null` | Turn detection for new sessions that omit it. Accepts the Realtime `server_vad` or `semantic_vad` object. Explicit client settings, including `null`, take precedence. |
 | `replica_policy` | `legacy` \| `least_sessions` | `legacy` | `legacy` preserves existing request routing and worker capacities. `least_sessions` reserves a replica group once when a session opens. |
 | `max_sessions_per_replica` | int \| null | `null` | Required and at least `1` for `least_sessions`. Bounds reserved sessions and model-owned session resources on each replica of every stage. |
 | `replica_groups` | list of stage-to-replica maps \| null | `null` | Omitted or `null` allows every combination of one replica per stage (a Cartesian product / SQL `CROSS JOIN`), selected lazily without expanding the product. Explicit maps restrict the allowed paths. Stage and replica IDs must be nonnegative integers. |
+
+The `qwen3_omni_duplex.yaml` profile sets `default_turn_detection` to
+`{type: semantic_vad, eagerness: high}`. Prepare the pinned Silero and Smart Turn
+model files and ONNX Runtime before using automatic turns. The models load on
+first audio use and run on CPU. See the [VAD setup guide](https://github.com/vllm-project/vllm-omni/blob/main/examples/online_serving/realtime_web/README.md#semantic-vad-silero--smart-turn).
 
 For example, a two-stage local pipeline with two replicas per stage can use:
 
