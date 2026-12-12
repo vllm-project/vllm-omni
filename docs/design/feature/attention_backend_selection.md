@@ -67,7 +67,9 @@ The selector must not duplicate device capability or package-availability
 policy that belongs to the platform.
 
 For `method="block_sparse"`, the platform requires an explicit provider and
-checks the shared method's CUDA requirement before loading it. It resolves the
+checks that the shared method is on a supported platform (CUDA or XPU) before
+loading it. Provider adapters own their own platform and dependency checks; see
+[shared block-sparse attention on XPU](xpu_block_sparse.md). It resolves the
 registered backend and calls its adapter's `validate_selection()` with the
 unchanged implementation ID and head size (`-1` for capability queries).
 Dense availability and head-size checks do not establish sparse support and

@@ -34,6 +34,7 @@ class BlockSparseAdapter(ABC):
     provider: str
     kernel_variant: str
     compilation_mode: CompilationMode
+    supported_platforms: tuple[str, ...] = ("cuda",)
     dependency_version: str  # Populated by prepare().
 
     @staticmethod

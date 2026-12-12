@@ -175,6 +175,10 @@ class FA4SparseAdapter(BlockSparseAdapter):
 
     @staticmethod
     def validate_selection(implementation: str, head_size: int) -> None:
+        if not current_omni_platform.is_cuda():
+            raise ValueError(
+                f"The FA4 shared-block adapter requires CUDA; current platform is {current_omni_platform.device_name}"
+            )
         if implementation != "auto":
             raise ValueError("FA4 has no kernel-ID selection interface; use implementation='auto'")
 
@@ -414,7 +418,7 @@ class FlashAttentionBackend(AttentionBackend):
     supports_paged_kv: bool = True
 
     @classmethod
-    def get_block_sparse_adapter(cls) -> type[FA4SparseAdapter]:
+    def get_block_sparse_adapter(cls) -> type[FA4SparseAdapter] | None:
         return FA4SparseAdapter
 
     @classmethod
