@@ -1576,7 +1576,7 @@ _QUANTIZATION_LTX2_NODES = (
 @pytest.mark.parametrize(
     ("label", "expected", "gguf"),
     [
-        ("Diffusion · Quantization · 1-GPU", "1 15 165m rocm-diffusion-quantization", False),
+        ("Diffusion · Quantization · 1-GPU", "1 16 165m rocm-diffusion-quantization", False),
         ("Diffusion · Quantization · GGUF · 1-GPU", "1 2 75m rocm-diffusion-quantization-gguf", True),
     ],
 )
@@ -5041,6 +5041,7 @@ def test_promoted_nightly_accuracy_doc_execution_guard(
             [
                 "test_hunyuan_video_15_t2v_default[default]",
                 "test_hunyuan_video_15_t2v_features[single_card_cachedit_layerwise]",
+                "test_hunyuan_video_15_t2v_features[single_card_cpu_offload]",
             ],
         ),
         (
@@ -6778,7 +6779,7 @@ def test_weekly_final_diffusion_parity_qualifiers_are_blocking() -> None:
         "Bagel online · 2-GPU",
         "Bagel multi-replica · 4-GPU",
     }
-    assert len(steps) == 75
+    assert len(steps) == 76
     assert len(promoted_labels) == 13
     assert {step["label"] for step in steps if step["label"] in promoted_labels} == promoted_labels
     assert all(step["grade"] == "Blocking" for step in steps)

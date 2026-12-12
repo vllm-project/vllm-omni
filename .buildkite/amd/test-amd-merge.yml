@@ -445,6 +445,34 @@ steps:
           tests/distributed/omni_connectors/test_bagel_mooncake_connector.py
           -m 'advanced_model and diffusion and rocm and MI325 and cards_1'
 
+- group: ":test_tube: ROCm minimax-h3-dlo MERGE"
+  steps:
+    # CUDA MERGE "Diffusion · MiniMax-H3 L3 DLO DP2 and FastH3" and "Latent
+    # Upscale and Refine" cases that run on MI300. FastH3 LoRA is CUDA-only.
+    - label: "MERGE · MiniMax-H3 DLO DP2, Turbo LoRA and Latent Upscale · 2-GPU"
+      agent_pool: mi300_2
+      depends_on: amd-build
+      mirror_hardwares: [amdproduction]
+      grade: NonBlocking
+      timeout_in_minutes: 180
+      env:
+        ROCM_DIFFUSION_RUN_LEVEL: advanced_model
+      artifact_paths:
+        - "artifacts/rocm-merge-minimax-h3-dlo/**/*"
+      commands:
+        - |
+          set -eu
+          VLLM_TEST_MINIMAX_H3_TURBO_LORA=$$(python3 -c 'from huggingface_hub import hf_hub_download; print(hf_hub_download(repo_id="lightx2v/Minimax-h3-Turbo", filename="minimax_h3_fl2v_turbo_4step_v1.0_768p_bf16.safetensors"))')
+          VLLM_TEST_MINIMAX_H3_LATENT_UPSCALER=$$(python3 -c 'from huggingface_hub import hf_hub_download; print(hf_hub_download(repo_id="LBH-123-AI/Minimax_h3_latent_Upscaler", filename="minimax_h3_latent_upscaler_3d_conv_v1/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"))')
+          export VLLM_TEST_MINIMAX_H3_TURBO_LORA VLLM_TEST_MINIMAX_H3_LATENT_UPSCALER
+          bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh \
+            2 5 165m rocm-merge-minimax-h3-dlo \
+            tests/e2e/online_serving/minimax_h3/test_minimax_h3_dlo_dp2_fl2va_ref2va.py::test_minimax_h3_dlo_dp2_fl2va \
+            tests/e2e/online_serving/minimax_h3/test_minimax_h3_dlo_dp2_fl2va_ref2va.py::test_minimax_h3_dlo_dp2_ref2va \
+            tests/e2e/online_serving/minimax_h3/test_minimax_h3_turbo_lora.py \
+            tests/e2e/online_serving/minimax_h3/test_minimax_h3.py \
+            -m 'advanced_model and diffusion and rocm and MI325 and cards_2'
+
 - group: ":card_index_dividers: Diffusion Test"
   steps:
     - label: "MiniMax-H3-Image · Multi-Image Editing"
