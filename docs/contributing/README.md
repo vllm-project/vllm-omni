@@ -62,6 +62,21 @@ vLLM-Omni's `pre-commit` hooks will now run automatically every time you commit.
     commits without it — useful mid-rebase, or when it conflicts with an
     unstaged edit to `docs/.nav.yml`.
 
+    In CI that hook sees an empty index (`pre-commit/action` runs
+    `--all-files` on a clean checkout, and the hook reads `git diff --cached`),
+    so it returns without doing anything. A hand edit of a generated page
+    therefore reaches `main` and the docs build overwrites it. To check a tree
+    the way CI cannot, run it in drift mode:
+
+    ```bash
+    python tools/pre_commit/sync_example_docs.py --check
+    ```
+
+    It regenerates from the committed tree, prints the pages that would change,
+    and puts the working tree back before exiting. It needs a clean tree and
+    exits 1 on drift, so it can be added to CI once the committed pages are in
+    sync.
+
 The hooks below are new relative to the previous Omni config (Ruff, typos,
 actionlint, YAML/whitespace, DCO sign-off, and the pickle-only checker were
 already there). `check-pickle-imports` is gone: pickle is now one rule inside
@@ -79,7 +94,7 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 | `check-forbidden-imports` | pickle, stdlib `re`/`base64`, Triton, TileLang, Hugging Face Hub download/API | runs |
 | `check-torch-cuda-call` | Direct `torch.cuda.*` helpers outside platform adapters | runs |
 | `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema | runs |
-| `sync-example-docs` | Regenerates `docs/user_guide/examples/` and the `User Guide -> Examples` nav block from `examples/`, stages the pages it wrote, and removes a page whose example is gone. With nothing staged under `examples/`, it rejects a staged edit of a generated page or of that nav block | runs |
+| `sync-example-docs` | Regenerates `docs/user_guide/examples/` and the `User Guide -> Examples` nav block from `examples/`, stages the pages it wrote, and removes a page whose example is gone. With nothing staged under `examples/`, it rejects a staged edit of a generated page or of that nav block | runs, over the index only — a no-op on a clean checkout, see `--check` above |
 
 Related config (not a new hook id): Ruff `TID251` also bans `librosa` and several
 `torch.cuda.*` names; typos is pinned and ignores git-describe hashes (`+g` +
