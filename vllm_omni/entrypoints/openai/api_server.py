@@ -194,7 +194,7 @@ from vllm_omni.entrypoints.openai.rollout_session import (
 )
 from vllm_omni.entrypoints.openai.serving_audio_generate import OmniOpenAIServingAudioGenerate
 from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
-from vllm_omni.entrypoints.openai.serving_replay import replay_trajectory
+from vllm_omni.entrypoints.openai.serving_replay import TRAJECTORY_ID_PATTERN, replay_trajectory
 from vllm_omni.entrypoints.openai.serving_rl_rollout import ServingRLRollout
 from vllm_omni.entrypoints.openai.serving_run import ServingRun, run_endpoint_restrictions
 from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
@@ -1776,7 +1776,7 @@ async def create_speech(request: OpenAICreateSpeechRequest, raw_request: Request
 
 
 class ReplayRequest(BaseModel):
-    trajectory_id: Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_-]{1,128}$")]
+    trajectory_id: Annotated[str, StringConstraints(pattern=TRAJECTORY_ID_PATTERN)]
 
 
 @router.post("/v1/trajectories/replay", dependencies=[Depends(validate_json_request)])

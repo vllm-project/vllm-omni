@@ -220,3 +220,22 @@ def test_rollout_mkdir_failure_releases_preacquired_lock(tmp_path):
     finally:
         if "r" in connector._lock_fds:
             os.close(connector._lock_fds.pop("r"))
+
+
+@pytest.mark.asyncio
+async def test_replay_checks_path_before_loading(monkeypatch, tmp_path):
+    directory = tmp_path / "trajectories"
+    directory.mkdir()
+    monkeypatch.setenv("VLLM_OMNI_REPLAY_DIR", str(directory))
+    engine = SimpleNamespace(stage_configs=[_stage()])
+
+    with pytest.raises(HTTPException, match="Invalid trajectory ID") as exc:
+        await replay_trajectory("nested/sample", engine)
+    assert exc.value.status_code == 400
+
+    outside = tmp_path / "sample.safetensors"
+    outside.touch()
+    (directory / "sample.safetensors").symlink_to(outside)
+    with pytest.raises(HTTPException, match="Trajectory not found") as exc:
+        await replay_trajectory("sample", engine)
+    assert exc.value.status_code == 404

@@ -7,6 +7,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+import regex as re
 from fastapi import HTTPException
 from safetensors import SafetensorError
 from vllm import SamplingParams
@@ -14,6 +15,8 @@ from vllm.inputs import EmbedsPrompt, TokensPrompt
 from vllm.utils import random_uuid
 
 from vllm_omni.model_executor.models.cosyvoice3.replay import build_replay_prompt, load_replay_trajectory
+
+TRAJECTORY_ID_PATTERN = r"^[a-zA-Z0-9_-]{1,128}$"
 
 
 def _cosyvoice3_prompt(path: Path) -> EmbedsPrompt:
@@ -38,8 +41,13 @@ async def replay_trajectory(trajectory_id: str, engine: Any) -> dict[str, list[i
     if adapter is None:
         raise HTTPException(status_code=404, detail="No replay adapter for this pipeline")
 
+    if re.fullmatch(TRAJECTORY_ID_PATTERN, trajectory_id) is None:
+        raise HTTPException(status_code=400, detail="Invalid trajectory ID")
     directory = Path(root).resolve()
-    path = (directory / f"{trajectory_id}.safetensors").resolve()
+    candidate = os.path.abspath(directory / f"{trajectory_id}.safetensors")
+    if not candidate.startswith(os.path.join(directory, "")):
+        raise HTTPException(status_code=404, detail="Trajectory not found")
+    path = Path(candidate).resolve()
     if path.parent != directory:
         raise HTTPException(status_code=404, detail="Trajectory not found")
     try:
