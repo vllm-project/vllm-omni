@@ -102,6 +102,8 @@ CUDA performance and accuracy runs share
 `vllm_omni/deploy/lingbot_world_v2_stepwise.yaml` on two H100 GPUs
 with Ulysses SP=2. The serving workers require SageAttention built for
 SM90 with the `_fused` and `_qattn_sm90` extensions, plus Triton with Gluon.
+Both CUDA nightly jobs run `bash .buildkite/cuda/scripts/install_lingbot_sage.sh`
+to build the pinned extensions against the installed PyTorch and CUDA toolkit.
 The single-device Wan VAE probe checks the deployment geometry and BF16
 dtype against the fixed-latent baseline.
 NPU uses the four-device A2 configuration, followed by the same scorers on a

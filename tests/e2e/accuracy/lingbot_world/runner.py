@@ -130,7 +130,6 @@ def checked_assets(settings: dict[str, Any]) -> tuple[Path, dict[str, Path]]:
 def _capture(model: Path, destination: Path, settings: dict[str, Any]) -> None:
     from vllm_omni.config.stage_config import load_deploy_config
 
-    # The single-device Wan probe uses serving geometry and the fixed BF16 baseline.
     deploy = load_deploy_config(ROOT / settings["deploy_config"])
     (stage,) = deploy.stages
     config = stage.engine_extras["model_config"]
