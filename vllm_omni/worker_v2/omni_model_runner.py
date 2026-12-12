@@ -329,6 +329,9 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
         self._staged_writes = staged_writes.StagedWrites()
         with self._staged_writes.activate():
             super().__init__(*args, **kwargs)
+        self.use_aux_hidden_state_outputs = getattr(
+            self.speculator, "uses_aux_hidden_states", self.use_aux_hidden_state_outputs
+        )
         self._validate_parallel_support()
         self._hidden_state_req_ids = set()
         self._omni_data_plane = (
@@ -1214,6 +1217,14 @@ class OmniGPUModelRunner(MRv2PrefixCacheMixin, GPUModelRunner):
                 self.req_states,
                 self._dispatch_mtp_batch_descriptor,
             )
+            if (
+                not is_profile
+                and self.speculative_config is not None
+                and self.speculative_config.method == "extract_hidden_states"
+            ):
+                snapshot_rollout_output = getattr(self.model_state, "snapshot_rollout_output", None)
+                if snapshot_rollout_output is not None:
+                    snapshot_rollout_output(model_inputs=model_inputs, input_batch=input_batch)
 
         self.eplb.prepare_forward(self.model_config, input_batch.num_tokens)
 

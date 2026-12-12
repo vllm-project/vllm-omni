@@ -27,7 +27,7 @@ import numpy as np
 import soundfile as sf
 import torch
 from fastapi import HTTPException, Request, UploadFile
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from filelock import AsyncFileLock
 from vllm.entrypoints.generate.base.protocol import RequestResponseMetadata
 from vllm.entrypoints.generate.base.serving import GenerateBaseServing as OpenAIServing
@@ -2619,7 +2619,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         # When word_timestamps is requested, also ask for the aligner stage's
         # output so the orchestrator drives the request through the forced-aligner
         # stage (final_stage_id extends to it). Harmless if no aligner stage exists.
-        output_modalities = ["audio"]
+        output_modalities = [request.response_mode]
         if getattr(request, "word_timestamps", False):
             from vllm_omni.model_executor.stage_input_processors.forced_aligner import TIMESTAMPS_MODALITY
 
@@ -2664,7 +2664,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         # after every fallible step above — and skip streaming requests
         # entirely, so no caller has to discard entries (request ids are
         # unique per request, so a stranded entry would never be reclaimed).
-        if not request.is_streaming():
+        if request.response_mode == "audio" and not request.is_streaming():
             self._speech_output_policies[request_id] = output_policy
 
         return request_id, generator, tts_params
@@ -3146,6 +3146,8 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             return self.create_error_response(sample_rate_error)
 
         if self._diffusion_mode:
+            if request.response_mode == "token":
+                return self.create_error_response("Token responses require a single-stage token pipeline.")
             if request.model is not None and request.model not in self._diffusion_model_names:
                 return self._diffusion_error_response(f"The model `{request.model}` does not exist.", status_code=404)
             if request.is_streaming():
@@ -3177,6 +3179,35 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             )
 
         try:
+            stages = getattr(self.engine_client, "stage_configs", ()) or ()
+            token_only = False
+            if len(stages) == 1:
+                stage = stages[0]
+                topology = getattr(stage, "stage_pipeline_config", None) or stage
+                token_only = getattr(topology, "final_output", False) and topology.final_output_type == "token"
+            if request.response_mode == "token":
+                if not token_only:
+                    return self.create_error_response("Token responses require a single-stage token pipeline.")
+                if request.is_streaming() or request.word_timestamps:
+                    return self.create_error_response(
+                        "Token responses require a non-streaming request without timestamps."
+                    )
+                _, generator, _ = await self._prepare_speech_generation(
+                    request, request_id=request_id, arrival_time=request_arrival_ts
+                )
+                token_ids = None
+                try:
+                    async for result in generator:
+                        if result.finished and result.final_output_type == "token" and result.outputs:
+                            token_ids = list(result.outputs[0].token_ids)
+                finally:
+                    await generator.aclose()
+                if token_ids is not None:
+                    return JSONResponse({"token_ids": token_ids})
+                return self.create_error_response("Talker did not return a final token output.")
+            if token_only:
+                return self.create_error_response('This AR-only deployment requires response_mode="token".')
+
             if request.is_streaming() and request.word_timestamps:
                 return self.create_error_response(
                     "word_timestamps=true is currently supported by the WebSocket "
