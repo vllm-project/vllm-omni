@@ -591,6 +591,11 @@ def test_wan_load_lora_weights_targets_both_transformers(mocker: MockerFixture):
     original_low = {name: param.clone() for name, param in pipeline.transformer_2.named_parameters()}
     high_state_dict = make_lora_state_dict_for_module(pipeline.transformer)
     low_state_dict = make_lora_state_dict_for_module(pipeline.transformer_2)
+    base_key = "transformer.blocks.0.attn.to_out.0"
+    alpha = torch.tensor(1.0)
+    low_state_dict[f"{base_key}.alpha"] = alpha
+    low_state_dict["transformer.unused.alpha"] = torch.tensor(1.0)
+    delta = low_state_dict[f"{base_key}.lora_B.weight"] @ low_state_dict[f"{base_key}.lora_A.weight"]
 
     mocker.patch(
         "vllm_omni.diffusion.lora.loader._load_lora_state_dict",
@@ -601,6 +606,8 @@ def test_wan_load_lora_weights_targets_both_transformers(mocker: MockerFixture):
 
     assert_params_not_equal(pipeline.transformer, original_high)
     assert_params_not_equal(pipeline.transformer_2, original_low)
+    expected = original_low["blocks.0.attn.to_out.weight"] + delta * (alpha.item() / RANK)
+    assert_close(pipeline.transformer_2.blocks[0].attn.to_out.weight, expected)
     assert set(pipeline.lora_loaded["adapter0"]) == {"transformer", "transformer_2"}
 
     pipeline.unload_lora_weights("adapter0")
