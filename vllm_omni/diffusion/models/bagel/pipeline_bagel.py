@@ -47,6 +47,8 @@ from .image_transforms import resize_for_vae, resize_for_vit, to_tensor, vae_siz
 
 logger = init_logger(__name__)
 
+_VAE_SEED_MASK = int.from_bytes(b"VAE", "big")
+
 if TYPE_CHECKING:
     from vllm_omni.diffusion.worker.input_batch import InputBatch
     from vllm_omni.diffusion.worker.utils import StepRequestState
@@ -740,6 +742,8 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
                             enabled=self.device.type != "cpu",
                             dtype=self.od_config.dtype,
                         ):
+                            if isinstance(self.vae, AutoEncoder) and sampling.seed is not None:
+                                gen_input_vae["vae_seed"] = sampling.seed ^ _VAE_SEED_MASK
                             gen_context["past_key_values"] = self.bagel.forward_cache_update_vae(
                                 self.vae, gen_context["past_key_values"], **gen_input_vae
                             )
