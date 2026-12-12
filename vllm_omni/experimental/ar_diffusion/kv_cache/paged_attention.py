@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import torch
+from vllm.logger import init_logger
 
 from vllm_omni.experimental.ar_diffusion.kv_cache.config import contiguous_kv_gather_enabled
 from vllm_omni.experimental.ar_diffusion.kv_cache.paged import (
@@ -21,6 +22,9 @@ if TYPE_CHECKING:
     from vllm.v1.attention.backend import MultipleOf
 
 _LAYER_IDX_TENSORS: dict[int, torch.Tensor] = {}
+logger = init_logger(__name__)
+_SAGE_SEEN: set[int] = set()
+_SP2_WRITE_SCALES: dict[torch.device, torch.Tensor] = {}
 
 
 def _layer_idx_tensor(layer_idx: int) -> torch.Tensor:
@@ -83,6 +87,7 @@ class ARDiffusionPagedLayerInputs(NamedTuple):
     # Opt-in NPU eager metadata, owned by this forward. CUDA/compiled callers
     # retain None so growing sequence lengths do not introduce Python guards.
     npu_lengths: tuple[int, int] | None = None
+    sp2_length: int | None = None
 
 
 @dataclass
@@ -568,12 +573,30 @@ class ARDiffusionPagedForwardContext:
             return None, None
         return self.kv_cache.history_staging[layer_idx]
 
-    def layer_inputs(self, layer_idx: int) -> ARDiffusionPagedLayerInputs:
+    def layer_inputs(self, layer_idx: int, *, sp2_fast_path: bool = False) -> ARDiffusionPagedLayerInputs:
         if not getattr(self, "_prepared", False):
             raise RuntimeError("ARDiffusionPagedForwardContext.layer_inputs() before prepare()")
         key_pool = self.kv_cache._k_pools[layer_idx]
         value_pool = self.kv_cache._v_pools[layer_idx]
         stage_key, stage_value = self.history_staging(layer_idx)
+        sp2_length = None
+        if (
+            sp2_fast_path
+            and key_pool.is_cuda
+            and key_pool.dtype == torch.bfloat16
+            and key_pool.shape[1:] == (20, 128)
+            and self.kv_cache.superpage_size == self.block_size == 160
+            and not self.reuse_history
+            and stage_key is None
+            and stage_value is None
+            and self.private_slots is not None
+            and self.seq_len == self.query_len == 4680
+            and self.max_seq_len == 28960
+            and self.block_table is not None
+            and self.block_table.shape == (1, 181)
+            and not self._action_len
+        ):
+            sp2_length = self.kv_len if self.kv_len in (28088, 28096) else 0
         return ARDiffusionPagedLayerInputs(
             layer_idx=_layer_idx_tensor(layer_idx),
             key_pool=key_pool,
@@ -592,6 +615,7 @@ class ARDiffusionPagedForwardContext:
             reuse_history=self.reuse_history,
             stage_first_block=int(self.stage_first_block),
             private_slots=self.private_slots,
+            sp2_length=sp2_length,
         )
 
     def mark_committed(self) -> None:
@@ -654,9 +678,9 @@ class ARDiffusionPagedLayerContext:
     def commit_current(self) -> bool:
         return self.forward_ctx.commit_current
 
-    def to_layer_inputs(self) -> ARDiffusionPagedLayerInputs:
+    def to_layer_inputs(self, *, sp2_fast_path: bool = False) -> ARDiffusionPagedLayerInputs:
         """Compiled-region payload; requires ``forward_ctx.prepare()`` first."""
-        return self.forward_ctx.layer_inputs(self.layer_idx)
+        return self.forward_ctx.layer_inputs(self.layer_idx, sp2_fast_path=sp2_fast_path)
 
 
 def is_ar_diffusion_paged_context(value: object) -> bool:
@@ -1050,9 +1074,48 @@ def _paged_write_attn_impl(
     stage_first_block: int = 0,
     private_slots: torch.Tensor | None = None,
     npu_lengths: tuple[int, int] | None = None,
+    sp2_length: int | None = None,
 ) -> torch.Tensor:
-    _write_kv_slots(key_pool, video_slots, k_curr)
-    _write_kv_slots(value_pool, video_slots, v_curr)
+    if (
+        sp2_length is not None
+        and block_size == 160
+        and max_query_len == 4680
+        and key_pool.is_cuda
+        and private_slots is not None
+        and k_act is None
+        and v_act is None
+        and k_curr.shape == v_curr.shape == (4680, 20, 128)
+        and k_curr.dtype == v_curr.dtype == key_pool.dtype == value_pool.dtype == torch.bfloat16
+        and k_curr.stride()[1:] == v_curr.stride()[1:] == (128, 1)
+        and key_pool.shape == value_pool.shape
+        and key_pool.shape[1:] == (20, 128)
+        and key_pool.is_contiguous()
+        and value_pool.is_contiguous()
+        and video_slots.dtype == torch.long
+        and video_slots.shape == (4680,)
+        and video_slots.is_contiguous()
+    ):
+        from vllm import _custom_ops as ops
+
+        unit = _SP2_WRITE_SCALES.get(key_pool.device)
+        if unit is None:
+            unit = torch.ones((), device=key_pool.device, dtype=torch.float32)
+            if not torch.cuda.is_current_stream_capturing():
+                _SP2_WRITE_SCALES[key_pool.device] = unit
+                logger.info("LingBot SP2 fused BF16 slot writes active")
+        ops.reshape_and_cache_flash(
+            k_curr,
+            v_curr,
+            key_pool.unflatten(0, (-1, block_size)),
+            value_pool.unflatten(0, (-1, block_size)),
+            video_slots,
+            "auto",
+            unit,
+            unit,
+        )
+    else:
+        _write_kv_slots(key_pool, video_slots, k_curr)
+        _write_kv_slots(value_pool, video_slots, v_curr)
     if k_act is not None and v_act is not None and k_act.shape[0] > 0:
         _write_kv_slots(key_pool, action_slots, k_act)
         _write_kv_slots(value_pool, action_slots, v_act)
@@ -1062,6 +1125,37 @@ def _paged_write_attn_impl(
         torch.index_select(value_pool[:-count], 0, private_slots, out=value_pool[-count:])
     key_cache = key_pool.unflatten(0, (-1, block_size))
     value_cache = value_pool.unflatten(0, (-1, block_size))
+    if (
+        sp2_length in (28088, 28096)
+        and block_size == 160
+        and max_seq_len == 28960
+        and query.shape == (4680, 20, 128)
+        and query.dtype == key_pool.dtype == value_pool.dtype == torch.bfloat16
+        and query.is_cuda
+        and query.stride(-1) == 1
+        and query.device == key_pool.device == value_pool.device == block_table.device
+        and key_pool.shape == value_pool.shape
+        and key_pool.shape[1:] == (20, 128)
+        and key_pool.is_contiguous()
+        and value_pool.is_contiguous()
+        and block_table.shape == (1, 181)
+        and block_table.dtype == torch.int32
+        and block_table.is_contiguous()
+        and max_query_len == 4680
+        and private_slots is not None
+        and k_act is None
+        and v_act is None
+        and stage_key is None
+        and stage_value is None
+        and not reuse_history
+    ):
+        from vllm_omni.experimental.ar_diffusion.kv_cache.sage_sp2 import attend
+
+        out = attend(query, key_cache, value_cache, block_table, sp2_length, softmax_scale)
+        if sp2_length not in _SAGE_SEEN:
+            logger.info("LingBot Sage SM90 active v=32x128w4 k=w4 length=%d", sp2_length)
+            _SAGE_SEEN.add(sp2_length)
+        return out
     return ar_diffusion_paged_attention(
         query,
         key_cache,
@@ -1114,6 +1208,7 @@ if not hasattr(torch.ops.vllm_omni, "ar_diffusion_paged_write_attn"):
         reuse_history: bool,
         stage_first_block: int,
         private_slots: torch.Tensor | None = None,
+        sp2_length: int | None = None,
     ) -> torch.Tensor:
         return _paged_write_attn_impl(
             query,
@@ -1137,6 +1232,7 @@ if not hasattr(torch.ops.vllm_omni, "ar_diffusion_paged_write_attn"):
             reuse_history,
             stage_first_block,
             private_slots,
+            sp2_length=sp2_length,
         )
 
     @_paged_write_attn_op.register_fake
@@ -1162,6 +1258,7 @@ if not hasattr(torch.ops.vllm_omni, "ar_diffusion_paged_write_attn"):
         reuse_history=False,
         stage_first_block=0,
         private_slots=None,
+        sp2_length=None,
     ):
         return torch.empty_like(query)
 
@@ -1265,6 +1362,14 @@ def paged_write_attn(
             *inputs.npu_lengths,
             inputs.private_slots,
         )
+    sp2_length = None
+    if inputs.sp2_length is not None:
+        if inputs.sp2_length == 28088:
+            sp2_length = 28088
+        elif inputs.sp2_length == 28096:
+            sp2_length = 28096
+        else:
+            sp2_length = 0
     return torch.ops.vllm_omni.ar_diffusion_paged_write_attn(
         query,
         k_curr,
@@ -1287,4 +1392,5 @@ def paged_write_attn(
         inputs.reuse_history,
         inputs.stage_first_block,
         inputs.private_slots,
+        sp2_length,
     )

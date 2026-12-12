@@ -34,6 +34,7 @@ stages:
       extra_args:
         flow_shift: 5.0
     model_config:
+      lingbot_reuse_last_step_kv: false
       # Multi-rank width sharding changes floating-point numerics at shard borders.
       # Set false for full-frame VAE decode while keeping DiT sequence parallelism.
       lingbot_vae_spatial_sharding: true

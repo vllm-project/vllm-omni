@@ -268,6 +268,24 @@ uses each shard's global token offset, including shards that split a frame. Only
 `ulysses_mode="strict"` is supported; `advanced_uaa`, Ring, and AllGather-KV modes
 remain unsupported for this model.
 
+### LingBot SM90 two-rank profile
+
+The opt-in `lingbot_sp2_fast_path` exchanges quantized hidden tokens before
+projecting each rank's QKV heads. The cache manager still owns the original
+BF16 pages and selects the full visible window. The compiled attention operator
+receives the valid length separately from capacity. The two steady layouts
+(28,088 and 28,096 tokens) use temporary SageAttention operands. Window growth
+uses standard paged attention. Four probes precede the clean writeback.
+
+The session owns up to four camera projection entries. Both ranks must agree
+on a bitwise match of the local camera tokens. Rotary tables remain specific
+to the current frame offset. The first VAE decode initializes the temporal
+history one latent at a time. Later calls decode all three latents together
+and retain the causal history. Both ranks participate in the spatial collectives
+before rank zero sends the RGB chunk through the local result queue.
+See the [SM90 recipe](../../../recipes/Robbyant/LingBot-World-2.0.md#experimental-two-gpu-sm90-serving)
+for constraints and dependencies.
+
 ## NPU host lengths
 
 On NPU, LingBot passes the singleton forward's valid query and KV lengths

@@ -65,6 +65,38 @@ Interactive ticks draw one block at a time because the rollout length is
 unknown. The same seed can therefore yield different outputs for finite
 requests and interactive ticks.
 
+## Experimental two-GPU SM90 serving
+
+Use [the SP2 profile](../../vllm_omni/deploy/lingbot_world_v2_sp2_sm90.yaml)
+for a single 480×832 causal-fast stream on two SM90 GPUs. The profile
+enables `lingbot_sp2_fast_path` and sets `lingbot_reuse_last_step_kv`
+to `false`. Each three-latent block has four denoising probes followed
+by a full clean writeback. Enabling last-step reuse with this path is an error.
+
+The tested stack used vLLM 0.35.0, torch 2.14.0+cu132, Triton 3.8.0
+with Gluon, and [SageAttention](https://github.com/thu-ml/SageAttention/tree/eed55afe8c3213a2e32a7d6aec150fd79d6e49f5)
+built for SM90. Install the matching `_fused` and `_qattn_sm90`
+extensions in both workers' Python environment. Check them before starting
+the server. Other profiles do not require this dependency.
+
+```bash
+python -c 'import torch; from sageattention import _fused, _qattn_sm90; from triton.experimental import gluon'
+vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
+  --omni --deploy-config vllm_omni/deploy/lingbot_world_v2_sp2_sm90.yaml
+```
+
+Keep the bundled settings together. The path requires local multiprocessing,
+resident immutable weights, width-sharded VAE decoding and 160-token pages.
+Startup rejects a configured LoRA adapter, and requests with LoRA fail before
+generation.
+It uses online FP8 projections with BF16 camera injectors and C2WS layers.
+Persistent KV stays BF16. Steady attention packs fresh temporary INT8 Q/K
+and FP8 V on each forward. Expect numerical differences from BF16.
+The four-entry camera history adds about 5.45 GiB per session per rank.
+Use regional block compilation or eager execution. Full-transformer compilation
+is unsupported. Validate quality and memory on the intended trajectories and
+session lengths before deployment.
+
 ## Experimental KV writeback reuse
 
 To reuse KV from the final denoising step instead of running the additional

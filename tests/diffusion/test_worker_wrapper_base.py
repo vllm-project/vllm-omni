@@ -906,6 +906,40 @@ class TestCustomPipelineWorkerExtension:
         assert wrapper.worker.init_lora_manager.call_count == 2
 
 
+@pytest.mark.parametrize("supports_dynamic_lora", [None, True, False])
+def test_init_lora_manager_respects_pipeline_opt_out(mocker: MockerFixture, supports_dynamic_lora: bool | None) -> None:
+    from vllm_omni.diffusion.worker import diffusion_worker as worker_module
+
+    pipeline = SimpleNamespace()
+    if supports_dynamic_lora is not None:
+        pipeline.supports_dynamic_lora = supports_dynamic_lora
+    previous = mocker.Mock(pipeline=pipeline if supports_dynamic_lora is False else object())
+    manager = mocker.patch.object(worker_module, "DiffusionLoRAManager")
+    worker = object.__new__(DiffusionWorker)
+    worker.model_runner = SimpleNamespace(pipeline=pipeline)
+    worker.lora_manager = previous
+    worker.device = torch.device("cpu")
+    worker.od_config = SimpleNamespace(
+        lora_backend=worker_module.LoRABackend.PEFT,
+        lora_path=None,
+        lora_scale=1.0,
+        max_cpu_loras=1,
+        dtype=torch.float32,
+        lora_application=None,
+    )
+
+    worker.init_lora_manager()
+
+    previous.close.assert_called_once_with()
+    if supports_dynamic_lora is False:
+        manager.assert_not_called()
+        assert worker.lora_manager is None
+    else:
+        manager.assert_called_once()
+        assert manager.call_args.kwargs["pipeline"] is pipeline
+        assert worker.lora_manager is manager.return_value
+
+
 @pytest.mark.parametrize(
     ("init_method", "rank", "local_rank", "expected_addr", "expected_port"),
     [
