@@ -31,6 +31,7 @@ import vllm.envs as envs
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, WebSocket
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from PIL import Image
+from pydantic import BaseModel, StringConstraints
 from starlette.datastructures import State
 from starlette.types import ASGIApp, Receive, Scope, Send
 from vllm.engine.protocol import EngineClient
@@ -194,6 +195,7 @@ from vllm_omni.entrypoints.openai.rollout_session import (
 )
 from vllm_omni.entrypoints.openai.serving_audio_generate import OmniOpenAIServingAudioGenerate
 from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+from vllm_omni.entrypoints.openai.serving_replay import TRAJECTORY_ID_PATTERN, replay_trajectory
 from vllm_omni.entrypoints.openai.serving_rl_rollout import ServingRLRollout
 from vllm_omni.entrypoints.openai.serving_run import ServingRun, run_endpoint_restrictions
 from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
@@ -1737,7 +1739,7 @@ def _unsupported_api_response(raw_request: Request, api_name: str) -> JSONRespon
     "/v1/audio/speech",
     dependencies=[Depends(validate_json_request)],
     responses={
-        HTTPStatus.OK.value: {"content": {"audio/*": {}, "text/event-stream": {}}},
+        HTTPStatus.OK.value: {"content": {"audio/*": {}, "text/event-stream": {}, "application/json": {}}},
         HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
         HTTPStatus.NOT_FOUND.value: {"model": ErrorResponse},
         HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
@@ -1775,6 +1777,16 @@ async def create_speech(request: OpenAICreateSpeechRequest, raw_request: Request
         return _create_engine_error_json_response(raw_request, exc)
     except Exception as e:
         raise HTTPException(status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=str(e)) from e
+
+
+class ReplayRequest(BaseModel):
+    trajectory_id: Annotated[str, StringConstraints(pattern=TRAJECTORY_ID_PATTERN)]
+
+
+@router.post("/v1/trajectories/replay", dependencies=[Depends(validate_json_request)])
+@with_cancellation
+async def create_trajectory_replay(request: ReplayRequest, raw_request: Request) -> dict[str, list[int]]:
+    return await replay_trajectory(request.trajectory_id, raw_request.app.state.engine_client)
 
 
 @router.post(

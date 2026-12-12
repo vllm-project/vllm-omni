@@ -199,13 +199,15 @@ class OmniARModelRunner(OmniGPUModelRunner):
     @property
     def _model_state_drafts(self) -> bool:
         """Whether the speculator drafts through the model state (Higgs audio)."""
-        return hasattr(self.speculator, "bind_model_state")
+        return callable(getattr(self.speculator, "reserve_audio_drafts", None))
 
     def load_model(self, *args: Any, **kwargs: Any) -> None:
         super().load_model(*args, **kwargs)
+        bind_model_state = getattr(self.speculator, "bind_model_state", None)
+        if callable(bind_model_state):
+            bind_model_state(self.model_state)
         if self._model_state_drafts:
             # The model state embeds and verifies these drafts in its sampler.
-            self.speculator.bind_model_state(self.model_state)
             return
         if (
             self.num_speculative_steps > 0

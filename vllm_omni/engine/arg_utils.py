@@ -199,6 +199,10 @@ def register_omni_models_to_vllm():
     )
 
     register_speculative_method(HIGGS_AUDIO_SPEC_METHOD, HiggsAudioSpeculatorConfig)
+    register_speculative_method(
+        "cosyvoice3_trajectory",
+        "vllm_omni.model_executor.models.cosyvoice3.trajectory_speculator.CosyVoice3TrajectorySpeculatorConfig",
+    )
 
     # Register omni-specific reasoning parsers (e.g., step_audio).
     import vllm_omni.reasoning  # noqa: F401
