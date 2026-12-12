@@ -119,6 +119,75 @@ def test_unqualified_device_declines_before_probe_or_launch(monkeypatch, capabil
     assert not rn._FUSED_NORM_EXACT_CACHE
 
 
+@pytest.mark.cpu
+def test_as_norm_rows_handles_dense_layouts_with_and_without_denom() -> None:
+    x3 = torch.randn(2, 64, 16)
+    res3 = rn.as_norm_rows(x3)
+    assert res3 is not None
+    x3_rows, d3_rows, restore3 = res3
+    assert x3_rows.shape == (2, 64, 16) and d3_rows is None
+    assert restore3(x3_rows).shape == x3.shape
+    assert rn.as_norm_rows(x3, torch.ones(2, 1, 16)) is None
+
+    x4 = torch.randn(2, 64, 4, 8)
+    d4 = torch.ones(2, 1, 4, 8)
+    res4 = rn.as_norm_rows(x4, d4)
+    assert res4 is not None
+    x4_rows, d4_rows, restore4 = res4
+    assert x4_rows.shape == (2, 64, 32) and d4_rows is not None and d4_rows.shape == (2, 1, 32)
+    assert restore4(x4_rows).stride() == x4.stride()
+
+    x5_fm = torch.randn(1, 2, 64, 4, 8).permute(0, 2, 1, 3, 4)
+    d5_fm = torch.ones(1, 2, 1, 4, 8).permute(0, 2, 1, 3, 4)
+    res5 = rn.as_norm_rows(x5_fm, d5_fm)
+    assert res5 is not None
+    x5_rows, d5_rows, restore5 = res5
+    assert x5_rows.shape == (2, 64, 32) and d5_rows is not None and d5_rows.shape == (2, 1, 32)
+    assert restore5(x5_rows).stride() == x5_fm.stride()
+    assert rn.as_norm_rows(x5_fm, torch.ones(1, 1, 2, 8, 4).transpose(3, 4)) is None
+
+
+@pytest.mark.cpu
+@torch.no_grad()
+def test_probe_oom_and_mismatch_cache_decline_and_fall_back(monkeypatch) -> None:
+    x = torch.randn(1, 64, 1, 4, 8, dtype=torch.bfloat16)
+    backend = Mock()
+    backend.is_current_stream_capturing.return_value = False
+    backend.mem_get_info.return_value = (10**12, 10**12)
+    backend.memory_reserved.return_value = 0
+    backend.memory_allocated.return_value = 0
+    monkeypatch.setattr(rn, "supports_fused_rms_norm", lambda _dev: True)
+    monkeypatch.setattr(rn, "in_multi_gpu_spatial_decode", lambda: False)
+    monkeypatch.setattr(torch, "get_device_module", Mock(return_value=backend))
+
+    cache: dict = {}
+    monkeypatch.setattr(rn, "_FUSED_NORM_EXACT_CACHE", cache)
+    oom_launch = Mock(side_effect=torch.OutOfMemoryError("simulated OOM"))
+    monkeypatch.setattr(rn, "_launch_rms_norm_fused", oom_launch)
+    assert rn.fused_rms_norm_is_exact(x, silu=True, probe_upcast=True) is False
+    assert oom_launch.call_count == 1
+    assert cache[(str(x.device), x.dtype, tuple(x.shape), x.stride(), True, True)] is False
+    assert rn.fused_rms_norm_is_exact(x, silu=True, probe_upcast=True) is False
+    assert oom_launch.call_count == 1
+
+    cache.clear()
+    mismatch_launch = Mock(side_effect=lambda rows, *_a, **_kw: torch.zeros_like(rows))
+    monkeypatch.setattr(rn, "_launch_rms_norm_fused", mismatch_launch)
+    assert rn.fused_rms_norm_is_exact(x, silu=True, probe_upcast=True) is False
+    assert mismatch_launch.call_count == 1
+    assert cache[(str(x.device), x.dtype, tuple(x.shape), x.stride(), True, True)] is False
+
+    norm = _ChannelFirstRMSNorm(64, torch.bfloat16, torch.device("cpu"))
+    norm.gamma.normal_()
+    monkeypatch.setattr(rn, "on_kernel_device", lambda _t: True)
+    monkeypatch.setattr(rn, "_device_l2_bytes", lambda _dev: 1)
+    monkeypatch.setattr(rn, "rms_norm_scale", lambda *_a, **_kw: None)
+    out = vrn.rms_norm_fastpath(norm, x, silu=True, probe_reduction=True)
+    assert out is not None
+    assert mismatch_launch.call_count == 1
+    assert _bits_equal(out, norm.reference(x, silu=True, upcast=True))
+
+
 @hardware_test(res={"cuda": "RTX5090"}, num_cards=1)
 @torch.no_grad()
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])

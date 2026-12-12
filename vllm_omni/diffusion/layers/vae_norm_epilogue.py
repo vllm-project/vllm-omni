@@ -404,25 +404,49 @@ def silu_epilogue_is_exact(device: torch.device, dtype: torch.dtype, *, spatial_
     return result
 
 
-def _as_fused_rows(
+def as_norm_rows(
     x: torch.Tensor,
-) -> tuple[torch.Tensor, Callable[[torch.Tensor], torch.Tensor]] | None:
-    """View dense 3D/4D/5D ``x`` as contiguous ``(N, C, S)`` without copying, plus an output restorer."""
-    if x.dim() == 3 and x.is_contiguous():
-        return x, lambda out: out
-    if x.dim() == 4 and x.is_contiguous():
-        n, c, h, w = x.shape
-        return x.view(n, c, h * w), lambda out: out.view(n, c, h, w)
+    denom: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None, Callable[[torch.Tensor], torch.Tensor]] | None:
+    """View dense 3D/4D/5D ``x`` (and optional ``denom``) as contiguous ``(N, C, S)`` without copying.
+
+    Handles plain contiguous 3D (when ``denom`` is ``None``), contiguous 4D/5D
+    tensors, and the frame-major 5D view ``WanResample`` emits
+    (``permute(0, 2, 1, 3, 4)`` of a contiguous ``(b, t, c, h, w)`` buffer).
+    Returns ``(x_rows, denom_rows, restore)`` or ``None`` for any other layout.
+    """
     if x.dim() == 5:
         b, c, t, h, w = x.shape
         if x.is_contiguous():
-            return x.view(b, c, t * h * w), lambda out: out.view(b, c, t, h, w)
+            if denom is not None and not denom.is_contiguous():
+                return None
+            spatial = t * h * w
+            denom_rows = None if denom is None else denom.view(b, 1, spatial)
+            return x.view(b, c, spatial), denom_rows, lambda out: out.view(b, c, t, h, w)
         frame_major = x.permute(0, 2, 1, 3, 4)
         if frame_major.is_contiguous():
+            if denom is None:
+                denom_rows = None
+            else:
+                denom_frame_major = denom.permute(0, 2, 1, 3, 4)
+                if not denom_frame_major.is_contiguous():
+                    return None
+                denom_rows = denom_frame_major.view(b * t, 1, h * w)
             return (
                 frame_major.view(b * t, c, h * w),
+                denom_rows,
                 lambda out: out.view(b, t, c, h, w).permute(0, 2, 1, 3, 4),
             )
+        return None
+    if x.dim() == 4 and x.is_contiguous():
+        if denom is not None and not denom.is_contiguous():
+            return None
+        n, c, h, w = x.shape
+        spatial = h * w
+        denom_rows = None if denom is None else denom.view(n, 1, spatial)
+        return x.view(n, c, spatial), denom_rows, lambda out: out.view(n, c, h, w)
+    if denom is None and x.dim() == 3 and x.is_contiguous():
+        return x, None, lambda out: out
     return None
 
 
@@ -471,10 +495,10 @@ def fused_rms_norm_is_exact(
     dtype = x.dtype
     if not supports_fused_rms_norm(device) or in_multi_gpu_spatial_decode() or dtype not in _FUSED_NORM_DTYPES:
         return False
-    rows_restore = _as_fused_rows(x)
+    rows_restore = as_norm_rows(x)
     if rows_restore is None:
         return False
-    x_rows, _ = rows_restore
+    x_rows, _, _ = rows_restore
     batch, channels, spatial = x_rows.shape
     if batch == 0 or spatial == 0 or batch > _MAX_GRID_Y:
         return False
@@ -495,7 +519,7 @@ def fused_rms_norm_is_exact(
     except Exception:
         return False
 
-    need = (4 if probe_upcast else 3) * x.nbytes + 2 * batch * spatial * 4
+    need = (6 if probe_upcast else 5) * x.nbytes + 2 * batch * spatial * 4
     try:
         free, _ = device_module.mem_get_info(device)
         free += device_module.memory_reserved(device) - device_module.memory_allocated(device)
@@ -509,10 +533,10 @@ def fused_rms_norm_is_exact(
         with torch.no_grad(), torch.autocast(device.type, enabled=False):
             generator = torch.Generator(device=device).manual_seed(_FUSED_PROBE_SEED)
             probe = torch.empty_strided(x.shape, x.stride(), dtype=dtype, device=device).normal_(generator=generator)
-            probe_rows_restore = _as_fused_rows(probe)
+            probe_rows_restore = as_norm_rows(probe)
             if probe_rows_restore is None:
                 return False
-            probe_rows, restore = probe_rows_restore
+            probe_rows, _, restore = probe_rows_restore
             if probe_rows.data_ptr() % (4 * probe_rows.element_size()) != 0:
                 return False
             probe_rows[:, :, 0] = 0.0
@@ -536,7 +560,7 @@ def fused_rms_norm_is_exact(
             actual = restore(_launch_rms_norm_fused(probe_rows, gamma, scale, silu=silu))
             result = _bitwise_equal_allow_nan(actual, reference)
     except (torch.OutOfMemoryError, RuntimeError):
-        return False
+        result = False
 
     _FUSED_NORM_EXACT_CACHE[key] = result
     if len(_FUSED_NORM_EXACT_CACHE) > _MAX_FUSED_NORM_VERDICTS:
@@ -566,10 +590,10 @@ def rms_norm_fused(
         return None
     if gamma.device != x.device or not gamma.is_contiguous():
         return None
-    rows_restore = _as_fused_rows(x)
+    rows_restore = as_norm_rows(x)
     if rows_restore is None:
         return None
-    x_rows, restore = rows_restore
+    x_rows, _, restore = rows_restore
     batch, channels, spatial = x_rows.shape
     if gamma.shape != (channels,) or batch == 0 or spatial == 0 or batch > _MAX_GRID_Y:
         return None
@@ -586,6 +610,7 @@ def rms_norm_fused(
 
 
 __all__ = [
+    "as_norm_rows",
     "fused_rms_norm_is_exact",
     "rms_norm_fused",
     "rms_norm_scale",
