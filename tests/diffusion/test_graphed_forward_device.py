@@ -47,6 +47,61 @@ def test_replay_matches_eager_across_eviction() -> None:
     assert graph.stats()["eager_calls"] == 0
 
 
+class _LazyScale(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.linear = nn.Linear(256, 256)
+        self.scale: torch.Tensor | None = None
+
+    def forward(self, *, x: torch.Tensor) -> torch.Tensor:
+        if self.scale is None:
+            self.scale = torch.full((256,), float(x.abs().amax().item() >= 0), device=x.device, dtype=x.dtype)
+        return self.linear(x) * self.scale
+
+
+@hardware_test(res={"cuda": "L4"})
+@torch.inference_mode()
+def test_one_time_host_sync_in_first_forward_does_not_disable_graphs() -> None:
+    device = torch.device(current_omni_platform.device_type, 0)
+    torch.manual_seed(0)
+    model = _LazyScale().to(device, torch.bfloat16)
+    graph = current_omni_platform.get_graphed_forward_cls()(model, device=device)
+    x = torch.randn(64, 256, device=device, dtype=torch.bfloat16)
+
+    out = graph(x=x)
+
+    assert graph.enabled
+    assert graph.stats()["captures"] == 1
+    assert graph.stats()["eager_calls"] == 0
+    torch.testing.assert_close(out, model(x=x), rtol=0, atol=0)
+
+
+class _SyncEveryStep(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.linear = nn.Linear(256, 256)
+
+    def forward(self, *, x: torch.Tensor) -> torch.Tensor:
+        return self.linear(x) * float(x.abs().amax().item() >= 0)
+
+
+@hardware_test(res={"cuda": "L4"})
+@torch.inference_mode()
+def test_host_sync_in_every_forward_disables_graphs() -> None:
+    device = torch.device(current_omni_platform.device_type, 0)
+    torch.manual_seed(0)
+    model = _SyncEveryStep().to(device, torch.bfloat16)
+    graph = current_omni_platform.get_graphed_forward_cls()(model, device=device)
+    x = torch.randn(64, 256, device=device, dtype=torch.bfloat16)
+
+    out = graph(x=x)
+
+    assert not graph.enabled
+    assert graph.stats()["captures"] == 0
+    assert graph.stats()["eager_calls"] == 1
+    torch.testing.assert_close(out, model(x=x), rtol=0, atol=0)
+
+
 class _Deep(nn.Module):
     """Large enough for a graph's driver-side state to show in device memory."""
 
