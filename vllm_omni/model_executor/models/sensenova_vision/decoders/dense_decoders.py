@@ -41,19 +41,10 @@ __all__ = [
 
 
 def _remap_raw_to_byte(arr: np.ndarray) -> np.ndarray:
-    """Remap a raw VAE-space array to byte scale while leaving byte data alone.
-
-    Float arrays whose values lie inside the model's VAE output range
-    (``[-1, 1]``, the ``output_raw_tensor=True`` representation) are treated
-    as raw tensors and shifted back to ``[0, 255]`` via ``(x + 1) / 2 * 255``
-    so the 8-bit decode math below stays correct.  Integer arrays and float
-    arrays that already span a byte-like range are returned unchanged.
-    """
-    if arr.dtype.kind in "iu" or arr.size == 0:
-        return arr
-    if arr.min() < -1.0 - 1e-6 or arr.max() > 1.0 + 1e-6:
-        return arr
-    return (arr.astype(np.float32) + 1.0) / 2.0 * 255.0
+    """Clamp raw floats for bounded image tasks, never for point coordinates."""
+    if arr.dtype.kind == "f":
+        return (arr.astype(np.float32, copy=False).clip(-1, 1) + 1.0) * 127.5
+    return arr.astype(np.float32, copy=False)
 
 
 def _to_rgb_array(image: ImageLike) -> np.ndarray:
@@ -174,7 +165,7 @@ def decode_depth(
         arr = np.asarray(image.convert("RGB"), dtype=np.float32)
         return np.mean(arr, axis=2) / 255.0
 
-    arr = _remap_raw_to_byte(np.asarray(image, dtype=np.float32))
+    arr = _remap_raw_to_byte(np.asarray(image))
     if arr.ndim == 3 and arr.shape[2] >= 3:
         arr = arr[:, :, :3]
     elif arr.ndim == 2:
@@ -226,7 +217,7 @@ def decode_normal(
             image = image.resize(size, resample=resample)
         arr = np.asarray(image.convert("RGB"), dtype=np.float32)
     else:
-        arr = _remap_raw_to_byte(np.asarray(image, dtype=np.float32))
+        arr = _remap_raw_to_byte(np.asarray(image))
         if arr.ndim == 2:
             arr = np.repeat(arr[:, :, None], 3, axis=2)
         if arr.ndim != 3 or arr.shape[2] != 3:
@@ -249,7 +240,7 @@ def decode_normal(
 # ---------------------------------------------------------------------------
 
 
-def decode_point_map(image: ImageLike) -> np.ndarray:
+def decode_point_map(image: ImageLike, *, byte_scaled: bool = False) -> np.ndarray:
     """Decode a raw point-map tensor/image into per-pixel 3D points.
 
     Recon3D predictions are produced by ``inferencer.decode_image(...,
@@ -261,6 +252,7 @@ def decode_point_map(image: ImageLike) -> np.ndarray:
 
     Args:
         image: Raw point map (HxWx3 float ndarray), a PIL image, or a path.
+        byte_scaled: Set for floats representing byte values rather than raw coordinates.
 
     Returns:
         A float32 point map with shape ``(H, W, 3)``.
@@ -271,9 +263,10 @@ def decode_point_map(image: ImageLike) -> np.ndarray:
         arr = np.asarray(image.convert("RGB"), dtype=np.float32)
         return arr / 255.0 * 2.0 - 1.0
 
-    arr = np.asarray(image, dtype=np.float32)
+    arr = np.asarray(image)
     if arr.ndim != 3 or arr.shape[2] != 3:
         raise ValueError(f"Expected an HxWx3 point map, got array with shape {arr.shape}")
-    if arr.max() > 1.0 + 1e-6 or arr.min() < -1.0 - 1e-6:
-        return arr / 255.0 * 2.0 - 1.0
-    return arr
+    points = arr.astype(np.float32, copy=False)
+    if byte_scaled or arr.dtype.kind in "iu":
+        return points / 255.0 * 2.0 - 1.0
+    return points

@@ -149,8 +149,22 @@ def test_decode_point_map_uint8_scale():
 
 def test_decode_point_map_float_in_uint8_range_scaled():
     arr = np.full((4, 4, 3), 255.0, dtype=np.float32)
-    out = decode_point_map(arr)
+    out = decode_point_map(arr, byte_scaled=True)
     assert np.allclose(out, 1.0)
+
+
+def test_raw_overshoot():
+    raw = np.array([[[1.01, 0, -0.5], [-1.01, 0, 1]]], dtype=np.float32)
+    np.testing.assert_array_equal(decode_point_map(raw), raw)
+    np.testing.assert_allclose(decode_normal(raw, flip_x=False), raw.clip(-1, 1))
+    np.testing.assert_array_equal(decode_segmentation(raw), [[1, 0]])
+    np.testing.assert_allclose(decode_depth(raw), [[1.75 / 3, 0.5]])
+
+
+@pytest.mark.parametrize("decode", [decode_point_map, decode_depth, decode_normal])
+def test_black_bytes_match_pil(decode):
+    black = np.zeros((2, 2, 3), dtype=np.uint8)
+    np.testing.assert_array_equal(decode(black), decode(Image.fromarray(black)))
 
 
 def test_decode_point_map_invalid_shape():
