@@ -120,6 +120,34 @@ def _cuda_ipc_buffer(device, *, handle=None):
         yield buffer, handle
 
 
+def _stage_vision_inputs(frames, buffer, stream):
+    """Copy host patches into the idle output slot before handing it to the encoder."""
+    pixels, layout = tree_flatten([frame["pixel_values"] for frame in frames])
+    if not pixels or not all(isinstance(t, torch.Tensor) and t.device.type == "cpu" for t in pixels):
+        return None
+    dtype = pixels[0].dtype
+    if any(t.dtype != dtype for t in pixels) or sum(t.nbytes for t in pixels) > buffer.numel():
+        return None
+    shapes = [t.shape for t in pixels]
+    sizes = [t.numel() for t in pixels]
+    views = buffer.view(dtype)[: sum(sizes)].split(sizes)
+    try:
+        with stream:
+            for view, pixel in zip(views, pixels, strict=True):
+                view.view(pixel.shape).copy_(pixel, non_blocking=True)
+    finally:
+        stream.synchronize()
+    return str(dtype).removeprefix("torch."), shapes, treespec_dumps(layout), [f["tgt_sizes"] for f in frames]
+
+
+def _mapped_vision_inputs(descriptor, buffer):
+    dtype, shapes, layout, targets = descriptor
+    sizes = [prod(shape) for shape in shapes]
+    views = buffer.view(getattr(torch, dtype))[: sum(sizes)].split(sizes)
+    pixels = tree_unflatten([v.view(s) for v, s in zip(views, shapes, strict=True)], treespec_loads(layout))
+    return [{"pixel_values": p, "tgt_sizes": t} for p, t in zip(pixels, targets, strict=True)]
+
+
 def _publish(connector, output, ipc_buffer=None):
     leaves, layout = tree_flatten(output)
     layout = treespec_dumps(layout)
@@ -234,6 +262,7 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
                 _send(self._channel, ("open_ipc", handle))
                 if self._reply():
                     self._ipc_buffer = ipc_buffer
+                    self._input_stream = torch.Stream(device=ipc_buffer.device)
                     logger.info("MiniCPM-o encoder using CUDA IPC for embedding batches")
                 else:
                     ipc_resources.close()
@@ -258,6 +287,11 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
 
     def _call(self, operation, payload):
         with self._lock:
+            if operation == "vision" and self._ipc_buffer is not None:
+                descriptor = _stage_vision_inputs(payload, self._ipc_buffer, self._input_stream)
+                if descriptor is not None:
+                    operation, payload = "vision_ipc", descriptor
+                    logger.info_once("MiniCPM-o encoder sending vision patches via CUDA IPC")
             _send(self._channel, (operation, payload))
             result = self._reply()
             if operation == "release":
@@ -407,7 +441,13 @@ def _serve(channel, *, device=None):
                 if operation not in seen:
                     logger.info("MiniCPM-o EC producer pid=%d serving %s", os.getpid(), operation)
                     seen.add(operation)
+                uses_input_slot = operation == "vision_ipc"
+                if uses_input_slot:
+                    operation, payload = "vision", _mapped_vision_inputs(payload, ipc_buffer)
                 result = _publish(connector, runtime.dispatch(operation, payload), ipc_buffer)
+                if uses_input_slot and not isinstance(result[0], dict):
+                    # Empty and EC replies must also finish reading the input slot before reuse.
+                    torch.accelerator.current_stream(ipc_buffer.device).synchronize()
             _send(channel, (True, result))
 
 

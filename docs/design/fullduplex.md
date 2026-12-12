@@ -50,12 +50,15 @@ and serves sessions only. See [process runtime usage, ownership, and limits](../
 The single-GPU CUDA profile can place MiniCPM-o's vision and audio towers in a
 child process of the Thinker. The child owns the streaming audio encoder cache
 for each session. The Thinker owns the language KV cache for both prefill and
-decode. It sends processed inputs over a private socket. For output, the Thinker
-allocates a 16 MiB CUDA IPC buffer that the child maps once. The child packs
-each batch into this buffer and completes its write before replying. The
-Thinker takes a device-local copy before admitting another call so window
-replay can retain embeddings. Larger batches and hosts without CUDA IPC
-use vLLM's `ECExampleConnector` on tmpfs with a fresh key per batch. The Talker and Code2Wav follow the standard duplex deployment.
+decode. When the CPU budget allows, the Thinker can preprocess camera frames
+as appends arrive. The Thinker allocates a 16 MiB CUDA IPC buffer that the child
+maps once. For same-dtype CPU camera patches that fit, the Thinker copies the
+pixels into the buffer and sends their layout and target sizes over a private
+socket. Other inputs travel over the socket. After encoding, the child can
+reuse the buffer for output. The Thinker copies the embeddings into local
+storage before the next call so window replay can retain them. Oversized
+outputs and hosts without CUDA IPC use vLLM's `ECExampleConnector` on tmpfs
+with a fresh key per batch. The Talker and Code2Wav follow the standard duplex deployment.
 See the [MiniCPM-o quick start](../serving/full_duplex_api.md#minicpm-o-quick-start).
 
 ## Incremental text input
