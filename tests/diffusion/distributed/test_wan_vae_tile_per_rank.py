@@ -8,7 +8,10 @@ import pytest
 import torch
 from diffusers.configuration_utils import FrozenDict
 
-from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
+from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
+    DistributedAutoencoderKLWan,
+    wan_vae_crop_halo,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -48,7 +51,7 @@ def test_crop_grid_minimises_the_largest_crop(height, width, ranks, grid):
 
 
 @pytest.mark.parametrize(("height", "width", "ranks"), [(90, 160, 8), (60, 104, 4), (61, 105, 4), (60, 104, 2)])
-def test_per_rank_tile_split_makes_one_tile_per_rank_and_restores_the_tile_size(height, width, ranks):
+def test_per_rank_tile_split_makes_one_tile_per_rank(height, width, ranks):
     vae = _vae(ranks)
     tasks, grid_spec = vae.tile_split(_latent(height, width))
 
@@ -56,7 +59,6 @@ def test_per_rank_tile_split_makes_one_tile_per_rank_and_restores_the_tile_size(
     assert len(tasks) == rows * cols == ranks
     assert (vae.tile_sample_min_height, vae.tile_sample_stride_height) == (256, 192)
     assert (vae.tile_sample_min_width, vae.tile_sample_stride_width) == (256, 192)
-    # Same 64-pixel blend overlap as the fixed tiles.
     assert grid_spec.tile_spec["blend_height"] == grid_spec.tile_spec["blend_width"] == 64
 
 
@@ -100,10 +102,21 @@ def test_per_rank_tiles_are_opt_in():
     assert DistributedAutoencoderKLWan.vae_tile_per_rank is False
 
 
-def test_negative_crop_halo_is_rejected(monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_CROP_HALO", "-1")
+@pytest.mark.parametrize("halo", ["-1", "two"])
+def test_invalid_crop_halo_is_rejected(monkeypatch, halo):
+    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_CROP_HALO", halo)
+    with pytest.raises(ValueError, match="VLLM_OMNI_WAN_VAE_CROP_HALO"):
+        wan_vae_crop_halo()
     with pytest.raises(ValueError, match="VLLM_OMNI_WAN_VAE_CROP_HALO"):
         _vae(4).crop_split(_latent(60, 104))
+
+
+@pytest.mark.parametrize("mode", ["spatial_shard_width", "spatial_shard_height"])
+def test_per_rank_tiles_only_apply_to_tile_mode(mode):
+    z = _latent(60, 104)
+    tasks, _ = _vae(4, parallel_mode=mode).tile_split(z)
+    fixed_tasks, _ = _vae(4, per_rank=False, parallel_mode=mode).tile_split(z)
+    assert [t.grid_coord for t in tasks] == [t.grid_coord for t in fixed_tasks]
 
 
 @pytest.mark.parametrize(("mode", "split"), [("crop", "crop_split"), ("tile", "tile_split")])
