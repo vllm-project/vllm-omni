@@ -7,8 +7,19 @@ repos:
     hooks:
       # list of supported hooks: https://pre-commit.com/hooks.html
       - id: check-yaml
-        args: ["--unsafe"]
+        name: Check YAML syntax and duplicate keys
+        entry: python tools/pre_commit/check_yaml.py
         exclude: "examples/online_serving/chart-helm/templates/"
+        additional_dependencies: [pyyaml]
+      - id: check-merge-conflict
+        args: [--assume-in-merge]
+      - id: check-toml
+      - id: check-json
+      - id: check-added-large-files
+        args: [--maxkb=4096, --enforce-all]
+      - id: detect-private-key
+        alias: check-security
+        name: Check security (private keys)
       - id: debug-statements
       - id: end-of-file-fixer
         # Preserve the checksum of the unmodified third-party ABCJS bundle.
@@ -23,6 +34,11 @@ repos:
     hooks:
     - id: ruff-check
       args: [--output-format, github, --fix]
+    - id: ruff-check
+      alias: ruff-bugbear
+      name: Ruff (mutable defaults and loop captures)
+      args: [--output-format, github, --select, "B006,B023"]
+      files: ^(tools/pre_commit/|\.buildkite/common/scripts/|vllm_omni/platforms/)
     - id: ruff-format
 
   - repo: https://github.com/crate-ci/typos
@@ -72,10 +88,6 @@ repos:
     # TODO: Use https://github.com/pre-commit/mirrors-mypy when mypy setup
     # is less awkward. Local wrapper groups files so follow_imports=skip on
     # tests does not leak into library code.
-    # mypy-3.10 runs on git commit (changed files). CI SKIPs it because
-    # --all-files is not clean yet. Extra versions are manual-stage only
-    # (not in default `pre-commit run --all-files`):
-    #   pre-commit run --hook-stage manual mypy-3.12
     - id: mypy-3.10
       name: Run mypy for Python 3.10
       entry: python tools/pre_commit/mypy.py "3.10"
@@ -110,11 +122,19 @@ repos:
       stages: [manual]
 
     - id: check-mark
-      name: Ensure test files have CI marks (no direct SKU or bare platform)
-      entry: python tools/pre_commit/check_test_marks.py
+      name: Check CI test marks
+      entry: python tools/pre_commit/check_marks.py
       language: python
       types: [python]
       files: ^tests/
+
+    - id: check-test
+      name: Check test case imports and module-level process launches
+      entry: python tools/pre_commit/check_test.py
+      language: python
+      types: [python]
+      files: ^tests/
+      require_serial: true
 
     - id: check-tts-adapter-migration
       name: Ratchet TTS per-model branches out of serving_speech.py
@@ -150,12 +170,26 @@ repos:
       types: [python]
       additional_dependencies: [regex]
 
-    - id: check-torch-cuda-call
-      name: Prevent new torch.cuda API calls
-      entry: python tools/pre_commit/check_torch_cuda.py
+    - id: check-forbidden-api
+      alias: check-torch-cuda-call
+      name: Check forbidden API calls
+      entry: python tools/pre_commit/check_forbidden_api.py
       language: python
       types: [python]
       additional_dependencies: [regex]
+
+    - id: check-code-style
+      name: Check Python code style
+      entry: python tools/pre_commit/check_code_style.py
+      language: python
+      types: [python]
+
+    - id: check-removed-config
+      name: Check for removed serve flags and deprecated deploy settings
+      entry: python tools/pre_commit/check_removed_config.py
+      language: python
+      files: ^((docs|examples|recipes)/.*\.(md|sh|bash)|vllm_omni/deploy/.*\.ya?ml)$
+      additional_dependencies: [pyyaml]
 
     - id: check-buildkite
       name: Validate Buildkite Pipelines

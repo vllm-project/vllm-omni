@@ -1,25 +1,87 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import ast
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
-from tools.pre_commit import check_test_marks
+from tools.pre_commit import check_marks, check_tts_adapter
 
-pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
+pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+REMOVED_CONFIG_CHECKER = REPO_ROOT / "tools" / "pre_commit" / "check_removed_config.py"
+
+
+def _count(src: str) -> int:
+    return len(check_tts_adapter._model_type_branches(ast.parse(src)))
+
+
+@pytest.mark.parametrize(
+    ("label", "src", "expected"),
+    [
+        ("direct comparison", 'if self._tts_model_type == "foo": pass', 1),
+        ("negated comparison", 'if self._tts_model_type != "foo": pass', 1),
+        ("membership test", 'if self._tts_model_type in ("a", "b"): pass', 1),
+        ("local alias", 'kind = self._tts_model_type\nif kind == "foo": pass', 1),
+        ("getattr read", 'if getattr(self, "_tts_model_type") == "foo": pass', 1),
+        ("getattr with default", 'if getattr(self, "_tts_model_type", None) == "foo": pass', 1),
+        ("match statement counts each case", 'match self._tts_model_type:\n case "a": pass\n case _: pass', 2),
+        ("alias then match", 'k = getattr(self, "_tts_model_type")\nmatch k:\n case "a": pass', 1),
+        ("unrelated attribute is ignored", 'if self._other == "foo": pass', 0),
+        ("unrelated local is ignored", 'kind = self._backend\nif kind == "foo": pass', 0),
+    ],
+)
+def test_branch_detection(label, src, expected):
+    assert _count(src) == expected, label
+
+
+def test_dict_dispatch_is_a_known_gap():
+    """Documented limitation, asserted so it is a decision and not a surprise.
+
+    Table dispatch keyed on the model type reads as zero branches. The ratchet
+    guards against drift in the shape people actually write; catching every
+    indirection is a review question, not a lint one.
+    """
+    assert _count('TABLE = {"foo": 1}\nvalue = TABLE[self._tts_model_type]') == 0
+
+
+def test_gate_passes_on_current_tree():
+    """The recorded budgets must match reality, or the ratchet is decorative."""
+    assert check_tts_adapter.main([]) == 0
+
+
+def test_budgets_are_not_exceeded():
+    """Budgets are a ceiling, not a target.
+
+    This used to assert equality, which re-imposed through pytest exactly what
+    #6008 removed from the checker: a PR that deleted branches failed CI unless
+    it also hand-edited the constant. That is what broke `main` for 5h19m in
+    #5746. The checker reports an under-budget count as a passing notice
+    (check_tts_adapter.py:140); the test must agree.
+    """
+    serving = REPO_ROOT / "vllm_omni" / "entrypoints" / "openai" / "serving_speech.py"
+    assert (
+        len(check_tts_adapter._model_type_branches(ast.parse(serving.read_text())))
+        <= check_tts_adapter.MAX_MODEL_TYPE_BRANCHES
+    )
 
 
 @pytest.mark.parametrize("kind", ["offline", "online"])
 def test_common_diffusion_marks_are_checked_in_helper(kind, monkeypatch):
     path = f"tests/model_tests/diffusion/test_common_{kind}.py"
-    assert check_test_marks.get_files_missing_markers([path]) == {}
+    assert check_marks.get_files_missing_markers([path]) == {}
 
-    read_file = check_test_marks.read_test_file
+    read_file = check_marks.read_test_file
     monkeypatch.setattr(
-        check_test_marks,
+        check_marks,
         "read_test_file",
         lambda filename: "" if filename.endswith("case_filtering.py") else read_file(filename),
     )
-    assert check_test_marks.get_files_missing_markers([path]) == {path: ["Level", "Hardware"]}
+    assert check_marks.get_files_missing_markers([path]) == {path: ["Level", "Hardware"]}
 
 
 @pytest.mark.parametrize(
@@ -32,13 +94,13 @@ def test_common_diffusion_marks_are_checked_in_helper(kind, monkeypatch):
     ],
 )
 def test_reliability_model_files_carry_marks(path):
-    assert check_test_marks.get_files_missing_markers([path]) == {}
+    assert check_marks.get_files_missing_markers([path]) == {}
 
 
 def test_unrelated_tests_cannot_inherit_diffusion_marks(monkeypatch):
     path = "tests/test_missing_marks.py"
-    monkeypatch.setattr(check_test_marks, "read_test_file", lambda filename: "get_parametrized_options(settings)")
-    assert check_test_marks.get_files_missing_markers([path]) == {path: ["Level", "Hardware"]}
+    monkeypatch.setattr(check_marks, "read_test_file", lambda filename: "get_parametrized_options(settings)")
+    assert check_marks.get_files_missing_markers([path]) == {path: ["Level", "Hardware"]}
 
 
 def test_bare_platform_mark_is_rejected(monkeypatch):
@@ -47,21 +109,21 @@ def test_bare_platform_mark_is_rejected(monkeypatch):
     for name in ("cuda", "npu", "gpu", "musa", "rocm", "xpu"):
         bare = "pytest.mark." + name
         monkeypatch.setattr(
-            check_test_marks,
+            check_marks,
             "read_test_file",
             lambda filename, bare=bare: f"pytestmark = [pytest.mark.core_model, {bare}]\n",
         )
-        assert check_test_marks.get_files_missing_markers([path]) == {path: ["Bare platform"]}
+        assert check_marks.get_files_missing_markers([path]) == {path: ["Bare platform"]}
 
 
 def test_cpu_mark_is_allowed(monkeypatch):
     path = "tests/test_cpu_mark.py"
     monkeypatch.setattr(
-        check_test_marks,
+        check_marks,
         "read_test_file",
         lambda filename: "pytestmark = [pytest.mark.core_model, pytest.mark.cpu]\n",
     )
-    assert check_test_marks.get_files_missing_markers([path]) == {}
+    assert check_marks.get_files_missing_markers([path]) == {}
 
 
 def test_platform_and_sku_mentions_in_comments_and_strings_are_ignored(monkeypatch):
@@ -77,18 +139,18 @@ def test_platform_and_sku_mentions_in_comments_and_strings_are_ignored(monkeypat
         "@hardware_test(res={'cuda': 'L4'}, num_cards=1)\n",
     ]
     for source in sources:
-        monkeypatch.setattr(check_test_marks, "read_test_file", lambda filename, source=source: source)
-        assert check_test_marks.get_files_missing_markers([path]) == {}
+        monkeypatch.setattr(check_marks, "read_test_file", lambda filename, source=source: source)
+        assert check_marks.get_files_missing_markers([path]) == {}
 
 
 def test_cuda_sku_helper_is_accepted(monkeypatch):
     path = "tests/test_cuda_sku.py"
     monkeypatch.setattr(
-        check_test_marks,
+        check_marks,
         "read_test_file",
         lambda filename: "pytestmark = [pytest.mark.core_model]\n\n@hardware_test(res={'cuda': 'L4'}, num_cards=1)\n",
     )
-    assert check_test_marks.get_files_missing_markers([path]) == {}
+    assert check_marks.get_files_missing_markers([path]) == {}
 
 
 @pytest.mark.parametrize(
@@ -114,14 +176,14 @@ def test_cuda_sku_helper_is_accepted(monkeypatch):
     ],
 )
 def test_hardware_contract_rejects_collection_failures(source):
-    assert check_test_marks.hardware_contract_errors(source) == ["Invalid hardware helper"]
+    assert check_marks.hardware_contract_errors(source) == ["Invalid hardware helper"]
 
 
 def test_invalid_hardware_contract_is_wired_into_hook(monkeypatch):
     source = '@pytest.mark.core_model\n@hardware_marks(res={"rocm": "MI325"})\ndef test_transfer(): pass\n'
     path = "tests/test_invalid_hardware_helper.py"
-    monkeypatch.setattr(check_test_marks, "read_test_file", lambda filename: source)
-    assert check_test_marks.get_files_missing_markers([path]) == {path: ["Invalid hardware helper"]}
+    monkeypatch.setattr(check_marks, "read_test_file", lambda filename: source)
+    assert check_marks.get_files_missing_markers([path]) == {path: ["Invalid hardware helper"]}
 
 
 def test_valid_helper_alias_satisfies_marker_presence_check(monkeypatch):
@@ -130,8 +192,8 @@ def test_valid_helper_alias_satisfies_marker_presence_check(monkeypatch):
         '@pytest.mark.core_model\n@hw(res={"rocm": "MI325"})\ndef test_x(): pass'
     )
     path = "tests/test_alias.py"
-    monkeypatch.setattr(check_test_marks, "read_test_file", lambda filename: source)
-    assert check_test_marks.get_files_missing_markers([path]) == {}
+    monkeypatch.setattr(check_marks, "read_test_file", lambda filename: source)
+    assert check_marks.get_files_missing_markers([path]) == {}
 
 
 @pytest.mark.parametrize(
@@ -149,7 +211,7 @@ def test_valid_helper_alias_satisfies_marker_presence_check(monkeypatch):
     ],
 )
 def test_hardware_contract_rejects_inherited_cpu_accelerator_marks(source):
-    assert check_test_marks.hardware_contract_errors(source) == ["Conflicting CPU/accelerator marks"]
+    assert check_marks.hardware_contract_errors(source) == ["Conflicting CPU/accelerator marks"]
 
 
 @pytest.mark.parametrize(
@@ -175,12 +237,12 @@ def test_hardware_contract_rejects_inherited_cpu_accelerator_marks(source):
     ],
 )
 def test_hardware_contract_preserves_valid_cpu_and_accelerator_selections(source):
-    assert check_test_marks.hardware_contract_errors(source) == []
+    assert check_marks.hardware_contract_errors(source) == []
 
 
 def test_hardware_contract_rejects_rocm_and_nvidia_only():
     source = '@pytest.mark.nvidia_only\n@hardware_test(res={"cuda": "L4", "rocm": "MI325"})\ndef test_kernel(): pass'
-    assert check_test_marks.hardware_contract_errors(source) == ["Conflicting rocm/nvidia_only marks"]
+    assert check_marks.hardware_contract_errors(source) == ["Conflicting rocm/nvidia_only marks"]
 
 
 def test_hardware_contract_keeps_separate_nvidia_and_rocm_params():
@@ -191,7 +253,7 @@ def test_hardware_contract_keeps_separate_nvidia_and_rocm_params():
         '     pytest.param(2, marks=hardware_marks(res={"rocm": "MI325"}))],\n'
         ")\ndef test_kernel(case): pass"
     )
-    assert check_test_marks.hardware_contract_errors(source) == []
+    assert check_marks.hardware_contract_errors(source) == []
 
 
 def test_hardware_contract_combines_class_and_method_parameter_marks():
@@ -206,7 +268,7 @@ def test_hardware_contract_combines_class_and_method_parameter_marks():
         "    )\n"
         "    def test_kernel(self, backend, dependency): pass"
     )
-    assert check_test_marks.hardware_contract_errors(source) == ["Conflicting rocm/nvidia_only marks"]
+    assert check_marks.hardware_contract_errors(source) == ["Conflicting rocm/nvidia_only marks"]
 
 
 def test_hardware_contract_combines_stacked_parameter_marks():
@@ -221,10 +283,23 @@ def test_hardware_contract_combines_stacked_parameter_marks():
         ")\n"
         "def test_kernel(backend, dependency): pass"
     )
-    assert check_test_marks.hardware_contract_errors(source) == ["Conflicting rocm/nvidia_only marks"]
+    assert check_marks.hardware_contract_errors(source) == ["Conflicting rocm/nvidia_only marks"]
 
 
 def test_existing_mixed_cpu_cuda_params_remain_per_item():
-    source = check_test_marks.read_test_file("tests/model_executor/models/ming_tts/test_fused_istft.py")
+    source = check_marks.read_test_file("tests/model_executor/models/ming_tts/test_fused_istft.py")
     assert source is not None
-    assert "Conflicting CPU/accelerator marks" not in check_test_marks.hardware_contract_errors(source)
+    assert "Conflicting CPU/accelerator marks" not in check_marks.hardware_contract_errors(source)
+
+
+@pytest.mark.parametrize("separator", [" ", "="], ids=["separate-value", "equals-value"])
+def test_rejects_removed_flag_with_unclosed_quote(tmp_path: Path, separator: str) -> None:
+    script = tmp_path / "serve.sh"
+    script.write_text(f'vllm serve model --stage-configs-path{separator}"unclosed\n', encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, str(REMOVED_CONFIG_CHECKER), str(script)], capture_output=True, text=True, check=False
+    )
+
+    assert result.returncode == 1
+    assert "Replace --stage-configs-path with --deploy-config" in result.stdout

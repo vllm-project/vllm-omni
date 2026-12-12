@@ -549,7 +549,8 @@ def _failure_summary(findings: dict[str, list[str]]) -> tuple[str, str]:
 
 
 if __name__ == "__main__":
-    missing = get_files_missing_markers(sys.argv[1:])
+    paths = [_normalize_path(path) for path in sys.argv[1:]]
+    missing = get_files_missing_markers(paths)
 
     if missing:
         file_lines = "\n".join(f"  - {path} [{_format_problem_list(problems)}]" for path, problems in missing.items())

@@ -44,17 +44,15 @@ vLLM-Omni's `pre-commit` hooks will now run automatically every time you commit.
     pre-commit run --show-diff-on-failure --color=always --all-files  # runs on all files (short for --all-files)
     ```
 
-!!! warning
-    GitHub Actions `pre-commit` **skips** several local gates so a whole-tree
-    `--all-files` run stays green while historical debt is cleaned up. The
-    current `SKIP` list in
-    [`.github/workflows/pre-commit.yml`](https://github.com/vllm-project/vllm-omni/blob/main/.github/workflows/pre-commit.yml)
-    is `check-mark`, `markdownlint-cli2`, `shellcheck`,
-    `check-spdx-header`, and `mypy-3.10`. Those hooks still run on **your
-    commit** for changed files. A passing GitHub pre-commit check does not mean
-    they passed locally. Hooks **not** on that list (forbidden imports,
-    `torch.cuda`, TTS adapter ratchet, Buildkite schema, Ruff, typos, …) run in
-    both places.
+GitHub Actions runs the same hooks on changed files for PRs and pushes to
+`main` or release branches. PRs compare the checked-out merge commit with its
+first parent. Pushes compare with the previous branch tip for fast-forward
+updates, or with the merge base for rewritten history and new branches.
+Each hook checks the full contents of matching files. Buildkite uses the same
+range to decide when shared inputs require revalidating consuming pipelines.
+Manual workflow runs scan the whole tree with every file-checking hook,
+including the extra mypy versions. The commit message sign-off hook runs at
+the local `commit-msg` stage.
 
 The hooks below are new relative to the previous Omni config (Ruff, typos,
 actionlint, YAML/whitespace, DCO sign-off, and the pickle-only checker were
@@ -63,16 +61,34 @@ already there). `check-pickle-imports` is gone: pickle is now one rule inside
 
 | Hook id | Enforces | GitHub Actions |
 | ------- | -------- | -------------- |
-| `markdownlint-cli2` | Markdown in `docs/`, `recipes/`, `README.md`, `CONTRIBUTING.md` (not `.claude/` / `.cursor/` / `CLAUDE.md`) | skipped |
-| `mypy-3.10` | Type-check changed `vllm_omni/` files (model trees excluded). `tests/` uses `--follow-imports skip` | skipped |
-| `mypy-3.11` / `3.12` / `3.13` | Same checker, extra Python versions | not installed; `pre-commit run --hook-stage manual mypy-3.12` |
-| `check-mark` | Every `tests/**/test_*.py` has a CI level mark and a hardware platform mark or helper; no direct `pytest.mark.H100` / SKU | skipped |
+| `markdownlint-cli2` | Markdown in `docs/`, `recipes/`, `README.md`, `CONTRIBUTING.md` (not `.claude/` / `.cursor/` / `CLAUDE.md`) | runs |
+| `mypy-3.10` | Type-check changed `vllm_omni/` files (model trees excluded). `tests/` uses `--follow-imports skip` | runs |
+| `mypy-3.11` / `3.12` / `3.13` | Same checker, extra Python versions | manual workflow or `pre-commit run --hook-stage manual mypy-3.12` |
+| `check-mark` | Every `tests/**/test_*.py` has a CI level mark and a hardware platform mark or helper; no direct `pytest.mark.H100` / SKU | runs |
+| `check-test` | New direct test-case imports and selected module-level process launches | runs |
 | `check-tts-adapter-migration` | `self._tts_model_type` branches in `serving_speech.py` must not increase | runs |
-| `shellcheck` | `*.sh` quoting / undefined vars | skipped |
-| `check-spdx-header` | Omni SPDX header on `.py` / `.pyi` / `.sh` / `.rs` / `.proto` | skipped |
-| `check-forbidden-imports` | pickle, stdlib `re`/`base64`, Triton, TileLang, Hugging Face Hub download/API | runs |
-| `check-torch-cuda-call` | Direct `torch.cuda.*` helpers outside platform adapters | runs |
-| `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema | runs |
+| `shellcheck` | `*.sh` quoting / undefined vars | runs |
+| `check-spdx-header` | Omni SPDX header on `.py` / `.pyi` / `.sh` / `.rs` / `.proto` | runs |
+| `check-forbidden-imports` | pickle, stdlib `re`/`base64`, Triton, TileLang, Hugging Face Hub download/API, and new top-level vendor imports in shared models | runs |
+| `check-forbidden-api` | Direct `torch.cuda.*` helpers outside allowed paths and new literal CUDA selections in shared models | runs |
+| `check-merge-conflict`, `check-toml`, `check-json` | Conflict markers, TOML syntax, and JSON syntax | runs |
+| `check-added-large-files` | Files over 4096 KiB | runs |
+| `check-security` | Private key material via the upstream `detect-private-key` hook | runs |
+| `ruff-bugbear` | B006 and B023 in pre-commit tools, Buildkite scripts, and platform modules | runs |
+| `check-code-style` | Boolean expressions used as context managers in Python | runs |
+| `check-yaml` | YAML syntax, plus duplicate explicit keys in Buildkite and deploy YAML | runs |
+| `check-removed-config` | Removed serve flags in runnable examples and new uses of deprecated deploy fields | runs |
+| `check-buildkite` | `.buildkite/*.yml` against the Buildkite schema, with CUDA step dependencies and CUDA test-job preset limits | runs |
+
+In shared model trees, `check-forbidden-imports` checks new unconditional
+top-level vendor imports. `check-forbidden-api` checks new literal CUDA
+device selections. Platform implementations can continue to use native APIs.
+
+`check-removed-config` rejects the removed `--stage-configs-path` flag in
+runnable `vllm serve` examples. Use `--deploy-config` instead. The hook also
+rejects new `runtime.max_batch_size` entries under
+`vllm_omni/deploy/`. Use the stage's `max_num_seqs` field in deploy
+configuration, or `engine_args.max_num_seqs` in a legacy stage config.
 
 Related config (not a new hook id): Ruff `TID251` also bans `librosa` and several
 `torch.cuda.*` names; typos is pinned and ignores git-describe hashes (`+g` +
@@ -149,9 +165,15 @@ have at least one CI **level** mark (`core_model`, `advanced_model`,
 `full_model`, `local_model`, or `slow`) and a **hardware** platform mark
 (`cpu`, `cuda`, …) or helper (`hardware_test(` / `hardware_marks(`). SKU marks
 (`H100`, `L4`, …) must come from those helpers so `cards_{n}` is attached;
-direct `pytest.mark.H100` is rejected. GitHub Actions skips this hook; local
-commit does not. See the
+direct `pytest.mark.H100` is rejected. The hook runs on changed files in
+PR and push CI and on staged files locally. See the
 [test writing guide](./ci/test_writing_guide.md).
+
+On changed test files, `check-test` rejects new direct imports of test cases
+from other test modules and selected module-level process launches.
+In `.buildkite/cuda/test-*.yml`, `check-buildkite` rejects explicit
+`mirror_hardwares` presets with GPU counts above four. The check reads the
+count from the CUDA preset name (for example, `h100_4`).
 
 #### TTS adapter ratchet
 
@@ -182,7 +204,7 @@ policy change and needs review — do not edit these just to make the hook pass.
 | Gate | File | What to edit |
 | ---- | ---- | ------------ |
 | pickle, `re`, `base64`, Hugging Face Hub, Triton/TileLang | [`tools/pre_commit/check_forbidden_imports.py`](https://github.com/vllm-project/vllm-omni/blob/main/tools/pre_commit/check_forbidden_imports.py) | `CHECK_IMPORTS[<rule>].allowed_files`. Use `allowed_dirs` only when a whole tree should stay exempt. |
-| `torch.cuda` | [`tools/pre_commit/check_torch_cuda.py`](https://github.com/vllm-project/vllm-omni/blob/main/tools/pre_commit/check_torch_cuda.py) | `ALLOWED_FILES`, or `ALLOWED_PREFIXES` for a platform adapter tree. |
+| `torch.cuda` | [`tools/pre_commit/check_forbidden_api.py`](https://github.com/vllm-project/vllm-omni/blob/main/tools/pre_commit/check_forbidden_api.py) | `ALLOWED_FILES`, or `ALLOWED_PREFIXES` for a platform adapter tree. |
 | TTS `_tts_model_type` branches | [`tools/pre_commit/check_tts_adapter.py`](https://github.com/vllm-project/vllm-omni/blob/main/tools/pre_commit/check_tts_adapter.py) | `MAX_MODEL_TYPE_BRANCHES` (down only, unless the PR justifies a raise). |
 | Buildkite skip list | [`tools/pre_commit/check_buildkite.py`](https://github.com/vllm-project/vllm-omni/blob/main/tools/pre_commit/check_buildkite.py) | `SKIP_FILES` for pipelines that cannot be expanded. |
 
