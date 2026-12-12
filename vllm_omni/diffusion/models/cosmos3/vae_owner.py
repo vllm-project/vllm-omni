@@ -12,6 +12,8 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
+import os
+import time
 from dataclasses import dataclass
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -31,6 +33,17 @@ if TYPE_CHECKING:
     from vllm_omni.diffusion.distributed.group_coordinator import GroupCoordinator
 
 logger = init_logger(__name__)
+
+_VAE_TRACE = os.environ.get("COSMOS3_VAE_TRACE") == "1"
+
+
+def _stream_module(device: torch.device):
+    """torch.cuda or torch.npu, whichever owns this device."""
+    if device.type == "npu":
+        import torch_npu  # noqa: F401  (registers torch.npu)
+
+        return torch.npu
+    return torch.cuda
 
 
 @dataclass(frozen=True)
@@ -68,7 +81,7 @@ class OwnerScheduler:
         self.distributed = sp is not None and cfg is not None
         self.rank = cfg.rank_in_group * sp.world_size + sp.rank_in_group if self.distributed else 0
         self.is_output_rank = self.rank == 0
-        self.stream = torch.cuda.Stream(device=device) if self.distributed else None
+        self.stream = _stream_module(device).Stream(device=device) if self.distributed else None
 
     @classmethod
     def create(cls, device: torch.device, vae: Any) -> OwnerScheduler:
@@ -91,24 +104,50 @@ class OwnerScheduler:
         distributed = self.distributed and len(tasks) > 1
         order, owners = _place(tasks, self.sp.world_size, self.cfg.world_size) if distributed else (tasks, None)
         mine = [task for task in order if owners is None or owners[task.key] == self.rank]
-        results = {}
+        if _VAE_TRACE:
+            logger.info(
+                "VAE plan rank=%d distributed=%s tasks=%d mine=%d owners=%s",
+                self.rank, distributed, len(order), len(mine),
+                {t.key: (owners[t.key] if owners else self.rank) for t in order},
+            )
+        results: dict[str, torch.Tensor] = {}
         failures: list[tuple[str, Exception]] = []
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="cosmos3_vae_prepare") as pool:
             prepared = _prefetched(pool, mine)
+            local: dict[str, torch.Tensor] = {}
+            # Run every locally-owned task first. The old loop interleaved a
+            # broadcast after each task, so a rank that did not own the current
+            # task blocked until it finished (e.g. the single LiDAR encode on
+            # one rank while the other rank idled). Nothing is exchanged until
+            # all local work is done.
+            for task in mine:
+                run = partial(_run_prepared, task, next(prepared))
+                _t0 = time.perf_counter()
+                local[task.key] = self._run_owned(task, run, failures) if distributed else _checked(task, run())
+                if _VAE_TRACE:
+                    logger.info(
+                        "VAE task %-14s owner=%d rank=%d %.2f s",
+                        task.key,
+                        self.rank if owners is None else owners[task.key],
+                        self.rank,
+                        time.perf_counter() - _t0,
+                    )
+            if not distributed:
+                return local
+            # Every rank has finished its local work, so these broadcasts are
+            # pure data movement instead of waiting for a remote owner.
             for task in order:
-                owner = self.rank if owners is None else owners[task.key]
-                if owner == self.rank:
-                    run = partial(_run_prepared, task, next(prepared))
-                    value = self._run_owned(task, run, failures) if distributed else _checked(task, run())
-                else:
-                    value = torch.empty(task.shape, dtype=task.dtype, device=self.device)
-                if distributed:
-                    value = value.contiguous()
-                    self._broadcast(value, owner)
+                owner = owners[task.key]
+                value = (
+                    local[task.key]
+                    if owner == self.rank
+                    else torch.empty(task.shape, dtype=task.dtype, device=self.device)
+                )
+                value = value.contiguous()
+                self._broadcast(value, owner)
                 results[task.key] = value
-        if distributed:
-            torch.cuda.current_stream(self.device).wait_stream(self.stream)
-            self._raise_if_failed(failures)
+        _stream_module(self.device).current_stream(self.device).wait_stream(self.stream)
+        self._raise_if_failed(failures)
         return results
 
     def run_to_output(self, tasks: Sequence[VaeTask], outputs: Mapping[str, torch.Tensor] | None) -> None:
@@ -129,13 +168,19 @@ class OwnerScheduler:
             owner = owners[task.key]
             owner_cfg, owner_sp = divmod(owner, self.sp.world_size)
             if owner == self.rank:
+                _t0 = time.perf_counter()
                 value = self._run_owned(task, partial(task.run, None), failures).contiguous()
+                if _VAE_TRACE:
+                    logger.info("VAE out task %-12s owner=%d %.2f s", task.key, owner, time.perf_counter() - _t0)
             elif sp_rank == 0 and ((cfg_rank == owner_cfg and owner_sp != 0) or (cfg_rank == 0 and owner_cfg != 0)):
                 # This rank receives the result, to relay it or to output it.
                 value = torch.empty(task.shape, dtype=task.dtype, device=self.device)
             else:
                 continue
+            _t1 = time.perf_counter()
             self._gather(value, owner, outputs[task.key] if self.is_output_rank else None)
+            if _VAE_TRACE and self.is_output_rank:
+                logger.info("VAE gather  %-12s owner=%d %.2f s", task.key, owner, time.perf_counter() - _t1)
             del value
         self.stream.synchronize()
         self._raise_if_failed(failures)
@@ -204,15 +249,16 @@ class OwnerScheduler:
         work. ``record_stream`` keeps the allocator from reusing ``tensor``
         while the side stream may still access it.
         """
-        self.stream.wait_stream(torch.cuda.current_stream(self.device))
-        with torch.cuda.stream(self.stream):
+        stream_module = _stream_module(self.device)
+        self.stream.wait_stream(stream_module.current_stream(self.device))
+        with stream_module.stream(self.stream):
             yield
         tensor.record_stream(self.stream)
 
 
 def _grid_groups(device: torch.device, vae: Any) -> tuple[GroupCoordinator, GroupCoordinator] | None:
     """Return the SP and CFG groups to spread VAE tasks over, or None."""
-    if device.type != "cuda" or not current_omni_platform.is_cuda() or not dist.is_initialized():
+    if device.type not in ("cuda", "npu") or not dist.is_initialized():
         return None
     # A tile-parallel VAE already splits each call over the ranks.
     distributed_vae = getattr(vae, "is_distributed_enabled", None)
@@ -221,8 +267,11 @@ def _grid_groups(device: torch.device, vae: Any) -> tuple[GroupCoordinator, Grou
     sp, cfg = get_sp_group(), get_cfg_group()
     if sp.world_size * cfg.world_size == 1:
         return None
-    if any(dist.get_backend(group.device_group) != "nccl" for group in (sp, cfg) if group.world_size > 1):
-        return None
+    # NCCL on CUDA, HCCL on Ascend; anything else (gloo, ...) cannot broadcast device tensors.
+    allowed_backends = ("nccl", "hccl")
+    if device.type == "cuda":
+        if any(dist.get_backend(group.device_group) not in allowed_backends for group in (sp, cfg) if group.world_size > 1):
+            return None
     return sp, cfg
 
 
