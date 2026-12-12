@@ -907,6 +907,65 @@ def test_multiview_postprocess_preserves_camera_order_lidar_and_metadata(output_
     assert "internal" in output["metadata"]
 
 
+def test_multiview_postprocess_returns_uint8_frames_without_conversion() -> None:
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import (
+        get_cosmos3_multiview_post_process_func,
+    )
+
+    postprocess = get_cosmos3_multiview_post_process_func(SimpleNamespace(model_config={"guardrails": False}))
+    video = torch.arange(2 * 3 * 4 * 4 * 3, dtype=torch.uint8).reshape(1, 6, 4, 4, 3)
+    lidar = torch.arange(36, dtype=torch.float32).reshape(1, 3, 2, 2, 3)
+    metadata = {
+        "multiview": {"cameras": ["front", "rear"], "frames_per_view": 3, "fps": 30},
+        "lidar": {"fps": 10},
+        "internal": {"private": True},
+    }
+    output = {"payload": {"video": video, "lidar": lidar}, "metadata": metadata}
+
+    result = postprocess(output, output_type="np")
+
+    processed = result["payload"]["video"]
+    assert isinstance(processed, np.ndarray) and processed.dtype == np.uint8
+    assert np.shares_memory(processed, video.numpy())
+    np.testing.assert_array_equal(processed, video.numpy())
+    assert torch.equal(result["payload"]["lidar"], lidar)
+    assert result["metadata"] == {key: value for key, value in metadata.items() if key != "internal"}
+    assert postprocess(output, output_type="latent") is output
+
+
+@pytest.mark.parametrize(("output_type", "guardrails_enabled"), [("pt", False), ("pil", False), ("np", True)])
+def test_multiview_postprocess_rejects_uint8_frames_needing_float_video(
+    fake_cosmos3_guardrails, output_type: str, guardrails_enabled: bool
+) -> None:
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import (
+        get_cosmos3_multiview_post_process_func,
+    )
+
+    fake_cosmos3_guardrails.is_guardrails_enabled = lambda od_config, sampling_params=None: guardrails_enabled
+    postprocess = get_cosmos3_multiview_post_process_func(SimpleNamespace(model_config={}))
+    output = {
+        "payload": {"video": torch.zeros(1, 6, 4, 4, 3, dtype=torch.uint8)},
+        "metadata": {"multiview": {"cameras": ["front", "rear"], "frames_per_view": 3}},
+    }
+    with pytest.raises(ValueError, match="supports only NumPy presentation without guardrails"):
+        postprocess(output, output_type=output_type)
+
+
+@pytest.mark.parametrize("output_type", [None, "np", "pt", "pil", "latent"])
+@pytest.mark.parametrize("guardrails_enabled", [False, True])
+def test_multiview_uint8_transport_keeps_float_video_for_its_consumers(
+    fake_cosmos3_guardrails, output_type: str | None, guardrails_enabled: bool
+) -> None:
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3_multiview import _transports_uint8_frames
+
+    fake_cosmos3_guardrails.is_guardrails_enabled = lambda od_config, sampling_params=None: guardrails_enabled
+    od_config = SimpleNamespace(model_config={})
+    sampling_params = OmniDiffusionSamplingParams(output_type=output_type)
+
+    expected = output_type in (None, "np") and not guardrails_enabled
+    assert _transports_uint8_frames(od_config, sampling_params) is expected
+
+
 @pytest.mark.parametrize("output_type", ["np", "pt"])
 def test_multiview_postprocess_releases_converted_view_before_next_camera(monkeypatch, output_type: str) -> None:
     from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3_multiview as pipeline_module
@@ -941,6 +1000,11 @@ def test_multiview_postprocess_releases_converted_view_before_next_camera(monkey
         ({"cameras": [], "frames_per_view": 3}, torch.zeros(1, 3, 6, 4, 4), "positive integer"),
         ({"cameras": ["front"], "frames_per_view": True}, torch.zeros(1, 3, 6, 4, 4), "positive integer"),
         ({"cameras": ["front", "rear"], "frames_per_view": 2}, torch.zeros(1, 3, 6, 4, 4), "matching its metadata"),
+        (
+            {"cameras": ["front", "rear"], "frames_per_view": 3},
+            torch.zeros(1, 3, 6, 4, 4, dtype=torch.uint8),
+            r"uint8 output must have shape \[1, V\*F, H, W, 3\]",
+        ),
     ],
 )
 def test_multiview_postprocess_rejects_invalid_camera_layout(multiview, video, message: str) -> None:
@@ -5146,6 +5210,30 @@ def test_multiview_condition_indexes_expand_per_view_local_frames(
 
     assert captured["num_views"] == 2
     assert captured["condition_indexes"] == expected
+
+
+@pytest.mark.parametrize("output_type", ["np", "pt"])
+def test_multiview_forward_decodes_uint8_frames_for_numpy_presentation(make_cosmos3_pipeline, output_type: str) -> None:
+    pipeline = _t2v_multiview_pipeline(make_cosmos3_pipeline)
+    decode_outputs = pipeline._decode_outputs
+    captured: dict[str, Any] = {}
+
+    def capture(*args, **kwargs):
+        captured.update(kwargs)
+        return decode_outputs(*args, **kwargs)
+
+    pipeline._decode_outputs = capture
+    sp = make_sampling_params(
+        num_frames=_T2V_MULTIVIEW_FRAMES,
+        num_inference_steps=1,
+        latents=None,
+        extra_args={"multiview": {"views": _t2v_multiview_views()}},
+    )
+    sp.output_type = output_type
+
+    pipeline.forward(make_request_batch({"prompt": "Driving."}, sp))
+
+    assert captured["uint8_frames"] is (output_type == "np")
 
 
 @pytest.mark.parametrize("above_ceiling", [False, True], ids=["negative", "above_ceiling"])
