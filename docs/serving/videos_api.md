@@ -86,6 +86,7 @@ curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
 | `height` | integer | model default | Output video height |
 | `num_frames` | integer | 1 | Number of generated frames |
 | `fps` | integer | model default | Output frames per second |
+| `num_outputs_per_prompt` | integer | 1 | Number of videos to generate per prompt for models that support multiple outputs (1-10) |
 | `num_inference_steps` | integer | model default | Number of diffusion steps |
 | `guidance_scale` | number | null | CFG guidance scale for the low-noise stage |
 | `guidance_scale_2` | number | null | CFG guidance scale for the high-noise stage |
@@ -102,6 +103,11 @@ curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
 | `frame_interpolation_model_path` | string | null | Local path or Hugging Face repo for the interpolation model |
 | `lora` | string | null | JSON-encoded LoRA configuration object |
 | `extra_params` | string | null | JSON-encoded object for additional model-specific parameters |
+
+When a model generates multiple videos for one request, `POST /v1/videos/sync`
+returns only the first MP4. For an asynchronous job, the content endpoint
+also serves only the first MP4. Generating additional videos still incurs
+generation work.
 
 ### Create Response
 
