@@ -2784,6 +2784,90 @@ steps:
             fi
             (exit "$$status")
 
+  # CUDA NIGHTLY perf cases without an MI300 entry. NonBlocking: these collect
+  # MI300 numbers before any baseline is set (no MI325 baselines yet).
+  - group: ":full_moon: ROCm Perf Parity MI300 Nightly"
+    steps:
+      - label: "Omni · Perf · MiniCPM-o 4.5 Seed-TTS and Daily-Omni · 2-GPU"
+        agent_pool: mi300_2
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 240
+        source_file_dependencies: [omni_minicpmo_4_5_perf, rocm_diffusion_nightly_runner]
+        env:
+          SEED_TTS_WER_EVAL: "1"
+          SEED_TTS_SIM_EVAL: "1"
+          SEED_TTS_UTMOS_EVAL: "0"
+          SEED_TTS_EVAL_DEVICE: "cuda:1"
+          SEED_TTS_SIM_DEVICE: "cuda:1"
+        artifact_paths:
+          - artifacts/rocm-perf-minicpmo-45-2gpu/**/*
+        commands:
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-minicpmo-45-2gpu/benchmark-results"
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            2 7 225m rocm-perf-minicpmo-45-2gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5.json --assert-baseline
+            -m 'full_model and omni and rocm and MI325 and cards_2'
+
+      - label: "Omni · Perf · Qwen3-Omni async-prefix · 2-GPU"
+        agent_pool: mi300_2
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 240
+        source_file_dependencies: [omni_qwen3_omni_perf, rocm_diffusion_nightly_runner]
+        artifact_paths:
+          - artifacts/rocm-perf-qwen3-omni-async-prefix-2gpu/**/*
+        commands:
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-qwen3-omni-async-prefix-2gpu/benchmark-results"
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            2 5 225m rocm-perf-qwen3-omni-async-prefix-2gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json --assert-baseline
+            -m 'full_model and omni and rocm and MI325 and cards_2'
+
+      - label: "Omni · Perf · Qwen3-Omni Duplex Omni-DuplexEval · 4-GPU"
+        agent_pool: mi300_4
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 240
+        source_file_dependencies: [omni_qwen3_omni_duplex_perf, rocm_diffusion_nightly_runner]
+        artifact_paths:
+          - artifacts/rocm-perf-qwen3-omni-duplex-eval-4gpu/**/*
+        commands:
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-qwen3-omni-duplex-eval-4gpu/benchmark-results"
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            4 2 225m rocm-perf-qwen3-omni-duplex-eval-4gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_qwen3_omni_duplex_omni_duplex_eval.json --assert-baseline
+            -m 'full_model and omni and rocm and MI325 and cards_4'
+
+      - label: "Diffusion X2I · Perf · Qwen-Image-2.1-Turbo · 1-GPU"
+        agent_pool: mi300_1
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 120
+        source_file_dependencies: [diffusion_qwen_image_21_turbo_perf, rocm_diffusion_nightly_runner]
+        env:
+          DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
+        artifact_paths:
+          - artifacts/rocm-perf-qwen-image-21-turbo-1gpu/**/*
+        commands:
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-qwen-image-21-turbo-1gpu/benchmark-results"
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            1 2 105m rocm-perf-qwen-image-21-turbo-1gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_qwen_image_21_turbo_vllm_omni.json --assert-baseline
+            -m 'full_model and diffusion and rocm and MI325 and cards_1'
+
   - group: ":full_moon: ROCm Diffusion E2E Parity MI300 Nightly"
     steps:
       # CUDA NIGHTLY "HunyuanImage3 Accuracy Test" DiT TP4 IT2I case.

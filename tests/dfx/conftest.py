@@ -1084,7 +1084,9 @@ def annotate_dataset_result(
         dataset=dataset.replace("-", "_"),
         dataset_revision=source["revision"],
         dataset_manifest_sha256=source["sha256"],
-        commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        # The ROCm CI image copies the source tree without .git.
+        commit=os.environ.get("BUILDKITE_COMMIT")
+        or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         software_versions=versions,
         quality_thresholds=limits,
         benchmark_exit_code=returncode,
