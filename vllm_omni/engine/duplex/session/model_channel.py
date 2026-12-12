@@ -160,7 +160,7 @@ class SilenceContinuationScheduler(Protocol):
 
     async def __call__(
         self,
-        payload: dict[str, object],
+        payload: dict[str, object] | Callable[[], dict[str, object] | None],
         *,
         request_id: str,
         owner_id: str,
@@ -2289,7 +2289,7 @@ class ModelChannel:
         )
         return count < limit
 
-    async def _finish_response_at_continuation_limit(
+    def _finish_response_at_continuation_limit(
         self,
         *,
         expected_epoch: int | None,
@@ -2564,38 +2564,34 @@ class ModelChannel:
                 return
             owner_id = f"model-turn:{expected_model_turn_id}"
             payload_turn_id_value = expected_model_turn_id
-        count = model_state.continuation_units if model_state.continuation_owner_id == owner_id else 0
-        continuation_limit = (
-            self._AUTO_RESPONSE_MAX_CONTINUATION_UNITS if auto_response else self._RESPONSE_MAX_CONTINUATION_UNITS
-        )
-        if count >= continuation_limit:
-            if auto_response or (finished_segment and response_owned):
-                await self._finish_response_at_continuation_limit(
-                    expected_epoch=expected_epoch,
-                    model_turn_id=payload_turn_id_value,
-                )
+        count = 0
+        limit = self._AUTO_RESPONSE_MAX_CONTINUATION_UNITS if auto_response else self._RESPONSE_MAX_CONTINUATION_UNITS
+
+        def _continuation_payload() -> dict[str, object] | None:
+            nonlocal count
+            count = model_state.continuation_units if model_state.continuation_owner_id == owner_id else 0
+            if count >= limit:
+                if auto_response or (finished_segment and response_owned):
+                    self._finish_response_at_continuation_limit(
+                        expected_epoch=expected_epoch,
+                        model_turn_id=payload_turn_id_value,
+                    )
+                return None
+            unit = self.silence_unit_payload()
+            unit["engine_injected_unit"] = True
+            if auto_response and count + 1 == limit:
+                unit["force_listen"] = True
+            explicit_create_id = model_state.explicit_response_create_id if response_owned else None
+            if count == 0 and explicit_create_id is not None and owner_id == f"response:{explicit_create_id}":
+                unit["open_assistant_turn"] = True
+            unit["duplex_turn_id"] = payload_turn_id_value
+            return unit
+
+        count_on_acceptance = response_owned and auto_response and model_state.audio_buffer.supports_silent_tail_padding
+        budget_exhausted = model_state.continuation_owner_id == owner_id and model_state.continuation_units >= limit
+        payload = _continuation_payload if count_on_acceptance and not budget_exhausted else _continuation_payload()
+        if payload is None:
             return
-        payload = self.silence_unit_payload()
-        # Engine bookkeeping for the origin annotation; stripped before the
-        # plugin sees the payload.
-        payload["engine_injected_unit"] = True
-        if auto_response and count + 1 == continuation_limit:
-            payload["force_listen"] = True
-        explicit_create_id = model_state.explicit_response_create_id if response_owned else None
-        if (
-            response_owned
-            and count == 0
-            and explicit_create_id is not None
-            and owner_id == f"response:{explicit_create_id}"
-        ):
-            # response.create opens the assistant turn. The duplex model may
-            # still hold the previous turn's turn-ended latch -- left set when
-            # a truncated turn was told to stop -- and that latch forces the
-            # new response's silent units to keep listening before the model
-            # can answer. The first unit of the response releases it, the same
-            # way the seeded opening turn does in the stage prefill.
-            payload["open_assistant_turn"] = True
-        payload["duplex_turn_id"] = payload_turn_id_value
         try:
             scheduled = await self._schedule_silence_continuation(
                 payload,
@@ -2612,8 +2608,9 @@ class ModelChannel:
             logger.exception("Failed to schedule duplex native response continuation: %s", exc)
             scheduled = False
         if scheduled and not self._ctx.run.closing:
-            model_state.continuation_owner_id = owner_id
-            model_state.continuation_units = count + 1
+            if not count_on_acceptance:
+                model_state.continuation_owner_id = owner_id
+                model_state.continuation_units = count + 1
             return
         if not response_owned and session.active_response_id is not None:
             # The unit was planned for the model turn, and the answer opened while it

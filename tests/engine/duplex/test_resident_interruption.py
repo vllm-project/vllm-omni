@@ -4,11 +4,14 @@
 """Cancellation closes a native reply in order, retaining its resident request."""
 
 import asyncio
+import time
+from dataclasses import replace
 
 import pybase64 as base64
 import pytest
 import torch
 
+from tests.engine.duplex.test_deadline_pacing_scheduler import FakeClock, _install_fake_clock
 from tests.engine.duplex.test_minicpmo_input_clock import _speak_segment_end
 from tests.engine.duplex.test_session_runner import (
     append_audio,
@@ -28,6 +31,7 @@ from tests.engine.duplex.test_session_runner_minicpmo_thinker_only import (
     _stage0,
     _thinker_only_plugin,
 )
+from tests.engine.duplex.test_silence_input_priority import schedule_silence
 from tests.engine.test_duplex_orchestrator import (
     SESSION_ID,
     _append_audio,
@@ -43,6 +47,7 @@ from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import _residual_unit_d
 from vllm_omni.engine.duplex import commands
 from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
 from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
+from vllm_omni.engine.duplex.session.append_task import AppendAttempt
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import INTERRUPTION_KEY
 from vllm_omni.model_executor.models.minicpmo_4_5.pipeline import MINICPMO_4_5_PIPELINE
@@ -85,6 +90,302 @@ def _capped_reply(request_id):
     output.outputs[0].finish_reason = "length"
     output.outputs[0].stop_reason = None
     return output
+
+
+def _expired_silent_tail_deadline(h, monkeypatch):
+    last_audio = time.monotonic() - 2.0
+    h.runner.model_state.last_native_submit_monotonic = last_audio
+    monkeypatch.setattr(h.runner, "_last_buffered_pcm_at", last_audio, raising=False)
+
+
+@pytest.mark.parametrize("h", [{"stages": 3, "extra_body": {"silence_continuation": True}}], indirect=True)
+@pytest.mark.parametrize("tail", ["silence", "negative_zero", "after_barge_in", "quiet_pcm", "voiced", "force_listen"])
+async def test_continue_with_an_idle_digital_silence_tail(h, monkeypatch, tail):
+    await h.run(append_audio())
+    await h.deliver_and_settle(tts_output(h.stage0_request_id()), stage_id=2)
+    if tail == "after_barge_in":
+        original = h.session.active_response_id
+        events = await h.run(commands.BargeIn())
+        assert find(events, "response.done").status == "cancelled"
+        await h.deliver_and_settle(_control(h.stage0_request_id()), stage_id=0, segment_finished=True, model_turn_id=0)
+        await h.run(append_audio())
+        await h.deliver_and_settle(
+            tts_output(h.stage0_request_id(), samples=48000, text="new answer", turn_id=1), stage_id=2
+        )
+        assert h.session.active_response_id not in (None, original)
+    value = {"quiet_pcm": 0.001, "negative_zero": -0.0}.get(tail, 0.0)
+    packet = append_audio(samples=4800, value=value, is_speech=tail == "voiced")
+    if tail == "force_listen":
+        packet = replace(packet, hints={"force_listen": True})
+    await h.run(packet)
+    _expired_silent_tail_deadline(h, monkeypatch)
+    before = len(h.port.submissions)
+    response_id = h.session.active_response_id
+    should_pad = tail in ("silence", "negative_zero", "after_barge_in")
+    assert await schedule_silence(h) is should_pad
+    await h.settle()
+    assert h.session.active_response_id == response_id
+    assert h.session.epoch == 0
+    if should_pad:
+        assert len(h.port.submissions) == before + 1
+        payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert payload["sample_rate_hz"] == 16000
+        assert payload["format"] == "pcm_f32le"
+        assert base64.b64decode(payload["audio"]) == packet.audio + bytes(64_000 - len(packet.audio))
+        assert h.session.pending_input_bytes == 0
+    else:
+        assert len(h.port.submissions) == before
+        assert h.session.pending_input_bytes == len(packet.audio)
+
+
+@pytest.mark.parametrize("h", [{"stages": 3, "extra_body": {"silence_continuation": True}}], indirect=True)
+async def test_padded_silence_tail_starts_a_new_continuation_period(h, monkeypatch):
+    await h.run(append_audio())
+    await h.deliver_and_settle(tts_output(h.stage0_request_id()), stage_id=2)
+    await h.run(append_audio(samples=4800, value=0.0, is_speech=False))
+    runner = h.runner
+    state = runner.model_state
+    clock = FakeClock(start=100.98)
+    _install_fake_clock(monkeypatch, clock=clock, real_sleep=asyncio.sleep)
+    state.last_native_submit_monotonic = 100.0
+    state.silence_deadline_monotonic = 101.0
+    runner._last_buffered_pcm_at = 100.95
+
+    assert await schedule_silence(h)
+    tail_submitted_at = state.last_native_submit_monotonic
+    assert tail_submitted_at == pytest.approx(101.95)
+    assert h.session.pending_input_bytes == 0
+
+    assert await schedule_silence(h)
+    assert await runner.tasks.append_tail
+    assert state.last_native_submit_monotonic == pytest.approx(tail_submitted_at + 1.0)
+
+
+@pytest.mark.parametrize("h", [{"stages": 3, "extra_body": {"silence_continuation": True}}], indirect=True)
+@pytest.mark.parametrize("hold_input", [False, True], ids=["buffered", "queued"])
+async def test_rearm_silence_after_first_short_zero_packet(h, monkeypatch, hold_input):
+    await h.run(append_audio())
+    request_id = h.stage0_request_id()
+    await h.deliver_and_settle(tts_output(request_id), stage_id=2)
+    runner = h.runner
+    response_id = h.session.active_response_id
+    assert response_id and not runner.model_state.audio_buffer.has_pending()
+    _expired_silent_tail_deadline(h, monkeypatch)
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    input_entered, input_release = asyncio.Event(), asyncio.Event()
+    append_run = AppendAttempt._run
+    append_audio_command = runner._on_append_audio
+
+    async def hold_silence(attempt, predecessor):
+        if attempt.ctx.model_state.pending_silence_task is asyncio.current_task() and not entered.is_set():
+            entered.set()
+            await release.wait()
+        return await append_run(attempt, predecessor)
+
+    async def hold_client_input(event, *, release_queued_input=None):
+        if hold_input:
+            input_entered.set()
+            await input_release.wait()
+        await append_audio_command(event, release_queued_input=release_queued_input)
+
+    async def wait_for_client_input():
+        while runner._pending_input_appends:
+            await asyncio.sleep(0)
+
+    monkeypatch.setattr(AppendAttempt, "_run", hold_silence)
+    monkeypatch.setattr(runner, "_on_append_audio", hold_client_input)
+    before = len(h.port.submissions)
+    continuation = asyncio.create_task(
+        runner.model.maybe_continue_response(expected_epoch=h.session.epoch, expected_response_id=response_id)
+    )
+    tail = append_audio(samples=4800, value=0.0, is_speech=False)
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        skipped_unit = runner.model_state.pending_silence_task
+        assert skipped_unit is not None
+        h.submit(tail)
+        if hold_input:
+            await asyncio.wait_for(input_entered.wait(), 2)
+        else:
+            await asyncio.wait_for(wait_for_client_input(), 2)
+        release.set()
+        await asyncio.wait_for(skipped_unit, 2)
+        await asyncio.wait_for(continuation, 2)
+        assert len(h.port.submissions) == before
+        assert runner.model_state.continuation_units == 0
+    finally:
+        release.set()
+        input_release.set()
+        await continuation
+
+    await h.settle()
+    assert h.session.active_response_id == response_id
+    assert len(h.port.submissions) == before + 1
+    assert runner.model_state.continuation_units == 1
+    assert h.session.pending_input_bytes == 0
+    payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert base64.b64decode(payload["audio"]) == bytes(64_000)
+    events = await h.deliver_and_settle(tts_output(request_id, tts_is_last_chunk=True, turn_end=True), stage_id=2)
+    done = find(events, "response.done")
+    assert done.response_id == response_id and done.status == "completed"
+
+
+@pytest.mark.parametrize("h", [{"stages": 3, "extra_body": {"silence_continuation": True}}], indirect=True)
+@pytest.mark.parametrize("remaining_units", [1, 2])
+async def test_overlapping_silence_checks_use_the_accepted_budget(h, remaining_units):
+    await h.run(append_audio())
+    await h.deliver_and_settle(tts_output(h.stage0_request_id()), stage_id=2)
+    response_id = h.session.active_response_id
+    assert response_id is not None
+    runner = h.runner
+    state = runner.model_state
+    limit = runner.model._AUTO_RESPONSE_MAX_CONTINUATION_UNITS
+    state.continuation_owner_id = f"response:{response_id}"
+    state.continuation_units = limit - remaining_units
+    state.last_native_submit_monotonic = time.monotonic() - 2.0
+    before = len(h.port.submissions)
+    h.port.submit_gate = asyncio.Event()
+
+    def continue_reply():
+        return runner.model.maybe_continue_response(expected_epoch=h.session.epoch, expected_response_id=response_id)
+
+    first = asyncio.create_task(continue_reply())
+    second = None
+    try:
+        await asyncio.wait_for(h.port.submit_started.wait(), 2)
+        second = asyncio.create_task(continue_reply())
+        await asyncio.sleep(0)
+        assert not second.done()
+    finally:
+        h.port.submit_gate.set()
+        await asyncio.wait_for(first, 3)
+        if second is not None:
+            await asyncio.wait_for(second, 3)
+
+    events = await h.settle()
+    submitted = h.port.submissions[before:]
+    assert len(submitted) == remaining_units
+    payload = submitted[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+    assert payload["force_listen"] is True
+    if remaining_units == 1:
+        done = find(events, "response.done")
+        assert done.response_id == response_id and done.status == "incomplete"
+        assert state.continuation_units == 0
+    else:
+        assert h.session.active_response_id == response_id
+        assert state.continuation_units == limit
+
+
+@pytest.mark.parametrize("h", [{"stages": 3, "extra_body": {"silence_continuation": True}}], indirect=True)
+@pytest.mark.parametrize(
+    "arrival", ["full_frame", "queued_full_frame", "partial_speech", "partial_silence", "clear", "clear_stage_progress"]
+)
+async def test_client_input_supersedes_an_unsubmitted_silence_tail(h, monkeypatch, arrival):
+    await h.run(append_audio())
+    await h.deliver_and_settle(tts_output(h.stage0_request_id()), stage_id=2)
+    tail = append_audio(samples=4800, value=0.0, is_speech=False)
+    await h.run(tail)
+    _expired_silent_tail_deadline(h, monkeypatch)
+    entered, release = asyncio.Event(), asyncio.Event()
+    queued, client_release = asyncio.Event(), asyncio.Event()
+    original = AppendAttempt._run
+
+    async def held(attempt, predecessor):
+        if attempt.ctx.model_state.pending_silence_task is asyncio.current_task():
+            entered.set()
+            await release.wait()
+        return await original(attempt, predecessor)
+
+    monkeypatch.setattr(AppendAttempt, "_run", held)
+    before = len(h.port.submissions)
+    response_id = h.session.active_response_id
+
+    def submitted_audio():
+        payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        return base64.b64decode(payload["audio"])
+
+    async def wait_for_client_input():
+        while h.runner._pending_input_appends:
+            await asyncio.sleep(0)
+
+    if arrival == "queued_full_frame":
+        append = h.runner._on_append_audio
+
+        async def hold_client_append(*args, **kwargs):
+            await append(*args, **kwargs)
+            queued.set()
+            await client_release.wait()
+
+        monkeypatch.setattr(h.runner, "_on_append_audio", hold_client_append)
+
+    continuation = asyncio.create_task(schedule_silence(h))
+    progress_continuation = None
+    try:
+        await asyncio.wait_for(entered.wait(), 2)
+        if arrival in ("clear", "clear_stage_progress"):
+            if arrival == "clear_stage_progress":
+                progress_continuation = asyncio.create_task(
+                    h.runner.model.maybe_continue_response(
+                        expected_epoch=h.session.epoch, expected_response_id=response_id
+                    )
+                )
+                await asyncio.sleep(0)
+                assert not progress_continuation.done()
+            h.submit(commands.ClearInput())
+            await h.settle(timeout_s=0.1)
+            assert h.session.pending_input_bytes == 0
+        else:
+            samples = 11200 if arrival in ("full_frame", "queued_full_frame") else 1600
+            is_speech = arrival != "partial_silence"
+            audio = append_audio(samples=samples, value=0.05 if is_speech else 0.0, is_speech=is_speech)
+            h.submit(audio)
+            if arrival == "queued_full_frame":
+                await asyncio.wait_for(queued.wait(), 2)
+                assert h.runner._pending_input_appends == 1
+                release.set()
+                assert not await continuation
+                assert h.runner._deferred_silence is None
+            else:
+                await asyncio.wait_for(wait_for_client_input(), 2)
+    finally:
+        release.set()
+        client_release.set()
+        assert not await continuation
+        if progress_continuation is not None:
+            await asyncio.wait_for(progress_continuation, 2)
+    await h.settle()
+    assert h.session.active_response_id == response_id
+    if arrival in ("full_frame", "queued_full_frame"):
+        assert len(h.port.submissions) == before + 1
+        assert submitted_audio() == tail.audio + audio.audio
+        assert h.session.pending_input_bytes == 0
+    elif arrival == "partial_speech":
+        assert len(h.port.submissions) == before
+        assert h.session.pending_input_bytes == len(tail.audio) + len(audio.audio)
+    else:
+        assert len(h.port.submissions) == before + 1
+        assert submitted_audio() == bytes(64_000)
+        assert h.session.pending_input_bytes == 0
+
+
+@pytest.mark.parametrize("h", [{"stages": 3, "extra_body": {"silence_continuation": True}}], indirect=True)
+async def test_switching_to_manual_mode_during_silence_tail_wait_keeps_audio(h):
+    await h.run(append_audio())
+    await h.deliver_and_settle(tts_output(h.stage0_request_id()), stage_id=2)
+    tail = append_audio(samples=4800, value=0.0, is_speech=False)
+    await h.run(tail)
+    h.runner.model_state.last_native_submit_monotonic = time.monotonic() - 2.0
+    h.runner._last_buffered_pcm_at = time.monotonic()
+    before = len(h.port.submissions)
+    continuation = asyncio.create_task(schedule_silence(h))
+    await asyncio.sleep(0)
+    assert not continuation.done()
+    await h.run(commands.UpdateSession(patch={"extra_body": {"auto_response": False}}))
+    assert not h.runner._session_auto_responds()
+    assert not await asyncio.wait_for(continuation, 2)
+    assert len(h.port.submissions) == before
+    assert h.session.pending_input_bytes == len(tail.audio)
 
 
 @pytest.mark.asyncio

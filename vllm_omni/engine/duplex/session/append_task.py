@@ -76,6 +76,7 @@ class AppendAttempt:
     on_append_prepared: Callable[[], None] | None = None
     #: Last chance to call the append off, checked once the predecessor is done.
     before_append: Callable[[], bool] | None = None
+    prepare_pcm_reservation: Callable[[], PcmAppendReservation | None] | None = None
     #: Input eligibility consumed before this append; restored only on capacity rejection.
     unanswered_source_ids: tuple[int, ...] = ()
 
@@ -181,6 +182,10 @@ class AppendAttempt:
             self.abandon()
             # Called off, not failed: the chain behind it still runs.
             return True
+        if self.prepare_pcm_reservation is not None:
+            self.pcm_reservation = self.prepare_pcm_reservation()
+            if self.pcm_reservation is None:
+                return True
         if self.pcm_reservation is not None and not self.pcm_reservation.active:
             # The client cleared the input buffer while this append waited its
             # turn: the audio is gone, so is the response it was going to
