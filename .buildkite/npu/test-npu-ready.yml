@@ -38,12 +38,14 @@ steps:
         source_file_dependencies:
           - "vllm_omni/model_executor/models/moss_tts/"
           - "tests/model_executor/models/moss_tts/test_codec_cache_commit_npu.py"
+          - "tests/model_executor/models/moss_tts/test_codec_ring_write_npu.py"
           - "tests/helpers/mark.py"
           - ".buildkite/npu/test-npu-ready.yml"
         commands:
           - >-
             pytest -s -v
             tests/model_executor/models/moss_tts/test_codec_cache_commit_npu.py
+            tests/model_executor/models/moss_tts/test_codec_ring_write_npu.py
             -m 'core_model and npu and A2 and cards_1'
             --run-level 'core_model'
 
