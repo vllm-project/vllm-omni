@@ -240,6 +240,7 @@ In `DiffusionParallelConfig`:
 - Total sequence parallel size equals `ulysses_degree × ring_degree × allgather_degree`
 - Degrees must evenly divide the sequence length for optimal performance (or use `ulysses_mode="advanced_uaa"` for Ulysses-SP)
 - `mask_sp_padding` is an experimental feature, currently only supported by `Wan2.2`, `Wan2.2 Vace`, `Qwen-Image`, `Flux 2`, and `HunyuanVideo 1.5`
+- Helios bundles several sequences per forward (long/mid/short history plus the current chunk). With `ulysses_mode="advanced_uaa"` the history components are concatenated and split unevenly, so no token is duplicated; with the default `"strict"` mode each component is padded by replicating its last token, and those replicas stay unmasked as attention keys (the current chunk is always split evenly because it is re-assembled with an even gather)
 
 The copy engine is faster than NCCL, so the default `ulysses_a2a_backend="auto"` uses it wherever it is supported and
 NCCL otherwise. It follows vLLM's custom all-reduce rules: NVIDIA CUDA, the whole Ulysses group on one node, full
