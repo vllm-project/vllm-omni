@@ -217,6 +217,10 @@ def _get_symm_buffer(
             with setup_context():
                 # Do not release an older buffer while kernels still consume it.
                 torch.accelerator.synchronize(device)
+                # The workspace is created with cuMemCreate, outside the caching
+                # allocator, so return PyTorch's unused cached blocks to the
+                # driver first; synchronize alone does not do that.
+                torch.accelerator.empty_cache()
                 # Peer pointers must identify this allocation, not a pool base.
                 allocation = symm_mem._SymmetricMemory.empty_strided_p2p((required_bytes,), (1,), torch.uint8, device)
             with setup_context():
