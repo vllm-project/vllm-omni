@@ -67,7 +67,7 @@ def detector_for(scores=(), samples=None):
     return SileroStreamingVAD(SileroVADConfig(silence_duration_ms=64, min_speech_duration_ms=32), frame_scorer=score)
 
 
-def test_first_turn_endpoint_and_partial_delivery(monkeypatch, tmp_path):
+async def test_first_turn_endpoint_and_partial_delivery(monkeypatch, tmp_path):
     path = tmp_path / "turn.wav"
     pcm = np.full(7 * 512, -8192, dtype="<i2")
     make_wav(path, pcm)
@@ -78,8 +78,8 @@ def test_first_turn_endpoint_and_partial_delivery(monkeypatch, tmp_path):
     text: list[str] = []
     pauses: list[int] = []
     start = time.monotonic()
-    final, last_speech, decision = asyncio.run(
-        client.transcribe(path, "ws://local", "model", detector, text.append, pauses.append, 64)
+    final, last_speech, decision = await client.transcribe(
+        path, "ws://local", "model", detector, text.append, pauses.append, 64
     )
 
     assert final == "final"
@@ -100,49 +100,45 @@ def test_first_turn_endpoint_and_partial_delivery(monkeypatch, tmp_path):
 @pytest.mark.parametrize(
     "behavior,expected", [("early", RuntimeError), ("disconnect", ConnectionError), ("timeout", TimeoutError)]
 )
-def test_failures_close_socket(monkeypatch, tmp_path, behavior, expected):
+async def test_failures_close_socket(monkeypatch, tmp_path, behavior, expected):
     path = tmp_path / "short.wav"
     make_wav(path, np.ones(19, dtype="<i2"))
     socket = Socket(behavior)
     monkeypatch.setattr(client, "connect", lambda *a, **kw: socket)
     with pytest.raises(expected):
-        asyncio.run(
-            client.transcribe(path, "ws://local", "model", detector_for([1.0, 0.1, 0.1]), str, int, 64, timeout=0.1)
-        )
+        await client.transcribe(path, "ws://local", "model", detector_for([1.0, 0.1, 0.1]), str, int, 64, timeout=0.1)
     assert socket.closed
     if behavior == "timeout":
         sent = [pybase64.b64decode(msg["audio"]) for msg in socket.messages if "audio" in msg]
         assert sent == [np.ones(19, dtype="<i2").tobytes().ljust(1024, b"\0"), bytes(1024), bytes(1024)]
 
 
-def test_no_endpoint_has_a_bounded_tail(monkeypatch, tmp_path):
+async def test_no_endpoint_has_a_bounded_tail(monkeypatch, tmp_path):
     path = tmp_path / "quiet.wav"
     make_wav(path, np.zeros(512, dtype="<i2"))
     socket = Socket("normal")
     monkeypatch.setattr(client, "connect", lambda *a, **kw: socket)
     pauses: list[int] = []
     with pytest.raises(ValueError, match="no speech endpoint"):
-        asyncio.run(client.transcribe(path, "ws://local", "model", detector_for(), str, pauses.append, 64))
+        await client.transcribe(path, "ws://local", "model", detector_for(), str, pauses.append, 64)
     assert 0 < len(pauses) < 40 and not any(pauses)
     assert socket.closed and not any(m.get("final") for m in socket.messages)
 
 
-def test_cancellation_closes_both_streams(monkeypatch, tmp_path):
+async def test_cancellation_closes_both_streams(monkeypatch, tmp_path):
     path = tmp_path / "long.wav"
     make_wav(path, np.ones(3 * 512, dtype="<i2"))
     socket = Socket("normal")
     monkeypatch.setattr(client, "connect", lambda *a, **kw: socket)
 
-    async def cancel_after_first_frame():
-        seen = asyncio.Event()
-        task = asyncio.create_task(
-            client.transcribe(path, "ws://local", "model", detector_for(), str, lambda _: seen.set(), 64)
-        )
-        await asyncio.wait_for(seen.wait(), 1.0)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-        assert not (asyncio.all_tasks() - {asyncio.current_task()})
-
-    asyncio.run(cancel_after_first_frame())
+    prior = asyncio.all_tasks()
+    seen = asyncio.Event()
+    task = asyncio.create_task(
+        client.transcribe(path, "ws://local", "model", detector_for(), str, lambda _: seen.set(), 64)
+    )
+    await asyncio.wait_for(seen.wait(), 1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not (asyncio.all_tasks() - prior)
     assert socket.closed

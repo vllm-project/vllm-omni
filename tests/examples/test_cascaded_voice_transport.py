@@ -27,46 +27,31 @@ def client(monkeypatch):
             sys.modules.pop(name, None)
 
 
-def test_chat_requires_done(client):
-    token = json.dumps({"choices": [{"delta": {"content": "Wait"}}]})
-    transport = httpx.MockTransport(
-        lambda _: httpx.Response(200, headers={"content-type": "text/event-stream"}, text=f"data: {token}\n\n")
-    )
-
-    async def check():
-        async with httpx.AsyncClient(transport=transport) as http:
-            with pytest.raises(ValueError, match="before"):
-                _ = [phrase async for phrase in client.chat_phrases(http, "http://example.test/chat", {})]
-
-    asyncio.run(check())
-
-
-@pytest.mark.parametrize("after_ms", [0, 200])
-def test_truncated_chat_never_releases_pending_text(client, after_ms):
-    token = json.dumps({"choices": [{"delta": {"content": "Set the timer for"}}]})
-    terminal = json.dumps({"choices": [{"delta": {}, "finish_reason": "length"}]})
-    stream = f"data: {token}\n\ndata: {terminal}\n\ndata: [DONE]\n\n"
+@pytest.mark.parametrize(
+    "after_ms, terminal, error, message",
+    [(0, False, ValueError, "before"), (0, True, RuntimeError, "length"), (200, True, RuntimeError, "length")],
+)
+async def test_incomplete_chat_never_releases_text(client, after_ms, terminal, error, message):
+    stream = 'data: {"choices":[{"delta":{"content":"Set the timer for"}}]}\n\n'
+    if terminal:
+        stream += 'data: {"choices":[{"delta":{},"finish_reason":"length"}]}\n\ndata: [DONE]\n\n'
     transport = httpx.MockTransport(
         lambda _: httpx.Response(200, headers={"content-type": "text/event-stream"}, text=stream)
     )
+    async with httpx.AsyncClient(transport=transport) as http:
 
-    async def check():
-        async with httpx.AsyncClient(transport=transport) as http:
+        def phrases(body):
+            return client.chat_phrases(http, "http://example.test/chat", body)
 
-            def phrases(body):
-                return client.chat_phrases(http, "http://example.test/chat", body)
-
-            drafts = client.Drafts(lambda text: {"input": text}, phrases, after_ms, 0)
-            try:
-                drafts.partial("How long?")
-                drafts.frame(224)
-                with pytest.raises(RuntimeError, match="length"):
-                    async for phrase in drafts.commit("How long?"):
-                        pytest.fail(f"Released truncated text: {phrase}")
-            finally:
-                await drafts.close()
-
-    asyncio.run(check())
+        turn = client.Drafts(lambda text: {"input": text}, phrases, after_ms, 0)
+        try:
+            turn.partial("How long?")
+            turn.frame(224)
+            with pytest.raises(error, match=message):
+                async for phrase in turn.commit("How long?"):
+                    pytest.fail(f"Released truncated text: {phrase}")
+        finally:
+            await turn.close()
 
 
 class Chunks(httpx.AsyncByteStream):
@@ -87,7 +72,7 @@ class Chunks(httpx.AsyncByteStream):
         ([], False),
     ],
 )
-def test_pcm_arrival(client, chunks, valid):
+async def test_pcm_arrival(client, chunks, valid):
     timings: dict[str, float] = {}
     dest = io.BytesIO()
     args = SimpleNamespace(tts_model="speech", voice="test", language=None, tts_url="http://example.test/speech")
@@ -96,49 +81,25 @@ def test_pcm_arrival(client, chunks, valid):
         assert json.loads(req.content)["input"] == "Fifteen."
         return httpx.Response(200, headers={"content-type": "audio/pcm"}, stream=Chunks(chunks))
 
-    async def check():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
-            await client.write_speech(http, args, "Fifteen.", dest, timings)
-
-    if valid:
-        asyncio.run(check())
-        assert dest.getvalue() == b"".join(chunks)
-        assert "first_pcm_ms" in timings
-        assert ("first_non_silent_pcm_ms" in timings) == (len(chunks) == 2)
-    else:
-        with pytest.raises(ValueError, match="PCM"):
-            asyncio.run(check())
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http:
+        if not valid:
+            with pytest.raises(ValueError, match="PCM"):
+                await client.write_speech(http, args, "Fifteen.", dest, timings)
+            return
+        await client.write_speech(http, args, "Fifteen.", dest, timings)
+    assert dest.getvalue() == b"".join(chunks)
+    assert "first_pcm_ms" in timings
+    assert ("first_non_silent_pcm_ms" in timings) == (len(chunks) == 2)
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_run_sends_only_the_corrected_reply(client, monkeypatch, tmp_path, fail):
+async def test_run_sends_only_the_corrected_reply(client, monkeypatch, tmp_path, fail):
     output = tmp_path / "answer.pcm"
     args = client.parse_args(
-        [
-            "request.wav",
-            "--asr-url",
-            "ws://test/asr",
-            "--asr-model",
-            "asr",
-            "--chat-url",
-            "http://test/chat",
-            "--chat-model",
-            "chat",
-            "--tts-url",
-            "http://test/tts",
-            "--tts-model",
-            "speech",
-            "--voice",
-            "test",
-            "--draft-after-ms",
-            "200",
-            "--stable-ms",
-            "0",
-            "--vad-model",
-            "vad.onnx",
-            "--output",
-            str(output),
-        ]
+        "request.wav --asr-url ws://test/asr --asr-model asr --chat-url http://test/chat --chat-model chat "
+        "--tts-url http://test/tts --tts-model speech --voice test --draft-after-ms 200 --stable-ms 0 "
+        "--vad-model vad.onnx --output".split()
+        + [str(output)]
     )
     calls: list[tuple[str, str]] = []
     private_seen = asyncio.Event()
@@ -175,10 +136,10 @@ def test_run_sends_only_the_corrected_reply(client, monkeypatch, tmp_path, fail)
     monkeypatch.setattr(client, "transcribe", corrected_turn)
     if fail:
         with pytest.raises(httpx.HTTPStatusError):
-            asyncio.run(client.run(args, detector=object()))
+            await client.run(args, detector=object())
         assert not output.exists()
     else:
-        result = asyncio.run(client.run(args, detector=object()))
+        result = await client.run(args, detector=object())
         assert result["spoken"] == ["Fifteen minutes."]
         assert (result["started"], result["discarded"], result["reused"]) == (1, 1, False)
         assert output.read_bytes() == b"\x00\x02"
