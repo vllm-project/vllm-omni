@@ -206,6 +206,145 @@ def test_runner_hook_computes_once_and_scalar_fusion_reuses_it(thinker, monkeypa
     assert calls == [(2, 0), (2, steady_drop)]
 
 
+@pytest.mark.parametrize("num_sessions", [2, 4])
+def test_mrv2_decode_hook_batches_perception_once(thinker, monkeypatch, num_sessions):
+    calls = []
+    original = thinker.perception.encoder.cache_aware_stream_step
+
+    def record(**kwargs):
+        calls.append(kwargs["processed_signal"].shape[0])
+        return original(**kwargs)
+
+    monkeypatch.setattr(thinker.perception.encoder, "cache_aware_stream_step", record)
+    batch_calls = []
+    original_batch = thinker.preprocess_batch
+
+    def record_batch(*, req_ids, model_intermediate_buffer, device):
+        batch_calls.append(list(req_ids))
+        return original_batch(
+            req_ids=req_ids,
+            model_intermediate_buffer=model_intermediate_buffer,
+            device=device,
+        )
+
+    monkeypatch.setattr(thinker, "preprocess_batch", record_batch)
+    req_infos = [{"req_id": f"r{index}", "duplex": append(index, 1)} for index in range(num_sessions)]
+    input_ids = torch.zeros(num_sessions, dtype=torch.long)
+    input_embeds = torch.zeros(num_sessions, thinker._hidden)
+
+    out_ids, out_embeds, updates = thinker.preprocess_decode_batch_mrv2(
+        input_ids=input_ids,
+        input_embeds=input_embeds,
+        req_infos=req_infos,
+    )
+
+    assert batch_calls == [[f"r{index}" for index in range(num_sessions)]]
+    assert calls == [num_sessions]
+    assert out_ids is input_ids
+    assert out_embeds.shape == (num_sessions, thinker._hidden)
+    assert len(updates) == num_sessions
+    assert set(thinker._sessions) == {f"r{index}" for index in range(num_sessions)}
+
+
+@pytest.mark.parametrize("num_sessions", [2, 4])
+def test_mrv2_prefill_hook_batches_perception_once(thinker, monkeypatch, num_sessions):
+    calls = []
+    original = thinker.perception.encoder.cache_aware_stream_step
+
+    def record(**kwargs):
+        calls.append(kwargs["processed_signal"].shape[0])
+        return original(**kwargs)
+
+    monkeypatch.setattr(thinker.perception.encoder, "cache_aware_stream_step", record)
+    batch_calls = []
+    original_batch = thinker.preprocess_batch
+
+    def record_batch(*, req_ids, model_intermediate_buffer, device):
+        batch_calls.append(list(req_ids))
+        return original_batch(
+            req_ids=req_ids,
+            model_intermediate_buffer=model_intermediate_buffer,
+            device=device,
+        )
+
+    monkeypatch.setattr(thinker, "preprocess_batch", record_batch)
+    req_infos = [{"req_id": f"r{index}", "duplex": append(index, 1)} for index in range(num_sessions)]
+
+    thinker.preprocess_batch_mrv2(req_infos=req_infos, device=DEVICE)
+
+    assert batch_calls == [[f"r{index}" for index in range(num_sessions)]]
+    assert calls == [num_sessions]
+    assert set(thinker._sessions) == {f"r{index}" for index in range(num_sessions)}
+
+    fused = []
+    with torch.inference_mode():
+        for info in req_infos:
+            _, embeddings, _ = thinker.preprocess(torch.zeros(1, dtype=torch.long), None, **info)
+            fused.append(embeddings)
+        assert calls == [num_sessions]
+        for index, expected in enumerate(fused):
+            reference = {"req_id": f"ref{index}", "duplex": append(index, 1)}
+            _, scalar, _ = thinker.preprocess(torch.zeros(1, dtype=torch.long), None, **reference)
+            torch.testing.assert_close(scalar, expected)
+
+
+def test_mrv2_run_preprocess_routes_appended_rows_through_prefill_hook(monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from vllm_omni.worker_v2.model_states.intermediate_buffer import OmniIntermediateBuffer
+    from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
+
+    state = object.__new__(OmniModelState)
+    batch_ids = []
+    row_calls = []
+
+    def preprocess_batch_mrv2(*, req_infos, device):
+        batch_ids.append([info["req_id"] for info in req_infos])
+
+    def preprocess(input_ids, input_embeds, **info):
+        row_calls.append(info["req_id"])
+        return input_ids, torch.zeros_like(input_embeds), {"seen": info["req_id"]}
+
+    state.model = SimpleNamespace(
+        embed_input_ids=lambda ids: torch.zeros((ids.shape[0], 4)),
+        preprocess=preprocess,
+        preprocess_batch_mrv2=preprocess_batch_mrv2,
+        gpu_resident_buffer_keys=set(),
+    )
+    state.has_preprocess = True
+    state._has_mtp = False
+    state._decode_preprocess_is_identity = False
+    state.preprocess_keeps_mm_inputs = False
+    state._static_inputs_embeds = None
+    state._preprocess_error = None
+    state.intermediate_buffer = OmniIntermediateBuffer(4)
+    state.intermediate_buffer.buffers[0] = {"req_id": "r0", "duplex": append(0, 1)}
+    state.intermediate_buffer.buffers[1] = {"req_id": "r1", "duplex": append(1, 1)}
+    state._stage_batched_preprocess_inputs = lambda req_indices, device: None
+
+    input_batch = SimpleNamespace(
+        idx_mapping_np=np.array([0, 1]),
+        num_reqs=2,
+        query_start_loc_np=np.array([0, 1, 2]),
+        num_scheduled_tokens=np.array([1, 1]),
+        input_ids=torch.tensor([1, 2], dtype=torch.int32),
+        num_computed_tokens_np=np.array([5, 5]),
+        num_tokens=2,
+    )
+    req_states = SimpleNamespace(prompt_len=np.array([6, 6]), num_computed_tokens_np=np.array([5, 5]))
+    model_inputs = {
+        "input_ids": input_batch.input_ids,
+        "inputs_embeds": torch.zeros((2, 4)),
+    }
+
+    state.run_preprocess(input_batch, model_inputs, req_states)
+
+    assert batch_ids == [["r0", "r1"]]
+    assert row_calls == ["r0", "r1"]
+
+
 def test_mixed_start_replay_and_finished_request_are_isolated(thinker):
     old: dict[str, Any] = {}
     thinker._duplex_stable_frames([(old, append(0, 1))], DEVICE)
