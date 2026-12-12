@@ -1,0 +1,36 @@
+{
+  "device_replays": {
+    "npu:1": {
+      "8 reqs / 8 tokens": 29,
+      "4 reqs / 4 tokens": 1,
+      "2 reqs / 2 tokens": 1,
+      "1 reqs / 1 tokens": 31
+    },
+    "npu:3": {
+      "8 reqs / 8 tokens": 29,
+      "4 reqs / 4 tokens": 1,
+      "2 reqs / 2 tokens": 1,
+      "1 reqs / 1 tokens": 31
+    },
+    "npu:0": {
+      "8 reqs / 8 tokens": 29,
+      "4 reqs / 4 tokens": 1,
+      "2 reqs / 2 tokens": 1,
+      "1 reqs / 1 tokens": 31
+    },
+    "npu:2": {
+      "8 reqs / 8 tokens": 29,
+      "4 reqs / 4 tokens": 1,
+      "2 reqs / 2 tokens": 1,
+      "1 reqs / 1 tokens": 31
+    }
+  },
+  "NPUGraph_replay_calls_by_rank_device": {
+    "npu:1": 62,
+    "npu:3": 62,
+    "npu:0": 62,
+    "npu:2": 62
+  },
+  "total_rank_replays": 248,
+  "probe": "Counted successful returns from ModelAclGraphManager.run_fullgraph only after model startup in a separate untimed process."
+}

@@ -1,0 +1,185 @@
+{
+  "reference_sha": "dda822f4a7e1839b34abc09a2cbb4dbee07ee7eb",
+  "reference_receipts": [
+    "fedc18682d4427df58f3976744135081ad872f3716d5f6253930b0ed30755dc1",
+    "8cf929d6f55e5e4310a105eefeef67ea8ffa3e59f6b00538b85b91639581b5e4"
+  ],
+  "comparisons": {
+    "acl": {
+      "rows": [
+        {
+          "pair_id": "2026-12-11-A2/acl/1",
+          "arm": "base",
+          "label": "acl-base-1",
+          "sha": "56420bc00293705e8fbdc9a7151fb256801e6aaa",
+          "devices": "4,5,6,7",
+          "samples": [
+            32.01699290983494,
+            40.332085695362146,
+            40.24557349619518
+          ],
+          "median": 40.24557349619518,
+          "outputs": "acl-base-1.responses.json",
+          "bench": "acl-base-1.json",
+          "benchmark_sha256": "2dd66af9b1de8f8c61d569e14035b18d92146053e3fb37e51f1949a42c219a72",
+          "quality": {
+            "full_batches": 5,
+            "batches": 5,
+            "matched_sequences": 40,
+            "total_sequences": 40,
+            "held_out_match": true,
+            "exact": true
+          }
+        },
+        {
+          "pair_id": "2026-12-11-A2/acl/1",
+          "arm": "candidate",
+          "label": "acl-candidate-1",
+          "sha": "56420bc00293705e8fbdc9a7151fb256801e6aaa",
+          "devices": "4,5,6,7",
+          "samples": [
+            112.48555757504458,
+            110.47742199938958,
+            92.54428420139452
+          ],
+          "median": 110.47742199938958,
+          "outputs": "acl-candidate-1.responses.json",
+          "bench": "acl-candidate-1.json",
+          "benchmark_sha256": "9b2b9cb2762898387ad36aafae1ef682b16f531c299d1d2e0b752d314c5499c8",
+          "quality": {
+            "full_batches": 5,
+            "batches": 5,
+            "matched_sequences": 40,
+            "total_sequences": 40,
+            "held_out_match": true,
+            "exact": true
+          }
+        },
+        {
+          "pair_id": "2026-12-11-A2/acl/2",
+          "arm": "base",
+          "label": "acl-base-2",
+          "sha": "56420bc00293705e8fbdc9a7151fb256801e6aaa",
+          "devices": "4,5,6,7",
+          "samples": [
+            39.61176027109224,
+            39.41607565160283,
+            39.17216458360604
+          ],
+          "median": 39.41607565160283,
+          "outputs": "acl-base-2.responses.json",
+          "bench": "acl-base-2.json",
+          "benchmark_sha256": "9dc9144a23c80e9c4e84251412c69ea1d62aac9279f040aac5950157a010e1b8",
+          "quality": {
+            "full_batches": 5,
+            "batches": 5,
+            "matched_sequences": 40,
+            "total_sequences": 40,
+            "held_out_match": true,
+            "exact": true
+          }
+        },
+        {
+          "pair_id": "2026-12-11-A2/acl/2",
+          "arm": "candidate",
+          "label": "acl-candidate-2",
+          "sha": "56420bc00293705e8fbdc9a7151fb256801e6aaa",
+          "devices": "4,5,6,7",
+          "samples": [
+            106.13759129671055,
+            63.51669407536598,
+            65.79185786466954
+          ],
+          "median": 65.79185786466954,
+          "outputs": "acl-candidate-2.responses.json",
+          "bench": "acl-candidate-2.json",
+          "benchmark_sha256": "6db33b35bbc61d8db5bb9f382188543082f2343f5381b647a0e870c0e80deae6",
+          "quality": {
+            "full_batches": 5,
+            "batches": 5,
+            "matched_sequences": 40,
+            "total_sequences": 40,
+            "held_out_match": true,
+            "exact": true
+          }
+        },
+        {
+          "pair_id": "2026-12-11-A2/acl/3",
+          "arm": "base",
+          "label": "acl-base-3",
+          "sha": "56420bc00293705e8fbdc9a7151fb256801e6aaa",
+          "devices": "4,5,6,7",
+          "samples": [
+            39.413806612092046,
+            39.3168338187176,
+            39.172474888107466
+          ],
+          "median": 39.3168338187176,
+          "outputs": "acl-base-3.responses.json",
+          "bench": "acl-base-3.json",
+          "benchmark_sha256": "b187ba44476a46b6a5265ba632e02b264615b885a6e4aa1e181ead13eba81b76",
+          "quality": {
+            "full_batches": 5,
+            "batches": 5,
+            "matched_sequences": 40,
+            "total_sequences": 40,
+            "held_out_match": true,
+            "exact": true
+          }
+        },
+        {
+          "pair_id": "2026-12-11-A2/acl/3",
+          "arm": "candidate",
+          "label": "acl-candidate-3",
+          "sha": "56420bc00293705e8fbdc9a7151fb256801e6aaa",
+          "devices": "4,5,6,7",
+          "samples": [
+            76.09933170023112,
+            79.49192831366385,
+            99.32061482840281
+          ],
+          "median": 79.49192831366385,
+          "outputs": "acl-candidate-3.responses.json",
+          "bench": "acl-candidate-3.json",
+          "benchmark_sha256": "100c93d5c142ea874082eb6a2b1173b8590effe170ddb3167a449e5bb10d859a",
+          "quality": {
+            "full_batches": 5,
+            "batches": 5,
+            "matched_sequences": 40,
+            "total_sequences": 40,
+            "held_out_match": true,
+            "exact": true
+          }
+        }
+      ],
+      "pairs": [
+        {
+          "pair": 1,
+          "base": 40.24557349619518,
+          "candidate": 110.47742199938958,
+          "delta_pct": 174.5082561932783
+        },
+        {
+          "pair": 2,
+          "base": 39.41607565160283,
+          "candidate": 65.79185786466954,
+          "delta_pct": 66.91630705756002
+        },
+        {
+          "pair": 3,
+          "base": 39.3168338187176,
+          "candidate": 79.49192831366385,
+          "delta_pct": 102.18293436390611
+        }
+      ],
+      "complete": true,
+      "base_median": 39.41607565160283,
+      "candidate_median": 79.49192831366385,
+      "gain_pct": 101.67387797884784,
+      "base_spread_pct": 2.356245927896714,
+      "all_positive": true,
+      "exact": true,
+      "numeric_campaign_gate": true
+    }
+  }
+}

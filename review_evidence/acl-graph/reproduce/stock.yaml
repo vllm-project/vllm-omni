@@ -1,0 +1,15 @@
+base_config: hunyuan_image3_ar.yaml
+platforms:
+  npu:
+    stages:
+    - stage_id: 0
+      devices: 0,1,2,3
+      tensor_parallel_size: 4
+      max_num_seqs: 8
+      max_model_len: 4096
+      max_num_batched_tokens: 2048
+      gpu_memory_utilization: 0.9
+      limit_mm_per_prompt:
+        image: 0
+      skip_mm_profiling: true
+      enforce_eager: true
