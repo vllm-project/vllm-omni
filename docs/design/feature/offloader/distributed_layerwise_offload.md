@@ -532,6 +532,15 @@ AllGather DP multi-concurrency requires:
 - the same `num_inference_steps` for all requests in a wave; and
 - identical request arguments that affect the collective execution path.
 
+For DLO stage payloads with CFG and pipeline parallel sizes of one, the worker
+identifies the DP rank that owns each request and the ranks that repeat it.
+The owner reads and publishes each connector payload once through its TP/SP
+leader. Repeated ranks receive the input from the owner and omit the declared
+stage payload from their replies. If a dictionary prompt is missing a required
+stage input, all ranks leave the wave before model execution and return request
+failures. Warmup-only waves bypass DP payload routing. Plain text prompts
+bypass stage-payload lookup.
+
 The no-AllGather path does not impose these DLO-specific synchronized-wave
 requirements.
 

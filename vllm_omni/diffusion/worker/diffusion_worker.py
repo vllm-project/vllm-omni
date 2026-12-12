@@ -48,6 +48,7 @@ from vllm_omni.diffusion.data import (
     OmniDiffusionConfig,
     OmniSleepTask,
     OmniWakeTask,
+    uses_rank_local_dp_concurrency,
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 from vllm_omni.diffusion.diffusion_kv.kv_connector import (
@@ -87,6 +88,7 @@ from vllm_omni.diffusion.sched.interface import (
 )
 from vllm_omni.diffusion.vllm_config import create_diffusion_vllm_config, resolve_diffusion_moe_lora_token_capacity
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+from vllm_omni.diffusion.worker.stage_payload import DiffusionStagePayloadMixin, DPStagePayloadRoute
 from vllm_omni.diffusion.worker.utils import BaseRunnerOutput, BatchRunnerOutput
 from vllm_omni.engine.stage_init_utils import set_death_signal
 from vllm_omni.inputs.data import OmniInteractionPrompt
@@ -369,6 +371,37 @@ def _device_capability_at_least(capability: int) -> bool:
     from vllm.platforms import current_platform
 
     return bool(current_platform.has_device_capability(capability))
+
+
+def _stage_payload_scope(
+    config: OmniDiffusionConfig,
+    dispatch: OmniDiffusionRequest | list[NewRequestData],
+    request_index: int,
+    dp_rank: int | None,
+) -> AbstractContextManager[None]:
+    if not uses_rank_local_dp_concurrency(config):
+        return nullcontext()
+    parallel = config.parallel_config
+    if parallel.hsdp_data_parallel or parallel.cfg_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
+        return nullcontext()
+    requests = [item.req for item in dispatch] if isinstance(dispatch, list) else [dispatch]
+    if all(request.is_dummy_run() for request in requests):
+        return nullcontext()
+    receives_input = bool(config.stage_input_payload_keys) or any(
+        isinstance(req.prompt, dict)
+        and isinstance(req.prompt.get(DiffusionStagePayloadMixin._STAGE_PAYLOAD_HANDLE_KEY), dict)
+        for req in requests
+    )
+    if not receives_input and not config.stage_output_payload_keys:
+        return nullcontext()
+    dp_group = get_dp_group()
+    if dp_rank is None:
+        dp_rank = dp_group.rank_in_group
+    count = len(dispatch) if isinstance(dispatch, list) else 1
+    ranks = range(request_index, dp_group.world_size, count)
+    if dp_rank == ranks.start:
+        return DPStagePayloadRoute(None, ranks[1:], receives_input).bind()
+    return DPStagePayloadRoute(ranks.start, range(0), receives_input).bind()
 
 
 def _flashinfer_autotune_wanted(od_config: Any) -> bool:
@@ -1303,13 +1336,14 @@ class DiffusionWorker:
         # DP multi-concurrency: pick one request per DP rank.
         # Use rank_in_group (DP rank) not global rank, so that SP/TP/CFG
         # ranks within the same DP replica select the same request.
-        is_batch = isinstance(req, list)
+        dp_rank = None
+        request_index = 0
         if isinstance(req, list):
             from vllm_omni.diffusion.distributed.parallel_state import get_data_parallel_rank
 
             dp_rank = get_data_parallel_rank()
-            idx = dp_rank % len(req)
-            new_req = req[idx]
+            request_index = dp_rank % len(req)
+            new_req = req[request_index]
             validate_new_request_data_identity(new_req)
             request = new_req.req
             diffusion_kv_metadata = new_req.diffusion_kv_metadata
@@ -1327,7 +1361,11 @@ class DiffusionWorker:
                 logger.warning("LoRA activation skipped: %s", exc)
         profiler = self._get_profiler()
         ctx = profiler.annotate_context_manager("diffusion_forward") if profiler else nullcontext()
-        with ctx, self._flashinfer_autotune_context([request]):
+        with (
+            ctx,
+            self._flashinfer_autotune_context([request]),
+            _stage_payload_scope(od_config, req, request_index, dp_rank),
+        ):
             kwargs: dict[str, Any] = {"kv_prefetch_job": kv_prefetch_job}
             if diffusion_kv_metadata is not None:
                 kwargs["diffusion_kv_metadata"] = diffusion_kv_metadata
@@ -1338,10 +1376,8 @@ class DiffusionWorker:
         # Each primary rank returns its own output tagged with its DP rank
         # so the executor can match results to requests by dp_rank.
         # Non-primary ranks (SP/TP > 0) do not reply.
-        if is_batch:
-            from vllm_omni.diffusion.distributed.parallel_state import get_data_parallel_rank
-
-            return {"dp_rank": get_data_parallel_rank(), "output": output}
+        if dp_rank is not None:
+            return {"dp_rank": dp_rank, "output": output}
         return output
 
     def execute_model_batch(

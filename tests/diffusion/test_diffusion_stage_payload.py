@@ -689,6 +689,39 @@ def test_warmup_never_receives_or_publishes_payload(request_id):
     assert connector.put_calls == []
 
 
+def test_dlo_warmup_bypasses_dp_payload_routing(monkeypatch):
+    from contextlib import nullcontext
+
+    from vllm_omni.diffusion.data import DiffusionOutput, DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.request import DUMMY_DIFFUSION_REQUEST_ID, OmniDiffusionRequest
+    from vllm_omni.diffusion.worker import diffusion_worker
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+    config = OmniDiffusionConfig(
+        parallel_config=DiffusionParallelConfig(data_parallel_size=2),
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=True,
+        stage_input_payload_keys=["encoded"],
+    )
+    request = OmniDiffusionRequest("warmup", OmniDiffusionSamplingParams(), DUMMY_DIFFUSION_REQUEST_ID)
+    runner = _make_runner(_FakeConnector(raises=True))
+
+    def execute_model(req, **kwargs):
+        runner._maybe_recv_stage_payload(req)
+        return DiffusionOutput()
+
+    def unexpected_dp_group():
+        pytest.fail("A pure warmup request entered DP payload routing")
+
+    monkeypatch.setattr(diffusion_worker, "get_dp_group", unexpected_dp_group)
+    worker = object.__new__(diffusion_worker.DiffusionWorker)
+    worker.model_runner = SimpleNamespace(execute_model=execute_model)
+    worker.lora_manager = None
+    worker._flashinfer_autotune_context = lambda requests: nullcontext()
+
+    assert worker.execute_model(request, config).error is None
+
+
 @pytest.mark.parametrize("inline", [{}, {"text_encoder_output": None}])
 def test_failed_transfer_requires_complete_inline_payload(inline):
     runner = _make_runner(_FakeConnector(raises=True))
@@ -896,3 +929,134 @@ def test_send_elects_one_tp_sp_leader(monkeypatch, tp_size, accepted):
     assert len(connector.put_calls) == 1
     if accepted:
         assert all(output[HANDLE_KEY] == outputs[0][HANDLE_KEY] for output in outputs)
+
+
+def _dp_connector_worker(rank, directory, prefix, dp_size, tp_size):
+    from contextlib import nullcontext
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from vllm_omni.diffusion.data import DiffusionOutput, DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.distributed import parallel_state
+    from vllm_omni.diffusion.executor.ray_executor import RayDiffusionWorkerWrapper
+    from vllm_omni.diffusion.request import OmniDiffusionRequest
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker, WorkerWrapperBase
+    from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+    from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
+    from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+    from vllm_omni.platforms import current_omni_platform
+
+    size = dp_size * tp_size
+    dist.init_process_group(
+        "gloo", init_method=f"file://{directory}/rdv", rank=rank, world_size=size, timeout=timedelta(seconds=20)
+    )
+    parallel_state.init_distributed_environment(world_size=size, rank=rank, local_rank=rank, backend="gloo")
+    parallel_state.initialize_model_parallel(data_parallel_size=dp_size, tensor_parallel_size=tp_size, backend="gloo")
+    dp_rank = parallel_state.get_data_parallel_rank()
+    config = OmniDiffusionConfig(
+        model=str(directory),
+        parallel_config=DiffusionParallelConfig(data_parallel_size=dp_size, tensor_parallel_size=tp_size),
+        enable_distributed_layerwise_offload=True,
+        dlo_use_allgather=True,
+        stage_id=1,
+        stage_input_payload_keys=["encoded"],
+        stage_output_payload_keys=["decoded"],
+        omni_kv_config={
+            "stage_id": 1,
+            "omni_from_stage": "1",
+            "omni_to_stage": "2",
+            "engine_input_source": [0],
+            "connector_config": {"type": "SharedMemoryConnector"},
+        },
+    )
+    manager = OmniKVTransferManager.from_od_config(config)
+    runner = object.__new__(DiffusionModelRunner)
+    runner.od_config = config
+    runner.device = torch.device("cpu")
+
+    def forward(batch):
+        value = batch.prompts[0]["additional_information"]["encoded"]["value"][0]
+        return DiffusionOutput(output=value, custom_output={"decoded": value})
+
+    runner.pipeline = SimpleNamespace(
+        device=runner.device,
+        forward=forward,
+    )
+    runner.init_omni_connectors(config, manager, synchronous=True)
+    runner.kv_transfer_manager = runner.cache_backend = runner.vllm_config = None
+    worker = object.__new__(DiffusionWorker)
+    worker.model_runner = runner
+    worker.lora_manager = None
+    worker._get_profiler = lambda: None
+    worker._flashinfer_autotune_context = lambda requests: nullcontext()
+    wrapper = object.__new__(WorkerWrapperBase)
+    wrapper.worker = worker
+    actor = RayDiffusionWorkerWrapper(rank)
+    actor.worker = wrapper
+    producer = SharedMemoryConnector({}) if rank == 0 else None
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(current_omni_platform, "reset_peak_memory_stats", lambda: None)
+            patch.setattr(runner, "_sample_peak_memory_mb", lambda: 0.0)
+            for turn, (count, missing) in enumerate(((dp_size, False), (1, False), (2, True), (2, False))):
+                requests = []
+                for index in range(count):
+                    request_id = f"{prefix}-{turn}-{index}"
+                    req = OmniDiffusionRequest({"prompt": request_id}, OmniDiffusionSamplingParams(seed=1), request_id)
+                    requests.append(NewRequestData(request_id, req))
+                    if producer and not (missing and index == 1):
+                        payload = {"encoded": {"value": [torch.tensor([turn, index])]}}
+                        assert producer.put("0", "1", request_id + "_0_0", payload)[0]
+                dist.barrier()
+                envelope = requests[0].req if count == 1 else requests
+                before = manager.connector.health()
+                reply = actor.execute_rpc("execute_model", args=(envelope, config), exec_all_ranks=True)
+                output = reply["result"]
+                if count > 1:
+                    output = output["output"]
+                if missing:
+                    assert "Stage payload unavailable" in output.error
+                    assert (requests[1].request_id in output.error) == (dp_rank % count == 1)
+                    assert output.output is None
+                    assert manager.connector.health()["puts"] == before["puts"]
+                else:
+                    after = manager.connector.health()
+                    transfers = int(dp_rank < count and runner.is_data_transfer_rank())
+                    assert after["gets"] - before["gets"] == transfers
+                    assert after["puts"] - before["puts"] == transfers
+                    assert output.output.tolist() == [turn, dp_rank % count]
+                    if dp_rank < count:
+                        handle = output.custom_output[HANDLE_KEY]
+                        if runner.is_data_transfer_rank():
+                            delivered, _ = manager.connector.get("1", "2", handle["key"], handle["metadata"])
+                            assert delivered["decoded"].tolist() == [turn, dp_rank]
+                    else:
+                        assert HANDLE_KEY not in output.custom_output
+                        assert "decoded" not in output.custom_output
+    finally:
+        if producer:
+            producer.close()
+        manager.connector.close()
+        parallel_state.destroy_model_parallel()
+        parallel_state.destroy_distributed_env()
+
+
+@pytest.mark.parametrize(("dp_size", "tp_size"), [(4, 1), (2, 2)])
+def test_dp_workers_share_one_connector_read_per_dispatched_request(tmp_path, dp_size, tp_size):
+    import time
+    from uuid import uuid4
+
+    processes = torch.multiprocessing.spawn(
+        _dp_connector_worker, args=(tmp_path, uuid4().hex, dp_size, tp_size), nprocs=dp_size * tp_size, join=False
+    )
+    deadline = time.monotonic() + 150
+    try:
+        while not processes.join(timeout=1):
+            if time.monotonic() >= deadline:
+                pytest.fail("DP stage-payload workers did not finish within 150 seconds")
+    finally:
+        for process in processes.processes:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=5)
