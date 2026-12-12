@@ -4270,11 +4270,11 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                     )
 
                 # Build response
-                content: str | list[dict[str, Any]]
+                image_response_content: str | list[dict[str, Any]]
                 if not image_contents:
-                    content = "Image generation completed but no images were produced."
+                    image_response_content = "Image generation completed but no images were produced."
                 else:
-                    content = image_contents
+                    image_response_content = image_contents
 
                 # Use model_construct to bypass validation for multimodal content
                 # (ChatMessage.content only accepts str, but we need list for images)
@@ -4284,7 +4284,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 with warnings_module.catch_warnings():
                     warnings_module.filterwarnings("ignore", category=UserWarning, module="pydantic")
                     message = ChatMessage.model_construct(role="assistant")
-                    object.__setattr__(message, "content", content)
+                    object.__setattr__(message, "content", image_response_content)
                     # Mark content as set in fields_set to ensure proper serialization
                     if hasattr(message, "__pydantic_fields_set__"):
                         message.__pydantic_fields_set__.add("content")

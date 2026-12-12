@@ -369,7 +369,7 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
     _lora_components: ClassVar[list[str]] = ["bagel"]
     supports_step_execution: ClassVar[bool] = True
 
-    def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = ""):
+    def __init__(self, *, od_config: OmniDiffusionConfig, prefix: str = "", tokenizer=None):
         super().__init__()
         self.od_config = od_config
         self.device = get_local_device()
@@ -407,10 +407,14 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
         # Tokenizer and special tokens.
         # Bagel uses a Qwen2 tokenizer variant; prefer trust_remote_code to get the
         # correct tokenizer implementation from the checkpoint repo when available.
-        self.tokenizer = AutoTokenizer.from_pretrained(
-            model_path,
-            local_files_only=True,
-            trust_remote_code=True,
+        self.tokenizer = (
+            tokenizer
+            if tokenizer is not None
+            else AutoTokenizer.from_pretrained(
+                model_path,
+                local_files_only=True,
+                trust_remote_code=True,
+            )
         )
 
         # Try finding vision_config or interpolate from top-level config
@@ -502,7 +506,11 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
 
     @staticmethod
     def _decode_image_from_latent(
-        bagel: Bagel, vae: AutoEncoder, latent: torch.Tensor, image_shape: tuple[int, int]
+        bagel: Bagel,
+        vae: AutoEncoder,
+        latent: torch.Tensor,
+        image_shape: tuple[int, int],
+        params: OmniDiffusionSamplingParams | None = None,
     ) -> Image.Image:
         H, W = image_shape
         h, w = H // bagel.latent_downsample, W // bagel.latent_downsample
@@ -1048,6 +1056,7 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
         return self._build_image_output(
             latents[0],
             image_shape,
+            sampling=sampling,
             trajectory_latents=trajectory_latents,
             trajectory_timesteps=trajectory_timesteps,
             trajectory_log_probs=trajectory_log_probs,
@@ -1060,13 +1069,14 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
         latent: torch.Tensor,
         image_shape: tuple[int, int],
         *,
+        sampling: OmniDiffusionSamplingParams | None = None,
         trajectory_latents: list[torch.Tensor] | None = None,
         trajectory_timesteps: list[torch.Tensor] | None = None,
         trajectory_log_probs: list[torch.Tensor] | None = None,
         return_trajectory_decoded: bool = False,
         think_text: str | None = None,
     ) -> DiffusionOutput:
-        img = self._decode_image_from_latent(self.bagel, self.vae, latent, image_shape)
+        img = self._decode_image_from_latent(self.bagel, self.vae, latent, image_shape, params=sampling)
 
         # Build trajectory output when requested
         trajectory_latents_stacked: torch.Tensor | None = None
@@ -1411,6 +1421,7 @@ class BagelPipeline(nn.Module, SupportsComponentDiscovery, DiffusionPipelineProf
         return self._build_image_output(
             state.latents,
             image_shape,
+            sampling=state.sampling,
             trajectory_latents=state.extra["bagel_trajectory_latents"],
             trajectory_timesteps=state.extra["bagel_trajectory_timesteps"],
             trajectory_log_probs=state.extra["bagel_trajectory_log_probs"],

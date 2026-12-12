@@ -154,6 +154,11 @@ from vllm_omni.model_executor.models.qwen3_omni.pipeline import (
 from vllm_omni.model_executor.models.qwen3_tts.pipeline import QWEN3_TTS_FUSED_PIPELINE, QWEN3_TTS_PIPELINE
 from vllm_omni.model_executor.models.realtime_venus.pipeline import REALTIME_VENUS_OMNI_PIPELINE
 from vllm_omni.model_executor.models.sage_interaction.pipeline import SAGE_INTERACTION_PIPELINE
+from vllm_omni.model_executor.models.sensenova_vision.pipeline import (
+    SENSENOVA_VISION_PIPELINE,
+    SENSENOVA_VISION_SINGLE_STAGE_PIPELINE,
+    SENSENOVA_VISION_THINK_PIPELINE,
+)
 from vllm_omni.model_executor.models.step_audio2.pipeline import (
     STEP_AUDIO2_ASR_PIPELINE,
     STEP_AUDIO2_PIPELINE,
@@ -189,6 +194,9 @@ OMNI_PIPELINES: dict[str, PipelineConfig | PipelineResolverFunc] = {
     # Opt-in: only reachable through deploy/aura_omni_judged.yaml (``pipeline:`` key).
     "aura_omni_judged": AURA_OMNI_JUDGED_PIPELINE,
     "bagel": BAGEL_PIPELINE,
+    "sensenova_vision": SENSENOVA_VISION_PIPELINE,
+    "sensenova_vision_think": SENSENOVA_VISION_THINK_PIPELINE,
+    "sensenova_vision_single_stage": SENSENOVA_VISION_SINGLE_STAGE_PIPELINE,
     "bagel_single_stage": BAGEL_SINGLE_STAGE_PIPELINE,
     "bagel_think": BAGEL_THINK_PIPELINE,
     "bailing_moe_v3_audio": MING3_AUDIO_FLASH_PIPELINE,
