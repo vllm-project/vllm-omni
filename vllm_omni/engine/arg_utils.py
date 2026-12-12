@@ -909,6 +909,7 @@ class OrchestratorArgs:
     vae_use_slicing: bool = False
     vae_use_tiling: bool = False
     vae_stack_tiles: bool = True
+    enable_vae_temporal_scheduling: bool = False
     vae_fast_path: str = "lossless"
     vae_encode_fast_path: str = "lossless"
     vae_spatial_temporal_chunk_size: int | None = None
