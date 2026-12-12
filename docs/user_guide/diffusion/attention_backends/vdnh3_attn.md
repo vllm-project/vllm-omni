@@ -146,6 +146,20 @@ projections stay in BF16. FP8 shifts outputs by about as much as it does for
 base MiniMax-H3, so compare it against BF16 with the same seed before you
 deploy it.
 
+## Ascend NPU
+
+The window path uses `torch_npu.npu_fusion_attention`; layers without window
+metadata delegate to the dense MindIE-SD path, so `mindiesd` is required.
+
+The delta-rule factors are inverted with a scaled FP32 Newton-Schulz iteration
+instead of the triangular solve. The process must keep
+`torch.npu.matmul.allow_hf32=False` (the Ascend default): the VDN paths raise
+instead of running the inverse or scan in HF32.
+
+The temporal short conv runs as a depth-wise FP32 `conv2d`, and the process-wide
+HF32 conv mode (`torch.npu.conv.allow_hf32`) is disabled on first use: HF32 conv
+is roughly three orders of magnitude less accurate than exact FP32.
+
 ## Verify the window
 
 The first DiT forward after startup logs the window geometry once:
