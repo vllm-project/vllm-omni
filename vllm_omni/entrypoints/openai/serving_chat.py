@@ -1573,6 +1573,17 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if "max_completion_tokens" in explicit_fields and request.max_completion_tokens is not None:
             overrides["max_tokens"] = request.max_completion_tokens
 
+        if request.logprobs:
+            if request.logprob_token_ids:
+                overrides["logprob_token_ids"] = request.logprob_token_ids
+            elif request.top_logprobs is not None:
+                overrides["logprobs"] = request.top_logprobs
+        prompt_logprobs = request.prompt_logprobs
+        if prompt_logprobs is None and request.echo and request.logprobs:
+            prompt_logprobs = request.top_logprobs
+        if prompt_logprobs is not None:
+            overrides["prompt_logprobs"] = prompt_logprobs
+
         return overrides
 
     @staticmethod
@@ -1896,13 +1907,14 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                         if finish_reason_sent[i]:
                             continue
 
-                        if request.logprobs and request.top_logprobs is not None:
+                        if request.logprobs and (request.top_logprobs is not None or request.logprob_token_ids):
                             assert output.logprobs is not None, "Did not output logprobs"
                             logprobs = self._create_chat_logprobs(
                                 token_ids=output.token_ids,
                                 top_logprobs=output.logprobs,
                                 tokenizer=tokenizer,
                                 num_output_top_logprobs=request.top_logprobs,
+                                logprob_token_ids=request.logprob_token_ids,
                                 return_as_token_id=request.return_tokens_as_token_ids,
                             )
                         else:
@@ -2813,12 +2825,13 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
             out_logprobs = output.logprobs
             tool_call_info = None
 
-            if request.logprobs and request.top_logprobs is not None:
+            if request.logprobs and (request.top_logprobs is not None or request.logprob_token_ids):
                 assert out_logprobs is not None, "Did not output logprobs"
                 logprobs = self._create_chat_logprobs(
                     token_ids=token_ids,
                     top_logprobs=out_logprobs,
                     num_output_top_logprobs=request.top_logprobs,
+                    logprob_token_ids=request.logprob_token_ids,
                     tokenizer=tokenizer,
                     return_as_token_id=request.return_tokens_as_token_ids,
                 )
