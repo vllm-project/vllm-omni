@@ -748,7 +748,21 @@ def _aligned_span_gaps(
     dual = choose_gaps(list(units), int(prefix), int(computed), int(projected), int(low))
     end = dual[-1][1] if dual else tail
     spans = [(a, min(b, tail)) for a, b in _kept_intervals(dual, int(prefix), end) if a < tail]
-    kept = _fit_spans(spans, BUDGET)
+    # Extend a selected opening run by one complete unit when it starts
+    # immediately after the first frame. Keep the original recent tail on
+    # the first trim only, then return to the aligned boundary.
+    head = None
+    if (
+        spans
+        and units[0].get("input_seq") == 1
+        and units[1].get("input_seq") == 2
+        and units[-1].get("input_seq") == len(units)
+        and spans[0][0] == starts[1]
+        and spans[0][1] - prefix <= BUDGET
+    ):
+        head = (prefix, starts[1])
+        tail = end
+    kept = _fit_spans(spans, BUDGET, head)
     return _gaps_from_kept(kept, int(prefix), tail)
 
 

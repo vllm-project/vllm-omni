@@ -665,7 +665,11 @@ To keep earlier observations, set
 when opening a session. At each trim the server can retain up to two runs
 of complete audio/video units (800 tokens total) alongside the recent tail.
 It scores frame changes and audio energy relative to recent observations.
-A scene change may outrank quiet dialogue. Retained keys are repositioned
+On the first trim, if a selected run starts at the second input unit and
+the opening unit fits with that run, the planner includes it and uses the
+original span plan's recent boundary. This can displace the other run.
+Subsequent trims align the recent tail to the unit boundary nearest the
+basic cut. A scene change may outrank quiet dialogue. Retained keys are repositioned
 without recomputing the original context, so answers can differ from replay.
 There is no question-time search or recovery of discarded units.
 

@@ -1667,3 +1667,19 @@ def test_score_unit_stamps_scores_and_consumes_each_observation_once():
     assert unit["input_seq"] == 2
     assert unit["score"] == 1.0
     assert unit["score"] != first
+
+
+@pytest.mark.parametrize("first_trim", [True, False])
+def test_dual_span_extends_opening_only_before_any_units_are_removed(monkeypatch, first_trim):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex import dual_span
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import _aligned_span_gaps
+
+    units = [{"length": 100, "input_seq": i + 1} for i in range(80)]
+    if not first_trim:
+        for unit in units[5:]:
+            unit["input_seq"] += 10
+    # Two 400-token runs. Extending the first makes the second exceed the budget.
+    monkeypatch.setattr(dual_span, "choose_gaps", lambda *args: [(0, 100), (500, 900), (1300, 2900)])
+    gaps = _aligned_span_gaps(None, units, prefix=0, computed=8000, projected=8100, low=6000, block_size=1)
+    expected = [(500, 2900)] if first_trim else [(0, 100), (500, 900), (1300, 2100)]
+    assert gaps == expected
