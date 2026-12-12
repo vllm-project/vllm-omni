@@ -2559,6 +2559,13 @@ class MiniMaxH3Pipeline(
                 sigma_video=video_sigmas[0],
                 sigma_audio=audio_sigmas[0],
             )
+        alignment = MINIMAX_H3_SEQ_ALIGN
+        if self.parallel_config.ring_degree > 1 and self.transformer.blocks:
+            impl, _, _ = self.transformer.blocks[0].attn.attention.effective_attention()
+            rf = getattr(impl, "rainfusion", None)
+            if rf is not None and rf.parallel is not None and rf.parallel.rainfusion_reorder_hoist:
+                ring = self.parallel_config.ring_degree
+                alignment = math.lcm(alignment, self.parallel_config.ulysses_degree * ring, 128 * ring)
         if task == "ref2va" or guide_blocks:
             # Timeline guides use the block layout for every task: guides pack
             # first, then any references, and only the guides carry frame_index.
@@ -2579,6 +2586,7 @@ class MiniMaxH3Pipeline(
                 ref_blocks=ref_blocks or [],
                 guide_blocks=guide_blocks,
                 seq_len=pad_seq_len,
+                alignment=alignment,
                 temporal_offset=temporal_offset,
                 media_time_origin=media_time_origin,
             )
@@ -2593,6 +2601,7 @@ class MiniMaxH3Pipeline(
                 keyframe_frame_indices=keyframe_frame_indices if task == "fl2va" else None,
                 frame_count=num_frames if task == "fl2va" else None,
                 seq_len=pad_seq_len,
+                alignment=alignment,
             )
         # Report the effective shape at info level exactly when a request pins
         # it, so a deployment can confirm the pin landed without raising the

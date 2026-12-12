@@ -1718,7 +1718,7 @@ class OmniDiffusionConfig:
                             f"diffusion_attention_schedule does not support block_sparse in {source} ({role}); "
                             "use block_sparse with fixed roles or remove it from the scheduled configuration."
                         )
-        if self.parallel_config.allgather_degree > 1:
+        if self.parallel_config.allgather_degree > 1 or self.parallel_config.ring_degree > 1:
             for config in (
                 self.diffusion_attention_config,
                 *(self.diffusion_attention_schedule.profiles.values() if self.diffusion_attention_schedule else ()),

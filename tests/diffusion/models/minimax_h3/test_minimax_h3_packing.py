@@ -27,6 +27,17 @@ def test_video_patchify_round_trip_preserves_values():
     torch.testing.assert_close(restored, latent)
 
 
+def test_ring_padding_aligns_cp_segments_and_preserves_default_length():
+    from vllm_omni.diffusion.models.minimax_h3.packed_sequence import _resolve_padded_seq_len
+    from vllm_omni.errors import OmniClientError
+
+    assert _resolve_padded_seq_len(199834, None) == 199872
+    assert _resolve_padded_seq_len(199834, None, 256) == 199936
+    assert _resolve_padded_seq_len(199834, 199936, 256) == 199936
+    with pytest.raises(OmniClientError, match="multiple of 256"):
+        _resolve_padded_seq_len(199834, 199872, 256)
+
+
 def test_audio_pack_round_trip_preserves_channel_major_order():
     from vllm_omni.diffusion.models.minimax_h3.packed_tokens import (
         minimax_h3_pack_audio_latent,

@@ -165,6 +165,26 @@ def use_cp(adapter, ulysses_size, cp_size=2):
     module.dist.get_world_size = lambda group=None: sizes[group]
 
 
+def test_sdk_ulysses_ring_route(adapter, monkeypatch):
+    ring_group = object()
+    adapter.coordinator.ulysses_group = adapter.group
+    adapter.coordinator.ulysses_world_size = 4
+    adapter.coordinator.ring_group = ring_group
+    adapter.coordinator.ring_world_size = 2
+    sizes = {None: 8, adapter.group: 4, ring_group: 2}
+    monkeypatch.setattr(module.dist, "get_world_size", lambda group=None: sizes[group])
+    adapter.impl.rainfusion.precision = "mix"
+    adapter.impl.rainfusion.parallel = MindIEParallelConfig(quantized_comm=True)
+    adapter.plan.used_len = 251
+    adapter.metadata.video_layout = VideoTokenLayout(pre_rearranged=True)
+    query = torch.zeros((1, 32, 56, 128), dtype=torch.bfloat16)
+    output = adapter.attention(query, query, query, adapter.metadata)
+    (state,) = adapter.states
+    assert state.group is adapter.group and state.cp_group is ring_group and state.ring_degree == 2
+    assert adapter.calls[0][4]["used_len"] == 251
+    assert torch.equal(output, query + 1)
+
+
 def test_rf_hoist_preserves_modalities_and_declines_an_unresolved_plan(adapter, monkeypatch):
     plan = torch.tensor([0, 1, 4, 5, 2, 3, 10, 11, 12, 13, 6, 7, 8, 9])
     root = ModuleType("mindiesd")
