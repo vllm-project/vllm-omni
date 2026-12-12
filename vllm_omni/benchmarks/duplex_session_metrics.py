@@ -241,8 +241,9 @@ def session_stats_chunk_metrics(session_stats: Mapping[str, object] | None) -> l
     Omni-DuplexEval), and an occasional extra append right behind a unit, such as
     a camera frame sent on its own, does not move it. ``overrun`` is whether the
     chunk spent longer than one period in the engine, so the units behind it had
-    to wait. For turn-commit plugins a chunk is a whole turn and the period is
-    the gap between turns. A chunk with no stage span has no engine time, and a
+    to wait; a session's last chunk is flagged the same way. For turn-commit
+    plugins a chunk is a whole turn and the period is the gap between turns.
+    A chunk with no stage span has no engine time, and a
     session with one chunk has no period: those fields are ``None``. Chunks of
     turns that get no numbers from :func:`session_stats_turn_metrics` (not final,
     or an audio turn missing a stage's spans) are left out, but their

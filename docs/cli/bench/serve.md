@@ -682,9 +682,10 @@ comparable within one adapter / chunk size.
 The keys appear only when serve has `duplex_session.collect_stats: true` and the turn is final; otherwise the
 flatten keys are omitted. Compare them only on a single-host deployment that collected stats.
 OmniInteract and Omni-DuplexEval also read that snapshot per chunk, pooled over the final turns of every session:
-`duplex_chunk_in_engine_ms` (a chunk's submission to the end of its last stage span) and `duplex_chunk_queue_ms`
+`duplex_chunk_in_engine_ms` (a chunk's submission to its `done_ns`) and `duplex_chunk_queue_ms`
 (submission to its first stage span) as `num_/mean_/median_/p99_` keys, and `duplex_chunk_overrun_ratio`, the share
-of chunks that spent longer than one input period in the engine, so the units behind them had to wait. The period is
+of chunks that spent longer than one input period in the engine, so the units behind them had to wait. A session's
+last chunk counts too, though no unit waits behind it. The period is
 the session's median gap between chunk submissions, which with real-time input is the unit period (about 1 s for
 MiniCPM-o on Omni-DuplexEval); an occasional extra append right behind a unit does not move it. Submission is when the
 server takes the append off the session queue. For turn-commit plugins such as Qwen3-Omni a chunk is a whole turn and
