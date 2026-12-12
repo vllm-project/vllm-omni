@@ -3,16 +3,16 @@
 import os
 
 
-def resolve_fasth3_ascend_attention() -> tuple[str, float | None]:
-    mode = os.environ.get("FASTH3_ASCEND_EXPERIMENT", "dense")
+def resolve_fasth3_ascend_attention() -> tuple[str | None, float | None]:
+    mode = os.environ.get("FASTH3_ASCEND_EXPERIMENT")
     raw_sparsity = os.environ.get("FASTH3_ASCEND_SPARSITY")
-    if mode not in ("vsa", "bsa", "dense"):
+    if mode not in (None, "vsa", "bsa", "dense"):
         raise ValueError(f"Unknown FastH3 Ascend mode: {mode}")
     if raw_sparsity is None:
         if mode == "bsa":
             raise ValueError("BSA requires FASTH3_ASCEND_SPARSITY")
         return mode, None
-    if mode == "dense":
+    if mode in (None, "dense"):
         raise ValueError("FASTH3_ASCEND_SPARSITY requires vsa or bsa mode")
     try:
         sparsity = float(raw_sparsity)

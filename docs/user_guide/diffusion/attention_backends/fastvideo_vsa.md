@@ -106,13 +106,15 @@ the server to choose how FastH3 video attention runs.
 
 | Mode | Startup environment |
 | --- | --- |
-| Dense (default) | Leave both variables unset, or set `FASTH3_ASCEND_EXPERIMENT=dense`. |
+| Default NPU attention (SDPA) | Leave both variables unset. |
+| MindIE SD dense | `FASTH3_ASCEND_EXPERIMENT=dense` |
 | VSA with trained gate | `FASTH3_ASCEND_EXPERIMENT=vsa FASTH3_ASCEND_SPARSITY=0.9` |
 | BSA | `FASTH3_ASCEND_EXPERIMENT=bsa FASTH3_ASCEND_SPARSITY=0.8` |
 
 Sparsity is in `[0, 1)`. BSA requires an explicit value. VSA uses the
 checkpoint's target sparsity if omitted. Dense takes no sparsity value. The
-existing precision and BSA backend settings apply across modes.
+existing precision and BSA backend settings apply to the MindIE SD modes.
+Explicit modes require MindIE SD with `vsa_attention` support.
 
 ## Choose top-k
 

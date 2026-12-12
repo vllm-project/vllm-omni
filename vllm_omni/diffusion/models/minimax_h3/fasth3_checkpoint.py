@@ -55,7 +55,9 @@ def _resolve_vsa_provider(spec: AttentionSpec, dtype: torch.dtype, tile_size: in
     """Resolve the sparse provider and precision ``spec`` runs with on this worker's device and tile."""
     device = get_local_device()
     if device.type == "npu" and tile_size in (64, 128):
-        resolve_fasth3_ascend_attention()
+        mode, _ = resolve_fasth3_ascend_attention()
+        if mode is None:
+            return  # The default NPU backend uses SDPA.
         from mindiesd import vsa_attention
 
         if not callable(vsa_attention):
@@ -291,16 +293,6 @@ class FastH3OmniCheckpointSpec(FastH3CheckpointSpec):
         }
 
     def resolve_base_components(self, *, load_text_encoder: bool) -> Path:
-        import os
-        local = os.environ.get("FASTH3_LOCAL_REF2VA_COMPONENTS")
-        if local:
-            path = Path(local)
-            names = ["video_vae", "audio_vae"]
-            if load_text_encoder:
-                names += ["text_encoder", "tokenizer", "processor"]
-            if not all((path / name).is_dir() for name in names):
-                raise ValueError(f"Incomplete local Ref2VA components: {path}")
-            return path
         patterns = ["Ref2VA/video_vae/**", "Ref2VA/audio_vae/**"]
         if load_text_encoder:
             patterns += ["Ref2VA/text_encoder/**", "Ref2VA/tokenizer/**", "Ref2VA/processor/**"]

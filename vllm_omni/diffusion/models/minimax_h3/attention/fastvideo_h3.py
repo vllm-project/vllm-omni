@@ -376,6 +376,8 @@ class MiniMaxH3VSAImpl(FastVideoVSAImpl):
         ):
             return super().forward_npu(query, key, value, attn_metadata)
         mode, _ = resolve_fasth3_ascend_attention()
+        if mode is None:
+            return super().forward_npu(query, key, value, attn_metadata)
         return self._forward_h3_device(
             query, key, value, attn_metadata, fallback=super().forward_npu, provider_override=mode,
         )
