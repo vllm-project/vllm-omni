@@ -2034,11 +2034,7 @@ class DuplexSessionRunner:
                     charges[index] = charge
                 release_queued_input()
             for index, ((segment, vad_result), release) in enumerate(zip(detected, releases)):
-                if (
-                    vad_result is not None
-                    and not session.capabilities.supports_core_resumable_request
-                    and not client_force_listen
-                ):
+                if vad_result is not None and session.capabilities.commits_turns and not client_force_listen:
                     # VAD's force_listen hint controls native model decoding. Committed
                     # turn models already buffer speech; it must not suppress barge-in.
                     segment.pop("force_listen", None)
@@ -2235,9 +2231,9 @@ class DuplexSessionRunner:
             # A buffer can retain video while dropping an incomplete float PCM sample.
             if payload["is_speech"] and raw_audio_bytes > 0 and (fmt != "pcm_f32le" or raw_audio_bytes % 4 == 0):
                 session.touch_lease(DuplexLeaseActivity.APPEND)
-            # Fresh input for an ephemeral request is an explicit retry even
+            # Fresh input for a committed turn is an explicit retry even
             # when the buffer waits until commit to start the append.
-            if not session.capabilities.supports_core_resumable_request:
+            if session.capabilities.commits_turns:
                 self._reset_failed_append_tail()
             await self._maybe_commit_vad_turn(vad_result)
             return
@@ -2410,7 +2406,7 @@ class DuplexSessionRunner:
             # be able to release a stale turn-ended latch in the model.
             model_state.explicit_response_create_id = response_id
             self.emit(self.model.response_created_payload(response_id, epoch=append_epoch))
-        if final and not session.capabilities.supports_core_resumable_request:
+        if final and session.capabilities.commits_turns:
             logger.info(
                 "Duplex committed turn session=%s request=%s response=%s audio_bytes=%s",
                 session.session_id,
