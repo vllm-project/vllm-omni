@@ -1933,6 +1933,10 @@ def _stage_engine_values(
     validate_stage_runner_overrides(topology.stage_id, engine)
     if topology.execution_type == StageExecutionType.DIFFUSION:
         diffusion_kwargs = extract_diffusion_stage_config_kwargs(engine, stage_id=topology.stage_id)
+        # The projection applies the pipeline dtype before the terminal "auto"
+        # default. Keep an explicit stage "auto" distinct from an omitted dtype.
+        if engine.get("dtype") is None:
+            diffusion_kwargs.pop("dtype", None)
     else:
         diffusion_kwargs = {}
     _validate_stage_engine_override_ownership(
