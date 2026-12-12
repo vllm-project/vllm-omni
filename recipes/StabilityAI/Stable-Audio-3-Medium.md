@@ -66,7 +66,7 @@ python examples/offline_inference/text_to_audio/text_to_audio.py \
 Online (`/v1/audio/generate`):
 
 ```bash
-vllm-omni serve stabilityai/stable-audio-3-medium \
+vllm-omni serve stabilityai/stable-audio-3-medium --omni \
     --trust-remote-code \
     --enforce-eager \
     --port 8091
@@ -85,7 +85,7 @@ curl -X POST http://localhost:8091/v1/audio/generate \
 #### Verification
 
 ```bash
-STABLE_AUDIO_3_TEST_MODEL=./stable-audio-3-medium pytest -v \
+pytest -v \
     tests/e2e/offline_inference/test_stable_audio_3_expansion.py \
     tests/e2e/online_serving/test_stable_audio_3_expansion.py
 # expect: offline 2 passed, online 1 passed; valid stereo 44.1 kHz, no NaN
