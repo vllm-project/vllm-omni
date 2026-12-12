@@ -61,7 +61,8 @@ VOCAB_SIZE, CONTEXT = 184704, 24576
 # Engine-side stop ids: the union of both phase ends. The model's own sampler
 # only ever emits the end token of the request's current phase, so a request
 # never stops on the other phase's end by accident.
-STOP_TOKEN_IDS = [ABC_END, MUSIC_END]
+# ABC_END is a phase boundary for automatic song generation.
+STOP_TOKEN_IDS = [MUSIC_END]
 # Emitted in place of a freshly drawn MUSIC_END: the sampler reads its draws
 # back one step late, so the request stays alive for one more step, in which
 # the song is synthesized and MUSIC_END is emitted.
@@ -114,16 +115,6 @@ KEY_SKIP_SYNTHESIS = "yue2_skip_synthesis"  # abc phase: tokens only, no audio
 # whole prefix, but under a KV prefix-cache hit the engine schedules only the
 # uncached tail, so the scheduled input_ids slice cannot rebuild it.
 KEY_PREFIX_IDS = "yue2_prefix_ids"
-# How many steps a finishing song may emit HOLD_TOKEN while its NAR/VAE pass
-# runs on a side stream (0: synthesize synchronously in the finishing step).
-# The caller must leave that many tokens of max_tokens headroom.
-KEY_MAX_HOLD_STEPS = "yue2_max_hold_steps"
-# What the serving adapter and the offline example grant. A song holds while
-# it waits for, and runs on, the side stream; under load the wait behind
-# earlier songs dominates (about a thousand steps with 32-48 songs in flight
-# on one H200). A request out of budget waits for its song in that step.
-SYNTHESIS_HOLD_STEPS = 4096
-
 
 # -------------------- checkpoint weight routing --------------------
 
@@ -219,6 +210,18 @@ class PhaseVocab:
             return self.end_col if token_id == ABC_END else token_id
         return token_id - MUSIC_END
 
+    def history_columns(
+        self, token_ids: torch.Tensor, slots: torch.Tensor, lengths: torch.Tensor, starts: torch.Tensor, width: int
+    ) -> torch.Tensor:
+        positions = lengths[:, None] - torch.arange(width, 0, -1, device=lengths.device)
+        valid = positions >= starts[:, None]
+        ids = token_ids[slots[:, None], positions.clamp(min=0, max=token_ids.shape[1] - 1)].long()
+        if self.phase == "abc":
+            cols = torch.where(ids == ABC_END, self.end_col, ids)
+        else:
+            cols = ids - MUSIC_END
+        return torch.where(valid & (cols >= 0) & (cols < self.num_cols), cols, self.num_cols)
+
     def ids(self, cols: torch.Tensor) -> torch.Tensor:
         if self.phase == "abc":
             return torch.where(cols == self.end_col, ABC_END, cols)
@@ -226,6 +229,41 @@ class PhaseVocab:
 
 
 PHASE_VOCAB = {"abc": PhaseVocab("abc"), "semantic": PhaseVocab("semantic")}
+
+
+def uses_scheduler_acoustic(args: dict) -> bool:
+    phase = args.get(KEY_PHASE, "semantic")
+    preset = ABC_SAMPLING if phase == "abc" else SEMANTIC_SAMPLING
+    return (
+        bool(args.get(KEY_PREFIX_IDS))
+        and args.get("yue2_cfg_scale", 1) == 1
+        and args.get("yue2_cfg_parent") is None
+        and (phase == "abc" or KEY_MAX_AUDIO_FRAMES in args)
+        and (
+            args.get(KEY_REPETITION_PENALTY, preset["repetition_penalty"]) == 1.0
+            or args.get(KEY_PENALTY_WINDOW, preset["penalty_window"]) >= 0
+        )
+    )
+
+
+def _count_full_history(vocab, history, slots, lengths, starts):
+    from .penalty_history import count_phase_history
+
+    counts = torch.zeros((slots.numel(), vocab.num_cols), dtype=torch.int32, device=history.device)
+    count_phase_history[(slots.numel(),)](
+        history,
+        slots,
+        lengths,
+        starts,
+        counts,
+        history.stride(0),
+        vocab.num_cols,
+        0 if vocab.phase == "abc" else MUSIC_END,
+        ABC_END if vocab.phase == "abc" else MUSIC_END,
+        vocab.end_col,
+        256,
+    )
+    return counts
 
 
 def _sample_core(
@@ -238,6 +276,7 @@ def _sample_core(
     repetition_penalty: float,
     window_cols: torch.Tensor | None,
     block_end: torch.Tensor | None,
+    frequencies: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Masked, penalized, shaped scores and the multinomial draw, given the
     Exp(1) noise [R, vocab]."""
@@ -249,7 +288,9 @@ def _sample_core(
         # The padding column is counted, then dropped.
         freq = torch.zeros((rows, vocab.num_cols + 1), dtype=scores.dtype, device=scores.device)
         freq.scatter_add_(-1, window_cols, torch.ones_like(window_cols, dtype=scores.dtype))
-        alpha = repetition_penalty ** freq[:, : vocab.num_cols]
+        frequencies = freq[:, : vocab.num_cols]
+    if repetition_penalty != 1.0 and frequencies is not None:
+        alpha = repetition_penalty ** frequencies.to(scores.dtype)
         scores = torch.where(scores < 0, scores * alpha, scores / alpha)
     bad = ~torch.isfinite(scores).any(-1)
     if temperature == 0:
@@ -287,6 +328,7 @@ def sample_rows(
     window_cols: torch.Tensor | None,
     block_end: torch.Tensor | None,
     generators: list[torch.Generator],
+    full_history: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Sample one token per row for rows sharing one preset.
 
@@ -301,7 +343,10 @@ def sample_rows(
     """
     noise = torch.empty(logits.shape, dtype=torch.float32, device=logits.device)
     draw_noise(noise, generators)
-    return _sample_core(logits, noise, vocab, temperature, top_p, top_k, repetition_penalty, window_cols, block_end)
+    frequencies = _count_full_history(vocab, *full_history) if full_history is not None else None
+    return _sample_core(
+        logits, noise, vocab, temperature, top_p, top_k, repetition_penalty, window_cols, block_end, frequencies
+    )
 
 
 class SamplerGraph:
@@ -353,6 +398,30 @@ class SamplerGraph:
             self.block_end[:rows].copy_(block_end)
         self.graph.replay()
         return self.ids[:rows], self.bad[:rows]
+
+
+class FullHistorySamplerGraph(SamplerGraph):
+    """Read variable-length phase histories inside a fixed row-count graph."""
+
+    def __init__(self, vocab, rows, vocab_size, logits_dtype, preset, device, pool, history):
+        self.history = history
+        self.slots = torch.zeros(rows, dtype=torch.long, device=device)
+        self.lengths = torch.zeros_like(self.slots)
+        self.starts = torch.zeros_like(self.slots)
+        super().__init__(vocab, rows, vocab_size, logits_dtype, preset, 0, device, pool)
+
+    def _run(self):
+        frequencies = _count_full_history(self.vocab, self.history, self.slots, self.lengths, self.starts)
+        return _sample_core(self.logits, self.noise, self.vocab, *self.preset, None, self.block_end, frequencies)
+
+    def update_history(self, slots, lengths, starts):
+        rows = slots.numel()
+        self.slots[:rows].copy_(slots)
+        self.lengths[:rows].copy_(lengths)
+        self.starts[:rows].copy_(starts)
+        # Inactive graph rows must never read any request's history.
+        self.lengths[rows:].zero_()
+        self.starts[rows:].zero_()
 
 
 # -------------------- NAR flow-matching pass --------------------
@@ -584,10 +653,110 @@ def _clear_exception_tracebacks(error: BaseException | None) -> None:
             errors.extend((error.__cause__, error.__context__))
 
 
+@dataclass
+class PagedAcousticKV:
+    """Borrowed AR pages followed by worker-owned writable NAR slots.
+
+    The owner must retain the pages through the last synthesis GPU use.
+    Tensor addresses and the host length remain fixed during a graph replay.
+    """
+
+    layers: Sequence[tuple[torch.Tensor, torch.Tensor]]
+    block_table: torch.Tensor
+    seqused_k: torch.Tensor
+    write_blocks: torch.Tensor
+    write_offsets: torch.Tensor
+    conditioning_length: int
+    attention: Callable
+    fa_version: int
+    ready_event: torch.cuda.Event | None = None
+    ready_event_pool: list[torch.cuda.Event] | None = None
+
+    @classmethod
+    def bind(
+        cls,
+        layers: Sequence[tuple[torch.Tensor, torch.Tensor]],
+        block_ids: Sequence[int],
+        conditioning_length: int,
+        frames: int,
+        attention: Callable,
+        fa_version: int,
+        ready_event: torch.cuda.Event | None = None,
+    ) -> PagedAcousticKV:
+        """Build device metadata for a scheduler-owned block allocation."""
+        keys, _ = layers[0]
+        block_size = keys.shape[1]
+        length = conditioning_length + frames + 2
+        needed = (length + block_size - 1) // block_size
+        blocks = list(block_ids[:needed])
+        if (
+            conditioning_length < 1
+            or frames < 1
+            or len(blocks) != needed
+            or len(set(blocks)) != needed
+            or not all(0 <= block < keys.shape[0] for block in blocks)
+        ):
+            raise ValueError("Invalid paged acoustic KV allocation")
+        # Small metadata only. The actual conditioning pages stay in the AR pool.
+        metadata = torch.tensor([*blocks, length], dtype=torch.int32, pin_memory=keys.is_cuda)
+        metadata = metadata.to(keys.device, non_blocking=True)
+        table = metadata[:-1].view(1, -1)
+        positions = torch.arange(conditioning_length, length, device=keys.device)
+        return cls(
+            layers,
+            table,
+            metadata[-1:],
+            table[0, positions // block_size].long(),
+            positions % block_size,
+            conditioning_length,
+            attention,
+            fa_version,
+            ready_event=ready_event,
+        )
+
+    def wait_ready(self) -> None:
+        if self.ready_event is not None:
+            torch.cuda.current_stream(self.block_table.device).wait_event(self.ready_event)
+            if self.ready_event_pool is not None:
+                self.recycle_ready_event()
+
+    def recycle_ready_event(self) -> None:
+        if self.ready_event is not None and self.ready_event_pool is not None:
+            self.ready_event_pool.append(self.ready_event)
+            self.ready_event = None
+
+    def attend(self, layer: int, q, k, v, bounds_q, *, max_q: int | None = None, max_k: int | None = None):
+        keys, values = self.layers[layer]
+        keys[self.write_blocks, self.write_offsets] = k
+        values[self.write_blocks, self.write_offsets] = v
+        return self.attention(
+            q,
+            keys,
+            values,
+            cu_seqlens_q=bounds_q,
+            seqused_k=self.seqused_k,
+            block_table=self.block_table,
+            max_seqlen_q=q.shape[0] if max_q is None else max_q,
+            # Paged attention derives each request's K length from seqused_k.
+            # max_seqlen_k is only the launch bound; it is not a K offset table.
+            max_seqlen_k=self.conditioning_length + q.shape[0] if max_k is None else max_k,
+            causal=False,
+            fa_version=self.fa_version,
+        )
+
+
 class CachedNAR:
     """One acoustic chunk: AR prefix K/V prefilled once, ODE walks the NAR path."""
 
-    def __init__(self, model, chunk: Chunk, pool: tuple[int, int] | None = None, kv=None):
+    def __init__(
+        self,
+        model,
+        chunk: Chunk,
+        pool: tuple[int, int] | None = None,
+        kv=None,
+        *,
+        paged_kv: PagedAcousticKV | None = None,
+    ):
         self.model = model
         self.chunk = chunk
         self.pool = pool
@@ -600,17 +769,23 @@ class CachedNAR:
             raise ValueError("AR prefix is empty or outside the model vocabulary")
         if self.ar_length + self.nar_length > model.max_position_embeddings:
             raise ValueError("Acoustic chunk exceeds the model context")
-        positions = torch.arange(self.ar_length, self.ar_length + self.nar_length, device=self.device)[None]
-        cos, sin = model.rotary(positions)
-        self.cos, self.sin = cos[0], sin[0]  # [NAR, dim/2]
-        local = torch.arange(self.nar_length, device=self.device).clamp(max=model.max_latent_frames - 1)
-        self.pos_emb = model.latent_pos_embed(local)[None]
+        self.cos = self.sin = self.pos_emb = None
         self.fa3 = _flash_attention_fn()
         self.bounds_q = _sequence_bounds(self.nar_length, self.device)
         self.bounds_k = _sequence_bounds(self.ar_length + self.nar_length, self.device)
         self.graph: torch.cuda.CUDAGraph | None = None
         self.last_use: torch.cuda.Event | None = None
         self.keys = self.values = None
+        self.paged_kv = paged_kv
+        if paged_kv is not None:
+            if (
+                kv is not None
+                or len(paged_kv.layers) != model.config.num_hidden_layers
+                or paged_kv.write_blocks.numel() != self.nar_length
+                or paged_kv.write_offsets.numel() != paged_kv.write_blocks.numel()
+            ):
+                raise ValueError("Paged KV storage does not match the acoustic chunk")
+            return
         if kv is not None:
             shape = (
                 int(model.config.num_hidden_layers),
@@ -655,9 +830,10 @@ class CachedNAR:
         After one eager call (compilation, cuBLAS/FA3 setup) the evaluation is
         captured once and replayed from static state/time inputs, replacing
         ~30 host-side launches per layer with one launch per evaluation.
+
         """
         if self.device.type != "cuda":
-            return self._velocity(state, torch.tensor(raw_t, dtype=self.dtype, device=self.device))
+            return self._velocity(state, torch.as_tensor(raw_t, dtype=self.dtype, device=self.device))
         if self.graph is None:
             if not hasattr(self, "state_in"):
                 self.state_in = torch.empty_like(state)
@@ -689,6 +865,8 @@ class CachedNAR:
                 torch.accelerator.empty_cache()
                 self._capture_velocity()
         # The graph reads its inputs from the addresses it was captured with.
+        if state.shape != self.state_in.shape:
+            raise ValueError("NAR state length changed after graph initialization")
         self.state_in.copy_(state)
         self.time_in.fill_(raw_t)
         self.graph.replay()
@@ -708,6 +886,11 @@ class CachedNAR:
 
     def _velocity(self, state: torch.Tensor, raw_t: torch.Tensor) -> torch.Tensor:
         model = self.model
+        if self.pos_emb is None:
+            local = torch.arange(self.nar_length, device=self.device)
+            cos, sin = model.rotary((self.ar_length + local)[None])
+            self.cos, self.sin = cos[0], sin[0]
+            self.pos_emb = model.latent_pos_embed(local.clamp(max=model.max_latent_frames - 1))[None]
         pre, post = _nar_kernels()
         config = model.config
         eps = float(config.rms_norm_eps)
@@ -723,17 +906,20 @@ class CachedNAR:
         for index, weights in enumerate(model.nar_weights()):
             w_norm, w_qkv, w_q_norm, w_k_norm, w_o, w_mlp_norm, w_gate_up, w_down = weights
             q, k, v = pre(x, w_norm, w_qkv, w_q_norm, w_k_norm, self.cos, self.sin, eps, heads, kv_heads)
-            self.keys[index, self.ar_length :] = k
-            self.values[index, self.ar_length :] = v
-            h = _flash_attention(
-                self.fa3,
-                q,
-                self.keys[index],
-                self.values[index],
-                causal=False,
-                bounds_q=self.bounds_q,
-                bounds_k=self.bounds_k,
-            )
+            if self.paged_kv is not None:
+                h = self.paged_kv.attend(index, q, k, v, self.bounds_q)
+            else:
+                self.keys[index, self.ar_length :] = k
+                self.values[index, self.ar_length :] = v
+                h = _flash_attention(
+                    self.fa3,
+                    q,
+                    self.keys[index],
+                    self.values[index],
+                    causal=False,
+                    bounds_q=self.bounds_q,
+                    bounds_k=self.bounds_k,
+                )
             x = post(x, h, w_o, w_mlp_norm, w_gate_up, w_down, eps)
         return model.llm2vae(model.model.norm(x[None]))[0, 1:-1]
 
@@ -765,6 +951,7 @@ class CachedNAR:
 
     def close(self):
         self.keys = self.values = self.graph = None
+        self.paged_kv = None
         self.cos = self.sin = self.pos_emb = None
         self.state_in = self.time_in = self.velocity_out = None
         self.bounds_q = self.bounds_k = None
@@ -791,26 +978,6 @@ class _NARGraphPool:
             finally:
                 self._anchor.capture_end()
         return self.pool
-
-
-def synthesize_iter(
-    model, prefix: Sequence[int], codec: Sequence[int], seed: int, keep: list, graph_pool: _NARGraphPool | None = None
-) -> Iterator[None]:
-    """``synthesize`` as a work generator (one unit per prefill or ODE
-    evaluation); returns the in-flight device latents, unchecked. The solver
-    engines go to ``keep``: their graphs and buffers must outlive the work."""
-    output = []
-    for chunk in song_chunks(prefix, codec, seed):
-        # Graphs share allocator storage only on this serialized stream.
-        # Their state and K/V are retired after each chunk, with no engine cache.
-        pool = None if graph_pool is None else graph_pool.handle(next(model.vae2llm.parameters()).device)
-        engine = CachedNAR(model, chunk, pool)
-        keep.append(engine)
-        yield
-        output.append((yield from engine.solve_iter(ODE_STEPS)))
-        engine.last_use = torch.cuda.Event()
-        engine.last_use.record()
-    return torch.cat(output, dim=0)
 
 
 @torch.inference_mode()
@@ -1582,7 +1749,7 @@ final multimodal payload, so the whole song arrives in one piece.
 """
 logger = init_logger(__name__)
 
-__all__ = ["Yue2ForCausalLM"]
+__all__ = ["Yue2Backbone"]
 
 DEFAULT_SEED = 831001
 
@@ -1714,7 +1881,6 @@ class _RowConstants:
     max_audio_frames: int
     seed: int
     skip_synthesis: bool
-    max_hold_steps: int = 0
 
 
 @dataclass
@@ -1726,6 +1892,8 @@ class _RequestState:
     prompt_len: int = 0  # full prompt length; a completing prefill row reaches it
     prefix_ids: list[int] = field(default_factory=list)
     history: list[int] = field(default_factory=list)
+    first_chunk_kv: PagedAcousticKV | None = None
+    scheduler_managed: bool = False
     generator: torch.Generator | None = None
     finished: bool = False
     truncated: bool = False
@@ -1734,14 +1902,9 @@ class _RequestState:
     # runs the finishing pass and emits the end token.
     finish_ready: bool = False
     end_drawn: bool = False  # the engine counts a drawn end (or its HOLD) too
-    job: _SynthesisJob | None = None  # async synthesis in flight
     acoustic_ready_at: float = 0.0  # monotonic time used by the optional batch window
-    hold_steps: int = 0  # HOLD_TOKEN steps emitted while it runs
-    # Engine output count once the emitted end token is accepted, and the
-    # shipped (audio, truncated, error). A preemption can drop the step that
-    # delivered both; the resumed request then delivers them again.
+    # Engine token count at the synchronous terminal step.
     end_len: int | None = None
-    delivered: tuple[torch.Tensor, bool, bool] | None = None
 
 
 SongWork = Callable[[list], Generator[torch.cuda.Event | None, None, torch.Tensor]]
@@ -1757,8 +1920,7 @@ class _SynthesisJob:
     launch blocks the host until the GPU drains, and the decode loop with it.
     The decode steps call ``advance`` every step, so the side stream stays
     busy while the other requests keep decoding; kernels of the two streams
-    run concurrently within the process. The finishing request emits
-    HOLD_TOKEN until ``done()``.
+    run concurrently within the process.
     """
 
     MAX_INFLIGHT = 2
@@ -1772,8 +1934,10 @@ class _SynthesisJob:
         self.stream: torch.cuda.Stream | None = None
         self.work: Iterator[torch.cuda.Event | None] | None = None
         self.inflight: list[torch.cuda.Event] = []
+        self.submitted_work = 0
         self.waiting: torch.cuda.Event | None = None
         self.event: torch.cuda.Event | None = None  # recorded after the last unit
+        self.completion_event_pool: list[torch.cuda.Event] | None = None
         self.audio: torch.Tensor | None = None  # pinned host copy
         self.finite: torch.Tensor | None = None  # pinned pre-clamp validity flag
         self.error: BaseException | None = None
@@ -1807,6 +1971,11 @@ class _SynthesisJob:
         self.work = self._run()
         self.advance()
 
+    def _record_completion(self) -> None:
+        pool = self.completion_event_pool
+        self.event = pool.pop() if pool else torch.cuda.Event()
+        self.event.record(self.stream)
+
     def advance(self) -> None:
         """Enqueue work units up to MAX_INFLIGHT ahead of the GPU; never waits."""
         if self.work is None or self.event is not None or self.error is not None:
@@ -1830,8 +1999,8 @@ class _SynthesisJob:
                 try:
                     barrier = next(self.work)
                 except StopIteration:
-                    self.event = torch.cuda.Event()
-                    self.event.record(self.stream)
+                    self._record_completion()
+                    self.submitted_work += 1
                     self.inflight.clear()
                     return
                 except (RuntimeError, ValueError) as exc:
@@ -1847,9 +2016,10 @@ class _SynthesisJob:
                 unit = torch.cuda.Event()
                 unit.record(self.stream)
                 self.inflight.append(unit)
+                self.submitted_work += 1
 
     def done(self) -> bool:
-        if self.cancelled or self.error is not None:
+        if self._released or self.cancelled or self.error is not None:
             return True
         self.advance()
         finished = self.event is not None and self.event.query()
@@ -1876,10 +2046,13 @@ class _SynthesisJob:
             return
         if self.stream is not None and self.event is None:
             # An error or cancellation can precede the normal terminal event.
-            self.event = torch.cuda.Event()
-            self.event.record(self.stream)
-        if self.event is not None:
+            self._record_completion()
             self.event.synchronize()
+        elif self.event is not None and not self.event.query():
+            self.event.synchronize()
+        if self.event is not None and self.completion_event_pool is not None:
+            self.completion_event_pool.append(self.event)
+            self.event = None
         if self.work is not None:
             self.work.close()
             self.work = None
@@ -1919,84 +2092,21 @@ class _SynthesisJob:
 
 
 class _SynthesisQueue:
-    """Songs waiting for, or running on, the synthesis side stream.
-
-    One song runs at a time: the NAR pass is compute-bound, so a second one
-    would only double the memory. ``pump`` runs every decode step; it feeds
-    the running song and starts the next once it is done.
-    """
+    """Own the synthesis stream, graph pool, and active job."""
 
     def __init__(self) -> None:
         self._stream: torch.cuda.Stream | None = None
         self.graph_pool = _NARGraphPool()
         self.active: _SynthesisJob | None = None
-        self.waiting: list[_SynthesisJob] = []
 
     def stream(self) -> torch.cuda.Stream:
-        """The side stream, at the highest priority the device offers.
-
-        Once several songs are in flight the synthesis pass, not the decode,
-        bounds throughput, and its kernels leave no room to co-schedule the
-        decode's anyway: they fill every SM. So synthesis goes first and the
-        decode fills the gaps.
-        """
+        """Return the synthesis side stream at the highest available priority."""
         if self._stream is None:
             self._stream = torch.cuda.Stream(priority=torch.cuda.Stream.priority_range()[1])
         return self._stream
 
-    def submit(self, job: _SynthesisJob) -> None:
-        self.waiting.append(job)
-        self.pump()
 
-    def pump(self) -> None:
-        """Feed the running song; start the next queued one once it is done."""
-        if self.active is not None:
-            if not self.active.done():  # done() also feeds it
-                return
-            self.active.release()  # frees its buffers; the audio stays
-            self.active = None
-        while self.waiting:
-            job = self.waiting.pop(0)
-            if job.error is not None:
-                continue  # fails at completion, without touching the GPU
-            job.start(self.stream())
-            self.active = job
-            return
-
-    def complete(self, job: _SynthesisJob) -> tuple[torch.Tensor, bool, bool]:
-        """Finish ``job`` now, ahead of the queue if it has not started.
-
-        Returns (audio [2, T] on the CPU, failed, whether it had to wait).
-        """
-        if job.cancelled:
-            return torch.zeros((2, 0)), True, False
-        if job in self.waiting:
-            self.waiting.remove(job)
-        if not job.started and job.error is None:
-            if self.active is not None:
-                # Finish the running song first (its own request ships it).
-                self.active.drain()
-                self.active.release()
-                self.active = None
-            job.start(self.stream())
-            self.active = job
-        waited = not job.done()
-        audio, failed = job.finish()
-        if self.active is job:
-            self.active = None
-        self.pump()
-        return audio, failed, waited
-
-    def cancel(self, job: _SynthesisJob) -> None:
-        """Drop an aborted song and release its bounded in-flight work."""
-        if job in self.waiting:
-            self.waiting.remove(job)
-        job.cancel()
-        if self.active is job:
-            self.active = None
-
-
-class Yue2ForCausalLM(nn.Module):
+class Yue2Backbone(nn.Module):
     """YuE2-3B: vLLM-native Qwen3 AR backbone + NAR flow-matching + VAE."""
 
     have_multimodal_outputs = True
@@ -2005,7 +2115,7 @@ class Yue2ForCausalLM(nn.Module):
     # Request state is created in prepare_runner_inputs, which runs on every
     # step; forward() is skipped on a full CUDA graph replay.
     accepts_runner_sampling_extra_args = True
-    # The song is decoded in-model and shipped via make_omni_output; per-step
+    # The song is delivered through the acoustic output; per-step
     # hidden states must NOT ride the pooler payload, or the output pipeline
     # remaps the accumulated "hidden" rows to the audio modality key and the
     # driver receives hidden states instead of the decoded waveform
@@ -2015,10 +2125,6 @@ class Yue2ForCausalLM(nn.Module):
     # opting out keeps the merged prefix-cache view from rebuilding "hidden"
     # payloads (KV-block prefix caching for cot=full stays on).
     requires_full_prefix_cached_hidden_states: bool = False
-    # _ship_audio appends the song in sample(), after the runner saved the
-    # step for the omni prefix cache; with prefix caching on, the payload is
-    # built from these live outputs rather than the step snapshot.
-    mm_outputs_written_in_sample: bool = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -2069,22 +2175,15 @@ class Yue2ForCausalLM(nn.Module):
         self._vae_device: torch.device | None = None
 
         self._states: dict[str, _RequestState] = {}
-        self._audio_queue: list[tuple[str, torch.Tensor, bool, bool]] = []
         self._step_rows: list[tuple[str, int, int]] = []  # (req_id, computed, scheduled)
         self._step_discard: list[bool] | None = None
         self._decode_t0: dict[str, float] = {}  # first decode-step wall time, for AR tok/s
-        self._last_mm: dict[str, Any] | None = None  # current step's make_omni_output payload
-        # Tokens drawn by the last sample() call, still on their way to the
-        # host: (copy-done event, pinned [2, rows] ids/flags, states).
-        self._pending: tuple[torch.Event, torch.Tensor, list[_RequestState]] | None = None
-        self._pinned: torch.Tensor | None = None
-        self._stage: torch.Tensor | None = None
+        # Synchronous synthesis rows whose draws are committed by runner output.
+        self._legacy_draws: dict[str, _RequestState] = {}
         self._logits: torch.Tensor | None = None  # semantic-only logits buffer
         self._sampler_graphs: dict[tuple, SamplerGraph] = {}
         self._sampler_graph_pool: tuple[int, int] | None = None
         self._sampler_capacity = int(vllm_config.scheduler_config.max_num_seqs)
-        self._max_model_len = int(vllm_config.model_config.max_model_len)
-        self._synthesis = _SynthesisQueue()
 
     # ------------------------------------------------------------ sampling
 
@@ -2187,20 +2286,6 @@ class Yue2ForCausalLM(nn.Module):
             self._vae_device = device
         return self._vae
 
-    def _decode_latents_iter(self, latents: torch.Tensor) -> Iterator[None]:
-        """Device latents -> device stereo [2, samples] as a work generator
-        (one unit per VAE tile); nothing is read back to the host."""
-        model = self._vae_model(latents.device)
-        audio = yield from model.decode_tiled_iter(
-            latents.T.unsqueeze(0),
-            core_frames=VAE_CORE_FRAMES,
-            halo_frames=VAE_HALO_FRAMES,
-            output_device=latents.device,
-            check_finite=False,
-        )
-        # _SynthesisJob checks finite values before clipping and transferring.
-        return audio[0].contiguous()
-
     def _decode_latents(self, latents: torch.Tensor) -> torch.Tensor:
         """[frames, 64] FP32 CPU latents -> channels-first stereo [2, samples]."""
         device = f"cuda:{torch.accelerator.current_device_index()}" if torch.cuda.is_available() else "cpu"
@@ -2276,10 +2361,6 @@ class Yue2ForCausalLM(nn.Module):
         # prefill, including a recompute after preemption (prompt + output
         # tokens replayed), must not draw from the request's generator.
         self._step_discard = None if discard_mask is None else [bool(v) for v in discard_mask]
-        # make_omni_output runs every step; without this reset the first step's
-        # payload would stay live forever and the _audio_queue fallback in
-        # _ship_audio could never trigger.
-        self._last_mm = None
         self._capture_constants(sampling_extra_args, input_ids)
         return input_ids, positions
 
@@ -2318,10 +2399,11 @@ class Yue2ForCausalLM(nn.Module):
         for row, (req_id, comp, span) in enumerate(self._step_rows):
             if row >= len(extra_args):
                 break
-            if req_id in self._states:
+            args = extra_args[row] or {}
+            phase = str(args.get(KEY_PHASE, "semantic"))
+            if (state := self._states.get(req_id)) is not None and state.constants.phase == phase:
                 offset += span
                 continue
-            args = extra_args[row] or {}
             prefix = args.get(KEY_PREFIX_IDS)
             if isinstance(prefix, (list, tuple)) and prefix:
                 prefix_ids = [int(v) for v in prefix]
@@ -2341,7 +2423,6 @@ class Yue2ForCausalLM(nn.Module):
                 )
                 offset += span
                 continue
-            phase = str(args.get(KEY_PHASE, "semantic"))
             preset = ABC_SAMPLING if phase == "abc" else SEMANTIC_SAMPLING
             seed = args.get(KEY_SEED, DEFAULT_SEED)
             constants = _RowConstants(
@@ -2356,7 +2437,6 @@ class Yue2ForCausalLM(nn.Module):
                 max_audio_frames=int(args.get(KEY_MAX_AUDIO_FRAMES, preset["max_tokens"])),
                 seed=int(seed),
                 skip_synthesis=bool(args.get(KEY_SKIP_SYNTHESIS, phase == "abc")),
-                max_hold_steps=int(args.get(KEY_MAX_HOLD_STEPS, 0) or 0),
             )
             device = input_ids.device
             generator = torch.Generator(device=device if device.type != "mps" else "cpu")
@@ -2367,6 +2447,7 @@ class Yue2ForCausalLM(nn.Module):
                 prompt_len=prompt_len,
                 prefix_ids=prefix_ids,
                 generator=generator,
+                scheduler_managed=getattr(self, "emit_music_end_for_tail", False) and uses_scheduler_acoustic(args),
             )
             offset += span
 
@@ -2398,17 +2479,16 @@ class Yue2ForCausalLM(nn.Module):
 
     # ------------------------------------------------------------ sampler
 
-    def sample(self, logits: torch.Tensor, sampling_metadata: Any) -> SamplerOutput | None:
-        """Draw one token per decoding row with the request's own arithmetic.
-
-        The draw stays on the device: its ids reach the host through an
-        async copy that the NEXT call resolves, so the host never waits for
-        the GPU inside a decode step and async scheduling can overlap the
-        next step's preparation with this step's kernels. Every draw still
-        sees the full history (the previous draw is resolved first); only
-        acting on an end token or a full frame budget moves one step later.
-        """
+    def sample(
+        self,
+        logits: torch.Tensor,
+        sampling_metadata: Any,
+        *,
+        device_history: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+    ) -> SamplerOutput | None:
+        """Draw one token per row. The runner owns sampled-token readback."""
         del sampling_metadata
+        history, request_slots, total_lengths, input_tokens = device_history
         rows = int(logits.shape[0])
         # The runner's input_ids buffer is int32; long ids crash its scatter
         # when concurrent requests re-index rows.
@@ -2417,7 +2497,7 @@ class Yue2ForCausalLM(nn.Module):
         # copy. The pinned allocator tracks this copy's lifetime, so the buffer
         # can be retired without waiting for it or rewriting an in-flight copy.
         host_token_ids = torch.zeros((rows, 1), dtype=torch.int32, pin_memory=logits.is_cuda)
-        self._resolve_pending()
+        self._legacy_draws = {}
         self._synthesis.pump()
         if not self._step_rows:
             return SamplerOutput(
@@ -2441,48 +2521,28 @@ class Yue2ForCausalLM(nn.Module):
             if discarded:
                 continue
             accepted = max(0, comp + span - state.prompt_len)
-            self._reconcile_history(state, accepted)
             c = state.constants
+            if not state.scheduler_managed and not c.skip_synthesis:
+                self._reconcile_history(state, accepted)
             end = ABC_END if c.phase == "abc" else MUSIC_END
             if state.finished:
-                # Normally an async lookahead row the engine discards. If the
-                # scheduler dropped the step that emitted the end token (the
-                # request was preempted with it in flight), that step's audio
-                # was dropped too: deliver both again.
+                # Re-emit the end token if a preemption dropped the terminal step.
                 if state.end_len is not None and accepted < state.end_len:
-                    if state.delivered is not None:
-                        audio, truncated, error = state.delivered
-                        self._ship_audio(state.request_id, audio, truncated, error=error)
                     state.end_len = accepted + 1
                     host_token_ids[row, 0] = end
                 continue
             if state.finish_ready:
                 state.finish_ready = False
-                if self._hold_allowed(state):
-                    self._queue_synthesis(state)
-                    host_token_ids[row, 0] = HOLD_TOKEN
-                    continue
                 state.finished = True
                 state.end_len = accepted + 1
                 self._finish_request_safely(state, hit_end=not state.truncated)
                 host_token_ids[row, 0] = end
                 continue
-            if state.job is not None:
-                if state.job.done() or not self._hold_allowed(state):
-                    self._complete_synthesis(state)
-                    state.end_len = accepted + 1
-                    host_token_ids[row, 0] = end
-                else:
-                    state.hold_steps += 1
-                    host_token_ids[row, 0] = HOLD_TOKEN
-                continue
             if state.request_id not in self._decode_t0:
                 self._decode_t0[state.request_id] = time.perf_counter()
-            # With no penalty the window has no effect. Canonicalize it so
-            # equivalent groups cannot replay and overwrite the same graph's
-            # output buffers before their draws are collected below.
+            managed = state.scheduler_managed
             window = 0 if c.repetition_penalty == 1.0 else c.penalty_window
-            key = (c.phase, c.temperature, c.top_p, c.top_k, c.repetition_penalty, window)
+            key = (c.phase, c.temperature, c.top_p, c.top_k, c.repetition_penalty, window, managed)
             groups.setdefault(key, []).append((row, state))
         token_ids = host_token_ids.to(logits.device, non_blocking=True)
         if not groups:
@@ -2490,52 +2550,54 @@ class Yue2ForCausalLM(nn.Module):
 
         # Stage every small host input of this step in one pinned buffer and
         # move it with a single async copy: a pageable copy or a list index
-        # would make the host wait for the GPU. The previous step's copies
-        # have landed (_resolve_pending waited on its event), so the staging
-        # buffer can be rewritten.
+        # would make the host wait for the GPU. Give runner-owned history
+        # batches fresh staging storage, since they may have no D2H fence.
         plans = []
         flat: list[int] = []
-        for (phase, temperature, top_p, top_k, penalty, window), members in groups.items():
+        for (phase, temperature, top_p, top_k, penalty, window, managed), members in groups.items():
             vocab = PHASE_VOCAB[phase]
-            # With no penalty there is no history input: [-0:] would walk the
-            # entire history every step before discarding it at width=0.
-            windows = (
-                [] if penalty == 1.0 else [[vocab.col(t) for t in state.history[-window:]] for _, state in members]
-            )
-            # A fixed width (the preset window) keeps the sampler graph static.
-            width = 0 if penalty == 1.0 else window if window > 0 else max(map(len, windows))
-            block = [len(state.history) < state.constants.min_tokens for _, state in members]
-            # A request that still needs its song must not stop on its end
-            # token when drawn: the host only sees the draw next step.
-            end = ABC_END if phase == "abc" else MUSIC_END
-            held = [-1 if state.constants.skip_synthesis else end for _, state in members]
             base = len(flat)
-            flat += [row for row, _ in members] + block + held
-            for cols in windows if width else ():
-                flat += cols + [vocab.num_cols] * (width - len(cols))
-            plans.append((vocab, (temperature, top_p, top_k, penalty), members, base, width, any(block)))
-        if self._stage is None or self._stage.numel() < len(flat):
-            self._stage = torch.empty(max(len(flat), 1024), dtype=torch.long, pin_memory=True)
-        self._stage[: len(flat)].copy_(torch.as_tensor(flat))
-        staged = self._stage[: len(flat)].to(logits.device, non_blocking=True)
+            flat += [row for row, _ in members]
+            flat += [state.prompt_len for _, state in members]
+            flat += [state.constants.min_tokens for _, state in members]
+            flat += [state.constants.max_audio_frames for _, state in members]
+            plans.append((vocab, (temperature, top_p, top_k, penalty), members, base, window, managed))
+        # Device-history batches can have no D2H fence before the next call.
+        staging = torch.tensor(flat, dtype=torch.long, pin_memory=logits.is_cuda)
+        staged = staging.to(logits.device, non_blocking=True)
 
-        # Graphs share a pool and may replay in a different order from capture.
-        # Preserve each group's outputs outside that pool before replaying the
-        # next graph: its intermediates may alias the previous graph's outputs.
-        count = sum(len(members) for members in groups.values())
-        drawn = torch.empty((2, count), dtype=torch.long, device=logits.device)
-        emitted: list[torch.Tensor] = []
-        drawn_rows: list[int] = []
-        states: list[_RequestState] = []
-        for vocab, (temperature, top_p, top_k, penalty), members, base, width, blocks in plans:
+        for vocab, (
+            temperature,
+            top_p,
+            top_k,
+            penalty,
+        ), members, base, window, managed in plans:
             n = len(members)
             index = staged[base : base + n]
             rows_logits = logits if n == rows else logits.index_select(0, index)
-            window_cols = staged[base + 3 * n : base + 3 * n + n * width].view(n, width) if width else None
-            block_end = staged[base + n : base + 2 * n].bool() if blocks else None
+            slots = request_slots.index_select(0, index).long()
+            lengths = total_lengths.index_select(0, slots)
+            starts = staged[base + n : base + 2 * n]
+            minimum = staged[base + 2 * n : base + 3 * n]
+            block_end = lengths - starts < minimum
+            full_history = penalty != 1.0 and window <= 0
+            ragged = full_history and history.is_cuda
+            width = (0 if ragged else history.shape[1]) if full_history else window
+            # Legacy negative windows slice away the first -window phase tokens.
+            penalty_starts = starts - min(window, 0)
+            window_cols = vocab.history_columns(history, slots, lengths, penalty_starts, width) if width else None
             generators = [state.generator for _, state in members]
-            graph = self._sampler_graph(vocab, n, rows_logits, (temperature, top_p, top_k, penalty), width)
+            graph = self._sampler_graph(
+                vocab,
+                n,
+                rows_logits,
+                (temperature, top_p, top_k, penalty),
+                width,
+                history=history if ragged else None,
+            )
             if graph is not None:
+                if isinstance(graph, FullHistorySamplerGraph):
+                    graph.update_history(slots, lengths, penalty_starts)
                 ids, bad = graph(rows_logits, window_cols, block_end, generators)
             else:
                 ids, bad = sample_rows(
@@ -2548,31 +2610,46 @@ class Yue2ForCausalLM(nn.Module):
                     window_cols=window_cols,
                     block_end=block_end,
                     generators=generators,
+                    full_history=(history, slots, lengths, penalty_starts) if ragged else None,
                 )
-            offset = len(drawn_rows)
-            drawn[0, offset : offset + n].copy_(ids)
-            drawn[1, offset : offset + n].copy_(bad)
-            emitted.append(torch.where(ids == staged[base + 2 * n : base + 3 * n], HOLD_TOKEN, ids))
-            drawn_rows += [row for row, _ in members]
-            states += [state for _, state in members]
-        out = torch.cat(emitted).to(torch.int32)
-        if drawn_rows == list(range(rows)):
-            token_ids[:, 0] = out
-        else:
-            index = torch.cat([staged[base : base + len(m)] for _, _, m, base, _, _ in plans])
-            token_ids.view(-1).index_copy_(0, index, out)
+            if managed:
+                # The bridge/tail decision is made on the device because an
+                # async lookahead row's input token (the previous draw) is not
+                # known to the host yet. The deterministic override below is
+                # authoritative: a boundary row's output is fixed and it never
+                # updates history (managed rows never enter the pending D2H).
+                # Its generator advances once above because the per-row
+                # `exponential_` loop is host-side and the boundary mask is
+                # device-side; that draw is discarded and the generator is not
+                # used again for the phase, so it is harmless, not a semantics
+                # change.
+                inputs = input_tokens.index_select(0, index)
+                end_token = ABC_END if vocab.phase == "abc" else MUSIC_END
+                boundary = inputs == end_token
+                budget = staged[base + 3 * n : base + 4 * n]
+                cap = lengths - starts >= budget
+                ids = torch.where(cap, end_token, ids)
+                ids = torch.where(boundary, MUSIC_START if vocab.phase == "abc" else MUSIC_END, ids)
+                boundary = boundary | cap
+                bad = bad & ~boundary
+            else:
+                self._legacy_draws.update(
+                    (state.request_id, state) for _, state in members if not state.constants.skip_synthesis
+                )
+            torch._assert_async(~bad.any(), "YuE2 sampling scores are all -inf")
+            # Graph replay can overwrite ids. Copy each group to its output rows now.
+            if n == rows:
+                token_ids[:, 0].copy_(ids)
+            else:
+                token_ids[:, 0].index_copy_(0, index, ids.to(token_ids.dtype))
 
-        if self._pinned is None or self._pinned.shape[1] < count:
-            self._pinned = torch.empty((2, max(count, 64)), dtype=torch.long, pin_memory=True)
-        host = self._pinned.view(-1)[: 2 * count].view(2, count)
-        # Async into pinned memory; the next sample() call resolves it.
-        host.copy_(drawn, non_blocking=True)
-        event = torch.Event()
-        event.record()
-        self._pending = (event, host, states)
         return SamplerOutput(sampled_token_ids=token_ids, logprobs_tensors=None)
 
-    def _sampler_graph(self, vocab, rows, logits, preset, width) -> SamplerGraph | None:
+    def take_legacy_draws(self):
+        draws, self._legacy_draws = self._legacy_draws, {}
+        return draws
+
+    def _sampler_graph(self, vocab, rows, logits, preset, width, *, history=None) -> SamplerGraph | None:
         """Use a power-of-two bucket; bound captures for custom sampling presets.
 
         The serving presets are captured before vLLM profiles memory. Other
@@ -2581,16 +2658,28 @@ class Yue2ForCausalLM(nn.Module):
         if logits.device.type != "cuda":
             return None
         bucket = 1 << (rows - 1).bit_length()
-        key = (vocab.phase, bucket, logits.dtype, preset, width)
+        key = (vocab.phase, bucket, logits.dtype, preset, width, history.data_ptr() if history is not None else None)
         graph = self._sampler_graphs.get(key)
         if graph is None:
             if len(self._sampler_graphs) >= 2 * self._sampler_capacity.bit_length() + 8:
                 return None
             if self._sampler_graph_pool is None:
                 self._sampler_graph_pool = torch.cuda.graph_pool_handle()
-            graph = SamplerGraph(
-                vocab, bucket, logits.shape[1], logits.dtype, preset, width, logits.device, self._sampler_graph_pool
-            )
+            if history is None:
+                graph = SamplerGraph(
+                    vocab, bucket, logits.shape[1], logits.dtype, preset, width, logits.device, self._sampler_graph_pool
+                )
+            else:
+                graph = FullHistorySamplerGraph(
+                    vocab,
+                    bucket,
+                    logits.shape[1],
+                    logits.dtype,
+                    preset,
+                    logits.device,
+                    self._sampler_graph_pool,
+                    history,
+                )
             self._sampler_graphs[key] = graph
         return graph
 
@@ -2615,60 +2704,6 @@ class Yue2ForCausalLM(nn.Module):
 
     # ------------------------------------------------------------ async synthesis
 
-    def _hold_allowed(self, state: _RequestState) -> bool:
-        """May this request emit one more HOLD_TOKEN step?
-
-        Needs the caller's hold budget (and its max_tokens headroom) and room
-        in the context for the HOLD and the final end token.
-        """
-        c = state.constants
-        if c.skip_synthesis or state.hold_steps >= c.max_hold_steps or not torch.cuda.is_available():
-            return False
-        # prompt + frames + the drawn-end HOLD + holds so far + this HOLD + end
-        return state.prompt_len + len(state.history) + state.hold_steps + 3 <= self._max_model_len
-
-    def _song_iter(
-        self, prefix_ids: list[int], codec: list[int], seed: int, keep: list
-    ) -> Generator[torch.cuda.Event | None, None, torch.Tensor]:
-        """NAR + VAE for one song as work units; returns the device audio."""
-        latents = yield from synthesize_iter(self, prefix_ids, codec, seed, keep, self._synthesis.graph_pool)
-        keep.append(latents)
-        # Retire completed NAR buffers before allocating VAE workspace.
-        yield torch.cuda.Event()
-        return (yield from self._decode_latents_iter(latents))
-
-    def _queue_synthesis(self, state: _RequestState) -> None:
-        codec = [t - CODEC_OFFSET for t in state.history]
-        prefix_ids, seed = state.prefix_ids, state.constants.seed
-        job = _SynthesisJob(state.request_id, lambda keep: self._song_iter(prefix_ids, codec, seed, keep))
-        if not codec or min(codec) < 0 or max(codec) >= CODEC_SIZE:
-            job.error = RuntimeError("semantic history is empty or contains non-codec tokens")
-        state.job = job
-        state.hold_steps = 1
-        self._synthesis.submit(job)
-
-    def _complete_synthesis(self, state: _RequestState) -> None:
-        """Ship the song on this step (waiting for it if the hold ran out)."""
-        job = state.job
-        assert job is not None
-        audio, failed, waited = self._synthesis.complete(job)
-        state.job = None
-        state.finished = True
-        t0 = self._decode_t0.pop(state.request_id, None)
-        t_ar = (job.t_start - t0) if t0 is not None and job.t_start is not None else float("nan")
-        logger.debug(
-            "YUE2_TIMING req=%s phase=%s ar_tokens=%d ar_s=%.2f ar_tps=%.1f synth_s=%.2f hold_steps=%d waited=%s",
-            state.request_id,
-            state.constants.phase,
-            len(state.history),
-            t_ar,
-            len(state.history) / t_ar if t_ar else float("nan"),
-            (job.t_done - job.t_start) if job.t_start is not None and job.t_done is not None else 0.0,
-            state.hold_steps,
-            waited,
-        )
-        self._ship_audio(state.request_id, audio, state.truncated, error=failed)
-
     def _reconcile_history(self, state: _RequestState, accepted: int) -> None:
         """Drop in-flight draws the scheduler discarded on preemption.
 
@@ -2678,157 +2713,45 @@ class Yue2ForCausalLM(nn.Module):
         """
         if accepted >= len(state.history) + int(state.end_drawn):
             return
-        if state.job is not None:
-            self._synthesis.cancel(state.job)
-            state.job = None
         del state.history[accepted:]
         state.end_drawn = False
         state.finished = False
         state.end_len = None
-        state.delivered = None
-        state.hold_steps = 0
         state.truncated = state.constants.phase == "semantic" and len(state.history) >= state.constants.max_audio_frames
         state.finish_ready = state.truncated
 
-    def _resolve_pending(self) -> None:
-        """Apply the previous step's draws to the host-side request state."""
-        if self._pending is None:
-            return
-        event, host, states = self._pending
-        self._pending = None
-        event.synchronize()
-        ids, bad = host.tolist()
-        if any(bad):
-            raise RuntimeError("sampling scores are all -inf; check phase masking")
-        for state, token in zip(states, ids):
+    @staticmethod
+    def commit_legacy_draws(draws, output) -> None:
+        """Update synchronous synthesis state from the runner's materialized tokens."""
+        for request_id, tokens in zip(output.req_ids, output.sampled_token_ids, strict=True):
+            if not tokens or (state := draws.get(request_id)) is None:
+                continue
+            (token,) = tokens
             constants = state.constants
             if token == (ABC_END if constants.phase == "abc" else MUSIC_END):
-                state.end_drawn = True
+                state.end_drawn = state.finish_ready = True
                 state.truncated = False
-                if constants.skip_synthesis:
-                    # Emitted as drawn: the engine has already stopped it.
-                    state.finished = True
-                else:
-                    state.finish_ready = True
                 continue
             state.history.append(token)
             if constants.phase == "semantic" and len(state.history) >= constants.max_audio_frames:
-                state.truncated = True
-                state.finish_ready = True
+                state.truncated = state.finish_ready = True
 
     # ------------------------------------------------------------ audio
 
     def _finish_request_safely(self, state: _RequestState, *, hit_end: bool) -> None:
-        """Keep an NAR/VAE failure from escaping ``sample``.
-
-        The runner calls ``model.sample()`` with no error handling, so an
-        exception here (OOM in the ODE solve, non-finite VAE output) would
-        kill Stage-0 and take every live request down with it. Fail only
-        this request: ship an empty error-flagged clip that serving turns
-        into a 500.
-        """
-        try:
-            self._finish_request(state, hit_end=hit_end)
-        except (RuntimeError, ValueError, FloatingPointError):
-            # CPU synthesis also reports non-finite latents as FloatingPointError.
-            # Programming errors propagate on both CUDA completion paths.
-            logger.exception("YuE2 synthesis failed for req=%s; failing only this request", state.request_id)
-            self._ship_audio(state.request_id, torch.zeros((2, 0)), state.truncated, error=True)
-
-    def _finish_request(self, state: _RequestState, *, hit_end: bool) -> None:
-        """Solve the ODE and decode the song; abc-phase requests skip this."""
-        constants = state.constants
-        if constants.skip_synthesis or not state.history:
-            return
-        if torch.cuda.is_available():
-            # No hold headroom means wait now, but still use the serialized
-            # synthesis stream and its bounded in-flight work. Independent sync
-            # graphs would overlap a running job and accumulate private pools.
-            self._queue_synthesis(state)
-            state.hold_steps = 0
-            self._complete_synthesis(state)
-            return
-        codec = [t - CODEC_OFFSET for t in state.history]
-        if min(codec) < 0 or max(codec) >= CODEC_SIZE:
-            raise RuntimeError("semantic history contains non-codec tokens")
-        t0 = self._decode_t0.pop(state.request_id, None)
-        t_nar0 = time.perf_counter()
-        audio, t_nar, t_vae = self.synthesize_song(state.prefix_ids, codec, constants.seed)
-        t_ar = (t_nar0 - t0) if t0 is not None else float("nan")
-        logger.debug(
-            "YUE2_TIMING req=%s phase=%s ar_tokens=%d ar_s=%.2f ar_tps=%.1f nar_s=%.2f vae_s=%.2f",
-            state.request_id,
-            constants.phase,
-            len(state.history),
-            t_ar,
-            len(state.history) / t_ar if t_ar else float("nan"),
-            t_nar,
-            t_vae,
-        )
-        self._ship_audio(state.request_id, audio, state.truncated)
-        del hit_end
-
-    def _ship_audio(self, req_id: str, audio: torch.Tensor, truncated: bool, *, error: bool = False) -> None:
-        """Append the finished song to the CURRENT step's mm payload in place.
-
-        make_omni_output already ran for this step (it ships the sparse marker
-        with empty lists), and the runner assembles per-request payloads only
-        after sample(), so mutating the same dict here is picked up by the
-        sparse routing on the request's last step in the output batch. Leaving
-        the payload for a later step would drop it: the request is gone by
-        then (gepard_talker flushes at its last step for the same reason).
-        The request keeps a reference until the engine finishes it, in case
-        the scheduler drops this step (see ``_RequestState.end_len``).
-        """
-        state = self._states.get(req_id)
-        if state is not None:
-            state.delivered = (audio, truncated, error)
-        mm = self._last_mm
-        if mm is None:
-            # No forward built a payload this step; fall back to the queue.
-            self._audio_queue.append((req_id, audio, truncated, error))
-            return
-        mm["model_outputs"].append(audio)
-        mm["sr"].append(torch.tensor(SAMPLE_RATE, dtype=torch.int32))
-        meta = mm["meta"]
-        meta["req_id"].append(req_id)
-        # Keep the flags ints, not strs: the wire payload is tensor-only
-        # (_ensure_tensor_values) and a string would be dropped before serving.
-        meta["truncated"].append(int(truncated))
-        meta["error"].append(int(error))
+        raise NotImplementedError("YuE2 serving must provide acoustic submission")
 
     def make_omni_output(self, model_outputs: torch.Tensor | OmniOutput, **kwargs: Any) -> OmniOutput:
         if isinstance(model_outputs, OmniOutput):
             return model_outputs
-        by_req: dict[str, torch.Tensor] = {}
-        truncated: dict[str, bool] = {}
-        failed: dict[str, bool] = {}
-        for req_id, audio, is_truncated, is_error in self._audio_queue:
-            by_req[req_id] = audio
-            truncated[req_id] = is_truncated
-            failed[req_id] = is_error
-        self._audio_queue.clear()
-        ready = list(by_req)
-        sr = torch.tensor(SAMPLE_RATE, dtype=torch.int32)
-        # The sparse marker rides EVERY step, even ones that decoded nothing
-        # (req_id=[] is the legal zero-audio shape): without it the runner
-        # falls back to the dense pooler payload, whose per-step hidden states
-        # land under this stage's "audio" key and the driver receives hidden
-        # states instead of the decoded waveform (gepard_talker precedent).
-        mm: dict[str, Any] = {
-            "model_outputs": [by_req[r] for r in ready],
-            "sr": [sr for _ in ready],
-            "meta": {
-                "req_id": ready,
-                "sparse_audio": ["1"],
-                "truncated": [int(truncated[r]) for r in ready],
-                "error": [int(failed[r]) for r in ready],
+        return OmniOutput(
+            text_hidden_states=model_outputs,
+            multimodal_outputs={
+                "model_outputs": [],
+                "sr": [],
+                "meta": {"req_id": [], "sparse_audio": ["1"], "truncated": [], "error": []},
             },
-        }
-        # sample() runs after this each step and appends finished songs into
-        # this very dict (see _ship_audio); keep the handle for it.
-        self._last_mm = mm
-        return OmniOutput(text_hidden_states=model_outputs, multimodal_outputs=mm)
+        )
 
     def on_requests_finished(self, finished_req_ids: Iterable[str]) -> None:
         # Runs at the start of execute_model, after the previous step's
@@ -2836,11 +2759,7 @@ class Yue2ForCausalLM(nn.Module):
         finished = {_request_key(rid) for rid in finished_req_ids}
         for req_id in finished:
             state = self._states.pop(req_id, None)
-            if state is not None and state.job is not None:
-                # Aborted mid-synthesis.
-                self._synthesis.cancel(state.job)
-                state.job = None
-            if state is not None and not state.finished:
+            if state is not None and not state.finished and not state.constants.skip_synthesis:
                 logger.warning(
                     "YuE2 request %s ended without an end token or its frame "
                     "budget (aborted or preempted); no audio was produced.",

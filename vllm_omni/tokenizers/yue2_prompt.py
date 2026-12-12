@@ -85,8 +85,7 @@ def semantic_frames(generated: list[int]) -> list[int]:
     ids = list(generated)
     if ids and ids[-1] == MUSIC_END:
         ids.pop()
-    # The model emits HOLD_TOKEN on the step it draws MUSIC_END (it acts on
-    # its draws one step late) and while the song is synthesized.
+    # Accept trailing HOLD tokens from legacy semantic output.
     while ids and ids[-1] == HOLD_TOKEN:
         ids.pop()
     return [t - CODEC_OFFSET for t in ids]

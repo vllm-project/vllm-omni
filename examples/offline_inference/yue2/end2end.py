@@ -27,10 +27,10 @@ import torch
 
 from vllm_omni import Omni
 from vllm_omni.model_executor.models.yue2.yue2 import (
+    ABC_END,
     ABC_SAMPLING,
     CONTEXT,
     KEY_MAX_AUDIO_FRAMES,
-    KEY_MAX_HOLD_STEPS,
     KEY_MIN_TOKENS,
     KEY_PENALTY_WINDOW,
     KEY_PHASE,
@@ -77,8 +77,7 @@ def sampling_params(engine, *, phase, seed, max_frames, prompt_ids):
     else:
         # Acoustic completion no longer consumes AR tokens.
         params.max_tokens = min(max_frames + 2, CONTEXT - len(prompt_ids))
-        params.extra_args[KEY_MAX_HOLD_STEPS] = 0
-    params.stop_token_ids = list(STOP_TOKEN_IDS)
+    params.stop_token_ids = [ABC_END] if phase == "abc" else list(STOP_TOKEN_IDS)
     params.detokenize = False
     return params
 

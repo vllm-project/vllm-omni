@@ -140,10 +140,24 @@ def _http_speech(
 @pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
-@pytest.mark.parametrize("cfg_scale", [1.0, 1.5], ids=["unguided", "paired-cfg"])
-@pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
+@pytest.mark.parametrize(
+    ("omni_server", "cfg_scale"),
+    [
+        pytest.param(tts_server_params[0].values[0], 1.0, id="unguided"),
+        pytest.param(
+            OmniServerParams(
+                model=MODEL,
+                stage_config_path=get_deploy_config_path("yue2.yaml"),
+                server_args=["--disable-log-stats", "--stage-overrides", '{"0":{"async_scheduling":false}}'],
+            ),
+            1.5,
+            id="paired-cfg",
+        ),
+    ],
+    indirect=["omni_server"],
+)
 def test_yue2_automatic_abc_to_audio(omni_server, cfg_scale: float) -> None:
-    """Replace an ABC prompt under the same ID, then synthesize on V2.
+    """Transition from ABC to semantic under the same ID, then synthesize on V2.
 
     A short ABC budget exercises truncation propagation. The semantic budget
     equals its minimum length, so the truncation flag must be true regardless
@@ -319,7 +333,6 @@ async def test_yue2_preemption_and_synthesis_abort(chunked, enforce_eager, monke
         ABC_END,
         EOD,
         KEY_MAX_AUDIO_FRAMES,
-        KEY_MAX_HOLD_STEPS,
         KEY_MIN_TOKENS,
         KEY_PHASE,
         KEY_PREFIX_IDS,
@@ -382,7 +395,6 @@ async def test_yue2_preemption_and_synthesis_abort(chunked, enforce_eager, monke
                 KEY_SEED: seed,
                 KEY_MAX_AUDIO_FRAMES: frames,
                 KEY_MIN_TOKENS: frames,
-                KEY_MAX_HOLD_STEPS: 1000 - len(prefix) - frames - 1,
             },
         )
         audio = []
@@ -406,7 +418,7 @@ async def test_yue2_preemption_and_synthesis_abort(chunked, enforce_eager, monke
         abc_prefix = abc_prefix_ids(tokenizer.encode, CAPTION, LYRICS, "melody")
         params = SamplingParams(
             max_tokens=64,
-            stop_token_ids=STOP_TOKEN_IDS,
+            stop_token_ids=[ABC_END],
             detokenize=False,
             extra_args={
                 KEY_PHASE: "abc",
@@ -430,9 +442,6 @@ async def test_yue2_preemption_and_synthesis_abort(chunked, enforce_eager, monke
         await asyncio.wait_for(asyncio.gather(*tasks), timeout=600)
         observations = await probe()
         assert observations["preemptions"] > 0, observations
-        # Rollback count is diagnostic: recompute can catch a discarded row up
-        # before the next accepted model row without truncating model history.
-        # Direct rollback behavior stays pinned in test_yue2_request_state.py.
         assert observations["checked_rows"] >= 4 * frames, observations
         assert observations["mixed_steps"] > 0, observations
         if enforce_eager:
@@ -444,8 +453,8 @@ async def test_yue2_preemption_and_synthesis_abort(chunked, enforce_eager, monke
         tasks.append(cancelled)
         deadline = asyncio.get_running_loop().time() + 120
         while not (await probe())["synthesis_started"]:
-            assert not cancelled.done(), "song finished before the active-job cancellation probe"
-            assert asyncio.get_running_loop().time() < deadline, "NAR job never started"
+            assert not cancelled.done(), "song finished before the active NAR cancellation probe"
+            assert asyncio.get_running_loop().time() < deadline, "NAR velocity never executed"
             await asyncio.sleep(0.05)
         cancelled.cancel()
         with pytest.raises(asyncio.CancelledError):

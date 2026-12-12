@@ -31,6 +31,17 @@ from vllm_omni.model_executor.models.yue2.yue2 import (
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
+
+def test_device_history_uses_row_slots_and_excludes_phase_prefix():
+    vocab = PHASE_VOCAB["semantic"]
+    history = torch.tensor([[CODEC_OFFSET, CODEC_OFFSET + 2, 0, 0], [42, ABC_END, CODEC_OFFSET + 3, CODEC_OFFSET + 3]])
+    columns = vocab.history_columns(history, torch.tensor([1, 0]), torch.tensor([4, 2]), torch.tensor([2, 1]), 3)
+    assert columns.tolist() == [
+        [vocab.num_cols, vocab.col(CODEC_OFFSET + 3), vocab.col(CODEC_OFFSET + 3)],
+        [vocab.num_cols, vocab.num_cols, vocab.col(CODEC_OFFSET + 2)],
+    ]
+
+
 # Each step draws from the full 184704-word vocabulary on CPU. Production
 # min_tokens is 32 for ABC and 200 for semantic; the block is a history-length
 # compare, so cross a short floor instead of repeating that count.

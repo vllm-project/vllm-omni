@@ -36,7 +36,6 @@ def phase_params(prefix, phase, seed, budget):
             "yue2_prefix_ids": list(prefix),
             "yue2_skip_synthesis": phase == "abc",
             "yue2_max_audio_frames": budget,
-            "yue2_max_hold_steps": 0,
             **{
                 f"yue2_{key}": preset[key]
                 for key in ("temperature", "top_p", "top_k", "repetition_penalty", "penalty_window", "min_tokens")
