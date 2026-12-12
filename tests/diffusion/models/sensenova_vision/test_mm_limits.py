@@ -405,6 +405,40 @@ def _wire_embed_fakes(inst, calls: dict) -> None:
     inst._end_of_image_id = 151653
 
 
+def test_transform_is_in_cache_key_and_encoder_fields(mocker):
+    from vllm.multimodal.processing.inputs import ProcessorInputs
+
+    proc = object.__new__(OmniSenseNovaVisionMultiModalProcessor)
+    mocker.patch.object(bagel_module.OmniBagelMultiModalProcessor, "apply", side_effect=lambda inputs, ctx: inputs)
+    mocker.patch.object(
+        bagel_module.OmniBagelMultiModalProcessor, "_apply_hf_processor_main", side_effect=lambda *_: {}
+    )
+    image = Image.new("RGB", (300, 200))
+    hashes = []
+    for count in (1, 2):
+        items = MultiModalDataItems({"img2img": bagel_module.Img2ImgProcessorItems([image] * count)})
+        inputs = proc.apply(ProcessorInputs(prompt=[], mm_data_items=items), None)
+        hashes.append(inputs.get_mm_hashes("snv", "sha256")["img2img"][0])
+        fields = proc._apply_hf_processor_main(items, inputs.hf_processor_mm_kwargs)
+        config = proc._get_mm_fields_config(fields, {})
+        batch = MultiModalKwargsItems.from_hf_inputs(fields, config)
+        assert [bool(item["img2img_recon3d"].data) for item in batch["img2img"]] == [count > 1] * count
+    assert hashes[0] != hashes[1]
+
+
+@pytest.mark.parametrize("flags", [[False, False], [True], [False, True]])
+def test_encoder_geometry_is_per_item(flags):
+    model = _model_stub()
+    _wire_embed_fakes(model, {})
+    outputs = model.embed_multimodal(
+        pixel_values_img2img=torch.zeros(len(flags), 3, 200, 300),
+        img2img_recon3d=torch.tensor(flags),
+    )
+    for output, recon in zip(outputs, flags, strict=True):
+        vae, vit, *_ = _sensenova_img2img_token_counts(200, 300, num_images=2 if recon else 1)
+        assert len(output) == vae + vit
+
+
 def test_embed_single_image_uses_default_vae_grid() -> None:
     inst = _model_stub()
     calls: dict = {}
@@ -425,7 +459,7 @@ def test_embed_multi_image_uses_recon3d_vae_grid() -> None:
     calls: dict = {}
     _wire_embed_fakes(inst, calls)
 
-    inst._process_img2img_input({"pixel_values": torch.zeros(1, 2, 3, 200, 300)})
+    inst._process_img2img_input({"pixel_values": torch.zeros(1, 2, 3, 200, 300), "recon3d": [True, True]})
 
     assert calls.get("stride") is None, "multi-view must not take the default transform"
     assert calls.get("vit_default") is None, "multi-view must not take the default ViT transform"
@@ -464,7 +498,9 @@ def test_placeholder_matches_runtime_embeddings(num_images, tokenizer, info_ctx)
     model = _model_stub()
     calls: dict[str, list[tuple[int, int]]] = {}
     _wire_embed_fakes(model, calls)
-    embeddings = model._process_img2img_input({"pixel_values": torch.zeros(1, num_images, 3, 200, 300)})
+    embeddings = model._process_img2img_input(
+        {"pixel_values": torch.zeros(1, num_images, 3, 200, 300), "recon3d": [num_images > 1] * num_images}
+    )
     lengths = _img2img_placeholder_lengths(proc, tokenizer, [(300, 200)] * num_images)
     # The separator token remains text, outside the VAE and ViT embedding ranges.
     assert lengths == [embedding.shape[0] + 1 for embedding in embeddings]
