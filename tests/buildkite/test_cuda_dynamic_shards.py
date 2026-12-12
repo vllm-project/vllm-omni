@@ -1021,6 +1021,16 @@ def test_shard_planning_respects_pytest_ignore(tmp_path: Path, with_timings: boo
     assert not (tmp_path / "timings" / "file-shards").exists()
 
 
+def test_ignore_glob_matches_the_path_relative_to_the_invocation_directory(tmp_path: Path) -> None:
+    nested = "tests/sub/test_model_slow.py"
+    path = tmp_path / nested
+    path.parent.mkdir(parents=True)
+    path.write_text("def test_example(): pass\n", encoding="utf-8")
+
+    assert discover_test_files("pytest tests --ignore-glob='*_slow.py'", tmp_path) == []
+    assert discover_test_files("pytest tests --ignore-glob=test_model_slow.py", tmp_path) == [nested]
+
+
 def test_discover_test_files_preserves_explicit_ignore_glob_targets(tmp_path: Path) -> None:
     test_dir = tmp_path / "tests" / "ignored"
     test_dir.mkdir(parents=True)
