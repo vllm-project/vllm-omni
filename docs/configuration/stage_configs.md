@@ -345,18 +345,15 @@ The profile requires one GPU, synchronous scheduling, and disabled prefix
 caching and external KV transfer. See the [YuE2 recipe](gh-file:recipes/m-a-p/YuE2-3B.md).
 
 The default Drama 3 / Fish-Omni profile resolves both the AR and DAC stages
-to Model Runner V2. End-to-end speech generation on this profile is unvalidated.
+to Model Runner V2. CUDA Weekly selects its generation, voice cloning,
+streaming and concurrency tests. AMD serving coverage remains deferred.
 
 LFM3-Omni and LFM3-Audio share a temporal stage whose
 per-request state cannot be initialized during V2 warmup. Configuration
 resolution rejects their speech and text profiles before loading weights.
-The retired Fish-Omni and LFM3-Omni serving E2E tests covered speech generation,
-voice cloning, streaming, concurrency and request validation across those
-workflows. Retained Fish AR and LFM3-Omni component tests are not complete V2
-serving replacements; LFM3-Audio uses a different checkpoint and profile.
-Drama jobs are removed from CUDA Weekly and AMD CI. The Merge matrix also
-excludes VibeVoice, whose offline decoder depends on V1 post-sampling hooks.
-These exclusions do not count as passing V2 model tests.
+The Merge matrix also excludes VibeVoice, whose offline decoder depends
+on V1 post-sampling hooks. These exclusions do not count as passing V2
+model tests.
 
 Retiring V1 dispatch also reduces the following Weekly CI coverage:
 
