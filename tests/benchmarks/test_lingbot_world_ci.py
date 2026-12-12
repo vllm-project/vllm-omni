@@ -53,6 +53,7 @@ def test_rocm_profile_reuses_cuda_capture_workload():
         **{key: value for key, value in cuda.items() if key not in ("precision_baseline", "score_floors")},
         "platform": "rocm",
         "hardware": "MI300",
+        "deploy_config": "tests/e2e/accuracy/lingbot_world/configs/usp2_compiled.yaml",
     }
 
 
@@ -328,9 +329,7 @@ def test_fixed_worker_threads_also_reach_precision_capture(tmp_path: Path, monke
         tmp_path / "model",
         tmp_path / "precision.npz",
         {
-            "height": 480,
-            "width": 832,
-            "precision_timeout_s": 600,
+            **runner.load_settings(runner.ROOT / "tests/e2e/accuracy/lingbot_world/configs/cuda.json", tmp_path),
             "cpu_threads_per_worker": 1,
         },
     )
@@ -340,6 +339,15 @@ def test_fixed_worker_threads_also_reach_precision_capture(tmp_path: Path, monke
     assert all(options["env"][name] == "1" for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"))
     assert options["env"]["VLLM_OMNI_AR_DIFFUSION_KV_GATHER"] == "0"
     assert options["env"]["AR_DIFFUSION_KV_SCRATCH_BLOCKS_PER_BRANCH"] == "0"
+
+
+@pytest.mark.parametrize("change", [{"width": 640}, {"precision": "float16"}])
+def test_precision_rejects_deployment_mismatch(tmp_path, change):
+    from tests.e2e.accuracy.lingbot_world import runner
+
+    settings = runner.load_settings(runner.ROOT / "tests/e2e/accuracy/lingbot_world/configs/cuda.json", tmp_path)
+    with pytest.raises(runner.RegressionError, match="deployment"):
+        runner._capture(tmp_path / "model", tmp_path / "precision.npz", {**settings, **change})
 
 
 def evaluator_repository(root: Path):
@@ -637,8 +645,14 @@ def test_ready_evaluator_rejects_changed_opencv_without_reinstall(tmp_path, monk
     assert all(p.read_bytes() == value for p, value in original.items())
 
 
-@pytest.mark.parametrize("platform,cards", [("cuda", 2), ("npu", 4)])
-def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
+@pytest.mark.parametrize(
+    ("platform", "cards", "deploy"),
+    [
+        ("cuda", 2, "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml"),
+        ("npu", 4, "tests/e2e/accuracy/lingbot_world/configs/npu_usp4_offload.yaml"),
+    ],
+)
+def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards, deploy):
     import yaml
 
     profile = json.loads((ROOT / f"tests/e2e/accuracy/lingbot_world/configs/{platform}.json").read_text())
@@ -650,12 +664,17 @@ def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
             platform in mark.get("hardware_marks", {}).get("res", {}) for mark in test["mark"] if isinstance(mark, dict)
         )
     )
-    assert entry["server_params"]["serve_args"]["deploy-config"] == profile["deploy_config"]
+    assert entry["server_params"]["serve_args"]["deploy-config"] == profile["deploy_config"] == deploy
     assert profile["cards"] == profile["dies"] == profile.get("reserved_cards", cards) == cards
-    stage = yaml.safe_load((ROOT / profile["deploy_config"]).read_text())["stages"][0]
+    args = server_arguments(profile)
+    assert args[args.index("--deploy-config") + 1] == str(ROOT / deploy)
+    (stage,) = yaml.safe_load((ROOT / deploy).read_text())["stages"]
+    (params,) = entry["benchmark_params"]
     assert stage["devices"] == ",".join(map(str, range(cards)))
     assert stage["parallel_config"]["sequence_parallel_size"] == cards
     assert stage["parallel_config"]["ulysses_degree"] == cards
     assert stage["parallel_config"]["tensor_parallel_size"] == stage["parallel_config"]["ring_degree"] == 1
-    assert stage["model_config"]["ar_diffusion_height"] == profile["height"] == 480
-    assert stage["model_config"]["ar_diffusion_width"] == profile["width"] == 832
+    model = stage["model_config"]
+    assert model["ar_diffusion_height"] == profile["height"] == params["realtime_video_height"] == 480
+    assert model["ar_diffusion_width"] == profile["width"] == params["realtime_video_width"] == 832
+    assert model.get("lingbot_sp2_fast_path", False) is (platform == "cuda")

@@ -2107,15 +2107,21 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         )
         assert f"workload_image={args.realtime_video_image}" in args.metadata
         assert "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2" in args.metadata
-        assert kwargs["baseline_config"] == configs[len(calls) - 1]["benchmark_params"][0]["baseline"]
+        config = configs[len(calls) - 1]
+        deploy = config["server_params"]["serve_args"]["deploy-config"]
+        assert f"deploy_config={deploy}" in args.metadata
+        assert kwargs["baseline_config"] == config["benchmark_params"][0]["baseline"]
         assert args.backend == args.dataset_name == "realtime-video"
         return _realtime_video_perf_record()
 
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
-    expected = [("cuda", "H100", 2, "usp2_compiled.yaml"), ("npu", "A2", 4, "npu_usp4_offload.yaml")]
+    expected = [
+        ("cuda", "H100", 2, "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml"),
+        ("npu", "A2", 4, "tests/e2e/accuracy/lingbot_world/configs/npu_usp4_offload.yaml"),
+    ]
     for config, (platform, resource, cards, deploy) in zip(configs, expected, strict=True):
         assert config["mark"][0]["hardware_marks"] == {"res": {platform: resource}, "num_cards": cards}
-        assert config["server_params"]["serve_args"]["deploy-config"].endswith(deploy)
+        assert config["server_params"]["serve_args"]["deploy-config"] == deploy
         params = config["benchmark_params"][0]
         assert set(params["baseline"]) == {resource}
         monkeypatch.setattr(runner, "get_runtime_resource_label", lambda resource=resource: resource)

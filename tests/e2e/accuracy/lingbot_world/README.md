@@ -13,7 +13,7 @@ floors is rejected.
   `49a7059849dd235e26ce43221bf33c06ea2f7ba7` (A2 generation, H100 scoring).
   The largest per-dimension difference against CUDA build 19532 was 0.0499.
 
-### Qualify ROCm accuracy
+## Qualify ROCm accuracy
 
 AMD NIGHTLY captures the same pinned checkpoint, three scenes, SP2 topology and
 fixed-input VAE replay on two MI300-family GPUs. The advisory step publishes
@@ -98,16 +98,23 @@ model and workload are separate from the CUDA evaluator hardware.
 Capture records the installed vLLM and PyTorch versions in `model.json` and
 `generation.json`. NPU capture also records `torch-npu` and `vllm-ascend`.
 
-CUDA generation uses two H100 GPUs with Ulysses/SP=2. NPU uses the existing
-four-device A2 configuration, followed by the same scorers on a CUDA worker.
+CUDA performance and accuracy runs share
+`vllm_omni/deploy/lingbot_world_v2_stepwise.yaml` on two H100 GPUs
+with Ulysses SP=2. The serving workers require SageAttention built for
+SM90 with the `_fused` and `_qattn_sm90` extensions, plus Triton with Gluon.
+The single-device Wan VAE probe checks the deployment geometry and BF16
+dtype against the fixed-latent baseline.
+NPU uses the four-device A2 configuration, followed by the same scorers on a
+CUDA worker.
 Evaluator dependencies, source revisions and weight checksums remain pinned.
 `requirements/video-quality.in` and `requirements/video-quality.txt` describe
 the independent WBench/VBench evaluator environment. They are not model
 documentation or default inference dependencies; provisioning syncs the lock
 into a separate Python 3.12 virtual environment for the older evaluator APIs.
 
-CUDA check (requires two H100 GPUs, pinned model assets and evaluator cache
-or network access for initial provisioning):
+Run the CUDA check with two H100 GPUs, the worker dependencies above, and
+the pinned model assets and evaluator cache. Initial provisioning may need
+network access.
 
 ```bash
 python -m pytest -sv --run-level full_model \
