@@ -2401,6 +2401,29 @@ stages:
         assert deploy.stages[1].devices == "1"
 
     @pytest.mark.parametrize(
+        ("deploy_name", "platform", "expected_dtype"),
+        [
+            ("step_audio_2.yaml", "cuda", None),
+            ("step_audio_2.yaml", "npu", None),
+            ("step_audio_2_base.yaml", "cuda", None),
+            ("step_audio_2_base.yaml", "npu", None),
+            ("step_audio_2_async_chunk.yaml", "cuda", None),
+            ("step_audio_2_async_chunk.yaml", "npu", None),
+        ],
+    )
+    def test_step_audio2_stage1_platform_dtype(self, monkeypatch, deploy_name: str, platform: str, expected_dtype):
+        from vllm_omni import platforms
+
+        monkeypatch.setattr(platforms.current_omni_platform, "device_name", platform)
+        deploy = _apply_platform_overrides(
+            load_deploy_config(Path(get_deploy_config_path(deploy_name))), platform=platform
+        )
+        pipeline = resolve_pipeline_config("step_audio_2")
+        assert pipeline is not None
+        stage1 = next(stage for stage in merge_pipeline_deploy(pipeline, deploy) if stage.stage_id == 1)
+        assert stage1.yaml_engine_args.get("dtype") == expected_dtype
+
+    @pytest.mark.parametrize(
         ("yaml_name", "platform", "enabled"),
         [
             ("qwen3_omni_moe.yaml", "cuda", True),

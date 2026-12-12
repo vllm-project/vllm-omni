@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import io
+import math
 import os
 import threading
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -171,6 +173,136 @@ def _build_hift() -> HiFTGenerator:
     )
 
 
+def _parse_bool_env(name: str) -> bool | None:
+    """Parse an optional boolean environment variable (``1/true/yes/on`` vs ``0/false/no/off``)."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return None
+    val = raw.strip().lower()
+    if val in ("1", "true", "yes", "on"):
+        return True
+    if val in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean value for {name}={raw!r}")
+
+
+class _TrtDiTEstimatorAdapter(nn.Module):
+    """Drop-in wrapper around CosyVoice2's DiT estimator backed by ``TrtDiTStepper``.
+
+    Intercepts both ``forward_chunk`` (streaming) and ``forward`` (non-streaming)
+    without patching the pip-installed ``cosyvoice2`` package. Falls back to the
+    underlying torch estimator if an input exceeds the compiled TRT profile or
+    carries a non-trivial padding mask.
+    """
+
+    def __init__(self, torch_estimator: nn.Module, trt_stepper: Any):
+        super().__init__()
+        self._torch_estimator = torch_estimator
+        self._trt_stepper = trt_stepper
+        self._fallback_warned = False
+        self._cached_mask: torch.Tensor | None = None
+        self._cached_mask_version: int = -1
+        self._cached_mask_valid: bool = False
+
+    def __getattr__(self, name: str) -> Any:
+        try:
+            return super().__getattr__(name)
+        except AttributeError:
+            return getattr(self._torch_estimator, name)
+
+    def _within_profile(self, batch: int, chunk: int, cache_frames: int) -> bool:
+        return (
+            batch <= self._trt_stepper.max_batch
+            and chunk <= self._trt_stepper.max_len
+            and cache_frames <= self._trt_stepper.max_cache_len
+        )
+
+    def _warn_fallback_once(self, reason: str) -> None:
+        if not self._fallback_warned:
+            self._fallback_warned = True
+            logger.warning("Step-Audio2 DiT TRT falling back to PyTorch estimator: %s", reason)
+
+    def forward_chunk(
+        self,
+        x: torch.Tensor,
+        mu: torch.Tensor,
+        t: torch.Tensor,
+        spks: torch.Tensor,
+        cond: torch.Tensor,
+        cnn_cache: torch.Tensor | None = None,
+        att_cache: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        batch = int(x.shape[0])
+        chunk = int(x.shape[2])
+        cache_frames = int(att_cache.shape[3]) if att_cache is not None else 0
+        if not self._within_profile(batch, chunk, cache_frames):
+            self._warn_fallback_once(
+                f"forward_chunk shape (batch={batch}, chunk={chunk}, cache={cache_frames}) exceeds TRT profile"
+            )
+            return self._torch_estimator.forward_chunk(
+                x=x,
+                mu=mu,
+                t=t,
+                spks=spks,
+                cond=cond,
+                cnn_cache=cnn_cache,
+                att_cache=att_cache,
+            )
+        out, new_cnn, new_att = self._trt_stepper.step(
+            x=x,
+            mu=mu,
+            t=t,
+            spks=spks,
+            cond=cond,
+            cnn_cache=cnn_cache,
+            att_cache=att_cache,
+        )
+        return out.to(mu.dtype), new_cnn, new_att
+
+    def reset_mask_cache(self) -> None:
+        self._cached_mask = None
+        self._cached_mask_version = -1
+        self._cached_mask_valid = False
+
+    def _mask_all_valid(self, mask: torch.Tensor) -> bool:
+        mask_version = int(getattr(mask, "_version", -1))
+        if mask is not self._cached_mask or mask_version != self._cached_mask_version:
+            self._cached_mask = mask
+            self._cached_mask_version = mask_version
+            self._cached_mask_valid = bool(mask.min().item() > 0)
+        return self._cached_mask_valid
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        mask: torch.Tensor | None,
+        mu: torch.Tensor,
+        t: torch.Tensor,
+        spks: torch.Tensor | None = None,
+        cond: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        batch = int(x.shape[0])
+        chunk = int(x.shape[2])
+        can_use_trt = spks is not None and cond is not None and self._within_profile(batch, chunk, 0)
+        if can_use_trt and mask is not None:
+            can_use_trt = self._mask_all_valid(mask)
+        if not can_use_trt:
+            self._warn_fallback_once(
+                f"forward shape (batch={batch}, chunk={chunk}) or mask incompatible with TRT profile"
+            )
+            return self._torch_estimator.forward(x, mask, mu, t, spks=spks, cond=cond)
+        out, _, _ = self._trt_stepper.step(
+            x=x,
+            mu=mu,
+            t=t,
+            spks=spks,
+            cond=cond,
+            cnn_cache=None,
+            att_cache=None,
+        )
+        return out.to(mu.dtype)
+
+
 class StepAudio2Token2WavCore(nn.Module):
     """Core Token2Wav model - handles token to waveform conversion"""
 
@@ -196,6 +328,8 @@ class StepAudio2Token2WavCore(nn.Module):
         self._spk_model = None
         self._flow = None
         self._hift = None
+        self._trt_dit_config: dict[str, Any] | None = None
+        self._trt_dit_stepper: Any = None
         # Private stream for the campplus forward (see _forward_spk_embedding).
         self._spk_stream = None
         self._spk_event = None
@@ -264,12 +398,19 @@ class StepAudio2Token2WavCore(nn.Module):
             # Before ``.to(self.device)``: the buffers never reach the device.
             released = drop_upstream_chunk_att_buffers(self._flow)
             logger.info("Dropped the upstream flow chunk attention buffers (%.1f MiB)", released / 2**20)
-        if self.float16:
+        if self.float16 and self.device.type == "cuda":
             self._flow.half()
+        elif self.float16:
+            logger.warning(
+                "Token2Wav float16 is only supported on CUDA; keeping Flow in float32 on device %s",
+                self.device,
+            )
         self._flow.load_state_dict(
             torch.load(f"{self.model_path}/flow.pt", map_location="cpu", weights_only=True), strict=True
         )
         self._flow.to(self.device).eval()
+        if self._trt_dit_config is not None:
+            self._install_trt_dit_adapter()
         self._hift = _build_hift()
 
         hift_state_dict = {
@@ -375,6 +516,64 @@ class StepAudio2Token2WavCore(nn.Module):
         self._spk_model = get_campplus_trt(
             f"{self.model_path}/campplus.onnx", device=self.device, cpu_reference=cpu_reference
         )
+
+    def _install_trt_dit_adapter(self) -> None:
+        """Build (or reuse cached) TRT DiT engine and wrap ``self._flow.decoder.estimator``."""
+        cfg = self._trt_dit_config
+        if cfg is None or self._flow is None:
+            return
+        decoder = getattr(self._flow, "decoder", None)
+        estimator = getattr(decoder, "estimator", None)
+        if estimator is None or isinstance(estimator, _TrtDiTEstimatorAdapter):
+            return
+        from vllm_omni.model_executor.models.step_audio2.step_audio2_dit_trt import build_dit_trt_stepper
+
+        trt_stepper = build_dit_trt_stepper(
+            estimator,
+            device=self.device,
+            dtype=cfg["dtype"],
+            max_batch=cfg["max_batch"],
+            max_len=cfg["max_len"],
+            max_cache_len=cfg["max_cache_len"],
+            cache_dir=cfg["cache_dir"],
+        )
+        self._trt_dit_stepper = trt_stepper
+        decoder.estimator = _TrtDiTEstimatorAdapter(estimator, trt_stepper)
+        logger.info(
+            "Step-Audio2 Token2Wav: DiT estimator running on TensorRT "
+            "(dtype=%s, max_batch=%d, max_len=%d, max_cache_len=%d)",
+            cfg["dtype"],
+            cfg["max_batch"],
+            cfg["max_len"],
+            cfg["max_cache_len"],
+        )
+
+    def enable_trt_dit(
+        self,
+        *,
+        dtype: torch.dtype = torch.float16,
+        max_batch: int = 16,
+        max_len: int = 3000,
+        max_cache_len: int = 1000,
+        cache_dir: str | None = None,
+    ) -> None:
+        """Enable TensorRT acceleration for the Flow Matching DiT estimator.
+
+        Deliberately stays lazy if models have not been loaded yet so callers
+        can invoke it during ``__init__`` without forcing eager model loading.
+        """
+        if self.device.type != "cuda":
+            logger.warning("Step-Audio2 Token2Wav: ignoring enable_trt_dit on non-CUDA device %s", self.device)
+            return
+        self._trt_dit_config = {
+            "dtype": dtype,
+            "max_batch": int(max_batch),
+            "max_len": int(max_len),
+            "max_cache_len": int(max_cache_len),
+            "cache_dir": cache_dir,
+        }
+        if self._models_loaded:
+            self._install_trt_dit_adapter()
 
     def enable_device_spk_embedding(self, *, use_trt: bool = True) -> None:
         """Swap the CPU onnxruntime campplus session for an on-device model.
@@ -622,6 +821,19 @@ class StepAudio2Token2WavCore(nn.Module):
 
         return prompt_speech_tokens, prompt_speech_tokens_lens, spk_emb, prompt_mels, prompt_mels_lens
 
+    def _flow_autocast(self):
+        """Return the autocast context for Flow/DiT execution.
+
+        Only CUDA enables FP16 autocast; FP32 mode explicitly disables autocast
+        so an outer caller's autocast block cannot leak into Flow, while
+        non-CUDA devices use a no-op context.
+        """
+        if self.device.type != "cuda":
+            return nullcontext()
+        if not self.float16:
+            return torch.amp.autocast("cuda", enabled=False)
+        return torch.amp.autocast("cuda", dtype=torch.float16)
+
     def forward(
         self, generated_speech_tokens: list, prompt_wav: str, return_bytes: bool = True
     ) -> torch.Tensor | bytes:
@@ -645,19 +857,24 @@ class StepAudio2Token2WavCore(nn.Module):
             [generated_speech_tokens.shape[1]], dtype=torch.int32, device=self.device
         )
 
-        with torch.amp.autocast(str(self.device.type), dtype=torch.float16 if self.float16 else torch.float32):
-            mel = self.flow.inference(
-                generated_speech_tokens,
-                generated_speech_tokens_lens,
-                prompt_speech_tokens,
-                prompt_speech_tokens_lens,
-                prompt_mels,
-                prompt_mels_lens,
-                spk_emb,
-                self.n_timesteps,
-            )
+        with self._flow_autocast():
+            try:
+                mel = self.flow.inference(
+                    generated_speech_tokens,
+                    generated_speech_tokens_lens,
+                    prompt_speech_tokens,
+                    prompt_speech_tokens_lens,
+                    prompt_mels,
+                    prompt_mels_lens,
+                    spk_emb,
+                    self.n_timesteps,
+                )
+            finally:
+                estimator = getattr(getattr(self.flow, "decoder", None), "estimator", None)
+                if isinstance(estimator, _TrtDiTEstimatorAdapter):
+                    estimator.reset_mask_cache()
 
-        wav, _ = self.hift.inference(speech_feat=mel)
+        wav, _ = self.hift.inference(speech_feat=mel.float())
 
         if return_bytes:
             output = io.BytesIO()
@@ -682,15 +899,16 @@ class StepAudio2Token2WavCore(nn.Module):
             )
 
         pre_lookahead = DEFAULT_STREAM_CONFIG.pre_lookahead_len
-        state.stream_cache = self.flow.setup_cache(
-            torch.cat(
-                [prompt_speech_tokens, prompt_speech_tokens[:, :pre_lookahead]],
-                dim=1,
-            ),
-            prompt_mels,
-            spk_emb,
-            n_timesteps=self.n_timesteps,
-        )
+        with self._flow_autocast():
+            state.stream_cache = self.flow.setup_cache(
+                torch.cat(
+                    [prompt_speech_tokens, prompt_speech_tokens[:, :pre_lookahead]],
+                    dim=1,
+                ),
+                prompt_mels,
+                spk_emb,
+                n_timesteps=self.n_timesteps,
+            )
         state.hift_cache_dict = {
             "mel": torch.zeros(1, prompt_mels.shape[2], 0, device=self.device),
             "source": torch.zeros(1, 1, 0, device=self.device),
@@ -722,10 +940,7 @@ class StepAudio2Token2WavCore(nn.Module):
         else:
             token_tensor = torch.tensor([audio_tokens], dtype=torch.int32, device=self.device)
 
-        with torch.amp.autocast(
-            str(self.device.type),
-            dtype=torch.float16 if self.float16 else torch.float32,
-        ):
+        with self._flow_autocast():
             chunk_mel, state.stream_cache = self.flow.inference_chunk(
                 token=token_tensor,
                 spk=spk_emb,
@@ -747,11 +962,20 @@ class StepAudio2Token2WavCore(nn.Module):
             )
 
         # ---- HiFT vocoder with overlap-add ----
+        return self._run_hift_chunk(chunk_mel, last_chunk, state)
+
+    def _run_hift_chunk(
+        self,
+        chunk_mel: torch.Tensor,
+        last_chunk: bool,
+        state: _StreamState,
+    ) -> torch.Tensor:
+        """Run HiFT vocoder with overlap-add and update *state*'s HiFT caches."""
         hift_cache_mel = state.hift_cache_dict["mel"]
         hift_cache_source = state.hift_cache_dict["source"]
         hift_cache_speech = state.hift_cache_dict["speech"]
 
-        mel = torch.cat([hift_cache_mel, chunk_mel], dim=2)
+        mel = torch.cat([hift_cache_mel, chunk_mel.float()], dim=2)
         speech, source = self.hift.inference(mel, hift_cache_source)
 
         if hift_cache_speech.shape[-1] > 0:
@@ -768,6 +992,191 @@ class StepAudio2Token2WavCore(nn.Module):
 
         return speech.squeeze(0)
 
+    def _solve_batched_cfm_bucket(
+        self,
+        items: list[dict[str, Any]],
+    ) -> None:
+        """Run one batched Euler CFM solve across compatible streaming items.
+
+        All items in *items* share the same ``chunk_len`` (``mu.shape[2]``) and
+        ``att_cache_len`` so their DiT estimator calls fuse into a single
+        ``2 * B`` batch (hitting ``TrtDiTStepper`` when TRT is enabled).
+        """
+        decoder = self.flow.decoder
+        estimator = decoder.estimator
+        batch_size = len(items)
+        n_timesteps = self.n_timesteps
+        cfg_rate = float(getattr(decoder, "inference_cfg_rate", 0.7))
+
+        mu = torch.cat([item["mu"] for item in items], dim=0)
+        spks = torch.cat([item["spk"] for item in items], dim=0)
+        cond = torch.cat([item["cond"] for item in items], dim=0)
+        chunk_len = int(mu.shape[2])
+
+        rand_noise = getattr(decoder, "rand_noise", None)
+        if rand_noise is not None and rand_noise.shape[2] >= chunk_len:
+            x = rand_noise[:, :, :chunk_len].to(device=mu.device, dtype=mu.dtype).repeat(batch_size, 1, 1)
+        else:
+            x = torch.randn_like(mu)
+
+        t_span = torch.linspace(0.0, 1.0, n_timesteps + 1, device=mu.device, dtype=mu.dtype)
+        if getattr(decoder, "t_scheduler", "cosine") == "cosine":
+            t_span = 1.0 - torch.cos(0.5 * math.pi * t_span)
+
+        mu_in = torch.cat([mu, torch.zeros_like(mu)], dim=0)
+        spks_in = torch.cat([spks, torch.zeros_like(spks)], dim=0)
+        cond_in = torch.cat([cond, torch.zeros_like(cond)], dim=0)
+
+        per_item_new_cnn: list[list[torch.Tensor]] = [[] for _ in range(batch_size)]
+        per_item_new_att: list[list[torch.Tensor]] = [[] for _ in range(batch_size)]
+
+        t = t_span[0]
+        dt = t_span[1] - t_span[0]
+        for step in range(1, len(t_span)):
+            step_idx = step - 1
+            cnn_slices = [item["est_cnn"][step_idx] for item in items if item["est_cnn"] is not None]
+            att_slices = [item["est_att"][step_idx] for item in items if item["est_att"] is not None]
+
+            if len(cnn_slices) == batch_size:
+                batched_cnn = torch.cat(
+                    [c[:, 0:1] for c in cnn_slices] + [c[:, 1:2] for c in cnn_slices],
+                    dim=1,
+                )
+            else:
+                batched_cnn = None
+
+            if len(att_slices) == batch_size:
+                batched_att = torch.cat(
+                    [a[:, 0:1] for a in att_slices] + [a[:, 1:2] for a in att_slices],
+                    dim=1,
+                )
+            else:
+                batched_att = None
+
+            dphi_dt, new_cnn, new_att = estimator.forward_chunk(
+                x=torch.cat([x, x], dim=0),
+                mu=mu_in,
+                t=t.expand(2 * batch_size),
+                spks=spks_in,
+                cond=cond_in,
+                cnn_cache=batched_cnn,
+                att_cache=batched_att,
+            )
+            dphi_dt, cfg_dphi_dt = dphi_dt.chunk(2, dim=0)
+            dphi_dt = (1.0 + cfg_rate) * dphi_dt - cfg_rate * cfg_dphi_dt
+            x = x + dt * dphi_dt
+            t = t + dt
+            if step < len(t_span) - 1:
+                dt = t_span[step + 1] - t
+
+            for i in range(batch_size):
+                per_item_new_cnn[i].append(
+                    torch.cat([new_cnn[:, i : i + 1], new_cnn[:, batch_size + i : batch_size + i + 1]], dim=1)
+                )
+                per_item_new_att[i].append(
+                    torch.cat([new_att[:, i : i + 1], new_att[:, batch_size + i : batch_size + i + 1]], dim=1)
+                )
+
+        for i, item in enumerate(items):
+            item["chunk_mel"] = x[i : i + 1]
+            item["new_est_cnn"] = torch.stack(per_item_new_cnn[i], dim=0)
+            item["new_est_att"] = torch.stack(per_item_new_att[i], dim=0)
+
+    def stream_chunks_batch_for(
+        self,
+        batch_items: list[tuple[list[int] | torch.Tensor, str, bool, _StreamState]],
+        *,
+        use_batched_cfm: bool = True,
+    ) -> list[torch.Tensor]:
+        """Process multiple concurrent streaming requests in one forward call.
+
+        Compatible requests (matching mel chunk length and estimator attention
+        cache length) are grouped into buckets and each bucket is solved via
+        ``_solve_batched_cfm_bucket`` (single-item calls skip this path via
+        ``stream_chunk_for``).
+        """
+        if not batch_items:
+            return []
+        if len(batch_items) == 1 or not use_batched_cfm:
+            return [
+                self.stream_chunk_for(tokens, prompt_wav=prompt_wav, last_chunk=last_chunk, state=state)
+                for tokens, prompt_wav, last_chunk, state in batch_items
+            ]
+
+        prepared: list[dict[str, Any]] = []
+        buckets: dict[tuple[int, int], list[dict[str, Any]]] = {}
+
+        with self._flow_autocast():
+            for idx, (audio_tokens, prompt_wav, last_chunk, state) in enumerate(batch_items):
+                if state.stream_cache is None:
+                    raise ValueError("stream_cache not initialised – call setup_stream_for() first")
+                if prompt_wav not in self.cache:
+                    self.cache[prompt_wav] = self._prepare_prompt(prompt_wav)
+                _, _, spk_emb, prompt_mels, _ = self.cache[prompt_wav]
+
+                if isinstance(audio_tokens, torch.Tensor):
+                    token_tensor = audio_tokens.reshape(1, -1).to(device=self.device, dtype=torch.int32).clone()
+                else:
+                    token_tensor = torch.tensor([audio_tokens], dtype=torch.int32, device=self.device)
+
+                cache = state.stream_cache
+                spk_proj = self.flow.spk_embed_affine_layer(torch.nn.functional.normalize(spk_emb, dim=1))
+                tok_emb = self.flow.input_embedding(token_tensor)
+                h, new_conf_cnn, new_conf_att = self.flow.encoder.forward_chunk(
+                    xs=tok_emb,
+                    last_chunk=last_chunk,
+                    cnn_cache=cache["conformer_cnn_cache"],
+                    att_cache=cache["conformer_att_cache"],
+                )
+                h = self.flow.encoder_proj(h)
+                mu = h.transpose(1, 2).contiguous()
+                cond = torch.zeros_like(mu)
+
+                est_att = cache.get("estimator_att_cache")
+                att_len = int(est_att.shape[4]) if est_att is not None else 0
+                item = {
+                    "idx": idx,
+                    "state": state,
+                    "last_chunk": last_chunk,
+                    "prompt_mels": prompt_mels,
+                    "mu": mu,
+                    "spk": spk_proj,
+                    "cond": cond,
+                    "new_conf_cnn": new_conf_cnn,
+                    "new_conf_att": new_conf_att,
+                    "est_cnn": cache.get("estimator_cnn_cache"),
+                    "est_att": est_att,
+                }
+                prepared.append(item)
+                buckets.setdefault((int(mu.shape[2]), att_len), []).append(item)
+
+            for bucket in buckets.values():
+                self._solve_batched_cfm_bucket(bucket)
+
+        waveforms: list[torch.Tensor | None] = [None] * len(batch_items)
+        keep = DEFAULT_STREAM_CONFIG.estimator_cache_keep
+        for item in prepared:
+            state = item["state"]
+            prompt_mels = item["prompt_mels"]
+            est_att = item["new_est_att"]
+            if est_att is not None and est_att.shape[4] > (prompt_mels.shape[1] + keep):
+                est_att = torch.cat(
+                    [
+                        est_att[:, :, :, :, : prompt_mels.shape[1]],
+                        est_att[:, :, :, :, -keep:],
+                    ],
+                    dim=4,
+                )
+            state.stream_cache = {
+                "conformer_cnn_cache": item["new_conf_cnn"],
+                "conformer_att_cache": item["new_conf_att"],
+                "estimator_cnn_cache": item["new_est_cnn"],
+                "estimator_att_cache": est_att,
+            }
+            waveforms[item["idx"]] = self._run_hift_chunk(item["chunk_mel"], item["last_chunk"], state)
+
+        return [w for w in waveforms if w is not None]
+
     @staticmethod
     def reset_stream_for(state: _StreamState) -> None:
         """Clear streaming caches for the given state."""
@@ -779,6 +1188,8 @@ class StepAudio2Token2WavCore(nn.Module):
 
 class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
     """vLLM-compatible wrapper for Step-Audio2 Token2Wav"""
+
+    requires_request_ids = True
 
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_prefix={
@@ -801,36 +1212,116 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
                 model_name_or_path = hf_api().snapshot_download(model_name_or_path)
             model_path = f"{model_name_or_path}/token2wav"
 
-        float16 = getattr(self.config, "token2wav_float16", False)
-
         device = "cuda"
         if hasattr(vllm_config, "device_config") and vllm_config.device_config:
             device = str(vllm_config.device_config.device)
 
-        self.token2wav = StepAudio2Token2WavCore(model_path=model_path, float16=float16, device=device)
-
-        # Match the MiniCPM-o wiring: on NPU run the campplus speaker embedding
-        # on device (torch, weights from the same campplus.onnx) instead of the
-        # per-request CPU onnxruntime session (~120-155ms host time each).
         from vllm_omni.platforms import current_omni_platform
 
-        if current_omni_platform.is_npu():
-            self.token2wav.enable_device_spk_embedding()
-            logger.info("Step-Audio2 Token2Wav: campplus speaker embedding running on device (torch)")
+        is_cuda = device.startswith("cuda") and current_omni_platform.is_cuda()
+        is_npu = current_omni_platform.is_npu()
+
+        env_fp16 = _parse_bool_env("STEP_AUDIO2_TOKEN2WAV_FLOAT16")
+        if env_fp16 is not None:
+            float16 = env_fp16
+        elif hasattr(self.config, "token2wav_float16") and self.config.token2wav_float16 is not None:
+            float16 = bool(self.config.token2wav_float16)
+        else:
+            stage_dtype = getattr(vllm_config.model_config, "dtype", None)
+            float16 = stage_dtype == torch.float16 and is_cuda
+
+        self.token2wav = StepAudio2Token2WavCore(model_path=model_path, float16=float16, device=device)
+
+        env_trt = _parse_bool_env("STEP_AUDIO2_TOKEN2WAV_TRT")
+        use_trt = env_trt if env_trt is not None else bool(getattr(self.config, "token2wav_trt", False))
+        if use_trt and is_cuda:
+            dtype_name = (
+                os.environ.get("STEP_AUDIO2_TOKEN2WAV_TRT_DTYPE")
+                or str(getattr(self.config, "token2wav_trt_dtype", "fp16"))
+            ).lower()
+            trt_dtype = torch.float32 if dtype_name in ("fp32", "float32") else torch.float16
+            trt_max_batch = int(
+                os.environ.get("STEP_AUDIO2_TOKEN2WAV_TRT_MAX_BATCH")
+                or getattr(self.config, "token2wav_trt_max_batch", 16)
+            )
+            trt_max_len = int(
+                os.environ.get("STEP_AUDIO2_TOKEN2WAV_TRT_MAX_LEN")
+                or getattr(self.config, "token2wav_trt_max_len", 3000)
+            )
+            trt_max_cache_len = int(
+                os.environ.get("STEP_AUDIO2_TOKEN2WAV_TRT_MAX_CACHE_LEN")
+                or getattr(self.config, "token2wav_trt_max_cache_len", 1000)
+            )
+            trt_cache_dir = os.environ.get("STEP_AUDIO2_TOKEN2WAV_TRT_CACHE_DIR") or getattr(
+                self.config, "token2wav_trt_cache_dir", None
+            )
+            self.token2wav.enable_trt_dit(
+                dtype=trt_dtype,
+                max_batch=trt_max_batch,
+                max_len=trt_max_len,
+                max_cache_len=trt_max_cache_len,
+                cache_dir=trt_cache_dir,
+            )
+
+        env_device_spk = _parse_bool_env("STEP_AUDIO2_TOKEN2WAV_DEVICE_SPK")
+        if env_device_spk is not None:
+            use_device_spk = env_device_spk
+        else:
+            use_device_spk = bool(getattr(self.config, "token2wav_device_spk", use_trt if is_cuda else False))
+
+        if use_device_spk and is_npu:
+            self.token2wav.enable_device_spk_embedding(use_trt=False)
+            logger.info("Step-Audio2 Token2Wav: campplus speaker embedding running on NPU (torch)")
+        elif use_device_spk and is_cuda:
+            env_spk_trt = _parse_bool_env("STEP_AUDIO2_TOKEN2WAV_SPK_TRT")
+            want_spk_trt = (
+                env_spk_trt if env_spk_trt is not None else bool(getattr(self.config, "token2wav_spk_trt", use_trt))
+            )
+            if want_spk_trt:
+                try:
+                    self.token2wav.enable_device_spk_embedding(use_trt=True)
+                    logger.info("Step-Audio2 Token2Wav: campplus speaker embedding running on CUDA (TensorRT)")
+                except Exception as exc:
+                    logger.warning(
+                        "Step-Audio2 Token2Wav: TRT speaker embedding unavailable (%s); falling back to CUDA torch",
+                        exc,
+                    )
+                    self.token2wav.enable_device_spk_embedding(use_trt=False)
+            else:
+                self.token2wav.enable_device_spk_embedding(use_trt=False)
+                logger.info("Step-Audio2 Token2Wav: campplus speaker embedding running on CUDA (torch)")
+
+        env_batched_cfm = _parse_bool_env("STEP_AUDIO2_TOKEN2WAV_BATCHED_CFM")
+        self._use_batched_cfm = (
+            env_batched_cfm
+            if env_batched_cfm is not None
+            else bool(getattr(self.config, "token2wav_batched_cfm", True))
+        )
 
         self.have_multimodal_outputs = True
         # Required for the runner to pass async_chunk info via
         # runtime_additional_information on every forward step.
         self.enable_update_additional_information = True
 
-        # Per-request streaming states (ordered list matching batch order).
-        self._stream_states: list[_StreamState] = []
+        self._stream_states_by_req: dict[str, _StreamState] = {}
 
         # Resolve default prompt wav path from model directory.
         # Priority: env var > {model_dir}/assets/default_female.wav > bare filename (cwd)
         self._default_prompt_wav = self._resolve_prompt_wav(model_name_or_path)
 
         self.make_empty_intermediate_tensors = lambda: None
+
+    @property
+    def _stream_states(self) -> list[_StreamState]:
+        """Legacy view of tracked per-request streaming states."""
+        return list(self._stream_states_by_req.values())
+
+    def on_requests_finished(self, finished_req_ids: Iterable[str]) -> None:
+        """Release per-request streaming caches for finished or aborted requests."""
+        for req_id in finished_req_ids:
+            state = self._stream_states_by_req.pop(str(req_id), None)
+            if state is not None:
+                self.token2wav.reset_stream_for(state)
 
     @staticmethod
     def _resolve_prompt_wav(model_root: str) -> str:
@@ -964,88 +1455,179 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
     # Async-chunk streaming forward
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _extract_request_id(
+        info: dict[str, Any],
+        runner_request_ids: list[Any] | None,
+        index: int,
+    ) -> str | None:
+        if runner_request_ids is not None and index < len(runner_request_ids) and runner_request_ids[index] is not None:
+            return str(runner_request_ids[index])
+        meta = info.get("meta")
+        if isinstance(meta, dict):
+            req_id = meta.get("request_id") or meta.get("req_id")
+            if req_id is not None:
+                return str(req_id[0] if isinstance(req_id, list) else req_id)
+        req_id = info.get("request_id") or info.get("req_id")
+        if req_id is not None:
+            return str(req_id[0] if isinstance(req_id, list) else req_id)
+        return None
+
+    @staticmethod
+    def _extract_per_request_tokens(
+        input_ids: torch.Tensor,
+        runtime_additional_information: list[dict[str, Any]],
+        active_indices: list[int],
+        seq_token_counts: list[int] | None,
+    ) -> list[torch.Tensor]:
+        """Extract audio token tensors for each active request in batch order."""
+        explicit: list[torch.Tensor | None] = []
+        for idx in active_indices:
+            info = runtime_additional_information[idx]
+            codes = info.get("codes")
+            tok = codes.get("audio") if isinstance(codes, dict) else None
+            if tok is None:
+                tok = info.get("audio_tokens")
+            if tok is not None:
+                explicit.append(tok if isinstance(tok, torch.Tensor) else torch.tensor(tok, dtype=torch.long))
+            else:
+                explicit.append(None)
+        if all(t is not None for t in explicit):
+            return [t.flatten() for t in explicit if t is not None]
+
+        if len(active_indices) == 1 and seq_token_counts is None:
+            return [input_ids.flatten()]
+
+        if seq_token_counts is not None and len(seq_token_counts) == len(runtime_additional_information):
+            flat = input_ids.flatten()
+            offsets: list[tuple[int, int]] = []
+            cursor = 0
+            for count in seq_token_counts:
+                c = int(count)
+                offsets.append((cursor, cursor + c))
+                cursor += c
+            return [flat[offsets[idx][0] : offsets[idx][1]] for idx in active_indices]
+
+        if input_ids.dim() == 2 and input_ids.shape[0] == len(runtime_additional_information):
+            return [input_ids[idx].flatten() for idx in active_indices]
+
+        raise RuntimeError(
+            "Token2Wav async_chunk batch>1 requires per-request token boundaries "
+            "(seq_token_counts, 2D input_ids, or codes.audio/audio_tokens in runtime_additional_information)."
+        )
+
     def _forward_async_chunk(
         self,
         input_ids: torch.Tensor,
         runtime_additional_information: list[dict[str, Any]],
         **kwargs: Any,
     ) -> OmniOutput:
-        """Handle one async_chunk forward step (batch=1).
+        """Handle one async_chunk forward step for 1 or more concurrent requests.
 
         The end-of-stream flag is encoded as ``left_context_size == 1``
         (the only field the framework transparently forwards from the
         async_chunk payload to ``request.additional_information``).
         """
-        # --- batch=1 guard ---
-        batch_size = sum(1 for info in runtime_additional_information if _get_left_context_size(info) is not None)
-        if batch_size != 1:
-            raise RuntimeError(
-                f"Token2Wav async_chunk only supports batch=1, got {batch_size}. "
-                "Batch>1 requires framework support for batch_req_ids."
-            )
-
-        info = next(info for info in runtime_additional_information if _get_left_context_size(info) is not None)
-        last_chunk = _get_left_context_size(info) == 1
-
-        # --- Manage single stream state ---
-        # If the previous request was preempted (setup_done but not finished),
-        # its stale caches must be discarded before we start a new session.
-        if self._stream_states and not self._stream_states[0].finished:
-            state = self._stream_states[0]
-            if state.setup_done and not last_chunk:
-                # Heuristic: a non-last chunk arriving into an already-active
-                # state that we did NOT set up this call means a new request
-                # reused the slot.  For a genuinely continuing request the
-                # state is fine; we cannot distinguish without request IDs,
-                # so we only forcibly reset on an explicit new-session signal
-                # (setup_done=True but stream_cache already consumed all
-                # previous data -- detected below when stream_chunk fails).
-                pass
-        if not self._stream_states or self._stream_states[0].finished:
-            self._stream_states = [_StreamState()]
-        state = self._stream_states[0]
-
-        # --- Extract audio tokens ---
-        # Kept on device; stream_chunk_for takes the tensor directly.
-        audio_tokens = input_ids.flatten()
-
-        # Empty chunk (e.g. EOF with no audio tokens)
-        if audio_tokens.numel() == 0:
-            if state.setup_done:
-                self.token2wav.reset_stream_for(state)
-            else:
-                state.finished = True
+        active_indices = [
+            i for i, info in enumerate(runtime_additional_information) if _get_left_context_size(info) is not None
+        ]
+        batch_size = len(active_indices)
+        if batch_size == 0:
             return OmniOutput(
                 text_hidden_states=None,
                 multimodal_outputs={"model_outputs": [torch.zeros(1, dtype=torch.float32)]},
             )
 
+        runner_request_ids = kwargs.get("request_ids")
+        seq_token_counts = kwargs.get("seq_token_counts")
+
+        req_ids: list[str] = []
+        for idx in active_indices:
+            rid = self._extract_request_id(runtime_additional_information[idx], runner_request_ids, idx)
+            if rid is None:
+                if batch_size > 1:
+                    raise RuntimeError(
+                        f"Token2Wav async_chunk batch={batch_size} requires request_ids "
+                        "to isolate per-request streaming caches."
+                    )
+                rid = "__default__"
+            req_ids.append(rid)
+
+        per_req_tokens = self._extract_per_request_tokens(
+            input_ids,
+            runtime_additional_information,
+            active_indices,
+            seq_token_counts,
+        )
+
+        if len(self._stream_states_by_req) > 256:
+            stale = [k for k, st in self._stream_states_by_req.items() if st.finished and k not in req_ids]
+            for k in stale:
+                del self._stream_states_by_req[k]
+
         prompt_wav = self._default_prompt_wav
-        if not os.path.exists(prompt_wav):
-            raise FileNotFoundError(f"Token2Wav: prompt_wav file not found: {prompt_wav}")
 
-        try:
-            if not state.setup_done:
-                logger.info("Token2Wav: initialising streaming caches")
-                self.token2wav.setup_stream_for(prompt_wav, state)
+        outputs: list[torch.Tensor | None] = [None] * batch_size
+        non_empty_batch: list[tuple[int, str, torch.Tensor, bool, _StreamState]] = []
 
-            waveform = self.token2wav.stream_chunk_for(
-                audio_tokens,
-                prompt_wav=prompt_wav,
-                last_chunk=last_chunk,
-                state=state,
-            )
-        except Exception:
-            logger.exception("Token2Wav: stream error, resetting state")
-            self.token2wav.reset_stream_for(state)
-            raise
+        for out_pos, (idx, rid, audio_tokens) in enumerate(zip(active_indices, req_ids, per_req_tokens)):
+            info = runtime_additional_information[idx]
+            last_chunk = _get_left_context_size(info) == 1
 
-        if last_chunk:
-            self.token2wav.reset_stream_for(state)
+            state = self._stream_states_by_req.get(rid)
+            if state is None or state.finished:
+                state = _StreamState()
+                self._stream_states_by_req[rid] = state
+
+            if audio_tokens.numel() == 0:
+                if state.setup_done:
+                    self.token2wav.reset_stream_for(state)
+                else:
+                    state.finished = True
+                outputs[out_pos] = torch.zeros(1, dtype=torch.float32)
+                continue
+
+            non_empty_batch.append((out_pos, rid, audio_tokens, last_chunk, state))
+
+        if non_empty_batch:
+            if not os.path.exists(prompt_wav):
+                raise FileNotFoundError(f"Token2Wav: prompt_wav file not found: {prompt_wav}")
+
+            try:
+                for _, rid, _, _, state in non_empty_batch:
+                    if not state.setup_done:
+                        logger.info("Token2Wav: initialising streaming caches for req=%s", rid)
+                        self.token2wav.setup_stream_for(prompt_wav, state)
+
+                if len(non_empty_batch) == 1:
+                    out_pos, _, audio_tokens, last_chunk, state = non_empty_batch[0]
+                    waveform = self.token2wav.stream_chunk_for(
+                        audio_tokens,
+                        prompt_wav=prompt_wav,
+                        last_chunk=last_chunk,
+                        state=state,
+                    )
+                    outputs[out_pos] = waveform.detach().cpu().contiguous()
+                else:
+                    batch_waveforms = self.token2wav.stream_chunks_batch_for(
+                        [(tok, prompt_wav, last_c, st) for _, _, tok, last_c, st in non_empty_batch],
+                        use_batched_cfm=self._use_batched_cfm,
+                    )
+                    for (out_pos, _, _, _, _), waveform in zip(non_empty_batch, batch_waveforms):
+                        outputs[out_pos] = waveform.detach().cpu().contiguous()
+            except Exception:
+                logger.exception("Token2Wav: stream error, resetting states")
+                for _, _, _, _, state in non_empty_batch:
+                    self.token2wav.reset_stream_for(state)
+                raise
+
+            for _, _, _, last_chunk, state in non_empty_batch:
+                if last_chunk:
+                    self.token2wav.reset_stream_for(state)
 
         return OmniOutput(
             text_hidden_states=None,
-            multimodal_outputs={"model_outputs": [waveform.detach().cpu().contiguous()]},
+            multimodal_outputs={"model_outputs": [w for w in outputs if w is not None]},
         )
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
