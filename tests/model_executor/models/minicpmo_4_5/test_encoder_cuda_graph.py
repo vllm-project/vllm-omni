@@ -8,11 +8,14 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
-from vllm_omni.model_executor.models.minicpmo_4_5.encoder_cuda_graph import EncoderCudaGraph
+from vllm_omni.model_executor.models.minicpmo_4_5.encoder_cuda_graph import EncoderCudaGraph, _ExactShapeEncoder
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
+    Resampler,
     SiglipVisionConfig,
     SiglipVisionTransformer,
+    _encode_vision_packed,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.vision_fused import VisionGraphEncoder
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.core_model]
@@ -27,6 +30,54 @@ def _make_graph(forward, **kwargs):
     config.model_config = ModelConfig.__new__(ModelConfig)
     config.model_config.multimodal_config = MultiModalConfig()
     return EncoderCudaGraph(forward, config, **kwargs)
+
+
+@pytest.mark.cpu
+def test_exact_shape_postprocess_can_borrow_replay_storage():
+    output = torch.ones(2, 8)
+    adapter = _ExactShapeEncoder(torch.sin, (output,), output.shape)
+    borrowed: dict[int, torch.Tensor] = {}
+    owned: dict[int, torch.Tensor] = {}
+    adapter.postprocess_encoder_output({"default": output}, [0], [2], borrowed)
+    adapter.postprocess_encoder_output({"default": output}, [0], [2], owned, clone=True)
+    assert borrowed[0] is output
+    output.zero_()
+    torch.testing.assert_close(owned[0], torch.ones_like(output))
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@torch.inference_mode()
+def test_packed_vision_replay_retains_outputs_in_same_bucket():
+    config = SiglipVisionConfig(
+        hidden_size=32, intermediate_size=64, num_hidden_layers=1, num_attention_heads=4, image_size=8, patch_size=2
+    )
+    config._attn_implementation = "sdpa"
+    vpm = SiglipVisionTransformer(config).eval().to("cuda")
+    resampler = Resampler(num_queries=4, embed_dim=32, num_heads=4, max_size=(4, 4)).eval().to("cuda")
+    graph = VisionGraphEncoder(vpm, resampler, batch_sizes=(2, 4))
+
+    def pixels(count):
+        return list(torch.randn(count, 3, 2, 8, device="cuda").unbind())
+
+    def encode(parts, graph_encoder=None):
+        return _encode_vision_packed(vpm, resampler, parts, [(2, 2)] * len(parts), 8, graph_encoder)
+
+    first, full, second, oversized = pixels(3), pixels(4), pixels(3), pixels(5)
+    expected = encode(first)
+    for _ in range(2):
+        torch.testing.assert_close(encode(first, graph), expected)
+        assert not graph._managers
+    retained = encode(first, graph)
+    manager = graph._managers[(2, 2, 4)]
+    torch.testing.assert_close(retained, expected)
+    torch.testing.assert_close(encode(full, graph), encode(full))
+    torch.testing.assert_close(encode(second, graph), encode(second))
+    torch.testing.assert_close(retained, expected)
+    assert manager.graph_hits == 3
+    torch.testing.assert_close(encode(oversized, graph), encode(oversized))
+    assert list(graph._managers) == [(2, 2, 4)]
+    assert manager.graph_hits == 3
 
 
 @pytest.mark.cpu
@@ -45,7 +96,7 @@ def test_cpu_and_grad_paths_remain_eager():
 def test_capture_defers_gc_and_restores_its_previous_state(mocker, monkeypatch, gc_enabled, capture_fails):
     monkeypatch.setenv("VLLM_ENABLE_CUDAGRAPH_GC", "0")
     module = "vllm_omni.model_executor.models.minicpmo_4_5.encoder_cuda_graph"
-    manager = mocker.patch(f"{module}.EncoderCudaGraphManager").return_value
+    manager = mocker.patch(f"{module}.make_single_item_encoder_manager").return_value
     for name in ("current_stream", "graph_pool_handle", "Stream", "stream"):
         mocker.patch(f"{module}.torch.cuda.{name}")
 
