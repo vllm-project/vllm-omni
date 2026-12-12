@@ -42,6 +42,7 @@ from .utils import (
     reduce_scatter_sequence,
     resolve_gpu_device,
     sequence_counts,
+    sequence_to_heads,
     split_sequence,
 )
 from .weights import load_weights, resolve_checkpoint
@@ -884,6 +885,7 @@ class MoEAttention(nn.Module):
         self.tp_group = tp_group
         size = dist.get_world_size(tp_group) if tp_group is not None else 1
         self.heads, self.head_dim = heads // size, hidden // heads
+        self.total_heads = heads
         self.head_start = self.heads * (dist.get_rank(tp_group) if tp_group is not None else 0)
         self._attention = (
             None
@@ -899,7 +901,11 @@ class MoEAttention(nn.Module):
             )
         )
         linear = W4A8Linear
-        self.x_qkv = linear(hidden, 3 * hidden // size, bias=False, dtype=torch.bfloat16)
+        # Ulysses layout for the video/reference projection: every rank holds the
+        # whole x_qkv, projects its own rows, and an All-to-All hands each rank
+        # its head band for all rows. Rows quantize independently, so the
+        # result is bit-identical to gathering the rows for column shards.
+        self.x_qkv = linear(hidden, 3 * hidden, bias=False, dtype=torch.bfloat16)
         self.x_proj = linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
         self.c_qkv = linear(hidden, 3 * hidden // size, bias=False, dtype=torch.bfloat16)
         self.c_proj = (
@@ -929,7 +935,8 @@ class MoEAttention(nn.Module):
             )
             self.r_embed = nn.Embedding(reference_embeddings, self.head_dim, dtype=torch.bfloat16)
         if tp_group is not None:
-            self.x_qkv.tp_partition = self.c_qkv.tp_partition = "column"
+            self.x_qkv.tp_partition = "column_replicated"
+            self.c_qkv.tp_partition = "column"
             if avatar:
                 self.a_qkv.tp_partition, self.a_proj.tp_partition = "column", "row"
                 if self.c_proj is not None:
@@ -941,6 +948,14 @@ class MoEAttention(nn.Module):
             out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
             return out.transpose(1, 2)
         return self._attention(q, k, v)
+
+    def full_qkv(self, x: Tensor) -> Tensor:
+        """Project rows with every head: ``[rows, all heads, 3, head_dim]``."""
+        return self.x_qkv(x).unflatten(-1, (self.total_heads, 3, self.head_dim))
+
+    def qkv_heads(self, x: Tensor, counts: tuple[int, ...]) -> Tensor:
+        """Project this rank's rows; return ``[all rows, local heads * 3 * head_dim]``."""
+        return sequence_to_heads(self.full_qkv(x), counts, self.tp_group).flatten(1)
 
     def avatar(
         self,
@@ -959,12 +974,11 @@ class MoEAttention(nn.Module):
         shape = (self.heads, 3, self.head_dim)
         video_counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
         audio_counts = sequence_counts(pos.audio.cos.shape[0], self.tp_group)
-        video = gather_sequence(video, video_counts, self.tp_group)
         audio = gather_sequence(audio, audio_counts, self.tp_group)
         if caption_kv is None:
             caption_counts = sequence_counts(pos.caption_tokens, self.tp_group)
             caption = gather_sequence(caption, caption_counts, self.tp_group)
-        qkv = self.x_qkv(video)
+        qkv = self.qkv_heads(video, video_counts)
         q, raw_k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
         del qkv
         aq, raw_ak, av = (x.contiguous() for x in self.a_qkv(audio).unflatten(-1, shape).unbind(-2))
@@ -998,8 +1012,9 @@ class MoEAttention(nn.Module):
             video_values.append(rv)
         elif pos.references is not None:
             ref_counts = sequence_counts(sum(pos.reference_sizes), self.tp_group)
-            refs = gather_sequence(refs, ref_counts, self.tp_group)
-            rq, rk, rv = (x.contiguous() for x in self.x_qkv(refs).unflatten(-1, shape).unbind(-2))
+            qkv = self.qkv_heads(refs, ref_counts)
+            rq, rk, rv = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
+            del qkv
             identity = self.r_embed(pos.reference_ids).to(rk.dtype).unsqueeze(1)
             rk = apply_rotary(self.k_layernorm(rk), pos.references) + identity
             if reference_pending is not None:
@@ -1034,11 +1049,8 @@ class MoEAttention(nn.Module):
         offset = 0
         for rope in reference_ropes:
             size = rope.cos.shape[0]
-            rqkv = gather_heads(
-                self.x_qkv(refs[offset : offset + size]).unflatten(-1, shape),
-                self.tp_group,
-            )
-            rq, rk, rv = (x.contiguous() for x in rqkv.unbind(-2))
+            # Every rank holds the reference rows and the whole x_qkv.
+            rq, rk, rv = (x.contiguous() for x in self.full_qkv(refs[offset : offset + size]).unbind(-2))
             rq = apply_rotary(self.q_layernorm(rq), rope, fused=True)
             rk = apply_rotary(self.k_layernorm(rk), rope, fused=True)
             # Segment rotations intentionally happen in BF16 after spatial RoPE.
@@ -1085,14 +1097,14 @@ class MoEAttention(nn.Module):
     ):
         shape = (self.heads, 3, self.head_dim)
         counts = sequence_counts(pos.video.cos.shape[0], self.tp_group)
-        qkv = self.x_qkv(gather_sequence(video, counts, self.tp_group))
+        qkv = self.qkv_heads(video, counts)
         q, k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
         del qkv
         normalized_k = self.k_layernorm(k)
         q = apply_rotary(self.q_layernorm(q), pos.video, fused=True)
         k = apply_rotary(normalized_k, pos.video, fused=True)
         if source is not None:
-            qkv = self.x_qkv(gather_sequence(source, counts, self.tp_group))
+            qkv = self.qkv_heads(source, counts)
             sq, sk, sv = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
             del qkv
             sq = apply_rotary(self.q_layernorm(sq), pos.video, fused=True)

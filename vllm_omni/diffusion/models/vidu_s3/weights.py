@@ -190,15 +190,23 @@ def load_weights(
     tp_size: int = 1,
     unused_checkpoint_keys: Collection[str] = (),
 ) -> None:
-    """Read shared tensors or this rank's leading-axis slice; never quantize or repack."""
+    """Read shared tensors or this rank's leading-axis slice; never quantize or repack.
+
+    A module whose ``tp_partition`` is ``"column_replicated"`` was exported as
+    TP column shards but is kept whole on every rank: its shards are joined
+    along the output axis in rank order.
+    """
     expected = model.state_dict()
     rank_keys = set()
+    joined_keys = set()
     dense_slices = {}
     for prefix, module in model.named_modules():
         for key, layout in getattr(module, "checkpoint_slices", {}).items():
             dense_slices[f"{prefix}.{key}"] = layout
         partition = getattr(module, "tp_partition", None)
-        if partition is not None:
+        if partition == "column_replicated":
+            joined_keys.update(f"{prefix}.{name}" for name in module.state_dict() if name != "inv_smooth")
+        elif partition is not None:
             rank_keys.update(
                 f"{prefix}.{name}"
                 for name in module.state_dict()
@@ -226,7 +234,12 @@ def load_weights(
                 target = expected[name]
                 view = source.get_slice(name)
                 shape = tuple(view.get_shape())
-                stored_shape = (tp_size, *target.shape) if name in rank_keys else tuple(target.shape)
+                if name in rank_keys:
+                    stored_shape = (tp_size, *target.shape)
+                elif name in joined_keys:
+                    stored_shape = (tp_size, target.shape[0] // tp_size, *target.shape[1:])
+                else:
+                    stored_shape = tuple(target.shape)
                 if name in dense_slices:
                     axis, segments, full_width, start = dense_slices[name]
                     stored_shape = list(target.shape)
@@ -236,6 +249,8 @@ def load_weights(
                     raise ValueError(f"{name}: expected stored shape {stored_shape}, got {shape}")
                 if name in rank_keys:
                     value = view[tp_rank]
+                elif name in joined_keys:
+                    value = source.get_tensor(name).reshape(target.shape)
                 elif name in dense_slices:
                     axis, segments, full_width, start = dense_slices[name]
                     local = target.shape[axis] // segments
