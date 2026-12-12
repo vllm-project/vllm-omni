@@ -16,6 +16,7 @@ import torch
 
 from tests.diffusion.attention.test_attention_schedule_candidates import _make_metadata_candidate
 from tests.diffusion.models.minimax_h3.test_minimax_h3_quantization import _FakeLinear, _small_od_config
+from vllm_omni.config.stage_config import DiffusionStageRole
 from vllm_omni.diffusion.attention import layer
 from vllm_omni.diffusion.attention.backends.fastvideo_vsa import FastVideoVSABackend
 from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend
@@ -210,7 +211,8 @@ def test_step_execution_matches_request_mode_denoise_loop(num_steps, sampler, mo
     from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denoise_loop
 
     model = mocker.Mock(wraps=_SegmentMeanModel())
-    branch, video_rows, audio_rows = _make_branch(text_len=9, latent_t=2, latent_h=4, latent_w=6, audio_t=3, seed=5)
+    latent_shape = {"latent_t": 2, "latent_h": 4, "latent_w": 6, "audio_t": 3}
+    branch, video_rows, audio_rows = _make_branch(text_len=9, seed=5, **latent_shape)
     sigmas_video = _sigmas(num_steps, 12.0)
     sigmas_audio = _sigmas(num_steps, 3.0)
 
@@ -229,12 +231,18 @@ def test_step_execution_matches_request_mode_denoise_loop(num_steps, sampler, mo
     assert model.call_count == (2 * num_steps - 1 if sampler == "heun" else num_steps)
     model.reset_mock()
     pipeline = _step_pipeline(model)
+    pipeline.load_vae_decoder = False
+    pipeline.stage_role = DiffusionStageRole.DENOISE
     state = _make_state("req-0", model, branch, video_rows, audio_rows, sigmas_video, sigmas_audio, sampler)
-    input_batch = SimpleNamespace(states=(state,))
+    shape = {**latent_shape, "height": 64, "width": 96, "preencode_mp4": True, "preencode_batch_frames": 7}
+    state.extra[mod._STEP_SHAPE] = shape
+    input_batch = object.__new__(InputBatch)
+    input_batch.states = (state,)
 
     steps = 0
     while not state.denoise_completed:
-        assert pipeline.denoise_step(input_batch, states=[state]) == {state.request_id: None}
+        result = pipeline.denoise_step(input_batch, states=[state])
+        assert result == {state.request_id: None}
         steps += 1
 
     assert steps == num_steps
@@ -242,6 +250,13 @@ def test_step_execution_matches_request_mode_denoise_loop(num_steps, sampler, mo
     assert state.total_steps == steps
     torch.testing.assert_close(state.latents, reference_video)
     torch.testing.assert_close(state.extra[mod._STEP_AUDIO_ROWS], reference_audio)
+    video_latent, audio_latent = pipeline._unpack_denoised_rows(
+        branch, reference_video, reference_audio, **latent_shape
+    )
+    reference = pipeline._decoder_stage_output([video_latent], [audio_latent], shape)
+    output = pipeline.post_decode(state)
+    assert output.output is None
+    torch.testing.assert_close(output.custom_output, reference.custom_output)
 
 
 def test_request_mode_cancellation_stops_before_next_denoise_step(monkeypatch):

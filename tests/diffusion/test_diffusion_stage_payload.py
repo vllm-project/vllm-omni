@@ -358,6 +358,75 @@ def test_failed_transfer_falls_back_to_the_inline_prompt(connector):
     )
 
 
+def test_top_level_inline_payload_is_consumed_without_connector():
+    connector = _FakeConnector(raises=True)
+    runner = _make_runner(connector, recv_stages=(None, None))
+    runner.device = torch.device("meta")
+    payload = _conditioning()
+    request = _make_request({"prompt": "a cat", "additional_information": None, **payload})
+
+    runner._maybe_recv_stage_payload(request)
+
+    assert connector.calls == []
+    assert set(request.prompt) == {"prompt", "additional_information"}
+    assert request.prompt["additional_information"]["text_encoder_output"]["hidden_states"].device.type == "meta"
+
+
+def test_synchronous_shm_receiver_is_visible_before_first_request():
+    from uuid import uuid4
+
+    from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+    from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
+
+    scope = uuid4().hex
+    # Stage 1 receives stage 0's payload while configured as the sender for stage 2.
+    config = SimpleNamespace(
+        stage_id=1,
+        stage_input_payload_keys=("encoder_output",),
+        omni_kv_config={
+            "stage_id": 1,
+            "engine_input_source": [0],
+            "omni_from_stage": "1",
+            "omni_to_stage": "2",
+            "connector_config": {"type": "SharedMemoryConnector", "wakeup_scope": scope, "role": "sender"},
+        },
+    )
+    with SharedMemoryConnector({"stage_id": 0, "wakeup_scope": scope}) as sender:
+        receiver = OmniKVTransferManager.from_od_config(config)
+        try:
+            request_id = f"encoder-{scope}"
+            key = f"{request_id}_0_0"
+            payload = {"encoder_output": torch.arange(5)}
+            assert sender.put("0", "1", key, payload)[0]
+            runner = _make_runner(receiver.connector, payload_keys=config.stage_input_payload_keys)
+            runner._kv_transfer_manager = receiver
+            request = _make_request({"prompt": "a bird"}, request_id=request_id)
+            runner._maybe_recv_stage_payload(request)
+            torch.testing.assert_close(request.prompt["additional_information"], payload)
+        finally:
+            receiver.close()
+
+
+def test_release_stage_payloads_reclaims_only_aborted_request():
+    from uuid import uuid4
+
+    from vllm_omni.distributed.omni_connectors.connectors.shm_connector import SharedMemoryConnector
+
+    aborted = f"aborted-{uuid4().hex}"
+    kept = f"{aborted}_1_0-extra"
+    with SharedMemoryConnector({}) as connector:
+        runner = _make_sender(connector, payload_keys=("latents",), send_stages=("1", "2"))
+        outputs = [_make_output(latents=torch.ones(1)), _make_output(latents=torch.zeros(1))]
+        runner._maybe_send_stage_payload([_make_request({}, request_id=rid) for rid in (aborted, kept)], outputs)
+
+        runner.release_stage_payloads([aborted])
+        runner.release_stage_payloads([aborted])
+
+        assert connector.get("1", "2", outputs[0].custom_output[HANDLE_KEY]["key"]) is None
+        payload, _ = connector.get("1", "2", outputs[1].custom_output[HANDLE_KEY]["key"])
+        torch.testing.assert_close(payload, {"latents": torch.zeros(1)})
+
+
 def test_legacy_sender_info_is_passed_as_request_metadata():
     connector = _FakeConnector(_conditioning())
     runner = _make_runner(connector)

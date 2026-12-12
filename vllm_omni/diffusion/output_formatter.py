@@ -113,6 +113,8 @@ def format_empty_diffusion_outputs(
     *,
     finished: bool = True,
     custom_output: dict[str, Any] | None = None,
+    stage_durations: dict[str, float] | None = None,
+    peak_memory_mb: float = 0.0,
 ) -> list[OmniRequestOutput]:
     return [
         OmniRequestOutput.from_diffusion(
@@ -122,6 +124,8 @@ def format_empty_diffusion_outputs(
             metrics={},
             latents=None,
             custom_output=custom_output,
+            stage_durations=stage_durations,
+            peak_memory_mb=peak_memory_mb,
             finished=finished,
         )
     ]

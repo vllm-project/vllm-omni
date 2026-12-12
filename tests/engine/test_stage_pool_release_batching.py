@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -36,6 +38,34 @@ def make_pool(mocker):
 
 async def _settle(pool: StagePool) -> None:
     await asyncio.wait_for(asyncio.gather(*pool._release_flushers.values()), timeout=2.0)
+
+
+@pytest.mark.asyncio
+async def test_full_payload_producers_release_unread_segments():
+    ar_release = AsyncMock()
+    diffusion_release = AsyncMock()
+    encoder = StagePool(
+        0,
+        SimpleNamespace(call_utility_async=ar_release),
+        stage_vllm_config=SimpleNamespace(
+            model_config=SimpleNamespace(
+                async_chunk=False,
+                supports_native_mrv2_data_plane=True,
+                custom_process_next_stage_input_func="encoder2diffusion_full_payload",
+                stage_connector_config={"name": "SharedMemoryConnector"},
+            )
+        ),
+    )
+    denoise = StagePool(
+        1, SimpleNamespace(collective_rpc_async=diffusion_release), release_diffusion_stage_payloads=True
+    )
+
+    encoder.schedule_release_request_resources(["aborted"])
+    denoise.schedule_release_request_resources(["aborted"])
+    await asyncio.gather(_settle(encoder), _settle(denoise))
+
+    ar_release.assert_awaited_once_with("omni_release_request_resources", ["aborted"])
+    diffusion_release.assert_awaited_once_with("release_stage_payloads", args=(["aborted"],))
 
 
 @pytest.mark.asyncio

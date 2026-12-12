@@ -8,11 +8,12 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from vllm_omni.config.stage_config import DiffusionStageOperator, resolve_diffusion_stage_role
+from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 
 if TYPE_CHECKING:
-    from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
 
 _REQUEST_METHODS = {
     DiffusionStageOperator.FORWARD: "forward",
@@ -49,14 +50,15 @@ class DiffusionStageMixin:
             return []
 
         method = self._stage_method(operator)
-        outputs = self._run_request_method(batch, operator, method)
+        result = self._run_request_method(batch, operator, method)
+        outputs = [result] if isinstance(result, DiffusionOutput) else result
         if operator in (DiffusionStageOperator.ENCODE, DiffusionStageOperator.DIFFUSE):
             return [replace(out, to_cpu=True) if not out.to_cpu else out for out in outputs]
         return outputs
 
     def _stage_method(
         self, operator: DiffusionStageOperator
-    ) -> Callable[[DiffusionRequestBatch], list[DiffusionOutput]]:
+    ) -> Callable[[DiffusionRequestBatch], DiffusionOutput | list[DiffusionOutput]]:
         name = _REQUEST_METHODS[operator]
         method = getattr(self, name, None)
         if not callable(method):
@@ -67,8 +69,8 @@ class DiffusionStageMixin:
         self,
         batch: DiffusionRequestBatch,
         operator: DiffusionStageOperator,
-        method: Callable[[DiffusionRequestBatch], list[DiffusionOutput]],
-    ) -> list[DiffusionOutput]:
+        method: Callable[[DiffusionRequestBatch], DiffusionOutput | list[DiffusionOutput]],
+    ) -> DiffusionOutput | list[DiffusionOutput]:
         prepare = getattr(self, "_prepare_stage_request", None)
         if operator is not DiffusionStageOperator.FORWARD and callable(prepare):
             prepare(batch)

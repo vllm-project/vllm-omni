@@ -33,6 +33,10 @@ async_chunk: false
 trust_remote_code: true
 distributed_executor_backend: mp
 
+connectors:
+  shared_memory_connector:
+    name: SharedMemoryConnector
+
 stages:
   - stage_id: 0 # encoder: text TP8 + video VAE patch8 + audio VAE leader
     devices: "0,1,2,3,4,5,6,7"
@@ -41,6 +45,8 @@ stages:
     max_model_len: 65536
     max_num_seqs: 1
     enforce_eager: true
+    output_connectors:
+      to_stage_1: shared_memory_connector
     hf_overrides:
       minimax_h3_encoder_components:
         text_encoder:
@@ -59,10 +65,10 @@ stages:
     max_num_seqs: 1
     enforce_eager: true
     enable_distributed_layerwise_offload: true
-    model_loaded:
-      text_encoder: false
-      vae_encoder: false
-      vae_decoder: false
+    input_connectors:
+      from_stage_0: shared_memory_connector
+    output_connectors:
+      to_stage_2: shared_memory_connector
     parallel_config:
       tensor_parallel_size: 1
       ulysses_degree: 8
@@ -81,6 +87,8 @@ stages:
     devices: "8,9,10,11,12,13,14,15"
     max_num_seqs: 1
     enforce_eager: true
+    input_connectors:
+      from_stage_1: shared_memory_connector
     vae_parallel_mode: tile
     vae_use_tiling: true
     parallel_config:

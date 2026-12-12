@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Unified OmniConnector and KV cache transfer management."""
 
 import enum
@@ -491,9 +491,26 @@ class OmniKVTransferManager:
     def from_od_config(cls, config: Any) -> "OmniKVTransferManager":
         """Create from model or OmniDiffusion config."""
         omni_kv = getattr(config, "omni_kv_config", None)
+        if not isinstance(omni_kv, dict):
+            return cls._create(None)
         has_companion = getattr(config, "cfg_kv_collect_func", None) is not None
         async_prefetch = cls._resolve_async_prefetch(omni_kv, has_companion=has_companion)
-        return cls._create(omni_kv, async_prefetch=async_prefetch)
+        connector_config = omni_kv.get("connector_config") or {}
+        receives_shm_payloads = (
+            bool(getattr(config, "stage_input_payload_keys", ()))
+            and connector_config.get("type") == "SharedMemoryConnector"
+        )
+        if receives_shm_payloads:
+            omni_kv = {
+                **omni_kv,
+                "connector_config": {**connector_config, "stage_id": config.stage_id},
+            }
+        manager = cls._create(omni_kv, async_prefetch=async_prefetch)
+        if receives_shm_payloads:
+            # The producer checks peer visibility before the first request
+            # reaches this synchronous receiver.
+            _ = manager.connector
+        return manager
 
     from_model_config = from_od_config
 

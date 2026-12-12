@@ -689,8 +689,8 @@ class DiffusionEngine:
             )
 
         if output.media is None and output.output is None:
-            # Encode-only stages carry forward prompt embeddings in custom_output
-            # even though they do not emit media.
+            # Intermediate diffusion stages can publish conditioning or
+            # latents in custom_output without emitting media.
             custom_output = output.custom_output or {}
             if not custom_output:
                 logger.warning("Output is None, returning empty OmniRequestOutput")
@@ -698,6 +698,8 @@ class DiffusionEngine:
                 request,
                 finished=output.finished,
                 custom_output=custom_output,
+                stage_durations=output.stage_durations,
+                peak_memory_mb=output.peak_memory_mb,
             )
 
         if output.media is not None:

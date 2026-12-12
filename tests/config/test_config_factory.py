@@ -26,6 +26,7 @@ from vllm_omni.config.stage_config import (
     _DEPLOY_DIR,
     SERVE_CLI_SCOPE_KEY,
     DeployConfig,
+    DiffusionStageRole,
     PipelineConfig,
     StageConfig,
     StageDeployConfig,
@@ -2245,6 +2246,56 @@ stages:
 
     @pytest.mark.parametrize(
         "deploy_name",
+        ["minimax_h3_disaggregated_decode.yaml", "minimax_h3_disaggregated_16card_agkv2.yaml"],
+    )
+    @pytest.mark.parametrize("step_execution", [False, True])
+    def test_minimax_h3_egd_diffusion_stage_contract(self, deploy_name, step_execution, monkeypatch, tmp_path):
+        from vllm_omni.distributed.omni_connectors.utils.initialization import resolve_omni_kv_config_for_stage
+        from vllm_omni.engine import stage_init_utils
+        from vllm_omni.entrypoints.utils import inject_omni_kv_config
+
+        model = str(tmp_path)
+        (tmp_path / "FL2VA").mkdir()
+        deploy_path = get_deploy_config_path(deploy_name)
+        pipeline = OMNI_PIPELINES["minimax_h3_disaggregated_decode"]
+        cli_overrides: dict[str, str | bool] = {"model": model}
+        if step_execution:
+            cli_overrides.update(stage_1_step_execution=True, stage_1_enable_distributed_layerwise_offload=False)
+        config = VllmOmniConfig.from_pipeline_config(
+            pipeline, deploy_config_path=deploy_path, cli_overrides=cli_overrides
+        )
+        encoder = config.stage_configs[0]
+        assert encoder.stage_pipeline_config.execution_type is StageExecutionType.LLM_AR
+        transfer = stage_init_utils.load_omni_transfer_config_for_model(model, deploy_path)
+        assert set(transfer.connectors) == {("0", "1"), ("1", "2")}
+        monkeypatch.setattr(stage_init_utils.current_omni_platform, "get_device_count", lambda: 16)
+        diffusion_configs = []
+        for stage_id, edge in ((0, ("0", "1")), (1, ("1", "2")), (2, ("1", "2"))):
+            connector, source, target = resolve_omni_kv_config_for_stage(transfer, stage_id)
+            assert (source, target) == edge
+            assert connector["type"] == "SharedMemoryConnector"
+            if stage_id > 0:
+                stage = config.stage_configs[stage_id]
+                inject_omni_kv_config(stage, connector, source, target)
+                stage_init_utils.inject_kv_stage_info(stage, stage_id, config.stage_configs)
+                metadata = stage_init_utils.extract_stage_metadata_from_omni_stage_config(stage)
+                assert metadata.stage_output_payload_keys == stage.diffusion_config.stage_output_payload_keys
+                diffusion_configs.append(stage_init_utils.build_diffusion_config(model, stage, metadata))
+
+        generate_config, decode_config = diffusion_configs
+        assert generate_config.stage_role == DiffusionStageRole.DENOISE
+        assert decode_config.stage_role == DiffusionStageRole.DECODE
+        assert generate_config.stage_input_payload_keys == ("encoder_output",)
+        assert generate_config.stage_output_payload_keys == decode_config.stage_input_payload_keys
+        assert decode_config.stage_input_payload_keys == ("minimax_h3_decode",)
+        assert generate_config.step_execution is step_execution
+        assert generate_config.enable_distributed_layerwise_offload is not step_execution
+        assert decode_config.step_execution is False
+        assert generate_config.omni_kv_config["engine_input_source"] == [0]
+        assert decode_config.omni_kv_config["engine_input_source"] == [1]
+
+    @pytest.mark.parametrize(
+        "deploy_name",
         ["minimax_h3_disaggregated.yaml", "minimax_h3_disaggregated_turbo.yaml"],
     )
     @pytest.mark.parametrize("shared_memory", [False, True], ids=["nixl", "shared_memory"])
@@ -2254,6 +2305,7 @@ stages:
         from vllm_omni.engine.stage_init_utils import get_stage_connector_spec
 
         base_config = resolve_deploy_yaml(get_deploy_config_path(deploy_name))
+        assert OMNI_PIPELINES["minimax_h3_disaggregated"].stages[1].stage_role is DiffusionStageRole.DENOISE_DECODE
         if not shared_memory:
             deploy_name = deploy_name.replace(".yaml", "_nixl.yaml")
         deploy_path = get_deploy_config_path(deploy_name)

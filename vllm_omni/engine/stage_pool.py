@@ -25,7 +25,10 @@ from vllm.v1.engine.parallel_sampling import ParentRequest
 from vllm.v1.metrics.stats import IterationStats
 
 from vllm_omni.config.watermarking import ALGORITHM_KEY, WatermarkConfig
-from vllm_omni.core.sched.omni_scheduling_coordinator import uses_full_payload_input_coordinator
+from vllm_omni.core.sched.omni_scheduling_coordinator import (
+    uses_full_payload_input_coordinator,
+    uses_native_mrv2_data_plane,
+)
 from vllm_omni.data_entry_keys import flatten_payload
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import PER_SAMPLE_KV_CONFIG_KEY, per_sample_kv_request_id
 from vllm_omni.distributed.omni_coordinator import (
@@ -285,6 +288,7 @@ class StagePool:
         watermarkers: Mapping[str, Watermarker] | None = None,
         strict_watermarking: bool = False,
         first_frame_codec_stage_id: int | None = None,
+        release_diffusion_stage_payloads: bool = False,
     ) -> None:
         self.stage_id = stage_id
         self.first_frame_codec_stage_id = first_frame_codec_stage_id
@@ -295,9 +299,16 @@ class StagePool:
         self._output_processor = output_processor
         self._stage_vllm_config = stage_vllm_config
         self.collect_stage_metrics = True
-        self._has_chunk_transfer_adapter = bool(
-            getattr(getattr(stage_vllm_config, "model_config", None), "async_chunk", False)
+        model_config = getattr(stage_vllm_config, "model_config", None)
+        self._release_llm_stage_payloads = bool(
+            getattr(model_config, "async_chunk", False)
+            or (
+                uses_native_mrv2_data_plane(model_config)
+                and getattr(model_config, "custom_process_next_stage_input_func", None)
+                and (getattr(model_config, "stage_connector_config", None) or {}).get("name") == "SharedMemoryConnector"
+            )
         )
+        self._release_diffusion_stage_payloads = release_diffusion_stage_payloads
         # Per-replica release batching: ids waiting for the replica's next RPC
         # and the task sending them (also the strong reference keeping it alive).
         self._pending_releases: dict[int, dict[str, None]] = {}
@@ -2307,10 +2318,9 @@ class StagePool:
 
         Each replica batches independently: ids of requests that finish while
         its release RPC is in flight go out together in its next RPC, and a
-        hung replica delays only its own batches (bounded by
-        ``RELEASE_RPC_TIMEOUT_S`` per RPC).
+        hung replica delays only its own batches.
         """
-        if not request_ids or not self._has_chunk_transfer_adapter:
+        if not request_ids or not (self._release_llm_stage_payloads or self._release_diffusion_stage_payloads):
             return
         try:
             loop = asyncio.get_running_loop()
@@ -2337,13 +2347,22 @@ class StagePool:
                 pending.clear()
                 # Resolve the client per RPC: the replica may have been removed or replaced.
                 client = self.clients[replica_id] if replica_id < len(self.clients) else None
-                call = getattr(client, "call_utility_async", None)
-                if call is None:
+                if client is None:
                     return
                 try:
-                    await asyncio.wait_for(
-                        call("omni_release_request_resources", ids), timeout=self.RELEASE_RPC_TIMEOUT_S
-                    )
+                    if self._release_diffusion_stage_payloads:
+                        # The release is queued behind the current DiT execution,
+                        # which can outlast the utility RPC timeout.
+                        await cast(StagePoolDiffusionClient, client).collective_rpc_async(
+                            "release_stage_payloads", args=(ids,)
+                        )
+                    else:
+                        call = getattr(client, "call_utility_async", None)
+                        if call is None:
+                            return
+                        await asyncio.wait_for(
+                            call("omni_release_request_resources", ids), timeout=self.RELEASE_RPC_TIMEOUT_S
+                        )
                 except Exception as e:
                     logger.warning(
                         "[StagePool-%s] release_request_resources on replica %s failed: %r",
