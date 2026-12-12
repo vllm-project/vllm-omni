@@ -71,6 +71,7 @@ from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.engine.omni_engine_base import OmniEngineBase, _derive_supported_tasks
 from vllm_omni.entrypoints.openai import api_server
 from vllm_omni.entrypoints.serve.utils import errors as serve_errors
+from vllm_omni.utils.tracking_parser import TrackingNamespace
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -83,6 +84,7 @@ class _FakeParallelConfig:
 @dataclass
 class _FakeVllmConfig:
     parallel_config: _FakeParallelConfig
+    shutdown_timeout: float = 0
 
 
 class _FakeModels:
@@ -303,6 +305,29 @@ async def test_omni_run_server_worker_forwards_client_config(
     if tracing_enabled:
         assert spans[0].parent.span_id == int("1234567890123456", 16)
     provider.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("explicit_timeout", "initial_timeout", "expected_timeout"),
+    [(0, 30, 0), (60, 0, 60), (None, 30, 30)],
+)
+async def test_omni_run_server_worker_forwards_shutdown_timeout(
+    monkeypatch, explicit_timeout, initial_timeout, expected_timeout
+):
+    """Explicit --shutdown-timeout updates launcher config without clobbering YAML defaults when omitted."""
+    vllm_config = _FakeVllmConfig(_FakeParallelConfig(_api_process_rank=0), shutdown_timeout=initial_timeout)
+    raw_ns = _minimal_args(shutdown_timeout=0 if explicit_timeout is None else explicit_timeout)
+    explicit_fields = frozenset() if explicit_timeout is None else frozenset({"shutdown_timeout"})
+    tracked_args = TrackingNamespace(raw_ns, explicit_fields)
+
+    await _serve_assembled_app(
+        monkeypatch,
+        _FakeEngineClient(vllm_config=vllm_config),
+        tracked_args,
+    )
+
+    assert vllm_config.shutdown_timeout == expected_timeout
 
 
 @pytest.mark.asyncio
@@ -751,6 +776,7 @@ class _FakeEngineClient:
         self.input_processor = object()
         self.renderer = object()
         self.errored = False
+        self.is_shutting_down = False
         self.vllm_config = vllm_config
         self.supported_tasks = supported_tasks if supported_tasks is not None else ("generate",)
 
@@ -1235,37 +1261,54 @@ async def test_api_server_assembly_exposes_only_supported_tokenization_routes(
 
 
 @pytest.mark.asyncio
-async def test_timestamp_middleware_stamps_http_and_passes_websocket(monkeypatch) -> None:
-    """Lock outermost timestamp middleware behavior.
-
-    Fails if HTTP requests lose ``request_timestamp``, or WebSocket scopes
-    start getting stamped / mutated incorrectly.
-    """
-    middleware = await _serve_assembled_app(monkeypatch, _FakeEngineClient())
+@pytest.mark.parametrize("shutting_down", [False, True])
+async def test_timestamp_middleware_stamps_http_and_passes_websocket(monkeypatch, shutting_down) -> None:
+    """Lock outermost timestamp middleware and shutdown drain 503 gating."""
+    engine = _FakeEngineClient()
+    engine.is_shutting_down = shutting_down
+    middleware = await _serve_assembled_app(monkeypatch, engine)
 
     http_scope: dict[str, Any] = {"type": "http", "state": {}}
-    ws_scope: dict[str, Any] = {"type": "websocket"}
+    video_poll_scope: dict[str, Any] = {"type": "http", "method": "GET", "path": "/v1/videos/vid-1", "state": {}}
+    ws_scope: dict[str, Any] = {"type": "websocket", "extensions": {"websocket.http.response": {}}}
 
     async def _receive():
         return {"type": "http.disconnect"}
 
-    async def _send(_message):
-        return None
+    http_messages = []
+    ws_messages = []
 
-    called = {"http": False, "websocket": False}
+    async def _send_http(message):
+        http_messages.append(message)
+
+    async def _send_ws(message):
+        ws_messages.append(message)
+
+    called = {"http": 0, "websocket": 0}
 
     async def inner(scope, receive, send):
-        called[scope["type"]] = True
+        called[scope["type"]] += 1
 
     middleware._asgi = inner
-    await middleware(http_scope, _receive, _send)
-    await middleware(ws_scope, _receive, _send)
+    await middleware(http_scope, _receive, _send_http)
+    await middleware(ws_scope, _receive, _send_ws)
 
-    assert called["http"] is True
-    assert called["websocket"] is True
-    assert "request_timestamp" in http_scope["state"]
-    assert isinstance(http_scope["state"]["request_timestamp"], float)
     assert "request_timestamp" not in ws_scope.get("state", {})
+    if shutting_down:
+        assert called["http"] == 0
+        assert called["websocket"] == 0
+        assert http_messages[0]["status"] == 503
+        assert json.loads(http_messages[1]["body"])["error"]["type"] == "ServiceUnavailableError"
+        assert ws_messages[0]["type"] == "websocket.http.response.start"
+        assert ws_messages[0]["status"] == 503
+        assert json.loads(ws_messages[1]["body"])["error"]["type"] == "ServiceUnavailableError"
+        await middleware(video_poll_scope, _receive, _send_http)
+        assert called["http"] == 1
+        assert isinstance(video_poll_scope["state"]["request_timestamp"], float)
+    else:
+        assert called["http"] == 1
+        assert called["websocket"] == 1
+        assert isinstance(http_scope["state"]["request_timestamp"], float)
 
 
 @pytest.mark.asyncio

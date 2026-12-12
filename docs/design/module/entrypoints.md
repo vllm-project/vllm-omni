@@ -258,7 +258,15 @@ stage so `wake_up(stage_ids=[0])` does not skip a later `wake_up(stage_ids=[1])`
 Streaming input pumps take an admission slot immediately before each EngineCore
 ADD or update, not while waiting for the next client chunk. Frontend abort
 keeps `request_states` until `generate()` consumes the terminal output.
-Shutdown closes request registration and sends a fatal error to every live
+`AsyncOmniBase.shutdown(timeout)` called off the serving loop with a positive
+`--shutdown-timeout` first drains: new `generate()` / `open_session()` calls,
+HTTP requests, and WebSocket upgrades are rejected with 503
+(`OmniServerShuttingDownError`), unstarted diffusion requests that report
+lifecycle start fail immediately with 503, and accepted requests plus in-flight
+result encoding/saving (`in_flight()`) run until completion or deadline before
+leftovers abort. Automatic idle sleep closes after the drain so draining
+requests and probes do not observe a dead idle controller early.
+Shutdown then closes request registration and sends a fatal error to every live
 request queue before cancelling the output pump, in one callback on the
 serving event loop. It wakes generators parked on paused or sleeping admission
 and releases first-input waiters before cancelling the input pump. Engine

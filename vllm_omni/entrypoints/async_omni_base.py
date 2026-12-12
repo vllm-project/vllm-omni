@@ -12,10 +12,13 @@ request handling lives in ``AsyncOmni``; duplex sessions in ``DuplexOmni``.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextlib
 import os
 import threading
 import time
-from collections.abc import AsyncGenerator, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Iterable
+from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
@@ -29,6 +32,7 @@ from vllm_omni.engine.messages import EngineQueueMessage, ErrorMessage, OutputMe
 from vllm_omni.entrypoints.omni_base import (
     OmniBase,
     OmniEngineDeadError,
+    OmniServerShuttingDownError,
 )
 from vllm_omni.metrics.stats import OrchestratorAggregator as OrchestratorMetrics
 from vllm_omni.outputs import OmniRequestOutput
@@ -41,6 +45,8 @@ logger = init_logger(__name__)
 # bounds how often the orchestrator liveness check runs while idle.
 _FINAL_OUTPUT_WAIT_S = 1.0
 _SHUTDOWN_REASON = "server is shutting down"
+# Interval at which executor shutdown waits check whether the serving loop stopped.
+_EXECUTOR_LOOP_LIVENESS_POLL_S = 0.1
 # Longest the final-output loop dispatches a batch before yielding the loop.
 _FINAL_OUTPUT_YIELD_INTERVAL_S = 0.001
 # Shared DELETE / generate() cleanup abort bound. Env is the documented knob.
@@ -117,6 +123,11 @@ def _log_interaction_error_handler_failure(task: asyncio.Future) -> None:
 class AsyncOmniBase(OmniBase):
     """Shared asyncio foundation of the async entrypoints (see module docstring)."""
 
+    _frontend_shutting_down: bool = False
+    _draining: bool = False
+    _in_flight: int = 0
+    _drain_idle_event: asyncio.Event | None = None
+
     def __init__(self, *args: Any, model: str = "", **kwargs: Any) -> None:
         OmniBase.__init__(self, model=model, **kwargs)
         self._initialize_async_frontend()
@@ -140,6 +151,9 @@ class AsyncOmniBase(OmniBase):
         self._output_loop: asyncio.AbstractEventLoop | None = None
         self._output_loop_lock = threading.Lock()
         self._frontend_shutting_down = False
+        self._draining = False
+        self._in_flight = 0
+        self._drain_idle_event = None
         self.event_resolver = AsyncEventResolver(orchestrator=self)
         self.config_path = self.engine.config_path
         self.input_processor = self.engine.input_processor
@@ -347,22 +361,12 @@ class AsyncOmniBase(OmniBase):
             result = await req_state.queue.get()
 
             if isinstance(result, ErrorMessage):
-                logger.error(
-                    "[AsyncOmni] Orchestrator error for req=%s stage-%s: %s",
-                    request_id,
-                    result.stage_id,
-                    result.error,
-                )
-                if result.fatal:
-                    raise OmniEngineDeadError(
-                        result.error,
-                        error_stage_id=result.stage_id,
-                    )
-                self._raise_nonfatal_error_message(result)
+                self._raise_error_message(result, request_id=request_id)
 
             if not isinstance(result, OutputMessage):
                 logger.warning("[AsyncOmni] Dropping unexpected per-request message %r", result)
                 continue
+            req_state.started = True
 
             stage_id = result.stage_id
 
@@ -402,8 +406,35 @@ class AsyncOmniBase(OmniBase):
         if self._output_loop is None:
             with self._output_loop_lock:
                 self._output_loop = asyncio.get_running_loop()
-        if self._frontend_shutting_down:
-            raise OmniEngineDeadError(_SHUTDOWN_REASON)
+        if self.is_shutting_down:
+            raise OmniServerShuttingDownError(_SHUTDOWN_REASON)
+
+    @property
+    def is_shutting_down(self) -> bool:
+        """True once shutdown starts draining or closing the frontend."""
+        return self._frontend_shutting_down or self._draining
+
+    @contextlib.asynccontextmanager
+    async def in_flight(self) -> AsyncIterator[None]:
+        """Count post-generation API work (encoding, saving) that a shutdown drain waits for."""
+        self._in_flight += 1
+        try:
+            yield
+        finally:
+            self._in_flight -= 1
+            self._notify_drain_if_idle()
+
+    def _has_active_work(self) -> bool:
+        return bool(self.request_states) or self._in_flight > 0
+
+    def _notify_drain_if_idle(self) -> None:
+        event = self._drain_idle_event
+        if event is not None and not self._has_active_work():
+            event.set()
+
+    def _log_summary_and_cleanup(self, request_id: str, reason: str = "stage_error") -> None:
+        super()._log_summary_and_cleanup(request_id, reason=reason)
+        self._notify_drain_if_idle()
 
     def _final_output_handler(self) -> None:
         """Start the final output handler if not already running.
@@ -714,9 +745,111 @@ class AsyncOmniBase(OmniBase):
     # ==================== Shutdown ====================
 
     def shutdown(self, timeout: float | None = None) -> None:
-        """Shutdown the engine and release the frontend's request waiters."""
+        """Shutdown the engine and release the frontend's request waiters.
+
+        With a positive timeout (vLLM's ``--shutdown-timeout``), drain first:
+        refuse new requests with 503, end unstarted requests that report their
+        start, and wait up to ``timeout`` for accepted requests and in-flight
+        API post-processing before closing remaining requests with 503.
+        """
+        if self._shutdown_called:
+            return
+        if timeout is not None and timeout > 0:
+            self._drain_from_executor(timeout)
         self._close_async_frontend()
         OmniBase.shutdown(self, timeout)
+
+    def _drain_from_executor(self, timeout: float) -> None:
+        """Run the request drain on the serving loop from an external caller thread."""
+        if self.is_shutting_down:
+            return
+        with self._output_loop_lock:
+            loop = self._output_loop
+            if loop is None:
+                self._draining = True
+                return
+        try:
+            caller_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            caller_loop = None
+        if caller_loop is loop:
+            if self._has_active_work():
+                raise RuntimeError(
+                    "Call shutdown with a positive timeout from outside the serving event loop "
+                    "(for example, via await asyncio.to_thread(...))."
+                )
+            self._draining = True
+            return
+        if not loop.is_running():
+            self._draining = True
+            return
+        drain_future = asyncio.run_coroutine_threadsafe(self._drain(timeout), loop)
+        # As in _shutdown_frontend_from_executor: a loop that stops concurrently
+        # cannot run callbacks and must not wedge engine cleanup.
+        while loop.is_running():
+            try:
+                drain_future.result(timeout=_EXECUTOR_LOOP_LIVENESS_POLL_S)
+            except concurrent.futures.TimeoutError:
+                continue
+            except Exception:
+                logger.exception("Shutdown drain failed; closing remaining requests with 503")
+            return
+
+    async def _drain(self, timeout: float) -> None:
+        """Refuse new requests, end unstarted queued work, and wait up to ``timeout``."""
+        self._draining = True
+        self._on_drain_start()
+        for req_state in list(self.request_states.values()):
+            if req_state.reports_start and not req_state.started:
+                self._end_request_for_shutdown(req_state)
+        if self._has_active_work():
+            idle_event = asyncio.Event()
+            self._drain_idle_event = idle_event
+            try:
+                logger.info(
+                    "Waiting up to %s seconds for %d requests and %d API tasks to finish",
+                    timeout,
+                    len(self.request_states),
+                    self._in_flight,
+                )
+                try:
+                    await asyncio.wait_for(idle_event.wait(), timeout=timeout)
+                except TimeoutError:
+                    remaining_ids = list(self.request_states)
+                    logger.warning(
+                        "Shutdown drain timed out after %s seconds; aborting %d requests (%d API tasks in flight)",
+                        timeout,
+                        len(remaining_ids),
+                        self._in_flight,
+                    )
+                    self._shutdown_frontend()
+                    await self._abort_engine_for_shutdown(remaining_ids)
+                    return
+            finally:
+                self._drain_idle_event = None
+        logger.info("Shutdown drain finished")
+
+    async def _abort_engine_for_shutdown(self, request_ids: list[str]) -> None:
+        """Best-effort engine abort for requests that outlived the drain budget."""
+        if not request_ids:
+            return
+        await self._settle_pending_submits(request_ids)
+        abort_async = getattr(self.engine, "abort_async", None)
+        if abort_async is None:
+            return
+        try:
+            await asyncio.wait_for(abort_async(request_ids, timeout=ABORT_TIMEOUT_S), timeout=ABORT_TIMEOUT_S)
+        except TimeoutError:
+            logger.warning(
+                "[AsyncOmni] Timed out aborting %s during shutdown after %.1fs",
+                ",".join(request_ids),
+                ABORT_TIMEOUT_S,
+            )
+        except Exception:
+            logger.exception("[AsyncOmni] Engine abort during shutdown failed for %s", ",".join(request_ids))
+
+    def _on_drain_start(self) -> None:
+        """Wake any subclass-owned admission waiters when draining begins."""
 
     def _close_async_frontend(self) -> None:
         """Close admission and finish loop-owned cleanup before engine teardown."""
@@ -726,7 +859,7 @@ class AsyncOmniBase(OmniBase):
                 # No output task or request can register before observing this.
                 self._frontend_shutting_down = True
 
-        if loop is not None:
+        if loop is not None and not self._frontend_shutting_down:
             try:
                 caller_loop = asyncio.get_running_loop()
             except RuntimeError:
@@ -755,7 +888,7 @@ class AsyncOmniBase(OmniBase):
         # The launcher awaits this executor call, leaving the serving loop free
         # to deliver the errors. If the loop stops concurrently, no callback
         # can run and the executor must still be able to release the engine.
-        while not finished.wait(timeout=0.1) and loop.is_running():
+        while not finished.wait(timeout=_EXECUTOR_LOOP_LIVENESS_POLL_S) and loop.is_running():
             pass
 
     def _shutdown_frontend(self) -> None:
@@ -767,21 +900,31 @@ class AsyncOmniBase(OmniBase):
         # No coroutine can register a request between this fan-out and
         # cancellation. Each registered request can drain its own terminal error.
         for req_state in list(self.request_states.values()):
-            req_state.queue.put_nowait(
-                ErrorMessage(error=_SHUTDOWN_REASON, fatal=True, request_id=req_state.request_id)
-            )
-            # generate() can be waiting for its first input before it starts
-            # reading the output queue. The pump may not have run yet.
-            first_chunk_submitted = req_state.first_chunk_submitted
-            if first_chunk_submitted is not None and not first_chunk_submitted.done():
-                first_chunk_submitted.set_result(None)
-            self._cancel_input_pump(req_state.input_stream_task)
-            for task in list(req_state.interaction_error_tasks):
-                task.cancel()
+            self._end_request_for_shutdown(req_state)
         if self.final_output_task is not None:
             self.final_output_task.cancel()
             self.final_output_task = None
         self._on_frontend_shutdown()
+
+    def _end_request_for_shutdown(self, req_state: ClientRequestState) -> None:
+        """Deliver a terminal shutdown error to one registered request on the serving loop."""
+        req_state.queue.put_nowait(
+            ErrorMessage(
+                error=_SHUTDOWN_REASON,
+                status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                error_type="ServiceUnavailableError",
+                fatal=True,
+                request_id=req_state.request_id,
+            )
+        )
+        # generate() can be waiting for its first input before it starts
+        # reading the output queue. The pump may not have run yet.
+        first_chunk_submitted = req_state.first_chunk_submitted
+        if first_chunk_submitted is not None and not first_chunk_submitted.done():
+            first_chunk_submitted.set_result(None)
+        self._cancel_input_pump(req_state.input_stream_task)
+        for task in list(req_state.interaction_error_tasks):
+            task.cancel()
 
     def _on_frontend_shutdown(self) -> None:
         """Wake any subclass-owned frontend waiters."""

@@ -43,6 +43,7 @@ from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.config.speech_cache import SpeechCacheConfig
 from vllm_omni.config.stage_config import StagePipelineConfig
+from vllm_omni.entrypoints.omni_base import OmniServerShuttingDownError
 from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin, StreamingAudioResampler
 from vllm_omni.entrypoints.openai.errors import InvalidPresetVoiceReferenceError, InvalidVoiceReferenceError
 from vllm_omni.entrypoints.openai.protocol.audio import (
@@ -2256,8 +2257,17 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             logger.info("Streaming request %s cancelled by client", request_id)
             raise
         except EngineDeadError as e:
-            record_stream_abort("engine_dead")
             total_ms = (time.perf_counter() - stream_start_s) * 1000.0
+            if isinstance(e, OmniServerShuttingDownError):
+                record_stream_abort("cancelled")
+                logger.info(
+                    "[SpeechE2E] request_id=%s stream=%s status=shutdown total_ms=%.2f",
+                    request_id,
+                    stream_flag,
+                    total_ms,
+                )
+                raise
+            record_stream_abort("engine_dead")
             logger.error(
                 "[SpeechE2E] request_id=%s stream=%s status=engine_dead total_ms=%.2f",
                 request_id,
@@ -2382,11 +2392,12 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            is_shutdown = isinstance(e, OmniServerShuttingDownError)
             error: dict[str, Any] = {
                 "message": str(e),
-                "type": "server_error",
+                "type": "ServiceUnavailableError" if is_shutdown else "server_error",
                 "param": None,
-                "code": HTTPStatus.INTERNAL_SERVER_ERROR.value,
+                "code": HTTPStatus.SERVICE_UNAVAILABLE.value if is_shutdown else HTTPStatus.INTERNAL_SERVER_ERROR.value,
             }
             if emitted_audio:
                 error.update(partial_audio=True, action="discard")
