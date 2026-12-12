@@ -1,0 +1,11 @@
+async_chunk: false
+pipeline: longcat_audiodit
+
+stages:
+  - stage_id: 0
+    devices: "0"
+    dtype: float32
+    enforce_eager: true
+    distributed_executor_backend: mp
+    step_execution: false
+    max_num_seqs: 1
