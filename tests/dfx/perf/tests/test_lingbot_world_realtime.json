@@ -1,7 +1,7 @@
 [
   {
     "test_name": "test_lingbot_world_realtime_cuda",
-    "description": "Recorded-data recipe on 2 H100 devices (usp2_compiled.yaml: Ulysses SP-2, compiled, KV gpu_memory_fraction 0.6): three 40-chunk boardwalk-42 measured rollouts after one separate 8-chunk warmup. Like the 4x H100 case, this case enables four opt-in options through stage_overrides that change the output, so it is not bit-identical to the default path: online FP8 linear layers with the 80 camera-injector layers and both C2WS projections kept BF16 (quantization_config.ignored_layers), last-step KV reuse (lingbot_reuse_last_step_kv), the fused VAE decode fast path (lingbot_vae_decode_fast_path: fused) and 160-token KV superpages (ar_diffusion_kv_config.superpage_tokens). It checks speed only, not output quality. The H100 baseline is still the default-path limit (last refreshed from the 30-day nightly window in #11922; originally derived from vllm-omni Buildkite build 19532, commit d60e82c0d5deeaed6c7bbcb7725f12d02e694f82) until it is rebased on a run with these options active.",
+    "description": "Recorded-data recipe on 2 H100 devices: three 40-chunk boardwalk-42 measured rollouts after one separate 8-chunk warmup. H100 baseline references vllm-omni Buildkite build 19532 (commit d60e82c0d5deeaed6c7bbcb7725f12d02e694f82, recorded request_throughput 0.0166, mean_e2el_ms 60157.5497, mean_video_ttfc_ms 7520.7890, min_video_fps 6.7644, mean_video_rtf 1.5133, mean_video_steady_interval_ms 1349.9387, p95_video_steady_interval_ms 1524.8343): request_throughput and min_video_fps are measured x 0.90, latency, interval and RTF are measured x 1.10, rounded to 4 decimals. This single run is a reference measurement, not validation of later revisions.",
     "mark": [
       {
         "hardware_marks": {
@@ -19,104 +19,6 @@
       "serve_args": {
         "deploy-config": "tests/e2e/accuracy/lingbot_world/configs/usp2_compiled.yaml",
         "revision": "59cccf49f2d2dd27418ae7a04b82b10868d455c2"
-      },
-      "stage_overrides": {
-        "0": {
-          "quantization_config": {
-            "method": "fp8",
-            "ignored_layers": [
-              "transformer.blocks.0.cam_injector_layer1",
-              "transformer.blocks.0.cam_injector_layer2",
-              "transformer.blocks.1.cam_injector_layer1",
-              "transformer.blocks.1.cam_injector_layer2",
-              "transformer.blocks.2.cam_injector_layer1",
-              "transformer.blocks.2.cam_injector_layer2",
-              "transformer.blocks.3.cam_injector_layer1",
-              "transformer.blocks.3.cam_injector_layer2",
-              "transformer.blocks.4.cam_injector_layer1",
-              "transformer.blocks.4.cam_injector_layer2",
-              "transformer.blocks.5.cam_injector_layer1",
-              "transformer.blocks.5.cam_injector_layer2",
-              "transformer.blocks.6.cam_injector_layer1",
-              "transformer.blocks.6.cam_injector_layer2",
-              "transformer.blocks.7.cam_injector_layer1",
-              "transformer.blocks.7.cam_injector_layer2",
-              "transformer.blocks.8.cam_injector_layer1",
-              "transformer.blocks.8.cam_injector_layer2",
-              "transformer.blocks.9.cam_injector_layer1",
-              "transformer.blocks.9.cam_injector_layer2",
-              "transformer.blocks.10.cam_injector_layer1",
-              "transformer.blocks.10.cam_injector_layer2",
-              "transformer.blocks.11.cam_injector_layer1",
-              "transformer.blocks.11.cam_injector_layer2",
-              "transformer.blocks.12.cam_injector_layer1",
-              "transformer.blocks.12.cam_injector_layer2",
-              "transformer.blocks.13.cam_injector_layer1",
-              "transformer.blocks.13.cam_injector_layer2",
-              "transformer.blocks.14.cam_injector_layer1",
-              "transformer.blocks.14.cam_injector_layer2",
-              "transformer.blocks.15.cam_injector_layer1",
-              "transformer.blocks.15.cam_injector_layer2",
-              "transformer.blocks.16.cam_injector_layer1",
-              "transformer.blocks.16.cam_injector_layer2",
-              "transformer.blocks.17.cam_injector_layer1",
-              "transformer.blocks.17.cam_injector_layer2",
-              "transformer.blocks.18.cam_injector_layer1",
-              "transformer.blocks.18.cam_injector_layer2",
-              "transformer.blocks.19.cam_injector_layer1",
-              "transformer.blocks.19.cam_injector_layer2",
-              "transformer.blocks.20.cam_injector_layer1",
-              "transformer.blocks.20.cam_injector_layer2",
-              "transformer.blocks.21.cam_injector_layer1",
-              "transformer.blocks.21.cam_injector_layer2",
-              "transformer.blocks.22.cam_injector_layer1",
-              "transformer.blocks.22.cam_injector_layer2",
-              "transformer.blocks.23.cam_injector_layer1",
-              "transformer.blocks.23.cam_injector_layer2",
-              "transformer.blocks.24.cam_injector_layer1",
-              "transformer.blocks.24.cam_injector_layer2",
-              "transformer.blocks.25.cam_injector_layer1",
-              "transformer.blocks.25.cam_injector_layer2",
-              "transformer.blocks.26.cam_injector_layer1",
-              "transformer.blocks.26.cam_injector_layer2",
-              "transformer.blocks.27.cam_injector_layer1",
-              "transformer.blocks.27.cam_injector_layer2",
-              "transformer.blocks.28.cam_injector_layer1",
-              "transformer.blocks.28.cam_injector_layer2",
-              "transformer.blocks.29.cam_injector_layer1",
-              "transformer.blocks.29.cam_injector_layer2",
-              "transformer.blocks.30.cam_injector_layer1",
-              "transformer.blocks.30.cam_injector_layer2",
-              "transformer.blocks.31.cam_injector_layer1",
-              "transformer.blocks.31.cam_injector_layer2",
-              "transformer.blocks.32.cam_injector_layer1",
-              "transformer.blocks.32.cam_injector_layer2",
-              "transformer.blocks.33.cam_injector_layer1",
-              "transformer.blocks.33.cam_injector_layer2",
-              "transformer.blocks.34.cam_injector_layer1",
-              "transformer.blocks.34.cam_injector_layer2",
-              "transformer.blocks.35.cam_injector_layer1",
-              "transformer.blocks.35.cam_injector_layer2",
-              "transformer.blocks.36.cam_injector_layer1",
-              "transformer.blocks.36.cam_injector_layer2",
-              "transformer.blocks.37.cam_injector_layer1",
-              "transformer.blocks.37.cam_injector_layer2",
-              "transformer.blocks.38.cam_injector_layer1",
-              "transformer.blocks.38.cam_injector_layer2",
-              "transformer.blocks.39.cam_injector_layer1",
-              "transformer.blocks.39.cam_injector_layer2",
-              "transformer.c2ws_hidden_states_layer1",
-              "transformer.c2ws_hidden_states_layer2"
-            ]
-          },
-          "model_config": {
-            "lingbot_reuse_last_step_kv": true,
-            "lingbot_vae_decode_fast_path": "fused",
-            "ar_diffusion_kv_config": {
-              "superpage_tokens": 160
-            }
-          }
-        }
       }
     },
     "benchmark_params": [
@@ -372,6 +274,7 @@
             ]
           },
           "model_config": {
+            "lingbot_sp2_fast_path": false,
             "lingbot_reuse_last_step_kv": true,
             "lingbot_vae_decode_fast_path": "fused",
             "ar_diffusion_kv_config": {
@@ -465,6 +368,7 @@
         "0": {
           "devices": "0,1,2,3,4,5,6,7",
           "enable_multithread_weight_load": false,
+          "diffusion_offload_config": null,
           "parallel_config": {
             "sequence_parallel_size": 8,
             "ulysses_degree": 8

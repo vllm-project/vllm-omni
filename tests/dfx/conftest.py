@@ -443,7 +443,7 @@ def load_benchmark_configs(
         return configs
     if config_dir is None:
         raise ValueError("load_benchmark_configs requires config_path or config_dir")
-    configs: list[dict[str, Any]] = []
+    configs = []
     for path in sorted(config_dir.glob("*.json")):
         loaded = load_configs(str(path))
         _reject_retired_perf_schema(loaded, str(path.resolve()))
@@ -1203,6 +1203,19 @@ def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[s
     stages = deploy.get("stages")
     if not isinstance(stages, list) or not stages or not all(isinstance(stage, Mapping) for stage in stages):
         raise ValueError(f"deploy config {deploy_path} must define a non-empty stages list")
+    if deploy.get("platforms") and "platform" in fields:
+        from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
+
+        effective = _apply_platform_overrides(load_deploy_config(_REPO_ROOT / path), platform=fields["platform"])
+        stages = [
+            {
+                **stage.engine_extras,
+                "stage_id": stage.stage_id,
+                "enforce_eager": stage.enforce_eager,
+                "default_sampling_params": stage.default_sampling_params,
+            }
+            for stage in effective.stages
+        ]
     stages = _apply_record_stage_overrides(stages, stage_overrides)
     fields["deploy_config"] = str(deploy_path)
     if stage_overrides:
@@ -1395,7 +1408,7 @@ def run_benchmark(
     # OmniInteract accuracy is published only in ``result_acc_*.json`` below;
     # its perf result must not carry a second copy. ``result`` keeps it in memory so the
     # caller's IA-QTF1 floor assertions still see it.
-    persisted = result
+    persisted: Mapping[str, object] = result
     if isinstance(omniinteract_summary := result.get("omniinteract"), dict) and "accuracy" in omniinteract_summary:
         persisted = {
             **result,

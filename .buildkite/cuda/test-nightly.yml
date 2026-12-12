@@ -493,8 +493,6 @@ steps:
         commands:
           - export BENCHMARK_DIR=tests/dfx/perf/results
           - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_lingbot_world_realtime.json -m "full_model and diffusion and cuda and H100 and cards_2" --run-level full_model
-      # USP4 + spatially sharded VAE decode on four H100s (issue #192 GPU row). --assert-baseline
-      # gates on the case's H100 baseline, derived from Buildkite build 22179.
       - label: ":full_moon: Diffusion X2V · LingBot World Perf Test · 4-GPU"
         key: lingbot-cuda-nightly-performance-4gpu
         source_file_dependencies: lingbot_world_perf

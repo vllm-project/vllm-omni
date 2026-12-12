@@ -2091,7 +2091,12 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
     from tests.dfx.perf.scripts import run_benchmark as runner
     from vllm_omni.benchmarks.realtime_video.serving import build_serve_args
 
+    npu_profile = Path(__file__).parents[3] / "e2e/accuracy/lingbot_world/configs/npu.json"
+    npu_deploy = Path(json.loads(npu_profile.read_text())["deploy_config"]).name
+    expected = [("cuda", "H100", 2, "usp2_compiled.yaml"), ("npu", "A2", 4, npu_deploy)]
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
+    stepwise = "lingbot_world_v2_stepwise.yaml"
+    expected.extend([("cuda", "H100", 4, stepwise), ("npu", "A2", 8, stepwise)])
     assert len(configs) == 4
     monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
     calls = []
@@ -2110,27 +2115,19 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         assert f"workload_image={args.realtime_video_image}" in args.metadata
         assert "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2" in args.metadata
         assert kwargs["baseline_config"] == configs[len(calls) - 1]["benchmark_params"][0].get("baseline")
-        # The CLI keeps the backend selector; only the record carries the issue's dataset label.
         assert args.backend == args.dataset_name == "realtime-video"
         assert not any("result" in arg and "record" in arg for arg in kwargs["args"])
         return _realtime_video_perf_record()
 
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
-    stepwise = "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml"
-    expected = [
-        ("cuda", "H100", 2, "tests/e2e/accuracy/lingbot_world/configs/usp2_compiled.yaml", 2, False),
-        ("npu", "A2", 4, "tests/e2e/accuracy/lingbot_world/configs/npu_usp4_offload.yaml", 4, True),
-        # The larger topologies are the stepwise deploy plus per-case stage_overrides.
-        ("cuda", "H100", 4, stepwise, 4, False),
-        ("npu", "A2", 8, stepwise, 8, True),
-    ]
-    for config, (platform, resource, cards, deploy, usp, eager) in zip(configs, expected, strict=True):
+    for config, (platform, resource, cards, deploy) in zip(configs, expected, strict=True):
         assert config["mark"][0]["hardware_marks"] == {"res": {platform: resource}, "num_cards": cards}
-        assert config["server_params"]["serve_args"]["deploy-config"] == deploy
+        assert config["server_params"]["serve_args"]["deploy-config"].endswith(deploy)
+        deploy = config["server_params"]["serve_args"]["deploy-config"]
+        usp, eager = cards, platform == "npu"
         params = config["benchmark_params"][0]
         assert f"deploy_config={deploy}" in params["metadata"]
         assert f"sequence_parallel_size={usp}" in params["metadata"]
-        # Every topology carries one baseline bucket for its own hardware.
         assert set(params["baseline"]) == {resource}
         monkeypatch.setattr(runner, "get_runtime_resource_label", lambda resource=resource: resource)
         runner.test_performance_benchmark(
@@ -2139,10 +2136,7 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
             pytestconfig=pytestconfig,
         )
         overrides = config["server_params"].get("stage_overrides")
-        # The stepwise topologies and the 2x H100 optimized case launch with stage_overrides.
-        assert (overrides is not None) == (
-            deploy == stepwise or config["test_name"] == "test_lingbot_world_realtime_cuda"
-        )
+        assert (overrides is not None) == ((platform, cards) in {("cuda", 4), ("npu", 8)})
         assert calls[-1]["record_fields"] == {
             "dataset_name": "test_lingbot_world_realtime.json",
             "physical_model_cards": cards,
@@ -2160,19 +2154,20 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
             "enforce_eager": eager,
             "lingbot_vae_spatial_sharding": True,
         }
-    assert len(calls) == 4  # One candidate recipe per topology, with no reference loop.
+    assert len(calls) == 4
 
 
 @pytest.mark.parametrize(
     ("test_name", "eager", "multithread_load", "kv_fraction", "kv_warmup_cudagraph"),
     [
         ("test_lingbot_world_realtime_cuda", False, True, 0.6, True),
+        ("test_lingbot_world_realtime_npu", True, False, 0.1, False),
         ("test_lingbot_world_realtime_cuda_usp4", False, True, 0.6, True),
         ("test_lingbot_world_realtime_npu_a2_usp8", True, False, 0.1, False),
     ],
 )
-def test_lingbot_override_cases_launch_the_recorded_topology(
-    test_name, eager, multithread_load, kv_fraction, kv_warmup_cudagraph
+def test_lingbot_cases_launch_the_recorded_topology(
+    monkeypatch, test_name, eager, multithread_load, kv_fraction, kv_warmup_cudagraph
 ):
     """The server-side resolver and the result record agree on the base + stage_overrides topology."""
     from pathlib import Path
@@ -2180,6 +2175,7 @@ def test_lingbot_override_cases_launch_the_recorded_topology(
     from tests.dfx.conftest import build_result_record_fields, load_benchmark_configs
     from vllm_omni.config.resolver import resolve_omni_config
     from vllm_omni.entrypoints.utils import parse_stage_overrides
+    from vllm_omni.platforms import current_omni_platform
 
     case = next(
         row
@@ -2187,17 +2183,18 @@ def test_lingbot_override_cases_launch_the_recorded_topology(
         if row["test_name"] == test_name
     )
     server_params = case["server_params"]
+    record = build_result_record_fields(case, case["benchmark_params"][0])
+    monkeypatch.setattr(current_omni_platform, "device_name", record["platform"])
+    stage_overrides = server_params.get("stage_overrides")
     resolution = resolve_omni_config(
         server_params["model"],
         trust_remote_code=None,
         deploy_config_path=str(Path(__file__).resolve().parents[4] / server_params["serve_args"]["deploy-config"]),
         cli_overrides={},
-        # The perf runner passes the same JSON through --stage-overrides.
-        stage_overrides=parse_stage_overrides(json.dumps(server_params["stage_overrides"])),
+        stage_overrides=parse_stage_overrides(json.dumps(stage_overrides)) if stage_overrides else None,
         strategy_config_path=None,
     )
     (stage,) = resolution.stage_configs
-    record = build_result_record_fields(case, case["benchmark_params"][0])
     cards = record["physical_model_cards"]
     assert stage.runtime_config.devices == ",".join(map(str, range(cards)))
     parallel = stage.parallel_config
@@ -2207,15 +2204,18 @@ def test_lingbot_override_cases_launch_the_recorded_topology(
     assert stage.model_config.enforce_eager is record["enforce_eager"] is eager
     assert stage.model_config.enable_multithread_weight_load is multithread_load
     model_config = stage.diffusion_config.model_config
-    # usp2_compiled.yaml omits the key; the pipeline default (True) applies, as checked by
-    # test_lingbot_record_default_matches_pipeline_default.
     assert model_config.get("lingbot_vae_spatial_sharding", True) is record["lingbot_vae_spatial_sharding"] is True
     assert (model_config["ar_diffusion_height"], model_config["ar_diffusion_width"]) == (480, 832)
     assert model_config["ar_diffusion_kv_config"]["gpu_memory_fraction"] == kv_fraction
     assert model_config["ar_diffusion_kv_config"]["warmup_cudagraph"] is kv_warmup_cudagraph
+    offload = stage.diffusion_config.diffusion_offload_config
+    if test_name == "test_lingbot_world_realtime_npu":
+        assert offload == {"mode": "module", "components": ["text_encoder"], "pin_memory": False}
+    else:
+        assert offload is None
+    assert model_config.get("lingbot_sp2_fast_path", False) is False
     quantization = stage.diffusion_config.quantization_config
-    if test_name in {"test_lingbot_world_realtime_cuda", "test_lingbot_world_realtime_cuda_usp4"}:
-        # Both H100 cases enable the four opt-in, output-changing LingBot options.
+    if test_name == "test_lingbot_world_realtime_cuda_usp4":
         assert model_config["lingbot_reuse_last_step_kv"] is True
         assert model_config["lingbot_vae_decode_fast_path"] == "fused"
         assert model_config["ar_diffusion_kv_config"]["superpage_tokens"] == 160
@@ -2231,6 +2231,35 @@ def test_lingbot_override_cases_launch_the_recorded_topology(
         assert quantization is None
         assert not {"lingbot_reuse_last_step_kv", "lingbot_vae_decode_fast_path"} & set(model_config)
         assert "superpage_tokens" not in model_config["ar_diffusion_kv_config"]
+
+
+def test_result_record_applies_platform_before_stage_overrides(tmp_path):
+    from tests.dfx.conftest import build_result_record_fields
+
+    deploy = tmp_path / "platform.yaml"
+    deploy.write_text(
+        """dtype: bfloat16
+stages:
+  - stage_id: 0
+    enforce_eager: false
+    parallel_config: {sequence_parallel_size: 2}
+    model_config: {fast_path: true}
+platforms:
+  npu:
+    stages:
+      - stage_id: 0
+        enforce_eager: true
+        parallel_config: {sequence_parallel_size: 4}
+        model_config: {fast_path: false}
+"""
+    )
+    server: dict[str, Any] = {"serve_args": {"deploy-config": str(deploy)}}
+    case = {"mark": [{"hardware_marks": {"res": {"npu": "A2"}, "num_cards": 4}}], "server_params": server}
+    params = {"result_record": {"model_config_fields": {"fast_path": True}}}
+    fields = build_result_record_fields(case, params)
+    assert fields["usp"] == 4 and fields["enforce_eager"] is True and fields["fast_path"] is False
+    server["stage_overrides"] = {"0": {"parallel_config": {"sequence_parallel_size": 8}}}
+    assert build_result_record_fields(case, params)["usp"] == 8
 
 
 def test_result_record_applies_stage_overrides_to_the_base_topology(tmp_path):
@@ -2273,7 +2302,6 @@ def test_result_record_applies_stage_overrides_to_the_base_topology(tmp_path):
         "usp": 4,
         "enforce_eager": False,
         "num_inference_steps": 4,
-        # Nested mappings merge like --stage-overrides; scalars replace.
         "flag": False,
         "nested": {"keep": 1, "change": 3},
     }
@@ -2302,8 +2330,6 @@ def test_lingbot_new_topology_cases_gate_on_their_hardware_baseline(monkeypatch)
         def benchmark(bucket=bucket, params=params, **kwargs):
             assert kwargs["baseline_config"] == params["baseline"]
             assert set(kwargs["baseline_config"]) == {bucket}
-            # A record that meets every threshold of its bucket passes the gate. Like the real
-            # run_benchmark, the record carries the sweep-resolved baseline the gate reads.
             return {
                 **_realtime_video_perf_record(),
                 **params["baseline"][bucket],
@@ -2313,7 +2339,6 @@ def test_lingbot_new_topology_cases_gate_on_their_hardware_baseline(monkeypatch)
 
         monkeypatch.setattr(runner, "run_benchmark", benchmark)
         monkeypatch.setattr(runner, "get_runtime_resource_label", lambda label=label: label)
-        # --assert-baseline (the nightly flag) gates on the case's bucket; 910B resolves to A2.
         runner.test_performance_benchmark(
             SimpleNamespace(host="localhost", port=8000, model="fixture-model"),
             {"test_name": test_name, "params": params},
@@ -2362,9 +2387,7 @@ def test_result_record_is_opt_in_and_derives_typed_fields(tmp_path):
         "ulysses_degree": 8,
         "ring_degree": 1,
         "usp": 8,
-        # The stage omits enforce_eager, so the record says so rather than guessing a default.
         "enforce_eager": None,
-        # The YAML value wins; the declared pipeline default fills an omitted key.
         "explicit_flag": False,
         "omitted_flag": True,
     }
@@ -2445,7 +2468,6 @@ def test_run_benchmark_persists_record_dataset_label_and_keeps_backend(tmp_path,
         assert record["dataset_name"] == "test_lingbot_world_realtime.json"
         assert record["dataset_backend"] == "realtime-video"
         assert record["physical_model_cards"] == 4 and record["usp"] == 4
-    # The filename keeps the backend token used by existing result parsers.
     assert "_realtime-video_" in result_path.name
 
 
@@ -2453,7 +2475,6 @@ def test_apply_result_record_fields_rejects_overwriting_measured_fields():
     from tests.dfx.conftest import apply_result_record_fields
 
     measured = {"dataset_name": "realtime-video", "completed": 3, "usp": 4, "sequence_parallel_size": "4"}
-    # Equal values, the dataset_name rename and typed copies of --metadata strings are allowed.
     merged = apply_result_record_fields(
         dict(measured), {"dataset_name": "suite.json", "usp": 4, "sequence_parallel_size": 4, "platform": "cuda"}
     )
@@ -2464,7 +2485,6 @@ def test_apply_result_record_fields_rejects_overwriting_measured_fields():
         "sequence_parallel_size": 4,
         "platform": "cuda",
     }
-    # Any other differing measured field is rejected and the result is left untouched.
     result = dict(measured)
     with pytest.raises(ValueError, match=r"cannot overwrite measured result fields \['completed', 'usp'\]"):
         apply_result_record_fields(result, {"dataset_name": "suite.json", "completed": 0, "usp": 8})
@@ -2481,13 +2501,11 @@ def test_lingbot_record_fields_merge_with_each_case_metadata():
         params = case["benchmark_params"][0]
         metadata = params["metadata"]
         entries = metadata if isinstance(metadata, list) else str(metadata).split()
-        # The benchmark CLI copies --metadata key=value pairs into the result as strings.
         measured = {"dataset_name": "realtime-video", **dict(entry.split("=", 1) for entry in entries)}
         fields = build_result_record_fields(case, params)
         assert {"sequence_parallel_size", "deploy_config"} <= measured.keys() & fields.keys()
         merged = apply_result_record_fields(measured, fields)
         assert merged["sequence_parallel_size"] == fields["usp"]
-        # The record carries exactly the stage_overrides the case launches with.
         assert merged.get("stage_overrides") == case["server_params"].get("stage_overrides")
 
 
