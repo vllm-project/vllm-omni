@@ -1404,6 +1404,9 @@ class HeliosPipeline(
                 timesteps = self.scheduler.timesteps
                 self._num_timesteps = len(timesteps)
 
+                # Request-mode chunk boundary: reset step caches for this chunk's
+                # schedule, mirroring prepare_next_chunk in step-execution mode.
+                self._refresh_step_cache(len(timesteps))
                 latents = self._stage1_sample(
                     latents=latents,
                     prompt_embeds=prompt_embeds,
@@ -1643,6 +1646,9 @@ class HeliosPipeline(
                 is_amplify_first_chunk=is_amplify_first_chunk,
             )
             timesteps = self.scheduler.timesteps
+            # Request-mode pyramid stage boundary: reset step caches for this
+            # stage's schedule, mirroring _step_scheduler_stage2 in step-exec.
+            self._refresh_step_cache(len(timesteps))
 
             if i_s > 0:
                 # Upsample latents to next pyramid level

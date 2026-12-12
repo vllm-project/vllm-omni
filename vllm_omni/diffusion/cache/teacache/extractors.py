@@ -1877,8 +1877,18 @@ def extract_helios_context(
     def run_transformer_blocks() -> tuple[torch.Tensor, ...]:
         return (module.run_blocks(prep),)
 
-    def postprocess(hidden: torch.Tensor) -> torch.Tensor:
-        return module.finalize_output(prep, hidden)
+    def postprocess(hidden: torch.Tensor) -> Any:
+        # Mirror the native forward return contract. finalize_output returns a
+        # bare tensor, but callers index [0] (return_dict=False) or .sample
+        # (return_dict=True); a bare tensor makes [0] return only the first
+        # batch element (wrong for batch>1) and .sample raise. Wrap per
+        # return_dict, on both cache hits and misses, exactly as a full forward.
+        from diffusers.models.modeling_outputs import Transformer2DModelOutput
+
+        out = module.finalize_output(prep, hidden)
+        if return_dict:
+            return Transformer2DModelOutput(sample=out)
+        return (out,)
 
     return CacheContext(
         modulated_input=modulated_input,
@@ -1893,6 +1903,11 @@ def extract_helios_context(
             # zero-star and pyramid-stage-2 paths, so the branch name cannot be
             # read from ``module.cfg_branch`` there.
             "teacache_branch": conditioning_branch,
+            # True when this call's token layout differs from the previous one.
+            # The hook reads this before its modulated-input subtraction so a
+            # layout change forces a full forward instead of subtracting
+            # mismatched-shape tensors (e.g. history grown 12 -> 18 tokens).
+            "layout_changed": layout_changed,
         },
     )
 
