@@ -1436,8 +1436,6 @@ async def test_trailing_riff_metadata_chunk_is_not_playable_audio(
     info_payload = b"INFOIART" + b"vLLM-Omni replay"
     assert len(info_payload) % 2 == 0
     with_metadata = clean + b"LIST" + len(info_payload).to_bytes(4, "little") + info_payload
-    # A valid metadata chunk lives INSIDE the container: the outer RIFF
-    # ChunkSize must cover it, or the fixture is just trailing bytes.
     with_metadata = with_metadata[:4] + (len(with_metadata) - 8).to_bytes(4, "little") + with_metadata[8:]
 
     monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
@@ -1475,38 +1473,140 @@ async def test_trailing_riff_metadata_chunk_is_not_playable_audio(
     assert results["metadata"]["frames"] == 12000
     assert results["metadata"]["manifest_frames"] == 12000
 
-    @pytest.mark.asyncio
-    async def test_wav_with_a_trailing_partial_frame_is_rejected(self, mocker):
-        """A finalized WAV whose data chunk ends mid-frame must fail.
 
-        The data chunk declares 24000 bytes but the stream delivers only
-        5: two complete frames plus one stray byte. The stray byte is not
-        playable audio; the raw path rejects an incomplete stream and the
-        WAV path rejects it the same way instead of exporting a garbage
-        frame.
-        """
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as wav_file:
-            wav_file.setnchannels(1)
-            wav_file.setsampwidth(2)
-            wav_file.setframerate(48000)
-            wav_file.writeframes(_pcm_s16le_sine(0.5, 0.25))
-        wav_bytes = buf.getvalue()[:49]
+@pytest.mark.asyncio
+async def test_wav_with_a_trailing_partial_frame_is_rejected(mocker: MockerFixture):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(48000)
+        wav_file.writeframes(_pcm_s16le_sine(0.5, 0.25))
+    wav_bytes = buf.getvalue()[:49]
 
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [wav_bytes[:64], wav_bytes[64:]]))
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="stray byte check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    output = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert output.success is False
+    assert "incomplete final PCM frame" in output.error
+
+
+@pytest.mark.asyncio
+async def test_export_off_wav_accounting_matches_export_on(mocker: MockerFixture, monkeypatch, tmp_path):
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(48000)
+        wav_file.writeframes(_pcm_s16le_sine(0.5, 0.25))
+    clean = buf.getvalue()
+    info_payload = b"INFOIART" + b"vLLM-Omni replay"
+    assert len(info_payload) % 2 == 0
+    with_metadata = clean + b"LIST" + len(info_payload).to_bytes(4, "little") + info_payload
+    with_metadata = with_metadata[:4] + (len(with_metadata) - 8).to_bytes(4, "little") + with_metadata[8:]
+
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="export parity check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    results = {}
+    for label, wav_bytes in (("clean", clean), ("metadata", with_metadata)):
+        for export in (False, True):
+            if export:
+                monkeypatch.setenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", str(tmp_path))
+                patch._BENCH_AUDIO_SAVE_INDEX = count(1)
+                patch._BENCH_AUDIO_RUN_DIRS.clear()
+            else:
+                monkeypatch.delenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", raising=False)
+            mock_session = mocker.AsyncMock()
+            mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [wav_bytes[:64], wav_bytes[64:]]))
+            out = await async_request_openai_audio_speech(request_input, mock_session)
+            assert out.success is True
+            if export:
+                await patch._await_pending_audio_saves()
+                run_dir = Path(patch._BENCH_AUDIO_RUN_DIRS[str(tmp_path)])
+                manifest = json.loads((run_dir / "manifest.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
+                assert manifest["frames"] == 12000
+                patch._BENCH_AUDIO_RUN_DIRS.clear()
+            results[(label, export)] = (
+                out.audio_frames,
+                out.audio_duration,
+                out.audio_underrun_s,
+                out.audio_continuity_ok,
+                out.audio_underrun_event_count,
+                out.success,
+            )
+    assert results[("clean", False)] == results[("clean", True)] == (12000, 0.25, 0.0, True, 0, True)
+    assert results[("metadata", False)] == results[("metadata", True)] == (12000, 0.25, 0.0, True, 0, True)
+
+
+@pytest.mark.asyncio
+async def test_export_off_rejects_header_only_and_partial_frame_streams(mocker: MockerFixture, monkeypatch):
+    monkeypatch.delenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", raising=False)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(48000)
+        wav_file.writeframes(_pcm_s16le_sine(0.5, 0.25))
+    final_wav = buf.getvalue()
+
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="export-off reject check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    for name, wav_bytes, match in (
+        ("header-only", final_wav[:44], "no complete PCM frame"),
+        ("one-byte", final_wav[:45], "no complete PCM frame"),
+        ("partial-frame", final_wav[:49], "incomplete final PCM frame"),
+    ):
         mock_session = mocker.AsyncMock()
-        mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [wav_bytes[:64], wav_bytes[64:]]))
-        request_input = RequestFuncInput(
-            model="test-model",
-            model_name="test-model",
-            prompt="stray byte check",
-            api_url="http://test.com/v1/audio/speech",
-            prompt_len=10,
-            output_len=20,
-        )
-        output = await async_request_openai_audio_speech(request_input, mock_session)
+        mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [wav_bytes]))
+        out = await async_request_openai_audio_speech(request_input, mock_session)
+        assert out.success is False, name
+        assert match in out.error, name
 
-        assert output.success is False
-        assert "incomplete final PCM frame" in output.error
+
+@pytest.mark.asyncio
+async def test_unparseable_wav_header_fails_the_request(mocker: MockerFixture, monkeypatch):
+    monkeypatch.delenv("VLLM_OMNI_BENCH_SAVE_AUDIO_DIR", raising=False)
+    header = bytearray(64)
+    header[0:4] = b"RIFF"
+    header[8:12] = b"WAVE"
+    header[12:16] = b"fmt "
+    header[16:20] = (4).to_bytes(4, "little")
+
+    mock_session = mocker.AsyncMock()
+    mock_session.post = mocker.MagicMock(return_value=MockResponse(200, [bytes(header)]))
+    request_input = RequestFuncInput(
+        model="test-model",
+        model_name="test-model",
+        prompt="corrupt header check",
+        api_url="http://test.com/v1/audio/speech",
+        prompt_len=10,
+        output_len=20,
+    )
+    out = await async_request_openai_audio_speech(request_input, mock_session)
+
+    assert out.success is False
+    assert "unparseable WAV header" in out.error
 
 
 @pytest.mark.asyncio

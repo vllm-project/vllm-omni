@@ -3123,18 +3123,107 @@ async def _await_pending_audio_saves() -> None:
         await asyncio.gather(*list(_BENCH_AUDIO_SAVE_TASKS), return_exceptions=True)
 
 
+_WAV_STREAM_SIZE_PLACEHOLDER = 0xFFFFFFFF
+
+
+class _StreamingRiffAccountant:
+    """Incremental RIFF walk for a streamed WAV response.
+
+    Tracks the format and the data-chunk byte count as bytes arrive, so
+    metrics never depend on retaining the response; only the QA export,
+    which rewrites the clip, buffers bytes. Chunk headers that straddle
+    network chunks are handled through an internal byte queue.
+    """
+
+    __slots__ = (
+        "sample_rate",
+        "channels",
+        "sample_width",
+        "block_align",
+        "data_offset",
+        "data_declared",
+        "data_bytes",
+        "_fmt_left",
+        "_mode",
+        "_need",
+        "_pos",
+        "_queue",
+    )
+
+    def __init__(self) -> None:
+        self.sample_rate = 0
+        self.channels = 0
+        self.sample_width = 0
+        self.block_align = 0
+        self.data_offset = 0
+        self.data_declared = 0
+        self.data_bytes = 0
+        self._queue = bytearray()
+        self._mode = "skip"
+        self._need = 12
+        self._fmt_left = 0
+        self._pos = 0
+
+    def feed(self, chunk: bytes) -> None:
+        self._queue.extend(chunk)
+        while True:
+            if self._mode == "data":
+                if self.data_declared == _WAV_STREAM_SIZE_PLACEHOLDER:
+                    take = len(self._queue)
+                else:
+                    take = min(len(self._queue), self.data_declared - self.data_bytes)
+                self.data_bytes += take
+                self._pos += take
+                del self._queue[:take]
+                if self.data_declared != _WAV_STREAM_SIZE_PLACEHOLDER and self.data_bytes >= self.data_declared:
+                    self._mode = "header"
+                    self._need = 8
+                    continue
+                return
+            if len(self._queue) < self._need:
+                return
+            take = bytes(self._queue[: self._need])
+            del self._queue[: self._need]
+            self._pos += self._need
+            if self._mode == "skip":
+                self._mode = "header"
+                self._need = 8
+            elif self._mode == "header":
+                chunk_id = take[:4]
+                declared = int.from_bytes(take[4:8], "little")
+                if chunk_id == b"fmt ":
+                    self._fmt_left = declared
+                    self._mode = "fmt"
+                    self._need = declared
+                elif chunk_id == b"data":
+                    self.data_offset = self._pos
+                    self.data_declared = declared
+                    self._mode = "data"
+                else:
+                    self._mode = "skip"
+                    self._need = declared + (declared & 1)
+            elif self._mode == "fmt":
+                if len(take) >= 16:
+                    self.channels = int.from_bytes(take[2:4], "little")
+                    self.sample_rate = int.from_bytes(take[4:8], "little")
+                    self.block_align = int.from_bytes(take[12:14], "little")
+                    self.sample_width = int.from_bytes(take[14:16], "little") // 8
+                self._mode = "skip"
+                self._need = 0
+
+
 def _wav_data_chunk_extent(buf: bytes) -> tuple[int, int] | None:
     """Walk the RIFF chunk list; return ``(data_offset, declared_size)``.
 
     The declared size is untrusted (streaming headers use a 0xFFFFFFFF
     placeholder). ``None`` when no ``data`` chunk is found."""
-    pos = 12  # skip the RIFF prefix: "RIFF" + size + "WAVE"
+    pos = 12
     while pos + 8 <= len(buf):
         chunk_id = buf[pos : pos + 4]
         declared = int.from_bytes(buf[pos + 4 : pos + 8], "little")
         if chunk_id == b"data":
             return pos + 8, declared
-        pos += 8 + declared + (declared & 1)  # chunks are word-aligned
+        pos += 8 + declared + (declared & 1)
     return None
 
 
@@ -3215,7 +3304,7 @@ async def async_request_openai_audio_speech(
     capture_wer_pcm = _seed_tts_capture_pcm_for_wer() and getattr(request_func_input, "seed_tts_row", False)
     pcm_capture = bytearray() if capture_wer_pcm else None
     audio_dump = bytearray() if audio_save_dir else None
-    server_wav_bytes: bytearray | None = None
+    wav_accounting: _StreamingRiffAccountant | None = None
     _WAV_PROBE_BYTES = 12
     wav_prefix = bytearray()
     wav_format_decided = False
@@ -3238,19 +3327,20 @@ async def async_request_openai_audio_speech(
                     total_pcm_bytes += len(chunk)
                     chunk_arrival_times_s.append(timestamp - st)
                     chunk_sizes.append(len(chunk))
+                    if audio_dump is not None:
+                        audio_dump.extend(chunk)
                     if not wav_format_decided:
                         wav_prefix.extend(chunk)
                         if len(wav_prefix) >= _WAV_PROBE_BYTES:
                             if wav_prefix[:4] == b"RIFF" and wav_prefix[8:12] == b"WAVE":
-                                server_wav_bytes = bytearray(wav_prefix)
+                                wav_accounting = _StreamingRiffAccountant()
+                                wav_accounting.feed(bytes(wav_prefix))
                             wav_prefix.clear()
                             wav_format_decided = True
-                    elif server_wav_bytes is not None:
-                        server_wav_bytes.extend(chunk)
+                    elif wav_accounting is not None:
+                        wav_accounting.feed(chunk)
                     if pcm_capture is not None:
                         pcm_capture.extend(chunk)
-                    if audio_dump is not None:
-                        audio_dump.extend(chunk)
 
                 end_time = time.perf_counter()
                 output.latency = end_time - st
@@ -3261,16 +3351,16 @@ async def async_request_openai_audio_speech(
                         f"Audio stream returned no PCM data (Content-Type={response.headers.get('Content-Type')!r})"
                     )
                 total_samples = 0
-                if server_wav_bytes is not None:
-                    with wave.open(io.BytesIO(bytes(server_wav_bytes)), "rb") as wav_file:
-                        sample_rate = wav_file.getframerate()
-                        channels = wav_file.getnchannels()
-                        sample_width = wav_file.getsampwidth()
-                        data_payload = _wav_data_payload(server_wav_bytes)
-                        if data_payload is None:
-                            total_samples = wav_file.getnframes()
-                        else:
-                            total_samples = len(data_payload) // (sample_width * channels)
+                if wav_accounting is not None:
+                    if wav_accounting.sample_rate <= 0 or wav_accounting.block_align <= 0:
+                        raise ValueError(
+                            "Audio stream returned an unparseable WAV header "
+                            f"(Content-Type={response.headers.get('Content-Type')!r})"
+                        )
+                    sample_rate = wav_accounting.sample_rate
+                    channels = wav_accounting.channels
+                    sample_width = wav_accounting.sample_width
+                    total_samples = wav_accounting.data_bytes // wav_accounting.block_align
                 else:
                     if total_pcm_bytes % (sample_width * channels):
                         raise ValueError(
@@ -3282,21 +3372,13 @@ async def async_request_openai_audio_speech(
                         sample_width=sample_width,
                         channels=channels,
                     )
-                if server_wav_bytes is not None and total_samples <= 0:
+                if wav_accounting is not None and total_samples <= 0:
                     raise ValueError(
                         "Audio stream returned no complete PCM frame "
                         f"(Content-Type={response.headers.get('Content-Type')!r})"
                     )
-                trailing_partial = (
-                    server_wav_bytes is not None
-                    and data_payload is not None
-                    and len(data_payload) % (sample_width * channels)
-                )
+                trailing_partial = wav_accounting is not None and wav_accounting.data_bytes % wav_accounting.block_align
                 if trailing_partial:
-                    # A trailing partial PCM frame (received bytes that do not
-                    # add up to a complete frame) is not playable audio: reject
-                    # it the way the raw path rejects an incomplete stream,
-                    # instead of exporting a WAV whose last frame is garbage.
                     raise ValueError(
                         "Audio stream ended with an incomplete final PCM frame "
                         f"(Content-Type={response.headers.get('Content-Type')!r})"
@@ -3311,32 +3393,30 @@ async def async_request_openai_audio_speech(
 
                 continuity_arrival_times_s = chunk_arrival_times_s
                 continuity_chunk_sizes = chunk_sizes
-                if server_wav_bytes is not None:
-                    extent = _wav_data_chunk_extent(bytes(server_wav_bytes))
-                    if extent is not None:
-                        data_offset, declared = extent
-                        data_end = data_offset + min(declared, max(len(server_wav_bytes) - data_offset, 0))
-                        arrivals, sizes = [], []
-                        pos = 0
-                        playable = 0
-                        bytes_per_frame = max(sample_width * channels, 1)
-                        for _ts, _size in zip(chunk_arrival_times_s, chunk_sizes):
-                            overlap = min(pos + _size, data_end) - max(pos, data_offset)
-                            pos += _size
-                            if overlap <= 0:
-                                continue
-                            prev = playable
-                            playable += overlap
-                            if prev >= bytes_per_frame:
-                                arrivals.append(_ts)
-                                sizes.append(overlap)
-                            elif playable >= bytes_per_frame:
-                                arrivals.append(_ts)
-                                sizes.append(playable)
-                        if arrivals:
-                            continuity_arrival_times_s = arrivals
-                            continuity_chunk_sizes = sizes
-                            output.audio_ttfp = arrivals[0]
+                if wav_accounting is not None:
+                    data_offset = wav_accounting.data_offset
+                    data_end = data_offset + min(wav_accounting.data_declared, wav_accounting.data_bytes)
+                    arrivals, sizes = [], []
+                    pos = 0
+                    playable = 0
+                    bytes_per_frame = max(sample_width * channels, 1)
+                    for _ts, _size in zip(chunk_arrival_times_s, chunk_sizes):
+                        overlap = min(pos + _size, data_end) - max(pos, data_offset)
+                        pos += _size
+                        if overlap <= 0:
+                            continue
+                        prev = playable
+                        playable += overlap
+                        if prev >= bytes_per_frame:
+                            arrivals.append(_ts)
+                            sizes.append(overlap)
+                        elif playable >= bytes_per_frame:
+                            arrivals.append(_ts)
+                            sizes.append(playable)
+                    if arrivals:
+                        continuity_arrival_times_s = arrivals
+                        continuity_chunk_sizes = sizes
+                        output.audio_ttfp = arrivals[0]
                 continuity = compute_continuity_stats(
                     chunk_arrival_times_s=continuity_arrival_times_s,
                     chunk_bytes=continuity_chunk_sizes,
@@ -3351,7 +3431,7 @@ async def async_request_openai_audio_speech(
                 if pcm_capture is not None and pcm_capture:
                     try:
                         wer_pcm = bytes(pcm_capture)
-                        if server_wav_bytes is not None:
+                        if wav_accounting is not None:
                             data_payload = _wav_data_payload(pcm_capture)
                             if data_payload is not None:
                                 wer_pcm = data_payload
@@ -3374,8 +3454,8 @@ async def async_request_openai_audio_speech(
                         prompt=str(payload.get("input", request_func_input.prompt) or ""),
                         ttfp_ms=output.audio_ttfp * 1000.0,
                         rtf=output.audio_rtf,
-                        raw_wav=server_wav_bytes is not None,
-                        frames=total_samples if server_wav_bytes is not None else None,
+                        raw_wav=wav_accounting is not None,
+                        frames=total_samples if wav_accounting is not None else None,
                     )
                 output.success = True
             else:
