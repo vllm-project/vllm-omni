@@ -39,6 +39,7 @@ from vllm_omni.engine.duplex.commands import (
     DeleteItem,
     TruncateItem,
 )
+from vllm_omni.engine.duplex.config import DuplexConfigError
 from vllm_omni.engine.duplex.events import (
     AudioDelta,
     AudioDone,
@@ -91,6 +92,7 @@ from vllm_omni.protocol.duplex import (
     realtime_audio_format_object,
     realtime_output_format,
     truncate_realtime_item_content,
+    validate_input_sample_rate_hz,
     validate_realtime_item_truncate,
 )
 
@@ -175,7 +177,13 @@ class RealtimeProjectionState:
     # ---- session defaults ----
 
     def apply_session_defaults(self, session_payload: Mapping[str, object]) -> None:
-        self.defaults = apply_realtime_session_defaults(self.defaults, session_payload)
+        defaults = apply_realtime_session_defaults(self.defaults, session_payload)
+        if defaults.output_audio_format == "pcm16" and defaults.output_sample_rate_hz is not None:
+            try:
+                validate_input_sample_rate_hz(defaults.output_sample_rate_hz)
+            except ValueError as exc:
+                raise DuplexConfigError(f"audio.output.format.rate: {exc}") from exc
+        self.defaults = defaults
 
     @property
     def input_audio_format(self) -> str:
@@ -556,19 +564,16 @@ def _realtime_audio_delta_events(
     fmt, format_rate = parse_realtime_audio_format(event.get("format", "wav"))
     source_fmt = realtime_output_format(fmt)
     source_sample_rate_hz = event.get("sample_rate_hz") or format_rate
-    target_sample_rate_hz = (
-        state.output_sample_rate_hz if state.output_audio_format in {"g711_ulaw", "g711_alaw"} else None
-    )
     audio, fmt, converted_sample_rate_hz = convert_output_audio(
         audio,
         source_fmt=source_fmt,
         target_fmt=state.output_audio_format,
         source_sample_rate_hz=(int(source_sample_rate_hz) if isinstance(source_sample_rate_hz, int | float) else None),
-        target_sample_rate_hz=target_sample_rate_hz,
+        target_sample_rate_hz=state.output_sample_rate_hz,
     )
     sample_rate_hz = (
         converted_sample_rate_hz
-        if fmt in {"g711_ulaw", "g711_alaw"}
+        if fmt in {"g711_ulaw", "g711_alaw", "pcm16"}
         else event.get("sample_rate_hz") or format_rate or state.output_sample_rate_hz
     )
     metadata: dict[str, object] = {}

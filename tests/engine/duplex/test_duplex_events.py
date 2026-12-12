@@ -8,8 +8,10 @@ from __future__ import annotations
 import base64
 import inspect
 
+import numpy as np
 import pytest
 
+from vllm_omni.clients.duplex import AudioFormat, SessionConfig
 from vllm_omni.engine.duplex import events as events_module
 from vllm_omni.engine.duplex.commands import CancelResponse, ClearOutputAudio, DeleteItem, TruncateItem
 from vllm_omni.engine.duplex.events import (
@@ -274,6 +276,43 @@ def test_turn_event_and_overlap_decision_carry_session_identity_on_the_wire():
 
 def _types(events: list[DuplexEvent]) -> list[str]:
     return [event.type for event in events]
+
+
+@pytest.mark.parametrize(
+    "session_payload",
+    [
+        pytest.param({"audio": {"output": {"format": {"type": "audio/pcm", "rate": 16_000}}}}, id="realtime"),
+        pytest.param(SessionConfig(output_audio=AudioFormat("pcm16", 16_000)).to_session_payload(model="m"), id="sdk"),
+    ],
+)
+def test_pcm16_applies_session_output_rate_to_each_delta(session_payload):
+    state = RealtimeProjectionState(session_id="s")
+    state.apply_session_defaults(session_payload)
+    project_internal_event(state, {"type": "response.created", "response_id": "r"})
+    samples = np.rint(12_000 * np.sin(2 * np.pi * 440 * np.arange(2400) / 24_000)).astype("<i2")
+    event = {"type": "response.output_audio.delta", "response_id": "r", "format": "pcm16", "sample_rate_hz": 24_000}
+    offset = 0
+    for chunk in np.split(samples, [1000]):
+        events = project_internal_event(state, {**event, "audio": base64.b64encode(chunk.tobytes()).decode()})
+        [delta] = [e for e in events if isinstance(e, AudioDelta)]
+        assert delta.sample_rate_hz == 16_000
+        actual = np.frombuffer(base64.b64decode(delta.delta), dtype="<i2")
+        assert len(actual) == (len(chunk) * 16_000 + 23_999) // 24_000
+        t = offset / 24_000 + np.arange(len(actual)) / 16_000
+        np.testing.assert_allclose(actual[32:-32], 12_000 * np.sin(2 * np.pi * 440 * t[32:-32]), atol=100)
+        offset += len(chunk)
+    done = project_internal_event(state, {"type": "response.done", "response_id": "r"})
+    assert not any(isinstance(e, AudioDelta) for e in done)
+
+
+@pytest.mark.parametrize("fmt,silence", [("g711_ulaw", 0xFF), ("g711_alaw", 0xD5)])
+def test_g711_emits_the_entire_chunk_before_response_done(fmt, silence):
+    state = RealtimeProjectionState(session_id="s", default_payload={"output_audio_format": fmt})
+    project_internal_event(state, {"type": "response.created", "response_id": "r"})
+    event = {"type": "response.output_audio.delta", "response_id": "r", "format": "pcm16", "sample_rate_hz": 24_000}
+    events = project_internal_event(state, {**event, "audio": base64.b64encode(bytes(2400 * 2)).decode()})
+    [delta] = [e for e in events if isinstance(e, AudioDelta)]
+    assert (delta.format, delta.sample_rate_hz, delta.audio) == (fmt, 8000, bytes([silence]) * 800)
 
 
 def test_projection_of_the_main_internal_event_sequence():

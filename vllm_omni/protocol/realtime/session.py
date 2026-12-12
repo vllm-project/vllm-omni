@@ -92,10 +92,11 @@ def apply_realtime_session_defaults(
         updates["input_audio_format"] = input_format
     output_format: object = session_payload.get("output_audio_format") or session_payload.get("response_format")
     output_rate_raw: object | None = None
-    if output_format is None and isinstance(audio_config, dict):
+    if isinstance(audio_config, dict):
         audio_output = audio_config.get("output")
         if isinstance(audio_output, dict):
-            output_format = audio_output.get("format")
+            if output_format is None:
+                output_format = audio_output.get("format")
             output_rate_raw = audio_output.get("sample_rate_hz") or audio_output.get("sample_rate")
     output_format, output_rate = parse_realtime_audio_format(output_format)
     if output_rate is None and isinstance(output_rate_raw, int | float) and output_rate_raw > 0:
