@@ -28,6 +28,7 @@ from vllm_omni.inputs.audio import apply_soundfile_first_audio_decode_patch
 from vllm_omni.inputs.data import OmniTokensPrompt
 from vllm_omni.inputs.video import apply_opencv_capture_reuse_patch
 from vllm_omni.model_executor.layers.rotary_embedding import OmniMRotaryEmbedding
+from vllm_omni.model_executor.models.ming3_audio.mtp import apply_ming3_audio_mtp_patch
 from vllm_omni.request import OmniRequest, OmniStreamingUpdate
 from vllm_omni.utils.mm_prefix import apply_img2img_mm_prefix_patch
 
@@ -38,6 +39,7 @@ _PATCH_LOGGER = logging.getLogger("vllm_omni.patch")
 apply_soundfile_first_audio_decode_patch()
 apply_opencv_capture_reuse_patch()
 apply_img2img_mm_prefix_patch()
+apply_ming3_audio_mtp_patch()
 
 # =============================================================================
 # Patch ModelConfig.is_mm_prefix_lm to support omni-specific models
