@@ -33,7 +33,9 @@ from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
     is_installed,
 )
 from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath._utils import suggests_channels_last
+from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.models.interface import DecodedChunkConsumer
+from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -482,12 +484,25 @@ class DistributedAutoencoderKLWan(OmniAutoencoderKLWan, DistributedVaeMixin):
     # Runtime-only spatial decode setting; checkpoint configuration is unchanged.
     # Values above one trade memory and convolution rounding for fewer launches.
     spatial_temporal_chunk_size: int | None = None
+    _stager: PinnedModuleStager | None = None
+    pin_staged_memory: bool = True
 
     @classmethod
     def from_pretrained(cls, *args: Any, **kwargs: Any):
         model = super().from_pretrained(*args, **kwargs)
         model.init_distributed()
         return model
+
+    def load_to_device(self) -> None:
+        """Copy the staged weights to the device; a resident module is unchanged."""
+        if self._stager is not None:
+            self._stager.load()
+
+    def offload_to_cpu(self) -> None:
+        """Rebind the weights to their host copy, taken on the first call and pinned if ``pin_staged_memory``."""
+        if self._stager is None:
+            self._stager = PinnedModuleStager(self, get_local_device(), pin_memory=self.pin_staged_memory)
+        self._stager.offload()
 
     def retain_stage_components(self, *, encode: bool) -> None:
         """Prune the unused Wan half before device placement/offload discovery.

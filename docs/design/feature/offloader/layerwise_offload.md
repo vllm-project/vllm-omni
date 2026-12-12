@@ -43,7 +43,15 @@ Multiple containers are streamed as separate hook rings.
 
 Non-block state of a selected DiT or text encoder remains device resident.
 Unselected components, VAEs, and declared resident modules are not streamed by
-this backend.
+this backend. A selected encoder listed in
+`OffloadPlan.on_demand_component_paths` is staged to the host when the backend
+is enabled, and its pipeline owns its residency from then on. A VAE listed
+there is staged only under the compatibility topology (no component selector).
+`Cosmos3MultiviewPipeline` stages its camera VAE and LiDAR encoder and decoder
+this way; none of them maps to a selectable component, so an explicit selector
+keeps all three resident. Its VAE calls are owner-scheduled tasks, so the load is bound
+to each task: only a rank that runs a module's task loads that module, once,
+and it is released when the rank's encode or decode tasks finish or fail.
 
 ## Invariants and limitations
 
