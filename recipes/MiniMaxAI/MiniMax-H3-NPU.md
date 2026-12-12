@@ -728,6 +728,30 @@ both the monolithic diffusion pipeline and the split MiniMax H3 encoder stage.
 - [Video API](../../docs/serving/videos_api.md)
 
 
+## Full conditioning for a separate encoder stage
+
+The H3 encoder exports hidden states for the complete prompt. Its stage must run a full prefill for every request. Set these existing engine options on stage 0 in a custom deployment; the H3 default deployments now provide them, including inherited NIXL variants:
+
+```yaml
+engine_extras:
+  enable_prefix_caching: false
+  enable_chunked_prefill: false
+```
+
+On the tested TP2/USP4 Ascend 910B4-1 deployment, enabling the generic AR defaults changed repeated video/audio outputs while Video VAE encode tensors stayed bitwise identical. With both options disabled, complete BF16 text conditioning, Video VAE encode, RGB, audio and MP4 repeated bitwise. This is a correctness configuration, not a new performance claim.
+
+A three-stage decoder deployment must explicitly connect `0 -> 1 -> 2`; the default decoder YAML includes both shared-memory edges. For the recorded B4 validation input, stage 0 used `gpu_memory_utilization: 0.7`, `kv_cache_memory_bytes: 536870912`, and `max_model_len: 4096`. Larger prompts and reference sets require a separately sized token and memory budget. The current NPU replay is two denoising steps and establishes functional/numerical regression coverage.
+
+
+When DiT and a separate decoder share Ascend devices, each process needs an HCCL listening port. Configure `HCCL_NPU_SOCKET_PORT_RANGE` for root-info communication domains before launching the service, for example:
+
+```bash
+export HCCL_NPU_SOCKET_PORT_RANGE=45000-45999
+```
+
+The recorded four-rank DiT/four-rank decoder replay used this process-only range. Without a range, the shared devices returned `EI0020` for the default port 16666; the failed run is retained. Rank-table communication uses per-process `device_port` entries instead, as required by HCCL. Choose a range suitable for the host's other deployments.
+
+
 The historical joint reference/repeat/guide/edit runs at `6160f040` preserved
 conditioning and returned RGB/audio bitwise with batch-only encoding.
 
