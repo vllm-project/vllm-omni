@@ -1063,6 +1063,36 @@ def test_ltx25_distilled_two_stage_executes_custom_phase_schedules():
 
 
 class TestLTXRequestParsing:
+    @pytest.mark.parametrize(
+        ("num_frames", "request_id", "expected_num_frames"),
+        [
+            (1, "ltx25-num-frames-sentinel", 121),
+            (1, "dummy_req_id", 1),
+            (121, "ltx25-num-frames-explicit", 121),
+        ],
+    )
+    def test_request_resolves_video_num_frames(self, num_frames, request_id, expected_num_frames):
+        from vllm_omni.diffusion.request import OmniDiffusionRequest
+        from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+        from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+
+        req = DiffusionRequestBatch(
+            [
+                OmniDiffusionRequest(
+                    prompt="prompt",
+                    sampling_params=OmniDiffusionSamplingParams(
+                        num_frames=num_frames,
+                        num_inference_steps=2,
+                    ),
+                    request_id=request_id,
+                )
+            ]
+        )
+
+        resolved = _resolve_request_inputs_for_test(_make_ltx_request_pipe(LTX2Pipeline), req)
+
+        assert resolved.num_frames == expected_num_frames
+
     def test_request_resolves_custom_sigmas_from_extra_args(self):
         from vllm_omni.diffusion.request import OmniDiffusionRequest
         from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
