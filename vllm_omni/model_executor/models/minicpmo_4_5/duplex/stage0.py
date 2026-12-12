@@ -344,16 +344,17 @@ class MiniCPMO45Stage0DuplexRuntime:
         if self.tokenizer is not None:
             self._require_special_token_ids()
         # ``duplex_incremental_fbank`` (HF override, default off): see incremental_fbank.py.
-        self._incremental_fbank = (
-            getattr(getattr(stage_model, "config", None), "duplex_incremental_fbank", False) is True
-        )
+        config = getattr(stage_model, "config", None)
+        self._incremental_fbank = getattr(config, "duplex_incremental_fbank", False) is True
         self._vision_cpu_workers = None
         self._vision_prefetch_workers = 0
         self._bf16_vision_processor = None
-        if colocated_npu_duplex:
+        cuda_bf16_frames = device.split(":")[0] == "cuda" and getattr(config, "duplex_bf16_vision_input", False) is True
+        if colocated_npu_duplex or cuda_bf16_frames:
             from .vision_bf16 import BF16VisionFrameProcessor
 
             self._bf16_vision_processor = BF16VisionFrameProcessor.try_create(self.processor)
+        if colocated_npu_duplex:
             total_workers = _vision_cpu_budget()
             self._vision_prefetch_workers = total_workers // 2 if total_workers >= 4 else 0
             self._vision_cpu_workers = total_workers - self._vision_prefetch_workers
@@ -2081,7 +2082,7 @@ class MiniCPMO45Stage0DuplexRuntime:
 
             encoder = next(self._vision_encoders(), None)
             weight = next(encoder[1].parameters(), None) if encoder is not None else None
-            if weight is None or weight.device.type != "npu" or weight.dtype != torch.bfloat16:
+            if weight is None or weight.device.type not in ("npu", "cuda") or weight.dtype != torch.bfloat16:
                 fast = None
         out: list[Any] = []
         for frame, max_slices in zip(frames, self._official_max_slice_nums(len(frames))):

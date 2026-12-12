@@ -1,16 +1,44 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pytest
 import torch
 from PIL import Image
 
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.stage0 import MiniCPMO45Stage0DuplexRuntime
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.vision_bf16 import BF16VisionFrameProcessor
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize(
+    "enabled,device,dtype,use_fast",
+    [
+        (True, "cuda:0", torch.bfloat16, True),
+        (False, "cuda:0", torch.bfloat16, False),
+        (True, "cuda:0", torch.float16, False),
+        (True, "cpu", torch.bfloat16, False),
+    ],
+)
+def test_cuda_frame_packing_respects_config_and_tower_dtype(enabled, device, dtype, use_fast):
+    processor = SimpleNamespace(process_image=Mock(return_value="checkpoint"))
+    weight = SimpleNamespace(device=torch.device(device), dtype=dtype)
+    stage = SimpleNamespace(
+        processor=processor,
+        config=SimpleNamespace(duplex_bf16_vision_input=enabled),
+        get_vision_hidden_states=Mock(),
+        vpm=SimpleNamespace(parameters=lambda: iter([weight])),
+    )
+    packed = SimpleNamespace(process=Mock(return_value="packed"))
+    with patch.object(BF16VisionFrameProcessor, "try_create", return_value=packed):
+        runtime = MiniCPMO45Stage0DuplexRuntime(stage, device=device)
+    frame = Image.new("RGB", (8, 8))
+    assert runtime._preprocess_frames([frame]) == ["packed" if use_fast else "checkpoint"]
+    assert packed.process.call_count == int(use_fast)
 
 
 class MiniCPMVImageProcessor:
