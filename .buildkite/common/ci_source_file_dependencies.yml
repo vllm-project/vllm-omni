@@ -661,6 +661,9 @@ source_file_dependencies:
     - .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
     - .buildkite/amd/scripts/assert-pytest-collection.sh
 
+  rocm_aiter_mha_prewarm:
+    - .buildkite/amd/scripts/prewarm_aiter_mha.py
+
   rocm_hf_offline:
     - .buildkite/amd/scripts/hf_offline_check.py
 

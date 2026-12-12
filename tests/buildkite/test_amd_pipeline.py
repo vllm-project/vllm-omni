@@ -3810,19 +3810,19 @@ def test_cosmos3_weekly_is_blocking_and_replaces_narrow_nightly_owner() -> None:
     assert step["timeout_in_minutes"] == 390
     assert step["source_file_dependencies"] == [
         "diffusion_cosmos3_function",
-        ".buildkite/amd/scripts/prewarm_cosmos3_aiter.py",
+        ".buildkite/amd/scripts/prewarm_aiter_mha.py",
         "rocm_diffusion_nightly_runner",
     ]
     assert step["env"] == {"VLLM_ROCM_USE_AITER": "1", "VLLM_IMAGE_FETCH_TIMEOUT": "60"}
     assert step["artifact_paths"] == ["artifacts/rocm-cosmos3-weekly/**/*"]
     assert "retry" not in step
-    assert Path(".buildkite/amd/scripts/prewarm_cosmos3_aiter.py").is_file()
+    assert Path(".buildkite/amd/scripts/prewarm_aiter_mha.py").is_file()
     assert 'export AITER_JIT_DIR="/tmp/vllm-omni-cosmos3-aiter-$$BUILDKITE_JOB_ID"' in step["commands"]
     assert (
         'export TORCH_EXTENSIONS_DIR="/tmp/vllm-omni-cosmos3-torch-extensions-$$BUILDKITE_JOB_ID"' in step["commands"]
     )
     assert 'mkdir -p "$$AITER_JIT_DIR" "$$TORCH_EXTENSIONS_DIR"' in step["commands"]
-    prewarm_command = next(item for item in step["commands"] if "prewarm_cosmos3_aiter.py" in item)
+    prewarm_command = next(item for item in step["commands"] if "prewarm_aiter_mha.py" in item)
     assert "timeout --signal=TERM --kill-after=2m 75m" in prewarm_command
     runner_command = next(item for item in step["commands"] if "run-rocm-diffusion-nightly.sh" in item)
     assert step["commands"].index(prewarm_command) < step["commands"].index(runner_command)

@@ -2850,19 +2850,74 @@ steps:
             --test-config-file tests/dfx/perf/tests/test_qwen3_omni_duplex_omni_duplex_eval.json --assert-baseline
             -m 'full_model and omni and rocm and MI325 and cards_4'
 
+      - label: "Diffusion X2I · Perf · HunyuanImage3 Distil FP8 AR TP2 + DiT SP2 · 4-GPU"
+        agent_pool: mi300_4
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 310
+        source_file_dependencies: [diffusion_hunyuan_image3_perf_cuda, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner]
+        artifact_paths:
+          - artifacts/rocm-perf-hunyuan-image3-distil-ar-tp2-4gpu/**/*
+        commands:
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-hunyuan-image3-distil-ar-tp2-4gpu/benchmark-results"
+          # FLASH_ATTN builds the masked and unmasked BF16 AITER MHA modules on first
+          # use. A cold build took 604.7 s on these pods, past the server's startup
+          # window, so build them before the benchmark starts. The 75-minute bound
+          # matches the Cosmos3 weekly prewarm, which builds the same modules.
+          - export AITER_JIT_DIR="/tmp/vllm-omni-aiter-$$BUILDKITE_JOB_ID"
+          - mkdir -p "$$AITER_JIT_DIR"
+          - timeout --signal=TERM --kill-after=2m 75m python .buildkite/amd/scripts/prewarm_aiter_mha.py
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            4 1 225m rocm-perf-hunyuan-image3-distil-ar-tp2-4gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_hunyuan_image3_ar_tp2_dit_sp2.json --assert-baseline
+            -m 'full_model and diffusion and rocm and MI325 and cards_4'
+
+      - label: "Diffusion X2I · Perf · HunyuanImage3 Distil FP8 DiT SP4 · 4-GPU"
+        agent_pool: mi300_4
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 310
+        source_file_dependencies: [diffusion_hunyuan_image3_perf_cuda, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner]
+        artifact_paths:
+          - artifacts/rocm-perf-hunyuan-image3-distil-dit-sp4-4gpu/**/*
+        commands:
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-hunyuan-image3-distil-dit-sp4-4gpu/benchmark-results"
+          # FLASH_ATTN builds the masked and unmasked BF16 AITER MHA modules on first
+          # use. A cold build took 604.7 s on these pods, past the server's startup
+          # window, so build them before the benchmark starts. The 75-minute bound
+          # matches the Cosmos3 weekly prewarm, which builds the same modules.
+          - export AITER_JIT_DIR="/tmp/vllm-omni-aiter-$$BUILDKITE_JOB_ID"
+          - mkdir -p "$$AITER_JIT_DIR"
+          - timeout --signal=TERM --kill-after=2m 75m python .buildkite/amd/scripts/prewarm_aiter_mha.py
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            4 1 225m rocm-perf-hunyuan-image3-distil-dit-sp4-4gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_hunyuan_image3_dit_sp4.json --assert-baseline
+            -m 'full_model and diffusion and rocm and MI325 and cards_4'
+
       - label: "Diffusion X2I · Perf · Qwen-Image-2.1-Turbo · 1-GPU"
         agent_pool: mi300_1
         depends_on: amd-build
         mirror_hardwares: [amdproduction]
         grade: NonBlocking
-        timeout_in_minutes: 120
-        source_file_dependencies: [diffusion_qwen_image_21_turbo_perf, rocm_diffusion_nightly_runner]
-        env:
-          DIFFUSION_ATTENTION_BACKEND: TORCH_SDPA
+        timeout_in_minutes: 190
+        source_file_dependencies: [diffusion_qwen_image_21_turbo_perf, rocm_aiter_mha_prewarm, rocm_diffusion_nightly_runner]
         artifact_paths:
           - artifacts/rocm-perf-qwen-image-21-turbo-1gpu/**/*
         commands:
           - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-qwen-image-21-turbo-1gpu/benchmark-results"
+          # FLASH_ATTN builds the masked and unmasked BF16 AITER MHA modules on first
+          # use. A cold build took 604.7 s on these pods, past the server's startup
+          # window, so build them before the benchmark starts. The 75-minute bound
+          # matches the Cosmos3 weekly prewarm, which builds the same modules.
+          - export AITER_JIT_DIR="/tmp/vllm-omni-aiter-$$BUILDKITE_JOB_ID"
+          - mkdir -p "$$AITER_JIT_DIR"
+          - timeout --signal=TERM --kill-after=2m 75m python .buildkite/amd/scripts/prewarm_aiter_mha.py
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
             1 2 105m rocm-perf-qwen-image-21-turbo-1gpu
