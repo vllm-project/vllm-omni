@@ -668,6 +668,11 @@ class DacAudioVAE(nn.Module):
 
         self.to(self.device, self.dtype)
         self.eval().requires_grad_(False)
+        for module in self.encoder.modules():
+            if nn.utils.parametrize.is_parametrized(module, "weight"):
+                nn.utils.parametrize.remove_parametrizations(module, "weight", leave_parametrized=True)
+            elif "weight_g" in module._parameters and "weight_v" in module._parameters:
+                nn.utils.remove_weight_norm(module)
 
     @torch.inference_mode()
     def encode(self, audio: torch.Tensor) -> torch.Tensor:

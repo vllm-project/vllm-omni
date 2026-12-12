@@ -257,7 +257,7 @@ def test_vidu_sm90_int8_matches_triton_bit_for_bit(
     device: torch.device, rows: int, groups: int, group_size: int, cols: int
 ) -> None:
     from vllm_omni.diffusion.models.vidu_s3.kernels import int8_sm90
-    from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear
+    from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear, swiglu_int8_linear
 
     if int8_sm90.prepare_sm90_module(device) is None:
         pytest.skip("Requires SM90 CUDA GPU with CUTLASS headers and nvcc")
@@ -270,6 +270,11 @@ def test_vidu_sm90_int8_matches_triton_bit_for_bit(
     sm90_out = int8_linear(x, weight, weight_scale, use_sm90=True)
     triton_out = int8_linear(x, weight, weight_scale, use_sm90=False)
     assert torch.equal(sm90_out.view(torch.uint16), triton_out.view(torch.uint16))
+
+    gate_up = torch.randn(rows, 2 * k, generator=generator, dtype=torch.bfloat16, device="cpu").to(device)
+    sm90_sw = swiglu_int8_linear(gate_up, weight, weight_scale, use_sm90=True)
+    triton_sw = swiglu_int8_linear(gate_up, weight, weight_scale, use_sm90=False)
+    assert torch.equal(sm90_sw.view(torch.uint16), triton_sw.view(torch.uint16))
 
 
 @pytest.mark.parametrize("swiglu", [False, True])
@@ -299,3 +304,257 @@ def test_vidu_fp8_linear_matches_reference(device: torch.device, swiglu: bool) -
     actual = layer(x, swiglu=swiglu)
     rel_err = (actual.float() - expected.float()).norm() / expected.float().norm()
     assert rel_err < 0.05
+
+
+def _torch_rotary_reference(
+    x: torch.Tensor,
+    cosine: torch.Tensor,
+    sine: torch.Tensor,
+    widths: tuple[int, ...],
+    *,
+    fused: bool = False,
+    low_precision: bool = False,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    target_dtype = output_dtype or x.dtype
+    cos = cosine[:, None, :] if x.ndim == 3 else cosine
+    sin = sine[:, None, :] if x.ndim == 3 else sine
+    parts: list[torch.Tensor] = []
+    offset = 0
+    for width in widths:
+        half = width // 2
+        left, right = x[..., offset : offset + width].float().split(half, dim=-1)
+        c = cos[..., offset // 2 : offset // 2 + half].float()
+        s = sin[..., offset // 2 : offset // 2 + half].float()
+        if low_precision:
+            c_left, s_right = (left * c).to(x.dtype), (right * s).to(x.dtype)
+            c_right, s_left = (right * c).to(x.dtype), (left * s).to(x.dtype)
+            parts.extend(
+                ((c_left.float() - s_right.float()).to(x.dtype), (c_right.float() + s_left.float()).to(x.dtype))
+            )
+        elif fused:
+            s_neg = (-right * s).double()
+            s_pos = (left * s).double()
+            parts.extend(
+                (
+                    (left.double() * c.double() + s_neg).float(),
+                    (right.double() * c.double() + s_pos).float(),
+                )
+            )
+        else:
+            parts.extend((left * c - right * s, right * c + left * s))
+        offset += width
+    if offset < x.shape[-1]:
+        parts.append(x[..., offset:].float())
+    return torch.cat([part.to(target_dtype) for part in parts], dim=-1)
+
+
+@_shared_devices
+def test_vidu_fused_norm_rotary_variants(device: torch.device) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.rope import apply_rotary, temporal_rotary, video_rotary
+    from vllm_omni.diffusion.models.vidu_s3.layers import RMSNorm as DenseRMSNorm
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import RMSNorm as MoERMSNorm
+
+    generator = torch.Generator().manual_seed(11)
+    q = torch.randn((32, 4, 3, 128), generator=generator, dtype=torch.bfloat16).to(device).unbind(-2)[0]
+    dense_norm = DenseRMSNorm(128, dtype=torch.bfloat16).to(device)
+    dense_norm.weight.data.copy_(torch.randn(128, generator=generator, dtype=torch.bfloat16).to(device))
+    moe_norm = MoERMSNorm(128).to(device)
+    moe_norm.weight.data.copy_(dense_norm.weight.data)
+    rope = video_rotary(((2, 4, 4),), 0, 128, device, mode="exp")
+
+    actual_dense = apply_rotary(q, rope, norm_weight=dense_norm.weight, apply_norm=True)
+    expected_dense = _torch_rotary_reference(dense_norm(q).cpu(), rope.cos.cpu(), rope.sin.cpu(), rope.widths)
+    torch.testing.assert_close(actual_dense.cpu(), expected_dense, rtol=1.6e-2, atol=1.6e-2)
+
+    bias = torch.randn(128, generator=generator, dtype=torch.bfloat16).to(device)
+    out_buf = torch.empty_like(q)
+    written_bias = apply_rotary(q, rope, norm_weight=dense_norm.weight, apply_norm=True, add_bias=bias, out=out_buf)
+    assert written_bias is out_buf
+    torch.testing.assert_close(out_buf.cpu(), expected_dense + bias.cpu(), rtol=1.6e-2, atol=1.6e-2)
+    inplace_q = q.contiguous()
+    written_inplace = apply_rotary(
+        inplace_q, rope, norm_weight=dense_norm.weight, apply_norm=True, add_bias=bias, out=inplace_q
+    )
+    assert written_inplace is inplace_q
+    torch.testing.assert_close(inplace_q.cpu(), out_buf.cpu(), rtol=0.0, atol=0.0)
+
+    actual_refiner = apply_rotary(
+        q,
+        rope,
+        norm_weight=dense_norm.weight,
+        apply_norm=True,
+        intermediate_cast=False,
+        output_dtype=q.dtype,
+    )
+    expected_refiner = _torch_rotary_reference(
+        dense_norm(q.float()).cpu(),
+        rope.cos.cpu(),
+        rope.sin.cpu(),
+        rope.widths,
+        output_dtype=q.dtype,
+    )
+    torch.testing.assert_close(actual_refiner.cpu(), expected_refiner, rtol=1.6e-2, atol=1.6e-2)
+
+    actual_moe = apply_rotary(
+        q,
+        rope,
+        norm_weight=moe_norm.weight,
+        apply_norm=True,
+        norm_bf16_gain=True,
+        fused=True,
+    )
+    expected_moe = _torch_rotary_reference(
+        moe_norm(q).cpu(),
+        rope.cos.cpu(),
+        rope.sin.cpu(),
+        rope.widths,
+        fused=True,
+    )
+    torch.testing.assert_close(actual_moe.cpu(), expected_moe, rtol=1.6e-2, atol=1.6e-2)
+
+    seg = temporal_rotary(1, 1, 128, device, mode="pow", dtype=torch.bfloat16)
+    actual_lp = apply_rotary(q, seg, apply_norm=False, intermediate_cast=False, low_precision=True)
+    expected_lp = _torch_rotary_reference(q.cpu(), seg.cos.cpu(), seg.sin.cpu(), seg.widths, low_precision=True)
+    torch.testing.assert_close(actual_lp.cpu(), expected_lp, rtol=0.0, atol=0.0)
+
+    wide = torch.randn((8, 2, 384), generator=generator, dtype=torch.bfloat16).to(device)
+    wide_norm = DenseRMSNorm(384, dtype=torch.bfloat16).to(device)
+    wide_norm.weight.data.copy_(torch.randn(384, generator=generator, dtype=torch.bfloat16).to(device))
+    wide_rope = temporal_rotary(0, 8, 128, device, mode="exp")
+    actual_wide = apply_rotary(
+        wide,
+        wide_rope,
+        norm_weight=wide_norm.weight,
+        apply_norm=True,
+        output_dtype=torch.float32,
+    )
+    expected_wide = _torch_rotary_reference(
+        wide_norm(wide).cpu(),
+        wide_rope.cos.cpu(),
+        wide_rope.sin.cpu(),
+        wide_rope.widths,
+        output_dtype=torch.float32,
+    )
+    torch.testing.assert_close(actual_wide.cpu(), expected_wide, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize(("rows", "groups", "group_size"), [(17, 3, 64), (5, 4, 128)])
+@_shared_devices
+def test_vidu_swiglu_int8_linear(device: torch.device, rows: int, groups: int, group_size: int) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear, swiglu_int8_linear
+
+    generator = torch.Generator().manual_seed(13)
+    k = groups * group_size
+    columns = 128
+    gate_up = torch.randn((rows, 2 * k), generator=generator, dtype=torch.bfloat16).to(device)
+    weights = torch.randint(-127, 128, (columns, k), generator=generator, dtype=torch.int8).to(device)
+    scales = (torch.rand((columns, groups), generator=generator) * 0.01 + 1e-4).to(device)
+
+    gate, up = gate_up.chunk(2, dim=-1)
+    hidden = (torch.nn.functional.silu(gate.float()) * up.float()).to(gate_up.dtype)
+    expected = int8_linear(hidden, weights, scales)
+    actual = swiglu_int8_linear(gate_up, weights, scales, output_dtype=gate_up.dtype)
+    torch.testing.assert_close(actual.cpu(), expected.cpu(), atol=0.02, rtol=0.008)
+
+
+@_shared_devices
+def test_vidu_refiner_affine(device: torch.device) -> None:
+    from vllm_omni.diffusion.models.vidu_s3.dense_refiner import refiner_affine
+
+    generator = torch.Generator().manual_seed(19)
+    x = torch.randn((32, 1, 256), generator=generator, dtype=torch.bfloat16).to(device)
+    residual = torch.randn((32, 1, 256), generator=generator, dtype=torch.bfloat16).to(device)
+    scale = torch.randn((2, 1, 256), generator=generator, dtype=torch.float32).to(device)
+    selector = (torch.arange(32, device=device) >= 8).long()
+
+    vals = x.float()
+    normed = vals * torch.rsqrt(vals.square().mean(-1, keepdim=True) + 1e-6)
+    actual_sel = refiner_affine(x, scale, residual, selector=selector)
+    expected_sel = residual + (normed * scale[selector]).to(x.dtype)
+    torch.testing.assert_close(actual_sel.cpu(), expected_sel.cpu(), rtol=1.6e-2, atol=1.6e-2)
+
+    actual_nosel = refiner_affine(x, scale[1], None)
+    expected_nosel = (normed * scale[1]).to(x.dtype)
+    torch.testing.assert_close(actual_nosel.cpu(), expected_nosel.cpu(), rtol=1.6e-2, atol=1.6e-2)
+
+    residual_fp32 = residual.float()
+    actual_promoted = refiner_affine(x, scale, residual_fp32, selector=selector)
+    expected_promoted = residual_fp32 + (normed * scale[selector]).to(x.dtype)
+    assert actual_promoted.dtype == torch.float32
+    torch.testing.assert_close(actual_promoted.cpu(), expected_promoted.cpu(), rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("device", [_CUDA], indirect=True)
+def test_vidu_dac_audio_vae_staging_roundtrip(device: torch.device, tmp_path) -> None:
+    import gc
+    import json
+
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.models.vidu_s3.conditioning import DacAudioVAE, DACEncoderWrapper
+    from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import ViduS3Pipeline
+
+    model_root = tmp_path / "vidu"
+    audio_dir = model_root / "audio_vae"
+    audio_dir.mkdir(parents=True)
+    (model_root / "model_index.json").write_text(
+        json.dumps(
+            {
+                "_class_name": "ViduS3Pipeline",
+                "models": {"avatar-mini": {"task": "avatar", "variant": "mini", "subfolder": "avatar-mini"}},
+            }
+        )
+    )
+    enc_cfg = {"in_channels": 2, "latent_dim": 128, "d_model": 16, "strides": [4, 5, 6, 8]}
+    (audio_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "sample_rate": 48000,
+                "downsampling_ratio": 960,
+                "io_channels": 2,
+                "latent_dim": 64,
+                "norm_latents": False,
+                "encoder": enc_cfg,
+            }
+        )
+    )
+    wrapper = DACEncoderWrapper(**enc_cfg)
+    save_file(
+        {f"encoder.{k}": v.contiguous() for k, v in wrapper.state_dict().items()}, str(audio_dir / "model.safetensors")
+    )
+
+    od_config = OmniDiffusionConfig(
+        model=str(model_root),
+        model_class_name="ViduS3Pipeline",
+        task_type="avatar",
+        dtype=torch.bfloat16,
+        enforce_eager=True,
+        parallel_config=DiffusionParallelConfig(tensor_parallel_size=1),
+        model_config={"model_variant": "avatar-mini", "text_encoder_device": "cpu"},
+    )
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    pipeline.device = device
+    pipeline.audio_vae = DacAudioVAE(str(audio_dir), device="cpu")
+    pipeline.speech_encoder = lambda wave: torch.zeros((1, 33, 768), device=device, dtype=torch.float32)
+
+    gc.collect()
+    torch.accelerator.empty_cache()
+    torch.accelerator.synchronize(device)
+    baseline_bytes = torch.accelerator.memory_allocated(device)
+
+    waveform = torch.randn((1, 2, 24_000), generator=torch.Generator().manual_seed(7), dtype=torch.float32)
+    first = pipeline._encode_avatar_audio(waveform, 0.5)
+    gc.collect()
+    torch.accelerator.synchronize(device)
+    after_first = torch.accelerator.memory_allocated(device)
+
+    second = pipeline._encode_avatar_audio(waveform, 0.5)
+    gc.collect()
+    torch.accelerator.synchronize(device)
+    after_second = torch.accelerator.memory_allocated(device)
+
+    assert after_first == baseline_bytes
+    assert after_second == baseline_bytes
+    torch.testing.assert_close(first, second, rtol=0.0, atol=0.0)

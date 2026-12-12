@@ -8,11 +8,19 @@ import pytest
 import torch
 
 from tests.helpers.mark import hardware_test
-from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear, w4a8_linear
+from vllm_omni.diffusion.models.vidu_s3.dense_refiner import refiner_affine
+from vllm_omni.diffusion.models.vidu_s3.kernels.gemm import int8_linear, swiglu_int8_linear, w4a8_linear
 from vllm_omni.diffusion.models.vidu_s3.kernels.moe_gemm import dispatch, grouped_w4a8_linear
 from vllm_omni.diffusion.models.vidu_s3.kernels.rope import apply_rotary, temporal_rotary, video_rotary
 from vllm_omni.diffusion.models.vidu_s3.kernels.shuffle_weighted_sum import shuffle_weighted_sum
-from vllm_omni.diffusion.models.vidu_s3.utils import is_gpu_device, is_gpu_tensor, resolve_gpu_device
+from vllm_omni.diffusion.models.vidu_s3.layers import RMSNorm
+from vllm_omni.diffusion.models.vidu_s3.moe_backbone import RMSNorm as MoERMSNorm
+from vllm_omni.diffusion.models.vidu_s3.utils import (
+    is_gpu_device,
+    is_gpu_tensor,
+    resolve_gpu_device,
+    watermark_frames,
+)
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
@@ -254,3 +262,175 @@ def test_musa_pro_projection_shapes_reference_parity(dtype: torch.dtype) -> None
             ref_fc2[lo:hi] = _ref_w4a8_linear(x_fc2[lo:hi], gw2[exp], ggs2[exp], gcs2[exp], ginv2[exp])
     assert ref_fc2.float().abs().mean().item() > 1.0
     torch.testing.assert_close(out_fc2, ref_fc2, rtol=tol[0], atol=tol[1])
+
+
+@hardware_test(res={"musa": "S5000"}, num_cards=1)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("m", [512, 4096])
+def test_musa_large_tile_int8_and_swiglu_linear_parity(dtype: torch.dtype, m: int) -> None:
+    dev = _require_musa()
+    torch.manual_seed(4)
+    tol = (1e-4, 1e-4) if dtype == torch.float32 else (1.6e-2, 1e-2)
+
+    k, n, group_size = 512, 512, 64
+    x = torch.randn((m, k), device=dev, dtype=dtype)
+    w = torch.randint(-64, 64, (n, k), device=dev, dtype=torch.int8)
+    s = torch.rand((n, k // group_size), device=dev, dtype=torch.float32) * 0.02 + 1e-3
+    out = int8_linear(x, w, s)
+    ref = _ref_int8_linear(x, w, s)
+    torch.testing.assert_close(out, ref, rtol=tol[0], atol=tol[1])
+
+    gate_up = torch.randn((m, 2 * k), device=dev, dtype=dtype)
+    gate, up = gate_up.chunk(2, dim=-1)
+    hidden = (torch.nn.functional.silu(gate.float()) * up.float()).to(dtype)
+    out_sw = swiglu_int8_linear(gate_up, w, s)
+    ref_sw = _ref_int8_linear(hidden, w, s)
+    torch.testing.assert_close(out_sw, ref_sw, rtol=tol[0], atol=tol[1])
+
+
+@hardware_test(res={"musa": "S5000"}, num_cards=1)
+def test_musa_fused_norm_rotary_and_refiner_affine_parity() -> None:
+    dev = _require_musa()
+    torch.manual_seed(5)
+
+    q_raw = torch.randn((256, 1, 8 * 3 * 128), device=dev, dtype=torch.bfloat16)
+    q = q_raw.unflatten(-1, (8, 3, 128)).permute(1, 2, 0, 3, 4).unbind(-2)[0]
+    norm = RMSNorm(128, dtype=torch.bfloat16).to(dev)
+    rope = video_rotary(((4, 8, 8),), 0, 128, dev, mode="exp")
+
+    out_refiner = apply_rotary(
+        q,
+        rope,
+        norm_weight=norm.weight,
+        apply_norm=True,
+        intermediate_cast=False,
+        output_dtype=q.dtype,
+    )
+    ref_refiner = apply_rotary(norm(q.float()), rope, output_dtype=q.dtype)
+    torch.testing.assert_close(out_refiner, ref_refiner, rtol=1.6e-2, atol=1.6e-2)
+
+    qb = torch.randn((256, 8, 3, 128), device=dev, dtype=torch.bfloat16).unbind(-2)[0]
+    out_backbone = apply_rotary(qb, rope, norm_weight=norm.weight, apply_norm=True)
+    ref_backbone = apply_rotary(norm(qb), rope)
+    torch.testing.assert_close(out_backbone, ref_backbone, rtol=1.6e-2, atol=1.6e-2)
+
+    bias = torch.randn(128, device=dev, dtype=torch.bfloat16)
+    out_buf = torch.empty_like(qb)
+    written_buf = apply_rotary(qb, rope, norm_weight=norm.weight, apply_norm=True, add_bias=bias, out=out_buf)
+    assert written_buf is out_buf
+    torch.testing.assert_close(out_buf, out_backbone + bias, rtol=0.0, atol=0.0)
+    qb_inplace = qb.contiguous()
+    written_inplace = apply_rotary(
+        qb_inplace, rope, norm_weight=norm.weight, apply_norm=True, add_bias=bias, out=qb_inplace
+    )
+    assert written_inplace is qb_inplace
+    torch.testing.assert_close(qb_inplace, out_buf, rtol=0.0, atol=0.0)
+
+    moe_norm = MoERMSNorm(128).to(dev)
+    moe_norm.weight.data.copy_(torch.randn(128, device=dev, dtype=torch.bfloat16))
+    out_moe = apply_rotary(qb, rope, norm_weight=moe_norm.weight, apply_norm=True, norm_bf16_gain=True, fused=True)
+    ref_moe = apply_rotary(moe_norm(qb), rope, fused=True)
+    torch.testing.assert_close(out_moe, ref_moe, rtol=0.0, atol=0.0)
+
+    x = torch.randn((256, 1, 512), device=dev, dtype=torch.bfloat16)
+    res = torch.randn_like(x)
+    scale = torch.randn((2, 1, 512), device=dev, dtype=torch.float32)
+    selector = (torch.arange(256, device=dev) >= 64).long()
+    out_aff = refiner_affine(x, scale, res, selector=selector)
+    vals = x.float()
+    ref_aff = res + (vals * torch.rsqrt(vals.square().mean(-1, keepdim=True) + 1e-6) * scale[selector]).to(x.dtype)
+    torch.testing.assert_close(out_aff, ref_aff, rtol=1.6e-2, atol=1.6e-2)
+
+    res_fp32 = res.float()
+    out_promoted = refiner_affine(x, scale, res_fp32, selector=selector)
+    ref_promoted = res_fp32 + (vals * torch.rsqrt(vals.square().mean(-1, keepdim=True) + 1e-6) * scale[selector]).to(
+        x.dtype
+    )
+    assert out_promoted.dtype == torch.float32
+    torch.testing.assert_close(out_promoted, ref_promoted, rtol=0.0, atol=0.0)
+
+    out_noselector = refiner_affine(x, scale[1], None)
+    ref_noselector = (vals * torch.rsqrt(vals.square().mean(-1, keepdim=True) + 1e-6) * scale[1]).to(x.dtype)
+    torch.testing.assert_close(out_noselector, ref_noselector, rtol=1.6e-2, atol=1.6e-2)
+
+    with torch.inference_mode():
+        frames = torch.randn((1, 3, 4, 128, 128), device=dev, dtype=torch.float32)
+    stamped = watermark_frames(frames)
+    assert stamped.device == dev and stamped.shape == frames.shape and torch.isfinite(stamped).all()
+
+
+@hardware_test(res={"musa": "S5000"}, num_cards=1)
+def test_musa_dac_audio_vae_staging_roundtrip(tmp_path) -> None:
+    import gc
+    import json
+
+    from safetensors.torch import save_file
+
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.models.vidu_s3.conditioning import DacAudioVAE, DACEncoderWrapper
+    from vllm_omni.diffusion.models.vidu_s3.pipeline_vidu_s3 import ViduS3Pipeline
+
+    dev = _require_musa()
+    model_root = tmp_path / "vidu"
+    audio_dir = model_root / "audio_vae"
+    audio_dir.mkdir(parents=True)
+    (model_root / "model_index.json").write_text(
+        json.dumps(
+            {
+                "_class_name": "ViduS3Pipeline",
+                "models": {"avatar-mini": {"task": "avatar", "variant": "mini", "subfolder": "avatar-mini"}},
+            }
+        )
+    )
+    enc_cfg = {"in_channels": 2, "latent_dim": 128, "d_model": 16, "strides": [4, 5, 6, 8]}
+    (audio_dir / "config.json").write_text(
+        json.dumps(
+            {
+                "sample_rate": 48000,
+                "downsampling_ratio": 960,
+                "io_channels": 2,
+                "latent_dim": 64,
+                "norm_latents": False,
+                "encoder": enc_cfg,
+            }
+        )
+    )
+    wrapper = DACEncoderWrapper(**enc_cfg)
+    save_file(
+        {f"encoder.{k}": v.contiguous() for k, v in wrapper.state_dict().items()},
+        str(audio_dir / "model.safetensors"),
+    )
+
+    od_config = OmniDiffusionConfig(
+        model=str(model_root),
+        model_class_name="ViduS3Pipeline",
+        task_type="avatar",
+        dtype=torch.bfloat16,
+        enforce_eager=True,
+        parallel_config=DiffusionParallelConfig(tensor_parallel_size=1),
+        model_config={"model_variant": "avatar-mini", "text_encoder_device": "cpu"},
+    )
+    pipeline = ViduS3Pipeline(od_config=od_config)
+    pipeline.device = dev
+    pipeline.audio_vae = DacAudioVAE(str(audio_dir), device="cpu")
+    pipeline.speech_encoder = lambda wave: torch.zeros((1, 33, 768), device=dev, dtype=torch.float32)
+
+    gc.collect()
+    torch.musa.empty_cache()
+    torch.musa.synchronize()
+    baseline_bytes = torch.musa.memory_allocated(dev)
+
+    waveform = torch.randn((1, 2, 24_000), generator=torch.Generator().manual_seed(7), dtype=torch.float32)
+    first = pipeline._encode_avatar_audio(waveform, 0.5)
+    gc.collect()
+    torch.musa.synchronize()
+    after_first = torch.musa.memory_allocated(dev)
+
+    second = pipeline._encode_avatar_audio(waveform, 0.5)
+    gc.collect()
+    torch.musa.synchronize()
+    after_second = torch.musa.memory_allocated(dev)
+
+    assert after_first == baseline_bytes
+    assert after_second == baseline_bytes
+    torch.testing.assert_close(first, second, rtol=0.0, atol=0.0)

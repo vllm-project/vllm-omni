@@ -111,6 +111,7 @@ from .utils import (
     ViduS3EditingBackboneRequest,
     ViduS3EditingRefinerRequest,
     ascend_avatar_acceleration,
+    is_gpu_device,
     parse_prompt_timeline,
     watermark_frames,
 )
@@ -454,7 +455,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         # ── audio components (Avatar only) ────────────────────────────────────
         if self.task == "avatar" and conditioning_rank:
-            audio_device = self.text_encoder_device if self.ascend_avatar_fast else torch.device("cpu")
+            if self.ascend_avatar_fast or (
+                is_gpu_device(self.text_encoder_device) and self.text_encoder_device != self.device
+            ):
+                audio_device = self.text_encoder_device
+            else:
+                audio_device = torch.device("cpu")
             self.audio_vae = DacAudioVAE(self.model_root / "audio_vae", device=audio_device)
             local_w2v = self.model_root / "local" / "wav2vec"
             w2v_path = str(local_w2v) if local_w2v.is_dir() else HF_WAV2VEC
@@ -733,6 +739,27 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         embeds, masks = self._encode_text([prompt], get_world_group())
         return embeds[0], masks[0]
 
+    def _encode_avatar_audio(self, wave: torch.Tensor, duration: float) -> torch.Tensor:
+        stage_on_gpu = (
+            self.audio_vae is not None and is_gpu_device(self.device) and not is_gpu_device(self.audio_vae.device)
+        )
+        try:
+            if stage_on_gpu:
+                self.audio_vae.to(self.device)
+                self.audio_vae.device = self.device
+            return build_avatar_audio(
+                wave,
+                duration,
+                self.audio_vae,
+                self.speech_encoder,
+                device=self.device,
+            ).cpu()
+        finally:
+            if stage_on_gpu:
+                cpu = torch.device("cpu")
+                self.audio_vae.to(cpu)
+                self.audio_vae.device = cpu
+
     def _prepare_rollout(self, payload: dict, group) -> _ViduS3Rollout:
         task = payload["task"]
         num_frames = payload["num_frames"]
@@ -785,9 +812,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     conditions = self.conditioning.get(
                         "audio",
                         lambda: (duration, hashlib.sha256(wave.numpy().tobytes()).hexdigest()),
-                        lambda: build_avatar_audio(
-                            wave, duration, self.audio_vae, self.speech_encoder, device=self.device
-                        ).cpu(),
+                        lambda: self._encode_avatar_audio(wave, duration),
                     )
                     soundtrack_holder.append(F.pad(wave[0], (SAMPLES_PER_FRAME, 0)))
                     return conditions

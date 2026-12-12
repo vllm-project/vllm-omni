@@ -13,7 +13,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from .utils import ascend_fast_mode
+from .utils import ascend_fast_mode, is_gpu_tensor
 
 if TYPE_CHECKING:
     from .kernels.moe_gemm import ExpertRouting
@@ -147,6 +147,28 @@ class GatedMLP(nn.Module):
             from vllm_omni.platforms.npu.models.vidu_s3 import fused_swiglu
 
             hidden = fused_swiglu(projected).to(x.dtype)
+        elif (
+            isinstance(self.linear_fc2, Int8Linear)
+            and self.linear_fc2.bias is None
+            and self.linear_fc2._native_weight_scale is None
+            and self.linear_fc2._fp8_weight_t is None
+            and is_gpu_tensor(projected)
+        ):
+            from .kernels.gemm import swiglu_int8_linear
+
+            result = swiglu_int8_linear(
+                projected,
+                self.linear_fc2.weight,
+                self.linear_fc2.weight_scale,
+                output_dtype=x.dtype,
+                cast_intermediate=True,
+                use_sm90=self.linear_fc2._use_sm90_int8,
+            )
+            if self.tp_group is not None:
+                import torch.distributed as dist
+
+                dist.all_reduce(result, group=self.tp_group)
+            return result
         elif projected.is_cuda:
             from .kernels.fused import swiglu
 
