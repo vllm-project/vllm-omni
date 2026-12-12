@@ -18,7 +18,7 @@
 import json
 import math
 import os
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from typing import Any, ClassVar, cast
 
 import numpy as np
@@ -41,12 +41,18 @@ from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.utils import get_local_device
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.model_loader.hub_prefetch import from_pretrained_with_prefetch, prefetch_subfolders
+from vllm_omni.diffusion.models.flux2_klein.denoise_loop import (
+    Flux2KleinDenoiseBranch,
+    flux2_klein_denoise_loop,
+    flux2_klein_sampler_sigmas,
+)
 from vllm_omni.diffusion.models.flux2_klein.flux2_klein_transformer import (
     Flux2Transformer2DModel,
     _use_local_single_stream_tp,
 )
 from vllm_omni.diffusion.models.interface import SupportImageInput, SupportsComponentDiscovery
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
+from vllm_omni.diffusion.sampler import resolve_sampler_name
 from vllm_omni.diffusion.utils.tf_utils import get_transformer_config_kwargs
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
@@ -775,6 +781,14 @@ class Flux2KleinPipeline(
     def interrupt(self):
         return self._interrupt
 
+    def _validate_sampler_cache(self, sampler: str) -> None:
+        # Heun's correction evaluates a proposal the cache never saw, so a cached
+        # residual from the previous prediction would corrupt it.
+        if sampler != "heun":
+            return
+        if getattr(self.od_config, "cache_backend", None) not in (None, "none"):
+            raise OmniClientError("Heun requires uncached model runs")
+
     def forward(self, req: DiffusionRequestBatch) -> DiffusionOutput:
         if len(req.prompts) > 1:
             logger.warning(
@@ -821,8 +835,9 @@ class Flux2KleinPipeline(
         strength = req.sampling_params.strength if req.sampling_params.strength is not None else 1.0
 
         padding_mask_crop: int | None = req.sampling_params.extra_args.get("padding_mask_crop")
+        sampler = resolve_sampler_name(req.sampling_params.extra_args.get("sampler"))
+        self._validate_sampler_cache(sampler)
         attention_kwargs: dict[str, Any] | None = None
-        callback_on_step_end: Callable[[int, int, dict], None] | None = None
         callback_on_step_end_tensor_inputs = ["latents"]
         output_type = req.sampling_params.output_type or "pil"
 
@@ -1021,87 +1036,32 @@ class Flux2KleinPipeline(
                 )
         self._num_timesteps = len(timesteps)
 
-        # 7. Denoising loop
-        # We set the index here to remove DtoH sync, helpful especially during compilation.
-        # Check out more details here: https://github.com/huggingface/diffusers/pull/11696
-        self.scheduler.set_begin_index(0)
-        for i, t in enumerate(timesteps):
-            if self.interrupt:
-                continue
-
-            self._current_timestep = t
-            timestep = t.expand(latents.shape[0]).to(latents.dtype)
-
-            latent_model_input = latents.to(self.transformer.dtype)
-            latent_image_ids = latent_ids
-
-            if reference_image_latents is not None:
-                latent_model_input = torch.cat([latents, reference_image_latents], dim=1)
-            elif image_latents is not None:
-                latent_model_input = torch.cat([latents, image_latents], dim=1).to(self.transformer.dtype)
-
-            positive_kwargs = {
-                "hidden_states": latent_model_input,
-                "timestep": timestep / 1000,
-                "guidance": None,
-                "encoder_hidden_states": prompt_embeds,
-                "txt_ids": text_ids,
-                "img_ids": latent_image_ids,
-                "joint_attention_kwargs": self.attention_kwargs,
-                "return_dict": False,
-            }
-            if self.do_classifier_free_guidance:
-                negative_kwargs = {
-                    "hidden_states": latent_model_input,
-                    "timestep": timestep / 1000,
-                    "guidance": None,
-                    "encoder_hidden_states": negative_prompt_embeds,
-                    "txt_ids": negative_text_ids,
-                    "img_ids": latent_image_ids,
-                    "joint_attention_kwargs": self.attention_kwargs,
-                    "return_dict": False,
-                }
-            else:
-                negative_kwargs = None
-
-            # For editing pipelines, we need to slice the output to remove condition latents
-            output_slice = (
-                latents.size(1) if (image_latents is not None or reference_image_latents is not None) else None
-            )
-
-            noise_pred = self.predict_noise_maybe_with_cfg(
-                do_true_cfg=self.do_classifier_free_guidance,
-                true_cfg_scale=guidance_scale,
-                positive_kwargs=positive_kwargs,
-                negative_kwargs=negative_kwargs,
-                cfg_normalize=False,
-                output_slice=output_slice,
-            )
-
-            latents_dtype = latents.dtype
-            # Compute the previous noisy sample x_t -> x_t-1 with automatic CFG sync
-            latents = self.scheduler_step_maybe_with_cfg(noise_pred, t, latents, self.do_classifier_free_guidance)
-
-            if mask is not None and image_latents is not None:
-                init_latents_proper = image_latents
-                if i < len(timesteps) - 1:
-                    noise_timestep = timesteps[i + 1]
-                    init_latents_proper = self.scheduler.scale_noise(
-                        init_latents_proper, torch.tensor([noise_timestep], device=device), latents
-                    )
-                latents = (1 - mask) * init_latents_proper + mask * latents
-
-            if latents.dtype != latents_dtype and torch.backends.mps.is_available():
-                latents = latents.to(latents_dtype)
-
-            if callback_on_step_end is not None:
-                callback_kwargs = {}
-                for k in callback_on_step_end_tensor_inputs:
-                    callback_kwargs[k] = locals()[k]
-                callback_outputs = callback_on_step_end(self, i, t, callback_kwargs)
-
-                latents = callback_outputs.pop("latents", latents)
-                prompt_embeds = callback_outputs.pop("prompt_embeds", prompt_embeds)
+        # 7. Denoising loop: the sampler owns every model call and latent update.
+        # For editing pipelines, slice the output to remove condition latents.
+        output_slice = latents.size(1) if (image_latents is not None or reference_image_latents is not None) else None
+        branch_kwargs = dict(
+            img_ids=latent_ids,
+            transformer_dtype=self.transformer.dtype,
+            reference_latents=reference_image_latents,
+            image_latents=image_latents,
+            joint_attention_kwargs=self.attention_kwargs,
+            num_train_timesteps=self.scheduler.config.num_train_timesteps,
+        )
+        negative = None
+        if self.do_classifier_free_guidance:
+            negative = Flux2KleinDenoiseBranch(negative_prompt_embeds, negative_text_ids, **branch_kwargs)
+        latents = flux2_klein_denoise_loop(
+            self,
+            sampler=sampler,
+            latents=latents,
+            sigmas=flux2_klein_sampler_sigmas(self.scheduler, timesteps),
+            positive=Flux2KleinDenoiseBranch(prompt_embeds, text_ids, **branch_kwargs),
+            negative=negative,
+            guidance_scale=guidance_scale,
+            output_slice=output_slice,
+            mask=mask,
+            image_latents=image_latents,
+        )
 
         self._current_timestep = None
 
