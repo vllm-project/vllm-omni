@@ -1062,6 +1062,46 @@ steps:
       --ignore=tests/distributed/weight_sharing/test_npu_ipc.py
       -m 'core_model and rocm and MI325 and not nvidia_only'
 
+# CUDA READY "Diffusion · Distributed Test · 2-GPU" and "Distributed &
+# Attention Test · 4-GPU" cases that run on MI300.
+- label: "ROCm · Diffusion Distributed Parity · 2-GPU"
+  agent_pool: mi300_2
+  depends_on: amd-build
+  mirror_hardwares: [amdproduction]
+  grade: Blocking
+  timeout_in_minutes: 40
+  env:
+    ROCM_DIFFUSION_RUN_LEVEL: core_model
+  artifact_paths:
+    - "artifacts/rocm-diffusion-distributed-2gpu/**/*"
+  commands:
+    - >-
+      bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+      2 5 30m rocm-diffusion-distributed-2gpu
+      tests/diffusion/attention/test_attention_sp.py::test_packed_allgather_matches_unsplit_flash_varlen
+      tests/diffusion/distributed/test_cosmos3_hsdp_admission.py
+      tests/diffusion/distributed/test_cosmos3_pre_sharded.py
+      tests/diffusion/distributed/test_distributed_vae_gather.py
+      -m 'core_model and rocm and MI325 and cards_2 and not nvidia_only'
+
+- label: "ROCm · Diffusion Distributed Parity · 4-GPU"
+  agent_pool: mi300_4
+  depends_on: amd-build
+  mirror_hardwares: [amdproduction]
+  grade: Blocking
+  timeout_in_minutes: 40
+  env:
+    ROCM_DIFFUSION_RUN_LEVEL: core_model
+  artifact_paths:
+    - "artifacts/rocm-diffusion-distributed-4gpu/**/*"
+  commands:
+    - >-
+      bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+      4 2 30m rocm-diffusion-distributed-4gpu
+      tests/diffusion/distributed/test_distributed_vae_gather.py
+      tests/diffusion/distributed/test_longcat_merged_row_tp_sp.py
+      -m 'core_model and rocm and MI325 and cards_4 and not nvidia_only'
+
 - label: "ROCm · One-Card Worker GPU Test"
   agent_pool: mi300_1
   depends_on: amd-build

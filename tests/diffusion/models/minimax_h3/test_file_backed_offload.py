@@ -94,8 +94,9 @@ def test_reused_slots_preserve_in_flight_weights(tmp_path, device, monkeypatch):
         copy_scratch = torch.empty_like(delay)
         compute_scratch = torch.empty_like(delay)
         torch.accelerator.synchronize(device)
+        # MI300 clears 32 matmuls before the host reaches the first reuse.
         with offloader.copy_stream:
-            for _ in range(32):
+            for _ in range(256):
                 torch.mm(delay, delay, out=copy_scratch)
         for _ in range(2):
             with offloader.run():
