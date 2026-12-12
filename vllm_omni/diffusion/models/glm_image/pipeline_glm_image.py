@@ -288,6 +288,7 @@ class GlmImagePipeline(nn.Module, DiffusionPipelineProfilerMixin, SupportsCompon
             subfolder="text_encoder",
             local_files_only=True,
             torch_dtype=torch.bfloat16,
+            use_kernels=False,
         ).to(self.device)
         self.text_encoder.eval()
 

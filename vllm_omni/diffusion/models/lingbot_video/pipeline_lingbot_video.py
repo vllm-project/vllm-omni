@@ -382,6 +382,7 @@ class LingBotVideoPipeline(
         text_encoder_kwargs: dict[str, Any] = {
             "dtype": text_encoder_dtype,
             "local_files_only": local_files_only,
+            "use_kernels": False,
         }
         self.text_encoder = Qwen3VLForConditionalGeneration.from_pretrained(
             model,
