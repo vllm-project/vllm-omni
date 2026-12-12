@@ -72,8 +72,10 @@ an uncommitted current video block unless `max_scratch_frames_per_branch` sets
 that span explicitly (`0` for a pipeline that never runs a non-committing paged
 forward), while `max_scratch_tokens_per_branch`
 declares the maximum model-specific tokens, such as action/state registers, that
-must coexist with it. `AR_DIFFUSION_KV_SCRATCH_BLOCKS_PER_BRANCH` may increase
-that derived minimum for deployment experiments but cannot reduce it.
+must coexist with it. `ar_diffusion_kv_config.scratch_blocks_per_branch` may
+increase that derived minimum for deployment experiments but cannot reduce it.
+The `AR_DIFFUSION_KV_SCRATCH_BLOCKS_PER_BRANCH` environment variable is still
+read when the field is unset, but it is deprecated.
 
 ## Admission rejection vs. forward failure
 
