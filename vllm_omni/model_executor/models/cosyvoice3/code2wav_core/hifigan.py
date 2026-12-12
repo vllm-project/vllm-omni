@@ -145,7 +145,6 @@ class ResBlock(torch.nn.Module):
 
     @staticmethod
     def _channels_last_conv(x: torch.Tensor, layer: nn.Conv1d) -> torch.Tensor:
-        # A singleton height exposes cuDNN's channels-last kernels for this temporal convolution.
         return F.conv2d(
             x.unsqueeze(2),
             layer.weight.unsqueeze(2),
