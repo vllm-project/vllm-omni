@@ -5,6 +5,11 @@ from functools import cache
 
 import torch
 
+# Ascend 910B exposes 40 AI vector cores; kernels launch one program per core.
+VECTOR_CORES = 40
+# Element count a single Triton launch can address with 32-bit offsets.
+MAX_LAUNCH_ELEMENTS = 2**31
+
 
 @cache
 def is_910b(device: torch.device) -> bool:

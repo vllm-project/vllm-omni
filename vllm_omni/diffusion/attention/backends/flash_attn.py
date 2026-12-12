@@ -1788,15 +1788,12 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
             input_scale = float(input_scale_raw)
         else:
             input_scale = 1.0
-        if input_scale == 256.0 and envs.VLLM_OMNI_NPU_FUSED_H3_LAYOUT:
-            from vllm.triton_utils import HAS_TRITON
+        if envs.VLLM_OMNI_NPU_FUSED_H3_LAYOUT:
+            from vllm_omni.platforms.npu.layers.scaled_laser_attention import try_scaled_laser_attention
 
-            if HAS_TRITON:
-                from vllm_omni.platforms.npu.layers.scaled_laser_attention import try_scaled_laser_attention
-
-                fused_out = try_scaled_laser_attention(query, key, value, self.softmax_scale)
-                if fused_out is not None:
-                    return fused_out
+            fused_out = try_scaled_laser_attention(query, key, value, self.softmax_scale, input_scale)
+            if fused_out is not None:
+                return fused_out
         preserve_input_range = input_scale > 1
         if preserve_input_range:
             query = query / input_scale

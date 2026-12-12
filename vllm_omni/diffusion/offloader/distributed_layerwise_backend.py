@@ -748,6 +748,52 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                         stride=source.stride(),
                     ).copy_(source, non_blocking=async_copy)
 
+    # ------------------------------------------------------------------ #
+    #  Resident (stage-scoped) weights                                    #
+    # ------------------------------------------------------------------ #
+
+    @property
+    def has_resident_weights(self) -> bool:
+        """Whether this hook currently owns a stage-scoped resident buffer."""
+        return self._resident_weights is not None
+
+    def allocate_resident_weights(self) -> None:
+        """Allocate this hook's full-weight buffer for the denoise stage."""
+        self._resident_weights = {
+            dtype: torch.empty(numel, dtype=dtype, device=self.device) for dtype, numel in self._ag_output_sizes.items()
+        }
+
+    def release_resident(self) -> None:
+        """Detach views and drop the resident buffer after the stage drains.
+
+        Also used to roll back a partial allocation: no transfer has bound
+        these buffers yet, so detaching the placeholders is a no-op.
+        """
+        if self._resident_weights is None:
+            return
+        clear_tensor_storage(chain(self.next_block_parameters.values(), self.next_block_buffers.values()))
+        self._resident_weights = None
+        self._resident_ready = None
+        self._resident_prefetch_started = False
+        self._prefetch_done = None
+        self._prefetched_slot = None
+        self.ready_events[:] = [None, None]
+        if self._shared_slot_owner is not None:
+            for slot, owner in enumerate(self._shared_slot_owner):
+                if owner == id(self):
+                    self._shared_slot_owner[slot] = -1
+                    if self._shared_slot_group is not None:
+                        self._shared_slot_group[slot] = -1
+
+    def _publish_resident_hit(self, slot: int) -> bool:
+        """Publish the retained buffer once its first transfer has completed."""
+        if self._resident_weights is None or not self._resident_prefetch_started:
+            return False
+        if self._resident_ready is None:
+            raise RuntimeError("Resident AllGather prefetch failed; release the stage before retrying")
+        self._publish_prefetch(slot, self._resident_weights, self._resident_ready)
+        return True
+
     @torch.compiler.disable
     def prefetch_layer(self, slot: int, non_blocking: bool = True) -> None:
         """Prepare next block's weights into the shared device buffer for *slot*.
@@ -756,18 +802,16 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         of the two pre-allocated streaming buffers. No allocation is needed
         on a resident hit, and the original transport populates every miss.
         """
-        if self._resident_weights is not None and self._resident_prefetch_started:
-            if self._resident_ready is None:
-                raise RuntimeError("Resident AllGather prefetch failed; release the stage before retrying")
-            self._publish_prefetch(slot, self._resident_weights, self._resident_ready)
+        if self._publish_resident_hit(slot):
             return
+        resident = self._resident_weights is not None
 
         self.copy_stream.wait_stream(current_omni_platform.current_stream())
 
         evt = current_omni_platform.Event()
-        gpu_weights = self._resident_weights if self._resident_weights is not None else self.gpu_buffers[slot]
+        gpu_weights = self._resident_weights if resident else self.gpu_buffers[slot]
         assert gpu_weights is not None, f"gpu_buffers[{slot}] not allocated"
-        if self._resident_weights is not None:
+        if resident:
             self._resident_prefetch_started = True
 
         if self.dp_size <= 1 or self.dp_group is None:
@@ -846,7 +890,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                 with current_omni_platform.stream(self.comm_stream):
                     evt.record(self.comm_stream)
 
-        if self._resident_weights is not None:
+        if resident:
             self._resident_ready = evt
         self._publish_prefetch(slot, gpu_weights, evt)
 
@@ -1394,11 +1438,14 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         A failed drain retains the owners for a cleanup retry, including the
         circular tail prefetch queued after the final denoise step.
         """
-        if any(hook._resident_weights is not None for hook in self._allgather_resident_hooks):
+        if self._has_allgather_residents():
             current_omni_platform.synchronize()
             self._release_allgather_residents()
         if self._resident_layer_group is not None:
             self._resident_layer_group.offload()
+
+    def _has_allgather_residents(self) -> bool:
+        return any(hook.has_resident_weights for hook in self._allgather_resident_hooks)
 
     def _allocate_allgather_residents(self) -> None:
         """Agree across the diffusion world before any rank starts denoising.
@@ -1406,41 +1453,25 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         Rollback drops partial allocations without device synchronization:
         this stage has not submitted any transfer into those buffers yet.
         """
-        if all(hook._resident_weights is not None for hook in self._allgather_resident_hooks):
+        hooks = self._allgather_resident_hooks
+        if all(hook.has_resident_weights for hook in hooks):
             return
         if self._resident_cpu_group is None:
             raise RuntimeError("AllGather resident layers require the diffusion-world CPU group")
         status = torch.empty((), dtype=torch.int32, device="cpu")
         try:
             with sync_stage_errors("AllGather resident DiT allocation", self._resident_cpu_group, status):
-                for hook in self._allgather_resident_hooks:
-                    hook._resident_weights = {
-                        dtype: torch.empty(numel, dtype=dtype, device=self.device)
-                        for dtype, numel in hook._ag_output_sizes.items()
-                    }
+                for hook in hooks:
+                    hook.allocate_resident_weights()
         except Exception:
-            for hook in self._allgather_resident_hooks:
-                hook._resident_weights = None
+            for hook in hooks:
+                hook.release_resident()
             raise
 
     def _release_allgather_residents(self) -> None:
         """Detach views and drop owners only after the caller drains streams."""
         for hook in self._allgather_resident_hooks:
-            if hook._resident_weights is None:
-                continue
-            clear_tensor_storage(chain(hook.next_block_parameters.values(), hook.next_block_buffers.values()))
-            hook._resident_weights = None
-            hook._resident_ready = None
-            hook._resident_prefetch_started = False
-            hook._prefetch_done = None
-            hook._prefetched_slot = None
-            hook.ready_events[:] = [None, None]
-            if hook._shared_slot_owner is not None:
-                for slot, owner in enumerate(hook._shared_slot_owner):
-                    if owner == id(hook):
-                        hook._shared_slot_owner[slot] = -1
-                        if hook._shared_slot_group is not None:
-                            hook._shared_slot_group[slot] = -1
+            hook.release_resident()
 
     def _clear_residency_controller(self) -> None:
         pipeline_ref = self._residency_pipeline_ref
@@ -2052,6 +2083,19 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         )
         self._install_hook_group(stack.blocks, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component))
 
+    def _dit_keeps_allgather_residents(self, stack: BlockStack) -> bool:
+        """Whether this DiT retains leading blocks as full AllGather buffers.
+
+        The complete block ring stays installed, so residency never changes
+        which blocks stream; it only skips their repeated transfer.
+        """
+        return (
+            stack.resident_head > 0
+            and len(stack.blocks) > 1
+            and self.config.uses_allgather(DIT_COMPONENT)
+            and self.dp_size > 1
+        )
+
     def _prepare_dit_non_block_modules(
         self,
         component: ResolvedComponent,
@@ -2263,14 +2307,9 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         # Apply hooks for each DiT module
         resident_eligibility: set[bool] = set()
         for component, stack in iter_streamable_dits(resolved, self.device):
-            retain_allgather = (
-                stack.resident_head > 0
-                and len(stack.blocks) > 1
-                and self.config.uses_allgather(DIT_COMPONENT)
-                and self.dp_size > 1
-            )
-            streaming = list(stack.blocks if retain_allgather else stack.streaming)
-            if stack.resident_head and not retain_allgather:
+            allgather_residents = self._dit_keeps_allgather_residents(stack)
+            streaming = list(stack.blocks if allgather_residents else stack.streaming)
+            if stack.resident_head and not allgather_residents:
                 self._resident_blocks.extend(stack.resident)
                 resident_eligibility.add(self._component_mmap_eligible(component))
                 logger.info(
@@ -2289,7 +2328,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             hooks = self._install_hook_group(
                 streaming, DIT_COMPONENT, use_dit_mmap=self._component_mmap_eligible(component)
             )
-            if retain_allgather:
+            if allgather_residents:
                 self._allgather_resident_hooks.extend(hooks[: stack.resident_head])
                 logger.info(
                     "Keeping %d leading blocks resident on %s with AllGather buffers; "

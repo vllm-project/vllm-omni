@@ -61,12 +61,12 @@ def test_scaled_laser_preparation_and_attention(q_len, kv_len, heads):
     prepared = [
         torch.empty(shape, device="npu", dtype=dtype) for dtype in (torch.bfloat16, torch.bfloat16, torch.float16)
     ]
-    _prepare_scaled_qkv[(40,)](q, k, v, *prepared, q_len, kv_len, padded, heads, 128, 32, 40)
+    _prepare_scaled_qkv[(40,)](q, k, v, *prepared, q_len, kv_len, padded, heads, 128, 32, 40, 256.0)
     for source, actual in zip((q, k, v), prepared, strict=True):
         expected = F.pad((source / 256).transpose(1, 2), (0, 0, 0, padded - source.shape[1])).to(actual.dtype)
         assert torch.equal(actual, expected)
     scale = 128**-0.5
-    actual = try_scaled_laser_attention(q, k, v, scale)
+    actual = try_scaled_laser_attention(q, k, v, scale, 256.0)
     if min(q_len, kv_len) < ASCEND_LASER_ATTENTION_MIN_SEQLEN:
         assert actual is None
         return
@@ -121,7 +121,7 @@ def test_laser_declines_unsupported_inputs(case):
         q = q.repeat(1, 9, 1, 1)
     else:
         q, k, v = [x.cpu() for x in (q, k, v)]
-    assert try_scaled_laser_attention(q, k, v, 128**-0.5) is None
+    assert try_scaled_laser_attention(q, k, v, 128**-0.5, 256.0) is None
 
 
 @pytest.mark.parametrize("case", ["dtype", "grad", "stride", "empty", "heads", "rotary", "table", "device"])
