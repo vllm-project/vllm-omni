@@ -8,7 +8,9 @@ import hashlib
 import math
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, field
+from functools import lru_cache
 from math import ceil, sqrt
 
 import torch
@@ -56,6 +58,7 @@ GEOMETRY_VERSION = 1
 
 WindowSlices = list[tuple[slice, slice, slice]]
 Size3 = tuple[int, int, int]
+_RoPETables = tuple[torch.Tensor, torch.Tensor]
 
 
 def _window_size(size: Size3, num_windows: Size3) -> tuple[int, int, int]:
@@ -292,12 +295,13 @@ class NaMMRotaryEmbedding3d(nn.Module):
         self._axis_cache: dict[tuple, torch.Tensor] = {}
 
     # -- frequency construction -------------------------------------------
-    def _axis_angles(self, positions: torch.Tensor, *, device, dtype) -> torch.Tensor:
-        key = (positions.numel(), int(positions[0]), float(positions[-1]), str(device), str(dtype))
+    def _axis_angles(self, length: int, *, device, dtype) -> torch.Tensor:
+        key = (length, device, dtype)
         cached = self._axis_cache.get(key)
         if cached is None:
-            cached = _axis_table(positions.to(torch.float32), self.freqs.float()).to(device=device, dtype=dtype)
-            if len(self._axis_cache) > 256:
+            positions = torch.arange(length, device=self.freqs.device, dtype=torch.float32)
+            cached = _axis_table(positions, self.freqs.float()).to(device=device, dtype=dtype)
+            if len(self._axis_cache) >= 256:
                 self._axis_cache.clear()
             self._axis_cache[key] = cached
         return cached
@@ -305,10 +309,8 @@ class NaMMRotaryEmbedding3d(nn.Module):
     def _table(self, dims: tuple[int, ...], *, device, dtype) -> torch.Tensor:
         """Axial table of shape ``(*dims, rot_dim)`` (``get_axial_freqs``)."""
         axes = []
-        ref = self.freqs
         for axis, dim in enumerate(dims):
-            positions = torch.arange(dim, device=ref.device, dtype=torch.float32)
-            angles = self._axis_angles(positions, device=device, dtype=dtype)
+            angles = self._axis_angles(dim, device=device, dtype=dtype)
             shape = [1] * len(dims) + [angles.shape[-1]]
             shape[axis] = dim
             axes.append(angles.reshape(shape))
@@ -323,7 +325,7 @@ class NaMMRotaryEmbedding3d(nn.Module):
 
     def window_freqs_batch(
         self,
-        window_shapes: torch.Tensor | list[tuple[int, int, int]],
+        window_shapes: torch.Tensor | Sequence[Size3],
         text_len: int,
         *,
         device,
@@ -331,21 +333,24 @@ class NaMMRotaryEmbedding3d(nn.Module):
     ) -> torch.Tensor:
         """Concatenated per-window video frequencies for a window batch."""
         if isinstance(window_shapes, torch.Tensor):
-            shapes = [tuple(int(v) for v in row) for row in window_shapes.tolist()]
-        else:
-            shapes = [(int(a), int(b), int(c)) for a, b, c in window_shapes]
-        if not shapes:
+            window_shapes = window_shapes.tolist()
+        tables = [self.window_freqs(shape, text_len, device=device, dtype=dtype) for shape in window_shapes]
+        if not tables:
             return torch.empty((0, self.rot_dim), device=device, dtype=dtype)
-        return torch.cat([self.window_freqs(s, text_len, device=device, dtype=dtype) for s in shapes], dim=0)
+        return torch.cat(tables, dim=0)
 
     def text_freqs(self, text_len: int, *, device, dtype) -> torch.Tensor:
         """``[text_len, rot_dim]`` text frequencies (one axis repeated ``rope_dim`` times)."""
         if text_len <= 0:
             return torch.empty((0, self.rot_dim), device=device, dtype=dtype)
-        angles = self._axis_angles(
-            torch.arange(text_len, device=self.freqs.device, dtype=torch.float32), device=device, dtype=dtype
-        )
+        angles = self._axis_angles(text_len, device=device, dtype=dtype)
         return angles.repeat(1, self.num_axes)
+
+    def _window_tables(self, shapes: tuple[Size3, ...], text_len: int, device, dtype) -> _RoPETables:
+        return (
+            self.window_freqs_batch(shapes, text_len, device=device, dtype=dtype),
+            self.text_freqs(text_len, device=device, dtype=dtype),
+        )
 
     # -- forward ----------------------------------------------------------
     def forward(
@@ -508,6 +513,7 @@ class DeviceWindowRedistributionPlan:
     output_split_sizes: tuple[int, ...]
     num_recv_rows: int
     network_exchange_required: bool
+    identity_send_order: bool = False
 
 
 # =============================================================================
@@ -904,6 +910,10 @@ def materialize_redistribution_plan(
         output_split_sizes=plan.output_split_sizes,
         num_recv_rows=plan.num_recv_rows,
         network_exchange_required=plan.network_exchange_required,
+        identity_send_order=(
+            not plan.network_exchange_required
+            and torch.equal(plan.send_indices, torch.arange(plan.num_send_rows, device=plan.send_indices.device))
+        ),
     )
 
 
@@ -1130,11 +1140,17 @@ class WindowLayoutManager:
             dst_layout_key.token_grid, dst_layout_key.window_method, dst_layout_key.window_shape
         )
         plan = self.device_plan(src_layout, dst_layout)
-        if not plan.network_exchange_required and plan.send_indices.numel() == hidden.shape[0]:
-            if torch.equal(plan.send_indices, torch.arange(hidden.shape[0], device=hidden.device)):
-                return hidden
+        if plan.identity_send_order and plan.send_indices.numel() == hidden.shape[0]:
+            return hidden
         self.transitions += 1
         return redistribute_window_rows(hidden, plan, group=self.group)
+
+
+def _group_window_starts(offsets: Sequence[int]) -> dict[int, list[int]]:
+    groups: dict[int, list[int]] = {}
+    for start, end in zip(offsets, offsets[1:]):
+        groups.setdefault(end - start, []).append(start)
+    return groups
 
 
 @dataclass
@@ -1151,6 +1167,13 @@ class LocalWindowContext:
     text_len: int
     local_windows: int
     global_windows: int
+    window_shapes_cpu: tuple[Size3, ...]
+    _group_starts: dict[int, list[int]]
+    max_joint_len: int
+    _rope_tables: _RoPETables | None = field(default=None, init=False, repr=False, compare=False)
+    _sdpa_rows: dict[torch.device, list[tuple[int, int, torch.Tensor]]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
 
     @property
     def num_video_tokens(self) -> int:
@@ -1160,13 +1183,14 @@ class LocalWindowContext:
     def joint_len(self) -> int:
         return int(self.joint_order.numel())
 
-    @property
-    def joint_lengths(self) -> torch.Tensor:
-        return (self.joint_cu_seqlens[1:] - self.joint_cu_seqlens[:-1]).to(torch.int64)
-
-    @property
-    def max_joint_len(self) -> int:
-        return int(self.joint_lengths.max()) if self.local_windows else 0
+    def _sdpa_groups(self, device: torch.device) -> list[tuple[int, int, torch.Tensor]]:
+        # Materialize gather/scatter indices only for the grouped backend.
+        if device not in self._sdpa_rows:
+            self._sdpa_rows[device] = [
+                (length, len(starts), torch.cat([torch.arange(s, s + length, device=device) for s in starts]))
+                for length, starts in sorted(self._group_starts.items())
+            ]
+        return self._sdpa_rows[device]
 
 
 def build_local_window_context(
@@ -1178,53 +1202,49 @@ def build_local_window_context(
 ) -> LocalWindowContext:
     """Build the device-local attention metadata for one rank and one layout."""
     device = torch.device(device)
-    window_shapes = rank_plan.window_shapes.to(device=device, dtype=torch.int64, non_blocking=True)
-    video_cu_seqlens = rank_plan.video_cu_seqlens.to(device=device, non_blocking=True)
-    num_windows = int(window_shapes.shape[0])
+    video_cu = rank_plan.video_cu_seqlens
+    joint_cu = joint_cu_seqlens(video_cu, text_len)
+    video_offsets = video_cu.tolist()
+    joint_offsets = joint_cu.tolist()
+    num_windows = rank_plan.num_local_windows
     num_video = int(rank_plan.global_token_ids.numel())
 
     if num_windows:
-        lengths = (video_cu_seqlens[1:] - video_cu_seqlens[:-1]).to(torch.int64)
-        # The joint offsets come from the shared helper; the packing and unpacking
-        # indices below are derived from exactly the same values.
-        joint_cu = joint_cu_seqlens(video_cu_seqlens, text_len)
-        window_joint_lengths = lengths + int(text_len)
-        joint_offsets = torch.cumsum(window_joint_lengths, dim=0)
-        base = joint_offsets - window_joint_lengths
         joint_pieces = []
         vid_pieces = []
         txt_pieces = []
         text_range = torch.arange(int(text_len), dtype=torch.int64, device=device)
-        for index in range(num_windows):
-            start = int(video_cu_seqlens[index])
-            count = int(lengths[index])
-            window_base = int(base[index])
+        text_tokens = text_range + num_video
+        for start, end, window_base in zip(video_offsets, video_offsets[1:], joint_offsets):
+            count = end - start
             text_base = window_base + count
-            joint_pieces.append(torch.arange(start, start + count, dtype=torch.int64, device=device))
-            joint_pieces.append(torch.arange(num_video, num_video + int(text_len), dtype=torch.int64, device=device))
+            joint_pieces.append(torch.arange(start, end, dtype=torch.int64, device=device))
+            joint_pieces.append(text_tokens)
             vid_pieces.append(torch.arange(window_base, window_base + count, dtype=torch.int64, device=device))
             txt_pieces.append(text_range + text_base)
         joint_order = torch.cat(joint_pieces)
-        vid_src = torch.cat(vid_pieces) if vid_pieces else torch.empty(0, dtype=torch.int64, device=device)
-        txt_src = torch.cat(txt_pieces) if txt_pieces else torch.empty(0, dtype=torch.int64, device=device)
+        vid_src = torch.cat(vid_pieces)
+        txt_src = torch.cat(txt_pieces)
     else:
-        # Empty rank: the same helper must produce a device-local int32 ``[0]``.
-        joint_cu = joint_cu_seqlens(video_cu_seqlens, text_len)
         joint_order = torch.empty(0, dtype=torch.int64, device=device)
         vid_src = torch.empty(0, dtype=torch.int64, device=device)
         txt_src = torch.empty(0, dtype=torch.int64, device=device)
 
+    group_starts = _group_window_starts(joint_offsets)
     return LocalWindowContext(
         layout_key=rank_plan.layout_key,
-        window_shapes=window_shapes,
-        video_cu_seqlens=video_cu_seqlens,
-        joint_cu_seqlens=joint_cu,
+        window_shapes=rank_plan.window_shapes.to(device=device, dtype=torch.int64, non_blocking=True),
+        video_cu_seqlens=video_cu.to(device=device, non_blocking=True),
+        joint_cu_seqlens=joint_cu.to(device=device, non_blocking=True),
         joint_order=joint_order,
         vid_src=vid_src,
         txt_src=txt_src,
         text_len=int(text_len),
         local_windows=num_windows,
         global_windows=int(global_windows),
+        window_shapes_cpu=tuple((t, h, w) for t, h, w in rank_plan.window_shapes.tolist()),
+        _group_starts=group_starts,
+        max_joint_len=max(group_starts, default=0),
     )
 
 
@@ -1620,18 +1640,11 @@ def grouped_window_sdpa(
     """
     if ctx.local_windows == 0:
         return torch.empty_like(q)
-    lengths = ctx.joint_lengths
-    offsets = ctx.joint_cu_seqlens.to(torch.int64)
     out = torch.empty_like(q)
-    for length in torch.unique(lengths).tolist():
-        window_ids = torch.nonzero(lengths == length, as_tuple=False).flatten().tolist()
-        rows = torch.cat(
-            [torch.arange(int(offsets[i]), int(offsets[i]) + int(length), device=q.device) for i in window_ids]
-        )
-        num = len(window_ids)
-        qq = q.index_select(0, rows).view(num, int(length), q.shape[1], q.shape[2]).transpose(1, 2)
-        kk = k.index_select(0, rows).view(num, int(length), k.shape[1], k.shape[2]).transpose(1, 2)
-        vv = v.index_select(0, rows).view(num, int(length), v.shape[1], v.shape[2]).transpose(1, 2)
+    for length, num, rows in ctx._sdpa_groups(q.device):
+        qq = q.index_select(0, rows).view(num, length, q.shape[1], q.shape[2]).transpose(1, 2)
+        kk = k.index_select(0, rows).view(num, length, k.shape[1], k.shape[2]).transpose(1, 2)
+        vv = v.index_select(0, rows).view(num, length, v.shape[1], v.shape[2]).transpose(1, 2)
         attended = F.scaled_dot_product_attention(qq, kk, vv, scale=softmax_scale)
         out.index_copy_(0, rows, attended.transpose(1, 2).reshape(-1, q.shape[1], q.shape[2]))
     return out
@@ -1711,9 +1724,10 @@ class NaSwinAttention(nn.Module):
         return qkv.view(qkv.shape[0], 3, self.heads, self.head_dim).unbind(1)
 
     def _apply_rope(self, vid_q, vid_k, txt_q, txt_k, ctx: LocalWindowContext):
-        device = vid_q.device
-        vid_freqs = self.rope.window_freqs_batch(ctx.window_shapes, ctx.text_len, device=device, dtype=torch.float32)
-        txt_freqs = self.rope.text_freqs(ctx.text_len, device=device, dtype=torch.float32)
+        rope_tables = ctx._rope_tables
+        if rope_tables is None:
+            rope_tables = self.rope._window_tables(ctx.window_shapes_cpu, ctx.text_len, vid_q.device, torch.float32)
+        vid_freqs, txt_freqs = rope_tables
         if vid_freqs.shape[0] != vid_q.shape[0]:
             raise ValueError(f"window RoPE covers {vid_freqs.shape[0]} rows but the video shard has {vid_q.shape[0]}")
         return self.rope(vid_q, vid_k, vid_freqs, txt_q, txt_k, txt_freqs)
@@ -1987,6 +2001,22 @@ class SeedVR2NaDiT(nn.Module):
         return frames // t, height // h, width // w
 
     # -- forward -----------------------------------------------------------
+    def _rope_table_sources(self) -> list[NaMMRotaryEmbedding3d]:
+        # Each block has its own checkpointed bank. Identify equal fp32 banks
+        # in one small transfer before the layer loop, including after a reload.
+        ropes = [block.attn.rope for block in self.blocks]
+        # Cache key lacks bank content; clear pre-reload axis tables before each forward.
+        for rope in ropes:
+            rope._axis_cache.clear()
+        if len(ropes) < 2 or any(rope.freqs.requires_grad for rope in ropes):
+            return ropes
+        formats = {(r.freqs.device, r.freqs.shape, r.rot_dim, r.num_axes) for r in ropes}
+        if len(formats) != 1:
+            return ropes
+        banks = torch.stack([rope.freqs for rope in ropes]).float().cpu().contiguous().view(torch.uint8).tolist()
+        sources: dict[bytes, NaMMRotaryEmbedding3d] = {}
+        return [sources.setdefault(bytes(bank), rope) for rope, bank in zip(ropes, banks)]
+
     def forward(
         self,
         vid: torch.Tensor,
@@ -2007,6 +2037,7 @@ class SeedVR2NaDiT(nn.Module):
         weight = next(self.vid_in.parameters())
         frames, height, width = (int(v) for v in vid_shape[0].tolist())
         token_grid = self.token_grid_for(vid_shape)
+        table_sources = self._rope_table_sources()
 
         txt_tokens = self.txt_in(txt.to(weight.dtype))
         text_len = int(txt_tokens.shape[0])
@@ -2022,12 +2053,21 @@ class SeedVR2NaDiT(nn.Module):
         vid_hidden = self.vid_in.proj(local_rows)
         emb = self.emb_in(timestep, device=vid_hidden.device, dtype=vid_hidden.dtype)
 
+        # Regular and shifted layouts alternate. Bound the full-size tables and
+        # release them after this forward, even when the runtime is reused.
+        window_tables = lru_cache(maxsize=2)(NaMMRotaryEmbedding3d._window_tables)
+        sdpa_rows_by_layout: dict[WindowLayoutKey, dict[torch.device, list[tuple[int, int, torch.Tensor]]]] = {}
         current = first_layout.key
         for index, block in enumerate(self.blocks):
             layout = runtime.layout_for_layer(index)
             vid_hidden = runtime.ensure_layout(vid_hidden, current, layout.key)
             current = layout.key
-            ctx = runtime.context(layout, vid_hidden.device)
+            # Bind tables to this layer without retaining them on a caller-owned runtime.
+            ctx = copy(runtime.context(layout, vid_hidden.device))
+            ctx._sdpa_rows = sdpa_rows_by_layout.setdefault(layout.key, {})
+            ctx._rope_tables = window_tables(
+                table_sources[index], ctx.window_shapes_cpu, ctx.text_len, vid_hidden.device, torch.float32
+            )
             vid_hidden, txt_tokens = block(vid_hidden, txt_tokens, emb, ctx, runtime)
 
         vid_hidden = self._output_projection(vid_hidden, emb)
