@@ -5,6 +5,7 @@
 import functools
 from collections import OrderedDict
 from contextlib import nullcontext
+from threading import Event, get_ident
 from types import SimpleNamespace
 
 import pytest
@@ -39,6 +40,47 @@ def test_pipeline_rgb_grid_uses_exported_compression() -> None:
     host = SimpleNamespace(manifest=SimpleNamespace(vae_spatial_compression_factor=16, latent_patch_size=2))
     grid = pipeline.Cosmos3NanoSimAutoPipeline._rgb_grid(host, 480, 832)
     assert grid.tokens_per_frame == 390
+
+
+def test_camera_encode_prefetches_in_order(monkeypatch) -> None:
+    views = [{"camera_key": str(index), "control_path": f"{index}.mp4"} for index in range(3)]
+    geometry = {"height": 2, "width": 2, "num_frames": 2}
+    caller_thread = get_ident()
+    second_load_started = Event()
+    encoded = []
+    env: dict[str, str] = {}
+
+    def load(path, *, height, width, max_frames):
+        assert get_ident() != caller_thread
+        assert env["IMAGEIO_FFMPEG_NO_PREVENT_SIGINT"] == "1"
+        assert max_frames == 2
+        camera = int(path[0])
+        if camera == 1:
+            second_load_started.set()
+        return torch.full((3, 1, height, width), camera * 100, dtype=torch.uint8)
+
+    def encode(pixels):
+        assert get_ident() == caller_thread
+        if not encoded:
+            assert second_load_started.wait(timeout=5)
+        encoded.append(pixels)
+        return pixels
+
+    monkeypatch.setattr(pipeline, "os", SimpleNamespace(environ=env))
+    monkeypatch.setattr(pipeline, "media_to_uint8_cthw", load)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda tensor: tensor)
+    monkeypatch.setattr(torch.accelerator, "device_index", lambda _: nullcontext())
+    host = _PipelineHost(
+        device=torch.device("cuda:0"),
+        dtype=torch.bfloat16,
+        _camera_vae_group=None,
+        _encode_video_tensor=encode,
+        _view_value=pipeline.Cosmos3NanoSimAutoPipeline._view_value,
+    )
+    latents = host._encode_camera_major(views, field="control", **geometry)
+
+    expected = torch.tensor([0, 0, 100, 100, 200, 200], dtype=host.dtype).div(127.5).sub(1.0)
+    torch.testing.assert_close(latents[0, 0, :, 0, 0], expected, rtol=0, atol=0)
 
 
 class _PipelineHost(SimpleNamespace):
@@ -449,8 +491,9 @@ def test_latents_are_opt_in_and_reach_offline_output(monkeypatch, joint: bool) -
         rgb_target_latents=rgb,
         lidar_target_latents=lidar,
     )
-    host = SimpleNamespace(
+    host = _PipelineHost(
         manifest=SimpleNamespace(frames_per_chunk=3, checkpoint_id="test"),
+        _camera_vae_group=None,
         _decode_latents=lambda value: torch.zeros(1, 3, value.shape[2], 2, 2),
     )
     # Generic multiview processing returns video/LiDAR only; the Sim-Auto wrapper retains latents.
@@ -470,8 +513,8 @@ def test_latents_are_opt_in_and_reach_offline_output(monkeypatch, joint: bool) -
     process = pipeline.get_cosmos3_nano_sim_auto_post_process_func(None)
 
     def format_rollout(return_latents: bool):
-        payload, metadata = pipeline.Cosmos3NanoSimAutoPipeline._build_payload(
-            host, state, {} if joint else None, [], "480", "16,9", return_latents=return_latents
+        payload, metadata = host._build_payload(
+            state, {} if joint else None, "480", "16,9", return_latents=return_latents
         )
         output = DiffusionOutput(output={"payload": payload, "metadata": metadata})
         processed = process(output.output)
