@@ -23,7 +23,7 @@ import torch
 from torch.profiler import record_function
 from vllm.config import LoadConfig, VllmConfig
 from vllm.logger import init_logger
-from vllm.utils.mem_utils import DeviceMemoryProfiler, GiB_bytes, format_gib
+from vllm.utils.mem_utils import DeviceMemoryProfiler, GiB_bytes
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
 
 from vllm_omni.config.stage_config import resolve_diffusion_stage_role
@@ -828,8 +828,8 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
             return None
         return self.prompt_embed_cache.stats()
 
-    def _sample_peak_memory_mb(self) -> float:
-        """Return peak reserved GPU memory for the current forward pass in MiB.
+    def _sample_peak_memory_mb(self) -> tuple[float, float]:
+        """Return peak reserved and allocated device memory in MiB.
 
         Must be called immediately after the measured forward/step work, with
         reset_peak_memory_stats() called just before it, so the measurement
@@ -841,6 +841,9 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         See: https://docs.pytorch.org/docs/stable/generated/torch.cuda.memory.max_memory_reserved.html
 
         Named ``_mb`` to match the public ``peak_memory_mb`` field.
+
+        The additional ``peak_memory_allocated_mb`` field reports the
+        ``max_memory_allocated()`` peak in MiB from the same allocator reset window.
         """
         peak_reserved_bytes = current_omni_platform.max_memory_reserved()
         peak_allocated_bytes = current_omni_platform.max_memory_allocated()
@@ -850,13 +853,13 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
         peak_memory_mb = peak_reserved_bytes / (1024**2)
 
         logger.debug(
-            "Peak GPU memory (this request): %s GiB reserved, %s GiB allocated, %s GiB pool overhead (%.1f%%)",
-            format_gib(peak_reserved_bytes),
-            format_gib(peak_allocated_bytes),
-            format_gib(pool_overhead_bytes),
+            "Peak GPU memory (this request): %.2f GiB reserved, %.2f GiB allocated, %.2f GiB pool overhead (%.1f%%)",
+            peak_reserved_bytes / GiB_bytes,
+            peak_allocated_bytes / GiB_bytes,
+            pool_overhead_bytes / GiB_bytes,
             pool_overhead_bytes / peak_reserved_bytes * 100 if peak_reserved_bytes > 0 else 0.0,
         )
-        return peak_memory_mb
+        return peak_memory_mb, peak_allocated_bytes / (1024**2)
 
     def _prepare_request_for_forward(
         self,
@@ -1153,9 +1156,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                     ]
 
             if is_primary and outputs and record_output_peak_memory:
-                batch_peak_memory_mb = self._sample_peak_memory_mb()
+                peak_reserved_mb, peak_allocated_mb = self._sample_peak_memory_mb()
                 for output in outputs:
-                    output.peak_memory_mb = max(output.peak_memory_mb, batch_peak_memory_mb)
+                    output.peak_memory_mb = max(output.peak_memory_mb, peak_reserved_mb)
+                    output.peak_memory_allocated_mb = max(output.peak_memory_allocated_mb, peak_allocated_mb)
 
             # Log prompt-embed cache activity; hits/misses accumulate across requests.
             prompt_embed_cache = getattr(self, "prompt_embed_cache", None)
@@ -2007,10 +2011,11 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                             )
                     # Tensor rows are validated by ``split_rows`` above.
                 if is_primary and record_output_peak_memory:
-                    batch_peak_memory_mb = self._sample_peak_memory_mb()
+                    peak_reserved_mb, peak_allocated_mb = self._sample_peak_memory_mb()
                     states_by_id = {state.request_id: state for state in states}
                     for state in states:
-                        state.peak_memory_mb = max(state.peak_memory_mb, batch_peak_memory_mb)
+                        state.peak_memory_mb = max(state.peak_memory_mb, peak_reserved_mb)
+                        state.peak_memory_allocated_mb = max(state.peak_memory_allocated_mb, peak_allocated_mb)
                     for runner_output in runner_output_list:
                         if runner_output.result is None:
                             continue
@@ -2020,6 +2025,10 @@ class DiffusionModelRunner(DiffusionStagePayloadMixin):
                         runner_output.result.peak_memory_mb = max(
                             runner_output.result.peak_memory_mb,
                             matched_state.peak_memory_mb,
+                        )
+                        runner_output.result.peak_memory_allocated_mb = max(
+                            runner_output.result.peak_memory_allocated_mb,
+                            matched_state.peak_memory_allocated_mb,
                         )
 
                 terminal_request_ids = [

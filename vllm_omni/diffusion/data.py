@@ -2299,6 +2299,8 @@ class DiffusionOutput:
     execution_facts: dict[str, Any] | None = None
     execution_runtime: dict[str, Any] | None = None
 
+    peak_memory_allocated_mb: float = 0.0
+
     # In-process ownership only; never part of the pipeline constructor contract.
     _ready_event: torch.Event | None = field(default=None, init=False, repr=False, compare=False)
     _ready_tensors: tuple[torch.Tensor, ...] = field(default=(), init=False, repr=False, compare=False)

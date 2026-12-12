@@ -423,6 +423,19 @@ This split keeps infrastructure out of model pipelines. A pipeline receives a
 request batch or step state and performs model work; it should not inspect
 engine queues or change scheduler state.
 
+Diffusion outputs report peak reserved device memory in `peak_memory_mb` and
+peak allocated device memory in `peak_memory_allocated_mb`, both in MiB.
+The runner samples both counters in the same allocator reset window on the
+primary worker, and the returned `peak_memory_mb` can reflect a higher
+reserved-memory peak reported by the pipeline. Requests executed in the same
+request-mode batch can report the same peaks.
+
+In step mode, the worker resets the counters when admitting new requests with
+no cached active request state. The window can span multiple scheduling
+batches. If request B joins while request A is still active, B can report peaks
+reached before it was admitted. Step execution carries both maxima through to
+the finished request.
+
 ## Lifecycle and cleanup
 
 ### Startup

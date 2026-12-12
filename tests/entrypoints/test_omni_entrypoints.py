@@ -307,7 +307,8 @@ def test_process_single_result_accepts_scalar_pooling_output(mocker):
             finished=True,
             final_output_type="latent",
             stage_durations={},
-            peak_memory_mb=0.0,
+            peak_memory_mb=256.0,
+            peak_memory_allocated_mb=123.5,
         ),
     )
 
@@ -317,6 +318,8 @@ def test_process_single_result_accepts_scalar_pooling_output(mocker):
     assert base.prom_metrics.request_succeeded.call_args.kwargs["finished_reason"] == "stop"
     assert output is not None
     assert output.outputs == [pooling_output]
+    assert output.peak_memory_mb == 256.0
+    assert output.peak_memory_allocated_mb == 123.5
 
 
 @pytest.mark.parametrize("typed", [False, True], ids=["legacy", "typed"])
