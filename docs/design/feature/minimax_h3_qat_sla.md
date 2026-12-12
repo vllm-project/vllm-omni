@@ -252,9 +252,7 @@ python -m pytest -q \
   -m 'core_model and npu and A5 and cards_1' --run-level core_model
 ```
 
-CPU tests are collected by the existing ready CPU sweep. The current NPU
-Buildkite configuration has no A5 worker pool; this A5 test is run manually
-until such a pool is available.
+CPU tests are collected by the existing ready CPU sweep.
 
 For SLA composition on Ascend A5, run the real SLA tests and
 HCCL AllReduce/AllToAll checks, then a complete FL2VA request with fixed
