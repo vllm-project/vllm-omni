@@ -1128,6 +1128,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
     ranks (by default the first ``text_encoder_tp_size`` DiT ranks).  Only
     ranks inside the group load weights; other ranks construct a parameter-free
     stub that never runs the forward.
+
+    The internal constructor option ``init_language_tower_on_cpu`` defaults to
+    false. It builds only the BF16 text model on CPU, leaving vision placement
+    and the runtime target device unchanged. Explicit or checkpoint-derived
+    text quantization keeps the original construction device.
     """
 
     quant_config: QuantizationConfig | None = None

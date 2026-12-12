@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -129,24 +130,52 @@ def _build_encoder(monkeypatch: pytest.MonkeyPatch) -> MiniMaxH3Qwen3VLEncoder:
 
 
 @pytest.mark.parametrize(
-    ("stage_on_cpu", "quantized_checkpoint", "text_device"),
-    [(False, False, "meta"), (True, False, "cpu"), (True, True, "meta")],
+    ("stage_on_cpu", "quantization", "text_device"),
+    [
+        (False, None, "meta"),
+        (True, None, "cpu"),
+        (True, "int8", "meta"),
+        (True, "mxfp4", "meta"),
+        (True, "nvfp4", "meta"),
+    ],
 )
-def test_language_tower_initial_device(monkeypatch, stage_on_cpu, quantized_checkpoint, text_device):
+def test_language_tower_initial_device(monkeypatch, tmp_path, stage_on_cpu, quantization, text_device):
+    from vllm_omni.quantization import build_quant_config
+
     config = _tiny_qwen3_vl_config()
-    if quantized_checkpoint:
+    explicit_quant = None
+    if quantization == "int8":
+        explicit_quant = build_quant_config("int8")
+        monkeypatch.setattr(explicit_quant, "get_quant_method", lambda layer, prefix: UnquantizedLinearMethod())
+    elif quantization == "mxfp4":
         config.quantization_config = _mx_quant_config()
+    elif quantization == "nvfp4":
+        from vllm_omni.diffusion.models.minimax_h3 import vae_nvfp4
+
+        monkeypatch.setattr(vae_nvfp4, "require_nvfp4_linear", lambda device: None)
+        config.quantization_config = {
+            "quant_method": "nvfp4",
+            "activation_scheme": "dynamic",
+            "fmt": "e2m1",
+            "group_size": 16,
+            "scale_fmt": "e4m3",
+            "scale_layout": "128x4",
+        }
+        (tmp_path / "config.json").write_text(json.dumps({"quantization_config": config.quantization_config}))
+        (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {}}))
     monkeypatch.setattr(Qwen3VLConfig, "from_pretrained", lambda *args, **kwargs: config)
 
     with torch.device("meta"):
         encoder = MiniMaxH3Qwen3VLEncoder(
-            "unused",
+            str(tmp_path),
             device=torch.device("meta"),
+            quant_config=explicit_quant,
             load_model=True,
             encoder_group=_SingleRankGroup(),
             init_language_tower_on_cpu=stage_on_cpu,
         )
 
+    assert (encoder.quant_config is None) is (quantization is None)
     assert {p.device.type for p in encoder.text_model.parameters()} == {text_device}
     assert {p.device.type for p in encoder.vision.parameters()} == {"meta"}
     assert encoder.vision.rotary_pos_emb._inv_freq.device.type == "cpu"
