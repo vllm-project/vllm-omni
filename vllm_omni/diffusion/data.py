@@ -2731,8 +2731,10 @@ class AttentionSpec:
                 or q.mxfp4_dst_type_max is not None
             ):
                 raise ValueError("MindIE quant options require the FLASH_ATTN backend.")
-        if self.fastvideo_vsa_provider not in ("auto", "fastvideo", "flashinfer", "cudnn", "triton", "xpu"):
-            raise ValueError("fastvideo_vsa_provider must be auto, fastvideo, flashinfer, cudnn, triton or xpu")
+        if self.fastvideo_vsa_provider not in ("auto", "fastvideo", "flashinfer", "cudnn", "triton", "xpu", "twinvsa"):
+            raise ValueError(
+                "fastvideo_vsa_provider must be auto, fastvideo, flashinfer, cudnn, triton, xpu or twinvsa"
+            )
         if self.fastvideo_vsa_precision not in ("bf16", "sage"):
             raise ValueError("fastvideo_vsa_precision must be bf16 or sage")
         if self.fastvideo_vsa_precision == "sage" and self.fastvideo_vsa_provider in (
@@ -2740,6 +2742,7 @@ class AttentionSpec:
             "cudnn",
             "triton",
             "xpu",
+            "twinvsa",
         ):
             raise ValueError("Sage VSA precision requires the FlashInfer provider")
         if self.backend.upper() != "FASTVIDEO_VSA" and (

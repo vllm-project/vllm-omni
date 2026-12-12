@@ -156,6 +156,13 @@ requires a common index. Mixed indices within a group raise a `ValueError`
 before step publication, including in native precision. On exit the pipeline restores the
 previous index directly, preserving the worker's paged-KV activation scope.
 
+On MUSA, FastH3 can explicitly use `twinvsa` for tile64 BF16 attention.
+H3 owns the dense prefix, video top-k and compression gate. The provider
+passes the current per-head block map to MATE for dynamic pairing on MP31.
+It never reuses a previous layer's selection. Provider failures propagate
+for sparse calls. Other MUSA forwards in this backend retain SDPA with
+valid-length slicing. FastH3 startup checks still apply to other providers.
+
 The explicit Triton provider accepts H3 tile64/128 on SM80+ in BF16.
 For tile128 it expands the selected mask into 64-token compute blocks
 without recomputing top-k or splitting the softmax reduction. Ada tile128
