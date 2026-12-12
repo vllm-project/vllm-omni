@@ -212,13 +212,14 @@ is scheduled off the request path (it holds no benchmark concurrency slot)
 and the timed run flushes pending dumps right after the request gather,
 outside the measured window.
 
-Metric definitions this PR changes for every run (export on or off): WAV
+A metric definition this PR changes for every run (export on or off): WAV
 responses are accounted from their RIFF structure — frame counts, duration,
 TTFP and continuity come from the `data` chunk, so the 44-byte header and any
-trailing metadata chunk no longer inflate them — and `benchmark_duration` is
-snapshot right after the request gather, before the probe join and the export
-flush. Runs that compare a pre-change baseline against this build should treat
-both as a metric redefinition, not noise.
+trailing metadata chunk no longer inflate them. Runs that compare a pre-change
+baseline against this build should treat this as a metric redefinition, not
+noise. The measured window itself is unchanged: `benchmark_duration` still
+ends after the probe join and the pbar close, and the queued export flush
+lands after the snapshot, outside the window.
 
 
 #### Add WER / SIM / UTMOS to any of the above

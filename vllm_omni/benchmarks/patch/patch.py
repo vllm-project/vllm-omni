@@ -4812,8 +4812,6 @@ async def benchmark(
             else:
                 outputs = await asyncio.gather(*tasks)
             fail_fast_triggered = any(getattr(output, "timed_out", False) for output in outputs)
-            benchmark_duration = time.perf_counter() - benchmark_start_time
-            benchmark_end_time = datetime.now().isoformat()
 
             if probe_task is not None:
                 probe_stop.set()
@@ -4834,6 +4832,9 @@ async def benchmark(
         finally:
             if pbar is not None:
                 pbar.close()
+
+    benchmark_duration = time.perf_counter() - benchmark_start_time
+    benchmark_end_time = datetime.now().isoformat()
 
     await _await_pending_audio_saves()
 

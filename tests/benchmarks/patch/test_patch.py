@@ -1613,10 +1613,9 @@ async def test_unparseable_wav_header_fails_the_request(mocker: MockerFixture, m
 async def test_benchmark_duration_excludes_queued_wav_saves(monkeypatch, tmp_path):
     """A slow WAV save after the last response must not count as benchmark time.
 
-    Timing contract: benchmark_duration is recorded right after the request
-    gather — before the probe join and before the final save flush — so
-    neither teardown step extends it. This test pins the flush half; the
-    probe join happens after the duration snapshot for the same reason.
+    Timing contract: benchmark_duration is recorded after the probe join and
+    the pbar close — the pre-existing boundary — and before the final save
+    flush, so queued export I/O never extends the measured window.
     """
     import itertools
 
