@@ -595,22 +595,33 @@ def _cuda_kstep_host_signature(model: Any, request_id: str, state: dict) -> tupl
     )
 
 
-def _cuda_kstep_upload(model: Any, workspace: Any, name: str, row: int, values: Any) -> None:
-    """Reuse a host staging row; a blocking copy completes before its next write."""
-    staging = getattr(model, "_cuda_kstep_host_staging", None)
-    if staging is None:
-        staging = model._cuda_kstep_host_staging = {}
-    target = getattr(workspace, name)[row : row + 1]
-    key = (id(workspace), name)
-    host = staging.get(key)
-    if host is None:
-        host = torch.empty(target.shape, dtype=target.dtype, pin_memory=target.is_cuda)
-        staging[key] = host
-    if isinstance(values, (list, tuple)):
-        host.view(-1)[: len(values)].copy_(torch.as_tensor(values, dtype=host.dtype, device="cpu"))
-    else:
-        host.fill_(values)
-    target.copy_(host, non_blocking=False)
+def _set_cuda_kstep_parameters(workspace: TalkerCudaKStepState, rows: list[tuple]) -> None:
+    """Update sampling parameters by column before graph replay."""
+    previous = getattr(workspace, "_bound_parameters", ())
+    if rows == previous:
+        return
+    names = ("min_tokens", "max_tokens", "temperatures", "penalties", "top_k", "top_p", "stop_mask")
+    for column, (name, values) in enumerate(zip(names, zip(*rows, strict=True), strict=True)):
+        if previous and all(value == row[column] for value, row in zip(values, previous, strict=True)):
+            continue
+        target = getattr(workspace, name)
+        uniform = all(value == values[0] for value in values)
+        if name == "stop_mask":
+            if uniform:
+                target.zero_()
+                if values[0]:
+                    target[:, list(values[0])] = True
+            else:
+                mask = torch.zeros(target.shape, dtype=target.dtype, device="cpu")
+                for row, stop_ids in enumerate(values):
+                    if stop_ids:
+                        mask[row, list(stop_ids)] = True
+                target.copy_(mask, non_blocking=True)
+        elif uniform:
+            target.fill_(values[0])
+        else:
+            target.copy_(torch.tensor(values, dtype=target.dtype, device="cpu"), non_blocking=True)
+    workspace._bound_parameters = rows
 
 
 def _cuda_kstep_pinned_buffer(model: Any, frames: int, rows: int) -> torch.Tensor:
@@ -2668,9 +2679,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             bank = self._cuda_kstep_request_bank = _CudaKStepRequestBank(workspace, capacity)
         slots: list[int] = []
         refresh: list[tuple[int, tuple, list[int]]] = []
-        row_cache = getattr(self, "_cuda_kstep_row_params", None)
-        if row_cache is None:
-            row_cache = self._cuda_kstep_row_params = {}
+        row_params = []
         sampling = []
         for index, (request_id, state) in enumerate(zip(request_ids, states)):
             signature = _cuda_kstep_host_signature(self, request_id, state)
@@ -2694,25 +2703,19 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             row_top_k = _codec_int_param(state, "codec_top_k", self._codec_top_k)
             row_top_p = _codec_float_param(state, "codec_top_p", self._codec_top_p)
             stop_ids = tuple(_codec_stop_ids(state))
-            values = (
-                ("min_tokens", _codec_int_param(state, "min_tokens", self._codec_min_tokens)),
-                ("max_tokens", _codec_int_param(state, "max_tokens", self._codec_max_tokens)),
-                ("temperatures", temperature),
-                ("penalties", _codec_float_param(state, "codec_repetition_penalty", self._codec_repetition_penalty)),
-                ("top_k", row_top_k),
-                ("top_p", row_top_p),
+            row_params.append(
+                (
+                    _codec_int_param(state, "min_tokens", self._codec_min_tokens),
+                    _codec_int_param(state, "max_tokens", self._codec_max_tokens),
+                    temperature,
+                    _codec_float_param(state, "codec_repetition_penalty", self._codec_repetition_penalty),
+                    row_top_k,
+                    row_top_p,
+                    stop_ids,
+                )
             )
-            previous = row_cache.get((key, index), {})
-            for name, value in values:
-                if previous.get(name) != value:
-                    _cuda_kstep_upload(self, workspace, name, index, value)
-            if previous.get("stop_ids") != stop_ids:
-                mask = [False] * workspace.stop_mask.shape[1]
-                for token in stop_ids:
-                    mask[int(token)] = True
-                _cuda_kstep_upload(self, workspace, "stop_mask", index, mask)
-            row_cache[(key, index)] = dict(values, stop_ids=stop_ids)
             sampling.append((temperature, row_top_k, row_top_p, stop_ids))
+        _set_cuda_kstep_parameters(workspace, row_params)
         self._cuda_kstep_bank_indices = bank.gather(workspace, tuple(slots), refresh)
         sampling = tuple(sampling)
         generators = tuple(
