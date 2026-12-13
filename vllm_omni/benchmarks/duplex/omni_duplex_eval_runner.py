@@ -15,6 +15,7 @@ import asyncio
 import hashlib
 import json
 import math
+import os
 import time
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -1306,6 +1307,7 @@ async def generate_sample(
             logger.warning("DuplexEval: session close not delivered for sample %s: %s", sample.id, exc)
         events = list(client.events.events)
         collector = client.events
+        _persist_response_audio(collector, sample, output)
     if drain_timeout_state is not None:
         drain_timeout_state["completion_state_events_after_timeout"] = _completion_trace(
             collector,
@@ -1426,6 +1428,31 @@ def _pad_pcm16_to_whole_units(
     if not remainder:
         return pcm
     return pcm + b"\x00" * (unit_bytes - remainder)
+
+
+def _persist_response_audio(collector: object, sample: DuplexSample, output: Path) -> None:
+    """Write each response's PCM next to the sample's JSON so WER can be scored.
+
+    Set ``VLLM_OMNI_DUPLEX_AUDIO_DIR`` to enable. The collector keeps response
+    audio in memory and the sample JSON stores only timings, so without this an
+    accuracy gate has no audio to read back. Diagnostics only: never raises.
+    """
+    root = os.getenv("VLLM_OMNI_DUPLEX_AUDIO_DIR")
+    if not root:
+        return
+    try:
+        from vllm_omni.clients.duplex import write_pcm16_wav
+
+        out_dir = Path(root) / sample.split
+        out_dir.mkdir(parents=True, exist_ok=True)
+        rate = int(getattr(collector, "output_sample_rate_hz", 16000) or 16000)
+        for response_id in getattr(collector, "response_ids", ()):
+            pcm = collector.audio_bytes(response_id)
+            if not pcm:
+                continue
+            write_pcm16_wav(out_dir / f"{sample.id}__{response_id}.wav", pcm, sample_rate_hz=rate)
+    except Exception:  # noqa: BLE001 - diagnostics must not fail a sample
+        logger.warning("DuplexEval: could not persist response audio for %s", sample.id, exc_info=True)
 
 
 async def _generate_live_sample(
