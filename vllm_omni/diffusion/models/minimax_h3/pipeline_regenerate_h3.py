@@ -11,7 +11,7 @@ from typing import ClassVar
 from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
-from vllm_omni.model_extras.regenerate_h3 import IC_MODEL_ID, IC_REVISION
+from vllm_omni.model_extras.minimax_h3 import IC_MODEL_ID, IC_REVISION
 
 from .pika import PIKA_BASE_REVISION
 from .pipeline_minimax_h3 import MiniMaxH3Pipeline, get_minimax_h3_post_process_func

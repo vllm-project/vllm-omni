@@ -13,7 +13,7 @@ from vllm_omni.diffusion.models.minimax_h3.pika import PIKA_BASE_REVISION, PikaS
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.lora.request import LoRARequest
-from vllm_omni.model_extras.pika_h3 import PIKA_MODEL_ID, PIKA_REVISION, is_pika_h3_model
+from vllm_omni.model_extras.minimax_h3 import PIKA_MODEL_ID, PIKA_REVISION, is_pika_h3_model
 from vllm_omni.model_extras.registry import get_video_generation_defaults, should_preserve_reference_image_size
 
 from .test_pika_h3 import _manifest

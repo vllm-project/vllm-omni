@@ -17,7 +17,7 @@ from vllm_omni.diffusion.models.minimax_h3.sampling import MiniMaxH3Model, MiniM
 from vllm_omni.diffusion.sampler import ModelEvaluation, SamplingState
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_extras import get_video_generation_defaults
-from vllm_omni.model_extras.regenerate_h3 import IC_MODEL_ID
+from vllm_omni.model_extras.minimax_h3 import IC_MODEL_ID
 
 from .test_minimax_h3_regenerate import _draft_conditioning, _regenerate_pipeline, _sampling, _write_bundle
 from .test_minimax_h3_step_execution import _make_branch, _SegmentMeanModel

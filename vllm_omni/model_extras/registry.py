@@ -106,19 +106,23 @@ from vllm_omni.model_extras.ming_image import (
 from vllm_omni.model_extras.ming_image import (
     build_text_to_image_prompt as build_ming_image_text_to_image_prompt,
 )
-from vllm_omni.model_extras.minimax_h3 import minimax_h3_transformer_subfolder
+from vllm_omni.model_extras.minimax_h3 import (
+    get_pika_h3_video_generation_defaults,
+    get_regenerate_ic_video_generation_defaults,
+    is_pika_h3_model,
+    is_regenerate_ic_model,
+    minimax_h3_transformer_subfolder,
+)
 from vllm_omni.model_extras.pan2 import (
     get_pan2_checkpoint_video_generation_defaults,
     get_pan2_video_generation_defaults,
 )
-from vllm_omni.model_extras.pika_h3 import get_pika_h3_video_generation_defaults
 from vllm_omni.model_extras.qwen_image_21 import (
     QWEN_IMAGE_21_EXTRA_BODY_PARAMS,
 )
 from vllm_omni.model_extras.qwen_image_21 import (
     build_image_to_image_prompt as build_qwen_image_21_image_to_image_prompt,
 )
-from vllm_omni.model_extras.regenerate_h3 import get_regenerate_ic_video_generation_defaults
 from vllm_omni.model_extras.sana_video import SANA_VIDEO_EXTRA_BODY_PARAMS
 from vllm_omni.model_extras.sensenova_u1 import (
     SENSENOVA_U1_EXTRA_BODY_PARAMS,
@@ -319,10 +323,12 @@ _EXTRA_SPECS: dict[str, dict[str, Any]] = {
         # pipeline owns model-specific validation and normalization.
     },
     "RegenerateH3Pipeline": {
+        "native_model_matcher": is_regenerate_ic_model,
         "reference_image_size_resolver": _always_preserve_reference_image_size,
         "video_generation_defaults_builder": get_regenerate_ic_video_generation_defaults,
     },
     "PikaH3Pipeline": {
+        "native_model_matcher": is_pika_h3_model,
         "reference_image_size_resolver": _always_preserve_reference_image_size,
         "video_generation_defaults_builder": get_pika_h3_video_generation_defaults,
     },
@@ -450,6 +456,15 @@ def _get_spec(model_class_name: str | None) -> dict[str, Any] | None:
     if not model_class_name:
         return None
     return _EXTRA_SPECS.get(model_class_name)
+
+
+def resolve_native_model_override(model: str) -> str | None:
+    """Resolve registered native checkpoints that take precedence over their index."""
+    for model_class, spec in _EXTRA_SPECS.items():
+        matcher: Callable[[str], bool] | None = spec.get("native_model_matcher")
+        if matcher is not None and matcher(model):
+            return model_class
+    return None
 
 
 def get_model_class_name(omni: Any) -> str | None:

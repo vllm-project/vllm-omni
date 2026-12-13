@@ -14,7 +14,7 @@ from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import (
 from vllm_omni.errors import OmniClientError
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
-from vllm_omni.model_extras.pika_h3 import PIKA_MODEL_ID, PIKA_REVISION
+from vllm_omni.model_extras.minimax_h3 import PIKA_MODEL_ID, PIKA_REVISION
 
 __all__ = ["PikaH3Pipeline", "get_minimax_h3_post_process_func"]
 

@@ -140,6 +140,10 @@ that these other required assets are available.
 
 ## MiniMax-H3 student and refiner ownership
 
+The MiniMax-H3 model extras own checkpoint matching and video API defaults
+for Pika and IC. The shared configuration loader resolves these through
+the model extras registry.
+
 The native Pika model wrapper resolves the matching original MiniMax-H3
 partition and released BF16 adapter. The MiniMax-H3 LoRA manager owns adapter
 binding, and the Pika sampler owns the released six-step grid and request RNG.
