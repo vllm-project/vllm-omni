@@ -21,7 +21,7 @@ from .constants import (
 )
 from .weights import Weights
 
-_WINDOW = ATTENTION_WINDOW + 1  # past frames plus the current frame
+_WINDOW = ATTENTION_WINDOW + 1
 _RESERVED = 6
 _VOCAB = OUTPUT_CODEBOOKS * CODEBOOK_SIZE + _RESERVED
 _ENC = "depthformer/encoder/body"
@@ -65,13 +65,9 @@ class Attention(nn.Module):
         k = rotate(k.view_as(q), cos, sin)
         kv = torch.stack((k, v.view_as(q)), dim=1)
         if level is None:
-            # RoPE uses absolute time. Physical order does not affect the
-            # softmax; mask and temporal decay use each slot's own ring cursor.
             self.cache[slots, index] = kv
             keys, values = self.cache.index_select(0, slots).unbind(2)
         else:
-            # Depth is private to this frame. Every position is overwritten
-            # before being read, so this scratch doesn't need a session slot.
             self.cache[: x.shape[0], level].copy_(kv)
             keys, values = self.cache[: x.shape[0], : level + 1].unbind(2)
         scores = torch.einsum("bhd,bthd->bht", q, keys).float()
@@ -81,8 +77,6 @@ class Attention(nn.Module):
             scores = torch.cat((sink, scores), -1)
         probs = scores.softmax(-1)[..., -keys.shape[1] :].to(values.dtype)
         if decay is not None:
-            # Sequence Layers distance-aware dropout at inference weights
-            # probabilities *after* softmax, without renormalizing them.
             probs = (probs * decay[:, None]).to(values.dtype)
         context = torch.einsum("bht,bthd->bhd", probs, values)
         return x + rms(F.linear(context.flatten(1), self.out), self.post)
@@ -184,7 +178,7 @@ class Depthformer(nn.Module):
             x = layer.step(x, cos, sin, **context)
         source = F.layer_norm(x.float(), (3072,), self.enc_norm, self.enc_bias, 1e-6).to(x.dtype)
         previous = self.previous.index_select(0, slots)
-        previous = previous.masked_fill(positions[:, None] == 0, 0)  # SOS, not raw code 0
+        previous = previous.masked_fill(positions[:, None] == 0, 0)
         x = (F.embedding(previous, self.embedding) * math.sqrt(3072)).mean(1)
         for layer in self.temporal:
             x = layer.step(x, cos, sin, source=source, decay=decay, **context)
@@ -198,7 +192,6 @@ class Depthformer(nn.Module):
             for layer in self.depth:
                 x = layer.step(x, self.depth_cos[level], self.depth_sin[level], level=level)
             x = F.layer_norm(x.float(), (1024,), self.final, self.bias, 1e-6).to(x.dtype)
-            # Only project this level's legal rows, before top-k and noise.
             start = _RESERVED + level * CODEBOOK_SIZE
             region = slice(start, start + CODEBOOK_SIZE)
             logits = F.linear(x, self.head[region], self.head_bias[region])

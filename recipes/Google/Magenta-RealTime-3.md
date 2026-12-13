@@ -4,6 +4,12 @@ Magenta RealTime 3 is a 2.3B streaming music accompaniment model. It accepts
 48 kHz stereo `pcm_f32le` and emits 48 kHz stereo PCM16/WAV over the unified
 duplex endpoint.
 
+## Tested environment
+
+- NVIDIA RTX PRO 6000 Blackwell Server Edition, 96 GB, one GPU
+- Python 3.12, PyTorch 2.14.0+cu130, vLLM 0.35.0
+- Google MRT3 Base `d432ee581d834114ee99e1b11cca1b1d91f5b61b`
+
 ## Serve
 
 ```bash
@@ -65,3 +71,18 @@ Optional `extra_body` controls:
 - `style_tokens`: 12 MusicCoCa RVQ tokens for precomputed style conditioning.
 
 Text `instructions` is converted to MusicCoCa style tokens at session open.
+
+## Verification
+
+Run the model contract tests from the checkout with the test dependencies installed:
+
+```bash
+python -m pytest -q tests/model_executor/models/test_magenta_realtime_3.py
+```
+
+With the server running, send the session above, followed by 26 appends at
+40 ms intervals. Expect 26 ordered acknowledgements, a final `audio_end_ms`
+of 1040, and 25 output frames (192,000 PCM16 bytes). End with `session.close`
+and wait for `session.closed`. On the tested GPU, four synchronized streams
+kept p95 below the 40 ms frame period in two 30 s loopback runs. Eight
+exceeded that budget. These observations exclude client network latency.

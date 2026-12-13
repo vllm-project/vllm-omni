@@ -196,7 +196,6 @@ def test_full_frame_geometry_and_state_ownership():
 
 
 def test_codec_priming_overlap_and_slot_reset():
-    # A constant real spectral bin exercises overlap-add independently of the trained weights.
     with torch.device("meta"):
         codec = StreamingSpectroStream(Weights(torch.float32), 2)
     codec.to_empty(device="cpu")
@@ -445,6 +444,27 @@ def test_realtime_formats_are_checked_on_every_update(patch):
     cfg.apply_realtime_update(patch)
     with pytest.raises(DuplexRuntimeConfigError):
         plugin.runtime_config_for_update(cfg, runtime)
+
+
+@pytest.mark.parametrize("when", ["open", "update"])
+def test_projected_defaults_ignore_spoofed_audio(when):
+    from vllm_omni.engine.duplex.realtime_events import RealtimeProjectionState, realtime_session_payload
+    from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
+    from vllm_omni.protocol.duplex import RealtimeInputDefaults
+    from vllm_omni.protocol.realtime.audio_input import decode_audio_append
+
+    wire = {"input_audio_format": "pcm_f32le", "sample_rate_hz": 48000, "turn_detection": None}
+    spoof = {"extra_body": {"realtime_audio": {"input": {"sample_rate_hz": 24000}}}}
+    cfg = DuplexSessionConfig.from_realtime(wire | spoof if when == "open" else wire)
+    if when == "update":
+        cfg.apply_realtime_update(spoof)
+    session = DuplexEngineSession(session_id="s", config=cfg)
+    defaults = RealtimeInputDefaults().with_session_payload(wire)
+    projection = RealtimeProjectionState(session_id="s", defaults=defaults)
+    accepted = realtime_session_payload(projection, session.as_public_dict())
+    audio = base64.b64encode(bytes(15360)).decode()
+    append = decode_audio_append({"audio": audio}, defaults=defaults.with_session_payload(accepted))
+    assert (append.format, append.sample_rate_hz) == ("pcm_f32le", 48000)
 
 
 def test_realtime_input_format_is_checked_before_style_loading():

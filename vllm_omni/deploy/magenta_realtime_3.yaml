@@ -1,6 +1,3 @@
-# Magenta RealTime 3: 25 Hz stereo music accompaniment over /v1/realtime.
-#
-# One scheduler position per 40 ms. The frame graphs are model-owned.
 pipeline: magenta_realtime_3
 session_mode: duplex
 async_chunk: false
@@ -18,14 +15,11 @@ stages:
     dtype: float32
     devices: "0"
     enforce_eager: false
-    # The outer runner must execute Python session bookkeeping on every append.
     compilation_config:
       mode: 0
       cudagraph_mode: NONE
     async_scheduling: false
     enable_prefix_caching: false
-    # One early arrival can otherwise launch a whole extra GPU pass.
-    # The target is capped by live requests, so one stream never waits.
     additional_config:
       ar_default_generation_min_batch_size: 4
       generation_max_wait_ms: 4

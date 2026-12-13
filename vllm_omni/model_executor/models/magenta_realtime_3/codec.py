@@ -38,8 +38,6 @@ class Conv(nn.Module):
             x = F.conv_transpose2d(x, self.weight, stride=self.stride, padding=(0, self.pad))
             if self.extra:
                 x = x[..., :-1]
-        # Shared stereo blocks fold L/R into the batch. Keep both channels
-        # under the same session index, including when the batch reorders.
         groups = x.shape[0] // slots.shape[0]
         if self.state is None:
             self.state = x.new_zeros((capacity, groups, x.shape[1], self.context, x.shape[-1]))
@@ -177,8 +175,6 @@ class StreamingSpectroStream(nn.Module):
                 x = x.reshape(batch * 2, 512, 2, 5)
             x = layer(x, *args)
         x = self.out(F.elu(x), *args).permute(0, 2, 3, 1).contiguous()
-        # Nyquist is not predicted. Mask the decoder's one-frame lookahead
-        # before overlap-add, while retaining its convolution state.
         spectrum = F.pad(torch.view_as_complex(x), (0, 1))
         frames = torch.fft.irfft(spectrum).reshape(batch, 2, 4, -1) * self.inverse
         frames = frames.masked_fill(first[:, None, None, None], 0)

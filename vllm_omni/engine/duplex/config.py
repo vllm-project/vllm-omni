@@ -735,6 +735,8 @@ class DuplexSessionConfig:
             extra_body["realtime_input_audio_noise_reduction"] = dict(audio_noise_reduction)
         if isinstance(audio_config, dict):
             extra_body["realtime_audio"] = dict(audio_config)
+        else:
+            extra_body.pop("realtime_audio", None)
         if isinstance(payload.get("tracing"), str | dict):
             extra_body["realtime_tracing"] = payload["tracing"]
         if isinstance(payload.get("turn_detection"), dict):
@@ -956,9 +958,9 @@ class DuplexSessionConfig:
                     )
         if isinstance(payload.get("extra_body"), dict):
             extra = payload["extra_body"]
-            # Only the wire format may set this value: PCM and G.711 both
-            # map to the same internal response_format.
-            self.extra_body.update((k, v) for k, v in extra.items() if k != "realtime_output_audio_format")
+            self.extra_body.update(
+                (k, v) for k, v in extra.items() if k not in ("realtime_audio", "realtime_output_audio_format")
+            )
             if isinstance(extra.get("overlap_policy"), str):
                 self.overlap_policy = self._normalize_overlap_policy(str(extra["overlap_policy"]))
             if isinstance(extra.get("playback_commit_policy"), str):

@@ -92,7 +92,6 @@ class Weights(nn.Module):
             elif layout == "conv":
                 source = source.permute(3, 2, 0, 1)
             elif layout == "transpose":
-                # Sequence Layers uses dilated-input cross-correlation (HWIO).
                 source = source.permute(2, 3, 0, 1).flip(2, 3)
             target.narrow(0, offset, source.shape[0]).copy_(source)
             remaining.remove(name)

@@ -129,7 +129,6 @@ class MagentaRT3ForConditionalGeneration(nn.Module):
         ]
 
     def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> set[str]:
-        # The default loader's lazy root glob does not cover checkpoints/.
         cfg = self.vllm_config.model_config
         if self.sessions:
             raise RuntimeError("Drain MRT3 streams before replacing weights")
@@ -221,7 +220,6 @@ class MagentaRT3ForConditionalGeneration(nn.Module):
         return self.lm.head.new_zeros((input_ids.shape[0], self.config.hidden_size))
 
     def compute_logits(self, hidden_states: Tensor) -> Tensor:
-        # Only used for vLLM's synthetic warmups; real draws occur inside the frame.
         return hidden_states.new_zeros((len(hidden_states), self.config.vocab_size), dtype=torch.float32)
 
     def forward(
@@ -284,7 +282,6 @@ class MagentaRT3ForConditionalGeneration(nn.Module):
         for dst, session in zip(noise.unbind(), active, strict=True):
             dst.exponential_(generator=session.generator).clamp_min_(torch.finfo(torch.float32).tiny)
             session.position += 1
-        # -log(Exp(1)) is Gumbel. Generators follow requests, not graph slots.
         inputs = (
             to_device_nonblocking(wave, device),
             to_device_nonblocking(params, device),

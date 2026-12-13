@@ -73,8 +73,6 @@ class FrameSampler(OmniSampler):
         grammar_output: GrammarOutput | None,
         standard_sample: StandardSample,
     ) -> OmniSamplingOutput:
-        # vLLM probes the structured-output kernels with synthetic requests
-        # during startup. Only these rows use the standard logits sampler.
         if grammar_output is not None and input_batch.req_ids and all(map(is_warmup_request, input_batch.req_ids)):
             return super().sample_step(hidden_states, input_batch, req_states, grammar_output, standard_sample)
         if grammar_output is not None or input_batch.num_draft_tokens:
@@ -87,8 +85,6 @@ class FrameSampler(OmniSampler):
             batch.idx_mapping,
             req_states.prefill_len.gpu,
         )
-        # Model state already contains all 12 codes. The scheduler needs only
-        # one in-vocab marker. Borrow graph PCM until the runner's D2H fence.
         token = kept.new_zeros((batch.num_reqs, 1), dtype=torch.int32)
         return OmniSamplingOutput(
             SamplerOutput(token, None, None, kept, rejected),

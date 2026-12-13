@@ -78,8 +78,6 @@ def controls(config: DuplexSessionConfig, style: list[int]) -> list[int | float]
     role_cfg = _scalar("role", guidance.get("role", DEFAULT_ROLE_GUIDANCE), -1, 4)
     levels = _integer("style_rvq_levels", extra.get("style_rvq_levels", 6), 0, STYLE_CHANNELS)
     temperature = DEFAULT_TEMPERATURE if config.temperature is None else config.temperature
-    # Prefix sums of eight input vocabularies (1031 each), role (14),
-    # style guidance (32), audio guidance (27). Only role has a dropout id.
     return [
         *style[:levels],
         *([-1] * (STYLE_CHANNELS - levels)),
@@ -111,8 +109,6 @@ class MagentaRealtime3DuplexPlugin(DuplexModelPlugin):
         self._download_dir = stage.load_config.download_dir
 
     def _embed(self, model_config: ModelConfig, text: str | None, reference: str | None) -> list[int]:
-        # The official CPU LiteRT interpreters are mutable. Never run them in
-        # the session owner loop or inside the GPU frame path.
         from magenta_rt import audio, musiccoca
 
         if reference:
@@ -243,8 +239,6 @@ class MagentaRealtime3DuplexPlugin(DuplexModelPlugin):
 
     @staticmethod
     def _validate_audio(config: DuplexSessionConfig, defaults: RealtimeInputDefaults) -> None:
-        # The engine stores the sanitized wire payload, excluding extra_body.
-        # Typed Python sessions have no wire defaults and supply PCM directly.
         payload = config.extra_body.get("realtime_session_payload")
         if isinstance(payload, Mapping):
             defaults = defaults.with_session_payload(payload)
@@ -263,7 +257,6 @@ class MagentaRealtime3DuplexPlugin(DuplexModelPlugin):
     def runtime_config_for_update(
         self, config: DuplexSessionConfig, current: Mapping[str, object]
     ) -> dict[str, object]:
-        # Every previously accepted session has exactly this input contract.
         self._validate_audio(config, RealtimeInputDefaults("pcm_f32le", SAMPLE_RATE))
         extra = config.extra_body
         if extra.get("realtime_turn_detection"):
