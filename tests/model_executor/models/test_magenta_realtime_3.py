@@ -316,6 +316,17 @@ def test_preempt_resume_and_terminal_release(worker, monkeypatch):
     assert not worker.sessions and len(worker.free) == 2
 
 
+def test_structured_sampler_warmup_only(worker):
+    sampler = model_state.FrameSampler(None, worker)
+    batch = SimpleNamespace(req_ids=["_warmup_0_", "_warmup_1_"], num_draft_tokens=0)
+    expected = object()
+    sampled = sampler.sample_step(None, batch, None, object(), lambda *_: (expected, None, None))
+    assert sampled.sampler_output is expected
+    batch.req_ids[0] = "live"
+    with pytest.raises(ValueError, match="unstructured"):
+        sampler.sample_step(None, batch, None, object(), None)
+
+
 def test_frame_sampler_and_async_snapshot(worker, monkeypatch):
     state = object.__new__(MagentaRT3ModelState)
     state.model = worker

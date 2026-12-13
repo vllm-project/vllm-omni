@@ -14,6 +14,7 @@ from vllm.v1.worker.gpu.sample.output import SamplerOutput
 
 from vllm_omni.worker_v2.model_states.omni_model_state import OmniModelState
 from vllm_omni.worker_v2.omni_sampler import OmniSampler, OmniSamplingOutput
+from vllm_omni.worker_v2.warmup import is_warmup_request
 
 from .constants import SAMPLE_RATE
 
@@ -72,6 +73,10 @@ class FrameSampler(OmniSampler):
         grammar_output: GrammarOutput | None,
         standard_sample: StandardSample,
     ) -> OmniSamplingOutput:
+        # vLLM probes the structured-output kernels with synthetic requests
+        # during startup. Only these rows use the standard logits sampler.
+        if grammar_output is not None and input_batch.req_ids and all(map(is_warmup_request, input_batch.req_ids)):
+            return super().sample_step(hidden_states, input_batch, req_states, grammar_output, standard_sample)
         if grammar_output is not None or input_batch.num_draft_tokens:
             raise ValueError("MRT3 only supports one unstructured frame per append")
         batch = input_batch
