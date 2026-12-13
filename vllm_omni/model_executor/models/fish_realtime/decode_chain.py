@@ -117,9 +117,11 @@ class TwoChunkAggregator:
 
     def _is_open(self, event: str, k: int) -> bool:
         p = self.params
+        ref = self.ref[event]
         return (
             self.anchor[event] is not None
-            and k - self.ref[event] <= p.tol
+            and ref is not None
+            and k - ref <= p.tol
             and not (event in p.voice_rearm and self.voice_since[event])
         )
 
@@ -145,7 +147,8 @@ class TwoChunkAggregator:
             self.voice_since[chosen] = False
         if out in VOICE_TOKENS:
             for e in EVENT_TOKENS:
-                if self.anchor[e] is not None and k > self.anchor[e]:
+                anchor = self.anchor[e]
+                if anchor is not None and k > anchor:
                     self.voice_since[e] = True
         self.prev = probs
         self.k += 1

@@ -473,10 +473,13 @@ class DuplexSessionRunner:
         request_id: str,
     ) -> bool:
         """Consume one decoupled control-plane sidecar output (never forwarded to data plane)."""
-        del stage_id, request_id
+        del stage_id
         handler = getattr(self.plugin, "on_turn_controller_output", None)
         if callable(handler):
-            handler(self.model_state, output)
+            try:
+                handler(self.model_state, output, request_id=request_id)
+            except TypeError:
+                handler(self.model_state, output)
         return True
 
     def on_stage_output(
@@ -2159,6 +2162,14 @@ class DuplexSessionRunner:
                     payload["turn_controller_event"] = cp_event["turn_controller_event"]
                 if "fish_realtime_actions" in cp_event:
                     payload["fish_realtime_actions"] = cp_event["fish_realtime_actions"]
+                promoted_events = cp_event.get("promoted_model_events")
+                if isinstance(promoted_events, list) and promoted_events:
+                    for promoted_ev in promoted_events:
+                        if isinstance(promoted_ev, dict):
+                            await self.model._send_one_model_output_event(
+                                promoted_ev,
+                                expected_epoch=self.session.epoch,
+                            )
         auto_responds = self._session_auto_responds()
         defer_append = False
         buffer_overlap_audio = True
@@ -2168,8 +2179,13 @@ class DuplexSessionRunner:
             or (
                 session.capabilities.supports_barge_in
                 and (
-                    session.config.overlap_policy == DuplexOverlapPolicy.BARGE_IN_ON_SPEECH.value
+                    session.config.overlap_policy
+                    in (
+                        DuplexOverlapPolicy.BARGE_IN_ON_SPEECH.value,
+                        DuplexOverlapPolicy.TURN_CONTROLLER.value,
+                    )
                     or overlap_policy.event_requests_barge_in(event)
+                    or bool(event.get("turn_controller_event") or payload.get("turn_controller_event"))
                 )
             )
         )
@@ -2178,6 +2194,11 @@ class DuplexSessionRunner:
             self._emit_events([helpers.overlap_decision_event(self.session, decision)])
             action = decision.get("action")
             if action == "drop":
+                duration_ms = overlap_policy.input_audio_duration_ms(event, payload)
+                self._emit_events(discard_pending_input_audio(projector, duration_ms))
+                await self._maybe_commit_vad_turn(vad_result)
+                return
+            if action == "continue_output":
                 duration_ms = overlap_policy.input_audio_duration_ms(event, payload)
                 self._emit_events(discard_pending_input_audio(projector, duration_ms))
                 await self._maybe_commit_vad_turn(vad_result)

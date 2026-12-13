@@ -137,7 +137,7 @@ class FishAtdTurnController(TurnController):
                 break
 
             logits = await self._scorer(window, bool(assistant_playing), self._ctx_chunk)
-            probs_t = torch.softmax(logits.float().reshape(-1), dim=-1)
+            probs_t = torch.softmax(torch.as_tensor(logits, dtype=torch.float32).reshape(-1), dim=-1)
             probs = probs_t.tolist()
             raw_tok = TURN_TOKEN_ORDER[int(torch.argmax(probs_t).item())]
             agg_tok, agg_rule = self._aggregator.step(raw_tok, probs)

@@ -469,6 +469,7 @@ class PartialStageForward:
     close_only: bool = False
     queue_close_after: bool = False
     source_stage_id: int | None = None
+    target_stage_id: int | None = None
 
 
 def duplex_text_history(conversation: Iterable[Mapping[str, object]]) -> tuple[tuple[str, str], ...]:

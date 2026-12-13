@@ -14,7 +14,7 @@ rollbacks of Gated DeltaNet / Mamba recurrent states (``C_floor`` / ``C_turn``).
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal
 
 import torch
@@ -266,11 +266,26 @@ class OmniMambaHybridModelState(OmniModelState, MambaHybridModelState):
         tensor_group_ids: list[int] = []
         seen_ids: set[int] = set()
         for gid, group in enumerate(groups):
-            spec = getattr(group, "kv_cache_spec", None)
-            if spec is None or "Mamba" not in type(spec).__name__:
+            # Upstream vLLM #61452 stores per-layer specs in ``kv_cache_specs: dict[str, KVCacheSpec]``;
+            # keep a fallback for legacy/test fakes exposing scalar ``kv_cache_spec`` + ``layer_names``.
+            specs = getattr(group, "kv_cache_specs", None)
+            if isinstance(specs, Mapping):
+                layer_names = [
+                    layer_name
+                    for layer_name, spec in specs.items()
+                    if spec is not None and "Mamba" in type(spec).__name__
+                ]
+            else:
+                spec = getattr(group, "kv_cache_spec", None)
+                layer_names = (
+                    list(getattr(group, "layer_names", ()))
+                    if spec is not None and "Mamba" in type(spec).__name__
+                    else []
+                )
+            if not layer_names:
                 continue
             mamba_group_ids.append(gid)
-            for layer_name in getattr(group, "layer_names", ()):
+            for layer_name in layer_names:
                 layer = fwd_ctx.get(layer_name)
                 if layer is None:
                     continue

@@ -172,15 +172,15 @@ class MelCalibration:
                 raise ValueError(f"unsupported {name}={val!r}; expected {expected}")
         if type(self.center) is not bool or self.center is not False:
             raise ValueError(f"unsupported center={self.center!r}; expected False")
-        for name, val in (
+        for float_name, float_val in (
             ("f_min", self.f_min),
             ("f_max", self.f_max),
             ("floor", self.floor),
             ("norm_offset", self.norm_offset),
             ("norm_scale", self.norm_scale),
         ):
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
-                raise ValueError(f"{name} must be a finite number, got {val!r}")
+            if isinstance(float_val, bool) or not isinstance(float_val, (int, float)) or not math.isfinite(float_val):
+                raise ValueError(f"{float_name} must be a finite number, got {float_val!r}")
         if not (0.0 <= self.f_min < self.f_max <= self.sample_rate / 2.0):
             raise ValueError(f"invalid mel frequency bounds [{self.f_min}, {self.f_max}] for {self.sample_rate} Hz")
         if self.norm_scale <= 0.0:

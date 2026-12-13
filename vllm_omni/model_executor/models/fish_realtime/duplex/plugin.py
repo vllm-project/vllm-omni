@@ -15,13 +15,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
+import re
+from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
 import pybase64 as base64
+import torch
 from vllm import SamplingParams
 
 from vllm_omni.core.sched.hybrid_checkpoint import (
@@ -42,12 +46,16 @@ from vllm_omni.engine.duplex.contracts import (
     DuplexOutputDecision,
     DuplexStagePort,
     DuplexStageRequestContext,
+    duplex_resource_request_belongs_to_session,
+    duplex_resource_request_id,
+    duplex_session_id_from_request_id,
     duplex_turn_controller_request_id,
+    duplex_turn_id_from_request_id,
 )
 from vllm_omni.engine.duplex.plugin import (
+    DefaultDuplexModelSessionState,
     DuplexDataPlane,
     DuplexModelPlugin,
-    DuplexModelSessionState,
     EncodeAudio,
     PartialStageForward,
     PcmAppendBuffer,
@@ -64,8 +72,13 @@ from vllm_omni.engine.duplex.turn_controller import (
 
 from ..audio_frontend import MelCalibration, StreamingLogMel
 from ..decode_chain import DEFAULT_TURN_TOKEN_IDS
+from ..processing import encode_audio_stream_id
 from .output_router import FishRealtimeOutputRouter, RoutedThinkerDelta, TTSStreamMode
 from .turn_controller import FishAtdTurnController
+
+_XML_FUNC_RE = re.compile(r"<function=([^>\s]+)>([\s\S]*?)</function>")
+_XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>([\s\S]*?)</parameter>")
+logger = logging.getLogger(__name__)
 
 THINKER_BLOCK_SAMPLES = 16000  # 1.0 s @ 16 kHz -> 100 mel frames -> 13 audio tokens
 
@@ -395,7 +408,12 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
     ) -> PcmAppendReservation | None:
         del chunk_period_ms
         raw_audio = payload.get("audio")
-        nbytes = len(raw_audio) if isinstance(raw_audio, (str, bytes)) else 0
+        if isinstance(raw_audio, (str, bytes, bytearray)):
+            nbytes = len(raw_audio)
+        elif isinstance(raw_audio, np.ndarray):
+            nbytes = int(raw_audio.nbytes)
+        else:
+            nbytes = 0
         if allow_emit:
             res = _FishRealtimePcmReservation(operation_id, dict(payload), nbytes)
             self._reserved = res
@@ -420,95 +438,218 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
         del chunk_period_ms
         if not self._pending:
             return None
-        last = dict(self._pending[-1])
+        items = list(self._pending)
         self._pending.clear()
         self._pending_bytes = 0
-        return last
+        if len(items) == 1:
+            return dict(items[0])
+
+        merged: dict[str, object] = dict(items[-1])
+        merged_actions: list[object] = []
+        has_actions_key = False
+        b64_raw_chunks: list[bytes] = []
+        bytes_chunks: list[bytes] = []
+        nd_chunks: list[np.ndarray] = []
+        saw_str = False
+        saw_bytes = False
+        saw_ndarray = False
+
+        for item in items:
+            if "fish_realtime_actions" in item:
+                has_actions_key = True
+                act = item.get("fish_realtime_actions")
+                if isinstance(act, list):
+                    merged_actions.extend(act)
+            raw = item.get("audio")
+            if isinstance(raw, str):
+                saw_str = True
+                if raw:
+                    b64_raw_chunks.append(base64.b64decode(raw))
+            elif isinstance(raw, (bytes, bytearray)):
+                saw_bytes = True
+                if raw:
+                    bytes_chunks.append(bytes(raw))
+            elif isinstance(raw, np.ndarray):
+                saw_ndarray = True
+                if raw.size > 0:
+                    nd_chunks.append(raw.reshape(-1))
+
+        if saw_ndarray and not saw_str and not saw_bytes:
+            merged["audio"] = np.concatenate(nd_chunks) if nd_chunks else np.zeros(0, dtype=np.float32)
+        elif saw_bytes and not saw_str and not saw_ndarray:
+            merged["audio"] = b"".join(bytes_chunks)
+        elif saw_str and not saw_bytes and not saw_ndarray:
+            merged["audio"] = base64.b64encode(b"".join(b64_raw_chunks)).decode("ascii") if b64_raw_chunks else ""
+        elif saw_str or saw_bytes or saw_ndarray:
+            # Mixed encodings: normalize all chunks to float32 PCM ndarray.
+            norm_chunks = [_decode_audio_to_f32(item) for item in items]
+            non_empty = [c for c in norm_chunks if c.size > 0]
+            merged["audio"] = np.concatenate(non_empty) if non_empty else np.zeros(0, dtype=np.float32)
+            merged["format"] = "pcm_f32le"
+
+        if has_actions_key:
+            merged["fish_realtime_actions"] = merged_actions
+        return merged
 
 
-class FishRealtimeSessionState(DuplexModelSessionState):
+class FishRealtimeSessionState(DefaultDuplexModelSessionState):
     """Per-session state hosted inside ``DuplexSessionRunner`` for Fish Realtime1-Mini."""
 
-    def __init__(self, *, tts_mode: TTSStreamMode = "streamed_text") -> None:
-        self.audio_buffer: PcmAppendBuffer = FishRealtimePcmBuffer()
-        self.input_since_commit = False
-        self.speech_since_commit = False
-        self.context_locked = False
-        self.committed_audio_payload = None
-        self.committed_audio_operation_id = None
-        self.committed_audio_reserved_bytes = 0
-        self.committed_audio_consume_started = False
-        self.deferred_response_create = False
-        self.deferred_precreate_response = False
-        self.explicit_response_create_id = None
-        self.continuation_owner_id = None
-        self.continuation_units = 0
-        self.pending_silence_task = None
-        self.pending_silence_owner_id = None
-        self.last_native_input_submit_s = None
-        self.next_silence_deadline_s = None
-
+    def __init__(self, *, tts_mode: TTSStreamMode = "streamed_text", atd_timeout_s: float = 2.0) -> None:
+        super().__init__(audio_buffer=FishRealtimePcmBuffer())
         # Control-plane ATD sidecar bookkeeping (epoch-independent).
         self.turn_controller_request_id: str | None = None
         self.turn_controller_submitted: bool = False
-        self._pending_atd_future: asyncio.Future[np.ndarray] | None = None
+        self.atd_timeout_s: float = max(0.05, float(atd_timeout_s))
+        self._atd_reset_generation: int = 0
+        self._atd_chunk_seq: int = 0
+        self._atd_inflight: dict[str, deque[tuple[int, asyncio.Future[torch.Tensor]]]] = {}
+        self._atd_dropped_count: dict[str, int] = {}
         self._atd_mel = StreamingLogMel(MelCalibration())
         self.coordinator = FishRealtimeDuplexSession(
-            turn_controller=FishAtdTurnController(scorer=self._score_atd_chunk_via_stage),
+            turn_controller=FishAtdTurnController(
+                scorer=self._score_atd_chunk_via_stage,
+                on_context_reset=self._on_atd_context_reset,
+            ),
             tts_mode=tts_mode,
         )
         self._active_stage_port: DuplexStagePort | None = None
         self._active_session: Any | None = None
+        self._pending_post_turn_actions: list[FishRealtimeDuplexAction] = []
+
+    def _cancel_inflight_atd(self, req_id: str | None) -> None:
+        if not req_id:
+            return
+        pending = self._atd_inflight.pop(req_id, None)
+        self._atd_dropped_count.pop(req_id, None)
+        if pending:
+            for _, fut in pending:
+                if not fut.done():
+                    fut.cancel()
+
+    async def _on_atd_context_reset(self, reason: str) -> None:
+        """Close the sidecar ATD request so KV+GDN state resets cleanly on 906/2000-chunk policy."""
+        del reason
+        old_req_id = self.turn_controller_request_id
+        was_submitted = self.turn_controller_submitted
+        self.turn_controller_request_id = None
+        self.turn_controller_submitted = False
+        self._atd_reset_generation += 1
+        self._cancel_inflight_atd(old_req_id)
+        self._atd_mel = StreamingLogMel(MelCalibration())
+        stage_port = self._active_stage_port
+        if was_submitted and old_req_id and stage_port is not None:
+            await stage_port.close_turn_controller(old_req_id, abort=True)
 
     async def _score_atd_chunk_via_stage(
         self,
         mel_window: np.ndarray,
         assistant_playing: bool,
         chunk_index: int,
-    ) -> np.ndarray:
+    ) -> torch.Tensor:
         """Submit one 320 ms mel window to the persistent ATD sidecar stage and await 8-way logits."""
         del chunk_index
         stage_port = self._active_stage_port
         session = self._active_session
         if stage_port is None or session is None:
-            return np.zeros(len(DEFAULT_TURN_TOKEN_IDS), dtype=np.float32)
+            return torch.zeros(len(DEFAULT_TURN_TOKEN_IDS), dtype=torch.float32)
         tc_stage_id = stage_port.turn_controller_stage_id()
         if tc_stage_id is None:
-            return np.zeros(len(DEFAULT_TURN_TOKEN_IDS), dtype=np.float32)
+            return torch.zeros(len(DEFAULT_TURN_TOKEN_IDS), dtype=torch.float32)
         if self.turn_controller_request_id is None:
-            self.turn_controller_request_id = duplex_turn_controller_request_id(session.session_id)
+            if self._atd_reset_generation == 0:
+                self.turn_controller_request_id = duplex_turn_controller_request_id(session.session_id)
+            else:
+                self.turn_controller_request_id = duplex_resource_request_id(
+                    DuplexFence(session_id=session.session_id, epoch=self._atd_reset_generation, turn_id=0),
+                    "turn_controller",
+                )
+        req_id = self.turn_controller_request_id
         tag = "<|asst_playing|>" if assistant_playing else "<|asst_idle|>"
         prompt = {
             "prompt": f"<|audio_start|><|audio_pad|><|audio_end|>{tag}",
             "multi_modal_data": {"audio": [(mel_window, 16000)]},
         }
         loop = asyncio.get_running_loop()
-        fut: asyncio.Future[np.ndarray] = loop.create_future()
-        self._pending_atd_future = fut
+        seq = self._atd_chunk_seq
+        self._atd_chunk_seq += 1
+        fut: asyncio.Future[torch.Tensor] = loop.create_future()
+        queue = self._atd_inflight.setdefault(req_id, deque())
+        queue.append((seq, fut))
         ctx = DuplexStageRequestContext(
-            request_id=self.turn_controller_request_id,
+            request_id=req_id,
             session_id=session.session_id,
-            fence=DuplexFence(session_id=session.session_id, epoch=0, turn_id=0),
+            fence=DuplexFence(session_id=session.session_id, epoch=0, turn_id=self._atd_reset_generation),
             stage_id=tc_stage_id,
             final_stage_id=tc_stage_id,
-            config_generation=0,
+            config_generation=self._atd_reset_generation,
             sampling_params=stage_port.sampling_defaults(),
         )
-        await stage_port.submit_turn_controller(
-            ctx,
-            prompt,
-            already_submitted=self.turn_controller_submitted,
-        )
-        self.turn_controller_submitted = True
-        return await fut
+        submitted = False
+        try:
+            await stage_port.submit_turn_controller(
+                ctx,
+                prompt,
+                already_submitted=self.turn_controller_submitted,
+            )
+            self.turn_controller_submitted = True
+            submitted = True
+            return await asyncio.wait_for(fut, timeout=self.atd_timeout_s)
+        except asyncio.TimeoutError:
+            logger.warning(
+                "Fish ATD sidecar timed out after %.2fs for req=%s seq=%d; dropping stale frame",
+                self.atd_timeout_s,
+                req_id,
+                seq,
+            )
+            self._remove_inflight_entry(req_id, seq)
+            if not fut.done():
+                fut.cancel()
+            if submitted and req_id == self.turn_controller_request_id:
+                self._atd_dropped_count[req_id] = self._atd_dropped_count.get(req_id, 0) + 1
+            return torch.zeros(len(DEFAULT_TURN_TOKEN_IDS), dtype=torch.float32)
+        except BaseException:
+            self._remove_inflight_entry(req_id, seq)
+            if not fut.done():
+                fut.cancel()
+            if submitted and req_id == self.turn_controller_request_id:
+                self._atd_dropped_count[req_id] = self._atd_dropped_count.get(req_id, 0) + 1
+            raise
 
-    def resolve_atd_output(self, output: Any) -> None:
-        """Deliver 8-way ATD logprobs from the sidecar stage to the awaiting turn controller."""
-        fut = self._pending_atd_future
-        self._pending_atd_future = None
-        if fut is None or fut.done():
+    def _remove_inflight_entry(self, req_id: str, seq: int) -> None:
+        queue = self._atd_inflight.get(req_id)
+        if not queue:
             return
-        logits = np.full(len(DEFAULT_TURN_TOKEN_IDS), -1e4, dtype=np.float32)
+        for idx, (entry_seq, _) in enumerate(queue):
+            if entry_seq == seq:
+                del queue[idx]
+                break
+
+    def resolve_atd_output(self, output: Any, *, request_id: str | None = None) -> None:
+        """Deliver 8-way ATD logprobs to the correlated chunk future, dropping stale outputs."""
+        rid = request_id or getattr(output, "request_id", None) or self.turn_controller_request_id
+        if not isinstance(rid, str) or rid != self.turn_controller_request_id:
+            # Output belongs to a reset/previous ATD generation: discard unconditionally.
+            return
+        dropped = self._atd_dropped_count.get(rid, 0)
+        if dropped > 0:
+            if dropped == 1:
+                self._atd_dropped_count.pop(rid, None)
+            else:
+                self._atd_dropped_count[rid] = dropped - 1
+            return
+        queue = self._atd_inflight.get(rid)
+        if not queue:
+            return
+        fut: asyncio.Future[torch.Tensor] | None = None
+        while queue:
+            _, cand = queue.popleft()
+            if not cand.done():
+                fut = cand
+                break
+        if fut is None:
+            return
+        logits = torch.full((len(DEFAULT_TURN_TOKEN_IDS),), -1e4, dtype=torch.float32)
         outputs = getattr(output, "outputs", None)
         if outputs:
             logprobs = getattr(outputs[0], "logprobs", None)
@@ -530,11 +671,22 @@ class FishRealtimeDataPlane(DuplexDataPlane):
         self._encode_audio = encode_audio
         self._terminal: set[str] = set()
         self._routers: dict[str, FishRealtimeOutputRouter] = {}
+        self._seen_raw_len: dict[str, int] = {}
+        self._session_states: dict[str, FishRealtimeSessionState] = {}
+        self._pending_promoted_releases: dict[str, list[EagerDraftRelease]] = {}
+        self.thinker_stage_id: int = 0
         self.audio_stage_id: int = 3
+
+    def bind_session_state(self, session_id: str, state: FishRealtimeSessionState) -> None:
+        self._session_states[session_id] = state
+
+    def queue_promoted_release(self, session_id: str, release: EagerDraftRelease) -> None:
+        self._pending_promoted_releases.setdefault(session_id, []).append(release)
 
     def begin_request(self, request_id: str) -> None:
         self._terminal.discard(request_id)
         self._routers[request_id] = FishRealtimeOutputRouter(starts_in_think=True)
+        self._seen_raw_len[request_id] = 0
 
     def is_terminal(self, request_id: str | None) -> bool:
         return bool(request_id and request_id in self._terminal)
@@ -545,27 +697,273 @@ class FishRealtimeDataPlane(DuplexDataPlane):
     def close_stream(self, request_id: str) -> None:
         self._terminal.add(request_id)
         self._routers.pop(request_id, None)
+        self._seen_raw_len.pop(request_id, None)
 
     def close_session(self, session_id: str, *, active_request_id: str | None = None) -> None:
-        del session_id
         if active_request_id:
-            self.close_stream(active_request_id)
+            self._routers.pop(active_request_id, None)
+            self._seen_raw_len.pop(active_request_id, None)
+            self._terminal.discard(active_request_id)
+        self._terminal = {
+            rid for rid in self._terminal if not duplex_resource_request_belongs_to_session(rid, session_id)
+        }
+        for rid in [r for r in self._routers if duplex_resource_request_belongs_to_session(r, session_id)]:
+            self._routers.pop(rid, None)
+        for rid in [r for r in self._seen_raw_len if duplex_resource_request_belongs_to_session(r, session_id)]:
+            self._seen_raw_len.pop(rid, None)
+        state = self._session_states.pop(session_id, None)
+        if state is not None:
+            state._cancel_inflight_atd(state.turn_controller_request_id)
+        self._pending_promoted_releases.pop(session_id, None)
+
+    def build_promoted_release_event(
+        self,
+        release: EagerDraftRelease,
+        *,
+        request_id: str,
+        model_turn_id: int | None = None,
+        response_format: str = "pcm16",
+        speed: float | None = None,
+        modalities: Iterable[object] = ("text", "audio"),
+    ) -> dict[str, object] | None:
+        """Convert a promoted ``EagerDraftRelease`` into a standard ``ModelChannel`` event."""
+        joined_text = "".join(release.text_chunks)
+        joined_audio_b64 = ""
+        dur_ms = 0.0
+        if release.audio_chunks:
+            raw_pcm16 = b"".join(release.audio_chunks)
+            pcm_f32 = np.frombuffer(raw_pcm16, dtype=np.int16).astype(np.float32) / 32768.0
+            dur_ms = pcm_f32.size * 1000.0 / 24000.0
+            joined_audio_b64 = (
+                self._encode_audio(pcm_f32, 24000, response_format, speed) or "" if pcm_f32.size > 0 else ""
+            )
+        if not joined_text and not joined_audio_b64:
+            return None
+        return self._build_channel_event(
+            request_id=request_id,
+            model_turn_id=model_turn_id,
+            text=joined_text,
+            audio_data=joined_audio_b64,
+            audio_format=response_format,
+            audio_duration_ms=dur_ms,
+            sample_rate_hz=24000,
+            end_of_turn=False,
+            audio_complete=False,
+            modalities=modalities,
+        )
+
+    @staticmethod
+    def _extract_audio_and_rate(output: Any, completion: Any) -> tuple[np.ndarray | None, int]:
+        mm = getattr(output, "multimodal_output", None)
+        if not isinstance(mm, Mapping) or "audio" not in mm:
+            mm = getattr(completion, "multimodal_output", None)
+        if not isinstance(mm, Mapping):
+            return None, 24000
+        audio = mm.get("audio")
+        if audio is None:
+            return None, 24000
+        rate_raw = mm.get("sr", mm.get("sample_rate", mm.get("sample_rate_hz", 24000)))
+        if isinstance(rate_raw, (list, tuple)):
+            rate_raw = next((v for v in rate_raw if v is not None), 24000)
+        rate = int(rate_raw) if isinstance(rate_raw, (int, float)) and int(rate_raw) > 0 else 24000
+        chunks = audio if isinstance(audio, (list, tuple)) else [audio]
+        arrays = [
+            np.asarray(
+                chunk.detach().float().cpu().numpy() if hasattr(chunk, "detach") else chunk,
+                dtype=np.float32,
+            ).reshape(-1)
+            for chunk in chunks
+            if chunk is not None
+        ]
+        if not arrays:
+            return None, rate
+        return np.concatenate(arrays), rate
+
+    def _build_channel_event(
+        self,
+        *,
+        request_id: str,
+        model_turn_id: int | None,
+        text: str,
+        audio_data: str,
+        audio_format: str,
+        audio_duration_ms: float,
+        sample_rate_hz: int,
+        end_of_turn: bool,
+        audio_complete: bool,
+        modalities: Iterable[object],
+        tool_call: str | None = None,
+        model_context_text: str | None = None,
+    ) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "supported": True,
+            "data_plane_request_id": request_id,
+            "text": text,
+            "audio_data": audio_data,
+            "audio_format": audio_format,
+            "audio_duration_ms": audio_duration_ms if audio_data else 0,
+            "audio_text_mark": False,
+            "text_requires_complete_audio": "audio" in set(modalities),
+            "audio_complete": audio_complete,
+            "sample_rate_hz": sample_rate_hz,
+            "end_of_turn": end_of_turn,
+            "runtime_impl": "fish_realtime_duplex",
+            "uses_model_runner_scheduler": True,
+            "runner_kv_backed": True,
+        }
+        if model_turn_id is not None:
+            payload["model_turn_id"] = model_turn_id
+        if tool_call:
+            payload["tool_call"] = tool_call
+        if model_context_text is not None:
+            payload["model_context_text"] = model_context_text
+        return payload
 
     def project(self, result: object, *, context: object | None = None) -> Iterable[dict[str, object]]:
-        del context
         if not isinstance(result, Mapping):
             return ()
-        events: list[dict[str, object]] = []
+        ctx: Mapping[str, object] = context if isinstance(context, Mapping) else {}
+        modalities_raw = ctx.get("modalities", ("text", "audio"))
+        modalities: tuple[object, ...] = (
+            tuple(modalities_raw) if isinstance(modalities_raw, (list, tuple, set, frozenset)) else ("text", "audio")
+        )
+        response_format = str(ctx.get("response_format", "pcm16") or "pcm16")
+        speed_raw = ctx.get("speed")
+        speed: float | None = float(speed_raw) if isinstance(speed_raw, (int, float)) else None
+        active_turn_raw = ctx.get("active_response_turn_id", ctx.get("turn_id"))
+        ctx_turn_id: int | None = int(active_turn_raw) if isinstance(active_turn_raw, int) else None
+
+        outputs = result.get("data_plane_outputs")
+        if isinstance(outputs, list):
+            events: list[dict[str, object]] = []
+            for output in outputs:
+                rid = getattr(output, "request_id", None)
+                if not isinstance(rid, str) or not rid or self.is_terminal(rid):
+                    continue
+                session_id = duplex_session_id_from_request_id(rid)
+                state = self._session_states.get(session_id) if session_id is not None else None
+                model_turn_id = duplex_turn_id_from_request_id(rid)
+                if model_turn_id is None:
+                    model_turn_id = ctx_turn_id
+
+                # Flush any EagerDraftGate release promoted for this session before live deltas.
+                if session_id is not None and session_id in self._pending_promoted_releases:
+                    for rel in self._pending_promoted_releases.pop(session_id):
+                        promoted_ev = self.build_promoted_release_event(
+                            rel,
+                            request_id=rid,
+                            model_turn_id=model_turn_id,
+                            response_format=response_format,
+                            speed=speed,
+                            modalities=modalities,
+                        )
+                        if promoted_ev is not None:
+                            events.append(promoted_ev)
+
+                stage_id_raw = getattr(output, "stage_id", None)
+                stage_id = int(stage_id_raw) if isinstance(stage_id_raw, int) else self.thinker_stage_id
+                completion = next(iter(getattr(output, "outputs", ()) or ()), None)
+                finished = bool(getattr(output, "finished", False))
+
+                emitted_text = ""
+                tool_call_xml: str | None = None
+                model_context_text: str | None = None
+                held_by_gate = False
+
+                if stage_id == self.thinker_stage_id:
+                    raw_text = str(getattr(completion, "text", "") or getattr(output, "text", "") or "")
+                    seen = self._seen_raw_len.get(rid, 0)
+                    delta = raw_text[seen:] if len(raw_text) >= seen else raw_text
+                    self._seen_raw_len[rid] = len(raw_text)
+                    token_ids_raw = getattr(completion, "token_ids", None)
+                    token_ids = list(token_ids_raw) if isinstance(token_ids_raw, (list, tuple)) else None
+                    if state is not None:
+                        routed, held_by_gate = state.coordinator.on_thinker_delta(
+                            delta,
+                            token_ids=token_ids,
+                            is_final=finished,
+                        )
+                        spoken_full = state.coordinator.output_router.spoken_full
+                    else:
+                        router = self._routers.setdefault(rid, FishRealtimeOutputRouter(starts_in_think=True))
+                        routed = router.feed(delta, is_final=finished)
+                        spoken_full = router.spoken_full
+                    if not held_by_gate:
+                        emitted_text = routed.spoken_delta
+                        if routed.tool_calls:
+                            tool_call_xml = routed.tool_calls[-1]
+                        if finished and spoken_full:
+                            model_context_text = spoken_full
+
+                encoded_audio = ""
+                audio_duration_ms = 0.0
+                sample_rate_hz = 24000
+                audio_arr, sample_rate_hz = self._extract_audio_and_rate(output, completion)
+                if audio_arr is not None and audio_arr.size > 0 and "audio" in modalities:
+                    pcm16_bytes = (np.clip(audio_arr, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+                    if state is not None and state.coordinator.on_tts_audio_chunk(pcm16_bytes):
+                        held_by_gate = True
+                    else:
+                        audio_duration_ms = audio_arr.size * 1000.0 / float(sample_rate_hz)
+                        encoded_audio = self._encode_audio(audio_arr, sample_rate_hz, response_format, speed) or ""
+
+                is_final_stage = stage_id == self.audio_stage_id or self.audio_stage_id == self.thinker_stage_id
+                end_of_turn = bool(finished and is_final_stage)
+                audio_complete = bool(finished and stage_id == self.audio_stage_id and "audio" in modalities)
+
+                if end_of_turn and state is not None:
+                    state._pending_post_turn_actions.append(state.coordinator.on_assistant_turn_complete())
+
+                if not held_by_gate and (
+                    emitted_text or encoded_audio or tool_call_xml or model_context_text is not None or end_of_turn
+                ):
+                    events.append(
+                        self._build_channel_event(
+                            request_id=rid,
+                            model_turn_id=model_turn_id,
+                            text=emitted_text,
+                            audio_data=encoded_audio,
+                            audio_format=response_format,
+                            audio_duration_ms=audio_duration_ms,
+                            sample_rate_hz=sample_rate_hz,
+                            end_of_turn=end_of_turn,
+                            audio_complete=audio_complete,
+                            modalities=modalities,
+                            tool_call=tool_call_xml,
+                            model_context_text=model_context_text,
+                        )
+                    )
+            return events
+
+        # Direct flat-dict fallback (for lightweight unit tests).
+        flat_events: list[dict[str, object]] = []
+        rid_val = str(result.get("data_plane_request_id") or result.get("request_id") or "flat")
         text = result.get("text")
-        if isinstance(text, str) and text:
-            events.append({"type": "text_delta", "text": text})
         audio = result.get("audio")
+        sr_raw = result.get("sample_rate_hz", result.get("sample_rate", 24000))
+        sr = int(sr_raw) if isinstance(sr_raw, (int, float)) and int(sr_raw) > 0 else 24000
+        encoded_b64 = ""
+        dur_ms = 0.0
         if audio is not None:
-            sr = int(result.get("sample_rate", 24000))
-            encoded = self._encode_audio(audio, sr, "pcm16", None)
-            if encoded:
-                events.append({"type": "audio_delta", "audio": encoded, "sample_rate": sr})
-        return events
+            audio_np = np.asarray(audio, dtype=np.float32).reshape(-1)
+            dur_ms = audio_np.size * 1000.0 / float(sr)
+            encoded_b64 = self._encode_audio(audio, sr, response_format, speed) or ""
+        if (isinstance(text, str) and text) or encoded_b64:
+            flat_events.append(
+                self._build_channel_event(
+                    request_id=rid_val,
+                    model_turn_id=ctx_turn_id,
+                    text=text if isinstance(text, str) else "",
+                    audio_data=encoded_b64,
+                    audio_format=response_format,
+                    audio_duration_ms=dur_ms,
+                    sample_rate_hz=sr,
+                    end_of_turn=bool(result.get("end_of_turn", False)),
+                    audio_complete=bool(result.get("audio_complete", False)),
+                    modalities=modalities,
+                )
+            )
+        return flat_events
 
 
 def _decode_audio_to_f32(event: Mapping[str, object]) -> np.ndarray:
@@ -590,18 +988,21 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
 
     def __init__(self, encode_audio: EncodeAudio) -> None:
         super().__init__(encode_audio)
-        self.data_plane = FishRealtimeDataPlane(encode_audio)
+        self._fish_data_plane = FishRealtimeDataPlane(encode_audio)
+        self.data_plane: DuplexDataPlane = self._fish_data_plane
         self.thinker_stage_id: int = 0
         self.turn_controller_stage_id: int | None = 1
         self.tts_stage_id: int | None = 2
         self.audio_stage_id: int = 3
         self._tts_mode: TTSStreamMode = "streamed_text"
+        self._tts_model_path: str | None = None
         self._session_states: dict[str, FishRealtimeSessionState] = {}
 
     def configure_pipeline(self, pipeline_config: Any) -> None:
         super().configure_pipeline(pipeline_config)
         stages = getattr(pipeline_config, "stages", ())
         by_stage = {s.model_stage: int(s.stage_id) for s in stages}
+        stage_by_id = {int(s.stage_id): s for s in stages}
         self.thinker_stage_id = by_stage.get("thinker", 0)
         self.turn_controller_stage_id = next(
             (int(s.stage_id) for s in stages if getattr(s, "duplex_plane_role", "data") == "turn_controller"),
@@ -610,12 +1011,23 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         if "drama3_tts" in by_stage or "fish_omni" in by_stage:
             self.tts_stage_id = by_stage.get("drama3_tts", by_stage.get("fish_omni"))
             self.audio_stage_id = by_stage.get("dac_decoder", self.tts_stage_id or 2)
-            self._tts_mode = "clause_buffered"
+            self._tts_mode = "sentence"
         else:
             self.tts_stage_id = by_stage.get("qwen3_tts")
             self.audio_stage_id = by_stage.get("code2wav", self.tts_stage_id or 0)
             self._tts_mode = "streamed_text"
-        self.data_plane.audio_stage_id = self.audio_stage_id
+            if self.tts_stage_id is not None and self.tts_stage_id in stage_by_id:
+                tts_stage = stage_by_id[self.tts_stage_id]
+                model_path = getattr(tts_stage, "model", None)
+                if isinstance(model_path, str) and model_path.strip():
+                    self._tts_model_path = model_path.strip()
+                    from vllm_omni.model_executor.stage_input_processors.fish_realtime import (
+                        set_default_qwen3_tts_model_path,
+                    )
+
+                    set_default_qwen3_tts_model_path(self._tts_model_path)
+        self._fish_data_plane.thinker_stage_id = self.thinker_stage_id
+        self._fish_data_plane.audio_stage_id = self.audio_stage_id
 
     def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
         supports_multi_session = max_sessions > 1
@@ -663,22 +1075,22 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
     ) -> tuple[object, ...]:
         del runtime_config
         configured = list(defaults)
-        if len(configured) > self.thinker_stage_id and isinstance(configured[self.thinker_stage_id], SamplingParams):
-            sp = configured[self.thinker_stage_id].clone()
-            if not sp.stop_token_ids:
-                sp.stop_token_ids = [248046]
-            sp.skip_special_tokens = False
-            configured[self.thinker_stage_id] = sp
-        if (
-            self.turn_controller_stage_id is not None
-            and len(configured) > self.turn_controller_stage_id
-            and isinstance(configured[self.turn_controller_stage_id], SamplingParams)
-        ):
-            atd_sp = configured[self.turn_controller_stage_id].clone()
-            atd_sp.temperature = 0.0
-            atd_sp.max_tokens = 1
-            atd_sp.logprobs = 8
-            configured[self.turn_controller_stage_id] = atd_sp
+        if len(configured) > self.thinker_stage_id:
+            thinker_sp = configured[self.thinker_stage_id]
+            if isinstance(thinker_sp, SamplingParams):
+                sp = thinker_sp.clone()
+                if not sp.stop_token_ids:
+                    sp.stop_token_ids = [248046]
+                sp.skip_special_tokens = False
+                configured[self.thinker_stage_id] = sp
+        if self.turn_controller_stage_id is not None and len(configured) > self.turn_controller_stage_id:
+            tc_sp = configured[self.turn_controller_stage_id]
+            if isinstance(tc_sp, SamplingParams):
+                atd_sp = tc_sp.clone()
+                atd_sp.temperature = 0.0
+                atd_sp.max_tokens = 1
+                atd_sp.logprobs = 8
+                configured[self.turn_controller_stage_id] = atd_sp
         return tuple(configured)
 
     async def prepare_runtime_config(
@@ -688,11 +1100,14 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         model_config: Any | None,
     ) -> dict[str, object]:
         del model_config
-        return {
+        cfg: dict[str, object] = {
             "tts_mode": self._tts_mode,
             "voice": getattr(config, "voice", None) or "Vivian",
             "instructions": getattr(config, "instructions", None) or "",
         }
+        if self._tts_model_path:
+            cfg["tts_model"] = self._tts_model_path
+        return cfg
 
     def runtime_config_for_update(
         self,
@@ -718,26 +1133,57 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         """Run 320 ms ATD sidecar step with live reverse ``assistant_playing`` feedback."""
         state._active_stage_port = stage_port
         state._active_session = session
+        session_id = getattr(session, "session_id", None)
+        if isinstance(session_id, str) and session_id:
+            self._session_states[session_id] = state
+            self._fish_data_plane.bind_session_state(session_id, state)
         state.coordinator.set_assistant_playing(assistant_playing)
         pcm = _decode_audio_to_f32(event)
         played_text = None
         if hasattr(session, "playback_for_response") and getattr(session, "active_response_id", None):
             cursor = session.playback_for_response(session.active_response_id)
             played_text = getattr(cursor, "played_text", None)
-        tc_outputs, actions = await state.coordinator.on_client_audio(
+        tc_outputs, new_actions = await state.coordinator.on_client_audio(
             pcm,
             played_text_on_barge_in=played_text,
         )
-        result: dict[str, object] = {}
+        actions: list[FishRealtimeDuplexAction] = []
+        if state._pending_post_turn_actions:
+            actions.extend(state._pending_post_turn_actions)
+            state._pending_post_turn_actions.clear()
+        actions.extend(new_actions)
+        promoted_model_events: list[dict[str, object]] = []
+        active_req_id = getattr(session, "active_request_id", None)
+        active_turn_id = getattr(session, "turn_id", None)
+        if isinstance(session_id, str) and session_id:
+            for act in actions:
+                if act.kind == "promote_eager_draft" and act.promoted_release is not None:
+                    if isinstance(active_req_id, str) and active_req_id:
+                        ev = self._fish_data_plane.build_promoted_release_event(
+                            act.promoted_release,
+                            request_id=active_req_id,
+                            model_turn_id=int(active_turn_id) if isinstance(active_turn_id, int) else None,
+                        )
+                        if ev is not None:
+                            promoted_model_events.append(ev)
+                    else:
+                        self._fish_data_plane.queue_promoted_release(session_id, act.promoted_release)
+        result: dict[str, object] = {"fish_realtime_actions": actions}
+        if promoted_model_events:
+            result["promoted_model_events"] = promoted_model_events
         if tc_outputs:
             result["turn_controller_event"] = tc_outputs[-1].event.value
-        if actions:
-            result["fish_realtime_actions"] = actions
         return result
 
-    def on_turn_controller_output(self, state: FishRealtimeSessionState, output: Any) -> None:
-        """Deliver sidecar ATD stage outputs into the session's awaiting future."""
-        state.resolve_atd_output(output)
+    def on_turn_controller_output(
+        self,
+        state: FishRealtimeSessionState,
+        output: Any,
+        *,
+        request_id: str | None = None,
+    ) -> None:
+        """Deliver sidecar ATD stage outputs into the session's correlated future."""
+        state.resolve_atd_output(output, request_id=request_id)
 
     def plan_append(
         self,
@@ -759,22 +1205,31 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
             "turn_id": fence.turn_id,
             "tts_speaker": runtime_config.get("voice", "Vivian"),
         }
+        tts_model = runtime_config.get("tts_model") or self._tts_model_path
+        if isinstance(tts_model, str) and tts_model.strip():
+            addl["tts_model"] = tts_model.strip()
         prompt_text = ""
         mm_audio: list[tuple[np.ndarray, int]] = []
         ckpt_buf: dict[str, Any] = {}
+        advance_encoder_cache = True
+        reset_encoder_cache = False
         if isinstance(payload, Mapping):
+            has_actions_key = "fish_realtime_actions" in payload
             actions = payload.get("fish_realtime_actions")
             if isinstance(actions, list):
                 for action in actions:
                     if isinstance(action, FishRealtimeDuplexAction):
                         addl.update(action.checkpoint_directives)
                         ckpt_buf.update(action.checkpoint_directives)
+                        if action.kind in ("barge_in", "strip_think_history"):
+                            reset_encoder_cache = True
                         if action.history_text:
                             prompt_text += action.history_text
                         if action.pcm is not None and action.pcm.size > 0:
                             mm_audio.append((action.pcm, 16000))
                             prompt_text += "<|audio_start|><|audio_pad|><|audio_end|>"
-            if not mm_audio and payload.get("audio"):
+                            advance_encoder_cache = action.advance_encoder_cache
+            if not has_actions_key and not mm_audio and payload.get("audio") is not None:
                 pcm = _decode_audio_to_f32(payload)
                 if pcm.size > 0:
                     mm_audio.append((pcm, 16000))
@@ -791,6 +1246,11 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
             prompt["model_intermediate_buffer"] = ckpt_buf
         if mm_audio:
             prompt["multi_modal_data"] = {"audio": mm_audio}
+            prompt["mm_processor_kwargs"] = {
+                "audio_stream_id": encode_audio_stream_id(fence.session_id),
+                "audio_advance_cache": advance_encoder_cache,
+                "audio_reset_cache": reset_encoder_cache,
+            }
         return DuplexAppendPlan(prompt=prompt)
 
     def decide_output(
@@ -839,7 +1299,7 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         if not raw_text and not finished:
             return None
         req_id = getattr(req_state, "request_id", "")
-        router = self.data_plane._routers.setdefault(
+        router = self._fish_data_plane._routers.setdefault(
             req_id,
             FishRealtimeOutputRouter(starts_in_think=True, tts_mode=self._tts_mode),
         )
@@ -858,6 +1318,7 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
             is_final_update=finished,
             close_only=finished and not spoken_chunk,
             source_stage_id=self.thinker_stage_id,
+            target_stage_id=self.tts_stage_id,
         )
 
     def parse_function_call(self, model_result: Mapping[str, object]) -> dict[str, str] | None:
@@ -868,8 +1329,36 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         end = raw.find("</tool_call>", start)
         if end < 0:
             return None
+        body = raw[start:end].strip()
+        # 1. Fish Realtime1-Mini-Thinker XML format:
+        #    <function=NAME>\n<parameter=KEY>\nVALUE\n</parameter>\n</function>
+        func_match = _XML_FUNC_RE.search(body)
+        if func_match is not None:
+            func_name = func_match.group(1).strip()
+            func_body = func_match.group(2)
+            if not func_name:
+                return None
+            parsed_args: dict[str, Any] = {}
+            for param_match in _XML_PARAM_RE.finditer(func_body):
+                key = param_match.group(1).strip()
+                raw_val = param_match.group(2)
+                if raw_val.startswith("\n"):
+                    raw_val = raw_val[1:]
+                if raw_val.endswith("\n"):
+                    raw_val = raw_val[:-1]
+                try:
+                    parsed_val: Any = json.loads(raw_val)
+                except (json.JSONDecodeError, ValueError):
+                    parsed_val = raw_val
+                parsed_args[key] = parsed_val
+            return {
+                "call_id": "call_0",
+                "name": func_name,
+                "arguments": json.dumps(parsed_args, ensure_ascii=False),
+            }
+        # 2. JSON fallback: {"name": ..., "arguments": ...}
         try:
-            doc = json.loads(raw[start:end].strip())
+            doc = json.loads(body)
         except (json.JSONDecodeError, ValueError):
             return None
         if not isinstance(doc, Mapping) or not doc.get("name"):

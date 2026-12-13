@@ -23,7 +23,6 @@ Supports two exact execution modes:
 from __future__ import annotations
 
 import math
-import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -170,10 +169,6 @@ _FLASH_ATTN_VARLEN_FN, _FLASH_ATTN_BACKEND = _load_flash_attn_varlen()
 
 def active_audio_attention_backend(is_cuda: bool = True) -> str:
     """Return the active audio encoder attention backend name."""
-    if os.environ.get("FISH_AUDIO_FORCE_SDPA", "").strip().lower() in {"1", "true", "yes"} or os.environ.get(
-        "FISH_ATD_FORCE_SDPA", ""
-    ).strip().lower() in {"1", "true", "yes"}:
-        return "sdpa_forced"
     if not is_cuda or _FLASH_ATTN_VARLEN_FN is None:
         return "sdpa"
     return _FLASH_ATTN_BACKEND
@@ -255,7 +250,9 @@ def pack_audio_blocks(
     frame_indices = torch.where(valid_frames, frame_indices, torch.zeros_like(frame_indices))
     padded_feature = input_features.T[frame_indices].masked_fill(~valid_frames.unsqueeze(-1), 0).transpose(1, 2)
 
-    feature_lens_after_cnn = get_feat_extract_output_lengths(block_lengths)
+    feature_lens_after_cnn = torch.as_tensor(
+        get_feat_extract_output_lengths(block_lengths), device=padded_feature.device
+    )
     mask_positions = torch.arange(int(feature_lens_after_cnn.max().item()), device=padded_feature.device)
     padded_mask_after_cnn = mask_positions.unsqueeze(0) < feature_lens_after_cnn.unsqueeze(1)
     return AudioBlockBatch(

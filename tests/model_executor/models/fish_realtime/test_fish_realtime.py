@@ -477,3 +477,84 @@ def test_atd_decode_chain_aggregator_and_reset_policy():
     due = policy.check_after_chunk(BG_SILENT, floor_idle=True, n_no_onset=3)
     assert due is not None and due.reason == "quiet" and due.prefix == BG_SILENT
     assert len(DEFAULT_TURN_TOKEN_IDS) == 8
+
+
+def test_thinker_embed_multimodal_wires_streaming_encoder_cache():
+    """Verify Thinker.embed_multimodal() wires StreamingAudioEncoderCache & advance_cache."""
+    from collections import OrderedDict
+
+    from vllm_omni.model_executor.models.fish_realtime.processing import encode_audio_stream_id
+    from vllm_omni.model_executor.models.fish_realtime.thinker import (
+        FishRealtimeThinkerForConditionalGeneration,
+    )
+
+    torch.manual_seed(7)
+    enc = FishCausalAudioEncoder(
+        SimpleNamespace(
+            num_mel_bins=128,
+            d_model=32,
+            encoder_layers=2,
+            encoder_attention_heads=4,
+            encoder_ffn_dim=64,
+            output_dim=16,
+            n_window=50,
+            n_window_infer=100,
+            attention_window_size=[64, 0],
+            pe_mode="rope",
+            max_source_positions=256,
+            dropout=0.0,
+            attention_dropout=0.0,
+            activation_dropout=0.0,
+            activation_function="gelu",
+            downsample_hidden_size=32,
+            scale_embedding=False,
+            attention_segment_mode="sample",
+        )
+    ).eval()
+
+    model = FishRealtimeThinkerForConditionalGeneration.__new__(FishRealtimeThinkerForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model.audio_encoder = enc
+    model._streaming_encoder_caches = OrderedDict()
+    model._max_streaming_encoder_caches = 8
+
+    full_mel = torch.randn(250, 128)  # 2.5s = 100 + 100 + 50 frames
+    with torch.no_grad():
+        offline = model.embed_multimodal(
+            audio_feats=full_mel.unsqueeze(0),
+            audio_feats_lengths=torch.tensor([250]),
+        )[0]
+
+        sid = encode_audio_stream_id("sess-stream-1")
+        out0 = model.embed_multimodal(
+            audio_feats=full_mel[:100].unsqueeze(0),
+            audio_feats_lengths=torch.tensor([100]),
+            audio_stream_id=sid,
+            audio_advance_cache=True,
+            audio_reset_cache=True,
+        )[0]
+        out1 = model.embed_multimodal(
+            audio_feats=full_mel[100:200].unsqueeze(0),
+            audio_feats_lengths=torch.tensor([100]),
+            audio_stream_id=sid,
+            audio_advance_cache=True,
+        )[0]
+        pos_before_tail = model.get_or_create_audio_encoder_cache(sid).position
+        # Eager-end speculative tail must NOT advance ring KV cache cursor.
+        tail_spec = model.embed_multimodal(
+            audio_feats=full_mel[200:250].unsqueeze(0),
+            audio_feats_lengths=torch.tensor([50]),
+            audio_stream_id=sid,
+            audio_advance_cache=False,
+        )[0]
+        assert model.get_or_create_audio_encoder_cache(sid).position == pos_before_tail
+        tail_commit = model.embed_multimodal(
+            audio_feats=full_mel[200:250].unsqueeze(0),
+            audio_feats_lengths=torch.tensor([50]),
+            audio_stream_id=sid,
+            audio_advance_cache=True,
+        )[0]
+        assert torch.allclose(tail_spec, tail_commit, atol=1e-6)
+        streamed = torch.cat([out0, out1, tail_commit], dim=0)
+        assert streamed.shape == offline.shape
+        assert torch.allclose(streamed, offline, atol=1e-4)

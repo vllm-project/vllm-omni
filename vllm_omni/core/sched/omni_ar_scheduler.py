@@ -366,8 +366,62 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             if required is not None:
                 self._record_context_overflow(request, required, self.max_model_len)
                 return
-        super().add_request(request)
         ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
+        if ckpt_coord is not None and request.request_id in self.requests:
+            existing = self.requests[request.request_id]
+            if existing.status == RequestStatus.RUNNING:
+                from vllm_omni.core.sched.hybrid_checkpoint import (
+                    DeferredCheckpointRestore,
+                    extract_checkpoint_directive,
+                )
+
+                for info in (
+                    getattr(request, "model_intermediate_buffer", None),
+                    getattr(request, "additional_information", None),
+                ):
+                    save_tag, restore_tag, expected_gen, enc_cursor, pause_park = extract_checkpoint_directive(info)
+                    if pause_park:
+                        perf_chunk = perf_chunk_from_buffer(getattr(request, "model_intermediate_buffer", None))
+                        update_mm_features = getattr(request, "mm_features", None)
+                        quiescent_now = ckpt_coord.request_pause_and_park(existing, discard_uncommitted=True)
+                        if quiescent_now:
+                            if existing in self.running:
+                                self.running.remove(existing)
+                            self.num_waiting_for_streaming_input += 1
+                            if restore_tag is not None:
+                                self._apply_hybrid_checkpoint_restore(
+                                    existing,
+                                    restore_tag=restore_tag,
+                                    expected_gen=expected_gen,
+                                    save_tag=save_tag,
+                                    enc_cursor=enc_cursor,
+                                    new_prompt_token_ids=list(request.prompt_token_ids),
+                                    new_mm_features=list(update_mm_features) if update_mm_features else None,
+                                    arrival_time=request.arrival_time,
+                                    sampling_params=request.sampling_params,
+                                    perf_chunk=perf_chunk,
+                                    enqueue=True,
+                                )
+                            elif existing not in self.kv_holding_waiting:
+                                self.kv_holding_waiting.add_request(existing)
+                            return
+                        if restore_tag is not None:
+                            ckpt_coord.defer_restore(
+                                existing.request_id,
+                                DeferredCheckpointRestore(
+                                    tag=restore_tag,
+                                    expected_generation=expected_gen,
+                                    save_tag_after=save_tag,
+                                    encoder_cursor=enc_cursor,
+                                    new_prompt_token_ids=list(request.prompt_token_ids),
+                                    new_mm_features=list(update_mm_features) if update_mm_features else None,
+                                    arrival_time=request.arrival_time,
+                                    sampling_params=request.sampling_params,
+                                    perf_chunk=perf_chunk,
+                                ),
+                            )
+                        return
+        super().add_request(request)
         if ckpt_coord is not None:
             from vllm_omni.core.sched.hybrid_checkpoint import extract_checkpoint_directive
 
@@ -2363,7 +2417,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                             arrival_time=deferred.arrival_time,
                             sampling_params=deferred.sampling_params,
                             perf_chunk=deferred.perf_chunk,
+                            enqueue=True,
                         )
+                    elif paused_req not in self.kv_holding_waiting:
+                        self.kv_holding_waiting.add_request(paused_req)
 
         OmniSchedulerMixin._finish_error_requests(self, outputs)
 
@@ -2457,6 +2514,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         arrival_time: float | None,
         sampling_params: Any | None,
         perf_chunk: Any | None,
+        enqueue: bool | None = None,
     ) -> None:
         """Atomically restore a quiescent session to its saved checkpoint and re-admit it."""
         ckpt_coord = self._hybrid_checkpoint_coordinator
@@ -2482,9 +2540,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             self.num_waiting_for_streaming_input -= 1
         session.status = RequestStatus.WAITING
         self.deferred_waiting.discard(session)
-        if session in self.kv_holding_waiting:
+        in_kv_holding = session in self.kv_holding_waiting
+        if in_kv_holding:
             self.kv_holding_waiting.remove_requests((session,))
-        self._enqueue_waiting_request(session)
+        should_enqueue = in_kv_holding if enqueue is None else enqueue
+        if should_enqueue and session not in self.waiting:
+            self._enqueue_waiting_request(session)
         set_request_perf_chunk(session, perf_chunk)
 
     def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> bool:
@@ -2596,7 +2657,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                                 perf_chunk=perf_chunk,
                             ),
                         )
-                        return True
+                        return False
                 if restore_tag is not None:
                     self._apply_hybrid_checkpoint_restore(
                         session,
@@ -3074,7 +3135,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if overflow and request.request_id in overflow:
             self._finish_overflowed_streaming_session(request)
             return True
-        if not finished:
+        if not finished and request not in self.waiting:
             # This path admits resumed sessions because Omni overrides the
             # upstream update_from_output path that normally does so.
             self._enqueue_waiting_request(request)

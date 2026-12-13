@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -308,6 +309,20 @@ class FishRealtimeThinkerDummyInputsBuilder(BaseDummyInputsBuilder[FishRealtimeT
         }
 
 
+def encode_audio_stream_id(session_id: str | int | None) -> int:
+    """Convert a duplex session identifier into a deterministic non-zero int64 cache key."""
+    if session_id is None:
+        return 0
+    if isinstance(session_id, int):
+        return int(session_id)
+    key = str(session_id).strip()
+    if not key:
+        return 0
+    digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
+    val = int.from_bytes(digest, "little", signed=False) & ((1 << 62) - 1)
+    return val or 1
+
+
 class FishRealtimeThinkerMultiModalProcessor(OmniMultiModalProcessor[FishRealtimeThinkerProcessingInfo]):
     def _call_hf_processor(
         self,
@@ -316,11 +331,12 @@ class FishRealtimeThinkerMultiModalProcessor(OmniMultiModalProcessor[FishRealtim
         mm_kwargs: Mapping[str, Any],
         tok_kwargs: Mapping[str, object],
     ) -> BatchFeature:
-        del mm_kwargs, tok_kwargs
+        del tok_kwargs
         prompt_ids = self.info.get_tokenizer().encode(prompt) if isinstance(prompt, str) else prompt
-        audios = mm_data.get("audios", []) or mm_data.get("audio", [])
-        if not audios:
+        raw_audios = mm_data.get("audios") or mm_data.get("audio")
+        if not raw_audios:
             return BatchFeature({"input_ids": torch.tensor([prompt_ids], dtype=torch.long)})
+        audios: list[Any] = list(raw_audios) if isinstance(raw_audios, (list, tuple)) else [raw_audios]
         extractor = self.info.get_feature_extractor()
         audio_feats: list[torch.Tensor] = []
         audio_lengths: list[torch.Tensor] = []
@@ -329,24 +345,37 @@ class FishRealtimeThinkerMultiModalProcessor(OmniMultiModalProcessor[FishRealtim
             mel = extractor.extract(np.asarray(waveform))  # [n_mels, frames]
             audio_feats.append(mel.transpose(0, 1).contiguous())  # [frames, n_mels]
             audio_lengths.append(torch.tensor([int(mel.shape[1])], dtype=torch.long))
-        return BatchFeature(
-            {
-                "input_ids": torch.tensor([prompt_ids], dtype=torch.long),
-                "audio_feats": audio_feats[0].unsqueeze(0) if len(audio_feats) == 1 else audio_feats,
-                "audio_feats_lengths": torch.stack(audio_lengths),
-            }
-        )
+        batch: dict[str, Any] = {
+            "input_ids": torch.tensor([prompt_ids], dtype=torch.long),
+            "audio_feats": audio_feats[0].unsqueeze(0) if len(audio_feats) == 1 else audio_feats,
+            "audio_feats_lengths": torch.stack(audio_lengths),
+        }
+        stream_id_raw = mm_kwargs.get("audio_stream_id")
+        if stream_id_raw is not None:
+            sid = encode_audio_stream_id(stream_id_raw)
+            adv_raw = mm_kwargs.get("audio_advance_cache", mm_kwargs.get("advance_encoder_cache", True))
+            rst_raw = mm_kwargs.get("audio_reset_cache", mm_kwargs.get("reset_encoder_cache", False))
+            num_audios = len(audio_feats)
+            batch["audio_stream_id"] = torch.full((num_audios, 1), sid, dtype=torch.long)
+            batch["audio_advance_cache"] = torch.full((num_audios, 1), int(bool(adv_raw)), dtype=torch.long)
+            batch["audio_reset_cache"] = torch.full((num_audios, 1), int(bool(rst_raw)), dtype=torch.long)
+        return BatchFeature(batch)
 
     def _get_mm_fields_config(
         self,
         hf_inputs: BatchFeature,
         hf_processor_mm_kwargs: Mapping[str, object],
     ) -> Mapping[str, MultiModalFieldConfig]:
-        del hf_inputs, hf_processor_mm_kwargs
-        return {
+        del hf_processor_mm_kwargs
+        fields: dict[str, MultiModalFieldConfig] = {
             "audio_feats": MultiModalFieldConfig.batched("audio"),
             "audio_feats_lengths": MultiModalFieldConfig.batched("audio", keep_on_cpu=True),
         }
+        if "audio_stream_id" in hf_inputs:
+            fields["audio_stream_id"] = MultiModalFieldConfig.batched("audio", keep_on_cpu=True)
+            fields["audio_advance_cache"] = MultiModalFieldConfig.batched("audio", keep_on_cpu=True)
+            fields["audio_reset_cache"] = MultiModalFieldConfig.batched("audio", keep_on_cpu=True)
+        return fields
 
     def _get_prompt_updates(
         self,
@@ -483,9 +512,10 @@ class FishAtdMultiModalProcessor(OmniMultiModalProcessor[FishAtdProcessingInfo])
     ) -> BatchFeature:
         del mm_kwargs, tok_kwargs
         prompt_ids = self.info.get_tokenizer().encode(prompt) if isinstance(prompt, str) else prompt
-        audios = mm_data.get("audios", []) or mm_data.get("audio", [])
-        if not audios:
+        raw_audios = mm_data.get("audios") or mm_data.get("audio")
+        if not raw_audios:
             return BatchFeature({"input_ids": torch.tensor([prompt_ids], dtype=torch.long)})
+        audios: list[Any] = list(raw_audios) if isinstance(raw_audios, (list, tuple)) else [raw_audios]
         config = self.info.get_hf_config()
         enc_frames, _, _ = _atd_chunk_params(config)
         mel_transform = self._get_mel_transform(config)

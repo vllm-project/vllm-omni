@@ -406,8 +406,17 @@ class HybridCheckpointCoordinator:
         if discard_uncommitted and in_flight > 0:
             request.drop_stale_output = True
             request.num_stale_output_tokens = in_flight
+            if placeholders > 0:
+                request.num_computed_tokens = max(
+                    0, int(getattr(request, "num_computed_tokens", 0) or 0) - placeholders
+                )
+                request.num_output_placeholders = 0
+                if hasattr(request, "num_output_placeholder_steps"):
+                    request.num_output_placeholder_steps = 0
         request.spec_token_ids = []
-        if placeholders == 0 and in_flight == 0:
+        if in_flight == 0 and int(getattr(request, "num_output_placeholders", 0) or 0) == 0:
+            request.drop_stale_output = False
+            request.num_stale_output_tokens = 0
             request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
             self._pending_pause_and_park.discard(req_id)
             return True
@@ -419,10 +428,12 @@ class HybridCheckpointCoordinator:
         req_id = request.request_id
         if req_id not in self._pending_pause_and_park:
             return False
-        if int(getattr(request, "num_output_placeholders", 0) or 0) > 0:
-            return False
         if int(getattr(request, "num_in_flight_tokens", 0) or 0) > 0:
             return False
+        if int(getattr(request, "num_output_placeholders", 0) or 0) > 0:
+            return False
+        request.drop_stale_output = False
+        request.num_stale_output_tokens = 0
         request.spec_token_ids = []
         request.status = RequestStatus.WAITING_FOR_STREAMING_REQ
         self._pending_pause_and_park.discard(req_id)
@@ -553,6 +564,12 @@ class HybridCheckpointCoordinator:
         request.num_computed_tokens = target_len
         if hasattr(request, "num_cached_tokens"):
             request.num_cached_tokens = 0
+        if hasattr(request, "drop_stale_output"):
+            request.drop_stale_output = False
+        if hasattr(request, "num_stale_output_tokens"):
+            request.num_stale_output_tokens = 0
+        if hasattr(request, "num_output_placeholder_steps"):
+            request.num_output_placeholder_steps = 0
         request.spec_token_ids = []
         self._pending_pause_and_park.discard(req_id)
 

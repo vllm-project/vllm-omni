@@ -1014,6 +1014,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             src_replica_id=self._partial_forward_source_replica(source_stage_id, req_state, replica_id),
             is_streaming_session=True,
             is_final_update=plan.is_final_update and not plan.queue_close_after,
+            target_stage_id=plan.target_stage_id,
         )
         followup = self.plugin.partial_stage_followup(plan, req_state)
         if followup is None:
@@ -1027,6 +1028,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             src_replica_id=self._partial_forward_source_replica(followup_source, req_state, replica_id),
             is_streaming_session=True,
             is_final_update=followup.is_final_update,
+            target_stage_id=followup.target_stage_id,
         )
 
     async def _route_capture_step(self, stage_id: int, eco: Any, req_state: Any, segment_finished: bool) -> None:

@@ -16,6 +16,7 @@ Speech-in, text/tool-call-out reasoning model:
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Iterable
 from typing import Any
 
@@ -44,7 +45,7 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_omni.model_executor.models.fish_omni.configuration_fish_omni import FishOmniConfig
 
-from .audio_encoder import FishCausalAudioEncoder
+from .audio_encoder import FishCausalAudioEncoder, StreamingAudioEncoderCache
 from .audio_frontend import get_feat_extract_output_lengths
 from .processing import (
     FishRealtimeThinkerDummyInputsBuilder,
@@ -162,6 +163,50 @@ class FishRealtimeThinkerForConditionalGeneration(
             )
         _maybe_install_flashinfer_gdn(self.language_model.model, vllm_config)
         self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
+        self._streaming_encoder_caches: OrderedDict[int, StreamingAudioEncoderCache] = OrderedDict()
+        self._max_streaming_encoder_caches: int = int(
+            max(16, getattr(vllm_config.scheduler_config, "max_num_seqs", 64) * 2)
+        )
+
+    def get_or_create_audio_encoder_cache(self, stream_id: int) -> StreamingAudioEncoderCache:
+        """Return the per-session 255-token ring KV cache for ``stream_id`` (LRU-bounded)."""
+        key = int(stream_id)
+        cache = self._streaming_encoder_caches.get(key)
+        if cache is not None:
+            self._streaming_encoder_caches.move_to_end(key)
+            return cache
+        while len(self._streaming_encoder_caches) >= self._max_streaming_encoder_caches:
+            self._streaming_encoder_caches.popitem(last=False)
+        cache = self.audio_encoder.create_streaming_cache()
+        self._streaming_encoder_caches[key] = cache
+        return cache
+
+    def reset_audio_encoder_cache(self, stream_id: int) -> None:
+        """Reset an existing streaming encoder ring KV cache back to position 0."""
+        cache = self._streaming_encoder_caches.get(int(stream_id))
+        if cache is not None:
+            cache.reset()
+
+    def release_audio_encoder_cache(self, stream_id: int) -> None:
+        """Drop the streaming encoder cache for a closed session."""
+        self._streaming_encoder_caches.pop(int(stream_id), None)
+
+    @staticmethod
+    def _normalize_per_item_int_flags(raw: object, count: int, *, default: int = 0) -> list[int]:
+        if raw is None:
+            return [default] * count
+        if isinstance(raw, int):
+            return [int(raw)] * count
+        if isinstance(raw, str):
+            from .processing import encode_audio_stream_id
+
+            return [encode_audio_stream_id(raw)] * count
+        values = [int(v) for v in torch.as_tensor(raw).flatten().tolist()]
+        if len(values) == 1 and count > 1:
+            return values * count
+        if len(values) != count:
+            raise ValueError(f"Expected {count} streaming audio flags, got {len(values)}")
+        return values
 
     @staticmethod
     def _normalize_audio_inputs(
@@ -194,17 +239,52 @@ class FishRealtimeThinkerForConditionalGeneration(
     def embed_multimodal(self, **kwargs: object) -> MultiModalEmbeddings:
         audio_feats = kwargs.pop("audio_feats", None)
         audio_feats_lengths = kwargs.pop("audio_feats_lengths", None)
+        audio_stream_id = kwargs.pop("audio_stream_id", None)
+        audio_advance_cache = kwargs.pop("audio_advance_cache", None)
+        audio_reset_cache = kwargs.pop("audio_reset_cache", None)
         if audio_feats is None:
             return ()
         if audio_feats_lengths is None:
             raise ValueError("audio_feats_lengths is required with audio_feats")
         features, lengths = self._normalize_audio_inputs(audio_feats, audio_feats_lengths)
         mel_slices = [feat[:length].transpose(0, 1) for feat, length in zip(features, lengths, strict=True)]
-        packed_mel = torch.cat(mel_slices, dim=1)
-        lens_tensor = torch.tensor(lengths, dtype=torch.long)
-        encoded = self.audio_encoder(packed_mel, lens_tensor)
-        out_lens = [int(get_feat_extract_output_lengths(length)) for length in lengths]
-        return tuple(torch.split(encoded, out_lens, dim=0))
+        if audio_stream_id is None:
+            packed_mel = torch.cat(mel_slices, dim=1)
+            lens_tensor = torch.tensor(lengths, dtype=torch.long)
+            encoded = self.audio_encoder(packed_mel, lens_tensor)
+            out_lens = [int(get_feat_extract_output_lengths(length)) for length in lengths]
+            return tuple(torch.split(encoded, out_lens, dim=0))
+
+        num_items = len(mel_slices)
+        stream_ids = self._normalize_per_item_int_flags(audio_stream_id, num_items, default=0)
+        advance_flags = [bool(v) for v in self._normalize_per_item_int_flags(audio_advance_cache, num_items, default=1)]
+        reset_flags = [bool(v) for v in self._normalize_per_item_int_flags(audio_reset_cache, num_items, default=0)]
+
+        results: list[torch.Tensor | None] = [None] * num_items
+        offline_indices: list[int] = []
+        for idx, (mel_slice, length, sid, adv, rst) in enumerate(
+            zip(mel_slices, lengths, stream_ids, advance_flags, reset_flags, strict=True)
+        ):
+            if sid == 0:
+                offline_indices.append(idx)
+                continue
+            if rst:
+                self.reset_audio_encoder_cache(sid)
+            cache = self.get_or_create_audio_encoder_cache(sid)
+            out_len = int(get_feat_extract_output_lengths(length))
+            if cache.position + out_len > self.audio_encoder.max_source_positions:
+                cache.reset()
+            results[idx] = self.audio_encoder.forward_streaming(mel_slice, cache, advance_cache=adv)
+
+        if offline_indices:
+            packed_mel = torch.cat([mel_slices[i] for i in offline_indices], dim=1)
+            offline_lens = [lengths[i] for i in offline_indices]
+            encoded_offline = self.audio_encoder(packed_mel, torch.tensor(offline_lens, dtype=torch.long))
+            out_lens = [int(get_feat_extract_output_lengths(length)) for length in offline_lens]
+            for idx, emb in zip(offline_indices, torch.split(encoded_offline, out_lens, dim=0), strict=True):
+                results[idx] = emb
+
+        return tuple(emb for emb in results if emb is not None)
 
     def embed_input_ids(
         self,

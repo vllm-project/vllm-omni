@@ -131,7 +131,8 @@ class FishAtdForConditionalGeneration(
         _maybe_install_flashinfer_gdn(self.language_model.model, vllm_config)
 
         # 8-row sliced output head (8 x 2560 = 40 KB vs 252,288 x 2560 = 1.29 GB).
-        hidden_size = int(config.text_config.hidden_size)
+        text_cfg: Any = config.text_config
+        hidden_size = int(text_cfg["hidden_size"] if isinstance(text_cfg, dict) else text_cfg.hidden_size)
         self.register_buffer(
             "turn_head",
             torch.zeros((len(turn_ids), hidden_size), dtype=self.audio_encoder.conv2d1.weight.dtype),
@@ -319,7 +320,8 @@ class FishAtdForConditionalGeneration(
         if not self._turn_head_synced:
             return self.language_model.compute_logits(hidden_states)
         turn_logits = self.compute_turn_logits(hidden_states)
-        vocab_size = int(self.config.text_config.vocab_size)
+        text_cfg: Any = self.config.text_config
+        vocab_size = int(text_cfg["vocab_size"] if isinstance(text_cfg, dict) else text_cfg.vocab_size)
         full_logits = torch.full(
             (*turn_logits.shape[:-1], vocab_size),
             float("-inf"),

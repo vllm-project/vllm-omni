@@ -118,6 +118,9 @@ class _FakeRequest:
     mm_features: list[Any] = field(default_factory=list)
     num_computed_encoder_tokens: int = 0
 
+    def __hash__(self) -> int:
+        return hash(self.request_id)
+
     def __post_init__(self) -> None:
         self._all_token_ids = list(self.prompt_token_ids)
         self._output_token_ids: list[int] = []
@@ -482,3 +485,185 @@ def test_omni_mamba_hybrid_auto_binds_live_gdn_tensors_without_prefix_caching():
     assert bound == 4
     assert state._mamba_kv_group_ids == [1]
     assert state._mamba_live_state_tensors == [conv0, ssm0, conv1, ssm1]
+
+
+def test_omni_mamba_hybrid_auto_binds_kv_cache_specs_dict():
+    """Verify real vLLM KVCacheGroup.kv_cache_specs dict (upstream #61452) binds all GDN tensors."""
+    from vllm_omni.worker_v2.model_states.omni_mamba_hybrid import OmniMambaHybridModelState
+
+    class _MambaSpec:
+        pass
+
+    class _FullAttentionSpec:
+        pass
+
+    conv0 = torch.randn((4, 8, 3))
+    ssm0 = torch.randn((4, 2, 4, 4))
+    conv1 = torch.randn((4, 8, 3))
+    ssm1 = torch.randn((4, 2, 4, 4))
+    fwd_ctx = {
+        "language_model.model.layers.0.linear_attn": SimpleNamespace(kv_cache=[(conv0, ssm0)]),
+        "language_model.model.layers.1.linear_attn": SimpleNamespace(kv_cache=[(conv1, ssm1)]),
+        "language_model.model.layers.3.self_attn": SimpleNamespace(kv_cache=[torch.randn((2, 4, 16, 2, 8))]),
+    }
+    kv_cfg = SimpleNamespace(
+        kv_cache_groups=[
+            SimpleNamespace(
+                kv_cache_specs={"language_model.model.layers.3.self_attn": _FullAttentionSpec()},
+                layer_names=["language_model.model.layers.3.self_attn"],
+            ),
+            SimpleNamespace(
+                kv_cache_specs={
+                    "language_model.model.layers.0.linear_attn": _MambaSpec(),
+                    "language_model.model.layers.1.linear_attn": _MambaSpec(),
+                },
+                layer_names=[
+                    "language_model.model.layers.0.linear_attn",
+                    "language_model.model.layers.1.linear_attn",
+                ],
+            ),
+        ]
+    )
+
+    state = OmniMambaHybridModelState.__new__(OmniMambaHybridModelState)
+    state.vllm_config = SimpleNamespace(
+        compilation_config=SimpleNamespace(static_forward_context=fwd_ctx),
+    )
+    state.hybrid_checkpoint_pool = HybridCheckpointPool(max_slots=4)
+    state._mamba_live_state_tensors = []
+    state._mamba_tensor_group_ids = []
+    state._mamba_kv_group_ids = []
+
+    bound = state._discover_and_bind_mamba_state_tensors(kv_cfg)
+    assert bound == 4
+    assert state._mamba_kv_group_ids == [1]
+    assert state._mamba_tensor_group_ids == [1, 1, 1, 1]
+    assert state._mamba_live_state_tensors == [conv0, ssm0, conv1, ssm1]
+
+
+def test_scheduler_pause_and_park_preempts_running_and_avoids_double_enqueue():
+    """Active-draft rollback preempts RUNNING drafts in add_request() and never double-enqueues."""
+    from vllm_omni.core.sched.hybrid_checkpoint import (
+        CHECKPOINT_PAUSE_AND_PARK_KEY,
+        CHECKPOINT_RESTORE_TAG_KEY,
+    )
+    from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
+
+    class _MiniQueue(list):
+        def add_request(self, req: Any) -> None:
+            self.append(req)
+
+        def remove_requests(self, reqs: Any) -> None:
+            for r in reqs:
+                if r in self:
+                    self.remove(r)
+
+    pool = _FakeBlockPool()
+    attn_mgr = _FakeFullAttentionManager(block_size=16, pool=pool)
+    mamba_mgr = _FakeMambaManager(pool=pool)
+    attn_mgr.req_to_blocks["r-draft"] = [_FakeBlock(0), _FakeBlock(1)]
+    mamba_mgr.req_to_blocks["r-draft"] = [_FakeBlock(99)]
+    kv_mgr = SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=[attn_mgr, mamba_mgr]))
+    req = _FakeRequest(request_id="r-draft", prompt_token_ids=list(range(20)))
+    req.arrival_time = 0.0
+    req.sampling_params = None
+
+    coord = HybridCheckpointCoordinator(max_slots=4)
+    coord.arm_save("r-draft", tag="floor")
+    req.num_computed_tokens = 20
+    assert coord.emit_save_op_if_segment_prefill_complete(req, post_step_computed_tokens=20) is not None
+    coord.drain_ops()
+
+    # Draft is RUNNING with 1 in-flight step.
+    req.status = RequestStatus.RUNNING
+    req.num_in_flight_tokens = 1
+    req.num_output_placeholders = 1
+    req.output_token_ids = [99, 100]
+    req._all_token_ids = list(range(20)) + [99, 100]
+
+    sched = OmniARScheduler.__new__(OmniARScheduler)
+    sched.requests = {"r-draft": req}
+    sched.running = [req]
+    sched.waiting = _MiniQueue()
+    sched.kv_holding_waiting = _MiniQueue()
+    sched.deferred_waiting = set()
+    sched.num_waiting_for_streaming_input = 0
+    sched._window_policy = None
+    sched._overflowed_streaming_requests = set()
+    sched._hybrid_checkpoint_coordinator = coord
+    sched.kv_cache_manager = kv_mgr
+    sched.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=0))
+    sched.chunk_transfer_adapter = None
+    sched._new_prompt_len_snapshot = {}
+
+    enqueued: list[Any] = []
+
+    def _enqueue(r: Any) -> None:
+        enqueued.append(r)
+        sched.waiting.add_request(r)
+
+    sched._enqueue_waiting_request = _enqueue  # type: ignore[method-assign]
+
+    # Case 1: pause_and_park + restore arrives in add_request() while RUNNING with in-flight step.
+    incoming = _FakeRequest(
+        request_id="r-draft",
+        prompt_token_ids=[500, 501],
+    )
+    incoming.arrival_time = 1.0
+    incoming.sampling_params = None
+    incoming.model_intermediate_buffer = {
+        CHECKPOINT_PAUSE_AND_PARK_KEY: True,
+        CHECKPOINT_RESTORE_TAG_KEY: "floor",
+    }
+    incoming.additional_information = None
+    OmniARScheduler.add_request(sched, incoming)  # type: ignore[arg-type]
+
+    # Preempted immediately into pending pause + deferred restore without double enqueue.
+    assert coord.is_pause_pending("r-draft") is True
+    assert coord.has_deferred_restore("r-draft") is True
+    assert len(enqueued) == 0
+
+    # Tick 2: in-flight step finishes -> finalize_parked_if_quiescent + deferred restore -> enqueued ONCE.
+    req.num_in_flight_tokens = 0
+    req.num_output_placeholders = 0
+    assert coord.finalize_parked_if_quiescent(req) is True
+    sched.running.remove(req)
+    sched.num_waiting_for_streaming_input += 1
+    deferred = coord.pop_deferred_restore("r-draft")
+    assert deferred is not None
+    OmniARScheduler._apply_hybrid_checkpoint_restore(
+        sched,
+        req,
+        restore_tag=deferred.tag,
+        expected_gen=deferred.expected_generation,
+        save_tag=deferred.save_tag_after,
+        enc_cursor=deferred.encoder_cursor,
+        new_prompt_token_ids=deferred.new_prompt_token_ids,
+        new_mm_features=deferred.new_mm_features,
+        arrival_time=deferred.arrival_time,
+        sampling_params=deferred.sampling_params,
+        perf_chunk=deferred.perf_chunk,
+        enqueue=True,
+    )
+    assert len(enqueued) == 1
+    assert req.status == RequestStatus.WAITING
+    assert req.prompt_token_ids == list(range(20)) + [500, 501]
+
+    # Case 2: _update_request_as_session on a non-kv_holding (stopped) path does NOT enqueue inside
+    # _apply_hybrid_checkpoint_restore, preventing double-enqueue when _handle_stopped_request runs.
+    enqueued.clear()
+    sched.waiting.clear()
+    req.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+    req.num_output_placeholders = 0
+    req.num_in_flight_tokens = 0
+    update = SimpleNamespace(
+        prompt_token_ids=[600],
+        mm_features=None,
+        arrival_time=2.0,
+        sampling_params=None,
+        model_intermediate_buffer={CHECKPOINT_RESTORE_TAG_KEY: "floor"},
+        additional_information=None,
+    )
+    applied = OmniARScheduler._update_request_as_session(sched, req, update)  # type: ignore[arg-type]
+    assert applied is True
+    assert len(enqueued) == 0  # _handle_stopped_request owns the single enqueue!
