@@ -13,6 +13,7 @@ pipeline modules construct ``LiveSessionConfig`` at import time.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from typing import Any
@@ -80,10 +81,21 @@ class LiveSessionDeployConfig:
     def __post_init__(self) -> None:
         for name in ("session_lifetime_s", "max_sessions", "max_input_backlog_s"):
             value = getattr(self, name)
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or value <= 0
+                # ``nan``/``inf`` compare false against ``<= 0`` and would
+                # silently disable the checks that consume these values.
+                or (isinstance(value, float) and not math.isfinite(value))
+            ):
                 raise ValueError(f"live_session_config.{name} must be a positive number, got {value!r}")
-        if not isinstance(self.max_sessions, int):
-            raise ValueError(f"live_session_config.max_sessions must be an integer, got {self.max_sessions!r}")
+        # ``expires_at`` is serialized as an integer, so a float lifetime would
+        # only fail later, on every ``session.start``.
+        for name in ("session_lifetime_s", "max_sessions"):
+            value = getattr(self, name)
+            if not isinstance(value, int):
+                raise ValueError(f"live_session_config.{name} must be an integer, got {value!r}")
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> LiveSessionDeployConfig:
