@@ -78,7 +78,10 @@ body. On CUDA, disabling `token2wav_allow_tf32` or setting
 `MINICPMO_CODE2WAV_TF32=off` disables the default fusion choice only for FP32; an explicit
 `cfm_fused_body` setting takes precedence. Startup precapture includes query
 buckets for final chunks with encoder lookahead, after steady-state buckets
-and within `cfm_max_graphs`. Capture logs report host warmup and capture times.
+and within `cfm_max_graphs`. With one configured width and a non-pooled CUDA
+graph, a 50-frame decode bucket uses a 56-frame graph for the six frames
+of encoder lookahead. Larger prompt shapes continue to round up on the
+50-frame grid. Capture logs report host warmup and capture times.
 With a reduced graph budget, steady-state graphs can consume all available
 entries before final-chunk buckets are captured. Uncached final-chunk shapes
 then execute eagerly, preserving correctness but losing the graph latency
