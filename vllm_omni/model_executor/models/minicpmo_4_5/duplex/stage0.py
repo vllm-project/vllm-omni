@@ -663,15 +663,17 @@ class MiniCPMO45Stage0DuplexRuntime:
         if not (isinstance(effective_instructions, str) and effective_instructions):
             effective_instructions = session_config.get("instructions")
         enable_context_caching = bool((runtime_config or {}).get("duplex_context_caching", False))
-        ref_hash = None
-        if ref_audio is not None:
-            data = ref_audio.tobytes() if hasattr(ref_audio, "tobytes") else str(ref_audio).encode("utf-8")
-            ref_hash = hashlib.sha256(data).hexdigest()
-        cache_key = (effective_instructions, ref_audio is not None, initial_user_text, ref_hash)
+        cache_key = None
         cached = None
-        if enable_context_caching and cache_key in self._shared_context_cache:
-            self._shared_context_cache.move_to_end(cache_key)
-            cached = self._shared_context_cache[cache_key]
+        if enable_context_caching:
+            ref_hash = None
+            if ref_audio is not None:
+                data = ref_audio.tobytes() if hasattr(ref_audio, "tobytes") else str(ref_audio).encode("utf-8")
+                ref_hash = hashlib.sha256(data).hexdigest()
+            cache_key = (effective_instructions, ref_audio is not None, initial_user_text, ref_hash)
+            if cache_key in self._shared_context_cache:
+                self._shared_context_cache.move_to_end(cache_key)
+                cached = self._shared_context_cache[cache_key]
         if cached is not None:
             c_embeds, c_tokens, p_embeds, p_tokens, s_embeds, s_tokens, is_streaming_path = cached
             state.context_embeds.extend(c_embeds)

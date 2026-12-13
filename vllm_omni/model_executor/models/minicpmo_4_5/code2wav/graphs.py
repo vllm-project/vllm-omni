@@ -2067,7 +2067,7 @@ class WholeEulerCFMGraphWrapper:
         # adding its width on top of the steady offset would hold ~300 frames
         # per row that nothing uses.
         capacity = max(offset + query_cap, max(offset, self._att_capacity) + 2 * self.query_bucket_frames)
-        rows = self._arena_rows
+        rows = getattr(self, "_arena_rows", self.micro_batch_size)
         if self.att_slots:
             # Streaming chunks run from the slot pool; the arena only holds
             # what reaches it (the prompt solve or fallback), not a steady batch.
@@ -3006,6 +3006,7 @@ class WholeEulerCFMGraphWrapper:
                         prompt_segment is None
                         and stream_history
                         and old is not None
+                        and not isinstance(old, SharedPromptAttCache)
                         and old.dtype == self.att_cache_dtype
                         and keep is not None
                         and keep[0] > 0

@@ -350,8 +350,8 @@ class PromptFeatures:
 class BatchedToken2WavState:
     flow_cache: dict[str, torch.Tensor | ResidentAttCache | SharedPromptAttCache]
     hift_cache: dict[str, torch.Tensor]
-    prompt_att_generation: int | None = None
     prompt_origin: BatchedToken2WavState | None = None
+    prompt_att_generation: int | None = None
 
     def origin_for_history(self, history) -> BatchedToken2WavState | None:
         origin = self.prompt_origin if self.prompt_origin is not None else self
@@ -3572,13 +3572,19 @@ class BatchedToken2Wav(nn.Module):
             )
         del estimator_att
         if self._prompt_att_sharing:
-            shared_att = self._apply_prompt_att_sharing(
-                features,
-                [cache.pop("estimator_att_cache") for cache in new_flow],
-                row_generations=row_generations,
-            )
-            for cache, shared in zip(new_flow, shared_att, strict=True):
-                cache["estimator_att_cache"] = shared
+            active_rows = [row for row in range(batch_size) if not (discard_final and last_chunks[row])]
+            if active_rows:
+                active_features = [features[row] for row in active_rows] if isinstance(features, list) else features
+                active_generations = (
+                    [row_generations[row] for row in active_rows] if row_generations is not None else None
+                )
+                shared_att = self._apply_prompt_att_sharing(
+                    active_features,
+                    [new_flow[row].pop("estimator_att_cache") for row in active_rows],
+                    row_generations=active_generations,
+                )
+                for row, shared in zip(active_rows, shared_att, strict=True):
+                    new_flow[row]["estimator_att_cache"] = shared
 
         audios: list[torch.Tensor | None] = [None] * batch_size
         next_states: list[BatchedToken2WavState | None] = [None] * batch_size
