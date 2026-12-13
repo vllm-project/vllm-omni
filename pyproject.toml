@@ -90,6 +90,7 @@ dev = [
     "lpips==0.1.4", # for quantization fp8
     "orjson==3.12.0", # to make v1/embeddings API fast
     "voxcpm==2.0.3", # for VoxCPM2 path-locating in tests
+    "zyphra-textnorm==0.3.2",
     "torchdiffeq==0.2.5", # for covo_audio Test
     "FlagEmbedding==1.4.0", # for hunyuan_image3 tests
     # Provides top-level cosyvoice2; do not co-install stepaudio2-minicpmo,
@@ -135,6 +136,10 @@ longcat-video-avatar = [
 # Chatterbox normalizes its reference clip to -27 LUFS, as upstream does.
 chatterbox = [
     "pyloudnorm==0.1.1",
+]
+
+zonos3 = [
+    "zyphra-textnorm==0.3.2",
 ]
 
 # Optional torch-based fallback for server-side Silero VAD.
@@ -225,6 +230,7 @@ include = ["vllm_omni*"]
 ]
 "vllm_omni.diffusion.models.sam3d_body.sam_licensed" = ["LICENSE", "NOTICE"]
 "vllm_omni.model_executor.models.kimi_audio" = ["NOTICE"]
+"vllm_omni.model_executor.models.zonos3" = ["languages.json", "LICENSE.Zyphra"]
 "vllm_omni.model_executor.models.ming_flash_omni" = ["data/*.json", "LICENSE.Ming", "NOTICE"]
 
 [tool.setuptools_scm]

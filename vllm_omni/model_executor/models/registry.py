@@ -609,6 +609,16 @@ _OMNI_MODELS = {
         "acoustic",
         "AceMusicFlashAcousticForConditionalGeneration",
     ),
+    "Zonos3TalkerForConditionalGeneration": (
+        "zonos3",
+        "zonos3_talker",
+        "Zonos3TalkerForConditionalGeneration",
+    ),
+    "Zonos3Code2WavForConditionalGeneration": (
+        "zonos3",
+        "zonos3_code2wav",
+        "Zonos3Code2WavForConditionalGeneration",
+    ),
 }
 
 
