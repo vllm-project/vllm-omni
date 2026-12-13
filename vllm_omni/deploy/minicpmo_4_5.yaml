@@ -177,6 +177,7 @@ platforms:
       connector_of_shared_memory:
         extra:
           # Seed-TTS tuning; retain shared connector options on every platform.
+          token2wav_setup_cache_size: 16
           hift_graph_continuation_frames: [3, 43]
           hift_graph_capture_batch_sizes: [1, 2, 4, 8, 16]
           token2wav_cuda_fp16_reference_encoders: true
