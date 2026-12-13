@@ -267,6 +267,10 @@ class OmniPlatform(Platform):
     @classmethod
     def get_fasth3_vsa_provider(cls, name: str) -> "FastH3Provider | None":
         """Return a reusable exact tile64 implementation for a known local name."""
+        if name == "metax" and cls._omni_enum == OmniPlatformEnum.CUDA:
+            from vllm_omni.diffusion.attention.ops.metax_vsa import metax_vsa
+
+            return metax_vsa
         return None
 
     @classmethod

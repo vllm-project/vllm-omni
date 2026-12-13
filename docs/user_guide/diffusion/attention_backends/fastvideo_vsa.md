@@ -221,7 +221,21 @@ implementation and check the operand device in `validate_device`. Set
 `supports_partial_tiles` to false if the kernel requires full tiles.
 The callable receives tiled BSHD Q/K/V, the exact boolean block map, valid
 tile lengths and the softmax scale. Return the tiled result before gate fusion.
-No platform kernel is registered by default.
+
+### MetaX C550
+
+Select `fastvideo_vsa_provider="platform:metax"` with a compatible
+`vllm_metax.vsa` source build and `USE_PRECOMPILED_KERNEL=0`. This is an
+experimental dependency on [vLLM-MetaX #394](https://github.com/MetaX-MACA/vLLM-metax/pull/394).
+The vendor draft targets the 0.32 line. Compatibility with this checkout
+still needs verification on C550.
+
+Use eager execution without graph capture. Each prefix segment must be a
+multiple of 64 tokens and every target grid dimension a multiple of four.
+The adapter converts the exact block map to per-head indices and counts
+on each call. It copies between BSHD and BHSD layouts and synchronizes
+to verify tile lengths at the operator boundary. Partial tiles are rejected
+because the native operator cannot mask individual padded keys.
 
 ## Automatic provider selection
 
