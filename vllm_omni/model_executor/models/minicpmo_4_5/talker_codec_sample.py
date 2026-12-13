@@ -574,7 +574,14 @@ class TalkerCudaKStepState:
         if batched_noise:
             assert self.exponential_noise is not None
             scores = scores if len(groups) == 1 else torch.cat(filtered)
-            sampled_ids = (scores.softmax(dim=-1) / self.exponential_noise[frame]).argmax(dim=-1)
+            probabilities = scores.softmax(dim=-1)
+            cursor = getattr(self, "_replay_cursor", None)
+            if cursor is None:
+                sampled_ids = (probabilities / self.exponential_noise[frame]).argmax(dim=-1)
+            else:
+                from .ops.codec_nucleus import draw_frame_noise
+
+                sampled_ids = draw_frame_noise(probabilities, self.exponential_noise, cursor)
             return self.advance(sampled_ids, frame, eos_token_id)
 
         sampled = []

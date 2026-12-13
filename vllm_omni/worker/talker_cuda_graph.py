@@ -412,7 +412,7 @@ def _run_cuda_framewise_step(
             tokens=workspace.tokens[:1].clone(),
             emits=workspace.emits[:1].clone(),
             stops=workspace.stops[:1].clone(),
-            exponential_noise=workspace.exponential_noise[:1].clone(),
+            exponential_noise=workspace.exponential_noise,
         )
         mini._native_prelude_eos = workspace._native_prelude_eos
         mini._replay_cursor = torch.zeros((), dtype=torch.long, device=narrow.inputs_embeds.device)

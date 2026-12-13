@@ -108,7 +108,7 @@ def upload_frame(
             (narrow.positions, metadata.slot_mapping, metadata.seq_lens),
             source,
             target,
-            write_noise=first,
+            write_noise=first and source is not target,
         )
         first = False
 
@@ -212,9 +212,7 @@ def warmup_frame_io(
         positions = torch.zeros((rows, frames), dtype=torch.long, device=device)
         lengths = torch.ones_like(positions, dtype=torch.int32)
         outputs = tuple(value.new_empty((rows,)) for value in (positions, positions, lengths))
-        _upload_group(
-            cursor, (positions, positions, lengths), outputs, noise, torch.empty_like(noise[:1]), write_noise=True
-        )
+        _upload_group(cursor, (positions, positions, lengths), outputs, noise, noise, write_noise=False)
         state.advance(state.last_tokens.clone(), 0, eos)
         hidden = torch.zeros((rows, hidden_size), dtype=dtype, device=device)
         stop = hidden.new_zeros((rows, 2))

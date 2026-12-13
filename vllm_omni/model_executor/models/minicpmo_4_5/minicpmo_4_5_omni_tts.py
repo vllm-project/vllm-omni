@@ -2375,7 +2375,10 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             if rows == 1:
                 # Each request can override the checkpoint's top-k and top-p.
                 # A single dynamic-k specialization covers the small-k nucleus path.
-                _truncate_codec_logits(steps[0].zero_(), top_k=32, top_p=0.5)
+                from .ops.codec_nucleus import draw_frame_noise
+
+                scores = _truncate_codec_logits(torch.zeros_like(steps[0]), top_k=32, top_p=0.5)
+                draw_frame_noise(scores.softmax(-1), steps, torch.zeros((), dtype=torch.long, device=target))
 
     kstep_continue_token_id = CONTINUE_TOKEN_ID
 
