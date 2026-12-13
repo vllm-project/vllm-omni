@@ -17,12 +17,14 @@ from types import SimpleNamespace
 
 import janus
 import pytest
+from vllm.v1.engine.exceptions import EngineDeadError
 
 from vllm_omni.engine import orchestrator as orchestrator_module
 from vllm_omni.engine.async_engine_utils import OutputQueueSink
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.engine.messages import ShutdownRequestMessage
 from vllm_omni.engine.orchestrator import (
+    Orchestrator,
     _event_driven_orch_enabled,
 )
 
@@ -166,6 +168,236 @@ async def test_replica_attached_at_runtime_is_read_without_waiting_for_reconcile
     finally:
         await _shutdown_orchestrator(orchestrator_fixture)
     assert pool.membership_listener is None
+
+
+# ---------------------------------------------------------------------------
+# Event-driven replica failover / stale EngineDeadError isolation
+# ---------------------------------------------------------------------------
+
+
+class _FailoverMonitor:
+    def note_loop(self, **kwargs) -> None:
+        pass
+
+    def set_dispatch_queue_size(self, n: int) -> None:
+        pass
+
+
+class _FailoverPool:
+    def __init__(self, clients: list) -> None:
+        self.stage_type = "llm"
+        self.clients: list = list(clients)
+        self.membership_listener = None
+
+    def live_replica_ids(self) -> list[int]:
+        return [i for i, c in enumerate(self.clients) if c is not None]
+
+    def available_replica_ids(self) -> list[int]:
+        return self.live_replica_ids()
+
+    async def read_llm_raw_output(self, client):
+        return await client.get_output_async()
+
+    def swap_client(self, replica_id: int, new_client) -> None:
+        self.clients[replica_id] = new_client
+        if self.membership_listener is not None:
+            self.membership_listener()
+
+
+class _FailoverClient:
+    def __init__(self, name: str, actions: list) -> None:
+        self.name = name
+        self._actions = list(actions)
+        self.read_calls = 0
+
+    async def get_output_async(self):
+        self.read_calls += 1
+        if not self._actions:
+            await asyncio.sleep(10)
+            return None
+        action = self._actions.pop(0)
+        return await action() if callable(action) else action
+
+
+def _make_failover_orchestrator(pool: _FailoverPool):
+    orch = Orchestrator.__new__(Orchestrator)
+    orch.stage_pools = [pool]
+    orch.num_stages = 1
+    orch._shutdown_event = asyncio.Event()
+    orch._orch_monitor = _FailoverMonitor()
+    evicted: list[tuple[int, int, str | None]] = []
+    routed: list[tuple[int, int, object]] = []
+
+    async def _handle_dead(stage_id: int, replica_id: int, exc: BaseException) -> None:
+        evicted.append((stage_id, replica_id, getattr(pool.clients[replica_id], "name", None)))
+        pool.clients[replica_id] = None
+
+    async def _proc(stage_id: int, replica_id: int, raw_outputs, raw_terminal_request_ids):
+        routed.append((stage_id, replica_id, raw_outputs))
+        return []
+
+    async def _noop(*args, **kwargs) -> None:
+        return None
+
+    orch._handle_dead_replica = _handle_dead
+    orch._process_llm_stage_outputs = _proc
+    orch._record_dispatch_residence = lambda *args, **kwargs: None
+    orch._handle_processed_outputs = _noop
+    orch._finish_raw_terminal_requests = _noop
+    return orch, evicted, routed
+
+
+@pytest.mark.asyncio
+async def test_stale_engine_dead_error_does_not_evict_replacement_client() -> None:
+    """A stale EngineDeadError from a swapped-out client must not evict the replacement."""
+    c1_started = asyncio.Event()
+    c1_gate = asyncio.Event()
+    c2_routed = asyncio.Event()
+
+    async def c1_fail():
+        c1_started.set()
+        await c1_gate.wait()
+        raise EngineDeadError("stale-client-1")
+
+    c1 = _FailoverClient("client_1", [c1_fail])
+    c2 = _FailoverClient("client_2", ["OUT_FROM_CLIENT2"])
+    pool = _FailoverPool([c1])
+    orch, evicted, routed = _make_failover_orchestrator(pool)
+
+    orig_proc = orch._process_llm_stage_outputs
+
+    async def _proc(stage_id, replica_id, raw_outputs, raw_terminal_request_ids):
+        res = await orig_proc(stage_id, replica_id, raw_outputs, raw_terminal_request_ids)
+        if raw_outputs == "OUT_FROM_CLIENT2":
+            c2_routed.set()
+        return res
+
+    orch._process_llm_stage_outputs = _proc
+
+    task = asyncio.create_task(orch._orchestration_loop_event_driven())
+    try:
+        await asyncio.wait_for(c1_started.wait(), timeout=2.0)
+        pool.swap_client(0, c2)
+        c1_gate.set()
+        await asyncio.wait_for(c2_routed.wait(), timeout=2.0)
+    finally:
+        orch._shutdown_event.set()
+        await asyncio.wait_for(task, timeout=2.0)
+
+    assert evicted == []
+    assert pool.clients[0] is c2
+    assert routed == [(0, 0, "OUT_FROM_CLIENT2")]
+
+
+@pytest.mark.asyncio
+async def test_dead_reader_before_swap_does_not_strand_replacement_client() -> None:
+    """Swapping a slot whose previous reader already exited must still spawn a new reader."""
+    c1_died = asyncio.Event()
+    dispatch_gate = asyncio.Event()
+    c2_routed = asyncio.Event()
+
+    async def c1_die():
+        c1_died.set()
+        raise EngineDeadError("dead-before-swap")
+
+    c1 = _FailoverClient("client_1", ["FIRST_FROM_C1", c1_die])
+    c2 = _FailoverClient("client_2", ["OUT_FROM_CLIENT2"])
+    pool = _FailoverPool([c1])
+    orch, evicted, routed = _make_failover_orchestrator(pool)
+
+    orig_proc = orch._process_llm_stage_outputs
+
+    async def _proc(stage_id, replica_id, raw_outputs, raw_terminal_request_ids):
+        res = await orig_proc(stage_id, replica_id, raw_outputs, raw_terminal_request_ids)
+        if raw_outputs == "FIRST_FROM_C1":
+            await asyncio.wait_for(c1_died.wait(), timeout=2.0)
+            await asyncio.sleep(0.02)  # let reader_1 exit (done() == True)
+            pool.swap_client(0, c2)
+            await asyncio.wait_for(dispatch_gate.wait(), timeout=2.0)
+        elif raw_outputs == "OUT_FROM_CLIENT2":
+            c2_routed.set()
+        return res
+
+    orch._process_llm_stage_outputs = _proc
+
+    task = asyncio.create_task(orch._orchestration_loop_event_driven())
+    try:
+        await asyncio.wait_for(c1_died.wait(), timeout=2.0)
+        await asyncio.sleep(0.04)
+        dispatch_gate.set()
+        await asyncio.wait_for(c2_routed.wait(), timeout=2.0)
+    finally:
+        orch._shutdown_event.set()
+        await asyncio.wait_for(task, timeout=2.0)
+
+    assert evicted == []
+    assert pool.clients[0] is c2
+    assert routed == [(0, 0, "FIRST_FROM_C1"), (0, 0, "OUT_FROM_CLIENT2")]
+
+
+@pytest.mark.asyncio
+async def test_unreplaced_dead_client_is_evicted_once_without_respawn() -> None:
+    """A genuine EngineDeadError on an unreplaced client still evicts it once without respawn."""
+    evicted_event = asyncio.Event()
+
+    async def c1_die():
+        raise EngineDeadError("real-death")
+
+    c1 = _FailoverClient("client_1", [c1_die])
+    pool = _FailoverPool([c1])
+    orch, evicted, _ = _make_failover_orchestrator(pool)
+
+    orig_handle_dead = orch._handle_dead_replica
+
+    async def _handle_dead(stage_id, replica_id, exc):
+        await orig_handle_dead(stage_id, replica_id, exc)
+        evicted_event.set()
+
+    orch._handle_dead_replica = _handle_dead
+
+    task = asyncio.create_task(orch._orchestration_loop_event_driven())
+    try:
+        await asyncio.wait_for(evicted_event.wait(), timeout=2.0)
+        await asyncio.sleep(0.05)
+    finally:
+        orch._shutdown_event.set()
+        await asyncio.wait_for(task, timeout=2.0)
+
+    assert evicted == [(0, 0, "client_1")]
+    assert pool.clients[0] is None
+    assert c1.read_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_stale_processing_engine_dead_error_does_not_evict_replacement_client() -> None:
+    """EngineDeadError raised while processing a stale client's output must not evict its replacement."""
+    c2_routed = asyncio.Event()
+    c1 = _FailoverClient("client_1", ["STALE_OUTPUT"])
+    c2 = _FailoverClient("client_2", ["GOOD_OUTPUT"])
+    pool = _FailoverPool([c1])
+    orch, evicted, routed = _make_failover_orchestrator(pool)
+
+    async def _proc(stage_id, replica_id, raw_outputs, raw_terminal_request_ids):
+        if raw_outputs == "STALE_OUTPUT":
+            pool.swap_client(0, c2)
+            raise EngineDeadError("stale-processing-error")
+        routed.append((stage_id, replica_id, raw_outputs))
+        if raw_outputs == "GOOD_OUTPUT":
+            c2_routed.set()
+        return []
+
+    orch._process_llm_stage_outputs = _proc
+
+    task = asyncio.create_task(orch._orchestration_loop_event_driven())
+    try:
+        await asyncio.wait_for(c2_routed.wait(), timeout=2.0)
+    finally:
+        orch._shutdown_event.set()
+        await asyncio.wait_for(task, timeout=2.0)
+
+    assert evicted == []
+    assert pool.clients[0] is c2
+    assert routed == [(0, 0, "GOOD_OUTPUT")]
 
 
 # ---------------------------------------------------------------------------

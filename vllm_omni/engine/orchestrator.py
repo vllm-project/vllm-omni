@@ -1686,10 +1686,18 @@ class OrchestratorBase:
         task churn) is removed. Diffusion stages keep their nowait-poll contract
         via a per-pool poller task feeding the same queue.
         """
-        ready_q: asyncio.Queue[tuple[float, str, int, int, Any]] = asyncio.Queue()
+        ready_q: asyncio.Queue[tuple[float, str, int, int, Any, Any]] = asyncio.Queue()
         readers: dict[tuple[int, int], tuple[asyncio.Task, Any]] = {}
         pollers: dict[int, asyncio.Task] = {}
         reaped: list[asyncio.Task] = []
+
+        def _is_current_live_client(stage_id: int, replica_id: int, source_client: Any) -> bool:
+            pool = self.stage_pools[stage_id]
+            if replica_id not in pool.live_replica_ids():
+                return False
+            if source_client is None:
+                return True
+            return 0 <= replica_id < len(pool.clients) and pool.clients[replica_id] is source_client
 
         async def _llm_replica_reader(stage_id: int, replica_id: int, client: Any) -> None:
             try:
@@ -1705,33 +1713,34 @@ class OrchestratorBase:
                     if raw_outputs is None:
                         await asyncio.sleep(0.001)
                         continue
-                    await ready_q.put((_time.perf_counter(), "llm", stage_id, replica_id, raw_outputs))
+                    await ready_q.put((_time.perf_counter(), "llm", stage_id, replica_id, raw_outputs, client))
                     self._orch_monitor.set_dispatch_queue_size(ready_q.qsize())
             except asyncio.CancelledError:
                 raise
             except BaseException as e:  # noqa: BLE001 - routed to the dispatcher
-                await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, e))
+                await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, e, client))
 
         async def _diffusion_poller(stage_id: int, pool: StagePool) -> None:
             try:
                 while not self._shutdown_event.is_set():
                     got = False
                     for replica_id in pool.available_replica_ids():
+                        client = pool.clients[replica_id] if 0 <= replica_id < len(pool.clients) else None
                         try:
                             output = pool.poll_diffusion_output(replica_id)
                         except EngineDeadError as e:
-                            await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, e))
+                            await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, e, client))
                             continue
                         if output is None:
                             continue
-                        await ready_q.put((_time.perf_counter(), "diffusion", stage_id, replica_id, output))
+                        await ready_q.put((_time.perf_counter(), "diffusion", stage_id, replica_id, output, client))
                         self._orch_monitor.set_dispatch_queue_size(ready_q.qsize())
                         got = True
                     await asyncio.sleep(0 if got else 0.001)
             except asyncio.CancelledError:
                 raise
             except BaseException as e:  # noqa: BLE001 - routed to the dispatcher
-                await ready_q.put((_time.perf_counter(), "error", stage_id, -1, e))
+                await ready_q.put((_time.perf_counter(), "error", stage_id, -1, e, None))
 
         def _reconcile_readers() -> None:
             """Track available replicas: spawn/reap LLM readers and diffusion pollers.
@@ -1779,17 +1788,18 @@ class OrchestratorBase:
                             client,
                         )
                         continue
-                    if existing[0].done():
-                        # The reader exited, which means it already queued its
-                        # failure. Leave the slot alone until the dispatcher
-                        # handles that error and evicts the replica; respawning
-                        # now just re-raises the same error against the same
-                        # dead client and queues a duplicate eviction.
-                        continue
                     if existing[1] is client:
+                        # Either the reader is still running for this client, or
+                        # it exited after queuing its failure. Leave the slot
+                        # alone until the dispatcher handles that error and
+                        # evicts the replica; respawning now would re-raise the
+                        # same error against the same dead client and queue a
+                        # duplicate eviction.
                         continue
-                    # Client swapped underneath us: retire the old reader.
-                    existing[0].cancel()
+                    # Client swapped underneath us: retire the old reader even
+                    # if it already exited, and spawn one for the replacement.
+                    if not existing[0].done():
+                        existing[0].cancel()
                     reaped.append(existing[0])
                     readers[key] = (
                         asyncio.create_task(
@@ -1865,7 +1875,7 @@ class OrchestratorBase:
                     if not done:
                         self._orch_monitor.note_loop(idle=True)
                     continue
-                enqueued_at, kind, stage_id, replica_id, payload = pending_get.result()
+                enqueued_at, kind, stage_id, replica_id, payload, source_client = pending_get.result()
                 pending_get = None
                 dispatch_wait_ms = max((_time.perf_counter() - enqueued_at) * 1000.0, 0.0)
                 # Record the queue after dequeue so the gauge reflects work
@@ -1883,9 +1893,9 @@ class OrchestratorBase:
                         # evict and keep serving. Reconcile immediately so the
                         # dead replica's reader is reaped now rather than at the
                         # next scheduled tick. Skip a replica already evicted by
-                        # an earlier error from the same slot -- evict_replica()
-                        # would shut a None client down a second time.
-                        if replica_id in self.stage_pools[stage_id].live_replica_ids():
+                        # an earlier error or replaced in the same slot by a
+                        # newer client.
+                        if _is_current_live_client(stage_id, replica_id, source_client):
                             await self._handle_dead_replica(stage_id, replica_id, payload)
                         _reconcile_readers()
                         continue
@@ -1917,7 +1927,7 @@ class OrchestratorBase:
                 except asyncio.CancelledError:
                     raise
                 except EngineDeadError as e:
-                    if replica_id in self.stage_pools[stage_id].live_replica_ids():
+                    if _is_current_live_client(stage_id, replica_id, source_client):
                         await self._handle_dead_replica(stage_id, replica_id, e)
                     _reconcile_readers()
                     continue
