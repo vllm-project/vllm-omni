@@ -1346,26 +1346,9 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
             self._purge_untracked_chunk_requests(self.waiting_for_chunk_waiting_requests, scheduler_requests)
             self._purge_untracked_chunk_requests(self.waiting_for_chunk_running_requests, scheduler_requests)
 
-        if self._active_window <= 0:
-            self._process_chunk_queue_legacy(
-                waiting_queue, self.waiting_for_chunk_waiting_requests, RequestStatus.WAITING, self._finished_load_reqs
-            )
-            self._process_chunk_queue_legacy(
-                running_queue,
-                self.waiting_for_chunk_running_requests,
-                RequestStatus.RUNNING,
-                self._finished_load_reqs,
-            )
-            self._apply_pending_ar_prompt_updates(scheduler_requests)
-            self._requeue_replaced_prompts(waiting_queue, running_queue)
-            while len(running_queue) > self.scheduler_max_num_seqs:
-                request = running_queue.pop()
-                request.status = RequestStatus.PREEMPTED
-                waiting_queue.prepend_requests([request])
-            return
-
-        self._promote_active_streams(running_queue)
-        self._promote_active_streams(waiting_queue)
+        if self._active_window > 0:
+            self._promote_active_streams(running_queue)
+            self._promote_active_streams(waiting_queue)
         self._process_chunk_queue(
             waiting_queue, self.waiting_for_chunk_waiting_requests, RequestStatus.WAITING, self._finished_load_reqs
         )
@@ -1374,8 +1357,14 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
         )
         self._apply_pending_ar_prompt_updates(scheduler_requests)
         self._requeue_replaced_prompts(waiting_queue, running_queue)
-        self._promote_active_streams(waiting_queue)
-        self._preempt_non_active_running(waiting_queue, running_queue)
+        if self._active_window > 0:
+            self._promote_active_streams(waiting_queue)
+            self._preempt_non_active_running(waiting_queue, running_queue)
+        else:
+            while len(running_queue) > self.scheduler_max_num_seqs:
+                request = running_queue.pop()
+                request.status = RequestStatus.PREEMPTED
+                waiting_queue.prepend_requests([request])
 
     def update_streaming_prompt_for_condition(
         self,
@@ -1523,17 +1512,21 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
 
     def _requeue_replaced_prompts(self, waiting_queue: Any, running_queue: list[Request]) -> None:
         """Move a replaced running prompt back through scheduler admission."""
-        for request in list(running_queue):
+        if not self.replaced_streaming_prompt_ids:
+            return
+        retained = []
+        for request in running_queue:
             request_id = request.request_id
             if (
                 request_id not in self.replaced_streaming_prompt_ids
                 or request_id not in self.requests_with_ready_chunks
             ):
+                retained.append(request)
                 continue
-            running_queue.remove(request)
             request.status = RequestStatus.WAITING
             self.requests_origin_status[request_id] = RequestStatus.WAITING
             waiting_queue.add_request(request)
+        running_queue[:] = retained
 
     def _promote_active_streams(self, queue: Any) -> None:
         if len(self._active_streams) >= self._active_window:
@@ -1610,49 +1603,13 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
         # batch was already snapshotted. They are returned to
         # running_queue in restore_queues() so the next scheduler tick
         # re-evaluates them through _promote_active_streams.
-        index = len(running_queue) - 1
-        while index >= 0:
-            request = running_queue[index]
-            if request.request_id in self._active_streams:
-                index -= 1
-                continue
-            request = running_queue.pop(index)
-            self._held_non_active.append(request)
-            index -= 1
-
-    def _process_chunk_queue_legacy(
-        self,
-        queue: Any,
-        waiting_for_chunk_list: deque[Any],
-        target_status: RequestStatus,
-        finished_load_reqs: set[str],
-    ) -> None:
-        queue_snapshot = list(queue)
-        for request in queue_snapshot:
-            if request.status != RequestStatus.WAITING_FOR_CHUNK:
-                if request.request_id in self.requests_with_ready_chunks:
-                    # Requests that have loaded chunk from last round
-                    # of schedule, but have not scheduled
-                    continue
-                if self.is_done_receiving_chunks(request.request_id):
-                    request.additional_information = None
-                    continue
-                # Requests that waiting for chunk
-                self.load_async(request)
-                request.status = RequestStatus.WAITING_FOR_CHUNK
-                self._waiting_since.setdefault(request.request_id, time.monotonic())
-            else:
-                if request.request_id in finished_load_reqs:
-                    request.status = target_status
-                    finished_load_reqs.remove(request.request_id)
-                    self.requests_with_ready_chunks.add(request.request_id)
-                    # A chunk landed: restart the clock for the next one, so the
-                    # deadline measures stall time rather than total stream time.
-                    self._waiting_since.pop(request.request_id, None)
-                    continue
-            queue.remove(request)
-            self.requests_origin_status[request.request_id] = target_status
-            waiting_for_chunk_list.append(request)
+        active = []
+        held = []
+        for request in running_queue:
+            (active if request.request_id in self._active_streams else held).append(request)
+        if held:
+            running_queue[:] = active
+            self._held_non_active.extend(reversed(held))
 
     def _purge_untracked_chunk_requests(
         self,
@@ -1771,42 +1728,60 @@ class OmniChunkTransferAdapter(OmniTransferAdapterBase):
         target_status: RequestStatus,
         finished_load_reqs: set[str],
     ) -> None:
-        queue_snapshot = list(queue)
-        for request in queue_snapshot:
-            if not self._ensure_active_stream(request):
+        retained = [] if isinstance(queue, (list, deque)) else None
+        parked = []
+        ready = self.requests_with_ready_chunks
+        has_window = self._active_window > 0
+        stalled = RequestStatus.WAITING_FOR_CHUNK
+        for request in queue:
+            if has_window and not self._ensure_active_stream(request):
                 if target_status == RequestStatus.WAITING:
                     # A non-active placeholder must not remain visible to the
                     # scheduler: it has no connector payload yet, so running
                     # it would execute the downstream model with empty
                     # additional_information. Park it until restore_queues()
                     # and retry admission on the next scheduler tick.
-                    queue.remove(request)
-                    waiting_for_chunk_list.append(request)
+                    parked.append(request)
+                elif retained is not None:
+                    retained.append(request)
                 continue
-            if request.status != RequestStatus.WAITING_FOR_CHUNK:
-                if request.request_id in self.requests_with_ready_chunks:
-                    # Requests that have loaded chunk from last round
-                    # of schedule, but have not scheduled
+            if request.status != stalled:
+                if request.request_id in ready:
+                    if retained is not None:
+                        retained.append(request)
                     continue
                 if self.is_done_receiving_chunks(request.request_id):
+                    if retained is not None:
+                        retained.append(request)
                     request.additional_information = None
                     continue
                 # Requests that waiting for chunk
                 self.load_async(request)
-                request.status = RequestStatus.WAITING_FOR_CHUNK
+                request.status = stalled
                 self._waiting_since.setdefault(request.request_id, time.monotonic())
             else:
                 if request.request_id in finished_load_reqs:
                     request.status = target_status
                     finished_load_reqs.remove(request.request_id)
-                    self.requests_with_ready_chunks.add(request.request_id)
+                    ready.add(request.request_id)
                     # A chunk landed: restart the clock for the next one, so the
                     # deadline measures stall time rather than total stream time.
                     self._waiting_since.pop(request.request_id, None)
+                    if retained is not None:
+                        retained.append(request)
                     continue
-            queue.remove(request)
             self.requests_origin_status[request.request_id] = target_status
-            waiting_for_chunk_list.append(request)
+            parked.append(request)
+        if not parked:
+            return
+        if retained is None:
+            queue.remove_requests(parked)
+        elif isinstance(queue, list):
+            queue[:] = retained
+        else:
+            queue.clear()
+            queue.extend(retained)
+        waiting_for_chunk_list.extend(parked)
 
     def _clear_chunk_ready(self, scheduler_output: Any) -> None:
         if scheduler_output.scheduled_new_reqs:
