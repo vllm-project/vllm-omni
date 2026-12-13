@@ -190,6 +190,13 @@ class HiFTGraphWrapper:
         enable_parallel = getattr(token2wav.hift, "enable_parallel_cuda_resblocks", None)
         if self.device.type == "cuda" and torch.version.hip is None and callable(enable_parallel):
             enable_parallel(self.device)
+        # The fast path runs only for an explicit ``token2wav_float16`` model;
+        # with the flag unset -- including the ``cfm_float16``-only form, whose
+        # HiFT stays fp32 -- the vocoder keeps its eager stack.
+        if self.device.type == "cuda" and torch.version.hip is None and getattr(token2wav, "float16", False):
+            from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import hift_cuda
+
+            hift_cuda.enable(token2wav.hift)
         if self.device.type == "npu":
             token2wav.hift.enable_npu_graph_stft()
         self.max_lazy_graphs = int(connector_config.get("hift_max_lazy_graphs", 8))

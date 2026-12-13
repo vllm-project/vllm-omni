@@ -51,6 +51,12 @@ from vllm_omni.model_executor.models.minicpmo_4_5.handoff import (
     TEXT_WITHOUT_AUDIO_KEY,
     unpack_handoff_tensor,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.ops.talker_frame_state import (
+    advance_supported,
+    build_stop_rows,
+    stop_rows_supported,
+    warmup_frame_state,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import (
     HISTORY_WINDOW,
     TalkerCodecDeviceState,
@@ -2709,6 +2715,11 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             workspace = TalkerCudaKStepState.allocate(len(infos), frames, hidden.device)
             cache[key] = workspace
         workspace.warmup_native_prelude(self._codec_eos_id, enabled=self._codec_fused_prelude)
+        # Warm for this workspace's vocab, device and hidden dtype, then arm the
+        # fused ``advance`` only if the concrete layout passes; a failed warmup
+        # leaves the eager chain in service.
+        warmup_frame_state(int(workspace.stop_mask.shape[1]), hidden.device, self._codec_eos_id, hidden.dtype)
+        workspace.fused_advance = advance_supported(workspace)
         device = hidden.device
         workspace.tokens.zero_()
         workspace.emits.zero_()
@@ -2832,6 +2843,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             batched_noise=bool(self._cuda_kstep_rng_increment),
         )
         feedback = self.emb_code[0](tokens).reshape(hidden.shape[0], -1)
+        if stop_rows_supported(hidden, workspace.stops, frame):
+            # The same two constants the fill/scatter writes, in one launch.
+            return feedback, build_stop_rows(hidden, workspace.stops, frame)
         stop_rows = hidden.new_full((hidden.shape[0], 2), float("-inf"))
         stop_rows.scatter_(1, workspace.stops[frame, :, None].long(), 0.0)
         return feedback, stop_rows
