@@ -61,6 +61,7 @@ from .minimax_h3_blocks import (
     _norm,
     _ring_sequence_parallel_is_active,
 )
+from .ops import quack_bf16
 from .reference_isolation import reference_isolation_enabled
 from .vdnh3 import VDNConfig
 
@@ -1016,6 +1017,7 @@ class MiniMaxH3DiTModel(nn.Module):
             online_checkpoint=online_adaln,
         )
         self.od_config = od_config
+        self.quack_options = quack_bf16.resolve_options(getattr(od_config, "additional_config", None))
         if reference_isolation_enabled(od_config) or getattr(od_config, "kv_offload_config", None) is not None:
             from vllm_omni.diffusion.models.minimax_h3.reference_kv_cache_dit import MiniMaxH3CachedAdapter
 
@@ -1083,6 +1085,27 @@ class MiniMaxH3DiTModel(nn.Module):
             quant_config,
             prefix="token_refiner",
         )
+        dit_offloaded = file_backed is True or (
+            offload.strategy is not OffloadStrategy.NONE and offload.offloads(DIT_COMPONENT)
+        )
+        use_hsdp = bool(getattr(self.parallel_config, "use_hsdp", False))
+        hsdp_shard_layers = getattr(self.parallel_config, "hsdp_shard_layers", -1)
+        merged_lora = getattr(od_config, "lora_application", "runtime") == "merged"
+
+        def _block_quack_options(layer_idx: int) -> quack_bf16.MiniMaxH3QuackOptions:
+            """Per-block options; ``fc1_gated`` is off where the paired layout is unsafe.
+
+            Merged LoRA writes ``[gate; up]`` deltas straight into the weights.
+            Runtime adapters wrap the layer on demand instead, and
+            ``MiniMaxH3MLP`` restores the layout when they do.
+            """
+            if not self.quack_options.fc1_gated:
+                return self.quack_options
+            sharded = use_hsdp and (hsdp_shard_layers <= 0 or layer_idx < hsdp_shard_layers)
+            if dit_offloaded or sharded or merged_lora:
+                return replace(self.quack_options, fc1_gated=False)
+            return self.quack_options
+
         self.blocks = nn.ModuleList(
             [
                 MiniMaxH3DiTBlock(
@@ -1092,6 +1115,7 @@ class MiniMaxH3DiTModel(nn.Module):
                     layer_index=i,
                     adaln_cache=self.adaln_cache,
                     attention_cls=attention_cls,
+                    quack_options=_block_quack_options(i),
                 )
                 for i in range(arch.num_layers)
             ]
@@ -1286,11 +1310,19 @@ class MiniMaxH3DiTModel(nn.Module):
         """Validate mixed-precision invariants after lease-backed restore."""
         self.post_load_weights()
 
+    def _sync_fc1_layouts(self) -> None:
+        for block in self.blocks:
+            block.mlp.sync_fc1_layout()
+
     def load_weights(
         self,
         weights: Iterable[tuple[str, torch.Tensor]],
     ) -> set[str]:
-        """Load native or Diffusers H3 weights with the existing TP-aware loaders."""
+        """Load native or Diffusers H3 weights with the existing TP-aware loaders.
+
+        A reloaded ``fc1`` is back in ``[gate; up]``, so its permutation flag is
+        cleared; a block whose ``fc1`` was not reloaded keeps its paired layout.
+        """
         adaln_cache = getattr(self, "adaln_cache", None)
         if adaln_cache is not None:
             adaln_cache.clear()
@@ -1410,6 +1442,9 @@ class MiniMaxH3DiTModel(nn.Module):
             )
             default_weight_loader(params["rope.inv_freq"], rope)
             loaded.add("rope.inv_freq")
+        for layer_idx, block in enumerate(self.blocks):
+            if f"blocks.{layer_idx}.mlp.fc1.weight" in loaded:
+                block.mlp._fc1_interleaved = False
         return loaded
 
     @staticmethod
@@ -1954,6 +1989,7 @@ class MiniMaxH3DiTModel(nn.Module):
             key = adaln_step.digest if adaln_step is not None else self._adaln_cache_key(unique_timesteps, t_emb)
             self.adaln_cache.prepare(t_emb, key=key)
 
+        self._sync_fc1_layouts()
         last_block = len(self.blocks) - 1
         handover = {}
         for block_index, block in enumerate(self.blocks):
