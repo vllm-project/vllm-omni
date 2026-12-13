@@ -43,6 +43,7 @@ from vllm_omni.diffusion.layers.rope import RotaryEmbedding
 from vllm_omni.diffusion.offloader.module_residency import BoundedAllocatorCache, PinnedModuleStager
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache
+from .comfy_fp8 import FP8, ComfyAdaLN
 from .ops.fc1_swiglu import fc1_swiglu, fc1_swiglu_supported
 from .vdnh3 import VDNConfig, VDNH3HybridAttention
 
@@ -597,6 +598,21 @@ class MiniMaxH3Attention(nn.Module):
         return out
 
 
+class ComfyFP8LinearMethod(UnquantizedLinearMethod):
+    def apply(self, layer: nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        import torch_npu
+
+        limit = torch.finfo(FP8).max
+        activations = x.reshape(-1, x.shape[-1]).float() / layer.comfy_input_scale
+        quantized = activations.clamp(-limit, limit).to(FP8)
+        weight = layer.weight.T.contiguous().view(FP8)
+        scale = layer.comfy_weight_scale * layer.comfy_input_scale
+        output = torch_npu.npu_quant_matmul(quantized, weight, scale, output_dtype=x.dtype)
+        if bias is not None:
+            output = output + bias
+        return output.reshape(*x.shape[:-1], output.shape[-1])
+
+
 class MiniMaxH3MLP(nn.Module):
     def __init__(
         self,
@@ -745,6 +761,8 @@ class MiniMaxH3AdalnProj(nn.Module):
             self._host_signature = self._offload_signature()
 
     def _project_many(self, embeddings: Sequence[torch.Tensor]) -> tuple[torch.Tensor, ...]:
+        if isinstance(self.linear, ComfyAdaLN):
+            return tuple(self.linear(embedding) for embedding in embeddings)
         stager = self._weight_stager
         if stager is not None:
             stager.load()

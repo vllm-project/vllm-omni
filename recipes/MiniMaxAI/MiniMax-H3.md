@@ -542,6 +542,24 @@ step path. Cache acceleration (`--cache-backend`) is not available in step mode.
       may not saturate the hardware; co-batching may amortize better there.
       This is also unmeasured.
 
+### Comfy-Org pruned FP8 on Ascend A5
+
+For single-device T2VA, keep the native MiniMax-H3 FL2VA directory as the model. The [Comfy-Org checkpoint](https://huggingface.co/Comfy-Org/MiniMax-H3/blob/3a0baa48f785be7ad84a00f48428c207a7bafb96/diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors) replaces only the DiT. The text encoder, VAEs and RoPE frequencies still come from FL2VA.
+
+```bash
+hf download Comfy-Org/MiniMax-H3 \
+  diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors \
+  --revision 3a0baa48f785be7ad84a00f48428c207a7bafb96 --local-dir weights/comfy
+```
+
+Add the following option to the FL2VA server command. Use the path visible to the server.
+
+```bash
+--additional-config '{"minimax_h3_comfy_fp8_path":"weights/comfy/diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors"}'
+```
+
+Use the [four-step Turbo LoRA](#turbo-lora) as usual. Omit online quantization options. The attention projections and first MLP projection use the stored FP8 scales. The second MLP projection loads in BF16.
+
 ### Online FP8 quantization
 
 MiniMax H3 supports online FP8 quantization of both the DiT and the Qwen3-VL

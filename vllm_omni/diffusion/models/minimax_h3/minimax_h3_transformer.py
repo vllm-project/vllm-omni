@@ -47,12 +47,14 @@ from vllm_omni.diffusion.offloader.config import DIT_COMPONENT, OffloadStrategy,
 from vllm_omni.platforms import current_omni_platform
 
 from .adaln_cache import MiniMaxH3RuntimeAdalnCache, projection_names
+from .comfy_fp8 import ComfyAdaLN, ComfyTimeTable
 from .controlnet import MiniMaxH3ControlNet
 from .fasth3 import _resolve_native_target
 from .minimax_h3_blocks import (
     _BF16_DTYPE,
     _FP32_DTYPE,
     MINIMAX_H3_ADALN_MODALITY_NUM,
+    ComfyFP8LinearMethod,
     MiniMaxH3AdalnProj,
     MiniMaxH3Attention,
     MiniMaxH3DiTArchConfig,
@@ -1120,6 +1122,22 @@ class MiniMaxH3DiTModel(nn.Module):
             prefix="final_layer",
             adaln_cache=self.adaln_cache,
         )
+        self._mark_missing_params_required()
+
+    def enable_comfy_fp8(self) -> None:
+        if self.adaln_cache.offload_weights or self.adaln_cache.online_checkpoint:
+            raise ValueError("Comfy FP8 requires resident AdaLN projections")
+        self.time_embedder = ComfyTimeTable()
+        for layer in (*self.blocks, self.final_layer):
+            projection = layer.adaln_proj
+            projection.linear = ComfyAdaLN(projection.linear.weight.shape[0])
+        for block in self.blocks:
+            for linear in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1):
+                linear.weight.data = torch.empty_like(linear.weight, dtype=torch.uint8)
+                for name in ("comfy_weight_scale", "comfy_input_scale"):
+                    scale = linear.weight.new_empty(1, dtype=torch.float32)
+                    linear.register_parameter(name, nn.Parameter(scale, requires_grad=False))
+                linear.quant_method = ComfyFP8LinearMethod()
         self._mark_missing_params_required()
 
     def enable_vsa_gates(
