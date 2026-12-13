@@ -71,6 +71,8 @@ The [stepwise deployment](../../vllm_omni/deploy/lingbot_world_v2_stepwise.yaml)
 selects a profile from the visible devices. A single visible GPU uses eager BF16
 without SageAttention. On CUDA the optimized profiles require every selected
 device to be SM90 and the SageAttention and Gluon dependencies to be available.
+Automatic A2 selection requires every visible NPU to report an Ascend 910B model.
+Explicit device assignments and parallel strategies disable automatic selection.
 
 | Visible devices | Automatic profile | Execution |
 | --- | --- | --- |
@@ -78,7 +80,7 @@ device to be SM90 and the SageAttention and Gluon dependencies to be available.
 | 2 ROCm GPUs | `bf16_sp2` | Compiled BF16 |
 | 4 Ascend A2 devices | `a2_sp4` | Eager BF16, text encoder offload |
 | 8 Ascend A2 devices | `a2_sp8` | Eager BF16, resident weights |
-| Other counts or missing CUDA dependencies | `single` | One device, eager BF16 |
+| Other counts, unsupported devices or missing dependencies | `single` | One device, eager BF16 |
 
 Each three-latent block uses four denoising probes and a full clean KV
 writeback. The SM90 profiles reject last-step KV reuse.
