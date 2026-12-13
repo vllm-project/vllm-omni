@@ -179,33 +179,36 @@ def test_pdl_predictor_matches_cublas_path_and_replays_in_graphs(monkeypatch):
 
 
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
+@pytest.mark.parametrize("pdl_limit", [1, 0])
 @torch.inference_mode()
-def test_pdl_buckets_that_do_not_fit_fall_back_to_cublas(monkeypatch):
+def test_pdl_buckets_that_do_not_fit_fall_back_to_cublas(monkeypatch, pdl_limit: int):
     from vllm.triton_utils import triton
 
     from vllm_omni.model_executor.models.qwen3_tts import fused_code_predictor as fcp
 
-    # Stand in for a GPU with less shared memory per block than H200 (sm120: 101376 bytes), where
-    # the 128-wide register-panel tiles of the batch-16 and larger buckets cannot launch.
     gemm = fcp.FusedCodePredictor._gemm
 
     def small_smem_gemm(self, cfg, *args, **kwargs):
-        if cfg[0] == 128:
+        if cfg[0] == 128 or pdl_limit == 0:
             raise triton.runtime.errors.OutOfResources(139264, 101376, "shared memory")
         return gemm(self, cfg, *args, **kwargs)
 
     dev = "cuda"
     pred = _predictor(dev)
+    warnings = []
     with monkeypatch.context() as m:
         m.setattr(fcp.FusedCodePredictor, "_gemm", small_smem_gemm)
+        m.setattr(fcp.logger, "warning", lambda msg, *args: warnings.append(msg % args))
         fused = fcp.FusedCodePredictor(pred, 64)
-    assert fused._pdl_configs == fcp._PDL_CONFIGS[:1]
+    assert fused._pdl_configs == tuple(c for c in fcp._PDL_CONFIGS if c[0] <= pdl_limit)
+    assert len(warnings) == 1 and f"batches above {pdl_limit} use the cuBLAS path" in warnings[0]
+    assert any(name.startswith("pdl_") for name in vars(fused)) == (pdl_limit > 0)
     assert fused.warmup_batches() == [1, 2, 63, 64]
     monkeypatch.setattr(fcp, "_PDL_CONFIGS", ())
     ref = fcp.FusedCodePredictor(pred, 64)
 
     for B in (1, 2, 16, 17, 64):
-        assert (fused._pdl_config(B) is not None) == (B == 1)
+        assert (fused._pdl_config(B) is not None) == (B <= pdl_limit)
         gen = torch.Generator(device=dev).manual_seed(B)
         code0 = torch.randint(0, VOCAB, (B, 1), device=dev, generator=gen)
         emb = torch.randn(B, 1, 2048, device=dev, generator=gen).to(torch.bfloat16)
@@ -213,7 +216,7 @@ def test_pdl_buckets_that_do_not_fit_fall_back_to_cublas(monkeypatch):
         u = torch.rand(B, GROUPS - 1, VOCAB, device=dev, generator=gen).clamp_(1e-6, 1 - 1e-6)
         got = fused(code0, emb, hid, 1 / 0.9, 50, u)
         want = ref(code0, emb, hid, 1 / 0.9, 50, u)
-        if B > 1:
+        if B > pdl_limit:
             assert torch.equal(got, want), "batches without a launchable config must take the cuBLAS path"
         else:
             assert (got[:, 1] == want[:, 1]).all()

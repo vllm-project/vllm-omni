@@ -566,8 +566,10 @@ class FusedCodePredictor:
         if self._pdl_configs:
             self._init_pdl(max_batch)
             self._pdl_configs = self._launchable_pdl_configs()
+            if not self._pdl_configs:
+                for name in [n for n in vars(self) if n.startswith("pdl_")]:
+                    delattr(self, name)
         if self._pdl_configs and max_batch <= self._pdl_configs[-1][0]:
-            # Every batch takes the PDL chain: drop the weights only the other path reads.
             for L in self.layers:
                 for key in ("qkv", "o", "gu", "down"):
                     L[key] = None
@@ -641,13 +643,7 @@ class FusedCodePredictor:
 
     @torch.inference_mode()
     def _launchable_pdl_configs(self) -> tuple[tuple[int, dict[str, tuple]], ...]:
-        """The config buckets this GPU can launch, cut at the first one that cannot.
-
-        The configs were tuned on H200. GPUs with less shared memory per block (sm120 allows
-        99 KiB) cannot launch the larger tiles; Triton raises ``OutOfResources`` before launching,
-        so each bucket is run once here and the batches from the first failing bucket on take the
-        cuBLAS path.
-        """
+        """The config buckets this GPU can launch, cut at the first one that cannot."""
         dev = self.norm_w.device
         width = self.proj_wt.shape[0] if self.proj_wt is not None else self.hidden
         for i, (limit, cfg) in enumerate(self._pdl_configs):
