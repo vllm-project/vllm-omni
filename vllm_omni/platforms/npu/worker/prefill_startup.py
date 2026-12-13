@@ -22,6 +22,12 @@ from vllm_omni.platforms.npu.worker.prefill_graph import (
 
 logger = init_logger(__name__)
 
+# Synthetic startup requests can take well over 30 s on a cold NPU node:
+# nightly #13986 aborted a talker precapture that was still progressing
+# ("captured 16 frames") while its sibling node finished in ~4 s.
+# Keep the budget bounded so a genuinely stuck request still fails fast.
+PREFILL_STARTUP_TIMEOUT = 120
+
 
 async def precapture_prefill(engine, *, shared_dir: str | None = None):
     if shared_dir is None:
@@ -71,7 +77,7 @@ async def _precapture_thinker_prefill(engine, marker):
                 request_id=request_id,
                 output_modalities=["text"],
             )
-            await asyncio.wait_for(_drain_prefill(stream), timeout=30)
+            await asyncio.wait_for(_drain_prefill(stream), timeout=PREFILL_STARTUP_TIMEOUT)
     finally:
         marker.unlink()
     logger.info("[thinker-prefill-startup] finished synthetic prefill requests")
@@ -95,7 +101,7 @@ async def _precapture_talker_prefill(engine, marker):
         lengths = list(TALKER_STARTUP_LENGTHS) + list(reversed(TALKER_STARTUP_LENGTHS))
         for index, length in enumerate(lengths):
             # Allow both replicas extra time for their first end-to-end audio request.
-            timeout = 60 if index == 0 else 30
+            timeout = PREFILL_STARTUP_TIMEOUT if index == 0 else 30
             for copy in range(2):
                 prompt = {
                     "prompt_token_ids": [0] * length,
