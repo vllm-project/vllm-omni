@@ -154,11 +154,24 @@ embeddings) and `_official_max_slice_nums` returns `[1]` for a single frame, so
 there is no slicing to remove. Duplexeval appends one frame per second at 1 fps,
 which is the shipped default.
 
-**Stage 0 is shared across sessions, not additive per request.** The server logs
-show `stage 0` busy for 9.1 s across a window in which individual requests take
-2.5-5.6 s end to end (`total=2.51s ... stages=[0:9.14s`). So the stage-0 figure
-is aggregate occupancy, and the arm is already multiplexing the eight C8
-sessions rather than serialising them.
+**Stage 0 exceeds the request it belongs to, so it is not pure compute.**
+Individual requests log e.g. `total=1.65s ... stages=[0:6.76s]` and
+`total=1.69s ... stages=[0:4.38s]`: the stage-0 span is 2.5-4x the wall time of
+the whole request. A span therefore includes idle time attributed to the stage
+(queueing while the append's media is not ready), not only execution. Two
+consequences:
+
+- `busy RTF` and the stage-0 spans overstate compute. `client append RTF`, which
+  is measured at the client, is the number to optimise.
+- The cheapest remaining lever would be overlap, but the Thinker's ngram
+  K-step pins `async_scheduling: false` (`worker_v2/ngram_adapter.py` refuses
+  async scheduling together with a scheduler-owned ngram proposer), so the idle
+  gaps cannot be filled without giving up the K-step.
+
+**Vision compute itself is not the gap.** A 1032x1152 bf16 linear on one 910B1
+takes 0.065 ms, and SigLIP-so400m is 27 such blocks, so the encoder is on the
+order of 7-15 ms per frame, not seconds. The per-frame vision path is therefore
+not where a 3-9 s stage-0 span comes from.
 
 For reference, the profile's own comment records seed-tts on 910B1 at
 0.2749 / 0.5332 / 0.8346 (C1 / C4 / C8). That workload has no video append and
