@@ -51,6 +51,10 @@ def test_dockerfile_locks_official_a3_and_checks_diffusion(builder):
     assert attentions in text
     assert "importlib.metadata.version('attentions')" in text
     assert 'python3 -c "import attentions"' not in text
+    modelscope = text.index("importlib.metadata.version('modelscope')")
+    assert text.index("pip install --no-deps modelscope==1.35.3") < modelscope
+    assert modelscope < text.index('ENV PATH="${VLLM_OMNI_VENV}/bin:${PATH}"')
+    assert "from modelscope import" not in text
     assert text.index("importlib.metadata.version('attentions')") < text.index('python -m venv "${VLLM_OMNI_VENV}"')
     assert "laser_attn" in (ROOT / "tests/dfx/perf/deploy/sgl_minimax_h3_t2va_npu_4.yaml").read_text()
     assert 'device=device if device.type in {"cuda", "npu"} else "cpu",' in text
