@@ -276,17 +276,9 @@ The following tables show which models support each feature:
 > [H200 realtime recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-H200.md)
 > and the [RTX 5090 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md).
 
-> **Pika H3 Flex:** Use one released adapter at scale 1 and six transformer
-> forwards for T2VA, FL2VA, or Ref2VA. Reference numerics requires eager,
-> unquantized TP=SP=1, TORCH_SDPA, the original FP32 decoder and no approximate
-> cache. See the [Pika recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/Pika-H3-Flex.md)
-> for the validated configurations.
-> IC uses the existing Regenerate path with its fixed adapter bundle, eager
-> unquantized Ref2VA and local encoders. Its default is three steps; four and
-> eight steps select the other released grids. Its current silence asset
-> requires 124 frames at 24 fps. See the
-> [IC recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md)
-> for the separate refinement-stage requirements.
+> See the [Pika H3 Flex recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/Pika-H3-Flex.md)
+> and [Regenerate IC recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md)
+> for fixed-adapter settings and tested deployment configurations.
 
 > **Step execution note:** Helios supports single-request step execution only;
 > use `max_num_seqs=1`.

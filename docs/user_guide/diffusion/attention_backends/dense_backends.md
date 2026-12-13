@@ -19,7 +19,7 @@ SDPA can exclude padded K/V without constructing a dense mask. This requires
 non-causal attention and no additional explicit mask. Selecting `TORCH_SDPA`
 alone does not guarantee bitwise agreement with an official model pipeline:
 that also depends on the selected PyTorch kernel and model arithmetic. The
-[Pika H3 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/Pika-H3-Flex.md#compare-with-official-numerical-results)
+[Pika H3 recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/Pika-H3-Flex.md#reference-precision)
 documents its reference configuration.
 
 ```bash

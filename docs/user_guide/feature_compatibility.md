@@ -13,19 +13,6 @@ vLLM-Omni supports combining:
 
 See the feature compatibility matrix in [Table](diffusion_features.md#feature-compatibility)
 
-## Pika H3 Flex and Regenerate IC limits
-
-Pika H3 Flex uses one released adapter at scale 1 and a fixed six-step grid.
-It rejects adapter stacking and DiT model-level or layerwise offload.
-Reference numerics additionally requires eager unquantized TP=SP=1,
-TORCH_SDPA, the original FP32 decoder and no approximate cache. See the
-[Pika recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/Pika-H3-Flex.md)
-for validation and deployment options.
-
-IC uses eager unquantized Ref2VA, the original VAE and local encoders. It
-rejects approximate caches, CFG, request LoRA and custom sigma grids. See the
-[IC recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md).
-
 ## Common Combinations
 
 ### 1. Cache + Sequence Parallelism (Recommended)
