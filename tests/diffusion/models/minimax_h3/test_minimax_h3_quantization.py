@@ -343,3 +343,36 @@ def test_pipeline_resolves_transformer_component_quant_config():
     assert transformer_config.ignored_layers == ignored_layers
     assert _resolve_component_quant_config(component_config, "transformer") is transformer_config
     assert _resolve_component_quant_config(transformer_config, "transformer") is transformer_config
+
+
+def test_comfy_fp8_projection_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_blocks as blocks
+    from vllm_omni.diffusion.models.minimax_h3 import minimax_h3_transformer as h3
+    from vllm_omni.diffusion.models.minimax_h3.comfy_fp8 import ComfyTimeTable
+
+    for name in ("ColumnParallelLinear", "RowParallelLinear"):
+        monkeypatch.setattr(h3, name, _FakeLinear)
+    for name in ("ColumnParallelLinear", "RowParallelLinear", "MergedColumnParallelLinear", "QKVParallelLinear"):
+        monkeypatch.setattr(blocks, name, _FakeLinear)
+    monkeypatch.setattr(blocks, "Attention", _FakeAttention)
+    monkeypatch.setattr(h3, "get_tensor_model_parallel_world_size", lambda: 1)
+    model = h3.MiniMaxH3DiTModel(_small_od_config(), diffusers_weights=False)
+    model.requires_grad_(False)
+    model.enable_comfy_fp8()
+
+    assert isinstance(model.time_embedder, ComfyTimeTable)
+    block = model.blocks[0]
+    for linear in (block.attn.qkv_proj, block.attn.out_proj, block.mlp.fc1):
+        assert linear.weight.dtype == torch.uint8
+        assert isinstance(linear.quant_method, blocks.ComfyFP8LinearMethod)
+        assert linear.comfy_input_scale.dtype == torch.float32
+        assert linear.comfy_weight_scale.dtype == torch.float32
+    assert block.mlp.fc2.weight.dtype == torch.bfloat16
+    assert model.token_refiner.blocks[0].mlp.fc1.weight.dtype == torch.bfloat16
+    for layer in (block, model.final_layer):
+        projection = layer.adaln_proj
+        with torch.no_grad():
+            projection.linear.weight.fill_(1)
+            projection.linear.bias.zero_()
+        projected = projection._project(torch.ones(1, 8))
+        torch.testing.assert_close(projected, torch.full_like(projected, 8))

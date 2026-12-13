@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import fields, replace
 from functools import partial
+from glob import escape
 from itertools import groupby
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, NoReturn, TypeVar
@@ -127,6 +128,7 @@ from vllm_omni.model_executor.models.minimax_h3.timeline_guides import (
 )
 from vllm_omni.outputs.output_metadata import valid_frame_counts
 from vllm_omni.platforms import current_omni_platform
+from vllm_omni.platforms.npu import is_a5
 from vllm_omni.quantization import (
     resolve_component_quant_config as _resolve_component_quant_config,
 )
@@ -134,6 +136,7 @@ from vllm_omni.quantization.component_config import (
     resolve_encoder_quant_config as _resolve_encoder_quant_config,
 )
 
+from .comfy_fp8 import ComfyFP8Checkpoint
 from .condition_noise import (
     minimax_h3_audio_cond_noise_aug_rows,
     minimax_h3_imgvid_cond_noise_aug_rows,
@@ -911,6 +914,7 @@ class MiniMaxH3Pipeline(
     _fasth3: FastH3WeightFusion | None = None
     # Set from --lora-path when it names a VDN-H3 checkpoint directory.
     _vdn: VDNCheckpoint | None = None
+    _comfy_fp8: ComfyFP8Checkpoint | None = None
     _fasth3_checkpoint: FastH3CheckpointSpec | None = None
     # Set from --lora-path when it names an Open-H3-Regenerate release.
     _regenerate: MiniMaxH3RegenerateAdapter | None = None
@@ -1437,10 +1441,30 @@ class MiniMaxH3Pipeline(
             else model_path
         )
         transformer_component = self._fasth3_checkpoint.transformer_component if modular else "transformer"
+        comfy_path = additional_config.get("minimax_h3_comfy_fp8_path")
+        if comfy_path is not None:
+            if not isinstance(comfy_path, str) or not comfy_path:
+                raise ValueError("minimax_h3_comfy_fp8_path must be a local file path")
+            if not is_a5(self.device) or od_config.num_gpus != 1:
+                raise ValueError("Comfy FP8 requires one Ascend A5 device")
+            if (
+                modular
+                or self.partition != "fl2va"
+                or control_path
+                or file_backed
+                or od_config.quantization_config is not None
+                or od_config.host_weight_runtime_mode != "disabled"
+            ):
+                raise ValueError(
+                    "Comfy FP8 requires native FL2VA without quantization overrides, ControlNet or host weight runtime"
+                )
+            self._comfy_fp8 = ComfyFP8Checkpoint(Path(comfy_path), model_path / transformer_component)
+            self.supported_tasks = frozenset({"t2va"})
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
-                model_or_path=str(model_path),
-                subfolder=transformer_component,
+                model_or_path=str(self._comfy_fp8.path.parent if self._comfy_fp8 else model_path),
+                subfolder=None if self._comfy_fp8 else transformer_component,
+                allow_patterns_overrides=[escape(self._comfy_fp8.path.name)] if self._comfy_fp8 else None,
                 revision=od_config.revision,
                 prefix="transformer.",
                 fall_back_to_pt=False,
@@ -1561,12 +1585,18 @@ class MiniMaxH3Pipeline(
                 audio_shift=self.default_audio_shift,
             )
 
+        if self._comfy_fp8 is not None:
+            if self.lora_is_fused:
+                raise ValueError("Comfy FP8 does not support load-time adapter fusion")
+            self.transformer.enable_comfy_fp8()
+
         self._configure_adaln_sidecar(
             self.transformer,
             "minimax_h3_adaln_cache_path",
             expected_partition,
             self._fasth3.source if self._fasth3 is not None else None,
             eligible=transformer_quant_config is None
+            and self._comfy_fp8 is None
             and not modular
             and self._vdn is None
             and self._regenerate is None,
@@ -1838,6 +1868,8 @@ class MiniMaxH3Pipeline(
             if component is None:
                 raise ValueError(f"MiniMax-H3 component {prefix.removesuffix('.')!r} is disabled in this deployment")
             stream = ((name[len(prefix) :], tensor) for name, tensor in grouped_weights)
+            if prefix == "transformer." and self._comfy_fp8 is not None:
+                stream = self._comfy_fp8.adapt(stream)
             if prefix == "transformer." and self._vdn is not None:
                 stream = self._vdn.apply(stream)
             if prefix == "transformer." and self._regenerate is not None:
