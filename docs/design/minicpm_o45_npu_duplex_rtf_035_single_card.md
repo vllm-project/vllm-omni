@@ -251,6 +251,17 @@ That also reframes the goal: 0.87 -> 0.5 is a 1.75x cut of one request's
 end-to-end time, and with Talker compute at 0.65% the only place that can come
 from is the per-step host round trip.
 
+The saved per-request metrics split the request itself:
+
+| run | reqs | mean RTF | mean TTFT | mean generation |
+| --- | ---: | ---: | ---: | ---: |
+| graph arm, 15 prompts | 15 | 0.743 | 573 ms | 3669 ms |
+| graph arm, 3 prompts | 3 | 0.779 | 503 ms | 3951 ms |
+
+TTFT is ~15% of generation time, so the remaining ~85% is steady-state streaming.
+Both halves have to come down: cutting TTFT alone cannot reach 0.5, and the
+steady-state rate is the same per-step round trip measured above.
+
 ## Why the target is out of reach from configuration
 
 Two measurements bound it.
