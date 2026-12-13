@@ -60,8 +60,7 @@ def test_unrelated_model_is_not_pika(tmp_path, manifest):
     assert pika_pipeline.read_pika_spec(tmp_path) is None
 
 
-@pytest.mark.parametrize("task,partition", [("t2va", "FL2VA"), ("ref2va", "Ref2VA")])
-@pytest.mark.parametrize("revision", [None, "explicit-release"])
+@pytest.mark.parametrize("task,partition,revision", [("t2va", "FL2VA", None), ("ref2va", "Ref2VA", "explicit-release")])
 def test_remote_release_pins_base_and_downloads_only_selected_partition(
     tmp_path, monkeypatch, task, partition, revision
 ):

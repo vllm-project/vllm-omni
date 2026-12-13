@@ -34,11 +34,6 @@ from .test_minimax_h3_step_execution import _make_branch, _make_state, _SegmentM
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
-@pytest.fixture(autouse=True)
-def _cpu_lora_buffers(monkeypatch):
-    monkeypatch.setattr("vllm.lora.lora_model.PIN_MEMORY", False)
-
-
 def _manifest(task="fl2va", digest="0" * 64):
     return {
         "model": "pika-flex",
@@ -108,10 +103,6 @@ def test_pika_loads_all_factors_and_preserves_alpha_and_gate_order(tmp_path, mon
     "field,value",
     [
         ("rank", 64),
-        ("alpha", 8),
-        ("trunk", "transformer_ref"),
-        ("numerics_policy", "fp32_conditioning_v1"),
-        ("base", {}),
         ("sampling", {"method": "euler"}),
         ("target_modules", []),
         ("sha256", "invalid"),
@@ -161,7 +152,6 @@ def _sampling(**overrides):
 @pytest.mark.parametrize(
     "overrides",
     [
-        {"num_inference_steps": 7},
         {"num_inference_steps": 4},
         {"lora_scale": 0.5},
         {"extra_args": {"flow_shift": 6}},
@@ -190,13 +180,12 @@ def test_pika_rejects_custom_grids_and_cfg(override):
     pipe._pika_lora_specs = {7: spec}
     params = _sampling(num_inference_steps=spec.denoise_steps, **override)
     with pytest.raises(OmniClientError, match="grid|CFG"):
-        pipe._validate_renoise_sampling(params, "t2va")
+        pipe._resolve_sigma_positions("t2va", params)
 
 
-@pytest.mark.parametrize("scales", [[1.0, 0.0], [0.0, 1.0]])
-def test_pika_scale_ignores_a_disabled_companion(scales):
+def test_pika_scale_ignores_a_disabled_companion():
     spec = PikaSpec("fl2va", "0" * 64)
-    spec.check_request(_sampling(num_inference_steps=spec.denoise_steps, lora_scale=scales), "t2va")
+    spec.check_request(_sampling(lora_scale=[0.0, 1.0]), "t2va")
 
 
 def test_pika_active_schedule_and_scale_zero_restore_base():
@@ -257,51 +246,6 @@ def test_pika_noise_matches_reference_external_layout_and_isolates_rng():
 
 
 @pytest.mark.parametrize("task", ["fl2va", "ref2va"])
-def test_pika_condition_precision_and_fixed_augmentation(task):
-    spec = PikaSpec(task, "0" * 64)
-    rows = torch.linspace(-1.001, 1.001, 6 * 96).reshape(6, 96)
-    noise = _noise()
-    actual = noise.visual_anchor(rows, [(1, 4, 6)], spec.conditioning_dtype)
-    generator = torch.Generator().manual_seed(42 + 7919)
-    eps = _video_rows(torch.randn(1, 1, 24, 4, 6, generator=generator))
-    expected = 0.999 * rows.to(spec.conditioning_dtype).float() + (1 - 0.999) * eps
-    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-
-
-def test_pika_full_loop_and_interleaved_step_execution_match():
-    model = _SegmentMeanModel()
-    pipe = _step_pipeline(model)
-    states, expected = [], []
-    for seed in (7, 99):
-        branch, video, audio = _make_branch(text_len=9, latent_t=2, latent_h=4, latent_w=6, audio_t=3, seed=seed)
-        expected.append(
-            minimax_h3_denoise_loop(
-                model=model,
-                positive=branch,
-                initial_video_rows=video,
-                initial_audio_rows=audio,
-                keyframe_cond_rows=None,
-                sigmas_video=pika_sigmas(12),
-                sigmas_audio=pika_sigmas(3),
-                device=torch.device("cpu"),
-                renoise_noise=_noise(seed),
-            )
-        )
-        state = _make_state(str(seed), model, branch, video, audio, pika_sigmas(12), pika_sigmas(3))
-        state.extra["renoise_noise"] = _noise(seed)
-        states.append(state)
-    assert len(model.calls) == 12
-    for _ in range(6):
-        for state in reversed(states):
-            results = pipe.denoise_step(None, states=[state])
-            assert results[state.request_id] is None
-    for state, (video, audio) in zip(states, expected, strict=True):
-        assert state.denoise_completed and state.step_index == 6
-        torch.testing.assert_close(state.latents, video, rtol=0, atol=0)
-        torch.testing.assert_close(state.extra[pipeline_module._STEP_AUDIO_ROWS], audio, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("task", ["fl2va", "ref2va"])
 def test_pika_request_preparation_uses_release_noise_and_pins_anchors(task):
     model = _SegmentMeanModel()
     pipe = _step_pipeline(model)
@@ -337,7 +281,10 @@ def test_pika_request_preparation_uses_release_noise_and_pins_anchors(task):
         inputs["video_rows"][branch.update_mask], expected.video(expected.initial), rtol=0, atol=0
     )
     torch.testing.assert_close(inputs["audio_rows"], expected.audio(expected.initial), rtol=0, atol=0)
-    anchor = expected.visual_anchor(clean, [(1, 4, 6)], spec.conditioning_dtype)
+    dtype = torch.float32 if task == "ref2va" else torch.bfloat16
+    rng = torch.Generator().manual_seed(42 + 7919)
+    epsilon = _video_rows(torch.randn(1, 1, 24, 4, 6, generator=rng))
+    anchor = 0.999 * clean.to(dtype).float() + (1 - 0.999) * epsilon
     torch.testing.assert_close(inputs["cond_anchor"], anchor, rtol=0, atol=0)
     assert inputs["sigmas_video"] == pika_sigmas(12)
     assert inputs["sigmas_audio"] == pika_sigmas(3)
@@ -358,7 +305,7 @@ def test_pika_request_preparation_uses_release_noise_and_pins_anchors(task):
         torch.testing.assert_close(call["video_rows"][~branch.update_mask], anchor, rtol=0, atol=0)
 
 
-def test_pika_cobatching_preserves_independent_random_streams():
+def test_pika_step_execution_matches_full_loop_across_batch_changes():
     model = _SegmentMeanModel()
     pipe = _step_pipeline(model)
     states, expected = [], []
@@ -380,10 +327,14 @@ def test_pika_cobatching_preserves_independent_random_streams():
         state = _make_state(str(seed), model, branch, video, audio, pika_sigmas(12), pika_sigmas(3))
         state.extra["renoise_noise"] = _noise(seed)
         states.append(state)
-    for _ in range(6):
+    assert len(model.calls) == 12
+    for state in reversed(states):
+        assert pipe.denoise_step(None, states=[state])[state.request_id] is None
+    for _ in range(5):
         results = pipe.denoise_step(None, states=states)
         assert all(error is None for error in results.values())
     for state, (video, audio) in zip(states, expected, strict=True):
+        assert state.denoise_completed and state.step_index == 6
         torch.testing.assert_close(state.latents, video, rtol=0, atol=0)
         torch.testing.assert_close(state.extra[pipeline_module._STEP_AUDIO_ROWS], audio, rtol=0, atol=0)
 

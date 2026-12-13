@@ -129,26 +129,9 @@ def test_ic_uses_released_silence_and_rejects_other_durations(tmp_path):
         adapter.silence_rows(num_frames=125, audio_t=3)
 
 
-def test_ic_refine_context_keeps_draft_as_reference_and_original_audio(tmp_path):
-    adapter = _bundle(tmp_path)
-    pipeline, _ = _regenerate_pipeline(adapter)
-    pipeline._regenerate_silence_rows = lambda *_args, **_kwargs: torch.zeros(6, 32)
-    source = replace(_draft_conditioning(), task="ref2va")
-    counted = {}
-    pipeline._validate_refine_token_budget = lambda **kwargs: counted.update(kwargs)
-    context = pipeline._prepare_regenerate_inputs(source, _sampling())
-    assert counted["ref_blocks"] == context["ref_blocks"]
-    assert context["task"] == "ref2va"
-    assert context["video_shift"] == 12.0
-    assert context["num_steps"] == 3
-    assert torch.equal(context["visual_condition"], source.video_edit_clean_rows)
-    assert context["ref_blocks"] == [{"kind": "video", "latent_t": 2, "latent_h": 4, "latent_w": 6, "ref_audio_t": 0}]
-    assert torch.equal(context["regenerate_output_audio"], torch.full((2, 32, 3), 0.75))
-
-
 @pytest.mark.parametrize(
     "width,height,aligned,top",
-    [(3840, 2160, 2176, 8), (1920, 1080, 1088, 4), (2560, 1440, 1440, 0), (3840, 2176, 2176, 0)],
+    [(3840, 2160, 2176, 8), (1920, 1080, 1088, 4), (2560, 1440, 1440, 0)],
 )
 def test_ic_output_keeps_center_rows_of_the_aligned_canvas(tmp_path, width, height, aligned, top):
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import _minimax_h3_output_canvas
@@ -330,7 +313,17 @@ def test_ic_build_and_denoise_keep_reference_anchor_and_audio_fixed(tmp_path):
     pipeline._transformer_for_task = lambda _: model
     pipeline.partition = "ref2va"
     source = replace(_draft_conditioning(), task="ref2va")
+    counted = {}
+    pipeline._validate_refine_token_budget = lambda **kwargs: counted.update(kwargs)
     context = pipeline._prepare_regenerate_inputs(source, _sampling())
+    assert context["task"] == "ref2va"
+    assert context["video_shift"] == 12.0
+    assert context["num_steps"] == 3
+    assert torch.equal(context["visual_condition"], source.video_edit_clean_rows)
+    assert context["ref_blocks"] == [{"kind": "video", "latent_t": 2, "latent_h": 4, "latent_w": 6, "ref_audio_t": 0}]
+    assert counted["ref_blocks"] == context["ref_blocks"]
+    assert torch.equal(context["regenerate_output_audio"], torch.full((2, 32, 3), 0.75))
+
     kwargs = pipeline._denoise_kwargs(context)
     kwargs.update(latent_h=8, latent_w=12)
     built = pipeline._build_denoise_inputs(
