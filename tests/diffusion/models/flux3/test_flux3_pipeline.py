@@ -1180,14 +1180,15 @@ class TestForwardE2E:
             assert torch.isfinite(v.float()).all(), f"{mode}/{k}: non-finite output"
 
     @pytest.mark.parametrize("mode", ["t2i", "i2i"])
-    def test_multiple_outputs_match_single_seeded_requests(self, full_pipe, mode):
-        request = self._request(mode, seed=7)
+    @pytest.mark.parametrize("initial_seed", [7, (1 << 64) - 1])
+    def test_multiple_outputs_match_single_seeded_requests(self, full_pipe, mode, initial_seed):
+        request = self._request(mode, seed=initial_seed)
         request.sampling_params.num_outputs_per_prompt = 2
         with torch.no_grad():
             batched = full_pipe.forward(request).output["image"]
             request.sampling_params.num_outputs_per_prompt = 1
             singles = []
-            for seed in (7, 8):
+            for seed in (initial_seed, (initial_seed + 1) % (1 << 64)):
                 request.sampling_params.seed = seed
                 singles.append(full_pipe.forward(request).output["image"])
         expected = torch.cat(singles, dim=0)

@@ -882,7 +882,7 @@ class Flux3Pipeline(
             sample_image_latents(
                 height=height,
                 width=width,
-                seed=seed + index,
+                seed=seed if index == 0 else (seed + index) % (1 << 64),
                 device=device,
                 image_rope_scale=self._image_rope_scale,
             )
