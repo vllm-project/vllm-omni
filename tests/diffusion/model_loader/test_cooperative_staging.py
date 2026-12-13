@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+import inspect
 import threading
 import time
 
@@ -102,6 +103,51 @@ def _assert_complete_bf16(rank_out, n, ordered=True):
         i = int(name.split(".")[1])
         assert dtype is torch.bfloat16
         assert torch.equal(value, torch.full((24576,), float(i), dtype=torch.bfloat16))
+
+
+def test_local_context_keeps_the_single_rank_budget(monkeypatch):
+    """A peer-free context, and an iterator with no group, stay at 512 MiB."""
+    context = cooperative_staging.local_cooperative_context()
+    assert context.comm is None
+    assert context.max_inflight_bytes == 512 << 20
+
+    seen: dict[str, int] = {}
+
+    def _stage(src, max_inflight_bytes=512 << 20, **_kwargs):
+        seen["max_inflight_bytes"] = max_inflight_bytes
+        yield from src
+
+    monkeypatch.setattr(cooperative_staging, "pinned_staging_weights_iterator", _stage)
+    names = [name for name, _ in cooperative_staging.cooperative_staging_weights_iterator(_stream(n=1))]
+    assert names == ["layer.0.weight"]
+    assert seen["max_inflight_bytes"] == 512 << 20
+
+
+def test_iterator_with_a_group_keeps_the_cooperative_budget(monkeypatch):
+    """A comm without an explicit budget must keep the 4 GiB cooperative window."""
+    prepare = cooperative_staging.prepare_cooperative_staging
+    default_budget = inspect.signature(prepare).parameters["max_inflight_bytes"].default
+    assert default_budget == 4 << 30
+
+    seen: dict[str, object] = {}
+
+    def _prepare(local_eligible, comm=None, **kwargs):
+        seen["kwargs"] = kwargs
+        seen["budget"] = kwargs.get("max_inflight_bytes", default_budget)
+        return cooperative_staging.local_cooperative_context()
+
+    def _stage(src, max_inflight_bytes=512 << 20, **_kwargs):
+        seen["staged_budget"] = max_inflight_bytes
+        yield from src
+
+    monkeypatch.setattr(cooperative_staging, "prepare_cooperative_staging", _prepare)
+    monkeypatch.setattr(cooperative_staging, "pinned_staging_weights_iterator", _stage)
+    names = [name for name, _ in cooperative_staging.cooperative_staging_weights_iterator(_stream(n=1), comm=object())]
+    assert names == ["layer.0.weight"]
+    assert "max_inflight_bytes" not in seen["kwargs"]
+    assert seen["budget"] == 4 << 30
+    # The wrapper returns a peer-free context, so staging uses the single-rank pool.
+    assert seen["staged_budget"] == 512 << 20
 
 
 def test_bucket_plan_determinism_and_ownership():

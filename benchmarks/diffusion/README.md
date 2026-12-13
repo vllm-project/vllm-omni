@@ -69,10 +69,11 @@ CUDA_VISIBLE_DEVICES=0,1 python \
 
 The command above is a correctness check for the TP=2 topology, not a published
 timing. Loading time depends on the storage, the page cache, and whether
-prewarm is enabled. The transport check that runs in CI is
-`tests/diffusion/model_loader/test_cooperative_staging_cuda.py`. It launches two
-real CUDA processes, uses NCCL collectives with buckets owned by both ranks, and
-checks every received tensor.
+prewarm is enabled. The two-GPU transport check is
+`tests/diffusion/model_loader/test_cooperative_staging_cuda.py`. It is not
+collected by the default CI lanes. It launches two real CUDA processes, uses
+NCCL collectives with buckets owned by both ranks, and checks every received
+tensor.
 
 This folder also contains an online-serving benchmark script for diffusion models.
 It sends requests to a vLLM OpenAI-compatible endpoint and reports throughput,

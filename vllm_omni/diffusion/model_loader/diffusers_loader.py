@@ -63,6 +63,7 @@ from vllm_omni.diffusion.model_loader.host_weight_plan import (
 )
 from vllm_omni.diffusion.model_loader.prewarm import (
     checkpoint_fully_resident,
+    parent_prewarm_is_active,
     pause_parent_prewarm_copy,
     resume_parent_prewarm_copy,
     should_pause_for_demand,
@@ -721,22 +722,15 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
             weights_iterator = filtered_safetensors_iterator()
         else:
-            if use_safetensors and tp_cooperative:
+            if tp_cooperative:
                 # Glob order is not contractual; the cooperative plan needs
                 # an identical file order on every rank.
                 hf_weights_files = sorted(hf_weights_files, key=_natural_sort_key)
-            if use_safetensors:
-                weights_iterator = self._iter_safetensors(
-                    hf_weights_files,
-                    use_tqdm=self.load_config.use_tqdm_on_load,
-                    strategy=self.load_config.safetensors_load_strategy,
-                )
-            else:
-                weights_iterator = safetensors_weights_iterator(
-                    hf_weights_files,
-                    self.load_config.use_tqdm_on_load,
-                    self.load_config.safetensors_load_strategy,
-                )
+            weights_iterator = self._iter_safetensors(
+                hf_weights_files,
+                use_tqdm=self.load_config.use_tqdm_on_load,
+                strategy=self.load_config.safetensors_load_strategy,
+            )
 
         if self.counter_before_loading_weights == 0.0:
             self.counter_before_loading_weights = time.perf_counter()
@@ -1523,22 +1517,26 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                                     marked,
                                 )
                         if load_format == "diffusers":
-                            # from_pretrained bypasses _get_weights_iterator();
-                            # yield every local shard so parent prewarm can
-                            # skip them without a global stop.
-                            model_ref = getattr(self.od_config, "model", None)
-                            adapter_files: list[str] = []
-                            if model_ref and os.path.isdir(str(model_ref)):
-                                for root, _, names in os.walk(str(model_ref)):
-                                    for name in names:
-                                        if name.endswith(".safetensors"):
-                                            adapter_files.append(os.path.join(root, name))
-                                for adapter_path in adapter_files:
-                                    self._yield_prewarm_file(adapter_path)
-                                if not checkpoint_fully_resident(adapter_files):
-                                    self._pause_prewarm_copy()
-                            else:
-                                self._stop_weights_prewarm()
+                            # from_pretrained bypasses _get_weights_iterator.
+                            # Only a live prewarm reader needs the directory
+                            # walk and residency probe; otherwise both are
+                            # wasted mincore work on the default (prewarm off)
+                            # path.
+                            local_reader = getattr(self, "_weights_prewarm_handle", None)
+                            if local_reader is not None or parent_prewarm_is_active():
+                                model_ref = getattr(self.od_config, "model", None)
+                                adapter_files: list[str] = []
+                                if model_ref and os.path.isdir(str(model_ref)):
+                                    for root, _, names in os.walk(str(model_ref)):
+                                        for name in names:
+                                            if name.endswith(".safetensors"):
+                                                adapter_files.append(os.path.join(root, name))
+                                    for adapter_path in adapter_files:
+                                        self._yield_prewarm_file(adapter_path)
+                                    if not checkpoint_fully_resident(adapter_files):
+                                        self._pause_prewarm_copy()
+                                else:
+                                    self._stop_weights_prewarm()
                             cast(DiffusersAdapterPipeline, model).load_weights()
                         else:
                             if offload_after_quant:

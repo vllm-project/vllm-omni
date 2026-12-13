@@ -896,10 +896,6 @@ class WeightsPrewarmHandoff:
         except (Empty, OSError, ValueError):
             return
 
-    def request_stop(self) -> None:
-        if self._commands is not None:
-            self._commands.put(("stop", None))
-
     def pause_copy(self, timeout: float = 5.0) -> None:
         self._command("pause_copy", timeout=timeout)
 
@@ -972,6 +968,11 @@ def parent_weights_prewarm(
         except (OSError, ValueError):
             handle.stop()
         coordinator.join()
+
+
+def parent_prewarm_is_active() -> bool:
+    """Whether this process is inside a parent prewarm handoff."""
+    return _parent_prewarm_handoff.get() is not None
 
 
 def yield_parent_prewarm_file(path: str) -> None:
