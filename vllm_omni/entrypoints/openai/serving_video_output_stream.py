@@ -625,8 +625,8 @@ class OmniStreamingVideoOutputHandler:
 
                 poll_timeout = min(_CONTROL_POLL_INTERVAL, self._stall_timeout)
                 try:
-                    raw = await asyncio.wait_for(
-                        websocket.receive_text(),
+                    packet = await asyncio.wait_for(
+                        websocket.receive(),
                         timeout=poll_timeout,
                     )
                 except asyncio.TimeoutError:
@@ -635,6 +635,23 @@ class OmniStreamingVideoOutputHandler:
                     stop_event.set()
                     await self._abort_request(request_id)
                     return
+
+                if packet.get("type") == "websocket.disconnect":
+                    stop_event.set()
+                    await self._abort_request(request_id)
+                    return
+
+                raw = packet.get("text")
+                if not isinstance(raw, str):
+                    # receive_text() raised KeyError on binary frames, which
+                    # killed this loop and silently disabled session.stop.
+                    await self._send_error(
+                        websocket,
+                        "Expected a text control message",
+                        send_lock=send_lock,
+                        response_queue=response_queue,
+                    )
+                    continue
 
                 if len(raw) > _MAX_CONTROL_MESSAGE_SIZE:
                     await self._send_error(

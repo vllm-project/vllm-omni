@@ -13,7 +13,7 @@ from http import HTTPStatus
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import ANY, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import anyio
 import numpy as np
@@ -1986,6 +1986,40 @@ def test_chunk_metadata_preserves_engine_pacing_fields():
     )
     assert metadata["output_chunk_index"] == 4
     assert metadata["pacing"] == pacing
+
+
+@pytest.mark.asyncio
+async def test_control_loop_keeps_running_after_binary_frame(mocker: MockerFixture):
+    """A binary frame must not kill the control loop or skip session.stop handling."""
+    from vllm_omni.entrypoints.openai.serving_video_output_stream import _SessionProgress
+
+    packets: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+    packets.put_nowait({"type": "websocket.receive", "bytes": b"\x00\x01\x02"})
+    packets.put_nowait({"type": "websocket.receive", "text": '{"type": "session.stop"}'})
+    websocket = SimpleNamespace(receive=packets.get, send_json=AsyncMock())
+    engine = SimpleNamespace(abort=AsyncMock())
+    handler = OmniStreamingVideoOutputHandler(engine)
+    stop_event = asyncio.Event()
+    responses: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+
+    await asyncio.wait_for(
+        handler._control_loop(
+            websocket,
+            "req-binary",
+            stop_event,
+            asyncio.Lock(),
+            _SessionProgress(),
+            set(),
+            asyncio.Queue(),
+            stop_received_at=[],
+            response_queue=responses,
+        ),
+        timeout=1,
+    )
+
+    assert stop_event.is_set()
+    engine.abort.assert_awaited_once()
+    assert responses.get_nowait()["message"] == "Expected a text control message"
 
 
 @pytest.mark.asyncio
