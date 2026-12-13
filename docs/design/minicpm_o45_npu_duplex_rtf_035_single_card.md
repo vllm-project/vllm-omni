@@ -286,10 +286,15 @@ needs that step at ~320 ms, a 1.5x improvement, and the frame profile shows only
 the frames per step doubles the number of round trips; if the cost were the
 round trip itself, that should be clearly worse. It is not, which means the
 per-step cost does not scale with the frame count either -- K=16 is leaving
-capacity unused, and a wider K is not the direction. The cost sits in something
-per-step and roughly constant, so the lever is amortising that across fewer steps
-with a *much* wider K, or removing it from the loop entirely; the ceiling of
-`MINICPMO_TALKER_FRAMES_MAX = 16` blocks the first.
+capacity unused. The cost sits in something per-step and roughly constant, so
+the obvious lever is amortising it across fewer, wider steps. **That ceiling does
+not move on this device.** Raising `MINICPMO_TALKER_FRAMES_MAX` to 32 (K=32) and
+then to 24 (K=24) both make stage 1 exit before READY, with no error beyond
+`LocalReplicaStartupError`; the 16-frame ceiling is a real graph-side limit, not
+a conservative default, even though the CUDA MRv2 constant is 25.
+
+So widening K is closed on NPU. What is left is removing the per-step cost from
+the loop rather than amortising it.
 
 ## Why the target is out of reach from configuration
 
