@@ -701,6 +701,7 @@ def test_decode_ragged_batch_shares_prompt_suffix_single_and_mixed_voices(monkey
     unshared = BatchedToken2Wav(_make_history_preserving_token2wav(prompt_len=8))
     shared = BatchedToken2Wav(
         _make_history_preserving_token2wav(prompt_len=8),
+        setup_cache_size=2,
         cfm_graph_config={"prompt_att_sharing": True},
     )
     monkeypatch.setattr(unshared, "_ragged_body", _mock_ragged_body)
@@ -1276,7 +1277,7 @@ def test_copy_att_cache_range_preserves_solver_step_copy_split() -> None:
         _copy_att_cache_range(shared_arena, shared, 0, 5, max_copy_bytes=2 * prefix_step_bytes)
 
     # Prefix (2 frames) splits into [2, 2, 1]; prompt (3 frames, 1.5x larger per step) splits into [1, 1, 1, 1, 1].
-    assert copied_steps == [2, 2, 1, 1, 1, 1, 1]
+    assert copied_steps == [2, 2, 1, 1, 1, 1, 1, 1]
     assert torch.equal(shared_arena, shared.materialize())
 
 
