@@ -2092,9 +2092,13 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
 
     npu_profile = Path(__file__).parents[3] / "e2e/accuracy/lingbot_world/configs/npu.json"
     npu_deploy = Path(json.loads(npu_profile.read_text())["deploy_config"]).name
-    expected = [("cuda", "H100", 2, "usp2_compiled.yaml"), ("npu", "A2", 4, npu_deploy)]
+    expected = [
+        ("cuda", "H100", 2, "usp2_compiled.yaml"),
+        ("npu", "A2", 4, npu_deploy),
+        ("rocm", "MI325", 2, "usp2_compiled.yaml"),
+    ]
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
-    assert len(configs) == 2
+    assert len(configs) == 3
     monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
     calls = []
 
@@ -2110,7 +2114,7 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         )
         assert f"workload_image={args.realtime_video_image}" in args.metadata
         assert "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2" in args.metadata
-        assert kwargs["baseline_config"] == configs[len(calls) - 1]["benchmark_params"][0]["baseline"]
+        assert kwargs["baseline_config"] == configs[len(calls) - 1]["benchmark_params"][0].get("baseline")
         assert args.backend == args.dataset_name == "realtime-video"
         return _realtime_video_perf_record()
 
@@ -2119,14 +2123,15 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         assert config["mark"][0]["hardware_marks"] == {"res": {platform: resource}, "num_cards": cards}
         assert config["server_params"]["serve_args"]["deploy-config"].endswith(deploy)
         params = config["benchmark_params"][0]
-        assert set(params["baseline"]) == {resource}
+        # ROCm collects MI300 numbers before any MI300 reference exists.
+        assert set(params.get("baseline", {})) == (set() if platform == "rocm" else {resource})
         monkeypatch.setattr(runner, "get_runtime_resource_label", lambda resource=resource: resource)
         runner.test_performance_benchmark(
             SimpleNamespace(host="localhost", port=8000, model="fixture-model"),
             {"test_name": config["test_name"], "params": params},
             pytestconfig=pytestconfig,
         )
-    assert len(calls) == 2  # One candidate recipe per hardware, with no reference loop.
+    assert len(calls) == 3  # One candidate recipe per hardware, with no reference loop.
 
 
 @pytest.mark.parametrize("failure", ["warmup", "session", "finalization", "missing_scalar", "nonfinite"])
