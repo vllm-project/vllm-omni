@@ -536,16 +536,50 @@ class PixelUMMDecoderModel(nn.Module):
                 self._halo_plan_cache.popitem(last=False)
         return plan
 
+    def prepare_halo(
+        self,
+        latent: torch.Tensor,
+        *,
+        process_group: dist.ProcessGroup,
+        output_rank: int = 0,
+        all_ranks: bool = False,
+    ) -> tuple[tuple, dict[int, torch.Tensor]]:
+        """Build the halo plan and the gather buffers that ``forward_halo`` needs.
+
+        Nothing here communicates. Run it under a synchronized guard, so a rank
+        that cannot allocate fails before its peers enter the halo exchange.
+        """
+        batch, _, frames, height, width = latent.shape
+        grid = (frames, height * LATENT_TOKEN_GRID, width * LATENT_TOKEN_GRID)
+        plan = self._get_halo_plan(grid, batch, latent.dtype, latent.device, process_group)
+        if plan is None:
+            raise RuntimeError(f"PixelUMM halo decoding cannot partition token grid {grid}")
+        rank = dist.get_rank(process_group)
+        recv_bufs: dict[int, torch.Tensor] = {}
+        if all_ranks or rank == output_rank:
+            for box in plan[1]:
+                if box.rank == rank:
+                    continue
+                box_height = (box.latent_h1 - box.latent_h0) * 32
+                box_width = (box.latent_w1 - box.latent_w0) * 32
+                recv_bufs[box.rank] = torch.empty(
+                    (batch, 3, frames * TUBELET[0], box_height, box_width),
+                    dtype=self.head.linear.weight.dtype,
+                    device=latent.device,
+                )
+        return plan, recv_bufs
+
     def forward_halo(
         self,
         latent: torch.Tensor,
         xt: torch.Tensor,
         *,
+        prepared: tuple[tuple, dict[int, torch.Tensor]],
         process_group: dist.ProcessGroup,
         output_rank: int = 0,
         all_ranks: bool = False,
     ) -> torch.Tensor | None:
-        """Exact intra-window Spatial-Tile Halo-SP forward across ``process_group``."""
+        """Intra-window Spatial-Tile Halo-SP forward, using the result of ``prepare_halo``."""
         if latent.ndim != 5 or latent.shape[1] != LATENT_CHANNELS:
             raise ValueError(f"expected DCAE latent [B,{LATENT_CHANNELS},L,h,w], got {tuple(latent.shape)}")
         batch, _, frames, height, width = latent.shape
@@ -553,10 +587,7 @@ class PixelUMMDecoderModel(nn.Module):
         if tuple(xt.shape) != pixel_shape:
             raise ValueError(f"xt {tuple(xt.shape)} != expected {pixel_shape}")
         dtype = latent.dtype
-        grid = (frames, height * LATENT_TOKEN_GRID, width * LATENT_TOKEN_GRID)
-        plan = self._get_halo_plan(grid, batch, dtype, latent.device, process_group)
-        if plan is None:
-            return None
+        plan, recv_bufs = prepared
         my_box, boxes, cos, sin, perm, inverse, halo_attn = plan
         lh0, lh1, lw0, lw1 = my_box.latent_h0, my_box.latent_h1, my_box.latent_w0, my_box.latent_w1
         local_h = lh1 - lh0
@@ -614,47 +645,14 @@ class PixelUMMDecoderModel(nn.Module):
         rank = dist.get_rank(process_group)
         receives = all_ranks or rank == output_rank
         ops: list[dist.P2POp] = []
-        recv_bufs: dict[int, torch.Tensor] = {}
-        if all_ranks:
-            for box in boxes:
-                if box.rank == rank:
-                    continue
-                peer_global = dist.get_global_rank(process_group, box.rank)
+        for box in boxes:
+            if box.rank == rank:
+                continue
+            peer_global = dist.get_global_rank(process_group, box.rank)
+            if all_ranks or box.rank == output_rank:
                 ops.append(dist.P2POp(dist.isend, local_video, peer_global, group=process_group))
-                buf = torch.empty(
-                    (
-                        batch,
-                        3,
-                        frames * TUBELET[0],
-                        (box.latent_h1 - box.latent_h0) * 32,
-                        (box.latent_w1 - box.latent_w0) * 32,
-                    ),
-                    dtype=local_video.dtype,
-                    device=local_video.device,
-                )
-                recv_bufs[box.rank] = buf
-                ops.append(dist.P2POp(dist.irecv, buf, peer_global, group=process_group))
-        elif receives:
-            for box in boxes:
-                if box.rank == rank:
-                    continue
-                peer_global = dist.get_global_rank(process_group, box.rank)
-                buf = torch.empty(
-                    (
-                        batch,
-                        3,
-                        frames * TUBELET[0],
-                        (box.latent_h1 - box.latent_h0) * 32,
-                        (box.latent_w1 - box.latent_w0) * 32,
-                    ),
-                    dtype=local_video.dtype,
-                    device=local_video.device,
-                )
-                recv_bufs[box.rank] = buf
-                ops.append(dist.P2POp(dist.irecv, buf, peer_global, group=process_group))
-        else:
-            destination = dist.get_global_rank(process_group, output_rank)
-            ops.append(dist.P2POp(dist.isend, local_video, destination, group=process_group))
+            if receives:
+                ops.append(dist.P2POp(dist.irecv, recv_bufs[box.rank], peer_global, group=process_group))
 
         if ops:
             for req in dist.batch_isend_irecv(ops):
@@ -954,6 +952,14 @@ class PixelUMMDecoder(nn.Module):
     def _is_output_rank(self) -> bool:
         return self._decode_group is None or dist.get_rank(self._decode_group) == self._decode_output_rank
 
+    def _any_rank_failed(self, failed: bool) -> bool:
+        status = self._decode_error_status
+        if status is None:
+            raise RuntimeError("PixelUMM distributed error status is not initialized")
+        status.fill_(int(failed))
+        dist.all_reduce(status, group=self._decode_group)
+        return bool(status.item())
+
     @contextmanager
     def _decode_guard(self, operation: str) -> Iterator[None]:
         if self._decode_group is None:
@@ -964,23 +970,30 @@ class PixelUMMDecoder(nn.Module):
             yield
         except Exception as exc:
             error = exc
-        failed = self._decode_error_status
-        if failed is None:
-            raise RuntimeError("PixelUMM distributed error status is not initialized")
-        failed.fill_(int(error is not None))
-        dist.all_reduce(failed, group=self._decode_group)
+        failed = self._any_rank_failed(error is not None)
         if error is not None:
             raise error
-        if failed.item():
+        if failed:
             raise RuntimeError(f"PixelUMM {operation} failed on another decode rank")
 
     @contextmanager
     def _strict_guard(self, operation: str) -> Iterator[None]:
-        if self._decode_group is None or not self._decode_validate_inputs:
-            yield
+        """Synchronize every stage when validating; otherwise synchronize only failures.
+
+        Without validation, a failing rank joins the `_decode_guard` its peers
+        reach next. Every public decode call therefore has to end with a
+        `_decode_guard`, even when it decodes no window.
+        """
+        if self._decode_group is not None and self._decode_validate_inputs:
+            with self._decode_guard(operation):
+                yield
             return
-        with self._decode_guard(operation):
+        try:
             yield
+        except Exception:
+            if self._decode_group is not None:
+                self._any_rank_failed(True)
+            raise
 
     def _validate_decode_metadata(self, values: Sequence[int]) -> None:
         if self._decode_group is None or not self._decode_validate_inputs:
@@ -1283,12 +1296,19 @@ class PixelUMMDecoder(nn.Module):
                     with self._decode_guard("halo window preparation"):
                         _raise_merge_error()
                         real, noise = _prepare_task_inputs(task_index)
+                        prepared = self.decoder.prepare_halo(
+                            real,
+                            process_group=self._decode_group,
+                            output_rank=self._decode_output_rank,
+                            all_ranks=all_ranks,
+                        )
                     # forward_halo completes every halo exchange even when local
                     # computation fails, so peers reach this guard together.
                     with self._decode_guard("halo window computation"):
                         out = self.decoder.forward_halo(
                             real,
                             noise,
+                            prepared=prepared,
                             process_group=self._decode_group,
                             output_rank=self._decode_output_rank,
                             all_ranks=all_ranks,
@@ -1298,6 +1318,7 @@ class PixelUMMDecoder(nn.Module):
                                 raise RuntimeError(
                                     "PixelUMM halo output does not match the distributed tensor contract"
                                 )
+                    del prepared
                     _merge_round(task_index, [out] if receives else None)
 
             use_halo = self._decode_mode in ("halo", "hybrid") and _can_use_halo()
@@ -1346,31 +1367,29 @@ class PixelUMMDecoder(nn.Module):
                                     req.wait()
                                 prev_merge = (prev_first, prev_outputs)
                                 in_flight = None
+                            round_outputs: list[torch.Tensor] | None = None
+                            ops: list[dist.P2POp] = []
+                            # Allocate receive buffers under the guard: a rank that cannot
+                            # receive must stop its peers before they send.
                             with self._decode_guard("window computation"):
                                 if compute_error is not None:
                                     raise compute_error
                                 _raise_merge_error()
-                            reqs: list[dist.Work] = []
-                            round_outputs: list[torch.Tensor] | None = None
-                            if receives:
-                                round_outputs = [None] * active_count  # type: ignore[list-item]
-                                ops: list[dist.P2POp] = []
-                                for source_rank in range(active_count):
-                                    if source_rank == rank:
-                                        assert local is not None
-                                        round_outputs[source_rank] = local
-                                    else:
+                                if receives:
+                                    round_outputs = []
+                                    for source_rank in range(active_count):
+                                        if source_rank == rank:
+                                            assert local is not None
+                                            round_outputs.append(local)
+                                            continue
                                         buf = torch.empty(idle_shape, device=latent.device, dtype=self.dtype)
-                                        round_outputs[source_rank] = buf
+                                        round_outputs.append(buf)
                                         peer_global = dist.get_global_rank(self._decode_group, source_rank)
                                         ops.append(dist.P2POp(dist.irecv, buf, peer_global, group=self._decode_group))
-                                if ops:
-                                    reqs = dist.batch_isend_irecv(ops)
-                            elif rank < active_count:
-                                assert local is not None
-                                reqs = dist.batch_isend_irecv(
-                                    [dist.P2POp(dist.isend, local, destination, group=self._decode_group)]
-                                )
+                                elif rank < active_count:
+                                    assert local is not None
+                                    ops.append(dist.P2POp(dist.isend, local, destination, group=self._decode_group))
+                            reqs: list[dist.Work] = dist.batch_isend_irecv(ops) if ops else []
                             in_flight = (reqs, first, round_outputs, local)
                             if prev_merge is not None:
                                 _merge_round(prev_merge[0], prev_merge[1])
@@ -1476,7 +1495,7 @@ class PixelUMMDecoder(nn.Module):
                             end = offset + 40
                             anchor = video[:, :, offset:end].to(device=state.device, dtype=torch.float32)
                             state[:, :, offset:end] = anchor + ratio * (state[:, :, offset:end] - anchor)
-        with self._strict_guard("offline output preparation"):
+        with self._decode_guard("offline output preparation"):
             if video is None:
                 video = latents.new_empty((0,))
             elif pixel_frames is not None:
@@ -1896,7 +1915,7 @@ class PixelUMMStreamingDecodeSession:
             self.push_latent_frames.append(latent_frames)
             self.push_pixel_frames.append(segment_pixel_frames)
         stable = self._decode_ready_regular_windows()
-        with self.model._strict_guard("stream push finalization"):
+        with self.model._decode_guard("stream push finalization"):
             self._trim_completed_prefix()
             if stable is None or self.committed_pixel_frames <= previous_stable:
                 assert self.buffer is not None
@@ -1916,7 +1935,7 @@ class PixelUMMStreamingDecodeSession:
         self._validate_parallel_state(1, -1)
         previous_stable = self.committed_pixel_frames
         provisional_raw = self._decode_provisional_raw()
-        with self.model._strict_guard("stream finish commit"):
+        with self.model._decode_guard("stream finish commit"):
             stable = None
             if self.model._is_output_rank():
                 assert provisional_raw is not None

@@ -110,6 +110,74 @@ def fail_window_noise(*args, **kwargs):
     raise RuntimeError("injected window preparation failure")
 
 
+def fail_halo_plan(*args, **kwargs):
+    raise torch.OutOfMemoryError("injected halo plan failure")
+
+
+def fail_pixel_buffers(patch):
+    """Fail only the RGB receive buffers; other allocations keep working."""
+    original_empty = torch.empty
+
+    def empty(*args, **kwargs):
+        shape = args[0]
+        if isinstance(shape, tuple) and len(shape) == 5 and shape[1] == 3:
+            raise torch.OutOfMemoryError("injected receive buffer failure")
+        return original_empty(*args, **kwargs)
+
+    patch.setattr(torch, "empty", empty)
+
+
+def check_fast_path_failures(rank, world_size):
+    """Without input validation, one rank's failure in any push or finish stage must reach every rank."""
+    model = make_decoder()
+    model.configure_distributed_decode(dist.group.WORLD, validate_inputs=False)
+    latent = torch.randn(1, 32, 2 * world_size + 4, 1, 1)
+    last_rank = world_size - 1
+
+    session = model.create_streaming_decode_session()
+    with pytest.MonkeyPatch.context() as patch:
+        if rank == 0:
+            fail_pixel_buffers(patch)
+        expect_collective_error(lambda: session.push(latent), "injected receive buffer failure|another decode rank")
+
+    # With two more latent frames the peers decode a window; with one they only reach the end of push().
+    for frames in (2, 1):
+        session = model.create_streaming_decode_session()
+        session.final_segment = False
+        session.push(latent)
+        if rank == last_rank:
+            session.buffer = session.buffer[..., :0]
+        expect_collective_error(
+            lambda: session.push(latent[:, :, :frames]), "Sizes of tensors must match|another decode rank"
+        )
+
+    # The peers have no window left to decode when the output rank fails to commit.
+    session = model.create_streaming_decode_session()
+    if rank == 0:
+
+        def fail_commit(*args):
+            raise RuntimeError("injected commit failure")
+
+        session._commit_until = fail_commit
+    expect_collective_error(lambda: session.push(latent), "injected commit failure|another decode rank")
+
+    session = model.create_streaming_decode_session()
+    session.push(latent)
+    if rank == 0:
+        session.pending = None
+    expect_collective_error(session.finish, "missing pending|another decode rank")
+
+    expect_collective_error(
+        lambda: model.decode(latent, pixel_frames=0 if rank == 0 else None),
+        "pixel_frames must be positive|another decode rank",
+    )
+
+    expected, positions = run_stream(make_decoder(), [latent])
+    actual, actual_positions = run_stream(model, [latent])
+    assert_output_matches(rank, actual, expected)
+    assert actual_positions == positions
+
+
 def _window_worker(rank, world_size, rendezvous):
     dist.init_process_group(
         "gloo", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=120)
@@ -153,6 +221,7 @@ def _window_worker(rank, world_size, rendezvous):
             del fast_parallel._make_noise
         fast_actual, fast_positions = run_stream(fast_parallel, chunks)
         assert_output_matches(rank, fast_actual, expected)
+        check_fast_path_failures(rank, world_size)
 
         for steps in (1, 2):
             baseline = make_decoder(num_steps=steps)
@@ -458,7 +527,22 @@ def _halo_and_hybrid_worker(rank, world_size, rendezvous):
                         if rank == 0:
                             del parallel._merge_tiles
 
-                        # The group stays usable after both failures.
+                        # Failures before any halo transfer must also stop the peers first.
+                        with pytest.MonkeyPatch.context() as failure_patch:
+                            parallel.decoder._halo_plan_cache.clear()
+                            if rank == world_size - 1:
+                                failure_patch.setattr(decoder_module, "plan_halo_local_attention", fail_halo_plan)
+                            expect_collective_error(
+                                lambda: parallel.decode(latent), "injected halo plan failure|another decode rank"
+                            )
+                        with pytest.MonkeyPatch.context() as failure_patch:
+                            if rank == 0:
+                                fail_pixel_buffers(failure_patch)
+                            expect_collective_error(
+                                lambda: parallel.decode(latent), "injected receive buffer failure|another decode rank"
+                            )
+
+                        # The group stays usable after these failures.
                         recovered = parallel.decode(latent).sample
                         if rank == 0:
                             torch.testing.assert_close(recovered, expected_offline, rtol=1e-5, atol=1e-5)
