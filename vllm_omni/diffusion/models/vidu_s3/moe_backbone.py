@@ -827,18 +827,21 @@ class MoE(nn.Module):
 
     def run_experts(self, x: Tensor, weights: Tensor, indices: Tensor) -> Tensor:
         if not self.quantized and x.device.type == "npu" and x.dtype == torch.bfloat16 and x.shape[0]:
-            from vllm_omni.platforms.npu.models.vidu_s3 import get_fused_bf16_experts
+            from vllm_omni.platforms.npu.models.vidu_s3 import get_fused_experts
 
-            fused_experts = get_fused_bf16_experts()
-            if fused_experts is not None and all(
-                layer.weight.dtype == torch.bfloat16 for layer in (self.experts.linear_fc1, self.experts.linear_fc2)
-            ):
+            fused_experts = get_fused_experts()
+            fc1, fc2 = self.experts.linear_fc1, self.experts.linear_fc2
+            w1_scale, w2_scale = getattr(fc1, "scale", None), getattr(fc2, "scale", None)
+            # A single ignored projection needs two different quantization modes.
+            if fused_experts is not None and (w1_scale is None) == (w2_scale is None):
                 return fused_experts(
                     x,
                     weights,
                     indices,
-                    self.experts.linear_fc1.weight,
-                    self.experts.linear_fc2.weight,
+                    fc1.weight,
+                    fc2.weight,
+                    w1_scale=w1_scale,
+                    w2_scale=w2_scale,
                     num_experts=self.router.gate.out_features,
                     expert_start=self.expert_start if self.expert_parallel else 0,
                 )

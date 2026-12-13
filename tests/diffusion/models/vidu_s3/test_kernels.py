@@ -301,34 +301,50 @@ def test_vidu_fused_experts_missing_routing_api(
 ) -> None:
     import torch_npu
 
-    from vllm_omni.platforms.npu.models.vidu_s3 import get_fused_bf16_experts
+    from vllm_omni.platforms.npu.models.vidu_s3 import get_fused_experts
 
     monkeypatch.setattr(torch_npu, api, None, raising=False)
     # Exercise the resolver without changing the process-wide cache.
-    assert get_fused_bf16_experts.__wrapped__() is None
+    assert get_fused_experts.__wrapped__() is None
 
 
-@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+@pytest.mark.parametrize(
+    ("device", "mxfp8"),
+    [
+        pytest.param("a2", False, marks=hardware_marks(res={"npu": "A2"}, num_cards=1)),
+        pytest.param("a5", False, marks=hardware_marks(res={"npu": "A5"}, num_cards=1)),
+        pytest.param("a5", True, marks=hardware_marks(res={"npu": "A5"}, num_cards=1)),
+    ],
+    indirect=["device"],
+)
 @pytest.mark.parametrize("ep_rank", [None, 0, 1, 3])
-def test_vidu_bf16_fused_experts(
-    device: torch.device, monkeypatch: pytest.MonkeyPatch, ep_rank: int | None
+def test_vidu_fused_experts(
+    device: torch.device, monkeypatch: pytest.MonkeyPatch, ep_rank: int | None, mxfp8: bool
 ) -> None:
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.forward_context import ForwardContext, get_forward_context, override_forward_context
     from vllm_ascend import ascend_config
 
+    from vllm_omni.diffusion.models.vidu_s3.layers import ViduProjections
     from vllm_omni.diffusion.models.vidu_s3.moe_backbone import MoE
     from vllm_omni.platforms.npu.models import vidu_s3
+    from vllm_omni.quantization import build_quant_config
 
     generator = torch.Generator().manual_seed(42)
+    quant = build_quant_config({"method": "mxfp8"}) if mxfp8 else None
+    projections = ViduProjections(quant, device, "transformer.vidu_blocks.1.x_mlp")
     if ep_rank is None:
-        model = MoE(128, 16, 96, 8, quantized=False)
+        model = MoE(128, 16, 480, 8, quantized=False, projections=projections)
     else:
         # Rank 3 owns only unused experts. No text EP group is initialized.
         with monkeypatch.context() as mp:
             mp.setattr(torch.distributed, "get_world_size", lambda group: 4)
             mp.setattr(torch.distributed, "get_rank", lambda group: ep_rank)
-            model = MoE(128, 16, 96, 8, object(), quantized=False, parallel_mode="ep")
+            model = MoE(128, 16, 480, 8, object(), quantized=False, parallel_mode="ep", projections=projections)
+    if mxfp8:
+        for layer in (model.experts.linear_fc1, model.experts.linear_fc2):
+            source = (torch.randn(layer.weight.shape, generator=generator) * 0.1).bfloat16()
+            layer.load_weight(layer.weight, source)
     model = model.to(device)
     x = torch.randn(17, 128, generator=generator, dtype=torch.bfloat16).to(device)
     # Irregular expert loads, multiple unused experts and non-uniform FP32 scores.
@@ -343,15 +359,15 @@ def test_vidu_bf16_fused_experts(
         ascend_config.init_ascend_config(config)
         for param in model.experts.parameters():
             param.copy_(torch.randn(param.shape, generator=generator) * 0.1)
-        impl = vidu_s3.get_fused_bf16_experts()
+        impl = vidu_s3.get_fused_experts()
         assert impl is not None
         fused = Mock(wraps=impl)
-        monkeypatch.setattr(vidu_s3, "get_fused_bf16_experts", lambda: fused)
+        monkeypatch.setattr(vidu_s3, "get_fused_experts", lambda: fused)
         actual = model.run_experts(x, weights, indices)
         assert get_forward_context() is outer
         assert model(x[:0]).shape == (0, 128)
         fused.assert_called_once()
-        monkeypatch.setattr(vidu_s3, "get_fused_bf16_experts", lambda: None)
+        monkeypatch.setattr(vidu_s3, "get_fused_experts", lambda: None)
         reference = model.run_experts(x, weights, indices)
     torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 

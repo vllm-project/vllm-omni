@@ -54,3 +54,33 @@ def test_weight_loader_rejects_invalid_checkpoint(tmp_path, weights, error):
     save_file(weights, path)
     with pytest.raises(ValueError, match=error):
         load_weights(model, path)
+
+
+def test_online_loaders_receive_merged_ulysses_and_ep_weights(tmp_path):
+    model = nn.Module()
+    with torch.device("meta"):
+        model.qkv = nn.Linear(4, 12, bias=False, dtype=torch.bfloat16)
+        model.qkv.tp_partition = "column"
+        model.qkv.checkpoint_merge_tp = True
+        for name, axis in (("fc1", 2), ("fc2", 1)):
+            layer = nn.Module()
+            layer.checkpoint_expert_merge = (2, 8, axis)
+            shape = (2, 4, 8) if axis == 2 else (2, 8, 4)
+            layer.register_buffer("weight", torch.empty(shape, dtype=torch.bfloat16))
+            setattr(model, name, layer)
+
+    loaded = {}
+
+    for name, layer in model.named_children():
+        layer.weight.weight_loader = lambda param, value, key=name: loaded.update({key: value})
+
+    qkv = torch.arange(48).reshape(4, 3, 4).bfloat16()
+    fc1 = torch.arange(256).reshape(4, 8, 4, 2).bfloat16()
+    fc2 = -torch.arange(256).reshape(4, 8, 2, 4).bfloat16()
+    path = tmp_path / "model.safetensors"
+    save_file({"qkv.weight": qkv, "fc1.weight": fc1, "fc2.weight": fc2}, path)
+    load_weights(model, path, tp_rank=1, tp_size=4)
+
+    torch.testing.assert_close(loaded["qkv"], qkv.flatten(0, 1))
+    torch.testing.assert_close(loaded["fc1"], fc1[:, 2:4].permute(1, 2, 0, 3).reshape(2, 4, 8))
+    torch.testing.assert_close(loaded["fc2"], fc2[:, 2:4].transpose(0, 1).reshape(2, 8, 4))

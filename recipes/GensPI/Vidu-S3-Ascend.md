@@ -180,7 +180,7 @@ validate the completed MP4 with both commands above. The resulting
 
 ## Streaming on Ascend 950DT (A5)
 
-Mini uses one 950DT. Pro uses four 950DT devices with tensor parallelism.
+Mini uses one 950DT. Pro uses four 950DT devices with TP4 by default.
 Both Avatar and Editing use the released quantized weights. The A5 path uses
 `npu_quant_matmul` for INT8 dot products with INT32 accumulation. Mini and
 the shared refiners apply the checkpoint scales in A5-specific K-group tiles.
@@ -194,10 +194,10 @@ The refiner defaults to the released INT8 checkpoint. Set
 `model_config.refiner_precision` to `bf16` only with a complete BF16 export
 in `refiner/<task>/bf16/`.
 
-On Ascend NPUs, Pro BF16 experts use vLLM-Ascend's `fused_experts` by
-default with either TP or EP. Vidu keeps its top-k scores and non-gated
-GELU. If the required Ascend routing APIs are missing, Vidu logs a warning
-and uses native MoE. W4A8 experts keep the native path.
+Pro uses vLLM-Ascend's `fused_experts` by default for BF16 and online
+MXFP8 experts. Vidu preserves its top-k scores and non-gated GELU. If the
+required routing APIs are missing, Vidu logs a warning and uses native MoE.
+W4A8 and expert pairs with only one projection quantized use native MoE.
 
 To quantize the BF16 backbone at load time, add this block to the Vidu
 stage in a copy of the Mini or Pro deployment YAML:
@@ -214,6 +214,13 @@ This selects `<variant>/backbone/bf16/` for both Avatar and Editing.
 routed experts. The refiner uses its configured checkpoint precision
 (INT8 by default). For offline inference, pass
 `quantization_config={"transformer": {"method": "mxfp8"}}` to `Omni`.
+
+For Pro with Ulysses SP4, set `tensor_parallel_size=1` and
+`ulysses_degree=4` in the parallel config. Set
+`model_config.moe_parallel_mode` to `tp` (default) or `ep`. To shard the text
+encoder across the same four devices, set `text_encoder_tp_size=4`. In EP
+mode each rank assembles its local experts from the BF16 checkpoint shards
+before quantizing FC1 and FC2.
 
 For Avatar Mini, start the service from the repository root:
 

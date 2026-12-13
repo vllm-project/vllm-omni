@@ -1386,6 +1386,8 @@ def test_vidu_s3_attention_layers_use_unified_attention(tmp_path, monkeypatch):
     from vllm_omni.diffusion.models.vidu_s3.moe_backbone import MoEAttention
     from vllm_omni.platforms import current_omni_platform
 
+    # Exercise the non-NPU wrapper even when the test host is an Ascend device.
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
     monkeypatch.setattr(
         type(current_omni_platform),
         "get_device_capability",
