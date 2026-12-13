@@ -55,6 +55,7 @@ def _qkv_head_layer_norm_kernel(
     q_out_ptr,
     kv_ptr,
     qkv_ptr,
+    projection_bias_ptr,
     q_weight_ptr,
     q_bias_ptr,
     k_weight_ptr,
@@ -77,6 +78,7 @@ def _qkv_head_layer_norm_kernel(
     HEAD_DIM: tl.constexpr,
     BLOCK_H: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    HAS_PROJECTION_BIAS: tl.constexpr,
     HAS_Q_AFFINE: tl.constexpr,
     HAS_K_AFFINE: tl.constexpr,
     HAS_ROWS: tl.constexpr,
@@ -92,10 +94,16 @@ def _qkv_head_layer_norm_kernel(
     src = qkv_ptr + n * stride_qkv_n + t * stride_qkv_t + heads[:, None] * HEAD_DIM + dims[None, :]
 
     q = tl.load(src, mask=mask, other=0.0)
+    if HAS_PROJECTION_BIAS:
+        bias = tl.load(projection_bias_ptr + heads[:, None] * HEAD_DIM + dims[None, :], mask=mask, other=0)
+        q = (q.to(tl.float32) + bias.to(tl.float32)).to(q.dtype)
     q = _head_layer_norm(q, mask, dims, q_weight_ptr, q_bias_ptr, q_eps, HEAD_DIM, HAS_Q_AFFINE)
     tl.store(q_out_ptr + n * stride_qn + heads[:, None] * stride_qh + t * stride_qt + dims[None, :], q, mask=mask)
 
     k = tl.load(src + inner, mask=mask, other=0.0)
+    if HAS_PROJECTION_BIAS:
+        bias = tl.load(projection_bias_ptr + inner + heads[:, None] * HEAD_DIM + dims[None, :], mask=mask, other=0)
+        k = (k.to(tl.float32) + bias.to(tl.float32)).to(k.dtype)
     k = _head_layer_norm(k, mask, dims, k_weight_ptr, k_bias_ptr, k_eps, HEAD_DIM, HAS_K_AFFINE)
     kv_row = n
     if HAS_ROWS:
@@ -108,6 +116,9 @@ def _qkv_head_layer_norm_kernel(
     tl.store(dst, k, mask=mask)
 
     v = tl.load(src + 2 * inner, mask=mask, other=0.0)
+    if HAS_PROJECTION_BIAS:
+        bias = tl.load(projection_bias_ptr + 2 * inner + heads[:, None] * HEAD_DIM + dims[None, :], mask=mask, other=0)
+        v = (v.to(tl.float32) + bias.to(tl.float32)).to(v.dtype)
     tl.store(dst + stride_kv2, v, mask=mask)
 
 
@@ -119,12 +130,17 @@ def qkv_head_layer_norm(
     head_dim: int,
     q_norm: torch.nn.LayerNorm,
     k_norm: torch.nn.LayerNorm,
+    projection_bias: torch.Tensor | None = None,
     rows: torch.Tensor | None = None,
     positions: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Split packed ``qkv``, LayerNorm q/k per head, write q and the split ``kv`` cache."""
     batch, frames, width = (int(dim) for dim in qkv.shape)
     inner = num_heads * head_dim
+    if projection_bias is not None and (
+        projection_bias.shape != (width,) or projection_bias.stride(0) != 1 or projection_bias.device != qkv.device
+    ):
+        raise ValueError("expected a contiguous packed QKV bias on the projection device")
     if width != 3 * inner or qkv.stride(2) != 1:
         raise ValueError(f"qkv_head_layer_norm: qkv must be (N, T, 3*{inner}) with contiguous channels")
     if (
@@ -144,6 +160,8 @@ def qkv_head_layer_norm(
 
     npu_triton = rows is None and positions is None and _use_npu_triton(qkv, kv, q_norm, k_norm, head_dim)
     if not (_use_triton(qkv) or npu_triton):
+        if projection_bias is not None:
+            qkv = (qkv + projection_bias).to(qkv.dtype)
         heads = qkv.view(batch, frames, 3, num_heads, head_dim)
         q_out.copy_(q_norm(heads[:, :, 0].transpose(1, 2)))
         keys = k_norm(heads[:, :, 1].transpose(1, 2))
@@ -176,6 +194,7 @@ def qkv_head_layer_norm(
         q_out,
         kv,
         qkv,
+        projection_bias if projection_bias is not None else qkv,
         q_weight if q_weight is not None else qkv,
         q_bias if q_bias is not None else qkv,
         k_weight if k_weight is not None else qkv,
@@ -198,6 +217,7 @@ def qkv_head_layer_norm(
         HEAD_DIM=head_dim,
         BLOCK_H=triton.next_power_of_2(num_heads),
         BLOCK_D=triton.next_power_of_2(head_dim),
+        HAS_PROJECTION_BIAS=projection_bias is not None,
         HAS_Q_AFFINE=q_weight is not None,
         HAS_K_AFFINE=k_weight is not None,
         HAS_ROWS=rows is not None,

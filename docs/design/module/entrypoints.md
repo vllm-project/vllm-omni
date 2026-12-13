@@ -162,6 +162,14 @@ fault-tolerant, elastic-EP, Ray, and runtime-LoRA combinations before startup.
 `DuplexOmni` supports an optional session-only process runtime. See
 [process runtime usage, ownership, and limits](../../serving/full_duplex_api.md#run-the-duplex-runtime-in-a-separate-process).
 
+Ming3's default single-stage speech pipeline carries its model decode-limit
+decision with the final audio chunk. The speech adapter rejects capped output
+through the existing JSON or SSE error envelope, naming `max_new_tokens` and
+the split-input alternative. Without that marker, Ming3 leaves the cutoff reason
+unknown and omits the truncation flag. These deterministic failures do not trigger seed retries;
+natural stop-head endings remain successful. Raw audio streams cannot add a
+terminal JSON message after audio bytes have begun.
+
 It does not own configuration precedence, cross-stage routing, stage
 placement, payload implementation, or semantic error classification.
 `entrypoints/openai/errors.py` is an explicit primary-path exception owned by
