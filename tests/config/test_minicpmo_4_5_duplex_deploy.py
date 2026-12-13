@@ -378,6 +378,9 @@ def test_reference_optimizations_are_cuda_only(monkeypatch, deploy_name, platfor
         ):
             assert extra.get(flag, False) is (platform == "cuda")
         assert extra.get("cfm_drop_upstream_att_buffer", False) is (platform in ("cuda", "npu"))
+        if platform == "cuda" and deploy_name == _DEPLOY:
+            assert extra["micro_batch_size"] == 8
+            assert extra["token2wav_setup_cache_size"] == 16
         if platform == "npu":
             assert (extra["token2wav_setup_cache_size"], extra["token2wav_setup_host_cache_size"]) == (4, 64)
             assert extra["cfm_graph_capture_frames"] == [64, 80]

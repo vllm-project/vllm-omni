@@ -22,6 +22,10 @@ control on device. Code2Wav reuses mainline Whole-Euler Flow graphs and shared
 prompt state. Eligible CUDA CFM shapes use tiled attention in the fused DiT
 body; unsupported shapes retain the existing attention fallback.
 
+The default asynchronous CUDA deployment groups up to eight Code2Wav rows
+per microbatch. Each vocoder replica caches up to sixteen reference setups
+so requests with the same conditioning can reuse the computed state.
+
 ## Ascend two-card profile
 
 The [Ascend deployment recipe](gh-file:recipes/OpenBMB/MiniCPM-o-4_5-Ascend.md)
