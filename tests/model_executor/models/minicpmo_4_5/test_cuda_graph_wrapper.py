@@ -69,7 +69,7 @@ def _small_hift() -> HiFTGenerator:
     return hift.eval().cuda()
 
 
-@pytest.mark.skipif(not current_platform.is_cuda(), reason="NVIDIA CUDA convolution profile")
+@pytest.mark.skipif(not torch.cuda.is_available() or not current_platform.is_cuda(), reason="NVIDIA CUDA required")
 @torch.inference_mode()
 def test_hift_fp16_decoder_keeps_excitation_and_spectra_in_fp32() -> None:
     torch.manual_seed(0)
