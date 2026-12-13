@@ -233,9 +233,17 @@ accounts for essentially all of it.
 So the cost is not the model, the frame loop, the vocoder, transfer, or any
 config knob swept here. It is the host path between steps: the scheduler tick,
 the engine-core IPC hop, and the synchronisation that closes each step before the
-next one is booked. Closing that needs changes in the step loop itself, and a
-profile that timestamps submit and completion per step rather than the model's
-interior.
+next one is booked.
+
+**Concurrency does not move it.** The same configuration measures 0.879 at C1
+and 0.877 at 16 prompts / C8. Eight sessions therefore cost nothing extra, which
+means single-request latency is already the saturated limit -- C8 was never
+queueing behind other sessions, and adding replicas or raising the sequence cap
+could not have helped. The RTF is per-request and must be lowered per-request.
+
+That also reframes the goal: 0.87 -> 0.5 is a 1.75x cut of one request's
+end-to-end time, and with Talker compute at 0.65% the only place that can come
+from is the per-step host round trip.
 
 ## Why the target is out of reach from configuration
 
