@@ -134,6 +134,12 @@ an invalid vLLM-Ascend key and never takes effect; it has to come in via
 `gpu_memory_utilization` 0.70 for Thinker is the practical ceiling on one card:
 at 0.85 stage 2 (Code2Wav) cannot start.
 
+The CUDA profile runs `max_num_seqs: 64` on every stage while the NPU profile
+pins 8. The 64 value does not port: with 64 on all three stages the server loads
+for 28 minutes and then stops making progress (log frozen mid-startup, process
+alive). Raising the cap at all also moved nothing -- 8 -> 16 -> 32 changed C1 by
+less than the run-to-run spread and left C8 flat.
+
 Code2Wav coalescing is not the gap either. Setting `generation_max_wait_ms: 0`
 with `generation_min_batch_size: 1` -- no latency spent waiting for a batch that
 never arrives at C1 -- measures 0.805 on 30 prompts against 0.783 for the same
