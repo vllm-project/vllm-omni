@@ -133,7 +133,10 @@ use private FP16 copies of the encoder weights. Waveform feature extraction,
 S3 codebook quantization and the returned speaker embedding use FP32. Each
 Code2Wav replica holds these FP16 weights alongside the original modules used
 by other consumers and fallback paths. Set the option to false to run the
-reference graph encoders with the original weights.
+reference graph encoders with the original weights. Startup initializes DSP
+constants in FP32 and warms the joint graph for each row count from one
+through the configured reference setup batch size, up to four. A batch
+size of one therefore captures the first singleton runtime reference shape.
 
 The CUDA connector sets `flow_reference_max_codec_frames` to 50. For a
 longer normalized reference, the flow encoder conditions on the contiguous
@@ -145,8 +148,9 @@ zero to use the full prompt for acoustic conditioning as well.
 The CUDA connector sets `flow_cache_suffix_frames` to 50 mel frames (one
 second). After a cache grows past the prompt length plus this suffix, it
 keeps its first prompt-length frames and its last 50. The Conformer appends
-new frames, so it retains the reference prefix and the newest second of
-generated history. The CFM estimator prepends new frames. For a 100-frame
+new frames. Its 50 Hz layers retain the reference prefix and the newest 50
+generated frames. Its 25 Hz layers retain the corresponding prefix and
+newest 25 generated frames in both copies of their packed cache. The CFM estimator prepends new frames. For a 100-frame
 acoustic reference it eventually retains the newest 100 frames and the last
 50 reference frames. The full reference still enters all five setup steps.
 Omitting the setting uses the model's 100-frame suffix.
@@ -799,7 +803,7 @@ on one L20X; the CUDA tuning is not qualified for other platforms.
 
 CUDA stages admit up to 64 sequences each. Talker admits fresh prefills in
 groups of four, waiting at most 100 ms while another request is running.
-Code2Wav waits up to 25 ms for four ready requests without an additional
+Code2Wav waits up to 12 ms for four ready requests without an additional
 regular-batch cap; sequence and token budgets still apply.
 Refill coalescing keeps its disabled backend default. These existing controls
 remain workload-specific: disabling all policies met the C64 target and lowered

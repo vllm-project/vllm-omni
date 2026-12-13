@@ -2486,12 +2486,7 @@ class WholeEulerCFMGraphWrapper:
         if not widths:
             return 0
         keys = [(b, w, o) for b in sorted(self._graph_batches(), reverse=True) for w in widths for o in grid]
-        # Capture final chunks after steady graphs so a tight graph budget
-        # prioritizes the common shapes.
         if tail_frames > 0:
-            # A 25-frame CUDA stream has 50 mel frames, or up to 56 at
-            # EOS with encoder lookahead. Keep larger prompt graphs on their
-            # regular grid and spend the existing tail slots on exactly 56.
             if (
                 self.device.type == "cuda"
                 and torch.version.hip is None

@@ -25,6 +25,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
+from vllm.utils.torch_utils import set_default_torch_dtype
 
 from vllm_omni.utils.device_copy import index_to_device
 
@@ -68,7 +69,6 @@ _SILENCE_TOKEN = 4218
 # than this many codec tokens overflows the PE slice (matrix_ac vs matrix_bd).
 _DEFAULT_RELPOS_MAX_POS = 5000
 _MAX_ENCODE_TOKEN_CAP = 1024
-# Default suffix in mel frames from stepaudio2 Token2wav.stream.
 _CACHE_TRIM_SUFFIX = 100
 _TIMESTEP_MAX_PERIOD = 10000
 # Short histories did not show a repeatable gain on Ascend 910B; only use
@@ -941,7 +941,6 @@ class BatchedToken2Wav(nn.Module):
         upsample = int(self.flow.up_rate)
         if mels.shape[1] != tokens.shape[1] * upsample:
             return tokens, mels
-        # Mels are log amplitudes. Select voiced frames within 40 dB of the peak.
         energy = mels.float().mul(2).exp().mean(dim=-1).reshape(*tokens.shape, upsample).mean(-1)
         voiced = (energy > energy.amax(dim=1, keepdim=True) * 1e-4).float()
         start = voiced.unfold(1, width, 1).sum(-1).argmax(-1, keepdim=True)
@@ -1023,7 +1022,7 @@ class BatchedToken2Wav(nn.Module):
     def warm_reference_tokenizer(self, *, samples: int, max_rows: int) -> None:
         """Capture S3 on its persistent feature stream for normalized runtime references."""
         device = self.speech_window.device
-        if device.type != "cuda" or torch.version.hip is not None or max_rows < 2 or not 1920 <= samples <= 30 * 24000:
+        if device.type != "cuda" or torch.version.hip is not None or max_rows < 1 or not 1920 <= samples <= 30 * 24000:
             return
         from .reference_audio_graph import NormalizedReferenceCudaGraph, SpeakerCudaGraph
         from .reference_dsp import reference_dsp_24k
@@ -1032,8 +1031,7 @@ class BatchedToken2Wav(nn.Module):
         tokenizer = core._s3_cuda_graph
         if tokenizer is None or not isinstance(core._spk_model, SpeakerCudaGraph):
             return
-        waveform = torch.zeros(samples, device="cpu", dtype=torch.float32)
-        with _autocast_disabled(device):
+        with set_default_torch_dtype(torch.float32), _autocast_disabled(device):
             if getattr(self, "_capture_reference_frontend", False):
                 combined = NormalizedReferenceCudaGraph(tokenizer, core._spk_model, samples, max_rows)
                 for rows in range(1, combined.max_rows + 1):
@@ -1043,7 +1041,8 @@ class BatchedToken2Wav(nn.Module):
                 self._normalized_reference_graph = combined
                 logger.info("MiniCPM-o joint reference frontend warmup: %s", combined.graph.get_cumulative_stats())
                 return
-            for rows in (1, max_rows):
+            waveform = torch.zeros(samples, device="cpu", dtype=torch.float32)
+            for rows in sorted({1, max_rows}):
                 mels, lengths, _, _ = reference_dsp_24k([waveform] * rows, device)
                 for _ in range(tokenizer.graph.min_capture_calls):
                     _, _, stream = tokenizer.submit(mels, lengths)
@@ -1206,6 +1205,23 @@ class BatchedToken2Wav(nn.Module):
     def _upsample_stride(self) -> int:
         stride = getattr(getattr(self.flow.encoder, "up_layer", None), "stride", None)
         return max(1, int(stride)) if stride is not None else 2
+
+    def _trim_conformer_cache(self, cache: torch.Tensor, prompt_len: int) -> torch.Tensor:
+        """Retain the reference and recent history at each Conformer layer's frame rate."""
+        suffix = self._flow_cache_suffix
+        frames = cache.size(-2)
+        keep = prompt_len + suffix
+        if frames <= keep:
+            return cache
+        split = len(self.flow.encoder.encoders)
+        trimmed = cache.new_empty((*cache.shape[:-2], keep, cache.size(-1)))
+        _copy_frame_segments(trimmed[split:], cache[split:], [(0, prompt_len), (frames - suffix, suffix)])
+        if split:
+            half = frames // 2
+            low = cache[:split, ..., :half, :].unsqueeze(-3)
+            copies = trimmed[:split].unflatten(-2, (2, keep // 2))
+            _copy_frame_segments(copies, low, [(0, prompt_len // 2), (half - suffix // 2, suffix // 2)])
+        return trimmed
 
     def _max_encode_token_frames(self, states: list[BatchedToken2WavState]) -> int:
         att = states[0].flow_cache.get("conformer_att_cache") if states else None
@@ -1608,7 +1624,6 @@ class BatchedToken2Wav(nn.Module):
                     logger.info("MiniCPM-o reserved one existing encoder graph slot for terminal chunks")
             if getattr(self, "_terminal_flow_graph", None) is not None and len(keys) >= 2:
                 prompt_width = int(features.speech_tokens.shape[1]) + lookahead
-                # Reference batching and continuation batching have separate row limits.
                 prompt_rows = min(max(graph.rows), setup_batch_limit or max(graph.rows))
                 probe_prompt = torch.zeros((prompt_rows, prompt_width), dtype=torch.long, device=att.device)
                 try:
@@ -2900,7 +2915,7 @@ class BatchedToken2Wav(nn.Module):
             "decode/cache_materialization",
             {"batch_size": batch_size, "prompt_frames": prompt_lengths},
         )
-        conformer_att = _trim_streaming_cache(conformer_att, prompt_len, self._flow_cache_suffix)
+        conformer_att = self._trim_conformer_cache(conformer_att, prompt_len)
         new_flow = self._split_flow_cache(
             {
                 "conformer_cnn_cache": conformer_cnn,
@@ -2912,8 +2927,11 @@ class BatchedToken2Wav(nn.Module):
             estimator_att_keep=att_keep,
         )
         for cache, row_prompt_len in zip(new_flow, prompt_lengths, strict=True):
-            for name in ("conformer_att_cache", "estimator_att_cache"):
-                cache[name] = _trim_streaming_cache(cache[name], row_prompt_len, self._flow_cache_suffix)
+            if row_prompt_len != prompt_len:
+                cache["conformer_att_cache"] = self._trim_conformer_cache(cache["conformer_att_cache"], row_prompt_len)
+            cache["estimator_att_cache"] = _trim_streaming_cache(
+                cache["estimator_att_cache"], row_prompt_len, self._flow_cache_suffix
+            )
         old_mel = self._hift_cache_batch(states, "mel")
         old_source = self._hift_cache_batch(states, "source")
         old_speech = self._hift_cache_batch(states, "speech")
@@ -3156,7 +3174,7 @@ class BatchedToken2Wav(nn.Module):
             assert conformer_cnn is not None and conformer_att is not None
             # A graphed solve already trimmed the estimator cache; trimming is idempotent.
             row_estimator_att = _trim_streaming_cache(row_estimator_att, prompt_lengths[row], self._flow_cache_suffix)
-            trimmed_att = _trim_streaming_cache(conformer_att, prompt_lengths[row], self._flow_cache_suffix)
+            trimmed_att = self._trim_conformer_cache(conformer_att, prompt_lengths[row])
             owned_att = trimmed_att.clone() if trimmed_att is conformer_att else trimmed_att
             new_flow.append(
                 {

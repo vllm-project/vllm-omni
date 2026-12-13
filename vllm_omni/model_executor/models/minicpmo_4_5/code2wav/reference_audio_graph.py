@@ -30,7 +30,6 @@ def _fp16_encoder(module: torch.nn.Module, config: VllmConfig) -> torch.nn.Modul
     param = next(module.parameters(), None)
     if param is None or not param.is_cuda or torch.version.hip is not None:
         return None
-    # CAM++ is cached across consumers and S3 also has an eager input path.
     encoder = deepcopy(module).half()
     logger.info("MiniCPM-o CUDA reference encoder %s uses FP16 weights", type(module).__name__)
     return encoder
@@ -209,14 +208,10 @@ class NormalizedReferenceCudaGraph:
         embeddings = self.embed_speaker(features)
         caller.wait_stream(stream)
         self._layout = (codes.shape[1], embeddings.shape[1], prompt.shape[2], codes.dtype, embeddings.dtype)
-        # S3 codebook indices are exactly representable in FP32. The graph
-        # manager returns an owned packed output even when a later call replays.
         return torch.cat((codes.float(), embeddings, prompt.flatten(1)), dim=1)
 
     @torch.inference_mode()
     def __call__(self, wave: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Startup and serving can enter on different streams. EncoderCudaGraph
-        # keys its captures by stream, so give this frontend one replay stream.
         caller = torch.cuda.current_stream(wave.device)
         stream = self._replay_stream
         stream.wait_stream(caller)

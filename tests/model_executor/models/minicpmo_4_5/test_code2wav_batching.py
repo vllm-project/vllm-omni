@@ -128,6 +128,8 @@ def test_encoder_precapture_failure_is_not_reported_as_lazy_fallback():
 
 
 class _FakeEncoder(nn.Module):
+    encoders = ()
+
     def __init__(self):
         super().__init__()
         self.calls: list[int] = []
@@ -2904,3 +2906,38 @@ def test_flow_cache_suffix_retains_both_sides_of_each_row():
     output = _trim_streaming_cache(cache, prompt_len=6, suffix=4)
     torch.testing.assert_close(output, torch.cat((cache[:, :6], cache[:, -4:]), dim=1))
     assert _trim_streaming_cache(cache, prompt_len=18, suffix=4) is cache
+
+
+@pytest.mark.parametrize("ragged", [False, True])
+def test_conformer_continuation_retains_prompt_and_latest_history_at_both_rates(ragged):
+    adapter = BatchedToken2Wav(_FakeToken2Wav(), connector_config={"flow_cache_suffix_frames": 4})
+    _enable_fake_ragged_kernel(adapter)
+    encoder = adapter.flow.encoder
+    encoder.encoders = (object(),)
+    encoder.pre_lookahead_layer = SimpleNamespace(pre_lookahead_len=3)
+
+    def forward_chunk(xs, last_chunk=False, cnn_cache=None, att_cache=None):
+        current = xs if last_chunk else xs[:, :-3]
+        low = current[None, :, None]
+        high = low.repeat_interleave(2, dim=-2)
+        if att_cache is not None:
+            low = torch.cat((att_cache[:1, ..., : att_cache.size(-2) // 2, :], low), dim=-2)
+            high = torch.cat((att_cache[1:], high), dim=-2)
+        packed = torch.cat((low.repeat(1, 1, 1, 2, 1), high))
+        return current.repeat_interleave(2, dim=1), xs[:, :1].transpose(1, 2).contiguous(), packed
+
+    encoder.forward_chunk = forward_chunk
+    prompt = adapter.prepare_prompt("shared", "/fake/prompt.wav")
+    states = adapter.setup_batch(prompt, 2)
+    for step in range(3):
+        starts = (10 + 10 * step, 50 + 10 * step)
+        tokens = [torch.arange(starts[0], starts[0] + 5), torch.arange(starts[1], starts[1] + (6 if ragged else 5))]
+        if ragged:
+            _, states = adapter.decode_ragged_batch(tokens, prompt, states, last_chunks=[False, False])
+        else:
+            _, states = adapter.decode_batch(torch.stack(tokens), prompt, states, last_chunk=False)
+        for row, state in zip(tokens, states, strict=True):
+            expected = torch.cat((prompt.speech_tokens.flatten(), row[-5:-3])).float()
+            packed = state.flow_cache["conformer_att_cache"][:, 0, 0, :, 0]
+            torch.testing.assert_close(packed[0], expected.repeat(2))
+            torch.testing.assert_close(packed[1], expected.repeat_interleave(2))

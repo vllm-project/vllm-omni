@@ -12,8 +12,6 @@ def _build_sorted_logits(
     row = tl.program_id(0).to(tl.int64)
     ids = tl.arange(0, block)
     values = tl.load(logits + row * vocab + ids, ids < vocab, -float("inf"))
-    # Torch descending topk orders NaNs before +inf. Keep the original kth
-    # value for the nonfinite-row fallback in the mask kernel.
     nans = tl.sum((values != values).to(tl.int32), 0)
     top = tl.topk(tl.where(values == values, values, float("inf")), top_width)
     kth = tl.max(tl.where(tl.arange(0, top_width) == k - 1, top, -float("inf")), 0)
@@ -70,7 +68,6 @@ def _draw_frame_noise(probabilities, noise, cursor, output, vocab: tl.constexpr,
     prob = tl.load(probabilities + row * vocab + ids, ids < vocab, other=0.0)
     sample = tl.load(noise + (frame * tl.num_programs(0) + row) * vocab + ids, ids < vocab, other=1.0)
     scores = tl.div_rn(prob, sample)
-    # Torch argmax returns the first NaN, otherwise the first maximum.
     nan_index = tl.min(tl.where((ids < vocab) & (scores != scores), ids, vocab), 0)
     maximum = tl.max(tl.where((ids < vocab) & (scores == scores), scores, -float("inf")), 0)
     winner = tl.min(tl.where((ids < vocab) & (scores == maximum), ids, vocab), 0)

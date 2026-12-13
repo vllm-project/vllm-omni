@@ -2369,12 +2369,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             for width in sorted(w for w in widths if w > 0):
                 draws = torch.empty((rows, width), dtype=torch.float32, device=target)
                 fill_exponential_rows(draws, generators, list(range(rows)))
-            # Device-indexed K-step noise uses a separate Triton specialization.
             steps = torch.empty((frames, rows, _CODEC_VOCAB_SIZE), dtype=torch.float32, device=target)
             fill_exponential_steps(steps, tuple(generators))
             if rows == 1:
-                # Each request can override the checkpoint's top-k and top-p.
-                # A single dynamic-k specialization covers the small-k nucleus path.
                 from .ops.codec_nucleus import draw_frame_noise
 
                 scores = _truncate_codec_logits(torch.zeros_like(steps[0]), top_k=32, top_p=0.5)
@@ -2861,8 +2858,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 self._cuda_kstep_rng_offsets,
                 getattr(self, "_cuda_kstep_rng_increment", 0),
             )
-        # Snapshot each reusable workspace once. The output rows own disjoint
-        # slices and outlive rebinding the workspace to other requests.
         tokens = workspace.tokens.T.clone(memory_format=torch.contiguous_format)
         emits = workspace.emits.T.clone(memory_format=torch.contiguous_format)
         deltas = list(tokens.unsqueeze(-1).unbind())

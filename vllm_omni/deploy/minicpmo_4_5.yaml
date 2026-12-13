@@ -198,7 +198,6 @@ platforms:
           # BatchedToken2Wav owns its caches; omit unused upstream chunk buffers
           # before device placement, saving about 1.04 GiB per FP16 replica.
           cfm_drop_upstream_att_buffer: true
-          # CAM++ embeds the full reference. Bound the flow encoder and CFM's acoustic history.
           flow_reference_max_codec_frames: 50
           flow_cuda_relative_sdpa: true
     # Private MPS for colocated CUDA stages. NPU does not read this block.

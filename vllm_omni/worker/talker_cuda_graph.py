@@ -79,7 +79,6 @@ class FlashAttentionKVTransaction:
             source = self.slots[name]
             key = (id(source), cache.shape[0], cache.shape[2])
             if key not in slot_groups:
-                # Framewise warmup and capture both start at cursor zero.
                 selected = source[:, 0] if first_frame_only else source
                 slots = selected.reshape(-1).long()
                 slots = torch.unique(slots[slots >= 0])
@@ -293,9 +292,6 @@ class CUDANarrowStep:
                         for generator in generators:
                             if generator is not None:
                                 graph.register_generator_state(generator)
-                        # Reuse the warmed side stream after the caller restored
-                        # KV and sampling state. Online shape admission should
-                        # not flush the process's device and pinned host caches.
                         stream.wait_stream(current)
                         with torch.cuda.stream(stream):
                             graph.capture_begin()
@@ -435,7 +431,7 @@ def _run_cuda_framewise_step(
         binding = owner._cuda_kstep_binding
         owner._cuda_kstep_binding = (mini, *binding[1:])
         try:
-            upload_frame(cursor, narrow, workspace, mini)
+            upload_frame(cursor, narrow)
             hidden = model.tts_model(
                 input_ids=None,
                 positions=narrow.positions,
