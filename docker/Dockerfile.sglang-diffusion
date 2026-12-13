@@ -42,8 +42,10 @@ ARG VLLM_VERSION=0.34.0
 ENV VLLM_OMNI_VENV=/opt/vllm-omni-benchmark
 ENV VLLM_OMNI_VERSION_OVERRIDE=0.0.0
 WORKDIR /opt/vllm-omni
-COPY . .
-RUN python3 -m venv "${VLLM_OMNI_VENV}" \
+COPY pyproject.toml setup.py README.md ./
+COPY requirements/ requirements/
+RUN mkdir -p vllm_omni \
+    && python3 -m venv "${VLLM_OMNI_VENV}" \
     && VLLM_OMNI_TARGET_DEVICE=cuda VLLM_OMNI_VERSION_OVERRIDE=0.0.0 \
         "${VLLM_OMNI_VENV}/bin/python" -m pip install --upgrade-strategy only-if-needed \
         "vllm[bench]==${VLLM_VERSION}" \
@@ -52,6 +54,10 @@ RUN python3 -m venv "${VLLM_OMNI_VENV}" \
         "pytest-asyncio==1.4.0" \
         "pytest-xdist==3.8.0" \
         pytest-timeout
+COPY . .
+RUN VLLM_OMNI_TARGET_DEVICE=cuda VLLM_OMNI_VERSION_OVERRIDE=0.0.0 \
+    "${VLLM_OMNI_VENV}/bin/python" -m pip install --no-deps --force-reinstall -e .
+
 # Fail the image build when custom JSONL cannot import bench extras.
 # GPU jobs repeat this check; a missing extra must not reach a GPU worker.
 RUN CUDA_VISIBLE_DEVICES="" HF_HUB_OFFLINE=1 \

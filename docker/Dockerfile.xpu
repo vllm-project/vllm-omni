@@ -34,16 +34,23 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 WORKDIR /workspace/vllm-omni
-COPY . .
+COPY pyproject.toml setup.py README.md ./
+COPY requirements/ requirements/
+COPY tools/build_gradio_pillow13.py tools/
+COPY tools/gradio_pillow13/ tools/gradio_pillow13/
 
 ENV VLLM_OMNI_TARGET_DEVICE=xpu
 # Keep the upstream oneCCL, torch and Triton packages paired. The final
 # vLLM XPU wheel requires triton==3.9.0+xpu; installing the old triton-xpu
 # overlay would replace that runtime with an incompatible version.
 RUN --mount=type=cache,target=/root/.cache/uv \
+    mkdir -p vllm_omni && \
     python3 tools/build_gradio_pillow13.py --output-dir /tmp/gradio-pillow13 && \
-    uv pip install --no-build-isolation --excludes <(printf "torch\ntriton-xpu\n") \
+    VLLM_OMNI_VERSION_OVERRIDE=0.0.0 uv pip install --no-build-isolation --excludes <(printf "torch\ntriton-xpu\n") \
     /tmp/gradio-pillow13/gradio-6.31.0+omni.pillow13-py3-none-any.whl ".[dev]"
+
+COPY . .
+RUN uv pip install --no-deps --no-build-isolation --reinstall-package vllm-omni .
 
 FROM vllm-omni AS vllm-omni-openai
 

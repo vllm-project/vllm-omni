@@ -423,6 +423,9 @@ def test_backend_comparison_pipeline_has_only_required_jobs() -> None:
     assert diffusion["agents"] == {"queue": "medium_cpu_queue_premerge"}
     diffusion_command = "\n".join(diffusion["commands"])
     assert "docker/Dockerfile.sglang-diffusion" in diffusion_command
+    assert "docker buildx build" in diffusion_command
+    assert "--cache-from" in diffusion_command and "--cache-to" in diffusion_command
+    assert "manual-sglang-diffusion-build-cache" in diffusion_command
     assert "${BUILDKITE_COMMIT}-sglang-diffusion" in diffusion_command
     assert "sglang-omni" not in diffusion_command
     omni_command = "\n".join(build["commands"])

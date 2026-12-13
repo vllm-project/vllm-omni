@@ -42,11 +42,15 @@ steps:
       - 'test "$$(git rev-parse HEAD)" = "$${BACKEND_COMPARISON_COMMIT}"'
       - "aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7"
       - >-
-        docker build --progress=plain --file docker/Dockerfile.sglang-diffusion
+        docker buildx inspect vllm-omni-comparison-builder >/dev/null 2>&1 ||
+        docker buildx create --name vllm-omni-comparison-builder --driver docker-container
+      - >-
+        docker buildx build --progress=plain --file docker/Dockerfile.sglang-diffusion
+        --builder vllm-omni-comparison-builder
         --build-arg SGLANG_IMAGE=lmsysorg/sglang:v1.0.0@sha256:e48aa4d5616bcd0c6e817a91625b0664148b389be8d542fc987021ac8a0a2475
-        -t vllm-omni-ci-sglang-diffusion .
-      - "docker tag vllm-omni-ci-sglang-diffusion public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:${BUILDKITE_COMMIT}-sglang-diffusion"
-      - "docker push public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:${BUILDKITE_COMMIT}-sglang-diffusion"
+        --cache-from type=registry,ref=public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:manual-sglang-diffusion-build-cache
+        --cache-to type=registry,ref=public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:manual-sglang-diffusion-build-cache,mode=min,ignore-error=true
+        --push -t public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:${BUILDKITE_COMMIT}-sglang-diffusion .
     agents:
       queue: medium_cpu_queue_premerge
 

@@ -386,7 +386,11 @@ def test_weekly_pins_are_declared_at_first_use():
         for i, (op, body) in enumerate(diffusion_body)
         if op == "RUN" and "check_vllm_runtime.py --benchmark-client" in body
     )
-    assert vllm_arg < client_install < client_check
+    diffusion_checkout = diffusion_body.index(("COPY", ". ."))
+    diffusion_reinstall = next(
+        i for i, (op, body) in enumerate(diffusion_body) if op == "RUN" and "--no-deps --force-reinstall" in body
+    )
+    assert vllm_arg < client_install < diffusion_checkout < diffusion_reinstall < client_check
     assert '"${VLLM_OMNI_VENV}/bin/python" -m pip install' in diffusion_body[client_install][1]
     assert '"${VLLM_OMNI_VENV}/bin/python"' in diffusion_body[client_check][1]
     npu = (ROOT / "docker/Dockerfile.comparison-npu").read_text()
