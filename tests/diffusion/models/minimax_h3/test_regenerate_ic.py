@@ -3,23 +3,22 @@
 """IC release grids, independent noise, sequential fusion and real sampler inputs."""
 
 import json
-from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 import torch
 from safetensors.torch import save_file
+from torch import nn
 
 from vllm_omni.diffusion.data import resolve_model_class_name
-from vllm_omni.diffusion.models.minimax_h3 import regenerate_ic as ic
 from vllm_omni.diffusion.models.minimax_h3.packed_tokens import minimax_h3_pack_audio_latent
 from vllm_omni.diffusion.models.minimax_h3.sampling import MiniMaxH3Model, MiniMaxH3ModelBatch
+from vllm_omni.diffusion.models.regenerate_ic import adapter as ic
 from vllm_omni.diffusion.sampler import ModelEvaluation, SamplingState
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_extras import get_video_generation_defaults
-from vllm_omni.model_extras.minimax_h3 import IC_MODEL_ID
+from vllm_omni.model_extras.regenerate_ic import IC_MODEL_ID
 
-from .test_minimax_h3_regenerate import _draft_conditioning, _regenerate_pipeline, _sampling, _write_bundle
 from .test_minimax_h3_step_execution import _make_branch, _SegmentMeanModel
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
@@ -33,7 +32,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
         (8, [1.0, 0.99391, 0.984288, 0.966064, 0.923077, 0.834942, 0.696852, 0.468753, 0]),
     ],
 )
-def test_ic_release_grids_are_not_the_original_regenerate_grid(steps, expected):
+def test_ic_release_grids(steps, expected):
     assert ic.ic_shifted_sigmas(steps) == pytest.approx(expected, abs=1e-6)
 
 
@@ -62,13 +61,86 @@ def test_refinement_places_prior_rows_on_each_noise_device():
     assert torch.equal(audio, torch.zeros_like(audio))
 
 
+def _ic_pipeline(adapter):
+    from vllm_omni.diffusion.models.minimax_h3.latent_upscaler import MiniMaxH3LatentUpscaleTarget
+    from vllm_omni.diffusion.models.regenerate_ic.pipeline import RegenerateH3Pipeline
+
+    pipeline = object.__new__(RegenerateH3Pipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.device = torch.device("cpu")
+    pipeline.default_video_shift = 12.0
+    pipeline.default_audio_shift = 3.0
+    pipeline.load_vae_encoder = True
+    pipeline.od_config = SimpleNamespace(cache_backend="none", additional_config={}, step_execution=False)
+    pipeline._refinement_adapter = adapter
+    pipeline._quality_policy = SimpleNamespace(resolve=lambda **_kwargs: SimpleNamespace(cache_dit=None))
+    pipeline._cache_dit_runtime = SimpleNamespace(prepare=lambda _plan: None)
+    pipeline._validate_refine_token_budget = lambda **_kwargs: None
+    requested = {}
+
+    def resolve_upscale(extra, *, latent_h, latent_w):
+        requested["upscale"] = (extra["latent_upscale"], latent_h, latent_w)
+        return MiniMaxH3LatentUpscaleTarget(latent_height=8, latent_width=12, scale=2.0)
+
+    pipeline._resolve_latent_upscale = resolve_upscale
+    return pipeline, requested
+
+
+def _draft_conditioning(*, video_mask=None, audio=True):
+    from vllm_omni.model_executor.models.minimax_h3.conditioning import MiniMaxH3EncoderConditioning
+
+    latent_t, height, width, audio_t = 2, 64, 96, 3
+    rows = latent_t * (height // 32) * (width // 32)
+    return MiniMaxH3EncoderConditioning(
+        hidden_states=torch.zeros(5, 4, dtype=torch.bfloat16),
+        token_tags=torch.ones(5, dtype=torch.long),
+        task="ref2va",
+        height=height,
+        width=width,
+        num_frames=124,
+        latent_t=latent_t,
+        audio_t=audio_t,
+        video_edit_clean_rows=torch.linspace(-1, 1, rows * 96).reshape(rows, 96),
+        video_edit_mask=torch.zeros(latent_t, 4, 6) if video_mask is None else video_mask,
+        audio_edit_clean_rows=torch.full((2 * audio_t, 32), 0.75) if audio else None,
+        audio_edit_mask=torch.zeros(2, audio_t) if audio else None,
+        audio_edit_source_t=audio_t if audio else 0,
+    )
+
+
+def _sampling(**extra):
+    return SimpleNamespace(
+        extra_args=extra,
+        quality=None,
+        seed=17,
+        num_outputs_per_prompt=1,
+        lora_request=None,
+        lora_scale=1.0,
+        num_inference_steps=None,
+    )
+
+
 def _bundle(root):
-    original = _write_bundle(root)
-    lora = {
-        k: v.repeat((128, 1) if k.endswith(".lora_A.weight") else (1, 128))
-        / (1 if k.endswith(".lora_A.weight") else 128)
-        for k, v in original.items()
+    targets = {
+        "attn.to_q": (8, 8),
+        "attn.to_k": (8, 8),
+        "attn.to_v": (8, 8),
+        "attn.to_out.0": (8, 8),
+        "ff.net.0.proj": (32, 8),
+        "ff.net.2": (8, 16),
     }
+    roots = ("transformer_blocks.0", "transformer_blocks.1", "token_refiner.refiner_blocks.0")
+    generator = torch.Generator().manual_seed(0)
+    lora = {}
+    for layer in roots:
+        for target, (out_features, in_features) in targets.items():
+            stem = f"transformer.{layer}.{target}"
+            lora[stem + ".lora_A.weight"] = torch.randn(384, in_features, generator=generator)
+            lora[stem + ".lora_B.weight"] = torch.randn(out_features, 384, generator=generator) / 128
+    (root / "lora").mkdir()
+    upscaler = root / ic.IC_UPSCALER_FILE
+    upscaler.parent.mkdir()
+    upscaler.touch()
 
     save_file(lora, str(root / ic.IC_LORA_FILE), metadata={"format": "lora"})
     (root / "config.json").write_text(
@@ -136,13 +208,12 @@ def test_ic_uses_released_silence_and_rejects_other_durations(tmp_path):
 def test_ic_output_keeps_center_rows_of_the_aligned_canvas(tmp_path, width, height, aligned, top):
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import _minimax_h3_output_canvas
 
-    pipeline, _ = _regenerate_pipeline(_bundle(tmp_path))
+    pipeline, _ = _ic_pipeline(_bundle(tmp_path))
     del pipeline._resolve_latent_upscale
     pipeline.latent_upscaler = object()
-    pipeline._regenerate_silence_rows = lambda *_args, **_kwargs: torch.zeros(6, 32)
-    source = replace(_draft_conditioning(), task="ref2va")
+    source = _draft_conditioning()
     sampling = _sampling(latent_upscale={"height": height, "width": width})
-    context = pipeline._prepare_regenerate_inputs(source, sampling)
+    context = pipeline._prepare_refinement_inputs(source, sampling, num_steps=3)
     target = context["latent_upscale"]
     assert (target.height, target.width) == (aligned, width)
     assert _minimax_h3_output_canvas(context, target) == (height, width)
@@ -178,11 +249,10 @@ def test_direct_ic_routing_and_default_refinement_are_up3():
 
 
 def test_regenerate_preserved_audio_is_ready_for_the_decoder_device(tmp_path):
-    pipeline, _ = _regenerate_pipeline(_bundle(tmp_path))
+    pipeline, _ = _ic_pipeline(_bundle(tmp_path))
     pipeline.device = torch.device("meta")
-    pipeline._regenerate_silence_rows = lambda *_args, **_kwargs: torch.zeros(6, 32)
-    context = pipeline._prepare_regenerate_inputs(replace(_draft_conditioning(), task="ref2va"), _sampling())
-    assert context["regenerate_output_audio"].device == pipeline.device
+    context = pipeline._prepare_refinement_inputs(_draft_conditioning(), _sampling(), num_steps=3)
+    assert context["source_audio_latent"].device == pipeline.device
 
 
 def test_ic_registry_formats_native_video_audio_and_metadata(tmp_path):
@@ -202,28 +272,37 @@ def test_ic_registry_formats_native_video_audio_and_metadata(tmp_path):
 
 
 def test_ic_wrapper_preserves_caller_media_and_sampling(monkeypatch):
-    from vllm_omni.diffusion.models.minimax_h3.pipeline_regenerate_h3 import (
+    from vllm_omni.diffusion.models.regenerate_ic.pipeline import (
         MiniMaxH3Pipeline,
         RegenerateH3Pipeline,
     )
 
-    monkeypatch.setattr(MiniMaxH3Pipeline, "_prepare_request_inputs", lambda self, prompt, sampling: (prompt, sampling))
     pipeline = object.__new__(RegenerateH3Pipeline)
+    pipeline._refinement_adapter = SimpleNamespace(check_request=lambda _: 3)
+    prepared_calls = []
+
+    def local(self, prompt, sampling, *, refine_source_video):
+        prepared_calls.append((prompt, sampling, refine_source_video))
+        return _draft_conditioning(), None
+
+    monkeypatch.setattr(MiniMaxH3Pipeline, "_prepare_local_conditioning", local)
+    monkeypatch.setattr(RegenerateH3Pipeline, "_prepare_refinement_inputs", lambda self, *_args, **_kw: {})
     sampling = _sampling()
     original_extra = dict(sampling.extra_args)
-    prompt = {"prompt": "workbench", "multi_modal_data": {"source_video": "draft.mp4"}}
-    prepared, prepared_sampling = pipeline._prepare_request_inputs(prompt, sampling)
-    assert prompt["multi_modal_data"] == {"source_video": "draft.mp4"}
+    prompt = {"prompt": "A home video of a workbench", "multi_modal_data": {"source_video": "camera.mp4"}}
+    pipeline._prepare_request_inputs(prompt, sampling)
+    prepared, prepared_sampling, is_refinement = prepared_calls[0]
+    assert prompt["multi_modal_data"] == {"source_video": "camera.mp4"}
     assert sampling.extra_args == original_extra
-    assert prepared["multi_modal_data"]["video"] == ["draft.mp4"]
+    assert prepared["multi_modal_data"]["video"] == ["camera.mp4"]
     assert prepared_sampling.extra_args["task"] == "ref2va"
-    assert prepared_sampling.extra_args["regenerate_ic"] is True
+    assert is_refinement
 
 
 @pytest.mark.parametrize("typed_cache", [False, True])
 def test_ic_constructor_disables_adaln_cache_for_both_config_forms(tmp_path, monkeypatch, typed_cache):
     from vllm_omni.diffusion.data import DiffusionCacheConfig, OmniDiffusionConfig
-    from vllm_omni.diffusion.models.minimax_h3.pipeline_regenerate_h3 import (
+    from vllm_omni.diffusion.models.regenerate_ic.pipeline import (
         MiniMaxH3Pipeline,
         RegenerateH3Pipeline,
     )
@@ -238,14 +317,14 @@ def test_ic_constructor_disables_adaln_cache_for_both_config_forms(tmp_path, mon
     def init(self, **kwargs):
         self.load_text_encoder = True
         self.load_vae_encoder = True
-        self._regenerate = object()
+        self._refinement_adapter = object()
 
     monkeypatch.setattr(MiniMaxH3Pipeline, "__init__", init)
     RegenerateH3Pipeline(od_config=config)
     assert config.cache_config["minimax_h3_adaln_cache"] is False
     assert config.cache_config["minimax_h3_adaln_offload"] is False
     assert config.task_type == "ref2va"
-    assert config.lora_path == str(tmp_path)
+    assert config.lora_path is None
 
 
 def test_native_embedding_interpolates_the_distinct_endpoint_profile():
@@ -302,8 +381,7 @@ def test_ic_build_and_denoise_keep_reference_anchor_and_audio_fixed(tmp_path):
     from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denoise_loop
 
     adapter = _bundle(tmp_path)
-    pipeline, _ = _regenerate_pipeline(adapter)
-    pipeline._regenerate_silence_rows = lambda *_args, **_kwargs: torch.zeros(6, 32)
+    pipeline, _ = _ic_pipeline(adapter)
 
     class HyperflowModel(_SegmentMeanModel):
         hyperflow_gate = 0.25
@@ -312,17 +390,17 @@ def test_ic_build_and_denoise_keep_reference_anchor_and_audio_fixed(tmp_path):
     pipeline.transformer = model
     pipeline._transformer_for_task = lambda _: model
     pipeline.partition = "ref2va"
-    source = replace(_draft_conditioning(), task="ref2va")
+    source = _draft_conditioning()
     counted = {}
     pipeline._validate_refine_token_budget = lambda **kwargs: counted.update(kwargs)
-    context = pipeline._prepare_regenerate_inputs(source, _sampling())
+    context = pipeline._prepare_refinement_inputs(source, _sampling(), num_steps=3)
     assert context["task"] == "ref2va"
     assert context["video_shift"] == 12.0
     assert context["num_steps"] == 3
     assert torch.equal(context["visual_condition"], source.video_edit_clean_rows)
     assert context["ref_blocks"] == [{"kind": "video", "latent_t": 2, "latent_h": 4, "latent_w": 6, "ref_audio_t": 0}]
     assert counted["ref_blocks"] == context["ref_blocks"]
-    assert torch.equal(context["regenerate_output_audio"], torch.full((2, 32, 3), 0.75))
+    assert torch.equal(context["source_audio_latent"], torch.full((2, 32, 3), 0.75))
 
     kwargs = pipeline._denoise_kwargs(context)
     kwargs.update(latent_h=8, latent_w=12)
@@ -351,16 +429,71 @@ def test_ic_build_and_denoise_keep_reference_anchor_and_audio_fixed(tmp_path):
     assert torch.equal(audio, torch.zeros_like(audio))
 
 
-def test_bundle_with_both_adapters_selects_ic_and_keeps_custom_grids_out(tmp_path):
-    from vllm_omni.diffusion.models.minimax_h3.regenerate import resolve_regenerate_adapter
-
-    _bundle(tmp_path)
-    model = SimpleNamespace(arch=SimpleNamespace(attention_head_dim=4, num_layers=2, token_refiner_num_layers=1))
-    adapter = resolve_regenerate_adapter(SimpleNamespace(lora_path=str(tmp_path)), model)
-    assert adapter.is_ic
+def test_ic_refuses_custom_grids_and_cfg(tmp_path):
+    adapter = _bundle(tmp_path)
     assert adapter.check_request(_sampling()) == 3
     for key, value in [("sigmas", [1.0, 0.0]), ("guidance_scale", 2.0)]:
         sampling = _sampling()
         setattr(sampling, key, value)
         with pytest.raises(OmniClientError):
             adapter.check_request(sampling)
+
+
+def test_prepare_edit_video_cover_crops_instead_of_stretching(monkeypatch, tmp_path):
+    from vllm_omni.model_executor.models.minimax_h3 import reference_video
+
+    commands: list[list[str]] = []
+    monkeypatch.setattr(reference_video, "_probe_video", lambda _path: {"frame_count": 121, "audio_codecs": ()})
+    monkeypatch.setattr(reference_video.subprocess, "run", lambda command, **_kwargs: commands.append(command))
+    for cover in (False, True):
+        reference_video.prepare_edit_video(
+            tmp_path / "draft.mp4",
+            target_width=1344,
+            target_height=768,
+            target_frame_count=124,
+            workdir=str(tmp_path / "prepared"),
+            cover=cover,
+        )
+    stretched, covered = (command[command.index("-vf") + 1] for command in commands)
+    assert "scale=1344:768:flags=lanczos" in stretched and "crop" not in stretched
+    assert "scale=1344:768:force_original_aspect_ratio=increase:flags=bilinear,crop=1344:768" in covered
+    assert covered.endswith("tpad=stop_mode=clone:stop=-1")
+
+
+def test_draft_is_upscaled_once_for_every_output_seed():
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import MiniMaxH3Pipeline
+
+    pipeline = object.__new__(MiniMaxH3Pipeline)
+    nn.Module.__init__(pipeline)
+    pipeline.load_vae_decoder = False
+    draft, silence = torch.zeros(1, 24, 2, 4, 6), torch.zeros(2, 32, 3)
+    target = SimpleNamespace(height=128, width=192)
+    pipeline._prepare_request_inputs = lambda _prompt, _sampling: {
+        "num_outputs": 2,
+        "seed": 5,
+        "latent_upscale": target,
+        "latent_refine": object(),
+        "refine_source_latents": (draft, silence),
+        "source_audio_latent": None,
+        "preencode_mp4": False,
+    }
+    pipeline._denoise_kwargs = lambda _context: {}
+    upscaled, refined = [], []
+
+    def upscale(video_latent, requested):
+        assert video_latent is draft and requested is target
+        upscaled.append(torch.ones(1, 24, 2, 8, 12))
+        return upscaled[-1]
+
+    def refine(video_latent, audio_latent, *, context, seed):
+        assert video_latent is upscaled[0] and audio_latent is silence
+        refined.append(seed)
+        return video_latent + seed, audio_latent
+
+    pipeline._upscaled_latent = upscale
+    pipeline._refined_latents = refine
+    output = pipeline.forward(SimpleNamespace(prompts=["draft"], sampling_params=SimpleNamespace()))
+
+    assert len(upscaled) == 1 and refined == [5, 6]
+    videos = output.output["payload"]["trajectory"]["latents"]["video"]
+    assert [float(video[0, 0, 0, 0, 0]) for video in videos] == [6.0, 7.0]

@@ -108,9 +108,7 @@ from vllm_omni.model_extras.ming_image import (
 )
 from vllm_omni.model_extras.minimax_h3 import (
     get_pika_h3_video_generation_defaults,
-    get_regenerate_ic_video_generation_defaults,
     is_pika_h3_model,
-    is_regenerate_ic_model,
     minimax_h3_transformer_subfolder,
 )
 from vllm_omni.model_extras.pan2 import (
@@ -123,6 +121,7 @@ from vllm_omni.model_extras.qwen_image_21 import (
 from vllm_omni.model_extras.qwen_image_21 import (
     build_image_to_image_prompt as build_qwen_image_21_image_to_image_prompt,
 )
+from vllm_omni.model_extras.regenerate_ic import get_regenerate_ic_video_generation_defaults, is_regenerate_ic_model
 from vllm_omni.model_extras.sana_video import SANA_VIDEO_EXTRA_BODY_PARAMS
 from vllm_omni.model_extras.sensenova_u1 import (
     SENSENOVA_U1_EXTRA_BODY_PARAMS,

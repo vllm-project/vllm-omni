@@ -1,20 +1,19 @@
 # Open-H3-Regenerate-2K-IC
 
-Refine a 1344×768 draft to 2560×1440 with Open-H3-Regenerate-2K-IC. The
+Refine a 1344×768 source video to 2560×1440 with Open-H3-Regenerate-2K-IC. The
 three-step `up3` preset is the default. The example runs on one B300 using
-the original H3 VAE and carries the draft soundtrack into the output.
+the original H3 VAE and carries the source soundtrack into the output.
 
-## 1. Get a draft
+## 1. Prepare a source MP4
 
-Follow the [Pika H3 Flex recipe](../MiniMaxAI/Pika-H3-Flex.md#generate-a-draft)
-to create `pika-draft.mp4` and `prompt.txt`. IC expects 124 frames at
-24 fps and uses the original prompt. If you are reusing the same GPU, stop
-the Pika server before starting IC.
+Place a 1344×768 MP4 with 124 frames at 24 fps at `source.mp4`. Save a
+description of its scene in `prompt.txt`. You can use an existing clip or
+generate one with the [Pika H3 Flex recipe](../MiniMaxAI/Pika-H3-Flex.md#generate-a-draft).
+If you reuse a GPU occupied by the generator, stop that server before starting IC.
 
 ## 2. Download the IC assets
 
-Use the same vLLM-Omni CUDA environment as for Pika, with the Hugging Face
-`hf` CLI available. Run the download and serve commands from the same
+Use a vLLM-Omni CUDA environment with the Hugging Face `hf` CLI available. Run the download and serve commands from the same
 working directory. The models go into `./models`.
 
 ```bash
@@ -51,14 +50,13 @@ The token limit counts the draft, the output canvas, and conditioning
 together. IC loads its own adapters and uses local encoding. Leave request
 LoRA, custom sigma grids, CFG, and approximate caches unset.
 
-## 4. Refine the draft
+## 4. Refine the source
 
 ```bash
 curl --fail-with-body --max-time 3600 http://127.0.0.1:8001/v1/videos/sync \
   --form-string "prompt=$(cat prompt.txt)" \
-  -F 'source_video=@pika-draft.mp4' -F 'size=1344x768' \
+  -F 'source_video=@source.mp4' -F 'size=1344x768' \
   -F 'num_frames=124' -F 'fps=24' -F 'seed=42' \
-  -F 'extra_params={"regenerate":true}' \
   --output ic-2k.mp4
 ```
 
@@ -67,13 +65,10 @@ IC outputs 2560×1440. Set `num_inference_steps=4` for `up4` or `8` for
 `hf8`. The linked B300 run covers `up3`.
 
 Use the [UHD request](Open-H3-Regenerate-2K-IC-B300.md) to refine the same
-draft directly to 3840×2160.
+video directly to 3840×2160.
 
 ## Validation
 
 The [B300 recording and reproduction files](https://github.com/lishunyang12/vllm-omni/releases/tag/pr9777-pika-ic-837701736)
 include the source draft and fully decoded 2K and UHD results. Each contains
 124 frames at 24 fps and stereo 32 kHz audio.
-
-For the original FL2VA Regenerate weights, see the
-[Open-H3-Regenerate-2K recipe](Open-H3-Regenerate-2K-H200.md).

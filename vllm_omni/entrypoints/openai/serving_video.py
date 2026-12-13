@@ -325,6 +325,11 @@ class OmniOpenAIServingVideo:
         return any(item.supports_latent_mask_editing for item in metadata)
 
     @property
+    def supports_source_video_refinement(self) -> bool:
+        _, metadata = self._resolve_diffusion_metadata()
+        return any(item.supports_source_video_refinement for item in metadata)
+
+    @property
     def supports_multiview_reference_inputs(self) -> bool:
         _, metadata = self._resolve_diffusion_metadata()
         return any(item.supports_multiview_reference_inputs for item in metadata)
@@ -645,9 +650,8 @@ class OmniOpenAIServingVideo:
             else:
                 gen_params.extra_args.setdefault("duration", seconds)
 
-        if self.supports_latent_continuation and (request.extra_params or {}).get("regenerate") is not True:
+        if self.supports_latent_continuation:
             # Server-owned: the job id is the only key a later continue_from can name.
-            # A regenerate job is refined at 2K, off the base canvas, and is never cached.
             gen_params.extra_args["latent_cache_key"] = reference_id
 
         video_encoder_backend = gen_params.extra_args.get("video_encoder_backend", "pyav")

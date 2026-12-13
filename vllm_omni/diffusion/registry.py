@@ -146,8 +146,8 @@ _DIFFUSION_MODELS = {
         "MiniMaxH3Pipeline",
     ),
     "RegenerateH3Pipeline": (
-        "minimax_h3",
-        "pipeline_regenerate_h3",
+        "regenerate_ic",
+        "pipeline",
         "RegenerateH3Pipeline",
     ),
     "PikaH3Pipeline": (

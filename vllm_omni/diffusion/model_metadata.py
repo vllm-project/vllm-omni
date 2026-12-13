@@ -28,6 +28,7 @@ class DiffusionModelMetadata:
     # noise masks for latent initialization. Unknown pipelines must remain
     # opted out so uploaded files never reach a model that cannot consume them.
     supports_latent_mask_editing: bool = False
+    supports_source_video_refinement: bool = False
     # Whether ``/v1/videos`` accepts the ``timeline_guides`` manifest plus
     # ``guide_files`` uploads, forwarded as ``multi_modal_data["timeline_guides"]``.
     supports_timeline_guides: bool = False
@@ -142,8 +143,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "RegenerateH3Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=0,
-        supports_mixed_reference_inputs=True,
-        supports_latent_mask_editing=True,
+        supports_source_video_refinement=True,
         final_output_type="video",
         attention_mask_free=True,
     ),

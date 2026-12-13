@@ -1758,12 +1758,10 @@ request scaling is unchanged.
 The four-step adapter recipe has moved to the [FastH3 section](../FastVideo/README.md):
 [FastH3](../FastVideo/FastH3.md).
 
-### Open-H3-Regenerate-2K
+### Video refinement
 
-[Open-H3-Regenerate-2K](https://huggingface.co/Efficient-Large-Model/Open-H3-Regenerate-2K)
-re-renders a 768P draft from this model at 2560x1440 in three steps. It is a
-load-time adapter served as its own deployment; see
-[Open-H3-Regenerate-2K — H200](../Efficient-Large-Model/Open-H3-Regenerate-2K-H200.md).
+[Open-H3-Regenerate-2K-IC](../Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md)
+is a separate refiner server that accepts an MP4 and a scene prompt.
 
 ### FastH3 8-Step V2 full checkpoint
 

@@ -140,23 +140,22 @@ that these other required assets are available.
 
 ## MiniMax-H3 student and refiner ownership
 
-The MiniMax-H3 model extras own checkpoint matching and video API defaults
-for Pika and IC. The shared configuration loader resolves these through
-the model extras registry.
+Pika and IC own their checkpoint matching and video API defaults. The
+shared configuration loader resolves these through the model extras registry.
 
 The native Pika model wrapper resolves the matching original MiniMax-H3
 partition and released BF16 adapter. The MiniMax-H3 LoRA manager owns adapter
 binding, and the Pika sampler owns the released six-step grid and request RNG.
 
-IC extends the existing Regenerate path. Its wrapper supplies the fixed Ref2VA
-base, adapter bundle and default three-step grid; the shared pipeline owns
-source-video encoding, latent upscaling, denoising and decoding. The HyperFlow
+IC serves a separate source-video refinement pipeline. It accepts an MP4
+and a scene prompt and owns the fixed Ref2VA base, adapter bundle,
+conditioning and default three-step grid. It reuses MiniMax-H3 media
+encoding, latent upscaling, denoising and decoding. The HyperFlow
 endpoint uses a separate time embedder initialized from the original base
 before adapter fusion. Reference and target tokens both count toward the
 refinement budget. For IC's explicit 1080p and UHD outputs, the budget uses
 the full patch-aligned canvas. Both tensor and chunked MP4 paths keep the
 center rows after decode. A release-specific silence asset fixes supported duration.
-The wrapper does not schedule or route requests between model servers.
 
 ## HunyuanImage3 AR KV token identity
 

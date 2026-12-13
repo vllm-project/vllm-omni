@@ -1860,7 +1860,7 @@ def test_h3_latent_edit_uploads_reach_generation_and_are_cleaned(endpoint, test_
 
 
 @pytest.mark.parametrize("architecture", ["MiniMaxH3Pipeline", "RegenerateH3Pipeline"])
-def test_h3_regenerate_forwards_a_maskless_draft(test_client, mocker: MockerFixture, architecture):
+def test_only_refinement_model_accepts_maskless_source_video(test_client, mocker: MockerFixture, architecture):
     mocker.patch(
         "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
         return_value=b"fake-video",
@@ -1870,15 +1870,19 @@ def test_h3_regenerate_forwards_a_maskless_draft(test_client, mocker: MockerFixt
 
     response = test_client.post(
         "/v1/videos/sync",
-        data={"prompt": "A red fox in fresh snow.", "extra_params": json.dumps({"regenerate": True})},
+        data={"prompt": "A red fox in fresh snow."},
         files=[("source_video", ("draft.mp4", b"draft-video", "video/mp4"))],
     )
+
+    if architecture == "MiniMaxH3Pipeline":
+        assert response.status_code == 400
+        assert "requires at least one" in response.json()["detail"]
+        return
 
     assert response.status_code == 200
     multi_modal_data = engine.captured_prompt["multi_modal_data"]
     assert engine.captured_latent_edit_source_bytes == {"source_video": b"draft-video"}
     assert "video_noise_mask" not in multi_modal_data and "audio_noise_mask" not in multi_modal_data
-    # A 2K regenerate is never continued, so its job is not tagged for the latent cache.
     assert "latent_cache_key" not in engine.captured_sampling_params_list[0].extra_args
 
 

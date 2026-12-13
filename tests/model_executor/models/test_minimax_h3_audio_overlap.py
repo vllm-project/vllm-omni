@@ -79,10 +79,9 @@ def test_ic_uses_video_only_for_conditioning_and_retains_the_soundtrack(referenc
     path = reference["original_path"]
     prepared = processing.prepare_encoder_inputs(
         {"prompt": "draft", "multi_modal_data": {"video": [path], "source_video": path}},
-        OmniDiffusionSamplingParams(
-            height=64, width=64, extra_args={"task": "ref2va", "duration": 5, "regenerate": True, "regenerate_ic": True}
-        ),
+        OmniDiffusionSamplingParams(height=64, width=64, extra_args={"task": "ref2va", "duration": 5}),
         prepared_reference_videos=[reference],
+        refine_source_video=True,
     )
     assert prepared.condition_labels == [("video", 1)]
     assert len(prepared.qwen_videos) == 1

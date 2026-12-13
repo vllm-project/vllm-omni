@@ -31,6 +31,11 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _hyperflow_endpoints(times: torch.Tensor, sigma: float, next_sigma: float) -> torch.Tensor:
+    current = times.new_tensor(1.0 - sigma)
+    return torch.where(torch.isclose(times, current, atol=1e-6, rtol=0), 1.0 - next_sigma, times)
+
+
 def _assign_rows(rows: torch.Tensor, index: torch.Tensor, values: torch.Tensor) -> None:
     """``rows[mask] = values`` through the mask's precomputed row ``index``, which needs no host sync.
 
@@ -273,10 +278,8 @@ class MiniMaxH3ModelBatch:
             if reference_kv_state is not None:
                 reference_kv_state.begin_step(evaluations[0].state.step_index, sigma=float(evaluations[0].sigmas[0]))
             if isinstance(getattr(transformer, "hyperflow_gate", None), float):
-                from .regenerate_ic import hyperflow_endpoints
-
                 evaluation = evaluations[0]
-                kwargs["endpoint_timesteps"] = hyperflow_endpoints(
+                kwargs["endpoint_timesteps"] = _hyperflow_endpoints(
                     kwargs["unique_timesteps"],
                     evaluation.sigmas[0],
                     evaluation.state.sigmas[0][evaluation.state.step_index + 1],

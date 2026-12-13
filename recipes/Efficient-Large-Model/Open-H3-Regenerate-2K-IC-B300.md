@@ -1,15 +1,15 @@
 # Open-H3-Regenerate-2K-IC at UHD on one B300
 
 Start the [IC server](Open-H3-Regenerate-2K-IC.md#3-serve-the-refiner) and run
-this request from the directory containing `pika-draft.mp4` and its original
+this request from the directory containing `source.mp4` and the scene
 `prompt.txt`. The server configuration is the same for 2K and UHD.
 
 ```bash
 curl --fail-with-body --max-time 3600 http://127.0.0.1:8001/v1/videos/sync \
   --form-string "prompt=$(cat prompt.txt)" \
-  -F 'source_video=@pika-draft.mp4' -F 'size=1344x768' \
+  -F 'source_video=@source.mp4' -F 'size=1344x768' \
   -F 'num_frames=124' -F 'fps=24' -F 'seed=42' \
-  -F 'extra_params={"regenerate":true,"latent_upscale":{"width":3840,"height":2160},"preencode_mp4":true,"preencode_batch_frames":4}' \
+  -F 'extra_params={"latent_upscale":{"width":3840,"height":2160},"preencode_mp4":true,"preencode_batch_frames":4}' \
   --output ic-4k.mp4
 ```
 

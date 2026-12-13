@@ -424,30 +424,25 @@ For example, each mask file in the request above may contain the JSON scalar
 `0.5`.
 
 The server streams source files to temporary request-scoped storage and removes
-them after synchronous or asynchronous generation finishes. Models that do not
-declare latent-mask editing support reject these fields.
+them after synchronous or asynchronous generation finishes. Models with latent-mask editing or source-video refinement support accept the relevant source fields.
 
-### MiniMax H3 Regenerate
+### Source-video refinement
 
-A server started with the
-[Open-H3-Regenerate-2K](gh-file:recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-H200.md)
-release re-renders a 768P H3 draft at a higher resolution. Send the draft as
-`source_video` with `extra_params` `{"regenerate": true}` and no noise masks;
-`width`, `height` and the frame count describe the draft canvas, and
-`latent_upscale` the output size (2560x1440 by default):
+Serve [Open-H3-Regenerate-2K-IC](gh-file:recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md)
+as a standalone refiner. Upload a source MP4 and describe the scene in the
+prompt. The serving recipe uses 124 frames at 24 fps, with a 1344×768 input
+canvas and a default output of 2560×1440.
 
 ```bash
-curl -s http://localhost:8091/v1/videos/sync \
-  -F "prompt=The prompt the draft was generated from" \
-  -F "width=1344" -F "height=768" -F "aspect_ratio=16:9" -F "num_frames=124" -F "fps=24" \
-  -F 'extra_params={"task":"t2va","regenerate":true}' \
-  -F "source_video=@draft.mp4;type=video/mp4" \
-  -o regenerated.mp4
+curl --fail-with-body http://localhost:8001/v1/videos/sync \
+  -F 'prompt=A red fox walking through fresh snow' \
+  -F 'size=1344x768' -F 'num_frames=124' -F 'fps=24' \
+  -F 'source_video=@source.mp4;type=video/mp4' \
+  -o refined.mp4
 ```
 
-The output is refined at the upscaled size, so `latent_upscale` must land on
-the 32-pixel grid (`align` 32, the default). A regenerated video is not cached
-for `continue_from`: continue the draft, then regenerate the result.
+Set `latent_upscale` in `extra_params` to select a different output size.
+The request takes one source video and a prompt.
 
 ### MiniMax H3 Timeline Guides
 

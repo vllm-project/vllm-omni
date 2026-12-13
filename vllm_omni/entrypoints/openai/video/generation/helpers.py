@@ -638,13 +638,17 @@ def _validate_latent_edit_inputs(
     source_audio: UploadFile | None,
     video_noise_mask: Any | None,
     audio_noise_mask: Any | None,
-    regenerate: bool = False,
 ) -> bool:
-    """Validate cross-field latent-edit requirements before persisting files.
-
-    A MiniMax H3 ``regenerate`` request carries its draft as ``source_video``
-    without masks; the encoder supplies the all-keep mask itself.
-    """
+    """Validate source-video refinement or latent-mask editing inputs."""
+    if getattr(handler, "supports_source_video_refinement", False) is True:
+        if source_video is None or any(
+            value is not None for value in (source_audio, video_noise_mask, audio_noise_mask)
+        ):
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST.value,
+                detail="Video refinement requires source_video without source_audio or noise masks.",
+            )
+        return True
     has_any_input = any(value is not None for value in (source_video, source_audio, video_noise_mask, audio_noise_mask))
     if not has_any_input:
         return False
@@ -653,7 +657,7 @@ def _validate_latent_edit_inputs(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail="Latent-mask editing is not supported by this model.",
         )
-    if video_noise_mask is None and audio_noise_mask is None and not (regenerate and source_video is not None):
+    if video_noise_mask is None and audio_noise_mask is None:
         raise HTTPException(
             status_code=HTTPStatus.BAD_REQUEST.value,
             detail="Latent-mask editing requires at least one of video_noise_mask or audio_noise_mask.",
@@ -1313,7 +1317,6 @@ async def _parse_video_form(
         source_audio=source_audio,
         video_noise_mask=parsed_video_noise_mask,
         audio_noise_mask=parsed_audio_noise_mask,
-        regenerate=(request.extra_params or {}).get("regenerate") is True,
     )
 
     try:
