@@ -270,7 +270,8 @@ remain unsupported for this model.
 
 ### LingBot SM90 serving profile
 
-On CUDA, the stepwise YAML enables `lingbot_sp_fast_path` for two or four
+`lingbot_world_v2_stepwise.yaml` uses one GPU in eager BF16 mode without SageAttention.
+On CUDA, `lingbot_world_v2_stepwise_multi.yaml` enables `lingbot_sp_fast_path` for two or four
 Ulysses ranks. It exchanges quantized hidden tokens before
 projecting each rank's QKV heads. The cache manager still owns the original
 BF16 pages and selects the full visible window. The compiled attention operator

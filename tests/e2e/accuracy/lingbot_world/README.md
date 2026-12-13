@@ -99,7 +99,7 @@ Capture records the installed vLLM and PyTorch versions in `model.json` and
 `generation.json`. NPU capture also records `torch-npu` and `vllm-ascend`.
 
 CUDA and NPU performance and accuracy runs use
-`vllm_omni/deploy/lingbot_world_v2_stepwise.yaml`. CUDA uses two H100 GPUs
+`vllm_omni/deploy/lingbot_world_v2_stepwise_multi.yaml`. CUDA uses two H100 GPUs
 with Ulysses SP=2. The CUDA serving workers require SageAttention built for
 SM90 with the `_fused` and `_qattn_sm90` extensions, plus Triton with Gluon.
 Both CUDA nightly jobs run `bash .buildkite/cuda/scripts/install_lingbot_sage.sh`

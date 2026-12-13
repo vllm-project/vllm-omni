@@ -243,11 +243,16 @@ def generation_paths(settings):
 
 def generation_contract(settings):
     """Retain model, workload and topology identity with raw candidate data."""
+    import yaml
+
+    deploy = ROOT / settings["deploy_config"]
+    base = yaml.safe_load(deploy.read_text()).get("base_config")
     return {
         "profile": read_json(settings["profile_path"]),
         "capture_recipe": dict(CAPTURE_RECIPE),
         "model_assets_sha256": sha256(ROOT / "tests/e2e/accuracy/lingbot_world/assets.lock.json"),
-        "deploy_sha256": sha256(ROOT / settings["deploy_config"]),
+        "deploy_sha256": sha256(deploy),
+        **({"base_deploy_sha256": sha256(deploy.parent / base)} if base else {}),
         "engine_environment": dict(ENGINE_ENVIRONMENT),
         "hardware": {name: settings[name] for name in ("platform", "hardware", "cards", "dies")},
     }
