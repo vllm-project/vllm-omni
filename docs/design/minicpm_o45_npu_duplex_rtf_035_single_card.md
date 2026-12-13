@@ -165,8 +165,11 @@ consequences:
   is measured at the client, is the number to optimise.
 - The cheapest remaining lever would be overlap, but the Thinker's ngram
   K-step pins `async_scheduling: false` (`worker_v2/ngram_adapter.py` refuses
-  async scheduling together with a scheduler-owned ngram proposer), so the idle
-  gaps cannot be filled without giving up the K-step.
+  async scheduling together with a scheduler-owned ngram proposer). Measured as
+  a trade, async without the K-step gives **TTFT 259 ms** (the lowest seen,
+  against 312 ms) and C1 0.715, but C8 degrades to **1.327** against 1.190 with
+  the K-step. The K-step is worth more at C8 than async is at C1, so both
+  remain opt-out rather than default.
 
 **Vision compute itself is not the gap.** A 1032x1152 bf16 linear on one 910B1
 takes 0.065 ms, and SigLIP-so400m is 27 such blocks, so the encoder is on the
