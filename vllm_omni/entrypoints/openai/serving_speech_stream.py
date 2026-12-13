@@ -1274,6 +1274,11 @@ class OmniStreamingSpeechHandler:
                         active_request_ids.add(prepared_request_id)
                     request_id = prepared_request_id
                 if config.word_timestamps:
+
+                    def _on_bytes_sent(count: int) -> None:
+                        nonlocal total_bytes
+                        total_bytes += count
+
                     total_bytes = await self._stream_audio_with_alignments(
                         websocket=websocket,
                         request_id=request_id,
@@ -1288,6 +1293,7 @@ class OmniStreamingSpeechHandler:
                         target_sample_rate=config.sample_rate,
                         audio_format=audio_format,
                         send_start=send_start,
+                        on_bytes_sent=_on_bytes_sent,
                     )
                 else:
                     wav_header_pending = response_format == "wav"
@@ -1402,6 +1408,7 @@ class OmniStreamingSpeechHandler:
         target_sample_rate: int | None = None,
         audio_format: dict[str, int] | None = None,
         send_start: Callable[[], Awaitable[None]] | None = None,
+        on_bytes_sent: Callable[[int], None] | None = None,
     ) -> int:
         """Stream PCM as JSON ``audio.chunk`` frames, aligned per sentence.
 
@@ -1469,9 +1476,13 @@ class OmniStreamingSpeechHandler:
                 chunk_start_ms = int(round((audio_bytes_seen / frame_bytes() / sample_rate) * 1000.0))
                 audio_bytes_seen += len(chunk)
                 chunk_end_ms = int(round((audio_bytes_seen / frame_bytes() / sample_rate) * 1000.0))
-                total_bytes += len(chunk)
                 # Audio first, timestamps after the whole sentence is aligned.
                 await send_chunk(chunk, chunk_sample_rate, None, chunk_start_ms, chunk_end_ms)
+                total_bytes += len(chunk)
+                if on_bytes_sent is not None:
+                    # Report delivered bytes so the caller keeps an accurate
+                    # count when generation fails mid-sentence.
+                    on_bytes_sent(len(chunk))
 
         # Pull word timestamps off the aligner stage's pooling output (it rode
         # the same generator); extract_word_timestamps re-segments the sentence

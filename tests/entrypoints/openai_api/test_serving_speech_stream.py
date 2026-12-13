@@ -1951,6 +1951,36 @@ class TestStreamingSpeechWebSocket:
         speech_service.engine_client.abort.assert_awaited_once_with("req-abort")
         assert websocket.send_json.await_count == 2
 
+    def test_word_timestamps_failure_keeps_partial_audio_accounting(self, mocker: MockerFixture):
+        speech_service = mocker.MagicMock(spec=OmniOpenAIServingSpeech)
+        speech_service._prepare_speech_generation = mocker.AsyncMock(return_value=("req-partial", object(), {}))
+        speech_service.forced_aligner_enabled = True
+
+        async def mock_generate_pcm_chunks(_generator, _request_id, **kwargs):
+            _fill_audio_format(kwargs.get("audio_format"))
+            yield b"abcd", 24000
+            raise ValueError("Audio sample rate changed during streaming")
+
+        speech_service._generate_pcm_chunks = mock_generate_pcm_chunks
+        handler = OmniStreamingSpeechHandler(speech_service=speech_service)
+        websocket = mocker.MagicMock()
+        websocket.send_json = mocker.AsyncMock()
+        config = StreamingSpeechSessionConfig(
+            voice="Vivian",
+            response_format="pcm",
+            stream_audio=True,
+            word_timestamps=True,
+        )
+
+        asyncio.run(handler._generate_and_send(websocket, config, "Hello world.", utterance_index=0, sentence_index=0))
+
+        events = [call.args[0] for call in websocket.send_json.await_args_list]
+        error = next(event for event in events if event["type"] == "error")
+        done = next(event for event in events if event["type"] == "audio.done")
+        assert error["partial_audio"] is True
+        assert error["action"] == "discard"
+        assert done["total_bytes"] == 4
+
     @pytest.mark.parametrize(("configure_session"), [True, False])
     def test_ping_echoes_pong_response(self, mocker: MockerFixture, configure_session):
         # Server should respond to ping message despite the state of the session config
