@@ -122,6 +122,7 @@ def test_length_stop_flushes_partial_block(omni_server, online_client):
     complete = online_client.client.audio.speech.with_raw_response.create(
         model=omni_server.model,
         input="Hello, this is a simple speech synthesis test.",
+        voice="default",
         response_format="wav",
         extra_body={"max_new_tokens": 9, "seed": 44, "sample_rate": 32000},
     )
