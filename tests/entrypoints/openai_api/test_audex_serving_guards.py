@@ -150,7 +150,7 @@ class TestAudexCfgValidation:
     def test_in_range_scale_accepted(self, scale):
         assert _adapter().validate(_speech_request(cfg_scale=scale)) is None
 
-    @pytest.mark.parametrize("scale", [0.5, 0.0, -1.0, 10.5, "big"])
+    @pytest.mark.parametrize("scale", [0.5, 0.0, -1.0, 10.5, "big", 10**400, -(10**400)])
     def test_out_of_range_or_malformed_scale_rejected(self, scale):
         error = _adapter().validate(_speech_request(cfg_scale=scale))
         assert error is not None and "cfg_scale" in error
@@ -353,7 +353,7 @@ class TestAudexTTAAdapterValidation:
     def test_in_range_scale_accepted(self, scale):
         assert _tta_adapter().validate(_speech_request(cfg_scale=scale)) is None
 
-    @pytest.mark.parametrize("scale", [0.5, 10.5, "big"])
+    @pytest.mark.parametrize("scale", [0.5, 10.5, "big", 10**400, -(10**400)])
     def test_out_of_range_scale_rejected(self, scale):
         error = _tta_adapter().validate(_speech_request(cfg_scale=scale))
         assert error is not None and "cfg_scale" in error

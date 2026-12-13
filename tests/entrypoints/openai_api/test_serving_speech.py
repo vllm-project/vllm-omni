@@ -70,6 +70,8 @@ from vllm_omni.entrypoints.openai.serving_speech import (
     _coerce_sample_rate,
     _create_wav_header,
 )
+from vllm_omni.entrypoints.openai.tts_adapters.audex import AudexAdapter
+from vllm_omni.entrypoints.openai.tts_adapters.audex_tta import AudexTTAAdapter
 from vllm_omni.entrypoints.openai.tts_adapters.base import (
     DEFAULT_TTS_LANGUAGES,
     PreparedRequest,
@@ -2047,6 +2049,36 @@ class TestTTSMethods:
 
         yield server
         server.shutdown()
+
+    @pytest.mark.parametrize("adapter_cls", [AudexAdapter, AudexTTAAdapter])
+    @pytest.mark.parametrize("cfg_scale", [10**400, -(10**400)])
+    def test_audex_overflowing_cfg_scale_returns_http_400(self, speech_server, mocker, adapter_cls, cfg_scale):
+        server = speech_server
+        server._tts_model_type = adapter_cls.name
+        server.engine_client.model_config = SimpleNamespace(model="audex-test", async_chunk=False)
+        server.engine_client.default_sampling_params_list = [SamplingParams(max_tokens=1)]
+        server._adapter = adapter_cls(SpeechServingContext(server=server, engine_client=server.engine_client))
+        server._check_model = mocker.AsyncMock(return_value=None)
+        server.engine_client.generate = mocker.Mock(side_effect=AssertionError("invalid request reached engine"))
+        args = api_server_module.make_arg_parser(FlexibleArgumentParser()).parse_args([])
+        upstream_app = api_server_module.build_openai_app(args, ("generate",))
+        app = FastAPI(exception_handlers=upstream_app.exception_handlers)
+        app.include_router(api_server_module.router)
+        app.state.api_server_count = 1
+        app.state.args = args
+        app.state.openai_serving_speech = server
+
+        with TestClient(app, raise_server_exceptions=False) as client:
+            response = client.post(
+                "/v1/audio/speech", json={"input": "Hello world.", "extra_params": {"cfg_scale": cfg_scale}}
+            )
+
+        assert response.status_code == 400
+        error = response.json()["error"]
+        assert error["code"] == 400
+        assert error["type"] == "BadRequestError"
+        assert "cfg_scale" in error["message"]
+        server.engine_client.generate.assert_not_called()
 
     def test_diffusion_audio_encode_speed_uses_diffusion_adapter(self, mocker: MockerFixture):
         """Pure-diffusion speech uses its adapter's speed capability."""
