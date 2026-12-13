@@ -25,6 +25,10 @@ body; unsupported shapes retain the existing attention fallback.
 The default asynchronous CUDA deployment groups up to eight Code2Wav rows
 per microbatch. Each vocoder replica caches up to sixteen reference setups
 so requests with the same conditioning can reuse the computed state.
+The CUDA flow encoder packs its self-attention query, key and value projections
+and passes the learned relative-position bias and padding mask to PyTorch
+scaled dot-product attention. Set `flow_cuda_relative_sdpa: false` in the
+CUDA connector options to use the checkpoint's original attention path.
 
 ## Ascend two-card profile
 
