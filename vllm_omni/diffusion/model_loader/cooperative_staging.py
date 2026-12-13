@@ -320,7 +320,7 @@ def _memory_plan(max_inflight_bytes: int, requested_bucket_bytes: int) -> tuple[
 
 
 def local_cooperative_context(
-    max_inflight_bytes: int = 4 << 30,
+    max_inflight_bytes: int = 512 << 20,
     requested_bucket_bytes: int = _DEFAULT_BUCKET_BYTES,
 ) -> CooperativeStagingContext:
     """A staging context that never talks to a peer.
@@ -330,6 +330,10 @@ def local_cooperative_context(
     this instead of ``None``. ``None`` means "resolve the group yourself", and
     that lazy path is a collective in its own right: reached by only some ranks
     it deadlocks exactly like an unguarded preflight.
+
+    The default inflight budget is the single-rank measurement (512 MiB; a
+    larger pool gained nothing). The cooperative path keeps its own 4 GiB
+    budget in ``prepare_cooperative_staging``.
     """
     max_inflight_bytes, bucket_bytes, window_buckets = _memory_plan(max_inflight_bytes, requested_bucket_bytes)
     return CooperativeStagingContext(
@@ -420,7 +424,7 @@ def cooperative_staging_weights_iterator(
     weights_iter: Iterator[tuple[str, torch.Tensor]],
     comm=None,
     bucket_bytes: int = _DEFAULT_BUCKET_BYTES,
-    max_inflight_bytes: int = 4 << 30,
+    max_inflight_bytes: int | None = None,
     target_dtypes: Mapping[str, torch.dtype] | None = None,
     default_dtype: torch.dtype | None = None,
     local_eligible: bool = True,
@@ -446,7 +450,9 @@ def cooperative_staging_weights_iterator(
     ``broadcast``. Passing ``comm`` (or a ``context`` that carries one) is the
     only way to cooperate: when neither is given the iterator stages per rank
     and never touches a group, because resolving a group here would be a
-    collective the caller never voted in.
+    collective the caller never voted in. That peer-free path uses the
+    single-rank inflight budget unless the caller passed one explicitly; the
+    4 GiB cooperative window is not the default for a call that has no group.
     """
     if context is not None:
         comm = context.comm
@@ -459,11 +465,15 @@ def cooperative_staging_weights_iterator(
         # eligibility vote is symmetric by construction. We still never *resolve*
         # a group here: resolving one is itself a collective, and a caller that
         # only reaches this iterator on some ranks would strand the others in it.
+        # Omit an unset budget so prepare_cooperative_staging keeps its 4 GiB default.
+        staging_kwargs: dict[str, int] = {}
+        if max_inflight_bytes is not None:
+            staging_kwargs["max_inflight_bytes"] = max_inflight_bytes
         context = prepare_cooperative_staging(
             local_eligible,
             comm=comm,
-            max_inflight_bytes=max_inflight_bytes,
             requested_bucket_bytes=bucket_bytes,
+            **staging_kwargs,
         )
         comm = context.comm
         pool = context.pool
@@ -471,7 +481,12 @@ def cooperative_staging_weights_iterator(
         max_inflight_bytes = context.max_inflight_bytes
         window_buckets = context.window_buckets
     else:
-        context = local_cooperative_context(max_inflight_bytes, bucket_bytes)
+        # Do not forward the cooperative default. An omitted budget must stay
+        # on the single-rank 512 MiB pool.
+        if max_inflight_bytes is None:
+            context = local_cooperative_context(requested_bucket_bytes=bucket_bytes)
+        else:
+            context = local_cooperative_context(max_inflight_bytes, bucket_bytes)
         pool = context.pool
         bucket_bytes = context.bucket_bytes
         max_inflight_bytes = context.max_inflight_bytes

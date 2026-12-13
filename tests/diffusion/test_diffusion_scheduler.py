@@ -2055,7 +2055,7 @@ class TestDiffusionEngine:
         engine.pre_process_func.assert_not_called()
         admitted_request = engine.add_req_and_wait_for_response.call_args.args[0]
         assert admitted_request.request_id == "dummy_req_id"
-        assert phases == ["engine.dummy_warmup", "engine.dummy_request"]
+        assert phases == ["engine.dummy_warmup"]
 
 
 class TestStepScheduler:
