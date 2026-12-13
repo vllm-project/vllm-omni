@@ -2832,6 +2832,31 @@ steps:
             --test-config-file tests/dfx/perf/tests/test_qwen3_omni_non_full_duplex.json --assert-baseline
             -m 'full_model and omni and rocm and MI325 and cards_2'
 
+      - label: "Omni · Perf · Qwen3-Omni Duplex OmniInteract · 4-GPU"
+        agent_pool: mi300_4
+        depends_on: amd-build
+        mirror_hardwares: [amdproduction]
+        grade: NonBlocking
+        timeout_in_minutes: 300
+        source_file_dependencies: [omni_qwen3_omni_duplex_perf, rocm_diffusion_nightly_runner]
+        artifact_paths:
+          - artifacts/rocm-perf-qwen3-omni-omniinteract-4gpu/**/*
+        commands:
+          - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-qwen3-omni-omniinteract-4gpu/benchmark-results"
+          # The benchmark downloads and extracts the 8.4 GB OmniInteract archive on
+          # first use, inside the timed run. Fetch it into the pod's persistent HF
+          # cache first so a slow download shows up here, not as a silent benchmark.
+          - >-
+            timeout --signal=TERM --kill-after=2m 60m python -c
+            'from vllm_omni.benchmarks.data_modules.omniinteract_dataset import resolve_omniinteract_root;
+            print(resolve_omniinteract_root(None, "lucky-lance/OmniInteract@e195f75fe2666fcc5fe74f537ae49ca143a79969"))'
+          - >-
+            bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
+            4 1 225m rocm-perf-qwen3-omni-omniinteract-4gpu
+            tests/dfx/perf/scripts/run_benchmark.py
+            --test-config-file tests/dfx/perf/tests/test_qwen3_omni_duplex_omniinteract.json --assert-baseline
+            -m 'full_model and omni and rocm and MI325 and cards_4'
+
       - label: "Omni · Perf · Qwen3-Omni Duplex Omni-DuplexEval · 4-GPU"
         agent_pool: mi300_4
         depends_on: amd-build
