@@ -583,11 +583,7 @@ class PipelineConfig:
     chat_template: str | None = None
     # Global CLI spelling -> (stage id, stage-local spelling).
     stage_cli_aliases: dict[str, tuple[int, str]] = field(default_factory=dict)
-    # Complete public request contracts belong to the model topology. Missing
-    # declarations (including older out-of-tree plugins) remain unknown.
     serving_capabilities: ServingCapabilities | None = None
-    # Optional pure startup refinement over the final, in-memory stage config.
-    # A dotted import keeps model modules lazy and configuration serializable.
     serving_capabilities_resolver: str | None = None
 
     def __post_init__(self) -> None:

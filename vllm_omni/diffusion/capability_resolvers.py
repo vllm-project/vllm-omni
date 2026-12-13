@@ -47,8 +47,6 @@ MINIMAX_H3_CAPABILITIES = declare_capabilities(
 )
 MINIMAX_H3_CAPABILITIES_RESOLVER = "vllm_omni.diffusion.capability_resolvers.resolve_minimax_h3_capabilities"
 
-# Both distilled and non-distilled checkpoints implement T2I and I2V.
-# T2V and V2V depend on the worker's scheduler/backbone configuration.
 COSMOS3_CAPABILITIES = declare_capabilities(
     IMAGE_RESPONSE,
     TEXT_TO_IMAGE,
@@ -72,8 +70,6 @@ def _field(value: object, name: str) -> object:
 
 
 def _stage_task_type(stage: object) -> object:
-    # Structured stages are the production owner. Keep the legacy view for
-    # plugins overriding the historical stage-config resolution seam.
     for owner in ("diffusion_config", "model_config", "engine_args"):
         task = _field(_field(stage, owner), "task_type")
         if task is not None:
@@ -90,7 +86,6 @@ def resolve_minimax_h3_capabilities(declaration: ServingCapabilities, stages: Se
     source_video with latent masks, so they do not exclude all V2V requests.
     """
     task_types = {str(task).lower() for stage in stages if (task := _stage_task_type(stage)) is not None}
-    # Conflicting stage overrides cannot establish a single public contract.
     if len(task_types) != 1:
         return declaration
     task_type = task_types.pop()

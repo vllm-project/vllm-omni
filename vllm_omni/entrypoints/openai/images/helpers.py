@@ -73,7 +73,6 @@ def _validate_native_edit_inputs(
 
     config = _get_diffusion_od_config(raw_request, engine_client)
     if uses_diffusers_adapter(config):
-        # Its worker validates the already-loaded pipeline's actual signature.
         return None
     declaration = getattr(getattr(engine_client, "engine", None), "serving_capabilities", None)
     if not isinstance(declaration, ServingCapabilities):

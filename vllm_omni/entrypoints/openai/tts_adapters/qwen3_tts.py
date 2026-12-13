@@ -259,8 +259,6 @@ class Qwen3TTSAdapter(ARTTSAdapter):
         request = super().get_request_constraints()
         variant = self._get_model_variant()
         parameters = dict(request.parameters)
-        # These are the values actually checked by validate(), including its
-        # default language set. They describe input acceptance, not quality.
         parameters["language"] = ParameterConstraint(
             support="supported",
             type="string",

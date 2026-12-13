@@ -104,7 +104,6 @@ class RequestConstraints(RequestFact):
     required_any_of: tuple[tuple[str, ...], ...] = ()
     parameters: dict[str, ParameterConstraint] = Field(default_factory=dict)
     mask: MaskConstraint | None = None
-    # Operator-owned limit; not a checkpoint's universal maximum resolution.
     max_output_pixels: int | None = Field(default=None, gt=0)
 
 

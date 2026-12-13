@@ -75,8 +75,6 @@ def test_image_exposure_matches_real_route_guards(request, fixture, condition, e
     elif condition in {"no_stages", "engine_only"}:
         state.stage_configs = []
     elif condition == "text_stages":
-        # App-stage compatibility data takes priority even when the engine
-        # declares diffusion stages. Discovery must match the actual request.
         state.stage_configs = [StageConfig(0, "text", stage_type=StageType.LLM).to_omegaconf()]
     elif condition == "missing_chat":
         state.openai_serving_chat = None

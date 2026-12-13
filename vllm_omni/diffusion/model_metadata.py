@@ -109,8 +109,6 @@ HUNYUAN_IMAGE3_MAX_INPUT_IMAGES = 3
 BOOGU_IMAGE_MAX_INPUT_IMAGES = 1
 FLUX3_MAX_INPUT_IMAGES = 10
 
-# These names share the same native input preparation. first_frame describes
-# the purpose of the existing image; it does not require an additional upload.
 _WAN_I2V_CAPABILITIES = declare_capabilities(
     replace(
         IMAGE_TO_VIDEO,
@@ -132,7 +130,6 @@ _WAN_VACE_CAPABILITIES = declare_capabilities(
             request=RequestConstraints(
                 inputs={
                     **{role: InputConstraint(support="supported", min_count=1) for role in profile.required_inputs},
-                    # Images become reference_images, not pinned first frames.
                     "first_frame": InputConstraint(support="unsupported", max_count=0),
                 }
             ),
@@ -188,10 +185,6 @@ def _flux3_profile(profile: CapabilityProfile) -> CapabilityProfile:
             min_count=0,
             max_count=FLUX3_MAX_INPUT_IMAGES if profile.operation == "chat" else 0,
         )
-    # Flux3Pipeline constructs Flux3ImageVAE with AutoEncoderParams defaults:
-    # four block levels give scale 8, and forward requires twice that scale.
-    # CFG/flow-map is chosen from worker-local package config; neither
-    # guidance_scale nor negative_prompt acceptance is inferred here.
     return replace(
         profile,
         request=request.model_copy(
@@ -380,8 +373,6 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         final_output_type="image",
         attention_mask_free=True,
         serving_capabilities=declare_capabilities(
-            # The worker reads the release's t2i/edit task subset. The frontend
-            # cannot infer it from the pipeline class or final image output.
             *(
                 replace(profile, support="unknown", reason_code="worker_checkpoint_tasks_unavailable")
                 for profile in (IMAGE_RESPONSE, TEXT_TO_IMAGE, IMAGE_TO_IMAGE)
@@ -1077,8 +1068,6 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "Cosmos3NanoSimBimanualPipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
         max_multimodal_image_inputs=1,
-        # Video synthesis requires action conditioning beyond the standard
-        # video profiles. Do not inherit ordinary Cosmos3 generation support.
         serving_capabilities=declare_capabilities(
             unknown_operations=("video_generation",),
             unknown_reason="requires_action_conditioning",
@@ -1116,10 +1105,6 @@ def get_diffusion_model_metadata(model_class_name: str | None) -> DiffusionModel
         # Unpack instead of indexing so a future change to the registry tuple
         # shape fails loudly instead of silently reading the wrong element.
         _, _, pipeline_cls_name = entry
-        # Note: the registry ``cls_name`` and the metadata keys are two separate
-        # key spaces. Aliases whose pipeline class has no metadata entry (e.g.
-        # external plugin classes) still fall back to the defaults;
-        # that is not a regression, it just means no capability override.
         canonical_name = _DIFFUSION_MODEL_METADATA_ALIASES.get(pipeline_cls_name, pipeline_cls_name)
         return _DIFFUSION_MODEL_METADATA.get(canonical_name, DiffusionModelMetadata())
     return DiffusionModelMetadata()

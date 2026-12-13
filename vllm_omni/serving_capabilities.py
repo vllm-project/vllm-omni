@@ -152,8 +152,6 @@ def declare_capabilities(
                     reason_code=unknown_reason if unknown else unsupported_reason,
                 )
             if profile.request is None and profile.support == "supported":
-                # Optional modalities remain unknown. Only the model owner's
-                # explicit required-input declaration supplies positive facts.
                 profile = replace(
                     profile,
                     request=RequestConstraints(

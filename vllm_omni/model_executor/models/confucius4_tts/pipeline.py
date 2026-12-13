@@ -26,7 +26,6 @@ register_key_accumulation_strategy("meta.semantic_code_count", TensorAccumulatio
 
 CONFUCIUS4_TTS_PIPELINE = PipelineConfig(
     serving_capabilities=declare_capabilities(
-        # The speech adapter validates the required reference audio or uploaded voice.
         TEXT_TO_SPEECH,
         replace(AUDIO_RESPONSE, support="unknown", reason_code="chat_prompt_contract_undeclared"),
         sources=("vllm_omni/entrypoints/openai/tts_adapters/confucius4_tts.py",),

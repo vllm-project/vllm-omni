@@ -28,8 +28,6 @@ class VoxtralTTSAdapter(ARTTSAdapter):
         from vllm_omni.request_capabilities import InputConstraint
 
         request = super().get_request_constraints()
-        # The encoder observation is cached by build(). Discovery must never
-        # issue the collective_rpc used by that inference path.
         support: RequestSupport = (
             "unknown" if self._encoder_loaded is None else "supported" if self._encoder_loaded else "unsupported"
         )

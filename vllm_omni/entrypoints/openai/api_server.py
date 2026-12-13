@@ -2596,7 +2596,6 @@ async def generate_images(
                     status_code=generation_result.error.code if generation_result.error else 400,
                     content=generation_result.model_dump(),
                 )
-            # This call uses stream=False, so a successful result is final.
             assert isinstance(generation_result, tuple)
             flat_images, stage_durations, peak_memory_mb, _, response_metrics = generation_result
             return _build_image_generation_response(
@@ -2865,7 +2864,6 @@ async def edit_images(
         omni_prompt["multi_modal_data"]["image"] = pil_images
 
         if mask_image is not None:
-            # The model owns grayscale/binary conversion; preserve mask values.
             loaded = await _load_input_images(
                 [mask_image], normalize_rgb=False, allowed_media_domains=allowed_media_domains
             )
@@ -2881,9 +2879,6 @@ async def edit_images(
             )
             omni_prompt["multi_modal_data"]["reference_image"] = loaded[0]
 
-        # Image edits (img2img) remain gated to classical diffusion stages;
-        # MammothModa2 is rejected at route level by its pipeline's endpoint
-        # restrictions (test_mammoth_moda2_shared_runtime.py).
         edit_error = image_edit_error(stage_configs)
         if edit_error is not None:
             raise HTTPException(
@@ -3060,7 +3055,6 @@ async def edit_images(
                     status_code=generation_result.error.code if generation_result.error else 400,
                     detail=generation_result.message,
                 )
-            # The streaming branch has already returned above.
             assert isinstance(generation_result, tuple)
             images, stage_durations, peak_memory_mb, cot_output, response_metrics = generation_result
         else:

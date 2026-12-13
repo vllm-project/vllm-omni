@@ -1719,7 +1719,6 @@ class TestConnectRemoteEngineCoresCoordinator:
 
         @contextmanager
         def fake_socket_ctx(*args, **kwargs):
-            # Startup wraps the socket to read serving metadata from the handshake.
             with zmq.Context() as context, context.socket(zmq.ROUTER) as handshake:
                 yield handshake
 

@@ -109,8 +109,6 @@ def _app(client, *, count=1, restricted=(), missing_chat=False, duplex=False):
             BaseModelPath(name="public-alias", model_path="/private/checkpoint"),
         ]
     )
-    # Handler bodies are not called by discovery; presence is the initialized
-    # deployment fact under test. Real generation is covered by family tests.
     for name in (
         "openai_serving_chat",
         "openai_serving_speech",
@@ -320,8 +318,6 @@ async def test_duplex_exposure_matches_the_existing_admission_guard(count, polic
 @pytest.mark.parametrize("count", [None, 1, 2])
 def test_existing_video_and_image_guards_can_disable_declared_support(count):
     engine = _engine(get_diffusion_model_metadata("Wan22VACEPipeline").serving_capabilities)
-    # The old metadata default can label a pipeline as image. Discovery reports
-    # the resulting video guard; it does not rewrite that initialization policy.
     engine.engine.stage_configs = [
         StageConfig(
             0, "diffusion", stage_type=StageType.DIFFUSION, final_output=True, final_output_type="image"
@@ -384,8 +380,6 @@ def test_duplex_execution_is_unknown_and_missing_declaration_stays_unknown():
 def test_projection_does_not_reparse_configuration_on_queries():
     engine = _engine()
     app = _app(engine)
-    # Startup has captured the topology and declarations. Replacing their
-    # original containers cannot alter a published snapshot mid-request.
     engine.engine.stage_configs.clear()
     engine.engine.serving_capabilities = ServingCapabilities()
     with TestClient(app) as client:
@@ -440,7 +434,6 @@ def test_startup_config_reading_needs_no_request(monkeypatch, config, maximum):
     with monkeypatch.context() as patch:
         patch.setattr(Request, "__init__", lambda *a, **kw: pytest.fail("startup must not create a Request"))
         app.state.omni_serving_capabilities = OmniServingCapabilities(app, engine)
-    # Later queries read captured configuration, never these accessors again.
     monkeypatch.setattr(
         app_state, "_get_diffusion_od_config_from_state", lambda *a: pytest.fail("query must not read config")
     )
@@ -448,7 +441,6 @@ def test_startup_config_reading_needs_no_request(monkeypatch, config, maximum):
         body = client.get("/v1/omni/capabilities").json()
     profile = body["models"][0]["operations"]["image_edit"]["profiles"][0]
     route = next(r for r in profile["routes"] if r["path"] == "/v1/images/edits")
-    # Klein declares four sources; an initialized handler can tighten the limit.
     assert route["request"]["inputs"]["image"]["max_count"] == (maximum if maximum is not None else 4)
     engine.generate.assert_not_called()
     engine.wake_up.assert_not_called()
@@ -464,8 +456,6 @@ def test_diffusion_config_source_priority():
     assert _get_diffusion_od_config_from_state(state, engine) is engine_config
     state.diffusion_engine = _ConfigEngine(app_config)
     assert _get_diffusion_od_config_from_state(state, engine) is app_config
-    # A legacy engine exposes only the initialized attribute; a getter, when
-    # present, takes priority even if it returns unknown.
     state.diffusion_engine = State({"od_config": app_config})
     assert _get_diffusion_od_config_from_state(state, engine) is app_config
     state.diffusion_engine.get_diffusion_od_config = lambda: None
@@ -489,8 +479,6 @@ def test_video_store_exposure_matches_real_dependency(count, exposure, status):
     with TestClient(app) as client:
         routes = _routes(client.get("/v1/omni/capabilities").json())
         assert routes[("http", "POST", "/v1/videos")] == exposure
-        # An unknown extension does not become known just because its worker
-        # topology is valid.
         assert routes[("http", "POST", "/v1/extension")] == ("unknown" if count == 1 else exposure)
         response = client.post("/v1/extension")
         assert response.status_code == status
@@ -578,8 +566,6 @@ async def build_initialized_test_app(
     engine.engine.supported_tasks = _derive_supported_tasks(engine.stage_configs)
     engine.engine.stage_vllm_configs = [None]
     engine.engine.stage_clients = []
-    # Only the typed topology is resolved above; engine workers and checkpoint
-    # loading remain outside this initialized-device boundary.
     monkeypatch.setattr(engine, "get_diffusion_od_config", lambda: None)
     args = api_server.make_arg_parser(FlexibleArgumentParser()).parse_args([])
     args.model = "local-engine-fixture"
@@ -650,9 +636,6 @@ async def build_video_capability_test_app(monkeypatch, tmp_path, architecture, t
     if architecture in ("MiniMaxH3Pipeline", "MiniMaxH3ModularPipeline"):
         declaration = resolve_minimax_h3_capabilities(declaration, stages)
     app, engine = await build_initialized_test_app(monkeypatch, tmp_path, architecture)
-    # Supply resolved metadata at the initialized-engine boundary. The real
-    # app, video handler, projector and HTTP serialization remain in use;
-    # the encoder worker/tokenizer is outside these discovery tests.
     engine.engine.stage_configs = stages
     engine.engine.serving_capabilities = declaration
     app.state.stage_configs = stages
@@ -674,7 +657,6 @@ async def test_h3_http_discovery_retains_known_edit_fields(monkeypatch, tmp_path
     app, engine = await build_video_capability_test_app(
         monkeypatch, tmp_path, "MiniMaxH3Pipeline", task_type, multistage
     )
-    # Querying the startup projection must not revisit configuration or load a worker.
     monkeypatch.setattr(engine, "get_diffusion_od_config", lambda: pytest.fail("query re-read config"))
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
@@ -785,8 +767,6 @@ async def test_real_upstream_app_and_omni_handler_initialization(monkeypatch, tm
     finally:
         if app.state.openai_serving_video is not None:
             app.state.openai_serving_video.shutdown()
-        # The diffusion speech factory owns no TTS executor; its speaker
-        # registry is isolated under tmp_path by SPEAKER_SAMPLES_DIR above.
     engine.generate.assert_not_called()
 
 

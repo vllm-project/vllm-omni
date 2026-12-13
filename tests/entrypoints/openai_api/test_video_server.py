@@ -960,8 +960,6 @@ def test_video_exposure_matches_rejection_phase(test_client, mocker, path, condi
     else:
         error = "Stage configs not found" if condition == "missing_stages" else "No final video output stage found"
         if path == "/v1/videos":
-            # Keep asynchronous acceptance: the existing generation guard
-            # reports its error through the stored job, not the POST response.
             assert response.status_code == 200, response.text
             job = _wait_for_status(test_client, response.json()["id"], "failed")
             assert error in job["error"]["message"]

@@ -243,8 +243,6 @@ def test_multiview_declaration_does_not_inherit_standard_video_profiles():
 
 
 def test_declarations_preserve_existing_metadata_overrides_and_defaults():
-    # Discovery must not change task/handler initialization through unrelated
-    # metadata fields, including entries that previously resolved via aliases.
     assert get_diffusion_model_metadata("LTX2TwoStagePipeline").final_output_type == "video"
     assert get_diffusion_model_metadata("BooguImageTurboPipeline").max_multimodal_image_inputs == 1
     assert get_diffusion_model_metadata("LingBotWorldCausalDMDPipeline").final_output_type == "video"
@@ -281,7 +279,6 @@ def test_selected_pipeline_variant_controls_speech_support():
         declaration = pipeline.serving_capabilities
         expected = "supported" if enabled else "unsupported"
         assert _profile(declaration, "chat", "audio_response").support == expected
-        # Both Omni variants use chat; the speech adapter rejects talker-only TTS.
         assert declaration.get("speech").support == "unsupported"
 
 

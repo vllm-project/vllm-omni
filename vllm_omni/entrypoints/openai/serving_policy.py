@@ -47,7 +47,6 @@ def get_ming3_chat_handler(state: State) -> object | None:
 
 
 def get_image_stage_configs(state: State, engine_client: object) -> list[object]:
-    # The request compatibility layer takes precedence over the engine view.
     return list(getattr(state, "stage_configs", None) or getattr(engine_client, "stage_configs", None) or ())
 
 
@@ -100,7 +99,5 @@ def duplex_admission_error(state: State) -> str | None:
     if getattr(config, "replica_policy", None) != "least_sessions":
         return "Duplex sessions with multiple API workers require replica_policy=least_sessions."
     if getattr(capabilities, "supports_session_resume", None) is not False:
-        # Session credentials and replay state belong to each frontend;
-        # the shared socket cannot route reconnects back to their owner.
         return "Duplex session resume routing across API workers is not supported."
     return None

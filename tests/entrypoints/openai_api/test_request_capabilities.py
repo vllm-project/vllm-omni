@@ -190,8 +190,6 @@ def test_flux3_profiles_distinguish_optional_chat_images_and_required_edits():
     for request in (chat_request, edit_request, generation):
         assert request.parameters["width"].step == 16
         assert request.parameters["height"].step == 16
-        # The loaded package chooses CFG or flow-map sampling. Discovery
-        # cannot infer acceptance of these overrides from a model name.
         assert "guidance_scale" not in request.parameters
         assert "negative_prompt" not in request.parameters
 

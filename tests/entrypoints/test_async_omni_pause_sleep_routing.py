@@ -1175,7 +1175,6 @@ def test_execution_observation_tracks_gate_and_remaining_sleep_tags():
         await omni.sleep(level=1)
         assert await omni.get_execution_state() == "paused"
         await omni.wake_up(tags=["weights"])
-        # A partially awake engine still parks new generation at admission.
         assert await omni.get_execution_state() == "paused"
         await omni.wake_up(tags=["kv_cache"])
         assert await omni.get_execution_state() == "unpaused"

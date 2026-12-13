@@ -22,10 +22,6 @@ from vllm_omni.serving_capabilities import (
     declare_capabilities,
 )
 
-# The video checkpoint uses a different VAE and the video API supplies source
-# clips under multi_modal_data.video. Its first-frame I2V path instead expects
-# multi_modal_data.first_frame, which the current video request adapter does
-# not produce. Do not advertise that offline-only request mapping here.
 LANCE_VIDEO_CAPABILITIES = declare_capabilities(
     TEXT_TO_VIDEO,
     VIDEO_TO_VIDEO,

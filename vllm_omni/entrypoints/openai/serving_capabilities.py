@@ -53,7 +53,6 @@ ExecutionState = Literal["unpaused", "paused", "unknown"]
 RouteKey = tuple[str, str, str]
 logger = init_logger(__name__)
 
-# Protocol ownership, independent of model names and output-type heuristics.
 _OPERATION_ROUTES: dict[OperationId, tuple[RouteKey, ...]] = {
     "chat": (("http", "POST", "/v1/chat/completions"),),
     "image_generation": (("http", "POST", "/v1/images/generations"),),
@@ -79,8 +78,6 @@ def _stage_projection(stages: Sequence[object]) -> tuple[CapabilityStage, ...]:
     for stage in stages:
         stage_id = _field(stage, "stage_id")
         if stage_id is None:
-            # A legacy/plugin config without an ID cannot be assigned its list
-            # offset: that would invent a topology the engine did not declare.
             continue
         stage_type = _field(stage, "stage_type", "unknown")
         stage_type = getattr(stage_type, "value", stage_type)
@@ -139,8 +136,6 @@ def _route_request(
     if video_route:
         if profile.support == "unsupported":
             return None
-        # Checkpoint-dependent modes can still have known input facts, and
-        # transports can establish exclusions without a model declaration.
         request = profile.request or RequestConstraints()
     elif profile.request is None or profile.support != "supported":
         return None
@@ -154,7 +149,6 @@ def _route_request(
             "height": ParameterConstraint(support="supported", type="integer", minimum=1),
             "output_format": ParameterConstraint(support="supported", type="string", enum=("png", "jpeg", "webp")),
         }
-        # A transport's generic schema cannot widen model-specific bounds.
         for name, constraint in route_parameters.items():
             parameters.setdefault(name, constraint)
         if path.endswith("/edits"):
@@ -164,15 +158,11 @@ def _route_request(
                 inputs["image"] = image.model_copy(update={"max_count": maximum})
             parameters["response_format"] = ParameterConstraint(support="supported", type="string", enum=("b64_json",))
             if stage_count > 1:
-                # generate_diffusion_images only forwards ordinary reference
-                # images. Native mask/separate-reference fields cannot survive.
                 for role in ("mask_image", "reference_image"):
                     inputs[role] = InputConstraint(support="unsupported", max_count=0)
                 if mask is not None:
                     mask = mask.model_copy(update={"support": "unsupported"})
             elif not native_diffusion:
-                # The preserved architecture name describes the native owner;
-                # the external adapter's loaded call signature lives in its worker.
                 for role in ("mask_image", "reference_image"):
                     inputs[role] = InputConstraint()
                 mask = None
@@ -197,8 +187,6 @@ def _route_request(
         }
         for name, constraint in route_parameters.items():
             parameters.setdefault(name, constraint)
-        # These HTTP adapters do not map a last-image role to last_image in
-        # multi_modal_data, even for native pipelines that support it offline.
         inputs["last_frame"] = InputConstraint(support="unsupported", max_count=0)
         edit_roles = ("source_video", "video_noise_mask", "audio_noise_mask")
         if path == "/v1/realtime/video":
@@ -209,8 +197,6 @@ def _route_request(
             for role in ("video", "audio", *edit_roles):
                 inputs[role] = InputConstraint(support="unsupported", max_count=0)
         elif getattr(get_route_handler(state, path), "supports_latent_mask_editing", None) is False:
-            # This is the same gate used by the HTTP input validator. Opting
-            # in only preserves model facts; it cannot prove missing inputs.
             for role in edit_roles:
                 inputs[role] = InputConstraint(support="unsupported", max_count=0)
     elif path == "/v1/audio/speech":
@@ -225,8 +211,6 @@ def _route_request(
             parameters.update(adapter_request.parameters)
             request = request.model_copy(update={"required_any_of": adapter_request.required_any_of})
     elif path == "/v1/audio/generate":
-        # create_audio_generate forwards caption and optional negative prompt;
-        # it has no reference-media, voice, or lyrics+instructions mapping.
         for role in ("audio", "reference_audio", "reference_text", "voice", "image", "video", "instructions"):
             inputs[role] = InputConstraint(support="unsupported", max_count=0)
     return request.model_copy(update={"inputs": inputs, "parameters": parameters, "mask": mask})
@@ -256,7 +240,6 @@ class OmniServingCapabilities:
         count = getattr(state, "api_server_count", None)
         self._scope: Literal["deployment", "worker"] = "deployment" if type(count) is int and count == 1 else "worker"
         observer = getattr(engine_client, "get_execution_state", None)
-        # Duplex chat uses session admission, not AsyncOmni.generate's gate.
         self._observer = (
             cast(Callable[[], Awaitable[ExecutionState]], observer)
             if callable(observer) and get_route_handler(state, "/v1/duplex") is None
@@ -279,8 +262,6 @@ class OmniServingCapabilities:
                 continue
             for transport, method, path in keys:
                 key = (transport, method, path)
-                # Unknown extension routes may have their own admission rules.
-                # Registration alone does not establish their availability.
                 exposure = handler_exposure(state, path)
                 if path in {"/v1/models", "/v1/omni/capabilities"}:
                     exposure = "enabled"
@@ -302,8 +283,6 @@ class OmniServingCapabilities:
                     handler = get_route_handler(state, path)
                     video_stages = getattr(handler, "_stage_configs", None)
                     if path != "/v1/realtime/video":
-                        # The HTTP form parser supplies app stages when the
-                        # handler has none. WebSocket handlers use their engine.
                         video_stages = video_stages or getattr(state, "stage_configs", None)
                     video_stages = get_video_stage_configs(video_stages, engine_client)
                     if video_generation_error(video_stages) is not None:
@@ -318,8 +297,6 @@ class OmniServingCapabilities:
                         exposure = "enabled" if realtime is not None or ming3 is not None else "disabled"
                     else:
                         exposure = "unknown"
-                    # Query parameters choose duplex vs turn-based sessions.
-                    # Their mixed policies cannot be represented by one bool.
                 dependencies = route.dependant.dependencies
                 if any(dependency.call in single_api_dependencies for dependency in dependencies):
                     worker_exposure = single_api_exposure(state)
@@ -330,7 +307,6 @@ class OmniServingCapabilities:
                 routes[key] = CapabilityRoute(
                     transport=cast(Literal["http", "websocket"], transport), method=method, path=path, exposure=exposure
                 )
-        # An absent operation route is an explicit deployment observation.
         for operation_routes in _OPERATION_ROUTES.values():
             for transport, method, path in operation_routes:
                 key = (transport, method, path)
@@ -397,8 +373,6 @@ class OmniServingCapabilities:
         geometry = _initialized_image_geometry(self._engine)
         execution_state: ExecutionState = "unknown"
         if self._observer is not None:
-            # Execution observation is optional. A failed observer must not
-            # hide the initialized deployment facts; cancellation still propagates.
             try:
                 observed = await self._observer()
                 if observed in ("unpaused", "paused", "unknown"):

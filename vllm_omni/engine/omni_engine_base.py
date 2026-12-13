@@ -519,7 +519,6 @@ class OmniEngineBase:
                 final_output_type=cast(FinalOutputModalityType | None, metadata.final_output_type),
                 stage_type=metadata.stage_type,
                 model_stage=metadata.model_stage,
-                # Pools retain stage positions even when a stage has no client.
                 serving_metadata=getattr(self.stage_pools[metadata.stage_id].stage_client, "serving_metadata", None),
                 mrv2_unsupported_sampling_params=metadata.mrv2_unsupported_sampling_params,
             )
@@ -732,9 +731,6 @@ class OmniEngineBase:
     ) -> None:
         """Initialize engine-wide settings resolved from pipeline metadata."""
         self.endpoint_restrictions = pipeline_config.endpoint_restrictions if pipeline_config is not None else ()
-        # Retain the final resolver result, including generic diffusion and
-        # checkpoint-specific pipeline variants. Discovery must not resolve it
-        # again, or use the earlier pre-resolution self.pipeline_config view.
         self.serving_capabilities = (
             pipeline_config.serving_capabilities if pipeline_config is not None else None
         ) or ServingCapabilities()

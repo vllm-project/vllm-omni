@@ -124,7 +124,6 @@ def test_completed_local_and_remote_startup_deliver_metadata_to_real_client(loca
     try:
         if local:
             manager = object.__new__(StageDiffusionProcManager)
-            # An untriggered real descriptor represents a live model process.
             manager.proc = SimpleNamespace(sentinel=read_fd, name="fixture-worker", exitcode=None)
             manager.addresses = addresses
             worker.start()
@@ -140,14 +139,11 @@ def test_completed_local_and_remote_startup_deliver_metadata_to_real_client(loca
             with connect_remote_diffusion_proc(master, 0) as resources:
                 assert resources.serving_metadata is None
                 worker.start()
-            # It becomes visible only after the context's READY wait returns.
             assert resources.serving_metadata == runtime
             client_metadata = resources.serving_metadata
             assert master.release_route_port_reservations.call_count == 2
         worker.join(5)
         assert not worker.is_alive() and not errors
-        # Disable only the fake process sentinel's background monitor. The
-        # actual client transport and metadata construction still run.
         monkeypatch.setattr(StageDiffusionClient, "_start_proc_monitor", lambda self: None)
         metadata = StageMetadata(
             stage_id=0,
