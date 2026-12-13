@@ -131,12 +131,8 @@ def _looks_like_flux3(model_name: str, config: Mapping | None = None, *, revisio
     return _is_flux3_package_config(cfg)
 
 
-def resolve_native_diffusion_model_class(model_name: str) -> str | None:
-    """Resolve native checkpoints whose root has no HF or Diffusers config that names their pipeline."""
-    from vllm_omni.diffusion.models.depth_anything_3.checkpoints import resolve_variant
-    from vllm_omni.diffusion.models.kyutai_aura.config import resolve_kyutai_aura_config, unsupported_kyutai_aura
-    from vllm_omni.diffusion.models.sam3d_body.checkpoints import is_sam3d_body_checkpoint
-    from vllm_omni.diffusion.models.video_depth_anything.checkpoints import resolve_checkpoint
+def resolve_h3_release_model_class(model_name: str) -> str | None:
+    """Identify H3 releases whose native wrapper owns checkpoint loading."""
     from vllm_omni.model_extras.pika_h3 import is_pika_h3_model
     from vllm_omni.model_extras.regenerate_h3 import is_regenerate_ic_model
 
@@ -144,6 +140,18 @@ def resolve_native_diffusion_model_class(model_name: str) -> str | None:
         return "RegenerateH3Pipeline"
     if is_pika_h3_model(model_name):
         return "PikaH3Pipeline"
+    return None
+
+
+def resolve_native_diffusion_model_class(model_name: str) -> str | None:
+    """Resolve native checkpoints whose root has no HF or Diffusers config that names their pipeline."""
+    from vllm_omni.diffusion.models.depth_anything_3.checkpoints import resolve_variant
+    from vllm_omni.diffusion.models.kyutai_aura.config import resolve_kyutai_aura_config, unsupported_kyutai_aura
+    from vllm_omni.diffusion.models.sam3d_body.checkpoints import is_sam3d_body_checkpoint
+    from vllm_omni.diffusion.models.video_depth_anything.checkpoints import resolve_checkpoint
+
+    if (h3_release := resolve_h3_release_model_class(model_name)) is not None:
+        return h3_release
     if resolve_kyutai_aura_config(model_name) is not None or unsupported_kyutai_aura(model_name) is not None:
         return "KyutaiAuraPipeline"  # the pipeline explains a checkpoint that is not supported yet
     if _looks_like_magi2(model_name):

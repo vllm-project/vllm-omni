@@ -35,9 +35,13 @@ def _release(tmp_path, task):
 @pytest.mark.parametrize("task", ["fl2va", "ref2va"])
 def test_release_routing_and_local_partition_selection(tmp_path, task):
     root, adapter, base = _release(tmp_path, task)
+    (root / "modular_model_index.json").write_text('{"_class_name":"PikaH3FlexModularPipeline"}')
     assert resolve_model_class_name(PIKA_MODEL_ID) == "PikaH3Pipeline"
     assert resolve_model_class_name(str(root)) == "PikaH3Pipeline"
     assert resolve_model_class_name(str(adapter)) == "PikaH3Pipeline"
+    config = OmniDiffusionConfig(model=str(root))
+    config.enrich_config()
+    assert config.model_class_name == "PikaH3Pipeline"
     for model, requested_task, base_override in (
         (root, task, base),
         (adapter, "auto", base.parent),

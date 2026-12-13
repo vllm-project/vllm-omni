@@ -1926,6 +1926,7 @@ class OmniDiffusionConfig:
         from vllm_omni.diffusion.utils.hf_utils import (
             _looks_like_flux3,
             get_diffusion_model_index,
+            resolve_h3_release_model_class,
             resolve_native_diffusion_model_class,
         )
 
@@ -1940,7 +1941,7 @@ class OmniDiffusionConfig:
             return
 
         if self.diffusion_load_format != "diffusers" and self.model_class_name is None:
-            self.model_class_name = resolve_native_diffusion_model_class(self.model)
+            self.model_class_name = resolve_h3_release_model_class(self.model)
 
         try:
             config_dict = get_diffusion_model_index(
