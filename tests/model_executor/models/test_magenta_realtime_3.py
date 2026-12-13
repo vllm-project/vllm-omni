@@ -4,6 +4,7 @@
 
 import asyncio
 import io
+import sys
 import wave
 from types import SimpleNamespace
 
@@ -11,16 +12,22 @@ import pybase64 as base64
 import pytest
 import torch
 from torch.nn import functional as F
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.config.pipeline_registry import resolve_pipeline_config
 from vllm_omni.engine.duplex.config import DuplexSessionConfig
+from vllm_omni.engine.duplex.contracts import DuplexFence
 from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext, DuplexRuntimeConfigError
 from vllm_omni.engine.duplex.session.runner import DuplexSessionRunner
+from vllm_omni.model_executor.models.magenta_realtime_3 import model_state, mrt3
 from vllm_omni.model_executor.models.magenta_realtime_3.codec import Conv, StreamingSpectroStream
 from vllm_omni.model_executor.models.magenta_realtime_3.depthformer import Attention, Depthformer, draw, rotate
+from vllm_omni.model_executor.models.magenta_realtime_3.duplex import plugin as plugin_module
 from vllm_omni.model_executor.models.magenta_realtime_3.duplex.plugin import MagentaRealtime3DuplexPlugin
+from vllm_omni.model_executor.models.magenta_realtime_3.model_state import MagentaRT3ModelState
 from vllm_omni.model_executor.models.magenta_realtime_3.mrt3 import MagentaRT3ForConditionalGeneration
 from vllm_omni.model_executor.models.magenta_realtime_3.weights import Weights
+from vllm_omni.transformers_utils.configs.magenta_realtime_3 import MagentaRealtime3Config
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -133,14 +140,204 @@ def test_per_row_topk_ties_and_greedy():
     ).tolist() == [1, 1, 1]
 
 
-def test_capacity_guard_and_token_offsets():
-    model = object.__new__(MagentaRT3ForConditionalGeneration)
-    model.capacity = 1
-    model.free = []
-    model.sessions = {"existing": object()}
-    with pytest.raises(RuntimeError, match="capacity=1.*request=new"):
-        model._allocate_slot("new")
-    assert model._token_offset([2, 1, 3], 2) == 3
+def _config(**overrides):
+    cfg = SimpleNamespace(
+        hf_config=MagentaRealtime3Config(),
+        dtype=torch.float32,
+        quantization=None,
+        session_mode="duplex",
+        duplex_max_sessions=2,
+        enforce_eager=True,
+    )
+    vars(cfg).update(overrides)
+    return SimpleNamespace(
+        model_config=cfg,
+        speculative_config=None,
+        parallel_config=SimpleNamespace(tensor_parallel_size=1, pipeline_parallel_size=1),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        scheduler_config=SimpleNamespace(max_num_seqs=2, async_scheduling=False),
+    )
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"duplex_max_sessions": 3}, "max_num_seqs"),
+        ({"dtype": torch.bfloat16}, "FP32"),
+        ({"quantization": "fp8"}, "FP32"),
+        ({"hf_config": MagentaRealtime3Config(hidden_size=256)}, "hidden_size"),
+    ],
+)
+def test_worker_guards_before_allocation(options, message):
+    with pytest.raises(ValueError, match=message), torch.device("meta"):
+        MagentaRT3ForConditionalGeneration(vllm_config=_config(**options))
+
+
+def test_full_frame_geometry_and_state_ownership():
+    with torch.device("meta"):
+        model = MagentaRT3ForConditionalGeneration(vllm_config=_config())
+        assert len(model._weight_targets) == 510
+        assert set(model.state_dict()) == set(dict(model.named_parameters()))
+        model.codec.prepare()
+        hidden, pcm = model._frame(
+            torch.zeros(2, 2400, 2), torch.zeros(2, 18), torch.arange(2), torch.arange(2), torch.zeros(2, 12, 1024)
+        )
+        assert hidden.shape == (2, 3072)
+        assert pcm.shape == (2, 1920, 2) and pcm.dtype == torch.int16
+        buffers = dict(model.named_buffers())
+        assert {
+            "lm.encoder.0.attn.cache",
+            "lm.previous",
+            "codec.norms",
+            "codec.base.state",
+            "codec.tail",
+        } <= buffers.keys()
+        assert buffers.keys().isdisjoint(model.state_dict())
+
+
+def test_codec_priming_overlap_and_slot_reset():
+    # A constant real spectral bin exercises overlap-add independently of the trained weights.
+    with torch.device("meta"):
+        codec = StreamingSpectroStream(Weights(torch.float32), 2)
+    codec.to_empty(device="cpu")
+    for p in codec.parameters():
+        p.zero_()
+    codec.levels.copy_(torch.arange(12))
+    codec.tail.zero_()
+    codec.window.copy_(torch.hann_window(960))
+    codec.inverse.copy_(codec.window / (codec.window.square() + codec.window.roll(480).square()))
+    codec.prepare()
+    slots = torch.arange(2)
+    encoded = codec.encode(torch.zeros(2, 2400, 2), slots)
+    assert encoded.shape == (2, 8) and not encoded.any()
+    codec.out.bias[0] = 1
+    codes = torch.zeros(2, 12, dtype=torch.long)
+    pcm = codec.decode(codes, slots, torch.tensor([True, False]))
+    assert not pcm[0].any() and pcm[1].any()
+    assert not codec.tail[0].any() and codec.tail[1].any()
+    tail = codec.tail[1].clone()
+    codec.out.bias.zero_()
+    pcm = codec.decode(codes, slots.flip(0), torch.tensor([False, False]))
+    torch.testing.assert_close(pcm[0, :480], (tail.T * 16384 - 0.5).round().short())
+    assert not pcm[0, 480:].any() and not pcm[1].any()
+    codec.base.state.fill_(1)
+    codec.reset(slots[:1])
+    assert not codec.base.state[0].any() and codec.base.state[1].all()
+
+
+@pytest.fixture
+def worker(monkeypatch):
+    class Codec(torch.nn.Module):
+        def __init__(self, w, capacity):
+            super().__init__()
+            self.tail = torch.zeros(capacity)
+
+        def reset(self, slots):
+            self.tail[slots] = 0
+
+    class LM(Codec):
+        def __init__(self, w, capacity):
+            super().__init__(w, capacity)
+            self.head = w.bind("head", (1,))
+
+    monkeypatch.setattr(mrt3, "StreamingSpectroStream", Codec)
+    monkeypatch.setattr(mrt3, "Depthformer", LM)
+    model = MagentaRT3ForConditionalGeneration(vllm_config=_config())
+
+    def frame(inputs):
+        wave, _, slots, offsets, noise = inputs
+        assert torch.isfinite(noise).all()
+        model.codec.tail[slots] = wave[:, 0, 0]
+        model.lm.tail[slots] = offsets.float() + 1
+        return wave[:, 0, 0, None].expand(-1, 3072), wave[:, -1920:].short()
+
+    monkeypatch.setattr(model, "_run", frame)
+    return model
+
+
+def _row(request, seq, epoch=0):
+    return {
+        "req_id": request,
+        "duplex": {
+            "seq": seq,
+            "epoch": epoch,
+            "seed": 7,
+            "controls": [0] * 17 + [30],
+            "payload": {"audio": torch.full((3840,), float(seq)).numpy().tobytes()},
+        },
+    }
+
+
+def test_mixed_batch_offsets_priming_epoch_and_recycling(worker):
+    assert not worker(None, torch.arange(2), [_row("a", 1), _row("b", 5)]).any()
+    assert worker.audio_rows == []
+    with pytest.raises(RuntimeError, match="capacity=2.*request=new"):
+        worker(None, torch.arange(1), [_row("new", 1)])
+    hidden = worker(None, torch.arange(5), [{}, _row("b", 6), _row("a", 2)], [3, 1, 1])
+    assert hidden[:, 0].tolist() == [0, 0, 0, 5, 1] and worker.audio_rows == [1, 2]
+    assert worker.audio[:, -1, 0].tolist() == [6, 2]
+    assert not worker(None, torch.arange(2), [_row("b", 6), _row("a", 1)]).any()
+    assert worker.audio is None and worker.sessions["a"].position == 1
+    worker(None, torch.arange(1), [_row("a", 1, epoch=1)])
+    assert worker.audio is None and worker.sessions["a"].position == 0
+    assert worker.codec.tail.tolist() == [0, 5] and worker.lm.tail.tolist() == [0, 1]
+    worker(None, torch.arange(1), [_row("a", 10)])
+    assert worker.sessions["a"].seq == 1
+    worker.on_requests_finished(["b", "b"])
+    assert worker.free == [1] and not worker.codec.tail.any() and not worker.lm.tail.any()
+    worker(None, torch.arange(1), [_row("c", 1)])
+    assert worker.sessions["c"].slot == 1
+
+
+def test_preempt_resume_and_terminal_release(worker, monkeypatch):
+    from vllm_omni.worker_v2.omni_model_runner import GPUModelRunner, OmniGPUModelRunner
+
+    monkeypatch.setattr(GPUModelRunner, "finish_requests", lambda *_: None)
+    state = object.__new__(MagentaRT3ModelState)
+    state.model = worker
+    suspended = []
+    state._mtp_state = SimpleNamespace(
+        suspend_audio=lambda req, idx: suspended.append((req, idx)), finish_audio=lambda *_: None
+    )
+    monkeypatch.setattr(state, "remove_request", lambda *_: None)
+    runner = object.__new__(OmniGPUModelRunner)
+    runner.model_state = state
+    runner.model = worker
+    runner._mm_rng_state = None
+    runner.req_states = SimpleNamespace(req_id_to_index={"a": 1})
+    worker(None, torch.arange(1), [_row("a", 1)])
+    worker(None, torch.arange(1), [_row("a", 2)])
+    session = worker.sessions["a"]
+    runner.finish_requests(SimpleNamespace(finished_req_ids=set(), preempted_req_ids={"a"}))
+    assert suspended == [("a", 1)] and worker.sessions["a"] is session
+    assert worker(None, torch.arange(1), [_row("a", 3)])[0, 0] == 2 and session.position == 2
+    runner.req_states.req_id_to_index.clear()
+    runner.finish_requests(SimpleNamespace(finished_req_ids={"a"}, preempted_req_ids=set()))
+    assert not worker.sessions and len(worker.free) == 2
+
+
+def test_frame_sampler_and_async_snapshot(worker, monkeypatch):
+    state = object.__new__(MagentaRT3ModelState)
+    state.model = worker
+    sampler, _ = state.custom_sampler(None)
+    batch = SimpleNamespace(
+        num_reqs=2, num_draft_tokens=0, seq_lens=torch.ones(2, dtype=torch.int32), cu_num_logits=None, idx_mapping=None
+    )
+    reqs = SimpleNamespace(prefill_len=SimpleNamespace(gpu=None))
+    monkeypatch.setattr(model_state, "get_num_sampled_and_rejected", lambda ones, *_: (ones, torch.zeros_like(ones)))
+    assert state.prepare_streaming_audio_output(batch, reqs, {}) is None
+    worker(None, torch.arange(1), [_row("a", 1)])
+    hidden = worker(None, torch.arange(2), [{}, _row("a", 2)])
+    sampled = sampler.sample_step(hidden, batch, reqs, None, None)
+    assert sampled.num_sampled.tolist() == [1, 1] and not sampled.include_hidden_states
+    assert sampled.multimodal_outputs["model_outputs"] is worker.audio
+    snapshot = state.prepare_streaming_audio_output(batch, reqs, sampled.multimodal_outputs).to_cpu(None, torch.clone)
+    worker.audio.zero_()
+    first, second = snapshot.get_output()
+    assert first is None and second["sr"] == 48000 and second["model_outputs"][-1, 0] == 2
+    batch.num_draft_tokens = 1
+    with pytest.raises(ValueError, match="unstructured"):
+        sampler.sample_step(hidden, batch, reqs, None, None)
 
 
 def test_append_backlog_rollback_and_stereo_clock():
@@ -161,7 +358,10 @@ def test_append_backlog_rollback_and_stereo_clock():
         append(raw[:4])
     assert append(raw[:8]) is None
     first = append(raw[8:])
+    with pytest.raises(ValueError, match="duplicate"):
+        buf.prepare_backlog(operation_id="a", chunk_period_ms=40)
     second = buf.prepare_backlog(operation_id="b", chunk_period_ms=40)
+    assert second.payload["channels"] == 2
     assert first.payload["audio"] + second.payload["audio"] == raw
     runner = SimpleNamespace(plugin=plugin, model_state=state)
     assert DuplexSessionRunner._unit_input_us(runner, first.payload, first, None) == 40_000
@@ -208,6 +408,34 @@ def test_realtime_output_format_update_is_retained_for_plugin_validation():
         )
 
 
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"audio": {"input": {"format": {"type": "audio/pcm", "rate": 16000}}}},
+        {"audio": {"input": {"sample_rate": 24000}}},
+        {"input_audio_format": {"type": "audio/pcm_f32le", "rate": 16000}},
+        {"input_audio_format": "pcm16", "extra_body": {"realtime_input_audio_format": "pcm_f32le"}},
+        {"sample_rate_hz": 24000},
+        {"audio": {"output": {"format": {"type": "audio/pcm", "rate": 8000}}}},
+        {"output_audio_format": "g711_ulaw", "extra_body": {"realtime_output_audio_format": "pcm16"}},
+    ],
+)
+def test_realtime_formats_are_checked_on_every_update(patch):
+    cfg = DuplexSessionConfig.from_realtime(
+        {
+            "audio": {"input": {"format": {"type": "audio/pcm_f32le", "rate": 48000}}},
+            "turn_detection": None,
+        }
+    )
+    plugin = MagentaRealtime3DuplexPlugin(lambda *_: None)
+    runtime = asyncio.run(plugin.prepare_runtime_config(cfg, model_config=None))
+    cfg.apply_realtime_update({"temperature": 0.4})
+    assert plugin.runtime_config_for_update(cfg, runtime)["controls"][-2] == 0.4
+    cfg.apply_realtime_update(patch)
+    with pytest.raises(DuplexRuntimeConfigError):
+        plugin.runtime_config_for_update(cfg, runtime)
+
+
 def test_realtime_input_format_is_checked_before_style_loading():
     plugin = MagentaRealtime3DuplexPlugin(lambda *_: None)
     cfg = DuplexSessionConfig(
@@ -215,6 +443,56 @@ def test_realtime_input_format_is_checked_before_style_loading():
     )
     with pytest.raises(DuplexRuntimeConfigError, match="pcm_f32le"):
         asyncio.run(plugin.prepare_runtime_config(cfg, model_config=None))
+
+
+def test_musiccoca_uses_stage_cache_and_revision(monkeypatch, tmp_path):
+    plugin = MagentaRealtime3DuplexPlugin(lambda *_: None)
+    plugin.configure_resolved_stages(
+        [SimpleNamespace(load_config=SimpleNamespace(download_dir=str(tmp_path)))], local_full_pipeline=True
+    )
+    calls = []
+
+    def resource(model, name, revision, cache_dir):
+        calls.append((model, name, revision, cache_dir))
+        return tmp_path / name
+
+    encoder = SimpleNamespace(embed=lambda prompt, use_mapper: prompt, tokenize=lambda _: torch.arange(12))
+    monkeypatch.setattr(plugin_module, "resource", resource)
+    monkeypatch.setitem(
+        sys.modules,
+        "magenta_rt",
+        SimpleNamespace(audio=None, musiccoca=SimpleNamespace(MusicCoCa=lambda resource_dir: encoder)),
+    )
+    cfg = DuplexSessionConfig(instructions="funk")
+    runtime = asyncio.run(
+        plugin.prepare_runtime_config(cfg, model_config=SimpleNamespace(model="mrt3", revision="rev"))
+    )
+    assert runtime["style"] == list(range(12))
+    assert len(calls) == 4 and all((m, r, d) == ("mrt3", "rev", str(tmp_path)) for m, _, r, d in calls)
+
+
+def test_append_plan_and_sampler_defaults():
+    plugin = MagentaRealtime3DuplexPlugin(lambda *_: None)
+    runtime = asyncio.run(plugin.prepare_runtime_config(DuplexSessionConfig(seed=9), model_config=None))
+    original = SamplingParams(max_tokens=16)
+    (params,) = plugin.configure_sampling_params(runtime_config=runtime, defaults=(original,))
+    assert original.max_tokens == 16 and params.max_tokens == 1 and not params.detokenize
+    assert params.output_kind == RequestOutputKind.DELTA
+    unit = plugin.silence_unit_payload()
+    plan = plugin.plan_append(
+        request_id="r",
+        fence=DuplexFence("s", epoch=2),
+        runtime_config=runtime,
+        seq=4,
+        payload=unit,
+        session_config={},
+        turn_seq=0,
+        final=False,
+        sampling_params=params,
+    )
+    buf = plan.prompt["model_intermediate_buffer"]["duplex"]
+    assert (buf["epoch"], buf["seq"], buf["seed"]) == (2, 4, 9)
+    assert buf["payload"]["audio"] == bytes(15360)
 
 
 @pytest.mark.parametrize("fmt", ["pcm", "wav"])

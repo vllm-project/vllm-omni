@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
@@ -15,6 +17,16 @@ from vllm_omni.worker_v2.omni_sampler import OmniSampler, OmniSamplingOutput
 
 from .constants import SAMPLE_RATE
 
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import GrammarOutput
+    from vllm.v1.worker.gpu.input_batch import InputBatch
+    from vllm.v1.worker.gpu.sample.sampler import Sampler
+    from vllm.v1.worker.gpu.states import RequestState
+
+    from vllm_omni.worker_v2.omni_sampler import StandardSample
+
+    from .mrt3 import MagentaRT3ForConditionalGeneration
+
 
 @dataclass
 class FrameOutput:
@@ -22,10 +34,10 @@ class FrameOutput:
     rows: list[int]
     count: int
 
-    def to_cpu(self, copy_stream, copy_tensor):
+    def to_cpu(self, copy_stream: object, copy_tensor: Callable[[torch.Tensor], torch.Tensor]) -> FrameOutput:
         return FrameOutput(copy_tensor(self.audio), self.rows, self.count)
 
-    def get_output(self):
+    def get_output(self) -> list[dict[str, torch.Tensor] | None]:
         result: list[dict[str, torch.Tensor] | None] = [None] * self.count
         rate = torch.tensor(SAMPLE_RATE, device="cpu")
         for row, frame in zip(self.rows, self.audio, strict=True):
@@ -34,25 +46,32 @@ class FrameOutput:
 
 
 class MagentaRT3ModelState(OmniModelState):
-    def custom_sampler(self, sampler):
+    """Keep request-owned history on preemption; the runner calls the model on terminal finish."""
+
+    def custom_sampler(self, sampler: Sampler) -> tuple[FrameSampler, None]:
         return FrameSampler(sampler, self.model), None
 
-    def prepare_streaming_audio_output(self, input_batch, req_states, outputs):
+    def prepare_streaming_audio_output(
+        self, input_batch: InputBatch, req_states: RequestState, outputs: dict[str, object]
+    ) -> FrameOutput | None:
         if self.model.audio is None:
             return None
         return FrameOutput(self.model.audio, self.model.audio_rows, input_batch.num_reqs)
 
-    def on_request_preempted(self, req_id, req_index):
-        super().on_request_preempted(req_id, req_index)
-        self.model.on_requests_finished([req_id])
-
 
 class FrameSampler(OmniSampler):
-    def __init__(self, sampler, model):
+    def __init__(self, sampler: Sampler, model: MagentaRT3ForConditionalGeneration) -> None:
         super().__init__(sampler)
         self.model = model
 
-    def sample_step(self, hidden_states, input_batch, req_states, grammar_output, standard_sample):
+    def sample_step(
+        self,
+        hidden_states: torch.Tensor,
+        input_batch: InputBatch,
+        req_states: RequestState,
+        grammar_output: GrammarOutput | None,
+        standard_sample: StandardSample,
+    ) -> OmniSamplingOutput:
         if grammar_output is not None or input_batch.num_draft_tokens:
             raise ValueError("MRT3 only supports one unstructured frame per append")
         batch = input_batch

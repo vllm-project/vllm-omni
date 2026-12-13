@@ -11,7 +11,14 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from .constants import ATTENTION_WINDOW, CODEBOOK_SIZE, INPUT_CODEBOOKS, OUTPUT_CODEBOOKS, STYLE_CHANNELS
+from .constants import (
+    ATTENTION_WINDOW,
+    CODEBOOK_SIZE,
+    INPUT_CODEBOOKS,
+    INPUT_VOCAB_SIZE,
+    OUTPUT_CODEBOOKS,
+    STYLE_CHANNELS,
+)
 from .weights import Weights
 
 _WINDOW = ATTENTION_WINDOW + 1  # past frames plus the current frame
@@ -127,11 +134,13 @@ class Depthformer(nn.Module):
         self.bias = w.bind(_DEPTH + "/final_ln/bias", (1024,), fp32=True)
         self.head = w.bind(_DEPTH + "/to_logits/kernel", (1024, _VOCAB), "linear")
         self.head_bias = w.bind(_DEPTH + "/to_logits/bias", (_VOCAB,))
-        self.encoder = [Block(w, f"{_ENC}/transformer/x_layers_{i}", capacity) for i in range(10)]
-        self.temporal = [
+        self.encoder = nn.ModuleList(Block(w, f"{_ENC}/transformer/x_layers_{i}", capacity) for i in range(10))
+        self.temporal = nn.ModuleList(
             Block(w, f"{_DEC}/temporal_body/transformer/x_layers_{i}", capacity, cross=True) for i in range(10)
-        ]
-        self.depth = [Block(w, f"{_DEPTH}/transformer/x_layers_{i}", capacity, depth=True) for i in range(6)]
+        )
+        self.depth = nn.ModuleList(
+            Block(w, f"{_DEPTH}/transformer/x_layers_{i}", capacity, depth=True) for i in range(6)
+        )
         device = self.head.device
         self.register_buffer(
             "previous", torch.zeros(capacity, OUTPUT_CODEBOOKS, dtype=torch.long, device=device), persistent=False
@@ -139,8 +148,12 @@ class Depthformer(nn.Module):
         self.register_buffer(
             "levels", torch.arange(OUTPUT_CODEBOOKS, device=device) * CODEBOOK_SIZE + _RESERVED, persistent=False
         )
-        self.register_buffer("style_offset", torch.arange(STYLE_CHANNELS, device=device) * 1031 + 7, persistent=False)
-        self.register_buffer("input_offset", torch.arange(INPUT_CODEBOOKS, device=device) * 1031 + 7, persistent=False)
+        self.register_buffer(
+            "style_offset", torch.arange(STYLE_CHANNELS, device=device) * INPUT_VOCAB_SIZE + 7, persistent=False
+        )
+        self.register_buffer(
+            "input_offset", torch.arange(INPUT_CODEBOOKS, device=device) * INPUT_VOCAB_SIZE + 7, persistent=False
+        )
         self.register_buffer("ring", torch.arange(_WINDOW, device=device), persistent=False)
         self.register_buffer(
             "timescale", 10000 ** (torch.arange(64, device=device, dtype=torch.float32) / 64), persistent=False
@@ -148,9 +161,6 @@ class Depthformer(nn.Module):
         depth_angles = torch.arange(OUTPUT_CODEBOOKS, device=device)[:, None] / self.timescale
         self.register_buffer("depth_cos", depth_angles.cos(), persistent=False)
         self.register_buffer("depth_sin", depth_angles.sin(), persistent=False)
-        self.encoder = nn.ModuleList(self.encoder)
-        self.temporal = nn.ModuleList(self.temporal)
-        self.depth = nn.ModuleList(self.depth)
 
     def reset(self, slots: Tensor) -> None:
         self.previous.index_fill_(0, slots, 0)

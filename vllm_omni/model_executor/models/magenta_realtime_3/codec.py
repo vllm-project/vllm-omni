@@ -10,10 +10,10 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 
 from .constants import CODEBOOK_SIZE, INPUT_CODEBOOKS, OUTPUT_CODEBOOKS, SAMPLES_PER_FRAME
+from .constants import STFT_HOP as _HOP
 from .weights import Weights
 
 _STRIDES = ((1, 2), (1, 2), (1, 3), (1, 2), (1, 2), (2, 2), (2, 1))
-_HOP = 480
 
 
 class Conv(nn.Module):
@@ -31,7 +31,7 @@ class Conv(nn.Module):
         self.up = up
         self.register_buffer("state", None, persistent=False)
 
-    def __call__(self, x: Tensor, slots: Tensor, capacity: int) -> Tensor:
+    def forward(self, x: Tensor, slots: Tensor, capacity: int) -> Tensor:
         if not self.context:
             return F.conv2d(x, self.weight, self.bias)
         if self.up:
@@ -69,7 +69,7 @@ class Residual(nn.Module):
         self.conv = Conv(weights, f"{name}/conv2d_3x3", mid, mid, (3, 3))
         self.shortcut = Conv(weights, f"{name}/shortcut_layer/conv1x1", cin, cout) if cin != cout else None
 
-    def __call__(self, x: Tensor, slots: Tensor, capacity: int) -> Tensor:
+    def forward(self, x: Tensor, slots: Tensor, capacity: int) -> Tensor:
         skip = x
         if not self.up and self.stride != (1, 1):
             skip = F.avg_pool2d(skip, self.stride)
@@ -127,18 +127,20 @@ class StreamingSpectroStream(nn.Module):
         )
         self.register_buffer("tail", self.table.new_zeros((capacity, 2, _HOP)), persistent=False)
         self.register_buffer("levels", torch.arange(OUTPUT_CODEBOOKS, device=self.table.device), persistent=False)
+        self.register_buffer(
+            "norms",
+            self.table[:INPUT_CODEBOOKS].new_empty((INPUT_CODEBOOKS, CODEBOOK_SIZE)),
+            persistent=False,
+        )
 
     def reset(self, slots: Tensor) -> None:
         self.tail.index_fill_(0, slots, 0)
-        for block in [self.base, *self.encoder, self.bottleneck, self.expand, *self.decoder, self.out]:
-            for conv in [block] if isinstance(block, Conv) else [block.conv, block.resize, block.shortcut]:
-                if conv is None:
-                    continue
-                if conv.state is not None:
-                    conv.state.index_fill_(0, slots, 0)
+        for conv in self.modules():
+            if isinstance(conv, Conv) and conv.state is not None:
+                conv.state.index_fill_(0, slots, 0)
 
     def prepare(self) -> None:
-        self.norms = self.table[:INPUT_CODEBOOKS].square().sum(-1)
+        self.norms.copy_(self.table[:INPUT_CODEBOOKS].square().sum(-1))
 
     def encode(self, pcm: Tensor, slots: Tensor) -> Tensor:
         """One stereo frame plus 480 samples of right context -> eight raw RVQ ids."""

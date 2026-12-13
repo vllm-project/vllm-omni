@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Protocol
 
 import torch
 from safetensors import safe_open
@@ -18,9 +19,31 @@ from vllm_omni.platforms import current_omni_platform
 from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
 
 from .codec import StreamingSpectroStream
-from .constants import ATTENTION_WINDOW, CODEBOOK_SIZE, OUTPUT_CODEBOOKS, SAMPLES_PER_FRAME
+from .constants import (
+    ATTENTION_WINDOW,
+    AUDIO_CHANNELS,
+    CODEBOOK_SIZE,
+    CONTROL_WIDTH,
+    DEFAULT_TOP_K,
+    LOOKAHEAD_BYTES,
+    OUTPUT_CODEBOOKS,
+    SAMPLES_PER_FRAME,
+    STFT_HOP,
+)
 from .depthformer import Depthformer
 from .weights import CHECKPOINT, Weights, resource
+
+if TYPE_CHECKING:
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+
+    from .model_state import MagentaRT3ModelState
+
+
+class _Graph(Protocol):
+    def replay(self) -> None: ...
+
+
+FrameInputs = tuple[Tensor, Tensor, Tensor, Tensor, Tensor]
 
 
 @dataclass
@@ -57,12 +80,15 @@ class MagentaRT3ForConditionalGeneration(nn.Module):
         max_sessions = int(getattr(cfg, "duplex_max_sessions", 1) or 1)
         if max_sessions > self.capacity:
             raise ValueError("MRT3 max_sessions must not exceed max_num_seqs")
-        self.weights = Weights(cfg.dtype)
-        self.codec = StreamingSpectroStream(self.weights, self.capacity)
-        self.lm = Depthformer(self.weights, self.capacity)
+        if (self.config.hidden_size, self.config.vocab_size) != (3072, 12294):
+            raise ValueError("MRT3 Base requires hidden_size=3072 and vocab_size=12294")
+        weights = Weights(cfg.dtype)
+        self.codec = StreamingSpectroStream(weights, self.capacity)
+        self.lm = Depthformer(weights, self.capacity)
+        self._weight_targets = weights.resolve(self)
         self.sessions: dict[str, Session] = {}
         self.free = list(reversed(range(self.capacity)))
-        self.graphs: dict[int, tuple[object, tuple[Tensor, ...], tuple[Tensor, Tensor]]] = {}
+        self.graphs: dict[int, tuple[_Graph, FrameInputs, tuple[Tensor, Tensor]]] = {}
         self.audio: Tensor | None = None
         self.audio_rows: list[int] = []
 
@@ -74,18 +100,14 @@ class MagentaRT3ForConditionalGeneration(nn.Module):
             )
         return self.free.pop()
 
-    @staticmethod
-    def _token_offset(counts: list[int], row: int) -> int:
-        return sum(counts[:row])
-
-    def model_local_kv_specs(self):
+    def model_local_kv_specs(self) -> list[ModelLocalKVSpec]:
         return [
             ModelLocalKVSpec(
                 name="mrt3_stream",
                 layers=30,
                 kv_heads=24,
                 head_dim=128,
-                dtype=self.weights.dtype,
+                dtype=self.lm.head.dtype,
                 physical_capacity_positions=ATTENTION_WINDOW + 1,
                 capacity_source="50 past frames plus current",
                 scope=ModelLocalKVScope.MODEL,
@@ -97,7 +119,7 @@ class MagentaRT3ForConditionalGeneration(nn.Module):
                 layers=6,
                 kv_heads=8,
                 head_dim=128,
-                dtype=self.weights.dtype,
+                dtype=self.lm.head.dtype,
                 physical_capacity_positions=OUTPUT_CODEBOOKS,
                 capacity_source="12 RVQ levels",
                 scope=ModelLocalKVScope.MODEL,
@@ -109,24 +131,31 @@ class MagentaRT3ForConditionalGeneration(nn.Module):
     def load_weights(self, weights: Iterable[tuple[str, Tensor]]) -> set[str]:
         # The default loader's lazy root glob does not cover checkpoints/.
         cfg = self.vllm_config.model_config
-        path = resource(cfg.model, CHECKPOINT, cfg.revision, self.vllm_config.load_config.download_dir)
         if self.sessions:
             raise RuntimeError("Drain MRT3 streams before replacing weights")
-        self.graphs.clear()
+        path = resource(cfg.model, CHECKPOINT, cfg.revision, self.vllm_config.load_config.download_dir)
+        self.release_auxiliary_graphs()
         with safe_open(path, framework="pt", device="cpu") as f:
-            self.weights.load((key, f.get_tensor(key)) for key in f.keys())
+            Weights.load_into(self, self._weight_targets, ((key, f.get_tensor(key)) for key in f.keys()))
         self.codec.prepare()
-        self._capture()
         return set(dict(self.named_parameters()))
 
-    def _frame(self, pcm, controls, slots, positions, noise):
+    def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True):
+        if self.sessions:
+            raise RuntimeError("Drain MRT3 streams before moving the model")
+        self.release_auxiliary_graphs()
+        return super()._apply(fn, recurse=recurse)
+
+    def _frame(
+        self, pcm: Tensor, controls: Tensor, slots: Tensor, positions: Tensor, noise: Tensor
+    ) -> tuple[Tensor, Tensor]:
         with self._parity_precision():
             audio = self.codec.encode(pcm, slots)
             hidden, codes = self.lm.step(audio, controls, slots, positions, noise)
             return hidden, self.codec.decode(codes, slots, positions == 0)
 
     @contextmanager
-    def _parity_precision(self):
+    def _parity_precision(self) -> Iterator[None]:
         old_cudnn = torch.backends.cudnn.allow_tf32
         old_matmul = torch.get_float32_matmul_precision()
         torch.backends.cudnn.allow_tf32 = False
@@ -137,19 +166,26 @@ class MagentaRT3ForConditionalGeneration(nn.Module):
             torch.backends.cudnn.allow_tf32 = old_cudnn
             torch.set_float32_matmul_precision(old_matmul)
 
-    def _capture(self):
+    def release_auxiliary_graphs(self) -> None:
+        self.graphs.clear()
+        self.audio = None
+        self.audio_rows = []
+
+    @torch.inference_mode()
+    def capture_auxiliary_graphs(self) -> None:
+        """Worker-owned warmup phase, after weights and before live sessions."""
         device = self.lm.head.device
-        if device.type != "cuda":
+        if device.type != "cuda" or self.graphs or self.vllm_config.model_config.enforce_eager:
             return
-        if self.vllm_config.model_config.enforce_eager:
-            return
+        if self.sessions:
+            raise RuntimeError("Drain MRT3 streams before capturing graphs")
         for n in sorted(set(self.config.mrt3_graph_sizes)):
             if n < 1 or n > self.capacity:
                 continue
-            controls = torch.zeros(n, 18, device=device, dtype=torch.float32)
-            controls[:, -1] = 30
+            controls = torch.zeros(n, CONTROL_WIDTH, device=device, dtype=torch.float32)
+            controls[:, -1] = DEFAULT_TOP_K
             inputs = (
-                torch.zeros(n, 2400, 2, device=device, dtype=torch.float32),
+                torch.zeros(n, SAMPLES_PER_FRAME + STFT_HOP, AUDIO_CHANNELS, device=device, dtype=torch.float32),
                 controls,
                 torch.arange(n, device=device),
                 torch.zeros(n, dtype=torch.long, device=device),
@@ -164,7 +200,7 @@ class MagentaRT3ForConditionalGeneration(nn.Module):
         self.codec.reset(slots)
         self.lm.reset(slots)
 
-    def _run(self, inputs):
+    def _run(self, inputs: FrameInputs) -> tuple[Tensor, Tensor]:
         captured = self.graphs.get(len(inputs[0]))
         if captured is None:
             return self._frame(*inputs)
@@ -174,7 +210,9 @@ class MagentaRT3ForConditionalGeneration(nn.Module):
         graph.replay()
         return outputs
 
-    def create_mrv2_model_state(self, vllm_config, encoder_cache, device):
+    def create_mrv2_model_state(
+        self, vllm_config: VllmConfig, encoder_cache: EncoderCache | None, device: torch.device
+    ) -> MagentaRT3ModelState:
         from .model_state import MagentaRT3ModelState
 
         return MagentaRT3ModelState(vllm_config, self, encoder_cache, device)
@@ -190,32 +228,31 @@ class MagentaRT3ForConditionalGeneration(nn.Module):
         self,
         input_ids: Tensor | None,
         positions: Tensor,
-        model_intermediate_buffer=None,
-        seq_token_counts=None,
-        inputs_embeds=None,
-        intermediate_tensors=None,
+        model_intermediate_buffer: Sequence[dict] | None = None,
+        seq_token_counts: Sequence[int] | None = None,
+        inputs_embeds: Tensor | None = None,
+        intermediate_tensors: object = None,
     ) -> Tensor:
         """Emit only new PCM. The first append primes the reverse-causal STFT."""
         self.audio = None
         self.audio_rows = []
-        self._audio_token_rows: list[int] = []
+        token_rows = []
         device = positions.device
         hidden = self.lm.head.new_zeros((positions.shape[-1], self.config.hidden_size))
         active = []
         controls = []
         pcm = bytearray()
-        for row, info in enumerate(model_intermediate_buffer or ()):
-            counts = (
-                list(seq_token_counts) if seq_token_counts is not None else [1] * len(model_intermediate_buffer or ())
-            )
-            if row >= len(counts):
-                break
+        rows = model_intermediate_buffer or ()
+        counts = seq_token_counts if seq_token_counts is not None else [1] * len(rows)
+        offset = 0
+        for row, (info, count) in enumerate(zip(rows, counts, strict=False)):
+            token_offset = offset
+            offset += int(count)
             duplex = info.get("duplex")
             if not duplex:
                 continue
-            if counts[row] != 1:
+            if count != 1:
                 raise RuntimeError("Expected exactly one MRT3 frame per scheduled row")
-            token_offset = self._token_offset(counts, row)
             request = info["req_id"]
             raw = duplex["payload"]["audio"]
             epoch, seq = duplex["epoch"], duplex["seq"]
@@ -229,19 +266,19 @@ class MagentaRT3ForConditionalGeneration(nn.Module):
             if epoch < session.epoch or seq <= session.seq:
                 continue
             pcm.extend(session.previous_pcm)
-            pcm.extend(raw[: 480 * 2 * 4])
+            pcm.extend(raw[:LOOKAHEAD_BYTES])
             session.previous_pcm = raw
             session.seq = seq
             active.append(session)
             controls.append(duplex["controls"])
             self.audio_rows.append(row)
-            self._audio_token_rows.append(token_offset)
+            token_rows.append(token_offset)
         if not active:
             return hidden
         n = len(active)
         slots = index_to_device([s.slot for s in active], device)
         offsets = index_to_device([s.position for s in active], device)
-        wave = torch.frombuffer(pcm, dtype=torch.float32).view(n, SAMPLES_PER_FRAME + 480, 2)
+        wave = torch.frombuffer(pcm, dtype=torch.float32).view(n, SAMPLES_PER_FRAME + STFT_HOP, AUDIO_CHANNELS)
         params = torch.tensor(controls, dtype=torch.float32, device="cpu")
         noise = torch.empty((n, OUTPUT_CODEBOOKS, CODEBOOK_SIZE), device=device, dtype=torch.float32)
         for dst, session in zip(noise.unbind(), active, strict=True):
@@ -256,8 +293,7 @@ class MagentaRT3ForConditionalGeneration(nn.Module):
             noise.log_().neg_(),
         )
         features, self.audio = self._run(inputs)
-        hidden.index_copy_(0, index_to_device(self._audio_token_rows, device), features)
-        self._audio_token_rows = []
+        hidden.index_copy_(0, index_to_device(token_rows, device), features)
         return hidden
 
     def on_requests_finished(self, req_ids: Iterable[str]) -> None:
@@ -266,8 +302,4 @@ class MagentaRT3ForConditionalGeneration(nn.Module):
             slots = index_to_device(released, self.lm.head.device)
             self.codec.reset(slots)
             self.lm.reset(slots)
-            self.lm.previous.index_fill_(0, index_to_device(released, self.lm.head.device), 0)
-            for block in [*self.lm.encoder, *self.lm.temporal]:
-                for attention in [block.attn, *([block.cross] if block.cross is not None else [])]:
-                    attention.cache.index_fill_(0, index_to_device(released, self.lm.head.device), 0)
             self.free.extend(released)

@@ -18,6 +18,10 @@ stages:
     dtype: float32
     devices: "0"
     enforce_eager: false
+    # The outer runner must execute Python session bookkeeping on every append.
+    compilation_config:
+      mode: 0
+      cudagraph_mode: NONE
     async_scheduling: false
     enable_prefix_caching: false
     # One early arrival can otherwise launch a whole extra GPU pass.

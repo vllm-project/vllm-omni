@@ -9,30 +9,42 @@ import binascii
 import io
 import secrets
 import threading
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 import pybase64 as base64
 import soundfile as sf
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
-from vllm_omni.engine.duplex.config import DuplexSessionConfig
+from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig
 from vllm_omni.engine.duplex.contracts import DuplexAppendPlan, DuplexFence
 from vllm_omni.engine.duplex.plugin import DefaultDuplexModelSessionState, DuplexModelPlugin, DuplexRuntimeConfigError
 from vllm_omni.model_executor.common.duplex.payload import decode_pcm_f32le_payload
+from vllm_omni.protocol.duplex import RealtimeInputDefaults
 
 from ..constants import (
+    AUDIO_GUIDANCE_OFFSET,
     DEFAULT_AUDIO_GUIDANCE,
     DEFAULT_ROLE_GUIDANCE,
     DEFAULT_STYLE_GUIDANCE,
     DEFAULT_TEMPERATURE,
     DEFAULT_TOP_K,
+    ROLE_GUIDANCE_OFFSET,
     ROLE_NAMES,
+    ROLE_OFFSET,
     STYLE_CHANNELS,
+    STYLE_GUIDANCE_OFFSET,
 )
 from ..weights import resource
 from .capabilities import magenta_realtime_3_capabilities
 from .data_plane import MagentaRealtime3DataPlane
 from .input import FRAME_SAMPLES_INTERLEAVED, SAMPLE_RATE, MagentaRealtime3PcmAppendBuffer
+
+if TYPE_CHECKING:
+    from vllm.config import ModelConfig
+
+    from vllm_omni.config.omni_config import StageConfigType
+    from vllm_omni.engine.duplex.plugin import EncodeAudio
 
 
 def _integer(name: str, value: object, low: int, high: int) -> int:
@@ -71,10 +83,10 @@ def controls(config: DuplexSessionConfig, style: list[int]) -> list[int | float]
     return [
         *style[:levels],
         *([-1] * (STYLE_CHANNELS - levels)),
-        8248 + 7 + (ROLE_NAMES.index(role) if role is not None else -1),
-        8262 + 6 + round((style_cfg + 1) / 0.2),
-        8294 + 6 + round(audio_cfg / 0.1),
-        8321 + 6 + round((role_cfg + 1) / 0.2),
+        ROLE_OFFSET + 7 + (ROLE_NAMES.index(role) if role is not None else -1),
+        STYLE_GUIDANCE_OFFSET + 6 + round((style_cfg + 1) / 0.2),
+        AUDIO_GUIDANCE_OFFSET + 6 + round(audio_cfg / 0.1),
+        ROLE_GUIDANCE_OFFSET + 6 + round((role_cfg + 1) / 0.2),
         _scalar("temperature", temperature, 0, 10),
         _integer("top_k", extra.get("top_k", DEFAULT_TOP_K), 1, 1024),
     ]
@@ -87,13 +99,18 @@ class MagentaRealtime3DuplexPlugin(DuplexModelPlugin):
     silence_continuation_samples = FRAME_SAMPLES_INTERLEAVED
     silence_continuation_sample_rate_hz = SAMPLE_RATE
 
-    def __init__(self, encode_audio):
+    def __init__(self, encode_audio: EncodeAudio) -> None:
         super().__init__(encode_audio)
         self.data_plane = MagentaRealtime3DataPlane(encode_audio)
         self._style_lock = threading.Lock()
         self._musiccoca = None
+        self._download_dir: str | None = None
 
-    def _embed(self, model_config, text, reference):
+    def configure_resolved_stages(self, stages: Sequence[StageConfigType], *, local_full_pipeline: bool) -> None:
+        (stage,) = stages
+        self._download_dir = stage.load_config.download_dir
+
+    def _embed(self, model_config: ModelConfig, text: str | None, reference: str | None) -> list[int]:
         # The official CPU LiteRT interpreters are mutable. Never run them in
         # the session owner loop or inside the GPU frame path.
         from magenta_rt import audio, musiccoca
@@ -123,21 +140,23 @@ class MagentaRealtime3DuplexPlugin(DuplexModelPlugin):
                     model_config.model,
                     f"resources/musiccoca/{file_name}",
                     model_config.revision,
-                    getattr(model_config, "download_dir", None),
+                    self._download_dir,
                 )
             if self._musiccoca is None:
                 path = resource(
                     model_config.model,
                     "resources/musiccoca/pretrained_vector_quantizer.tflite",
                     model_config.revision,
-                    getattr(model_config, "download_dir", None),
+                    self._download_dir,
                 )
                 self._musiccoca = musiccoca.MusicCoCa(resource_dir=path.parent)
             return _style_tokens(
                 self._musiccoca.tokenize(self._musiccoca.embed(prompt, use_mapper=not reference)).tolist()
             )
 
-    def configure_sampling_params(self, *, runtime_config, defaults):
+    def configure_sampling_params(
+        self, *, runtime_config: dict[str, object], defaults: tuple[object, ...]
+    ) -> tuple[object, ...]:
         if not defaults or not isinstance(defaults[0], SamplingParams):
             return defaults
         params = defaults[0].clone()
@@ -151,13 +170,13 @@ class MagentaRealtime3DuplexPlugin(DuplexModelPlugin):
         *,
         request_id: str,
         fence: DuplexFence,
-        runtime_config,
-        seq,
-        payload,
-        session_config,
-        turn_seq,
-        final,
-        sampling_params,
+        runtime_config: dict[str, object],
+        seq: int,
+        payload: object,
+        session_config: dict[str, object],
+        turn_seq: int,
+        final: bool,
+        sampling_params: object,
     ) -> DuplexAppendPlan:
         raw = decode_pcm_f32le_payload(
             payload,
@@ -188,24 +207,16 @@ class MagentaRealtime3DuplexPlugin(DuplexModelPlugin):
     def decide_output(self, **_: object) -> None:
         return None
 
-    def create_session_state(self):
+    def create_session_state(self) -> DefaultDuplexModelSessionState:
         return DefaultDuplexModelSessionState(audio_buffer=MagentaRealtime3PcmAppendBuffer())
 
-    def capabilities(self, *, max_sessions):
+    def capabilities(self, *, max_sessions: int) -> DuplexCapabilities:
         return magenta_realtime_3_capabilities(max_sessions=max_sessions)
 
-    async def prepare_runtime_config(self, config, *, model_config):
-        input_payload = config.extra_body.get("realtime_session_payload", {})
-        input_format = config.extra_body.get("realtime_input_audio_format")
-        input_rate = config.extra_body.get("realtime_input_sample_rate_hz")
-        if input_format is None and isinstance(input_payload, Mapping) and input_payload:
-            input_format = input_payload.get("input_audio_format")
-            input_rate = input_payload.get("sample_rate_hz")
-        if input_format is not None or input_rate is not None:
-            if input_format not in ("pcm_f32le", "audio/pcm_f32le") or input_rate != SAMPLE_RATE:
-                raise DuplexRuntimeConfigError(
-                    "MRT3 requires pcm_f32le input at 48000 Hz", code="unsupported_audio_format"
-                )
+    async def prepare_runtime_config(
+        self, config: DuplexSessionConfig, *, model_config: ModelConfig | None
+    ) -> dict[str, object]:
+        self._validate_audio(config, RealtimeInputDefaults())
         style = [-1] * STYLE_CHANNELS
         if config.instructions or config.ref_audio:
             if model_config is None:
@@ -230,14 +241,31 @@ class MagentaRealtime3DuplexPlugin(DuplexModelPlugin):
             config, {"seed": seed, "style": style, "instructions": config.instructions}
         )
 
-    def runtime_config_for_update(self, config, current):
-        extra = config.extra_body
+    @staticmethod
+    def _validate_audio(config: DuplexSessionConfig, defaults: RealtimeInputDefaults) -> None:
+        # The engine stores the sanitized wire payload, excluding extra_body.
+        # Typed Python sessions have no wire defaults and supply PCM directly.
+        payload = config.extra_body.get("realtime_session_payload")
+        if isinstance(payload, Mapping):
+            defaults = defaults.with_session_payload(payload)
+            if defaults.input_audio_format != "pcm_f32le" or defaults.input_sample_rate_hz != SAMPLE_RATE:
+                raise DuplexRuntimeConfigError(
+                    "MRT3 requires pcm_f32le input at 48000 Hz", code="unsupported_audio_format"
+                )
         if (
             config.speed not in (1, None)
             or config.response_format not in ("wav", "pcm")
-            or extra.get("realtime_output_audio_format") in ("g711_ulaw", "g711_alaw")
+            or defaults.output_sample_rate_hz not in (None, SAMPLE_RATE)
+            or config.extra_body.get("realtime_output_audio_format") in ("g711_ulaw", "g711_alaw")
         ):
             raise DuplexRuntimeConfigError("MRT3 supports 48 kHz stereo PCM16 or WAV at speed 1")
+
+    def runtime_config_for_update(
+        self, config: DuplexSessionConfig, current: Mapping[str, object]
+    ) -> dict[str, object]:
+        # Every previously accepted session has exactly this input contract.
+        self._validate_audio(config, RealtimeInputDefaults("pcm_f32le", SAMPLE_RATE))
+        extra = config.extra_body
         if extra.get("realtime_turn_detection"):
             raise DuplexRuntimeConfigError("Set turn_detection to null for music")
         if (
@@ -251,7 +279,7 @@ class MagentaRealtime3DuplexPlugin(DuplexModelPlugin):
         style = _style_tokens(extra.get("style_tokens", current["style"]))
         return {**current, "style": style, "controls": controls(config, style)}
 
-    def silence_unit_payload(self):
+    def silence_unit_payload(self) -> dict[str, object]:
         return {
             "type": "audio",
             "format": "pcm_f32le",

@@ -11,6 +11,7 @@ import torch
 from torch import Tensor, nn
 
 CHECKPOINT = "checkpoints/mrt3_base.safetensors"
+Targets = dict[str, tuple[tuple[int, ...], str, int, str]]
 
 
 def resource(model: str, name: str, revision: str | None, cache_dir: str | None = None) -> Path:
@@ -30,7 +31,7 @@ class Weights(nn.Module):
     def __init__(self, dtype: torch.dtype) -> None:
         super().__init__()
         self.dtype = dtype
-        self.targets: dict[str, tuple[tuple[int, ...], str, int, str]] = {}
+        self.targets: Targets = {}
 
     def bind(self, name: str, shape: tuple[int, ...], layout: str = "identity", *, fp32: bool = False) -> nn.Parameter:
         return self.pack([name], shape, layout, fp32=fp32)
@@ -60,16 +61,28 @@ class Weights(nn.Module):
             self.targets["params/" + name] = shape, key, i * size[0], layout
         return weight
 
-    @torch.no_grad()
+    def resolve(self, model: nn.Module) -> Targets:
+        """Keep operator paths, not parameter references invalidated by device moves."""
+        paths = {id(param): name for name, param in model.named_parameters()}
+        return {
+            name: (shape, paths[id(self.get_parameter(key))], offset, layout)
+            for name, (shape, key, offset, layout) in self.targets.items()
+        }
+
     def load(self, weights: Iterable[tuple[str, Tensor]]) -> None:
-        remaining = set(self.targets)
+        self.load_into(self, self.targets, weights)
+
+    @staticmethod
+    @torch.no_grad()
+    def load_into(model: nn.Module, targets: Targets, weights: Iterable[tuple[str, Tensor]]) -> None:
+        remaining = set(targets)
         for name, source in weights:
             if name not in remaining:
                 raise ValueError(f"Unexpected or duplicate MRT3 tensor {name}")
-            shape, key, offset, layout = self.targets[name]
+            shape, key, offset, layout = targets[name]
             if source.shape != shape or source.dtype != torch.float32:
                 raise ValueError(f"Expected {name} FP32 {shape}, got {source.dtype} {source.shape}")
-            target = self.get_parameter(key)
+            target = model.get_parameter(key)
             if layout == "linear":
                 source = source.t()
             elif layout == "projection":

@@ -711,8 +711,6 @@ class DuplexSessionConfig:
             # is rejected by ``resolve_tool_result_timeout_s``, never ignored.
             extra_body[TOOL_RESULT_TIMEOUT_KEY] = payload[TOOL_RESULT_TIMEOUT_KEY]
         extra_body["realtime_session_payload"] = json_safe_realtime_payload(payload)
-        extra_body["realtime_input_audio_format"] = defaults.input_audio_format
-        extra_body["realtime_input_sample_rate_hz"] = defaults.input_sample_rate_hz
         if isinstance(payload.get("tools"), list):
             extra_body["realtime_tools"] = payload["tools"]
         if isinstance(payload.get("tool_choice"), str | dict):
@@ -743,7 +741,7 @@ class DuplexSessionConfig:
             extra_body["realtime_turn_detection"] = dict(cast("Mapping[str, object]", payload["turn_detection"]))
         elif "turn_detection" in payload and payload.get("turn_detection") is None:
             extra_body["realtime_turn_detection"] = None
-        extra_body.setdefault("realtime_output_audio_format", defaults.output_audio_format)
+        extra_body["realtime_output_audio_format"] = defaults.output_audio_format
         voice = payload.get("voice")
         if not isinstance(voice, str) and isinstance(audio_output, dict):
             voice = audio_output.get("voice")
@@ -957,20 +955,16 @@ class DuplexSessionConfig:
                         param=key,
                     )
         if isinstance(payload.get("extra_body"), dict):
-            self.extra_body.update(payload["extra_body"])
             extra = payload["extra_body"]
+            # Only the wire format may set this value: PCM and G.711 both
+            # map to the same internal response_format.
+            self.extra_body.update((k, v) for k, v in extra.items() if k != "realtime_output_audio_format")
             if isinstance(extra.get("overlap_policy"), str):
                 self.overlap_policy = self._normalize_overlap_policy(str(extra["overlap_policy"]))
             if isinstance(extra.get("playback_commit_policy"), str):
                 self.playback_commit_policy = self._normalize_playback_commit_policy(
                     str(extra["playback_commit_policy"])
                 )
-        if "input_audio_format" in payload:
-            input_format, _ = parse_realtime_audio_format(payload.get("input_audio_format"))
-            self.extra_body["realtime_input_audio_format"] = input_format
-        input_rate = payload.get("sample_rate_hz") or payload.get("sample_rate")
-        if isinstance(input_rate, int | float):
-            self.extra_body["realtime_input_sample_rate_hz"] = int(input_rate)
         if TOOL_RESULT_TIMEOUT_KEY in payload:
             # ``extra_body.update`` above would otherwise store the nested value
             # and change a deadline the top-level key just confirmed.
