@@ -128,6 +128,7 @@ class HunyuanSparSPAdapter:
             raise ValueError("HunyuanVideo requires equal video and text shards and complete joint K64 blocks")
         # Mirror the pipeline's effective caption-length calculation before it sees sharded tokens.
         mask = inputs["encoder_attention_mask"]
+        # Tensors hash by identity. Keying by the tensor, not id(), keeps it alive so its id cannot be reused.
         cache = self.validated_captions
         if cache is None or cache.get(mask) != text_tokens:
             if (mask.sum(1, dtype=torch.int) < text_tokens).any().item():
