@@ -5,7 +5,6 @@
 import os
 import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import msgspec
 import pytest
@@ -106,7 +105,7 @@ def _worker_ready(address, metadata, local, errors):
 
 
 @pytest.mark.parametrize("local", [True, False])
-def test_completed_local_and_remote_startup_deliver_metadata_to_real_client(local, monkeypatch):
+def test_completed_local_and_remote_startup_deliver_metadata_to_real_client(local, monkeypatch, mocker):
     from vllm.utils.network_utils import get_open_zmq_ipc_path
 
     from vllm_omni.diffusion.stage_diffusion_client import StageDiffusionClient
@@ -134,7 +133,7 @@ def test_completed_local_and_remote_startup_deliver_metadata_to_real_client(loca
             master = SimpleNamespace(
                 get_zmq_addresses=lambda *a, **kw: addresses,
                 get_allocation=lambda *a, **kw: SimpleNamespace(handshake_bind_address=address),
-                release_route_port_reservations=Mock(),
+                release_route_port_reservations=mocker.Mock(),
             )
             with connect_remote_diffusion_proc(master, 0) as resources:
                 assert resources.serving_metadata is None

@@ -11,7 +11,6 @@ import asyncio
 import io
 from dataclasses import dataclass
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -48,8 +47,10 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("architecture,maximum", [("Flux2KleinPipeline", 4), ("ZImagePipeline", 1)])
-async def test_image_request_contract_preserves_model_and_route_facts(monkeypatch, tmp_path, architecture, maximum):
-    app, engine = await build_initialized_test_app(monkeypatch, tmp_path, architecture)
+async def test_image_request_contract_preserves_model_and_route_facts(
+    mocker, monkeypatch, tmp_path, architecture, maximum
+):
+    app, engine = await build_initialized_test_app(mocker, monkeypatch, tmp_path, architecture)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         response = await client.get("/v1/omni/capabilities")
     assert response.status_code == 200
@@ -69,7 +70,7 @@ async def test_image_request_contract_preserves_model_and_route_facts(monkeypatc
     engine.generate.assert_not_called()
 
 
-def _engine(declaration=None):
+def _engine(mocker, declaration=None):
     """Retain the real frontend gate, with device/engine startup omitted."""
     client = object.__new__(AsyncOmni)
     client._pause_cond = asyncio.Condition()
@@ -93,9 +94,9 @@ def _engine(declaration=None):
     client.engine.serving_capabilities = (
         declaration or get_diffusion_model_metadata("Cosmos3OmniDiffusersPipeline").serving_capabilities
     )
-    client.generate = AsyncMock(side_effect=AssertionError("discovery must not generate"))
-    client.wake_up = AsyncMock(side_effect=AssertionError("discovery must not wake workers"))
-    client.check_health = AsyncMock(side_effect=AssertionError("discovery must not probe workers"))
+    client.generate = mocker.AsyncMock(side_effect=AssertionError("discovery must not generate"))
+    client.wake_up = mocker.AsyncMock(side_effect=AssertionError("discovery must not wake workers"))
+    client.check_health = mocker.AsyncMock(side_effect=AssertionError("discovery must not probe workers"))
     return client
 
 
@@ -135,9 +136,9 @@ def _routes(body):
 
 
 @pytest.mark.parametrize("response_format", [None, "wav", "pcm", "flac", "mp3", "opus"])
-def test_gepard_format_discovery_matches_actual_adapter_validation(response_format):
+def test_gepard_format_discovery_matches_actual_adapter_validation(mocker, response_format):
     """The HTTP declaration must match Gepard's existing format rejection."""
-    engine = _engine(GEPARD_PIPELINE.serving_capabilities)
+    engine = _engine(mocker, GEPARD_PIPELINE.serving_capabilities)
     app = _app(engine)
     adapter = object.__new__(GepardAdapter)
     app.state.openai_serving_speech = State({"_adapter": adapter})
@@ -165,13 +166,13 @@ def test_gepard_format_discovery_matches_actual_adapter_validation(response_form
 
 
 @pytest.mark.parametrize("observation", [ConnectionError("observer unavailable"), None, "invalid", [], True])
-def test_execution_observer_failure_preserves_discovery_and_recovers(observation):
-    engine = _engine()
+def test_execution_observer_failure_preserves_discovery_and_recovers(mocker, observation):
+    engine = _engine(mocker)
     app = _app(engine)
     service = app.state.omni_serving_capabilities
     with TestClient(app, raise_server_exceptions=False) as client:
         healthy = client.get("/v1/omni/capabilities").json()
-        service._observer = AsyncMock(side_effect=[observation, observation, "paused"])
+        service._observer = mocker.AsyncMock(side_effect=[observation, observation, "paused"])
         for _ in range(2):
             response = client.get("/v1/omni/capabilities")
             assert response.status_code == 200
@@ -197,10 +198,10 @@ def test_execution_observer_failure_preserves_discovery_and_recovers(observation
 
 
 @pytest.mark.asyncio
-async def test_execution_observer_cancellation_propagates():
-    engine = _engine()
+async def test_execution_observer_cancellation_propagates(mocker):
+    engine = _engine(mocker)
     service = _app(engine).state.omni_serving_capabilities
-    service._observer = AsyncMock(side_effect=asyncio.CancelledError)
+    service._observer = mocker.AsyncMock(side_effect=asyncio.CancelledError)
     with pytest.raises(asyncio.CancelledError):
         await service.get_capabilities()
     engine.generate.assert_not_called()
@@ -217,8 +218,8 @@ async def test_execution_observer_cancellation_propagates():
         (None, "unknown"),
     ],
 )
-def test_image_routes_follow_initialized_task_gate(tasks, exposure):
-    engine = _engine()
+def test_image_routes_follow_initialized_task_gate(mocker, tasks, exposure):
+    engine = _engine(mocker)
     engine.engine.stage_configs = [
         StageConfig(0, "diffusion", stage_type=StageType.DIFFUSION, final_output=True, final_output_type="image")
     ]
@@ -240,8 +241,8 @@ def test_image_routes_follow_initialized_task_gate(tasks, exposure):
     engine.generate.assert_not_called()
 
 
-def test_image_edit_route_requires_its_actual_diffusion_stage_guard():
-    engine = _engine()
+def test_image_edit_route_requires_its_actual_diffusion_stage_guard(mocker):
+    engine = _engine(mocker)
     engine.engine.stage_configs = [
         StageConfig(
             stage_id=0, model_stage="image", stage_type=StageType.LLM, final_output=True, final_output_type="image"
@@ -259,8 +260,8 @@ def test_image_edit_route_requires_its_actual_diffusion_stage_guard():
     assert routes[("http", "POST", "/v1/images/edits")] == "disabled"
 
 
-def test_real_route_and_openapi_report_aliases_and_original_stage_ids():
-    engine = _engine()
+def test_real_route_and_openapi_report_aliases_and_original_stage_ids(mocker):
+    engine = _engine(mocker)
     app = _app(engine)
     with TestClient(app) as client:
         models = client.get("/v1/models").json()
@@ -287,9 +288,9 @@ def test_real_route_and_openapi_report_aliases_and_original_stage_ids():
     engine.check_health.assert_not_called()
 
 
-def test_restriction_and_absent_handler_are_separate_from_model_support():
+def test_restriction_and_absent_handler_are_separate_from_model_support(mocker):
     restrictions = (EndpointRestriction(OmniServingCapability.IMAGE_EDITS, "Disabled by deployment"),)
-    engine = _engine(get_diffusion_model_metadata("QwenImageEditPipeline").serving_capabilities)
+    engine = _engine(mocker, get_diffusion_model_metadata("QwenImageEditPipeline").serving_capabilities)
     app = _app(engine, restricted=restrictions, missing_chat=True)
     with TestClient(app) as client:
         body = client.get("/v1/omni/capabilities").json()
@@ -303,8 +304,8 @@ def test_restriction_and_absent_handler_are_separate_from_model_support():
 
 
 @pytest.mark.parametrize("count", [None, 1, 2])
-def test_process_local_video_store_and_execution_scope(count):
-    app = _app(_engine(), count=count)
+def test_process_local_video_store_and_execution_scope(mocker, count):
+    app = _app(_engine(mocker), count=count)
     with TestClient(app) as client:
         body = client.get("/v1/omni/capabilities").json()
     routes = _routes(body)
@@ -330,8 +331,8 @@ def test_process_local_video_store_and_execution_scope(count):
         (2, "least_sessions", False),
     ],
 )
-async def test_duplex_exposure_matches_the_existing_admission_guard(count, policy, resume):
-    engine = _engine()
+async def test_duplex_exposure_matches_the_existing_admission_guard(mocker, count, policy, resume):
+    engine = _engine(mocker)
     engine.duplex_session_config = (
         DuplexSessionRuntimeConfig(replica_policy=policy, max_sessions_per_replica=1) if policy is not None else None
     )
@@ -339,8 +340,8 @@ async def test_duplex_exposure_matches_the_existing_admission_guard(count, polic
     app = _app(engine, count=count, duplex=True)
     websocket = WebSocket(
         {"type": "websocket", "app": app},
-        receive=AsyncMock(return_value={"type": "websocket.connect"}),
-        send=AsyncMock(),
+        receive=mocker.AsyncMock(return_value={"type": "websocket.connect"}),
+        send=mocker.AsyncMock(),
     )
     rejected = await api_server._reject_multi_api_duplex(websocket)
     response = await app.state.omni_serving_capabilities.get_capabilities()
@@ -349,8 +350,8 @@ async def test_duplex_exposure_matches_the_existing_admission_guard(count, polic
 
 
 @pytest.mark.parametrize("count", [None, 1, 2])
-def test_existing_video_and_image_guards_can_disable_declared_support(count):
-    engine = _engine(get_diffusion_model_metadata("Wan22VACEPipeline").serving_capabilities)
+def test_existing_video_and_image_guards_can_disable_declared_support(mocker, count):
+    engine = _engine(mocker, get_diffusion_model_metadata("Wan22VACEPipeline").serving_capabilities)
     engine.engine.stage_configs = [
         StageConfig(
             0, "diffusion", stage_type=StageType.DIFFUSION, final_output=True, final_output_type="image"
@@ -376,8 +377,8 @@ def test_existing_video_and_image_guards_can_disable_declared_support(count):
     assert body["models"][0]["operations"]["image_generation"]["exposure"] == "disabled"
 
 
-def test_query_observes_pause_and_partial_sleep_without_waking_or_mutating():
-    engine = _engine()
+def test_query_observes_pause_and_partial_sleep_without_waking_or_mutating(mocker):
+    engine = _engine(mocker)
     app = _app(engine)
     with TestClient(app) as client:
 
@@ -399,8 +400,8 @@ def test_query_observes_pause_and_partial_sleep_without_waking_or_mutating():
     engine.check_health.assert_not_called()
 
 
-def test_duplex_execution_is_unknown_and_missing_declaration_stays_unknown():
-    engine = _engine(ServingCapabilities())
+def test_duplex_execution_is_unknown_and_missing_declaration_stays_unknown(mocker):
+    engine = _engine(mocker, ServingCapabilities())
     app = _app(engine, duplex=True)
     with TestClient(app) as client:
         body = client.get("/v1/omni/capabilities").json()
@@ -410,8 +411,8 @@ def test_duplex_execution_is_unknown_and_missing_declaration_stays_unknown():
         assert operation["execution"]["state"] == "unknown"
 
 
-def test_projection_does_not_reparse_configuration_on_queries():
-    engine = _engine()
+def test_projection_does_not_reparse_configuration_on_queries(mocker):
+    engine = _engine(mocker)
     app = _app(engine)
     engine.engine.stage_configs.clear()
     engine.engine.serving_capabilities = ServingCapabilities()
@@ -450,11 +451,11 @@ class _ConfigEngine:
         (_EditConfigView(True, 0), None),
     ],
 )
-def test_startup_config_reading_needs_no_request(monkeypatch, config, maximum):
+def test_startup_config_reading_needs_no_request(mocker, monkeypatch, config, maximum):
     from vllm_omni.entrypoints.openai import app_state
     from vllm_omni.entrypoints.openai.images import helpers
 
-    engine = _engine(get_diffusion_model_metadata("Flux2KleinPipeline").serving_capabilities)
+    engine = _engine(mocker, get_diffusion_model_metadata("Flux2KleinPipeline").serving_capabilities)
     engine.engine.stage_configs = [
         StageConfig(0, "diffusion", stage_type=StageType.DIFFUSION, final_output=True, final_output_type="image")
     ]
@@ -499,8 +500,8 @@ def test_diffusion_config_source_priority():
     "count,exposure,status",
     [(None, "unknown", 503), (True, "unknown", 503), (0, "unknown", 503), (1, "enabled", 200), (2, "disabled", 409)],
 )
-def test_video_store_exposure_matches_real_dependency(count, exposure, status):
-    app = _app(_engine(), count=count)
+def test_video_store_exposure_matches_real_dependency(mocker, count, exposure, status):
+    app = _app(_engine(mocker), count=count)
 
     @app.post("/v1/extension", dependencies=[Depends(api_server._require_single_api_video_store)])
     async def extension():
@@ -535,8 +536,10 @@ def test_video_store_exposure_matches_real_dependency(count, exposure, status):
         ("/v1/audio/generate", "openai_serving_audio_generate", {"input": "ocean"}, "Audio Generate API"),
     ],
 )
-async def test_missing_handlers_match_actual_http_rejection(monkeypatch, tmp_path, path, attribute, payload, message):
-    app, engine = await build_initialized_test_app(monkeypatch, tmp_path)
+async def test_missing_handlers_match_actual_http_rejection(
+    mocker, monkeypatch, tmp_path, path, attribute, payload, message
+):
+    app, engine = await build_initialized_test_app(mocker, monkeypatch, tmp_path)
     setattr(app.state, attribute, None)
     app.state.omni_serving_capabilities = OmniServingCapabilities(app, engine)
     try:
@@ -562,8 +565,8 @@ async def test_missing_handlers_match_actual_http_rejection(monkeypatch, tmp_pat
         ("/v1/realtime/robot/openpi", "openai_serving_realtime_robot", "Robot policy not available"),
     ],
 )
-def test_missing_handlers_match_actual_websocket_rejection(path, attribute, message):
-    engine = _engine()
+def test_missing_handlers_match_actual_websocket_rejection(mocker, path, attribute, message):
+    engine = _engine(mocker)
     app = _app(engine)
     setattr(app.state, attribute, None)
     app.state.omni_serving_capabilities = OmniServingCapabilities(app, engine)
@@ -585,11 +588,11 @@ def test_uninitialized_service_returns_503_instead_of_resolving_models():
 
 
 async def build_initialized_test_app(
-    monkeypatch, tmp_path, architecture="QwenImagePipeline", api_workers=1, api_key=None, allowed_origins=None
+    mocker, monkeypatch, tmp_path, architecture="QwenImagePipeline", api_workers=1, api_key=None, allowed_origins=None
 ):
     """Build real serving objects around a weight-free engine fixture."""
     metadata = get_diffusion_model_metadata(architecture)
-    engine = _engine(metadata.serving_capabilities)
+    engine = _engine(mocker, metadata.serving_capabilities)
     monkeypatch.setenv("SPEAKER_SAMPLES_DIR", str(tmp_path / "speakers"))
     engine.config_path = None
     engine.input_processor = None
@@ -625,8 +628,8 @@ async def build_initialized_test_app(
 
 
 @pytest.mark.asyncio
-async def test_standalone_discovery_preserves_support_authentication_and_no_generation(monkeypatch, tmp_path):
-    app, engine = await build_initialized_test_app(monkeypatch, tmp_path, api_key="discovery-test-key")
+async def test_standalone_discovery_preserves_support_authentication_and_no_generation(mocker, monkeypatch, tmp_path):
+    app, engine = await build_initialized_test_app(mocker, monkeypatch, tmp_path, api_key="discovery-test-key")
     shutdown_full_pipeline_routes(app, "Use /v1/run for this standalone stage")
     app.state.omni_serving_capabilities = OmniServingCapabilities(app, engine, standalone_stage=True)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
@@ -651,7 +654,9 @@ async def test_standalone_discovery_preserves_support_authentication_and_no_gene
     engine.check_health.assert_not_called()
 
 
-async def build_video_capability_test_app(monkeypatch, tmp_path, architecture, task_type=None, multistage=False):
+async def build_video_capability_test_app(
+    mocker, monkeypatch, tmp_path, architecture, task_type=None, multistage=False
+):
     from vllm_omni.config.omni_config import VllmOmniConfig
     from vllm_omni.config.stage_config import DeployConfig
     from vllm_omni.diffusion.capability_resolvers import resolve_minimax_h3_capabilities
@@ -668,7 +673,7 @@ async def build_video_capability_test_app(monkeypatch, tmp_path, architecture, t
     declaration = get_diffusion_model_metadata(architecture).serving_capabilities
     if architecture in ("MiniMaxH3Pipeline", "MiniMaxH3ModularPipeline"):
         declaration = resolve_minimax_h3_capabilities(declaration, stages)
-    app, engine = await build_initialized_test_app(monkeypatch, tmp_path, architecture)
+    app, engine = await build_initialized_test_app(mocker, monkeypatch, tmp_path, architecture)
     engine.engine.stage_configs = stages
     engine.engine.serving_capabilities = declaration
     app.state.stage_configs = stages
@@ -686,9 +691,9 @@ async def build_video_capability_test_app(monkeypatch, tmp_path, architecture, t
 @pytest.mark.asyncio
 @pytest.mark.parametrize("task_type", [None, "auto", "t2va", "fl2va", "ref2va"])
 @pytest.mark.parametrize("multistage", [False, True])
-async def test_h3_http_discovery_retains_known_edit_fields(monkeypatch, tmp_path, task_type, multistage):
+async def test_h3_http_discovery_retains_known_edit_fields(mocker, monkeypatch, tmp_path, task_type, multistage):
     app, engine = await build_video_capability_test_app(
-        monkeypatch, tmp_path, "MiniMaxH3Pipeline", task_type, multistage
+        mocker, monkeypatch, tmp_path, "MiniMaxH3Pipeline", task_type, multistage
     )
     monkeypatch.setattr(engine, "get_diffusion_od_config", lambda: pytest.fail("query re-read config"))
     try:
@@ -731,9 +736,9 @@ async def test_h3_http_discovery_retains_known_edit_fields(monkeypatch, tmp_path
     ],
 )
 async def test_video_http_discovery_uses_real_handler_edit_gate(
-    monkeypatch, tmp_path, architecture, profile_id, first_frame
+    mocker, monkeypatch, tmp_path, architecture, profile_id, first_frame
 ):
-    app, engine = await build_video_capability_test_app(monkeypatch, tmp_path, architecture)
+    app, engine = await build_video_capability_test_app(mocker, monkeypatch, tmp_path, architecture)
     try:
         assert app.state.openai_serving_video.supports_latent_mask_editing is False
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
@@ -756,8 +761,8 @@ async def test_video_http_discovery_uses_real_handler_edit_gate(
 
 
 @pytest.mark.asyncio
-async def test_pan2_video_routes_preserve_first_frame_limits(monkeypatch, tmp_path):
-    app, engine = await build_initialized_test_app(monkeypatch, tmp_path, "PAN2ModularPipeline")
+async def test_pan2_video_routes_preserve_first_frame_limits(mocker, monkeypatch, tmp_path):
+    app, engine = await build_initialized_test_app(mocker, monkeypatch, tmp_path, "PAN2ModularPipeline")
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
             response = await client.get("/v1/omni/capabilities")
@@ -785,9 +790,9 @@ async def test_pan2_video_routes_preserve_first_frame_limits(monkeypatch, tmp_pa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("architecture", ["QwenImagePipeline", "Cosmos3OmniDiffusersPipeline"])
-async def test_real_upstream_app_and_omni_handler_initialization(monkeypatch, tmp_path, architecture):
+async def test_real_upstream_app_and_omni_handler_initialization(mocker, monkeypatch, tmp_path, architecture):
     """Keep the real upstream builder, Omni init, handlers, and HTTP transport."""
-    app, engine = await build_initialized_test_app(monkeypatch, tmp_path, architecture)
+    app, engine = await build_initialized_test_app(mocker, monkeypatch, tmp_path, architecture)
     try:
         assert isinstance(app.state.openai_serving_chat, OmniOpenAIServingChat)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
@@ -804,11 +809,11 @@ async def test_real_upstream_app_and_omni_handler_initialization(monkeypatch, tm
 
 
 @pytest.mark.asyncio
-async def test_real_app_authentication_and_cors_protect_discovery(monkeypatch, tmp_path):
+async def test_real_app_authentication_and_cors_protect_discovery(mocker, monkeypatch, tmp_path):
     app, engine = await build_initialized_test_app(
-        monkeypatch, tmp_path, api_key="fixture-secret", allowed_origins=["https://director.example"]
+        mocker, monkeypatch, tmp_path, api_key="fixture-secret", allowed_origins=["https://director.example"]
     )
-    observer = AsyncMock(wraps=engine.get_execution_state)
+    observer = mocker.AsyncMock(wraps=engine.get_execution_state)
     monkeypatch.setattr(app.state.omni_serving_capabilities, "_observer", observer)
     try:
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:

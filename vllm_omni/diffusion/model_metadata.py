@@ -139,6 +139,41 @@ _WAN_VACE_CAPABILITIES = declare_capabilities(
     sources=("vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2_vace.py",),
 )
 
+_HY_NOMAS_CAPABILITIES = declare_capabilities(
+    TEXT_TO_VIDEO, sources=("vllm_omni/diffusion/models/hy_nomas/pipeline_hy_nomas.py",)
+)
+_WAN_CAPABILITIES = declare_capabilities(
+    TEXT_TO_VIDEO,
+    replace(IMAGE_TO_VIDEO, support="unknown", reason_code="checkpoint_requires_expand_timesteps"),
+    sources=("vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py",),
+)
+_WAN_S2V_CAPABILITIES = declare_capabilities(
+    replace(IMAGE_TO_VIDEO, required_inputs=("text", "image", "audio"), outputs=("video", "audio")),
+    sources=("vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2_s2v.py",),
+)
+_LTX2_CAPABILITIES = declare_capabilities(
+    replace(TEXT_TO_VIDEO, outputs=("video", "audio")),
+    replace(IMAGE_TO_VIDEO, outputs=("video", "audio")),
+    sources=("vllm_omni/diffusion/models/ltx2/pipeline_ltx2.py",),
+)
+_LTX2_TWO_STAGE_CAPABILITIES = declare_capabilities(
+    replace(TEXT_TO_VIDEO, outputs=("video", "audio")),
+    replace(IMAGE_TO_VIDEO, outputs=("video", "audio")),
+    sources=("vllm_omni/diffusion/models/ltx2/pipeline_ltx2_two_stage.py",),
+)
+_HELIOS_CAPABILITIES = declare_capabilities(
+    TEXT_TO_VIDEO, IMAGE_TO_VIDEO, VIDEO_TO_VIDEO, sources=("vllm_omni/diffusion/models/helios/pipeline_helios.py",)
+)
+_HUNYUAN_VIDEO15_I2V_CAPABILITIES = declare_capabilities(
+    IMAGE_TO_VIDEO, sources=("vllm_omni/diffusion/models/hunyuan_video/pipeline_hunyuan_video_1_5_i2v.py",)
+)
+_FLUX_CAPABILITIES = declare_capabilities(
+    IMAGE_RESPONSE, TEXT_TO_IMAGE, sources=("vllm_omni/diffusion/models/flux/pipeline_flux.py",)
+)
+_QWEN_IMAGE_CAPABILITIES = declare_capabilities(
+    IMAGE_RESPONSE, TEXT_TO_IMAGE, sources=("vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image.py",)
+)
+
 
 def _image_edit_profile(max_images: int | None = None, *, native_mask: bool = False) -> CapabilityProfile:
     """Native image pipeline input ownership; geometry is supplied at startup.
@@ -222,17 +257,11 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     ),
     "HyNomasPipeline": DiffusionModelMetadata(
         final_output_type="video",
-        serving_capabilities=declare_capabilities(
-            TEXT_TO_VIDEO,
-            sources=("vllm_omni/diffusion/models/hy_nomas/pipeline_hy_nomas.py",),
-        ),
+        serving_capabilities=_HY_NOMAS_CAPABILITIES,
     ),
     "HyNomasModularPipeline": DiffusionModelMetadata(
         final_output_type="video",
-        serving_capabilities=declare_capabilities(
-            TEXT_TO_VIDEO,
-            sources=("vllm_omni/diffusion/models/hy_nomas/pipeline_hy_nomas.py",),
-        ),
+        serving_capabilities=_HY_NOMAS_CAPABILITIES,
     ),
     "SeedVR2Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
@@ -445,11 +474,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "WanPipeline": DiffusionModelMetadata(
         attention_mask_free=True,
         final_output_type="video",
-        serving_capabilities=declare_capabilities(
-            TEXT_TO_VIDEO,
-            replace(IMAGE_TO_VIDEO, support="unknown", reason_code="checkpoint_requires_expand_timesteps"),
-            sources=("vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py",),
-        ),
+        serving_capabilities=_WAN_CAPABILITIES,
     ),
     "Flux3Pipeline": DiffusionModelMetadata(
         supports_multimodal_inputs=True,
@@ -478,10 +503,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     "WanS2VPipeline": DiffusionModelMetadata(
         attention_mask_free=True,
         final_output_type="video",
-        serving_capabilities=declare_capabilities(
-            replace(IMAGE_TO_VIDEO, required_inputs=("text", "image", "audio"), outputs=("video", "audio")),
-            sources=("vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2_s2v.py",),
-        ),
+        serving_capabilities=_WAN_S2V_CAPABILITIES,
     ),
     "WanT2VDMD2Pipeline": DiffusionModelMetadata(
         final_output_type="video",
@@ -496,19 +518,11 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     ),
     "LTX2Pipeline": DiffusionModelMetadata(
         final_output_type="video",
-        serving_capabilities=declare_capabilities(
-            replace(TEXT_TO_VIDEO, outputs=("video", "audio")),
-            replace(IMAGE_TO_VIDEO, outputs=("video", "audio")),
-            sources=("vllm_omni/diffusion/models/ltx2/pipeline_ltx2.py",),
-        ),
+        serving_capabilities=_LTX2_CAPABILITIES,
     ),
     "LTX2DistilledPipeline": DiffusionModelMetadata(
         final_output_type="video",
-        serving_capabilities=declare_capabilities(
-            replace(TEXT_TO_VIDEO, outputs=("video", "audio")),
-            replace(IMAGE_TO_VIDEO, outputs=("video", "audio")),
-            sources=("vllm_omni/diffusion/models/ltx2/pipeline_ltx2_two_stage.py",),
-        ),
+        serving_capabilities=_LTX2_TWO_STAGE_CAPABILITIES,
     ),
     "LTX2T2VDMD2Pipeline": DiffusionModelMetadata(
         final_output_type="video",
@@ -526,21 +540,11 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     ),
     "HeliosPipeline": DiffusionModelMetadata(
         final_output_type="video",
-        serving_capabilities=declare_capabilities(
-            TEXT_TO_VIDEO,
-            IMAGE_TO_VIDEO,
-            VIDEO_TO_VIDEO,
-            sources=("vllm_omni/diffusion/models/helios/pipeline_helios.py",),
-        ),
+        serving_capabilities=_HELIOS_CAPABILITIES,
     ),
     "HeliosPyramidPipeline": DiffusionModelMetadata(
         final_output_type="video",
-        serving_capabilities=declare_capabilities(
-            TEXT_TO_VIDEO,
-            IMAGE_TO_VIDEO,
-            VIDEO_TO_VIDEO,
-            sources=("vllm_omni/diffusion/models/helios/pipeline_helios.py",),
-        ),
+        serving_capabilities=_HELIOS_CAPABILITIES,
     ),
     "HunyuanVideo15Pipeline": DiffusionModelMetadata(
         final_output_type="video",
@@ -551,10 +555,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     ),
     "HunyuanVideo15ImageToVideoPipeline": DiffusionModelMetadata(
         final_output_type="video",
-        serving_capabilities=declare_capabilities(
-            IMAGE_TO_VIDEO,
-            sources=("vllm_omni/diffusion/models/hunyuan_video/pipeline_hunyuan_video_1_5_i2v.py",),
-        ),
+        serving_capabilities=_HUNYUAN_VIDEO15_I2V_CAPABILITIES,
     ),
     "LingBotVideoPipeline": DiffusionModelMetadata(
         final_output_type="video",
@@ -749,11 +750,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         ),
     ),
     "FluxDMD2Pipeline": DiffusionModelMetadata(
-        serving_capabilities=declare_capabilities(
-            IMAGE_RESPONSE,
-            TEXT_TO_IMAGE,
-            sources=("vllm_omni/diffusion/models/flux/pipeline_flux.py",),
-        ),
+        serving_capabilities=_FLUX_CAPABILITIES,
     ),
     "FluxKontextPipeline": DiffusionModelMetadata(
         serving_capabilities=declare_capabilities(
@@ -764,11 +761,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         ),
     ),
     "FluxPipeline": DiffusionModelMetadata(
-        serving_capabilities=declare_capabilities(
-            IMAGE_RESPONSE,
-            TEXT_TO_IMAGE,
-            sources=("vllm_omni/diffusion/models/flux/pipeline_flux.py",),
-        ),
+        serving_capabilities=_FLUX_CAPABILITIES,
     ),
     "GlmImagePipeline": DiffusionModelMetadata(
         serving_capabilities=declare_capabilities(
@@ -805,19 +798,11 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     ),
     "LTX2DistilledOneStagePipeline": DiffusionModelMetadata(
         final_output_type="video",
-        serving_capabilities=declare_capabilities(
-            replace(TEXT_TO_VIDEO, outputs=("video", "audio")),
-            replace(IMAGE_TO_VIDEO, outputs=("video", "audio")),
-            sources=("vllm_omni/diffusion/models/ltx2/pipeline_ltx2.py",),
-        ),
+        serving_capabilities=_LTX2_CAPABILITIES,
     ),
     "LTX2DistilledTwoStagePipeline": DiffusionModelMetadata(
         final_output_type="video",
-        serving_capabilities=declare_capabilities(
-            replace(TEXT_TO_VIDEO, outputs=("video", "audio")),
-            replace(IMAGE_TO_VIDEO, outputs=("video", "audio")),
-            sources=("vllm_omni/diffusion/models/ltx2/pipeline_ltx2_two_stage.py",),
-        ),
+        serving_capabilities=_LTX2_TWO_STAGE_CAPABILITIES,
     ),
     "LTX2TextToAudioPipeline": DiffusionModelMetadata(
         final_output_type="audio",
@@ -830,11 +815,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
     ),
     "LTX2TwoStagePipeline": DiffusionModelMetadata(
         final_output_type="video",
-        serving_capabilities=declare_capabilities(
-            replace(TEXT_TO_VIDEO, outputs=("video", "audio")),
-            replace(IMAGE_TO_VIDEO, outputs=("video", "audio")),
-            sources=("vllm_omni/diffusion/models/ltx2/pipeline_ltx2_two_stage.py",),
-        ),
+        serving_capabilities=_LTX2_TWO_STAGE_CAPABILITIES,
     ),
     "LancePipeline": DiffusionModelMetadata(
         serving_capabilities=declare_capabilities(
@@ -964,11 +945,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         ),
     ),
     "QwenImageDMD2Pipeline": DiffusionModelMetadata(
-        serving_capabilities=declare_capabilities(
-            IMAGE_RESPONSE,
-            TEXT_TO_IMAGE,
-            sources=("vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image.py",),
-        ),
+        serving_capabilities=_QWEN_IMAGE_CAPABILITIES,
     ),
     "QwenImageEditPipeline": DiffusionModelMetadata(
         serving_capabilities=declare_capabilities(
@@ -985,11 +962,7 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         ),
     ),
     "QwenImagePipeline": DiffusionModelMetadata(
-        serving_capabilities=declare_capabilities(
-            IMAGE_RESPONSE,
-            TEXT_TO_IMAGE,
-            sources=("vllm_omni/diffusion/models/qwen_image/pipeline_qwen_image.py",),
-        ),
+        serving_capabilities=_QWEN_IMAGE_CAPABILITIES,
     ),
     "SenseNovaU1Pipeline": DiffusionModelMetadata(
         serving_capabilities=declare_capabilities(
@@ -1041,26 +1014,16 @@ _DIFFUSION_MODEL_METADATA: dict[str, DiffusionModelMetadata] = {
         ),
     ),
     "HunyuanVideo15I2VPipeline": DiffusionModelMetadata(
-        serving_capabilities=declare_capabilities(
-            IMAGE_TO_VIDEO,
-            sources=("vllm_omni/diffusion/models/hunyuan_video/pipeline_hunyuan_video_1_5_i2v.py",),
-        ),
+        serving_capabilities=_HUNYUAN_VIDEO15_I2V_CAPABILITIES,
     ),
     "Wan22I2VPipeline": DiffusionModelMetadata(
         serving_capabilities=_WAN_I2V_CAPABILITIES,
     ),
     "Wan22Pipeline": DiffusionModelMetadata(
-        serving_capabilities=declare_capabilities(
-            TEXT_TO_VIDEO,
-            replace(IMAGE_TO_VIDEO, support="unknown", reason_code="checkpoint_requires_expand_timesteps"),
-            sources=("vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2.py",),
-        ),
+        serving_capabilities=_WAN_CAPABILITIES,
     ),
     "Wan22S2VPipeline": DiffusionModelMetadata(
-        serving_capabilities=declare_capabilities(
-            replace(IMAGE_TO_VIDEO, required_inputs=("text", "image", "audio"), outputs=("video", "audio")),
-            sources=("vllm_omni/diffusion/models/wan2_2/pipeline_wan2_2_s2v.py",),
-        ),
+        serving_capabilities=_WAN_S2V_CAPABILITIES,
     ),
     "Wan22VACEPipeline": DiffusionModelMetadata(
         serving_capabilities=_WAN_VACE_CAPABILITIES,

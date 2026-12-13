@@ -55,6 +55,29 @@ def test_request_facts_preserve_pipeline_dataclass_json_serialization():
         ImageGeometry(state="known")
 
 
+@pytest.mark.parametrize(
+    "model,sibling,operation,profile_id,path",
+    [
+        ("FluxPipeline", "FluxDMD2Pipeline", "image_generation", "text_to_image", "/v1/images/generations"),
+        ("WanPipeline", "Wan22Pipeline", "video_generation", "text_to_video", "/v1/videos"),
+    ],
+)
+def test_route_constraints_do_not_mutate_shared_model_declarations(model, sibling, operation, profile_id, path):
+    """A route's mutable input maps must not change either model's declaration."""
+    original = get_diffusion_model_metadata(model).serving_capabilities
+    related = get_diffusion_model_metadata(sibling).serving_capabilities
+    before = asdict(original)
+    assert asdict(related) == before
+    request = _route(_profile(model, operation, profile_id), path)
+    request.inputs["text"] = InputConstraint(support="unsupported", max_count=0)
+    request.parameters["width"] = ParameterConstraint(support="unsupported")
+    assert asdict(original) == before
+    assert asdict(related) == before
+    subsequent = _route(_profile(sibling, operation, profile_id), path)
+    assert subsequent.inputs["text"].min_count == 1
+    assert subsequent.parameters["width"].support == "supported"
+
+
 def test_image_model_count_is_narrowed_by_deployment_and_geometry_stays_unknown():
     profile = _profile("Flux2KleinPipeline", "image_edit", "image_to_image")
     effective = _route(
