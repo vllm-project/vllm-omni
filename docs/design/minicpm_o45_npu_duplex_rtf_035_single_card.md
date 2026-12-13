@@ -194,11 +194,33 @@ wrong: those lines come from the Thinker and Code2Wav stages of
 `_kstep_frames > 1`. Confirming with the Talker's own log line is what settled
 it.
 
-Which means the 3.2x is not an un-amortised scheduler step. The remaining
-candidates are inside the 16-frame replay itself: per-frame graph replay cost,
-the feedback write between frames, and the per-frame host-side orchestration that
-still runs once per codec frame even when the forward is batched. That is where
-to look next, and it needs a per-frame profile rather than config sweeps.
+Which means the 3.2x is not an un-amortised scheduler step. Profiling the
+16-frame loop directly settles where it is *not*:
+
+```
+[kframe] frames=16 n=320 total_fwd=30ms per_frame=0.094ms
+```
+
+320 frame replays -- 20 K-steps of 16 -- spend **30 ms in the forward pass
+total, 0.094 ms per frame**. For a 5.24 s answer at RTF 0.879 the request takes
+about 4.6 s of generation, so the Talker's own compute is **0.65% of the
+wall clock**.
+
+Stage spans agree, and they point away from the Talker as well:
+
+```
+total=2.38s  stages=[0:3.74s, 1:1.05s]  transfers=[0->1=0.00ms]
+total=6.40s  stages=[0:5.85s, 1:1.15s]  transfers=[0->1=0.00ms]
+```
+
+Stage 1 carries 0.9-1.2 s of which only 30 ms is replay, and stage 0 carries
+2.3-5.9 s at the same time as a request that finishes in 2.4-6.4 s -- so the
+stage-0 span again includes waiting, and inter-stage transfer is free.
+
+What that leaves, by elimination, is the per-step round trip around the
+Talker: scheduler, IPC, and synchronisation between K-steps, plus whatever the
+Thinker is doing across its span. Neither is reachable by a config knob, and
+both need a host-side profile of the step loop rather than more sweeps.
 
 ## Why the target is out of reach from configuration
 
