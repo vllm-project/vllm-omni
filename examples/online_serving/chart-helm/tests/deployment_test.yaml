@@ -199,3 +199,47 @@ tests:
       - equal:
           path: spec.template.spec.initContainers[0].image
           value: busybox:latest
+
+  - it: should omit optional registry, service account, and runtimeClassName fields by default
+    asserts:
+      - isNull:
+          path: spec.template.spec.imagePullSecrets
+      - isNull:
+          path: spec.template.spec.serviceAccountName
+      - isNull:
+          path: spec.template.spec.runtimeClassName
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: IfNotPresent
+
+  - it: should render imagePullSecrets, serviceAccountName, runtimeClassName, pullPolicy, and podLabels when configured
+    set:
+      image:
+        repository: "myregistry.azurecr.io/vllm/vllm-omni"
+        tag: "v0.16.0"
+        pullPolicy: "Always"
+      imagePullSecrets:
+        - name: acr-pull-secret
+      serviceAccountName: "vllm-workload-identity"
+      runtimeClassName: "nvidia"
+      podLabels:
+        azure.workload.identity/use: "true"
+    asserts:
+      - equal:
+          path: spec.template.spec.imagePullSecrets
+          value:
+            - name: acr-pull-secret
+      - equal:
+          path: spec.template.spec.serviceAccountName
+          value: vllm-workload-identity
+      - equal:
+          path: spec.template.spec.runtimeClassName
+          value: nvidia
+      - equal:
+          path: spec.template.spec.containers[0].imagePullPolicy
+          value: Always
+      - equal:
+          path: spec.template.metadata.labels["azure.workload.identity/use"]
+          value: "true"
+      - isNull:
+          path: spec.selector.matchLabels["azure.workload.identity/use"]
