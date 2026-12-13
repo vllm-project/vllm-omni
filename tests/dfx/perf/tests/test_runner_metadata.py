@@ -2631,7 +2631,7 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service(mode):
     assert deploy["async_chunk"] is True
     effective_deploy = _apply_platform_overrides(load_deploy_config(deploy_path), platform="cuda")
     extra = effective_deploy.connectors["connector_of_shared_memory"]["extra"]
-    assert extra["micro_batch_size"] == (8 if mode == "turn" else 4)
+    assert extra["micro_batch_size"] == 8
     cuda_stages = {stage["stage_id"]: stage for stage in deploy["platforms"]["cuda"]["stages"]}
     assert cuda_stages[0]["enable_prefix_caching"] is (mode == "turn")
     assert cuda_stages[0]["kernel_config"] == {}
