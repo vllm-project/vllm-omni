@@ -1512,6 +1512,7 @@ def _apply_platform_overrides(
     platform: str | None = None,
     *,
     cli_overrides: dict[str, Any] | None = None,
+    allow_auto_lingbot_profile: bool = True,
 ) -> DeployConfig:
     """Merge platform-specific overrides into deploy config."""
     if platform is None:
@@ -1541,7 +1542,10 @@ def _apply_platform_overrides(
     if deploy.pipeline == "lingbot_world" and deploy.platforms:
         from vllm_omni.config.lingbot_world import select_profile
 
-        platform_stages = [*platform_stages, *select_profile(deploy.platforms, platform, cli_overrides)]
+        platform_stages = [
+            *platform_stages,
+            *select_profile(deploy.platforms, platform, cli_overrides, allow_auto=allow_auto_lingbot_profile),
+        ]
     base_by_id = {s.stage_id: s for s in deploy.stages}
 
     for ps in platform_stages:
@@ -1972,9 +1976,12 @@ def merge_pipeline_deploy(
     deploy: DeployConfig,
     *,
     cli_overrides: dict[str, Any] | None = None,
+    allow_auto_lingbot_profile: bool = True,
 ) -> list[StageConfig]:
     """Merge pipeline + deploy + platform overrides → list[StageConfig]."""
-    deploy = _apply_platform_overrides(deploy, cli_overrides=cli_overrides)
+    deploy = _apply_platform_overrides(
+        deploy, cli_overrides=cli_overrides, allow_auto_lingbot_profile=allow_auto_lingbot_profile
+    )
     deploy_by_id = {s.stage_id: s for s in deploy.stages}
 
     # NOTE: The CLI override is applied to the Deployconfig for async chunk prior

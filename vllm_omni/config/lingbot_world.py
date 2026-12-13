@@ -56,11 +56,31 @@ def _compatible_cuda_count() -> int:
     return count
 
 
+def _compatible_npu_count() -> int:
+    from vllm_omni.platforms import current_omni_platform
+
+    try:
+        count = current_omni_platform.get_device_count()
+        if count not in _AUTOMATIC_PROFILES["npu"]:
+            return 0
+        from torch_npu import npu
+
+        for device in range(count):
+            name = npu.get_device_name(device)
+            if not isinstance(name, str) or not name.startswith("Ascend910B"):
+                return 0
+    except (AttributeError, ImportError, OSError, RuntimeError, ValueError):
+        return 0
+    return count
+
+
 def _automatic_profile(platform: str | None) -> str | None:
     if platform is None or platform not in _AUTOMATIC_PROFILES:
         return None
     if platform == "cuda":
         count = _compatible_cuda_count()
+    elif platform == "npu":
+        count = _compatible_npu_count()
     else:
         from vllm_omni.platforms import current_omni_platform
 
@@ -69,7 +89,11 @@ def _automatic_profile(platform: str | None) -> str | None:
 
 
 def select_profile(
-    platforms: dict[str, Any], platform: str | None, cli_overrides: dict[str, Any] | None
+    platforms: dict[str, Any],
+    platform: str | None,
+    cli_overrides: dict[str, Any] | None,
+    *,
+    allow_auto: bool,
 ) -> list[dict[str, Any]]:
     profiles_by_platform = {
         name: section["lingbot_profiles"] for name, section in platforms.items() if "lingbot_profiles" in section
@@ -88,8 +112,10 @@ def select_profile(
             options = ", ".join(sorted({"single", *profiles}))
             raise ValueError(f"Invalid LingBot profile {explicit!r} for platform {platform!r}; choose from {options}.")
         return profiles[explicit]["stages"]
-    if not profiles or any(
-        overrides.get(key) is not None for field in _EXPLICIT_TOPOLOGY for key in (field, f"stage_0_{field}")
+    if (
+        not allow_auto
+        or not profiles
+        or any(overrides.get(key) is not None for field in _EXPLICIT_TOPOLOGY for key in (field, f"stage_0_{field}"))
     ):
         return []
     profile = _automatic_profile(platform)

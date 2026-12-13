@@ -9,6 +9,9 @@ pinned here rather than left to drift.
 
 from __future__ import annotations
 
+import sys
+from types import SimpleNamespace
+
 import pytest
 
 from tests.helpers.stage_config import get_deploy_config_path
@@ -113,9 +116,45 @@ def test_auto_profile_uses_exact_supported_visible_counts(deploy, monkeypatch, p
 
     monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", lambda: visible)
     monkeypatch.setattr(current_omni_platform, "get_device_count", lambda: visible)
+    monkeypatch.setitem(
+        sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(get_device_name=lambda device: "Ascend910B3"))
+    )
     (stage,) = _apply_platform_overrides(deploy, platform).stages
     assert stage.devices == ",".join(map(str, range(degree)))
     assert stage.engine_extras.get("parallel_config", {}).get("sequence_parallel_size", 1) == degree
+
+
+@pytest.mark.parametrize("last_device", ["Ascend910B2", "Ascend910_9391", None, RuntimeError("name unavailable")])
+def test_npu_auto_requires_a2_on_all_visible_devices(deploy, monkeypatch, last_device):
+    from vllm_omni.platforms import current_omni_platform
+
+    queried = []
+
+    def get_device_name(device):
+        queried.append(device)
+        if device != 3:
+            return "Ascend910B3"
+        if isinstance(last_device, RuntimeError):
+            raise last_device
+        return last_device
+
+    monkeypatch.setattr(current_omni_platform, "get_device_count", lambda: 4)
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace(npu=SimpleNamespace(get_device_name=get_device_name)))
+    (stage,) = _apply_platform_overrides(deploy, "npu").stages
+    assert queried == [0, 1, 2, 3]
+    assert stage.devices == ("0,1,2,3" if last_device == "Ascend910B2" else "0")
+
+
+def test_explicit_a2_profile_does_not_probe_npu(deploy, monkeypatch):
+    from vllm_omni.config import lingbot_world
+
+    def unexpected():
+        pytest.fail("Explicit A2 profile must not probe NPUs.")
+
+    monkeypatch.setattr(lingbot_world, "_compatible_npu_count", unexpected)
+    cli = {"stage_0_lingbot_profile": "a2_sp8"}
+    (stage,) = _apply_platform_overrides(deploy, "npu", cli_overrides=cli).stages
+    assert stage.devices == "0,1,2,3,4,5,6,7"
 
 
 @pytest.mark.parametrize("problem", [None, "mixed", "missing_sage", "missing_nvml", "unsupported_count"])
@@ -213,3 +252,37 @@ def test_legacy_lingbot_profile_is_consumed(monkeypatch):
     assert resolved.engine_args.parallel_config.sequence_parallel_size == 4
     assert resolved.engine_args.model_config.lingbot_sp_fast_path is True
     assert "lingbot_profile" not in resolved.engine_args
+
+
+@pytest.mark.parametrize("structured", [False, True], ids=["legacy", "structured"])
+def test_parallel_strategy_disables_automatic_lingbot_profile(deploy, monkeypatch, structured):
+    from vllm_omni.config import lingbot_world
+    from vllm_omni.config.config_factory import StageConfigFactory
+    from vllm_omni.config.omni_config import VllmOmniConfig
+    from vllm_omni.model_executor.models.lingbot_world.pipeline import LINGBOT_WORLD_PIPELINE
+    from vllm_omni.platforms import current_omni_platform
+
+    def unexpected():
+        pytest.fail("A strategy must override automatic profile selection.")
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", unexpected)
+    strategy_specs: dict[str, list[str]] = {"diffusion": []}
+    if structured:
+        config = VllmOmniConfig.from_pipeline_config(
+            LINGBOT_WORLD_PIPELINE, user_deploy_config=deploy, strategy_specs=strategy_specs
+        )
+        assert config.stage_by_id(0).runtime_config.devices == "0"
+    else:
+        stages, _ = StageConfigFactory._create_legacy_from_registry(
+            LINGBOT_WORLD_PIPELINE, {}, user_deploy_config=deploy, strategy_specs=strategy_specs
+        )
+        (stage,) = stages
+        assert stage.yaml_runtime["devices"] == "0"
+
+
+def test_disabling_auto_preserves_explicit_profile(deploy):
+    cli = {"stage_0_lingbot_profile": "sm90_sp4"}
+    (stage,) = _apply_platform_overrides(deploy, "cuda", cli_overrides=cli, allow_auto_lingbot_profile=False).stages
+    assert stage.devices == "0,1,2,3"
+    assert not cli
