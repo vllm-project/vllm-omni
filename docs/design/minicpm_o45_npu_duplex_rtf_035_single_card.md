@@ -89,7 +89,7 @@ ranking:
 | eager, util 0.70 | **0.757** | 2.170 | 0.4618 (65/133) |
 | graphs, util 0.70 | 0.909 | **1.238** | — |
 | eager, util 0.70, max_num_seqs 16 | 0.712 | 2.179 | — |
-| eager, util 0.70, max_num_seqs 32 | **0.688** | 2.181 | — |
+| eager, util 0.70, max_num_seqs 32 | **0.688** / 0.755 | 2.181 | — |
 | graphs, util 0.65, Thinker sampling tiles | 0.907 | 1.235 | — |
 | graphs, util 0.65, fixed-grid vision | 0.905 | 1.233 | — |
 | eager, util 0.85 | stage 2 fails to start (needs the memory) | | |
@@ -107,8 +107,10 @@ Two findings that matter:
    leaves C8 flat (1.182 -> 1.179 -> 1.190), so the eager arm's C8 limit is the
    serialized Thinker forward pass, not admission control.
 
-The two optima are different arms, and no single configuration holds both: the
-graph profile's KV cost is what buys its C8 behaviour.
+The C1 cell shows two runs of the same configuration (0.688 and 0.755), so
+single-run differences below ~0.07 are not a signal. The two optima are
+different arms, and no single configuration holds both: the graph profile's KV
+cost is what buys its C8 behaviour.
 
 **Fixed-grid vision does nothing here either.** `minicpmo_vision_fixed_grid`
 precomputes the resampler query and position table for the one-frame case and
