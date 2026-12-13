@@ -135,9 +135,9 @@ Code2Wav replica holds these FP16 weights alongside the original modules used
 by other consumers and fallback paths. Set the option to false to run the
 reference graph encoders with the original weights.
 
-The CUDA connector sets `flow_reference_max_codec_frames` to 75. For a
+The CUDA connector sets `flow_reference_max_codec_frames` to 50. For a
 longer normalized reference, the flow encoder conditions on the contiguous
-three-second window with the most active frames. Activity is measured from
+two-second window with the most active frames. Activity is measured from
 mel energy relative to that reference's peak. Ties select the earliest window.
 CAM++ uses the full normalized prompt for speaker identity. Set the limit to
 zero to use the full prompt for acoustic conditioning as well.
