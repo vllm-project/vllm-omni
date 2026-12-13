@@ -454,6 +454,11 @@ class OpenAIFullDuplexConnection:
         # request for them as if it took effect.
         sanitized.include = None
 
+        # ``output_modalities`` is optional in the OpenAI schema. Leaving it
+        # null would poison the session: response creation iterates it.
+        if not sanitized.output_modalities:
+            sanitized.output_modalities = ["audio"]
+
         self._reject_mcp(sanitized, prefix="session")
 
         audio = sanitized.audio
@@ -1069,7 +1074,7 @@ class OpenAIFullDuplexConnection:
         if response_cfg is not None:
             self._reject_mcp(response_cfg, prefix="response")
         tools, tool_choice = self._resolve_tools_and_choice(s, response_cfg)
-        modalities = s.config.output_modalities
+        modalities = s.config.output_modalities or ["audio"]
         max_output_tokens = s.config.max_output_tokens
         response_input = None
         instructions = None

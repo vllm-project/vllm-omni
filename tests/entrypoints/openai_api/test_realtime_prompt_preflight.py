@@ -1285,6 +1285,23 @@ async def test_session_update_ignores_model(model: str | None) -> None:
     assert connection.session.config.model == "test-model"
 
 
+@pytest.mark.asyncio
+async def test_session_update_null_output_modalities_falls_back_to_audio() -> None:
+    websocket = _FakeWebSocket()
+    connection, _ = _make_connection(websocket=websocket)
+
+    await connection._handle_session_update(
+        types.SessionUpdateEvent(
+            event_id="evt_modalities",
+            type="session.update",
+            session=types.RealtimeSessionCreateRequest.model_validate({"type": "realtime", "output_modalities": None}),
+        )
+    )
+
+    assert connection.session.config.output_modalities == ["audio"]
+    assert connection._resolve_response(None).modalities == ["audio"]
+
+
 @pytest.mark.parametrize(
     ("modalities", "expected"),
     [(["text"], "high"), (["audio"], None), (["text", "audio"], None)],
