@@ -584,8 +584,6 @@ def test_lightvae_decoder_tile_count_uses_release_geometry():
 
 
 def test_lightvae_decoder_tile_grid_uses_release_geometry():
-    from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3VideoVAE
-
     class _Model(torch.nn.Module):
         def __init__(self):
             super().__init__()
@@ -605,13 +603,38 @@ def test_lightvae_decoder_tile_grid_uses_release_geometry():
         def split_tiles(self, length, decode):
             raise AssertionError("the release grid must not fall back to the native splitter")
 
+    latent = torch.zeros(1, 24, 9, 48, 84)
+    assert _api("native").lightvae_decoder_tile_grid_hw(_Model(), latent) == (True, (272, 208))
+
+
+def test_vae_decoder_tile_grid_uses_release_geometry():
+    from vllm_omni.diffusion.models.minimax_h3.lightvae import H3LiteDecodeProfile
+    from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3VideoVAE
+
+    class _Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.decoder = torch.nn.Linear(2, 2)
+            self.vae_ratio = 16
+            self.decoder_tile_size = 256
+            self.decoder_tile_overlap_min = 64
+            self._h3_lite_decode_profile = H3LiteDecodeProfile(
+                tile_size=272,
+                tile_overlap=64,
+                long_axis_tile=208,
+                short_axis_overlap=0,
+                long_axis_overlap=16,
+                tile_layout="native",
+            )
+
+        def split_tiles(self, length, decode):
+            raise AssertionError("the release grid must not fall back to the native splitter")
+
     vae = object.__new__(MiniMaxH3VideoVAE)
     torch.nn.Module.__init__(vae)
     vae.model = _Model()
     latent = torch.zeros(1, 24, 9, 48, 84)
 
-    native = _api("native")
-    assert native.lightvae_decoder_tile_grid_hw(vae.model, latent) == (True, (272, 208))
     assert MiniMaxH3VideoVAE._decoder_tile_grid_hw(vae, latent) == (272, 208)
 
     vae._checkpoint_tile_gather = lambda tasks, num_tiles: tasks
