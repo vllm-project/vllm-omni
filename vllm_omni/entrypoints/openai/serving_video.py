@@ -242,17 +242,22 @@ class OmniOpenAIServingVideo:
             return {"enable_borrowed_frames": True}
         return {}
 
-    def _resolve_video_generation_defaults(
+    def resolve_video_generation_defaults(
         self,
         request: VideoGenerationRequest,
     ) -> VideoGenerationDefaults | None:
         """Resolve defaults owned by the active diffusion pipeline."""
+        if request.output_size is not None and not self.supports_source_video_refinement:
+            raise HTTPException(
+                status_code=HTTPStatus.BAD_REQUEST.value,
+                detail="output_size requires a source-video refinement model.",
+            )
         od_config = self._resolve_diffusion_od_config()
         model_class_name = None if od_config is None else getattr(od_config, "model_class_name", None)
         try:
             return get_video_generation_defaults(
                 model_class_name,
-                request.extra_params,
+                request.sampling_extra_params(),
                 model=getattr(od_config, "model", None),
                 revision=getattr(od_config, "revision", None),
             )
@@ -461,7 +466,7 @@ class OmniOpenAIServingVideo:
         provided_fields = request.model_fields_set
         fps_provided = self._request_fps_provided(request)
         num_frames_provided = self._request_num_frames_provided(request)
-        video_defaults = self._resolve_video_generation_defaults(request)
+        video_defaults = self.resolve_video_generation_defaults(request)
         if video_defaults is None:
             vp = self.resolve_video_params(request)
         else:
@@ -610,14 +615,15 @@ class OmniOpenAIServingVideo:
             gen_params.extra_args["sound_duration"] = request.sound_duration
 
         # Apply model-specific extra parameters
-        if request.extra_params is not None:
-            if not isinstance(request.extra_params, dict):
+        extra_params = request.sampling_extra_params()
+        if extra_params is not None:
+            if not isinstance(extra_params, dict):
                 raise HTTPException(
                     status_code=HTTPStatus.BAD_REQUEST.value,
                     detail="extra_params must be a JSON object/dict.",
                 )
             # Merge extra_params into extra_args
-            gen_params.extra_args.update(request.extra_params)
+            gen_params.extra_args.update(extra_params)
             try:
                 # The request value replaces a schedule the stage default sampling params carried.
                 absorb_attention_schedule_extra_args(gen_params, override=True)
@@ -626,7 +632,7 @@ class OmniOpenAIServingVideo:
 
             # Redact inline arrays when logging so RoboLab policy requests do
             # not flood the server log with image/state payloads.
-            loggable = request.extra_params
+            loggable = extra_params
             redacted = {}
             for key in ("action", "robot_obs", "observation"):
                 value = loggable.get(key)

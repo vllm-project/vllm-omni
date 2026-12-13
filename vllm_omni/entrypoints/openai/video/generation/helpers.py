@@ -307,7 +307,7 @@ def video_response_from_request(
     resp = VideoResponse(
         model=model_name,
         status=VideoGenerationStatus.QUEUED,
-        size=req.size,
+        size=req.output_size or req.size,
         prompt=req.prompt,
         quality=req.quality or "default",
         fps=video_params.fps,
@@ -1139,6 +1139,7 @@ async def _parse_video_form(
     model: str | None = Form(default=None),
     seconds: SecondStr | None = Form(default=None),
     size: SizeStr | None = Form(default=None),
+    output_size: SizeStr | None = Form(default=None),
     user: str | None = Form(default=None),
     width: int | None = Form(default=None),
     height: int | None = Form(default=None),
@@ -1234,6 +1235,7 @@ async def _parse_video_form(
         "model": model,
         "seconds": seconds,
         "size": size,
+        "output_size": output_size,
         "image_reference": parsed_image_reference,
         "video_reference": parsed_video_reference,
         "audio_reference": parsed_audio_reference,
@@ -1307,6 +1309,9 @@ async def _parse_video_form(
                 status_code=HTTPStatus.BAD_REQUEST.value,
                 detail="Vidu S3 does not support HTTP /v1/videos; use /v1/realtime/video or offline Omni.",
             )
+
+    if output_size is not None:
+        handler.resolve_video_generation_defaults(request)
 
     resources = VideoRequestResources()
     parsed_timeline_guides = _parse_timeline_guides(handler, timeline_guides, guide_files or [])

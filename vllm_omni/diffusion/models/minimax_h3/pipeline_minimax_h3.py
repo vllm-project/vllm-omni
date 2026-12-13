@@ -426,9 +426,8 @@ def _minimax_h3_output_canvas(
     target: MiniMaxH3LatentUpscaleTarget | None,
 ) -> tuple[int, int]:
     """The decoded frame size, which the upscaler moves when it runs."""
-    if target is None:
-        return int(shape["height"]), int(shape["width"])
-    return target.height - 2 * shape.get("crop_top", 0), target.width
+    height, width = (int(shape["height"]), int(shape["width"])) if target is None else (target.height, target.width)
+    return height - 2 * shape.get("crop_top", 0), width
 
 
 def _minimax_h3_execution_facts(height: int, width: int, context: Mapping[str, Any]) -> dict[str, Any]:

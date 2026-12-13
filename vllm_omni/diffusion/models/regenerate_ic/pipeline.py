@@ -15,9 +15,14 @@ from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
 from vllm_omni.diffusion.utils.media_utils import normalize_preencode_batch_frames, normalize_video_codec_options
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
-from vllm_omni.model_extras.regenerate_ic import IC_MODEL_ID, IC_REVISION
+from vllm_omni.model_extras.regenerate_ic import (
+    IC_DEFAULT_OUTPUT_SIZE,
+    IC_MODEL_ID,
+    IC_REVISION,
+    resolve_ic_output_size,
+)
 
-from ..minimax_h3.latent_upscaler import MiniMaxH3LatentRefineSpec
+from ..minimax_h3.latent_upscaler import MiniMaxH3LatentRefineSpec, MiniMaxH3LatentUpscaleTarget
 from ..minimax_h3.packed_tokens import minimax_h3_unpack_audio_tokens, minimax_h3_unpatchify_video_tokens
 from ..minimax_h3.pipeline_minimax_h3 import (
     MiniMaxH3EncoderConditioning,
@@ -37,7 +42,6 @@ from .adapter import (
 )
 
 IC_BASE_REVISION = "42ed227ee7df40d41602854ae760620d6eb651fe"
-IC_DEFAULT_UPSCALE = {"width": 2560, "height": 1440, "align": 32}
 
 __all__ = ["RegenerateH3Pipeline", "get_minimax_h3_post_process_func"]
 
@@ -124,12 +128,16 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
         if any(value is not None for key, value in media.items() if key != "source_video"):
             raise OmniClientError("IC accepts a scene prompt and one source_video")
         media["video"] = [media["source_video"]]
+        try:
+            output_size = resolve_ic_output_size(extra)
+        except ValueError as exc:
+            raise OmniClientError(str(exc)) from exc
         sampling.extra_args = {**extra, "task": "ref2va"}
         num_steps = self._refinement_adapter.check_request(sampling)
         conditioning, _ = self._prepare_local_conditioning(
             {**raw_prompt, "multi_modal_data": media}, sampling, refine_source_video=True
         )
-        return self._prepare_refinement_inputs(conditioning, sampling, num_steps=num_steps)
+        return self._prepare_refinement_inputs(conditioning, sampling, num_steps=num_steps, output_size=output_size)
 
     def _load_refinement_adapter(self, od_config):
         arch = self.transformer.arch
@@ -157,12 +165,45 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
             branch, video_rows.bfloat16().float(), audio_rows.bfloat16().float(), **kwargs
         )
 
+    def _resolve_refinement_canvas(
+        self,
+        legacy_upscale: object,
+        *,
+        output_size: tuple[int, int] | None,
+        latent_h: int,
+        latent_w: int,
+    ) -> tuple[MiniMaxH3LatentUpscaleTarget | None, int]:
+        requested = output_size
+        upscale = legacy_upscale
+        if output_size is not None or upscale is None:
+            width, height = output_size or IC_DEFAULT_OUTPUT_SIZE
+            upscale = {"width": width, "height": height, "align": 32}
+        elif isinstance(upscale, Mapping):
+            legacy_size = (upscale.get("width"), upscale.get("height"))
+            if legacy_size in ((1920, 1080), (3840, 2160)):
+                requested = legacy_size
+
+        target = self._resolve_latent_upscale({"latent_upscale": upscale}, latent_h=latent_h, latent_w=latent_w)
+        if target is not None and (target.latent_height % 2 or target.latent_width % 2):
+            raise OmniClientError(
+                "IC requires a refinement canvas aligned to 32 pixels; use align=32 or a compatible target size."
+            )
+        if requested is not None and (target is not None or output_size is not None):
+            width, height = requested
+            canvas_w, canvas_h = (target.width, target.height) if target is not None else (latent_w * 16, latent_h * 16)
+            if canvas_w == width and canvas_h >= height:
+                return target, (canvas_h - height) // 2
+            if output_size is not None:
+                raise OmniClientError(f"IC could not prepare a canvas for output_size={width}x{height}.")
+        return target, 0
+
     def _prepare_refinement_inputs(
         self,
         conditioning: MiniMaxH3EncoderConditioning,
         sampling: Any,
         *,
         num_steps: int,
+        output_size: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
         """Prepare the encoded source and reference for one IC refine pass."""
         extra = sampling.extra_args or {}
@@ -186,19 +227,9 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
             draft_audio = minimax_h3_unpack_audio_tokens(
                 draft_audio.float(), audio_t=2 * conditioning.audio_t, audio_channel=2
             )
-        upscale_extra = extra if extra.get("latent_upscale") is not None else {"latent_upscale": IC_DEFAULT_UPSCALE}
-        target = self._resolve_latent_upscale(upscale_extra, latent_h=latent_h, latent_w=latent_w)
-        if target is not None and (target.latent_height % 2 or target.latent_width % 2):
-            raise OmniClientError(
-                "Regenerate IC refines the upscaled draft, so latent_upscale must give a latent height and "
-                "width divisible by 2 (32 pixels); use align=32 or a compatible target size"
-            )
-        crop_top = 0
-        requested = upscale_extra["latent_upscale"]
-        if target is not None and isinstance(requested, Mapping):
-            size = (requested.get("width"), requested.get("height"))
-            if size in ((1920, 1080), (3840, 2160)) and target.width == size[0] and target.height >= size[1]:
-                crop_top = (target.height - size[1]) // 2
+        target, crop_top = self._resolve_refinement_canvas(
+            extra.get("latent_upscale"), output_size=output_size, latent_h=latent_h, latent_w=latent_w
+        )
         ic_blocks = [
             {"kind": "video", "latent_t": latent_t, "latent_h": latent_h, "latent_w": latent_w, "ref_audio_t": 0}
         ]

@@ -55,14 +55,19 @@ LoRA, custom sigma grids, CFG, and approximate caches unset.
 ```bash
 curl --fail-with-body --max-time 3600 http://127.0.0.1:8001/v1/videos/sync \
   --form-string "prompt=$(cat prompt.txt)" \
-  -F 'source_video=@source.mp4' -F 'size=1344x768' \
-  -F 'num_frames=124' -F 'fps=24' -F 'seed=42' \
+  -F 'source_video=@source.mp4' -F 'output_size=2560x1440' \
+  -F 'seed=42' \
   --output ic-2k.mp4
 ```
 
-The request's `size` is the input canvas. With no `latent_upscale` override,
-IC outputs 2560×1440. Set `num_inference_steps=4` for `up4` or `8` for
-`hf8`. The linked B300 run covers `up3`.
+Choose `output_size=1920x1080`, `2560x1440` or `3840x2160`. If omitted,
+IC outputs 2560×1440. The server defaults to a 1344×768 input canvas,
+124 frames and 24 fps. The existing `size` field still describes the input
+canvas. Clients that use `extra_params.latent_upscale` can keep that field
+and omit `output_size`.
+
+Set `num_inference_steps=4` for `up4` or `8` for `hf8`.
+The linked B300 run covers `up3`.
 
 Use the [UHD request](Open-H3-Regenerate-2K-IC-B300.md) to refine the same
 video directly to 3840×2160.

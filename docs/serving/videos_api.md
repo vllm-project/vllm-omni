@@ -436,13 +436,14 @@ canvas and a default output of 2560×1440.
 ```bash
 curl --fail-with-body http://localhost:8001/v1/videos/sync \
   -F 'prompt=A red fox walking through fresh snow' \
-  -F 'size=1344x768' -F 'num_frames=124' -F 'fps=24' \
+  -F 'output_size=1920x1080' \
   -F 'source_video=@source.mp4;type=video/mp4' \
   -o refined.mp4
 ```
 
-Set `latent_upscale` in `extra_params` to select a different output size.
-The request takes one source video and a prompt.
+Set `output_size` to `1920x1080`, `2560x1440` or `3840x2160`.
+Omit it to use the default 2560×1440 output. Existing clients can continue
+to use `latent_upscale` in `extra_params`.
 
 ### MiniMax H3 Timeline Guides
 

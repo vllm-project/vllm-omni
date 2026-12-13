@@ -1886,6 +1886,51 @@ def test_only_refinement_model_accepts_maskless_source_video(test_client, mocker
     assert "latent_cache_key" not in engine.captured_sampling_params_list[0].extra_args
 
 
+@pytest.mark.parametrize("path", ["/v1/videos", "/v1/videos/sync"])
+def test_ic_output_size_preserves_source_defaults(test_client, mocker: MockerFixture, path):
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "RegenerateH3Pipeline"
+    response = test_client.post(
+        path,
+        data={"prompt": "A red fox in fresh snow.", "output_size": "1920x1080"},
+        files=[("source_video", ("source.mp4", b"source-video", "video/mp4"))],
+    )
+
+    assert response.status_code == 200
+    if path == "/v1/videos":
+        assert response.json()["size"] == "1920x1080"
+        return
+    params = engine.captured_sampling_params_list[0]
+    assert (params.width, params.height, params.num_frames, params.fps) == (1344, 768, 124, 24)
+    assert params.extra_args["output_size"] == "1920x1080"
+    assert "latent_upscale" not in params.extra_args
+
+
+@pytest.mark.parametrize(
+    ("architecture", "fields", "message"),
+    [
+        ("MiniMaxH3Pipeline", {"output_size": "1920x1080"}, "requires a source-video refinement model"),
+        ("RegenerateH3Pipeline", {"output_size": "1000x1000"}, "IC output_size must be one of"),
+        (
+            "RegenerateH3Pipeline",
+            {"output_size": "1920x1080", "extra_params": '{"latent_upscale":2}'},
+            "Use output_size or latent_upscale",
+        ),
+    ],
+)
+def test_video_rejects_unsupported_output_size(test_client, architecture, fields, message):
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = architecture
+    response = test_client.post(
+        "/v1/videos",
+        data={"prompt": "A red fox in fresh snow.", **fields},
+        files=[("source_video", ("source.mp4", b"source-video", "video/mp4"))],
+    )
+    assert response.status_code == 400
+    assert message in response.json()["detail"]
+
+
 @pytest.mark.parametrize(
     ("model_class_name", "extra_params", "expected"),
     [

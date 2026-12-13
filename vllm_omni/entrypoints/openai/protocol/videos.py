@@ -185,6 +185,11 @@ class VideoGenerationRequest(BaseModel):
         description="Video dimensions in WIDTHxHEIGHT format (e.g., '1280x720')",
     )
 
+    output_size: SizeStr | None = Field(
+        default=None,
+        description="Delivery dimensions for a source-video refiner, in WIDTHxHEIGHT format.",
+    )
+
     image_reference: ImageReference | list[ImageReference] | None = Field(
         default=None,
         description=(
@@ -394,6 +399,11 @@ class VideoGenerationRequest(BaseModel):
         default=None,
         description="Whether to include server-side stage metrics in async video metadata.",
     )
+
+    def sampling_extra_params(self) -> dict[str, Any] | None:
+        if self.output_size is None:
+            return self.extra_params
+        return {**(self.extra_params or {}), "output_size": self.output_size}
 
     def resolve_video_params(
         self,

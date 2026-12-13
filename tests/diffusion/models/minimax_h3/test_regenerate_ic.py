@@ -205,19 +205,32 @@ def test_ic_uses_released_silence_and_rejects_other_durations(tmp_path):
     "width,height,aligned,top",
     [(3840, 2160, 2176, 8), (1920, 1080, 1088, 4), (2560, 1440, 1440, 0)],
 )
-def test_ic_output_keeps_center_rows_of_the_aligned_canvas(tmp_path, width, height, aligned, top):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_ic_output_keeps_center_rows_of_the_aligned_canvas(tmp_path, width, height, aligned, top, legacy):
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import _minimax_h3_output_canvas
 
     pipeline, _ = _ic_pipeline(_bundle(tmp_path))
     del pipeline._resolve_latent_upscale
     pipeline.latent_upscaler = object()
     source = _draft_conditioning()
-    sampling = _sampling(latent_upscale={"height": height, "width": width})
-    context = pipeline._prepare_refinement_inputs(source, sampling, num_steps=3)
+    sampling = _sampling(latent_upscale={"height": height, "width": width}) if legacy else _sampling()
+    output_size = None if legacy else (width, height)
+    context = pipeline._prepare_refinement_inputs(source, sampling, num_steps=3, output_size=output_size)
     target = context["latent_upscale"]
     assert (target.height, target.width) == (aligned, width)
     assert _minimax_h3_output_canvas(context, target) == (height, width)
     assert context["crop_top"] == top
+
+
+def test_ic_crops_an_already_aligned_canvas_without_upscaling():
+    from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import _minimax_h3_output_canvas
+
+    pipeline, _ = _ic_pipeline(None)
+    del pipeline._resolve_latent_upscale
+    pipeline.latent_upscaler = object()
+    target, crop_top = pipeline._resolve_refinement_canvas(None, output_size=(1920, 1080), latent_h=68, latent_w=120)
+    assert target is None
+    assert _minimax_h3_output_canvas({"height": 1088, "width": 1920, "crop_top": crop_top}, target) == (1080, 1920)
 
 
 def test_sampler_delivers_next_sigma_endpoint_and_clean_audio_timestep():

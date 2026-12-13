@@ -150,8 +150,10 @@ binding, and the Pika sampler owns the released six-step grid and request RNG.
 IC serves a separate source-video refinement pipeline. It accepts an MP4
 and a scene prompt and owns the fixed Ref2VA base, adapter bundle,
 conditioning and default three-step grid. It reuses MiniMax-H3 media
-encoding, latent upscaling, denoising and decoding. The HyperFlow
-endpoint uses a separate time embedder initialized from the original base
+encoding, latent upscaling, denoising and decoding. The HTTP API forwards
+`output_size` separately from the input dimensions. The IC model extras validate the delivery size and the pipeline derives the
+patch-aligned denoise canvas and decode crop. The HyperFlow endpoint uses
+a separate time embedder initialized from the original base
 before adapter fusion. Reference and target tokens both count toward the
 refinement budget. For IC's explicit 1080p and UHD outputs, the budget uses
 the full patch-aligned canvas. Both tensor and chunked MP4 paths keep the
