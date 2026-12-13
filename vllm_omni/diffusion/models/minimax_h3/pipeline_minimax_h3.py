@@ -1097,9 +1097,7 @@ class MiniMaxH3Pipeline(
                 return spec
         return None
 
-    def _validate_renoise_sampling(
-        self, sampling: OmniDiffusionSamplingParams, task: str
-    ) -> PikaSpec | None:
+    def _validate_renoise_sampling(self, sampling: OmniDiffusionSamplingParams, task: str) -> PikaSpec | None:
         spec = self._active_pika_spec(sampling)
         if spec is not None:
             try:

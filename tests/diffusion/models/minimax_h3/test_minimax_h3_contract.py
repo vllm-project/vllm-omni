@@ -1473,8 +1473,7 @@ def test_forward_checks_the_attention_schedule_against_the_actual_step_count():
         {"attention_sigma_schedule": [{"low": 0.0, "high": 0.3, "profile": "sparse"}]},
     ],
 )
-def test_reference_numerics_requires_fixed_attention(monkeypatch, override):
-    _allow_cpu_empty_cache(monkeypatch)
+def test_reference_numerics_requires_fixed_attention(override):
     calls: list[dict[str, Any]] = []
     pipeline = _distilled_pipeline(calls, {"fl2va": None, "ref2va": None})
     pipeline.od_config = _scheduled_od_config(additional_config={"minimax_h3_reference_numerics": True})
