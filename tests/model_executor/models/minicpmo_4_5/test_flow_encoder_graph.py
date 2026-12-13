@@ -1105,3 +1105,40 @@ def test_capture_prompt_does_not_publish_key_when_replay_stream_fails(monkeypatc
     assert runner._prompt_replay_stream is None
     assert runner.exact_graphs == {}
     assert runner.stats["captures"] == 0
+
+
+def test_cuda_flow_attention_preserves_checkpoint_and_cpu_cross_attention():
+    attention = pytest.importorskip("cosyvoice2.transformer.attention")
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_attention import CudaFlowSelfAttention
+
+    norm = attention.RelPositionMultiHeadedAttention(2, 16, 0, key_bias=False).eval()
+    packed = CudaFlowSelfAttention(norm)
+    assert set(packed.state_dict()) == set(norm.state_dict())
+    x, y, z = torch.randn(3, 1, 4, 16)
+    pe = torch.randn(1, 7, 16)
+    with torch.inference_mode():
+        torch.testing.assert_close(packed(x, y, z, pos_emb=pe), norm(x, y, z, pos_emb=pe), rtol=0, atol=0)
+
+
+@_requires_nvidia_capture
+@pytest.mark.parametrize("autocast", [False, True])
+def test_cuda_flow_attention_handles_cached_and_fully_masked_rows(autocast):
+    attention = pytest.importorskip("cosyvoice2.transformer.attention")
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_attention import CudaFlowSelfAttention
+
+    dtype = torch.float32 if autocast else torch.float16
+    attention = attention.RelPositionMultiHeadedAttention(8, 512, 0).cuda().to(dtype).eval()
+    packed = CudaFlowSelfAttention(attention)
+    x = torch.randn(2, 25, 512, device="cuda", dtype=dtype)
+    cache = x.new_zeros(2, 8, 75, 128)
+    pe = x.new_empty(1, 199, 512).normal_()
+    mask = torch.ones(2, 1, 100, device="cuda", dtype=torch.bool)
+    mask[0] = False
+    mask[1, :, :13] = False
+    with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16, enabled=autocast):
+        ref, original_history = attention(x, x, x, mask, pe, cache)
+        out, history = packed(x, x, x, mask, pe, cache)
+        assert "_packed_flow_qkv" in packed.__dict__
+        torch.testing.assert_close(out, ref, rtol=0.003, atol=0.003)
+        torch.testing.assert_close(history, original_history, rtol=0.003, atol=0.003)
+        torch.testing.assert_close(out[0], ref[0], rtol=0, atol=0)

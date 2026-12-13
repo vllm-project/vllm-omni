@@ -453,6 +453,7 @@ class MiniCPMO45Code2Wav(nn.Module):
                 extra, "token2wav_capture_reference_frontend", False
             ),
             "flow_reference_max_codec_frames": int(extra.get("flow_reference_max_codec_frames", 0)),
+            "flow_cuda_relative_sdpa": read_bool_flag(extra, "flow_cuda_relative_sdpa", False),
             "codec_chunk_frames": int(extra.get("codec_chunk_frames", 25)),
             "initial_codec_chunk_frames": int(extra.get("initial_codec_chunk_frames", 0)),
             "codec_left_context_frames": int(extra.get("codec_left_context_frames", 3)),

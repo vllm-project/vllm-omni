@@ -606,6 +606,10 @@ class BatchedToken2Wav(nn.Module):
             _undecorate_dynamo(encoder, "forward_chunk")
             if flow_parameter is not None and flow_parameter.device.type == "cuda" and torch.version.hip is None:
                 prepare_flow_positions(encoder)
+                if connector.get("flow_cuda_relative_sdpa", False):
+                    from .flow_attention import prepare_flow_attention
+
+                    prepare_flow_attention(encoder)
         self._encoder_graphs = self._build_encoder_graphs(encoder_graph_config or {}, connector_config or {})
         hift_parameter = next(self.hift.parameters(), None)
         if hift_parameter is not None and hift_parameter.device.type == "cuda":
