@@ -19,7 +19,7 @@ from vllm_omni.worker_v2.omni_sampler import OmniSampler, OmniSamplingOutput, St
 from vllm_omni.worker_v2.warmup import is_warmup_request
 
 from .runtime import Yue2ModelRunnerOutput, Yue2SchedulerOutput
-from .yue2 import PagedAcousticKV, _flash_attention_fn, chunk_ranges
+from .yue2 import KEY_MAX_AUDIO_FRAMES, SEMANTIC_SAMPLING, PagedAcousticKV, _flash_attention_fn, chunk_ranges
 
 
 @dataclass
@@ -201,8 +201,14 @@ class Yue2ModelState(OmniModelState):
         # publishes their request-keyed audio separately, including idle steps.
         return model_output, {}
 
-    def custom_sampler(self, sampler: Sampler) -> tuple[OmniSampler, None]:
-        return Yue2Sampler(sampler, self), None
+    def custom_sampler(self, sampler: Sampler):
+        config = getattr(self, "vllm_config", None)
+        if config is None or config.speculative_config is None:
+            return Yue2Sampler(sampler, self), None
+        from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+
+        wrapped = Yue2VerificationSampler(sampler, self)
+        return wrapped, RejectionSampler(wrapped, config.speculative_config, sampler.req_states.device)
 
 
 class Yue2Sampler(OmniSampler):
@@ -256,3 +262,64 @@ class Yue2Sampler(OmniSampler):
             num_rejected=rejected,
         )
         return OmniSamplingOutput(output, count, rejected, include_hidden_states=False)
+
+
+class Yue2VerificationSampler(Yue2Sampler):
+    """Use native MRv2 rejection with YuE2 scores, including each row's draft prefix."""
+
+    def __init__(self, base_sampler, state):
+        super().__init__(base_sampler, state)
+        self.limits = torch.full_like(self.req_states.prompt_len.gpu, SEMANTIC_SAMPLING["max_tokens"])
+
+    def add_request(self, req_idx, sampling_params):
+        args = sampling_params.extra_args or {}
+        self.limits[req_idx] = args.get(KEY_MAX_AUDIO_FRAMES, SEMANTIC_SAMPLING["max_tokens"])
+        self.base_sampler.add_request(req_idx, sampling_params)
+
+    def apply_sampling_params(
+        self,
+        logits,
+        expanded_idx_mapping,
+        idx_mapping,
+        idx_mapping_np,
+        pos,
+        input_ids,
+        expanded_local_pos,
+        seq_lens_upper_bound_np,
+        skip_top_k_top_p=False,
+    ):
+        from vllm_omni.model_executor.models.cosyvoice3.dspark import verification_history
+
+        from .dspark import semantic_logits
+
+        if not self.state.model._states:
+            return self.base_sampler.apply_sampling_params(
+                logits,
+                expanded_idx_mapping,
+                idx_mapping,
+                idx_mapping_np,
+                pos,
+                input_ids,
+                expanded_local_pos,
+                seq_lens_upper_bound_np,
+                skip_top_k_top_p,
+            )
+        rows = expanded_idx_mapping.long()
+        prompt = self.req_states.prompt_len.gpu
+        history = verification_history(
+            self.req_states.all_token_ids.gpu,
+            prompt,
+            rows,
+            pos,
+            input_ids,
+            expanded_local_pos,
+            SEMANTIC_SAMPLING["penalty_window"],
+        )
+        return semantic_logits(
+            logits, history, pos + 1 - prompt[rows], logits.shape[-1], torch.float32, self.limits[rows]
+        )
+
+    def sample_step(self, hidden_states, input_batch, req_states, grammar_output, standard_sample):
+        if not input_batch.num_draft_tokens or grammar_output is not None:
+            return super().sample_step(hidden_states, input_batch, req_states, grammar_output, standard_sample)
+        return OmniSamplingOutput(*standard_sample(hidden_states, input_batch, None), include_hidden_states=False)

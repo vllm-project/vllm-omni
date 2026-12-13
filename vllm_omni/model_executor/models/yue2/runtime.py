@@ -8,6 +8,7 @@ from enum import Enum, auto
 
 import torch
 from vllm import SamplingParams
+from vllm.model_executor.models.interfaces import SupportsEagle3
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.engine import EngineCoreOutputs, FinishReason
 from vllm.v1.request import RequestStatus, StreamingUpdate
@@ -29,6 +30,7 @@ from .yue2 import (
     EOD,
     MUSIC_END,
     MUSIC_START,
+    SEMANTIC_SAMPLING,
     STOP_TOKEN_IDS,
     Yue2Backbone,
     chunk_ranges,
@@ -70,7 +72,23 @@ class Yue2ModelRunnerOutput(OmniModelRunnerOutput):
     acoustic_retired: set[str] = field(default_factory=set)
 
 
-class Yue2ForCausalLM(Yue2Backbone):
+def _dspark_enabled(config):
+    spec = config.speculative_config
+    if spec is None:
+        return False
+    if (
+        getattr(spec, "custom_method", None) != "yue2_dspark"
+        or spec.num_speculative_tokens != 2
+        or spec.draft_sample_method != "probabilistic"
+        or not config.scheduler_config.async_scheduling
+    ):
+        raise ValueError(
+            "YuE2 does not support speculative decoding outside async yue2_dspark K=2 probabilistic sampling"
+        )
+    return True
+
+
+class Yue2ForCausalLM(Yue2Backbone, SupportsEagle3):
     # Request state is prepared outside replay; the captured AR forward only
     # returns hidden states. Acoustic work runs later on its own stream.
     mrv2_forward_returns_tensor = True
@@ -80,8 +98,7 @@ class Yue2ForCausalLM(Yue2Backbone):
         parallel = vllm_config.parallel_config
         if parallel.tensor_parallel_size != 1 or parallel.pipeline_parallel_size != 1:
             raise ValueError("YuE2 requires TP=PP=1")
-        if vllm_config.speculative_config is not None:
-            raise ValueError("YuE2 does not support speculative decoding")
+        _dspark_enabled(vllm_config)
         if vllm_config.cache_config.enable_prefix_caching or vllm_config.kv_transfer_config is not None:
             raise ValueError("YuE2 requires APC and external KV connectors disabled")
         super().__init__(vllm_config=vllm_config, prefix=prefix)
@@ -186,6 +203,8 @@ class Yue2ForCausalLM(Yue2Backbone):
 
 
 class Yue2SchedulerBase(OmniARScheduler):
+    _dspark = False
+
     def __init__(self, *args, **kwargs):
         self._retiring_acoustic: dict[str, OmniRequest] = {}
         # Ordinary songs retain native admission, including one-slot deployments.
@@ -214,6 +233,16 @@ class Yue2SchedulerBase(OmniARScheduler):
 
     def _update_request_with_output(self, request, new_token_ids, is_stale=False):
         args = request.sampling_params.extra_args or {}
+        if self._dspark and not is_stale:
+            if args.get("yue2_skip_synthesis"):
+                return super()._update_request_with_output(request, new_token_ids)
+            if getattr(request, "yue2_acoustic_phase", None) is not None:
+                # A lookahead verification can already be queued when EOS arrives.
+                # Its forward writes the EOS KV, but none of its draws are audio.
+                self._settle_control_output(request, new_token_ids, append=False)
+                return [], False
+            if MUSIC_END in new_token_ids:
+                return self._finish_verified_song(request, new_token_ids)
         if not is_stale and args.get(AUTO_ABC):
             bridge = getattr(request, "yue2_abc_bridge", None)
             if bridge is not None:
@@ -308,6 +337,30 @@ class Yue2SchedulerBase(OmniARScheduler):
         ):
             request.yue2_force_music_end = True
         return super()._update_request_with_output(request, new_token_ids, is_stale=is_stale)
+
+    def _finish_verified_song(self, request, tokens):
+        """Retain the verified codec prefix. Publish EOS only with the final audio."""
+        end = tokens.index(MUSIC_END)
+        codec = tokens[:end]
+        self._settle_control_output(request, tokens, append=False)
+        request.append_output_token_ids(tokens[: end + 1])
+        frames = request.num_output_tokens - 1
+        if not frames:
+            request.status = RequestStatus.FINISHED_ERROR
+            request.stop_reason = "YuE2 generated an empty semantic sequence"
+            return [], True
+        request.yue2_semantic_truncated = frames >= request.sampling_params.extra_args["yue2_max_audio_frames"]
+        request.spec_token_ids = []
+        if request.num_in_flight_tokens:
+            self._park_eos_tail(request)
+        elif end < len(tokens) - 1:
+            # Accepted draft EOS was an input of this verification, so its KV exists.
+            self._park_eos_tail(request)
+            request.yue2_acoustic_phase = AcousticPhase.TAIL_READY
+        else:
+            # A bonus/replacement EOS still needs the ordinary one-token tail.
+            request.yue2_acoustic_phase = AcousticPhase.TAIL_PENDING
+        return codec, False
 
     def _park_eos_tail(self, request) -> None:
         if request in self.running:
@@ -438,9 +491,14 @@ class Yue2SchedulerBase(OmniARScheduler):
                 and rid in completed_rows
                 and not request.is_finished()
                 and (request in self.running or phase is AcousticPhase.TAIL_IN_FLIGHT)
-                and request.num_computed_tokens >= end
                 and phase in (AcousticPhase.TAIL_PENDING, AcousticPhase.TAIL_IN_FLIGHT)
-                and end == request.num_tokens
+                and request.num_computed_tokens >= request.num_tokens
+                # The scheduled end includes speculative inputs that rejection
+                # rolled back. Wait for the EOS forward, not its optimistic end.
+                and (
+                    (not self._dspark and end == request.num_tokens)
+                    or (self._dspark and phase is AcousticPhase.TAIL_IN_FLIGHT and request.num_in_flight_tokens == 0)
+                )
                 and uses_scheduler_acoustic(request.sampling_params.extra_args or {})
             ):
                 # This step was submitted before the preceding step's EOS
@@ -544,8 +602,9 @@ class Yue2Scheduler(Yue2SchedulerBase, OmniCFGARScheduler):
         super().__init__(*args, **kwargs)
         if self.policy != SchedulingPolicy.FCFS or self.cache_config.enable_prefix_caching:
             raise ValueError("YuE2 requires FCFS and disabled prefix caching")
-        if self.vllm_config.speculative_config is not None or self.connector is not None:
-            raise ValueError("YuE2 does not support speculative decoding or KV connectors")
+        self._dspark = _dspark_enabled(self.vllm_config)
+        if self.connector is not None:
+            raise ValueError("YuE2 does not support KV connectors")
         if len(self.kv_cache_manager.kv_cache_config.kv_cache_groups) != 1:
             raise ValueError("YuE2 requires one full-attention KV group")
         self._capacity = self.kv_cache_manager.block_pool.num_gpu_blocks - 1 - self.kv_cache_manager.watermark_blocks
@@ -558,13 +617,18 @@ class Yue2Scheduler(Yue2SchedulerBase, OmniCFGARScheduler):
     def _update_after_schedule(self, scheduler_output) -> None:
         super()._update_after_schedule(scheduler_output)
         if self.scheduler_config.async_scheduling:
-            # YuE2 runs PP=1 and has no speculative or structured decoding.
-            # Book precisely the single token the worker will return for
-            # each complete row, including deterministic phase bridges.
+            # PP=1. Upstream rolls back rejected drafts before settling the
+            # remaining placeholders in _update_request_with_output.
             for rid in scheduler_output.num_scheduled_tokens:
                 request = self.requests[rid]
                 if not request.is_prefill_chunk:
                     request.num_output_placeholders += 1
+                    if self._dspark:
+                        request.num_output_placeholders += len(
+                            scheduler_output.scheduled_spec_decode_tokens.get(rid, ())
+                        )
+                        request.num_output_placeholder_steps += 1
+                        request.spec_token_ids = [-1] * scheduler_output.num_spec_tokens_to_schedule
 
     def get_num_unfinished_requests(self):
         return super().get_num_unfinished_requests() + len(self._rejected)
@@ -577,6 +641,20 @@ class Yue2Scheduler(Yue2SchedulerBase, OmniCFGARScheduler):
         super().add_request(request)
         if getattr(getattr(self, "scheduler_config", None), "async_scheduling", False):
             args = request.sampling_params.extra_args or {}
+            if self._dspark and (
+                args.get("yue2_phase") != "semantic"
+                or args.get(AUTO_ABC)
+                or args.get("yue2_cfg_scale", 1) != 1
+                or any(
+                    args.get(f"yue2_{key}", value) != value
+                    for key, value in SEMANTIC_SAMPLING.items()
+                    if key != "max_tokens"
+                )
+            ):
+                self._rejected[request.request_id] = (
+                    "YuE2 DSpark requires cot=off, cfg_scale=1 and the semantic sampling preset"
+                )
+                return
             semantic = args.get(SEMANTIC_ARGS, args)
             skip_synthesis = bool(semantic.get("yue2_skip_synthesis", False))
             if not skip_synthesis and (

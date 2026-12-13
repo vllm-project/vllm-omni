@@ -266,9 +266,8 @@ def _count_full_history(vocab, history, slots, lengths, starts):
     return counts
 
 
-def _sample_core(
+def _sampling_scores(
     logits: torch.Tensor,
-    noise: torch.Tensor,
     vocab: PhaseVocab,
     temperature: float,
     top_p: float,
@@ -278,8 +277,7 @@ def _sample_core(
     block_end: torch.Tensor | None,
     frequencies: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Masked, penalized, shaped scores and the multinomial draw, given the
-    Exp(1) noise [R, vocab]."""
+    """Apply YuE2's vocabulary, history, and support rules before any random draw."""
     rows = logits.shape[0]
     scores = vocab.take(logits)
     if block_end is not None:
@@ -294,7 +292,7 @@ def _sample_core(
         scores = torch.where(scores < 0, scores * alpha, scores / alpha)
     bad = ~torch.isfinite(scores).any(-1)
     if temperature == 0:
-        return vocab.ids(scores.argmax(-1)), bad
+        return scores, bad
     if temperature != 1:
         scores = scores / temperature
     threshold = scores.topk(min(top_k, vocab.num_cols)).values[..., -1, None]
@@ -306,6 +304,28 @@ def _sample_core(
         removed[..., :1] = False
         values = values.masked_fill(removed, -torch.inf)
         scores = values.scatter(-1, indices, values)
+    return scores, bad
+
+
+def _sample_core(
+    logits: torch.Tensor,
+    noise: torch.Tensor,
+    vocab: PhaseVocab,
+    temperature: float,
+    top_p: float,
+    top_k: int,
+    repetition_penalty: float,
+    window_cols: torch.Tensor | None,
+    block_end: torch.Tensor | None,
+    frequencies: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Masked, penalized, shaped scores and the multinomial draw, given the
+    Exp(1) noise [R, vocab]."""
+    scores, bad = _sampling_scores(
+        logits, vocab, temperature, top_p, top_k, repetition_penalty, window_cols, block_end, frequencies
+    )
+    if temperature == 0:
+        return vocab.ids(scores.argmax(-1)), bad
     probabilities = scores.softmax(-1)
     return vocab.ids((probabilities / vocab.take(noise)).argmax(-1)), bad
 
@@ -2378,8 +2398,7 @@ class Yue2Backbone(nn.Module):
             positions=positions,
             inputs_embeds=inputs_embeds,
         )
-        if isinstance(hidden, tuple):
-            hidden = hidden[0]
+        # Native MRv2 separates DSpark target layers from the final hidden state.
         return hidden
 
     def _capture_constants(self, extra_args: list[dict[str, Any]] | None, input_ids: torch.Tensor | None) -> None:
