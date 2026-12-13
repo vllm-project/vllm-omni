@@ -198,6 +198,21 @@ configured. A K-step that were engaging would be worth roughly K-fold on the
 per-frame overhead; removing it costs nothing, which is only possible if it was
 never running.
 
+Instrumented to find out where it drops. The scheduler is armed correctly --
+`[kstep-diag] armed=True frames=16 stage=tts spec=ngram` -- and a per-step width
+histogram recorded by the model runner over a 3-prompt run contains exactly
+`{'decline_w512': 1}`:
+
+- `decline_w512` is memory profiling.
+- The prefill declines (`width=5/3/4`) are correct by design; a single forward is
+  the right path for prefill.
+- There is **no `run_w16` entry at all**, so no decode step ever reaches the frame
+  loop.
+
+So the arming is fine and the booking is fine; the decode path simply does not
+route through `npu_omni_model_runner._maybe_talker_frame_loop`. Finding why is a
+scheduler/model-runner question, and it is worth the whole 3.2x noted above.
+
 ## Why the target is out of reach from configuration
 
 Two measurements bound it.
