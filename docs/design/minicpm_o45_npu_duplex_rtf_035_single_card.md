@@ -162,6 +162,36 @@ absolute quality number, and several genuinely wrong answers exist in both arms,
 for example reference "he didn't kick it in" answered "the goalkeeper saved it".
 Those are baseline model errors, present with and without the port.
 
+## The hardware can do RTF 0.25; the pipeline delivers 0.80
+
+Measured device costs per second of emitted audio on one 910B1:
+
+| component | measured bound |
+| --- | ---: |
+| Code2Wav, 40 convs x 3 Euler steps | 5.3 ms |
+| Talker, 24 layers x 4 linears x 25 tokens | 244 ms |
+| **total arithmetic** | **~250 ms** |
+
+So the arithmetic alone would run at RTF ~0.25. The arm delivers 0.80, a 3.2x
+gap that is **not** compute: it is per-token scheduling, IPC, synchronisation and
+data movement. That also explains why every knob swept here did nothing -- none
+of them touched that path.
+
+The Talker's K-step exists to amortise exactly this cost (one scheduler step per
+K codec frames instead of per frame), and the serve log says it is not engaging
+during decode:
+
+```
+[kstep] frame loop declined (width outside K window): width=1 max=16
+[kstep] frame loop declined (prefill step): infos=1 spans=1 width=5
+```
+
+`width=1` means the scheduler booked one frame, not K, so the frame loop
+declines and the Talker takes the single-frame path. The configured K is 16
+(`num_speculative_tokens: 15`, ceiling `MINICPMO_TALKER_FRAMES_MAX = 16`), which
+is legal, so this is a booking-side question rather than a config error. That is
+where the remaining 3.2x lives.
+
 ## Why the target is out of reach from configuration
 
 Two measurements bound it.
