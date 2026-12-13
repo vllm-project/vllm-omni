@@ -177,78 +177,28 @@ gap that is **not** compute: it is per-token scheduling, IPC, synchronisation an
 data movement. That also explains why every knob swept here did nothing -- none
 of them touched that path.
 
-The Talker's K-step exists to amortise exactly this cost (one scheduler step per
-K codec frames instead of per frame), and the serve log says it is not engaging
-during decode:
+The Talker's K-step exists to amortise exactly this cost, and it **is** engaging:
+the serve log prints
 
 ```
-[kstep] frame loop declined (width outside K window): width=1 max=16
-[kstep] frame loop declined (prefill step): infos=1 spans=1 width=5
+[minicpmo] Talker multi-frame decode armed: 16 codec frames per step
+[minicpmo] multi-frame Talker decode engaged: 16 codec frames per step
 ```
 
-`width=1` means the scheduler booked one frame, not K, so the frame loop
-declines and the Talker takes the single-frame path. The configured K is 16
-(`num_speculative_tokens: 15`, ceiling `MINICPMO_TALKER_FRAMES_MAX = 16`), which
-is legal, so this is a booking-side question rather than a config error. That is
-where the remaining 3.2x lives.
+So the frame loop runs at 16 frames per step. An earlier reading here claimed it
+never engaged, based on `[kstep] frame loop declined (width=1)` lines and on
+`_propose_scheduler_ngram` returning `[]` for duplex requests. That reading was
+wrong: those lines come from the Thinker and Code2Wav stages of
+`npu_omni_model_runner`, while the Talker on this path decodes through
+`worker_v2/omni_model_runner`, whose graph branch is taken when
+`_kstep_frames > 1`. Confirming with the Talker's own log line is what settled
+it.
 
-Confirmed by removing the K-step entirely (`speculative_config: null` on stage
-1): C1 measures 0.702 and 0.753 on two 15-prompt runs against 0.783 with it
-configured. A K-step that were engaging would be worth roughly K-fold on the
-per-frame overhead; removing it costs nothing, which is only possible if it was
-never running.
-
-Instrumented to find out where it drops. The scheduler is armed correctly --
-`[kstep-diag] armed=True frames=16 stage=tts spec=ngram` -- and a per-step width
-histogram recorded by the model runner over a 3-prompt run contains exactly
-`{'decline_w512': 1}`:
-
-- `decline_w512` is memory profiling.
-- The prefill declines (`width=5/3/4`) are correct by design; a single forward is
-  the right path for prefill.
-- There is **no `run_w16` entry at all**, so no decode step ever reaches the frame
-  loop.
-
-So the arming is fine and the booking is fine. The decode path does reach
-`_run_kstep_frames` (`npu_omni_model_runner.py` line 500, inside
-`if self._kstep_active():`), and that call returns `None` because the span width
-is 1. `_request_token_spans` computes the width from
-`input_batch.num_scheduled_tokens`, so the loop only runs when the scheduler
-books 1+K tokens for a request, and the scheduler books 1.
-
-The scheduler's recovery path for that is `constant_drafts` in
-`worker/talker_multiframe.py`: it returns `[[CONTINUE_TOKEN_ID] * (frames - 1)]`
-per request, exactly the drafts that would widen the next booking to K. Three
-comment blocks describe it as what "re-arms the full K-step" after a draftless
-step.
-
-**It has no caller.** `grep -rn constant_drafts vllm_omni/ --include=*.py`
-returns the definition and three comments, and nothing else. Instrumenting its
-return path confirms it: over a live duplex run the added log line never fires.
-
-The reason no caller exists is deliberate, and it is the real blocker.
-`omni_ar_scheduler._propose_scheduler_ngram` is what produces K-1 drafts for the
-next booking, and it returns `[]` for duplex requests because
-`_uses_native_duplex_sampler(request)` is true (`duplex.data_plane is True`).
-A second guard says the same thing outright
-(`omni_ar_scheduler.py`, `_limit_thinker_drafts`):
-
-```python
-# Native duplex needs one logit row per request.
-if self._uses_native_duplex_sampler(request) or (...):
-    draft_limit = 0
-    break
-```
-
-So duplex mode and the Talker K-step are mutually exclusive as written: duplex
-sampling needs one logit row per request, the K-step needs 1+K booked rows, and
-no config knob bridges them. That is why the Talker books a single frame forever,
-and it is where the 3.2x gap (250 ms of arithmetic per second of audio against
-0.80 delivered) sits.
-
-`enforce_eager` blocks the path a second way as well:
-`_full_graph_step_output` returns `None` when `cudagraph_manager` is absent, so
-the eager arm could never have engaged it either.
+Which means the 3.2x is not an un-amortised scheduler step. The remaining
+candidates are inside the 16-frame replay itself: per-frame graph replay cost,
+the feedback write between frames, and the per-frame host-side orchestration that
+still runs once per codec frame even when the forward is batched. That is where
+to look next, and it needs a per-frame profile rather than config sweeps.
 
 ## Why the target is out of reach from configuration
 
