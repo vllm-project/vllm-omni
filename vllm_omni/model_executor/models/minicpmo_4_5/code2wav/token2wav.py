@@ -1531,7 +1531,7 @@ class BatchedToken2Wav(nn.Module):
         return captured
 
     @torch.inference_mode()
-    def precapture_chunk_encoder(self, features: PromptFeatures) -> int:
+    def precapture_chunk_encoder(self, features: PromptFeatures, *, setup_batch_limit: int | None = None) -> int:
         """Precapture continuation graphs into the shared FlowEncoderGraphs arena.
 
         CUDA and NPU use the same keys, storage layouts and startup admission.
@@ -1603,17 +1603,19 @@ class BatchedToken2Wav(nn.Module):
                 except torch.OutOfMemoryError:
                     logger.info("Insufficient memory for masked final-chunk encoder graph")
                 else:
-                    keys = keys[:-1]
+                    keys = keys[: graph.max_graphs - 1]
                     logger.info("MiniCPM-o reserved one existing encoder graph slot for terminal chunks")
             if getattr(self, "_terminal_flow_graph", None) is not None and len(keys) >= 2:
                 prompt_width = int(features.speech_tokens.shape[1]) + lookahead
-                probe_prompt = torch.zeros((max(graph.rows), prompt_width), dtype=torch.long, device=att.device)
+                # Reference batching and continuation batching have separate row limits.
+                prompt_rows = min(max(graph.rows), setup_batch_limit or max(graph.rows))
+                probe_prompt = torch.zeros((prompt_rows, prompt_width), dtype=torch.long, device=att.device)
                 try:
                     prompt_captured = graph.capture_prompt(probe_prompt, self._encoder_position_tables())
                 except torch.OutOfMemoryError:
                     prompt_captured = False
                 if prompt_captured:
-                    keys = keys[:-1]
+                    keys = keys[: graph.max_graphs - 2]
                     logger.info(
                         "MiniCPM-o reserved an encoder graph slot for exact prompt shape %s", tuple(probe_prompt.shape)
                     )

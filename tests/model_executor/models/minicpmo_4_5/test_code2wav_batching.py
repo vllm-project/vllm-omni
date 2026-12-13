@@ -93,7 +93,7 @@ def test_npu_clone_oom_allows_lazy_whole_euler_capture():
         prepare_prompt=lambda *args: object(),
         precapture_whole_euler=capture,
         precapture_flow_encoder=Mock(return_value=0),
-        precapture_chunk_encoder=lambda features: 0,
+        precapture_chunk_encoder=lambda features, *, setup_batch_limit: 0,
     )
     model = SimpleNamespace(
         backend=backend, _normalized_default_prompt=lambda: (None, "prompt"), _ref_setup_batch_size=4
@@ -107,7 +107,8 @@ def test_npu_clone_oom_allows_lazy_whole_euler_capture():
 def test_encoder_precapture_failure_is_not_reported_as_lazy_fallback():
     graph = SimpleNamespace(_failed=False)
 
-    def fail(features):
+    def fail(features, *, setup_batch_limit):
+        assert setup_batch_limit == 4
         graph._failed = True
         raise RuntimeError("encoder capture failed")
 

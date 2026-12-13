@@ -2251,7 +2251,10 @@ class MiniCPMO45Code2Wav(nn.Module):
         warm_cfm = partial(backend.precapture_whole_euler, features, setup_batch_limit=self._ref_setup_batch_size)
         if precapture("Whole-Euler", warm_cfm):
             precapture("flow encoder", partial(backend.precapture_flow_encoder, features))
-        precapture("chunk encoder", partial(backend.precapture_chunk_encoder, features))
+        precapture(
+            "chunk encoder",
+            partial(backend.precapture_chunk_encoder, features, setup_batch_limit=self._ref_setup_batch_size),
+        )
         if getattr(self, "_warm_reference_tokenizer", False):
             backend.warm_reference_tokenizer(
                 samples=max(1, int(self._ref_max_seconds * _REF_TARGET_SAMPLE_RATE)),

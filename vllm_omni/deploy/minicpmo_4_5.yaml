@@ -179,6 +179,8 @@ platforms:
           # Seed-TTS tuning; retain shared connector options on every platform.
           micro_batch_size: 8
           token2wav_setup_cache_size: 16
+          code2wav_encoder_graph_rows: 8
+          code2wav_encoder_max_graphs: 26
           hift_graph_continuation_frames: [3, 43]
           hift_graph_capture_batch_sizes: [1, 2, 4, 8, 16]
           token2wav_cuda_fp16_reference_encoders: true
