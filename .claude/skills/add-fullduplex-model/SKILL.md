@@ -111,7 +111,7 @@ Complete skeletons, startup validators, and capability matrix: [references/plugi
    - Implement `on_requests_finished(self, finished_req_ids)` on every stateful stage model and custom `OmniModelState` (pass `set(finished_req_ids)` to `super()`).
 2. **Stage 1/2 codec isolation** (Patterns A, B2): set `supports_duplex_mrv2=True` on native MRv2 downstream stages, keep one independent streaming codec per `request_id`, preserve acoustic de-delay across chunks, and free finished IDs in `on_requests_finished()`.
 
-Hook signatures, `sparse_audio` contract, CUDA Graph rules, and deploy reference: [references/worker-v2-and-deploy.md](references/worker-v2-and-deploy.md).
+Hook signatures, `sparse_audio` contract, CUDA Graph rules, and deploy reference: [references/worker-and-deploy.md](references/worker-and-deploy.md).
 
 ## Phase 5: Deploy YAML, Warmup & Import Guard
 
@@ -164,7 +164,7 @@ Phases
 ## References
 
 - [references/plugin-and-contracts.md](references/plugin-and-contracts.md) — `DuplexModelPlugin` skeletons, validators, `common/duplex/` helpers, tool hooks, capability matrix
-- [references/worker-v2-and-deploy.md](references/worker-v2-and-deploy.md) — MRv2 hooks, `sparse_audio`, `OmniModelState`, `recompute_preemption`, `DuplexSessionRuntimeConfig` table
+- [references/worker-and-deploy.md](references/worker-and-deploy.md) — MRv2 hooks, `sparse_audio`, `OmniModelState`, `recompute_preemption`, `DuplexSessionRuntimeConfig` table
 - [references/realtime-testing-and-eval.md](references/realtime-testing-and-eval.md) — 3-tier wire contract, WS handshake pitfalls, L1–L4 tests, 9-point GPU bar, `omni_duplex_eval`, troubleshooting
 - `docs/design/fullduplex.md`, `docs/serving/full_duplex_api.md`, `docs/serving/realtime_duplex_api.md`
 - Sibling skills: [add-omni-model](../add-omni-model/SKILL.md), [omni-perf-opt](../omni-perf-opt/SKILL.md), [vllm-omni-test](../vllm-omni-test/SKILL.md), [add-recipe](../add-recipe/SKILL.md), [precheck-pr](../precheck-pr/SKILL.md)

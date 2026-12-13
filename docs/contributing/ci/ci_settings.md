@@ -4,6 +4,52 @@ This document describes **where** Buildkite YAML lives in the repo, **how each p
 
 For CI levels (L1–L5) and triggers, see [Test System Overview](./test_system_overview.md). For test authoring, see [Test Writing Guide](./test_writing_guide.md). For running tests locally or replaying CI jobs, see [Test Execution Guide](./test_execution_guide.md).
 
+## Run one CUDA or NPU job from a PR comment
+
+In the PR conversation, a commenter trusted by Buildkite can post
+`/ci-cuda Simple Test` or `/ci-npu ready-platforms-test`. Use the exact YAML
+`key` or `label` of a command step in CUDA ready, merge, nightly, or weekly,
+or in NPU ready or nightly. Use one command on one line. Matching is
+case-sensitive. If a label is shared across tiers, prefix it with the tier,
+as in `/ci-cuda ready/Omni · Qwen3-Omni Test`. Scheduled-only steps and steps
+that require other test jobs are rejected.
+
+The comment build runs the selected step for the PR commit, including its CI
+image prerequisite. The uploader skips the label and changed-file filters for
+this build and uploads one test step. If that step uses automatic sharding,
+the same shard planner determines how many parallel jobs to run. Each shard
+keeps the step's timeout and hardware configuration. NPU builds only the image
+used by the selected job. Both pipelines continue to handle their regular triggers.
+
+In each existing pipeline's GitHub settings, use Code trigger mode and enable
+**Build on new pull request comment** with **contains** matching. Set the CUDA
+command word to `/ci-cuda` and the NPU command word to `/ci-npu` so a comment
+selects one platform.
+Enable **Issue comments** and **Pull requests** on the GitHub webhook. To allow
+multiple targeted runs on one PR head, disable **Skip when pull request has
+existing build for commit and branch**. The existing bootstrap reads the
+original webhook body from Buildkite build metadata for `issue_comment` events.
+
+Before enabling the comment trigger, switch off **Update commit statuses** for
+each pipeline and add a top-level `notify` block to its existing Buildkite
+Steps editor. Keep the existing upload step and the current status context for
+regular runs. For NPU, use its existing context and append `-comment` for the
+comment context. For CUDA, use the following configuration.
+
+```yaml
+notify:
+  - github_commit_status:
+      context: buildkite/vllm-omni
+    if: build.source_event != "issue_comment"
+  - github_commit_status:
+      context: buildkite/vllm-omni-comment
+    if: build.source_event == "issue_comment"
+```
+
+[Buildkite GitHub settings](https://buildkite.com/docs/pipelines/source-control/github#running-builds-on-additional-github-events)
+· [Buildkite webhook metadata](https://buildkite.com/docs/pipelines/configure/build-meta-data#buildkitewebhook)
+· [GitHub commit status settings](https://buildkite.com/docs/pipelines/source-control/github#customizing-commit-statuses)
+
 ## Directory layout
 
 Canonical layout (prefer these paths for new changes):
@@ -624,11 +670,11 @@ E2E model jobs stay one job. A hung command is bounded only by `timeout_in_minut
 ### Policy
 
 - **Always uploaded** (no key): L2 **Simple Test** except **Simple · ROCm R2-01 Collection Count**, plus L2/L3 groups outside **E2E Test** (Diffusion unit tests, Engine/Model Executor, Distributed, Custom Pipeline, Entrypoints on L2, LoRA / Entrypoints on L3).
-- **Diff-gated**: every **E2E Test** leaf job in L2/L3, the L2 **Simple · ROCm R2-01 Collection Count** check (it runs the exact collection guard of the non-blocking AMD READY R2-01 job), L4 nightly leaf jobs (CUDA and NPU), and L5 weekly jobs whose `if` includes the `weekly-test` label (Reliability / Perf). Jobs gated only by `WEEKLY=1`, `NON_CRITICAL=1`, or the nightly **Simple · CPU Coverage Test** (`NIGHTLY=1`) have no `source_file_dependencies`. Registry layout: YAML anchors group model code and shared runtime dependencies. Job keys alias the relevant anchors and **also** list the scripts that job runs (pytest files, `run_cov_split.sh --offline` / `--online` targets, example README runners). Feature keys stay cross-cutting. A **group** may define the key instead; the whole group drops if no prefix matches.
+- **Diff-gated**: every **E2E Test** leaf job in L2/L3, the L2 **Simple · ROCm R2-01 Collection Count** check (it runs the exact collection guard of the AMD READY R2-01 job), L4 nightly leaf jobs (CUDA and NPU), and L5 weekly jobs whose `if` includes the `weekly-test` label (Reliability / Perf). Jobs gated only by `WEEKLY=1`, `NON_CRITICAL=1`, or the nightly **Simple · CPU Coverage Test** (`NIGHTLY=1`) have no `source_file_dependencies`. Registry layout: YAML anchors group model code and shared runtime dependencies. Job keys alias the relevant anchors and **also** list the scripts that job runs (pytest files, `run_cov_split.sh --offline` / `--online` targets, example README runners). Feature keys stay cross-cutting. A **group** may define the key instead; the whole group drops if no prefix matches.
 
 Qwen3-Omni nightly accuracy and performance jobs compose their evaluation key
 with the reusable platform key `ci_cuda`, `ci_npu`, or `ci_rocm`. CUDA jobs also
-compose `omni_v2_runtime` for their V2 and prefix-cache dependencies.
+compose `omni_worker_runtime` for their worker and prefix-cache dependencies.
 Other models can opt into a platform key without inheriting these runtime choices.
 Shared scheduling, engine, SHM transport, data contracts, serving, configuration,
 benchmark infrastructure, and test fixtures select both accuracy and performance
