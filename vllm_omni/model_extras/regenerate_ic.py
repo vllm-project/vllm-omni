@@ -16,12 +16,12 @@ IC_DEFAULT_OUTPUT_SIZE = (2560, 1440)
 _IC_OUTPUT_SIZES = {"1920x1080": (1920, 1080), "2560x1440": IC_DEFAULT_OUTPUT_SIZE, "3840x2160": (3840, 2160)}
 
 
-def resolve_ic_output_size(extra: Mapping[str, object]) -> tuple[int, int] | None:
+def resolve_ic_output_size(extra: Mapping[str, object]) -> tuple[int, int]:
+    if "latent_upscale" in extra:
+        raise ValueError("Set output_size to select the IC output dimensions.")
     size = extra.get("output_size")
     if size is None:
-        return None
-    if extra.get("latent_upscale") is not None:
-        raise ValueError("Use output_size or latent_upscale for IC, not both.")
+        return IC_DEFAULT_OUTPUT_SIZE
     if not isinstance(size, str) or size not in _IC_OUTPUT_SIZES:
         raise ValueError(f"IC output_size must be one of {', '.join(_IC_OUTPUT_SIZES)}.")
     return _IC_OUTPUT_SIZES[size]

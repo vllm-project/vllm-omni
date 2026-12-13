@@ -17,7 +17,7 @@ from vllm_omni.diffusion.models.regenerate_ic import adapter as ic
 from vllm_omni.diffusion.sampler import ModelEvaluation, SamplingState
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_extras import get_video_generation_defaults
-from vllm_omni.model_extras.regenerate_ic import IC_MODEL_ID
+from vllm_omni.model_extras.regenerate_ic import IC_DEFAULT_OUTPUT_SIZE, IC_MODEL_ID
 
 from .test_minimax_h3_step_execution import _make_branch, _SegmentMeanModel
 
@@ -62,7 +62,6 @@ def test_refinement_places_prior_rows_on_each_noise_device():
 
 
 def _ic_pipeline(adapter):
-    from vllm_omni.diffusion.models.minimax_h3.latent_upscaler import MiniMaxH3LatentUpscaleTarget
     from vllm_omni.diffusion.models.regenerate_ic.pipeline import RegenerateH3Pipeline
 
     pipeline = object.__new__(RegenerateH3Pipeline)
@@ -76,14 +75,8 @@ def _ic_pipeline(adapter):
     pipeline._quality_policy = SimpleNamespace(resolve=lambda **_kwargs: SimpleNamespace(cache_dit=None))
     pipeline._cache_dit_runtime = SimpleNamespace(prepare=lambda _plan: None)
     pipeline._validate_refine_token_budget = lambda **_kwargs: None
-    requested = {}
-
-    def resolve_upscale(extra, *, latent_h, latent_w):
-        requested["upscale"] = (extra["latent_upscale"], latent_h, latent_w)
-        return MiniMaxH3LatentUpscaleTarget(latent_height=8, latent_width=12, scale=2.0)
-
-    pipeline._resolve_latent_upscale = resolve_upscale
-    return pipeline, requested
+    pipeline.latent_upscaler = object()
+    return pipeline
 
 
 def _draft_conditioning(*, video_mask=None, audio=True):
@@ -205,17 +198,12 @@ def test_ic_uses_released_silence_and_rejects_other_durations(tmp_path):
     "width,height,aligned,top",
     [(3840, 2160, 2176, 8), (1920, 1080, 1088, 4), (2560, 1440, 1440, 0)],
 )
-@pytest.mark.parametrize("legacy", [False, True])
-def test_ic_output_keeps_center_rows_of_the_aligned_canvas(tmp_path, width, height, aligned, top, legacy):
+def test_ic_output_keeps_center_rows_of_the_aligned_canvas(tmp_path, width, height, aligned, top):
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import _minimax_h3_output_canvas
 
-    pipeline, _ = _ic_pipeline(_bundle(tmp_path))
-    del pipeline._resolve_latent_upscale
-    pipeline.latent_upscaler = object()
+    pipeline = _ic_pipeline(_bundle(tmp_path))
     source = _draft_conditioning()
-    sampling = _sampling(latent_upscale={"height": height, "width": width}) if legacy else _sampling()
-    output_size = None if legacy else (width, height)
-    context = pipeline._prepare_refinement_inputs(source, sampling, num_steps=3, output_size=output_size)
+    context = pipeline._prepare_refinement_inputs(source, _sampling(), num_steps=3, output_size=(width, height))
     target = context["latent_upscale"]
     assert (target.height, target.width) == (aligned, width)
     assert _minimax_h3_output_canvas(context, target) == (height, width)
@@ -225,10 +213,8 @@ def test_ic_output_keeps_center_rows_of_the_aligned_canvas(tmp_path, width, heig
 def test_ic_crops_an_already_aligned_canvas_without_upscaling():
     from vllm_omni.diffusion.models.minimax_h3.pipeline_minimax_h3 import _minimax_h3_output_canvas
 
-    pipeline, _ = _ic_pipeline(None)
-    del pipeline._resolve_latent_upscale
-    pipeline.latent_upscaler = object()
-    target, crop_top = pipeline._resolve_refinement_canvas(None, output_size=(1920, 1080), latent_h=68, latent_w=120)
+    pipeline = _ic_pipeline(None)
+    target, crop_top = pipeline._resolve_refinement_canvas(output_size=(1920, 1080), latent_h=68, latent_w=120)
     assert target is None
     assert _minimax_h3_output_canvas({"height": 1088, "width": 1920, "crop_top": crop_top}, target) == (1080, 1920)
 
@@ -262,9 +248,11 @@ def test_direct_ic_routing_and_default_refinement_are_up3():
 
 
 def test_regenerate_preserved_audio_is_ready_for_the_decoder_device(tmp_path):
-    pipeline, _ = _ic_pipeline(_bundle(tmp_path))
+    pipeline = _ic_pipeline(_bundle(tmp_path))
     pipeline.device = torch.device("meta")
-    context = pipeline._prepare_refinement_inputs(_draft_conditioning(), _sampling(), num_steps=3)
+    context = pipeline._prepare_refinement_inputs(
+        _draft_conditioning(), _sampling(), num_steps=3, output_size=IC_DEFAULT_OUTPUT_SIZE
+    )
     assert context["source_audio_latent"].device == pipeline.device
 
 
@@ -394,7 +382,7 @@ def test_ic_build_and_denoise_keep_reference_anchor_and_audio_fixed(tmp_path):
     from vllm_omni.diffusion.models.minimax_h3.denoise_loop import minimax_h3_denoise_loop
 
     adapter = _bundle(tmp_path)
-    pipeline, _ = _ic_pipeline(adapter)
+    pipeline = _ic_pipeline(adapter)
 
     class HyperflowModel(_SegmentMeanModel):
         hyperflow_gate = 0.25
@@ -406,7 +394,7 @@ def test_ic_build_and_denoise_keep_reference_anchor_and_audio_fixed(tmp_path):
     source = _draft_conditioning()
     counted = {}
     pipeline._validate_refine_token_budget = lambda **kwargs: counted.update(kwargs)
-    context = pipeline._prepare_refinement_inputs(source, _sampling(), num_steps=3)
+    context = pipeline._prepare_refinement_inputs(source, _sampling(), num_steps=3, output_size=IC_DEFAULT_OUTPUT_SIZE)
     assert context["task"] == "ref2va"
     assert context["video_shift"] == 12.0
     assert context["num_steps"] == 3

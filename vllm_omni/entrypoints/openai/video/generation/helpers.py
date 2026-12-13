@@ -1310,7 +1310,13 @@ async def _parse_video_form(
                 detail="Vidu S3 does not support HTTP /v1/videos; use /v1/realtime/video or offline Omni.",
             )
 
-    if output_size is not None:
+    source_refinement = getattr(handler, "supports_source_video_refinement", False) is True
+    if source_refinement and "output_size" in (request.extra_params or {}):
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail="Send output_size as a multipart form field.",
+        )
+    if source_refinement or output_size is not None:
         handler.resolve_video_generation_defaults(request)
 
     resources = VideoRequestResources()

@@ -63,8 +63,7 @@ curl --fail-with-body --max-time 3600 http://127.0.0.1:8001/v1/videos/sync \
 Choose `output_size=1920x1080`, `2560x1440` or `3840x2160`. If omitted,
 IC outputs 2560×1440. The server defaults to a 1344×768 input canvas,
 124 frames and 24 fps. The existing `size` field still describes the input
-canvas. Clients that use `extra_params.latent_upscale` can keep that field
-and omit `output_size`.
+canvas.
 
 Set `num_inference_steps=4` for `up4` or `8` for `hf8`.
 The linked B300 run covers `up3`.

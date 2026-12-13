@@ -4,7 +4,6 @@
 
 import copy
 import json
-from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, ClassVar
@@ -16,7 +15,6 @@ from vllm_omni.diffusion.utils.media_utils import normalize_preencode_batch_fram
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.model_extras.regenerate_ic import (
-    IC_DEFAULT_OUTPUT_SIZE,
     IC_MODEL_ID,
     IC_REVISION,
     resolve_ic_output_size,
@@ -113,8 +111,6 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
     def _prepare_request_inputs(self, raw_prompt, sampling):
         sampling = copy.copy(sampling)
         extra = dict(sampling.extra_args or {})
-        if extra.get("regenerate", True) is not True:
-            raise OmniClientError("IC only accepts source-video refinement requests")
         for key in ("continue_from", "continuation_prompts", "latent_cache_key", "keep_steps"):
             if extra.get(key) is not None:
                 raise OmniClientError(f"IC does not support {key}")
@@ -167,35 +163,18 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
 
     def _resolve_refinement_canvas(
         self,
-        legacy_upscale: object,
         *,
-        output_size: tuple[int, int] | None,
+        output_size: tuple[int, int],
         latent_h: int,
         latent_w: int,
     ) -> tuple[MiniMaxH3LatentUpscaleTarget | None, int]:
-        requested = output_size
-        upscale = legacy_upscale
-        if output_size is not None or upscale is None:
-            width, height = output_size or IC_DEFAULT_OUTPUT_SIZE
-            upscale = {"width": width, "height": height, "align": 32}
-        elif isinstance(upscale, Mapping):
-            legacy_size = (upscale.get("width"), upscale.get("height"))
-            if legacy_size in ((1920, 1080), (3840, 2160)):
-                requested = legacy_size
-
+        width, height = output_size
+        upscale = {"width": width, "height": height, "align": 32}
         target = self._resolve_latent_upscale({"latent_upscale": upscale}, latent_h=latent_h, latent_w=latent_w)
-        if target is not None and (target.latent_height % 2 or target.latent_width % 2):
-            raise OmniClientError(
-                "IC requires a refinement canvas aligned to 32 pixels; use align=32 or a compatible target size."
-            )
-        if requested is not None and (target is not None or output_size is not None):
-            width, height = requested
-            canvas_w, canvas_h = (target.width, target.height) if target is not None else (latent_w * 16, latent_h * 16)
-            if canvas_w == width and canvas_h >= height:
-                return target, (canvas_h - height) // 2
-            if output_size is not None:
-                raise OmniClientError(f"IC could not prepare a canvas for output_size={width}x{height}.")
-        return target, 0
+        canvas_w, canvas_h = (target.width, target.height) if target is not None else (latent_w * 16, latent_h * 16)
+        if canvas_w != width or canvas_h < height:
+            raise OmniClientError(f"IC could not prepare a canvas for output_size={width}x{height}.")
+        return target, (canvas_h - height) // 2
 
     def _prepare_refinement_inputs(
         self,
@@ -203,7 +182,7 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
         sampling: Any,
         *,
         num_steps: int,
-        output_size: tuple[int, int] | None = None,
+        output_size: tuple[int, int],
     ) -> dict[str, Any]:
         """Prepare the encoded source and reference for one IC refine pass."""
         extra = sampling.extra_args or {}
@@ -228,7 +207,7 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
                 draft_audio.float(), audio_t=2 * conditioning.audio_t, audio_channel=2
             )
         target, crop_top = self._resolve_refinement_canvas(
-            extra.get("latent_upscale"), output_size=output_size, latent_h=latent_h, latent_w=latent_w
+            output_size=output_size, latent_h=latent_h, latent_w=latent_w
         )
         ic_blocks = [
             {"kind": "video", "latent_t": latent_t, "latent_h": latent_h, "latent_w": latent_w, "ref_audio_t": 0}

@@ -442,8 +442,7 @@ curl --fail-with-body http://localhost:8001/v1/videos/sync \
 ```
 
 Set `output_size` to `1920x1080`, `2560x1440` or `3840x2160`.
-Omit it to use the default 2560×1440 output. Existing clients can continue
-to use `latent_upscale` in `extra_params`.
+Omit it to use the default 2560×1440 output.
 
 ### MiniMax H3 Timeline Guides
 

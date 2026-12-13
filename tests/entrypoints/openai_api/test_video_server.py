@@ -1914,8 +1914,13 @@ def test_ic_output_size_preserves_source_defaults(test_client, mocker: MockerFix
         ("RegenerateH3Pipeline", {"output_size": "1000x1000"}, "IC output_size must be one of"),
         (
             "RegenerateH3Pipeline",
-            {"output_size": "1920x1080", "extra_params": '{"latent_upscale":2}'},
-            "Use output_size or latent_upscale",
+            {"extra_params": '{"latent_upscale":2}'},
+            "Set output_size to select the IC output dimensions",
+        ),
+        (
+            "RegenerateH3Pipeline",
+            {"extra_params": '{"output_size":"1920x1080"}'},
+            "Send output_size as a multipart form field",
         ),
     ],
 )
