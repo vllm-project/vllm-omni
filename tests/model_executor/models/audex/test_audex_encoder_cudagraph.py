@@ -193,6 +193,46 @@ def test_static_forward_matches_embed_multimodal():
     )
 
 
+@pytest.mark.cpu
+@pytest.mark.parametrize("runtime_dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_audio_tower_and_projector_follow_runtime_dtype(monkeypatch, runtime_dtype):
+    from contextlib import nullcontext
+
+    import vllm_omni.model_executor.models.audex.audex_omni as audex_omni_module
+
+    checkpoint_lm = nn.Module()
+    checkpoint_lm.config = SimpleNamespace(dtype=torch.float32)
+    checkpoint_lm.make_empty_intermediate_tensors = None
+    monkeypatch.setattr(audex_omni_module, "init_vllm_registered_model", lambda **kwargs: checkpoint_lm)
+    cls = NemotronDenseAudexForConditionalGeneration
+    monkeypatch.setattr(cls, "_mark_language_model", lambda self, vllm_config: nullcontext())
+    monkeypatch.setattr(cls, "_mark_tower_model", lambda self, vllm_config, modalities: nullcontext())
+
+    hf_config = SimpleNamespace(
+        dtype=torch.float32,
+        hidden_size=HIDDEN,
+        audio_config=dict(
+            num_mel_bins=NUM_MEL_BINS,
+            d_model=64,
+            encoder_layers=1,
+            encoder_attention_heads=4,
+            encoder_ffn_dim=128,
+            max_source_positions=NUM_FRAMES // 2,
+        ),
+        audio_encoder_hidden_size=64,
+        audio_projector_intermediate_size=96,
+        audio_projector_activation="relu2",
+        audio_projector_norm_eps=1e-5,
+    )
+    vllm_config = SimpleNamespace(model_config=SimpleNamespace(hf_config=hf_config, dtype=runtime_dtype))
+
+    model = cls(vllm_config=vllm_config)
+
+    assert model.llm_dtype == runtime_dtype
+    for module in (model.audio_tower, model.audio_projector):
+        assert {p.dtype for p in module.parameters()} == {runtime_dtype}
+
+
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @torch.inference_mode()
 def test_graph_replay_matches_eager_and_falls_back_out_of_range():
