@@ -863,6 +863,15 @@ class DiffusionCacheConfig:
         raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{item}'")
 
 
+def _is_sensenova_vision_config(cfg: Mapping[str, Any]) -> bool:
+    # The original 7B checkpoint identifies itself only by model_name.
+    return (
+        cfg.get("model_type") == "sensenova_vision"
+        or "OmniSenseNovaVisionForConditionalGeneration" in (cfg.get("architectures") or [])
+        or cfg.get("model_name") == "SenseNova-Vision-7B-MoT"
+    )
+
+
 def resolve_model_class_name(
     model: str | None,
     diffusion_load_format: str = "default",
@@ -914,14 +923,7 @@ def resolve_model_class_name(
         return "Flux3Pipeline"
     if model_type == "bagel" or "BagelForConditionalGeneration" in architectures:
         return "BagelPipeline"
-    if (
-        model_type == "sensenova_vision"
-        or "OmniSenseNovaVisionForConditionalGeneration" in architectures
-        or cfg.get("model_name") == "SenseNova-Vision-7B-MoT"
-    ):
-        # SenseNova-Vision-7B-MoT: a Bagel fork. Its config.json carries no
-        # model_type/architectures (metadata-only keys), so the model_name
-        # check is what resolves the diffusion stage to SenseNovaVisionPipeline.
+    if _is_sensenova_vision_config(cfg):
         return "SenseNovaVisionPipeline"
     if (
         model_type == "lance"
@@ -2091,15 +2093,9 @@ class OmniDiffusionConfig:
                     self.model_class_name = "BagelPipeline"
                     self.set_tf_model_config(TransformerConfig())
                     self.update_multimodal_support()
-                elif (
-                    model_type == "sensenova_vision"
-                    or "OmniSenseNovaVisionForConditionalGeneration" in architectures
-                    or cfg.get("model_name") == "SenseNova-Vision-7B-MoT"
+                elif _is_sensenova_vision_config(cfg) or (
+                    self.model_class_name == "SenseNovaVisionPipeline" and not model_type and not architectures
                 ):
-                    # SenseNova-Vision-7B-MoT: a Bagel fork. Its config.json
-                    # carries no model_type/architectures (metadata-only keys),
-                    # so the model_name check is what resolves the diffusion
-                    # stage to SenseNovaVisionPipeline.
                     self.model_class_name = "SenseNovaVisionPipeline"
                     self.set_tf_model_config(TransformerConfig())
                     self.update_multimodal_support()
@@ -2188,14 +2184,6 @@ class OmniDiffusionConfig:
                         or DiffusionModelRegistry._try_load_model_cls(architecture) is not None
                     ):
                         self.model_class_name = architecture
-                    self.update_multimodal_support()
-                elif self.model_class_name is not None:
-                    # Configs that carry no model_type/architectures (e.g.
-                    # SenseNova-Vision-7B-MoT, whose config.json is metadata-only)
-                    # cannot self-describe their pipeline. Honor an explicit
-                    # model_class_name already resolved by the deploy config or
-                    # pipeline registry instead of raising.
-                    self.set_tf_model_config(TransformerConfig())
                     self.update_multimodal_support()
                 else:
                     raise

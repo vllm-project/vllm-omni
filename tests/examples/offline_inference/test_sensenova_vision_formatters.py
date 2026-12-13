@@ -352,12 +352,18 @@ def test_missing_views(modality, count):
         build_prompt(modality, "test", [object()] * count)
 
 
-def test_caption_companions():
+@pytest.mark.parametrize("modality, count", [("mixed", 1), ("recon3d", 3)])
+def test_think_companions(modality, count):
     from vllm_omni.model_executor.models.sensenova_vision.cfg_expand import expand_sensenova_cfg_prompts_think
 
-    prompt = build_prompt("mixed", "caption it", [Image.new("RGB", (32, 32))])
+    prompt = build_prompt(modality, "test", [Image.new("RGB", (32, 32)) for _ in range(count)])
     companions = expand_sensenova_cfg_prompts_think(prompt, None)
-    assert companions and all(c.sampling_params_override == {"max_tokens": 1} for c in companions)
+    assert {c.role for c in companions} == {"cfg_text", "cfg_img"}
+    for companion in companions:
+        assert companion.sampling_params_override == {"max_tokens": 1}
+        # BAGEL removes the image marker from the single-view cfg_img prompt.
+        expected = 0 if count == 1 and companion.role == "cfg_img" else count
+        assert companion.prompt["prompt"].count(_FIM_MIDDLE) == expected
 
 
 @pytest.mark.parametrize(

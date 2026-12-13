@@ -18,7 +18,6 @@ import os
 from typing import Any
 
 from vllm.logger import init_logger
-from vllm.transformers_utils.repo_utils import hf_api
 
 logger = init_logger(__name__)
 
@@ -66,20 +65,27 @@ def ensure_sensenova_preprocessor_config(config_dir: str) -> bool:
     return True
 
 
-def merge_sensenova_split_configs(config_root: str, hf_config_path: str) -> None:
-    """Merge SenseNova-Vision-7B-MoT's split configs into a patched config dir.
+def prepare_sensenova_vision_config(model: str, hf_config_path: str | None, revision: str | None) -> None:
+    """Prepare the AR config and processor from the same checkpoint revision."""
+    from vllm_omni.diffusion.models.sensenova_vision.tokenization_sensenova_vision import (
+        register_vllm_sensenova_vision_tokenizer,
+    )
 
-    Reads ``llm_config.json`` / ``vit_config.json`` from the checkpoint root
-    (local dir or HF cache) and injects them as nested ``llm_config`` /
-    ``vit_config`` keys into ``hf_config_path/config.json`` so BagelConfig
-    builds the real sub-configs instead of empty defaults.
+    if not os.path.isdir(model):
+        from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 
-    Args:
-        config_root: The checkpoint root (local directory or HF repo id).
-        hf_config_path: Directory whose ``config.json`` is parsed by vLLM.
-    """
-    if not hf_config_path:
-        return
+        model = download_weights_from_hf_specific(model, cache_dir=None, allow_patterns=["*"], revision=revision)
+
+    if hf_config_path:
+        _merge_sensenova_split_configs(model, hf_config_path)
+    # OmniBagelProcessor reads from the checkpoint, even with a patched HF config.
+    ensure_sensenova_preprocessor_config(model)
+    # Preserve added token IDs within the checkpoint's embedding vocabulary.
+    register_vllm_sensenova_vision_tokenizer()
+
+
+def _merge_sensenova_split_configs(config_root: str, hf_config_path: str) -> None:
+    """Populate BagelConfig's nested configs from the local checkpoint files."""
     config_path = os.path.join(hf_config_path, "config.json")
     if not os.path.isfile(config_path):
         return
@@ -89,25 +95,12 @@ def merge_sensenova_split_configs(config_root: str, hf_config_path: str) -> None
     except (OSError, ValueError):
         return
 
-    # Resolve the checkpoint root (local dir or HF cache) for the sibling files.
-    if not os.path.isdir(config_root):
-
-        def _load_sibling(name: str) -> dict | None:
-            try:
-                path = hf_api().hf_hub_download(config_root, name)
-                with open(path) as f:
-                    return json.load(f)
-            except Exception as exc:
-                logger.debug("SenseNova-Vision: cannot load %s: %s", name, exc)
-                return None
-    else:
-
-        def _load_sibling(name: str) -> dict | None:
-            try:
-                with open(os.path.join(config_root, name)) as f:
-                    return json.load(f)
-            except (OSError, ValueError):
-                return None
+    def _load_sibling(name: str) -> dict | None:
+        try:
+            with open(os.path.join(config_root, name)) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
 
     llm_config = _load_sibling("llm_config.json")
     vit_config = _load_sibling("vit_config.json")
