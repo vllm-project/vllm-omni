@@ -45,7 +45,7 @@ feedback. Model sampling defaults are inherited unless the request overrides
 them. Use a synthetic image and prompt rather than private user content.
 
 The [LingBot-World multi-GPU deployment](../design/feature/realtime_ar_diffusion.md#lingbot-sm90-serving-profile)
-uses two SM90 GPUs with SageAttention and Triton Gluon by default.
+uses the SM90 path with two or four compatible visible GPUs, SageAttention and Triton Gluon.
 Create a one-chunk warmup request for this deployment.
 
 ```python
@@ -82,7 +82,7 @@ Then add the warmup file to the server command:
 
 ```bash
 vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers --omni \
-  --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise_multi.yaml \
+  --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml \
   --disable-websocket-compression \
   --video-output-warmup video-warmup.json \
   --video-output-warmup-timeout 180

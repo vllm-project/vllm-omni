@@ -12,17 +12,20 @@ from __future__ import annotations
 import pytest
 
 from tests.helpers.stage_config import get_deploy_config_path
-from vllm_omni.config.stage_config import load_deploy_config
+from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 _DEPLOY = "lingbot_world_v2_stepwise.yaml"
-_MULTI_DEPLOY = "lingbot_world_v2_stepwise_multi.yaml"
 
 
-@pytest.fixture(params=[_DEPLOY, _MULTI_DEPLOY])
-def stage(request):
-    deploy = load_deploy_config(get_deploy_config_path(request.param))
+@pytest.fixture
+def deploy():
+    return load_deploy_config(get_deploy_config_path(_DEPLOY))
+
+
+@pytest.fixture
+def stage(deploy):
     assert deploy.dtype == "bfloat16"
     (stage,) = deploy.stages
     return stage
@@ -52,11 +55,8 @@ def test_stage_declares_the_fixed_ar_cache_geometry(stage) -> None:
     assert model_config["ar_diffusion_kv_config"]["gpu_memory_fraction"] == 0.6
 
 
-def test_stepwise_single_device_profile_is_eager_bf16() -> None:
-    deploy = load_deploy_config(get_deploy_config_path(_DEPLOY))
-    (stage,) = deploy.stages
+def test_load_keeps_single_device_eager_bf16(stage) -> None:
     model = stage.engine_extras["model_config"]
-    assert not deploy.platforms
     assert stage.devices == "0"
     assert stage.enforce_eager is True
     assert stage.engine_extras.get("quantization_config") is None
@@ -65,16 +65,18 @@ def test_stepwise_single_device_profile_is_eager_bf16() -> None:
     assert model["ar_diffusion_kv_config"] == {"gpu_memory_fraction": 0.6, "warmup_cudagraph": True}
 
 
-def test_stepwise_multi_device_profile_keeps_full_clean_kv_and_camera_precision() -> None:
-    deploy = load_deploy_config(get_deploy_config_path(_MULTI_DEPLOY))
-    (stage,) = deploy.stages
+@pytest.mark.parametrize("degree", [2, 4])
+def test_stepwise_sm90_profiles_keep_full_clean_kv_and_camera_precision(deploy, degree) -> None:
+    cli = {"stage_0_lingbot_profile": f"sm90_sp{degree}"}
+    (stage,) = _apply_platform_overrides(deploy, "cuda", cli_overrides=cli).stages
+    assert not cli
     model = stage.engine_extras["model_config"]
-    assert stage.devices == "0,1"
+    assert stage.devices == ",".join(map(str, range(degree)))
     assert stage.enforce_eager is False
     assert stage.engine_extras["parallel_config"] == {
         "tensor_parallel_size": 1,
-        "sequence_parallel_size": 2,
-        "ulysses_degree": 2,
+        "sequence_parallel_size": degree,
+        "ulysses_degree": degree,
         "ring_degree": 1,
     }
     assert model["lingbot_sp_fast_path"] is True
@@ -89,3 +91,125 @@ def test_stepwise_multi_device_profile_keeps_full_clean_kv_and_camera_precision(
         "transformer.c2ws_hidden_states_layer1",
         "transformer.c2ws_hidden_states_layer2",
     }
+
+
+@pytest.mark.parametrize(
+    ("platform", "visible", "degree"),
+    [
+        ("cuda", 1, 1),
+        ("cuda", 2, 2),
+        ("cuda", 4, 4),
+        ("rocm", 2, 2),
+        ("rocm", 4, 1),
+        ("npu", 4, 4),
+        ("npu", 8, 8),
+        ("npu", 16, 1),
+        ("cpu", 0, 1),
+    ],
+)
+def test_auto_profile_uses_exact_supported_visible_counts(deploy, monkeypatch, platform, visible, degree):
+    from vllm_omni.config import lingbot_world
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", lambda: visible)
+    monkeypatch.setattr(current_omni_platform, "get_device_count", lambda: visible)
+    (stage,) = _apply_platform_overrides(deploy, platform).stages
+    assert stage.devices == ",".join(map(str, range(degree)))
+    assert stage.engine_extras.get("parallel_config", {}).get("sequence_parallel_size", 1) == degree
+
+
+@pytest.mark.parametrize("problem", [None, "mixed", "missing_sage", "missing_nvml", "unsupported_count"])
+def test_cuda_auto_requires_all_sm90_devices_and_sage(deploy, monkeypatch, problem):
+    from vllm_omni.config import lingbot_world
+    from vllm_omni.experimental.ar_diffusion.kv_cache import sage_sp2
+
+    class Inventory:
+        def device_count(self):
+            return 3 if problem == "unsupported_count" else 2
+
+        def get_device_capability(self, device_id):
+            return (8, 0) if problem == "mixed" and device_id == 1 else (9, 0)
+
+    probes = []
+
+    def inventory():
+        if problem == "missing_nvml":
+            raise ImportError("libcuda.so.1")
+        return Inventory()
+
+    def check_sage():
+        probes.append(True)
+        if problem == "missing_sage":
+            raise RuntimeError("missing Sage extensions or Gluon")
+
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(lingbot_world, "_nvml_cuda_platform", inventory)
+    monkeypatch.setattr(sage_sp2, "_sage_ops", check_sage)
+    (stage,) = _apply_platform_overrides(deploy, "cuda").stages
+    assert stage.devices == ("0,1" if problem is None else "0")
+    assert len(probes) == (1 if problem in (None, "missing_sage") else 0)
+
+
+def test_one_cuda_device_skips_nvml_probe(deploy, monkeypatch):
+    from vllm_omni.config import lingbot_world
+
+    def unexpected():
+        pytest.fail("Single device must not load NVML.")
+
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-fake")
+    monkeypatch.setattr(lingbot_world, "_nvml_cuda_platform", unexpected)
+    (stage,) = _apply_platform_overrides(deploy, "cuda").stages
+    assert stage.devices == "0"
+
+
+@pytest.mark.parametrize(
+    "cli",
+    [
+        {"stage_0_lingbot_profile": "single"},
+        {"stage_0_devices": "0"},
+        {"stage_0_parallel_config": {"sequence_parallel_size": 1}},
+        {"tensor_parallel_size": 1},
+    ],
+)
+def test_explicit_single_or_topology_skips_auto(deploy, monkeypatch, cli):
+    from vllm_omni.config import lingbot_world
+
+    def unexpected():
+        pytest.fail("Explicit topology must not probe CUDA.")
+
+    monkeypatch.setattr(lingbot_world, "_compatible_cuda_count", unexpected)
+    (stage,) = _apply_platform_overrides(deploy, "cuda", cli_overrides=dict(cli)).stages
+    assert stage.devices == "0"
+    assert stage.enforce_eager is True
+
+
+@pytest.mark.parametrize("profile", ["typo", "a2_sp4", 4, None])
+def test_rejects_invalid_or_foreign_profile(deploy, profile):
+    with pytest.raises(ValueError, match="Invalid LingBot profile"):
+        _apply_platform_overrides(deploy, "cuda", cli_overrides={"stage_0_lingbot_profile": profile})
+
+
+def test_explicit_profile_resolves_without_hardware(deploy):
+    cli = {"stage_0_lingbot_profile": "sm90_sp4"}
+    (stage,) = _apply_platform_overrides(deploy, "cpu", cli_overrides=cli).stages
+    assert stage.devices == "0,1,2,3"
+    assert not cli
+
+
+def test_legacy_lingbot_profile_is_consumed(monkeypatch):
+    from vllm_omni.config.config_factory import StageConfigFactory
+    from vllm_omni.model_executor.models.lingbot_world.pipeline import LINGBOT_WORLD_PIPELINE
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
+    stages, _ = StageConfigFactory._create_legacy_from_registry(
+        LINGBOT_WORLD_PIPELINE,
+        {"stage_0_lingbot_profile": "sm90_sp4"},
+        deploy_config_path=get_deploy_config_path(_DEPLOY),
+    )
+    (stage,) = stages
+    resolved = stage.to_omegaconf()
+    assert resolved.runtime.devices == "0,1,2,3"
+    assert resolved.engine_args.parallel_config.sequence_parallel_size == 4
+    assert resolved.engine_args.model_config.lingbot_sp_fast_path is True
+    assert "lingbot_profile" not in resolved.engine_args

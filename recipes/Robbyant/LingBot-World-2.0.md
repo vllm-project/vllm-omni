@@ -67,11 +67,21 @@ requests and interactive ticks.
 
 ## Experimental SM90 serving
 
-The opt-in [multi-GPU deployment](../../vllm_omni/deploy/lingbot_world_v2_stepwise_multi.yaml)
-on CUDA defaults to a single 480×832 causal-fast stream on two SM90 GPUs. It
-enables `lingbot_sp_fast_path` and sets `lingbot_reuse_last_step_kv`
-to `false`. Each three-latent block has four denoising probes followed
-by a full clean writeback. Enabling last-step reuse with this path is an error.
+The [stepwise deployment](../../vllm_omni/deploy/lingbot_world_v2_stepwise.yaml)
+selects a profile from the visible devices. A single visible GPU uses eager BF16
+without SageAttention. On CUDA the optimized profiles require every selected
+device to be SM90 and the SageAttention and Gluon dependencies to be available.
+
+| Visible devices | Automatic profile | Execution |
+| --- | --- | --- |
+| 2 or 4 compatible SM90 GPUs | `sm90_sp2` or `sm90_sp4` | Compiled, selective FP8, SageAttention |
+| 2 ROCm GPUs | `bf16_sp2` | Compiled BF16 |
+| 4 Ascend A2 devices | `a2_sp4` | Eager BF16, text encoder offload |
+| 8 Ascend A2 devices | `a2_sp8` | Eager BF16, resident weights |
+| Other counts or missing CUDA dependencies | `single` | One device, eager BF16 |
+
+Each three-latent block uses four denoising probes and a full clean KV
+writeback. The SM90 profiles reject last-step KV reuse.
 
 The tested stack used vLLM 0.35.0, torch 2.14.0+cu132, Triton 3.8.0
 with Gluon, and [SageAttention](https://github.com/thu-ml/SageAttention/tree/eed55afe8c3213a2e32a7d6aec150fd79d6e49f5)
@@ -82,14 +92,15 @@ the server.
 ```bash
 python -c 'import torch; from sageattention import _fused, _qattn_sm90; from triton.experimental import gluon'
 vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
-  --omni --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise_multi.yaml
+  --omni --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml
 ```
 
-For four SM90 GPUs, append this option to the same command. Only the devices
-and Ulysses group size change.
+To pin a profile regardless of how many cards are visible, append this option.
+For a one-GPU launch on a larger host use `single`. The historical two-GPU BF16
+control uses `bf16_sp2` on CUDA as well as ROCm.
 
 ```bash
---stage-overrides '{"0":{"devices":"0,1,2,3","parallel_config":{"sequence_parallel_size":4,"ulysses_degree":4}}}'
+--stage-overrides '{"0":{"lingbot_profile":"sm90_sp4"}}'
 ```
 
 The optimized path requires local multiprocessing,
@@ -105,7 +116,7 @@ session lengths before deployment.
 
 ## Ascend A2 stepwise serving
 
-Use the same `--deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise_multi.yaml`
+Use the same `--deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml`
 on four A2 devices. The `platforms.npu` section selects BF16 Ulysses SP4
 and eager execution. It offloads the text encoder before denoising and
 reserves a smaller KV budget to leave space for VAE activations. Each block
@@ -262,10 +273,8 @@ steps followed by one streamed chunk. Identity metadata uses
 Camera motion can be request-scoped (`camera_action_script` / `action_path`) or
 updated mid-session via `session.interaction`.
 
-The original stepwise command uses one GPU and eager BF16 execution.
-It requires no SageAttention installation. To enable the [SM90 fast path](#experimental-sm90-serving),
-select `lingbot_world_v2_stepwise_multi.yaml`. This profile inherits the single-GPU
-configuration and specifies the multi-device settings.
+With one visible GPU the command below runs in eager BF16 without SageAttention.
+The same command [selects a profile](#experimental-sm90-serving) on multi-device hosts.
 
 ```bash
 vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
@@ -422,8 +431,8 @@ tested commit.
 
 The H100 scaling comparison uses two cases from
 `tests/dfx/perf/tests/test_lingbot_world_realtime.json`. Both use
-`vllm_omni/deploy/lingbot_world_v2_stepwise_multi.yaml`. Two GPUs use the defaults.
-Four GPUs override only the device list, sequence parallel size and Ulysses degree.
+`vllm_omni/deploy/lingbot_world_v2_stepwise.yaml`. The two cases pin `sm90_sp2` and
+`sm90_sp4` respectively. Only the devices and parallel degrees differ.
 
 | Case | Devices | Ulysses degree | Attention |
 | --- | --- | --- | --- |
@@ -440,7 +449,7 @@ Each case checks seven metrics against its own H100 measurement from
 The runner applies the 10% tolerance once and fails if the matching baseline is missing.
 
 The existing 2x H100 control `test_lingbot_world_realtime_cuda` keeps its
-compiled BF16 deployment `tests/e2e/accuracy/lingbot_world/configs/usp2_compiled.yaml`
+compiled BF16 settings through the shared `bf16_sp2` profile
 and speed gate. The 8x Ascend 910B3 baseline comes from Buildkite NPU build
 13872 at `90551671b`. Throughput and FPS use a factor of 0.90, and latency,
 interval and RTF use 1.10 except for mean TTFC and P95 interval. Those use
@@ -487,9 +496,9 @@ example for 8x910B:
 
 ```bash
 vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers --omni \
-  --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise_multi.yaml --port 8000 \
+  --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml --port 8000 \
   --revision 59cccf49f2d2dd27418ae7a04b82b10868d455c2 \
-  --stage-overrides '{"0": {"devices": "0,1,2,3,4,5,6,7", "enable_multithread_weight_load": false, "diffusion_offload_config": null, "parallel_config": {"sequence_parallel_size": 8, "ulysses_degree": 8}, "model_config": {"ar_diffusion_kv_config": {"gpu_memory_fraction": 0.1, "warmup_cudagraph": false}}}}'
+  --stage-overrides '{"0":{"lingbot_profile":"a2_sp8"}}'
 ```
 
 Run the paired H100 cases on the corresponding two- and four-card hosts.
@@ -531,11 +540,11 @@ and option flags) next to `deploy_config`. The record also carries
   routing across replicas is not implemented.
 - Tick mode generates one AR block per request. Stepwise mode generates many
   AR blocks in one request. `max_num_seqs` must be one in both cases.
-- The multi-device deployment uses width-sharded streaming VAE decode with
-  Ulysses SP2 or SP4 on CUDA and SP4 on Ascend A2.
+- The multi-device profiles use width-sharded streaming VAE decode with
+  Ulysses SP2 or SP4 on CUDA, SP2 on ROCm and SP4 or SP8 on Ascend A2.
   Other parallel layouts, pipeline/CFG parallelism, HSDP, quantization methods other than online FP8,
   Cache-DiT, TeaCache, causal-pretrain, and the 1.3B checkpoint are not claimed.
-- The Ascend A2 configuration is experimental. No AMD or Intel GPU support is claimed.
+- The Ascend A2 configuration is experimental. The ROCm profile targets MI325. No Intel GPU support is claimed.
 
 ## References
 

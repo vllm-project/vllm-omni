@@ -1212,7 +1212,14 @@ def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[s
     if deploy.get("platforms") and "platform" in fields:
         from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 
-        effective = _apply_platform_overrides(load_deploy_config(_REPO_ROOT / path), platform=fields["platform"])
+        cli_overrides: dict[str, Any] = {}
+        if isinstance(stage_overrides, Mapping):
+            for stage_id, overrides in stage_overrides.items():
+                if isinstance(overrides, Mapping):
+                    cli_overrides.update({f"stage_{stage_id}_{key}": value for key, value in overrides.items()})
+        effective = _apply_platform_overrides(
+            load_deploy_config(_REPO_ROOT / path), platform=fields["platform"], cli_overrides=cli_overrides
+        )
         stages = [
             {
                 **stage.engine_extras,

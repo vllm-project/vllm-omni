@@ -2091,16 +2091,13 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
     from tests.dfx.perf.scripts import run_benchmark as runner
     from vllm_omni.benchmarks.realtime_video.serving import build_serve_args
 
-    npu_profile = Path(__file__).parents[3] / "e2e/accuracy/lingbot_world/configs/npu.json"
-    npu_deploy = Path(json.loads(npu_profile.read_text())["deploy_config"]).name
-    stepwise = "lingbot_world_v2_stepwise_multi.yaml"
     expected = [
-        ("cuda", "H100", 2, "usp2_compiled.yaml"),
-        ("npu", "A2", 4, npu_deploy),
-        ("rocm", "MI325", 2, "usp2_compiled.yaml"),
-        ("cuda", "H100", 4, stepwise),
-        ("npu", "A2", 8, stepwise),
-        ("cuda", "H100", 2, stepwise),
+        ("cuda", "H100", 2, "bf16_sp2"),
+        ("npu", "A2", 4, "a2_sp4"),
+        ("rocm", "MI325", 2, "bf16_sp2"),
+        ("cuda", "H100", 4, "sm90_sp4"),
+        ("npu", "A2", 8, "a2_sp8"),
+        ("cuda", "H100", 2, "sm90_sp2"),
     ]
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
     assert len(configs) == len(expected)
@@ -2126,9 +2123,11 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         return _realtime_video_perf_record()
 
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
-    for config, (platform, resource, cards, deploy) in zip(configs, expected, strict=True):
+    for config, (platform, resource, cards, profile) in zip(configs, expected, strict=True):
         assert config["mark"][0]["hardware_marks"] == {"res": {platform: resource}, "num_cards": cards}
-        assert config["server_params"]["serve_args"]["deploy-config"].endswith(deploy)
+        assert (
+            config["server_params"]["serve_args"]["deploy-config"] == "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml"
+        )
         deploy = config["server_params"]["serve_args"]["deploy-config"]
         usp, eager = cards, platform == "npu"
         params = config["benchmark_params"][0]
@@ -2147,7 +2146,7 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
             pytestconfig=pytestconfig,
         )
         overrides = config["server_params"].get("stage_overrides")
-        assert (overrides is not None) == ((clean_kv and cards == 4) or (platform, cards) == ("npu", 8))
+        assert overrides == {"0": {"lingbot_profile": profile}}
         if platform == "rocm":
             assert calls[-1]["record_fields"] == {}
             continue
@@ -2157,7 +2156,7 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
             "platform": platform,
             "num_inference_steps": 4,
             "deploy_config": deploy,
-            **({"stage_overrides": overrides} if overrides else {}),
+            "stage_overrides": overrides,
             "stage_count": 1,
             "dtype": "bfloat16",
             "tensor_parallel_size": 1,
@@ -2182,12 +2181,7 @@ def test_lingbot_clean_kv_cases_match_outside_topology():
     for case in clean_kv.values():
         cards = case["mark"][0]["hardware_marks"].pop("num_cards")
         overrides = case["server_params"].pop("stage_overrides", None)
-        if cards == 2:
-            assert overrides is None
-        else:
-            assert overrides == {
-                "0": {"devices": "0,1,2,3", "parallel_config": {"sequence_parallel_size": 4, "ulysses_degree": 4}}
-            }
+        assert overrides == {"0": {"lingbot_profile": f"sm90_sp{cards}"}}
         (params,) = case["benchmark_params"]
         baselines.append(params.pop("baseline"))
         params["metadata"].remove(f"recipe={params.pop('name')}")
@@ -2270,7 +2264,8 @@ def test_lingbot_cases_launch_the_recorded_topology(
         ]
     else:
         assert quantization is None
-        assert not {"lingbot_reuse_last_step_kv", "lingbot_vae_decode_fast_path"} & set(model_config)
+        assert not model_config.get("lingbot_reuse_last_step_kv", False)
+        assert not model_config.get("lingbot_vae_decode_fast_path")
         assert "superpage_tokens" not in model_config["ar_diffusion_kv_config"]
 
 
