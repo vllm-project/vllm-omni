@@ -711,11 +711,13 @@ class MiniCPMO45DuplexWindowPolicy:
         pending_tokens = len(getattr(update, "prompt_token_ids", []) or [])
 
         # Derive unit_tokens from session._minicpmo45_window_units if not explicitly given
-        if unit_tokens is None and hasattr(session, "_minicpmo45_window_units"):
+        if unit_tokens is None:
             raw_units = getattr(session, "_minicpmo45_window_units", ()) or ()
+            seq = int(duplex.get("seq", 0) or 0)
+            if seq > 1 and segment_output_ids is not None and not raw_units:
+                return None
             if raw_units:
                 unit_tokens = [int(u["length"]) for u in raw_units if isinstance(u, dict) and "length" in u]
-                seq = int(duplex.get("seq", 0) or 0)
                 if seq > 1 and segment_output_ids is not None:
                     preserve_len = int(runtime_config.get("duplex_first_append_context_tokens", 0) or 0)
                     old_prompt_tokens = int(getattr(session, "num_prompt_tokens", 0) or 0)

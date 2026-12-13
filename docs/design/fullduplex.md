@@ -1087,7 +1087,9 @@ for queue updates and the final validity check before delivery.
   `silence_continuation` units and their generated assistant speech leave KV and
   repetition-penalty history outright, including synthetic units that decided LISTEN.
   Both window modes retain the sampling boundary for evicted units that playback
-  can still roll back. If a context window already folded an
+  can still roll back. In-place compaction ends at a unit the worker has already
+  closed. Evicting the unit currently being finalized uses prompt replacement.
+  If a context window already folded an
   unheard unit into its previous-text prefix, the scheduler replaces the
   prompt and the worker restores the sampling history before that unit.
   Unplayed real media units still in the window replay

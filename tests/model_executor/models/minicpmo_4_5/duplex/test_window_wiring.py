@@ -667,6 +667,50 @@ def test_rejection_before_state_mutation():
     assert "stage0_reanchor" not in update.model_intermediate_buffer["duplex"]
 
 
+def test_reanchor_waits_until_the_worker_has_closed_the_first_unit(mocker):
+    manager = mocker.Mock(spec=MiniCPMO45DuplexWindowManager)
+    manager.compact_request_blocks.return_value = 192
+    scheduler = _rollback_scheduler(manager)
+    scheduler.cache_config.block_size = 64
+    prefix = 81
+    prompt_length = 319
+    generated = 19
+    session = SimpleNamespace(
+        request_id="duplex-s.dGVzdA.e.0.r.stage0",
+        prompt_token_ids=[0] * prompt_length,
+        _all_token_ids=[0] * (prompt_length + generated),
+        num_prompt_tokens=prompt_length,
+        num_computed_tokens=prompt_length + generated,
+        _minicpmo45_window_open_start=prefix,
+        _minicpmo45_window_units=[],
+        model_intermediate_buffer={"duplex": {"seq": 1}},
+    )
+    duplex = {
+        "data_plane": True,
+        "seq": 2,
+        "playback_rollback_floor_seq": 0,
+        "runtime_config": {
+            "duplex_first_append_context_tokens": prefix,
+            "duplex_window_prefix_tokens": prefix,
+            "duplex_window_config": {
+                "sliding_window_mode": "basic",
+                "basic_window_high_tokens": 256,
+                "basic_window_low_tokens": 208,
+            },
+        },
+    }
+    append = SimpleNamespace(prompt_token_ids=[0] * 13, model_intermediate_buffer={"duplex": duplex})
+    length = MiniCPMO45SchedulerWindowPolicy().prepare_append(
+        scheduler, session, append, segment_output_ids=[21] * generated, completed_terminator=None
+    )
+    manager.compact_request_blocks.assert_not_called()
+    window = append.model_intermediate_buffer["duplex"]["stage0_window"]
+    assert length == len(append.prompt_token_ids) == window["replacement_prompt_len"]
+    assert window["drop_units"] == 1
+    assert len(session.prompt_token_ids) == prompt_length
+    assert list(session._minicpmo45_evicted_previous) == [1]
+
+
 def test_non_duplex_regression():
     """Verify that non-duplex requests or sliding_window_mode='off' are completely bypassed."""
     session = SimpleNamespace(
