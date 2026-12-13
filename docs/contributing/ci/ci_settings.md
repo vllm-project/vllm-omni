@@ -18,11 +18,13 @@ supported from comments.
 ### Whole tier
 
 Post the platform command plus a tier name. The comment build uploads the
-same bootstrap steps as that tier's label build: the required CI image builds
-and the tier's `Upload … Pipeline` step. That upload step then uploads the
-tier YAML and applies the same changed-file filter as a PR-label upload.
-Bootstrap conditions that have no PR-label escape hatch, such as a docs-only
-skip, stay in place. The comment only stands in for the tier label.
+required CI image builds and that tier's `Upload … Pipeline` step. The
+comment stands in for the tier label: that upload step is kept even when the
+skip decision would disable the tier, including a docs-only skip.
+Scheduled-only conditions on that upload step and its CI image builds do
+not block the comment build. The upload step then applies the same
+changed-file filter as a PR-label upload, and that filter can still leave
+the tier with no jobs.
 
 | Comment | Uploads |
 | --- | --- |

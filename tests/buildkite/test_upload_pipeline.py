@@ -339,6 +339,101 @@ def test_comment_tier_keeps_changed_file_filter(monkeypatch):
     assert comment_labels
 
 
+def _comment_step_command(step: dict) -> str:
+    command = step.get("command")
+    if isinstance(command, str):
+        return command
+    commands = step.get("commands")
+    if isinstance(commands, list):
+        return "\n".join(str(item) for item in commands)
+    return ""
+
+
+@pytest.mark.parametrize(
+    ("bootstrap", "body", "tier", "changed_files"),
+    [
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda ready", "ready", ["docs/foo.md"]),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda merge-test", "merge", ["docs/foo.md", "README.md"]),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda nightly-test", "nightly", ["mkdocs.yml"]),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda weekly-test", "weekly", ["docs/guide.md"]),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu ready", "ready", ["docs/foo.md"]),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu nightly-test", "nightly", ["docs/foo.md"]),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda ready", "ready", [".buildkite/cuda/test-merge.yml"]),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda merge", "merge", [".buildkite/cuda/test-ready.yml"]),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda ready", "ready", [".buildkite/cuda/test-nightly.yml"]),
+        (CUDA_BOOTSTRAP_STEPS, "/ci-cuda weekly", "weekly", [".buildkite/cuda/test-nightly.yml"]),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu ready", "ready", [".buildkite/npu/test-npu-nightly.yml"]),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu nightly", "nightly", [".buildkite/cuda/test-merge.yml"]),
+    ],
+)
+def test_comment_tier_keeps_upload_when_skip_disables_tier(monkeypatch, bootstrap, body, tier, changed_files):
+    """A whole-tier comment keeps its upload step when skip would disable that tier."""
+    decision = resolve_ci_decision(changed_files)
+    assert decision.skip_all or decision.skip_l2_l3
+
+    code, uploads, _ = _comment_upload(
+        monkeypatch,
+        bootstrap,
+        body,
+        changed_files=changed_files,
+    )
+    assert code == 0
+    assert len(uploads) == 1
+    steps = [step for step in yaml.safe_load(uploads[0])["steps"] if isinstance(step, dict)]
+    assert steps
+
+    upload_key = f"upload-{tier}-pipeline"
+    upload_steps = [step for step in steps if step.get("key") == upload_key]
+    assert len(upload_steps) == 1
+    upload_step = upload_steps[0]
+    assert "if" not in upload_step
+    platform = "npu" if bootstrap == NPU_BOOTSTRAP_STEPS else "cuda"
+    tier_yaml_name = upload_pipeline._comment_test_yaml(bootstrap, platform, tier).name
+    assert tier_yaml_name in _comment_step_command(upload_step)
+
+    other_uploads = [
+        step.get("key")
+        for step in steps
+        if isinstance(step.get("key"), str) and step["key"].startswith("upload-") and step["key"] != upload_key
+    ]
+    assert not other_uploads
+
+    needed_images = upload_pipeline._comment_needed_image_keys(platform, tier, bootstrap)
+    kept_keys = {step.get("key") for step in steps}
+    assert needed_images <= kept_keys
+    for step in steps:
+        assert "if" not in step
+    dependency = upload_step.get("depends_on")
+    if isinstance(dependency, str):
+        assert dependency in kept_keys
+
+
+def test_comment_nightly_changed_file_filter_can_leave_no_jobs(monkeypatch):
+    """Nightly comment uploads still drop every job when the diff matches none."""
+    changed = ["docs/only-docs.md"]
+    code, uploads, _ = _comment_upload(
+        monkeypatch,
+        CUDA_BOOTSTRAP_STEPS,
+        "/ci-cuda nightly-test",
+        changed_files=changed,
+        pipeline=NIGHTLY_YAML,
+    )
+    assert code == 0
+    assert len(uploads) == 1
+    uploaded = yaml.safe_load(uploads[0])
+
+    source = yaml.safe_load(NIGHTLY_YAML.read_text(encoding="utf-8"))
+    selected = upload_pipeline._select_comment_tier_entries(source, platform="cuda", tier="nightly")
+    filtered = _render_test_pipeline(
+        {**source, "steps": selected},
+        changed,
+        pipeline_path=NIGHTLY_YAML,
+    )
+    expected = yaml.safe_load(yaml.safe_dump(filtered, sort_keys=False, width=4096))
+    assert uploaded["steps"] == expected["steps"]
+    assert uploaded["steps"] == []
+
+
 @pytest.mark.parametrize(
     ("bootstrap", "body"),
     [

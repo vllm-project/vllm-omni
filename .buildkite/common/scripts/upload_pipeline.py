@@ -1138,35 +1138,38 @@ def _comment_needed_image_keys(platform: str, tier: str, bootstrap_path: Path) -
 def _render_comment_tier(tier: str, bootstrap_path: Path) -> str:
     """Upload the bootstrap image builds and the tier's Upload Pipeline step.
 
-    The Upload Pipeline step then uploads the tier YAML through the normal
-    changed-file filter. Docs-only and other bootstrap ``if`` gates that do
-    not have a PR-label escape hatch are kept. When the injected ``if`` still
-    has that label escape hatch, it is removed so the comment can select the
-    tier without the PR label.
+    The comment stands in for the tier label. The requested upload step is
+    kept even when the skip decision would drop it, including a docs-only
+    ``skip_all``. Scheduled-only ``if`` gates on that step, and on the image
+    builds it needs, are removed so the comment build uploads the tier. The
+    upload step then applies the normal changed-file filter, which can still
+    leave the tier with no jobs.
     """
     platform = _get_bootstrap_platform(bootstrap_path)
-    ctx = resolve_ci_context_from_git()
     rendered = _render_bootstrap_pipeline(
         _load_bootstrap_steps(bootstrap_path),
-        decision=ctx.decision,
+        decision=resolve_ci_context_from_git().decision,
         path=bootstrap_path,
     )
     doc = yaml.safe_load(rendered)
+    original = yaml.safe_load(_load_bootstrap_steps(bootstrap_path))
     upload_key = f"upload-{tier}-pipeline"
     needed_images = _comment_needed_image_keys(platform, tier, bootstrap_path)
-    upload_present = any(isinstance(step, dict) and step.get("key") == upload_key for step in doc.get("steps") or [])
+    rendered_by_key = {
+        step.get("key"): step for step in doc.get("steps") or [] if isinstance(step, dict) and step.get("key")
+    }
     kept: list[Any] = []
-    for step in doc.get("steps") or []:
+    for step in original.get("steps") or []:
         if not isinstance(step, dict):
             continue
         key = step.get("key")
-        if key == upload_key or (upload_present and key in needed_images):
-            kept.append(step)
-    if not ctx.decision.skip_all:
-        for step in kept:
-            # The comment stands in for the tier label. Docs-only skip_all
-            # already removed that escape hatch, so leave those ``if`` gates.
-            step.pop("if", None)
+        if key != upload_key and key not in needed_images:
+            continue
+        kept_step = rendered_by_key.get(key)
+        if kept_step is None:
+            kept_step = copy.deepcopy(step)
+        kept_step.pop("if", None)
+        kept.append(kept_step)
     doc["steps"] = kept
     return yaml.safe_dump(doc, sort_keys=False, width=4096)
 
