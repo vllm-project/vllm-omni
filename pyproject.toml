@@ -148,6 +148,11 @@ quack = [
     "quack-kernels>=0.3.11",
 ]
 
+miso_tts = [
+    # torchao 0.18 removed torchao.dtypes.nf4tensor, which torchtune 0.6.1 imports.
+    "torchao>=0.10.0,<0.18",
+    "torchtune==0.6.1",
+]
 # Optional Blackwell-native FlashAttention-4 backend. Keep this opt-in because
 # the CuTe/CUTLASS dependency is CUDA 13 and Blackwell specific.
 fa4 = [

@@ -1,6 +1,6 @@
 -r common.txt
 onnxruntime>=1.23.2
-torchaudio==2.10.0
+torchaudio>=2.10.0
 cann-shmem>=1.8.0
 onnx>=1.16.0
 mindiesd==3.3.4

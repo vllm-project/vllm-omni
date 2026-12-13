@@ -5,7 +5,8 @@
       {
         "hardware_marks": {
           "res": {
-            "cuda": "H100"
+            "cuda": "H100",
+            "rocm": "MI325"
           },
           "num_cards": 1
         }
@@ -17,10 +18,10 @@
     "server_params": {
       "model": "Qwen/Qwen-Image-2.1-Turbo",
       "serve_args": {
-        "step-execution": true,
-        "max-num-seqs": 8,
-        "vae-use-tiling": true,
-        "enable-diffusion-pipeline-profiler": true
+        "max-num-seqs": 1,
+        "no-enable-cuda-graph-decode": true,
+        "vae-fast-path": "channels_last",
+        "diffusion-attention-backend": "FLASH_ATTN"
       }
     },
     "benchmark_params": [

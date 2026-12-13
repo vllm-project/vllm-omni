@@ -308,6 +308,7 @@ class MetaStruct(_StructBase):
     audio_seed: int | None = None
     token_role_ids: torch.Tensor | None = None
     minimax_h3_prepared_reference_videos: str | None = None
+    ace_condition_json: str | None = None
     # Assistant text-token count the request's prompt has reached when this
     # payload was produced: a running count over the request's text ids, which
     # covers every segment a resumable request has been fed so far.  A consumer

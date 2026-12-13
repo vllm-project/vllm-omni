@@ -13,17 +13,22 @@
       "full_model",
       "diffusion"
     ],
-    "description": "MiniMax-H3-Image H100 measurement: single_gpu_dlo; 2048x2048 generation and editing.",
+    "description": "MiniMax-H3-Image 2048x2048 generation and editing on one H100 with rank-local DLO and AdaLN precomputation.",
     "server_params": {
       "model": "MiniMaxAI/MiniMax-H3-Image",
       "serve_args": {
         "num-gpus": 1,
-        "diffusion-offload-config": {
-          "mode": "layer",
-          "components": [
-            "dit",
-            "text_encoder"
-          ]
+        "init-timeout": 1200,
+        "enable-distributed-layerwise-offload": true,
+        "dlo-no-use-allgather": true,
+        "cache-config": {
+          "minimax_h3_adaln_cache": true
+        },
+        "additional-config": {
+          "minimax_h3_vae_decode_tile_batch_size": 128,
+          "minimax_h3_reuse_refined_text": true,
+          "minimax_h3_adaln_online": true,
+          "minimax_h3_dlo_pack_bf16": true
         }
       }
     },
@@ -104,11 +109,107 @@
       "full_model",
       "diffusion"
     ],
-    "description": "MiniMax-H3-Image H100 measurement: tp4; 2048x2048 generation and editing.",
+    "description": "MiniMax-H3-Image H100 measurement: tp4 with batched VAE decode and refined-text reuse; 2048x2048 generation and editing.",
     "server_params": {
       "model": "MiniMaxAI/MiniMax-H3-Image",
       "serve_args": {
         "num-gpus": 4,
+        "init-timeout": 1200,
+        "tensor-parallel-size": 4,
+        "usp": 1,
+        "text-encoder-tp-size": 4,
+        "cache-config": {
+          "minimax_h3_adaln_cache": false
+        },
+        "additional-config": {
+          "minimax_h3_vae_decode_tile_batch_size": 32,
+          "minimax_h3_reuse_refined_text": true
+        }
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "t2i_2048x2048_steps6",
+        "dataset_name": "random",
+        "tokenizer": "gpt2",
+        "endpoint": "/v1/images/generations",
+        "num_prompts": [
+          10,
+          32
+        ],
+        "num_warmups": 2,
+        "max_concurrency": [
+          1,
+          16
+        ],
+        "random_input_len": 32,
+        "random_output_len": 1,
+        "random_range_ratio": 0.0,
+        "percentile_metrics": "e2el",
+        "extra_body": {
+          "size": "2048x2048",
+          "num_inference_steps": 6,
+          "guidance_scale": 1,
+          "seed": 42,
+          "generator_device": "cpu"
+        }
+      },
+      {
+        "name": "edit_2048x2048_steps6",
+        "dataset_name": "random-mm",
+        "tokenizer": "gpt2",
+        "endpoint": "/v1/images/edits",
+        "num_prompts": [
+          10,
+          32
+        ],
+        "num_warmups": 2,
+        "max_concurrency": [
+          1,
+          16
+        ],
+        "random_input_len": 32,
+        "random_output_len": 1,
+        "random_range_ratio": 0.0,
+        "percentile_metrics": "e2el",
+        "extra_body": {
+          "size": "2048x2048",
+          "num_inference_steps": 6,
+          "guidance_scale": 1,
+          "seed": 42,
+          "generator_device": "cpu"
+        },
+        "random_mm_base_items_per_request": 1,
+        "random_mm_num_mm_items_range_ratio": 0,
+        "random_mm_limit_mm_per_prompt": {
+          "image": 1
+        },
+        "random_mm_bucket_config": {
+          "(1024, 1024, 1)": 1.0
+        }
+      }
+    ]
+  },
+  {
+    "test_name": "test_minimax_h3_image_tp4_mi325",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "rocm": "MI325"
+          },
+          "num_cards": 4
+        }
+      },
+      "full_model",
+      "diffusion"
+    ],
+    "description": "MiniMax-H3-Image MI325 measurement: tp4; 2048x2048 generation and editing.",
+    "server_params": {
+      "model": "MiniMaxAI/MiniMax-H3-Image",
+      "serve_args": {
+        "num-gpus": 4,
+        "init-timeout": 1200,
         "tensor-parallel-size": 4,
         "usp": 1,
         "text-encoder-tp-size": 4
@@ -196,6 +297,7 @@
       "model": "MiniMaxAI/MiniMax-H3-Image",
       "serve_args": {
         "num-gpus": 2,
+        "init-timeout": 1200,
         "enforce-eager": true,
         "usp": 2,
         "text-encoder-tp-size": 2,
@@ -294,6 +396,7 @@
       "model": "MiniMaxAI/MiniMax-H3-Image",
       "serve_args": {
         "num-gpus": 8,
+        "init-timeout": 1200,
         "enforce-eager": true,
         "tensor-parallel-size": 8,
         "usp": 1,
