@@ -25,10 +25,21 @@ pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
 
 @pytest.mark.parametrize(
-    ("session_mode", "tp_size", "encoder_only", "expected_worker"),
-    [("duplex", 1, False, True), ("duplex", 1, True, False), ("duplex", 2, False, False), ("turn", 1, False, False)],
+    ("session_mode", "tp_size", "encoder_only", "load_format", "weights_file", "expected_worker"),
+    [
+        ("duplex", 1, False, "auto", "model.safetensors.index.json", True),
+        ("duplex", 1, False, "safetensors", "model.safetensors", True),
+        ("duplex", 1, False, "dummy", "model.safetensors", False),
+        ("duplex", 1, False, "pt", "model.safetensors", False),
+        ("duplex", 1, False, "auto", "pytorch_model.bin", False),
+        ("duplex", 1, True, "auto", "model.safetensors", False),
+        ("duplex", 2, False, "auto", "model.safetensors", False),
+        ("turn", 1, False, "auto", "model.safetensors", False),
+    ],
 )
-def test_cuda_encoder_placement(monkeypatch, session_mode, tp_size, encoder_only, expected_worker):
+def test_cuda_encoder_placement(
+    monkeypatch, tmp_path, session_mode, tp_size, encoder_only, load_format, weights_file, expected_worker
+):
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
         MiniCPMO45OmniLLMForConditionalGeneration,
         MiniCPMOConfig,
@@ -37,7 +48,10 @@ def test_cuda_encoder_placement(monkeypatch, session_mode, tp_size, encoder_only
 
     monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(MiniCPMO45OmniLLMForConditionalGeneration, "_init_language_model", lambda *args: None)
+    (tmp_path / weights_file).touch()
     model_config = SimpleNamespace(
+        model=str(tmp_path),
+        revision=None,
         hf_config=MiniCPMOConfig(duplex_encoder_instance=True, init_audio=False),
         multimodal_config=SimpleNamespace(get_limit_per_prompt=lambda modality: 0),
         session_mode=session_mode,
@@ -46,6 +60,7 @@ def test_cuda_encoder_placement(monkeypatch, session_mode, tp_size, encoder_only
     model = MiniCPMO45OmniLLMForConditionalGeneration(
         vllm_config=SimpleNamespace(
             model_config=model_config,
+            load_config=SimpleNamespace(load_format=load_format),
             parallel_config=SimpleNamespace(tensor_parallel_size=tp_size),
             additional_config={},
         ),

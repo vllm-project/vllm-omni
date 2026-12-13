@@ -56,6 +56,8 @@ from transformers.modeling_utils import PreTrainedModel
 from transformers.models.qwen2.configuration_qwen2 import Qwen2Config
 from transformers.models.whisper.modeling_whisper import ACT2FN, WhisperAttention, WhisperConfig, WhisperEncoder
 from transformers.utils import (
+    SAFE_WEIGHTS_INDEX_NAME,
+    SAFE_WEIGHTS_NAME,
     TensorType,
     add_start_docstrings,
     add_start_docstrings_to_model_forward,
@@ -112,6 +114,7 @@ from vllm.multimodal.processing import (
     PromptUpdateDetails,
 )
 from vllm.sequence import IntermediateTensors
+from vllm.transformers_utils.repo_utils import file_or_path_exists
 
 from vllm_omni.model_executor.models.minicpmo_4_5.config import (
     DEFAULT_VISION_BATCH_SIZE,
@@ -3368,15 +3371,22 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         super().__init__()
         from vllm_omni.platforms import current_omni_platform
 
-        config: MiniCPMOConfig = vllm_config.model_config.hf_config
-        multimodal_config = vllm_config.model_config.multimodal_config
+        model_config = vllm_config.model_config
+        config: MiniCPMOConfig = model_config.hf_config
+        multimodal_config = model_config.multimodal_config
 
         consumer = (
             getattr(config, "duplex_encoder_instance", False) is True
             and not encoder_only
-            and getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
+            and getattr(model_config, "session_mode", "turn") == "duplex"
             and current_omni_platform.is_cuda()
             and vllm_config.parallel_config.tensor_parallel_size == 1
+            # The child reads the encoder tensors directly from the HF safetensors checkpoint.
+            and vllm_config.load_config.load_format in ("auto", "safetensors")
+            and any(
+                file_or_path_exists(model_config.model, filename, model_config.revision)
+                for filename in (SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME)
+            )
         )
         self.uses_encoder_worker = consumer
         self.config = config
