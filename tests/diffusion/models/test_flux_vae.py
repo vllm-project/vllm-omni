@@ -112,20 +112,20 @@ def test_decoder_matches_replaced_copies(dtype, tolerance, decoder_class):
     _assert_decoder_output(output, dtype, tolerance)
 
 
-def test_only_the_nextstep_decoder_casts_to_the_upsampling_dtype():
-    latents = _ramp(1, 4, 8, 8).float()
-    bagel = _decoder(bagel_vae.Decoder, torch.float32)
-    nextstep = _decoder(nextstep_vae.Decoder, torch.float32)
-    for decoder in (bagel, nextstep):
-        for part in (decoder.up, decoder.norm_out, decoder.conv_out):
-            part.double()
+@pytest.mark.parametrize(
+    ("decoder_class", "up_input_dtype"),
+    [(bagel_vae.Decoder, torch.bfloat16), (nextstep_vae.Decoder, torch.float32)],
+    ids=["bagel", "nextstep"],
+)
+def test_only_the_nextstep_decoder_casts_to_the_upsampling_dtype(decoder_class, up_input_dtype):
+    decoder = _decoder(decoder_class, torch.float32)
+    seen = []
+    decoder.up[-1].block[0].register_forward_pre_hook(lambda _, args: seen.append(args[0].dtype))
+    with torch.no_grad(), torch.autocast("cpu", dtype=torch.bfloat16):
+        output = decoder(_ramp(1, 4, 8, 8).half())
 
-    with torch.no_grad():
-        output = nextstep(latents)
-        with pytest.raises(RuntimeError):
-            bagel(latents)
-
-    _assert_decoder_output(output, torch.float64, _FLOAT32)
+    assert seen == [up_input_dtype]
+    assert output.shape == (1, 3, 16, 16)
 
 
 def test_wrappers_keep_their_decoder_dtype_policy():

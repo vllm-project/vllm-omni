@@ -37,8 +37,6 @@ class AutoEncoderParams:
 
 
 class Decoder(flux_vae.Decoder):
-    """Flux-VAE decoder that casts the hidden state to the dtype of its upsampling blocks."""
-
     cast_to_up_dtype = True
 
 

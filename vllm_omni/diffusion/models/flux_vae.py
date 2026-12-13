@@ -10,12 +10,8 @@
 # available at https://github.com/black-forest-labs/flux/blob/main/LICENSE.
 #
 # This modified file is released under the same license.
-"""Flux-VAE encoder and decoder blocks shared by BAGEL and NextStep-1.1.
-
-The blocks come from the Black Forest Labs Flux autoencoder by way of the BAGEL
-and NextStep-1 (https://github.com/stepfun-ai/NextStep-1) releases. Submodule
-names are fixed so that both models' VAE checkpoints load unchanged.
-"""
+#
+# Also adapted from NextStep-1 (https://github.com/stepfun-ai/NextStep-1)
 
 import torch
 from einops import rearrange
@@ -178,13 +174,6 @@ class Encoder(nn.Module):
 
 
 class Decoder(nn.Module):
-    """Flux-VAE decoder.
-
-    Attributes:
-        cast_to_up_dtype: Whether ``forward`` casts the hidden state to the dtype of the upsampling blocks.
-            BAGEL keeps the default. NextStep-1.1 enables it in a subclass.
-    """
-
     cast_to_up_dtype = False
 
     def __init__(
