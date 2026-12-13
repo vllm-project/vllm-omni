@@ -25,11 +25,11 @@ last_reviewed: 2026-07-16
 Profiling owns opt-in instrumentation and trace collection used to locate
 runtime bottlenecks without changing model results or execution policy.
 
-The Qwen2.5-Omni and CosyVoice3 offline examples share the JSON argument parser
+The Qwen2.5-Omni, Qwen3-Omni, MiniCPM-o and CosyVoice3 offline examples share the JSON argument parser
 in `vllm_omni.utils.profiler`. The parser defaults to `None`, rejects malformed
 JSON and non-object values before engine initialization, and leaves field
 validation to the engine configuration. See the
-[offline profiling guide](../../contributing/profiling.md#offline-qwen25-omni-and-cosyvoice3-examples)
+[offline profiling guide](../../contributing/profiling.md#offline-multimodal-and-speech-examples)
 for commands and the shared helper API.
 
 AR, diffusion and NPU worker profiling forward vLLM's per-session

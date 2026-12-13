@@ -20,26 +20,30 @@ Sequence parallelism is pure Ulysses: the layer performs the sequence-to-head
 all-to-all itself (as LingBot-World does) so that the persistent cache holds
 full-sequence rows for this rank's head shard, and gathers back before the
 output projection. Attention runs as dense FlashAttention-3 (``fa3_fwd_interface``
-or ``flash_attn_interface``), the same kernel family as the release; SDPA is the
-CPU / no-FA fallback.
+or ``flash_attn_interface``) on CUDA. On Ascend, BF16 and FP16 rows go through the
+shared ``Attention`` layer as one unpadded packed document, so the platform-selected
+backend owns the kernel. SDPA covers the remaining devices and dtypes.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 from typing import TYPE_CHECKING
 
 import torch
 
-from vllm_omni.diffusion.attention.backends.abstract import VideoTokenLayout
+from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata, VideoTokenLayout
 from vllm_omni.diffusion.attention.backends.vdnh3_attn import VDNLayout
+from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.distributed.comm import SeqAllToAll4D, all_to_all_5D
 from vllm_omni.diffusion.models.minimax_h3.minimax_h3_transformer import MiniMaxH3Attention
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
+from vllm_omni.platforms import current_omni_platform
 
 if TYPE_CHECKING:
     from vllm_omni.diffusion.models.minimax_h3.reference_isolation import MiniMaxH3ReferenceIsolation
@@ -101,6 +105,52 @@ def _resolve_flash_attention():
         return None
 
 
+def _build_platform_attention(*, num_heads: int, head_dim: int, softmax_scale: float, prefix: str) -> Attention:
+    return Attention(
+        num_heads=num_heads,
+        num_kv_heads=num_heads,
+        head_size=head_dim,
+        softmax_scale=softmax_scale,
+        causal=False,
+        qkv_layout="BSND",
+        role="taomate_h3.stream",
+        role_category="self",
+        skip_sequence_parallel=True,
+        disable_kv_quant=True,
+        prefix=prefix,
+    )
+
+
+@lru_cache(maxsize=16)
+def _document_bounds(rows: int, device: torch.device) -> torch.Tensor:
+    return torch.tensor([0, rows], dtype=torch.int32, device=device)
+
+
+def _platform_dense_attention(
+    attention: Callable[..., torch.Tensor],
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+) -> torch.Tensor:
+    """Run ``[rows, heads, head_dim]`` tensors as one unpadded packed document."""
+    query_rows, kv_rows = query.shape[0], key.shape[0]
+    metadata = AttentionMetadata(
+        extra={
+            "cu_seqlens_q": _document_bounds(query_rows, query.device),
+            "cu_seqlens_k": _document_bounds(kv_rows, key.device),
+            "max_seqlen_q": query_rows,
+            "max_seqlen_k": kv_rows,
+            "npu_attn_varlen": True,
+        }
+    )
+    return attention(
+        query.contiguous().unsqueeze(0),
+        key.contiguous().unsqueeze(0),
+        value.contiguous().unsqueeze(0),
+        metadata,
+    ).squeeze(0)
+
+
 def _dense_attention(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -108,8 +158,11 @@ def _dense_attention(
     *,
     scale: float,
     flash_attn_func,
+    platform_attention: Attention | None = None,
 ) -> torch.Tensor:
     """Non-causal dense attention over ``[rows, heads, head_dim]`` tensors."""
+    if platform_attention is not None and query.device.type == "npu" and query.dtype in (torch.bfloat16, torch.float16):
+        return _platform_dense_attention(platform_attention, query, key, value)
     if flash_attn_func is not None and query.is_cuda and query.dtype in (torch.bfloat16, torch.float16):
         output = flash_attn_func(
             query.unsqueeze(0),
@@ -147,6 +200,16 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
             )
         self.num_sp_heads = self.num_heads // self.ulysses_world_size
         self._flash_attn_func = _resolve_flash_attention()
+        self.platform_attention = (
+            _build_platform_attention(
+                num_heads=self.num_sp_heads,
+                head_dim=self.head_dim,
+                softmax_scale=self.softmax_scale,
+                prefix=f"{self._prefix}.stream",
+            )
+            if current_omni_platform.is_npu()
+            else None
+        )
 
     def forward(
         self,
@@ -245,6 +308,7 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
             v_condition,
             scale=scale,
             flash_attn_func=self._flash_attn_func,
+            platform_attention=self.platform_attention,
         )
         if m_span is not None:
             q_media = q[m_span[0] : m_span[0] + m_span[1]]
@@ -265,6 +329,7 @@ class TaoMateH3StreamingAttention(MiniMaxH3Attention):
             values,
             scale=scale,
             flash_attn_func=self._flash_attn_func,
+            platform_attention=self.platform_attention,
         )
         out = torch.zeros_like(q)
         if c_span is not None:
