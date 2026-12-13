@@ -336,6 +336,24 @@ def test_decode_base64_video_rejects_oversized_data_url_before_decode(monkeypatc
         )
 
 
+@pytest.mark.parametrize(
+    ("decode", "reference"),
+    [
+        pytest.param(video_api_utils._decode_base64_image, "data:image/png;base64", id="image"),
+        pytest.param(video_api_utils._decode_base64_video, "data:video/mp4;base64", id="video"),
+    ],
+)
+def test_data_url_without_separator_is_rejected(decode, reference):
+    with pytest.raises(InvalidInputReferenceError, match="missing ',' separator"):
+        decode(reference, source="test")
+
+
+@pytest.mark.asyncio
+async def test_decode_audio_url_rejects_data_url_without_separator():
+    with pytest.raises(InvalidInputReferenceError, match="missing ',' separator"):
+        await video_api_utils.decode_audio_url("data:audio/wav;base64")
+
+
 def test_decode_image_bytes_rejects_image_over_pixel_limit_before_conversion(monkeypatch):
     monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_PIXELS", 100)
 

@@ -279,6 +279,8 @@ def _decode_media_bytes(
 def _decode_base64_image(input_reference: str, *, source: str) -> Image.Image:
     if input_reference:
         if input_reference.startswith("data:image"):
+            if "," not in input_reference:
+                raise InvalidInputReferenceError(f"Invalid {source}: malformed data URL (missing ',' separator).")
             _, b64_data = input_reference.split(",", 1)
         else:
             b64_data = input_reference
@@ -327,6 +329,8 @@ def _decode_base64_video(
 ) -> VideoFrames:
     if video_reference:
         if video_reference.startswith("data:video"):
+            if "," not in video_reference:
+                raise InvalidInputReferenceError(f"Invalid {source}: malformed data URL (missing ',' separator).")
             _, b64_data = video_reference.split(",", 1)
         else:
             b64_data = video_reference
@@ -406,6 +410,10 @@ async def decode_audio_url(audio_url: str) -> str:
     audio_bytes: bytes | None = None
 
     if audio_url.startswith("data:audio"):
+        if "," not in audio_url:
+            raise InvalidInputReferenceError(
+                "Invalid audio_reference.audio_url: malformed data URL (missing ',' separator)."
+            )
         _, b64_data = audio_url.split(",", 1)
         if not b64_data:
             raise InvalidInputReferenceError("Invalid audio_reference: audio data is empty.")
