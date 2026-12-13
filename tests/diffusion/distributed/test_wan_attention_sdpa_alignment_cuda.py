@@ -56,7 +56,7 @@ def test_real_wan_attention_memory_efficient_sdpa(dtype: torch.dtype, height: in
         torch.testing.assert_close(actual, unpatched, rtol=0, atol=0)
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("alignment_first", [False, True])
 def test_alignment_keeps_channels_last_spatial_local_queries(monkeypatch, alignment_first: bool) -> None:
     """Installation order must not switch channels-last spatial attention to the full-frame path."""

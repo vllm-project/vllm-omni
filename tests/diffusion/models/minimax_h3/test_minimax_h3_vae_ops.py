@@ -14,7 +14,7 @@ from vllm_omni.platforms import current_omni_platform
 pytestmark = [
     pytest.mark.core_model,
     pytest.mark.diffusion,
-    *hardware_marks(res={"cuda": ["L4", "H100", "B200"]}, num_cards=1),
+    *hardware_marks(res={"cuda": ["L4", "H100", "B200"], "rocm": "MI325"}, num_cards=1),
 ]
 
 
@@ -71,6 +71,8 @@ def _failing_norm_input(_module, _hidden_states):
     raise RuntimeError("unsupported remote normalization semantics")
 
 
+# The H3 VAE operator set is CUDA-only; ROCm has no implementation to compare.
+@pytest.mark.nvidia_only
 @pytest.mark.parametrize(("batch", "sequence"), [(1, 1), (1, 195), (2, 1797)])
 def test_h3_vae_qk_norm_rope_is_bit_exact(batch, sequence):
     device, operators = _selected_operators()
@@ -99,6 +101,8 @@ def test_h3_vae_qk_norm_rope_is_bit_exact(batch, sequence):
     assert torch.equal(actual_k, expected_k)
 
 
+# The H3 VAE operator set is CUDA-only; ROCm has no implementation to compare.
+@pytest.mark.nvidia_only
 def test_h3_vae_scaled_residual_is_bit_exact():
     device, operators = _selected_operators()
 
@@ -337,6 +341,8 @@ def test_h3_vae_install_accepts_remote_integer_parallel_flag(monkeypatch):
     assert getattr(decoder, "_omni_h3_vae_optimizations_installed", False)
 
 
+# The H3 VAE operator set is CUDA-only; ROCm has no implementation to compare.
+@pytest.mark.nvidia_only
 def test_h3_vae_swiglu_uses_post_linear_fp16_output(monkeypatch):
     from vllm_omni.diffusion.models.minimax_h3.ops import vae as vae_ops
 
