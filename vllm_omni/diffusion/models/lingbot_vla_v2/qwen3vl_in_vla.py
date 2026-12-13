@@ -53,6 +53,7 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 from transformers.models.qwen3_vl.modeling_qwen3_vl import (
     Qwen3VLVisionModel as _Qwen3VLVisionModel,
 )
+from transformers.vision_utils import get_vision_interpolation_indices_and_weights
 
 
 class Qwen3VLPreTrainedModel(_Qwen3VLPreTrainedModel):
@@ -277,42 +278,15 @@ class Qwen3VLVisionModel(_Qwen3VLVisionModel):
 
     def fast_pos_embed_interpolate(self, grid_thw: torch.Tensor) -> torch.Tensor:
         """Bilinearly resample the learned position grid to each image's patches, block-major like rot_pos_emb."""
-        side = self.num_grid_per_side
-        merge_size = self.spatial_merge_size
-        device = grid_thw.device
-        corner_index_parts: list[list[torch.Tensor]] = [[] for _ in range(4)]
-        corner_weight_parts: list[list[torch.Tensor]] = [[] for _ in range(4)]
-        for frames, height, width in grid_thw.tolist():
-            row_grid = torch.linspace(0, side - 1, height, device=device)
-            column_grid = torch.linspace(0, side - 1, width, device=device)
-            row_floor = row_grid.int()
-            column_floor = column_grid.int()
-            row_ceil = (row_floor + 1).clamp(max=side - 1)
-            column_ceil = (column_floor + 1).clamp(max=side - 1)
-            row_fraction = row_grid - row_floor
-            column_fraction = column_grid - column_floor
-            corner_indices = [
-                (row_floor[:, None] * side + column_floor[None, :]).flatten(),
-                (row_floor[:, None] * side + column_ceil[None, :]).flatten(),
-                (row_ceil[:, None] * side + column_floor[None, :]).flatten(),
-                (row_ceil[:, None] * side + column_ceil[None, :]).flatten(),
-            ]
-            corner_weights = [
-                ((1 - row_fraction)[:, None] * (1 - column_fraction)[None, :]).flatten(),
-                ((1 - row_fraction)[:, None] * column_fraction[None, :]).flatten(),
-                (row_fraction[:, None] * (1 - column_fraction)[None, :]).flatten(),
-                (row_fraction[:, None] * column_fraction[None, :]).flatten(),
-            ]
-            row_blocks = torch.arange(height, device=device).view(height // merge_size, merge_size)
-            column_blocks = torch.arange(width, device=device).view(width // merge_size, merge_size)
-            block_order = (row_blocks[:, :, None, None] * width + column_blocks[None, None, :, :]).transpose(1, 2)
-            block_order = block_order.flatten().repeat(frames)
-            for corner in range(4):
-                corner_index_parts[corner].append(corner_indices[corner][block_order])
-                corner_weight_parts[corner].append(corner_weights[corner][block_order])
-        indices = torch.stack([torch.cat(parts) for parts in corner_index_parts])
-        weights = torch.stack([torch.cat(parts) for parts in corner_weight_parts])
-        return (self.pos_embed(indices) * weights[:, :, None]).sum(0)
+        # Keep the same coordinates and per-patch reduction order as LeRobot.
+        indices, weights = get_vision_interpolation_indices_and_weights(
+            grid_thw,
+            num_grid_per_side=self.num_grid_per_side,
+            mode="bilinear",
+            align_corners=True,
+            spatial_merge_size=self.spatial_merge_size,
+        )
+        return (self.pos_embed(indices) * weights[:, :, None]).sum(1)
 
 
 class Qwen3VLTextModel(_Qwen3VLTextModel):
@@ -328,8 +302,13 @@ class Qwen3VLTextModel(_Qwen3VLTextModel):
             [Qwen3VLTextDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
         self.norm = Qwen3VLTextRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.rotary_emb = Qwen3VLTextRotaryEmbedding(config=config)
-        self.post_init()
+        # LeRobot initializes the nonpersistent RoPE frequencies on CPU. A
+        # CUDA default device can round them differently and change a top-k
+        # decision. Transformers also regenerates these buffers in post_init.
+        with torch.device("cpu"):
+            self.rotary_emb = Qwen3VLTextRotaryEmbedding(config=config)
+            self.post_init()
+        self.rotary_emb.to(self.embed_tokens.weight.device)
 
 
 class Qwen3VLModel(_Qwen3VLModel):
