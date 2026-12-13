@@ -25,6 +25,7 @@ from starlette.testclient import TestClient
 from tests.helpers.media import generate_synthetic_image
 from vllm_omni.entrypoints.openai.protocol.videos import VideoGenerationRequest
 from vllm_omni.entrypoints.openai.serving_video_output_stream import OmniStreamingVideoOutputHandler
+from vllm_omni.entrypoints.openai.video_api_utils import _coerce_video_to_uint8_frames
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
 
@@ -1986,6 +1987,22 @@ def test_chunk_metadata_preserves_engine_pacing_fields():
     )
     assert metadata["output_chunk_index"] == 4
     assert metadata["pacing"] == pacing
+
+
+@pytest.mark.parametrize(
+    ("shape", "expected"),
+    [
+        pytest.param((3, 8, 16, 16), 8, id="channel-first"),
+        pytest.param((16, 16, 3), 1, id="single-frame"),
+        pytest.param((8, 16, 16, 3), 8, id="frames-first"),
+        pytest.param((8, 3, 16, 16), 8, id="frames-first-channel-second"),
+    ],
+)
+def test_num_video_frames_matches_encoded_frame_count(shape, expected):
+    video = np.zeros(shape, dtype=np.uint8)
+
+    assert OmniStreamingVideoOutputHandler._num_video_frames(video) == expected
+    assert len(_coerce_video_to_uint8_frames(video)) == expected
 
 
 @pytest.mark.asyncio

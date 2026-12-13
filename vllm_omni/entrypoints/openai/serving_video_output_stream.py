@@ -1389,7 +1389,14 @@ class OmniStreamingVideoOutputHandler:
     @staticmethod
     def _num_video_frames(video: DiffusionPayloadValue) -> int:
         if isinstance(video, (torch.Tensor, np.ndarray)) and len(video.shape) > 0:
-            return int(video.shape[0])
+            shape = tuple(int(dim) for dim in video.shape)
+            # Mirror the layout rules in ``video_api_utils._normalize_single_video_array``:
+            # a 3D array is one frame, and a channel-first 4D array is (C, T, H, W).
+            if len(shape) == 3:
+                return 1
+            if len(shape) == 4 and shape[0] in (3, 4) and shape[-1] not in (3, 4):
+                return shape[1]
+            return shape[0]
         if isinstance(video, list):
             return len(video)
         return 0
