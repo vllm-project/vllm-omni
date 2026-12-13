@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import base64
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -75,6 +76,15 @@ def test_stage_input_round_trips_llm_receiver():
     request.additional_information = serialize_additional_information({"codes": torch.arange(2)})
     stage_input = _next_stage_input([request])
     assert decode_stage_input(encode_payload(stage_input), ("llm", "llm")) == stage_input
+
+
+@pytest.mark.parametrize("payload", [[], 42], ids=["list", "int"])
+def test_decode_stage_input_rejects_non_mapping_payload(payload):
+    """Ensure valid MessagePack that is not a map surfaces as ValueError (HTTP 400), not TypeError."""
+    encoded = base64.b64encode(msgspec.msgpack.encode(payload)).decode()
+
+    with pytest.raises(ValueError, match="stage_input must decode to a map"):
+        decode_stage_input(encoded, ("llm", "llm"))
 
 
 @pytest.mark.parametrize("adapter_count", [0, 1, 2])

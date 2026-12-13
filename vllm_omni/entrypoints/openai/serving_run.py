@@ -45,7 +45,12 @@ def decode_stage_input(data: str, stage_types: Sequence[str]) -> NextStageInputM
 
     The codec returns structs and dataclasses as plain containers, which we rebuild based on stage type.
     """
-    stage_input = NextStageInputMessage(**OmniMsgpackDecoder().decode(base64.b64decode(data)))
+    decoded = OmniMsgpackDecoder().decode(base64.b64decode(data))
+    # Valid MessagePack that is not a map would otherwise raise TypeError from
+    # ``**decoded``, which the /v1/run route does not map to HTTP 400.
+    if not isinstance(decoded, dict):
+        raise ValueError("stage_input must decode to a map")
+    stage_input = NextStageInputMessage(**decoded)
     stage_input.check_stage_ids(len(stage_types))
     if stage_types[stage_input.receiver_stage_id] != "diffusion":
         stage_input.requests = [msgspec.convert(request, OmniEngineCoreRequest) for request in stage_input.requests]
