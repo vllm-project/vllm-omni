@@ -22,6 +22,9 @@ from vllm_omni.diffusion.distributed.autoencoders.wan_sdpa_alignment import inst
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
+# ROCm's memory-efficient SDPA has no kernel for this 1024-dim single head
+# ("No available kernel"), and the strideM defect patched here is in CUDA's kernel.
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "L4"}, num_cards=1)
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(("height", "width"), [(1, 1), (4, 9)])

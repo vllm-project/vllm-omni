@@ -1096,8 +1096,10 @@ steps:
   commands:
     - >-
       bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-      2 5 30m rocm-diffusion-distributed-2gpu
+      2 7 30m rocm-diffusion-distributed-2gpu
+      tests/diffusion/ar_diffusion/test_noisy_kv_transport_cuda.py
       tests/diffusion/attention/test_attention_sp.py::test_packed_allgather_matches_unsplit_flash_varlen
+      tests/diffusion/distributed/test_boogu_image_sp.py
       tests/diffusion/distributed/test_cosmos3_hsdp_admission.py
       tests/diffusion/distributed/test_cosmos3_pre_sharded.py
       tests/diffusion/distributed/test_distributed_vae_gather.py
@@ -1116,7 +1118,8 @@ steps:
   commands:
     - >-
       bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
-      4 2 30m rocm-diffusion-distributed-4gpu
+      4 6 30m rocm-diffusion-distributed-4gpu
+      tests/diffusion/ar_diffusion/test_noisy_kv_transport_cuda.py
       tests/diffusion/distributed/test_distributed_vae_gather.py
       tests/diffusion/distributed/test_longcat_merged_row_tp_sp.py
       -m 'core_model and rocm and MI325 and cards_4 and not nvidia_only'

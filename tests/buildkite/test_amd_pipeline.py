@@ -1194,13 +1194,15 @@ def test_wan_sdpa_alignment_cpu_case_stays_shared_and_cuda_kernel_stays_nvidia()
     )
     assert "pytest.mark.cpu" in cpu_case
     assert "rocm" not in cpu_case
-    # Only the channels-last alignment case runs on MI325; the real memory-efficient
-    # SDPA kernel case still differs on ROCm.
+    # Only the channels-last alignment case runs on MI325; ROCm memory-efficient
+    # SDPA has no kernel for the real Wan head, so that case is nvidia_only.
     assert 'res={"cuda": "L4"}' in cuda_case
     assert cuda_case.count('"rocm": "MI325"') == 1
     rocm_mark = cuda_case.index('"rocm": "MI325"')
     assert cuda_case.index("def test_alignment_keeps_channels_last_spatial_local_queries") > rocm_mark
-    assert cuda_case.index("def test_real_wan_attention_memory_efficient_sdpa") < rocm_mark
+    real_kernel = cuda_case.index("def test_real_wan_attention_memory_efficient_sdpa")
+    assert real_kernel < rocm_mark
+    assert cuda_case.rindex("@pytest.mark.nvidia_only", 0, real_kernel) > cuda_case.rindex("\n\n\n", 0, real_kernel)
 
 
 @pytest.mark.parametrize("label", ["Diffusion · Batch Test", "Diffusion · Offloader Test", "Diffusion · Cache Test"])
@@ -5277,6 +5279,15 @@ _LINGBOT_EXPANSION_NIGHTLY_JOBS = (
         1,
         "rocm-lingbot-dense-batch-cfg",
         ("tests/e2e/online_serving/test_lingbot_video.py::test_batch_cfg_extra_params",),
+    ),
+    (
+        "LingBot-Video Dense Image and Video Modes",
+        2,
+        "rocm-lingbot-dense-modes",
+        (
+            "tests/e2e/online_serving/test_lingbot_video.py::test_text_to_image_001",
+            "tests/e2e/online_serving/test_lingbot_video.py::test_video_generation_modes_001",
+        ),
     ),
     (
         "LingBot-Video MoE Image and Video Modes",

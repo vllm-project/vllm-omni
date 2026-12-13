@@ -15,7 +15,7 @@ from tests.helpers.mark import hardware_test
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
-@hardware_test(res={"cuda": ["L4", "H100"]}, num_cards=2)
+@hardware_test(res={"cuda": ["L4", "H100"], "rocm": "MI325"}, num_cards=2)
 def test_noisy_kv_nccl_retains_history_after_completion():
     torch.multiprocessing.spawn(
         _transfer_worker,
@@ -25,7 +25,7 @@ def test_noisy_kv_nccl_retains_history_after_completion():
     )
 
 
-@hardware_test(res={"cuda": ["L4", "H100"]}, num_cards=4)
+@hardware_test(res={"cuda": ["L4", "H100"], "rocm": "MI325"}, num_cards=4)
 @pytest.mark.parametrize("history", [0, 1])
 @pytest.mark.parametrize("chunks", [1, 6])
 def test_same_step_fixed_shape_nccl_pipeline_matches_serial(history, chunks):
