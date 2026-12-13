@@ -1182,3 +1182,43 @@ class TestForwardE2E:
             a = full_pipe.forward(self._request("t2i", seed=0)).output["image"]
             b = full_pipe.forward(self._request("t2i", seed=0)).output["image"]
         assert torch.equal(a, b), "forward() not deterministic under a fixed seed"
+
+
+def test_flow_map_graph_runner_receives_each_timestep_and_falls_back_for_images():
+    import torch.nn as nn
+
+    from vllm_omni.diffusion.models.flux3.pipeline_flux3 import Flux3Pipeline
+
+    @contextmanager
+    def progress_bar(*, total):
+        yield SimpleNamespace(update=lambda: None)
+
+    class Runner:
+        num_graphs = 0
+
+        def __init__(self):
+            self.references = []
+
+        def __call__(self, **kwargs):
+            self.references.append(kwargs["timesteps_ref"].clone())
+            return torch.ones_like(kwargs["x_image"])
+
+    class Transformer(nn.Module):
+        def forward(self, **kwargs):
+            return {"x_image": torch.ones_like(kwargs["x_image"])}
+
+    pipe = object.__new__(Flux3Pipeline)
+    nn.Module.__init__(pipe)
+    pipe.od_config = SimpleNamespace(dtype=torch.bfloat16)
+    pipe.transformer = Transformer()
+    pipe.progress_bar = progress_bar
+    pipe._raw_lora_adapter_ids = set()
+    pipe._denoise_graph_runner = Runner()
+    ctx = torch.zeros(1, 2, 4, dtype=torch.bfloat16)
+    branch = (ctx, torch.zeros(1, 2, 4), torch.zeros(1, 3), torch.zeros(1, 2, dtype=torch.bfloat16))
+    args = (torch.zeros(1, 2, 128), torch.zeros(1, 2, 4))
+    kwargs = {"text": branch, "timesteps": torch.tensor([1.0, 0.5, 0.0])}
+    pipe._diffuse_flow_map(*args, **kwargs)
+    assert [v.tolist() for v in pipe._denoise_graph_runner.references] == [[0.5], [0.0]]
+    pipe._diffuse_flow_map(*args, **kwargs, cond_kwargs={"x_image_cond": torch.zeros(1)})
+    assert len(pipe._denoise_graph_runner.references) == 2

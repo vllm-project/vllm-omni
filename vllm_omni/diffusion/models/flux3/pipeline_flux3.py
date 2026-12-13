@@ -41,6 +41,7 @@ from vllm_omni.diffusion.compile import regionally_compile
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
 from vllm_omni.diffusion.distributed.utils import get_local_device
+from vllm_omni.diffusion.graph import build_denoise_graph_runner, release_denoise_graphs_after_denoise
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.models.flux3.flux3_conditioning import (
     pack_i2i_image_condition,
@@ -373,6 +374,7 @@ class Flux3Pipeline(
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
     support_image_input = True
+    supports_graph_warmup_profiles: ClassVar[bool] = True
 
     def __init__(
         self,
@@ -501,6 +503,17 @@ class Flux3Pipeline(
         self.setup_diffusion_pipeline_profiler(
             enable_diffusion_pipeline_profiler=self.od_config.enable_diffusion_pipeline_profiler
         )
+        self._denoise_graph_runner = build_denoise_graph_runner(
+            od_config,
+            self._denoise_graph_forward,
+            "FLUX.3 DiT",
+            refusal=None if self._flow_map else "only flow-map FLUX.3 is supported",
+        )
+        if od_config.additional_config.get("diffusion_graph_warmup_profiles") and self._denoise_graph_runner is None:
+            raise ValueError("FLUX.3 graph warmup requires an enabled flow-map denoise graph runner")
+
+    def _denoise_graph_forward(self, **kwargs: Any) -> torch.Tensor:
+        return self.transformer(**kwargs)["x_image"]
 
     def _flux3_lora_weights_mapper(self) -> Any | None:
         """Return the first available Flux3 transformer LoRA key mapper."""
@@ -812,7 +825,13 @@ class Flux3Pipeline(
                 x_in = latents.to(compute_dtype)
                 ts = t_curr.to(device=x_in.device, dtype=x_in.dtype).expand(x_in.shape[:2])
                 ts_ref = t_next.to(device=x_in.device, dtype=x_in.dtype).expand(x_in.shape[0])
-                prediction = self.predict_noise(
+                runner = (
+                    getattr(self, "_denoise_graph_runner", None)
+                    if not cond_kwargs and not getattr(self, "_raw_lora_adapter_ids", set())
+                    else None
+                )
+                predict = runner if runner is not None else self.predict_noise
+                prediction = predict(
                     x_image=x_in,
                     x_image_ids=latent_ids,
                     x_image_timesteps=ts,
@@ -825,6 +844,7 @@ class Flux3Pipeline(
                 )
                 latents = latents + (t_next - t_curr) * prediction
                 pbar.update()
+        release_denoise_graphs_after_denoise(self.od_config, getattr(self, "_denoise_graph_runner", None))
         return latents
 
     def generate(

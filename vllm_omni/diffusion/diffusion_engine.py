@@ -1985,6 +1985,13 @@ class DiffusionEngine:
             raise
 
         additional_config = getattr(self.od_config, "additional_config", None) or {}
+        graph_profiles = additional_config.get("diffusion_graph_warmup_profiles")
+        if graph_profiles is not None:
+            try:
+                self._warmup_denoise_graph_profiles(graph_profiles)
+            except Exception:
+                self.close()
+                raise
         profiles = additional_config.get("helios_vae_warmup_profiles")
         if profiles is None or (
             isinstance(profiles, Sequence) and not isinstance(profiles, (str, bytes, Mapping)) and not profiles
@@ -1997,6 +2004,49 @@ class DiffusionEngine:
             logger.error(f"Helios VAE warmup failed: {e}")
             self.close()
             raise
+
+    def _warmup_denoise_graph_profiles(self, profiles: object) -> None:
+        """Run representative text-only requests before serving to capture graphs."""
+        if not self.od_config.diffusion_use_graph or self.od_config.enforce_eager:
+            raise ValueError("diffusion_graph_warmup_profiles requires diffusion_use_graph and non-eager execution")
+        if self.od_config.diffusion_graph_release_after_denoise:
+            raise ValueError("diffusion_graph_warmup_profiles cannot retain graphs when release_after_denoise is set")
+        if not pipeline_supports(self.od_config, "supports_graph_warmup_profiles"):
+            raise ValueError("The selected pipeline does not support diffusion graph warmup profiles")
+        if not isinstance(profiles, list) or not 1 <= len(profiles) <= 2:
+            raise ValueError("diffusion_graph_warmup_profiles must contain one or two profiles")
+        for index, profile in enumerate(profiles):
+            if not isinstance(profile, dict) or set(profile) - {"height", "width", "prompt"}:
+                raise ValueError("Each graph warmup profile accepts only height, width, and prompt")
+            height, width = profile.get("height"), profile.get("width")
+            prompt = profile.get("prompt", "a photo")
+            if (
+                not isinstance(height, int)
+                or isinstance(height, bool)
+                or height <= 0
+                or not isinstance(width, int)
+                or isinstance(width, bool)
+                or width <= 0
+                or not isinstance(prompt, str)
+            ):
+                raise ValueError("Graph warmup requires positive integer height/width and a string prompt")
+            request = OmniDiffusionRequest(
+                prompt=OmniTextPrompt(prompt=prompt),
+                request_id=f"{DUMMY_DIFFUSION_REQUEST_ID}/graph-warmup-{index}",
+                sampling_params=OmniDiffusionSamplingParams(
+                    height=height,
+                    width=width,
+                    num_inference_steps=2,
+                    seed=0,
+                ),
+            )
+            logger.info("Warming denoise graph profile %d: %dx%d", index, height, width)
+            output = self.add_req_and_wait_for_response(request)
+            if output.error:
+                raise RuntimeError(f"Denoise graph warmup failed: {output.error}")
+            statuses = self.collective_rpc(method="get_denoise_graph_warmup_status")
+            if not statuses or any(not status["enabled"] or status["graphs"] < 1 for status in statuses):
+                raise RuntimeError(f"Denoise graph warmup did not leave a graph on every rank: {statuses}")
 
     def _make_dummy_request(
         self,
