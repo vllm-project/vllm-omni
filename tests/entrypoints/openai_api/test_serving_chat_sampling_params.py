@@ -213,6 +213,49 @@ def test_duplicate_extras_return_the_same_bad_request_before_dispatch(
     pure_dispatch.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    ("diffusion_mode", "request_kwargs"),
+    [
+        (True, {"num_inference_steps": 100000, "extra_body": {"seed": 2**70}}),
+        (False, {"num_inference_steps": 100000, "extra_body": {"seed": 2**70}}),
+        (False, {"sampling_params_list": [{}, {"num_inference_steps": 100000, "seed": 2**70}]}),
+    ],
+    ids=["pure", "mixed", "mixed-stage-params"],
+)
+def test_out_of_range_common_args_return_bad_request_before_dispatch(
+    mock_engine_client,
+    mocker: MockerFixture,
+    diffusion_mode: bool,
+    request_kwargs: dict[str, Any],
+):
+    serving_chat = build_serving_chat(engine_client=mock_engine_client)
+    serving_chat._diffusion_mode = diffusion_mode
+    serving_chat._diffusion_extra_body_params = frozenset()
+    mock_engine_client.stage_configs = [SimpleNamespace(stage_type="llm"), SimpleNamespace(stage_type="diffusion")]
+    if diffusion_mode:
+        serving_chat.engine_client = None
+    check_model = mocker.patch.object(serving_chat, "_check_model", new=mocker.AsyncMock())
+    pure_dispatch = mocker.patch.object(
+        serving_chat,
+        "_create_diffusion_chat_completion",
+        new=mocker.AsyncMock(),
+    )
+    request = ChatCompletionRequest(
+        model="test",
+        messages=[],
+        modalities=["image"],
+        **request_kwargs,
+    )
+
+    response = asyncio.run(serving_chat._create_chat_completion(request))
+
+    assert response.error.code == 400
+    assert "num_inference_steps" in response.error.message
+    assert "seed" in response.error.message
+    check_model.assert_not_awaited()
+    pure_dispatch.assert_not_awaited()
+
+
 def test_pure_consumer_preserves_defaults_and_separate_cfg_owners(mock_engine_client, mocker: MockerFixture):
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 

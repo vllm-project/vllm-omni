@@ -36,6 +36,7 @@ from vllm_omni.diffusion.utils.param_utils import apply_declared_extra_args, ar_
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai.diffusion_request_utils import (
     apply_normalized_diffusion_request_extra_args,
+    bound_diffusion_stage_args,
     normalize_diffusion_request_args,
 )
 from vllm_omni.entrypoints.openai.protocol.chat_completion import (
@@ -704,6 +705,7 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         if serves_diffusion:
             try:
                 normalized_extra_args, diffusion_request_args = self._normalize_diffusion_request_args(request)
+                bound_diffusion_stage_args(stage_configs, getattr(request, "sampling_params_list", None))
             except ValueError as exc:
                 return self._create_error_response(str(exc), status_code=400)
 
@@ -880,11 +882,6 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
                 height, width = self._resolve_height_width_from_extra_body(extra_body)
 
                 num_inference_steps = extra_body.get("num_inference_steps")
-                if num_inference_steps is not None:
-                    try:
-                        num_inference_steps = int(num_inference_steps)
-                    except Exception:
-                        num_inference_steps = None
 
                 negative_prompt = extra_body.get("negative_prompt")
                 engine_prompt_image: dict[str, Any] | None = None
