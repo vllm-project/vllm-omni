@@ -23,6 +23,7 @@ import pytest
 
 from tests.helpers.mark import hardware_marks
 from tests.helpers.runtime import OmniServer, OmniServerParams, OnlineOmniClient, dummy_messages_from_mix_data
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.slow]
 
@@ -31,7 +32,9 @@ PROMPT = "A cinematic mountain landscape at sunrise, dramatic clouds, ultra-deta
 NEGATIVE_PROMPT = "low quality, blurry, distorted, deformed, watermark"
 FLUX_2_DEV_INIT_TIMEOUT_S = 1800
 
-_SKIP_ISSUE_11732 = pytest.mark.skip(
+# The issue is in the CUDA weekly; these cases pass on the AMD weekly.
+_SKIP_ISSUE_11732 = pytest.mark.skipif(
+    current_omni_platform.is_cuda(),
     reason="https://github.com/vllm-project/vllm-omni/issues/11732",
 )
 
