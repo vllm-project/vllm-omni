@@ -116,6 +116,14 @@ output buffer.
 The default CUDA deployment inherits the shared `token2wav_n_timesteps: 5`
 setting for both reference conditioning and generated packets.
 
+The default NVIDIA CUDA profile enables `token2wav_cuda_fp16_reference_encoders`.
+The joint reference graph and the individual S3 and CAM++ graph wrappers
+use private FP16 copies of the encoder weights. Waveform feature extraction,
+S3 codebook quantization and the returned speaker embedding use FP32. Each
+Code2Wav replica holds these FP16 weights alongside the original modules used
+by other consumers and fallback paths. Set the option to false to run the
+reference graph encoders with the original weights.
+
 The CUDA connector sets `flow_reference_max_codec_frames` to 75. For a
 longer normalized reference, the flow encoder conditions on the contiguous
 three-second window with the most active frames. Activity is measured from
@@ -357,8 +365,10 @@ requests retain their resident history until the fallback reads it. On NPU,
 the same pre-warmup failure leaves the wrapper eligible for lazy capture.
 
 The MiniCPM Code2Wav stage runs CAM++ speaker embedding on CUDA and NPU using
-the in-tree torch model with FP32 weights and inputs, loaded from the
-checkpoint's `campplus.onnx`. On CUDA, reference preparation follows the
+the in-tree torch model loaded from the checkpoint's `campplus.onnx`. NPU and
+the ordinary CUDA speaker path use FP32 weights and inputs. The default
+NVIDIA reference graph uses its private FP16 copy as described above.
+On CUDA, reference preparation follows the
 stage's matmul policy (`token2wav_allow_tf32`, enabled by default); cuDNN's
 convolution TF32 policy is independent. FP32 tensors therefore do not imply
 strict FP32 arithmetic.
