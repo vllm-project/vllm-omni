@@ -90,6 +90,7 @@ ranking:
 | graphs, util 0.70 | 0.909 | **1.238** | — |
 | eager, util 0.70, max_num_seqs 16 | 0.712 / **0.783** (n=30) | 2.179 | — |
 | eager, util 0.70, max_num_seqs 32 | **0.688** / 0.755 (n=15) | 2.181 | — |
+| eager, util 0.70, seq 16, Code2Wav wait 0 / min batch 1 | 0.805 (n=30) | — | — |
 | graphs, util 0.65, Thinker sampling tiles | 0.907 | 1.235 | — |
 | graphs, util 0.65, fixed-grid vision | 0.905 | 1.233 | — |
 | eager, util 0.85 | stage 2 fails to start (needs the memory) | | |
@@ -132,6 +133,13 @@ an invalid vLLM-Ascend key and never takes effect; it has to come in via
 
 `gpu_memory_utilization` 0.70 for Thinker is the practical ceiling on one card:
 at 0.85 stage 2 (Code2Wav) cannot start.
+
+Code2Wav coalescing is not the gap either. Setting `generation_max_wait_ms: 0`
+with `generation_min_batch_size: 1` -- no latency spent waiting for a batch that
+never arrives at C1 -- measures 0.805 on 30 prompts against 0.783 for the same
+arm with the defaults. `generation_always_wait_target_batch` is not the cause:
+its check caps the target at the registered request population, so a single
+request is admitted immediately.
 
 ## Accuracy: what the A/B does and does not show
 
