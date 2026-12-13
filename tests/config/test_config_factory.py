@@ -1810,7 +1810,7 @@ class TestDeployConfigLoading:
         }
         assert stages[2].yaml_engine_args["additional_config"] == {
             "generation_min_batch_size": "auto",
-            "generation_max_wait_ms": 25,
+            "generation_max_wait_ms": 12,
             "replica_routing_policy": "reference",
         }
 
