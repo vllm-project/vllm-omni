@@ -69,11 +69,17 @@ def _get_embedding_layer_index() -> int:
 
 
 def _get_hf_config(transfer_manager: Any) -> PretrainedConfig:
-    if hasattr(transfer_manager, "_get_model_config"):
-        mc = transfer_manager._get_model_config()
-    else:
+    get_model_config = getattr(transfer_manager, "_get_model_config", None)
+    mc = get_model_config() if callable(get_model_config) else None
+    if mc is None:
         mc = getattr(transfer_manager, "config", None)
-    return mc.hf_config
+    for name in ("hf_config", "_qwen3_omni_handoff_config"):
+        config = getattr(mc, name, None)
+        talker = getattr(config, "talker_config", None)
+        accept_layer = getattr(talker, "accept_hidden_layer", None)
+        if isinstance(accept_layer, int) and not isinstance(accept_layer, bool):
+            return config
+    raise ValueError("Qwen3-Omni Talker handoff config is missing talker_config with an integer accept_hidden_layer")
 
 
 def _get_accept_hidden_layer_index(transfer_manager: Any) -> int:
@@ -621,7 +627,8 @@ def thinker2talker_async_chunk(
             )
 
     embedding_idx = _get_embedding_layer_index()
-    accept_hidden_idx = _get_accept_hidden_layer_index(transfer_manager)
+    hf_config = _get_hf_config(transfer_manager)
+    accept_hidden_idx = int(hf_config.talker_config.accept_hidden_layer)
 
     # Remap numeric layer indices to semantic keys; use explicit None checks
     # because multi-element tensors raise on boolean evaluation.
@@ -829,7 +836,7 @@ def thinker2talker_async_chunk(
                 payload.embed.prefill,
                 payload.hidden_states.output,
                 prompt_token_ids,
-                _get_hf_config(transfer_manager),
+                hf_config,
             )
             payload.hidden_states = None
             payload.meta.prefill_holds_accept_hidden = True

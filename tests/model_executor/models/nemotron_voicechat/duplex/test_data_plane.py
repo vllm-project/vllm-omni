@@ -38,7 +38,7 @@ def _stage0_output(
     *,
     text_token: int = 12,
     function_token: int | None = None,
-    fast_path: bool | None = None,
+    fast_path: int | None = None,
 ) -> SimpleNamespace:
     metadata: dict[str, object] = {"nvc_text_token_ids": [text_token]}
     if function_token is not None:
@@ -102,6 +102,31 @@ def test_new_epoch_request_does_not_inherit_partial_function_or_frame_state() ->
     )
     audio_events = list(projector.project_output(audio))
     assert sum(event.get("end_of_turn") is True for event in audio_events) == 1
+
+
+def test_tool_response_injection_frames_are_suppressed():
+    encoded = []
+
+    def encode(audio, *_):
+        encoded.append(np.asarray(audio).copy())
+        return "audio"
+
+    projector = _projector(encode)
+    projector._decode = lambda ids: "text"
+    for token, fast in ((42, None), (12, 2), (12, 2), (1, None)):
+        list(projector.project_output(_stage0_output(text_token=token, fast_path=fast)))
+    output = SimpleNamespace(
+        stage_id=2,
+        request_id="req-0",
+        outputs=[
+            SimpleNamespace(
+                multimodal_output={"audio": np.repeat(np.asarray([6, 7, 8, 9], dtype=np.float32), 1764), "sr": 22050}
+            )
+        ],
+    )
+    events = list(projector.project_output(output))
+    assert events[-1]["end_of_turn"] is True
+    assert encoded[-1].tolist() == [6] * 1764 + [9] * 1764
 
 
 def test_delayed_tool_audio_counts_coverage_without_swallowing_speech_across_responses():
