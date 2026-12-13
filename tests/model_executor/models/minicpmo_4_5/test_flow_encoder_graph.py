@@ -1142,3 +1142,25 @@ def test_cuda_flow_attention_handles_cached_and_fully_masked_rows(autocast):
         torch.testing.assert_close(out, ref, rtol=0.003, atol=0.003)
         torch.testing.assert_close(history, original_history, rtol=0.003, atol=0.003)
         torch.testing.assert_close(out[0], ref[0], rtol=0, atol=0)
+
+
+def test_flow_attention_cpu_fallback_preserves_weights_and_cross_attention():
+    attention_module = pytest.importorskip("cosyvoice2.transformer.attention")
+
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.flow_attention import CudaFlowSelfAttention
+
+    attention = attention_module.RelPositionMultiHeadedAttention(2, 8, dropout_rate=0.0).eval()
+    packed = CudaFlowSelfAttention(attention)
+    assert dict(packed.named_parameters()).keys() == dict(attention.named_parameters()).keys()
+    for name, param in attention.named_parameters():
+        assert packed.get_parameter(name) is param
+    query = torch.randn(1, 3, 8, requires_grad=True)
+    context = torch.randn_like(query)
+    position = torch.randn_like(query)
+    reference, cache = attention(query, context, context, pos_emb=position)
+    actual, actual_cache = packed(query, context, context, pos_emb=position)
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)
+    torch.testing.assert_close(actual_cache, cache, rtol=0, atol=0)
+    grad = torch.autograd.grad(actual.sum(), query)[0]
+    torch.testing.assert_close(grad, torch.autograd.grad(reference.sum(), query)[0], rtol=0, atol=0)
+    assert "_packed_flow_qkv" not in packed.__dict__
