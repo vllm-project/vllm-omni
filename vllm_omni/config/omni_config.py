@@ -2696,7 +2696,7 @@ class VllmOmniConfig:
             if cli_overrides.get(name) is not None:
                 setattr(deploy, name, _copy_value(cli_overrides[name]))
 
-        deploy = _apply_platform_overrides(deploy)
+        deploy = _apply_platform_overrides(deploy, cli_overrides=cli_overrides)
 
         cli_async_chunk = cli_overrides.get("async_chunk")
         if cli_async_chunk is not None:

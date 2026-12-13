@@ -1510,6 +1510,8 @@ def _resolve_platform_engine_defaults(shared: dict, overrides: dict) -> dict:
 def _apply_platform_overrides(
     deploy: DeployConfig,
     platform: str | None = None,
+    *,
+    cli_overrides: dict[str, Any] | None = None,
 ) -> DeployConfig:
     """Merge platform-specific overrides into deploy config."""
     if platform is None:
@@ -1536,6 +1538,10 @@ def _apply_platform_overrides(
     if platform_section is not None and "model_runner" in platform_section:
         _warn_retired_model_runner(f"platforms.{platform}")
     platform_stages = platform_section.get("stages", []) if platform_section else []
+    if deploy.pipeline == "lingbot_world" and deploy.platforms:
+        from vllm_omni.config.lingbot_world import select_profile
+
+        platform_stages = [*platform_stages, *select_profile(deploy.platforms, platform, cli_overrides)]
     base_by_id = {s.stage_id: s for s in deploy.stages}
 
     for ps in platform_stages:
@@ -1964,9 +1970,11 @@ def validate_stage_async_chunk_edges(pipeline: PipelineConfig, deploy: DeployCon
 def merge_pipeline_deploy(
     pipeline: PipelineConfig,
     deploy: DeployConfig,
+    *,
+    cli_overrides: dict[str, Any] | None = None,
 ) -> list[StageConfig]:
     """Merge pipeline + deploy + platform overrides → list[StageConfig]."""
-    deploy = _apply_platform_overrides(deploy)
+    deploy = _apply_platform_overrides(deploy, cli_overrides=cli_overrides)
     deploy_by_id = {s.stage_id: s for s in deploy.stages}
 
     # NOTE: The CLI override is applied to the Deployconfig for async chunk prior

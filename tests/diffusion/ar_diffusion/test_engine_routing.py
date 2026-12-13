@@ -118,14 +118,14 @@ def resolve_deploy(tmp_path, monkeypatch):
         monkeypatch.delenv(current_omni_platform.device_control_env_var, raising=False)
     monkeypatch.setattr(current_omni_platform, "get_device_count", lambda: 16)
 
-    def resolve(deploy_path: str | Path) -> OmniDiffusionConfig:
+    def resolve(deploy_path: str | Path, stage_overrides=None) -> OmniDiffusionConfig:
         model = str(tmp_path)
         resolution = resolve_omni_config(
             model,
             trust_remote_code=False,
             deploy_config_path=str(deploy_path),
             cli_overrides=None,
-            stage_overrides=None,
+            stage_overrides=stage_overrides,
             strategy_config_path=None,
         )
         [stage] = resolution.stage_configs
@@ -152,40 +152,45 @@ def test_shipped_deploy_resolves_default_engine_with_explicit_ar_runner(resolve_
 
 
 @pytest.mark.parametrize(
-    ("deploy", "platform", "degree"),
+    ("profile", "platform", "degree"),
     [
-        pytest.param("lingbot_world_v2_stepwise.yaml", "cuda", 1, id="single-cuda"),
-        pytest.param("lingbot_world_v2_stepwise.yaml", "npu", 1, id="single-npu"),
-        pytest.param("lingbot_world_v2_stepwise_multi.yaml", "cuda", 2, id="multi-cuda"),
-        pytest.param("lingbot_world_v2_stepwise_multi.yaml", "npu", 4, id="multi-npu"),
+        ("auto", "cuda", 1),
+        ("single", "cuda", 1),
+        ("single", "npu", 1),
+        ("sm90_sp2", "cuda", 2),
+        ("sm90_sp4", "cuda", 4),
+        ("bf16_sp2", "cuda", 2),
+        ("bf16_sp2", "rocm", 2),
+        ("a2_sp4", "npu", 4),
+        ("a2_sp8", "npu", 8),
     ],
 )
-def test_lingbot_stepwise_deploy_resolves_ar_engine_and_runner(resolve_deploy, monkeypatch, deploy, platform, degree):
+def test_lingbot_stepwise_deploy_resolves_ar_engine_and_runner(resolve_deploy, monkeypatch, profile, platform, degree):
     from vllm_omni.platforms import current_omni_platform
 
     monkeypatch.setattr(current_omni_platform, "device_name", platform)
-    config = resolve_deploy(get_deploy_config_path(deploy))
-    cuda_multi = platform == "cuda" and degree > 1
-    npu_multi = platform == "npu" and degree > 1
+    if profile == "auto":
+        monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+    stage_overrides = None if profile == "auto" else {"0": {"lingbot_profile": profile}}
+    config = resolve_deploy(get_deploy_config_path("lingbot_world_v2_stepwise.yaml"), stage_overrides)
+    sm90 = profile.startswith("sm90_")
+    npu_multi = profile.startswith("a2_")
     parallel = config.parallel_config
     assert parallel.ulysses_degree == parallel.sequence_parallel_size == config.num_gpus == degree
     assert parallel.tensor_parallel_size == parallel.ring_degree == 1
     assert config.dtype == torch.bfloat16
-    assert config.enforce_eager is (not cuda_multi)
+    assert config.enforce_eager is (not sm90 and profile != "bf16_sp2")
     assert config.enable_multithread_weight_load is (not npu_multi)
-    assert (config.quantization_config is not None) is cuda_multi
-    assert config.model_config.get("lingbot_sp_fast_path", False) is cuda_multi
+    assert (config.quantization_config is not None) is sm90
+    assert config.model_config.get("lingbot_sp_fast_path", False) is sm90
     assert config.model_config.get("lingbot_reuse_last_step_kv", False) is False
     kv = config.model_config["ar_diffusion_kv_config"]
     if npu_multi:
         assert not config.model_config.get("lingbot_vae_decode_fast_path")
         assert kv == {"gpu_memory_fraction": 0.1, "warmup_cudagraph": False}
-        assert config.diffusion_offload_config == {
-            "mode": "module",
-            "components": ["text_encoder"],
-            "pin_memory": False,
-        }
-    elif cuda_multi:
+        expected_offload = {"mode": "module", "components": ["text_encoder"], "pin_memory": False}
+        assert config.diffusion_offload_config == (expected_offload if degree == 4 else None)
+    elif sm90:
         assert config.diffusion_offload_config is None
         assert config.model_config["lingbot_vae_decode_fast_path"] == "fused"
         assert kv == {"gpu_memory_fraction": 0.6, "warmup_cudagraph": True, "superpage_tokens": 160}

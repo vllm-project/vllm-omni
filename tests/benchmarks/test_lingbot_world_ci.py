@@ -21,7 +21,7 @@ from vllm_omni.benchmarks.realtime_video.metrics import RegressionError
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 ROOT = Path(__file__).resolve().parents[2]
-STEPWISE_DEPLOY = "vllm_omni/deploy/lingbot_world_v2_stepwise_multi.yaml"
+STEPWISE_DEPLOY = "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml"
 
 
 # AMD coverage lives in test_amd_cpu_timing.py with main's shared CPU runner.
@@ -54,7 +54,7 @@ def test_rocm_profile_reuses_cuda_capture_workload():
         **{key: value for key, value in cuda.items() if key not in ("precision_baseline", "score_floors")},
         "platform": "rocm",
         "hardware": "MI300",
-        "deploy_config": "tests/e2e/accuracy/lingbot_world/configs/usp2_compiled.yaml",
+        "lingbot_profile": "bf16_sp2",
     }
 
 
@@ -194,11 +194,13 @@ def test_device_cleanup_cannot_accept_empty_or_invalid_device_populations(tmp_pa
 def test_server_initialization_and_stage_deadlines_use_the_explicit_profile_budget(timeout):
     settings = {
         "deploy_config": STEPWISE_DEPLOY,
+        "lingbot_profile": "sm90_sp2",
         "startup_timeout_s": timeout,
     }
     arguments = server_arguments(settings)
     assert dict(zip(arguments[::2], arguments[1::2])) == {
         "--deploy-config": str(ROOT / settings["deploy_config"]),
+        "--stage-overrides": json.dumps({"0": {"lingbot_profile": "sm90_sp2"}}),
         "--init-timeout": str(timeout),
         "--stage-init-timeout": str(timeout),
     }
@@ -361,7 +363,7 @@ def test_precision_checks_effective_npu_stage_dtype(tmp_path):
     from vllm_omni.config.stage_config import resolve_deploy_yaml
 
     deploy = resolve_deploy_yaml(ROOT / STEPWISE_DEPLOY)
-    deploy["platforms"]["npu"]["stages"][0]["dtype"] = "float16"
+    deploy["platforms"]["npu"]["lingbot_profiles"]["a2_sp4"]["stages"][0]["dtype"] = "float16"
     path = tmp_path / "deployment.yaml"
     path.write_text(yaml.safe_dump(deploy))
     with pytest.raises(RegressionError, match="bfloat16 deployment"):
@@ -663,7 +665,7 @@ def test_ready_evaluator_rejects_changed_opencv_without_reinstall(tmp_path, monk
     assert all(p.read_bytes() == value for p, value in original.items())
 
 
-@pytest.mark.parametrize(("platform", "cards"), [("cuda", 2), ("npu", 4)])
+@pytest.mark.parametrize(("platform", "cards"), [("cuda", 2), ("npu", 4), ("rocm", 2)])
 def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
     from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 
@@ -680,7 +682,8 @@ def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
         assert "H100" in control["baseline"] and "baseline" not in candidate
         assert control["name"] != candidate["name"]
         assert f"recipe={candidate['name']}" in candidate["metadata"]
-        assert reference["server_params"]["serve_args"]["deploy-config"].endswith("/usp2_compiled.yaml")
+        assert reference["server_params"]["serve_args"]["deploy-config"] == STEPWISE_DEPLOY
+        assert reference["server_params"]["stage_overrides"] == {"0": {"lingbot_profile": "bf16_sp2"}}
         excluded = {"baseline", "name", "metadata", "result_record"}
         assert {k: v for k, v in candidate.items() if k not in excluded} == {
             k: v for k, v in control.items() if k not in excluded
@@ -697,7 +700,15 @@ def test_accuracy_and_perf_use_the_same_actual_device_topology(platform, cards):
     assert profile["cards"] == profile["dies"] == profile.get("reserved_cards", cards) == cards
     args = server_arguments(profile)
     assert args[args.index("--deploy-config") + 1] == str(ROOT / STEPWISE_DEPLOY)
-    deploy = _apply_platform_overrides(load_deploy_config(ROOT / STEPWISE_DEPLOY), platform=platform)
+    overrides = json.loads(args[args.index("--stage-overrides") + 1])
+    assert (
+        overrides == entry["server_params"]["stage_overrides"] == {"0": {"lingbot_profile": profile["lingbot_profile"]}}
+    )
+    deploy = _apply_platform_overrides(
+        load_deploy_config(ROOT / STEPWISE_DEPLOY),
+        platform=platform,
+        cli_overrides={"stage_0_lingbot_profile": profile["lingbot_profile"]},
+    )
     (stage,) = deploy.stages
     (params,) = entry["benchmark_params"]
     assert deploy.dtype == "bfloat16"

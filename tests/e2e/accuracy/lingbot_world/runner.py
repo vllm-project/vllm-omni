@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -55,6 +56,8 @@ def server_arguments(settings: dict[str, Any]) -> list[str]:
     return [
         "--deploy-config",
         str(ROOT / settings["deploy_config"]),
+        "--stage-overrides",
+        json.dumps({"0": {"lingbot_profile": settings["lingbot_profile"]}}),
         "--init-timeout",
         timeout,
         "--stage-init-timeout",
@@ -131,7 +134,9 @@ def _capture(model: Path, destination: Path, settings: dict[str, Any]) -> None:
     from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config
 
     deploy = load_deploy_config(ROOT / settings["deploy_config"])
-    (stage,) = _apply_platform_overrides(deploy, platform=settings["platform"]).stages
+    (stage,) = _apply_platform_overrides(
+        deploy, platform=settings["platform"], cli_overrides={"stage_0_lingbot_profile": settings["lingbot_profile"]}
+    ).stages
     config = stage.engine_extras["model_config"]
     height, width = config["ar_diffusion_height"], config["ar_diffusion_width"]
     if (height, width) != (settings["height"], settings["width"]):
@@ -243,16 +248,11 @@ def generation_paths(settings):
 
 def generation_contract(settings):
     """Retain model, workload and topology identity with raw candidate data."""
-    import yaml
-
-    deploy = ROOT / settings["deploy_config"]
-    base = yaml.safe_load(deploy.read_text()).get("base_config")
     return {
         "profile": read_json(settings["profile_path"]),
         "capture_recipe": dict(CAPTURE_RECIPE),
         "model_assets_sha256": sha256(ROOT / "tests/e2e/accuracy/lingbot_world/assets.lock.json"),
-        "deploy_sha256": sha256(deploy),
-        **({"base_deploy_sha256": sha256(deploy.parent / base)} if base else {}),
+        "deploy_sha256": sha256(ROOT / settings["deploy_config"]),
         "engine_environment": dict(ENGINE_ENVIRONMENT),
         "hardware": {name: settings[name] for name in ("platform", "hardware", "cards", "dies")},
     }

@@ -2090,12 +2090,10 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
     from tests.dfx.perf.scripts import run_benchmark as runner
     from vllm_omni.benchmarks.realtime_video.serving import build_serve_args
 
-    npu_profile = Path(__file__).parents[3] / "e2e/accuracy/lingbot_world/configs/npu.json"
-    npu_deploy = Path(json.loads(npu_profile.read_text())["deploy_config"]).name
     expected = [
-        ("cuda", "H100", 2, "usp2_compiled.yaml"),
-        ("npu", "A2", 4, npu_deploy),
-        ("rocm", "MI325", 2, "usp2_compiled.yaml"),
+        ("cuda", "H100", 2, "bf16_sp2"),
+        ("npu", "A2", 4, "a2_sp4"),
+        ("rocm", "MI325", 2, "bf16_sp2"),
     ]
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
     assert len(configs) == 3
@@ -2119,9 +2117,12 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         return _realtime_video_perf_record()
 
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
-    for config, (platform, resource, cards, deploy) in zip(configs, expected, strict=True):
+    for config, (platform, resource, cards, profile) in zip(configs, expected, strict=True):
         assert config["mark"][0]["hardware_marks"] == {"res": {platform: resource}, "num_cards": cards}
-        assert config["server_params"]["serve_args"]["deploy-config"].endswith(deploy)
+        assert (
+            config["server_params"]["serve_args"]["deploy-config"] == "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml"
+        )
+        assert config["server_params"]["stage_overrides"] == {"0": {"lingbot_profile": profile}}
         params = config["benchmark_params"][0]
         # ROCm collects MI300 numbers before any MI300 reference exists.
         assert set(params.get("baseline", {})) == (set() if platform == "rocm" else {resource})
