@@ -1252,6 +1252,16 @@ def test_rife_model_inference_runs_on_dummy_tensors():
     assert torch.isfinite(output).all()
 
 
+def test_rife_model_inference_at_half_scale():
+    model = rife_interpolator.Model().eval()
+    img = torch.zeros(1, 3, 32, 32)
+
+    output = model.inference(img, img, scale=0.5)
+
+    assert output.shape == (1, 3, 32, 32)
+    assert torch.isfinite(output).all()
+
+
 def test_frame_interpolator_runs_actual_torch_tensor_path(monkeypatch):
     model = rife_interpolator.Model().eval()
     interpolator = rife_interpolator.FrameInterpolator()

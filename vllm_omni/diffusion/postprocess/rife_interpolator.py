@@ -125,12 +125,14 @@ class IFBlock(nn.Module):
         flow: torch.Tensor | None = None,
         scale: float = 1.0,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        x = F.interpolate(x, scale_factor=1.0 / scale, mode="bilinear", align_corners=False)
+        output_size = x.shape[-2:]
+        scaled_size = tuple(max(1, int(dim / scale)) for dim in output_size)
+        x = F.interpolate(x, size=scaled_size, mode="bilinear", align_corners=False)
         if flow is not None:
             flow = (
                 F.interpolate(
                     flow,
-                    scale_factor=1.0 / scale,
+                    size=scaled_size,
                     mode="bilinear",
                     align_corners=False,
                 )
@@ -140,8 +142,8 @@ class IFBlock(nn.Module):
             x = torch.cat((x, flow), 1)
         feat = self.conv0(x)
         feat = self.convblock(feat)
-        tmp = self.lastconv(feat)
-        tmp = F.interpolate(tmp, scale_factor=scale, mode="bilinear", align_corners=False)
+        tmp = self.lastconv(feat)[..., : scaled_size[0], : scaled_size[1]]
+        tmp = F.interpolate(tmp, size=output_size, mode="bilinear", align_corners=False)
         flow = tmp[:, :4] * scale
         mask = tmp[:, 4:5]
         feat = tmp[:, 5:]
