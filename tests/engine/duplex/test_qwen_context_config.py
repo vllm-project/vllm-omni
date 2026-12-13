@@ -65,8 +65,6 @@ def test_documented_context_overlay_loads_duplex_deployment(tmp_path):
     guide = (repo / "docs/serving/realtime_duplex_api.md").read_text()
     section = guide.split("### Qwen long-session context policies (experimental)", 1)[1]
     example = section.split("```yaml\n", 1)[1].split("```", 1)[0]
-    # Copy the deployment profiles beside the extracted example, matching the
-    # documented relative-base layout without writing into the source tree.
     for profile in (repo / "vllm_omni/deploy").glob("*.yaml"):
         (tmp_path / profile.name).write_text(profile.read_text())
     path = tmp_path / "context-memory.yaml"

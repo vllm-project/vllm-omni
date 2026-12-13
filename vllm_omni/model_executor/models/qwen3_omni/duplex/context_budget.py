@@ -40,9 +40,6 @@ class BudgetSelection:
 
 
 def whole_turns(messages: Sequence[dict[str, object]]) -> list[list[dict[str, object]]]:
-    # System instructions are mandatory but do not answer a user. Group the
-    # exchange across intervening system messages; flattening below restores
-    # source order instead of moving those instructions around.
     turns: list[list[dict[str, object]]] = []
     active: list[dict[str, object]] | None = None
     for message in messages:
@@ -77,8 +74,6 @@ def select_history(
     user_turns = [i for i, turn in enumerate(turns) if turn[0].get("role") == "user"]
     if user_turns:
         mandatory.add(user_turns[-1])
-    # Pending tool pairs live outside history. Keep the user turn they refer to,
-    # even when a newer user turn or a system message follows them.
     for tool in tool_turns:
         anchor = tool.get("history_len")
         if isinstance(anchor, int):
@@ -104,8 +99,6 @@ def select_history(
             f"Mandatory Qwen input needs {tokens} tokens plus {generation_tokens} output tokens; limit is {limit}",
             code="context_budget_exceeded",
         )
-    # Most sessions fit without selection. Avoid a processor pass for every
-    # historical turn in that common case, and prefer verbatim text to memory.
     all_indices = mandatory | set(user_turns)
     all_messages = flatten(all_indices)
     all_tokens = count(all_messages, None)
@@ -115,13 +108,10 @@ def select_history(
         return tuple(ref for i, ref in enumerate(sources) if i not in kept)
 
     missing = omitted_sources(all_messages)
-    # A media payload may have expired while its transcript is still covered
-    # by memory. Fitting the remaining raw messages does not replace that memory.
     summary_needed = summary is not None and bool(set(summary.sources) & set(missing))
     if all_tokens is not None and all_tokens <= available and not summary_needed:
         return BudgetSelection(all_messages, None, all_tokens, missing)
     optional = [i for i in reversed(user_turns) if i not in mandatory]
-    # Give one recent verbatim turn priority over memory.
     if optional:
         trial = selected | {optional[0]}
         cost = count(flatten(trial), None)

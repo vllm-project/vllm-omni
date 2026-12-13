@@ -44,8 +44,6 @@ def qwen_processor(qwen_processor_source, record_testsuite_property):
     assert processor.image_token == "<|image_pad|>"
     record_testsuite_property("qwen3_omni_processor_model", PROCESSOR_MODEL)
     record_testsuite_property("qwen3_omni_processor_requested_revision", PROCESSOR_REVISION)
-    # Transformers ignores revision for local directories. The path is useful
-    # provenance, but even a snapshot-shaped directory does not verify its bytes.
     record_testsuite_property(
         "qwen3_omni_processor_revision",
         PROCESSOR_REVISION if qwen_processor_source == PROCESSOR_MODEL else "unverified-local-assets",

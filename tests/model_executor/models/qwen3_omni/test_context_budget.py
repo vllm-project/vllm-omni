@@ -15,7 +15,6 @@ def _messages(*roles):
 
 
 def _cost(messages, summary):
-    # Ten tokens per message makes budget boundaries independent of tokenizer.
     return 10 * len(messages) + (15 if summary else 0)
 
 
@@ -112,11 +111,9 @@ def test_overflow_selection_uses_sublinear_processor_probes():
         calls += 1
         return _cost(candidate, summary)
 
-    # Mandatory current user (10) + newest optional turn (20) + 39 more turns (780) = 810.
     selected = select_history(messages, limit=830, generation_tokens=20, count=counting_cost)
     assert selected.prompt_tokens == 810
     assert selected.messages == messages[-(1 + 40 * 2) :]
-    # Mandatory + all-turns fast path + newest optional + exponential/binary search.
     assert calls <= 15
 
 

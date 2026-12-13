@@ -83,7 +83,6 @@ class AppendAttempt:
     on_append_prepared: Callable[[], None] | None = None
     #: Last chance to call the append off, checked once the predecessor is done.
     before_append: Callable[[], bool] | None = None
-    #: Input eligibility consumed before this append; restored on retryable admission rejection.
     unanswered_source_ids: tuple[int, ...] = ()
     tool_followup_only: bool = False
 
@@ -277,7 +276,6 @@ class AppendAttempt:
         except DuplexToolFollowupExpiredError as exc:
             self.abandon(reason=exc.code)
             self.out.emit_error(exc.code, str(exc), retryable=False)
-            # Only this continuation was called off. Queued successors may submit.
             return True
         except (DuplexInputCapacityError, DuplexContextChangedError) as exc:
             self.abandon(reason=exc.code, discard_pcm=isinstance(exc, DuplexWeightSyncInProgressError))

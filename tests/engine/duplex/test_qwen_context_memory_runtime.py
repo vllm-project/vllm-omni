@@ -127,8 +127,6 @@ _FACTS = (
 
 
 def _runtime() -> DuplexSessionRuntimeConfig:
-    # This processor counts characters as tokens. Allow the full summary task
-    # plus an exchange, while the longer seeded history still requires eviction.
     return DuplexSessionRuntimeConfig(
         qwen_context_policy="budget_summary",
         qwen_context_max_tokens=1600,
@@ -248,7 +246,6 @@ async def test_stale_tool_result_does_not_block_next_turn(policy, mutation, bare
 
         if bare_followup:
             h.submit(CreateResponse())
-            # The next control must get past the rejected follow-up in wire order.
             h.submit(UpdateSession(patch={"max_response_output_tokens": 64}))
             events = await h.settle()
             assert [event.code for event in events if event.type == "error"] == ["context_source_unavailable"]
@@ -467,7 +464,6 @@ async def test_budget_overflow_retries_same_input_with_lower_output_limit(input_
         sources = h.session.history_snapshot().source_ids
         assert len(sources) == 1
 
-        # A 1599-token reserve leaves just one input token in the 1600-token context.
         events = await h.run(UpdateSession(patch={"max_response_output_tokens": 1599}))
         assert not [event for event in events if event.type == "error"]
         events = await h.run(CreateResponse())
@@ -859,7 +855,6 @@ async def test_calibrated_playback_cutoff_controls_summary_source(played_ms, ack
             await h.run(AckPlayback(response_id=response_id, played_ms=played_ms))
         events = await h.run(TruncateItem(item_id=f"item_{response_id}", audio_end_ms=played_ms))
         assert not [event for event in events if event.type == "error"]
-        # A late full ACK cannot undo the authoritative hard cutoff.
         await h.run(AckPlayback(response_id=response_id, played_ms=2000))
         history_text = str(h.session.history_snapshot().messages)
         assert (first in history_text) is (played_ms >= 1000)
@@ -870,7 +865,7 @@ async def test_calibrated_playback_cutoff_controls_summary_source(played_ms, ack
         await _respond(h)
         request = await _wait_auxiliary(h)
         prompt = request.prompt["prompt"]
-        assert "MARKER_ALPHA the access code" in prompt  # Independent positive control.
+        assert "MARKER_ALPHA the access code" in prompt
         assert (first in prompt) is (played_ms >= 1000)
         assert (second in prompt) is (played_ms == 2000)
     finally:

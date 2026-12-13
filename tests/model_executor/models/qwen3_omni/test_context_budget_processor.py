@@ -245,8 +245,6 @@ def test_tool_sources_survive_retry_and_retire_on_commit(processor):
 
 def test_expiring_tool_sources_preserves_calls_received_during_submission(processor):
     plugin = _plugin(processor)
-    # Every old anchor falls outside the captured history. More expire at once
-    # than fit in the bounded list used to reject late results.
     runtime = {CONTEXT_TOOL_INPUT: (DuplexSourceRef(10, 1),)}
     for index in range(70):
         runtime = plugin.note_published_function_call(runtime, call_id=f"old-{index}", history_len=1)
@@ -263,8 +261,6 @@ def test_expiring_tool_sources_preserves_calls_received_during_submission(proces
     assert set(result["qwen_call_anchors"]) == {"new"}
     assert {"old-0", "old-1", "new"} <= set(result[CONTEXT_TOOL_SOURCES])
     assert len(result[CONTEXT_TOOL_SOURCES]) == 71
-    # old-1 rolled out of the 64-entry expired list; keeping its origin lets a
-    # later source deletion retire a late result instead of admitting it stale.
     assert "old-1" not in result["qwen_expired_call_ids"]
     late = plugin.runtime_config_for_function_output(
         DuplexSessionConfig(model="qwen"),
@@ -392,7 +388,6 @@ def test_budget_selects_whole_turns_with_deployed_media_limit(processor, policy,
     else:
         assert retained.getpixel((0, 0)) == (2, 0, 0)
 
-    # Both user items are mandatory when no assistant has answered between them.
     with pytest.raises(DuplexInputCapacityError, match="media"):
         _plan(plugin, [old, dict(current, _src=1)])
 
@@ -456,8 +451,6 @@ def test_mandatory_context_and_complete_turns_survive_real_token_boundary(proces
                 ],
             }
         ]
-    # Keep the system instruction and current input, plus the original complete
-    # exchange when a pending continuation makes that older exchange mandatory.
     mandatory = [message for i, message in enumerate(messages) if i in ({0, 1, 2, 7} if pending_tool else {1, 7})]
     reference = _plan(_plugin(processor), mandatory, context=context).prompt
     count = _engine_tokens(engine_processor, reference)

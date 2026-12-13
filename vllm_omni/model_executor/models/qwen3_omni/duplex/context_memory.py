@@ -54,8 +54,6 @@ class QwenContextMemory:
     ledger: DuplexContextLedger | None = None
     summary: ContextSummary | None = None
     omitted: tuple[DuplexSourceRef, ...] = ()
-    # One attempted identity, not an ever-growing set of failures. New evidence
-    # permits another attempt; unrelated appends and input preemption do not.
     attempted: tuple[tuple[DuplexSourceRef, ...], int | None] | None = None
 
     def matches(self, sources: tuple[DuplexSourceRef, ...]) -> bool:
@@ -72,7 +70,6 @@ class _SummaryProcessor(Protocol):
 
 
 def _memory(state: DuplexModelSessionState) -> QwenContextMemory:
-    # Session state imports the memory dataclass, so defer this type check.
     from vllm_omni.model_executor.models.qwen3_omni.duplex.session import QwenDuplexSessionState
 
     if not isinstance(state, QwenDuplexSessionState):
@@ -89,8 +86,6 @@ def _pending_turns(memory: QwenContextMemory) -> tuple[_SummaryTurn, ...]:
     indexed = [dict(message, _src=i) for i, message in enumerate(snapshot.messages)]
     result = []
     for turn in whole_turns(indexed):
-        # Only committed exchanges have an assistant boundary. Empty assistant
-        # text remains a boundary and never restores an unheard continuation.
         if turn[0].get("role") != "user" or turn[-1].get("role") != "assistant":
             continue
         refs = tuple(
@@ -176,8 +171,6 @@ class QwenContextMemoryMixin:
         if not turns or key == memory.attempted:
             return None
         memory.attempted = key
-        # Capture immutable text and source identities before yielding. The
-        # worker receives no session state, ledger or mutable snapshot.
         return await asyncio.to_thread(self._prepare_summary, turns, previous)
 
     def _prepare_summary(
@@ -185,7 +178,6 @@ class QwenContextMemoryMixin:
     ) -> DuplexAuxiliaryRequest | None:
         config = self._context_config
         output_limit = config.qwen_summary_max_tokens
-        # The input cap is independent of the complete deployment context cap.
         input_limit = min(
             config.qwen_summary_input_max_tokens,
             min(config.qwen_context_max_tokens or self.max_model_len, self.max_model_len) - output_limit,
@@ -222,13 +214,9 @@ class QwenContextMemoryMixin:
                     ),
                 },
             ]
-            # Keep the checkpoint's ordinary assistant prefix, as in the
-            # interactive prompt. Forcing an empty thinking block makes this
-            # Instruct checkpoint continue/copy the transcript instead.
             rendered = self.processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
             tokens = self.processor.tokenizer(text=[rendered], add_special_tokens=False)["input_ids"][0]
             if len(tokens) > input_limit:
-                # An indivisible oversized exchange is left out, never sliced.
                 if selected:
                     break
                 continue

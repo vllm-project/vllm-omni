@@ -1372,7 +1372,6 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
                         if binding_id not in included_audio and binding_id not in turn_audio:
                             audio_message = {"role": "user", "audio_payload": binding[1], "_src": src}
                             if self.uses_context_ledger and len(binding[0]) > 1:
-                                # One rendered PCM payload can depend on several source commits.
                                 contents = {id(content) for content in binding[0]}
                                 audio_message["_audio_sources"] = tuple(
                                     i for i, item in enumerate(history) if id(item.get("content")) in contents
@@ -1604,8 +1603,6 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
             return None
         count_audio = []
         if mm.get("audio"):
-            # Match vLLM Qwen's _get_hf_mm_inputs: HF alone drops a partial
-            # final feature frame. Pad only counting inputs, never submitted PCM.
             hop = self.processor.feature_extractor.hop_length
             count_audio = [
                 np.pad(audio, (0, (-len(audio)) % hop)) if len(audio) % hop else audio for audio, _ in mm["audio"]
@@ -1620,8 +1617,6 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
         return int(processed["input_ids"].shape[-1])
 
     async def prepare_append_plan(self, **kwargs):
-        # History mutation has already happened on the session loop. The worker
-        # owns this snapshot and never reads or mutates live session state.
         snapshot = copy.deepcopy(kwargs)
         return await asyncio.to_thread(self.plan_append, **snapshot)
 
@@ -1642,9 +1637,6 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
             raise DuplexRuntimeConfigError("Qwen generation requires a committed audio turn")
         history = session_config.get("qwen_messages")
         if history is None and has_audio:
-            # Nothing prepared the conversation, so the committed payload is
-            # the whole turn. An empty prepared list is not that: it means the
-            # preparation ran and found nothing to say.
             history = [{"role": "user", "audio_payload": payload}]
         if not history:
             if not self.uses_context_ledger and self._history_runtime.behavior.overflow == "reject":
@@ -1652,17 +1644,12 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
                     "Full history has no effective input after source deletion", code="response_create_without_input"
                 )
             raise DuplexRuntimeConfigError("Qwen generation requires committed audio or conversation history")
-        # A pair still in flight belongs to a response whose answer is not in
-        # history yet. Put it back on the waiting list so this prompt uses the
-        # same splice. The response id stays, so that response's ACK can drop it.
         folded = [
             *self._collect_tool_turns(runtime_config.get("qwen_tool_turns_inflight")),
             *self._collect_tool_turns(session_config.get("qwen_tool_turns")),
         ]
         selection = None
         if self.uses_context_ledger:
-            # A missing media-bearing owner must not let a pending tool result
-            # attach itself to an unrelated earlier user turn.
             conversation = session_config.get("conversation", [])
             available_sources = {m.get("_src") for m in history}
             source_refs = session_config.get(CONTEXT_SOURCES, ())
@@ -1819,7 +1806,6 @@ class Qwen3OmniDuplexPlugin(QwenContextMemoryMixin, DuplexModelPlugin):
                     anchors, history_len=len(conversation), window=self._tool_anchor_window
                 )
             else:
-                # A published call belongs to the last user run before its anchor.
                 user_sources = [i for i, m in enumerate(conversation) if m.get("role") == "user"]
                 kept_anchors = {}
                 expired_anchors = []
