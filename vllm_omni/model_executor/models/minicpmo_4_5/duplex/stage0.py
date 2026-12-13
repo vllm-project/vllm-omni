@@ -206,7 +206,8 @@ class _MiniCPMO45CarriedWindow:
 
     def unpack(self) -> list[_MiniCPMO45WindowUnit]:
         if self.units is not None or self.embeds is None:
-            return list(self.units or ())
+            # Sequence numbers and sampling snapshots belong to the source epoch.
+            return [_MiniCPMO45WindowUnit(unit.embeds, unit.token_ids) for unit in self.units or ()]
         parts = iter(self.embeds.to(self.device, non_blocking=True).split(self.rows))
         return [
             _MiniCPMO45WindowUnit(embeds=[next(parts) for _ in range(size)], token_ids=ids)
@@ -1179,7 +1180,14 @@ class MiniCPMO45Stage0DuplexRuntime:
         drop_units = max(0, int(raw_drop_units)) if isinstance(raw_drop_units, int) else 0
         in_place = tail_rb.get("in_place") is True
 
-        closed_units = [*state.carried_window_units, *state.window_units]
+        carried = list(state.carried_window_units)
+        lengths = tail_rb.get("carried_unit_lengths", [])
+        if [len(unit.token_ids) for unit in carried] != lengths:
+            raise _UnrecoverableWindowError("MiniCPM-o tail rollback has inconsistent carried units")
+        if carried:
+            carried[-1] = copy.copy(carried[-1])
+            self._end_carried_speech_with_listen(carried[-1])
+        closed_units = [*carried, *state.window_units]
         kept_units = closed_units[:kept_count]
         rolled_units = closed_units[kept_count:]
         if state.pending_window_unit is not None:
@@ -1443,14 +1451,13 @@ class MiniCPMO45Stage0DuplexRuntime:
     ) -> None:
         """Keep host-side sampling snapshots for evicted units still eligible for rollback."""
         floor = plan.get("playback_rollback_floor_seq")
-        if not evicted or not isinstance(floor, int):
+        if not isinstance(floor, int):
             return
-        idle = range(*plan.get("playback_rollback_idle_range", (0, 0)))
         history = state.evicted_sampling_history
-        history.prune(floor, idle)
+        history.prune(floor, plan.get("playback_rollback_idle_ranges", []))
         for unit in evicted:
-            if unit.seq is not None and unit.seq > floor and unit.seq not in idle:
-                history[unit.seq] = unit.history_before
+            if unit.seq is not None:
+                history.record(unit.seq, unit.history_before, floor)
 
     def _filler_units(self, lengths: list[Any], count: int) -> list[_MiniCPMO45WindowUnit]:
         """``count`` units of <|listen|> with the planned lengths, for carried units this side lacks."""
@@ -1512,6 +1519,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             state.pending_speech_context = False
             state.pending_speech_response_open = False
         if stage0_window.get("replace") is not True:
+            self._retain_evicted_history(state, [], stage0_window)
             return None
         try:
             drop_units = max(0, int(stage0_window.get("drop_units", 0)))

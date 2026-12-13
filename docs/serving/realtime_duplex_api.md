@@ -2793,7 +2793,9 @@ send its ID explicitly to acknowledge it. With no identifiable target, an ordina
 the current playback cursor; a hard ACK (`truncate: true`) returns `bad_event`
 before changing history or playback. Explicitly naming a non-response item still returns
 `playback_item_not_found`. The `truncate` flag is preserved through command
-translation, including the legacy `audio.playback_ack` alias. Once a
+translation, including the legacy `audio.playback_ack` alias. A
+`turn.signal` with `event: "playback_ack"` takes the same ACK fields inside
+`payload` and emits both `playback.acknowledged` and `turn.event` on success. Once a
 hard-stopped response finishes generating, it no longer blocks `response.create`,
 including while its history-calibration evidence is retained. An ordinary
 partial ACK still means playback is in progress.

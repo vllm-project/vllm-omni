@@ -60,7 +60,7 @@ unit in the sink page.
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -485,40 +485,58 @@ _Checkpoint = TypeVar("_Checkpoint")
 class EvictionCheckpoints(OrderedDict[int, _Checkpoint]):
     """Sampling or context history still reachable by a playback rollback."""
 
-    _idle_stop = 0
+    def __init__(self) -> None:
+        super().__init__()
+        self._idle: deque[tuple[int, int]] = deque()
+        self._last_evicted = 0
 
-    def prune(self, floor: int, idle: range) -> None:
+    def clear(self) -> None:
+        super().clear()
+        self._idle.clear()
+        self._last_evicted = 0
+
+    def prune(self, floor: int, idle_ranges: list[tuple[int, int]]) -> None:
         while self and next(iter(self)) <= floor:
             self.popitem(last=False)
-        if self and idle:
-            # Each newly settled sequence is visited at most once as the gap grows.
-            stop = min(idle.stop, next(reversed(self)) + 1)
-            for seq in range(max(idle.start, self._idle_stop), stop):
+        while self._idle and self._idle[0][1] <= floor + 1:
+            self._idle.popleft()
+        for start, stop in idle_ranges:
+            # Decisions can arrive before or after the oldest resident unit
+            # is evicted. Retire existing snapshots and remember future evictions.
+            for seq in range(max(start, floor + 1), min(stop, self._last_evicted + 1)):
                 self.pop(seq, None)
-        if idle:
-            self._idle_stop = idle.stop
+            start = max(start, self._last_evicted + 1, floor + 1)
+            if start < stop:
+                if self._idle and self._idle[-1][1] == start:
+                    start, _ = self._idle.pop()
+                self._idle.append((start, stop))
+
+    def record(self, seq: int, value: _Checkpoint, floor: int) -> None:
+        self._last_evicted = seq
+        while self._idle and self._idle[0][1] <= seq:
+            self._idle.popleft()
+        if seq > floor and (not self._idle or seq < self._idle[0][0]):
+            self[seq] = value
 
 
 def record_window_eviction(
     session: Request,
     evicted: list[dict[str, Any]],
     floor: int,
-    idle: range,
+    idle_ranges: list[tuple[int, int]],
     *,
     previous_max: int | None = None,
 ) -> list[int]:
     """Retain rollback boundaries for evicted units still owned by playback."""
     previous = list(getattr(session, "_minicpmo45_window_previous_token_ids", ())) if previous_max is not None else []
-    if not evicted:
-        return previous
     checkpoints = getattr(session, "_minicpmo45_evicted_previous", None)
     if checkpoints is None:
         checkpoints = session._minicpmo45_evicted_previous = EvictionCheckpoints()
-    checkpoints.prune(floor, idle)
+    checkpoints.prune(floor, idle_ranges)
     for unit in evicted:
         unit_seq = unit.get("seq")
-        if isinstance(unit_seq, int) and unit_seq > floor and unit_seq not in idle:
-            checkpoints[unit_seq] = previous
+        if isinstance(unit_seq, int):
+            checkpoints.record(unit_seq, previous, floor)
         if previous_max is not None:
             previous = (previous + unit["generated_token_ids"])[-previous_max:] if previous_max > 0 else []
     return previous
@@ -647,8 +665,11 @@ def prepare_stage0_window(
         drop_count = max(0, len(units) - max_units)
         dropped_len = sum(int(unit["length"]) for unit in units[:drop_count])
     floor = duplex.get("playback_rollback_floor_seq", seq)
-    idle = duplex.get("playback_rollback_idle_range", (0, 0))
-    previous = record_window_eviction(session, units[:drop_count], floor, range(*idle), previous_max=previous_max)
+    idle_ranges = duplex.get("playback_rollback_idle_ranges", [])
+    if mode in {"basic", "context"}:
+        previous = record_window_eviction(session, units[:drop_count], floor, idle_ranges, previous_max=previous_max)
+        if not drop_count and not carried_units:
+            duplex["stage0_window"].update(playback_rollback_floor_seq=floor, playback_rollback_idle_ranges=idle_ranges)
     if mode == "context":
         marker = [
             int(token_id)
@@ -694,7 +715,7 @@ def prepare_stage0_window(
         "mode": mode,
         "drop_units": drop_count,
         "playback_rollback_floor_seq": floor,
-        "playback_rollback_idle_range": idle,
+        "playback_rollback_idle_ranges": idle_ranges,
         "dropped_tokens": dropped_len,
         "previous_token_ids": previous_ids,
         "previous_marker_token_ids": marker_ids,

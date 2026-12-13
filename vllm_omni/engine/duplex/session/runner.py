@@ -88,6 +88,7 @@ from vllm_omni.engine.duplex.events import (
     SessionExpired,
     SessionHeartbeatAck,
     SessionStats,
+    TurnEvent,
 )
 from vllm_omni.engine.duplex.plugin import (
     DuplexModelPlugin,
@@ -1324,9 +1325,13 @@ class DuplexSessionRunner:
     async def _on_command(self, command: DuplexCommand) -> None:
         session = self.session
         projector = self._require_projector()
-        if isinstance(command, SignalTurn) and command.event == "conversation.item.truncate":
+        playback_signal = isinstance(command, SignalTurn) and command.event == "playback_ack"
+        if isinstance(command, SignalTurn) and command.event in {"conversation.item.truncate", "playback_ack"}:
+            signal_payload = (
+                {**(command.signal_payload or {}), "type": "playback.ack"} if playback_signal else command.payload()
+            )
             try:
-                command = command_from_realtime({**command.payload(), "event_id": command.event_id})
+                command = command_from_realtime({**signal_payload, "event_id": command.event_id})
             except DuplexCommandError as exc:
                 self._emit_error(exc.code, str(exc), event_id=exc.event_id)
                 return
@@ -1429,6 +1434,8 @@ class DuplexSessionRunner:
                 require_audio_complete=self.ctx.history_calibration is not None,
             )
             self._emit_events(events)
+            if playback_signal and any(isinstance(event, PlaybackAcknowledged) for event in events):
+                self._emit_events([TurnEvent(event="playback_ack", turn_state=session.turn_state.value)])
             self._settle_playback_committed_answer(events)
             self.model.prune_submitted_unit_ledger()
             self._maybe_rearm_playback_deferred_silence()

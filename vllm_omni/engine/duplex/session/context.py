@@ -51,6 +51,7 @@ class SubmittedUnitAudioSpan:
     stage0_decided: str | None = None
     audio_start_ms: int | None = None
     audio_completed: bool = False
+    audio_end_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,9 +62,12 @@ class InterruptionPlaybackSnapshot:
     active_turn: int
     ack_received: bool
     acked_ms: int
+    playback_owner_turn: int | None
 
-    def heard(self, audio_start_ms: int | None) -> bool:
-        return audio_start_ms is not None and (not self.ack_received or audio_start_ms < self.acked_ms)
+    def heard(self, turn_id: int, audio_start_ms: int | None) -> bool:
+        return audio_start_ms is not None and (
+            not self.ack_received or (turn_id == self.playback_owner_turn and audio_start_ms < self.acked_ms)
+        )
 
 
 @dataclass(slots=True)

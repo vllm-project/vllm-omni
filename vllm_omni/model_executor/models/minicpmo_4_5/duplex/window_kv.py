@@ -691,6 +691,15 @@ class MiniCPMO45DuplexWindowPolicy:
 
         base_len = int(getattr(session, "num_computed_tokens", 0) or 0)
         prefix_tokens = int(runtime_config.get("duplex_window_prefix_tokens", 96) or 96)
+        if segment_output_ids is not None:
+            # Playback can rewind into the very first unit. A page containing
+            # both header and unit rows cannot be kept as a permanent KV sink.
+            physical_prefix = runtime_config.get("duplex_first_append_context_tokens")
+            if not isinstance(physical_prefix, int):
+                return None
+            prefix_tokens = physical_prefix
+            if prefix_tokens % block_size:
+                return None
         high_watermark = int(window.get("basic_window_high_tokens", 8000) or 8000)
         low_watermark = int(window.get("basic_window_low_tokens", 6000) or 6000)
 
@@ -922,11 +931,11 @@ class MiniCPMO45SchedulerWindowPolicy:
                     sliced_rec["is_interruption"] = bool(u.get("is_interruption", False))
                 new_units.append(sliced_rec)
         floor = duplex.get("playback_rollback_floor_seq", seq)
-        idle = duplex.get("playback_rollback_idle_range", (0, 0))
-        record_window_eviction(session, evicted_units, floor, range(*idle))
+        idle_ranges = duplex.get("playback_rollback_idle_ranges", [])
+        record_window_eviction(session, evicted_units, floor, idle_ranges)
         duplex["stage0_reanchor"].update(
             playback_rollback_floor_seq=floor,
-            playback_rollback_idle_range=idle,
+            playback_rollback_idle_ranges=idle_ranges,
         )
         session._minicpmo45_window_units = new_units
         session._minicpmo45_reanchor_sink_end = plan.sink_end
@@ -1210,6 +1219,9 @@ class MiniCPMO45SchedulerWindowPolicy:
         if first_unit_start < 0:
             return False, None
 
+        carry = getattr(session, "_minicpmo45_carried_window", None) if mode in {"basic", "context"} else None
+        carried = [carried_unit_record(unit) for unit in carry["units"]] if carry else []
+        closed_units = [*carried, *closed_units]
         min_cut_pos = int(getattr(session, "_minicpmo45_reanchor_sink_end", 0) or 0)
         plan: TailRollbackPlan | None = plan_tail_rollback(
             keep_seq=int(raw_keep_seq),
@@ -1223,6 +1235,8 @@ class MiniCPMO45SchedulerWindowPolicy:
 
         resulting_units = [dict(u) for u in plan.resulting_units]
         previous_ids = list(getattr(session, "_minicpmo45_window_previous_token_ids", ()))
+        if carry and mode == "context":
+            previous_ids = list(carry.get("previous", ()))
         checkpoints = getattr(session, "_minicpmo45_evicted_previous", {})
         first_resident_seq = plan.rolled_unit_inputs[0][0]
         evicted_seq = min((seq for seq in checkpoints if plan.keep_seq < seq < first_resident_seq), default=None)
@@ -1255,10 +1269,14 @@ class MiniCPMO45SchedulerWindowPolicy:
                 previous_ids = previous_ids[-previous_max:] if previous_max > 0 else []
 
         retained_units = resulting_units[drop_units:]
-        rebuild_prefix = drop_units > 0 or (
-            mode == "context"
-            and evicted_seq is not None
-            and previous_ids != session._minicpmo45_window_previous_token_ids
+        rebuild_prefix = (
+            bool(carry)
+            or drop_units > 0
+            or (
+                mode == "context"
+                and evicted_seq is not None
+                and previous_ids != session._minicpmo45_window_previous_token_ids
+            )
         )
         if rebuild_prefix:
             if mode == "context":
@@ -1307,6 +1325,8 @@ class MiniCPMO45SchedulerWindowPolicy:
             "new_tail_len": plan.new_tail_len,
         }
 
+        if carried:
+            tail_rollback_spec["carried_unit_lengths"] = [unit["length"] for unit in carried]
         if evicted_seq is not None:
             tail_rollback_spec["first_rolled_evicted_seq"] = evicted_seq
         replacement_len: int | None = None
@@ -1358,8 +1378,8 @@ class MiniCPMO45SchedulerWindowPolicy:
         if completed_terminator is not None:
             stage0_window["completed_terminator_token_id"] = int(completed_terminator)
         duplex["stage0_window"] = stage0_window
-        if checkpoints:
-            checkpoints.clear()  # The accepted interruption seals this playback ledger.
+        session._minicpmo45_carried_window = None
+        checkpoints.clear()  # The accepted interruption seals this playback ledger.
         session._minicpmo45_window_units = retained_units
         session._minicpmo45_window_open_start = final_open_start
         session._minicpmo45_window_planned = True
@@ -1381,12 +1401,7 @@ class MiniCPMO45SchedulerWindowPolicy:
         replay_enabled = duplex_window_replay_enabled(info)
         if replay_enabled:
             self.snapshot_window(request)
-        if (
-            isinstance(payload, dict)
-            and payload.get(INTERRUPTION_KEY) is True
-            and "rollback_after_seq" in payload
-            and getattr(request, "_minicpmo45_carried_window", None) is None
-        ):
+        if isinstance(payload, dict) and payload.get(INTERRUPTION_KEY) is True and "rollback_after_seq" in payload:
             rolled_back, rollback_replacement_len = self.apply_tail_rollback(
                 scheduler,
                 request,

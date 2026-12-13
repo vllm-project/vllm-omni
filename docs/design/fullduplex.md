@@ -1064,7 +1064,9 @@ for queue updates and the final validity check before delivery.
   audio immediately. While a response is running, `silence_continuation_max_lead_units`
   (adaptive default `2` once `playback.ack` is observed; `0` or `false` disables)
   bounds how many unacknowledged audio units synthetic silence continuation may
-  run ahead of client playback. Once playback catches up, clearing a partial
+  run ahead of client playback. Each unit with outstanding PCM consumes one
+  slot, even when it produces less audio than one input chunk period. Once
+  playback catches up, clearing a partial
   real input also lets a deferred silence continuation resume.
   On interruption, `ModelChannel` resolves `rollback_after_seq` from the
   per-unit audio span ledger against `playback.ack`. The rollback boundary
@@ -1073,12 +1075,12 @@ for queue updates and the final validity check before delivery.
   latest response even after generation ends and its playback cursor is released.
   The native truncate signal uses the same validation and playback update as
   the Realtime item command. Beyond the most recent 128 submissions, settled
-  units contribute only their audio start and input sequence, or the first
+  audio-producing units retain their input sequence and playback span, alongside the first
   synthetic boundary in a silent stretch. Real LISTENs in that stretch add no
   rollback points. The session compacts its ledger as stage results settle, even
-  when the client stops sending inputs. The next submission carries the idle
-  range so the scheduler and worker can release its checkpoints at eviction
-  while retaining the earlier checkpoints needed for a backward truncate.
+  when the client stops sending inputs. The next submission carries all newly
+  settled idle ranges. The scheduler and worker release their checkpoints
+  whether eviction precedes or follows that submission.
   Each unit enters the ledger before stage
   submission so early outputs can identify it. A failed submission removes
   its entry. When PCM arrives before the Stage-0 decisions, the session matches
@@ -1096,7 +1098,10 @@ for queue updates and the final validity check before delivery.
   repetition-penalty history outright, including synthetic units that decided LISTEN.
   Both window modes retain the sampling boundary for evicted units that playback
   can still roll back. In-place compaction ends at a unit the worker has already
-  closed. Evicting the unit currently being finalized uses prompt replacement.
+  closed. A header sharing a KV page with the first unit, eviction of the
+  unit currently being finalized, and placement of a carried window all use
+  prompt replacement. A barge-in after the audio has drained can still remove
+  silent synthetic units belonging to the completed response.
   If a context window already folded an
   unheard unit into its previous-text prefix, the scheduler replaces the
   prompt and the worker restores the sampling history before that unit.

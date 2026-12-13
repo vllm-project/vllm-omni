@@ -693,7 +693,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             token_offset_meta == 0
             and seq is not None
             and seq > 1
-            and state.replay_inputs
+            and (state.replay_inputs or duplex.get("stage0_window", {}).get("tail_rollback", {}).get("in_place"))
             and full_req_embeds.shape[0] < prompt_len
             and not result.get("stage0_window_replaced")
         ):

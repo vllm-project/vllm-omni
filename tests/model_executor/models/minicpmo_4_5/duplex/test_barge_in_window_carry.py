@@ -1669,7 +1669,8 @@ def test_tokenizerless_context_eviction_keeps_previous_text_inside_the_physical_
 
 
 @pytest.mark.parametrize("surplus", [0, 1])
-def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
+@pytest.mark.parametrize("in_place_control", [False, True])
+def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus, in_place_control):
     helper = _worker()
     helper.stage_padding_token_id = lambda: 99
     state = _state(
@@ -1680,7 +1681,8 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
     )
     state.pending_window_unit.seq = 3
     state.pending_window_unit.history_before = []
-    state.replay_inputs = {2: ([], 0, [], torch.zeros(0, 4))}
+    if not in_place_control:
+        state.replay_inputs = {2: ([], 0, [], torch.zeros(0, 4))}
     helper.take_staged_prefill = lambda *args: {
         "success": True,
         "inputs_embeds": torch.cat(_unit_of([14, 15]).embeds),
@@ -1702,6 +1704,7 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
         _omni_num_computed_tokens=0,
         duplex={
             "session_id": "mixed",
+            "stage0_window": {"tail_rollback": {"in_place": True}} if in_place_control else {},
             "open_input_start": 4,
             "data_plane": True,
             "payload": {},
@@ -1726,3 +1729,73 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus):
     )
     assert rollback["input_token_ids"] == [*expected[4:length], LISTEN, 2, 1]
     assert torch.equal(rollback["inputs_embeds"][: length - 4], embeds[4:length])
+
+
+@pytest.mark.parametrize("mode", ["basic", "context"])
+@pytest.mark.parametrize("trim", [False, True])
+def test_unowned_window_handoff_while_interrupting_first_unit(mode, trim):
+    sched = _scheduler()
+    old = _new_request(_stage0_id("s", 0))
+    old._minicpmo45_window_units = [dict(unit) for unit in CARRIED]
+    old._minicpmo45_window_previous_token_ids = [70]
+    sched.requests[old.request_id] = old
+    new = _new_request(_stage0_id("s", 1))
+    first = _first_input(new, mode)
+    first.update(session_window_owned=False, payload={"type": "audio", "is_speech": True})
+    _finish(sched, [old.request_id])
+    _start(sched, new)
+    update = _second_append(mode, high=19 if trim else 100, low=18, context_max_units=2 if trim else 24)
+    update.prompt_token_ids = [0] * 4
+    control = update.model_intermediate_buffer["duplex"]
+    control.update(
+        session_window_owned=False,
+        payload={"type": "text", "force_listen": True, "duplex_interruption": True, "rollback_after_seq": 0},
+    )
+    assert sched._update_request_as_session(new, update)
+    rb = control["stage0_window"]["tail_rollback"]
+    assert rb["carried_unit_lengths"] == [5, 6]
+    assert rb["keep_seq"] == 0 and not rb["in_place"]
+    assert rb["drop_units"] == (1 if trim else 0)
+    helper = _worker()
+    helper.unit_token_id = 1
+    helper.unit_end_token_id, helper.turn_eos_token_id = UNIT_END, TURN_EOS
+    helper.chunk_eos_token_id, helper.chunk_tts_eos_token_id = CHUNK_EOS, CHUNK_TTS_EOS
+    helper._special_token_ids = lambda: {}
+    first_ids = [10, 11, 41, CHUNK_EOS, UNIT_END]
+    last_ids = [20, 21, 22, 23, CHUNK_EOS, UNIT_END]
+    _keep(helper, "s", _state(window_units=[_unit_of(first_ids), _unit_of(last_ids)]))
+    pending = _unit(30, 6)
+    pending.seq = 1
+    pending.history_before = [71]
+    state = _state(
+        context_embeds=_unit_of([1, 2, 3]).embeds,
+        context_prefix_token_ids=[1, 2],
+        context_prefix_embeds=_unit_of([1, 2]).embeds,
+        context_suffix_token_ids=[3],
+        context_suffix_embeds=_unit_of([3]).embeds,
+        pending_window_unit=pending,
+        generated_tokens=[71, 40],
+    )
+    _hand(helper, "s", state)
+    result = helper._build_tail_rollback_prefill(
+        state, rb, seq=2, append_identity=(1, 2), force_listen=True, start_time=0.0
+    )
+    previous = [*MARKER, 70, *([41] if trim else [])] if mode == "context" else []
+    expected = [
+        1,
+        2,
+        *previous,
+        3,
+        *([] if trim else first_ids),
+        *last_ids[:-2],
+        LISTEN,
+        UNIT_END,
+        *range(30, 36),
+        LISTEN,
+        UNIT_END,
+        1,
+    ]
+    assert result["input_token_ids"] == result["inputs_embeds"][:, 0].tolist() == expected
+    assert len(new.prompt_token_ids) == len(expected)
+    assert state.generated_tokens == [71]
+    assert new._minicpmo45_window_units[-1]["generated_token_ids"] == []

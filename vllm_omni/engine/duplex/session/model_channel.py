@@ -93,6 +93,7 @@ class _PlaybackBoundary:
     turn_id: int
     seq: int
     audio_start_ms: int | None
+    audio_end_ms: int | None
 
 
 @dataclass(slots=True)
@@ -103,6 +104,7 @@ class _PendingTTSSegment:
     through_seq: int  # Latest submitted input that could have produced this segment.
     audio_start_ms: int | None = None
     audio_completed: bool = False
+    audio_end_ms: int | None = None
 
 
 def _response_awaits_playback_ack(session, response_id, *, should_commit: bool, committed_message) -> bool:
@@ -273,6 +275,7 @@ class ModelChannel:
         # Settled prefix in submission order. Real LISTEN needs no boundary;
         # consecutive inaudible units share the first one's rollback point.
         self._playback_boundaries: deque[_PlaybackBoundary] = deque()
+        self._reported_compacted_seq = 0
         self._ledger_epoch: int | None = None
         self._input_transcriptions: dict[str, CommittedInputContinuation] = {}
         self._deferred_text_listen: tuple[int, dict[str, object]] | None = None
@@ -703,6 +706,7 @@ class ModelChannel:
                     turn_id=reservation.update.turn_id,
                     silence_continuation=is_silence_continuation,
                 )
+            compacted_seq = self._reported_compacted_seq
             try:
                 if unit is not None:
                     mib = prompt.get("model_intermediate_buffer")
@@ -713,9 +717,22 @@ class ModelChannel:
                         boundaries = self._playback_boundaries
                         floor = (boundaries[0].seq if boundaries else first_live_seq) - 1
                         window_playback: dict[str, object] = {"playback_rollback_floor_seq": floor}
-                        # Settled LISTENs after the latest boundary cannot start a rollback.
-                        if boundaries and boundaries[-1].seq + 1 < first_live_seq:
-                            window_playback["playback_rollback_idle_range"] = (boundaries[-1].seq + 1, first_live_seq)
+                        # Send every newly settled gap once, even when multiple
+                        # SPEAK/LISTEN decisions arrived between two appends.
+                        start = max(floor, self._reported_compacted_seq) + 1
+                        stop = first_live_seq
+                        gaps = []
+                        for boundary in reversed(boundaries):
+                            if boundary.seq < start:
+                                break
+                            if boundary.seq + 1 < stop:
+                                gaps.append((boundary.seq + 1, stop))
+                            stop = boundary.seq
+                        if start < stop:
+                            gaps.append((start, stop))
+                        if gaps:
+                            window_playback["playback_rollback_idle_ranges"] = gaps[::-1]
+                        compacted_seq = first_live_seq - 1
                         prompt["model_intermediate_buffer"] = {
                             **mib,
                             "duplex": {**mib["duplex"], **window_playback},
@@ -762,6 +779,7 @@ class ModelChannel:
                         if bound is not None:
                             session.replace_runtime_config(bound)
                 update = session.commit_append(reservation)
+                self._reported_compacted_seq = compacted_seq
                 session.bind_stage_request(stage_id, request_id, fence=fence)
                 self._ctx.plugin.commit_append_plan(request_id)
                 if interruption:
@@ -2571,6 +2589,7 @@ class ModelChannel:
             return None
         ledger = run.submitted_unit_ledger
         if self._ledger_epoch != epoch:
+            self._reported_compacted_seq = 0
             self._ledger_epoch = epoch
             ledger.clear()
             self._playback_boundaries.clear()
@@ -2642,7 +2661,7 @@ class ModelChannel:
                     or boundaries[-1].turn_id != head.turn_id
                     or boundaries[-1].audio_start_ms is not None
                 ):
-                    boundaries.append(_PlaybackBoundary(head.turn_id, head.seq, head.audio_start_ms))
+                    boundaries.append(_PlaybackBoundary(head.turn_id, head.seq, head.audio_start_ms, head.audio_end_ms))
             count += 1
         if count:
             del ledger[:count]
@@ -2697,6 +2716,7 @@ class ModelChannel:
                 if target.seq <= segment.through_seq and model_turn_id in (None, segment.turn_id):
                     self._pending_tts.popleft()
                     target.turn_id = segment.turn_id
+                    target.audio_end_ms = segment.audio_end_ms
                     target.audio_start_ms = segment.audio_start_ms
                     target.audio_completed = segment.audio_completed
                     if target.audio_completed:
@@ -2775,13 +2795,10 @@ class ModelChannel:
                 target = _PendingTTSSegment(resolved_turn, last.seq)
                 self._pending_tts.append(target)
         prev_ms = 0 if previous_sent_ms is None else max(0, int(previous_sent_ms))
-        if (
-            has_audio
-            and mark_duration_ms is not None
-            and int(mark_duration_ms) > prev_ms
-            and target.audio_start_ms is None
-        ):
-            target.audio_start_ms = prev_ms
+        if has_audio and mark_duration_ms is not None and mark_duration_ms > prev_ms:
+            if target.audio_start_ms is None:
+                target.audio_start_ms = prev_ms
+            target.audio_end_ms = mark_duration_ms
         if segment_ended:
             target.audio_completed = True
             self.prune_submitted_unit_ledger()
@@ -2834,7 +2851,29 @@ class ModelChannel:
                     and (segment.audio_completed or segment.audio_start_ms is not None)
                 ):
                     unvoiced_units -= 1
-        return max(0, audio_ms - acked_ms) + unvoiced_units * chunk_period_ms >= effective_max_lead * chunk_period_ms
+        if max(0, audio_ms - acked_ms) + unvoiced_units * chunk_period_ms >= effective_max_lead * chunk_period_ms:
+            return True
+        # Short TTS segments can fit several complete units into a single
+        # chunk period. Each unit with any outstanding PCM consumes a slot.
+        voiced_units = sum(
+            u.audio_end_ms is not None and u.audio_end_ms > acked_ms
+            for u in self._ctx.run.submitted_unit_ledger
+            if u.epoch == session.epoch and u.turn_id == active_turn
+        ) + sum(
+            s.audio_end_ms is not None and s.audio_end_ms > acked_ms
+            for s in self._pending_tts
+            if s.turn_id == active_turn
+        )
+        for boundary in reversed(self._playback_boundaries):
+            if boundary.turn_id != active_turn:
+                break
+            if boundary.audio_end_ms is not None:
+                if boundary.audio_end_ms <= acked_ms:
+                    break
+                voiced_units += 1
+                if voiced_units + unvoiced_units >= effective_max_lead:
+                    return True
+        return voiced_units + unvoiced_units >= effective_max_lead
 
     def capture_interruption_playback_snapshot(self) -> InterruptionPlaybackSnapshot | None:
         """Capture active playback state before response cancellation clears the cursor."""
@@ -2843,20 +2882,11 @@ class ModelChannel:
             return None
         playback = session.playback
         cutoff = session.playback_rollback_cutoff_ms
-        playback_uncommitted = (
-            cutoff is not None or max(playback.sent_ms, playback.generated_ms) > playback.committed_ms
-        )
-        playback_owner_turn = (
-            session.active_response_turn_id
-            if session.active_response_turn_id is not None
-            else session.last_response_turn_id
-        )
-        if session.active_response_turn_id is not None:
-            active_turn = session.active_response_turn_id
-        elif playback_uncommitted and session.last_response_turn_id is not None:
-            active_turn = session.last_response_turn_id
-        else:
-            active_turn = session.turn_id
+        playback_owner_turn = session.active_response_turn_id
+        if playback_owner_turn is None:
+            playback_owner_turn = session.last_response_turn_id
+        # A fully played response can still have a silent synthetic tail.
+        active_turn = session.turn_id if playback_owner_turn is None else playback_owner_turn
         inflight_speak_turns = [
             u.turn_id
             for u in self._ctx.run.submitted_unit_ledger
@@ -2870,7 +2900,8 @@ class ModelChannel:
             epoch=session.epoch,
             active_turn=active_turn,
             ack_received=session.playback_ack_received,
-            acked_ms=acked_ms if active_turn == playback_owner_turn else 0,
+            acked_ms=acked_ms,
+            playback_owner_turn=playback_owner_turn,
         )
 
     def resolve_interruption_rollback_seq(self, snapshot: InterruptionPlaybackSnapshot) -> int | None:
@@ -2894,7 +2925,7 @@ class ModelChannel:
                 pending = next(segments, None)
             if turn_id < snapshot.active_turn:
                 continue
-            if snapshot.heard(audio_start_ms):
+            if snapshot.heard(turn_id, audio_start_ms):
                 return keep_seq
             keep_seq = max(0, unit.seq - 1)
         if self._ledger_epoch != snapshot.epoch:
@@ -2902,7 +2933,7 @@ class ModelChannel:
         for boundary in reversed(self._playback_boundaries):
             if boundary.turn_id < snapshot.active_turn:
                 continue
-            if snapshot.heard(boundary.audio_start_ms):
+            if snapshot.heard(boundary.turn_id, boundary.audio_start_ms):
                 break
             keep_seq = boundary.seq - 1
         return keep_seq

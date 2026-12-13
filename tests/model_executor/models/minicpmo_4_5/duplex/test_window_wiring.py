@@ -839,7 +839,7 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence(interruption):
                 "data_plane": True,
                 "seq": 82,
                 "playback_rollback_floor_seq": 3,
-                "playback_rollback_idle_range": (8, 13),
+                "playback_rollback_idle_ranges": [(8, 13)],
                 "payload": {"duplex_interruption": interruption},
                 "runtime_config": {
                     "duplex_first_append_context_tokens": prefix_tokens,
@@ -1671,13 +1671,14 @@ def test_long_passive_listen_releases_evicted_scheduler_and_worker_checkpoints()
     for seq in range(1, 301):
         # Window eviction leads the session's settled prefix by 128 units.
         idle_stop = max(3, seq - 127)
-        record_window_eviction(session, [{"seq": seq}], 0, range(3, idle_stop))
+        idle_ranges = [(idle_stop - 1, idle_stop)] if idle_stop > 3 else []
+        record_window_eviction(session, [{"seq": seq}], 0, idle_ranges)
         MiniCPMO45Stage0DuplexRuntime._retain_evicted_history(
             worker,
             [_MiniCPMO45WindowUnit([], [], seq=seq, history_before=[seq])],
             {
                 "playback_rollback_floor_seq": 0,
-                "playback_rollback_idle_range": (3, idle_stop),
+                "playback_rollback_idle_ranges": idle_ranges,
             },
         )
     expected = [1, 2, *range(173, 301)]
@@ -2213,3 +2214,88 @@ def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserve
     policy.observe_progress(session)
     assert session._minicpmo45_settled is not None
     assert session._minicpmo45_settled["turn"].pending_speech_context is True
+
+
+@pytest.mark.parametrize("keep_seq", [0, 1])
+@pytest.mark.parametrize("header", [96, 100])
+def test_basic_kv_sink_cannot_pin_an_unheard_unit(rollback_runtime, mocker, header, keep_seq):
+    rt = rollback_runtime
+    cfg = {
+        "duplex_window_prefix_tokens": 95,  # Physical header includes the suffix.
+        "duplex_first_append_context_tokens": header,
+        "duplex_window_config": {
+            "sliding_window_mode": "basic",
+            "basic_window_high_tokens": 256,
+            "basic_window_low_tokens": 208,
+        },
+    }
+    lengths = [128 - header, *([16] * 9)]
+    records = [
+        {"seq": i, "length": n, "input_length": 9, "generated_token_ids": [i], "silence_continuation": True}
+        for i, n in enumerate(lengths, 1)
+    ]
+    opened = header + sum(lengths)
+    session = SimpleNamespace(
+        request_id="r",
+        num_prompt_tokens=opened + 9,
+        num_computed_tokens=opened + 9,
+        prompt_token_ids=[0] * (opened + 9),
+        _all_token_ids=[0] * (opened + 9),
+        _minicpmo45_window_open_start=opened,
+        _minicpmo45_window_units=records,
+        model_intermediate_buffer={"duplex": {"seq": 11, "silence_continuation": True}},
+    )
+    manager = mocker.Mock(spec=MiniCPMO45DuplexWindowManager)
+    manager.compact_request_blocks.side_effect = lambda rid, *, sink_blocks, num_blocks: 16 * num_blocks
+    policy = MiniCPMO45SchedulerWindowPolicy()
+    scheduler = _rollback_scheduler(manager)
+    duplex = {
+        "seq": 12,
+        "data_plane": True,
+        "silence_continuation": True,
+        "runtime_config": cfg,
+        "playback_rollback_floor_seq": 0,
+    }
+    append = SimpleNamespace(prompt_token_ids=[0] * 11, model_intermediate_buffer={"duplex": duplex})
+    replacement = policy.prepare_append(
+        scheduler, session, append, segment_output_ids=[80], completed_terminator=rt.listen_token_id
+    )
+    assert ("stage0_reanchor" in duplex) == (header == 96)
+    assert (replacement is not None) == (header == 100)
+    assert not any(u.get("partial_fragment") or u.get("partial_head") for u in session._minicpmo45_window_units)
+    session.num_prompt_tokens = session.num_computed_tokens = replacement or (
+        session.num_prompt_tokens + len(append.prompt_token_ids)
+    )
+    session.model_intermediate_buffer = append.model_intermediate_buffer
+    ctrl = _rollback_update(cfg)
+    control = ctrl.model_intermediate_buffer["duplex"]
+    control.update(seq=13)
+    control["payload"]["rollback_after_seq"] = keep_seq
+    policy.prepare_append(scheduler, session, ctrl, segment_output_ids=[81], completed_terminator=rt.listen_token_id)
+    plan = control["stage0_window"]["tail_rollback"]
+    assert (plan["keep_seq"], plan["first_rolled_evicted_seq"]) == (keep_seq, keep_seq + 1)
+
+
+@pytest.mark.parametrize("evicted_before_decisions", [False, True])
+def test_disjoint_listen_ranges_reach_scheduler_and_worker(evicted_before_decisions):
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import record_window_eviction
+
+    session = SimpleNamespace()
+    worker = _MiniCPMO45Stage0SessionState(session_id="idle")
+
+    def advance(seqs, gaps):
+        record_window_eviction(session, [{"seq": seq} for seq in seqs], 0, gaps)
+        MiniCPMO45Stage0DuplexRuntime._retain_evicted_history(
+            worker,
+            [_MiniCPMO45WindowUnit([], [], seq=seq, history_before=[seq]) for seq in seqs],
+            {"playback_rollback_floor_seq": 0, "playback_rollback_idle_ranges": gaps},
+        )
+
+    gaps = [(2, 261), (262, 521)]
+    if evicted_before_decisions:
+        advance(range(1, 522), [])
+        advance([], gaps)
+    else:
+        advance([], gaps)
+        advance(range(1, 522), [])
+    assert list(session._minicpmo45_evicted_previous) == list(worker.evicted_sampling_history) == [1, 261, 521]
