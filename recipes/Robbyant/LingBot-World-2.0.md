@@ -67,7 +67,7 @@ requests and interactive ticks.
 
 ## Experimental SM90 serving
 
-The [stepwise deployment](../../vllm_omni/deploy/lingbot_world_v2_stepwise.yaml)
+The opt-in [multi-GPU deployment](../../vllm_omni/deploy/lingbot_world_v2_stepwise_multi.yaml)
 on CUDA defaults to a single 480×832 causal-fast stream on two SM90 GPUs. It
 enables `lingbot_sp_fast_path` and sets `lingbot_reuse_last_step_kv`
 to `false`. Each three-latent block has four denoising probes followed
@@ -82,7 +82,7 @@ the server.
 ```bash
 python -c 'import torch; from sageattention import _fused, _qattn_sm90; from triton.experimental import gluon'
 vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
-  --omni --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml
+  --omni --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise_multi.yaml
 ```
 
 For four SM90 GPUs, append this option to the same command. Only the devices
@@ -105,7 +105,7 @@ session lengths before deployment.
 
 ## Ascend A2 stepwise serving
 
-Use the same `--deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml`
+Use the same `--deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise_multi.yaml`
 on four A2 devices. The `platforms.npu` section selects BF16 Ulysses SP4
 and eager execution. It offloads the text encoder before denoising and
 reserves a smaller KV budget to leave space for VAE activations. Each block
@@ -262,11 +262,10 @@ steps followed by one streamed chunk. Identity metadata uses
 Camera motion can be request-scoped (`camera_action_script` / `action_path`) or
 updated mid-session via `session.interaction`.
 
-The [SM90 requirements](#experimental-sm90-serving) apply to
-the bundled stepwise YAML. For one GPU, set stage 0 `devices` to `"0"`,
-remove its `parallel_config` and set `model_config.lingbot_sp_fast_path`
-to `false`. The legacy `lingbot_sp2_fast_path` override takes precedence when present.
-This keeps selective FP8 and fused VAE decoding enabled.
+The original stepwise command uses one GPU and eager BF16 execution.
+It requires no SageAttention installation. To enable the [SM90 fast path](#experimental-sm90-serving),
+select `lingbot_world_v2_stepwise_multi.yaml`. This profile inherits the single-GPU
+configuration and specifies the multi-device settings.
 
 ```bash
 vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers \
@@ -423,7 +422,7 @@ tested commit.
 
 The H100 scaling comparison uses two cases from
 `tests/dfx/perf/tests/test_lingbot_world_realtime.json`. Both use
-`vllm_omni/deploy/lingbot_world_v2_stepwise.yaml`. Two GPUs use the defaults.
+`vllm_omni/deploy/lingbot_world_v2_stepwise_multi.yaml`. Two GPUs use the defaults.
 Four GPUs override only the device list, sequence parallel size and Ulysses degree.
 
 | Case | Devices | Ulysses degree | Attention |
@@ -488,7 +487,7 @@ example for 8x910B:
 
 ```bash
 vllm serve robbyant/lingbot-world-v2-14b-causal-fast-diffusers --omni \
-  --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise.yaml --port 8000 \
+  --deploy-config vllm_omni/deploy/lingbot_world_v2_stepwise_multi.yaml --port 8000 \
   --revision 59cccf49f2d2dd27418ae7a04b82b10868d455c2 \
   --stage-overrides '{"0": {"devices": "0,1,2,3,4,5,6,7", "enable_multithread_weight_load": false, "diffusion_offload_config": null, "parallel_config": {"sequence_parallel_size": 8, "ulysses_degree": 8}, "model_config": {"ar_diffusion_kv_config": {"gpu_memory_fraction": 0.1, "warmup_cudagraph": false}}}}'
 ```
@@ -532,7 +531,7 @@ and option flags) next to `deploy_config`. The record also carries
   routing across replicas is not implemented.
 - Tick mode generates one AR block per request. Stepwise mode generates many
   AR blocks in one request. `max_num_seqs` must be one in both cases.
-- The stepwise deployment uses width-sharded streaming VAE decode with
+- The multi-device deployment uses width-sharded streaming VAE decode with
   Ulysses SP2 or SP4 on CUDA and SP4 on Ascend A2.
   Other parallel layouts, pipeline/CFG parallelism, HSDP, quantization methods other than online FP8,
   Cache-DiT, TeaCache, causal-pretrain, and the 1.3B checkpoint are not claimed.

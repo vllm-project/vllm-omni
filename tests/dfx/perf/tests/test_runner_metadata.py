@@ -2093,11 +2093,17 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
 
     npu_profile = Path(__file__).parents[3] / "e2e/accuracy/lingbot_world/configs/npu.json"
     npu_deploy = Path(json.loads(npu_profile.read_text())["deploy_config"]).name
-    expected = [("cuda", "H100", 2, "usp2_compiled.yaml"), ("npu", "A2", 4, npu_deploy)]
+    stepwise = "lingbot_world_v2_stepwise_multi.yaml"
+    expected = [
+        ("cuda", "H100", 2, "usp2_compiled.yaml"),
+        ("npu", "A2", 4, npu_deploy),
+        ("rocm", "MI325", 2, "usp2_compiled.yaml"),
+        ("cuda", "H100", 4, stepwise),
+        ("npu", "A2", 8, stepwise),
+        ("cuda", "H100", 2, stepwise),
+    ]
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
-    stepwise = "lingbot_world_v2_stepwise.yaml"
-    expected.extend([("cuda", "H100", 4, stepwise), ("npu", "A2", 8, stepwise), ("cuda", "H100", 2, stepwise)])
-    assert len(configs) == 5
+    assert len(configs) == len(expected)
     monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
     calls = []
 
@@ -2133,7 +2139,7 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
             assert config["test_name"] == f"test_lingbot_world_realtime_cuda_usp{cards}_fast_clean_kv"
             assert params["name"] == f"boardwalk42_832x480_chunks40_usp{cards}_fast_clean_kv"
             assert f"recipe={params['name']}" in params["metadata"]
-        assert set(params["baseline"]) == {resource}
+        assert set(params.get("baseline", {})) == (set() if platform == "rocm" else {resource})
         monkeypatch.setattr(runner, "get_runtime_resource_label", lambda resource=resource: resource)
         runner.test_performance_benchmark(
             SimpleNamespace(host="localhost", port=8000, model="fixture-model"),
@@ -2142,6 +2148,9 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         )
         overrides = config["server_params"].get("stage_overrides")
         assert (overrides is not None) == ((clean_kv and cards == 4) or (platform, cards) == ("npu", 8))
+        if platform == "rocm":
+            assert calls[-1]["record_fields"] == {}
+            continue
         assert calls[-1]["record_fields"] == {
             "dataset_name": "test_lingbot_world_realtime.json",
             "physical_model_cards": cards,
@@ -2160,7 +2169,7 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
             "lingbot_vae_spatial_sharding": True,
             **({"lingbot_sp_fast_path": True, "lingbot_reuse_last_step_kv": False} if clean_kv else {}),
         }
-    assert len(calls) == 5
+    assert len(calls) == len(expected)
 
 
 def test_lingbot_clean_kv_cases_match_outside_topology():
@@ -2507,6 +2516,9 @@ def test_lingbot_record_default_matches_pipeline_default():
     match = re.search(r'model_config\.get\("lingbot_vae_spatial_sharding", (True|False)\)', source)
     assert match, "pipeline default for lingbot_vae_spatial_sharding not found"
     for row in load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json"))):
+        if row["test_name"] == "test_lingbot_world_realtime_mi325":
+            assert "result_record" not in row["benchmark_params"][0]
+            continue
         declared = row["benchmark_params"][0]["result_record"]["model_config_fields"]
         expected = {"lingbot_vae_spatial_sharding": match.group(1) == "True"}
         if row["test_name"].endswith("_fast_clean_kv"):
@@ -2583,6 +2595,9 @@ def test_lingbot_record_fields_merge_with_each_case_metadata():
         entries = metadata if isinstance(metadata, list) else str(metadata).split()
         measured = {"dataset_name": "realtime-video", **dict(entry.split("=", 1) for entry in entries)}
         fields = build_result_record_fields(case, params)
+        if "result_record" not in params:
+            assert not fields
+            continue
         assert {"sequence_parallel_size", "deploy_config"} <= measured.keys() & fields.keys()
         merged = apply_result_record_fields(measured, fields)
         assert merged["sequence_parallel_size"] == fields["usp"]

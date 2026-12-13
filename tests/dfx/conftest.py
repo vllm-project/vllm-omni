@@ -1084,7 +1084,9 @@ def annotate_dataset_result(
         dataset=dataset.replace("-", "_"),
         dataset_revision=source["revision"],
         dataset_manifest_sha256=source["sha256"],
-        commit=subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        # The ROCm CI image copies the source tree without .git.
+        commit=os.environ.get("BUILDKITE_COMMIT")
+        or subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         software_versions=versions,
         quality_thresholds=limits,
         benchmark_exit_code=returncode,
@@ -1200,6 +1202,10 @@ def build_result_record_fields(case_config: Mapping[str, Any], params: Mapping[s
         deploy = yaml.safe_load(f)
     if not isinstance(deploy, Mapping):
         raise ValueError(f"deploy config {deploy_path} must be a mapping")
+    if deploy.get("base_config"):
+        from vllm_omni.config.stage_config import resolve_deploy_yaml
+
+        deploy = resolve_deploy_yaml(_REPO_ROOT / path)
     stages = deploy.get("stages")
     if not isinstance(stages, list) or not stages or not all(isinstance(stage, Mapping) for stage in stages):
         raise ValueError(f"deploy config {deploy_path} must define a non-empty stages list")

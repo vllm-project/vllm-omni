@@ -510,6 +510,7 @@ source_file_dependencies:
     - tests/dfx/perf/tests/test_lingbot_world_realtime.json
     - tests/e2e/accuracy/lingbot_world/configs/
     - vllm_omni/deploy/lingbot_world_v2_stepwise.yaml
+    - vllm_omni/deploy/lingbot_world_v2_stepwise_multi.yaml
     - tests/dfx/perf/scripts/run_benchmark.py
     - tests/dfx/conftest.py
     - vllm_omni/benchmarks/realtime_video/
@@ -543,6 +544,7 @@ source_file_dependencies:
     - .buildkite/cuda/scripts/install_lingbot_sage.sh
     - tests/e2e/accuracy/lingbot_world/
     - vllm_omni/deploy/lingbot_world_v2_stepwise.yaml
+    - vllm_omni/deploy/lingbot_world_v2_stepwise_multi.yaml
     - pyproject.toml
     - requirements/video-quality.txt
     - requirements/video-quality.in
@@ -664,6 +666,9 @@ source_file_dependencies:
   rocm_diffusion_nightly_runner:
     - .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
     - .buildkite/amd/scripts/assert-pytest-collection.sh
+
+  rocm_aiter_mha_prewarm:
+    - .buildkite/amd/scripts/prewarm_aiter_mha.py
 
   rocm_hf_offline:
     - .buildkite/amd/scripts/hf_offline_check.py

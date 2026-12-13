@@ -200,15 +200,16 @@ def test_partial_numerical_capture_does_not_hide_valid_semantic_inputs(measureme
     assert checks.run_accuracy(settings, data, "vbench")["passed"]
 
 
-@pytest.mark.parametrize("change", ["source", "profile", "deploy", "recipe", "hardware", "assets"])
+@pytest.mark.parametrize("change", ["source", "profile", "deploy", "base_deploy", "recipe", "hardware", "assets"])
 def test_measurement_contract_rejects_wrong_or_old_run(measurements, change):
     settings, (root, manifest) = measurements
     if change == "source":
         manifest["candidate_revision"] = "d" * 40
     elif change == "profile":
         manifest["contract"]["profile"]["num_chunks"] = 160
-    elif change == "deploy":
-        manifest["contract"]["deploy_sha256"] = "0" * 64
+    elif change in {"deploy", "base_deploy"}:
+        assert manifest["contract"][f"{change}_sha256"]
+        manifest["contract"][f"{change}_sha256"] = "0" * 64
     elif change == "recipe":
         manifest["contract"]["capture_recipe"] = {"independent_starts_per_source": 3}
     elif change == "hardware":

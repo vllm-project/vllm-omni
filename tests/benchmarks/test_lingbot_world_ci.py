@@ -21,7 +21,7 @@ from vllm_omni.benchmarks.realtime_video.metrics import RegressionError
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
 ROOT = Path(__file__).resolve().parents[2]
-STEPWISE_DEPLOY = "vllm_omni/deploy/lingbot_world_v2_stepwise.yaml"
+STEPWISE_DEPLOY = "vllm_omni/deploy/lingbot_world_v2_stepwise_multi.yaml"
 
 
 # AMD coverage lives in test_amd_cpu_timing.py with main's shared CPU runner.
@@ -358,7 +358,9 @@ def test_precision_checks_effective_npu_stage_dtype(tmp_path):
     from tests.e2e.accuracy.lingbot_world import runner
 
     settings = runner.load_settings(ROOT / "tests/e2e/accuracy/lingbot_world/configs/npu.json", tmp_path)
-    deploy = yaml.safe_load((ROOT / STEPWISE_DEPLOY).read_text())
+    from vllm_omni.config.stage_config import resolve_deploy_yaml
+
+    deploy = resolve_deploy_yaml(ROOT / STEPWISE_DEPLOY)
     deploy["platforms"]["npu"]["stages"][0]["dtype"] = "float16"
     path = tmp_path / "deployment.yaml"
     path.write_text(yaml.safe_dump(deploy))
