@@ -1144,19 +1144,40 @@ def test_lingbot_recording_commands_preserve_independent_checks_and_failure_stat
         assert len(calls) == 1
 
 
-def test_dockerfile_ci_only_retains_hopper_sparse_ready_jobs(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A Dockerfile.ci-only pin bump labeled ready must keep all Hopper sparse Ready jobs."""
+def _step_commands(step: dict) -> list[str]:
+    raw = step.get("commands", step.get("command")) or []
+    if isinstance(raw, str):
+        return [raw]
+    return [str(item) for item in raw]
+
+
+def _commands_are_subsequence(needle: list[str], haystack: list[str]) -> bool:
+    remaining = iter(haystack)
+    return all(command in remaining for command in needle)
+
+
+def test_dockerfile_ci_only_retains_jobs_that_depend_on_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A Dockerfile.ci-only change must keep every Ready job whose dependencies include it."""
     monkeypatch.setattr("upload_pipeline._get_mirror_hw_selector", lambda: "")
     monkeypatch.setattr("upload_pipeline._plan_automatic_shard", lambda step: step)
     doc = yaml.safe_load(CUDA_READY_YAML.read_text(encoding="utf-8"))
+    changed_files = ["docker/Dockerfile.ci"]
+    expected = []
+    for step in _leaf_steps(doc.get("steps") or []):
+        deps = _resolve_source_file_dependencies(step)
+        if deps is not None and upload_pipeline._match_source_file(changed_files, deps):
+            expected.append(_step_commands(step))
+    assert expected, "no Ready job lists docker/Dockerfile.ci in source_file_dependencies"
+
     rendered = _render_test_pipeline(
         doc,
-        changed_files=["docker/Dockerfile.ci"],
+        changed_files=changed_files,
         pipeline_path=CUDA_READY_YAML,
     )
-    labels = {step["label"] for step in _iter_steps(rendered) if isinstance(step.get("label"), str)}
-    assert {
-        "Diffusion · Sparse FA4, FlashInfer and cuDNN · Hopper",
-        "Diffusion · Sparse Models · 1-GPU",
-        "Diffusion · Sparse Models · 2-GPU",
-    } <= labels
+    rendered_commands = [_step_commands(step) for step in _leaf_steps(rendered.get("steps") or [])]
+    missing = [
+        commands
+        for commands in expected
+        if not any(_commands_are_subsequence(commands, rendered_cmd) for rendered_cmd in rendered_commands)
+    ]
+    assert not missing

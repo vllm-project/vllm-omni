@@ -386,6 +386,8 @@ class OmniEngineArgs(EngineArgs):
     recompute_preemption: Literal["allow", "fail"] = "allow"
     use_v2_model_runner: bool = True
     supports_native_mrv2_data_plane: bool = False
+    supports_duplex_mrv2: bool = False
+    supports_live_sessions: bool = False
     # WS-A: Stage-1 active stream slots. 0 = legacy preempt-everything.
     # Must be declared here so engine_args dict propagation does not silently
     # drop the value when constructing OmniEngineArgs from kwargs.
@@ -720,6 +722,8 @@ class OmniEngineArgs(EngineArgs):
             recompute_preemption=self.recompute_preemption,
             use_v2_model_runner=self.use_v2_model_runner,
             supports_native_mrv2_data_plane=self.supports_native_mrv2_data_plane,
+            supports_duplex_mrv2=self.supports_duplex_mrv2,
+            supports_live_sessions=self.supports_live_sessions,
             active_stream_window=self.active_stream_window,
             duplex_max_sessions=self.duplex_max_sessions,
             model_stage=self.model_stage,

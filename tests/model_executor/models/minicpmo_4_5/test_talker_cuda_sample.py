@@ -55,7 +55,7 @@ def test_cuda_sample_and_graph_preserve_tokens_and_rng(width, sparse):
     assert torch.equal(expected_rng.get_state(), actual_rng.get_state())
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.1, 0.0])
 def test_invalid_probability_flag(bad):
     from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import _validate_argmax
