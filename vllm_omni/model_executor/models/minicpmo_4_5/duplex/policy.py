@@ -49,7 +49,10 @@ def record_turn_sample(
     if terminator:
         opening = getattr(state, "explicit_response_awaiting_content", False)
         if sampled == token_ids.get("listen_token_id") and (
-            payload.get("force_listen") is True or opening or getattr(state, "allow_speech_interruption", False)
+            payload.get("force_listen") is True
+            or opening
+            or getattr(state, "allow_speech_interruption", False)
+            or getattr(state, "keep_listen_on_speech", False)
         ):
             state.current_turn_ended = True
             state.explicit_response_awaiting_content = False
@@ -192,21 +195,40 @@ class MiniCPMO45DuplexPolicy:
         decision. Only the current unit counts: the scan stops at the previous
         unit terminator.
         """
-        listen_id = special_token_ids.get("listen_token_id")
         turn_eos_id = special_token_ids.get("turn_eos_token_id")
-        if listen_id is None or turn_eos_id is None or not token_ids or token_ids[-1] != listen_id:
-            return False
+        unit = MiniCPMO45DuplexPolicy._current_unit(token_ids, special_token_ids)
+        return turn_eos_id is not None and unit is not None and turn_eos_id in unit
+
+    @staticmethod
+    def listen_unit_carries_speech(token_ids: Sequence[int], special_token_ids: Mapping[str, int]) -> bool:
+        """Whether a unit ending in LISTEN still carries speech for the Talker to drain.
+
+        The Talker conditions on the tokens after the unit's opening decision
+        (``<|speak|>``, or the first text token when no marker is emitted), so
+        a current unit that is only that decision, or a bare LISTEN, has nothing
+        to drain: a flagged yield of that shape is a LISTEN decision and closes
+        the response directly. Anything after the decision is speech the Talker
+        must deliver before the response closes. A unit carrying ``<|turn_eos|>``
+        is speech under ``speech_unit_closed_by_listen``.
+        """
+        unit = MiniCPMO45DuplexPolicy._current_unit(token_ids, special_token_ids)
+        return unit is not None and len(unit) > 1
+
+    @staticmethod
+    def _current_unit(token_ids: Sequence[int], special_token_ids: Mapping[str, int]) -> Sequence[int] | None:
+        """The tokens after the previous unit terminator, for a unit that ends in LISTEN; else ``None``."""
+        listen_id = special_token_ids.get("listen_token_id")
+        if listen_id is None or not token_ids or token_ids[-1] != listen_id:
+            return None
         unit_terminators = {
             listen_id,
             special_token_ids.get("chunk_eos_token_id"),
             special_token_ids.get("chunk_tts_eos_token_id"),
         }
-        for token_id in reversed(token_ids[:-1]):
-            if token_id == turn_eos_id:
-                return True
-            if token_id in unit_terminators:
-                return False
-        return False
+        start = len(token_ids) - 1
+        while start > 0 and token_ids[start - 1] not in unit_terminators:
+            start -= 1
+        return token_ids[start:-1]
 
     @classmethod
     def audio_token_count(cls, sample_count: int) -> int:

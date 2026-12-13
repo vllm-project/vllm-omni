@@ -29,6 +29,7 @@ from vllm_omni.benchmarks.duplex.omni_duplex_eval_eval import (
 )
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_judge import DuplexJudge
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import (
+    BACKEND_LIVE,
     DEFAULT_INSTRUCTIONS,
     MIX_QUESTION,
     GenerateSampleResult,
@@ -115,6 +116,8 @@ def get_duplex_eval_samples(args: argparse.Namespace) -> list[SampleRequest]:
         )
     requests: list[SampleRequest] = []
     reference = PreparedReferenceAudio.from_path(args.duplex_eval_ref_audio) if args.duplex_eval_ref_audio else None
+    # Live sessions keep the model's own default prompt unless one is given.
+    default_instructions = None if getattr(args, "backend", None) == BACKEND_LIVE else DEFAULT_INSTRUCTIONS
     for index, sample in enumerate(samples):
         requests.append(
             OmniDuplexEvalSampleRequest(
@@ -129,7 +132,7 @@ def get_duplex_eval_samples(args: argparse.Namespace) -> list[SampleRequest]:
                 mix=args.duplex_eval_mix,
                 turn_detection=args.duplex_eval_turn_detection,
                 instructions=(
-                    DEFAULT_INSTRUCTIONS
+                    default_instructions
                     if args.duplex_eval_instructions is None
                     else args.duplex_eval_instructions or None
                 ),
@@ -217,9 +220,20 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
     published: list[OmniDuplexEvalSampleRequest] = []
     published_with_unfinished_responses = 0
     failed_diagnostics = 0
+    admission_without_result = []
     for sample, output in rows:
         result = getattr(output, "duplex_eval_result", None)
         if not isinstance(result, GenerateSampleResult):
+            if sample.sample is None:
+                continue
+            admission_without_result.append(
+                {
+                    "split": sample.sample.split,
+                    "id": sample.sample.id,
+                    "admission_retry_count": getattr(output, "duplex_admission_retries", 0),
+                    "admission_wait_ms": getattr(output, "duplex_admission_wait_ms", 0.0),
+                }
+            )
             continue
         if not output.success:
             try:
@@ -253,6 +267,7 @@ def finalize_duplex_eval(samples: list[SampleRequest], outputs: list[RequestFunc
         "published": len(published),
         "published_with_unfinished_responses": published_with_unfinished_responses,
         "failed_diagnostics": failed_diagnostics,
+        "admission_without_result": admission_without_result,
         "artifact_errors": errors,
     }
     if published_with_unfinished_responses:
