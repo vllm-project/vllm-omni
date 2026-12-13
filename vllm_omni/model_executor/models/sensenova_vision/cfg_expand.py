@@ -11,8 +11,8 @@ same number of markers as img2img items, or it raises
 
     Failed to apply prompt replacement for mm_items['img2img'][k]
 
-These wrappers therefore emit N markers whenever ``multi_modal_data['img2img']`` holds
-N items, and defer to the BAGEL behavior otherwise.
+This wrapper emits N markers whenever ``multi_modal_data['img2img']`` holds
+N items, and defers to the BAGEL behavior otherwise.
 """
 
 from __future__ import annotations
@@ -20,21 +20,15 @@ from __future__ import annotations
 from typing import Any
 
 from vllm_omni.model_executor.stage_input_processors.bagel import (
+    CFG_IMG_SUFFIX,
+    CFG_TEXT_SUFFIX,
+    IMG2IMG_PLACEHOLDER,
     ExpandedPrompt,
     _get_negative_prompt,
-    expand_cfg_prompts,
     expand_cfg_prompts_think,
 )
 
-IMG2IMG_PLACEHOLDER = "<|fim_middle|>"
-
-__all__ = [
-    "expand_sensenova_cfg_prompts",
-    "expand_sensenova_cfg_prompts_think",
-]
-
-CFG_TEXT_SUFFIX = "__cfg_text"
-CFG_IMG_SUFFIX = "__cfg_img"
+__all__ = ["expand_sensenova_cfg_prompts_think"]
 
 
 def _img2img_item_count(prompt: dict[str, Any]) -> int:
@@ -77,15 +71,20 @@ def _collapsed_text(prompt: dict[str, Any]) -> str:
     return text
 
 
-def _expand_multi_view(
-    prompt: dict[str, Any],
+def expand_sensenova_cfg_prompts_think(
+    prompt: dict[str, Any] | str,
     sampling_params: Any,
-    *,
-    think: bool,
 ) -> list[ExpandedPrompt]:
+    """Preserve one marker per conditioning image in both CFG companions."""
+    if not isinstance(prompt, dict) or "img2img" not in prompt.get("modalities", []):
+        return expand_cfg_prompts_think(prompt, sampling_params)
+
     fim_count = _img2img_item_count(prompt)
+    if fim_count <= 1:
+        return expand_cfg_prompts_think(prompt, sampling_params)
+
     neg_prompt = _get_negative_prompt(prompt, sampling_params)
-    override = {"max_tokens": 1} if think else None
+    override = {"max_tokens": 1}
 
     cfg_text = _build_companion(prompt, fim_count=fim_count, text=neg_prompt)
     cfg_img = _build_companion(prompt, fim_count=fim_count, text=_collapsed_text(prompt))
@@ -104,43 +103,3 @@ def _expand_multi_view(
             sampling_params_override=override,
         ),
     ]
-
-
-def expand_sensenova_cfg_prompts(
-    prompt: dict[str, Any] | str,
-    sampling_params: Any,
-) -> list[ExpandedPrompt]:
-    """Like BAGEL ``expand_cfg_prompts`` but N-marker-safe for img2img.
-
-    Non-img2img prompts and single-image img2img delegate to the shared BAGEL
-    expander unchanged.
-    """
-    if not isinstance(prompt, dict):
-        return expand_cfg_prompts(prompt, sampling_params)
-
-    modalities = prompt.get("modalities", [])
-    if "img2img" not in modalities:
-        return expand_cfg_prompts(prompt, sampling_params)
-
-    if _img2img_item_count(prompt) <= 1:
-        return expand_cfg_prompts(prompt, sampling_params)
-
-    return _expand_multi_view(prompt, sampling_params, think=False)
-
-
-def expand_sensenova_cfg_prompts_think(
-    prompt: dict[str, Any] | str,
-    sampling_params: Any,
-) -> list[ExpandedPrompt]:
-    """Think variant: N-marker-safe img2img expansion with max_tokens=1 companions."""
-    if not isinstance(prompt, dict):
-        return expand_cfg_prompts_think(prompt, sampling_params)
-
-    modalities = prompt.get("modalities", [])
-    if "img2img" not in modalities:
-        return expand_cfg_prompts_think(prompt, sampling_params)
-
-    if _img2img_item_count(prompt) <= 1:
-        return expand_cfg_prompts_think(prompt, sampling_params)
-
-    return _expand_multi_view(prompt, sampling_params, think=True)
