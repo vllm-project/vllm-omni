@@ -2,15 +2,23 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 # Miso TTS pipeline: talker (``generate_frame`` / MisoLabs Model) → Mimi decode.
 
+from dataclasses import replace
+
 from vllm_omni.config.stage_config import (
     PipelineConfig,
     StageExecutionType,
     StagePipelineConfig,
 )
+from vllm_omni.serving_capabilities import AUDIO_RESPONSE, TEXT_TO_SPEECH, declare_capabilities
 
 _PROC = "vllm_omni.model_executor.stage_input_processors.miso_tts"
 
 MISO_TTS_PIPELINE = PipelineConfig(
+    serving_capabilities=declare_capabilities(
+        TEXT_TO_SPEECH,
+        replace(AUDIO_RESPONSE, support="unknown", reason_code="chat_prompt_contract_undeclared"),
+        sources=("vllm_omni/entrypoints/openai/tts_adapters/miso_tts.py",),
+    ),
     model_type="miso_tts",
     default_deploy_config_name="miso_tts.yaml",
     model_arch="MisoTTSTalkerForConditionalGeneration",

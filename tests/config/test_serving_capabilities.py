@@ -201,8 +201,9 @@ def test_image_and_audio_outputs_do_not_imply_editing_or_tts():
     assert tta.get("audio_generation").support == "unsupported"
 
 
-def test_phonon_declaration_preserves_speech_without_assuming_chat_prompts():
-    declaration = resolve_pipeline_config("gradium_phonon_tts").serving_capabilities
+@pytest.mark.parametrize("model_type", ["gradium_phonon_tts", "miso_tts"])
+def test_speech_declaration_does_not_assume_chat_prompts(model_type):
+    declaration = resolve_pipeline_config(model_type).serving_capabilities
     assert _profile(declaration, "speech", "text_to_speech").support == "supported"
     audio = _profile(declaration, "chat", "audio_response")
     assert audio.support == "unknown"
@@ -210,6 +211,21 @@ def test_phonon_declaration_preserves_speech_without_assuming_chat_prompts():
     assert _profile(declaration, "chat", "text_response").support == "unsupported"
     for operation in ("image_generation", "image_edit", "video_generation", "audio_generation"):
         assert declaration.get(operation).support == "unsupported"
+
+
+def test_ace_music_declares_style_conditioned_music_without_read_aloud():
+    declaration = resolve_pipeline_config("ace_music_v1_flash").serving_capabilities
+    music = _profile(declaration, "speech", "lyrics_to_music")
+    assert music.support == "supported"
+    assert music.required_inputs == ("instructions",)
+    assert music.request.inputs["instructions"].min_count == 1
+    assert music.request.inputs["text"].min_count == 0
+    assert _profile(declaration, "speech", "text_to_speech").support == "unsupported"
+    for profile_id in ("text_response", "audio_response"):
+        chat = _profile(declaration, "chat", profile_id)
+        assert chat.support == "unknown"
+        assert chat.reason_code == "chat_prompt_contract_undeclared"
+    assert declaration.get("audio_generation").support == "unsupported"
 
 
 @pytest.mark.parametrize("model_type", ["chatterbox", "chatterbox_turbo"])
