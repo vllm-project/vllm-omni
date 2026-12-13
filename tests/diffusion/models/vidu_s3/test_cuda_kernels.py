@@ -62,12 +62,15 @@ def test_int8_linear_does_not_depend_on_the_tile(monkeypatch, dtype, group_size)
     x = torch.randn((m, k), generator=generator).to("cuda", dtype)
     weight = torch.randint(-64, 64, (n, k), generator=generator, dtype=torch.int8).to("cuda")
     scale = (torch.rand((n, k // group_size), generator=generator) * 0.02 + 1e-3).to("cuda")
+    tiles = [(16, 64, 4, 2, 0), (64, 128, 4, 2, 0), (64, 128, 4, 3, 0), (128, 128, 8, 2, 0)]
+    if torch.version.hip:
+        tiles += [(16, 32, 2, 3, 2), (128, 128, 4, 2, 2), (128, 256, 8, 2, 2)]
     outputs = []
-    for tile in ((16, 64, 4, 2), (64, 128, 4, 2), (64, 128, 4, 3), (128, 128, 8, 2)):
+    for tile in tiles:
         monkeypatch.setattr(
             gemm,
             "_int8_tile",
-            lambda m, n, group, device, tile=tile: (tile[0], tile[1], max(32, group), tile[2], tile[3], 0),
+            lambda m, n, group, device, tile=tile: (tile[0], tile[1], max(32, group), tile[2], tile[3], tile[4]),
         )
         outputs.append(gemm.int8_linear(x, weight, scale))
     assert all(torch.equal(outputs[0], other) for other in outputs[1:])

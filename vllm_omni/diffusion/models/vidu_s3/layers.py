@@ -219,9 +219,10 @@ class RMSNorm(nn.Module):
             from vllm_omni.platforms import current_omni_platform
 
             if current_omni_platform is not None and current_omni_platform.is_rocm():
-                from vllm_omni.platforms.rocm.models.vidu_s3 import rms_norm as rocm_rms_norm
+                from vllm_omni.platforms.rocm.models import vidu_s3 as rocm_vidu_s3
 
-                return rocm_rms_norm(x32, weight, eps=1e-6).to(x.dtype)
+                if rocm_vidu_s3.supports_rms_norm(x32):
+                    return rocm_vidu_s3.rms_norm(x32, weight, eps=1e-6).to(x.dtype)
         return F.rms_norm(x32, (x.shape[-1],), weight, eps=1e-6).to(x.dtype)
 
 

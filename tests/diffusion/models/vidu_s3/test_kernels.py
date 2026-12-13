@@ -899,22 +899,31 @@ def test_vidu_rocm_qk_rmsnorm_matches_aten(
         return aiter_rms_norm(*args, **kwargs)
 
     monkeypatch.setattr(rocm_vidu_s3, "rms_norm", counting_rms_norm)
+    if not rocm_vidu_s3.supports_rms_norm(torch.empty(1, device=device)):
+        pytest.skip("aiter RMSNorm needs gfx942 with aiter")
+
+    def reference(layer, x):
+        return torch.nn.functional.rms_norm(x.float(), (x.shape[-1],), layer.weight.float(), eps=1e-6).to(x.dtype)
+
     layer = RMSNorm(128, dtype=torch.bfloat16).to(device)
-    # A non-contiguous FP32 view, as in the refiner, and a contiguous bf16 input, as in the backbone.
     strided = torch.randn(rows, 256, device=device, dtype=torch.float32)[:, :128]
-    out = layer(strided)
-    ref = torch.nn.functional.rms_norm(strided.float(), (128,), layer.weight.float(), eps=1e-6).to(strided.dtype)
-    assert torch.equal(out, ref)
+    assert torch.equal(layer(strided), reference(layer, strided))
     bf16 = torch.randn(rows, 128, device=device, dtype=torch.bfloat16)
-    out_b = layer(bf16)
-    ref_b = torch.nn.functional.rms_norm(bf16.float(), (128,), layer.weight.float(), eps=1e-6).to(bf16.dtype)
-    assert torch.equal(out_b, ref_b)
+    assert torch.equal(layer(bf16), reference(layer, bf16))
     assert len(calls) == (2 if expect_rocm else 0)
-    # Width 4096 keeps F.rms_norm: aiter is not bit-identical at that width.
-    if rows == 32768:
-        wide = RMSNorm(4096, dtype=torch.bfloat16).to(device)
-        x = torch.randn(64, 4096, device=device, dtype=torch.bfloat16)
-        assert torch.equal(
-            wide(x),
-            torch.nn.functional.rms_norm(x.float(), (4096,), wide.weight.float(), eps=1e-6).to(x.dtype),
-        )
+
+    calls.clear()
+    wide = RMSNorm(4096, dtype=torch.bfloat16).to(device)
+    x = torch.randn(rows, 4096, device=device, dtype=torch.bfloat16)
+    assert torch.equal(wide(x), reference(wide, x))
+    assert not calls
+
+    import vllm._aiter_ops
+
+    monkeypatch.setattr(vllm._aiter_ops, "is_aiter_found_and_supported", lambda: False)
+    rocm_vidu_s3._gfx942_with_aiter.cache_clear()
+    try:
+        assert torch.equal(layer(bf16), reference(layer, bf16))
+        assert not calls
+    finally:
+        rocm_vidu_s3._gfx942_with_aiter.cache_clear()

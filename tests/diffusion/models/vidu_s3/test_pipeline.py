@@ -741,6 +741,22 @@ def test_vidu_int8_tile_keeps_small_groups_on_musa_fallback():
     assert gemm._int8_tile(1728, 4096, 16, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1, 0)
 
 
+def test_rmsnorm_keeps_aten_on_rocm_when_aiter_cannot_run(monkeypatch):
+    from vllm_omni.diffusion.models.vidu_s3.layers import RMSNorm
+    from vllm_omni.platforms import current_omni_platform
+    from vllm_omni.platforms.rocm.models import vidu_s3 as rocm_vidu_s3
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("aiter RMSNorm must not run")
+
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: True)
+    monkeypatch.setattr(rocm_vidu_s3, "rms_norm", unexpected)
+    layer = RMSNorm(128, dtype=torch.bfloat16)
+    x = torch.randn(32768, 128, dtype=torch.bfloat16)
+    expected = torch.nn.functional.rms_norm(x.float(), (128,), layer.weight.float(), eps=1e-6).to(x.dtype)
+    assert torch.equal(layer(x), expected)
+
+
 def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):
     pytest.importorskip("av")
     from vllm_omni.diffusion.models.vidu_s3.conditioning import load_video, probe_editing_source
