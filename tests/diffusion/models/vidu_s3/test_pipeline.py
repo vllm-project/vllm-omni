@@ -2247,6 +2247,8 @@ def test_refiner_autotune_is_local_to_cuda_pro(tmp_path, monkeypatch, variant, c
 
 
 def test_int8_linear_enable_fp8_linear_and_validation():
+    from vllm.platforms import current_platform
+
     from vllm_omni.diffusion.models.vidu_s3.layers import Int8Linear
 
     layer = Int8Linear(256, 64, group_size=64)
@@ -2263,7 +2265,7 @@ def test_int8_linear_enable_fp8_linear_and_validation():
     assert layer.weight_scale is None
     assert layer._fp8_weight_t is not None
     assert layer._fp8_weight_t.shape == (256, 64)
-    assert layer._fp8_weight_t.dtype == torch.float8_e4m3fn
+    assert layer._fp8_weight_t.dtype == current_platform.fp8_dtype()
     assert layer._fp8_weight_scale_t is not None
     assert layer._fp8_weight_scale_t.shape == (1, 64)
 

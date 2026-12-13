@@ -586,6 +586,7 @@ def _swiglu_quantize_fp8_kernel(
     K: tl.constexpr,
     STRIDE_X,
     BLOCK_K: tl.constexpr,
+    QMAX: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     if row >= M:
@@ -600,7 +601,7 @@ def _swiglu_quantize_fp8_kernel(
         up = tl.load(X + base_up + cols, mask=mask, other=0).to(tl.float32)
         val = gate * tl.sigmoid(gate) * up
         amax = tl.maximum(amax, tl.max(tl.abs(val), axis=0))
-    scale = tl.maximum(amax, 1.0e-12) * (1.0 / 448.0)
+    scale = tl.maximum(amax, 1.0e-12) * (1.0 / QMAX)
     inv_scale = 1.0 / scale
     tl.store(SCALE + row, scale)
     base_out = row * K
@@ -610,14 +611,23 @@ def _swiglu_quantize_fp8_kernel(
         gate = tl.load(X + base_gate + cols, mask=mask, other=0).to(tl.float32)
         up = tl.load(X + base_up + cols, mask=mask, other=0).to(tl.float32)
         val = gate * tl.sigmoid(gate) * up
-        q = tl.minimum(tl.maximum(val * inv_scale, -448.0), 448.0).to(tl.float8e4nv)
+        q = tl.minimum(tl.maximum(val * inv_scale, -QMAX), QMAX).to(OUT.dtype.element_ty)
         tl.store(OUT + base_out + cols, q, mask=mask)
+
+
+def fp8_format() -> tuple[torch.dtype, float]:
+    """Return the platform FP8 dtype and its largest finite value (e4m3fn / 448, or e4m3fnuz / 240 on gfx942)."""
+    from vllm.platforms import current_platform
+
+    dtype = current_platform.fp8_dtype()
+    return dtype, torch.finfo(dtype).max
 
 
 def _swiglu_quantize_fp8(flat: Tensor) -> tuple[Tensor, Tensor]:
     m, width = flat.shape
     k = width // 2
-    out = torch.empty((m, k), device=flat.device, dtype=torch.float8_e4m3fn)
+    dtype, qmax = fp8_format()
+    out = torch.empty((m, k), device=flat.device, dtype=dtype)
     scale = torch.empty((m, 1), device=flat.device, dtype=torch.float32)
     if m:
         block_k = 2048 if k >= 2048 else max(128, triton.next_power_of_2(k))
@@ -630,6 +640,7 @@ def _swiglu_quantize_fp8(flat: Tensor) -> tuple[Tensor, Tensor]:
                 k,
                 flat.stride(0),
                 block_k,
+                qmax,
                 num_warps=8,
             )
     return out, scale
@@ -638,18 +649,19 @@ def _swiglu_quantize_fp8(flat: Tensor) -> tuple[Tensor, Tensor]:
 def fp8_linear(x: Tensor, weight_t: Tensor, weight_scale_t: Tensor, *, swiglu: bool = False) -> Tensor:
     """Apply per-channel FP8 weights ``[K, N]`` (column-major) with dynamic per-token FP8 activations.
 
-    Dispatches large Refiner shapes (``M > 4096`` and ``N >= 16384`` or ``4096x4096``) to
-    ``cutlass_scaled_mm`` and remaining shapes to ``torch._scaled_mm``.
+    On NVIDIA, dispatches large Refiner shapes (``M > 4096`` and ``N >= 16384`` or ``4096x4096``) to
+    ``cutlass_scaled_mm`` and remaining shapes to ``torch._scaled_mm``; ROCm has no
+    ``cutlass_scaled_mm`` and takes ``torch._scaled_mm`` (hipBLASLt) for every shape.
     """
     from vllm import _custom_ops as ops
 
+    rocm = getattr(torch.version, "hip", None) is not None
     if (
         x.device.type != "cuda"
-        or torch.version.cuda is None
-        or getattr(torch.version, "hip", None) is not None
+        or (torch.version.cuda is None and not rocm)
         or x.dtype not in (torch.float16, torch.bfloat16)
     ):
-        raise ValueError("FP8 linear requires NVIDIA CUDA FP16 or BF16 activations")
+        raise ValueError("FP8 linear requires CUDA or ROCm FP16 or BF16 activations")
     if weight_t.ndim != 2 or weight_t.stride(0) != 1 or weight_scale_t.ndim != 2:
         raise ValueError("FP8 linear requires a 2D column-major weight_t and 2D weight_scale_t")
     k, n = weight_t.shape
@@ -664,7 +676,7 @@ def fp8_linear(x: Tensor, weight_t: Tensor, weight_scale_t: Tensor, *, swiglu: b
         xq, xs = _swiglu_quantize_fp8(flat)
     else:
         xq, xs = ops.scaled_fp8_quant(flat, use_per_token_if_dynamic=True)
-    if m > 4096 and (n >= 16384 or (n == 4096 and k == 4096)):
+    if not rocm and m > 4096 and (n >= 16384 or (n == 4096 and k == 4096)):
         out = ops.cutlass_scaled_mm(xq, weight_t, xs, weight_scale_t, out_dtype=x.dtype)
     else:
         out = torch._scaled_mm(xq, weight_t, scale_a=xs, scale_b=weight_scale_t, out_dtype=x.dtype)
