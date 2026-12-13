@@ -319,7 +319,7 @@ def _wrap_encode_prompt(pipeline: Any, *, max_size: int, enabled: bool, tag: str
         if not cache.enabled:
             return encode_fn(*args, **kwargs)
         key = _build_key(signature, tag, args, kwargs)
-        if key is None:
+        if key is None or getattr(pipeline, "_pending_prompt_embeds", None) is not None:
             cache.record_bypass()
             return encode_fn(*args, **kwargs)
         hit = cache.get(key)
