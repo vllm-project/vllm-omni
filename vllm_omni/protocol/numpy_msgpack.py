@@ -7,6 +7,7 @@ Object, structured and complex dtypes are rejected in both directions.
 """
 
 from collections.abc import Iterable
+from datetime import timedelta
 from typing import Any
 
 import msgpack
@@ -64,6 +65,15 @@ def _decode_temporal_scalar(data: Any, dtype_obj: np.dtype[Any]) -> Any:
         return np.asarray("NaT", dtype=dtype_obj)[()]
     if isinstance(data, bool) or not isinstance(data, int | str):
         raise ValueError(f"Unsupported temporal scalar data for {dtype_obj}: {type(data).__name__}")
+    if dtype_obj.kind == "m" and isinstance(data, str):
+        try:
+            return np.asarray(data, dtype=dtype_obj)[()]
+        except ValueError:
+            try:
+                td = msgspec.convert(data, timedelta)
+                return np.asarray(td, dtype=dtype_obj)[()]
+            except (msgspec.ValidationError, TypeError) as exc:
+                raise ValueError(f"Invalid timedelta64 scalar data for {dtype_obj}: {data!r}") from exc
     return np.asarray(data, dtype=dtype_obj)[()]
 
 

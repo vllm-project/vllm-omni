@@ -70,6 +70,18 @@ def test_temporal_scalar_round_trip_preserves_unit_and_value(scalar: np.generic)
         ("<M8[ns]", "NaT", np.datetime64("NaT", "ns")),
         ("<M8[D]", "2026-12-12", np.datetime64("2026-12-12", "D")),
         ("<M8[s]", "2026-12-12T00:00:00", np.datetime64("2026-12-12T00:00:00", "s")),
+        ("<m8[s]", "NaT", np.timedelta64("NaT", "s")),
+        ("<m8[s]", "PT5S", np.timedelta64(5, "s")),
+        ("<m8[s]", "-PT5S", np.timedelta64(-5, "s")),
+        ("<m8[s]", "PT0S", np.timedelta64(0, "s")),
+        ("<m8[W]", "P35D", np.timedelta64(5, "W")),
+        ("<m8[D]", "P5D", np.timedelta64(5, "D")),
+        ("<m8[h]", "PT18000S", np.timedelta64(5, "h")),
+        ("<m8[m]", "PT300S", np.timedelta64(5, "m")),
+        ("<m8[ms]", "PT0.005S", np.timedelta64(5, "ms")),
+        ("<m8[us]", "P1DT2H3M4.000005S", np.timedelta64(93784000005, "us")),
+        ("<m8[5ms]", "PT0.025S", np.timedelta64(5, ("ms", 5))),
+        (">m8[s]", "PT5S", np.timedelta64(5, "s")),
     ],
 )
 def test_unpack_temporal_scalar_wire_compatibility(wire_dtype: str, wire_data: object, expected: np.generic) -> None:
@@ -93,6 +105,8 @@ def test_unpack_temporal_scalar_wire_compatibility(wire_dtype: str, wire_data: o
         ("<M8[ns]", {"ticks": 1}),
         ("<M8", 123),
         ("<m8[ns]", False),
+        ("<m8[s]", "not-a-duration"),
+        ("<m8[Y]", "PT5S"),
     ],
 )
 def test_unpack_rejects_invalid_temporal_scalar_data(wire_dtype: str, wire_data: object) -> None:
