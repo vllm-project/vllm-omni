@@ -34,7 +34,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -68,6 +68,10 @@ CFG_ATTR = "_vllm_omni_wan_fastpath_cfg"
 _NORM_DTYPES = (torch.float16, torch.bfloat16, torch.float32)
 
 
+class _ProbeScope:
+    """Identity shared by the layers of one installation, not its device-specific probe results."""
+
+
 @dataclass(frozen=True)
 class FastPathConfig:
     """Per-installation switches read by the bound forwards.
@@ -99,6 +103,7 @@ class FastPathConfig:
     channels_first_tail: bool = False
     fuse_conv_residual: bool = False
     channels_first_activations: bool = False
+    probe_scope: _ProbeScope = field(default_factory=_ProbeScope, init=False, compare=False, repr=False)
 
     @property
     def channels_last_activations(self) -> bool:
@@ -291,10 +296,12 @@ _SPATIAL_PAD_VERDICTS: WeakKeyDictionary[nn.Module, dict[tuple, bool]] = WeakKey
 # Per conv module: {(x.shape, cache_frames, dtype): the convolution of the channels-last
 # assembled input is bitwise identical to the channels-first one}.
 _CONV_OUT_LAYOUT_VERDICTS: WeakKeyDictionary[nn.Module, dict[tuple, bool]] = WeakKeyDictionary()
+# Keep device verdicts out of serialized/deep-copied VAEs and release them on uninstall.
+_SHARED_SPATIAL_VERDICTS: WeakKeyDictionary[_ProbeScope, dict[tuple, bool]] = WeakKeyDictionary()
 
 
 def _record_verdict(verdicts: dict[tuple, bool], key: tuple, verdict: bool) -> None:
-    """Remember a verdict, evicting the oldest entry when the per-conv cache is full."""
+    """Remember a verdict, evicting the oldest entry when the cache is full."""
     verdicts[key] = verdict
     if len(verdicts) > _MAX_VERDICTS_PER_CONV:
         del verdicts[next(iter(verdicts))]
@@ -421,6 +428,55 @@ def _spatial_padding_forms(conv: nn.Module, bias: torch.Tensor | None):
     return candidate, pad, padded
 
 
+def _probe_spatial_padding(
+    conv: nn.Module, template: torch.Tensor, bias: torch.Tensor | None, key: tuple
+) -> bool | None:
+    """Reuse identical seeded Conv3d comparisons on the cold path only.
+
+    The probe draws its own input and weight. A bias, in contrast, comes from
+    the real layer and can hide differences through rounding. Only a call
+    without a bias (including a deferred bias) can reuse another layer's work.
+    """
+    cfg = getattr(conv, CFG_ATTR, None)
+    shared = None
+    if (
+        cfg is not None
+        and bias is None
+        and conv.weight.device.type == "cuda"
+        and torch.backends.cudnn.is_available()
+        and torch.backends.cudnn.enabled
+        and not torch.backends.cudnn.benchmark
+    ):
+        # The template fully describes the input after temporal assembly,
+        # including the layout chosen from both the current and cached frames.
+        # Keep dtype, weight stride, device, autocast and backend settings.
+        signature = (
+            type(conv),
+            tuple(conv.weight.shape),
+            conv.stride,
+            tuple(conv._padding),
+            conv.dilation,
+            conv.groups,
+            tuple(template.shape),
+            template.stride(),
+            key[2:],
+        )
+        shared = _SHARED_SPATIAL_VERDICTS.setdefault(cfg.probe_scope, {})
+        cached = shared.get(signature)
+        if cached is not None:
+            # The next layer can have less workspace available. Retain
+            # the per-layer memory fallback even on a shared hit.
+            if not _probe_fits(template, conv.weight):
+                _PROBE_STATS["declined_memory"] += 1
+                return None
+            return cached
+    candidate, pad, padded = _spatial_padding_forms(conv, bias)
+    verdict = _equal_on_random_operands(template, conv.weight, candidate, padded, pad)
+    if shared is not None and verdict is not None:
+        _record_verdict(shared, signature, verdict)
+    return verdict
+
+
 def _time_assembly_allowed(
     conv: nn.Module,
     x: torch.Tensor,
@@ -440,9 +496,8 @@ def _time_assembly_allowed(
     cfg = getattr(conv, CFG_ATTR, None)
     if key in verdicts or (cfg is not None and cfg.channels_last and not cfg.verify_spatial_padding):
         return verdicts.get(key, True)
-    candidate, pad, padded = _spatial_padding_forms(conv, bias)
     template = _assembly_template(x, history, conv._padding[4] + x.shape[2], channels_last=channels_last)
-    verdict = _equal_on_random_operands(template, conv.weight, candidate, padded, pad)
+    verdict = _probe_spatial_padding(conv, template, bias, key)
     if verdict is None:
         _log_probe_skipped(conv, x)
         return False
@@ -543,7 +598,7 @@ def _conv_with_spatial_padding(
     verdict = verdicts.get(key)
     if verdict is None:
         # The decoder's callers probe before assembling (``_time_assembly_allowed``); this is for direct use.
-        verdict = _equal_on_random_operands(assembled, conv.weight, candidate, padded, pad)
+        verdict = _probe_spatial_padding(conv, assembled, bias, key)
         if verdict is None:
             _log_probe_skipped(conv, assembled)
             return padded(pad(assembled), conv.weight)
