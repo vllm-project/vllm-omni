@@ -211,8 +211,9 @@ steps:
           - artifacts/rocm-perf-minimax-h3-image-1gpu/**/*
         commands:
           - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-minimax-h3-image-1gpu/benchmark-results"
-          - export AITER_JIT_DIR="/tmp/vllm-omni-aiter-$$BUILDKITE_JOB_ID"
-          - mkdir -p "$$AITER_JIT_DIR"
+          # Restore the unmasked module published by `amd-fa-aiter` (and the image's
+          # prebuilt modules) into the job-local AITER_JIT_DIR, then build the rest.
+          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
           - timeout --signal=TERM --kill-after=2m 75m python .buildkite/amd/scripts/prewarm_aiter_mha.py
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
@@ -2889,8 +2890,9 @@ steps:
           # use. A cold build took 604.7 s on these pods, past the server's startup
           # window, so build them before the benchmark starts. The 75-minute bound
           # matches the Cosmos3 weekly prewarm, which builds the same modules.
-          - export AITER_JIT_DIR="/tmp/vllm-omni-aiter-$$BUILDKITE_JOB_ID"
-          - mkdir -p "$$AITER_JIT_DIR"
+          # Restore the unmasked module published by `amd-fa-aiter` (and the image's
+          # prebuilt modules) into the job-local AITER_JIT_DIR, then build the rest.
+          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
           - timeout --signal=TERM --kill-after=2m 75m python .buildkite/amd/scripts/prewarm_aiter_mha.py
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
@@ -2914,8 +2916,9 @@ steps:
           # use. A cold build took 604.7 s on these pods, past the server's startup
           # window, so build them before the benchmark starts. The 75-minute bound
           # matches the Cosmos3 weekly prewarm, which builds the same modules.
-          - export AITER_JIT_DIR="/tmp/vllm-omni-aiter-$$BUILDKITE_JOB_ID"
-          - mkdir -p "$$AITER_JIT_DIR"
+          # Restore the unmasked module published by `amd-fa-aiter` (and the image's
+          # prebuilt modules) into the job-local AITER_JIT_DIR, then build the rest.
+          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
           - timeout --signal=TERM --kill-after=2m 75m python .buildkite/amd/scripts/prewarm_aiter_mha.py
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
@@ -2937,8 +2940,9 @@ steps:
           - export BENCHMARK_DIR="$${BUILDKITE_BUILD_CHECKOUT_PATH:?}/artifacts/rocm-perf-lingbot-world-realtime-2gpu/benchmark-results"
           # The usp2 deploy runs FLASH_ATTN; build its AITER MHA modules before
           # the server starts (see the HunyuanImage3 perf steps).
-          - export AITER_JIT_DIR="/tmp/vllm-omni-aiter-$$BUILDKITE_JOB_ID"
-          - mkdir -p "$$AITER_JIT_DIR"
+          # Restore the unmasked module published by `amd-fa-aiter` (and the image's
+          # prebuilt modules) into the job-local AITER_JIT_DIR, then build the rest.
+          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
           - timeout --signal=TERM --kill-after=2m 75m python .buildkite/amd/scripts/prewarm_aiter_mha.py
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
@@ -2962,8 +2966,9 @@ steps:
           # use. A cold build took 604.7 s on these pods, past the server's startup
           # window, so build them before the benchmark starts. The 75-minute bound
           # matches the Cosmos3 weekly prewarm, which builds the same modules.
-          - export AITER_JIT_DIR="/tmp/vllm-omni-aiter-$$BUILDKITE_JOB_ID"
-          - mkdir -p "$$AITER_JIT_DIR"
+          # Restore the unmasked module published by `amd-fa-aiter` (and the image's
+          # prebuilt modules) into the job-local AITER_JIT_DIR, then build the rest.
+          - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
           - timeout --signal=TERM --kill-after=2m 75m python .buildkite/amd/scripts/prewarm_aiter_mha.py
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
