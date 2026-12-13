@@ -300,6 +300,30 @@ def test_handle_connection_returns_structured_error_for_infer_exception(monkeypa
     assert call.kwargs["session_id"].endswith(":episode") and call.kwargs["reset"]
 
 
+def test_handle_connection_resets_after_failed_first_observation(monkeypatch):
+    monkeypatch.setattr(openpi_connection, "_pack", lambda obj: obj)
+    requests = {
+        b"a1": {"prompt": "first", "session_id": "episode"},
+        b"a2": {"prompt": "retry", "session_id": "episode"},
+    }
+    monkeypatch.setattr(openpi_connection, "_unpack", lambda data: dict(requests[data]))
+    serving = _serving_mock()
+    serving.infer = AsyncMock(side_effect=[RuntimeError("invalid sampling params"), None])
+    websocket = FakeWebSocket(
+        [
+            {"type": "websocket.receive", "bytes": b"a1"},
+            {"type": "websocket.receive", "bytes": b"a2"},
+            {"type": "websocket.disconnect"},
+        ]
+    )
+
+    asyncio.run(openpi_connection.RobotRealtimeConnection(websocket, serving).handle_connection())
+
+    resets = [call.kwargs["reset"] for call in serving.infer.await_args_list]
+    assert resets == [True, True]
+    assert websocket.sent_bytes[1] == {"type": "error", "message": "Internal inference error"}
+
+
 def test_handle_connection_closes_websocket_on_idle_timeout(monkeypatch):
     monkeypatch.setattr(openpi_connection, "_pack", lambda obj: obj)
 

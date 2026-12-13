@@ -174,12 +174,15 @@ class RobotRealtimeConnection:
                                     self._current_session_id,
                                     session_id,
                                 )
-                            self._current_session_id = session_id
 
-                        reset = await self._mark_session_seen(session_id)
+                        # The first *successful* observation must carry reset; only
+                        # commit the sighting after infer() accepts the request.
+                        reset = session_id not in self._seen_sessions
                         actions = await await_policy(
                             self.serving.infer(obs, session_id=session_id, reset=reset), receive, self.websocket
                         )
+                        self._current_session_id = session_id
+                        await self._mark_session_seen(session_id)
                         await self.websocket.send_bytes(_pack(actions))
                 except WebSocketDisconnect:
                     break
