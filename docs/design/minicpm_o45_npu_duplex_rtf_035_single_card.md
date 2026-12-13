@@ -192,6 +192,12 @@ declines and the Talker takes the single-frame path. The configured K is 16
 is legal, so this is a booking-side question rather than a config error. That is
 where the remaining 3.2x lives.
 
+Confirmed by removing the K-step entirely (`speculative_config: null` on stage
+1): C1 measures 0.702 and 0.753 on two 15-prompt runs against 0.783 with it
+configured. A K-step that were engaging would be worth roughly K-fold on the
+per-frame overhead; removing it costs nothing, which is only possible if it was
+never running.
+
 ## Why the target is out of reach from configuration
 
 Two measurements bound it.
