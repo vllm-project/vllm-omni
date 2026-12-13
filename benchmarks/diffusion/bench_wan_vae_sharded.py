@@ -8,11 +8,13 @@ both resident. Rounds alternate the levels (rotating which goes first) with L2 f
 call; a call's time is rank 0's GPU span (first kernel start to last kernel end, from ``torch.profiler``). A level's
 peak memory is the most one call allocates on rank 0 above what was allocated before it.
 
-Each level's call is captured as a CUDA graph on every rank and the timed calls replay it: the call without the
-host work of launching its kernels one by one. A level whose call does not capture on every rank reports it and runs
-eagerly on all of them; ``--no-cuda-graph`` times eager calls for every level. A captured level's peak is its
-capture's, the allocations every replay reuses, and its output is a replay's. An eager call's span includes the host
-work per kernel launch, the profiler's own too, which shows where the launching thread is the bottleneck.
+The ``wino`` call is captured as a CUDA graph on every rank and the timed calls replay it: the call without the
+host work of launching its kernels one by one. When it does not capture on every rank the script reports it and
+runs it eagerly on all of them; ``--no-cuda-graph`` times it eagerly. The ``channels_last`` call always runs eagerly:
+a graph of its NCCL collectives does not survive a WinoVae call that trades halo lines through symmetric memory in
+the same process (the replay faults). A captured call's peak is its capture's, the allocations every replay reuses,
+and its output is a replay's. An eager call's span includes the host work per kernel launch, the profiler's own too,
+which shows where the launching thread is the bottleneck.
 
     torchrun --nproc-per-node 2 -m benchmarks.diffusion.bench_wan_vae_sharded --model /path/to/Cosmos3-Nano \\
         --split height --op decode --size 1280x720 --frames 189
@@ -90,7 +92,7 @@ def parse_args() -> argparse.Namespace:
         "--cuda-graph",
         action=argparse.BooleanOptionalAction,
         default=True,
-        help="Time replays of a CUDA graph captured per level on every rank; --no-cuda-graph times eager calls",
+        help="Time replays of a CUDA graph of the wino call, captured on every rank; --no-cuda-graph times it eagerly",
     )
     return parser.parse_args()
 
@@ -127,9 +129,9 @@ def first_calls(
     did not go through the sharded WinoVae (same shapes on every rank, so the same route), so the wino row cannot
     measure the reference path.
 
-    With ``graph`` every rank captures the call as a CUDA graph. A capture records the collectives without running
-    them, so the ranks vote after it: they replay only when every rank captured (the wino capture through the
-    sharded WinoVae); otherwise every rank keeps the eager call."""
+    With ``graph`` every rank captures the wino call as a CUDA graph. A capture records the collectives without
+    running them, so the ranks vote after it: they replay only when every rank captured through the sharded
+    WinoVae; otherwise every rank keeps the eager call."""
     calls: dict[str, Callable[[], object]] = {}
     outputs: dict[str, torch.Tensor] = {}
     peaks: dict[str, float] = {}
@@ -147,7 +149,7 @@ def first_calls(
             outputs[level] = out.float().cpu()
             del out
             calls[level] = fn
-            if not graph:
+            if not graph or level != "wino":
                 continue
             with _counting(WinoVaeSharding, op) as sharded:
                 replay, graph_out, peak, why = try_graph(fn, device)
@@ -203,7 +205,7 @@ def report(
     ).to(device)
     with torch.inference_mode():
         expected = run_fn(reference.eval(), args.op, x_cpu.to(device, torch.float32))().float().cpu()
-    mode = "CUDA graph" if args.cuda_graph else "eager"
+    mode = "wino as a CUDA graph" if args.cuda_graph else "eager"
     print(
         f"\n{args.op} {size_text(args.size)} {args.frames} frames, {world}x {torch.cuda.get_device_name(device)}, "
         f"spatial_shard_{args.split}, bf16, {mode}, {args.iters} timed rounds, profiler GPU span on rank 0"
