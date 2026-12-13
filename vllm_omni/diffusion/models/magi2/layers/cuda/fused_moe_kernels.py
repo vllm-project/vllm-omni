@@ -416,8 +416,51 @@ def invoke_fused_moe_bf16_sorted(
     """Launch the contiguous-sorted-intermediate BF16 grouped GEMM kernel."""
     if x.dtype != torch.bfloat16 or w.dtype != torch.bfloat16 or z.dtype != torch.bfloat16:
         raise ValueError("invoke_fused_moe_bf16_sorted requires BF16 tensors")
+    if routed_output.dtype != torch.bfloat16:
+        raise ValueError("invoke_fused_moe_bf16_sorted requires BF16 routed_output")
+    if x.ndim != 3 or w.ndim != 3 or z.ndim != 2 or probabilities.ndim != 3 or routed_output.ndim != 2:
+        raise ValueError("invoke_fused_moe_bf16_sorted expects 3D x/w/probabilities and 2D z/routed_output")
+    if not isinstance(fuse_swiglu, bool):
+        raise ValueError("fuse_swiglu must be a bool")
+    if any(
+        type(val) is not int or val < 1
+        for val in (num_tokens, num_heads, num_experts, top_k, d_head, d_expert, capacity)
+    ):
+        raise ValueError("invoke_fused_moe_bf16_sorted dimensions must be positive integers")
+    if x.shape != (num_tokens, num_heads, d_head) or probabilities.shape != (num_heads, num_tokens, top_k):
+        raise ValueError(
+            "x must have shape (num_tokens, num_heads, d_head) and probabilities (num_heads, num_tokens, top_k)"
+        )
+    if not probabilities.is_floating_point():
+        raise ValueError("probabilities must be a floating-point tensor")
+    expected_w_shape = (
+        (num_heads * num_experts, 2 * d_expert, d_head)
+        if fuse_swiglu
+        else (
+            num_heads * num_experts,
+            d_head,
+            d_expert,
+        )
+    )
+    if w.shape != expected_w_shape:
+        raise ValueError(f"weight shape {tuple(w.shape)} does not match expected {expected_w_shape}")
+    if z.shape != (capacity, d_expert) or routed_output.shape != (num_tokens * num_heads * top_k, d_head):
+        raise ValueError("z or routed_output shape does not match routed GEMM layout")
     if not z.is_contiguous() or not routed_output.is_contiguous():
         raise ValueError("sorted intermediate and routed output must be contiguous")
+    for name, tensor in (("routes", routes), ("experts", experts)):
+        if tensor.ndim != 1 or not tensor.is_contiguous() or tensor.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"{name} must be a contiguous 1D integer tensor")
+    if total_padded.numel() != 1 or total_padded.dtype not in (torch.int32, torch.int64):
+        raise ValueError("total_padded must contain one integer")
+    if any(t.device != x.device for t in (w, z, probabilities, routes, experts, total_padded, routed_output)):
+        raise ValueError("invoke_fused_moe_bf16_sorted tensors must share a device")
+    if bm not in (16, 32, 64, 128) or bn not in (64, 128, 256, 512) or bk not in (16, 32, 64, 128):
+        raise ValueError("invalid MAGI-2 sorted BF16 MoE tile dimensions")
+    if gm not in (8, 16) or num_warps not in (4, 8, 16, 32) or num_stages not in (1, 2, 3, 4):
+        raise ValueError("invalid MAGI-2 sorted BF16 MoE launch parameters")
+    if capacity % bm or routes.numel() < capacity or experts.numel() < capacity // bm:
+        raise ValueError("capacity must be block aligned and backed by routes/experts buffers")
     n_out = 2 * d_expert if fuse_swiglu else d_head
     cache_key = (x.device, d_head, d_expert, bm, fuse_swiglu)
     candidates = _sorted_bf16_candidates(bn, bk, num_warps, num_stages)

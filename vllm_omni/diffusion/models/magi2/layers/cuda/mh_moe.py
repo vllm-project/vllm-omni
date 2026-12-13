@@ -10,6 +10,7 @@ import math
 import os
 
 import torch
+from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
 from vllm_omni.platforms import current_omni_platform
@@ -36,6 +37,8 @@ except ImportError:  # pragma: no cover - non-CUDA Triton builds
     _tl_libdevice = None
 
 _HAS_PRECISE_EXP = _tl_libdevice is not None and hasattr(_tl_libdevice, "exp")
+
+logger = init_logger(__name__)
 
 _BF16_MOE_CUDA_MIN_TOKENS = 64
 
@@ -578,7 +581,7 @@ def _bf16_twopass_v3_supported(
     num_experts: int,
     top_k: int,
 ) -> bool:
-    if not (HAS_TRITON and hasattr(tl, "histogram") and hasattr(tl, "sort")):
+    if not (HAS_TRITON and hasattr(tl, "histogram") and hasattr(tl, "sort") and hasattr(tl, "associative_scan")):
         return False
     if num_tokens <= 0 or num_heads <= 0 or num_experts <= 0 or top_k <= 0 or top_k > num_experts:
         return False
@@ -936,17 +939,26 @@ class BF16Magi2MultiHeadMoE(NativeMagi2MultiHeadMoE):
         return buffers
 
     def _get_bf16_v3_route_buffers(
-        self, num_tokens: int, block_m: int, device: torch.device
+        self, num_tokens: int, num_heads: int, num_experts: int, block_m: int, device: torch.device
     ) -> tuple[torch.Tensor, ...]:
-        key = (num_tokens, self.local_num_heads, self.num_experts, self.top_k, block_m, device)
+        key = (num_tokens, num_heads, num_experts, self.top_k, block_m, device)
         cached = self._bf16_v3_route_buffers
         if cached is None or cached[0] != key:
-            buffers = _allocate_bf16_v3_route_buffers(
-                num_tokens, self.local_num_heads, self.num_experts, self.top_k, block_m, device
-            )
+            buffers = _allocate_bf16_v3_route_buffers(num_tokens, num_heads, num_experts, self.top_k, block_m, device)
             self._bf16_v3_route_buffers = (key, buffers)
             return buffers
         return cached[1]
+
+
+_BF16_MOE_LEGACY_MIN_TOKENS = 4096
+# Specializations (device, d_head, d_expert, block_m) where v3 Triton
+# compilation/resource allocation failed deterministically; cached so steady
+# steps and CUDA graph capture reuse the already-warmed fallback directly.
+_FAILED_BF16_V3_SPECS: set[tuple[torch.device, int, int, int]] = set()
+
+
+def _is_power_of_two(n: int) -> bool:
+    return n > 0 and (n & (n - 1)) == 0
 
 
 class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
@@ -967,25 +979,54 @@ class Magi2MultiHeadMoE(BF16Magi2MultiHeadMoE):
                 isinstance(x_heads, torch.Tensor)
                 and x_heads.is_cuda
                 and _bf16_fused_moe_forward is _DEFAULT_BF16_FUSED_MOE_FORWARD
-                and _bf16_twopass_v3_supported(x_heads.shape[0], self.local_num_heads, self.num_experts, self.top_k)
             ):
-                block_m, _, _ = _bf16_v3_configuration(x_heads.shape[0], self.d_expert)
-                return _bf16_twopass_v3_forward(
+                packed_w13 = self._get_bf16_packed_w13()
+                num_heads = int(x_heads.shape[1])
+                if num_heads > 0 and packed_w13.shape[0] % num_heads == 0:
+                    num_experts = int(packed_w13.shape[0]) // num_heads
+                    if _bf16_twopass_v3_supported(x_heads.shape[0], num_heads, num_experts, self.top_k):
+                        block_m, _, _ = _bf16_v3_configuration(x_heads.shape[0], self.d_expert)
+                        v3_spec_key = (x_heads.device, self.d_head, self.d_expert, block_m)
+                        if v3_spec_key not in _FAILED_BF16_V3_SPECS:
+                            try:
+                                return _bf16_twopass_v3_forward(
+                                    x_heads,
+                                    probabilities,
+                                    indices,
+                                    packed_w13,
+                                    self.W_down,
+                                    self._get_bf16_v3_route_buffers(
+                                        x_heads.shape[0], num_heads, num_experts, block_m, x_heads.device
+                                    ),
+                                )
+                            except Exception as exc:
+                                if torch.cuda.is_current_stream_capturing():
+                                    raise
+                                if not isinstance(exc, torch.cuda.OutOfMemoryError):
+                                    _FAILED_BF16_V3_SPECS.add(v3_spec_key)
+                                logger.warning_once(
+                                    "MAGI-2 BF16 v3 two-pass MoE kernel failed; falling back to default MoE path.",
+                                )
+            if x_heads.shape[0] >= _BF16_MOE_LEGACY_MIN_TOKENS or not _is_power_of_two(self.d_head):
+                return _bf16_fused_moe_forward(
                     x_heads,
                     probabilities,
                     indices,
                     self._get_bf16_packed_w13(),
                     self.W_down,
-                    self._get_bf16_v3_route_buffers(x_heads.shape[0], block_m, x_heads.device),
+                    self._get_bf16_route_buffers(x_heads.shape[0] * self.local_num_heads * self.top_k, x_heads.device),
+                    config=_BF16_MOE_CONFIG,
                 )
-            return _bf16_fused_moe_forward(
+            gather_ids, sorted_probs, offsets = global_sort_routes(probabilities, indices, self.num_experts)
+            return triton_mh_moe_forward(
                 x_heads,
-                probabilities,
-                indices,
-                self._get_bf16_packed_w13(),
+                gather_ids,
+                sorted_probs,
+                offsets,
+                self.W_gate,
+                self.W_up,
                 self.W_down,
-                self._get_bf16_route_buffers(x_heads.shape[0] * self.local_num_heads * self.top_k, x_heads.device),
-                config=_BF16_MOE_CONFIG,
+                deterministic=False,
             )
         probabilities, indices = self._route(x_heads)
         gather_ids, sorted_probs, offsets = global_sort_routes(probabilities, indices, self.num_experts)

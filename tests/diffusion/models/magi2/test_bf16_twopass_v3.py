@@ -29,9 +29,9 @@ def test_v3_route_buffers_cache_reuse_and_invalidation():
         params_dtype=torch.bfloat16,
     )
     layer = moe.Magi2MultiHeadMoE(config, ep_group=Magi2ParallelGroup(None, 1, 0))
-    first = layer._get_bf16_v3_route_buffers(256, 64, torch.device("cpu"))
-    assert layer._get_bf16_v3_route_buffers(256, 64, torch.device("cpu")) is first
-    second = layer._get_bf16_v3_route_buffers(257, 64, torch.device("cpu"))
+    first = layer._get_bf16_v3_route_buffers(256, 1, 4, 64, torch.device("cpu"))
+    assert layer._get_bf16_v3_route_buffers(256, 1, 4, 64, torch.device("cpu")) is first
+    second = layer._get_bf16_v3_route_buffers(257, 1, 4, 64, torch.device("cpu"))
     assert second is not first
     layer._apply(lambda t: t)
     assert layer._bf16_v3_route_buffers is None
@@ -42,10 +42,13 @@ def test_v3_supported_guards(monkeypatch):
     monkeypatch.setattr(moe, "HAS_TRITON", True)
     monkeypatch.setattr(moe.tl, "histogram", object(), raising=False)
     monkeypatch.setattr(moe.tl, "sort", object(), raising=False)
+    monkeypatch.setattr(moe.tl, "associative_scan", object(), raising=False)
     assert moe._bf16_twopass_v3_supported(64, 3, 256, 6)
     assert not moe._bf16_twopass_v3_supported(0, 3, 256, 6)
     assert not moe._bf16_twopass_v3_supported(64, 16, 512, 6)
     assert not moe._bf16_twopass_v3_supported(4096 * 1024, 3, 256, 6)
+    monkeypatch.setattr(moe, "tl", SimpleNamespace(histogram=object(), sort=object()))
+    assert not moe._bf16_twopass_v3_supported(64, 3, 256, 6)
 
 
 @pytest.mark.cpu
@@ -79,7 +82,7 @@ def test_sorted_bf16_out_of_resources_fallback_and_cache(monkeypatch):
     monkeypatch.setattr(kernels, "_grouped_gemm_bf16_sorted_kernel", Probe())
 
     args = (
-        torch.empty((1, 256), dtype=torch.bfloat16),
+        torch.empty((1, 1, 256), dtype=torch.bfloat16),
         torch.empty((1, 256, 2048), dtype=torch.bfloat16),
         torch.empty((128, 2048), dtype=torch.bfloat16),
         torch.empty((1, 1, 2), dtype=torch.bfloat16),
@@ -214,3 +217,169 @@ def test_end_to_end_local_forward_and_ephemeral_scratch(device_type):
         static_out = layer._local_forward(static_x)
     graph.replay()
     torch.testing.assert_close(static_out, out_warm, rtol=0, atol=0)
+
+
+@pytest.mark.cpu
+def test_invoke_fused_moe_bf16_sorted_validates_inputs(monkeypatch):
+    from vllm_omni.diffusion.models.magi2.layers.cuda.fused_moe_kernels import invoke_fused_moe_bf16_sorted
+
+    x = torch.zeros((4, 2, 16), dtype=torch.bfloat16)
+    w = torch.zeros((8, 32, 16), dtype=torch.bfloat16)
+    z = torch.zeros((64, 16), dtype=torch.bfloat16)
+    probs = torch.zeros((2, 4, 2), dtype=torch.float32)
+    routes = torch.zeros((64,), dtype=torch.int32)
+    experts = torch.zeros((1,), dtype=torch.int32)
+    total = torch.tensor([64], dtype=torch.int32)
+    out = torch.zeros((16, 16), dtype=torch.bfloat16)
+    common = dict(
+        num_tokens=4,
+        num_heads=2,
+        num_experts=4,
+        top_k=2,
+        d_head=16,
+        d_expert=16,
+        capacity=64,
+        bm=64,
+        bn=64,
+        bk=32,
+        gm=8,
+        num_warps=4,
+        num_stages=2,
+        fuse_swiglu=True,
+    )
+
+    with pytest.raises(ValueError, match="BF16"):
+        invoke_fused_moe_bf16_sorted(x.float(), w, z, probs, routes, experts, total, out, **common)
+    with pytest.raises(ValueError, match="probabilities"):
+        invoke_fused_moe_bf16_sorted(
+            x, w, z, torch.zeros((4, 2, 2), dtype=torch.float32), routes, experts, total, out, **common
+        )
+    with pytest.raises(ValueError, match="weight shape"):
+        invoke_fused_moe_bf16_sorted(x, w[:, :-1, :], z, probs, routes, experts, total, out, **common)
+    with pytest.raises(ValueError, match="block aligned"):
+        invoke_fused_moe_bf16_sorted(
+            x,
+            w,
+            torch.zeros((60, 16), dtype=torch.bfloat16),
+            probs,
+            routes,
+            experts,
+            total,
+            out,
+            **{**common, "capacity": 60},
+        )
+    with pytest.raises(ValueError, match="total_padded"):
+        invoke_fused_moe_bf16_sorted(
+            x, w, z, probs, routes, experts, torch.zeros((2,), dtype=torch.int32), out, **common
+        )
+
+    # All dispatcher-selected block sizes (16, 32, 64, 128) must pass validation.
+    launched_bms: list[int] = []
+
+    class _NoopKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                launched_bms.append(args[-5])
+
+            return launch
+
+    monkeypatch.setattr(kernels, "triton", SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b))
+    monkeypatch.setattr(kernels, "_grouped_gemm_bf16_sorted_kernel", _NoopKernel())
+    monkeypatch.setattr(kernels, "_RESOLVED_SORTED_BF16_CONFIG", {})
+    for tokens in (64, 512, 2048, 8192):
+        bm, (bn, bk, warps, stages, gm), _ = moe._bf16_v3_configuration(tokens, 16)
+        cap = bm * 2
+        invoke_fused_moe_bf16_sorted(
+            x,
+            w,
+            torch.zeros((cap, 16), dtype=torch.bfloat16),
+            probs,
+            torch.zeros((cap,), dtype=torch.int32),
+            torch.zeros((cap // bm,), dtype=torch.int32),
+            torch.tensor([cap], dtype=torch.int32),
+            out,
+            **{
+                **common,
+                "capacity": cap,
+                "bm": bm,
+                "bn": bn,
+                "bk": bk,
+                "gm": gm,
+                "num_warps": warps,
+                "num_stages": stages,
+            },
+        )
+    assert launched_bms == [16, 32, 64, 128]
+
+
+@pytest.mark.cpu
+def test_local_forward_threshold_and_v3_fallback_dispatch(monkeypatch):
+    monkeypatch.delenv("MAGI2_DETERMINISTIC", raising=False)
+    monkeypatch.setattr(moe, "_FAILED_BF16_V3_SPECS", set())
+    cfg = moe.Magi2MultiHeadMoEConfig(
+        hidden_size=32,
+        num_heads=2,
+        num_experts=4,
+        top_k=2,
+        expert_intermediate_size=16,
+        params_dtype=torch.bfloat16,
+    )
+    layer = moe.Magi2MultiHeadMoE(cfg, ep_group=Magi2ParallelGroup(None, 1, 0))
+    calls: list[str] = []
+
+    class _FakeCudaTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("cuda", 0)
+
+        @property
+        def is_cuda(self):
+            return True
+
+    def make_fake(tokens: int):
+        return torch.zeros((tokens, 2, 16), dtype=torch.bfloat16).as_subclass(_FakeCudaTensor)
+
+    monkeypatch.setattr(
+        layer, "_route", lambda x: (torch.ones((2, x.shape[0], 2)), torch.zeros((2, x.shape[0], 2), dtype=torch.long))
+    )
+    monkeypatch.setattr(layer, "_get_bf16_packed_w13", lambda: torch.zeros((8, 32, 16), dtype=torch.bfloat16))
+    monkeypatch.setattr(layer, "_get_bf16_v3_route_buffers", lambda *a, **kw: ())
+    monkeypatch.setattr(layer, "_get_bf16_route_buffers", lambda *a, **kw: ())
+    monkeypatch.setattr(moe, "global_sort_routes", lambda *a, **kw: (None, None, None))
+    monkeypatch.setattr(moe, "triton_mh_moe_forward", lambda x, *a, **kw: (calls.append("triton"), x)[1])
+    monkeypatch.setattr(moe, "_bf16_twopass_v3_forward", lambda x, *a, **kw: (calls.append("v3"), x)[1])
+    monkeypatch.setattr(moe, "_bf16_fused_moe_forward", lambda x, *a, **kw: (calls.append("legacy"), x)[1])
+    monkeypatch.setattr(moe, "_DEFAULT_BF16_FUSED_MOE_FORWARD", moe._bf16_fused_moe_forward)
+
+    # S=63 stays on triton_mh_moe_forward; S=64 enters v3 when supported.
+    monkeypatch.setattr(moe, "_bf16_twopass_v3_supported", lambda *a: True)
+    layer._local_forward(make_fake(63))
+    layer._local_forward(make_fake(64))
+    assert calls == ["triton", "v3"]
+
+    # When v3 is unsupported, S=64 stays on triton_mh_moe_forward (not legacy BM=128);
+    # S=4096 falls back to legacy _bf16_fused_moe_forward.
+    calls.clear()
+    monkeypatch.setattr(moe, "_bf16_twopass_v3_supported", lambda *a: False)
+    layer._local_forward(make_fake(64))
+    layer._local_forward(make_fake(4096))
+    assert calls == ["triton", "legacy"]
+
+    # When v3 raises a deterministic error outside CUDA graph capture, it falls
+    # back cleanly and caches the failed specialization so capture skips v3.
+    calls.clear()
+    v3_attempts = 0
+
+    def failing_v3(*a, **kw):
+        nonlocal v3_attempts
+        v3_attempts += 1
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(moe, "_bf16_twopass_v3_supported", lambda *a: True)
+    monkeypatch.setattr(moe, "_bf16_twopass_v3_forward", failing_v3)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    layer._local_forward(make_fake(64))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    layer._local_forward(make_fake(64))
+    assert calls == ["triton", "triton"]
+    assert v3_attempts == 1
