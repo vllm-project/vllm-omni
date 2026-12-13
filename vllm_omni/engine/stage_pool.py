@@ -404,6 +404,21 @@ class StagePool:
         """Return the indices of currently live replicas in this pool."""
         return [i for i, c in enumerate(self.clients) if c is not None]
 
+    def is_current_client(self, replica_id: int, client: Any | None = None) -> bool:
+        """Return whether ``replica_id`` is live and still bound to ``client``.
+
+        When ``client`` is ``None``, checks only that ``replica_id`` is a valid
+        live slot. Passing the originating client instance prevents a stale
+        error from a replaced client from evicting the replacement occupying
+        the same slot.
+        """
+        if not 0 <= replica_id < len(self.clients):
+            return False
+        current = self.clients[replica_id]
+        if current is None:
+            return False
+        return client is None or current is client
+
     @property
     def stage_type(self) -> str | None:
         client = self.stage_client
