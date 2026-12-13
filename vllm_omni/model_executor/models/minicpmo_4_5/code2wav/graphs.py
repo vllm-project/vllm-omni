@@ -2507,7 +2507,7 @@ class WholeEulerCFMGraphWrapper:
                 (b, w, o) for b in sorted(self._graph_batches(), reverse=True) for w in tail_widths for o in grid
             )
         if setup_batch_limit > 1 and keep is not None:
-            prompt_width = _capture_query_width(keep[0], widths)
+            prompt_width = _capture_query_width(keep[0], widths, self._tail_query_width)
             for batch in self._graph_batches():
                 key = (batch, prompt_width, 0)
                 if 1 < batch <= setup_batch_limit and key not in keys:
