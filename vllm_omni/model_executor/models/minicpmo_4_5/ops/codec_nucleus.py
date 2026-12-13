@@ -5,8 +5,8 @@ import torch
 from vllm.triton_utils import tl, triton
 
 
-@triton.jit
-def _build_sorted_logits(logits, top, ordered, invalid, vocab: tl.constexpr, k: tl.constexpr, block: tl.constexpr):
+@triton.jit(do_not_specialize=["k"])
+def _build_sorted_logits(logits, top, ordered, invalid, vocab: tl.constexpr, k, block: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     ids = tl.arange(0, block)
     values = tl.load(logits + row * vocab + ids, ids < vocab, -float("inf"))
@@ -21,10 +21,8 @@ def _build_sorted_logits(logits, top, ordered, invalid, vocab: tl.constexpr, k: 
     tl.store(invalid + row, has_invalid | (tl.max(values, 0) == -float("inf")))
 
 
-@triton.jit
-def _mask_nucleus(
-    logits, top, ordered, cumulative, invalid, tail, vocab: tl.constexpr, k: tl.constexpr, block: tl.constexpr
-):
+@triton.jit(do_not_specialize=["k"])
+def _mask_nucleus(logits, top, ordered, cumulative, invalid, tail, vocab: tl.constexpr, k, block: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
     ids = tl.arange(0, block)
     values = tl.load(logits + row * vocab + ids, ids < vocab, -float("inf"))

@@ -57,6 +57,35 @@ def _upload_frame(
         tl.store(out_lengths + row * ol0, tl.load(lengths + row * ls0 + frame * ls1))
 
 
+def _upload_group(cursor, step_inputs, step_outputs, source, target, *, write_noise):
+    positions, slots, lengths = step_inputs
+    out_positions, out_slots, out_lengths = step_outputs
+    _upload_frame[(positions.size(0), triton.cdiv(source.shape[-1], 256) if write_noise else 1)](
+        cursor,
+        positions,
+        slots,
+        lengths,
+        out_positions,
+        out_slots,
+        out_lengths,
+        source,
+        target,
+        *positions.stride(),
+        *slots.stride(),
+        *lengths.stride(),
+        out_positions.stride(0),
+        out_slots.stride(0),
+        out_lengths.stride(0),
+        *source.stride(),
+        target.stride(1),
+        target.stride(2),
+        vocab=source.shape[-1],
+        write_noise=write_noise,
+        block=256,
+        num_warps=4,
+    )
+
+
 def upload_frame(
     cursor: torch.Tensor,
     narrow: CUDANarrowStep,
@@ -73,29 +102,13 @@ def upload_frame(
         if key in copied:
             continue
         copied.add(key)
-        _upload_frame[(narrow.rows, triton.cdiv(source.shape[-1], 256) if first else 1)](
+        _upload_group(
             cursor,
-            narrow.step_positions,
-            slots,
-            lengths,
-            narrow.positions,
-            metadata.slot_mapping,
-            metadata.seq_lens,
+            (narrow.step_positions, slots, lengths),
+            (narrow.positions, metadata.slot_mapping, metadata.seq_lens),
             source,
             target,
-            *narrow.step_positions.stride(),
-            *slots.stride(),
-            *lengths.stride(),
-            narrow.positions.stride(0),
-            metadata.slot_mapping.stride(0),
-            metadata.seq_lens.stride(0),
-            *source.stride(),
-            target.stride(1),
-            target.stride(2),
-            vocab=source.shape[-1],
             write_noise=first,
-            block=256,
-            num_warps=4,
         )
         first = False
 
@@ -181,3 +194,36 @@ def collect_frame(
         block=256,
         num_warps=4,
     )
+
+
+def warmup_frame_io(
+    device: torch.device, dtype: torch.dtype, frames: int, hidden_size: int, eos: int, fused: bool, max_rows: int
+) -> None:
+    """Compile packet input, state advancement and output kernels on private buffers."""
+    from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import VOCAB_SIZE, TalkerCudaKStepState
+
+    cursor = torch.zeros((), dtype=torch.long, device=device)
+    for rows in (1, 2, 16):
+        if rows > max_rows:
+            break
+        state = TalkerCudaKStepState.allocate(rows, frames, device)
+        state.warmup_native_prelude(eos, enabled=fused)
+        noise = torch.zeros((frames, rows, VOCAB_SIZE), dtype=torch.float32, device=device)
+        positions = torch.zeros((rows, frames), dtype=torch.long, device=device)
+        lengths = torch.ones_like(positions, dtype=torch.int32)
+        outputs = tuple(value.new_empty((rows,)) for value in (positions, positions, lengths))
+        _upload_group(
+            cursor, (positions, positions, lengths), outputs, noise, torch.empty_like(noise[:1]), write_noise=True
+        )
+        state.advance(state.last_tokens.clone(), 0, eos)
+        hidden = torch.zeros((rows, hidden_size), dtype=dtype, device=device)
+        stop = hidden.new_zeros((rows, 2))
+        collect_frame(
+            cursor,
+            hidden,
+            stop,
+            state,
+            state,
+            hidden.new_empty((rows, frames, hidden_size)),
+            stop.new_empty((rows, frames, 2)),
+        )

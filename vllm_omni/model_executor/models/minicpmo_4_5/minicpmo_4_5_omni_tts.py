@@ -2350,6 +2350,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 workspace = TalkerCudaKStepState.allocate(rows, int(frames), target)
                 cache[key] = workspace
             workspace.warmup_native_prelude(self._codec_eos_id, enabled=self._codec_fused_prelude)
+        if target.type == "cuda" and torch.version.hip is None:
+            from .ops.talker_frame_io import warmup_frame_io
+
+            warmup_frame_io(
+                target, dtype, frames, self._hidden_size, self._codec_eos_id, self._codec_fused_prelude, max_rows
+            )
         # The exponential fill draws on throwaway generators: warming it must not
         # advance the RNG stream a real request depends on. Its state table is
         # packed (3, rows), so an odd row count leaves the offset pointer off the
@@ -2366,8 +2372,10 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             # Device-indexed K-step noise uses a separate Triton specialization.
             steps = torch.empty((frames, rows, _CODEC_VOCAB_SIZE), dtype=torch.float32, device=target)
             fill_exponential_steps(steps, tuple(generators))
-            if 0 < self._codec_top_k <= 32 and 0 < self._codec_top_p < 1:
-                _truncate_codec_logits(steps[0], top_k=self._codec_top_k, top_p=self._codec_top_p)
+            if rows == 1:
+                # Each request can override the checkpoint's top-k and top-p.
+                # A single dynamic-k specialization covers the small-k nucleus path.
+                _truncate_codec_logits(steps[0].zero_(), top_k=32, top_p=0.5)
 
     kstep_continue_token_id = CONTINUE_TOKEN_ID
 
