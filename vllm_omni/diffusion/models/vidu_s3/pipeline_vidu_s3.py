@@ -381,6 +381,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 raise ValueError("Vidu S3 fp8_linear requires an NVIDIA SM89+ CUDA GPU")
             if self.variant == "pro" and self.fp8_linear == "all":
                 raise ValueError("Vidu S3 Pro MoE backbone uses W4A8; use fp8_linear='refiner' instead of 'all'")
+            if self.checkpoint.refiner_precision != "int8":
+                raise ValueError("fp8_linear requires refiner_precision='int8'")
+            if self.fp8_linear == "all" and self.checkpoint.backbone_precision != "int8":
+                raise ValueError("fp8_linear='all' requires backbone_precision='int8'")
         sm90_int8_kernel = cfg.get("sm90_int8_kernel", False)
         if not isinstance(sm90_int8_kernel, bool):
             raise ValueError("sm90_int8_kernel must be a boolean")
@@ -546,8 +550,6 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if self.variant == "pro":
             from .moe_backbone import ViduS3MoEBackbone
 
-            # Ulysses owns the rank layout. Pro's existing sharded projections
-            # and either MoE mode use those same ranks.
             group = get_sp_group().ulysses_group if self.pro_ulysses else get_world_group().device_group
             with set_current_diffusion_config(self.od_config):
                 return ViduS3MoEBackbone(

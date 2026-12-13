@@ -74,6 +74,7 @@ def _quantize_int8(values: Tensor, scales: Tensor) -> Tensor:
 def _a5_groupwise_int8(
     quantized: Tensor, activation_scale: Tensor, weight: Tensor, weight_scale: Tensor, result: Tensor
 ) -> None:
+    """Bound INT32 partials to 512 MiB and FP32 reduction tiles to 64 MiB when one group fits."""
     m, n = result.shape
     if m == 0 or n == 0:
         return
@@ -82,8 +83,6 @@ def _a5_groupwise_int8(
 
     groups = weight.shape[1]
     unit_scale = torch.ones(n, dtype=torch.float32, device=quantized.device)
-    # Bound INT32 partials to 512 MiB (or a single large projection) and
-    # apply FP32 scales in the same 64 MiB reduction tiles as the A5 baseline.
     max_groups = min(groups, 1024, max(1, (128 << 20) // (m * n)))
     reduce_step = min(max_groups, max(1, (16 << 20) // (m * n)))
     batch = groups if groups == max_groups else (max_groups // reduce_step) * reduce_step
@@ -277,7 +276,6 @@ def get_fused_experts() -> Callable[..., Tensor] | None:
     """Resolve the optional Ascend MoE APIs once, without probing the device model."""
     import torch_npu
 
-    # Both paths require grouped matmul. Only routing and combine are optional.
     for name in ("npu_moe_init_routing_v2", "npu_moe_token_unpermute"):
         if not callable(getattr(torch_npu, name, None)):
             logger.warning("Using native Vidu S3 MoE because torch_npu.%s is unavailable", name)
@@ -300,7 +298,7 @@ def grouped_bf16_linear(x: Tensor, weight: Tensor, row_offsets: Tensor) -> Tenso
 
 
 class ViduGroupedMXFP8Linear(nn.Module):
-    """MXFP8 grouped projection over Vidu's already-dispatched expert rows."""
+    """Quantize the local [expert, input, output] bank one expert at a time and project routed rows."""
 
     def __init__(self, experts: int, inputs: int, outputs: int, device: torch.device):
         super().__init__()
@@ -316,7 +314,6 @@ class ViduGroupedMXFP8Linear(nn.Module):
         experts, inputs, outputs = source.shape
         weight = torch.empty(target.shape, dtype=torch.float8_e4m3fn, device=self.load_device)
         scales = torch.empty((experts, (inputs + 63) // 64, outputs, 2), dtype=torch.uint8, device=self.load_device)
-        # The rank-local shard is [E,K,N]. Stage one BF16 expert at a time.
         for expert, matrix in enumerate(source.unbind()):
             q, scale = quantize_expert_weight(matrix.T.contiguous().to(self.load_device), "mxfp8")
             weight[expert].copy_(q.T)

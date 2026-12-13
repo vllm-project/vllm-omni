@@ -203,7 +203,7 @@ def load_weights(
     tp_size: int = 1,
     unused_checkpoint_keys: Collection[str] = (),
 ) -> None:
-    """Pass each validated, rank-local checkpoint tensor to its destination."""
+    """Validate the input schema before custom loaders replace meta tensors and create derived scales."""
     expected = model.state_dict(keep_vars=True)
     num_checkpoint_weights = len(expected)
     rank_keys = set()
@@ -317,6 +317,4 @@ def load_weights(
                     loader(target, value)
     if expected:
         raise ValueError(f"Missing checkpoint weights: {sorted(expected)}")
-    # Custom loaders already installed their final weights and derived scales.
-    # Every required input was checked against the original checkpoint schema.
     model.load_state_dict(state, strict=len(state) == num_checkpoint_weights, assign=True)

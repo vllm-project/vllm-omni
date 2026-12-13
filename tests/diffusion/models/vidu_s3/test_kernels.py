@@ -364,7 +364,6 @@ def test_vidu_fused_experts_missing_routing_api(
     from vllm_omni.platforms.npu.models.vidu_s3 import get_fused_experts
 
     monkeypatch.setattr(torch_npu, api, None, raising=False)
-    # Exercise the resolver without changing the process-wide cache.
     assert get_fused_experts.__wrapped__() is None
 
 
@@ -396,7 +395,6 @@ def test_vidu_fused_experts(
     if ep_rank is None:
         model = MoE(128, 16, 480, 8, quantized=False, projections=projections)
     else:
-        # Rank 3 owns only unused experts. No text EP group is initialized.
         with monkeypatch.context() as mp:
             mp.setattr(torch.distributed, "get_world_size", lambda group: 4)
             mp.setattr(torch.distributed, "get_rank", lambda group: ep_rank)
@@ -407,7 +405,6 @@ def test_vidu_fused_experts(
             layer.load_weight(layer.weight, source)
     model = model.to(device)
     x = torch.randn(17, 128, generator=generator, dtype=torch.bfloat16).to(device)
-    # Irregular expert loads, multiple unused experts and non-uniform FP32 scores.
     scores = torch.rand(17, 12, generator=generator)
     weights, indices = scores.topk(8)
     weights = (weights / weights.sum(dim=1, keepdim=True)).to(device)

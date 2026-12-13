@@ -1386,7 +1386,7 @@ def test_vidu_s3_attention_layers_use_unified_attention(tmp_path, monkeypatch):
     from vllm_omni.diffusion.models.vidu_s3.moe_backbone import MoEAttention
     from vllm_omni.platforms import current_omni_platform
 
-    # Exercise the non-NPU wrapper even when the test host is an Ascend device.
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(current_omni_platform, "is_npu", lambda: False)
     monkeypatch.setattr(
         type(current_omni_platform),
@@ -2147,18 +2147,11 @@ def test_sm90_int8_dispatch_guards_and_scale_cache(tmp_path, monkeypatch):
 
 
 def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatch):
-    from vllm_omni.diffusion.models.vidu_s3.weights import ViduS3Checkpoint
-
-    (tmp_path / "model_index.json").write_text('{"_class_name": "ViduS3Pipeline"}')
-    monkeypatch.setattr(
-        ViduS3Checkpoint,
-        "from_snapshot",
-        classmethod(lambda cls, root, variant, validate=False: cls("avatar", "mini", root, root)),
-    )
+    root = _make_model_index(tmp_path, variants=("avatar-mini",))
     monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
 
     od_config = OmniDiffusionConfig(
-        model=str(tmp_path),
+        model=str(root),
         dtype=torch.bfloat16,
         enforce_eager=True,
         model_config={"model_variant": "avatar-mini", "fp8_linear": "invalid"},
@@ -2167,7 +2160,7 @@ def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatc
         ViduS3Pipeline(od_config=od_config)
 
     unsupported_config = OmniDiffusionConfig(
-        model=str(tmp_path),
+        model=str(root),
         dtype=torch.bfloat16,
         enforce_eager=True,
         model_config={"model_variant": "avatar-mini", "fp8_linear": "refiner"},
@@ -2176,7 +2169,7 @@ def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatc
         ViduS3Pipeline(od_config=unsupported_config)
 
     bad_sm90_config = OmniDiffusionConfig(
-        model=str(tmp_path),
+        model=str(root),
         dtype=torch.bfloat16,
         enforce_eager=True,
         model_config={"model_variant": "avatar-mini", "sm90_int8_kernel": "yes"},
@@ -2186,10 +2179,20 @@ def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatc
 
     default_pipe = ViduS3Pipeline(
         od_config=OmniDiffusionConfig(
-            model=str(tmp_path),
+            model=str(root),
             dtype=torch.bfloat16,
             enforce_eager=True,
             model_config={"model_variant": "avatar-mini"},
         )
     )
     assert default_pipe.sm90_int8_kernel is False
+
+
+@pytest.mark.parametrize(("mode", "precision_key"), [("refiner", "refiner_precision"), ("all", "backbone_precision")])
+def test_fp8_linear_requires_int8_source_weights(od_config, monkeypatch, mode, precision_key):
+    from vllm_omni.diffusion.models.vidu_s3.kernels import int8_sm90
+
+    monkeypatch.setattr(int8_sm90, "fp8_linear_supported", lambda device: True)
+    od_config.model_config.update({"fp8_linear": mode, precision_key: "bf16"})
+    with pytest.raises(ValueError, match=precision_key):
+        ViduS3Pipeline(od_config=od_config)

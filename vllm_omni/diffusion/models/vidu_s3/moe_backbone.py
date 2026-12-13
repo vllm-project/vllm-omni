@@ -814,7 +814,6 @@ class MoE(nn.Module):
                 self.experts = GroupedMLP(
                     self.local_experts, hidden, expert_hidden, quantized=False, projections=projections.child("experts")
                 )
-                # BF16 weights are [expert, input, output]. Reassemble the FFN axis.
                 self.experts.linear_fc1.checkpoint_expert_merge = (self.expert_start, experts, 2)
                 self.experts.linear_fc2.checkpoint_expert_merge = (self.expert_start, experts, 1)
         else:
@@ -832,7 +831,6 @@ class MoE(nn.Module):
             fused_experts = get_fused_experts()
             fc1, fc2 = self.experts.linear_fc1, self.experts.linear_fc2
             w1_scale, w2_scale = getattr(fc1, "scale", None), getattr(fc2, "scale", None)
-            # A single ignored projection needs two different quantization modes.
             if fused_experts is not None and (w1_scale is None) == (w2_scale is None):
                 return fused_experts(
                     x,
@@ -855,8 +853,7 @@ class MoE(nn.Module):
         return output
 
     def run_local_experts(self, x: Tensor, weights: Tensor, indices: Tensor) -> Tensor:
-        # Every expert owner receives the input tokens in the existing sequence
-        # all-gather. Execute only the routes owned by this rank.
+        """Evaluate owned routes on gathered tokens, preserving each W4A8 shard's scales."""
         local_ids = indices.flatten() - self.expert_start
         owned = ((local_ids >= 0) & (local_ids < self.local_experts)).nonzero().flatten()
         if not owned.numel():
@@ -865,7 +862,6 @@ class MoE(nn.Module):
         routing = dispatch(local_ids.index_select(0, owned).unsqueeze(1), self.local_experts)
 
         if isinstance(self.experts, nn.ModuleList):
-            # Each W4A8 shard has its own activation and output scales.
             values = torch.zeros_like(local_tokens, dtype=torch.float32)
             for shard in self.experts:
                 values.add_(shard(local_tokens, routing).float())

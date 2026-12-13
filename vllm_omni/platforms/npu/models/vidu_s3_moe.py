@@ -116,8 +116,6 @@ class _ViduExperts(AllGatherCommImpl):
 
         weights = inputs.weights
         hidden = F.gelu(project(inputs.hidden_states, weights.w1, weights.w1_scale, inputs.dynamic_scale))
-        # The Ascend combiner casts router weights to the expert output dtype.
-        # Preserve the original FP32 weighting until the final BF16 conversion.
         return project(hidden, weights.w2, weights.w2_scale).float(), None
 
 
@@ -138,14 +136,17 @@ def fused_experts(
     w1_scale: Tensor | None = None,
     w2_scale: Tensor | None = None,
 ) -> Tensor:
-    """Use the global top-k scores and the expert interval owned by this rank."""
+    """Evaluate the rank's expert interval using Vidu's FP32 top-k scores.
+
+    Prequantizing each token once reproduces native MXFP8 rounding before
+    routing expands the rows. The combiner uses the expert output dtype for
+    the scores, so the second projection returns FP32 to the combiner.
+    """
     backend = _backend(_ViduDispatchConfig(num_experts, w1.shape[0], expert_start, indices.shape[1]))
     mxfp8 = w1_scale is not None
     hidden_states = x.contiguous()
     per_token_scale = None
     if mxfp8:
-        # Quantize once per token before top-k expansion. Routing's built-in
-        # quantization can round differently from the native Vidu MXFP8 path.
         hidden_states, per_token_scale = torch_npu.npu_dynamic_mx_quant(hidden_states, dst_type=torch.float8_e4m3fn)
     inputs = build_fused_experts_input(
         hidden_states=hidden_states,
@@ -165,7 +166,6 @@ def fused_experts(
         mxfp_use_bf16=mxfp8,
         dynamic_eplb=False,
     )
-    # AR diffusion can run without a vLLM text forward context.
     with override_forward_context(ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})):
         _EXTRA_CTX.moe_comm_method = backend
         return backend.fused_experts(inputs).routed_out.to(x.dtype)

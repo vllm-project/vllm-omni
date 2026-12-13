@@ -64,8 +64,6 @@ class ViduProjections:
     ) -> nn.Module:
         if self.config is None:
             return native(inputs, outputs, bias=False, dtype=dtype)
-        # The backbone is built on meta. Omni captures the actual load device
-        # here and materializes this local matrix when its weight loader runs.
         with torch.device(self.device):
             return ViduOnlineLinear(
                 inputs,
