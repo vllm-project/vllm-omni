@@ -242,10 +242,19 @@ class MagentaRealtime3DuplexPlugin(DuplexModelPlugin):
         payload = config.extra_body.get("realtime_session_payload")
         if isinstance(payload, Mapping):
             defaults = defaults.with_session_payload(payload)
-            if defaults.input_audio_format != "pcm_f32le" or defaults.input_sample_rate_hz != SAMPLE_RATE:
+            nested = defaults.with_session_payload({"audio": payload.get("audio")})
+            if any(
+                fmt.input_audio_format != "pcm_f32le" or fmt.input_sample_rate_hz != SAMPLE_RATE
+                for fmt in (defaults, nested)
+            ):
                 raise DuplexRuntimeConfigError(
                     "MRT3 requires pcm_f32le input at 48000 Hz", code="unsupported_audio_format"
                 )
+            if nested.output_audio_format != defaults.output_audio_format or nested.output_sample_rate_hz not in (
+                None,
+                SAMPLE_RATE,
+            ):
+                raise DuplexRuntimeConfigError("MRT3 requires consistent 48 kHz output formats")
         if (
             config.speed not in (1, None)
             or config.response_format not in ("wav", "pcm")

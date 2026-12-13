@@ -447,6 +447,27 @@ def test_realtime_formats_are_checked_on_every_update(patch):
 
 
 @pytest.mark.parametrize("when", ["open", "update"])
+def test_conflicting_audio_rate_cannot_survive_temperature_update(when):
+    from dataclasses import replace
+
+    wire = {"input_audio_format": "pcm_f32le", "sample_rate_hz": 48000, "turn_detection": None}
+    conflict = {"sample_rate_hz": 48000, "audio": {"input": {"sample_rate_hz": 24000}}}
+    plugin = MagentaRealtime3DuplexPlugin(lambda *_: None)
+    cfg = DuplexSessionConfig.from_realtime(wire)
+    runtime = asyncio.run(plugin.prepare_runtime_config(cfg, model_config=None))
+    with pytest.raises(DuplexRuntimeConfigError, match="48000"):
+        if when == "open":
+            candidate = DuplexSessionConfig.from_realtime(wire | conflict)
+            asyncio.run(plugin.prepare_runtime_config(candidate, model_config=None))
+        else:
+            candidate = replace(cfg, extra_body=dict(cfg.extra_body))
+            candidate.apply_realtime_update(conflict)
+            plugin.runtime_config_for_update(candidate, runtime)
+    cfg.apply_realtime_update({"temperature": 0.4})
+    assert plugin.runtime_config_for_update(cfg, runtime)["controls"][-2] == 0.4
+
+
+@pytest.mark.parametrize("when", ["open", "update"])
 def test_projected_defaults_ignore_spoofed_audio(when):
     from vllm_omni.engine.duplex.realtime_events import RealtimeProjectionState, realtime_session_payload
     from vllm_omni.engine.duplex.session.engine_session import DuplexEngineSession
