@@ -27,7 +27,7 @@ class UniqueKeyLoader(yaml.SafeLoader):
         seen: dict[object, int] = {}
         for key_node, _ in node.value:
             if key_node.tag == "tag:yaml.org,2002:merge":
-                key = ()  # Merge directives are distinct from quoted "<<".
+                key = ()
             elif key_node.tag == "tag:yaml.org,2002:value":
                 key = key_node.value
             else:

@@ -37,12 +37,18 @@ pre-commit install
 vLLM-Omni's `pre-commit` hooks will now run automatically every time you commit.
 
 !!! tip
-    You can manually run the `pre-commit` hooks using:
+    Run `pre-commit run` to check staged files. To audit all tracked files,
+    enable full scanning for the hooks that normally compare against a Git
+    baseline:
 
     ```bash
-    pre-commit run     # runs on staged files
-    pre-commit run --show-diff-on-failure --color=always --all-files  # runs on all files (short for --all-files)
+    VLLM_OMNI_PRE_COMMIT_FULL_SCAN=1 pre-commit run --all-files --hook-stage manual --show-diff-on-failure
     ```
+
+    In PowerShell, set `$env:VLLM_OMNI_PRE_COMMIT_FULL_SCAN = '1'` before running
+    the same command without the Bash variable prefix. Run
+    `Remove-Item Env:VLLM_OMNI_PRE_COMMIT_FULL_SCAN` afterward to restore
+    incremental checks.
 
 GitHub Actions runs the same hooks on changed files for PRs and pushes to
 `main` or release branches. PRs compare the checked-out merge commit with its
