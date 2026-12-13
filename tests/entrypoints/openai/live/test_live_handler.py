@@ -317,6 +317,44 @@ async def test_invalid_session_start_closes_with_policy_violation(session_config
     assert slots.active == 0
 
 
+async def test_session_update_applies_and_clears_delegation():
+    async with _Session() as session:
+        await session.start()
+        session.ws.send(
+            {
+                "type": "session.update",
+                "event_id": "evt_delegation",
+                "session": {"delegation": {"type": "responses", "responses": {"model": MODEL}}},
+            }
+        )
+        await _until(lambda: session.ws.of_type("session.updated"))
+
+        assert session.ws.of_type("session.updated")[-1]["session"]["delegation"] == {
+            "type": "responses",
+            "responses": {"model": MODEL},
+        }
+
+        session.ws.send({"type": "session.update", "event_id": "evt_clear", "session": {"delegation": None}})
+        await _until(lambda: len(session.ws.of_type("session.updated")) == 2)
+
+        assert session.ws.of_type("session.updated")[-1]["session"]["delegation"] is None
+
+
+async def test_session_update_rejects_unsupported_delegation_tools():
+    async with _Session() as session:
+        await session.start()
+        session.ws.send(
+            {
+                "type": "session.update",
+                "event_id": "evt_tools",
+                "session": {"delegation": {"type": "responses", "responses": {"tools": [{"type": "function"}]}}},
+            }
+        )
+        await _until(lambda: session.errors())
+
+        assert session.errors() == ["unsupported_session_config"]
+
+
 async def test_units_stream_as_updates_of_one_request():
     async with _Session() as session:
         await session.start()

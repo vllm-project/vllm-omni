@@ -449,10 +449,13 @@ class LiveSessionHandler:
         for key, value in raw.items():
             if key != "delegation" and value is not None:
                 raise proto.unsupported_session_config(key)
+        self._check_unsupported_configs(raw)
         proto.validate_client_event(payload)
-        if raw.get("delegation") is not None:
-            self._validate_delegation(raw["delegation"])
         state, _, _ = self._started()
+        if "delegation" in raw:
+            # Persist the validated delegation (or clear it) instead of only
+            # using the return value for validation.
+            state.delegation = self._validate_delegation(raw["delegation"])
         await self._send(proto.session_updated(state.to_resource(), client_event_id))
 
     async def handle_input_audio_append(self, payload: dict[str, Any], client_event_id: str | None) -> None:
