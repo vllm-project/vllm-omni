@@ -92,6 +92,13 @@ the [Diffusion LoRA guide](../../user_guide/diffusion/lora.md) for formats,
 supported pipelines and checkpoint name mapping
 ([#8001](https://github.com/vllm-project/vllm-omni/issues/8001)).
 
+Before loading either a file-backed or tensor-backed diffusion adapter, the
+manager calls an optional pipeline `_validate_diffusion_lora_load()` hook.
+A rejection happens before parsing, cache eviction or weight changes. H3 uses
+this to enforce offline merging for a transformer checkpoint override,
+serialized MXFP4, fake MXFP4 and native C7 on either DiT. Pipelines without
+the hook retain their existing behavior.
+
 Runtime PEFT adapters may be composed into one rank-sum adapter. Before
 composition, the manager calls an optional pipeline
 `_validate_diffusion_lora_composition(lora_model=...)` hook for each source,

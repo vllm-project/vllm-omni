@@ -1153,7 +1153,7 @@ steps:
         timeout_in_minutes: 390
         source_file_dependencies:
           - diffusion_cosmos3_function
-          - .buildkite/amd/scripts/prewarm_cosmos3_aiter.py
+          - .buildkite/amd/scripts/prewarm_aiter_mha.py
           - rocm_diffusion_nightly_runner
         env:
           VLLM_ROCM_USE_AITER: "1"
@@ -1171,7 +1171,7 @@ steps:
           - mkdir -p "$$AITER_JIT_DIR" "$$TORCH_EXTENSIONS_DIR"
           - >-
             timeout --signal=TERM --kill-after=2m 75m
-            python .buildkite/amd/scripts/prewarm_cosmos3_aiter.py
+            python .buildkite/amd/scripts/prewarm_aiter_mha.py
           - >-
             bash .buildkite/amd/scripts/run-rocm-diffusion-nightly.sh
             1 3 285m rocm-cosmos3-weekly

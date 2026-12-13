@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import os
+import time
 import weakref
 from collections.abc import Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -76,6 +77,7 @@ from vllm_omni.diffusion.offloader.config import (
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import (
     DiffusionPipelineProfilerMixin,
+    _sync_if_useful,
 )
 from vllm_omni.diffusion.sampler import SamplingState, resolve_sampler_name, sampler_object
 from vllm_omni.diffusion.sched.sigma_schedule import DMD2SigmaSchedule
@@ -127,6 +129,9 @@ from vllm_omni.outputs.output_metadata import valid_frame_counts
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.quantization import (
     resolve_component_quant_config as _resolve_component_quant_config,
+)
+from vllm_omni.quantization.component_config import (
+    ComponentQuantizationConfig,
 )
 from vllm_omni.quantization.component_config import (
     resolve_encoder_quant_config as _resolve_encoder_quant_config,
@@ -796,6 +801,41 @@ def _broadcast_tensor(
     return output
 
 
+class _TimedMP4Session:
+    """Profiler-only proxy that times the MP4 writer side of a chunked decode.
+
+    ``push`` and ``finish`` synchronize the device first, so decode kernels
+    still in flight are charged to the VAE rather than to the writer, and again
+    after, so the writer's own device work stays on its side. These syncs
+    serialize decode and writer, so a profiled request does not have the
+    overlap of an unprofiled one.
+    """
+
+    def __init__(self, session: Any) -> None:
+        self._session = session
+        self.seconds = 0.0
+        self.pushes = 0
+
+    def _timed(self, method: Any, *args: Any) -> Any:
+        _sync_if_useful()
+        start = time.perf_counter()
+        try:
+            return method(*args)
+        finally:
+            _sync_if_useful()
+            self.seconds += time.perf_counter() - start
+
+    def push(self, chunk: torch.Tensor) -> None:
+        self.pushes += 1
+        self._timed(self._session.push, chunk)
+
+    def finish(self) -> list[bytes]:
+        return self._timed(self._session.finish)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+
 class _SingleRankEncoderGroup:
     """Lightweight encoder group for ``text_encoder_tp_size == 1``.
 
@@ -853,6 +893,7 @@ class MiniMaxH3Pipeline(
         "diffuse",
         "decode",
         "video_vae.decode_latent",
+        "_decode_video_to_mp4",
         "audio_vae.decode_latent",
         "prepare_encode",
         "denoise_step",
@@ -876,6 +917,15 @@ class MiniMaxH3Pipeline(
     # Set from --lora-path when it names an Open-H3-Regenerate release.
     _regenerate: MiniMaxH3RegenerateAdapter | None = None
 
+    def _validate_diffusion_lora_load(self) -> None:
+        """Reject adapters before file/tensor loading or adapter-state mutation."""
+        if getattr(self, "_transformer_checkpoint", None) is not None:
+            raise OmniClientError("transformer_checkpoint contains merged adapters; remove runtime LoRA options")
+        for name in ("transformer", "transformers_ref"):
+            error = getattr(getattr(self, name, None), "_quantization_lora_error", None)
+            if error is not None:
+                raise OmniClientError(error)
+
     def _load_diffusion_lora_adapter(
         self,
         *,
@@ -883,6 +933,7 @@ class MiniMaxH3Pipeline(
         lora_path: str | Path,
         dtype: torch.dtype,
     ) -> tuple[LoRAModel, PEFTHelper] | None:
+        self._validate_diffusion_lora_load()
         # A cache eviction may be followed by a different adapter reusing the
         # same client-supplied ID. Every real load replaces the classification.
         self._clear_adaln_caches()
@@ -1318,7 +1369,7 @@ class MiniMaxH3Pipeline(
             self._PROFILER_TARGETS = [
                 name
                 for name in self._PROFILER_TARGETS
-                if name not in {"decode", "video_vae.decode_latent", "audio_vae.decode_latent"}
+                if name not in {"decode", "video_vae.decode_latent", "_decode_video_to_mp4", "audio_vae.decode_latent"}
             ]
         self._offload_plan = replace(
             self._offload_plan,
@@ -1416,6 +1467,27 @@ class MiniMaxH3Pipeline(
         if partition != expected_partition:
             raise ValueError(f"invalid MiniMax-H3 {expected_partition} partition at {model_path}")
 
+        from .qat import (
+            h3_quantization_lora_error,
+            read_transformer_quant_metadata,
+            resolve_h3_transformer_checkpoint,
+            resolve_h3_transformer_quant_config,
+            validate_h3_transformer_offload,
+        )
+
+        tf_config = od_config.tf_model_config
+        self._transformer_checkpoint = resolve_h3_transformer_checkpoint(
+            additional_config.get("transformer_checkpoint"),
+            partition=self.partition,
+            modular=modular,
+            runtime_lora=bool(od_config.lora_path),
+            base_config=tf_config.to_dict() if hasattr(tf_config, "to_dict") else dict(tf_config),
+        )
+        if self._transformer_checkpoint is not None:
+            if control_path:
+                raise ValueError("transformer_checkpoint does not support H3 control adapters")
+            release = self._transformer_checkpoint.release
+
         supported_tasks = {str(task).lower() for task in release.get("tasks", [])}
         if not supported_tasks:
             supported_tasks = {"ref2va"} if partition == "ref2va" else {"t2va", "fl2va"}
@@ -1450,11 +1522,16 @@ class MiniMaxH3Pipeline(
             else model_path
         )
         transformer_component = self._fasth3_checkpoint.transformer_component if modular else "transformer"
+        transformer_path = (
+            self._transformer_checkpoint.path
+            if self._transformer_checkpoint is not None
+            else model_path / transformer_component
+        )
         self.weights_sources = [
             DiffusersPipelineLoader.ComponentSource(
-                model_or_path=str(model_path),
-                subfolder=transformer_component,
-                revision=od_config.revision,
+                model_or_path=str(transformer_path if self._transformer_checkpoint is not None else model_path),
+                subfolder=None if self._transformer_checkpoint is not None else transformer_component,
+                revision=None if self._transformer_checkpoint is not None else od_config.revision,
                 prefix="transformer.",
                 fall_back_to_pt=False,
             )
@@ -1482,10 +1559,35 @@ class MiniMaxH3Pipeline(
                 )
             )
             self._dit_modules.append("transformers_ref")
-        transformer_quant_config = _resolve_component_quant_config(
-            od_config.quantization_config,
-            "transformer",
+        requested_quant_config = _resolve_component_quant_config(od_config.quantization_config, "transformer")
+        quantization_disabled = (
+            isinstance(od_config.quantization_config, ComponentQuantizationConfig) and requested_quant_config is None
         )
+        transformer_quant_config = resolve_h3_transformer_quant_config(
+            requested_quant_config,
+            read_transformer_quant_metadata(transformer_path),
+            diffusers_weights=modular,
+            runtime_lora=bool(od_config.lora_path),
+            require_dense=bool(control_path),
+        )
+        ref_quant_config = None
+        if ref2va_model_path is not None:
+            ref_quant_config = resolve_h3_transformer_quant_config(
+                requested_quant_config,
+                read_transformer_quant_metadata(ref2va_model_path / "transformer"),
+                diffusers_weights=modular,
+                runtime_lora=bool(od_config.lora_path),
+                require_dense=bool(control_path),
+            )
+        if quantization_disabled and (transformer_quant_config is not None or ref_quant_config is not None):
+            raise ValueError(
+                "Quantization is disabled for MiniMax-H3 transformer components, "
+                "but a checkpoint declares quantization. "
+                "Use BF16 checkpoints or enable the matching quantization method."
+            )
+        resolved_offload = resolve_offload(od_config)
+        for quant_config in (transformer_quant_config, ref_quant_config):
+            validate_h3_transformer_offload(quant_config, resolved_offload)
         from vllm_omni.quantization.fp8_config import SerializedPerChannelFp8Config
 
         if isinstance(transformer_quant_config, SerializedPerChannelFp8Config):
@@ -1514,6 +1616,8 @@ class MiniMaxH3Pipeline(
                     allow_patterns_overrides=["nvfp4_weights.safetensors"],
                 ),
             )
+        if control_path and (transformer_quant_config is not None or ref_quant_config is not None):
+            raise ValueError("H3 control requires dense weights; checkpoint quantization is not supported")
         transformer_cls = type(self)._transformer_cls or MiniMaxH3DiTModel
         with torch.device("meta") if file_backed else nullcontext():
             self.transformer = transformer_cls(
@@ -1521,6 +1625,7 @@ class MiniMaxH3Pipeline(
                 quant_config=self._record_component_quantization("transformer", transformer_quant_config),
                 diffusers_weights=modular,
             )
+        self.transformer._quantization_lora_error = h3_quantization_lora_error(transformer_quant_config)
         if self._fasth3_checkpoint is not None:
             spec = self._fasth3_checkpoint
             if isinstance(spec, FastH3OmniCheckpointSpec) and self.transformer.arch.pdd_steps != 32:
@@ -1541,9 +1646,10 @@ class MiniMaxH3Pipeline(
         if ref2va_model_path is not None:
             self.transformers_ref = MiniMaxH3DiTModel(
                 od_config,
-                quant_config=transformer_quant_config,
+                quant_config=ref_quant_config,
                 diffusers_weights=modular,
             )
+            self.transformers_ref._quantization_lora_error = h3_quantization_lora_error(ref_quant_config)
 
         self._vdn = VDNCheckpoint.from_od_config(od_config, self.transformer)
         if self._vdn is not None:
@@ -1592,7 +1698,7 @@ class MiniMaxH3Pipeline(
                 "minimax_h3_ref_adaln_cache_path",
                 "ref2va",
                 None,
-                eligible=transformer_quant_config is None and not modular,
+                eligible=ref_quant_config is None and not modular,
             )
 
         if self.load_text_encoder:
@@ -3130,9 +3236,6 @@ class MiniMaxH3Pipeline(
         from vllm_omni.diffusion.utils.chunked_video import (
             ChunkedVideoMP4Session,
         )
-        from vllm_omni.diffusion.utils.chunked_video import (
-            decode_to_mp4 as decode_chunks_to_mp4,
-        )
 
         session = None
         decode_failed = False
@@ -3177,15 +3280,7 @@ class MiniMaxH3Pipeline(
                 if start_error is not None:
                     raise start_error
 
-            with self._component_on_device(self.video_vae.decoder_component):
-                with current_omni_platform.create_autocast_context(
-                    device_type=self.device.type,
-                    dtype=self.video_vae.decode_dtype,
-                    enabled=self.video_vae.decode_dtype != torch.float32,
-                ):
-                    videos = decode_chunks_to_mp4(
-                        self.video_vae, video_latent, session=session, frame_counts=frame_counts
-                    )
+            videos = self._decode_video_to_mp4(video_latent, session=session, frame_counts=frame_counts)
         except BaseException:
             decode_failed = True
             if session is not None:
@@ -3205,6 +3300,62 @@ class MiniMaxH3Pipeline(
             raise ValueError("MiniMax H3 chunked MP4 encoding currently expects one output per decoder")
         return videos[0]
 
+    def _decode_video_to_mp4(
+        self,
+        video_latent: torch.Tensor,
+        *,
+        session: Any,
+        frame_counts: list[int] | None,
+    ) -> list[bytes]:
+        """Decode the video latent chunk by chunk into ``session``.
+
+        The profiler times this whole span, which also covers the MP4 writer
+        (quantize, host copy, encoder backpressure and the ``finish`` tail).
+        With the profiler on, the session is also timed on its own, and the
+        remainder is recorded as ``video_vae.decode_chunks``, which is what
+        ``vae_decode_s`` counts for this path.
+
+        ``video_vae.decode_chunks`` is a profiler-on wall-clock residual, not
+        kernel time: it is the span minus the writer calls, measured with the
+        device synchronized around every writer call (which removes the
+        decode/writer overlap of an unprofiled request), and it still includes
+        the decoder residency transitions of ``_component_on_device``.
+        """
+        from vllm_omni.diffusion.utils.chunked_video import (
+            decode_to_mp4 as decode_chunks_to_mp4,
+        )
+
+        timed = _TimedMP4Session(session) if getattr(self, "enable_diffusion_pipeline_profiler", False) else None
+        if timed is not None:
+            _sync_if_useful()
+            start = time.perf_counter()
+        with self._component_on_device(self.video_vae.decoder_component):
+            with current_omni_platform.create_autocast_context(
+                device_type=self.device.type,
+                dtype=self.video_vae.decode_dtype,
+                enabled=self.video_vae.decode_dtype != torch.float32,
+            ):
+                videos = decode_chunks_to_mp4(
+                    self.video_vae,
+                    video_latent,
+                    session=session if timed is None else timed,
+                    frame_counts=frame_counts,
+                )
+        if timed is not None:
+            _sync_if_useful()
+            decode_s = max(time.perf_counter() - start - timed.seconds, 0.0)
+            metric_name = f"{type(self).__name__}.video_vae.decode_chunks"
+            logger.info(
+                "[DiffusionPipelineProfiler] %s took %.6fs (MP4 writer %.6fs over %d chunks excluded)",
+                metric_name,
+                decode_s,
+                timed.seconds,
+                timed.pushes,
+            )
+            with self._profiler_lock:
+                self._stage_durations[metric_name] = self._stage_durations.get(metric_name, 0.0) + decode_s
+        return videos
+
     def _release_stage_cache(self) -> None:
         """Return idle allocator pages to the device at stage boundaries.
 
@@ -3223,7 +3374,10 @@ class MiniMaxH3Pipeline(
             except BaseException:
                 logger.exception("Failed to release retained allocator cache at stage boundary")
             return
-        current_omni_platform.empty_cache()
+        empty_cache = getattr(current_omni_platform, "empty_cache", None)
+        if empty_cache is None and current_omni_platform.device_type == "cpu":
+            return
+        empty_cache()
 
     def decode(
         self,

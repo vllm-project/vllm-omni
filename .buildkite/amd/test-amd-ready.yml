@@ -1123,13 +1123,14 @@ steps:
       --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5_ready.json --assert-baseline
       -m 'core_model and omni and rocm and MI325 and cards_1'
 
-# CUDA READY "Diffusion · MiniMax-H3 DLO DP2 T2VA Test". NonBlocking until it
-# has a burn-in record on the mi300_2 pods (DLO keeps the checkpoint in host RAM).
+# CUDA READY "Diffusion · MiniMax-H3 DLO DP2 T2VA Test". DLO keeps the
+# checkpoint in host RAM; the mi300_2 pods held it in every READY build since
+# 2026-12-12, so it gates like the CUDA job.
 - label: "Diffusion · MiniMax-H3 DLO DP2 T2VA · 2-GPU"
   agent_pool: mi300_2
   depends_on: amd-build
   mirror_hardwares: [amdproduction]
-  grade: NonBlocking
+  grade: Blocking
   timeout_in_minutes: 90
   env:
     ROCM_DIFFUSION_RUN_LEVEL: core_model

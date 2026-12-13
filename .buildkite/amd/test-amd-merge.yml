@@ -453,7 +453,7 @@ steps:
       agent_pool: mi300_2
       depends_on: amd-build
       mirror_hardwares: [amdproduction]
-      grade: NonBlocking
+      grade: Blocking
       timeout_in_minutes: 180
       env:
         ROCM_DIFFUSION_RUN_LEVEL: advanced_model
