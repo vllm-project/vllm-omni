@@ -208,8 +208,15 @@ def _build_cache_context_refresh(
                     ),
                     verbose=verbose,
                 )
-                return
-            cache_dit.refresh_context(transformer, num_inference_steps=num_inference_steps, verbose=verbose)
+            else:
+                cache_dit.refresh_context(transformer, num_inference_steps=num_inference_steps, verbose=verbose)
+            # Cache-DiT merges only non-None overrides, so an old mask survives the refresh.
+            names = getattr(transformer, "_context_names", ())
+            if projected_config.scm_steps_mask_policy is not None and isinstance(names, (list, tuple)):
+                for name in names:
+                    config = transformer._context_manager.get_context(name).cache_config
+                    config.steps_computation_mask = None
+                    config.steps_computation_policy = "dynamic"
             return
 
         refresh_config = DBCacheConfig().reset(
