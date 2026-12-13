@@ -226,11 +226,29 @@ step.
 returns the definition and three comments, and nothing else. Instrumenting its
 return path confirms it: over a live duplex run the added log line never fires.
 
-That is the defect. The pipeline books single frames forever because the
-function that would re-draft for it is never invoked, so the 3.2x stays on the
-table. `enforce_eager` makes it unreachable a second way as well
-(`_full_graph_step_output` returns `None` when `cudagraph_manager` is absent), so
-the eager arm could never have engaged it.
+The reason no caller exists is deliberate, and it is the real blocker.
+`omni_ar_scheduler._propose_scheduler_ngram` is what produces K-1 drafts for the
+next booking, and it returns `[]` for duplex requests because
+`_uses_native_duplex_sampler(request)` is true (`duplex.data_plane is True`).
+A second guard says the same thing outright
+(`omni_ar_scheduler.py`, `_limit_thinker_drafts`):
+
+```python
+# Native duplex needs one logit row per request.
+if self._uses_native_duplex_sampler(request) or (...):
+    draft_limit = 0
+    break
+```
+
+So duplex mode and the Talker K-step are mutually exclusive as written: duplex
+sampling needs one logit row per request, the K-step needs 1+K booked rows, and
+no config knob bridges them. That is why the Talker books a single frame forever,
+and it is where the 3.2x gap (250 ms of arithmetic per second of audio against
+0.80 delivered) sits.
+
+`enforce_eager` blocks the path a second way as well:
+`_full_graph_step_output` returns `None` when `cudagraph_manager` is absent, so
+the eager arm could never have engaged it either.
 
 ## Why the target is out of reach from configuration
 
