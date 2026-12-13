@@ -183,8 +183,8 @@ vllm serve openbmb/MiniCPM-o-4_5 --omni \
   --port 8091
 ```
 
-On CUDA, the default deployment runs the vision and audio encoders in a child
-process on the same GPU as the single-rank Thinker. The Thinker runs prefill
+With the standard Hugging Face safetensors checkpoint on CUDA, the default deployment
+runs the vision and audio encoders in a child process on the single-rank Thinker's GPU. The Thinker runs prefill
 and decode and receives embeddings through CUDA IPC.
 Allow space in `/dev/shm` for one batch when CUDA IPC is unavailable or an
 output exceeds the 16 MiB device buffer.

@@ -31,6 +31,7 @@ import torch
 from safetensors import safe_open
 from torch.utils._pytree import tree_flatten, tree_map_only, tree_unflatten, treespec_dumps, treespec_loads
 from transformers import BatchFeature
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME
 from vllm.config import CompilationConfig, ECTransferConfig, MultiModalConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.distributed.ec_transfer.ec_connector.example_connector import (
@@ -373,13 +374,13 @@ def _weights(model_path, revision=None, cache_dir=None):
         root = Path(
             download_weights_from_hf(model_path, cache_dir, ["*.safetensors", "*.safetensors.index.json"], revision)
         )
-    index = root / "model.safetensors.index.json"
+    index = root / SAFE_WEIGHTS_INDEX_NAME
     prefixes = ("apm.", "audio_projection_layer.", "vpm.", "resampler.")
     if index.exists():
         weight_map = json.loads(index.read_text())["weight_map"]
         shards = sorted({shard for name, shard in weight_map.items() if name.startswith(prefixes)})
     else:
-        shards = ["model.safetensors"]
+        shards = [SAFE_WEIGHTS_NAME]
     for shard in shards:
         with safe_open(root / shard, framework="pt", device="cpu") as handle:
             for name in handle.keys():
