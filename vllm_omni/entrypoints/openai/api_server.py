@@ -44,7 +44,6 @@ from vllm.entrypoints.launchers.utils.server_utils import get_uvicorn_log_config
 from vllm.entrypoints.mcp.tool_server import DemoToolServer, MCPToolServer, ToolServer
 from vllm.entrypoints.openai.chat_completion.protocol import (
     BatchChatCompletionRequest,
-    ChatCompletionRequest,
     ChatCompletionResponse,
 )
 
@@ -93,6 +92,8 @@ from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.config.endpoint_policy import (
+    OmniServingCapability,
+    shutdown_full_pipeline_routes,
     shutdown_unsupported_routes,
 )
 from vllm_omni.config.speech_cache import SpeechCacheConfig
@@ -135,6 +136,7 @@ from vllm_omni.entrypoints.openai.errors import (
 from vllm_omni.entrypoints.openai.image_api_utils import (
     SUPPORTED_LAYERED_RESOLUTIONS,
     encode_image_base64_with_compression,
+    encode_image_with_compression,
     parse_size,
     validate_layered_layers,
 )
@@ -152,6 +154,7 @@ from vllm_omni.entrypoints.openai.images.helpers import (
     _supports_segmentation,
     _update_if_not_none,
 )
+from vllm_omni.entrypoints.openai.live.serving import init_live_app_state, serve_live_session
 from vllm_omni.entrypoints.openai.lora import _get_lora_from_json_str, _parse_lora_requests
 from vllm_omni.entrypoints.openai.models import serving as openai_models_serving
 from vllm_omni.entrypoints.openai.protocol.audio import (
@@ -159,6 +162,7 @@ from vllm_omni.entrypoints.openai.protocol.audio import (
     OpenAICreateAudioGenerateRequest,
     OpenAICreateSpeechRequest,
 )
+from vllm_omni.entrypoints.openai.protocol.chat_completion import OmniChatCompletionRequest
 from vllm_omni.entrypoints.openai.protocol.images import (
     ImageData,
     ImageGenerationRequest,
@@ -166,6 +170,7 @@ from vllm_omni.entrypoints.openai.protocol.images import (
     ImageSegmentationResponse,
     ResponseFormat,
     SegmentationMaskFormat,
+    stream_image_file_response,
 )
 from vllm_omni.entrypoints.openai.protocol.rollout import (
     CreateSessionRequest,
@@ -173,6 +178,7 @@ from vllm_omni.entrypoints.openai.protocol.rollout import (
 )
 from vllm_omni.entrypoints.openai.protocol.run import RunRequest
 from vllm_omni.entrypoints.openai.protocol.videos import (
+    VideoBodiesResponse,
     VideoDeleteResponse,
     VideoDepthResponse,
     VideoGenerationRequest,
@@ -208,6 +214,14 @@ from vllm_omni.entrypoints.openai.stage_params import (
 from vllm_omni.entrypoints.openai.storage import STORAGE_MANAGER, FileStorageHandle
 from vllm_omni.entrypoints.openai.stores import VIDEO_STORE, VIDEO_TASKS
 from vllm_omni.entrypoints.openai.utils import get_stage_type
+from vllm_omni.entrypoints.openai.video.bodies.helpers import (
+    VIDEO_BODIES_MAX_BYTES,
+    extract_video_bodies,
+    parse_video_bodies_prompts,
+    read_json_form_field,
+    render_video_bodies_response,
+    supports_video_bodies,
+)
 from vllm_omni.entrypoints.openai.video.depth.helpers import (
     VIDEO_DEPTH_COLORMAPS,
     VIDEO_DEPTH_MAX_BYTES,
@@ -238,7 +252,11 @@ from vllm_omni.entrypoints.openpi.serving import ServingRealtimeRobotOpenPI
 from vllm_omni.entrypoints.serve import weight_transfer_api
 from vllm_omni.entrypoints.serve.omni_control.protocol import OmniSleepRequest, OmniWakeupRequest
 from vllm_omni.entrypoints.serve.profile.protocol import ProfileRequest
-from vllm_omni.entrypoints.serve.profile.utils import _should_enable_profiler_endpoints
+from vllm_omni.entrypoints.serve.profile.utils import (
+    _should_enable_profiler_endpoints,
+    raise_for_profile_rpc_failures,
+    resolve_profile_stage_ids,
+)
 from vllm_omni.entrypoints.serve.utils.errors import (
     _create_engine_error_json_response,
     _register_omni_exception_handlers,
@@ -549,6 +567,20 @@ async def omni_run_server_worker(
                 "stage in your deploy YAML. See docs/contributing/profiling.md."
             )
 
+        # If we are running a stage by itself with no master, we shutdown all endpoints that may
+        # require the full pipeline, and also all inference should be done through /v1/run calls
+        stage_id = getattr(args, "stage_id", None)
+        has_master = (
+            getattr(args, "omni_master_address", None) is not None
+            and getattr(args, "omni_master_port", None) is not None
+        )
+        if stage_id is not None and not has_master:
+            shutdown_full_pipeline_routes(
+                app,
+                f"This server runs only stage {stage_id}; send each stage's request to "
+                f"{OmniServingCapability.RUN.path} on the server for that stage.",
+            )
+
         vllm_config = await openai_app_state._get_vllm_config(engine_client)
 
         # Check if pure diffusion mode (vllm_config will be None)
@@ -623,6 +655,11 @@ async def omni_run_server_worker(
             # One frontend retries a self-connect; multiple frontends warm
             # their owned replica groups through the local engine.
             warmup_task = asyncio.create_task(_warmup_duplex_realtime(app, args, duplex_warmup_frames))
+
+        if getattr(app.state, "openai_serving_realtime_robot", None) is not None:
+            from vllm_omni.protocol.numpy_msgpack import MAX_PAYLOAD_BYTES
+
+            uvicorn_kwargs.setdefault("ws_max_size", MAX_PAYLOAD_BYTES)
 
         shutdown_task = await serve_http(
             _TimestampMiddleware(app),
@@ -1103,6 +1140,8 @@ async def omni_init_app_state(
     state.log_stats = not args.disable_log_stats
     state.args = args
     state.sleeping_stages = set()
+    state.live_session_config = None
+    state.live_session_deploy_config = None
 
     # For omni models
     state.stage_configs = engine_client.stage_configs if hasattr(engine_client, "stage_configs") else None
@@ -1171,6 +1210,7 @@ async def omni_init_app_state(
                 engine_client=engine_client,
                 model_name=model_name,
                 stage_configs=diffusion_stage_configs,
+                allowed_local_media_path=getattr(args, "allowed_local_media_path", "") or "",
             )
             if "x2v" in supported_tasks
             else None
@@ -1289,6 +1329,7 @@ async def omni_init_app_state(
         lora_modules=lora_modules,
     )
     await state.openai_serving_models.init_static_loras()
+    init_live_app_state(engine_client, state)
 
     _init_chat_services(
         engine_client,
@@ -1567,7 +1608,7 @@ def _validate_chat_completion_raw_body(raw_body: dict[str, Any]) -> None:
 )
 @with_cancellation
 @load_aware_call
-async def create_chat_completion(request: ChatCompletionRequest, raw_request: Request):
+async def create_chat_completion(request: OmniChatCompletionRequest, raw_request: Request):
     raw_body = await raw_request.json()
     _validate_chat_completion_raw_body(raw_body)
     metrics_header_format = raw_request.headers.get(ENDPOINT_LOAD_METRICS_FORMAT_HEADER_LABEL, "")
@@ -2118,6 +2159,12 @@ async def realtime_websocket(websocket: WebSocket):
     await realtime_handler.handle_websocket(websocket)
 
 
+@router.websocket("/v1/live/sessions")
+async def live_sessions_websocket(websocket: WebSocket):
+    """WebSocket endpoint for the OpenAI Live API (native full-duplex models)."""
+    await serve_live_session(websocket)
+
+
 @router.websocket("/v1/duplex")
 async def duplex_websocket(websocket: WebSocket):
     """Alias of ``/v1/realtime?duplex=1``: the same Realtime duplex session protocol."""
@@ -2375,6 +2422,17 @@ def _build_image_generation_response(
 ) -> ImageGenerationResponse | StreamingResponse:
     """Encode generated images and apply the requested response format."""
     output_format = _choose_output_format(request.output_format or "png", None)
+    if request.response_format == ResponseFormat.FILE:
+        return stream_image_file_response(
+            [
+                encode_image_with_compression(
+                    image, format=output_format, output_compression=request.output_compression
+                )
+                for image in images
+            ],
+            output_format,
+        )
+
     image_data = [
         ImageData(
             b64_json=encode_image_base64_with_compression(
@@ -2397,10 +2455,7 @@ def _build_image_generation_response(
     size = _generated_size_str(images, request.size)
     if size is not None:
         response_kwargs["size"] = size
-    response = ImageGenerationResponse(**response_kwargs)
-    if request.response_format == ResponseFormat.FILE:
-        return response.stream_response()
-    return response
+    return ImageGenerationResponse(**response_kwargs)
 
 
 @router.post(
@@ -2891,16 +2946,6 @@ async def edit_images(
                     detail="openai_serving_chat is not initialized for multi-stage image editing.",
                 )
 
-            # Encode input images to base64 for generate_diffusion_images.
-            import base64
-            import io as _io
-
-            ref_b64_list: list[str] = []
-            for _img in pil_images:
-                buf = _io.BytesIO()
-                _img.save(buf, format="PNG")
-                ref_b64_list.append(base64.b64encode(buf.getvalue()).decode())
-
             extra_body: dict[str, Any] = {
                 **({"seed": seed} if seed is not None else {}),
                 **({"num_outputs_per_prompt": n} if n is not None else {}),
@@ -2946,7 +2991,7 @@ async def edit_images(
             generation_result = await chat_handler.generate_diffusion_images(
                 prompt=prompt_text,
                 extra_body=extra_body,
-                reference_images=ref_b64_list,
+                reference_images=pil_images,
                 request_id=request_id,
                 arrival_time=request_timestamp,
                 stream=stream,
@@ -3204,11 +3249,36 @@ async def estimate_video_depth(
     video: UploadFile | None = File(None),
     input_size: int | None = Form(None),
     max_res: int | None = Form(None),
+    frame_stride: int | None = Form(None),
     colormap: str = Form("grayscale"),
     return_depth: bool = Form(False),
     model: str | None = Form(None),
 ) -> Response:
-    """Estimate temporally consistent depth for every frame of a video."""
+    """Estimate depth and, with multi-view models, cameras for the frames of a video.
+
+    The served pipeline validates ``input_size``, ``max_res`` and
+    ``frame_stride``, including whether it takes a frame stride at all, and is
+    told through ``return_confidence`` whether raw maps were requested.
+
+    Args:
+        raw_request: The HTTP request.
+        video: The uploaded video.
+        input_size: Network input size; the model's default when omitted.
+        max_res: Bound on the longer side of the returned maps.
+        frame_stride: Estimate every ``frame_stride``-th frame, for models
+            that sample frames.
+        colormap: Rendering of the depth video.
+        return_depth: Also return the raw maps as a base64 NPZ archive.
+        model: Must match the served model when given.
+
+    Returns:
+        A JSON ``VideoDepthResponse``, or an error response of the engine.
+
+    Raises:
+        HTTPException: 400 for a model mismatch, a model without video depth
+            support, a missing upload, an unknown colormap or a request the
+            pipeline rejects; 500 for other failures.
+    """
     engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
     if model not in (None, "auto", model_name):
         raise HTTPException(
@@ -3235,9 +3305,9 @@ async def estimate_video_depth(
         path = await _persist_uploaded_reference(
             video, field_name="video", suffix=suffix, max_bytes=VIDEO_DEPTH_MAX_BYTES
         )
-        extra_args = {
-            key: value for key, value in (("input_size", input_size), ("max_res", max_res)) if value is not None
-        }
+        options = (("input_size", input_size), ("max_res", max_res), ("frame_stride", frame_stride))
+        extra_args = {key: value for key, value in options if value is not None}
+        extra_args["return_confidence"] = return_depth
         result = await _generate_with_async_omni(
             engine_client=engine_client,
             gen_params=OmniDiffusionSamplingParams(extra_args=extra_args),
@@ -3261,6 +3331,104 @@ async def estimate_video_depth(
         logger.exception("Video depth estimation failed: %s", e)
         raise HTTPException(
             status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"Video depth estimation failed: {e}"
+        ) from e
+    finally:
+        if path is not None and os.path.exists(path):
+            os.unlink(path)
+
+
+@router.post(
+    "/v1/videos/bodies",
+    response_model=None,
+    responses={
+        HTTPStatus.OK.value: {"model": VideoBodiesResponse},
+        HTTPStatus.BAD_REQUEST.value: {"model": ErrorResponse},
+        HTTPStatus.SERVICE_UNAVAILABLE.value: {"model": ErrorResponse},
+        HTTPStatus.INTERNAL_SERVER_ERROR.value: {"model": ErrorResponse},
+    },
+)
+@with_cancellation
+async def estimate_video_bodies(
+    raw_request: Request,
+    video: UploadFile | None = File(None),
+    frames: UploadFile | str | None = File(None),
+    intrinsics: UploadFile | str | None = File(None),
+    use_masks: bool = Form(True),
+    return_vertices: bool = Form(False),
+    model: str | None = Form(None),
+) -> Response:
+    """Reconstruct a 3D human body for every person box of a video.
+
+    Args:
+        raw_request: The incoming request.
+        video: The uploaded video or still image.
+        frames: JSON, inline or as a file part: the people to reconstruct as
+            ``[{"frame_index": i, "instances": [{"id": .., "box": [..], "mask": ..}]}]``,
+            the ``frames`` of a ``/v1/videos/segmentations`` response.
+        intrinsics: JSON, inline or as a file part: one 3x3 camera matrix, one
+            per video frame, or an object keyed by frame index.
+        use_masks: Whether to give the instances' masks to the network.
+        return_vertices: Whether to return the meshes as a base64 NPZ.
+        model: Served model name; must match when given.
+
+    Returns:
+        A JSON ``VideoBodiesResponse``, or the engine's error response.
+
+    Raises:
+        HTTPException: 400 for a model mismatch, a model without support, a
+            missing video, or invalid ``frames`` or ``intrinsics``; 500 when
+            estimation fails.
+    """
+    engine_client, model_name, stage_configs = _get_engine_and_model(raw_request)
+    if model not in (None, "auto", model_name):
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail=f"Model mismatch: request specifies '{model}' but server is running '{model_name}'.",
+        )
+    if not supports_video_bodies(raw_request, engine_client):
+        raise HTTPException(
+            status_code=HTTPStatus.BAD_REQUEST.value,
+            detail=f"Model '{model_name}' does not support 3D body estimation.",
+        )
+    if video is None:
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail="Upload the input 'video'.")
+    path = None
+    try:
+        request_id = f"vid_bodies-{random_uuid()}"
+        raw_request.state.request_metadata = RequestResponseMetadata(request_id=request_id)
+        extra_args = await asyncio.to_thread(
+            parse_video_bodies_prompts,
+            await read_json_form_field(frames, "frames"),
+            await read_json_form_field(intrinsics, "intrinsics"),
+            return_vertices,
+        )
+        extra_args.update(use_masks=use_masks, return_vertices=return_vertices)
+        suffix = os.path.splitext(video.filename or "")[1].lower() or ".mp4"
+        path = await _persist_uploaded_reference(
+            video, field_name="video", suffix=suffix, max_bytes=VIDEO_BODIES_MAX_BYTES
+        )
+        result = await _generate_with_async_omni(
+            engine_client=engine_client,
+            gen_params=OmniDiffusionSamplingParams(extra_args=extra_args),
+            stage_configs=stage_configs,
+            prompt=OmniTextPrompt(prompt="", multi_modal_data={"video": path}),
+            request_id=request_id,
+        )
+        payload = extract_video_bodies(result)
+        body = await asyncio.to_thread(render_video_bodies_response, payload, model_name)
+        return Response(content=body, media_type="application/json")
+    except (EngineGenerateError, EngineDeadError) as exc:
+        return _create_engine_error_json_response(raw_request, exc)
+    except HTTPException:
+        raise
+    except OmniClientError as e:
+        raise HTTPException(status_code=e.status_code, detail=e.message) from e
+    except ValueError as e:
+        raise HTTPException(status_code=HTTPStatus.BAD_REQUEST.value, detail=str(e))
+    except Exception as e:
+        logger.exception("3D body estimation failed: %s", e)
+        raise HTTPException(
+            status_code=HTTPStatus.INTERNAL_SERVER_ERROR.value, detail=f"3D body estimation failed: {e}"
         ) from e
     finally:
         if path is not None and os.path.exists(path):
@@ -3310,7 +3478,7 @@ async def create_video(
     ref = None
     try:
         continue_from = await validate_latent_continuation_source(handler, request)
-        ref = video_response_from_request(effective_model_name, request)
+        ref = video_response_from_request(effective_model_name, request, handler.resolve_video_params(request))
         ref.remixed_from_video_id = continue_from
         await VIDEO_STORE.upsert(ref.id, ref)
         task = asyncio.create_task(
@@ -3618,16 +3786,18 @@ async def start_profile(raw_request: Request, request: ProfileRequest | None = N
 
     Args:
         request: Optional request body with stages to profile.
-            - stages: List of stage IDs to profile. If None, profiles all stages.
+            - stages: List of stage IDs to profile. Defaults to configured stages.
 
     Example:
         POST /start_profile
         {"stages": [0, 1]}  # Profile only stages 0 and 1
     """
     try:
-        stages = request.stages if request else None
-        logger.info("Starting profiler for stages: %s", stages if stages else "all")
         engine_client = raw_request.app.state.engine_client
+        stages = resolve_profile_stage_ids(
+            getattr(engine_client, "stage_configs", None), request.stages if request else None
+        )
+        logger.info("Starting profiler for stages: %s", stages if stages is not None else "all")
         # Forward only supplied per-session overrides. AsyncOmni.start_profile
         # already accepts these; a stages-only body stays a stages-only call.
         profile_kwargs: dict[str, Any] = {}
@@ -3640,7 +3810,8 @@ async def start_profile(raw_request: Request, request: ProfileRequest | None = N
                 profile_kwargs["max_iterations"] = request.max_iterations
             if request.profiler_kwargs is not None:
                 profile_kwargs["profiler_kwargs"] = request.profiler_kwargs
-        await engine_client.start_profile(stages=stages, **profile_kwargs)
+        results = await engine_client.start_profile(stages=stages, **profile_kwargs)
+        raise_for_profile_rpc_failures(results)
         logger.info("Profiler started.")
         return JSONResponse(content={"status": "SUCCESS"})
     except Exception as e:
@@ -3656,17 +3827,20 @@ async def stop_profile(raw_request: Request, request: ProfileRequest | None = No
 
     Args:
         request: Optional request body with stages to stop profiling.
-            - stages: List of stage IDs to stop profiling. If None, stops all stages.
+            - stages: List of stage IDs to stop profiling. Defaults to configured stages.
 
     Example:
         POST /stop_profile
         {"stages": [0, 1]}  # Stop profiling only stages 0 and 1
     """
     try:
-        stages = request.stages if request else None
-        logger.info("Stopping profiler for stages: %s", stages if stages else "all")
         engine_client = raw_request.app.state.engine_client
-        await engine_client.stop_profile(stages=stages)
+        stages = resolve_profile_stage_ids(
+            getattr(engine_client, "stage_configs", None), request.stages if request else None
+        )
+        logger.info("Stopping profiler for stages: %s", stages if stages is not None else "all")
+        results = await engine_client.stop_profile(stages=stages)
+        raise_for_profile_rpc_failures(results)
         logger.info("Profiler stopped.")
         return JSONResponse(content={"status": "SUCCESS"})
     except Exception as e:

@@ -65,6 +65,7 @@ class KimiAudioAdapter(ARTTSAdapter):
                 "speaker_embedding",
                 "initial_codec_chunk_frames",
                 "non_streaming_mode",
+                "text_lead",
             )
             if getattr(request, name) is not None
         ]

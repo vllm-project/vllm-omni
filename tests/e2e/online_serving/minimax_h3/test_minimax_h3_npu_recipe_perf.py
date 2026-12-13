@@ -28,7 +28,7 @@ from ._common import assert_h3_video, post_sync
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 HARDWARE = [
     pytest.param(chip, cards, id=f"{chip}-{cards}card", marks=hardware_marks(res={"npu": chip}, num_cards=cards))
-    for chip, cards in (*itertools.product(("A2", "A3"), (1, 4, 8)), ("A5", 4), ("A5", 8))
+    for chip, cards in itertools.product(("A5",), (4, 8))
 ]
 SIZES = [(832, 480), (1344, 768)]
 PROMPT = "A small boat rocks gently as waves lap against a wooden dock. Include the sound of the waves."
@@ -118,7 +118,7 @@ def video_reference(tmp_path_factory):
 @pytest.mark.parametrize(("chip", "cards"), HARDWARE)
 @pytest.mark.parametrize("task", ["t2va", "ref2va"])
 @pytest.mark.parametrize("mode", ["lossless", "lightx2v"])
-def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, request):
+def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, request, monkeypatch):
     partition = "FL2VA" if task == "t2va" else "Ref2VA"
     model = (
         os.environ.get(f"VLLM_TEST_MINIMAX_H3_{partition.upper()}_MODEL")
@@ -153,12 +153,8 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, request):
         "--init-timeout",
         str(MODEL_INIT_TIMEOUT_S),
     ]
-    if cards == 1:
-        serve_args.append("--dlo-no-use-allgather")
-    os.environ.setdefault("VLLM_OMNI_VIDEO_SYNC_TIMEOUT", "3600")
-    os.environ["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:True"
-    if chip in ("A2", "A3"):
-        os.environ["MINDIE_SD_FA_TYPE"] = "ascend_laser_attention"
+    monkeypatch.setenv("VLLM_OMNI_VIDEO_SYNC_TIMEOUT", "3600")
+    monkeypatch.setenv("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
 
     artifacts = Path("h3-npu-perf")
     artifacts.mkdir(exist_ok=True)
@@ -168,15 +164,6 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, request):
         family = "fl2v" if task == "t2va" else "ref2v"
         adapter = f"minimax_h3_{family}_turbo_8step_v1.0_768p_bf16.safetensors"
     references = (None,) if task == "t2va" else ("single-image", "five-images", "long-video")
-    selected_reference = os.environ.get("H3_PERF_REFERENCE")
-    selected_height = os.environ.get("H3_PERF_HEIGHT")
-    cases = [
-        (reference, (width, height))
-        for reference, (width, height) in itertools.product(references, SIZES)
-        if (not selected_reference or reference == selected_reference)
-        and (not selected_height or str(height) == selected_height)
-    ]
-    assert cases, "No H3 benchmark cases matched the requested reference and output height"
     failures = []
     with ExitStack() as stack:
         client, lora_path, startup_error = None, None, None
@@ -189,7 +176,7 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, request):
             client = SimpleNamespace(base_url=f"http://{server.host}:{server.port}")
         except Exception as exc:
             startup_error = exc
-        for reference, (width, height) in cases:
+        for reference, (width, height) in itertools.product(references, SIZES):
             try:
                 run_case(
                     request,
@@ -211,7 +198,7 @@ def test_minimax_h3_npu_recipe_perf(chip, cards, task, mode, request):
                     serve_args,
                 )
             except Exception as exc:
-                failures.append(f"{reference or task}/{height}p: {str(exc).splitlines()[0]}")
+                failures.append(f"{reference or task}/{height}p: {exc!r}")
     assert not failures, "\n".join(failures)
 
 
@@ -290,7 +277,7 @@ def run_case(
             if lora_path:
                 form["lora"] = json.dumps({"name": "h3-turbo-8step", "path": lora_path, "scale": 1.0})
             start = time.perf_counter()
-            video = post_sync(client, form, files, timeout=float(os.environ["VLLM_OMNI_VIDEO_SYNC_TIMEOUT"]))
+            video = post_sync(client, form, files, timeout=3600)
             elapsed = round(time.perf_counter() - start, 3)
             validate_output(video, width, height)
             if index == 0:

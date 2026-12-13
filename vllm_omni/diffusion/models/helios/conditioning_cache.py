@@ -25,6 +25,7 @@ from vllm_omni.diffusion.attention.conditioning import (
     ConditioningKVRepresentation,
     ConditioningKVScope,
     TensorConditioningKVStorage,
+    _record_stream,
 )
 
 _active_cache: ContextVar[HeliosConditioningCache | None] = ContextVar("helios_conditioning_cache", default=None)
@@ -111,8 +112,9 @@ class HeliosConditioningCache:
                 elif same:
                     same = entry.snapshot is not None and torch.equal(source, entry.snapshot)
                 if same and layers is not None:
-                    if entry.projected.is_cuda:
-                        entry.projected.record_stream(torch.cuda.current_stream(entry.projected.device))
+                    # Device-aware recording (CUDA/torch_npu); CPU tensors are
+                    # left untouched by the helper.
+                    _record_stream(entry.projected)
                     return entry.projected, [(layer["k"], layer["v"]) for layer in layers]
                 # Retire the old value before rebuilding; failure cannot expose it.
                 entry.scope.close()
