@@ -147,7 +147,7 @@ def _route_request(
         route_parameters = {
             "width": ParameterConstraint(support="supported", type="integer", minimum=1),
             "height": ParameterConstraint(support="supported", type="integer", minimum=1),
-            "output_format": ParameterConstraint(support="supported", type="string", enum=("png", "jpeg", "webp")),
+            "output_format": ParameterConstraint(support="supported", type="string"),
         }
         for name, constraint in route_parameters.items():
             parameters.setdefault(name, constraint)

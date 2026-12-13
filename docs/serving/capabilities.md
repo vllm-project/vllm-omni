@@ -117,6 +117,13 @@ Audex and music placeholders use `strip_lower`. Empty placeholders
 are included only where the actual adapter accepts them. An accepted placeholder
 does not imply selectable voices.
 
+Image `output_format` is a supported string without a closed enum. The existing
+routes accept case-insensitive `png`, `jpeg`, `jpg`, and `webp`; unrecognized
+strings select PNG for transparent editing backgrounds and JPEG otherwise.
+Omitting the parameter retains the route's PNG default. Speech formats follow
+the selected adapter: Gepard excludes `opus`, which its native sample rate
+cannot encode.
+
 For example, CosyVoice3's `required_any_of` is
 `[["voice", "reference_audio"], ["voice", "reference_text"]]`: a registered voice
 satisfies both groups; an inline reference needs both its audio and transcript.

@@ -36,8 +36,11 @@ from vllm_omni.engine.omni_engine_base import OmniEngineBase, _derive_supported_
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai import api_server
 from vllm_omni.entrypoints.openai.models.serving import _DiffusionServingModels
+from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest
 from vllm_omni.entrypoints.openai.serving_capabilities import OmniServingCapabilities
 from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+from vllm_omni.entrypoints.openai.tts_adapters.gepard import GepardAdapter
+from vllm_omni.model_executor.models.gepard.pipeline import GEPARD_PIPELINE
 from vllm_omni.serving_capabilities import OPERATIONS, ServingCapabilities
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -129,6 +132,36 @@ def _app(client, *, count=1, restricted=(), missing_chat=False, duplex=False):
 
 def _routes(body):
     return {(route["transport"], route["method"], route["path"]): route["exposure"] for route in body["routes"]}
+
+
+@pytest.mark.parametrize("response_format", [None, "wav", "pcm", "flac", "mp3", "opus"])
+def test_gepard_format_discovery_matches_actual_adapter_validation(response_format):
+    """The HTTP declaration must match Gepard's existing format rejection."""
+    engine = _engine(GEPARD_PIPELINE.serving_capabilities)
+    app = _app(engine)
+    adapter = object.__new__(GepardAdapter)
+    app.state.openai_serving_speech = State({"_adapter": adapter})
+    app.state.omni_serving_capabilities = OmniServingCapabilities(app, engine)
+    with TestClient(app) as client:
+        response = client.get("/v1/omni/capabilities")
+    assert response.status_code == 200
+    speech = response.json()["models"][0]["operations"]["speech"]
+    profile = next(profile for profile in speech["profiles"] if profile["id"] == "text_to_speech")
+    route = next(route for route in profile["routes"] if route["path"] == "/v1/audio/speech")
+    assert route["exposure"] == "enabled"
+    fields = {"input": "Hello from Gepard."}
+    if response_format is not None:
+        fields["response_format"] = response_format
+    request = OpenAICreateSpeechRequest.model_validate(fields)
+    error = adapter.validate(request)
+    formats = route["request"]["parameters"]["response_format"]["enum"]
+    assert (request.response_format in formats) == (error is None)
+    if response_format == "opus":
+        assert error == (
+            "Gepard does not support 'response_format'='opus'; "
+            "native 22.05 kHz is not an Opus sample rate (8000, 12000, 16000, 24000, 48000)"
+        )
+    engine.generate.assert_not_called()
 
 
 @pytest.mark.parametrize("observation", [ConnectionError("observer unavailable"), None, "invalid", [], True])

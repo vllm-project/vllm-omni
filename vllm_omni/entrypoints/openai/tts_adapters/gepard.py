@@ -59,7 +59,10 @@ class GepardAdapter(ARTTSAdapter):
             "parameters": {
                 "voice": ParameterConstraint(
                     support="supported", type="string", enum=("default",), enum_normalization="lower"
-                )
+                ),
+                "response_format": ParameterConstraint(
+                    support="supported", type="string", enum=("wav", "pcm", "flac", "mp3")
+                ),
             }
         }
     )

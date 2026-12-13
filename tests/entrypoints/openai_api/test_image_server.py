@@ -24,6 +24,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 from PIL import Image
 from pytest_mock import MockerFixture
+from starlette.datastructures import State
 from vllm import SamplingParams
 from vllm.entrypoints.openai.models.protocol import BaseModelPath
 from vllm.sampling_params import RequestOutputKind
@@ -32,6 +33,7 @@ from vllm_omni.config.config_factory import StageConfigFactory
 from vllm_omni.config.omni_config import VllmOmniConfig
 from vllm_omni.config.resolver import resolve_omni_config
 from vllm_omni.config.stage_config import StageConfig, StageType
+from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.engine.omni_engine_base import _derive_supported_tasks
 from vllm_omni.entrypoints.async_omni import AsyncOmni
 from vllm_omni.entrypoints.openai import media_input
@@ -50,6 +52,58 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.model_executor.models.cosmos3.pipeline import COSMOS3_OMNI_DEPLOY_PIPELINE
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+@pytest.mark.parametrize("path", ["/v1/images/generations", "/v1/images/edits"])
+@pytest.mark.parametrize(
+    "output_format,expected_format",
+    [
+        (None, "png"),
+        ("png", "png"),
+        ("jpeg", "jpeg"),
+        ("webp", "webp"),
+        ("PNG", "png"),
+        ("JPEG", "jpeg"),
+        ("WEBP", "webp"),
+        ("jpg", "jpg"),
+        ("unrecognized", "jpeg"),
+    ],
+)
+def test_image_format_discovery_preserves_actual_route_inputs(test_client, path, output_format, expected_format):
+    """Discovery must accept the strings normalized by the existing image routes."""
+    state = test_client.app.state
+    engine = state.engine_client
+    engine.engine = State(
+        {"serving_capabilities": get_diffusion_model_metadata("Flux2KleinPipeline").serving_capabilities}
+    )
+    state.omni_serving_capabilities = OmniServingCapabilities(test_client.app, engine)
+    discovery = test_client.get("/v1/omni/capabilities")
+    assert discovery.status_code == 200
+    assert engine.generate_calls == 0
+    operation = "image_edit" if path.endswith("/edits") else "image_generation"
+    profile = discovery.json()["models"][0]["operations"][operation]["profiles"][0]
+    route = next(route for route in profile["routes"] if route["path"] == path)
+    assert route["exposure"] == "enabled"
+    fields = {"prompt": "blue square", "size": "64x64"}
+    if output_format is not None:
+        fields["output_format"] = output_format
+    response = (
+        test_client.post(path, data=fields, files={"image": make_test_image_bytes()})
+        if operation == "image_edit"
+        else test_client.post(path, json=fields)
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["output_format"] == expected_format
+    with Image.open(io.BytesIO(base64.b64decode(body["data"][0]["b64_json"]))) as decoded:
+        decoded.load()
+        assert decoded.size == (64, 64)
+        assert decoded.format == ("JPEG" if expected_format == "jpg" else expected_format.upper())
+    assert engine.generate_calls == 1
+    constraint = route["request"]["parameters"]["output_format"]
+    assert constraint["support"] == "supported" and constraint["type"] == "string"
+    if output_format is not None and "enum" in constraint:
+        assert output_format in constraint["enum"]
 
 
 @pytest.mark.parametrize("path", ["/v1/images/generations", "/v1/images/edits"])
