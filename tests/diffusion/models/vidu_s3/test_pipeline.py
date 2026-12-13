@@ -2116,3 +2116,15 @@ def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatc
         )
     )
     assert default_pipe.sm90_int8_kernel is False
+
+
+def test_dac_dilated_cpu_conv_matches_reference():
+    from vllm_omni.diffusion.models.vidu_s3.conditioning import ResidualUnit
+
+    layer = ResidualUnit(128, dilation=9).block[1].eval()
+    x = torch.randn(1, 128, 8000, generator=torch.Generator().manual_seed(42))
+    with torch.inference_mode():
+        actual = layer(x)
+        with torch.backends.mkldnn.flags(enabled=False):
+            expected = torch.nn.functional.conv1d(x, layer.weight, layer.bias, padding=27, dilation=9)
+    torch.testing.assert_close(actual, expected, atol=1e-5, rtol=1e-5)
