@@ -185,12 +185,25 @@ full-duplex is a different cost profile, and no knob measured here moves it.
 
 ## Not measured
 
-- **WER / speech quality.** duplexeval's evaluator needs a judge LLM endpoint
-  (`--duplex-eval-judge-base-url`), which this host has none of, and generated
-  audio is streamed over the WebSocket rather than written to disk. Network
-  access to external endpoints is unavailable, so this remains unverified. The
-  graph port changes only how the same arithmetic is dispatched, but that is an
-  argument, not a measurement.
+- **A formal WER gate.** duplexeval's own evaluator needs a judge LLM endpoint
+  this host cannot reach. A local path now exists: set
+  `VLLM_OMNI_DUPLEX_AUDIO_DIR` and each response is written as WAV, then
+  whisper-large-v3 transcribes it on device.
+
+  Measured on 30 C1 samples (30/30 successful, client RTF 0.790):
+
+  | metric | mean | median |
+  | --- | ---: | ---: |
+  | literal WER | 1.829 | 0.882 |
+  | content-word recall | 0.367 | 0.414 |
+
+  12 of 30 reach recall >= 0.5. Literal WER is inflated by answer format: the
+  dataset stores a full sentence ("The girl who is playing the violin is
+  wearing an orange dress.") and the model answers briefly ("No, no, she is
+  wearing an orange dress."), which scores as high word error while carrying the
+  same content. Recall is the fairer number, and 0.37 says the reply content is
+  only partly present -- so this is **not** a passing accuracy gate, and it is
+  the first measurement on real audio rather than on generated text.
 - **Remaining gap to RTF 0.5.** Both concurrencies sit at ~0.87-0.93, roughly
   1.8x above target. Stage 0 still costs 3-9 s per request.
 
