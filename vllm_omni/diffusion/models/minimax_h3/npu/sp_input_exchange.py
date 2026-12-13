@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Input exchange for native MiniMax-H3 W8A8 attention on Ascend."""
-
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import torch
@@ -43,7 +42,6 @@ def supports_input_exchange(
 
 
 def rank_head_slice(tensor: torch.Tensor, heads: int, rank: int, size: int, width: int) -> torch.Tensor:
-    """Preserve Q/K/V order for this rank's interval of heads on the output axis."""
     grouped = tensor.unflatten(-1, (3, heads, width))
     return grouped.narrow(-2, rank * (heads // size), heads // size).flatten(-3).contiguous()
 
@@ -55,11 +53,10 @@ def _gather_rows(local: torch.Tensor, group: dist.ProcessGroup) -> torch.Tensor:
 
 
 class InputExchange:
-    """A single denoiser forward owns its RoPE table, shared across eligible blocks."""
-
     def __init__(self, rope: torch.Tensor):
         self.local_rope = rope
         self.full_rope: torch.Tensor | None = None
+        self.group: dist.ProcessGroup | None = None
 
     @classmethod
     def for_request(
@@ -78,9 +75,8 @@ class InputExchange:
             return None
         return cls(rope)
 
-    def project(
-        self, layer: MiniMaxH3Attention, x: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dist.ProcessGroup] | None:
+    @staticmethod
+    def _compatible(layer: MiniMaxH3Attention, width: int, group: dist.ProcessGroup) -> bool:
         from vllm.model_executor.layers.linear import QKVParallelLinear
 
         from vllm_omni.quantization.int8_config import NPUInt8LinearMethod
@@ -88,47 +84,92 @@ class InputExchange:
         proj = layer.qkv_proj
         attention = layer.attention
         if (
-            x.device.type != "npu"
-            or x.dtype != torch.bfloat16
-            or torch.is_grad_enabled()
-            or not isinstance(proj, QKVParallelLinear)
-            or not isinstance(proj.quant_method, NPUInt8LinearMethod)
+            not isinstance(proj, QKVParallelLinear)
+            or not isinstance(getattr(proj, "quant_method", None), NPUInt8LinearMethod)
             or proj.bias is not None
+            or getattr(proj, "weight", None) is None
             or proj.weight.dtype != torch.int8
             or layer.total_num_heads != 56
             or layer.num_heads not in (28, 56)
             or layer.num_kv_heads != layer.num_heads
             or layer.head_dim != 128
-            or proj.weight.shape != (x.shape[-1], 3 * layer.num_heads * layer.head_dim)
+            or proj.weight.shape != (width, 3 * layer.num_heads * layer.head_dim)
+            or getattr(proj, "weight_scale", None) is None
             or proj.weight_scale.shape != (proj.weight.shape[1],)
             or layer.to_gate_compress is not None
             or layer.vdn is not None
-            or attention._has_custom_attention
-            or attention._scheduler_paged_kv
-            or attention.is_paged_kv_active()
-            or attention._effective_kv_cache_dtype() is not None
-            or attention.attention_execution.strategy_enabled
-            or attention.effective_attention()[1].get_name() != "FLASH_ATTN"
+            or not callable(getattr(attention, "_run_local_attention", None))
         ):
-            return None
-        strategy = attention._get_active_parallel_strategy()
-        if (
-            strategy.name != "ulysses"
-            or strategy.ce_overlap_chunks
-            or strategy._ulysses_a2a_permute
-            or strategy._packed_qkv
-            or strategy._use_sync
-            or (strategy._scatter_idx, strategy._gather_idx) != (2, 1)
-        ):
-            return None
-        group = strategy._ulysses_pg
-        size = dist.get_world_size(group)
-        if size not in (2, 4):
-            return None
+            return False
+        get_strategy = getattr(attention, "_get_active_parallel_strategy", None)
+        kv_dtype = getattr(attention, "_effective_kv_cache_dtype", None)
+        paged = getattr(attention, "is_paged_kv_active", None)
+        effective = getattr(attention, "effective_attention", None)
+        if not (callable(get_strategy) and callable(kv_dtype) and callable(paged) and callable(effective)):
+            return False
+        strategy = get_strategy()
+        execution = getattr(attention, "attention_execution", None)
+        return (
+            not getattr(attention, "_has_custom_attention", True)
+            and not getattr(attention, "_scheduler_paged_kv", True)
+            and not paged()
+            and kv_dtype() is None
+            and not getattr(execution, "strategy_enabled", True)
+            and getattr(strategy, "name", None) == "ulysses"
+            and getattr(strategy, "ce_overlap_chunks", None) == 0
+            and not getattr(strategy, "_ulysses_a2a_permute", True)
+            and not getattr(strategy, "_packed_qkv", True)
+            and not getattr(strategy, "_use_sync", True)
+            and getattr(strategy, "_scatter_idx", None) == 2
+            and getattr(strategy, "_gather_idx", None) == 1
+            and getattr(strategy, "_ulysses_pg", None) is group
+            and (backend := effective()[1]) is not None
+            and backend.get_name() == "FLASH_ATTN"
+        )
 
+    @classmethod
+    def agree(
+        cls,
+        candidate: InputExchange | None,
+        layers: Iterable[MiniMaxH3Attention],
+        hidden: torch.Tensor,
+        group: dist.ProcessGroup,
+    ) -> InputExchange | None:
+        size = dist.get_world_size(group)
+        eligible = (
+            candidate is not None
+            and size in (2, 4)
+            and hidden.device.type == "npu"
+            and hidden.dtype == torch.bfloat16
+            and hidden.ndim == 2
+            and candidate.local_rope.ndim == 2
+            and candidate.local_rope.shape[0] == hidden.shape[0]
+            and candidate.local_rope.dtype == torch.bfloat16
+            and not torch.is_grad_enabled()
+            and all(cls._compatible(layer, hidden.shape[-1], group) for layer in layers)
+        )
+        if not eligible:
+            candidate = None
+        signature = [*hidden.shape, candidate.local_rope.shape[1]] if candidate is not None else [0, 0, 0]
+        signatures = _gather_rows(hidden.new_tensor([signature], dtype=torch.int32), group).tolist()
+        if any(peer != signature for peer in signatures):
+            raise RuntimeError(
+                f"MiniMax-H3 input exchange eligibility or layout differs across Ulysses ranks: {signatures}"
+            )
+        if candidate is not None:
+            candidate.group = group
+        return candidate
+
+    def project(
+        self, layer: MiniMaxH3Attention, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dist.ProcessGroup]:
         import torch_npu
 
+        group = self.group
+        assert group is not None
+        size = dist.get_world_size(group)
         rank = dist.get_rank(group)
+        proj = layer.qkv_proj
         heads = layer.num_heads
         width = layer.head_dim
         weight = rank_head_slice(proj.weight, heads, rank, size, width)
