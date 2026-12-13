@@ -90,8 +90,11 @@ def read_pika_spec(path: str | Path) -> tuple[Path, PikaSpec] | None:
         if path.is_dir() and any((path / task / "manifest.json").is_file() for task in ("fl2va", "ref2va")):
             raise ValueError("Select the Pika fl2va/ or ref2va/ adapter directory, not the repository root")
         return None
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest.get("model") != "pika-flex":
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(manifest, dict) or manifest.get("model") != "pika-flex":
         return None
     task = manifest.get("task")
     if task not in {"fl2va", "ref2va"}:

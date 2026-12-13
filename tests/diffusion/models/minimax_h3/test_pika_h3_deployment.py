@@ -57,6 +57,7 @@ def test_unrelated_model_is_not_pika(tmp_path, manifest):
     assert not is_pika_h3_model("someone/pika-other")
     (tmp_path / "manifest.json").write_text(manifest)
     assert not is_pika_h3_model(str(tmp_path))
+    assert pika_pipeline.read_pika_spec(tmp_path) is None
 
 
 @pytest.mark.parametrize("task,partition", [("t2va", "FL2VA"), ("ref2va", "Ref2VA")])
