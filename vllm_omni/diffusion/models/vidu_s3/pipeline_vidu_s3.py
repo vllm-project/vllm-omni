@@ -77,6 +77,7 @@ from vllm_omni.diffusion.models.interface import (
 )
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.utils.media_utils import ChunkedMP4Encoder, mux_video_audio_bytes
+from vllm_omni.diffusion.vae_fast_path import apply_vae_fast_paths
 from vllm_omni.diffusion.worker.input_batch import InputBatch
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.diffusion.worker.utils import StepRequestState
@@ -497,12 +498,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         return fits
 
     def load_vae(self) -> ViduS3VideoCodec:
-        return ViduS3VideoCodec(
+        codec = ViduS3VideoCodec(
             self.wan_vae_path(),
             self.model_root / "lightvae" / "decoder.safetensors",
             group=get_world_group().device_group if self.variant == "pro" else None,
             device=self.device,
         )
+        apply_vae_fast_paths(codec, self.od_config, platform=current_omni_platform)
+        return codec
 
     def load_backbone(self) -> nn.Module:
         if self.variant == "pro":
