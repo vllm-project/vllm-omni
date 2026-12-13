@@ -4,19 +4,36 @@
 
 from __future__ import annotations
 
-from copy import copy
+from copy import copy, deepcopy
 from typing import TYPE_CHECKING
 
 import torch
 from vllm.config import VllmConfig
 from vllm.config.multimodal import MultiModalConfig
+from vllm.logger import init_logger
 
+from ..config import read_bool_flag, stage_connector_extra
 from ..encoder_cuda_graph import EncoderCudaGraph
 
 if TYPE_CHECKING:
     from s3tokenizer.model_v2 import S3TokenizerV2
 
     from vllm_omni.model_executor.models.cosyvoice3.speaker_embedding_torch import CampplusTorch
+
+
+logger = init_logger(__name__)
+
+
+def _fp16_encoder(module: torch.nn.Module, config: VllmConfig) -> torch.nn.Module | None:
+    if not read_bool_flag(stage_connector_extra(config), "token2wav_cuda_fp16_reference_encoders", False):
+        return None
+    param = next(module.parameters(), None)
+    if param is None or not param.is_cuda or torch.version.hip is not None:
+        return None
+    # CAM++ is cached across consumers and S3 also has an eager input path.
+    encoder = deepcopy(module).half()
+    logger.info("MiniCPM-o CUDA reference encoder %s uses FP16 weights", type(module).__name__)
+    return encoder
 
 
 def _graph_config(vllm_config: VllmConfig) -> VllmConfig:
@@ -52,8 +69,14 @@ class SpeakerCudaGraph:
         self.speaker = speaker
         self.device = speaker.device
         config = _graph_config(vllm_config)
-        self.graph = EncoderCudaGraph(speaker.model.forward, config, max_graphs=max_graphs)
+        self.fp16_encoder = _fp16_encoder(speaker.model, config)
+        self.graph = EncoderCudaGraph(self.encode_features, config, max_graphs=max_graphs)
         self._policy: tuple[bool, ...] | None = None
+
+    def encode_features(self, features: torch.Tensor) -> torch.Tensor:
+        if self.fp16_encoder is None:
+            return self.speaker.model(features)
+        return self.fp16_encoder(features.half()).float()
 
     def _policy_matches(self) -> bool:
         policy = _precision_policy()
@@ -95,12 +118,20 @@ class S3CudaGraph:
             raise ValueError("S3 CUDA graphs require the S3 AudioEncoderV2")
         self.tokenizer = tokenizer
         config = _graph_config(vllm_config)
+        self.fp16_encoder = _fp16_encoder(tokenizer.encoder, config)
         self.graph = EncoderCudaGraph(self._forward, config, max_graphs=max_graphs)
         self._policy: tuple[bool, ...] | None = None
 
+    def encode_tokens(self, mels: torch.Tensor, lengths: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.fp16_encoder is None:
+            hidden, lengths = self.tokenizer.encoder(mels, lengths)
+        else:
+            hidden, lengths = self.fp16_encoder(mels.half(), lengths)
+            hidden = hidden.float()
+        return self.tokenizer.quantizer.encode(hidden), lengths
+
     def _forward(self, mels: torch.Tensor, lengths: torch.Tensor) -> torch.Tensor:
-        hidden, lengths = self.tokenizer.encoder(mels, lengths)
-        codes = self.tokenizer.quantizer.encode(hidden)
+        codes, lengths = self.encode_tokens(mels, lengths)
         # The graph manager returns one owned tensor. Keep token and length
         # outputs together so both survive subsequent graph replays.
         return torch.cat((codes, lengths.to(codes.dtype).unsqueeze(1)), dim=1)
@@ -145,8 +176,8 @@ class NormalizedReferenceCudaGraph:
     """Capture 24 kHz feature extraction, S3 and CAM++ for a fixed input duration."""
 
     def __init__(self, tokenizer: S3CudaGraph, speaker: SpeakerCudaGraph, samples: int, max_rows: int):
-        self.tokenizer = tokenizer.tokenizer
-        self.speaker = speaker.speaker.model
+        self.tokenize = tokenizer.encode_tokens
+        self.embed_speaker = speaker.encode_features
         self.samples = samples
         self.max_rows = min(4, max_rows)
         self.policy = _precision_policy()
@@ -173,10 +204,9 @@ class NormalizedReferenceCudaGraph:
         mel.record_stream(stream)
         lengths.record_stream(stream)
         with torch.cuda.stream(stream):
-            hidden, _ = self.tokenizer.encoder(mel, lengths)
-            codes = self.tokenizer.quantizer.encode(hidden)
+            codes, _ = self.tokenize(mel, lengths)
         codes.record_stream(caller)
-        embeddings = self.speaker(features)
+        embeddings = self.embed_speaker(features)
         caller.wait_stream(stream)
         self._layout = (codes.shape[1], embeddings.shape[1], prompt.shape[2], codes.dtype, embeddings.dtype)
         # S3 codebook indices are exactly representable in FP32. The graph

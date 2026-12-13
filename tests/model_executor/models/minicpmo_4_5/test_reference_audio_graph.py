@@ -335,3 +335,43 @@ def test_warm_reference_tokenizer_submits_both_shapes_on_feature_stream(mocker):
     assert shapes == [1, 4]
     assert tokenizer.submit.call_args_list == [mocker.call(1, 1)] * 2 + [mocker.call(4, 4)] * 2
     assert caller.wait_stream.call_args_list == [mocker.call(feature_stream)] * 4
+
+
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA")
+@torch.inference_mode()
+def test_fp16_reference_encoders_keep_quantizer_and_shared_speaker_in_float32():
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.reference_audio_graph import NormalizedReferenceCudaGraph
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.reference_dsp import reference_dsp_waveforms
+
+    config = _config()
+    config.model_config.stage_connector_config = {"extra": {"token2wav_cuda_fp16_reference_encoders": True}}
+    speaker = CampplusTorch(torch.nn.Sequential(torch.nn.Linear(80, 16), _Speaker()), "cuda")
+    speaker_graph = SpeakerCudaGraph(speaker, config)
+    features = torch.randn(2, 20, 80, device="cuda")
+    encoded = speaker_graph.encode_batch(features)
+    assert next(speaker.model.parameters()).dtype == torch.float32
+    assert encoded.dtype == torch.float32
+    torch.testing.assert_close(encoded, speaker_graph.fp16_encoder(features.half()).float())
+
+    tokenizer = _tokenizer("cuda")
+    s3 = S3CudaGraph(tokenizer, config)
+    mels = torch.randn(2, 128, 60, device="cuda")
+    lengths = torch.tensor([60, 52], dtype=torch.int32, device="cuda")
+    hidden, expected_lengths = s3.fp16_encoder(mels.half(), lengths)
+    codes, actual_lengths = s3(mels, lengths)
+    assert next(tokenizer.encoder.parameters()).dtype == next(tokenizer.quantizer.parameters()).dtype == torch.float32
+    torch.testing.assert_close(codes, tokenizer.quantizer.encode(hidden.float()), atol=0, rtol=0)
+    torch.testing.assert_close(actual_lengths, expected_lengths, atol=0, rtol=0)
+
+    joint = NormalizedReferenceCudaGraph(s3, speaker_graph, 24000, 2)
+    waves = torch.randn(2, 24000, device="cuda")
+    mel, length, fbank, prompt = reference_dsp_waveforms(waves)
+    expected_codes, _ = s3(mel, length)
+    expected_voice = speaker_graph.encode_batch(fbank)
+    for _ in range(joint.graph.min_capture_calls + 1):
+        actual_codes, actual_voice, actual_prompt = joint(waves)
+    assert joint.graph.get_cumulative_stats()["graph_hits"]
+    torch.testing.assert_close(actual_codes, expected_codes, rtol=0, atol=0)
+    torch.testing.assert_close(actual_voice, expected_voice)
+    torch.testing.assert_close(actual_prompt, prompt)
