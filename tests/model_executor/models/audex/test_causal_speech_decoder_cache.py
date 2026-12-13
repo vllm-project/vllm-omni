@@ -148,3 +148,29 @@ def test_attention_accepts_an_externally_built_mask() -> None:
             )
 
     assert torch.allclose(_run(False), _run(True), atol=1e-5)
+
+
+def test_attention_rejects_a_narrow_shared_mask_without_appending() -> None:
+    """The width guard must fire before the cache absorbs the chunk.
+
+    Raising after ``update()`` would leave a chunk in the cache that the caller
+    appends again on retry, desynchronising that request's positions.
+    """
+    torch.manual_seed(0)
+    rotary = RotaryPositionalEmbeddings(dim=8)
+    attn = Attention(dim=16, n_heads=2, rotary_embed=rotary, layer_idx=0)
+    cache = CausalCodecDecoderCache()
+    with torch.no_grad():
+        attn(torch.randn(1, 2, 16), cache=cache, input_pos=torch.arange(0, 2).unsqueeze(0))
+        assert cache.current_length(0) == 2
+
+        narrow = torch.ones(1, 1, 2, 2, dtype=torch.bool)  # 2 keys, but 2 + 2 are live
+        with pytest.raises(ValueError, match="the cache would hold 4"):
+            attn(
+                torch.randn(1, 2, 16),
+                cache=cache,
+                input_pos=torch.arange(2, 4).unsqueeze(0),
+                attn_mask=narrow,
+            )
+
+    assert cache.current_length(0) == 2

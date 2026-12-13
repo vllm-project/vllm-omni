@@ -99,14 +99,22 @@ class CausalCodecDecoderCache:
     short or concurrent requests do not reserve long-sequence memory.
     """
 
-    def __init__(self, growth_factor: float = 2.0) -> None:
+    #: Extra capacity per reallocation. Doubling keeps the number of history
+    #: copies at O(log n) over a decode and leaves slack for the next chunks.
+    GROWTH_FACTOR = 2.0
+
+    def __init__(self) -> None:
         # layer -> (key buffer, value buffer, used slots)
         self.key_values: dict[int, tuple[Tensor, Tensor, int]] = {}
         self.position = 0
-        self._growth_factor = max(1.25, float(growth_factor))
 
     def input_positions(self, length: int, device: torch.device) -> Tensor:
         return torch.arange(self.position, self.position + length, device=device).unsqueeze(0)
+
+    def current_length(self, layer_idx: int) -> int:
+        """Slots appended for ``layer_idx`` so far (0 before its first chunk)."""
+        entry = self.key_values.get(layer_idx)
+        return 0 if entry is None else entry[2]
 
     def update(self, layer_idx: int, key: Tensor, value: Tensor) -> tuple[Tensor, Tensor]:
         chunk = key.size(2)
@@ -119,7 +127,7 @@ class CausalCodecDecoderCache:
         buf_key, buf_value, used = entry
         needed = used + chunk
         if needed > buf_key.size(2):
-            capacity = max(needed, int(buf_key.size(2) * self._growth_factor) + 1)
+            capacity = max(needed, int(buf_key.size(2) * self.GROWTH_FACTOR) + 1)
             grown_key = buf_key.new_empty(buf_key.size(0), buf_key.size(1), capacity, buf_key.size(3))
             grown_value = buf_value.new_empty(buf_value.size(0), buf_value.size(1), capacity, buf_value.size(3))
             grown_key[:, :, :used] = buf_key[:, :, :used]
@@ -196,20 +204,24 @@ class Attention(nn.Module):
         else:
             if input_pos is None:
                 raise ValueError("input_pos is required when cache is set")
+            # Validate the shared mask *before* appending: raising afterwards
+            # would leave this request's cache holding a chunk the caller will
+            # add again on retry, permanently desynchronising it.
+            expected_len = cache.current_length(self.layer_idx) + k.size(2)
+            if attn_mask is not None and attn_mask.size(-1) != expected_len:
+                # The shared mask assumes every layer's cached length equals
+                # ``cache.position``, i.e. ``advance()`` runs exactly once after
+                # all layers appended. Fail loudly if that stops holding.
+                raise ValueError(
+                    f"attn_mask covers {attn_mask.size(-1)} keys but the cache would hold {expected_len}; "
+                    "the shared mask requires advance() to run exactly once per chunk"
+                )
             k, v = cache.update(self.layer_idx, k, v)
             if attn_mask is None:
                 # Fallback for direct callers; the backbone builds this once per
                 # chunk and shares it across layers.
                 key_pos = torch.arange(k.size(2), device=x.device).view(1, 1, 1, -1)
                 attn_mask = key_pos <= input_pos.view(input_pos.size(0), 1, -1, 1)
-            elif attn_mask.size(-1) != k.size(2):
-                # The shared mask assumes every layer's cached length equals
-                # ``cache.position``, i.e. ``advance()`` runs exactly once after
-                # all layers appended. Fail loudly if that stops holding.
-                raise ValueError(
-                    f"attn_mask covers {attn_mask.size(-1)} keys but the cache holds {k.size(2)}; "
-                    "the shared mask requires advance() to run exactly once per chunk"
-                )
             y = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_mask)
         return self.c_proj(y.transpose(1, 2).contiguous().view(batch_size, seq_len, -1))
 
