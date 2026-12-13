@@ -23,6 +23,8 @@ from vllm_omni.diffusion.models.minimax_h3.pika import (
     pika_sigmas,
     read_pika_spec,
 )
+from vllm_omni.diffusion.models.minimax_h3.sampling import sample_h3_renoise
+from vllm_omni.diffusion.sampler import SamplingState
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.lora.request import LoRARequest
 
@@ -169,33 +171,26 @@ def test_pika_request_cannot_silently_change_sampling(overrides):
         PikaSpec("fl2va", "0" * 64).check_request(_sampling(**overrides), "t2va")
 
 
-@pytest.mark.parametrize("student", ["pika", "dmad"])
 @pytest.mark.parametrize(
     "override",
     [{"sigmas": [1.0, 0.0]}, {"timesteps": torch.tensor([1])}, {"guidance_scale": 2.0}, {"true_cfg_scale": 3.0}],
 )
-def test_student_rejects_custom_grids_and_cfg(student, override):
-    from vllm_omni.diffusion.models.minimax_h3.dmad import DmadSpec
+def test_pika_rejects_custom_grids_and_cfg(override):
     from vllm_omni.errors import OmniClientError
 
     pipe = object.__new__(pipeline_module.MiniMaxH3Pipeline)
     pipe.od_config = OmniDiffusionConfig()
-    spec = PikaSpec("fl2va", "0" * 64) if student == "pika" else DmadSpec(4)
-    if student == "pika":
-        pipe._pika_lora_specs = {7: spec}
-    else:
-        pipe._dmad_lora_specs = {7: spec}
+    spec = PikaSpec("fl2va", "0" * 64)
+    pipe._pika_lora_specs = {7: spec}
     params = _sampling(num_inference_steps=spec.denoise_steps, **override)
     with pytest.raises(OmniClientError, match="grid|CFG"):
         pipe._validate_renoise_sampling(params, "t2va")
 
 
 @pytest.mark.parametrize("scales", [[1.0, 0.0], [0.0, 1.0]])
-def test_student_scale_ignores_a_disabled_companion(scales):
-    from vllm_omni.diffusion.models.minimax_h3.dmad import DmadSpec
-
-    for spec in (PikaSpec("fl2va", "0" * 64), DmadSpec(4)):
-        spec.check_request(_sampling(num_inference_steps=spec.denoise_steps, lora_scale=scales), "t2va")
+def test_pika_scale_ignores_a_disabled_companion(scales):
+    spec = PikaSpec("fl2va", "0" * 64)
+    spec.check_request(_sampling(num_inference_steps=spec.denoise_steps, lora_scale=scales), "t2va")
 
 
 def test_pika_active_schedule_and_scale_zero_restore_base():
@@ -385,3 +380,39 @@ def test_pika_cobatching_preserves_independent_random_streams():
     for state, (video, audio) in zip(states, expected, strict=True):
         torch.testing.assert_close(state.latents, video, rtol=0, atol=0)
         torch.testing.assert_close(state.extra[pipeline_module._STEP_AUDIO_ROWS], audio, rtol=0, atol=0)
+
+
+def test_pika_renoise_failure_rolls_back_every_request_rng_and_allows_retry():
+    noises = {}
+    states = []
+    for seed in (7, 99):
+        noise = _noise(seed)
+        state = SamplingState(noise.initial_rows(), ([1.0, 0.5, 0.0], [1.0, 0.5, 0.0]))
+        states.append(state)
+        noises[state] = noise
+    generators = [noise.renoise for noise in noises.values()]
+    before = [generator.get_state().clone() for generator in generators]
+    latents = [tuple(row.clone() for row in state.latents) for state in states]
+
+    def predict(evaluations):
+        return [tuple(torch.ones_like(row) for row in evaluation.latents) for evaluation in evaluations]
+
+    def invalid(evaluations):
+        predictions = predict(evaluations)
+        predictions[-1][1].fill_(float("nan"))
+        return predictions
+
+    with pytest.raises(ValueError, match="finite"):
+        sample_h3_renoise(invalid, states, noises=noises, num_steps=1)
+    for state, original, generator, snapshot in zip(states, latents, generators, before, strict=True):
+        assert state.step_index == 0
+        assert torch.equal(generator.get_state(), snapshot)
+        for actual, expected in zip(state.latents, original, strict=True):
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    sample_h3_renoise(predict, states, noises=noises, num_steps=1)
+    assert all(state.step_index == 1 for state in states)
+    sample_h3_renoise(predict, states, noises=noises)
+    for state in states:
+        assert state.finished
+        for row in state.latents:
+            torch.testing.assert_close(row, torch.ones_like(row), rtol=0, atol=0)

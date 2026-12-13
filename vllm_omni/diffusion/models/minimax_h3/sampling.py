@@ -19,7 +19,6 @@ from vllm_omni.diffusion.forward_context import (
 )
 from vllm_omni.diffusion.sampler import DenoiseModel, ModelEvaluation, SampleCallback, SamplingState, StepContext
 
-from .dmad import DmadNoise
 from .latent_mask import MiniMaxH3LatentEdit
 from .pika import PikaNoise
 from .scheduling_minimax_h3_euler_ancestral import minimax_h3_rf_v_to_x0
@@ -302,12 +301,12 @@ def sample_h3_renoise(
     model: DenoiseModel,
     states: Sequence[SamplingState],
     *,
-    noises: dict[SamplingState, PikaNoise | DmadNoise],
+    noises: dict[SamplingState, PikaNoise],
     num_steps: int | None = None,
     callback: SampleCallback | None = None,
     step_context: StepContext | None = None,
 ) -> None:
-    """Apply released Pika/DMAD updates with one request-owned noise stream."""
+    """Apply released Pika updates with one request-owned noise stream."""
     if num_steps is not None and num_steps < 1:
         raise ValueError("num_steps must be positive")
     if len({id(state) for state in states}) != len(states):
@@ -324,9 +323,7 @@ def sample_h3_renoise(
             predictions = model(evaluations)
             if len(predictions) != len(active):
                 raise ValueError("H3 re-noising requires one prediction per request")
-            generators = [
-                noises[s].renoise if isinstance(noises[s], PikaNoise) else noises[s].generator for s in active
-            ]
+            generators = [noises[state].renoise for state in active]
             snapshots = [generator.get_state() for generator in generators]
             try:
                 outputs = []

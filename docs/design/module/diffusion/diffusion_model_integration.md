@@ -140,10 +140,9 @@ that these other required assets are available.
 
 ## MiniMax-H3 student and refiner ownership
 
-Native model discovery takes precedence over a modular checkpoint index so
-merged Pika NVFP4 releases retain their trained sampler. Packed projections,
-text encoding and decoder loading reuse the existing MiniMax-H3 owners.
-Merged release adapters are not applied a second time.
+The native Pika model wrapper resolves the matching original MiniMax-H3
+partition and released BF16 adapter. The MiniMax-H3 LoRA manager owns adapter
+binding, and the Pika sampler owns the released six-step grid and request RNG.
 
 IC extends the existing Regenerate path. Its wrapper supplies the fixed Ref2VA
 base, adapter bundle and default three-step grid; the shared pipeline owns

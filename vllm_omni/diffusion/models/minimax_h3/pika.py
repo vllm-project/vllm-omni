@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING, ClassVar
 import torch
 
 from .packed_tokens import minimax_h3_patchify_video_latent
-from .student_sampling import check_student_sampling
 
 if TYPE_CHECKING:
     from vllm_omni.inputs.data import OmniDiffusionSamplingParams
@@ -49,9 +48,37 @@ class PikaSpec:
         supported = {"ref2va"} if self.task == "ref2va" else {"t2va", "fl2va"}
         if task not in supported:
             raise ValueError(f"Pika {self.task} adapter cannot serve task={task}")
-        check_student_sampling(
-            sampling, name=self.name, steps=self.denoise_steps, audio_shift=3.0, step_execution=step_execution
-        )
+        scale = sampling.lora_scale
+        if isinstance(scale, list):
+            active = [value for value in scale if value != 0.0]
+            if len(active) != 1:
+                raise ValueError(f"{self.name} requires a single adapter scale")
+            scale = active[0]
+        if float(scale) != 1.0:
+            raise ValueError(f"{self.name} requires lora_scale=1 (or 0 to disable the adapter)")
+        if sampling.timesteps is not None or sampling.sigmas is not None:
+            raise ValueError(f"{self.name} uses its released grid and does not accept custom timesteps or sigmas")
+        guidance = (sampling.guidance_scale, sampling.guidance_scale_2, sampling.true_cfg_scale)
+        if any(value not in (None, 1.0) for value in guidance):
+            raise ValueError(f"{self.name} requires CFG 1")
+        if sampling.num_inference_steps is not None and sampling.num_inference_steps != self.denoise_steps:
+            raise ValueError(f"{self.name} requires num_inference_steps={self.denoise_steps}")
+        if step_execution and sampling.num_inference_steps is None:
+            raise ValueError(f"{self.name} step execution requires explicit num_inference_steps={self.denoise_steps}")
+        extra = sampling.extra_args or {}
+        for key, expected in (("flow_shift", 12.0), ("audio_flow_shift", 3.0)):
+            if float(extra.get(key, expected)) != expected:
+                raise ValueError(f"{self.name} requires {key}={expected:g}")
+        if extra.get("sampler", "euler") != "euler":
+            raise ValueError(f"{self.name} selects its own re-noising sampler")
+        if extra.get("audio_mode", "native") != "native":
+            raise ValueError(f"{self.name} requires audio_mode=native")
+        if (
+            extra.get("long_video_mode", "full") != "full"
+            or extra.get("continuation_prompts") is not None
+            or extra.get("continue_from") is not None
+        ):
+            raise ValueError(f"{self.name} does not support continuation")
 
 
 def read_pika_spec(path: str | Path) -> tuple[Path, PikaSpec] | None:

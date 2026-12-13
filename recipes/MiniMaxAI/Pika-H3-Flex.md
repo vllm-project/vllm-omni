@@ -10,66 +10,11 @@ This recipe covers the official open weights at native 480p / 768p. Pika's
 also provides 1080p, 2K and 4K generation; those API extensions are outside
 the local open-weight integration.
 
-The [NVFP4 QAD profile](#nvfp4-qad) loads FastVideo's already-merged packed
-Pika weights through the existing native H3 quantized projection loaders.
-Use the [IC recipe](../Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md) for
-the default 2K regeneration stage after a 768p Pika draft. These native paths
-do not establish the speedups reported for the separate FastVideo runtime.
+Use the [IC recipe](../Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md) to
+refine a 768p Pika draft. The Pika release uses a fixed grid and CFG 1.
+Select one active adapter at scale 1, and omit custom timesteps and sigmas.
 
-Pika Flex and DMAD use fixed grids and CFG 1. Omit custom timesteps and
-sigmas. Select a single active student adapter without stacking it with a
-style adapter.
-
-## NVFP4 QAD
-
-The supported profile is `FastVideo/Pika-H3-Flex-NVFP4-QAD`, using NVFP4
-DiT/text-encoder linears with BF16 attention and the supplied NVFP4 decoder.
-Both FL2VA and Ref2VA trunks already contain their matching adapter. The
-resolver downloads only the selected trunk and never applies the Pika LoRA
-again. NVFP4 requires supported NVIDIA Blackwell hardware and FlashInfer.
-
-```bash
-VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_OMNI_VAE_LEGACY_TEMPORAL=1 \
-vllm serve FastVideo/Pika-H3-Flex-NVFP4-QAD --omni --trust-remote-code \
-  --revision 0434eb89466c15ab451cb92fdd20995b4a2d1f1a \
-  --task-type fl2va --num-gpus 1 --tensor-parallel-size 1 \
-  --text-encoder-tp-size 1 --usp 1 --ring 1 --vae-use-tiling \
-  --vae-parallel-mode tile --vae-patch-parallel-size 1 \
-  --enforce-eager --diffusion-attention-backend CUDNN_ATTN \
-  --host 127.0.0.1 --port 8000
-```
-
-A real one-B200 T2VA request on the FL2VA trunk produced 1344x768, 124 frames
-at 24 fps with stereo 32 kHz audio. The initial complete-MP4 request took
-31.975 seconds; a final-code rerun on another B200 with Diffusers 0.42.1
-took 56.264 seconds, including FP4 autotuning. The two MP4s have the same
-SHA-256. These are functional samples rather than a warmed benchmark;
-Ref2VA and distributed GPU configurations need separate qualification.
-[Validation record and artifact publication status](https://github.com/vllm-project/vllm-omni/pull/9777).
-
-Use `--task-type ref2va` for reference-conditioned generation. The original
-native VAEs are resolved at the pinned base revision; an existing download
-can be supplied with `additional_config.pika_base_model_path`. Startup and
-request LoRA overrides, DiT offload and BF16 reference numerics are rejected
-for this fixed quantized checkpoint. FP4 attention and its separately trained
-checkpoint are outside this profile.
-
-Generate the draft for IC with the original prompt saved in `prompt.txt`:
-
-```bash
-curl --fail-with-body http://127.0.0.1:8000/v1/videos/sync \
-  --form-string "prompt=$(cat prompt.txt)" \
-  -F 'size=1344x768' -F 'num_frames=124' -F 'fps=24' -F 'seed=42' \
-  -F 'num_inference_steps=6' \
-  -F 'extra_params={"task":"t2va","aspect_ratio":"16:9","flow_shift":12,"audio_flow_shift":3}' \
-  --output pika-draft.mp4
-```
-
-Serve IC in a second process, or stop the Pika process before loading IC when
-the two models do not fit together. The IC recipe keeps the same draft/prompt
-and defaults to three-step 2K regeneration.
-
-For official numerical comparison, start with the [reference configuration](#compare-with-official-numerical-results) and [complex people examples](#complex-people-examples-and-numerical-evidence).
+For official numerical comparison, start with the [reference configuration](#compare-with-official-numerical-results).
 
 ## Download (optional)
 
@@ -107,7 +52,6 @@ vllm serve Pika-Labs/Pika-H3-Flex --omni --trust-remote-code \
   --vae-patch-parallel-size 4 --vae-parallel-mode tile --vae-use-tiling \
   --enforce-eager --diffusion-attention-backend CUDNN_ATTN \
   --diffusion-quantization-config '{"transformer":null,"text_encoder":null,"video_vae":null,"audio_vae":null}' \
-  --additional-config '{"minimax_h3_vae_audio_overlap":true}' \
   --host 127.0.0.1 --port 8000
 ```
 
@@ -203,9 +147,8 @@ sampling contract. Select the matching FL2VA paths for T2VA/FL2VA.
 | --- | --- |
 | Exact AdaLN projection reuse | Already in vLLM-Omni; reused with request/adapter invalidation. On validated SM120 deployments, mainline can also offload these weights between cache misses. |
 | VAE spatial tiling and temporal chunks | Reuse the existing H3 implementation for larger output canvases. |
-| Audio/video decode overlap | Optional `minimax_h3_vae_audio_overlap=true` runs audio on a side stream and holds both components resident until it drains, including failure exits. Default is false; CUDA only. It trades some memory for concurrency. |
 | Tensor/sequence parallelism | Reuse H3's existing execution and LoRA sharding. Noise remains request-local and identical across ranks. |
-| MP4 output streaming | The existing `preencode_mp4` route has its own staged output handling; the new decode-overlap option applies to ordinary `decode()`. |
+| MP4 output streaming | The existing `preencode_mp4` route stages decoded video chunks for MP4 output. |
 
 MXFP8, sparse attention, approximate caches and fixed-shape VAE experiments
 are not enabled by this recipe. Their numerical or hardware assumptions need
@@ -225,8 +168,6 @@ the original native partition.
 
 - H3, LoRA and SDPA CPU regression after the numerical fixes: 1322 passed,
   2 skipped, 59 deselected. CUDA SDPA/compile checks: 101 passed.
-- Pika and decode-overlap coverage: 33 passed, including the CUDA stream test.
-  These tests overlap the CPU total; the counts are not additive.
 - The published reference sampler and this implementation produced identical
   video/audio rows on CPU and CUDA with fixed synthetic velocity inputs.
   This validates sampler math and RNG layout, not full-model pixel parity.
@@ -249,61 +190,19 @@ the original native partition.
   encoder, sampler, DiT and VAE; it does not inject official intermediate
   tensors into the service.
 
-### Complex people examples and numerical evidence
+### Historical B300 example
 
-The comparison videos place the official output on the left and native
-vLLM-Omni on the right. Exact prompts, request payloads, source revisions,
-per-step metrics and reproduction scripts are included in the
-[validation bundle](https://github.com/lishunyang12/vllm-omni/releases/download/h3-pika-dmad-validation-20261103/h3-original-validation.tar.gz).
+A single B300 generated a [six-step BF16 T2VA sample](https://github.com/david6666666/vllm-omni/releases/download/pr9777-h3-b300-3af131c3c/pika-flex-6step.mp4)
+at source revision `3af131c3c`. This sample demonstrates functional generation.
 
-| Scene | Official / native comparison |
-| --- | --- |
-| Watch repair: three adults, overlapping hands and tool handoff | [Video](https://github.com/lishunyang12/vllm-omni/releases/download/h3-pika-dmad-validation-20261103/pika-people-workshop-comparison.mp4) |
-| Kitchen: three chefs, bowl handoff, steam and camera movement | [Video](https://github.com/lishunyang12/vllm-omni/releases/download/h3-pika-dmad-validation-20261103/pika-people-kitchen-comparison.mp4) |
-| Dance: three adults, full bodies, turns and crossing paths | [Video](https://github.com/lishunyang12/vllm-omni/releases/download/h3-pika-dmad-validation-20261103/pika-people-dance-comparison.mp4) |
-
-Across the eight native-resolution Pika/DMAD comparisons, pre-encoding RGB
-values differ by at most 1/255, with minimum PSNR 99.18 dB.
-Audio waveforms match exactly. RGB comparison is before H.264 compression;
-the two MP4 encoders need not produce identical bytes.
-See the [metrics](https://github.com/lishunyang12/vllm-omni/releases/download/h3-pika-dmad-validation-20261103/h3-original-comparison.json) and
-[reproduction guide](https://github.com/lishunyang12/vllm-omni/releases/download/h3-pika-dmad-validation-20261103/h3-original-README.txt).
-
-To reproduce the watch-repair prompt against the reference-mode FL2VA
-server above, download the retained prompts and submit the same parameters
-(requires `curl` and `jq`):
-
-```bash
-curl --fail -L -o h3-people-prompts.json \
-  https://github.com/lishunyang12/vllm-omni/releases/download/h3-pika-dmad-validation-20261103/h3-people-prompts.json
-curl --fail http://127.0.0.1:8000/v1/videos/sync \
-  --form-string "prompt=$(jq -r .workshop h3-people-prompts.json)" \
-  -F 'seconds=5' -F 'size=832x480' -F 'fps=24' -F 'seed=42' \
-  -F 'num_inference_steps=6' \
-  -F 'lora={"name":"pika","path":"/models/Pika-H3-Flex/fl2va","scale":1}' \
-  -F 'extra_params={"task":"t2va","aspect_ratio":"16:9","flow_shift":12,"audio_flow_shift":3}' \
-  --output pika-people-workshop.mp4
-```
-
-Select `.kitchen` or `.dance` for the other prompts.
-
-Reference-mode results do not qualify the optimized cuDNN/fused-operator
-configuration for bitwise equivalence or establish a perceptual-quality
-score. Other hardware, Ref2VA, quantization and distributed execution need
-separate numerical qualification. Tracing overhead makes these accuracy
-runs unsuitable as latency benchmarks.
-
-Run the small contract tests from the repository root with the checkout's
-normal development dependencies installed. The CPU cases need no model
-weights; the CUDA decode test needs one GPU:
+Run the CPU contract tests from the repository root with the checkout's
+development dependencies installed. The tests need no model weights.
 
 ```bash
 pytest -q tests/diffusion/models/minimax_h3/test_pika_h3.py \
+  tests/diffusion/models/minimax_h3/test_pika_h3_deployment.py \
   tests/diffusion/models/minimax_h3/test_minimax_h3_reference_numerics.py \
-  tests/diffusion/models/minimax_h3/test_minimax_h3_decode_overlap.py \
   -m 'core_model and cpu' --run-level core_model
-pytest -q tests/diffusion/models/minimax_h3/test_minimax_h3_decode_overlap.py \
-  -m 'core_model and cuda' --run-level core_model
 ```
 
 The existing CPU and diffusion-model GPU sweeps in `test-ready.yml` collect

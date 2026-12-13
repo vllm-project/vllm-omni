@@ -41,10 +41,21 @@ This implementation uses the original standard VAE. The release's optional
 
 ## Regenerate a Pika draft
 
-First generate a 1344x768, 124-frame, 24 fps draft with
-[Pika NVFP4](../MiniMaxAI/Pika-H3-Flex.md#nvfp4-qad). Send it to the IC server
-with the same prompt. `size` describes the input canvas; the default refinement
-target is 2560x1440.
+Serve [Pika H3 Flex](../MiniMaxAI/Pika-H3-Flex.md#serve) with `--task-type fl2va`.
+Save the draft prompt to `prompt.txt` and generate a 1344x768 draft with
+124 frames at 24 fps.
+
+```bash
+curl --fail-with-body http://127.0.0.1:8000/v1/videos/sync \
+  --form-string "prompt=$(cat prompt.txt)" \
+  -F 'size=1344x768' -F 'num_frames=124' -F 'fps=24' -F 'seed=42' \
+  -F 'num_inference_steps=6' \
+  -F 'extra_params={"task":"t2va","aspect_ratio":"16:9","flow_shift":12,"audio_flow_shift":3}' \
+  --output pika-draft.mp4
+```
+
+Send the draft to IC with the same prompt. The `size` field describes the
+draft canvas. The default output is 2560x1440.
 
 ```bash
 curl --fail-with-body http://127.0.0.1:8001/v1/videos/sync \
@@ -65,16 +76,9 @@ For explicit 1080p or UHD output, see the [single-B300 IC recipe](Open-H3-Regene
 
 ## Validation
 
-A real `up3` request on one B200 completed with HTTP 200 using Diffusers
-0.42.1, the original H3 VAE with default decode autocast and a 200,000-token budget. Its Pika NVFP4 input
-is 1344x768; decoding the output confirms 2560x1440, 124 frames at 24 fps and
-stereo 32 kHz audio. The request omitted `num_inference_steps` and selected
-three steps. The first successful complete-MP4 request after the integration
-fixes took 178.28 seconds; this is a functional sample, not a warmed benchmark.
-
-[Validation record and artifact publication status](https://github.com/vllm-project/vllm-omni/pull/9777).
-This sample does not establish comparative quality, numerical equivalence to
-another engine, other hardware/shapes, or GPU qualification of `up4`/`hf8`.
+A historical `up3` request on one B200 generated 2560x1440, 124 frames at
+24 fps and stereo 32 kHz audio. A separate [single-B300 run](Open-H3-Regenerate-2K-IC-B300.md)
+generated UHD from a BF16 H3 draft. The available GPU samples cover `up3`.
 
 CPU tests cover release grids, noise order, native endpoint conditioning,
 fused adapter layouts, fixed audio, the complete denoise input path and

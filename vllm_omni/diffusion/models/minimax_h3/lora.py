@@ -22,7 +22,6 @@ from vllm.model_executor.models.utils import WeightsMapper
 
 from vllm_omni.lora.request import LoRARequest
 
-from .dmad import DmadSpec
 from .pika import PikaSpec, read_pika_spec, verify_pika_weights
 
 logger = init_logger(__name__)
@@ -252,7 +251,6 @@ def _validate_and_convert_tensors(
     require_adaln: bool = False,
     allow_adaln: bool = True,
     label: str = "MiniMax-H3 Turbo",
-    key_suffixes: tuple[tuple[str, str], ...] = ((_LORA_A_SUFFIX, "a"), (_LORA_B_SUFFIX, "b")),
 ) -> _TurboTensors:
     """Validate a Diffusers-layout Turbo tensor set and pack it for the manager."""
 
@@ -268,7 +266,7 @@ def _validate_and_convert_tensors(
                 raise ValueError(f"Unconsumed {label} tensor: {name!r}")
             alphas[name[: -len(_ALPHA_SUFFIX)]] = _read_turbo_alpha(checkpoint, name)
             continue
-        for suffix, side in key_suffixes:
+        for suffix, side in ((_LORA_A_SUFFIX, "a"), (_LORA_B_SUFFIX, "b")):
             if name.endswith(suffix):
                 raw_target = name[: -len(suffix)]
                 break
@@ -626,85 +624,4 @@ def load_pika_h3_lora(
     )
     _pack_h3_turbo_fc1(lora_model)
     logger.info("Pika H3 Flex %s: 6 re-noising steps, rank=alpha=128, video/audio shifts=12/3", spec.task)
-    return lora_model, peft_helper, spec
-
-
-def load_dmad_h3_lora(
-    *,
-    partition: str,
-    lora_request: LoRARequest,
-    lora_path: str | Path,
-    dtype: torch.dtype,
-    unsupported_offload_mode: str | None = None,
-) -> tuple[LoRAModel, PEFTHelper, DmadSpec] | None:
-    """Load the official four/eight-step Diffusers-layout DMAD H3 students."""
-    path = Path(lora_path)
-    if path.is_dir():
-        candidates = sorted(path.glob("dmad_minimax_h3_*.safetensors"))
-        if not candidates:
-            return None
-        if len(candidates) != 1:
-            raise ValueError("Select one DMAD adapter file, not a directory containing multiple variants")
-        path = candidates[0]
-    if not path.is_file() or path.suffix != ".safetensors":
-        return None
-    with safe_open(path, framework="pt", device="cpu") as checkpoint:
-        metadata = checkpoint.metadata() or {}
-        model = metadata.get("model", "")
-        if not model.startswith("DMAD "):
-            if path.name.startswith("dmad_minimax_h3_"):
-                raise ValueError("DMAD H3 adapter is missing its release metadata")
-            return None
-        supported = {
-            f"DMAD {steps}-step student of MiniMax-H3 (text-to-audio-video), LoRA on the T2VA transformer": steps
-            for steps in (4, 8)
-        }
-        if model not in supported:
-            raise ValueError(f"Unsupported DMAD H3 model metadata: {model!r}")
-        steps = supported[model]
-        expected = {
-            "lora_rank": "128",
-            "lora_alpha": "128",
-            "lora_scale": "1.0",
-            "sampling": (
-                f"{steps} steps, video shift 12, audio shift 2, re-noise step rule, "
-                "1344x768, 124 frames at 24 fps, no CFG"
-            ),
-        }
-        for key, value in expected.items():
-            if metadata.get(key) != value:
-                raise ValueError(f"Unsupported DMAD H3 {key}: expected {value!r}")
-        if metadata.get("steps", str(steps)) != str(steps):
-            raise ValueError("DMAD H3 step metadata disagrees with its model identity")
-        if partition != "fl2va":
-            raise ValueError("DMAD H3 requires the original FL2VA/T2VA partition; use --task-type fl2va")
-        if unsupported_offload_mode is not None:
-            raise ValueError(f"DMAD dynamic LoRA does not support {unsupported_offload_mode}")
-        if dtype != torch.bfloat16:
-            raise ValueError("DMAD H3 requires BF16 resident LoRA weights")
-        tensors = _validate_and_convert_tensors(
-            checkpoint,
-            label="DMAD H3",
-            allow_adaln=False,
-            key_suffixes=(
-                (".lora.down.weight", "a"),
-                (".lora.up.weight", "b"),
-                (".lora_A.weight", "a"),
-                (".lora_B.weight", "b"),
-                (_LORA_A_SUFFIX, "a"),
-                (_LORA_B_SUFFIX, "b"),
-            ),
-        )
-    spec = DmadSpec(steps)
-    peft_helper = PEFTHelper.from_dict({"r": 128, "lora_alpha": 128, "target_modules": _TURBO_TARGET_PATTERN})
-    lora_model = LoRAModel.from_lora_tensors(
-        lora_model_id=lora_request.lora_int_id,
-        tensors=tensors.tensors,
-        peft_helper=peft_helper,
-        device="cpu",
-        dtype=dtype,
-        weights_mapper=_TURBO_WEIGHTS_MAPPER,
-    )
-    _pack_h3_turbo_fc1(lora_model)
-    logger.info("DMAD H3: %d re-noising steps, rank=alpha=128, video/audio shifts=12/2", steps)
     return lora_model, peft_helper, spec

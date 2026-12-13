@@ -11,7 +11,6 @@ import torch
 from safetensors.torch import save_file
 
 from vllm_omni.diffusion.models.minimax_h3 import pdd_lora
-from vllm_omni.diffusion.models.minimax_h3.dmad import DmadSpec
 from vllm_omni.diffusion.models.minimax_h3.lora import (
     _TURBO_EXPECTED_RAW_TARGETS,
     _TURBO_TARGET_DIMS,
@@ -435,9 +434,8 @@ def _request(adapter_id):
     return LoRARequest(f"adapter-{adapter_id}", adapter_id, f"/models/adapter-{adapter_id}")
 
 
-@pytest.mark.parametrize("spec", [PikaSpec("fl2va", "0" * 64), DmadSpec(4)], ids=["pika", "dmad"])
 @pytest.mark.parametrize("student_first", [True, False])
-def test_renoise_adapters_are_rejected_before_composition(monkeypatch, spec, student_first):
+def test_pika_adapters_are_rejected_before_composition(monkeypatch, student_first):
     from unittest.mock import Mock
 
     from vllm.lora.lora_model import LoRAModel
@@ -446,8 +444,8 @@ def test_renoise_adapters_are_rejected_before_composition(monkeypatch, spec, stu
 
     pipeline, manager, _, _ = _managed_pipeline(monkeypatch, None, max_cached_adapters=1)
     pipeline._pika_lora_specs = {}
-    pipeline._dmad_lora_specs = {}
-    specs = pipeline._pika_lora_specs if isinstance(spec, PikaSpec) else pipeline._dmad_lora_specs
+    specs = pipeline._pika_lora_specs
+    spec = PikaSpec("fl2va", "0" * 64)
     student, style = _request(1), _request(2)
 
     def load(request):
