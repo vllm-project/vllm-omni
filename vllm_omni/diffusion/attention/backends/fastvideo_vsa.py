@@ -17,6 +17,7 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionMetadata,
 )
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
+from vllm_omni.diffusion.attention.ops.platform_vsa import is_platform_vsa
 from vllm_omni.diffusion.attention.ops.video_tiles import get_tile_metadata
 from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
 from vllm_omni.platforms import current_omni_platform
@@ -182,7 +183,17 @@ class FastVideoVSAImpl(AttentionImpl):
 
         self.provider = backend_kwargs.get("provider", "auto")
         self.precision = backend_kwargs.get("precision", "bf16")
-        if self.provider not in ("auto", "fastvideo", "flashinfer", "cudnn", "triton", "xpu") or self.precision not in (
+        if is_platform_vsa(self.provider):
+            if not self._supports_tile64_provider or self.precision != "bf16":
+                raise ValueError("Platform VSA requires FastH3 with BF16 precision")
+        elif self.provider not in (
+            "auto",
+            "fastvideo",
+            "flashinfer",
+            "cudnn",
+            "triton",
+            "xpu",
+        ) or self.precision not in (
             "bf16",
             "sage",
         ):

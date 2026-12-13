@@ -10,6 +10,7 @@ import os
 import torch
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.attention.ops.platform_vsa import get_platform_vsa, is_platform_vsa
 from vllm_omni.platforms import current_omni_platform
 
 logger = init_logger(__name__)
@@ -182,6 +183,11 @@ def resolve_block_sparse_provider(
     """
     if block_size not in (64, 128):
         raise ValueError("block_size must be 64 or 128")
+    if is_platform_vsa(provider):
+        if block_size != 64 or precision != "bf16" or dtype != torch.bfloat16 or head_size != 128:
+            raise ValueError("Platform VSA requires BF16 tile64 with head dimension 128")
+        get_platform_vsa(provider).validate_device(device)
+        return provider
     if provider == "xpu":
         from .ark_block_sparse import require_ark_sparse
 
@@ -322,6 +328,17 @@ def block_sparse_attn_bshd(
     """
     if block_size not in (64, 128):
         raise ValueError("block_size must be 64 or 128")
+    if is_platform_vsa(provider):
+        resolve_block_sparse_provider(
+            provider, precision, query.device, query.dtype, query.shape[-1], block_size=block_size
+        )
+        validate_softmax_scale(softmax_scale)
+        if block_sizes is None:
+            raise ValueError("Platform VSA requires explicit tile sizes")
+        output = get_platform_vsa(provider)(query, key, value, block_map, block_sizes, softmax_scale)
+        if output.shape != query.shape or output.dtype != query.dtype or output.device != query.device:
+            raise ValueError("Platform VSA must preserve the query shape, dtype and device")
+        return output
     if provider == "xpu":
         from .ark_block_sparse import ark_block_sparse_attention
 

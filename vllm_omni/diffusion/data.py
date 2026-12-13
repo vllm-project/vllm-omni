@@ -2731,8 +2731,15 @@ class AttentionSpec:
                 or q.mxfp4_dst_type_max is not None
             ):
                 raise ValueError("MindIE quant options require the FLASH_ATTN backend.")
-        if self.fastvideo_vsa_provider not in ("auto", "fastvideo", "flashinfer", "cudnn", "triton", "xpu"):
-            raise ValueError("fastvideo_vsa_provider must be auto, fastvideo, flashinfer, cudnn, triton or xpu")
+        from vllm_omni.diffusion.attention.ops.platform_vsa import is_platform_vsa
+
+        if is_platform_vsa(self.fastvideo_vsa_provider):
+            if self.fastvideo_vsa_precision != "bf16":
+                raise ValueError("Platform VSA requires BF16 precision")
+        elif self.fastvideo_vsa_provider not in ("auto", "fastvideo", "flashinfer", "cudnn", "triton", "xpu"):
+            raise ValueError(
+                "fastvideo_vsa_provider must be auto, fastvideo, flashinfer, cudnn, triton, xpu or platform:<name>"
+            )
         if self.fastvideo_vsa_precision not in ("bf16", "sage"):
             raise ValueError("fastvideo_vsa_precision must be bf16 or sage")
         if self.fastvideo_vsa_precision == "sage" and self.fastvideo_vsa_provider in (
