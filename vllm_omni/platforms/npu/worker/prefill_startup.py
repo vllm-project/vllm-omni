@@ -4,6 +4,7 @@
 import asyncio
 import os
 import random
+import time
 from contextlib import aclosing
 from pathlib import Path
 
@@ -95,7 +96,7 @@ async def _precapture_talker_prefill(engine, marker):
         lengths = list(TALKER_STARTUP_LENGTHS) + list(reversed(TALKER_STARTUP_LENGTHS))
         for index, length in enumerate(lengths):
             # Allow both replicas extra time for their first end-to-end audio request.
-            timeout = 60 if index == 0 else 30
+            timeout = 180 if index == 0 else 30
             for copy in range(2):
                 prompt = {
                     "prompt_token_ids": [0] * length,
@@ -116,7 +117,10 @@ async def _precapture_talker_prefill(engine, marker):
                     output_modalities=["audio"],
                     entry_stage_id=1,
                 )
+                started = time.monotonic()
                 await asyncio.wait_for(_drain_prefill(stream), timeout=timeout)
+                if index == 0:
+                    logger.info("[talker-prefill-startup] %s finished in %.2fs", request_id, time.monotonic() - started)
     finally:
         marker.unlink()
     logger.info("[talker-prefill-startup] finished synthetic handoffs")
