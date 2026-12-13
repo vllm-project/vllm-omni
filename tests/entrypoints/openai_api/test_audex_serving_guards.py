@@ -17,10 +17,8 @@ import pytest
 import torch
 
 from vllm_omni.config.stage_config import StagePipelineConfig
-from vllm_omni.entrypoints.openai.serving_speech import (
-    _AUDEX_NO_AUDIO_GUARD_MODEL_TYPES,
-    OmniOpenAIServingSpeech,
-)
+from vllm_omni.entrypoints.openai.protocol.audio import AudioResponse, OpenAICreateSpeechRequest
+from vllm_omni.entrypoints.openai.serving_speech import OmniOpenAIServingSpeech
 
 # Serving-layer only: the engine is stubbed, so these run on the CPU lane
 # alongside the other tests/entrypoints/openai_api suites.
@@ -54,10 +52,19 @@ async def _collect(chunks):
     return out
 
 
-def test_no_audio_guard_covers_both_audex_pipelines():
-    # The non-streaming CreateAudio guard keys off the same constant; pin
-    # its membership so neither pipeline regresses to empty-200 responses.
-    assert _AUDEX_NO_AUDIO_GUARD_MODEL_TYPES == {"audex", "audex_tta"}
+@pytest.mark.parametrize("model_type", ["audex", "audex_tta"])
+def test_audex_adapters_reject_empty_audio_in_both_modes(model_type):
+    adapter = _serving(model_type)._adapter
+    for validate in (adapter.validate_stream_audio, adapter.validate_nonstreaming_audio):
+        validate(has_audio=True)
+        with pytest.raises(ValueError, match="no audio"):
+            validate(has_audio=False)
+
+
+def test_default_audio_hooks_accept_empty_audio():
+    adapter = _serving("qwen3_tts")._adapter
+    adapter.validate_stream_audio(has_audio=False)
+    adapter.validate_nonstreaming_audio(has_audio=False)
 
 
 @pytest.mark.asyncio
@@ -114,11 +121,43 @@ async def test_non_audex_empty_chunks_keep_legacy_behavior():
     await _collect(chunks)  # must not raise
 
 
+def _nonstreaming_serving(model_type: str, audio: torch.Tensor, mocker) -> OmniOpenAIServingSpeech:
+    serving = _serving(model_type)
+    serving._speech_output_policies = {}
+    serving._prepare_speech_generation = mocker.AsyncMock(return_value=("req-full", _gen(_result(audio)), {}))
+    serving.create_audio = mocker.MagicMock(return_value=AudioResponse(audio_data=b"wav", media_type="audio/wav"))
+    return serving
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model_type", ["audex", "audex_tta"])
+async def test_nonstreaming_rejects_empty_audio(model_type, mocker):
+    serving = _nonstreaming_serving(model_type, torch.empty(0), mocker)
+    with pytest.raises(ValueError, match="no audio"):
+        await serving._generate_audio_bytes(OpenAICreateSpeechRequest(input="Hello world."))
+    serving.create_audio.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_nonstreaming_encodes_non_empty_audio(mocker):
+    serving = _nonstreaming_serving("audex", torch.zeros(320), mocker)
+    result = await serving._generate_audio_bytes(OpenAICreateSpeechRequest(input="Hello world."))
+    assert result == (b"wav", "audio/wav")
+    assert serving.create_audio.call_args.args[0].audio_tensor.size == 320
+
+
+@pytest.mark.asyncio
+async def test_non_audex_nonstreaming_empty_audio_keeps_legacy_behavior(mocker):
+    serving = _nonstreaming_serving("qwen3_tts", torch.empty(0), mocker)
+    result = await serving._generate_audio_bytes(OpenAICreateSpeechRequest(input="Hello world."))
+    assert result == (b"wav", "audio/wav")
+    assert serving.create_audio.call_args.args[0].audio_tensor.size == 0
+
+
 # ---------------------------------------------------------------- CFG serving surface
 
 import re  # noqa: E402
 
-from vllm_omni.entrypoints.openai.protocol.audio import OpenAICreateSpeechRequest  # noqa: E402
 from vllm_omni.entrypoints.openai.tts_adapters.audex import AudexAdapter  # noqa: E402
 
 

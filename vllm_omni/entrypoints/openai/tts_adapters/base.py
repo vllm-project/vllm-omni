@@ -346,6 +346,9 @@ class TTSModelAdapter(ABC):
     #: Target sample rates validated for this adapter's output path. An empty
     #: set means that the adapter does not expose per-request resampling.
     supported_output_sample_rates: ClassVar[frozenset[int]] = frozenset()
+    #: Whether streaming requests keep FINAL_ONLY output when ``async_chunk`` is
+    #: off, sending the final waveform once instead of coercing to DELTA.
+    final_only_stream_without_async_chunk: ClassVar[bool] = False
 
     max_new_tokens_min = 1
 
@@ -454,6 +457,13 @@ class TTSModelAdapter(ABC):
 
     def validate_stream_audio(self, *, has_audio: bool) -> None:
         """Validate audio availability before recording streaming success."""
+
+    def validate_nonstreaming_audio(self, *, has_audio: bool) -> None:
+        """Validate audio availability before encoding a non-streaming response.
+
+        ``has_audio`` is whether the final waveform has any samples. An adapter
+        rejects the request by raising; the default accepts it.
+        """
 
     def collect_response_metadata(self, audio_output: Mapping[str, Any], collect: dict) -> None:
         """Fold engine-side metadata from the mm payload into ``collect``.

@@ -13,6 +13,7 @@ import os
 from typing import TYPE_CHECKING, Any
 
 from vllm_omni.entrypoints.openai.tts_adapters import register_tts_adapter
+from vllm_omni.entrypoints.openai.tts_adapters.audex import reject_empty_audex_audio
 from vllm_omni.entrypoints.openai.tts_adapters.base import ARTTSAdapter, PreparedRequest, apply_max_new_tokens
 from vllm_omni.model_executor.models.audex.prompt import build_tta_cond_prompt
 
@@ -92,6 +93,14 @@ class AudexTTAAdapter(ARTTSAdapter):
     ) -> PreparedRequest:
         prompt = {"prompt": build_tta_cond_prompt(request.input)}
         return PreparedRequest(prompt=prompt, tts_params={}, model_type="audex_tta")
+
+    def validate_stream_audio(self, *, has_audio: bool) -> None:
+        """Raise ``ValueError`` if the stream produced no audio."""
+        reject_empty_audex_audio(has_audio)
+
+    def validate_nonstreaming_audio(self, *, has_audio: bool) -> None:
+        """Raise ``ValueError`` if the final waveform is empty."""
+        reject_empty_audex_audio(has_audio)
 
     def apply_sampling_overrides(
         self,
