@@ -2503,7 +2503,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 # sampling-mode cache ownership before Subtalker inheritance.
                 try:
                     sampling_params_list[0] = msgspec.structs.replace(sampling_params_list[0], **overrides)
-                except VLLMValidationError as exc:
+                except (VLLMValidationError, TypeError, OverflowError) as exc:
                     # Speech preparation reports invalid requests as ValueError.
                     raise ValueError(str(exc)) from exc
             else:

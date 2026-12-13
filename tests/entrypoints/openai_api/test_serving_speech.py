@@ -2561,6 +2561,32 @@ class TestTTSMethods:
         with pytest.raises(ValidationError, match="finite"):
             OpenAICreateSpeechRequest(input="Hello", task_type="Base", speaker_embedding=[float("inf")] + [0.1] * 1023)
 
+    @pytest.mark.parametrize(
+        ("extra_params", "match"),
+        [
+            ({"temperature": 10**400}, "extra_params.temperature must be a finite number"),
+            ({"repetition_penalty": 10**400}, "extra_params.repetition_penalty must be a finite number"),
+            ({"top_p": "bad"}, "extra_params.top_p must be a finite number"),
+            ({"top_p": 0}, "extra_params.top_p must be a finite number"),
+            ({"top_p": 1.5}, "extra_params.top_p must be a finite number"),
+            ({"top_k": "bad"}, "extra_params.top_k must be an integer"),
+            ({"top_k": 40.5}, "extra_params.top_k must be an integer"),
+            ({"top_k": -2}, "extra_params.top_k must be an integer"),
+        ],
+    )
+    def test_extra_params_reject_unusable_sampling_overrides(self, speech_server, extra_params, match):
+        """Huge integers and wrong-typed top_p/top_k must fail validation, not raise at serving time."""
+        with pytest.raises(ValidationError, match=match):
+            OpenAICreateSpeechRequest(input="Hello", extra_params=extra_params)
+
+    def test_extra_params_accepts_valid_sampling_overrides(self, speech_server):
+        request = OpenAICreateSpeechRequest(
+            input="Hello",
+            extra_params={"temperature": 0.6, "top_p": 0.9, "top_k": 40, "repetition_penalty": 1.1},
+        )
+
+        assert request.extra_params == {"temperature": 0.6, "top_p": 0.9, "top_k": 40, "repetition_penalty": 1.1}
+
     def test_speaker_embedding_empty_list_rejected(self, speech_server):
         """Empty speaker_embedding list is rejected."""
         req = OpenAICreateSpeechRequest(input="Hello", task_type="Base", speaker_embedding=[])
