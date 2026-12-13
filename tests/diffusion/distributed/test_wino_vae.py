@@ -282,6 +282,37 @@ def test_released_caches_follow_weights_copied_through_data() -> None:
         _assert_close(fast.encode(pixels).latent_dist.mode(), reference.encode(pixels).latent_dist.mode())
 
 
+@pytest.mark.parametrize("level", ["lossless", "channels_last"])
+def test_the_release_leaves_the_shared_levels_unchanged(level: str) -> None:
+    """The worker's release (before a sleep, after a weight update) runs for every pipeline. A VAE on the Wan-family
+    ``lossless`` / ``channels_last`` levels gives the same bytes after it as before, and follows updated weights."""
+    from vllm_omni.platforms import current_omni_platform
+
+    reference, fast = _pair()
+    ctx = vfp.VaeFastPathContext(decode_level=level, encode_level=level, platform=current_omni_platform)
+    fast_path = vfp.find_vae_fast_path(fast, level)
+    assert fast_path is not None and fast_path is not WINO_VAE_FAST_PATH
+    for component in entry.COMPONENTS:
+        assert fast_path.install(fast, component, level, ctx).installed
+    assert not is_wino_installed(fast, "decoder") and not is_wino_installed(fast, "encoder")
+    pixels, latents = _inputs(9)
+    pipeline = torch.nn.Module()
+    pipeline.vae = fast
+    with torch.inference_mode():
+        video, mode = fast.decode(latents).sample, fast.encode(pixels).latent_dist.mode()
+        vfp.release_vae_fast_path_caches(pipeline)
+        assert torch.equal(fast.decode(latents).sample, video)
+        assert torch.equal(fast.encode(pixels).latent_dist.mode(), mode)
+    with torch.no_grad():
+        for vae in (reference, fast):
+            for param in vae.parameters():
+                param.data.copy_(param.data * 1.25)
+    vfp.release_vae_fast_path_caches(pipeline)
+    with torch.inference_mode():
+        _assert_close(fast.decode(latents).sample, reference.decode(latents).sample)
+        _assert_close(fast.encode(pixels).latent_dist.mode(), reference.encode(pixels).latent_dist.mode())
+
+
 def test_a_failed_relayout_is_rolled_back(monkeypatch: pytest.MonkeyPatch) -> None:
     """The weight relayout can run out of memory part way: the install declines and every conv gets its original
     tensors back (the same storage, not a copy), with no hooks or state left on the VAE."""
