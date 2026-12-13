@@ -126,6 +126,12 @@ def conditioning_cache_salt(
     codes_key = tts_params.get("ref_codes_cache_key") if tts_params is not None else None
     if codes_key is not None:
         h.update(b"\x00ref_codes\x00" + str(codes_key).encode("utf-8"))
+    # The prompt layout (also folded only when present): the same text and voice
+    # in another layout put different rows behind the same placeholder ids.
+    for key in ("non_streaming_mode", "text_lead"):
+        value = tts_params.get(key) if tts_params is not None else None
+        if value is not None:
+            h.update(f"\x00{key}\x00{value!r}".encode())
     return h.hexdigest()[:32]
 
 
@@ -156,11 +162,16 @@ def apply_max_new_tokens(
 
 
 class TTSGenerationError(RuntimeError):
-    """A completed TTS generation that must not be returned as valid audio."""
+    """A completed TTS generation that must not be returned as valid audio.
 
-    def __init__(self, message: str, *, retryable: bool = False) -> None:
+    ``retryable`` allows an internal seed retry; ``suppress_client_retry``
+    requests an HTTP hint against repeating a deterministic failure.
+    """
+
+    def __init__(self, message: str, *, retryable: bool = False, suppress_client_retry: bool = False) -> None:
         super().__init__(message)
         self.retryable = retryable
+        self.suppress_client_retry = suppress_client_retry
 
 
 @dataclass
@@ -321,6 +332,10 @@ class TTSModelAdapter(ABC):
     reports_length_truncation: ClassVar[bool] = False
     #: Whether the model consumes ``request.speed`` in its native parameters.
     native_speed_control: ClassVar[bool] = False
+    #: Whether the model honors the request-level ``temperature`` on its first
+    #: autoregressive stage. Models with checkpoint-fixed sampling set ``False``
+    #: so the serving layer rejects the field instead of silently applying it.
+    supports_temperature: ClassVar[bool] = True
     supports_incremental_input: ClassVar[bool] = False
     #: None disables commitment. Opt-in adapters describe their complete
     #: commitment contract so the handler can validate every requested feature.

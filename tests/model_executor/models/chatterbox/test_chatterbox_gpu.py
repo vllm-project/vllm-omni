@@ -24,7 +24,6 @@ from vllm.v1.attention.backends.utils import (
 )
 from vllm.v1.core.kv_cache_planning import get_global_kv_cache_groups, get_kv_cache_configs
 from vllm.v1.core.sched.output import CachedRequestData
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.model_runner import sort_batch_req_ids
 
@@ -70,17 +69,13 @@ def runners(model_dir: str) -> Iterator[Callable[[str], Runner]]:
             with set_current_vllm_config(config):
                 model_runner = OmniARModelRunner(config, torch.device("cuda:0"))
                 model_runner.load_model()
-                specs = model_runner.get_kv_cache_spec()
+                layer_configs = model_runner.get_kv_cache_layer_configs()
                 layouts = [layout.name for layout in get_supported_kv_cache_layouts(get_current_attn_backends(config))]
                 record_kv_cache_layout(
-                    config.cache_config, resolve_kv_cache_layout(config, [layouts], specs.values()).name
+                    config.cache_config, resolve_kv_cache_layout(config, [layouts], list(layer_configs.values())).name
                 )
-                # The engine core registers vLLM's own KV cache specs before sizing the
-                # cache. The lazy registration is skipped once any spec is registered,
-                # as a model module's own spec is when another test imports it.
-                register_all_kvcache_specs(config)
                 (kv_cache_config,) = get_kv_cache_configs(
-                    config, [specs], [KV_CACHE_BYTES], get_global_kv_cache_groups(config, [specs])
+                    config, [layer_configs], [KV_CACHE_BYTES], get_global_kv_cache_groups(config, [layer_configs])
                 )
                 model_runner.initialize_kv_cache(kv_cache_config)
             built[variant] = model_runner, config
