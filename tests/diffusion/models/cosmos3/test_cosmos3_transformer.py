@@ -1705,6 +1705,49 @@ def test_full_hsdp_ffn_offload(offload, allgather, npu_ffn_platform, monkeypatch
     shard.assert_called_once()
 
 
+@pytest.mark.parametrize("variant", ["auto", "bimanual"])
+def test_sim_ffn_loader_contract(variant, npu_ffn_platform, monkeypatch):
+    if variant == "auto":
+        from vllm_omni.diffusion.models.cosmos3_nano_sim_auto import pipeline_cosmos3_nano_sim_auto as auto
+
+        pipeline_cls = auto.Cosmos3NanoSimAutoPipeline
+        transformer_cls = auto.Cosmos3NanoSimAutoTransformer
+        manifest_cls = auto.Cosmos3NanoSimAutoManifest
+    else:
+        from vllm_omni.diffusion.models.cosmos3_nano_sim_bimanual import pipeline_cosmos3_nano_sim_bimanual as bimanual
+
+        pipeline_cls = bimanual.Cosmos3NanoSimBimanualPipeline
+        transformer_cls = bimanual.Cosmos3NanoSimBimanualTransformer
+        manifest_cls = bimanual.Cosmos3NanoSimBimanualManifest
+
+    manifest = Mock(
+        temporal_compression_factor=4,
+        latent_patch_size=1,
+        latent_channels=2,
+        max_action_dim=64,
+        lidar=None,
+        rig_view_embedding=None,
+    )
+    monkeypatch.setattr(manifest_cls, "from_od_config", Mock(return_value=manifest))
+    cfg = SimpleNamespace(
+        tf_model_config=_tiny_cosmos3_config(num_hidden_layers=1, action_gen=variant == "bimanual"),
+        dtype=torch.float32,
+    )
+    pipe = pipeline_cls.__new__(pipeline_cls)
+    nn.Module.__init__(pipe)
+    pipe.transformer = transformer_cls(cfg, temporal_compression_factor=4)
+    weights = {name: torch.ones_like(p) for name, p in pipe.named_parameters() if ".mlp." not in name}
+    for i, path in enumerate(("mlp", "mlp_moe_gen")):
+        for j, proj in enumerate(("gate_proj", "up_proj", "down_proj")):
+            shape = (8, 16) if proj == "down_proj" else (16, 8)
+            weights[f"transformer.model.layers.0.{path}.{proj}.weight"] = torch.full(shape, float(3 * i + j + 1))
+
+    pipe.load_weights(iter(weights.items()))
+    for i, layer in enumerate((pipe.transformer.language_model.layers[0], pipe.transformer.gen_layers[0])):
+        for j, proj in enumerate(("gate_proj", "up_proj", "down_proj")):
+            assert torch.all(getattr(layer.mlp, proj).weight == 3 * i + j + 1)
+
+
 @pytest.mark.parametrize("dit_dlo", [False, True], ids=["ordinary", "dit-dlo"])
 def test_edge_ffn_loader_contract(dit_dlo, npu_ffn_platform, monkeypatch):
     from vllm_omni.diffusion.models.cosmos3 import transformer_cosmos3_edge as edge

@@ -1499,6 +1499,7 @@ class Cosmos3VFMTransformer(nn.Module):
     _language_model_cls = Cosmos3LanguageModel
     _gen_layer_cls = Cosmos3GenDecoderLayer
     _gen_mlp_cls = Cosmos3GatedMLP
+    _supports_packed_ffn = True
     _cross_attention_cls = Cosmos3CrossAttention
 
     @staticmethod
@@ -1652,6 +1653,7 @@ class Cosmos3VFMTransformer(nn.Module):
                 offload.strategy in (OffloadStrategy.DISTRIBUTED_LAYER_WISE, OffloadStrategy.SUBMODULE)
                 and offload.offloads(DIT_COMPONENT)
             )
+        allow_packed_ffn = allow_packed_ffn and self._supports_packed_ffn
         mixed_precision_config, mixed_precision_source = resolve_mixed_precision_config(od_config)
         if mixed_precision_config is None:
             if mixed_precision_source == "additional_config_disabled":
