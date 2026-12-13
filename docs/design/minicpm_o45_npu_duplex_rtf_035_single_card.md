@@ -209,9 +209,28 @@ histogram recorded by the model runner over a 3-prompt run contains exactly
 - There is **no `run_w16` entry at all**, so no decode step ever reaches the frame
   loop.
 
-So the arming is fine and the booking is fine; the decode path simply does not
-route through `npu_omni_model_runner._maybe_talker_frame_loop`. Finding why is a
-scheduler/model-runner question, and it is worth the whole 3.2x noted above.
+So the arming is fine and the booking is fine. The decode path does reach
+`_run_kstep_frames` (`npu_omni_model_runner.py` line 500, inside
+`if self._kstep_active():`), and that call returns `None` because the span width
+is 1. `_request_token_spans` computes the width from
+`input_batch.num_scheduled_tokens`, so the loop only runs when the scheduler
+books 1+K tokens for a request, and the scheduler books 1.
+
+The scheduler's recovery path for that is `constant_drafts` in
+`worker/talker_multiframe.py`: it returns `[[CONTINUE_TOKEN_ID] * (frames - 1)]`
+per request, exactly the drafts that would widen the next booking to K. Three
+comment blocks describe it as what "re-arms the full K-step" after a draftless
+step.
+
+**It has no caller.** `grep -rn constant_drafts vllm_omni/ --include=*.py`
+returns the definition and three comments, and nothing else. Instrumenting its
+return path confirms it: over a live duplex run the added log line never fires.
+
+That is the defect. The pipeline books single frames forever because the
+function that would re-draft for it is never invoked, so the 3.2x stays on the
+table. `enforce_eager` makes it unreachable a second way as well
+(`_full_graph_step_output` returns `None` when `cudagraph_manager` is absent), so
+the eager arm could never have engaged it.
 
 ## Why the target is out of reach from configuration
 
