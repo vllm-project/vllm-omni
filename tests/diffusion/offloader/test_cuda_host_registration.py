@@ -129,7 +129,7 @@ def test_registration_requires_read_only_capability(monkeypatch: pytest.MonkeyPa
     runtime = _FakeRuntime([0], read_only_supported=False)
     monkeypatch.setattr(registration_module.torch.cuda, "cudart", lambda: runtime)
 
-    with pytest.raises(HostRegistrationError, match="does not support read-only"):
+    with pytest.raises(HostRegistrationError, match="does not support CUDA read-only host registration"):
         CudaHostRegistration.create((_region("weights", 0x1000, 4096),), max_bytes=None)
     assert runtime.attribute_queries == [
         (registration_module._CUDA_DEVICE_ATTRIBUTE_HOST_REGISTER_READ_ONLY_SUPPORTED, 0)
@@ -241,9 +241,20 @@ def test_rocm_resolves_missing_runtime_entry_points_as_hip_symbols(monkeypatch: 
     registration_module._consume_last_cuda_error(SimpleNamespace(), 801)
     registration = CudaHostRegistration.create((_region("weights", 0x1000, 4096),), max_bytes=None)
 
-    assert queries == [(registration_module._HIP_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED, 0)]
-    assert runtime.registered == [(0x1000, 4096, registration_module._HIP_EXT_HOST_REGISTER_COARSE_GRAINED)]
+    # hipDeviceAttributeHostRegisterSupported and hipExtHostRegisterCoarseGrained in hip_runtime_api.h.
+    assert queries == [(90, 0)]
+    assert runtime.registered == [(0x1000, 4096, 0x08)]
     assert registration.close() == ()
+
+
+def test_rocm_unsupported_registration_names_the_hip_capability(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(registration_module.torch.version, "hip", "7.0")
+    runtime = _FakeRuntime([0], read_only_supported=False)
+    monkeypatch.setattr(registration_module.torch.cuda, "cudart", lambda: runtime)
+
+    with pytest.raises(HostRegistrationError, match="does not support HIP coarse-grained host registration"):
+        CudaHostRegistration.create((_region("weights", 0x1000, 4096),), max_bytes=None)
+    assert runtime.registered == []
 
 
 def test_clean_rollback_remains_recoverable_when_error_state_cannot_be_cleared(

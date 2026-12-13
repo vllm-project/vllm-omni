@@ -25,8 +25,13 @@ _CUDA_HOST_REGISTER_READ_ONLY = 0x08
 _CUDA_DEVICE_ATTRIBUTE_HOST_REGISTER_READ_ONLY_SUPPORTED = 113
 # ROCm has no read-only registration (hostRegisterReadOnlySupported is 0); the same bit means
 # hipExtHostRegisterCoarseGrained there, which is what immutable weights need (no host coherence).
+# Both values are from hip/hip_runtime_api.h (HIP 7.16, ROCm 10.1).
 _HIP_EXT_HOST_REGISTER_COARSE_GRAINED = 0x08
 _HIP_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED = 90
+
+
+def _registration_kind() -> str:
+    return "HIP coarse-grained host registration" if torch.version.hip else "CUDA read-only host registration"
 
 
 class _CudaRuntime(Protocol):
@@ -143,7 +148,7 @@ def _supports_read_only_host_registration(runtime: _CudaRuntime) -> bool:
             get_attribute.argtypes = [ctypes.POINTER(ctypes.c_int), ctypes.c_int, ctypes.c_int]
             get_attribute.restype = ctypes.c_int
     except (AttributeError, OSError) as exc:
-        raise HostRegistrationError("cannot query CUDA read-only host-registration support") from exc
+        raise HostRegistrationError(f"cannot query {_registration_kind()} support") from exc
 
     supported = ctypes.c_int()
     try:
@@ -155,10 +160,10 @@ def _supports_read_only_host_registration(runtime: _CudaRuntime) -> bool:
             torch.accelerator.current_device_index(),
         )
     except Exception as exc:
-        raise HostRegistrationError(f"cannot query CUDA read-only host-registration support: {exc}") from exc
+        raise HostRegistrationError(f"cannot query {_registration_kind()} support: {exc}") from exc
     if int(error) != 0:
         raise HostRegistrationError(
-            f"cudaDeviceGetAttribute(read-only host registration) failed: {_handled_error_message(runtime, error)}"
+            f"device attribute query for {_registration_kind()} failed: {_handled_error_message(runtime, error)}"
         )
     return bool(supported.value)
 
@@ -194,7 +199,7 @@ class CudaHostRegistration:
             raise HostRegistrationError(f"cannot access the CUDA runtime: {exc}") from exc
         if not _supports_read_only_host_registration(runtime):
             raise HostRegistrationError(
-                "CUDA device does not support read-only host registration required by immutable HWR mappings"
+                f"device does not support {_registration_kind()} required by immutable HWR mappings"
             )
 
         flags = _HIP_EXT_HOST_REGISTER_COARSE_GRAINED if torch.version.hip else _CUDA_HOST_REGISTER_READ_ONLY
@@ -204,7 +209,7 @@ class CudaHostRegistration:
                 error = runtime.cudaHostRegister(region.start, region.size, flags)
                 if int(error) != 0:
                     raise HostRegistrationError(
-                        "cudaHostRegister(read-only) failed for "
+                        f"host registration ({_registration_kind()}) failed for "
                         f"[{region.start:#x}, {region.end:#x}): {_handled_error_message(runtime, error)}"
                     )
                 registered.append(region)
