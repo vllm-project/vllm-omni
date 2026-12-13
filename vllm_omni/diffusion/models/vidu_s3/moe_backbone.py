@@ -15,7 +15,9 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
+from vllm_omni.platforms import current_omni_platform
 
 from .kernels.moe_gemm import ExpertRouting, dispatch
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
@@ -883,6 +885,19 @@ class MoEAttention(nn.Module):
         size = dist.get_world_size(tp_group) if tp_group is not None else 1
         self.heads, self.head_dim = heads // size, hidden // heads
         self.head_start = self.heads * (dist.get_rank(tp_group) if tp_group is not None else 0)
+        self._attention = (
+            None
+            if current_omni_platform.is_npu()
+            else Attention(
+                self.heads,
+                self.head_dim,
+                causal=False,
+                softmax_scale=self.head_dim**-0.5,
+                role="vidu_s3.backbone",
+                role_category="self",
+                skip_sequence_parallel=True,
+            )
+        )
         linear = W4A8Linear
         self.x_qkv = linear(hidden, 3 * hidden // size, bias=False, dtype=torch.bfloat16)
         self.x_proj = linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
@@ -920,16 +935,12 @@ class MoEAttention(nn.Module):
                 if self.c_proj is not None:
                     self.c_proj.tp_partition = "row"
 
-    @staticmethod
-    def attend(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
-        """SDPA over ``[batch, tokens, heads, head_dim]``.
-
-        ``F.scaled_dot_product_attention`` expects ``[batch, heads, tokens,
-        head_dim]``; the caller holds the checkpoint layout, so the middle two
-        axes are swapped here and back on the result.
-        """
-        out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
-        return out.transpose(1, 2)
+    def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+        """Attention over ``[batch, tokens, heads, head_dim]``."""
+        if q.device.type == "npu" or self._attention is None:
+            out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+            return out.transpose(1, 2)
+        return self._attention(q, k, v)
 
     def avatar(
         self,

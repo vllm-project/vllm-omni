@@ -166,6 +166,7 @@ steps:
     key: ready-e2e-group
     steps:
       - label: "Diffusion · MiniMax-H3-Image · Generation and Editing · A3"
+        cancel_on_build_failing: true
         key: ready-diffusion-minimax-h3-image-a3
         source_file_dependencies: diffusion_minimax_h3_image_npu_function
         depends_on: image-build-a3
@@ -181,6 +182,7 @@ steps:
             -m 'core_model and npu and A3 and cards_1' --run-level core_model
 
       - label: "Omni · MiniCPM-o 4.5 Test"
+        cancel_on_build_failing: true
         source_file_dependencies: [omni_minicpmo_4_5_npu_function, ci_npu]
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
@@ -191,6 +193,7 @@ steps:
           - pytest -s -v tests/e2e/offline_inference/test_minicpmo_4_5.py tests/e2e/online_serving/test_minicpmo_4_5.py -m 'core_model and npu and A3 and omni' --run-level 'core_model'
 
       - label: "Omni · MiniCPM-o 4.5 Duplex Test"
+        cancel_on_build_failing: true
         source_file_dependencies: [omni_minicpmo_4_5_duplex_npu_function, ci_npu]
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
@@ -201,6 +204,7 @@ steps:
           - pytest -s -v tests/e2e/online_serving/test_minicpmo_4_5_duplex.py -m 'core_model and npu and A3 and omni' --run-level 'core_model'
 
       - label: "Omni · MiniCPM-o 4.5 Perf Test"
+        cancel_on_build_failing: true
         source_file_dependencies: [omni_minicpmo_4_5_npu_perf, ci_npu]
         timeout_in_minutes: 60
         depends_on: image-build-a3
@@ -213,6 +217,7 @@ steps:
           - pytest -s -v tests/dfx/perf/scripts/run_benchmark.py --assert-baseline --test-config-file tests/dfx/perf/tests/test_minicpmo_4_5_ready.json -m 'core_model and npu and A3 and omni'
 
       - label: "Omni · Qwen3-Omni Test"
+        cancel_on_build_failing: true
         source_file_dependencies: [omni_qwen3_omni_function, ci_npu]
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_4
@@ -224,6 +229,7 @@ steps:
         timeout_in_minutes: 60
 
       - label: ":sound: TTS · MOSS-TTS Local Test (A3)"
+        cancel_on_build_failing: true
         key: ready-tts-moss-local-npu
         source_file_dependencies: tts_moss_tts_local_npu_function
         depends_on: image-build-a3
@@ -242,6 +248,7 @@ steps:
             --run-level 'advanced_model'
 
       - label: ":sound: TTS · Qwen3-TTS CustomVoice Test"
+        cancel_on_build_failing: true
         source_file_dependencies: [tts_qwen3_tts_npu_function, ci_npu]
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
@@ -253,6 +260,7 @@ steps:
           - pytest -s -v tests/e2e/online_serving/test_qwen3_tts_customvoice.py -m 'core_model and npu' --run-level 'core_model'
 
       - label: "Diffusion · Wan22 Test"
+        cancel_on_build_failing: true
         source_file_dependencies: [diffusion_wan22_function, ci_npu]
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_2
@@ -268,6 +276,7 @@ steps:
         timeout_in_minutes: 60
 
       - label: "Diffusion · Hunyuan Image Test"
+        cancel_on_build_failing: true
         source_file_dependencies: [diffusion_hunyuan_image3_online_function, ci_npu]
         depends_on: image-build-a3
         mirror_hardwares: a3_npu_4
@@ -283,6 +292,7 @@ steps:
         timeout_in_minutes: 60
 
       - label: "Diffusion · MiniMax-H3 DLO DP2 T2VA Test"
+        cancel_on_build_failing: true
         key: ready-diffusion-minimax-h3
         source_file_dependencies: [diffusion_minimax_h3_function, ci_npu]
         timeout_in_minutes: 90
