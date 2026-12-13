@@ -1,0 +1,179 @@
+# MiniCPM-o 4.5 duplexeval RTF on one Ascend 910B1 (vLLM 0.35)
+
+## Scope and outcome
+
+This note records what a single-card deployment can and cannot reach on
+duplexeval, and what each knob costs. It does **not** reach the RTF 0.5 target:
+the best measured arms are C1 0.688 (eager Thinker) and C8 0.865 (Thinker
+prefill graphs), 1.4x and 1.7x above it.
+
+What the PR itself changes is small and measured:
+
+- the Thinker prefill graph port, which cuts C8 from 1.911 to 0.865 by removing
+  the concurrency serialisation (commit 1);
+- a guard so an explicit prefill cap is not overwritten (commit 2).
+
+Everything else in the tables below is a swept knob or a negative result,
+recorded so the next attempt does not repeat it. Accuracy is a recall proxy, not
+duplexeval's WER gate; see the accuracy section.
+
+Single card, `ynx_omni_035` (vLLM 0.35.0 + vllm-ascend), branch
+`npu-035-duplex-rtf`, model `/dataset/models/MiniCPM-o-4_5`,
+dataset `omni-duplex-eval` split `PR_correction` mix `question`.
+All runs use `npu run --gpus 1` (reservation type `RUN`, released with the job).
+
+Benchmark: `python /tmp/run_bench.py` (drives `OmniBenchmarkServingSubcommand`
+through `TrackingArgumentParser`, needed because `cli_args.py` otherwise forces
+`--num-prompts` to 3 — see the earlier note).
+
+## Results
+
+15 prompts at C1, 120 at C8, zero failures in every row.
+
+| configuration | C1 client RTF | C8 client RTF | C1 busy RTF | C8 busy RTF |
+| --- | ---: | ---: | ---: | ---: |
+| two cards, no graph port (reference) | 0.881 | 1.911 | 1.841 | 6.612 |
+| one card, base profile | — | — | — | — |
+| **one card + Thinker prefill graphs** | **0.908** | **0.873** | 1.243 | 1.784 |
+| above + `max_num_batched_tokens: 16384` | 0.929 | 0.888 | 1.174 | 1.808 |
+| above + `kv_cache_memory_bytes: 8 GiB` | (graph upgrade skipped) | | | |
+| above + `encoder_max_npu_graphs: 8` | 0.905 | 0.890 | 1.206 | 1.732 |
+| above + denser prefill buckets (to 1024) | 0.907 | 0.877 | 1.237 | 1.793 |
+
+The Thinker prefill graph port is the single change that matters. It is what
+turns C8 from a concurrency-limited 1.911 into 0.873 — C8 now matches C1,
+meaning the eight sessions no longer queue behind each other.
+
+## Where the time is
+
+`[OmniTiming]` per-response spans before and after the port:
+
+```
+before:  stages=[0:26.10s, 1:0.53s]   stages=[0:15.78s, 1:2.80s]
+after:   stages=[0:9.30s,  1:1.57s]   stages=[0:2.97s,  1:0.64s]
+```
+
+Stage 0 (Thinker) is the whole cost and stage 1 (Talker) is noise. This
+contradicts the knowledge-base note that duplex latency lives in per-frame
+scheduling and the vocoder: on duplexeval, with video appended at 1 fps, the
+Thinker's repeated prefill dominates. Every Talker/vocoder experiment confirms
+it by making no difference:
+
+| probe | change | C8 client RTF |
+| --- | --- | ---: |
+| one card | 5 → 3 CFM steps | no change |
+| one card | 3 → **1** CFM step | 1.937 (vs 1.911) |
+| four cards | Talker ×3 replicas | 2.031 |
+| three cards | one device per stage | 1.852 |
+
+## Implementation note for 0.35
+
+`CompilationConfig` is a pydantic-validated dataclass that rejects the
+deprecated `cudagraph_capture_sizes` when the new prefill/decode capture fields
+are set, and `dataclasses.replace()` re-validates the whole object while that
+field is still `None`. Assign the two owned fields (`cudagraph_mode`,
+`prefill_cudagraph_capture_token_sizes`) in place instead. Doing so keeps the
+upgrade idempotent under the guard conditions in
+`_configure_colocated_thinker_graphs`.
+
+
+## Graph arm vs eager arm, with KV headroom (full 133-case A/B)
+
+The earlier rows used 120 prompts at C8 and the base 0.55 Thinker share. A fuller
+sweep on the whole dataset (133 cases, C1, zero failures each) changed the
+ranking:
+
+| configuration | C1 client RTF | C1 busy RTF | accuracy (content recall) |
+| --- | ---: | ---: | ---: |
+| Thinker graphs, util 0.55 | 0.955 | 1.297 | 0.4578 (63/133) |
+| eager, util 0.70 | **0.757** | 2.170 | 0.4618 (65/133) |
+| graphs, util 0.70 | 0.909 | **1.238** | — |
+| eager, util 0.70, max_num_seqs 16 | 0.712 | 2.179 | — |
+| eager, util 0.70, max_num_seqs 32 | **0.688** | 2.181 | — |
+| graphs, util 0.65, Thinker sampling tiles | 0.907 | 1.235 | — |
+| graphs, util 0.65, fixed-grid vision | 0.905 | 1.233 | — |
+| eager, util 0.85 | stage 2 fails to start (needs the memory) | | |
+
+Two findings that matter:
+
+1. **Eager wins C1, graphs win C8.** Captured graph buffers are allocated
+   outside `gpu_memory_utilization`, so the graph profile costs KV room and the
+   eager profile gives it back: eager C1 TTFT is 363 ms against 572 ms with
+   graphs. But without graphs, eight concurrent sessions serialize the Thinker
+   forward pass and C8 degrades to 1.182.
+2. **Neither arm reaches 0.5.** The best C1 is 0.688 (eager, util 0.70,
+   max_num_seqs 32, TTFT 312 ms) and the best C8 is 0.865 (graphs, util 0.70).
+   Raising the sequence cap 8 -> 16 -> 32 moves C1 0.757 -> 0.712 -> 0.688 and
+   leaves C8 flat (1.182 -> 1.179 -> 1.190), so the eager arm's C8 limit is the
+   serialized Thinker forward pass, not admission control.
+
+The two optima are different arms, and no single configuration holds both: the
+graph profile's KV cost is what buys its C8 behaviour.
+
+**Fixed-grid vision does nothing here either.** `minicpmo_vision_fixed_grid`
+precomputes the resampler query and position table for the one-frame case and
+leaves C1 at 0.905 and C8 at 0.875, against 0.909/0.865 without it. The encoder
+path is already graph-covered; the win it targets (per-frame preparation) is not
+where the 3-9 s goes.
+
+**Thinker sampling tiles do nothing here.** The tiles capture cleanly
+(`Duplex Thinker sampling captured NPUGraph 16/16 for topk-topp` in the log) and
+leave C1 at 0.907 and C8 at 0.889, i.e. the graph arm before the tiles (0.909 /
+0.865). Sampling is not a meaningful share of stage 0; the encoder is.
+
+One porting detail: the flag is read from `self.config` (the HF model config),
+not from `additional_config`. Set through `additional_config` it is rejected as
+an invalid vLLM-Ascend key and never takes effect; it has to come in via
+`hf_overrides`.
+
+`gpu_memory_utilization` 0.70 for Thinker is the practical ceiling on one card:
+at 0.85 stage 2 (Code2Wav) cannot start.
+
+## Accuracy: what the A/B does and does not show
+
+duplexeval's own gate needs a judge LLM endpoint, and this host has none, so the
+comparison above uses content-word recall against the dataset's `answer1` /
+`answer2` fields (the closest reference is used per case). Recall punishes
+paraphrase less than literal WER, but it is a proxy, not the campaign's WER
+gate.
+
+Read against the two arms it supports one claim: **the graph port does not
+degrade accuracy** (0.4578 vs 0.4618, two cases apart, inside the paraphrase
+noise of a greedy-ish sampler with temperature 0.8). It does not establish an
+absolute quality number, and several genuinely wrong answers exist in both arms,
+for example reference "he didn't kick it in" answered "the goalkeeper saved it".
+Those are baseline model errors, present with and without the port.
+
+## Not measured
+
+- **WER / speech quality.** duplexeval's evaluator needs a judge LLM endpoint
+  (`--duplex-eval-judge-base-url`), which this host has none of, and generated
+  audio is streamed over the WebSocket rather than written to disk. Network
+  access to external endpoints is unavailable, so this remains unverified. The
+  graph port changes only how the same arithmetic is dispatched, but that is an
+  argument, not a measurement.
+- **Remaining gap to RTF 0.5.** Both concurrencies sit at ~0.87-0.93, roughly
+  1.8x above target. Stage 0 still costs 3-9 s per request.
+
+  The arithmetic of the gap: mean audio is 4.46 s, so client RTF 0.88 means
+  ~3.9 s of generation. RTF 0.5 needs that under 2.2 s, i.e. stage 0 down to
+  roughly 1.5 s. Measured stage-0 work is the SigLIP-so400m encoder over 1032
+  patches per frame plus the audio encoder, and no deployment knob moved it:
+  graph buckets, encoder pool size, KV budget, batched tokens, Talker replicas
+  and vocoder steps were each swept and each left it within noise.
+
+  What would move it is algorithm-level: the W8A8 `A16` visual prefill path
+  (`minicpmo_visual_a16_prefill`) needs an `AscendCompressedTensorsConfig`
+  checkpoint and there is no MiniCPM-o W8A8 build on this host; packed
+  encoder graphs and fixed-grid vision are unported from the 0.34 line. Those
+  also change numerics, so each needs the WER gate that this host cannot run.
+
+## Reproducing
+
+```bash
+npu run --gpus 1 --idle-timeout 0 -- bash -c '
+  docker exec -e ASCEND_RT_VISIBLE_DEVICES="$ASCEND_RT_VISIBLE_DEVICES" \
+    ynx_omni_035 bash /tmp/serve_inner.sh'
+# once /health is 200:
+docker exec ynx_omni_035 bash /tmp/bench_3card.sh
+```
