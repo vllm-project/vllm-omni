@@ -23,7 +23,6 @@ from vllm_omni.engine.duplex.plugin import (
 )
 from vllm_omni.engine.duplex.session.context_ledger import (
     DuplexContextLedger,
-    DuplexContextLevel,
     DuplexSourceRef,
 )
 from vllm_omni.engine.duplex.session.history_snapshot import DuplexHistorySnapshot
@@ -55,6 +54,7 @@ class QwenContextMemory:
     summary: ContextSummary | None = None
     omitted: tuple[DuplexSourceRef, ...] = ()
     attempted: tuple[tuple[DuplexSourceRef, ...], int | None] | None = None
+    rebuild_required: bool = False
 
     def matches(self, sources: tuple[DuplexSourceRef, ...]) -> bool:
         if self.snapshot is None:
@@ -81,7 +81,7 @@ def _pending_turns(memory: QwenContextMemory) -> tuple[_SummaryTurn, ...]:
     snapshot = memory.snapshot
     if snapshot is None or not memory.omitted:
         return ()
-    omitted = set(memory.omitted)
+    omitted_ids = {ref.source_id for ref in memory.omitted}
     covered = set(memory.summary.sources) if memory.summary is not None else set()
     indexed = [dict(message, _src=i) for i, message in enumerate(snapshot.messages)]
     result = []
@@ -91,7 +91,7 @@ def _pending_turns(memory: QwenContextMemory) -> tuple[_SummaryTurn, ...]:
         refs = tuple(
             DuplexSourceRef(snapshot.source_ids[m["_src"]], snapshot.source_revisions[m["_src"]]) for m in turn
         )
-        if not all(ref in omitted and ref not in covered for ref in refs):
+        if not all(ref.source_id in omitted_ids and ref not in covered for ref in refs):
             continue
         text = duplex_text_history(turn)
         if any(role == "user" and not value.strip() for role, value in text):
@@ -130,15 +130,18 @@ class QwenContextMemoryMixin:
         memory = _memory(state)
         ledger.refresh(snapshot)
         memory.snapshot, memory.ledger = snapshot, ledger
+        omitted = runtime_config.get(CONTEXT_OMITTED, ())
+        memory.omitted = (
+            omitted if isinstance(omitted, tuple) and all(isinstance(ref, DuplexSourceRef) for ref in omitted) else ()
+        )
         if memory.summary is not None and (
             not memory.matches(memory.summary.sources) or not ledger.valid(memory.summary.node_id)
         ):
             ledger.remove(memory.summary.node_id)
             memory.summary = None
-        omitted = runtime_config.get(CONTEXT_OMITTED, ())
-        memory.omitted = (
-            omitted if isinstance(omitted, tuple) and all(isinstance(ref, DuplexSourceRef) for ref in omitted) else ()
-        )
+            memory.rebuild_required = bool(_pending_turns(memory))
+        elif memory.rebuild_required and not _pending_turns(memory):
+            memory.rebuild_required = False
 
     def auxiliary_policy(
         self,
@@ -154,7 +157,12 @@ class QwenContextMemoryMixin:
         key = _work_key(turns, memory.summary)
         if not turns or key == memory.attempted:
             return None
-        return DuplexAuxiliaryPolicy(source_key=key)
+        return DuplexAuxiliaryPolicy(
+            source_key=key,
+            before_next_append_timeout_s=self._context_config.qwen_summary_timeout_s
+            if memory.rebuild_required
+            else None,
+        )
 
     async def prepare_auxiliary_request(
         self,
@@ -171,7 +179,10 @@ class QwenContextMemoryMixin:
         if not turns or key == memory.attempted:
             return None
         memory.attempted = key
-        return await asyncio.to_thread(self._prepare_summary, turns, previous)
+        request = await asyncio.to_thread(self._prepare_summary, turns, previous)
+        if request is None:
+            memory.rebuild_required = False
+        return request
 
     def _prepare_summary(
         self, turns: tuple[_SummaryTurn, ...], previous: ContextSummary | None
@@ -182,6 +193,8 @@ class QwenContextMemoryMixin:
             config.qwen_summary_input_max_tokens,
             min(config.qwen_context_max_tokens or self.max_model_len, self.max_model_len) - output_limit,
         )
+        if input_limit <= 0:
+            return None
         selected: list[_SummaryTurn] = []
         prompt = ""
         for turn in turns:
@@ -277,23 +290,23 @@ class QwenContextMemoryMixin:
             or len(tokens) > self._context_config.qwen_summary_max_tokens
             or getattr(completion, "finish_reason", None) == "length"
         ):
+            memory.rebuild_required = False
             return False
         source = request.model_source
         assert isinstance(source, SummarySource)
         assert memory.snapshot is not None and memory.ledger is not None
-        node = memory.ledger.add_node(
+        node = memory.ledger.replace_summary(
             memory.snapshot,
-            level=DuplexContextLevel.SUMMARY,
             sources=source.sources,
+            replaces=() if source.previous is None else (source.previous.node_id,),
             message={"role": "system", "content": text},
         )
-        if source.previous is not None:
-            memory.ledger.remove(source.previous.node_id)
-        memory.summary = ContextSummary(text, source.sources, node.node_id)
+        memory.summary = ContextSummary(text, node.sources, node.node_id)
+        memory.rebuild_required = memory.rebuild_required and bool(_pending_turns(memory))
         logger.info(
             "Qwen context summary published node=%d sources=%d output_tokens=%d",
             node.node_id,
-            len(source.sources),
+            len(node.sources),
             len(tokens),
         )
         return True

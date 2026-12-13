@@ -2297,11 +2297,14 @@ introduce fabricated facts that are carried forward by subsequent cumulative
 summaries.
 
 Summary nodes use flat source references instead of an ever-growing parent
-chain. Publication admits the replacement before retiring its predecessor.
-Because a single cumulative summary depends on every summarized source,
-selectively deleting or editing one covered source invalidates the whole
-summary and drops unrelated summarized facts until background summarization
-rebuilds from the remaining committed history.
+chain. Publication uses `DuplexContextLedger.replace_summary` so replacement
+admits the new node before retiring its predecessor. Because a single
+cumulative summary depends on every summarized source, selectively deleting or
+editing one covered source invalidates that summary and marks the session for a
+bounded rebuild (`qwen_summary_timeout_s`) from the remaining committed history
+before preparing the next interactive prompt; if that rebuild fails or times
+out, the prompt falls back to verbatim budget selection without blocking the
+session.
 `DuplexContextLedger.remove` removes a derived node and its descendants, without
 changing authoritative history or reusing node IDs. The active summary and one
 attempted-work identity live in Qwen's session state, so unrelated history

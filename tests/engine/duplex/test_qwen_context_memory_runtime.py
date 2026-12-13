@@ -144,8 +144,12 @@ def _plugin(runtime: DuplexSessionRuntimeConfig) -> Qwen3OmniDuplexPlugin:
     return plugin
 
 
-async def _open(policy: Literal["budget", "budget_summary"] = "budget_summary") -> Harness:
-    runtime = replace(_runtime(), qwen_context_policy=policy)
+async def _open(
+    policy: Literal["budget", "budget_summary"] = "budget_summary",
+    *,
+    qwen_summary_timeout_s: float = 5.0,
+) -> Harness:
+    runtime = replace(_runtime(), qwen_context_policy=policy, qwen_summary_timeout_s=qwen_summary_timeout_s)
     return await open_harness(
         plugin=_plugin(runtime),
         auto_response=False,
@@ -559,7 +563,7 @@ async def test_foreground_history_fence_rejects_stale_plan_and_retry_recovers(mo
             await _wait_until(lambda: h.session.history_revision >= revision + 2)
         await _wait_until(lambda: h.session.history_revision > revision)
         release.set()
-        events = await h.settle()
+        events = await h.settle(timeout_s=0.3)
         assert [event.code for event in events if event.type == "error"] == ["context_changed"]
         assert len(_submissions(h, auxiliary=False)) == submitted_before
         assert h.session.active_response_id is None
@@ -570,7 +574,27 @@ async def test_foreground_history_fence_rejects_stale_plan_and_retry_recovers(mo
         assert h.session.pending_user_source_ids()
 
         monkeypatch.setattr(h.runner.plugin, "prepare_append_plan", original)
-        await _respond(h)
+        if mutation == "summary_delete":
+            h.submit(CreateResponse())
+
+            async def _finish_rebuilds() -> None:
+                seen_aux = 1
+                while len(_submissions(h, auxiliary=False)) == submitted_before:
+                    if len(_submissions(h, auxiliary=True)) > seen_aux:
+                        aux_req = _submissions(h, auxiliary=True)[seen_aux]
+                        seen_aux += 1
+                        await _finish_summary(h, aux_req.context.request_id, "Meeting room is Cedar.")
+                    else:
+                        await asyncio.sleep(0.005)
+
+            await asyncio.wait_for(_finish_rebuilds(), timeout=2)
+            req_id = _submissions(h, auxiliary=False)[-1].context.request_id
+            await h.deliver_and_settle(
+                tts_output(req_id, samples=0, text="short private answer", finished=True), stage_id=0
+            )
+            await h.deliver_and_settle(tts_output(req_id, samples=0, finished=True), stage_id=2)
+        else:
+            await _respond(h)
         assert len(_submissions(h, auxiliary=False)) == submitted_before + 1
         submitted = _submissions(h, auxiliary=False)[-1].prompt
         prompt = submitted["prompt"]
@@ -868,5 +892,114 @@ async def test_calibrated_playback_cutoff_controls_summary_source(played_ms, ack
         assert "MARKER_ALPHA the access code" in prompt
         assert (first in prompt) is (played_ms >= 1000)
         assert (second in prompt) is (played_ms == 2000)
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_selective_deletion_rebuilds_summary_before_immediate_followup() -> None:
+    h = await _open()
+    try:
+        await _seed_public_history(h)
+        await _commit_audio(h, "Use the earlier facts.")
+        await _respond(h)
+
+        first_req = await _wait_auxiliary(h, count=1)
+        assert "MARKER_ALPHA" in first_req.prompt["prompt"]
+        assert "Cedar" in first_req.prompt["prompt"]
+        await _finish_summary(h, first_req.context.request_id, "Access code is 4271. Meeting room is Cedar.")
+        seen_aux = 1
+        while len(_submissions(h, auxiliary=True)) > seen_aux:
+            extra_req = _submissions(h, auxiliary=True)[seen_aux]
+            seen_aux += 1
+            await _finish_summary(h, extra_req.context.request_id, "Access code is 4271. Meeting room is Cedar.")
+        assert h.runner.model_state.context_memory.summary is not None
+
+        before_fg = len(_submissions(h, auxiliary=False))
+        before_aux = len(_submissions(h, auxiliary=True))
+        h.submit(DeleteItem(item_id="fact-0-user"))
+        h.submit(
+            CreateItem(
+                item={
+                    "id": "ask-room-1",
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Which meeting room did we pick?"}],
+                }
+            )
+        )
+        h.submit(CreateResponse())
+
+        rebuild_req = await _wait_auxiliary(h, count=before_aux + 1)
+        assert "MARKER_ALPHA" not in rebuild_req.prompt["prompt"]
+        assert "Cedar" in rebuild_req.prompt["prompt"]
+        await asyncio.sleep(0.02)
+        assert len(_submissions(h, auxiliary=False)) == before_fg
+
+        await _finish_summary(h, rebuild_req.context.request_id, "Meeting room is Cedar.")
+        seen_rebuild = before_aux + 1
+        while (
+            len(_submissions(h, auxiliary=False)) == before_fg and len(_submissions(h, auxiliary=True)) > seen_rebuild
+        ):
+            next_req = _submissions(h, auxiliary=True)[seen_rebuild]
+            seen_rebuild += 1
+            assert "MARKER_ALPHA" not in next_req.prompt["prompt"]
+            await _finish_summary(h, next_req.context.request_id, "Meeting room is Cedar.")
+        await _wait_until(lambda: len(_submissions(h, auxiliary=False)) == before_fg + 1)
+        fg_req = _submissions(h, auxiliary=False)[-1]
+        prompt = fg_req.prompt["prompt"]
+        assert "4271" not in prompt
+        assert "Meeting room is Cedar." in prompt
+        assert not h.runner.model_state.context_memory.rebuild_required
+        await h.deliver_and_settle(
+            tts_output(fg_req.context.request_id, samples=0, text="Cedar", finished=True), stage_id=0
+        )
+        await h.deliver_and_settle(tts_output(fg_req.context.request_id, samples=0, finished=True), stage_id=2)
+
+        aux_after_rebuild = len(_submissions(h, auxiliary=True))
+        h.submit(
+            CreateItem(
+                item={
+                    "id": "ask-room-2",
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Confirm the meeting room again."}],
+                }
+            )
+        )
+        await _respond(h)
+        assert len(_submissions(h, auxiliary=True)) == aux_after_rebuild
+        assert "Meeting room is Cedar." in _submissions(h, auxiliary=False)[-1].prompt["prompt"]
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_selective_deletion_rebuild_timeout_degrades_without_blocking_response() -> None:
+    h = await _open(qwen_summary_timeout_s=0.4)
+    try:
+        await _seed_public_history(h)
+        await _commit_audio(h, "Use the earlier facts.")
+        await _respond(h)
+
+        first_req = await _wait_auxiliary(h, count=1)
+        await _finish_summary(h, first_req.context.request_id, "Access code is 4271. Meeting room is Cedar.")
+
+        before_fg = len(_submissions(h, auxiliary=False))
+        h.submit(DeleteItem(item_id="fact-0-user"))
+        h.submit(
+            CreateItem(
+                item={
+                    "id": "ask-room-timeout",
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": "Which meeting room did we pick?"}],
+                }
+            )
+        )
+        h.submit(CreateResponse())
+        await _wait_until(lambda: len(_submissions(h, auxiliary=False)) == before_fg + 1)
+        prompt = _submissions(h, auxiliary=False)[-1].prompt["prompt"]
+        assert "4271" not in prompt
     finally:
         await close_harness(h)

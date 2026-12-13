@@ -518,10 +518,13 @@ class DuplexAuxiliaryPolicy:
     that observation traffic cannot reset retries for the same failed work.
     ``allow_during_response`` permits queueing alongside ordinary responses;
     pending or active user interactions still take priority.
+    ``before_next_append_timeout_s`` asks the runner to await bounded rebuild
+    completion before preparing the next interactive prompt.
     """
 
     source_key: Hashable
     allow_during_response: bool = False
+    before_next_append_timeout_s: float | None = None
 
 
 @dataclass(frozen=True)

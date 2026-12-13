@@ -317,3 +317,81 @@ async def test_generation_reserve_limits_summary_input():
     observe(plugin, state, snapshot("a" * 100, "b" * 100))
     assert await prepare(plugin, state) is None
     assert state.context_memory.ledger.nodes() == ()
+
+
+@pytest.mark.asyncio
+async def test_invalidating_active_summary_requests_bounded_rebuild_until_settled():
+    plugin, state = Plugin(qwen_summary_timeout_s=2.5), Qwen3OmniDuplexPlugin(lambda *args: "").create_session_state()
+    snap = snapshot("code is 7193", "noted", "desk is teal", "noted")
+    omitted = tuple(DuplexSourceRef(i, 0) for i in range(4))
+    observe(plugin, state, snap, omitted)
+    first_policy = policy(plugin, state)
+    assert first_policy is not None and first_policy.before_next_append_timeout_s is None
+    first = await prepare(plugin, state)
+    assert plugin.apply_auxiliary_result(request=first, output=output("code 7193; desk teal"), state=state)
+    assert not state.context_memory.rebuild_required
+
+    deleted = DuplexHistorySnapshot(snap.messages[1:], (None,) * 3, (1, 2, 3), (0, 0, 0), 2)
+    observe(plugin, state, deleted, omitted)
+    assert state.context_memory.summary is None
+    assert state.context_memory.rebuild_required
+    rebuild_policy = policy(plugin, state)
+    assert rebuild_policy is not None and rebuild_policy.before_next_append_timeout_s == 2.5
+
+    rebuild = await prepare(plugin, state)
+    assert rebuild is not None
+    assert "7193" not in rebuild.prompt["prompt"] and "teal" in rebuild.prompt["prompt"]
+    assert rebuild.model_source.sources == (DuplexSourceRef(2, 0), DuplexSourceRef(3, 0))
+    assert plugin.apply_auxiliary_result(request=rebuild, output=output("desk is teal"), state=state)
+    assert not state.context_memory.rebuild_required
+    assert state.context_memory.summary.text == "desk is teal"
+    assert policy(plugin, state) is None
+
+    edited = DuplexHistorySnapshot(
+        (snap.messages[1], {"role": "user", "content": "desk is navy"}, snap.messages[3]),
+        (None,) * 3,
+        (1, 2, 3),
+        (0, 1, 0),
+        3,
+    )
+    observe(plugin, state, edited, omitted)
+    assert state.context_memory.summary is None
+    assert state.context_memory.rebuild_required
+    edit_rebuild = await prepare(plugin, state)
+    assert edit_rebuild is not None and "navy" in edit_rebuild.prompt["prompt"]
+    assert edit_rebuild.model_source.sources == (DuplexSourceRef(2, 1), DuplexSourceRef(3, 0))
+    assert not plugin.apply_auxiliary_result(request=edit_rebuild, output=output("NO_RELEVANT_MEMORY"), state=state)
+    assert not state.context_memory.rebuild_required
+    assert policy(plugin, state) is None
+
+
+@pytest.mark.asyncio
+async def test_multipass_rebuild_keeps_rebuild_required_until_all_remaining_turns_covered():
+    plugin, state = (
+        Plugin(qwen_summary_input_max_tokens=1100, qwen_summary_timeout_s=1.5),
+        Qwen3OmniDuplexPlugin(lambda *args: "").create_session_state(),
+    )
+    snap = snapshot("first " + "a" * 160, "ok", "second " + "b" * 160, "ok", "third " + "c" * 160, "ok")
+    omitted = tuple(DuplexSourceRef(i, 0) for i in range(6))
+    observe(plugin, state, snap, omitted)
+    for label in ("first fact", "first and second", "all three"):
+        req = await prepare(plugin, state)
+        assert req is not None
+        assert plugin.apply_auxiliary_result(request=req, output=output(label), state=state)
+
+    deleted = DuplexHistorySnapshot(snap.messages[1:], (None,) * 5, (1, 2, 3, 4, 5), (0,) * 5, 2)
+    observe(plugin, state, deleted, omitted)
+    assert state.context_memory.rebuild_required
+
+    pass_one = await prepare(plugin, state)
+    assert pass_one is not None
+    assert "second" in pass_one.prompt["prompt"] and "third" not in pass_one.prompt["prompt"]
+    assert plugin.apply_auxiliary_result(request=pass_one, output=output("second fact"), state=state)
+    assert state.context_memory.rebuild_required
+    assert policy(plugin, state).before_next_append_timeout_s == 1.5
+
+    pass_two = await prepare(plugin, state)
+    assert pass_two is not None and "third" in pass_two.prompt["prompt"]
+    assert plugin.apply_auxiliary_result(request=pass_two, output=output("second and third"), state=state)
+    assert not state.context_memory.rebuild_required
+    assert policy(plugin, state) is None

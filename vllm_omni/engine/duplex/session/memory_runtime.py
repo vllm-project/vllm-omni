@@ -65,6 +65,17 @@ class SessionMemoryRuntime:
         self._interaction_active = False
         self._interaction_epoch = ctx.session.epoch
         self._interaction_turn: int | None = None
+        self._rebuild_waiting = False
+        self._rebuild_waiters: list[asyncio.Event] = []
+        self._task_rebuild_timeout_s: float | None = None
+
+    def _notify_rebuild_waiters(self) -> None:
+        for event in tuple(self._rebuild_waiters):
+            event.set()
+
+    def _on_task_done(self, task: object) -> None:
+        self._notify_rebuild_waiters()
+        self._wake(task)
 
     @property
     def _closing(self) -> bool:
@@ -88,6 +99,7 @@ class SessionMemoryRuntime:
         """Handle private completions and timers on the runner's mailbox."""
         if kind == "auxiliary_ready":
             self.maybe_start()
+            self._notify_rebuild_waiters()
             return True
         if kind == "auxiliary_retry":
             if payload["operation"] == self._generation and payload["source"] == self._source:
@@ -109,6 +121,7 @@ class SessionMemoryRuntime:
             if payload["operation"] != self._generation:
                 return True
             self._completion_pending = False
+            self._task_rebuild_timeout_s = None
             request = payload["request"]
             epoch, config_revision = payload["epoch"], payload["config_revision"]
             assert isinstance(request, DuplexAuxiliaryRequest)
@@ -128,13 +141,16 @@ class SessionMemoryRuntime:
                 else:
                     self._schedule_retry(request)
             self.maybe_start()
+            self._notify_rebuild_waiters()
             return True
         return False
 
     def close(self) -> None:
         self.cancel_retry()
+        self._task_rebuild_timeout_s = None
         if self._task is not None and not helpers.task_is_cancelling(self._task):
             self._task.cancel()
+        self._notify_rebuild_waiters()
 
     def note_user_item(self, payload: Mapping[str, object], item_id: str) -> None:
         if self._interactive_input(payload, has_new_user_input=True):
@@ -233,10 +249,83 @@ class SessionMemoryRuntime:
         self.cancel_retry()
         self._generation += 1
         self._completion_pending = False
+        self._task_rebuild_timeout_s = None
         self._source = None
         if self._task is not None and not self._task.done():
             if not helpers.task_is_cancelling(self._task):
                 self._task.cancel()
+        self._notify_rebuild_waiters()
+
+    def _active_rebuild_timeout_s(self) -> float | None:
+        if self._completion_pending or (self._task is not None and not self._task.done()):
+            return self._task_rebuild_timeout_s
+        return None
+
+    async def wait_before_append(self, *, expected_epoch: int) -> None:
+        """Await bounded memory rebuild before preparing an interactive prompt."""
+        if not self._ctx.plugin.supports_auxiliary_requests or self._closing:
+            return
+        if self._ctx.session.epoch != expected_epoch:
+            return
+        history = self._current_history()
+        policy = self._ctx.plugin.auxiliary_policy(
+            state=self._ctx.model_state,
+            history_revision=self._ctx.session.history_revision,
+            history=history,
+        )
+        timeout_s = (
+            policy.before_next_append_timeout_s
+            if policy is not None and policy.before_next_append_timeout_s is not None
+            else self._active_rebuild_timeout_s()
+        )
+        if timeout_s is None or not math.isfinite(timeout_s) or timeout_s <= 0:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        self._rebuild_waiting = True
+        try:
+            while not self._closing and self._ctx.session.epoch == expected_epoch:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return
+                history = self._current_history()
+                policy = self._ctx.plugin.auxiliary_policy(
+                    state=self._ctx.model_state,
+                    history_revision=self._ctx.session.history_revision,
+                    history=history,
+                )
+                active_timeout = self._active_rebuild_timeout_s()
+                if (policy is None or policy.before_next_append_timeout_s is None) and active_timeout is None:
+                    return
+                if policy is not None and policy.before_next_append_timeout_s is not None:
+                    expected_source = (
+                        self._ctx.session.epoch,
+                        self._ctx.session.config_revision,
+                        policy.source_key,
+                    )
+                    if (
+                        self._task is not None
+                        and not self._task.done()
+                        and self._source is not None
+                        and self._source != expected_source
+                        and not helpers.task_is_cancelling(self._task)
+                    ):
+                        self._task.cancel()
+                    else:
+                        self.maybe_start()
+                if not self._completion_pending and (self._task is None or self._task.done()):
+                    return
+                event = asyncio.Event()
+                self._rebuild_waiters.append(event)
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=remaining)
+                except asyncio.TimeoutError:
+                    return
+                finally:
+                    if event in self._rebuild_waiters:
+                        self._rebuild_waiters.remove(event)
+        finally:
+            self._rebuild_waiting = False
 
     def _schedule_retry(self, request: DuplexAuxiliaryRequest) -> None:
         """Back off submitted failures without letting traffic reset the budget."""
@@ -306,12 +395,14 @@ class SessionMemoryRuntime:
         source = (self._ctx.session.epoch, self._ctx.session.config_revision, policy.source_key)
         if self._retry_source is not None and self._retry_source != source:
             self.cancel_retry()
-        if self._interaction_pending or self._interaction_active:
-            return
-        if not policy.allow_during_response and (
-            self._ctx.session.active_response_id is not None or self._ctx.tasks.append_tasks
-        ):
-            return
+        rebuilding = self._rebuild_waiting and policy.before_next_append_timeout_s is not None
+        if not rebuilding:
+            if self._interaction_pending or self._interaction_active:
+                return
+            if not policy.allow_during_response and (
+                self._ctx.session.active_response_id is not None or self._ctx.tasks.append_tasks
+            ):
+                return
         # An attempted source remains parked until success, a bounded retry,
         # changed evidence, or explicit user interaction releases it.
         if source == self._source:
@@ -319,9 +410,10 @@ class SessionMemoryRuntime:
         self._source = source
         self._epoch = self._ctx.session.epoch
         self._generation += 1
+        self._task_rebuild_timeout_s = policy.before_next_append_timeout_s
         self._task = asyncio.create_task(self._run(duplex_text_history(history)), name="duplex-auxiliary")
         self._ctx.services.spawn(self._task, name="duplex-auxiliary")
-        self._task.add_done_callback(self._wake)
+        self._task.add_done_callback(self._on_task_done)
 
     async def _run(self, history: tuple[tuple[str, str], ...]) -> None:
         session = self._ctx.session

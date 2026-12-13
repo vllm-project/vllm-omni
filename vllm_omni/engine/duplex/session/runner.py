@@ -2580,6 +2580,9 @@ class DuplexSessionRunner:
             on_append_accepted=on_append_accepted,
             on_append_prepared=self.memory.preempt_for_submission if interactive else None,
             before_append=before_append,
+            wait_for_memory=(
+                (lambda: self.memory.wait_before_append(expected_epoch=append_epoch)) if interactive else None
+            ),
             tool_followup_only=tool_followup_only,
         )
 

@@ -25,7 +25,7 @@ the last thing that knows the response will never be filled, and it fails it.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from vllm.logger import init_logger
@@ -83,6 +83,7 @@ class AppendAttempt:
     on_append_prepared: Callable[[], None] | None = None
     #: Last chance to call the append off, checked once the predecessor is done.
     before_append: Callable[[], bool] | None = None
+    wait_for_memory: Callable[[], Awaitable[None]] | None = None
     unanswered_source_ids: tuple[int, ...] = ()
     tool_followup_only: bool = False
 
@@ -210,6 +211,20 @@ class AppendAttempt:
             self.abandon(reason="input_cleared")
             # Called off, not failed: audio appended after the clear still runs.
             return True
+        if self.wait_for_memory is not None:
+            await self.wait_for_memory()
+            if run.closing or run.runtime_closed or self.ctx.session.state != DuplexSessionState.OPEN:
+                self.abandon()
+                return False
+            if self.ctx.session.epoch != self.epoch:
+                self.abandon()
+                return False
+            if self.before_append is not None and not self.before_append():
+                self.abandon()
+                return True
+            if self.pcm_reservation is not None and not self.pcm_reservation.active:
+                self.abandon(reason="input_cleared")
+                return True
         return await self._submit()
 
     async def _submit(self) -> bool:

@@ -3007,12 +3007,13 @@ latency on the target deployment before enabling this policy in production.
 
 Known limitations of `budget_summary`:
 
-- **Selective deletion or editing drops unrelated summarized facts:**
+- **Selective deletion or editing triggers a bounded synchronous rebuild:**
   `budget_summary` keeps a single cumulative summary whose source list combines
-  all summarized turns. Deleting or editing any covered source invalidates the
-  entire summary, so unrelated older facts that are outside the verbatim budget
-  window are also unavailable until background summarization rebuilds memory
-  from the remaining committed history.
+  all summarized turns. Deleting or editing any covered source invalidates that
+  summary, and the next interactive turn waits up to `qwen_summary_timeout_s`
+  for background summarization to rebuild from the remaining committed history
+  before preparing the prompt (adding latency on that turn, or falling back to
+  verbatim budget selection if the rebuild fails or times out).
 - **Partial playback can introduce and persist fabricated facts:**
   Summary acceptance checks that covered sources are unchanged and the summary
   output is complete, not that the generated text is factually supported by the
