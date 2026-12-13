@@ -259,8 +259,27 @@ The saved per-request metrics split the request itself:
 | graph arm, 3 prompts | 3 | 0.779 | 503 ms | 3951 ms |
 
 TTFT is ~15% of generation time, so the remaining ~85% is steady-state streaming.
-Both halves have to come down: cutting TTFT alone cannot reach 0.5, and the
-steady-state rate is the same per-step round trip measured above.
+Both halves have to come down: cutting TTFT alone cannot reach 0.5.
+
+**Correction to an earlier figure in this note.** I previously reported "~230 ms
+per K-step over ~20 steps" by dividing generation time by an assumed step count.
+Deriving the count from the codec rate instead (25 frames/s, K=16) shows the real
+numbers over the same 15 requests:
+
+| | mean |
+| --- | ---: |
+| generation | 3669 ms |
+| audio emitted | 4568 ms |
+| codec frames | 114 |
+| K-steps | **7.1** |
+| per K-step | **476 ms** |
+| audio emitted per K-step | 640 ms |
+| step-loop realtime factor | **0.74x** |
+
+So each step costs 476 ms to emit 640 ms of audio -- the loop is already at 0.74
+of realtime per step, not 6x off as the bad arithmetic implied. Reaching 0.5
+needs that step at ~320 ms, a 1.5x improvement, and the frame profile shows only
+~4 ms of it is replay.
 
 ## Why the target is out of reach from configuration
 
