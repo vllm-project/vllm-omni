@@ -61,7 +61,7 @@ def _handle(device: int, stream: int):
 
     entry = _handles.__dict__.setdefault("by_device", {}).get(device)
     if entry is None:
-        with torch.cuda.device(device):
+        with torch.accelerator.device_index(device):
             entry = _handles.by_device[device] = [cudnn.create_handle(), None]
     if entry[1] != stream:
         cudnn.set_stream(handle=entry[0], stream=stream)
@@ -324,7 +324,7 @@ def conv_frontend(
     entry = _convs.get(key_t)
     b = bias.reshape([1, -1] + [1] * dims).contiguous() if bias is not None else None
     # The tensors' device, not whichever one is current: plan builds, workspaces and the stream all follow it.
-    with torch.cuda.device(device):
+    with torch.accelerator.device_index(device):
         if entry is None:
             entry = _Conv(device, x, w, y, bias is not None, padding, stride, dilation)
             key = hashlib.sha256(("|".join(map(str, key_t[1:])) + "|" + _device_key(device)).encode()).hexdigest()
