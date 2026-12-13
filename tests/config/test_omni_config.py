@@ -3242,6 +3242,14 @@ def test_wan_stage_roles_survive_structured_runtime_projection(pipeline_key, tmp
         assert runtime.stage_input_optional_payload_keys == topology.stage_input_optional_payload_keys
 
 
+@pytest.mark.parametrize("name", ["weight_sharing", "ray_worker_env"])
+def test_diffusion_config_rejects_worker_only_fields(name):
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    with pytest.raises(ValueError, match=f"Unknown diffusion config field.*{name}"):
+        OmniDiffusionConfig.from_kwargs(**{name: {}})
+
+
 def test_diffusion_config_field_classification_covers_current_fields():
     from vllm_omni.diffusion.data import OmniDiffusionConfig
 
