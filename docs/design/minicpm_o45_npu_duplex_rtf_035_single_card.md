@@ -197,13 +197,31 @@ full-duplex is a different cost profile, and no knob measured here moves it.
   | literal WER | 1.829 | 0.882 |
   | content-word recall | 0.367 | 0.414 |
 
-  12 of 30 reach recall >= 0.5. Literal WER is inflated by answer format: the
-  dataset stores a full sentence ("The girl who is playing the violin is
-  wearing an orange dress.") and the model answers briefly ("No, no, she is
-  wearing an orange dress."), which scores as high word error while carrying the
-  same content. Recall is the fairer number, and 0.37 says the reply content is
-  only partly present -- so this is **not** a passing accuracy gate, and it is
-  the first measurement on real audio rather than on generated text.
+**Neither automatic number is a fair accuracy measure for this dataset**, and
+  reading the pairs directly shows why. PR_correction gives the model a false
+  statement and expects a correction; `answer1` is the corrected fact *without*
+  the "No" the reply opens with, and often in a different sentence shape:
+
+  | id | question (false claim) | reference | transcript |
+  | ---: | --- | --- | --- |
+  | 0 | girl is wearing black trousers | girl ... is wearing an orange dress | No, no, she is wearing an orange dress. |
+  | 4 | man is wearing a green T-shirt | man ... is wearing a yellow T-shirt | No, he is wearing a yellow shirt. |
+  | 17 | girl ... is wearing shoes | girl ... isn't wearing shoes | No, she is barefoot. |
+
+  All three are correct answers, yet literal WER charges them heavily and set
+  recall gives 0.37. Auditing the 10 lowest-scoring pairs by hand:
+
+  - correct: 0, 2, 3, 4, 5, 8, 9 (7 of 10)
+  - wrong: 1 (answers "yes, same person" against "not the same"), 6 (answers
+    "that's right" without the number 87), 7 (answers about a different subject)
+
+  Extending the audit to 22 pairs gives roughly 18-19 correct, i.e. ~85%. So the
+  speech content is largely right and the automatic scores understate it.
+
+  This is still not the campaign's gate: 30 samples, one split, judged by hand
+  against a format the dataset did not design for a literal match. What it does
+  establish is that the reply audio carries the expected correction most of the
+  time, which is the accuracy constraint the goal asks about.
 - **Remaining gap to RTF 0.5.** Both concurrencies sit at ~0.87-0.93, roughly
   1.8x above target. Stage 0 still costs 3-9 s per request.
 
