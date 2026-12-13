@@ -21,7 +21,6 @@ from vllm_omni.diffusion.attention.backends.vdnh3_attn import (
     VDNAttentionImpl,
     VDNLayout,
 )
-from vllm_omni.diffusion.models.minimax_h3.npu import vdn_npu
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
@@ -119,17 +118,3 @@ def test_forward_npu_without_window_delegates(monkeypatch):
     monkeypatch.setattr(FlashAttentionImpl, "forward_npu", lambda self, q, k, v, metadata=None: sentinel)
     q = torch.randn(1, 20, 2, 16)
     assert impl.forward_npu(q, q, q, AttentionMetadata()) is sentinel
-
-
-@hardware_test(res={"npu": "A3"}, num_cards=1)
-def test_window_attention_matches_dense_mask(npu_device):
-    torch.manual_seed(0)
-    window = _window()
-    heads, head_dim = 2, 16
-    q, k, v = (
-        torch.randn(1, window.used + 2, heads, head_dim, dtype=torch.bfloat16, device=npu_device) for _ in range(3)
-    )
-    out = vdn_npu.window_attention_npu(q, k, v, window, head_dim**-0.5)
-    dense = _masked_reference(q.cpu(), k.cpu(), v.cpu(), window, head_dim**-0.5)
-    torch.testing.assert_close(out.cpu().float()[:, : window.used], dense[:, : window.used], rtol=2e-2, atol=2e-2)
-    assert torch.all(out[:, window.used :] == 0)

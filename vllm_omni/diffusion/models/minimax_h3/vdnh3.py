@@ -418,12 +418,8 @@ class _ShortConv(nn.Module):
         # [F*S, C] read as [F, H, W, C] is the channels_last layout of [F, C, H, W].
         volume = tokens.reshape(frames, height, width, channels).permute(0, 3, 1, 2)
         volume = F.conv2d(volume, getattr(self, f"{proj}_sp").weight, padding=_CONV_TAPS // 2, groups=channels)
-        taps = getattr(self, f"{proj}_tm").weight.float().squeeze(1)  # [C, 5]
-        if volume.device.type == "npu":
-            from .npu.vdn_npu import temporal_filter_npu
-
-            return temporal_filter_npu(volume, taps).reshape(tokens.shape)
         x = F.pad(volume.permute(0, 2, 3, 1).float(), (0, 0, 0, 0, 0, 0, _CONV_TAPS // 2, _CONV_TAPS // 2))
+        taps = getattr(self, f"{proj}_tm").weight.float().squeeze(1)  # [C, 5]
         out = sum(x[dt : dt + frames] * taps[:, dt] for dt in range(_CONV_TAPS))
         return out.reshape(tokens.shape)
 
@@ -450,7 +446,6 @@ def _frame_statistics(k: torch.Tensor, v: torch.Tensor, beta: torch.Tensor) -> t
 def _delta_factors(a: torch.Tensor, b: torch.Tensor, alpha: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """S' = (S diag(alpha) + B)(I + A)^-1 as S' = S @ transition + injection (a, b = A, B)."""
     if a.device.type == "npu":
-        # Ascend: scaled FP32 Newton-Schulz instead of the triangular solve.
         from .npu.vdn_npu import delta_factors_npu
 
         return delta_factors_npu(a, b, alpha)
@@ -475,21 +470,6 @@ def _scan(transitions: torch.Tensor, injections: torch.Tensor, start: torch.Tens
         torch.baddbmm(injections[frame], state, transitions[frame], out=states[frame])
         state = states[frame]
     return states
-
-
-def _scan_bidirectional(
-    transitions: torch.Tensor, injections: torch.Tensor, start: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run both scans through one dispatch point.
-
-    The recurrence is the same on every backend; only Ascend has the HF32
-    matmul mode that would silently reduce its precision.
-    """
-    if transitions.device.type == "npu":
-        from .npu.vdn_npu import require_exact_fp32
-
-        require_exact_fp32("bidirectional scan")
-    return _scan(transitions, injections, start, reverse=False), _scan(transitions, injections, start, reverse=True)
 
 
 @functools.lru_cache(maxsize=16)
@@ -570,7 +550,8 @@ class VDNLinearBranch(nn.Module):
         transitions, injections = _delta_factors(A, B, alpha)
         del A, B
         start = torch.zeros_like(injections[0]) if text_state is None else text_state
-        prefix, suffix = _scan_bidirectional(transitions, injections, start)
+        prefix = _scan(transitions, injections, start, reverse=False)
+        suffix = _scan(transitions, injections, start, reverse=True)
         del transitions, injections
         state = _outside_window_state(prefix, suffix, alpha, bounds, text_state=text_state, bridge=self.config.bridge)
         return state.to(k.dtype)

@@ -330,6 +330,5 @@ class VDNAttentionImpl(FlashAttentionImpl):
     ) -> torch.Tensor:
         window = attn_metadata.extra.get("vdn_window") if attn_metadata is not None else None
         if window is None:
-            # Token refiners and non-VDN layers keep the dense MindIE-SD path.
             return super().forward_npu(query, key, value, attn_metadata)
         return self._forward_window(query, key, value, window, self._dense_window_npu)

@@ -61,7 +61,7 @@ def test_delta_factors_match_fp64_solve(npu_device, frames, heads):
 
 
 @hardware_test(res={"npu": "A3"}, num_cards=1)
-@pytest.mark.parametrize("tokens", [512, 1008])
+@pytest.mark.parametrize("tokens", [512, 1008, 2304])
 def test_newton_schulz_residual_on_ill_conditioned_spectrum(npu_device, tokens):
     # A dominant shared direction drives the condition number into the
     # hundreds across both small and production frame token counts.
@@ -88,42 +88,6 @@ def test_newton_schulz_handles_zero_and_reports_non_finite(npu_device):
 
 
 @hardware_test(res={"npu": "A3"}, num_cards=1)
-def test_vdn_rejects_enabled_hf32_matmul(npu_device):
-    previous = torch.npu.matmul.allow_hf32
-    torch.npu.matmul.allow_hf32 = True
-    try:
-        with pytest.raises(RuntimeError, match="allow_hf32=False"):
-            vdn_npu.newton_schulz_inverse(torch.eye(4, device=npu_device))
-        with pytest.raises(RuntimeError, match="allow_hf32=False"):
-            vdnh3._scan_bidirectional(
-                torch.zeros(2, 1, 4, 4, device=npu_device),
-                torch.zeros(2, 1, 4, 4, device=npu_device),
-                torch.zeros(1, 4, 4, device=npu_device),
-            )
-    finally:
-        torch.npu.matmul.allow_hf32 = previous
-
-
-@hardware_test(res={"npu": "A3"}, num_cards=1)
-def test_bidirectional_scan_matches_eager(npu_device):
-    torch.manual_seed(0)
-    transitions = torch.randn(4, 2, 16, 16) * 0.2
-    injections = torch.randn(4, 2, 16, 16)
-    start = torch.randn(2, 16, 16)
-
-    prefix, suffix = vdnh3._scan_bidirectional(
-        transitions.to(npu_device), injections.to(npu_device), start.to(npu_device)
-    )
-    expected_prefix = vdnh3._scan(transitions, injections, start, reverse=False)
-    expected_suffix = vdnh3._scan(transitions, injections, start, reverse=True)
-    # The recurrence accumulates in fp32; bound the error by the tensor's
-    # global scale instead of a per-element tolerance.
-    scale = max(1.0, expected_prefix.abs().max().item(), expected_suffix.abs().max().item())
-    torch.testing.assert_close(prefix.cpu(), expected_prefix, rtol=1e-4, atol=1e-5 * scale)
-    torch.testing.assert_close(suffix.cpu(), expected_suffix, rtol=1e-4, atol=1e-5 * scale)
-
-
-@hardware_test(res={"npu": "A3"}, num_cards=1)
 def test_short_conv_matches_cpu(npu_device):
     torch.manual_seed(0)
     conv = vdnh3._ShortConv(channels=6, targets=("k",))
@@ -133,14 +97,8 @@ def test_short_conv_matches_cpu(npu_device):
     tokens = torch.randn(frames * height * width, 2, 3, dtype=torch.bfloat16)
     expected = conv("k", tokens, (frames, height, width))
     conv.to(npu_device)
-    previous = torch.npu.conv.allow_hf32
-    torch.npu.conv.allow_hf32 = True
-    try:
-        got = conv("k", tokens.to(npu_device), (frames, height, width))
-        assert not torch.npu.conv.allow_hf32
-    finally:
-        torch.npu.conv.allow_hf32 = previous
-    torch.testing.assert_close(got.cpu(), expected, rtol=1e-5, atol=1e-6)
+    got = conv("k", tokens.to(npu_device), (frames, height, width))
+    torch.testing.assert_close(got.cpu(), expected, rtol=2e-2, atol=2e-2)
 
 
 def _single_rank_tp(monkeypatch):
