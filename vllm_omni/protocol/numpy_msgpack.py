@@ -8,7 +8,7 @@ Object, structured and complex dtypes are rejected in both directions.
 
 from collections.abc import Iterable
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 
 import msgpack
 import msgspec
@@ -16,7 +16,7 @@ import numpy as np
 
 MAX_PAYLOAD_BYTES = 64 * 1024 * 1024
 _MISSING = object()
-_NAT_INT64 = -(1 << 63)
+_NAT_INT64 = int(np.iinfo(np.int64).min)
 
 
 def _pack_numpy(obj: Any) -> Any:
@@ -60,21 +60,21 @@ def _is_truthy_marker(value: Any) -> bool:
     return value is True or value == 1
 
 
-def _decode_temporal_scalar(data: Any, dtype_obj: np.dtype[Any]) -> Any:
+def _decode_temporal_scalar(data: Any, dtype_obj: np.dtype[Any]) -> np.generic:
     if data is None or (isinstance(data, int) and not isinstance(data, bool) and data == _NAT_INT64):
-        return np.asarray("NaT", dtype=dtype_obj)[()]
+        return cast(np.generic, np.asarray("NaT", dtype=dtype_obj)[()])
     if isinstance(data, bool) or not isinstance(data, int | str):
         raise ValueError(f"Unsupported temporal scalar data for {dtype_obj}: {type(data).__name__}")
     if dtype_obj.kind == "m" and isinstance(data, str):
         try:
-            return np.asarray(data, dtype=dtype_obj)[()]
+            return cast(np.generic, np.asarray(data, dtype=dtype_obj)[()])
         except ValueError:
             try:
                 td = msgspec.convert(data, timedelta)
-                return np.asarray(td, dtype=dtype_obj)[()]
-            except (msgspec.ValidationError, TypeError) as exc:
+                return cast(np.generic, np.asarray(td, dtype=dtype_obj)[()])
+            except (msgspec.ValidationError, TypeError, ValueError) as exc:
                 raise ValueError(f"Invalid timedelta64 scalar data for {dtype_obj}: {data!r}") from exc
-    return np.asarray(data, dtype=dtype_obj)[()]
+    return cast(np.generic, np.asarray(data, dtype=dtype_obj)[()])
 
 
 def _decode_vllm_numpy_marker(obj: dict[Any, Any]) -> Any:
@@ -165,8 +165,8 @@ def unpack(data: bytes) -> Any:
             raise ValueError("Robot request exceeds container element budget")
         return _unpack_numpy(value) if isinstance(value, dict) else value
 
-    def mapping(pairs: Iterable[tuple[Any, Any]]) -> Any:
-        items = pairs if isinstance(pairs, list) else list(pairs)
+    def mapping_hook(pairs: Iterable[tuple[Any, Any]]) -> Any:
+        items = list(pairs)
         container(items)
         result = dict(items)
         if len(result) != len(items):
@@ -175,7 +175,7 @@ def unpack(data: bytes) -> Any:
 
     return msgpack.unpackb(
         data,
-        object_pairs_hook=mapping,
+        object_pairs_hook=mapping_hook,
         list_hook=container,
         strict_map_key=False,
         max_array_len=4096,
