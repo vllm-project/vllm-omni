@@ -1075,8 +1075,10 @@ for queue updates and the final validity check before delivery.
   the Realtime item command. Beyond the most recent 128 submissions, settled
   units contribute only their audio start and input sequence, or the first
   synthetic boundary in a silent stretch. Real LISTENs in that stretch add no
-  rollback points. The scheduler and worker retain the earlier sampling
-  checkpoints needed for a backward truncate and release the settled idle range.
+  rollback points. The session compacts its ledger as stage results settle, even
+  when the client stops sending inputs. The next submission carries the idle
+  range so the scheduler and worker can release its checkpoints at eviction
+  while retaining the earlier checkpoints needed for a backward truncate.
   Each unit enters the ledger before stage
   submission so early outputs can identify it. A failed submission removes
   its entry. When PCM arrives before the Stage-0 decisions, the session matches

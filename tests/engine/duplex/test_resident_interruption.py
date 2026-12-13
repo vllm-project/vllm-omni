@@ -1027,18 +1027,16 @@ async def test_heard_unit_then_synthetic_listen_is_rolled_back(h, mocker, ledger
     unit = h.runner.run.submitted_unit_ledger[1]
     assert unit.silence_continuation and unit.stage0_decided == "listen"
     if ledger_pressure:
-        for _ in range(2):
-            for _ in range(130):
-                h.submit(append_audio(is_speech=False))
-            await h.settle()
-            for _ in range(130):
-                h.deliver(
-                    _stage0(request_id, [LISTEN], "", stop=True), stage_id=0, segment_finished=True, model_turn_id=0
-                )
-            await h.settle()
-        await h.run(append_audio(is_speech=False))
+        for _ in range(260):
+            h.submit(append_audio(is_speech=False))
+        await h.settle()
+        for _ in range(260):
+            h.deliver(_stage0(request_id, [LISTEN], "", stop=True), stage_id=0, segment_finished=True, model_turn_id=0)
+        await h.settle()
         ledger = h.runner.run.submitted_unit_ledger
-        assert len(ledger) == 128 and ledger[-1].seq == 263
+        assert len(ledger) == 128 and ledger[-1].seq == 262
+        assert all(unit.stage0_decided == "listen" for unit in ledger)
+        await h.run(append_audio(is_speech=False))
         duplex = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]
         assert duplex["playback_rollback_floor_seq"] == 0
         start, stop = duplex["playback_rollback_idle_range"]
@@ -1280,19 +1278,25 @@ async def test_two_early_tts_segments_can_roll_back_only_the_unheard_one(h):
 
 
 @pytest.mark.asyncio
-async def test_unit_ledger_keeps_stage0_decisions_in_order_past_4096_units(h):
+@pytest.mark.parametrize("tts_first", [False, True])
+async def test_unit_ledger_keeps_stage0_decisions_in_order_past_4096_units(h, tts_first):
     model = h.runner.model
     for seq in range(1, 4098):
         model._record_submitted_unit(epoch=h.session.epoch, seq=seq, turn_id=0, silence_continuation=False)
+    ledger = h.runner.run.submitted_unit_ledger
+    first, second = ledger[:2]
     model._record_unit_listened({}, model_turn_id=0)
+    progress = dict(turn_id=0, previous_sent_ms=0, mark_duration_ms=10, segment_ended=True, has_audio=True)
+    if tts_first:
+        model._record_unit_audio_progress(**progress)
     model.record_unit_stage0_forwarded(epoch=h.session.epoch, model_turn_id=0)
-    assert [(u.seq, u.stage0_decided) for u in h.runner.run.submitted_unit_ledger[:3]] == [
-        (1, "listen"),
-        (2, "speak"),
-        (3, None),
-    ]
-    model.prune_submitted_unit_ledger()
-    assert h.runner.run.submitted_unit_ledger[0].seq == 2
+    if not tts_first:
+        assert ledger[0] is second and not second.audio_completed
+        model._record_unit_audio_progress(**progress)
+    assert (first.seq, first.stage0_decided) == (1, "listen")
+    assert (second.seq, second.stage0_decided, second.audio_start_ms, second.audio_completed) == (2, "speak", 0, True)
+    assert (ledger[0].seq, ledger[0].stage0_decided) == (3, None)
+    assert len(ledger) == 4095
 
 
 @pytest.mark.asyncio

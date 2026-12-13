@@ -2613,6 +2613,8 @@ class ModelChannel:
         # runs. Keep the captured turn available until that control is accepted.
         if self._ctx.run.interruption_pending or not ledger or self._ledger_epoch != session.epoch:
             return
+        if len(ledger) <= 128 and not self._playback_boundaries:
+            return
         if ledger[0].stage0_decided is None:
             return
         owner_turn = session.active_response_turn_id
@@ -2697,6 +2699,8 @@ class ModelChannel:
                     target.turn_id = segment.turn_id
                     target.audio_start_ms = segment.audio_start_ms
                     target.audio_completed = segment.audio_completed
+                    if target.audio_completed:
+                        self.prune_submitted_unit_ledger()
 
     def _record_unit_buffered(self) -> None:
         epoch = self._ctx.session.epoch
@@ -2705,6 +2709,7 @@ class ModelChannel:
             u = ledger[idx]
             if u.epoch == epoch and u.stage0_decided is None:
                 del ledger[idx]
+                self.prune_submitted_unit_ledger()
                 break
 
     def _record_unit_listened(
@@ -2728,6 +2733,7 @@ class ModelChannel:
         target = self._pending_output_unit(model_turn_id)
         if target is not None:
             target.stage0_decided = "listen"
+            self.prune_submitted_unit_ledger()
 
     def _record_unit_audio_progress(
         self,
@@ -2778,6 +2784,7 @@ class ModelChannel:
             target.audio_start_ms = prev_ms
         if segment_ended:
             target.audio_completed = True
+            self.prune_submitted_unit_ledger()
 
     def silence_continuation_playback_backpressured(self) -> bool:
         """Whether silence continuation should pause until ``playback.ack`` catches up."""
