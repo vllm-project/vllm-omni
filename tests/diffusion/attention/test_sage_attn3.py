@@ -552,6 +552,9 @@ def test_sage3_rejects_unsupported_kernel_kwargs_even_with_var_kwargs(monkeypatc
     def upstream_unpatched_kernel(q, k, v, attn_mask=None, is_causal=False, per_block_mean=True, **kwargs):
         return q
 
+    def varkw_only_kernel(q, k, v, **kwargs):
+        return q
+
     def posonly_kernel(q, k, v, is_causal=False, per_block_mean=True, q_chunk_size=None, /):
         return q
 
@@ -575,6 +578,14 @@ def test_sage3_rejects_unsupported_kernel_kwargs_even_with_var_kwargs(monkeypatc
     assert impl_pbm.per_block_mean is False
     with pytest.raises(ValueError, match="q_chunk_size"):
         module_varkw.SageAttention3Impl(2, 64, 0.125, backend_kwargs={"q_chunk_size": 512})
+
+    # A generic **kwargs wrapper without an explicit per_block_mean parameter must not
+    # claim per_block_mean support or bypass the delta_s INT32 stride guard.
+    module_varkw_only = load_sage_attn3_module(monkeypatch, varkw_only_kernel)
+    with pytest.raises(ValueError, match="per_block_mean"):
+        module_varkw_only.SageAttention3Impl(2, 64, 0.125, backend_kwargs={"per_block_mean": False})
+    with pytest.raises(ValueError, match="q_chunk_size"):
+        module_varkw_only.SageAttention3Impl(2, 64, 0.125, backend_kwargs={"q_chunk_size": 512})
 
     module_posonly = load_sage_attn3_module(monkeypatch, posonly_kernel)
     with pytest.raises(ValueError, match="per_block_mean"):

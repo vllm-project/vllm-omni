@@ -121,9 +121,8 @@ def _inspect_sage3_kernel_caps(kernel: Any | None = None) -> tuple[bool, bool]:
     except (TypeError, ValueError):
         return False, False
     kw_kinds = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
     pbm_param = params.get("per_block_mean")
-    accepts_per_block_mean = has_var_kw or (pbm_param is not None and pbm_param.kind in kw_kinds)
+    accepts_per_block_mean = pbm_param is not None and pbm_param.kind in kw_kinds
     q_chunk_param = params.get("q_chunk_size")
     has_chunking = q_chunk_param is not None and q_chunk_param.kind in kw_kinds
     return accepts_per_block_mean, has_chunking
