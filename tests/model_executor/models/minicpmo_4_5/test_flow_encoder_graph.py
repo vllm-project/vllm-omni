@@ -213,6 +213,7 @@ def test_startup_precapture_admission_policy(fake_capture, mock_nvidia_platform,
     probes = []
     backend = SimpleNamespace(
         _chunk_encoder_graph=graphs,
+        _flow_cache_suffix=100,
         _chunk_encoder_token_widths=(6,),
         _chunk_encoder_steady_width=6,
         _flow_supports_graphs=lambda: True,

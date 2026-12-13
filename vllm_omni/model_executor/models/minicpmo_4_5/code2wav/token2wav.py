@@ -68,8 +68,7 @@ _SILENCE_TOKEN = 4218
 # than this many codec tokens overflows the PE slice (matrix_ac vs matrix_bd).
 _DEFAULT_RELPOS_MAX_POS = 5000
 _MAX_ENCODE_TOKEN_CAP = 1024
-# Streaming cache trim (stepaudio2 ``Token2wav.stream``): past ``prompt_len +
-# 100`` frames, keep the first ``prompt_len`` frames and the last 100.
+# Default suffix in mel frames from stepaudio2 Token2wav.stream.
 _CACHE_TRIM_SUFFIX = 100
 _TIMESTEP_MAX_PERIOD = 10000
 # Short histories did not show a repeatable gain on Ascend 910B; only use
@@ -112,14 +111,14 @@ def _timestep_frequencies(dim: int) -> torch.Tensor:
     return torch.exp(-math.log(_TIMESTEP_MAX_PERIOD) * torch.arange(start=0, end=half) / half)
 
 
-def _trim_streaming_cache(cache: torch.Tensor, prompt_len: int) -> torch.Tensor:
+def _trim_streaming_cache(cache: torch.Tensor, prompt_len: int, suffix: int = _CACHE_TRIM_SUFFIX) -> torch.Tensor:
     """The streaming trim of a cache whose frame axis is ``-2``."""
     if isinstance(cache, ResidentAttCache):
         # A mixed-reference solve keeps the largest prompt prefix. Each row
         # then drops excess streaming frames without moving its resident cache.
         cache.layout = cache.layout[:prompt_len]
         return cache
-    ranges = _att_keep_ranges(int(cache.shape[-2]), (prompt_len, _CACHE_TRIM_SUFFIX))
+    ranges = _att_keep_ranges(int(cache.shape[-2]), (prompt_len, suffix))
     if len(ranges) == 1:
         return cache
     if isinstance(cache, (PromptBackedAttCache, StreamingAttCache)):
@@ -201,9 +200,8 @@ def _cfm_pad_frames(
     RTF 1.317 -> 1.191 under otherwise identical conditions.
 
     The attention and CNN caches also advance by the padded width so their
-    shapes stay on the same grid; in practice that is bounded by the trim in
-    ``_decode_batch_once`` (the cache width saturates at ``prompt_len +
-    100``) rather than by the decoder's ``rand_noise`` capacity.
+    shapes stay on the same grid. The streaming attention trim caps the
+    cache width at the prompt length plus the configured suffix.
 
     Returns 0 when bucketing does not apply: the ragged valid-lengths path,
     graphs unavailable or already disabled by ``CFMGraphWrapper._disable``,
@@ -568,6 +566,9 @@ class BatchedToken2Wav(nn.Module):
         encoder_cfg = dict(chunk_encoder_graph_config or {})
         connector = connector_config or {}
         self._capture_reference_frontend = bool(connector.get("token2wav_capture_reference_frontend", False))
+        self._flow_cache_suffix = connector.get("flow_cache_suffix_frames", _CACHE_TRIM_SUFFIX)
+        if type(self._flow_cache_suffix) is not int or self._flow_cache_suffix <= 0 or self._flow_cache_suffix % 2:
+            raise ValueError("flow_cache_suffix_frames must be a positive even number of mel frames")
         self._acoustic_reference_frames = int(connector.get("flow_reference_max_codec_frames", 0))
         if self._acoustic_reference_frames < 0:
             raise ValueError("flow_reference_max_codec_frames must be nonnegative")
@@ -1505,7 +1506,7 @@ class BatchedToken2Wav(nn.Module):
         (state,) = self.setup_batch(features, 1)
         cnn, att = state.flow_cache["conformer_cnn_cache"], state.flow_cache["conformer_att_cache"]
         prompt_len = int(features.mels.shape[1])
-        keys = graphs.keys_for(start=int(att.shape[3]), prompt_len=prompt_len, suffix=_CACHE_TRIM_SUFFIX)
+        keys = graphs.keys_for(start=int(att.shape[3]), prompt_len=prompt_len, suffix=self._flow_cache_suffix)
         torch.accelerator.synchronize(att.device)
         memory_before = _memory_snapshot(att.device)
         with self._autocast(att.device):
@@ -1562,7 +1563,7 @@ class BatchedToken2Wav(nn.Module):
         cnn = state.flow_cache["conformer_cnn_cache"]
         att = state.flow_cache["conformer_att_cache"]
         keys = graph.keys_for(
-            start=int(att.shape[3]), prompt_len=int(features.mels.shape[1]), suffix=_CACHE_TRIM_SUFFIX
+            start=int(att.shape[3]), prompt_len=int(features.mels.shape[1]), suffix=self._flow_cache_suffix
         )
         # Prefer steady-state lengths for every width before transient lengths.
         keys = sorted(keys, key=lambda key: (-key[2], key[1]))[: graph.max_graphs]
@@ -1635,7 +1636,7 @@ class BatchedToken2Wav(nn.Module):
                     terminal=True,
                 )
                 self._tail_encoder_graph = tails
-                steady = int(features.mels.shape[1]) + _CACHE_TRIM_SUFFIX
+                steady = int(features.mels.shape[1]) + self._flow_cache_suffix
                 initial = int(att.shape[3])
                 first_full = min(initial + graph.output_frames(max(widths)), steady)
                 tail_keys = [
@@ -2552,14 +2553,14 @@ class BatchedToken2Wav(nn.Module):
             return 0
         wrapper = self._whole_euler_graph_wrapper
         prompt_len = int(features.mels.shape[1])
-        steady = prompt_len + _CACHE_TRIM_SUFFIX
+        steady = prompt_len + self._flow_cache_suffix
         with self._cfm_autocast(wrapper.device):
             return wrapper.precapture(
                 offsets=range(prompt_len, steady + 1),
                 steady=steady,
                 channels=int(features.mels.shape[2]),
                 spk_dim=int(self.flow.spk_embed_affine_layer.out_features),
-                keep=(prompt_len, _CACHE_TRIM_SUFFIX),
+                keep=(prompt_len, self._flow_cache_suffix),
                 setup_batch_limit=setup_batch_limit
                 if wrapper.device.type == "cuda" and torch.version.hip is None
                 else 1,
@@ -2608,7 +2609,7 @@ class BatchedToken2Wav(nn.Module):
                 prompt_mels.transpose(1, 2).contiguous(),
                 cnn_cache=None,
                 att_cache=None,
-                att_keep=(int(prompt_mels.shape[1]), _CACHE_TRIM_SUFFIX),
+                att_keep=(int(prompt_mels.shape[1]), self._flow_cache_suffix),
                 **({"prompt_rows": True} if prompt_tokens.is_cuda else {}),
             )
         flow_cache = {
@@ -2851,7 +2852,7 @@ class BatchedToken2Wav(nn.Module):
         batch_size = int(tokens.shape[0])
         prompt_lengths, projected_speakers = self._batch_conditioning(features, batch_size)
         prompt_len = max(prompt_lengths)
-        att_keep = (prompt_len, _CACHE_TRIM_SUFFIX)
+        att_keep = (prompt_len, self._flow_cache_suffix)
         with self._autocast(tokens.device):
             self._watchdog.phase(
                 "decode/encoder",
@@ -2899,7 +2900,7 @@ class BatchedToken2Wav(nn.Module):
             "decode/cache_materialization",
             {"batch_size": batch_size, "prompt_frames": prompt_lengths},
         )
-        conformer_att = _trim_streaming_cache(conformer_att, prompt_len)
+        conformer_att = _trim_streaming_cache(conformer_att, prompt_len, self._flow_cache_suffix)
         new_flow = self._split_flow_cache(
             {
                 "conformer_cnn_cache": conformer_cnn,
@@ -2912,7 +2913,7 @@ class BatchedToken2Wav(nn.Module):
         )
         for cache, row_prompt_len in zip(new_flow, prompt_lengths, strict=True):
             for name in ("conformer_att_cache", "estimator_att_cache"):
-                cache[name] = _trim_streaming_cache(cache[name], row_prompt_len)
+                cache[name] = _trim_streaming_cache(cache[name], row_prompt_len, self._flow_cache_suffix)
         old_mel = self._hift_cache_batch(states, "mel")
         old_source = self._hift_cache_batch(states, "source")
         old_speech = self._hift_cache_batch(states, "speech")
@@ -3136,7 +3137,7 @@ class BatchedToken2Wav(nn.Module):
                 cnn_cache=flow_cache["estimator_cnn_cache"],
                 att_cache=[state.flow_cache["estimator_att_cache"] for state in states],
                 valid_lengths=hidden_lengths,
-                att_keep=(max(prompt_lengths), _CACHE_TRIM_SUFFIX),
+                att_keep=(max(prompt_lengths), self._flow_cache_suffix),
                 prompt_lengths=prompt_lengths,
                 **({"discard_history": last_chunks} if discard_final else {}),
             )
@@ -3154,8 +3155,8 @@ class BatchedToken2Wav(nn.Module):
             conformer_att = conformer_att_rows[row]
             assert conformer_cnn is not None and conformer_att is not None
             # A graphed solve already trimmed the estimator cache; trimming is idempotent.
-            row_estimator_att = _trim_streaming_cache(row_estimator_att, prompt_lengths[row])
-            trimmed_att = _trim_streaming_cache(conformer_att, prompt_lengths[row])
+            row_estimator_att = _trim_streaming_cache(row_estimator_att, prompt_lengths[row], self._flow_cache_suffix)
+            trimmed_att = _trim_streaming_cache(conformer_att, prompt_lengths[row], self._flow_cache_suffix)
             owned_att = trimmed_att.clone() if trimmed_att is conformer_att else trimmed_att
             new_flow.append(
                 {

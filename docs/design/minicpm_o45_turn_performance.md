@@ -142,6 +142,15 @@ mel energy relative to that reference's peak. Ties select the earliest window.
 CAM++ uses the full normalized prompt for speaker identity. Set the limit to
 zero to use the full prompt for acoustic conditioning as well.
 
+The CUDA connector sets `flow_cache_suffix_frames` to 50 mel frames (one
+second). After a cache grows past the prompt length plus this suffix, it
+keeps its first prompt-length frames and its last 50. The Conformer appends
+new frames, so it retains the reference prefix and the newest second of
+generated history. The CFM estimator prepends new frames. For a 100-frame
+acoustic reference it eventually retains the newest 100 frames and the last
+50 reference frames. The full reference still enters all five setup steps.
+Omitting the setting uses the model's 100-frame suffix.
+
 The default MiniCPM-o CUDA deployment sets `hift_cuda_fp16_convolutions: true`
 in the shared-memory connector options for CUDA. HiFT uses FP16 for decoder
 convolutions and FP32 for excitation, spectral reconstruction and waveform

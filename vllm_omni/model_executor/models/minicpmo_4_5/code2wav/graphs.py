@@ -678,9 +678,8 @@ def _pad_invalid_queries(mask: torch.Tensor, lengths: torch.Tensor) -> torch.Ten
 def _att_keep_ranges(total: int, keep: tuple[int, int] | None) -> list[tuple[int, int]]:
     """``(start, length)`` frame ranges of a new estimator cache that survive the streaming trim.
 
-    Mirrors stepaudio2 ``Token2wav.stream``: once the cache outgrows
-    ``prompt_len + 100`` frames it keeps the first ``prompt_len`` and the last
-    100. ``keep`` is ``(prompt_len, 100)``; ``None`` keeps everything.
+    ``keep=(prefix, suffix)`` selects the first prefix frames and last suffix
+    frames once their combined length is exceeded. ``None`` keeps every frame.
     """
     total = int(total)
     if keep is not None:

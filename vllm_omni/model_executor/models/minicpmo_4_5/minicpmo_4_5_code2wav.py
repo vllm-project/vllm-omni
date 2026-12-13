@@ -463,6 +463,8 @@ class MiniCPMO45Code2Wav(nn.Module):
             "hift_graph_continuation_frames": list(extra.get("hift_graph_continuation_frames") or ()),
             "hift_graph_exact_batch_sizes": list(extra.get("hift_graph_exact_batch_sizes") or (1,)),
         }
+        if "flow_cache_suffix_frames" in extra:
+            self._connector_config["flow_cache_suffix_frames"] = extra["flow_cache_suffix_frames"]
         if self._connector_config["codec_chunk_frames"] <= 0 or self._connector_config["codec_left_context_frames"] < 0:
             raise ValueError(f"Invalid MiniCPM-o connector chunk configuration: {self._connector_config}")
         max_num_seqs = getattr(getattr(vllm_config, "scheduler_config", None), "max_num_seqs", None)

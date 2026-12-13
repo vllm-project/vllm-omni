@@ -2889,3 +2889,18 @@ def test_pad_hidden_rows_preserves_request_order_and_owns_output(lengths):
     for row in rows:
         row.zero_()
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("suffix", [0, -2, 25, True])
+def test_flow_cache_suffix_rejects_invalid_upsampled_lengths(suffix):
+    with pytest.raises(ValueError, match="positive even"):
+        BatchedToken2Wav(_FakeToken2Wav(), connector_config={"flow_cache_suffix_frames": suffix})
+
+
+def test_flow_cache_suffix_retains_both_sides_of_each_row():
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import _trim_streaming_cache
+
+    cache = torch.arange(2 * 20).reshape(2, 20, 1)
+    output = _trim_streaming_cache(cache, prompt_len=6, suffix=4)
+    torch.testing.assert_close(output, torch.cat((cache[:, :6], cache[:, -4:]), dim=1))
+    assert _trim_streaming_cache(cache, prompt_len=18, suffix=4) is cache
