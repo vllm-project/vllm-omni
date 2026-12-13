@@ -150,7 +150,9 @@ Requirements and behavior:
 
 - CUDA, with the VAE loaded in bf16, and `nvidia-cutlass-dsl` and
   `cuda-python` installed (`nvidia-cudnn-frontend` is optional and speeds up
-  some convolutions). A sample of the kernels is compiled at load as a check.
+  some convolutions). The CUDA install of vLLM 0.35.0 brings all three as its
+  own requirements, so no extra install step is needed.
+  A sample of the kernels is compiled at load as a check.
   If that fails, on other platforms, for an fp16 / fp32 VAE, or for a VAE
   whose channel counts are not multiples of 8, the component keeps its
   reference path and the reason is logged as a warning. The spatial Winograd GEMMs run as tcgen05
@@ -195,12 +197,12 @@ Requirements and behavior:
 
 Measured on one B200 (host: two Intel Xeon Platinum 8570), Cosmos3-Nano VAE,
 bf16, with `benchmarks/diffusion/bench_wan_vae_levels.py` and
-`bench_wan_vae_sharded.py` at revision 9be1f0c23, on the Cosmos3-Nano VAE with
+`bench_wan_vae_sharded.py` at revision 17951298c, on the Cosmos3-Nano VAE with
 checkpoint fingerprint 1d46cf29b9c7. The models are freed before the fp32
 reference loads, outside the timed calls. Each level is installed on its own
 copy of the loaded VAE, and the sharded script stops unless the `wino` call
-went through the sharded WinoVae. Software: torch 2.14.0+cu130, diffusers
-0.42.0, vllm 0.34.0, nvidia-cutlass-dsl 4.8.0, nvidia-cudnn-frontend 1.33.0,
+went through the sharded WinoVae. Software: torch 2.14.0+cu132, diffusers
+0.42.1, vllm 0.35.0, nvidia-cutlass-dsl 4.8.0, nvidia-cudnn-frontend 1.35.1,
 cuDNN 9.24. Each time is the median of 5 calls (range in parentheses), measured
 as the GPU kernel span, with L2 flushed before each call and the levels
 interleaved in one process. Each call is captured as a CUDA graph and the
@@ -215,14 +217,14 @@ runs the default 12 frames per pass.
 
 | Workload | `channels_last` | `wino` | Speedup | `wino`, eager | Peak GiB, `channels_last` / `wino` | Rel. L2 vs fp32, `channels_last` / `wino` |
 | --- | --- | --- | --- | --- | --- | --- |
-| Decode 1280x720, 189 frames | 2770 ms (2762-2785) | 1286 ms (1284-1294) | 2.15x | 1294 ms (1289-1297) | 8.0 / 11.5 | 4.64e-3 / 4.39e-3 |
-| Decode 832x480, 121 frames | 774 ms (769-776) | 359 ms (358-364) | 2.15x | 368 ms (364-368) | 3.3 / 4.8 | 4.71e-3 / 4.45e-3 |
-| Encode 1280x720, 121 frames | 704 ms (701-712) | 284 ms (282-290) | 2.48x | 285 ms (284-287) | 3.2 / 10.9 | 6.49e-3 / 4.58e-3 |
+| Decode 1280x720, 189 frames | 2805 ms (2799-2823) | 1307 ms (1305-1310) | 2.15x | 1312 ms (1309-1320) | 8.0 / 11.5 | 4.64e-3 / 4.39e-3 |
+| Decode 832x480, 121 frames | 776 ms (775-782) | 362 ms (360-366) | 2.14x | 370 ms (368-370) | 3.3 / 4.8 | 4.71e-3 / 4.45e-3 |
+| Encode 1280x720, 121 frames | 704 ms (702-724) | 290 ms (288-297) | 2.43x | 289 ms (289-290) | 3.2 / 10.9 | 6.49e-3 / 4.58e-3 |
 
 `--wino-encode-chunk-frames N` (a multiple of 4; `wino_encode_chunk_frames` in
 a stage config) trades peak memory for speed. This table is from an earlier run
 at revision 6635a3c1d, with eager calls; its 12-frame row agrees with the eager
-column above (287 vs 285 ms, 10.9 GiB both):
+column above (287 vs 289 ms, 10.9 GiB both):
 
 | `--wino-encode-chunk-frames`, encode 1280x720, 121 frames | Time | Peak GiB |
 | --- | --- | --- |
@@ -231,20 +233,23 @@ column above (287 vs 285 ms, 10.9 GiB both):
 | 8 | 300 ms | 7.5 |
 | 4 | 342 ms | 4.7 |
 
-With two B200s under `spatial_shard_*`: decode against the reference
-spatial-shard decode (the `lossless` / `channels_last` fast path does not
-install there). The reference path does not shard encode, so each rank encodes
-the whole video. Peak is rank 0's PyTorch allocations; the symmetric-memory
-halo buffers are allocated outside PyTorch's allocator and are not included.
+With two B200s under `spatial_shard_*`, against `channels_last` in the same
+mode. `channels_last` shards decode but not encode, so each rank encodes the
+whole video. The `channels_last` call is timed eagerly and only the `wino` call
+replays a CUDA graph (the sharded benchmark's docstring says why); on this
+host a graph changes the `channels_last` time by 0.2% and the `wino` time by
+3%. Peak is rank 0's PyTorch allocations; the symmetric-memory halo buffers
+are allocated outside PyTorch's allocator and are not included.
 
-| Workload | Reference | `wino` sharded | Speedup | `wino` sharded, eager | Peak GiB, reference / `wino` |
+| Workload | `channels_last` sharded | `wino` sharded | Speedup | `wino` sharded, eager | Peak GiB, `channels_last` / `wino` |
 | --- | --- | --- | --- | --- | --- |
-| Decode 1280x720, 189 frames, `spatial_shard_height` | 3434 ms (3433-3439) | 761 ms (753-765) | 4.51x | 785 ms (782-793) | 6.2 / 3.9 |
-| Decode 1280x720, 189 frames, `spatial_shard_width` | 3341 ms (3331-3345) | 762 ms (757-766) | 4.38x | 786 ms (782-790) | 6.1 / 3.9 |
-| Encode 1280x720, 121 frames, `spatial_shard_height` | 703 ms (702-707) | 160 ms (160-162) | 4.38x | 168 ms (168-173) | 2.6 / 4.1 |
+| Decode 1280x720, 189 frames, `spatial_shard_height` | 1647 ms (1639-1649) | 768 ms (765-775) | 2.14x | 793 ms (787-800) | 8.1 / 3.9 |
+| Decode 1280x720, 189 frames, `spatial_shard_width` | 1478 ms (1474-1485) | 768 ms (766-771) | 1.92x | 789 ms (786-792) | 8.0 / 3.9 |
+| Encode 1280x720, 121 frames, `spatial_shard_height` | 706 ms (705-707) | 162 ms (161-163) | 4.35x | 169 ms (169-170) | 2.6 / 4.1 |
 
-Compare the two-GPU `wino` decode (761 ms) with the one-GPU `channels_last`
-decode (2770 ms) for the gain over the fastest configuration without `wino`.
+Against one GPU, the two-GPU `wino` decode (768 ms) is 1.70x faster than the
+one-GPU `wino` decode (1307 ms) and 3.65x faster than the one-GPU
+`channels_last` decode (2805 ms).
 
 ```bash
 # One GPU: the levels side by side
@@ -257,13 +262,15 @@ torchrun --nproc-per-node 2 -m benchmarks.diffusion.bench_wan_vae_sharded \
 ```
 
 Both benchmarks time each call by its GPU span as `torch.profiler` records it.
-By default they capture each call as a CUDA graph (one graph per rank when
-sharded) and time replays of it: the call without the host work of launching
-its kernels one by one. `--no-cuda-graph` times eager calls instead.
+By default they capture the call as a CUDA graph (the sharded one: the `wino`
+call, one graph per rank) and time replays of it: the call without the host
+work of launching its kernels one by one. `--no-cuda-graph` times eager calls
+instead.
 
 An eager call depends on how fast the host launches kernels: a sharded decode
 launches about 11,000 per rank. The `wino` decode of 1280x720, 189 frames on
-three hosts, at the same revision and with the same software:
+three hosts, from an earlier run at revision 9be1f0c23 (torch 2.14.0+cu130,
+vllm 0.34.0, the same software on all three):
 
 | Host | 1 GPU, CUDA graph | 1 GPU, eager | 2 GPUs, CUDA graph | 2 GPUs, eager | 2 GPUs, eager, no profiler |
 | --- | --- | --- | --- | --- | --- |
