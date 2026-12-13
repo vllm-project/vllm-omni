@@ -23,23 +23,18 @@ See ``images/README.md`` (utils vs helpers, no overlap).
 
 import io
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from http import HTTPStatus
 from numbers import Integral
 from typing import Any
 from urllib.parse import urlsplit
 
-import aiohttp
 import numpy as np
 import pybase64 as base64
 from fastapi import HTTPException, Request, UploadFile
 from PIL import Image
-from vllm.connections import HTTPConnection, global_http_connection
 from vllm.logger import init_logger
 from vllm.multimodal.image import open_image
-from vllm.multimodal.media import MediaConnector
-from vllm.multimodal.media.base import MediaWithBytes
-from vllm.multimodal.media.image import ImageMediaIO
 
 from vllm_omni.diffusion.model_metadata import get_diffusion_model_metadata
 from vllm_omni.entrypoints.openai.app_state import _get_diffusion_od_config
@@ -246,43 +241,19 @@ def _generated_size_str(images: list[Any], fallback: str | None) -> str | None:
     return fallback
 
 
-class _ImageEditHTTPConnection(HTTPConnection):
-    """Use vLLM downloads while retaining the image route's no-redirect policy."""
-
-    async def get_async_response(
-        self,
-        url: str,
-        *,
-        timeout: float | None = None,
-        extra_headers: Mapping[str, str] | None = None,
-        allow_redirects: bool = True,
-    ) -> aiohttp.ClientResponse:
-        response = await (
-            await global_http_connection.get_async_response(
-                url, timeout=timeout, extra_headers=extra_headers, allow_redirects=False
-            )
-        )
-        if 300 <= response.status < 400:
-            response.release()
-            raise ValueError("Image URL redirects are not supported; use the final image URL")
-        return response
-
-
-class _ImageEditMediaIO(ImageMediaIO):
-    """Decode URL bytes like uploads, without EXIF rotation or alpha compositing."""
-
-    def load_bytes(self, data: bytes) -> MediaWithBytes[Image.Image]:
-        return MediaWithBytes(open_image(io.BytesIO(data)), data)
-
-
 async def _load_input_images(
     inputs: Sequence[str | UploadFile],
     *,
     normalize_rgb: bool = True,
     allowed_media_domains: list[str] | None = None,
 ) -> list[Image.Image]:
-    """
-    convert to PIL.Image.Image list
+    """Load uploads, image data URLs, or public HTTP(S) URLs in input order.
+
+    ``allowed_media_domains`` restricts URL hostnames when nonempty. Every URL
+    also passes the shared media reader's address, redirect, byte and time
+    checks before decoding. ``normalize_rgb=False`` retains mask channels;
+    otherwise decoded images are converted to RGB without EXIF rotation.
+    Invalid, inaccessible or disallowed inputs raise ``ValueError``.
     """
     if isinstance(inputs, str):
         inputs = [inputs]
@@ -304,10 +275,6 @@ async def _load_input_images(
             except Exception as e:
                 raise ValueError(f"Invalid base64 image: {e}")
 
-        # 2. URL. Public URLs use the bounded media reader introduced on main. Keep
-        # the local test and development path on MediaConnector because its
-        # HTTP connection is also used by the existing domain and redirect
-        # checks for loopback servers.
         elif isinstance(inp, str) and inp.startswith("http"):
             hostname = urlsplit(inp).hostname
             if allowed_media_domains and hostname not in allowed_media_domains:
@@ -316,21 +283,12 @@ async def _load_input_images(
                     f"Input URL domain: {hostname}"
                 )
             try:
-                if hostname in {"localhost", "127.0.0.1", "::1"}:
-                    connector = MediaConnector(
-                        connection=_ImageEditHTTPConnection(), allowed_media_domains=allowed_media_domains
-                    )
-                    loaded = await connector.load_from_url_async(
-                        inp, _ImageEditMediaIO(image_mode=None), fetch_timeout=60
-                    )
-                    images.append(loaded.media if isinstance(loaded, MediaWithBytes) else loaded)
-                else:
-                    image_bytes = await download_media_bytes(
-                        inp,
-                        max_bytes=MAX_IMAGE_INPUT_BYTES,
-                        source="image edit input",
-                    )
-                    images.append(open_image(io.BytesIO(image_bytes)))
+                image_bytes = await download_media_bytes(
+                    inp,
+                    max_bytes=MAX_IMAGE_INPUT_BYTES,
+                    source="image edit input",
+                )
+                images.append(open_image(io.BytesIO(image_bytes)))
             except Exception as e:
                 raise ValueError(f"Failed to download image from URL {inp}: {e}") from e
 

@@ -221,6 +221,13 @@ restrictions and discovery exposure share `endpoint_policy.py`; model support
 does not override a disabled route.
 See [the public discovery contract](../../serving/capabilities.md).
 
+Image-edit URL fields share the bounded `media_input.download_media_bytes`
+reader after the route's domain allow-list check. Sources, masks and separate
+references all reject redirects and non-public addresses before decoding;
+localhost has no separate download path. Uploads and data URLs remain available
+for private inputs. The image helpers retain channel and orientation handling;
+model-owned mask validation runs before generation.
+
 ## Candidate invariants
 
 These identifiers are proposals while the document is `draft`.

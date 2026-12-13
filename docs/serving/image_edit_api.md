@@ -109,8 +109,8 @@ Content-Type: multipart/form-data
 
 #### Remote image access
 
-`url` / `url[]`, `mask_image`, and `reference_image` use vLLM's media
-downloader and honor `--allowed-media-domains`. When configured, the same
+`url` / `url[]`, `mask_image`, and `reference_image` use Omni's shared
+`download_media_bytes` reader and honor `--allowed-media-domains`. When configured, the same
 domain restriction applies to all three image roles before downloading.
 An omitted or empty domain list retains unrestricted HTTP(S) domain access;
 configure allowed domains when serving untrusted clients.
@@ -127,7 +127,8 @@ set that environment variable before starting the server to change it. A
 non-positive value disables this general image limit.
 Oversized or continuously streamed HTTP responses are rejected with a client
 error. Remote URLs must resolve to a public IP address and are fetched directly
-with a 60-second total time limit. For private media, use an upload or a data
+with a 60-second total time limit. A domain allow-list does not permit localhost
+or private IP addresses. For private media, use an upload or a data
 URL. Responses with non-identity `Content-Encoding` are rejected before decoding.
 
 ### Response Format

@@ -131,7 +131,7 @@ The image-edit request behavior includes the following changes:
 | Input | Behavior and compatibility |
 | --- | --- |
 | `mask_image` and `reference_image` form values | Multipart strings now bind as form fields and reach the handler, including data URIs and HTTP(S) URLs. Uploads remain supported. |
-| Remote `image`, `url`, `mask_image`, and `reference_image` inputs | vLLM's `MediaConnector` enforces configured `--allowed-media-domains`. An unset or empty list preserves unrestricted domains; HTTP redirects are rejected. Deployments using a nonempty allow-list must include their input hosts. |
+| Remote `image`, `url`, `mask_image`, and `reference_image` inputs | The shared `download_media_bytes` reader enforces public-address, byte and time limits after the image route checks `--allowed-media-domains`. An unset or empty list adds no domain restriction. Redirects and non-public addresses, including localhost, are rejected for every role. Use uploads or data URLs for private media. |
 | Native mask and separate reference fields | HTTP 400 when the multi-stage route cannot forward them or a model explicitly declares them unsupported. The rejection identifies fields the selected path cannot consume. |
 | Mask canvas | HTTP 400 when a declared mask contract's source-count limit or same-size requirement is violated, before generation. For Klein this requires one source image with the same dimensions as the mask. |
 
