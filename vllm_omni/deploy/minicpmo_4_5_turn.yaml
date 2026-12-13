@@ -12,6 +12,13 @@ platforms:
       connector_of_shared_memory:
         extra:
           micro_batch_size: 8
+          # Seed-TTS en ships 1007 distinct prompt-wavs while the default cache
+          # holds 16. Every miss redoes the reference setup (S3 tokens plus the
+          # CAM++ speaker embedding) inside the response, and the resulting
+          # capacity pressure shows up as queued Code2Wav requests at high
+          # concurrency. Size the cache to the working set instead.
+          token2wav_runtime_prompt_cache_size: 768
+          ref_setup_batch_size: 16
     stages:
       - stage_id: 0
         enable_prefix_caching: true
@@ -27,6 +34,11 @@ platforms:
           prompt_lookup_max: 4
       - stage_id: 1
         hf_overrides_defaults: {}
+      # Code2Wav. The default 0.15 budget is sized for a 16-entry prompt cache;
+      # with the cache sized to the working set the two replicas need headroom
+      # or they throttle admission and the queue comes straight back.
+      - stage_id: 2
+        gpu_memory_utilization: 0.30
   rocm:
     stages:
       - stage_id: 0
