@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Client-side round trip of the MiniMax H3 standalone encoder output."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from vllm.sampling_params import RequestOutputKind
@@ -11,10 +13,15 @@ from vllm_omni.data_entry_keys import flatten_payload
 from vllm_omni.entrypoints.openai.serving_run import decode_output, encode_payload
 from vllm_omni.model_executor.models.minimax_h3.conditioning import (
     MINIMAX_H3_ENCODER_LAYOUT_KEY,
+    MINIMAX_H3_ENCODER_REQUEST_KEY,
     MiniMaxH3EncoderConditioning,
 )
-from vllm_omni.model_executor.models.minimax_h3.encoder import MiniMaxH3StandaloneEncoder
+from vllm_omni.model_executor.models.minimax_h3.encoder import (
+    _MEDIA_CONDITIONING_CACHE_KEY,
+    MiniMaxH3StandaloneEncoder,
+)
 from vllm_omni.outputs.output_processor import OmniRequestState
+from vllm_omni.utils.mm_outputs import partition_flat_payload
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -125,3 +132,55 @@ def test_standalone_encoder_run_output_decodes_to_nested_payload(with_media):
         "keyframe_frame_indices",
     ):
         assert getattr(conditioning, name) == getattr(original, name)
+
+
+def test_standalone_encoder_publication_path_matches_client_contract(monkeypatch):
+    """Exercise the real make_omni_output plus runner-style client partition."""
+    original = _conditioning(False)
+    expected = original.to_omni_payload()
+    client_keys = MiniMaxH3StandaloneEncoder.omni_client_multimodal_output_keys
+
+    encoder = object.__new__(MiniMaxH3StandaloneEncoder)
+    encoder._token_tags = original.token_tags
+    encoder._component_leader = True
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None, raising=False)
+
+    info = {
+        "meta": {MINIMAX_H3_ENCODER_REQUEST_KEY: {}},
+        _MEDIA_CONDITIONING_CACHE_KEY: SimpleNamespace(
+            to_omni_components=lambda: (
+                expected["embed"]["embedding"],
+                expected["embed"]["speech_feat"],
+                expected["kv_metadata"][MINIMAX_H3_ENCODER_LAYOUT_KEY],
+            )
+        ),
+    }
+    output = encoder.make_omni_output(
+        original.hidden_states,
+        model_intermediate_buffer=[info],
+        request_sample_eligible=[True],
+    )
+
+    flat = flatten_payload(output.multimodal_outputs)
+    _, client_flat = partition_flat_payload(flat, client_keys)
+    assert set(client_flat) == set(client_keys)
+
+    state = _request_state()
+    state.add_multimodal_tensor(client_flat, mm_type=None)
+    request_output = state.make_request_output([0], None, FinishReason.LENGTH, None)
+    assert request_output is not None
+    result = decode_output(encode_payload(request_output))
+    payload = result.outputs[0].multimodal_output
+
+    features = payload["hidden_states"]["output"]
+    torch.testing.assert_close(features, expected["hidden_states"]["output"], rtol=0, atol=0)
+    torch.testing.assert_close(
+        payload["meta"]["token_role_ids"].reshape(-1),
+        expected["meta"]["token_role_ids"].reshape(-1),
+        rtol=0,
+        atol=0,
+    )
+    for key in ("embedding", "speech_feat"):
+        torch.testing.assert_close(payload["embed"][key], expected["embed"][key], rtol=0, atol=0)
+    conditioning = MiniMaxH3EncoderConditioning.from_omni_payload(payload)
+    assert conditioning.token_tags.shape[0] == features.shape[0]

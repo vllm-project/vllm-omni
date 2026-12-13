@@ -6,8 +6,12 @@ execute a DiT or decoder stage. It reuses the unified text/video/audio encoder:
 video and audio VAEs are loaded with `encode_only=True` for conditioning.
 
 !!! note "Validation status"
-    The text-encoder path has been validated. The multimodal path
-    (image/video/audio conditioning) has not yet been validated.
+    A manual `/v1/run` text-encoder request was exercised on vLLM-Omni
+    `4b63581` (v0.33.0rc1), an earlier revision than this branch. The client
+    payload contract below is covered on this revision by the synthetic
+    round-trip tests in `test_minimax_h3_run_output.py`, which use the real
+    encoder publication and runner client-key partition paths. The multimodal
+    path (image/video/audio conditioning) has not been validated end to end.
 
 ## Start the service
 
@@ -180,12 +184,3 @@ replace `payload["hidden_states_output"]` with
 `payload["hidden_states"]["output"]`, and pass the decoded payload directly to
 `MiniMaxH3EncoderConditioning.from_omni_payload`. There is only one feature
 key in the response, with no duplicate compatibility alias.
-
-The old `platforms/npu/worker/npu_ar_model_runner.py` was removed with Model
-Runner V1. Its replacement `NPUOmniARModelRunner` inherits the shared
-`worker_v2/omni_ar_model_runner.py`, which needs no changes for this encoder.
-Do not restore the V1 file.
-
-The deploy configuration is named `minimax_h3_s0_only.yaml` (digit zero),
-replacing the earlier `minimax_h3_so_only.yaml` spelling. Update explicit
-`--deploy-config` paths.
