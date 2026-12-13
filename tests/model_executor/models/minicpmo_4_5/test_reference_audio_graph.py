@@ -311,6 +311,39 @@ def test_batch_retries_an_unavailable_prefetched_reference(mocker):
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("eligible", [True, False])
+def test_single_runtime_reference_uses_warmed_frontend_or_original_extractor(mocker, eligible):
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav
+
+    backend = object.__new__(BatchedToken2Wav)
+    backend.speech_window = torch.zeros(1)
+    backend._normalized_reference_graph = object()
+    backend._prompt_features = {}
+    backend._token2wav = mocker.Mock()
+    value = torch.tensor([1])
+    backend._token2wav._prepare_prompt.return_value = (value, None, value, value)
+    key = ("runtime-ref-example", "file.wav")
+
+    def fetch(keys):
+        assert keys == [key] and torch.get_default_dtype() == torch.float32
+        if eligible:
+            backend._store_reference(key, value, value, value)
+        return eligible
+
+    staged = mocker.patch.object(BatchedToken2Wav, "_prepare_normalized_cuda_references", side_effect=fetch)
+    previous = torch.get_default_dtype()
+    try:
+        torch.set_default_dtype(torch.bfloat16)
+        output = backend.prepare_prompt(*key)
+        assert backend.prepare_prompt(*key) is output
+        assert torch.get_default_dtype() == torch.bfloat16
+    finally:
+        torch.set_default_dtype(previous)
+    staged.assert_called_once()
+    assert backend._token2wav._prepare_prompt.call_count == int(not eligible)
+
+
+@pytest.mark.cpu
 def test_warm_reference_tokenizer_submits_both_shapes_on_feature_stream(mocker):
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav import reference_dsp
     from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import BatchedToken2Wav

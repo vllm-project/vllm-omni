@@ -972,6 +972,13 @@ class BatchedToken2Wav(nn.Module):
                 torch.set_default_dtype(torch.float32)
                 with _autocast_disabled(self.speech_window.device):
                     pending = getattr(self, "_cpu_prompt_futures", {}).pop(cache_key, None)
+                    if (
+                        pending is None
+                        and prompt_cache_id.startswith("runtime-ref-")
+                        and getattr(self, "_normalized_reference_graph", None) is not None
+                        and self._prepare_normalized_cuda_references([cache_key])
+                    ):
+                        return self._prompt_features[cache_key]
                     cpu_features = pending.result() if pending is not None else None
                     if cpu_features is None:
                         values = self._token2wav._prepare_prompt(prompt_wav)
