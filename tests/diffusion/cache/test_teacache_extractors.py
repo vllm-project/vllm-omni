@@ -826,6 +826,10 @@ class _MiniMaxH3FakeAttention(nn.Module):
     class FakeBackend:
         supports_prefix_kv_slicing = False
 
+        @staticmethod
+        def get_name() -> str:
+            return "FLASH_ATTN"
+
         # Mirror AttentionBackend.supports_packed_mask_free: H3's packed
         # attention path calls attn_backend.supports_packed_mask_free() to decide
         # whether to build the padding mask. Return False so the fake exercises
