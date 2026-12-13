@@ -645,6 +645,58 @@ def test_vae_decoder_tile_grid_uses_release_geometry():
     assert vae._tile_gather_expected_hw is None
 
 
+def test_persistent_tile_gather_uses_release_geometry_across_ranks(monkeypatch):
+    from vllm_omni.diffusion.models.minimax_h3 import vae as vae_module
+    from vllm_omni.diffusion.models.minimax_h3.lightvae import H3LiteDecodeProfile
+    from vllm_omni.diffusion.models.minimax_h3.vae import MiniMaxH3VideoVAE
+
+    class _Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.decoder = torch.nn.Linear(2, 2)
+            self.vae_ratio = 16
+            self.decoder_tile_size = 256
+            self.decoder_tile_overlap_min = 64
+            self._h3_lite_decode_profile = H3LiteDecodeProfile(
+                tile_size=272,
+                tile_overlap=64,
+                long_axis_tile=208,
+                short_axis_overlap=0,
+                long_axis_overlap=16,
+                tile_layout="native",
+            )
+
+        def split_tiles(self, length, decode):
+            raise AssertionError("the release grid must not fall back to the native splitter")
+
+    vae = object.__new__(MiniMaxH3VideoVAE)
+    torch.nn.Module.__init__(vae)
+    vae.model = _Model()
+    vae._checkpoint_tile_gather = lambda tasks, num_tiles: tasks
+    vae._tile_gather_workspace = None
+    vae._tile_gather_stats = {"hits": 0, "allocs": 0, "workspace_bytes": 0}
+    vae._native_parallel_state = lambda: {"sp_process_group": None, "sp_size": 2, "sp_rank": 0}
+
+    def _fake_all_gather(out, inp, group=None):
+        out.zero_()
+
+    monkeypatch.setattr(vae_module.dist, "all_gather_into_tensor", _fake_all_gather)
+
+    latent = torch.zeros(1, 24, 9, 48, 84)
+    tasks = [torch.zeros(1, 272, 208) for _ in range(11)]
+    with vae._tile_gather_protocol(latent):
+        assert vae._tile_gather_expected_hw == (272, 208)
+        results = vae._persistent_tile_gather(tasks, 21)
+
+    assert len(results) == 21
+    assert all(tuple(t.shape) == (1, 272, 208) for t in results)
+
+    with vae._tile_gather_protocol(latent):
+        vae._persistent_tile_gather(tasks, 21)
+    assert vae._tile_gather_stats["allocs"] == 1
+    assert vae._tile_gather_stats["hits"] == 1
+
+
 def test_lightvae_decoder_tile_grid_without_profile_is_left_to_native():
     class _Model(torch.nn.Module):
         def __init__(self):

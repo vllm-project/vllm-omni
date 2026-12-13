@@ -16,6 +16,9 @@ from torch import nn
 from .checkpoint import (
     H3LiteDecodeProfile,
     H3LiteDecoderCheckpoint,
+    _check_overlap_below_tile,
+    _merge_profile,
+    _profile_from_official_config,
     convert_h3_lite_decoder_state_dict,
 )
 
@@ -136,7 +139,7 @@ def install_h3_lite_decoder(
             )
     profile = checkpoint.decode_profile
     if profile is not None:
-        profile = _merge_profile_fallback(profile, _official_profile_from_native_config(native_config))
+        profile = _merge_profile(profile, _profile_from_official_config(native_config))
     _decode_profile_updates(model, profile)
     original_blocks = decoder.transformer_blocks
     try:
@@ -169,40 +172,6 @@ def _profile_value(model: nn.Module, profile: H3LiteDecodeProfile, name: str, fa
     return value if type(value) is int else None
 
 
-def _official_profile_from_native_config(native_config: Mapping[str, object]) -> H3LiteDecodeProfile | None:
-    tile = native_config.get("vae_tile_size", native_config.get("tile_size"))
-    overlap = native_config.get("vae_tile_overlap_min", native_config.get("tile_overlap_min"))
-    if type(tile) is not int or type(overlap) is not int or tile <= 0 or overlap < 0:
-        return None
-    return H3LiteDecodeProfile(
-        tile_size=tile,
-        tile_overlap=overlap,
-        long_axis_tile=tile,
-        short_axis_overlap=overlap,
-        long_axis_overlap=overlap,
-        image_tile_size=tile,
-        image_long_axis_tile=tile,
-        tile_layout="native",
-    )
-
-
-def _merge_profile_fallback(profile: H3LiteDecodeProfile, fallback: H3LiteDecodeProfile | None) -> H3LiteDecodeProfile:
-    if fallback is None:
-        return profile
-    values = {
-        name: getattr(profile, name) if getattr(profile, name) is not None else getattr(fallback, name)
-        for name in H3LiteDecodeProfile.__dataclass_fields__
-    }
-    return H3LiteDecodeProfile(**values)
-
-
-def _require_overlap_below_tile(field: str, overlap: int | None, tile: int | None) -> None:
-    if overlap is None or tile is None:
-        return
-    if overlap >= tile:
-        raise ValueError(f"H3 Lite {field}={overlap} must be smaller than its tile size {tile}")
-
-
 def _decode_profile_updates(model: nn.Module, profile: H3LiteDecodeProfile | None) -> dict[str, object]:
     """Validate a profile and return the attributes to set, without mutating."""
     if profile is None:
@@ -230,16 +199,17 @@ def _decode_profile_updates(model: nn.Module, profile: H3LiteDecodeProfile | Non
     image_long_tile = profile.image_long_axis_tile or image_tile
     image_overlap = profile.tile_overlap if profile.tile_overlap is not None else short_overlap
 
-    _require_overlap_below_tile("decoder_short_axis_overlap", short_overlap, short_tile)
-    _require_overlap_below_tile("decoder_long_axis_overlap", long_overlap, long_tile)
+    _check_overlap_below_tile("decoder_short_axis_overlap", short_overlap, short_tile, prefix="H3 Lite ")
+    _check_overlap_below_tile("decoder_long_axis_overlap", long_overlap, long_tile, prefix="H3 Lite ")
     if short_tile is not None and short_overlap is not None and long_overlap is not None:
-        _require_overlap_below_tile(
+        _check_overlap_below_tile(
             "decoder_square_axis_overlap",
             max(short_overlap, long_overlap),
             short_tile,
+            prefix="H3 Lite ",
         )
-    _require_overlap_below_tile("decoder_image_overlap", image_overlap, image_tile)
-    _require_overlap_below_tile("decoder_image_overlap", image_overlap, image_long_tile)
+    _check_overlap_below_tile("decoder_image_overlap", image_overlap, image_tile, prefix="H3 Lite ")
+    _check_overlap_below_tile("decoder_image_overlap", image_overlap, image_long_tile, prefix="H3 Lite ")
 
     values = {
         "decoder_tile_overlap_min": short_overlap,
@@ -507,7 +477,6 @@ def _install_lightvae_tiled_decode(model: nn.Module, profile: H3LiteDecodeProfil
     if profile is None or getattr(model, "_h3_lite_tiled_decode_installed", False):
         return
     if not callable(getattr(model, "tiled_decode", None)):
-        # Profile-only unit doubles do not own the native decode entry point.
         return
     model._h3_lite_tiled_decode = model.tiled_decode
 

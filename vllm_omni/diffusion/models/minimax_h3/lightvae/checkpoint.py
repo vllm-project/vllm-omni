@@ -208,13 +208,21 @@ def _validate_profile_int(path: Path, field: str, value: object, *, allow_zero: 
     return value
 
 
-def _validate_profile_overlaps(path: Path, profile: H3LiteDecodeProfile) -> None:
-    def require(field: str, overlap: int | None, tile: int | None) -> None:
-        if overlap is None or tile is None:
-            return
-        if overlap >= tile:
-            raise ValueError(f"{path}: {field}={overlap} must be smaller than its tile size {tile}")
+def _check_overlap_below_tile(
+    field: str,
+    overlap: int | None,
+    tile: int | None,
+    *,
+    prefix: str = "",
+) -> None:
+    if overlap is None or tile is None:
+        return
+    if overlap >= tile:
+        raise ValueError(f"{prefix}{field}={overlap} must be smaller than its tile size {tile}")
 
+
+def _validate_profile_overlaps(path: Path, profile: H3LiteDecodeProfile) -> None:
+    prefix = f"{path}: "
     short_tile = profile.tile_size
     short_overlap = profile.short_axis_overlap if profile.short_axis_overlap is not None else profile.tile_overlap
     long_tile = profile.long_axis_tile if profile.long_axis_tile is not None else short_tile
@@ -223,13 +231,17 @@ def _validate_profile_overlaps(path: Path, profile: H3LiteDecodeProfile) -> None
     image_long_tile = profile.image_long_axis_tile if profile.image_long_axis_tile is not None else image_tile
     image_overlap = profile.tile_overlap if profile.tile_overlap is not None else short_overlap
 
-    require("student_short_axis_overlap", short_overlap, short_tile)
-    require("student_long_axis_overlap", long_overlap, long_tile)
-    require("student_tile_overlap", image_overlap, image_tile)
-    require("student_tile_overlap", image_overlap, image_long_tile)
+    _check_overlap_below_tile("student_short_axis_overlap", short_overlap, short_tile, prefix=prefix)
+    _check_overlap_below_tile("student_long_axis_overlap", long_overlap, long_tile, prefix=prefix)
+    _check_overlap_below_tile("student_tile_overlap", image_overlap, image_tile, prefix=prefix)
+    _check_overlap_below_tile("student_tile_overlap", image_overlap, image_long_tile, prefix=prefix)
 
 
-def _profile_from_official_config(path: Path, raw: Mapping[str, object]) -> H3LiteDecodeProfile | None:
+def _profile_from_official_config(
+    raw: Mapping[str, object],
+    *,
+    path: Path | None = None,
+) -> H3LiteDecodeProfile | None:
     """Build a fallback profile from the official H3 VAE config.
 
     The official component stores ``vae_tile_size`` / ``vae_tile_overlap_min``
@@ -237,15 +249,23 @@ def _profile_from_official_config(path: Path, raw: Mapping[str, object]) -> H3Li
     can point ``vae_path`` at either the component directory or a converted
     config. If the config does not contain tiling fields, return ``None`` and
     let the native loader keep its own defaults.
+
+    With ``path`` set, invalid values raise with the checkpoint location; without
+    it (the native install path), an invalid config yields ``None``.
     """
+
     tile = raw.get("vae_tile_size", raw.get("tile_size"))
     overlap = raw.get("vae_tile_overlap_min", raw.get("tile_overlap_min"))
     if tile is None and overlap is None:
         return None
-    tile = _validate_profile_int(path, "vae_tile_size", tile, allow_zero=False)
-    overlap = _validate_profile_int(path, "vae_tile_overlap_min", overlap, allow_zero=True)
-    if tile is None or overlap is None:
-        return None
+    if path is None:
+        if type(tile) is not int or type(overlap) is not int or tile <= 0 or overlap < 0:
+            return None
+    else:
+        tile = _validate_profile_int(path, "vae_tile_size", tile, allow_zero=False)
+        overlap = _validate_profile_int(path, "vae_tile_overlap_min", overlap, allow_zero=True)
+        if tile is None or overlap is None:
+            return None
     return H3LiteDecodeProfile(
         tile_size=tile,
         tile_overlap=overlap,
@@ -377,7 +397,7 @@ def _read_diffusers_directory(
                 state[name] = tensor
     if not state:
         raise ValueError(f"{path}: no decoder or post_quant_conv tensors found")
-    official_profile = _profile_from_official_config(path, raw)
+    official_profile = _profile_from_official_config(raw, path=path)
     return config, kept, state, _read_decode_profile(path, fallback=official_profile)
 
 
