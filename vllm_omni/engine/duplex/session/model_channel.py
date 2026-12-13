@@ -88,6 +88,13 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+@dataclass(frozen=True, slots=True)
+class _PlaybackBoundary:
+    turn_id: int
+    seq: int
+    audio_start_ms: int | None
+
+
 @dataclass(slots=True)
 class _PendingTTSSegment:
     """PCM observed before its Stage-0 SPEAK decision reaches the mailbox."""
@@ -263,6 +270,10 @@ class ModelChannel:
         interruption_payload = getattr(ctx.plugin, "interruption_payload", None)
         self._tracks_unit_playback = interruption_payload is not None and interruption_payload() is not None
         self._pending_tts: deque[_PendingTTSSegment] = deque()
+        # Settled prefix in submission order. Real LISTEN needs no boundary;
+        # consecutive inaudible units share the first one's rollback point.
+        self._playback_boundaries: deque[_PlaybackBoundary] = deque()
+        self._ledger_epoch: int | None = None
         self._input_transcriptions: dict[str, CommittedInputContinuation] = {}
         self._deferred_text_listen: tuple[int, dict[str, object]] | None = None
 
@@ -698,10 +709,16 @@ class ModelChannel:
                     if isinstance(mib, dict) and isinstance(mib.get("duplex"), dict):
                         # The window can forget eviction history older than every
                         # possible playback rollback in this epoch.
-                        floor = self._ctx.run.submitted_unit_ledger[0].seq - 1
+                        first_live_seq = self._ctx.run.submitted_unit_ledger[0].seq
+                        boundaries = self._playback_boundaries
+                        floor = (boundaries[0].seq if boundaries else first_live_seq) - 1
+                        window_playback: dict[str, object] = {"playback_rollback_floor_seq": floor}
+                        # Settled LISTENs after the latest boundary cannot start a rollback.
+                        if boundaries and boundaries[-1].seq + 1 < first_live_seq:
+                            window_playback["playback_rollback_idle_range"] = (boundaries[-1].seq + 1, first_live_seq)
                         prompt["model_intermediate_buffer"] = {
                             **mib,
-                            "duplex": {**mib["duplex"], "playback_rollback_floor_seq": floor},
+                            "duplex": {**mib["duplex"], **window_playback},
                         }
                 runtime_patch = self._ctx.plugin.runtime_patch_for_submitted_prompt(prompt)
                 submission = DuplexStageSubmission(
@@ -749,6 +766,7 @@ class ModelChannel:
                 self._ctx.plugin.commit_append_plan(request_id)
                 if interruption:
                     self._ctx.run.submitted_unit_ledger.clear()
+                    self._playback_boundaries.clear()
                     self._pending_tts.clear()
                 else:
                     self.prune_submitted_unit_ledger()
@@ -2552,8 +2570,10 @@ class ModelChannel:
         if not self._tracks_unit_playback or not self._ctx.session.capabilities.emits_audio:
             return None
         ledger = run.submitted_unit_ledger
-        if ledger and ledger[0].epoch != epoch:
+        if self._ledger_epoch != epoch:
+            self._ledger_epoch = epoch
             ledger.clear()
+            self._playback_boundaries.clear()
             self._pending_tts.clear()
         interrupted = run.interrupted_through_turn
         if interrupted is not None and interrupted[0] == epoch:
@@ -2586,71 +2606,44 @@ class ModelChannel:
         self._pending_tts = retained
 
     def prune_submitted_unit_ledger(self) -> None:
-        """Evict only settled/acknowledged prefix entries past 128 units."""
+        """Compact settled entries, retaining rewind points for the latest playback owner."""
         ledger = self._ctx.run.submitted_unit_ledger
-        if len(ledger) <= 128:
-            return
         session = self._ctx.session
-        # A later Stage-0 decision still consumes this entry in wire order.
-        if ledger[0].epoch == session.epoch and ledger[0].stage0_decided is None:
+        # Cancellation clears the playback cursor before its ordered control
+        # runs. Keep the captured turn available until that control is accepted.
+        if self._ctx.run.interruption_pending or not ledger or self._ledger_epoch != session.epoch:
             return
-        playback = session.playback
-        cutoff = session.playback_rollback_cutoff_ms
-        playback_uncommitted = (
-            cutoff is not None or max(playback.sent_ms, playback.generated_ms) > playback.committed_ms
-        )
-        min_keep_turn = session.turn_id
-        if session.active_response_turn_id is not None:
-            min_keep_turn = min(min_keep_turn, session.active_response_turn_id)
-        if playback_uncommitted and session.last_response_turn_id is not None:
-            min_keep_turn = min(min_keep_turn, session.last_response_turn_id)
-        if ledger[0].turn_id < min_keep_turn:
-            for u in ledger:
-                if u.epoch == session.epoch and u.stage0_decided == "speak" and not u.audio_completed:
-                    min_keep_turn = min(min_keep_turn, u.turn_id)
-        playback_owner_turn = (
-            session.active_response_turn_id
-            if session.active_response_turn_id is not None
-            else session.last_response_turn_id
-        )
-        acked_ms = cutoff if cutoff is not None else max(playback.played_ms, playback.committed_ms)
-        last_heard_seq = None
-        while len(ledger) > 128:
-            head = ledger[0]
-            if head.epoch == session.epoch and head.stage0_decided is None:
+        if ledger[0].stage0_decided is None:
+            return
+        owner_turn = session.active_response_turn_id
+        if owner_turn is None:
+            owner_turn = session.last_response_turn_id
+        min_turn = session.turn_id if owner_turn is None else min(session.turn_id, owner_turn)
+        if ledger[0].turn_id < min_turn:
+            for unit in ledger:
+                if unit.epoch == session.epoch and unit.stage0_decided == "speak" and not unit.audio_completed:
+                    min_turn = min(min_turn, unit.turn_id)
+        boundaries = self._playback_boundaries
+        while boundaries and boundaries[0].turn_id < min_turn:
+            boundaries.popleft()
+        count = 0
+        while count < len(ledger) - 128:
+            head = ledger[count]
+            if head.stage0_decided is None:
                 break
-            if head.epoch != session.epoch or head.turn_id < min_keep_turn:
-                ledger.pop(0)
-                continue
-            if head.stage0_decided == "listen":
-                if head.silence_continuation:
-                    if last_heard_seq is None:
-                        # A later audible unit seals every preceding synthetic LISTEN.
-                        last_heard_seq = next(
-                            (
-                                u.seq
-                                for u in reversed(ledger)
-                                if u.epoch == session.epoch
-                                and u.turn_id == playback_owner_turn
-                                and u.audio_start_ms is not None
-                                and (not session.playback_ack_received or u.audio_start_ms < acked_ms)
-                            ),
-                            0,
-                        )
-                    if head.seq > last_heard_seq:
-                        break
-                ledger.pop(0)
-                continue
-            if (
-                session.playback_ack_received
-                and head.turn_id == playback_owner_turn
-                and head.audio_completed
-                and head.audio_start_ms is not None
-                and head.audio_start_ms < acked_ms
-            ):
-                ledger.pop(0)
-                continue
-            break
+            if head.turn_id >= min_turn and (head.stage0_decided != "listen" or head.silence_continuation):
+                if head.stage0_decided != "listen" and not head.audio_completed:
+                    break
+                if (
+                    head.audio_start_ms is not None
+                    or not boundaries
+                    or boundaries[-1].turn_id != head.turn_id
+                    or boundaries[-1].audio_start_ms is not None
+                ):
+                    boundaries.append(_PlaybackBoundary(head.turn_id, head.seq, head.audio_start_ms))
+            count += 1
+        if count:
+            del ledger[:count]
 
     def _advance_queued_unit_turns(self, turn_id: int) -> None:
         """Advance undecided inputs together when their model turn overtakes the input fence."""
@@ -2894,9 +2887,17 @@ class ModelChannel:
                 pending = next(segments, None)
             if turn_id < snapshot.active_turn:
                 continue
-            if audio_start_ms is not None and (not snapshot.ack_received or audio_start_ms < snapshot.acked_ms):
-                break
+            if snapshot.heard(audio_start_ms):
+                return keep_seq
             keep_seq = max(0, unit.seq - 1)
+        if self._ledger_epoch != snapshot.epoch:
+            return keep_seq
+        for boundary in reversed(self._playback_boundaries):
+            if boundary.turn_id < snapshot.active_turn:
+                continue
+            if snapshot.heard(boundary.audio_start_ms):
+                break
+            keep_seq = boundary.seq - 1
         return keep_seq
 
     def silence_continuation_is_stale(

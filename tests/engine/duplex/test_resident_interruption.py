@@ -932,7 +932,10 @@ async def test_post_end_of_turn_playing_interrupt_and_turn2_ack_latch_roll_back_
 @pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
 @pytest.mark.parametrize("interrupt", [commands.ClearOutputAudio, commands.BargeIn])
 @pytest.mark.parametrize("cutoff,expected_seq", [(0, 0), (1000, 1)])
-async def test_hard_truncate_after_response_done_retains_rollback_boundary(h, interrupt, cutoff, expected_seq):
+@pytest.mark.parametrize("signal_turn", [False, True])
+async def test_hard_truncate_after_response_done_retains_rollback_boundary(
+    h, interrupt, cutoff, expected_seq, signal_turn
+):
     await h.run(append_audio())
     await h.run(append_audio())
     request_id = h.stage0_request_id()
@@ -943,8 +946,19 @@ async def test_hard_truncate_after_response_done_retains_rollback_boundary(h, in
             stage_id=2,
         )
     response_id = find(events, "response.done").response_id
-    stopped = await h.run(commands.TruncateItem(item_id=f"item_{response_id}", audio_end_ms=cutoff))
-    assert "error" not in types(stopped)
+    item_id = f"item_{response_id}"
+    if signal_turn:
+        invalid = await h.run(
+            commands.SignalTurn(event="conversation.item.truncate", signal_payload={"item_id": item_id}, event_id="bad")
+        )
+        assert find(invalid, "error").related_event_id == "bad"
+        command = commands.SignalTurn(
+            event="conversation.item.truncate", signal_payload={"item_id": item_id, "audio_end_ms": cutoff}
+        )
+    else:
+        command = commands.TruncateItem(item_id=item_id, audio_end_ms=cutoff)
+    stopped = await h.run(command)
+    assert types(stopped) == ["conversation.item.truncated", "playback.acknowledged"]
     assert h.session.playback.sent_ms == 0
     await h.run(commands.AckPlayback(response_id=response_id, played_ms=2000))
     interrupted = await h.run(interrupt())
@@ -956,6 +970,40 @@ async def test_hard_truncate_after_response_done_retains_rollback_boundary(h, in
     await h.deliver_and_settle(_control(request_id), stage_id=0, segment_finished=True, model_turn_id=1)
     await h.run(commands.ClearOutputAudio())
     assert len(h.port.submissions) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
+async def test_final_ack_then_hard_truncate_reaches_evicted_playback_boundaries(h):
+    count = 132
+    for i in range(1, count + 1):
+        h.submit(append_audio())
+        await h.settle(idle_s=0)
+        request_id = h.stage0_request_id()
+        h.deliver(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+        await h.settle(idle_s=0)
+        h.deliver(
+            tts_output(
+                request_id, samples=i * 240, text="x " * i, tts_is_last_chunk=True, turn_end=i == count, turn_id=0
+            ),
+            stage_id=2,
+        )
+        events = await h.settle(idle_s=0)
+        if i == 1:
+            response_id = find(events, "response.created").response_id
+        h.submit(commands.AckPlayback(response_id=response_id, played_ms=i * 10))
+        await h.settle(idle_s=0)
+    assert find(events, "response.done").response_id == response_id
+    assert h.runner.run.submitted_unit_ledger[0].seq == 5
+    # The window can still be asked to restore sampling history before unit 1.
+    assert h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["playback_rollback_floor_seq"] == 0
+    for cutoff, expected in [(30, 3), (11, 2), (10, 1), (0, 0)]:
+        stopped = await h.run(commands.TruncateItem(item_id=f"item_{response_id}", audio_end_ms=cutoff))
+        assert "error" not in types(stopped)
+        snapshot = h.runner.model.capture_interruption_playback_snapshot()
+        assert h.runner.model.resolve_interruption_rollback_seq(snapshot) == expected
+    await h.run(commands.BargeIn())
+    assert h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]["rollback_after_seq"] == 0
 
 
 @pytest.mark.asyncio
@@ -972,17 +1020,29 @@ async def test_heard_unit_then_synthetic_listen_is_rolled_back(h, mocker, ledger
         tts_output(request_id, samples=24000, text="heard", tts_is_last_chunk=True, turn_id=0), stage_id=2
     )
     await h.run(commands.AckPlayback(response_id=find(events, "response.created").response_id, played_ms=1000))
+    await h.run(commands.UpdateSession(patch={"extra_body": {"silence_continuation": False}}))
     await h.deliver_and_settle(
         _stage0(request_id, [LISTEN], "", stop=True), stage_id=0, segment_finished=True, model_turn_id=0
     )
     unit = h.runner.run.submitted_unit_ledger[1]
     assert unit.silence_continuation and unit.stage0_decided == "listen"
     if ledger_pressure:
-        model = h.runner.model
-        for seq in range(h.runner.run.submitted_unit_ledger[-1].seq + 1, 140):
-            model._record_submitted_unit(epoch=h.session.epoch, seq=seq, turn_id=0, silence_continuation=True)
-        model.prune_submitted_unit_ledger()
-        assert h.runner.run.submitted_unit_ledger[0].seq == unit.seq
+        for _ in range(2):
+            for _ in range(130):
+                h.submit(append_audio(is_speech=False))
+            await h.settle()
+            for _ in range(130):
+                h.deliver(
+                    _stage0(request_id, [LISTEN], "", stop=True), stage_id=0, segment_finished=True, model_turn_id=0
+                )
+            await h.settle()
+        await h.run(append_audio(is_speech=False))
+        ledger = h.runner.run.submitted_unit_ledger
+        assert len(ledger) == 128 and ledger[-1].seq == 263
+        duplex = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]
+        assert duplex["playback_rollback_floor_seq"] == 0
+        start, stop = duplex["playback_rollback_idle_range"]
+        assert start == 3 and stop > 128
     await h.run(commands.CancelResponse())
     payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
     assert payload["rollback_after_seq"] == 1

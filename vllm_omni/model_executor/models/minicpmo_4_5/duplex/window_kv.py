@@ -922,8 +922,12 @@ class MiniCPMO45SchedulerWindowPolicy:
                     sliced_rec["is_interruption"] = bool(u.get("is_interruption", False))
                 new_units.append(sliced_rec)
         floor = duplex.get("playback_rollback_floor_seq", seq)
-        record_window_eviction(session, evicted_units, floor)
-        duplex["stage0_reanchor"]["playback_rollback_floor_seq"] = floor
+        idle = duplex.get("playback_rollback_idle_range", (0, 0))
+        record_window_eviction(session, evicted_units, floor, range(*idle))
+        duplex["stage0_reanchor"].update(
+            playback_rollback_floor_seq=floor,
+            playback_rollback_idle_range=idle,
+        )
         session._minicpmo45_window_units = new_units
         session._minicpmo45_reanchor_sink_end = plan.sink_end
 

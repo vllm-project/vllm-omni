@@ -1071,6 +1071,12 @@ for queue updates and the final validity check before delivery.
   stays after the last unit with any acknowledged audio, or any emitted audio
   before the first acknowledgement. A hard truncate retains its cutoff for the
   latest response even after generation ends and its playback cursor is released.
+  The native truncate signal uses the same validation and playback update as
+  the Realtime item command. Beyond the most recent 128 submissions, settled
+  units contribute only their audio start and input sequence, or the first
+  synthetic boundary in a silent stretch. Real LISTENs in that stretch add no
+  rollback points. The scheduler and worker retain the earlier sampling
+  checkpoints needed for a backward truncate and release the settled idle range.
   Each unit enters the ledger before stage
   submission so early outputs can identify it. A failed submission removes
   its entry. When PCM arrives before the Stage-0 decisions, the session matches

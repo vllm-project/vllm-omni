@@ -839,6 +839,7 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence(interruption):
                 "data_plane": True,
                 "seq": 82,
                 "playback_rollback_floor_seq": 3,
+                "playback_rollback_idle_range": (8, 13),
                 "payload": {"duplex_interruption": interruption},
                 "runtime_config": {
                     "duplex_first_append_context_tokens": prefix_tokens,
@@ -879,7 +880,7 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence(interruption):
 
     first_full_seq = (plan.sink_end - prefix_tokens + 99) // 100 + 1
     last_full_seq = (plan.moved_from - prefix_tokens) // 100
-    eligible = range(max(4, first_full_seq), last_full_seq + 1)
+    eligible = [seq for seq in range(max(4, first_full_seq), last_full_seq + 1) if seq not in range(8, 13)]
     assert list(session._minicpmo45_evicted_previous) == list(eligible)
     assert worker_state.evicted_sampling_history == {seq: [seq - 1] for seq in eligible}
 
@@ -1660,6 +1661,28 @@ def rollback_runtime():
     runtime.chunk_tts_eos_token_id = 151721
     runtime._embed_token = lambda tok: torch.full((1, 8), float(tok % 97))
     return runtime
+
+
+def test_long_passive_listen_releases_evicted_scheduler_and_worker_checkpoints():
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import record_window_eviction
+
+    session = SimpleNamespace()
+    worker = _MiniCPMO45Stage0SessionState(session_id="passive")
+    for seq in range(1, 301):
+        # Window eviction leads the session's settled prefix by 128 units.
+        idle_stop = max(3, seq - 127)
+        record_window_eviction(session, [{"seq": seq}], 0, range(3, idle_stop))
+        MiniCPMO45Stage0DuplexRuntime._retain_evicted_history(
+            worker,
+            [_MiniCPMO45WindowUnit([], [], seq=seq, history_before=[seq])],
+            {
+                "playback_rollback_floor_seq": 0,
+                "playback_rollback_idle_range": (3, idle_stop),
+            },
+        )
+    expected = [1, 2, *range(173, 301)]
+    assert list(session._minicpmo45_evicted_previous) == list(worker.evicted_sampling_history) == expected
+    assert worker.evicted_sampling_history[1] == [1]
 
 
 @pytest.mark.parametrize("keep_seq,baseline,use_manager", [(0, [90, 91], False), (0, [], True), (1, [90, 91], False)])

@@ -62,6 +62,9 @@ class InterruptionPlaybackSnapshot:
     ack_received: bool
     acked_ms: int
 
+    def heard(self, audio_start_ms: int | None) -> bool:
+        return audio_start_ms is not None and (not self.ack_received or audio_start_ms < self.acked_ms)
+
 
 @dataclass(slots=True)
 class DuplexRunState:

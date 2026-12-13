@@ -7,7 +7,6 @@ import base64
 import copy
 import os
 import time
-from collections import OrderedDict
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
@@ -29,6 +28,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     MiniCPMO45DuplexPolicy,
     MiniCPMO45TurnState,
 )
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import EvictionCheckpoints
 
 if TYPE_CHECKING:
     import torch
@@ -232,7 +232,7 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     context_suffix_token_ids: list[int] = field(default_factory=list)
     window_units: list[_MiniCPMO45WindowUnit] = field(default_factory=list)
     # Sampling history before evicted units still eligible for playback rollback.
-    evicted_sampling_history: OrderedDict[int, list[int] | None] = field(default_factory=OrderedDict)
+    evicted_sampling_history: EvictionCheckpoints[list[int] | None] = field(default_factory=EvictionCheckpoints)
     window_enabled: bool = False
     window_previous_ids: list[int] = field(default_factory=list)
     window_previous_marker: list[int] = field(default_factory=list)
@@ -1445,12 +1445,11 @@ class MiniCPMO45Stage0DuplexRuntime:
         floor = plan.get("playback_rollback_floor_seq")
         if not evicted or not isinstance(floor, int):
             return
-        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import prune_eviction_checkpoints
-
+        idle = range(*plan.get("playback_rollback_idle_range", (0, 0)))
         history = state.evicted_sampling_history
-        prune_eviction_checkpoints(history, floor)
+        history.prune(floor, idle)
         for unit in evicted:
-            if unit.seq is not None and unit.seq > floor:
+            if unit.seq is not None and unit.seq > floor and unit.seq not in idle:
                 history[unit.seq] = unit.history_before
 
     def _filler_units(self, lengths: list[Any], count: int) -> list[_MiniCPMO45WindowUnit]:

@@ -62,7 +62,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 try:
     from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import INTERRUPTION_KEY
@@ -479,16 +479,31 @@ def basic_window_eviction(
     return drop_count, dropped_len
 
 
-def prune_eviction_checkpoints(checkpoints: OrderedDict[int, Any], floor: int) -> None:
-    """Release expired snapshots in eviction order without scanning the live playback backlog."""
-    while checkpoints and next(iter(checkpoints)) <= floor:
-        checkpoints.popitem(last=False)
+_Checkpoint = TypeVar("_Checkpoint")
+
+
+class EvictionCheckpoints(OrderedDict[int, _Checkpoint]):
+    """Sampling or context history still reachable by a playback rollback."""
+
+    _idle_stop = 0
+
+    def prune(self, floor: int, idle: range) -> None:
+        while self and next(iter(self)) <= floor:
+            self.popitem(last=False)
+        if self and idle:
+            # Each newly settled sequence is visited at most once as the gap grows.
+            stop = min(idle.stop, next(reversed(self)) + 1)
+            for seq in range(max(idle.start, self._idle_stop), stop):
+                self.pop(seq, None)
+        if idle:
+            self._idle_stop = idle.stop
 
 
 def record_window_eviction(
     session: Request,
     evicted: list[dict[str, Any]],
     floor: int,
+    idle: range,
     *,
     previous_max: int | None = None,
 ) -> list[int]:
@@ -498,11 +513,11 @@ def record_window_eviction(
         return previous
     checkpoints = getattr(session, "_minicpmo45_evicted_previous", None)
     if checkpoints is None:
-        checkpoints = session._minicpmo45_evicted_previous = OrderedDict()
-    prune_eviction_checkpoints(checkpoints, floor)
+        checkpoints = session._minicpmo45_evicted_previous = EvictionCheckpoints()
+    checkpoints.prune(floor, idle)
     for unit in evicted:
         unit_seq = unit.get("seq")
-        if isinstance(unit_seq, int) and unit_seq > floor:
+        if isinstance(unit_seq, int) and unit_seq > floor and unit_seq not in idle:
             checkpoints[unit_seq] = previous
         if previous_max is not None:
             previous = (previous + unit["generated_token_ids"])[-previous_max:] if previous_max > 0 else []
@@ -632,7 +647,8 @@ def prepare_stage0_window(
         drop_count = max(0, len(units) - max_units)
         dropped_len = sum(int(unit["length"]) for unit in units[:drop_count])
     floor = duplex.get("playback_rollback_floor_seq", seq)
-    previous = record_window_eviction(session, units[:drop_count], floor, previous_max=previous_max)
+    idle = duplex.get("playback_rollback_idle_range", (0, 0))
+    previous = record_window_eviction(session, units[:drop_count], floor, range(*idle), previous_max=previous_max)
     if mode == "context":
         marker = [
             int(token_id)
@@ -678,6 +694,7 @@ def prepare_stage0_window(
         "mode": mode,
         "drop_units": drop_count,
         "playback_rollback_floor_seq": floor,
+        "playback_rollback_idle_range": idle,
         "dropped_tokens": dropped_len,
         "previous_token_ids": previous_ids,
         "previous_marker_token_ids": marker_ids,

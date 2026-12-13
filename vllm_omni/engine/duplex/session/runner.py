@@ -53,11 +53,13 @@ from vllm_omni.engine.duplex.commands import (
     CreateResponse,
     DeleteItem,
     DuplexCommand,
+    DuplexCommandError,
     GetSessionStats,
     Heartbeat,
     SignalTurn,
     TruncateItem,
     UpdateSession,
+    command_from_realtime,
 )
 from vllm_omni.engine.duplex.config import (
     FUNCTION_CALL_INTERRUPT_POLICY_KEY,
@@ -1322,6 +1324,12 @@ class DuplexSessionRunner:
     async def _on_command(self, command: DuplexCommand) -> None:
         session = self.session
         projector = self._require_projector()
+        if isinstance(command, SignalTurn) and command.event == "conversation.item.truncate":
+            try:
+                command = command_from_realtime({**command.payload(), "event_id": command.event_id})
+            except DuplexCommandError as exc:
+                self._emit_error(exc.code, str(exc), event_id=exc.event_id)
+                return
         if isinstance(command, AppendAudio):
             # The manager charged the wire size (audio + video) at admission.
             # Keep it charged across decoding/VAD and release it once: at the
