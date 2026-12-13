@@ -12,7 +12,7 @@ Deploy either the DMDR or NFT checkpoint on one Ascend 910C Die (64 GiB) in eage
 | Reference voice cloning | Text in `input` plus `ref_audio` and its exact transcript in `ref_text` | Complete 24 kHz mono WAV |
 
 Both tasks use `/v1/audio/speech` and accept a request `seed`. Choose the downloaded merged `dmdr/` or `nft/` directory at startup.
-When no seed is supplied, the pipeline uses `1024`. Pass a different seed to vary the output.
+The serving engine assigns a random seed when the request omits it. Pass an explicit seed to reproduce the output.
 
 ## Software environment
 
