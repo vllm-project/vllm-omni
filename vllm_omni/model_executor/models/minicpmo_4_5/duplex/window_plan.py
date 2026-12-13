@@ -60,7 +60,7 @@ unit in the sink page.
 
 from __future__ import annotations
 
-from collections import deque
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -479,6 +479,36 @@ def basic_window_eviction(
     return drop_count, dropped_len
 
 
+def prune_eviction_checkpoints(checkpoints: OrderedDict[int, Any], floor: int) -> None:
+    """Release expired snapshots in eviction order without scanning the live playback backlog."""
+    while checkpoints and next(iter(checkpoints)) <= floor:
+        checkpoints.popitem(last=False)
+
+
+def record_window_eviction(
+    session: Request,
+    evicted: list[dict[str, Any]],
+    floor: int,
+    *,
+    previous_max: int | None = None,
+) -> list[int]:
+    """Retain rollback boundaries for evicted units still owned by playback."""
+    previous = list(getattr(session, "_minicpmo45_window_previous_token_ids", ())) if previous_max is not None else []
+    if not evicted:
+        return previous
+    checkpoints = getattr(session, "_minicpmo45_evicted_previous", None)
+    if checkpoints is None:
+        checkpoints = session._minicpmo45_evicted_previous = OrderedDict()
+    prune_eviction_checkpoints(checkpoints, floor)
+    for unit in evicted:
+        unit_seq = unit.get("seq")
+        if isinstance(unit_seq, int) and unit_seq > floor:
+            checkpoints[unit_seq] = previous
+        if previous_max is not None:
+            previous = (previous + unit["generated_token_ids"])[-previous_max:] if previous_max > 0 else []
+    return previous
+
+
 def prepare_stage0_window(
     session: Request,
     update: StreamingUpdate,
@@ -586,7 +616,7 @@ def prepare_stage0_window(
             session._minicpmo45_window_previous_token_ids = list(carry.get("previous", ()))
     drop_count = 0
     dropped_len = 0
-    checkpoint_count = 0
+    previous_max = None
 
     if mode == "basic":
         eviction = basic_window_eviction(units, projected_len, window)
@@ -601,21 +631,9 @@ def prepare_stage0_window(
             return False
         drop_count = max(0, len(units) - max_units)
         dropped_len = sum(int(unit["length"]) for unit in units[:drop_count])
-        previous = list(getattr(session, "_minicpmo45_window_previous_token_ids", ()))
-        # Only input identities still owned by the playback ledger can be
-        # rolled back. Preserve their bounded text prefixes, never their KV.
-        checkpoints = getattr(session, "_minicpmo45_evicted_previous", None)
-        if checkpoints is None:
-            checkpoints = session._minicpmo45_evicted_previous = deque()
-        floor = duplex.get("playback_rollback_floor_seq", seq)
-        while checkpoints and checkpoints[0][0] <= floor:
-            checkpoints.popleft()
-        for unit in units[:drop_count]:
-            unit_seq = unit.get("seq")
-            if isinstance(unit_seq, int) and unit_seq > floor:
-                checkpoints.append((unit_seq, previous))
-            previous = (previous + unit["generated_token_ids"])[-previous_max:] if previous_max > 0 else []
-        checkpoint_count = len(checkpoints)
+    floor = duplex.get("playback_rollback_floor_seq", seq)
+    previous = record_window_eviction(session, units[:drop_count], floor, previous_max=previous_max)
+    if mode == "context":
         marker = [
             int(token_id)
             for token_id in runtime_config.get("duplex_window_previous_marker_token_ids", ())
@@ -659,13 +677,12 @@ def prepare_stage0_window(
         "replace": True,
         "mode": mode,
         "drop_units": drop_count,
+        "playback_rollback_floor_seq": floor,
         "dropped_tokens": dropped_len,
         "previous_token_ids": previous_ids,
         "previous_marker_token_ids": marker_ids,
         "replacement_prompt_len": replacement_len,
     }
-    if mode == "context":
-        duplex["stage0_window"]["evicted_checkpoint_count"] = checkpoint_count
     if carried_units:
         duplex["stage0_window"]["carried_units"] = len(carried_units)
         duplex["stage0_window"]["carried_unit_lengths"] = [int(unit["length"]) for unit in carried_units]

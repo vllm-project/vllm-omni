@@ -3200,12 +3200,20 @@ class DuplexSessionRunner:
             and (payload := self.plugin.interruption_payload()) is not None
         ):
             return False
-        if reason == "output_audio_buffer_clear" and self._resident_output_drained():
+        playback_snapshot = self.model.capture_interruption_playback_snapshot()
+        if (
+            reason == "output_audio_buffer_clear"
+            and self._resident_output_drained()
+            and (
+                session.playback_rollback_cutoff_ms is None
+                or playback_snapshot is None
+                or self.model.resolve_interruption_rollback_seq(playback_snapshot) is None
+            )
+        ):
             # The resident request outlives playback. Clearing a drained
             # reply only owes the client its acknowledgement.
             self._emit_events([OutputAudioCleared(response_id=session.last_response_id)])
             return True
-        playback_snapshot = self.model.capture_interruption_playback_snapshot()
         self.run.pending_interruptions += 1
         self.model_state.clear_continuation()
         self._deferred_silence = None

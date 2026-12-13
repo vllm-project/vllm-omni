@@ -768,7 +768,7 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence(interruption):
         num_prompt_tokens=initial_computed,
         num_computed_tokens=initial_computed,
         _minicpmo45_window_open_start=open_start_initial,
-        _minicpmo45_window_units=[{"length": 100, "generated_token_ids": [1] * 10} for _ in range(80)],
+        _minicpmo45_window_units=[{"seq": seq, "length": 100, "generated_token_ids": [1] * 10} for seq in range(1, 81)],
     )
 
     worker_state = _MiniCPMO45Stage0SessionState(
@@ -780,8 +780,10 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence(interruption):
             _MiniCPMO45WindowUnit(
                 embeds=[torch.zeros(1, 10)] * 100,
                 token_ids=list(range(100)),
+                seq=seq,
+                history_before=[seq - 1],
             )
-            for _ in range(80)
+            for seq in range(1, 81)
         ],
     )
 
@@ -791,7 +793,8 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence(interruption):
         model_intermediate_buffer={
             "duplex": {
                 "data_plane": True,
-                "seq": 2,
+                "seq": 82,
+                "playback_rollback_floor_seq": 3,
                 "payload": {"duplex_interruption": interruption},
                 "runtime_config": {
                     "duplex_first_append_context_tokens": prefix_tokens,
@@ -830,6 +833,12 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence(interruption):
     worker_helper._embed_token = lambda tok: torch.zeros(1, 10)
     worker_helper._evict_window_units_for_reanchor(worker_state, stage0_reanchor)
 
+    first_full_seq = (plan.sink_end - prefix_tokens + 99) // 100 + 1
+    last_full_seq = (plan.moved_from - prefix_tokens) // 100
+    eligible = range(max(4, first_full_seq), last_full_seq + 1)
+    assert list(session._minicpmo45_evicted_previous) == list(eligible)
+    assert worker_state.evicted_sampling_history == {seq: [seq - 1] for seq in eligible}
+
     # Finalize the completed turn on the worker
     stage0_window = update_reanchor.model_intermediate_buffer["duplex"]["stage0_window"]
     unclosed_prompt_len = (initial_computed + 1 + 2 - open_start_initial) - 3
@@ -852,7 +861,7 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence(interruption):
         model_intermediate_buffer={
             "duplex": {
                 "data_plane": True,
-                "seq": 3,
+                "seq": 83,
                 "runtime_config": {
                     "duplex_first_append_context_tokens": prefix_tokens,
                     "duplex_window_prefix_tokens": prefix_tokens,
@@ -903,7 +912,7 @@ def test_reanchor_ordinary_append_fallback_rebuild_sequence(interruption):
         model_intermediate_buffer={
             "duplex": {
                 "data_plane": True,
-                "seq": 4,
+                "seq": 84,
                 "runtime_config": {
                     "duplex_first_append_context_tokens": prefix_tokens,
                     "duplex_window_prefix_tokens": prefix_tokens,
@@ -1610,14 +1619,18 @@ def rollback_runtime():
 
 
 @pytest.mark.parametrize("keep_seq,baseline,use_manager", [(0, [90, 91], False), (0, [], True), (1, [90, 91], False)])
-def test_context_rollback_across_eviction_restores_previous_and_sampling_history(
-    rollback_runtime, mocker, keep_seq, baseline, use_manager
+@pytest.mark.parametrize("mode", ["basic", "context"])
+def test_rollback_across_eviction_restores_previous_and_sampling_history(
+    rollback_runtime, mocker, keep_seq, baseline, use_manager, mode
 ):
     rt = rollback_runtime
+    baseline = baseline if mode == "context" else []
     previous_len = 1 + len(baseline) if baseline else 0
     cfg = {
         "duplex_window_config": {
-            "sliding_window_mode": "context",
+            "sliding_window_mode": mode,
+            "basic_window_high_tokens": 9,
+            "basic_window_low_tokens": 6,
             "context_max_units": 1,
             "context_previous_max_tokens": 2,
         },
@@ -1652,6 +1665,8 @@ def test_context_rollback_across_eviction_restores_previous_and_sampling_history
     worker = _MiniCPMO45Stage0SessionState(
         session_id="test",
         window_enabled=True,
+        context_embeds=[rt._embed_token(8)],
+        context_token_ids=[8],
         context_prefix_embeds=[rt._embed_token(8)],
         context_prefix_token_ids=[8],
         window_units=[
@@ -1662,7 +1677,7 @@ def test_context_rollback_across_eviction_restores_previous_and_sampling_history
         generated_tokens=[80, 21, 22, 23],
     )
     rt._window_replacement_parts(worker, duplex["stage0_window"])
-    compacted = [*baseline, 21][-2:]
+    compacted = [*baseline, 21][-2:] if mode == "context" else []
     assert worker.window_previous_ids == compacted
     # KV preemption can rebuild the physical prompt between eviction and cancel.
     rt._window_replacement_parts(
@@ -1670,7 +1685,7 @@ def test_context_rollback_across_eviction_restores_previous_and_sampling_history
         {
             "replace": True,
             "recompute": True,
-            "mode": "context",
+            "mode": mode,
             "previous_token_ids": compacted,
             "previous_marker_token_ids": [7],
             "replacement_prompt_len": len(append.prompt_token_ids),
@@ -1691,15 +1706,20 @@ def test_context_rollback_across_eviction_restores_previous_and_sampling_history
     )
 
     if manager is not None:
-        manager.truncate_tail_blocks.assert_not_called()
+        if mode == "context":
+            manager.truncate_tail_blocks.assert_not_called()
+        else:
+            manager.truncate_tail_blocks.assert_called_once()
     previous = baseline if keep_seq == 0 else compacted
     previous_with_marker = [7, *previous] if previous else []
     assert session._minicpmo45_window_previous_len == len(previous_with_marker)
-    assert not session._minicpmo45_evicted_previous and not worker.evicted_sampling_history
     assert session._minicpmo45_window_previous_token_ids == worker.window_previous_ids == previous
     assert worker.generated_tokens == ([80] if keep_seq == 0 else [80, 21])
-    assert result["input_token_ids"] == [8, *previous_with_marker, rt.unit_token_id]
-    assert session._minicpmo45_window_open_start + 1 == len(ctrl.prompt_token_ids) == len(result["input_token_ids"])
+    assert not getattr(session, "_minicpmo45_evicted_previous", {}) and not worker.evicted_sampling_history
+    expected_ids = [8, *previous_with_marker, rt.unit_token_id]
+    assert result["input_token_ids"] == (expected_ids[1:] if plan["in_place"] else expected_ids)
+    assert session._minicpmo45_window_open_start + 1 == len(expected_ids)
+    assert len(ctrl.prompt_token_ids) == len(result["input_token_ids"])
 
 
 @pytest.mark.parametrize("in_place", [True, False])

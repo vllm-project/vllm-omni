@@ -139,6 +139,7 @@ class PlaybackLedger:
     current: DuplexPlaybackCursor = field(default_factory=DuplexPlaybackCursor)
     by_response: dict[str, DuplexPlaybackCursor] = field(default_factory=dict)
     ack_received: bool = False
+    rollback_cutoff_ms: int | None = None
 
 
 @dataclass
@@ -651,6 +652,11 @@ class DuplexEngineSession:
     @property
     def playback_ack_received(self) -> bool:
         return self._playback.ack_received
+
+    @property
+    def playback_rollback_cutoff_ms(self) -> int | None:
+        """The latest response's hard playback limit, retained until its resident interruption."""
+        return self._playback.rollback_cutoff_ms
 
     @property
     def overlap_speech_ms(self) -> int:
@@ -1205,6 +1211,7 @@ class DuplexEngineSession:
         self._response.assistant_text_buffer.clear()
         self._response.assistant_audio_text_marks.clear()
         self._clear_response_metrics()
+        self._playback.rollback_cutoff_ms = None
         self._playback.current = DuplexPlaybackCursor()
         self._playback.by_response[response_id] = self._playback.current
         self.turn_state = DuplexTurnState.ASSISTANT_GENERATING
@@ -1652,6 +1659,10 @@ class DuplexEngineSession:
     ) -> DuplexPlaybackView:
         playback = self._playback_cursor_for_response(response_id)
         playback.truncate_committed(committed_ms)
+        if response_id == self.last_response_id and self.last_response_turn_id is not None:
+            prior = self._playback.rollback_cutoff_ms
+            cutoff = playback.committed_ms if playback.sent_ms or playback.generated_ms else max(0, int(committed_ms))
+            self._playback.rollback_cutoff_ms = cutoff if prior is None else min(prior, cutoff)
         return playback.snapshot()
 
     def release_response_playback(self, response_id: str | None) -> None:
@@ -1775,6 +1786,7 @@ class DuplexEngineSession:
         return self.finalize_response_playback(response_id, require_audio_complete=require_audio_complete)
 
     def clear_playback_cursor(self) -> None:
+        self._playback.rollback_cutoff_ms = None
         self._playback.current = DuplexPlaybackCursor()
         if self.active_response_id is not None:
             self._playback.by_response[self.active_response_id] = self._playback.current

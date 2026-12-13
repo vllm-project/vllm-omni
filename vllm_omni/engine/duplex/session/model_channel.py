@@ -2595,7 +2595,10 @@ class ModelChannel:
         if ledger[0].epoch == session.epoch and ledger[0].stage0_decided is None:
             return
         playback = session.playback
-        playback_uncommitted = max(playback.sent_ms, playback.generated_ms) > playback.committed_ms
+        cutoff = session.playback_rollback_cutoff_ms
+        playback_uncommitted = (
+            cutoff is not None or max(playback.sent_ms, playback.generated_ms) > playback.committed_ms
+        )
         min_keep_turn = session.turn_id
         if session.active_response_turn_id is not None:
             min_keep_turn = min(min_keep_turn, session.active_response_turn_id)
@@ -2610,12 +2613,32 @@ class ModelChannel:
             if session.active_response_turn_id is not None
             else session.last_response_turn_id
         )
-        acked_ms = max(playback.played_ms, playback.committed_ms)
+        acked_ms = cutoff if cutoff is not None else max(playback.played_ms, playback.committed_ms)
+        last_heard_seq = None
         while len(ledger) > 128:
             head = ledger[0]
             if head.epoch == session.epoch and head.stage0_decided is None:
                 break
-            if head.epoch != session.epoch or head.turn_id < min_keep_turn or head.stage0_decided == "listen":
+            if head.epoch != session.epoch or head.turn_id < min_keep_turn:
+                ledger.pop(0)
+                continue
+            if head.stage0_decided == "listen":
+                if head.silence_continuation:
+                    if last_heard_seq is None:
+                        # A later audible unit seals every preceding synthetic LISTEN.
+                        last_heard_seq = next(
+                            (
+                                u.seq
+                                for u in reversed(ledger)
+                                if u.epoch == session.epoch
+                                and u.turn_id == playback_owner_turn
+                                and u.audio_start_ms is not None
+                                and (not session.playback_ack_received or u.audio_start_ms < acked_ms)
+                            ),
+                            0,
+                        )
+                    if head.seq > last_heard_seq:
+                        break
                 ledger.pop(0)
                 continue
             if (
@@ -2819,7 +2842,10 @@ class ModelChannel:
         if not session.capabilities.emits_audio:
             return None
         playback = session.playback
-        playback_uncommitted = max(playback.sent_ms, playback.generated_ms) > playback.committed_ms
+        cutoff = session.playback_rollback_cutoff_ms
+        playback_uncommitted = (
+            cutoff is not None or max(playback.sent_ms, playback.generated_ms) > playback.committed_ms
+        )
         playback_owner_turn = (
             session.active_response_turn_id
             if session.active_response_turn_id is not None
@@ -2839,12 +2865,12 @@ class ModelChannel:
         inflight_speak_turns.extend(s.turn_id for s in self._pending_tts if not s.audio_completed)
         if inflight_speak_turns:
             active_turn = min(active_turn, min(inflight_speak_turns))
-        acked_ms = max(playback.played_ms, playback.committed_ms) if active_turn == playback_owner_turn else 0
+        acked_ms = cutoff if cutoff is not None else max(playback.played_ms, playback.committed_ms)
         return InterruptionPlaybackSnapshot(
             epoch=session.epoch,
             active_turn=active_turn,
             ack_received=session.playback_ack_received,
-            acked_ms=acked_ms,
+            acked_ms=acked_ms if active_turn == playback_owner_turn else 0,
         )
 
     def resolve_interruption_rollback_seq(self, snapshot: InterruptionPlaybackSnapshot) -> int | None:
@@ -2855,7 +2881,7 @@ class ModelChannel:
         pending = next(segments, None)
         keep_seq = None
         for unit in reversed(self._ctx.run.submitted_unit_ledger):
-            if unit.epoch != snapshot.epoch or unit.stage0_decided == "listen":
+            if unit.epoch != snapshot.epoch or (unit.stage0_decided == "listen" and not unit.silence_continuation):
                 continue
             turn_id, audio_start_ms = unit.turn_id, unit.audio_start_ms
             if (

@@ -147,6 +147,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import (
     plan_position_reanchor,
     plan_tail_rollback,
     prepare_stage0_window,
+    record_window_eviction,
     stage0_unit_closure_tokens,
 )
 
@@ -887,6 +888,7 @@ class MiniCPMO45SchedulerWindowPolicy:
         drop_end = drop_start + freed_tokens
 
         new_units: list[dict[str, Any]] = []
+        evicted_units: list[dict[str, Any]] = []
         curr_offset = 0
         for u in units:
             u_len = int(u.get("length", 0))
@@ -900,7 +902,7 @@ class MiniCPMO45SchedulerWindowPolicy:
             if local_drop_start >= local_drop_end:
                 new_units.append(u)
             elif local_drop_start == 0 and local_drop_end == u_len:
-                continue
+                evicted_units.append(u)
             else:
                 new_len = u_len - (local_drop_end - local_drop_start)
                 gen_ids = u.get("generated_token_ids", [])
@@ -917,6 +919,9 @@ class MiniCPMO45SchedulerWindowPolicy:
                     sliced_rec["turn_closed"] = bool(u.get("turn_closed", False))
                     sliced_rec["is_interruption"] = bool(u.get("is_interruption", False))
                 new_units.append(sliced_rec)
+        floor = duplex.get("playback_rollback_floor_seq", seq)
+        record_window_eviction(session, evicted_units, floor)
+        duplex["stage0_reanchor"]["playback_rollback_floor_seq"] = floor
         session._minicpmo45_window_units = new_units
         session._minicpmo45_reanchor_sink_end = plan.sink_end
 
@@ -1212,13 +1217,11 @@ class MiniCPMO45SchedulerWindowPolicy:
 
         resulting_units = [dict(u) for u in plan.resulting_units]
         previous_ids = list(getattr(session, "_minicpmo45_window_previous_token_ids", ()))
-        evicted_seq = None
-        checkpoints = getattr(session, "_minicpmo45_evicted_previous", ())
-        if mode == "context":
-            for unit_seq, previous in checkpoints:
-                if unit_seq > plan.keep_seq:
-                    evicted_seq, previous_ids = unit_seq, list(previous)
-                    break
+        checkpoints = getattr(session, "_minicpmo45_evicted_previous", {})
+        first_resident_seq = plan.rolled_unit_inputs[0][0]
+        evicted_seq = min((seq for seq in checkpoints if plan.keep_seq < seq < first_resident_seq), default=None)
+        if evicted_seq is not None and mode == "context":
+            previous_ids = list(checkpoints[evicted_seq])
         marker_ids = [
             int(token_id)
             for token_id in runtime_config.get("duplex_window_previous_marker_token_ids", ())
@@ -1247,7 +1250,9 @@ class MiniCPMO45SchedulerWindowPolicy:
 
         retained_units = resulting_units[drop_units:]
         rebuild_prefix = drop_units > 0 or (
-            evicted_seq is not None and previous_ids != session._minicpmo45_window_previous_token_ids
+            mode == "context"
+            and evicted_seq is not None
+            and previous_ids != session._minicpmo45_window_previous_token_ids
         )
         if rebuild_prefix:
             if mode == "context":

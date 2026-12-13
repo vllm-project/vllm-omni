@@ -1069,7 +1069,9 @@ for queue updates and the final validity check before delivery.
   On interruption, `ModelChannel` resolves `rollback_after_seq` from the
   per-unit audio span ledger against `playback.ack`. The rollback boundary
   stays after the last unit with any acknowledged audio, or any emitted audio
-  before the first acknowledgement. Each unit enters the ledger before stage
+  before the first acknowledgement. A hard truncate retains its cutoff for the
+  latest response even after generation ends and its playback cursor is released.
+  Each unit enters the ledger before stage
   submission so early outputs can identify it. A failed submission removes
   its entry. When PCM arrives before the Stage-0 decisions, the session matches
   segments to SPEAK decisions in order. An interruption during that interval
@@ -1083,7 +1085,9 @@ for queue updates and the final validity check before delivery.
   `MiniCPMO45DuplexWindowManager.truncate_tail_blocks` (or falls back to
   `replace_streaming_prompt` when the duplex window manager is absent): unplayed
   `silence_continuation` units and their generated assistant speech leave KV and
-  repetition-penalty history outright. If a context window already folded an
+  repetition-penalty history outright, including synthetic units that decided LISTEN.
+  Both window modes retain the sampling boundary for evicted units that playback
+  can still roll back. If a context window already folded an
   unheard unit into its previous-text prefix, the scheduler replaces the
   prompt and the worker restores the sampling history before that unit.
   Unplayed real media units still in the window replay

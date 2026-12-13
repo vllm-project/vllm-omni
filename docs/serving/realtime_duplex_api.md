@@ -693,7 +693,9 @@ When the Thinker tracks a replayable window, interruption can remove a
 contiguous tail of unplayed assistant speech from its KV cache. The server
 keeps the entire last unit whose playback has started according to
 `playback.ack`. Until the first acknowledgement, it keeps units that have
-already emitted audio. It drops unplayed synthetic silence units and replays
+already emitted audio. If the client hard-truncates the latest response after
+`response.done`, a subsequent interruption uses that cutoff even if a larger
+playback ACK arrives later. It drops unplayed synthetic silence units and replays
 real input from the removed tail as listen-only units. The scheduler can
 truncate the cache in place or rebuild the retained prompt from cached
 embeddings. Normal sliding-window eviction still applies.

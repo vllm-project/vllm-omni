@@ -7,7 +7,7 @@ import base64
 import copy
 import os
 import time
-from collections import deque
+from collections import OrderedDict
 from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import suppress
@@ -232,7 +232,7 @@ class _MiniCPMO45Stage0SessionState(MiniCPMO45TurnState):
     context_suffix_token_ids: list[int] = field(default_factory=list)
     window_units: list[_MiniCPMO45WindowUnit] = field(default_factory=list)
     # Sampling history before evicted units still eligible for playback rollback.
-    evicted_sampling_history: deque[tuple[int | None, list[int] | None]] = field(default_factory=deque)
+    evicted_sampling_history: OrderedDict[int, list[int] | None] = field(default_factory=OrderedDict)
     window_enabled: bool = False
     window_previous_ids: list[int] = field(default_factory=list)
     window_previous_marker: list[int] = field(default_factory=list)
@@ -1189,18 +1189,17 @@ class MiniCPMO45Stage0DuplexRuntime:
             raise _UnrecoverableWindowError("MiniCPM-o tail rollback is missing cached window units")
         restored_history = rolled_units[0].history_before
         history_seq = tail_rb.get("first_rolled_evicted_seq")
-        if history_seq is not None:
-            restored_history = next(
-                (history for seq, history in state.evicted_sampling_history if seq == history_seq), None
-            )
+        if isinstance(history_seq, int):
+            restored_history = state.evicted_sampling_history.get(history_seq)
         if restored_history is None:
             raise _UnrecoverableWindowError(
                 f"MiniCPM-o tail rollback missing history before seq={history_seq or rolled_units[0].seq}"
             )
 
         reclose_ids = [self.turn_eos_token_id, self.listen_token_id, self.unit_end_token_id]
-        reclose_embeds = [self._embed_token(tid) for tid in reclose_ids]
+        reclose_embeds = []
         if reclose_last_kept and kept_units:
+            reclose_embeds = [self._embed_token(tid) for tid in reclose_ids]
             last_kept = kept_units[-1]
             base_len = max(0, len(last_kept.token_ids) - 2)
             kept_units[-1] = _MiniCPMO45WindowUnit(
@@ -1212,7 +1211,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             )
 
         listen_close_ids = [self.listen_token_id, self.unit_end_token_id]
-        listen_close_embeds = [self._embed_token(tid) for tid in listen_close_ids]
+        listen_close_embeds = []
         replayed_units: list[_MiniCPMO45WindowUnit] = []
         for src, (planned_seq, input_len) in zip(rolled_units, planned, strict=True):
             if src.seq != planned_seq:
@@ -1224,6 +1223,8 @@ class MiniCPMO45Stage0DuplexRuntime:
                 raise _UnrecoverableWindowError(f"MiniCPM-o tail rollback input length mismatch for seq={planned_seq}")
             if sum(self._tensor_rows(t) for t in src.embeds) != len(src.token_ids):
                 raise _UnrecoverableWindowError(f"MiniCPM-o tail rollback is missing embeddings for seq={planned_seq}")
+            if not listen_close_embeds:
+                listen_close_embeds = [self._embed_token(tid) for tid in listen_close_ids]
             replayed_units.append(
                 _MiniCPMO45WindowUnit(
                     embeds=[*self._slice_embed_list(src.embeds, 0, input_len), *listen_close_embeds],
@@ -1409,6 +1410,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         drop_end = drop_start + delta
 
         new_units: list[_MiniCPMO45WindowUnit] = []
+        evicted_units: list[_MiniCPMO45WindowUnit] = []
         curr_offset = 0
         for unit in state.window_units:
             u_len = len(unit.token_ids)
@@ -1422,7 +1424,7 @@ class MiniCPMO45Stage0DuplexRuntime:
             if local_drop_start >= local_drop_end:
                 new_units.append(unit)
             elif local_drop_start == 0 and local_drop_end == u_len:
-                continue
+                evicted_units.append(unit)
             else:
                 kept_tokens = unit.token_ids[:local_drop_start] + unit.token_ids[local_drop_end:]
                 kept_embeds = self._slice_embed_list(unit.embeds, 0, local_drop_start) + self._slice_embed_list(
@@ -1432,7 +1434,24 @@ class MiniCPMO45Stage0DuplexRuntime:
                 unit.embeds = kept_embeds
                 new_units.append(unit)
 
+        self._retain_evicted_history(state, evicted_units, stage0_reanchor)
         state.window_units = new_units
+
+    @staticmethod
+    def _retain_evicted_history(
+        state: _MiniCPMO45Stage0SessionState, evicted: list[_MiniCPMO45WindowUnit], plan: dict[str, Any]
+    ) -> None:
+        """Keep host-side sampling snapshots for evicted units still eligible for rollback."""
+        floor = plan.get("playback_rollback_floor_seq")
+        if not evicted or not isinstance(floor, int):
+            return
+        from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_plan import prune_eviction_checkpoints
+
+        history = state.evicted_sampling_history
+        prune_eviction_checkpoints(history, floor)
+        for unit in evicted:
+            if unit.seq is not None and unit.seq > floor:
+                history[unit.seq] = unit.history_before
 
     def _filler_units(self, lengths: list[Any], count: int) -> list[_MiniCPMO45WindowUnit]:
         """``count`` units of <|listen|> with the planned lengths, for carried units this side lacks."""
@@ -1535,14 +1554,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 "MiniCPM-o Stage-0 window history is shorter than the scheduler drop plan: "
                 f"drop={drop_units}, completed={len(state.window_units)}"
             )
-        # Current-epoch rollback candidates are a suffix of the evicted units.
-        # Keep only host token IDs, including history displaced by the repetition cap.
-        checkpoint_count = stage0_window.get("evicted_checkpoint_count")
-        if isinstance(checkpoint_count, int):
-            for unit in state.window_units[max(0, drop_units - checkpoint_count) : drop_units]:
-                state.evicted_sampling_history.append((unit.seq, unit.history_before))
-            while len(state.evicted_sampling_history) > checkpoint_count:
-                state.evicted_sampling_history.popleft()
+        self._retain_evicted_history(state, state.window_units[:drop_units], stage0_window)
         del state.window_units[:drop_units]
 
         mode = stage0_window.get("mode")
