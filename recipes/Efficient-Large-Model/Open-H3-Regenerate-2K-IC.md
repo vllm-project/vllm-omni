@@ -39,6 +39,7 @@ CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=8 \
 VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_OMNI_VAE_LEGACY_TEMPORAL=1 \
 VLLM_OMNI_VIDEO_SYNC_TIMEOUT=3600 PYTORCH_ALLOC_CONF=expandable_segments:True \
 vllm serve ./models/Open-H3-Regenerate-2K-IC --omni --trust-remote-code \
+  --served-model-name Efficient-Large-Model/Open-H3-Regenerate-2K-IC \
   --task-type ref2va --num-gpus 1 --tensor-parallel-size 1 \
   --text-encoder-tp-size 1 --vae-use-tiling --enforce-eager \
   --diffusion-attention-backend CUDNN_ATTN \
