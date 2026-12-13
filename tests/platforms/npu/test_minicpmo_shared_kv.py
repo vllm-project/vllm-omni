@@ -70,18 +70,17 @@ def test_budget_and_allocator_share_the_same_policy(config, specs, monkeypatch):
     monkeypatch.setattr(
         attn_utils, "can_share_full_and_sliding_kv_cache", attn_utils.can_share_full_and_sliding_kv_cache
     )
-    groups = [
-        KVCacheGroup.from_layers({"full": FullAttentionManager.layer_config(specs[0])}),
-        KVCacheGroup.from_layers(
-            {"window": MiniCPMO45DuplexWindowManager.layer_config(specs[1], sliding_window=specs[1].sliding_window)}
-        ),
-    ]
+    layer_configs = {
+        "full": FullAttentionManager.layer_config(specs[0]),
+        "window": MiniCPMO45DuplexWindowManager.layer_config(specs[1], sliding_window=specs[1].sliding_window),
+    }
+    groups = [KVCacheGroup.from_layers({name: layer_config}) for name, layer_config in layer_configs.items()]
     worker = ascend_worker.NPUWorker.__new__(ascend_worker.NPUWorker)
     worker.vllm_config = config
     worker.model_config = config.model_config
     worker.use_v2_model_runner = True
     worker.model_runner = SimpleNamespace(supports_standardized_shared_kv_backing=True)
-    worker.get_kv_cache_spec = lambda: dict(zip(("full", "window"), specs))
+    worker.get_kv_cache_layer_configs = lambda: layer_configs
     monkeypatch.setattr(ascend_worker, "get_kv_cache_groups", lambda *_: groups)
     assert worker._scale_kv_cache_memory_for_multi_group(1024) == 512
     install_minicpmo_shared_kv(config)

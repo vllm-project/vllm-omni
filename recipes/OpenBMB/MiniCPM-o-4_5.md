@@ -55,16 +55,15 @@ The shared CUDA defaults use two Code2Wav processes on logical GPU 0 through CUD
 MPS, 64 sequences per stage, seven-token Thinker ngram speculation, and the
 Talker's K16 codec loop. They retain 25-frame chunks, three frames of left
 context and five CFM steps. NPU and other platforms retain their own settings.
-The turn and H200 deployments explicitly select four Code2Wav replicas.
-This separates the shared duplex memory budget from the larger replica layout;
-GPU-specific capacity and performance still need validation. The scheduler has
-no additional regular-batch cap. No tuning overlay is required:
+Turn serving inherits the two-replica layout. The H200 duplex profile selects
+four Code2Wav replicas. GPU-specific capacity and performance still need validation.
+The scheduler has no additional regular-batch cap. Both commands run without a tuning overlay.
 
 ```bash
 # Automatic deployment selection: realtime duplex and ordinary HTTP chat.
 vllm serve "$MODEL" --omni --trust-remote-code
 
-# Ordinary turn engine with four Code2Wav replicas.
+# Ordinary turn engine.
 vllm serve "$MODEL" --omni --trust-remote-code \
   --deploy-config vllm_omni/deploy/minicpmo_4_5_turn.yaml
 ```
