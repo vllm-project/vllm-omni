@@ -117,7 +117,27 @@ def apply_vae_encode_tiling_patch(model: nn.Module, od_config: OmniDiffusionConf
     logger.info("310P: VAE tiling applies to decode only; the encoder runs untiled.")
 
 
+def enable_prefill_prefix_shard(model: nn.Module) -> None:
+    """Opt this model into sharding the prefill prefix across Ulysses ranks.
+
+    Without it, every SP rank runs the prefix (text and condition-image tokens,
+    which are the large part of a prefill) through all blocks on its own, since
+    the joint attention needs their K/V everywhere. Sharding the prefix over
+    ranks halves that work per rank, and the replicated decode-time prefix
+    cache is rebuilt once afterwards. The mechanism lives in the generic model
+    and SP code; 310P is where it is measured, so only this patch turns it on.
+    """
+    transformer = getattr(model, "transformer", None)
+    if transformer is None or not hasattr(transformer, "shard_prefill_prefix"):
+        return
+    if transformer.shard_prefill_prefix:
+        return
+    transformer.shard_prefill_prefix = True
+    logger.info("310P: prefill prefix is sharded across sequence-parallel ranks.")
+
+
 def apply_qwen_image_21_patches(model: nn.Module, od_config: OmniDiffusionConfig) -> None:
     apply_rotary_patches()
     apply_text_encoder_dtype(model, od_config)
     apply_vae_encode_tiling_patch(model, od_config)
+    enable_prefill_prefix_shard(model)

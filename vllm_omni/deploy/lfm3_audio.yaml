@@ -1,5 +1,7 @@
 # LFM3-Audio-2B speech profile on the LFM3-Omni eager bring-up runtime, with
 # the checkpoint's speech sampling defaults (generation_config.json).
+# V2 configuration resolution rejects the temporal stage because warmup cannot
+# initialize its per-request state.
 base_config: lfm3_omni.yaml
 stages:
   - stage_id: 0
