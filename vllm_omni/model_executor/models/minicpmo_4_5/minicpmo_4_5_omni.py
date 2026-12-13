@@ -951,6 +951,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             "force_listen": payload.get("force_listen") is True,
             "interruption": payload.get(INTERRUPTION_KEY) is True,
             "interruption_turn_closed": duplex.get("interruption_turn_closed") is True,
+            "track_playback_history": "playback_rollback_floor_seq" in duplex,
             "stage0_window": window if isinstance(window, dict) else None,
             "text_token_ids": text_token_ids if isinstance(text_token_ids, list) else None,
             "prepend_text_token_ids": prepend_ids,

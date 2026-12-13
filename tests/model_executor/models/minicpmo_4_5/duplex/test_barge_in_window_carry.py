@@ -1346,6 +1346,7 @@ def test_first_text_after_cancel_reopens_the_turn(backend, parked):
     policy = sched._window_policy
     new = _new_request(_stage0_id("text-resume", 1))
     duplex = _first_input(new, "off")
+    duplex["playback_rollback_floor_seq"] = 0
     duplex["payload"] = {"is_speech": False} if backend else {"type": "text", "text_token_ids": [20, 21]}
     if backend:
         duplex["runtime_config"][APPEND_TEXT_TOKEN_IDS_KEY] = [20, 21]
@@ -1383,10 +1384,22 @@ def test_first_text_after_cancel_reopens_the_turn(backend, parked):
     interrupt["payload"] = {"duplex_interruption": True, "rollback_after_seq": 0}
     policy.prepare_append(sched, new, control, segment_output_ids=[81], completed_terminator=CHUNK_EOS)
     rollback = interrupt["stage0_window"]["tail_rollback"]
-    runtime._build_tail_rollback_prefill(
-        state, rollback, seq=2, append_identity=(1, 2), force_listen=True, start_time=0.0
-    )
+    runtime._build_tail_rollback_prefill(state, rollback, seq=2, append_identity=(1, 2), start_time=0.0)
     assert state.generated_tokens == [51, 52]
+
+
+def test_window_unit_only_snapshots_sampling_history_when_tracking_playback():
+    runtime = stage0_vision_runtime()
+    for playback, expected in [({}, None), ({"playback_rollback_floor_seq": 0}, [71])]:
+        state = _MiniCPMO45Stage0SessionState("history", window_enabled=True, generated_tokens=[71])
+        payload = {"text_token_ids": [20, 21]}
+        kwargs = MiniCPMO45OmniForConditionalGeneration._minicpmo45_duplex_prefill_kwargs(
+            {"seq": 1, **playback}, payload
+        )
+        result = runtime._stage_prefill_embeddings_only(state, None, **kwargs)
+        assert result["success"]
+        state.generated_tokens.append(81)
+        assert state.pending_window_unit.history_before == expected
 
 
 def test_already_listening_at_cancel_does_not_force_next_speech_to_listen():
@@ -1724,7 +1737,6 @@ def test_preempted_mixed_span_keeps_generated_rows_after_the_prompt(surplus, in_
         {"kept_unit_count": 1, "rolled_unit_inputs": [(3, length - 4)], "in_place": True, "new_tail_len": length - 1},
         seq=4,
         append_identity=(1, 4),
-        force_listen=True,
         start_time=0.0,
     )
     assert rollback["input_token_ids"] == [*expected[4:length], LISTEN, 2, 1]
@@ -1777,9 +1789,7 @@ def test_unowned_window_handoff_while_interrupting_first_unit(mode, trim):
         generated_tokens=[71, 40],
     )
     _hand(helper, "s", state)
-    result = helper._build_tail_rollback_prefill(
-        state, rb, seq=2, append_identity=(1, 2), force_listen=True, start_time=0.0
-    )
+    result = helper._build_tail_rollback_prefill(state, rb, seq=2, append_identity=(1, 2), start_time=0.0)
     previous = [*MARKER, 70, *([41] if trim else [])] if mode == "context" else []
     expected = [
         1,

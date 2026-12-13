@@ -799,6 +799,7 @@ class MiniCPMO45Stage0DuplexRuntime:
         force_listen: bool = False,
         interruption: bool = False,
         interruption_turn_closed: bool = False,
+        track_playback_history: bool = False,
         stage0_window: dict[str, object] | None = None,
         text_token_ids: list[int] | None = None,
         prepend_text_token_ids: list[int] | None = None,
@@ -851,7 +852,6 @@ class MiniCPMO45Stage0DuplexRuntime:
                         tail_rb,
                         seq=seq,
                         append_identity=append_identity,
-                        force_listen=force_listen,
                         start_time=start_time,
                     )
                 except _UnrecoverableWindowError as exc:
@@ -1045,15 +1045,11 @@ class MiniCPMO45Stage0DuplexRuntime:
             units_built += 1
             if state.window_enabled:
                 if state.pending_window_unit is None:
-                    state.pending_window_unit = _MiniCPMO45WindowUnit(
-                        seq=seq,
-                        history_before=list(state.generated_tokens),
-                    )
-                else:
-                    if state.pending_window_unit.seq is None:
-                        state.pending_window_unit.seq = seq
-                    if state.pending_window_unit.history_before is None:
-                        state.pending_window_unit.history_before = list(state.generated_tokens)
+                    state.pending_window_unit = _MiniCPMO45WindowUnit(seq=seq)
+                elif state.pending_window_unit.seq is None:
+                    state.pending_window_unit.seq = seq
+                if track_playback_history and state.pending_window_unit.history_before is None:
+                    state.pending_window_unit.history_before = list(state.generated_tokens)
                 state.pending_window_unit.embeds.extend(embed_parts[unit_embed_start:])
                 state.pending_window_unit.token_ids.extend(token_ids[unit_token_start:])
             chunk_size = self._streaming_chunk_size(processor)
@@ -1167,7 +1163,6 @@ class MiniCPMO45Stage0DuplexRuntime:
         *,
         seq: int | None,
         append_identity: tuple[int | None, int] | None,
-        force_listen: bool,
         start_time: float,
     ) -> dict[str, object]:
         """Truncate unplayed trailing units and replay retained real media units as ``<|listen|>``."""
@@ -1324,9 +1319,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 INTERRUPTION_KEY: True,
             }
         )
-        if append_identity is None or state.pending_speech_append_identity != append_identity:
-            state.observe_text_prefill(force_listen=force_listen, backend_result=False)
-            state.pending_speech_append_identity = append_identity
+        state.pending_speech_append_identity = append_identity
         state.interrupt()
         if tail_rb.get("replayed_has_speech_context") is True:
             state.pending_speech_context = True
@@ -1512,7 +1505,7 @@ class MiniCPMO45Stage0DuplexRuntime:
                 state.context_embeds = [*prefix.embeds, *suffix.embeds]
                 state.context_token_ids = [*prefix.token_ids, *suffix.token_ids]
             state.generated_tokens = list(record.sampling_history)
-            if state.pending_window_unit is not None:
+            if state.pending_window_unit is not None and state.pending_window_unit.history_before is not None:
                 state.pending_window_unit.history_before = list(record.sampling_history)
             state.explicit_response_awaiting_content = False
             state.current_turn_ended = True

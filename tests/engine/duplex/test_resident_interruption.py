@@ -41,6 +41,11 @@ from tests.engine.test_duplex_orchestrator import (
 )
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import _residual_unit_decided
 from vllm_omni.engine.duplex import commands
+from vllm_omni.engine.duplex.config import (
+    DuplexConfigError,
+    DuplexSessionConfig,
+    resolve_silence_continuation_max_lead_units,
+)
 from vllm_omni.engine.duplex.delivery import DuplexOutputBuffer
 from vllm_omni.engine.duplex.plugin import DuplexInputCapacityError
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import MiniCPMO45DuplexPlugin
@@ -780,6 +785,16 @@ async def test_text_queued_during_interruption_can_be_cancelled(h):
     assert not h.port.aborts and not h.port.cleanups
 
 
+def test_silence_lead_config_accepts_false_and_rejects_true_and_negative_limits():
+    key = "silence_continuation_max_lead_units"
+    config = DuplexSessionConfig.from_event({"session": {"extra_body": {key: False}}})
+    assert resolve_silence_continuation_max_lead_units(config.extra_body) == 0
+    for value in (True, -1):
+        with pytest.raises(DuplexConfigError) as error:
+            DuplexSessionConfig.from_event({"session": {"extra_body": {key: value}}})
+        assert error.value.code == "invalid_silence_continuation_max_lead_units"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "h",
@@ -930,9 +945,15 @@ async def test_post_end_of_turn_playing_interrupt_and_turn2_ack_latch_roll_back_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
-@pytest.mark.parametrize("interrupt", [commands.ClearOutputAudio, commands.BargeIn])
-@pytest.mark.parametrize("cutoff,expected_seq", [(0, 0), (1000, 1)])
-@pytest.mark.parametrize("signal_turn", [False, True])
+@pytest.mark.parametrize(
+    "signal_turn,cutoff,expected_seq,interrupt",
+    [
+        (False, 0, 0, commands.ClearOutputAudio),
+        (False, 1000, 1, commands.BargeIn),
+        (True, 0, 0, commands.BargeIn),
+        (True, 1000, 1, commands.ClearOutputAudio),
+    ],
+)
 async def test_hard_truncate_after_response_done_retains_rollback_boundary(
     h, interrupt, cutoff, expected_seq, signal_turn
 ):

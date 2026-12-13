@@ -9,6 +9,8 @@ their physical slots. Runtime key rotation is covered in test_window_wiring.py.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
 try:
@@ -410,67 +412,26 @@ def test_plan_tail_rollback_respects_already_heard_and_interruption_barriers():
 
 
 def test_closed_unit_record_tracks_turn_closure():
-    from dataclasses import dataclass
-
-    @dataclass
-    class _ClosedSessionStub:
-        num_prompt_tokens: int
-        model_intermediate_buffer: dict[str, object]
-
-    runtime_cfg = {
-        "duplex_boundary_token_ids": {
-            "listen_token_id": 151705,
-            "turn_eos_token_id": 151717,
-            "chunk_eos_token_id": 151718,
-        }
-    }
-    special_ids = {151705, 151717, 151718}
-
-    prev_session = _ClosedSessionStub(
-        num_prompt_tokens=31,
-        model_intermediate_buffer={"duplex": {"seq": 1, "silence_continuation": False, "payload": {"type": "audio"}}},
-    )
-    chunk_rec = closed_unit_record(
-        session=prev_session,
-        current_duplex={"seq": 2, "payload": {"type": "audio"}},
-        runtime_config=runtime_cfg,
-        open_start=20,
-        unit_len=16,
-        generated_ids=[201, 202, 203],
-        completed_terminator=151718,
-        special_ids=special_ids,
-    )
-    assert chunk_rec["turn_closed"] is False
-
-    turn_eos_rec = closed_unit_record(
-        session=prev_session,
-        current_duplex={"seq": 2, "payload": {"type": "audio"}},
-        runtime_config=runtime_cfg,
-        open_start=20,
-        unit_len=17,
-        generated_ids=[201, 202, 151717],
-        completed_terminator=151718,
-        special_ids=special_ids,
-    )
-    assert turn_eos_rec["turn_closed"] is True
-
-    forced_session = _ClosedSessionStub(
-        num_prompt_tokens=31,
-        model_intermediate_buffer={
-            "duplex": {"seq": 3, "silence_continuation": False, "payload": {"type": "audio", "force_listen": True}}
-        },
-    )
-    forced_listen_rec = closed_unit_record(
-        session=forced_session,
-        current_duplex={"seq": 4, "payload": {"type": "audio"}},
-        runtime_config=runtime_cfg,
-        open_start=20,
-        unit_len=13,
-        generated_ids=[],
-        completed_terminator=151705,
-        special_ids=special_ids,
-    )
-    assert forced_listen_rec["turn_closed"] is True
+    listen, turn_eos, chunk_eos = 151705, 151717, 151718
+    for generated, terminator, closed in (
+        ([201, 202, 203], chunk_eos, False),
+        ([201, 202, turn_eos], chunk_eos, True),
+        ([], listen, True),
+    ):
+        payload = {"type": "audio", "force_listen": terminator == listen}
+        record = closed_unit_record(
+            session=SimpleNamespace(
+                num_prompt_tokens=31, model_intermediate_buffer={"duplex": {"seq": 1, "payload": payload}}
+            ),
+            current_duplex={"seq": 2, "payload": {"type": "audio"}},
+            runtime_config={"duplex_boundary_token_ids": {"listen_token_id": listen, "turn_eos_token_id": turn_eos}},
+            open_start=20,
+            unit_len=11 + len(generated) + 2,
+            generated_ids=generated,
+            completed_terminator=terminator,
+            special_ids={listen, turn_eos, chunk_eos},
+        )
+        assert record["turn_closed"] is closed, (generated, terminator)
 
 
 def test_plan_tail_rollback_treats_head_compacted_fragments_and_sink_end_as_barriers():

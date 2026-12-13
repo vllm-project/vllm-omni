@@ -2679,15 +2679,6 @@ class DuplexSessionRunner:
             expected_response_id=deferred.expected_response_id,
         )
 
-    def _defer_playback_silence_continuation(
-        self,
-        *,
-        expected_epoch: int | None,
-        expected_response_id: str | None,
-        expected_model_turn_id: int | None,
-    ) -> None:
-        self._playback_deferred_silence = (expected_epoch, expected_response_id, expected_model_turn_id)
-
     def _prune_stale_playback_deferred_silence(self) -> tuple[int | None, str | None, int | None] | None:
         deferred = self._playback_deferred_silence
         if deferred is None:
@@ -2806,13 +2797,15 @@ class DuplexSessionRunner:
             pending_silence = model_state.pending_silence_task
             if pending_silence is not None and not pending_silence.done():
                 return False
+
+        def defer_if_playback_backpressured() -> bool:
+            if fast_path or not self.model.silence_continuation_playback_backpressured():
+                return False
+            self._playback_deferred_silence = (expected_epoch, response_id, expected_model_turn_id)
+            return True
+
         append_tail = self.tasks.append_tail
-        if not fast_path and self.model.silence_continuation_playback_backpressured():
-            self._defer_playback_silence_continuation(
-                expected_epoch=expected_epoch,
-                expected_response_id=response_id,
-                expected_model_turn_id=expected_model_turn_id,
-            )
+        if defer_if_playback_backpressured():
             return False
         if not fast_path and (append_tail is None or append_tail.done()) and self._real_input_waiting():
             self._defer_silence_continuation(
@@ -2874,12 +2867,7 @@ class DuplexSessionRunner:
                     append_tail=append_tail,
                 )
             return False
-        if not fast_path and self.model.silence_continuation_playback_backpressured():
-            self._defer_playback_silence_continuation(
-                expected_epoch=expected_epoch,
-                expected_response_id=response_id,
-                expected_model_turn_id=expected_model_turn_id,
-            )
+        if defer_if_playback_backpressured():
             return False
 
         def _still_valid() -> bool:
@@ -2890,12 +2878,7 @@ class DuplexSessionRunner:
                 # while this unit waited behind the append in flight.
                 return False
             if not fast_path:
-                if self.model.silence_continuation_playback_backpressured():
-                    self._defer_playback_silence_continuation(
-                        expected_epoch=expected_epoch,
-                        expected_response_id=response_id,
-                        expected_model_turn_id=expected_model_turn_id,
-                    )
+                if defer_if_playback_backpressured():
                     return False
                 # The anchor changed (a real append was accepted) after this
                 # continuation was planned; the unit is outdated. A fast-path
