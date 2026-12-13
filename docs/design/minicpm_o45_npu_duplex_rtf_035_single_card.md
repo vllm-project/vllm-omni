@@ -93,6 +93,7 @@ ranking:
 | eager, util 0.70, seq 16, Code2Wav wait 0 / min batch 1 | 0.805 (n=30) | — | — |
 | graphs, util 0.65, Thinker sampling tiles | 0.907 | 1.235 | — |
 | graphs, util 0.65, fixed-grid vision | 0.905 | 1.233 | — |
+| graphs, util 0.70, `minicpmo_talker_compact_decode` | 0.907 | — | — |
 | eager, util 0.85 | stage 2 fails to start (needs the memory) | | |
 
 Two findings that matter:
@@ -114,6 +115,11 @@ measured on 15 prompts (0.688 / 0.755), while the seq16 arm reaches 0.783 on 30,
 so the 0.688 is the least-supported number here. The two optima are
 different arms, and no single configuration holds both: the graph profile's KV
 cost is what buys its C8 behaviour.
+
+**`minicpmo_talker_compact_decode` does nothing here.** The 2device profile
+enables it and the base NPU profile does not; it batches the frame replays, which
+is the cost measured below. Enabled alone on one card it gives 0.907 against
+0.909 for the same arm without it -- inside noise.
 
 **Fixed-grid vision does nothing here either.** `minicpmo_vision_fixed_grid`
 precomputes the resampler query and position table for the one-frame case and
