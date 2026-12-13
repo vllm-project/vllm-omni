@@ -144,6 +144,27 @@ absolute quality number, and several genuinely wrong answers exist in both arms,
 for example reference "he didn't kick it in" answered "the goalkeeper saved it".
 Those are baseline model errors, present with and without the port.
 
+## Why the target is out of reach from configuration
+
+Two measurements bound it.
+
+**The vision side is already minimal.** A duplex frame carries
+`_DUPLEX_VISION_TOKENS_PER_FRAME = 66` (one `<image>` pair plus 64 resampler
+embeddings) and `_official_max_slice_nums` returns `[1]` for a single frame, so
+there is no slicing to remove. Duplexeval appends one frame per second at 1 fps,
+which is the shipped default.
+
+**Stage 0 is shared across sessions, not additive per request.** The server logs
+show `stage 0` busy for 9.1 s across a window in which individual requests take
+2.5-5.6 s end to end (`total=2.51s ... stages=[0:9.14s`). So the stage-0 figure
+is aggregate occupancy, and the arm is already multiplexing the eight C8
+sessions rather than serialising them.
+
+For reference, the profile's own comment records seed-tts on 910B1 at
+0.2749 / 0.5332 / 0.8346 (C1 / C4 / C8). That workload has no video append and
+shorter audio, and it beats 0.5 at C1. Duplexeval's continuous video-fed
+full-duplex is a different cost profile, and no knob measured here moves it.
+
 ## Not measured
 
 - **WER / speech quality.** duplexeval's evaluator needs a judge LLM endpoint
