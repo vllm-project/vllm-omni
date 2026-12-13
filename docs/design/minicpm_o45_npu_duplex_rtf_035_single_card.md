@@ -218,9 +218,24 @@ Stage 1 carries 0.9-1.2 s of which only 30 ms is replay, and stage 0 carries
 stage-0 span again includes waiting, and inter-stage transfer is free.
 
 What that leaves, by elimination, is the per-step round trip around the
-Talker: scheduler, IPC, and synchronisation between K-steps, plus whatever the
-Thinker is doing across its span. Neither is reachable by a config knob, and
-both need a host-side profile of the step loop rather than more sweeps.
+Talker. Measured directly, with a wall-clock stamp at each K-step entry:
+
+```
+[kstep-gap] steps=20 mean_gap=3742.7ms max=40325.4ms
+```
+
+Over a 3-request run the 20 K-steps sit **3.7 s apart on average**, and the
+maximum gap is 40 s -- the idle between requests. Inside a request the useful
+number is the same order: a 5.24 s answer at RTF 0.879 takes ~4.6 s, covered by
+about 20 K-steps, i.e. **~230 ms per step against 1.5 ms of replay**. Round-trip
+accounts for essentially all of it.
+
+So the cost is not the model, the frame loop, the vocoder, transfer, or any
+config knob swept here. It is the host path between steps: the scheduler tick,
+the engine-core IPC hop, and the synchronisation that closes each step before the
+next one is booked. Closing that needs changes in the step loop itself, and a
+profile that timestamps submit and completion per step rather than the model's
+interior.
 
 ## Why the target is out of reach from configuration
 
