@@ -106,12 +106,11 @@ class MockQueue:
 
 
 class TestNativeMRV2DataPlaneSelection(unittest.TestCase):
-    def test_native_plane_requires_v2_and_async_chunk_capability(self):
+    def test_native_plane_requires_async_chunk_capability(self):
         native = SimpleNamespace(async_chunk=True, supports_native_mrv2_data_plane=True)
 
-        self.assertTrue(uses_native_mrv2_data_plane(native, use_v2_model_runner=True))
-        self.assertFalse(uses_native_mrv2_data_plane(native, use_v2_model_runner=False))
-        self.assertFalse(uses_native_mrv2_data_plane(SimpleNamespace(async_chunk=False), use_v2_model_runner=True))
+        self.assertTrue(uses_native_mrv2_data_plane(native))
+        self.assertFalse(uses_native_mrv2_data_plane(SimpleNamespace(async_chunk=False)))
 
 
 @pytest.mark.parametrize("stage_id", [0, 1, 2])
@@ -153,6 +152,20 @@ def test_process_pending_chunks_uses_public_receive_gate(mocker, receives_chunks
         assert request.status == RequestStatus.WAITING
         assert coordinator.pending_chunk_registrations == []
     assert coordinator.requests_with_ready_chunks == set()
+
+
+@pytest.mark.parametrize("from_running", [False, True])
+def test_chunk_registration_preserves_selected_producer(from_running):
+    coordinator = OmniSchedulingCoordinator(scheduler_max_num_seqs=4, stage_id=2, async_chunk=True)
+    request = _make_request("receiver", status=RequestStatus.RUNNING if from_running else RequestStatus.WAITING)
+    request.payload_sender_info = {"host": "10.0.0.3", "zmq_port": 52099}
+    waiting = MockQueue([] if from_running else [request])
+    running = [request] if from_running else []
+
+    coordinator.process_pending_chunks(waiting, running, set(), set())
+
+    [handle] = coordinator.pending_chunk_registrations
+    assert handle.payload_sender_info == request.payload_sender_info
 
 
 def test_chunk_registration_ready_and_terminal_lifecycle():

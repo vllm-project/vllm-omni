@@ -11,6 +11,7 @@ import torch
 from safetensors.torch import save_file
 
 from vllm_omni.diffusion.data import AttentionConfig, AttentionScheduleConfig, AttentionSpec, OmniDiffusionConfig
+from vllm_omni.diffusion.model_loader.host_weight_plan import build_checkpoint_mmap_plan
 from vllm_omni.diffusion.models.minimax_h3.fasth3 import (
     FASTH3_BASE_MODEL,
     FASTH3_BASE_SCHEDULE,
@@ -457,6 +458,7 @@ def test_a_vsa_variant_accepts_pure_ulysses_and_refuses_ring(tmp_path):
     od_config = SimpleNamespace(
         diffusion_attention_backend="FASTVIDEO_VSA",
         parallel_config=SimpleNamespace(sequence_parallel_size=8, ulysses_degree=8, ring_degree=1),
+        diffusion_attention_schedule=None,
     )
     fusion = _load(sparse.parent)
     fusion.check_serving_contract(partition="fl2va", od_config=od_config, video_shift=12.0, audio_shift=3.0)
@@ -470,16 +472,18 @@ def test_a_vsa_variant_accepts_normalized_attention_config(tmp_path, cpu_vsa_wor
     sparse = tmp_path / "vsa" / "adapter_model.safetensors"
     _write_adapter(sparse, tensors={"transformer_blocks.0.attn.to_gate_compress.set_weight": torch.ones((2, 2))})
     od_config = SimpleNamespace(
-        diffusion_attention_config=SimpleNamespace(default=AttentionSpec(backend="FASTVIDEO_VSA")),
+        diffusion_attention_config=AttentionConfig(default=AttentionSpec(backend="FASTVIDEO_VSA")),
         parallel_config=SimpleNamespace(sequence_parallel_size=1),
+        diffusion_attention_schedule=None,
     )
     _load(sparse.parent).check_serving_contract(
         partition="fl2va", od_config=od_config, video_shift=12.0, audio_shift=3.0
     )
 
 
-def test_a_vsa_variant_reads_the_backend_the_dit_will_actually_resolve(tmp_path, cpu_vsa_worker):
-    # The 50 DiT blocks carry attention role "self", so a per_role entry - not
+@pytest.mark.parametrize("role", ["self", "minimax_h3.dit"])
+def test_a_vsa_variant_reads_the_backend_the_dit_will_actually_resolve(tmp_path, role, cpu_vsa_worker):
+    # The exact DiT role or legacy self category override - not
     # the default - decides whether the compression gates ever reach a sparse
     # kernel.
     sparse = tmp_path / "vsa" / "adapter_model.safetensors"
@@ -488,9 +492,9 @@ def test_a_vsa_variant_reads_the_backend_the_dit_will_actually_resolve(tmp_path,
     contract = {"partition": "fl2va", "video_shift": 12.0, "audio_shift": 3.0}
 
     dense_dit = SimpleNamespace(
-        diffusion_attention_config=SimpleNamespace(
-            default=SimpleNamespace(backend="FASTVIDEO_VSA"),
-            per_role={"self": SimpleNamespace(backend="TRTLLM_ATTN")},
+        diffusion_attention_config=AttentionConfig(
+            default=AttentionSpec(backend="FASTVIDEO_VSA"),
+            per_role={role: AttentionSpec(backend="TRTLLM_ATTN")},
         ),
         parallel_config=SimpleNamespace(sequence_parallel_size=1),
     )
@@ -498,11 +502,12 @@ def test_a_vsa_variant_reads_the_backend_the_dit_will_actually_resolve(tmp_path,
         fusion.check_serving_contract(od_config=dense_dit, **contract)
 
     sparse_dit = SimpleNamespace(
-        diffusion_attention_config=SimpleNamespace(
+        diffusion_attention_config=AttentionConfig(
             default=None,
-            per_role={"self": AttentionSpec(backend="FASTVIDEO_VSA")},
+            per_role={role: AttentionSpec(backend="FASTVIDEO_VSA")},
         ),
         parallel_config=SimpleNamespace(sequence_parallel_size=1),
+        diffusion_attention_schedule=None,
     )
     fusion.check_serving_contract(od_config=sparse_dit, **contract)
 
@@ -617,7 +622,19 @@ def test_only_a_configured_adapter_path_is_read(tmp_path):
 
 
 def test_a_pipeline_that_fused_its_adapter_needs_no_lora_manager(tmp_path):
-    assert _pipeline_stub(_fusion(tmp_path)).lora_is_fused is True
+    fused = _pipeline_stub(_fusion(tmp_path))
+    assert fused.lora_is_fused is True
+    result = build_checkpoint_mmap_plan(
+        fused,
+        dit_modules=(),
+        sources=(),
+        model_path="unused",
+        tensor_parallel_size=1,
+        use_hsdp=False,
+        online_quantization=False,
+    )
+    assert result.plan is None
+    assert result.fallback_reason == "load-time weight fusion requires the ordinary loader"
     assert _pipeline_stub().lora_is_fused is False
 
 

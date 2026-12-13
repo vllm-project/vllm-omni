@@ -5,7 +5,8 @@
       {
         "hardware_marks": {
           "res": {
-            "cuda": ["H100", "B200"]
+            "cuda": ["H100", "B200"],
+            "rocm": "MI325"
           },
           "num_cards": 1
         }
@@ -36,6 +37,13 @@
           "width": 512,
           "height": 512,
           "num_inference_steps": 20
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": 1.4037,
+            "mean_e2el_ms": 711.4855,
+            "mean_peak_memory_mb": 32525.1833
+          }
         }
       },
       {
@@ -52,6 +60,13 @@
           "width": 1536,
           "height": 1536,
           "num_inference_steps": 35
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": 0.0714,
+            "mean_e2el_ms": 14001.7865,
+            "mean_peak_memory_mb": 36110
+          }
         }
       }
     ]
@@ -92,6 +107,13 @@
           "width": 512,
           "height": 512,
           "num_inference_steps": 20
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": 0.4714,
+            "mean_e2el_ms": 2119.0867,
+            "mean_peak_memory_mb": 32752
+          }
         }
       }
     ]
@@ -102,7 +124,8 @@
       {
         "hardware_marks": {
           "res": {
-            "cuda": ["H100", "B200"]
+            "cuda": ["H100", "B200"],
+            "rocm": "MI325"
           },
           "num_cards": 1
         }
@@ -135,6 +158,13 @@
           "width": 512,
           "height": 512,
           "num_inference_steps": 20
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": 1.3481,
+            "mean_e2el_ms": 749.6292,
+            "mean_peak_memory_mb": 32219.6667
+          }
         }
       },
       {
@@ -151,6 +181,13 @@
           "width": 1536,
           "height": 1536,
           "num_inference_steps": 35
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": 0.0713,
+            "mean_e2el_ms": 14015.5037,
+            "mean_peak_memory_mb": 36113.6
+          }
         }
       },
       {
@@ -168,6 +205,28 @@
           "width": 512,
           "height": 512,
           "num_inference_steps": 20
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": [
+              1.3386,
+              1.1485,
+              1.3283,
+              1.4227
+            ],
+            "mean_e2el_ms": [
+              750.2133,
+              1742.9261,
+              3004.6022,
+              5587.9924
+            ],
+            "mean_peak_memory_mb": [
+              32222.0667,
+              32270.3281,
+              32594.3141,
+              32701.031
+            ]
+          }
         }
       }
     ]
@@ -210,6 +269,13 @@
           "width": 512,
           "height": 512,
           "num_inference_steps": 20
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": 0.4604,
+            "mean_e2el_ms": 2169.9902,
+            "mean_peak_memory_mb": 32758
+          }
         }
       },
       {
@@ -227,6 +293,28 @@
           "width": 512,
           "height": 512,
           "num_inference_steps": 20
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": [
+              0.4651,
+              0.464,
+              0.4765,
+              0.4884
+            ],
+            "mean_e2el_ms": [
+              2147.9854,
+              4254.3456,
+              8301.7374,
+              16244.3228
+            ],
+            "mean_peak_memory_mb": [
+              32760,
+              32790,
+              32821.1474,
+              33057.9833
+            ]
+          }
         }
       }
     ]
@@ -268,6 +356,13 @@
           "width": 512,
           "height": 512,
           "num_inference_steps": 20
+        },
+        "baseline": {
+          "H100": {
+            "request_throughput": 0.9347,
+            "mean_e2el_ms": 1157.8449,
+            "mean_peak_memory_mb": 32307.3905
+          }
         }
       }
     ]
@@ -309,6 +404,13 @@
           "width": 512,
           "height": 512,
           "num_inference_steps": 20
+        },
+        "baseline": {
+          "A3": {
+            "request_throughput": 0.7128,
+            "mean_e2el_ms": 1404.3215,
+            "mean_peak_memory_mb": 32781.2
+          }
         }
       }
     ]

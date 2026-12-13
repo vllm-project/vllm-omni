@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import json
 import os
 from collections.abc import Mapping
 from functools import lru_cache
@@ -23,6 +24,16 @@ _MAGI2_REQUIRED_FILES = (
     "turbo_vae/checkpoint.ckpt",
 )
 
+# Stability ships SA3 in its own format: ``model_config.json`` + weights, with
+# no Diffusers index and no root ``config.json``.
+_STABLE_AUDIO_3_MODEL_IDS = frozenset(
+    {
+        "stabilityai/stable-audio-3-medium",
+        "stabilityai/stable-audio-3-small-music",
+        "stabilityai/stable-audio-3-small-sfx",
+    }
+)
+
 
 def get_diffusion_model_index(
     model_name: str,
@@ -37,17 +48,17 @@ def get_diffusion_model_index(
     return None
 
 
-def load_diffusers_config(model_name) -> dict:
+def load_diffusers_config(model_name: str, *, revision: str | None = None) -> dict:
     from diffusers.pipelines.pipeline_utils import DiffusionPipeline
 
-    config = DiffusionPipeline.load_config(model_name)
+    config = DiffusionPipeline.load_config(model_name, revision=revision)
     return config
 
 
-def _looks_like_bagel(model_name: str) -> bool:
+def _looks_like_bagel(model_name: str, *, revision: str | None = None) -> bool:
     """Best-effort detection for Bagel (non-diffusers) diffusion models."""
     try:
-        cfg = get_hf_file_to_dict("config.json", model_name)
+        cfg = get_hf_file_to_dict("config.json", model_name, revision=revision)
         model_type = cfg.get("model_type")
         if model_type == "bagel":
             return True
@@ -71,21 +82,48 @@ def _looks_like_magi2(model_name: str) -> bool:
     )
 
 
-def _looks_like_praxis1(model_name: str) -> bool:
+def _looks_like_stable_audio_3(model_name: str) -> bool:
+    """Detect an official SA3 Hub ID or a local copy of its native checkpoint.
+
+    Hub IDs match case-insensitively, as the Hub resolves them. A local
+    directory must have SA3's native ``model_config.json`` layout (diffusion,
+    pretransform and a T5Gemma text conditioner, which Stable Audio Open's
+    ``t5`` lacks) and no Diffusers index, which stays authoritative. An existing
+    directory is always read as one, even when its path spells an official ID.
+    """
+    model_dir = str(model_name)
+    if not os.path.isdir(model_dir):
+        return model_dir.lower() in _STABLE_AUDIO_3_MODEL_IDS
+    config_path = os.path.join(model_dir, "model_config.json")
+    if not os.path.isfile(config_path):
+        return False
+    if any(os.path.isfile(os.path.join(model_dir, index)) for index in DIFFUSION_MODEL_INDEX_FILES):
+        return False
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            model = json.load(f)["model"]
+        if "diffusion" not in model or "pretransform" not in model:
+            return False
+        return any(cond.get("type") == "t5gemma" for cond in model["conditioning"]["configs"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def _looks_like_praxis1(model_name: str, *, revision: str | None = None) -> bool:
     """Recognize a native Praxis-1 checkpoint (``model_type: praxis``) without importing its runtime."""
     try:
-        cfg = get_hf_file_to_dict("config.json", model_name)
+        cfg = get_hf_file_to_dict("config.json", model_name, revision=revision)
     except (OSError, ValueError):
         return False
     return isinstance(cfg, Mapping) and cfg.get("model_type") == "praxis"
 
 
-def _looks_like_flux3(model_name: str, config: Mapping | None = None) -> bool:
+def _looks_like_flux3(model_name: str, config: Mapping | None = None, *, revision: str | None = None) -> bool:
     """Detect the Flux3 package schema."""
     from vllm_omni.diffusion.utils.flux3_package import _is_flux3_package_config
 
     try:
-        cfg = config if config is not None else get_hf_file_to_dict("config.json", model_name)
+        cfg = config if config is not None else get_hf_file_to_dict("config.json", model_name, revision=revision)
     except Exception:
         return False
     if not isinstance(cfg, Mapping):
@@ -94,20 +132,31 @@ def _looks_like_flux3(model_name: str, config: Mapping | None = None) -> bool:
 
 
 def resolve_native_diffusion_model_class(model_name: str) -> str | None:
-    """Resolve native checkpoints that have no root HF or Diffusers config."""
+    """Resolve native checkpoints whose root has no HF or Diffusers config that names their pipeline."""
+    from vllm_omni.diffusion.models.depth_anything_3.checkpoints import resolve_variant
+    from vllm_omni.diffusion.models.kyutai_aura.config import resolve_kyutai_aura_config, unsupported_kyutai_aura
+    from vllm_omni.diffusion.models.sam3d_body.checkpoints import is_sam3d_body_checkpoint
     from vllm_omni.diffusion.models.video_depth_anything.checkpoints import resolve_checkpoint
 
+    if resolve_kyutai_aura_config(model_name) is not None or unsupported_kyutai_aura(model_name) is not None:
+        return "KyutaiAuraPipeline"  # the pipeline explains a checkpoint that is not supported yet
     if _looks_like_magi2(model_name):
         return "Magi2Pipeline"
+    if _looks_like_stable_audio_3(model_name):
+        return "StableAudio3Pipeline"
     if resolve_checkpoint(model_name) is not None:
         return "VideoDepthAnythingPipeline"
+    if resolve_variant(model_name) is not None:
+        return "DepthAnything3Pipeline"
+    if is_sam3d_body_checkpoint(model_name):
+        return "Sam3DBodyPipeline"
     return None
 
 
-def _looks_like_dreamzero(model_name: str) -> bool:
+def _looks_like_dreamzero(model_name: str, *, revision: str | None = None) -> bool:
     """Best-effort detection for DreamZero-style VLA diffusion checkpoints."""
     try:
-        cfg = get_hf_file_to_dict("config.json", model_name)
+        cfg = get_hf_file_to_dict("config.json", model_name, revision=revision)
         if cfg.get("model_type") != "vla":
             return False
         action_head_cfg = cfg.get("action_head_cfg") or {}
@@ -135,14 +184,14 @@ HIDREAM_O1_SIGNATURE_WEIGHTS = (
 )
 
 
-def _looks_like_hidream_o1(model_name: str, config: Mapping | None = None) -> bool:
+def _looks_like_hidream_o1(model_name: str, config: Mapping | None = None, *, revision: str | None = None) -> bool:
     """Detect HiDream-O1 without matching regular Qwen3-VL checkpoints."""
     try:
-        cfg = config if config is not None else get_hf_file_to_dict("config.json", model_name)
+        cfg = config if config is not None else get_hf_file_to_dict("config.json", model_name, revision=revision)
         if not isinstance(cfg, Mapping) or cfg.get("model_type") != "qwen3_vl":
             return False
 
-        index = get_hf_file_to_dict("model.safetensors.index.json", model_name)
+        index = get_hf_file_to_dict("model.safetensors.index.json", model_name, revision=revision)
         if not isinstance(index, Mapping):
             return False
         weight_map = index.get("weight_map")
@@ -154,7 +203,7 @@ def _looks_like_hidream_o1(model_name: str, config: Mapping | None = None) -> bo
 
 
 @lru_cache
-def is_diffusion_model(model_name: str) -> bool:
+def is_diffusion_model(model_name: str, *, revision: str | None = None) -> bool:
     """Check if a model is a diffusion model.
 
     Uses multiple fallback strategies to detect diffusion models:
@@ -188,7 +237,7 @@ def is_diffusion_model(model_name: str) -> bool:
     # get_hf_file_to_dict can raise for local paths that don't resolve to a Hub
     # repo id (see resolve_model_class_name's identical guard for the same call).
     try:
-        config_dict = get_diffusion_model_index(model_name)
+        config_dict = get_diffusion_model_index(model_name, revision=revision)
     except Exception as e:
         logger.debug("Failed to fetch diffusion model index via vllm utility: %s", e)
         config_dict = None
@@ -200,7 +249,7 @@ def is_diffusion_model(model_name: str) -> bool:
     # This is last because it requires importing diffusers/xformers/flash_attn
     # which may have compatibility issues
     try:
-        load_diffusers_config(model_name)
+        load_diffusers_config(model_name, revision=revision)
         return True
     except (ImportError, ModuleNotFoundError) as e:
         logger.debug("Failed to import diffusers dependencies: %s", e)
@@ -209,8 +258,8 @@ def is_diffusion_model(model_name: str) -> bool:
         logger.debug("Failed to load diffusers config via DiffusionPipeline: %s", e)
 
     return (
-        _looks_like_praxis1(model_name)
-        or _looks_like_bagel(model_name)
-        or _looks_like_dreamzero(model_name)
-        or _looks_like_hidream_o1(model_name)
+        _looks_like_praxis1(model_name, revision=revision)
+        or _looks_like_bagel(model_name, revision=revision)
+        or _looks_like_dreamzero(model_name, revision=revision)
+        or _looks_like_hidream_o1(model_name, revision=revision)
     )

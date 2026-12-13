@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CUDA-only regression test for the AR-Diffusion paged KV write op.
 
 Split out of ``test_kv_cache.py``: that module is swept into CI's
@@ -22,7 +23,7 @@ BLOCK = 16
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion]
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_real_paged_write_op_does_not_clone_the_pool_on_cuda():
     """Same assertion as the CPU test, against the real op's schema and CUDA codegen.
 
