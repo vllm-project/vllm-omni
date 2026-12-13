@@ -710,7 +710,9 @@ def test_op_metadata_round_trips_layouts_and_scalar_extras():
     assert spec == "M;Liig;Xids=l2;Xpreserve_vsa_all_blocks=b1;Xvalid_kv_length=i;Xvsa_dit_seq_shape=t3"
     assert ints == [0, 192, 3, 8, 8, 1, 2, 5, 3, 8, 8]
     decoded = layer_mod._decode_scheduled_op_metadata(mask, spec, ints)
-    assert decoded == metadata and decoded.extra is not metadata.extra
+    assert decoded.attn_mask is metadata.attn_mask
+    assert replace(decoded, attn_mask=None) == replace(metadata, attn_mask=None)
+    assert decoded.extra is not metadata.extra
     assert layer_mod._encode_scheduled_op_metadata(None) == ("-", [])
     assert layer_mod._decode_scheduled_op_metadata(None, "-", []) is None
     empty = layer_mod._encode_scheduled_op_metadata(AttentionMetadata())
