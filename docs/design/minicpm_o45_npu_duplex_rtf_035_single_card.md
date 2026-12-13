@@ -281,6 +281,16 @@ of realtime per step, not 6x off as the bad arithmetic implied. Reaching 0.5
 needs that step at ~320 ms, a 1.5x improvement, and the frame profile shows only
 ~4 ms of it is replay.
 
+**A useful probe: halving K does not cost anything.** Setting
+`num_speculative_tokens: 7` (K=8) measures 0.881 against 0.909 at K=16. Halving
+the frames per step doubles the number of round trips; if the cost were the
+round trip itself, that should be clearly worse. It is not, which means the
+per-step cost does not scale with the frame count either -- K=16 is leaving
+capacity unused, and a wider K is not the direction. The cost sits in something
+per-step and roughly constant, so the lever is amortising that across fewer steps
+with a *much* wider K, or removing it from the loop entirely; the ceiling of
+`MINICPMO_TALKER_FRAMES_MAX = 16` blocks the first.
+
 ## Why the target is out of reach from configuration
 
 Two measurements bound it.
