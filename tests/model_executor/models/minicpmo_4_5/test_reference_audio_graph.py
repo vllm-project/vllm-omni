@@ -97,6 +97,40 @@ def _reference(tokenizer, mels, lengths):
     return tokenizer.quantizer.encode(hidden), lengths
 
 
+@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA graphs")
+@torch.inference_mode()
+def test_joint_reference_graph_replays_owned_tokens_speaker_and_prompt():
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.reference_audio_graph import NormalizedReferenceCudaGraph
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.reference_dsp import reference_dsp_waveforms
+
+    device = torch.device("cuda:0")
+    cfg = _config()
+    speaker = SpeakerCudaGraph(CampplusTorch(_Speaker(), device), cfg)
+    tokenizer = S3CudaGraph(_tokenizer(device), cfg)
+    combined = NormalizedReferenceCudaGraph(tokenizer, speaker, 24000, 2)
+    assert combined.accepts(2, 24000)
+    assert not combined.accepts(2, 12000) and not combined.accepts(3, 24000)
+    wave = torch.randn(2, 24000, device=device)
+    saved = []
+    for offset in (0, 70, 130):
+        samples = wave.roll(offset, dims=1)
+        mel, lengths, fbank, prompt = reference_dsp_waveforms(samples)
+        codes, _ = tokenizer(mel, lengths)
+        embedding = speaker.encode_batch(fbank)
+        other = torch.cuda.Stream(device=device)
+        other.wait_stream(torch.cuda.current_stream(device))
+        with torch.cuda.stream(other):
+            got = combined(samples)
+        torch.cuda.current_stream(device).wait_stream(other)
+        saved.append((got, (codes.clone(), embedding.clone(), prompt.clone())))
+    assert combined.graph.get_cumulative_stats()["graph_hits"] >= 1
+    assert combined.graph.get_cumulative_stats()["num_graphs"] == 1
+    for got, expected in saved:
+        for actual, reference in zip(got, expected, strict=True):
+            torch.testing.assert_close(actual, reference)
+
+
 @pytest.mark.cpu
 @pytest.mark.parametrize("core_device", ["cpu", "cuda"])
 def test_facade_preserves_cpu_tokenizer(core_device, mocker):

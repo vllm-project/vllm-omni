@@ -184,6 +184,7 @@ platforms:
           token2wav_spk_cuda_graph: true
           token2wav_s3_cuda_graph: true
           token2wav_precapture_reference_tokenizer: true
+          token2wav_capture_reference_frontend: true
           ref_setup_batch_size: 4
           token2wav_float16: true
           hift_cuda_fp16_convolutions: true

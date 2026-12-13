@@ -449,6 +449,9 @@ class MiniCPMO45Code2Wav(nn.Module):
         # The holder's prompt features, to check its setup is still cached.
         self._prefetch_setup_features: PromptFeatures | None = None
         self._connector_config = {
+            "token2wav_capture_reference_frontend": read_bool_flag(
+                extra, "token2wav_capture_reference_frontend", False
+            ),
             "flow_reference_max_codec_frames": int(extra.get("flow_reference_max_codec_frames", 0)),
             "codec_chunk_frames": int(extra.get("codec_chunk_frames", 25)),
             "initial_codec_chunk_frames": int(extra.get("initial_codec_chunk_frames", 0)),

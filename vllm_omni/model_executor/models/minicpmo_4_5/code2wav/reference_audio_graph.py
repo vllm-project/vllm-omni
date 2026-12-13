@@ -139,3 +139,67 @@ class S3CudaGraph:
             return self.tokenizer.quantizer.encode(hidden), code_lengths
         packed = self.graph(mels, lengths)
         return packed[:, :-1], packed[:, -1].to(lengths.dtype)
+
+
+class NormalizedReferenceCudaGraph:
+    """Capture 24 kHz feature extraction, S3 and CAM++ for a fixed input duration."""
+
+    def __init__(self, tokenizer: S3CudaGraph, speaker: SpeakerCudaGraph, samples: int, max_rows: int):
+        self.tokenizer = tokenizer.tokenizer
+        self.speaker = speaker.speaker.model
+        self.samples = samples
+        self.max_rows = min(4, max_rows)
+        self.policy = _precision_policy()
+        self._layout: tuple[int, int, int, torch.dtype, torch.dtype] | None = None
+        self._replay_stream = torch.cuda.Stream(device=speaker.device)
+        self._feature_stream = torch.cuda.Stream(device=speaker.device)
+        self.graph = EncoderCudaGraph(self._forward, tokenizer.graph.vllm_config, max_graphs=self.max_rows)
+
+    def accepts(self, rows: int, samples: int) -> bool:
+        return (
+            1 <= rows <= self.max_rows
+            and samples == self.samples
+            and not torch.is_autocast_enabled("cuda")
+            and self.policy == _precision_policy()
+        )
+
+    def _forward(self, wave: torch.Tensor) -> torch.Tensor:
+        from .reference_dsp import reference_dsp_waveforms
+
+        mel, lengths, features, prompt = reference_dsp_waveforms(wave)
+        caller = torch.cuda.current_stream(wave.device)
+        stream = self._feature_stream
+        stream.wait_stream(caller)
+        mel.record_stream(stream)
+        lengths.record_stream(stream)
+        with torch.cuda.stream(stream):
+            hidden, _ = self.tokenizer.encoder(mel, lengths)
+            codes = self.tokenizer.quantizer.encode(hidden)
+        codes.record_stream(caller)
+        embeddings = self.speaker(features)
+        caller.wait_stream(stream)
+        self._layout = (codes.shape[1], embeddings.shape[1], prompt.shape[2], codes.dtype, embeddings.dtype)
+        # S3 codebook indices are exactly representable in FP32. The graph
+        # manager returns an owned packed output even when a later call replays.
+        return torch.cat((codes.float(), embeddings, prompt.flatten(1)), dim=1)
+
+    @torch.inference_mode()
+    def __call__(self, wave: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Startup and serving can enter on different streams. EncoderCudaGraph
+        # keys its captures by stream, so give this frontend one replay stream.
+        caller = torch.cuda.current_stream(wave.device)
+        stream = self._replay_stream
+        stream.wait_stream(caller)
+        wave.record_stream(stream)
+        with torch.cuda.stream(stream):
+            packed = self.graph(wave)
+        packed.record_stream(caller)
+        caller.wait_stream(stream)
+        assert self._layout is not None
+        token_count, embed_size, mel_bins, code_dtype, embed_dtype = self._layout
+        end = token_count + embed_size
+        return (
+            packed[:, :token_count].to(code_dtype),
+            packed[:, token_count:end].to(embed_dtype),
+            packed[:, end:].reshape(wave.shape[0], -1, mel_bins),
+        )

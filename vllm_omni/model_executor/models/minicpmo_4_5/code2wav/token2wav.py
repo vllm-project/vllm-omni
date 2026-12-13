@@ -567,6 +567,7 @@ class BatchedToken2Wav(nn.Module):
             )
         encoder_cfg = dict(chunk_encoder_graph_config or {})
         connector = connector_config or {}
+        self._capture_reference_frontend = bool(connector.get("token2wav_capture_reference_frontend", False))
         self._acoustic_reference_frames = int(connector.get("flow_reference_max_codec_frames", 0))
         if self._acoustic_reference_frames < 0:
             raise ValueError("flow_reference_max_codec_frames must be nonnegative")
@@ -981,6 +982,8 @@ class BatchedToken2Wav(nn.Module):
         return cached
 
     def _prepare_normalized_cuda_references(self, keys):
+        from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import _h2d_async
+
         from .reference_dsp import read_normalized_references, reference_dsp_24k
 
         device = self.speech_window.device
@@ -990,6 +993,12 @@ class BatchedToken2Wav(nn.Module):
         waves = read_normalized_references(keys)
         if waves is None:
             return False
+        combined = getattr(self, "_normalized_reference_graph", None)
+        if combined is not None and combined.accepts(len(waves), waves[0].numel()):
+            wave = _h2d_async(torch.stack(waves), device)
+            codes, embeddings, prompt = combined(wave)
+            self._store_batched_references(keys, codes, embeddings, prompt, core.flow.up_rate)
+            return True
         mel, lengths, speaker, prompt = reference_dsp_24k(waves, device)
         codes, _, stream = core._s3_cuda_graph.submit(mel, lengths)
         embeddings = core._spk_model.encode_batch(speaker)
@@ -1004,7 +1013,7 @@ class BatchedToken2Wav(nn.Module):
         device = self.speech_window.device
         if device.type != "cuda" or torch.version.hip is not None or max_rows < 2 or not 1920 <= samples <= 30 * 24000:
             return
-        from .reference_audio_graph import SpeakerCudaGraph
+        from .reference_audio_graph import NormalizedReferenceCudaGraph, SpeakerCudaGraph
         from .reference_dsp import reference_dsp_24k
 
         core = self._token2wav._core
@@ -1013,6 +1022,15 @@ class BatchedToken2Wav(nn.Module):
             return
         waveform = torch.zeros(samples, device="cpu", dtype=torch.float32)
         with _autocast_disabled(device):
+            if getattr(self, "_capture_reference_frontend", False):
+                combined = NormalizedReferenceCudaGraph(tokenizer, core._spk_model, samples, max_rows)
+                for rows in range(1, combined.max_rows + 1):
+                    batch = torch.zeros((rows, samples), dtype=torch.float32, device=device)
+                    for _ in range(combined.graph.min_capture_calls):
+                        combined(batch)
+                self._normalized_reference_graph = combined
+                logger.info("MiniCPM-o joint reference frontend warmup: %s", combined.graph.get_cumulative_stats())
+                return
             for rows in (1, max_rows):
                 mels, lengths, _, _ = reference_dsp_24k([waveform] * rows, device)
                 for _ in range(tokenizer.graph.min_capture_calls):
