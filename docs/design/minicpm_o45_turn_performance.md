@@ -113,21 +113,8 @@ output buffer.
 
 ## Optional CFM precision and speaker replay
 
-The default CUDA deployment uses one guided CFM Euler step per reference and
-generated packet. To use three or five steps, set `token2wav_n_timesteps` to
-`3` or `5` in the CUDA connector options. The shared profile uses five.
-Changing the number of steps changes the synthesized waveform.
-
-On English Seed-TTS at concurrency 64, one L20X served all 1,088 requests
-once per configuration. With the same 75-frame acoustic window and Talker
-graphs, reducing the solver from three steps to one reduced mean audio RTF
-from 0.31018 to 0.30144. P99 RTF rose from 0.86359 to 0.92047. WER rose from
-2.30% to 2.32%, WavLM speaker similarity fell from 0.8626 to 0.8552, and
-UTMOS predicted naturalness fell from 3.3609 to 3.2936.
-
-Earlier five-step and three-step builds measured mean RTF of 0.42691 and
-0.41396, respectively, before the 75-frame acoustic window and these Talker
-graph changes.
+The default CUDA deployment inherits the shared `token2wav_n_timesteps: 5`
+setting for both reference conditioning and generated packets.
 
 The CUDA connector sets `flow_reference_max_codec_frames` to 75. For a
 longer normalized reference, the flow encoder conditions on the contiguous

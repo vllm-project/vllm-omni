@@ -341,7 +341,7 @@ def test_multigpu_deploy_inherits_cuda_serving_defaults(monkeypatch, deploy_name
     assert vocoder.yaml_engine_args["additional_config"]["generation_min_batch_size"] == "auto"
     extra = config.connectors["connector_of_shared_memory"]["extra"]
     assert extra["token2wav_float16"] is True
-    assert extra["token2wav_n_timesteps"] == 1
+    assert extra["token2wav_n_timesteps"] == 5
     assert "code2wav_encoder_padded_flow_history" not in extra
 
 
@@ -369,7 +369,7 @@ def test_reference_optimizations_are_cuda_only(monkeypatch, deploy_name, platfor
     stage_extra = get_stage_connector_spec(transfer, stage_id=2, async_chunk=True)["extra"]
     resolved_extra = deploy.connectors["connector_of_shared_memory"]["extra"]
     for extra in (stage_extra, resolved_extra):
-        assert extra["token2wav_n_timesteps"] == (1 if platform == "cuda" else 5)
+        assert extra["token2wav_n_timesteps"] == 5
         assert extra.get("flow_reference_max_codec_frames", 0) == (75 if platform == "cuda" else 0)
         for flag in (
             "token2wav_float16",
