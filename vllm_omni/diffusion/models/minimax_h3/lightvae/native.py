@@ -448,8 +448,10 @@ def _tiled_decode_lightvae(
     return torch.cat(result_rows, dim=-2)
 
 
-def lightvae_decoder_tile_count(model: nn.Module, latent: torch.Tensor) -> int | None:
-    """Return the release tile count for a latent, or None for the native path."""
+def _lightvae_tile_axes(
+    model: nn.Module,
+    latent: torch.Tensor,
+) -> tuple[int, list[int], list[int], list[int], list[int]] | None:
     profile = getattr(model, "_h3_lite_decode_profile", None)
     if not isinstance(profile, H3LiteDecodeProfile):
         return None
@@ -457,9 +459,48 @@ def lightvae_decoder_tile_count(model: nn.Module, latent: torch.Tensor) -> int |
     height, width = int(latent.shape[-2]) * ratio, int(latent.shape[-1]) * ratio
     tile_h, tile_w, overlap_h, overlap_w = _lightvae_geometry(model, profile, int(latent.shape[2]), height, width)
     layout = profile.tile_layout or "native"
-    rows, _, _ = _split_tiles_for_profile(model, height, tile_h, overlap_h, layout=layout)
-    cols, _, _ = _split_tiles_for_profile(model, width, tile_w, overlap_w, layout=layout)
-    return len(rows) * len(cols)
+    starts_h, lengths_h, _ = _split_tiles_for_profile(model, height, tile_h, overlap_h, layout=layout)
+    starts_w, lengths_w, _ = _split_tiles_for_profile(model, width, tile_w, overlap_w, layout=layout)
+    return ratio, starts_h, lengths_h, starts_w, lengths_w
+
+
+def lightvae_decoder_tile_count(model: nn.Module, latent: torch.Tensor) -> int | None:
+    """Return the release tile count for a latent, or None for the native path."""
+    axes = _lightvae_tile_axes(model, latent)
+    if axes is None:
+        return None
+    _, starts_h, _, starts_w, _ = axes
+    return len(starts_h) * len(starts_w)
+
+
+def lightvae_decoder_tile_grid_hw(
+    model: nn.Module,
+    latent: torch.Tensor,
+) -> tuple[bool, tuple[int, int] | None]:
+    """Return ``(is_release, expected_hw)`` for the release tile grid.
+
+    ``is_release`` is False when no release profile is installed, so the caller
+    keeps using the native geometry. When it is True, ``expected_hw`` is the
+    decoded spatial shape every release tile shares, or None when the grid is
+    not uniform.
+    """
+    axes = _lightvae_tile_axes(model, latent)
+    if axes is None:
+        return False, None
+    ratio, starts_h, lengths_h, starts_w, lengths_w = axes
+    hw: list[int] = []
+    for axis_len, starts, lengths in (
+        (int(latent.shape[-2]), starts_h, lengths_h),
+        (int(latent.shape[-1]), starts_w, lengths_w),
+    ):
+        extents = {
+            min(int(start) // ratio + int(length) // ratio, axis_len) - int(start) // ratio
+            for start, length in zip(starts, lengths)
+        }
+        if len(extents) != 1:
+            return True, None
+        hw.append(next(iter(extents)) * ratio)
+    return True, (hw[0], hw[1])
 
 
 def _install_lightvae_tiled_decode(model: nn.Module, profile: H3LiteDecodeProfile | None) -> None:

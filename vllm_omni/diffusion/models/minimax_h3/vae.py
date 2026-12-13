@@ -388,8 +388,6 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
             raise ValueError("MiniMax H3 video VAE cannot be both encode-only and decode-only")
         if lightvae_decoder_path is not None and decoder_source is not None:
             raise ValueError("lightvae_decoder_path cannot be combined with video_vae_decoder")
-        if self.encode_only and lightvae_decoder_path is not None:
-            raise ValueError("An encode-only VAE cannot load a replacement video decoder")
         from .vae_nvfp4 import (
             install_nvfp4_video_decoder,
             released_decoder_pixels,
@@ -906,7 +904,17 @@ class MiniMaxH3VideoVAE(nn.Module, DistributedVaeMixin):
         of the latent shape and the checkpoint's tile parameters, so every
         rank resolves it identically -- which is what lets the gather protocol
         and its expected shape be chosen without any rank-local input.
+
+        When a LightVAE release profile is installed, the release split (not the
+        native splitter) defines the geometry the decode actually uses, so the
+        prediction must come from the same splitter as the decoded tiles.
         """
+
+        from .lightvae.native import lightvae_decoder_tile_grid_hw
+
+        is_release, release_hw = lightvae_decoder_tile_grid_hw(self.model, latent)
+        if is_release:
+            return release_hw
 
         ratio = int(self.model.vae_ratio)
         hw: list[int] = []
