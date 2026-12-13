@@ -2957,6 +2957,25 @@ def test_invalid_size_parse_returns_422(test_client):
     assert body["detail"][0]["input"] == "640x"
 
 
+@pytest.mark.parametrize("size", ["0x0", "0x720", "1280x0"])
+def test_zero_video_dimension_returns_422(test_client, size):
+    response = test_client.post(
+        "/v1/videos",
+        data={"prompt": "bad size", "size": size},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "size"]
+
+
+def test_oversized_seconds_returns_422(test_client):
+    response = test_client.post(
+        "/v1/videos",
+        data={"prompt": "long clip", "seconds": "1" + "0" * 309},
+    )
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"] == ["body", "seconds"]
+
+
 def test_rejects_input_reference_and_image_reference_together(test_client):
     response = test_client.post(
         "/v1/videos",

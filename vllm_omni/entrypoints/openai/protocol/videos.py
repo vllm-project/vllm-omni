@@ -33,8 +33,8 @@ class VideoGenerationStatus(str, Enum):
     FAILED = "failed"
 
 
-SizeStr = Annotated[str, StringConstraints(pattern=r"^\d+x\d+$")]
-SecondStr = Annotated[str, StringConstraints(pattern=r"^[1-9]\d*$")]
+SizeStr = Annotated[str, StringConstraints(pattern=r"^[1-9]\d{0,5}x[1-9]\d{0,5}$")]
+SecondStr = Annotated[str, StringConstraints(pattern=r"^[1-9]\d{0,6}$")]
 DEFAULT_FPS = 24
 
 
