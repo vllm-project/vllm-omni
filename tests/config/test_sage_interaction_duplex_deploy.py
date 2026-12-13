@@ -73,6 +73,7 @@ def test_sage_interaction_deploy_yaml_resolves_cuda(monkeypatch: pytest.MonkeyPa
 
     stages = merge_pipeline_deploy(SAGE_INTERACTION_PIPELINE, deploy_cfg)
     assert len(stages) == 3
+    assert "duplex_encoder_instance" not in stages[0].yaml_engine_args.get("hf_overrides", {})
     assert [s.yaml_engine_args["max_num_seqs"] for s in stages] == [16, 16, 8]
     assert all(not s.yaml_engine_args.get("additional_config") for s in stages[1:])
     assert (stages[2].yaml_runtime["devices"], stages[2].yaml_runtime["num_replicas"]) == ("0,0", 2)
