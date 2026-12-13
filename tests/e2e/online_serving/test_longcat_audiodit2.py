@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import requests
+import soundfile
 import torch
 from huggingface_hub import snapshot_download
 
@@ -72,12 +73,13 @@ def _assert_wav(response: requests.Response) -> None:
 
 
 @hardware_test(res={"npu": "A3"}, num_cards=1)
-def test_rotary_buffers_after_real_checkpoint_load(checkpoint: Path) -> None:
+def test_tied_embeddings_and_rotary_buffers_after_real_checkpoint_load(checkpoint: Path) -> None:
     from longcat_audiodit.core.modules import Qwen2RotaryEmbedding
 
     from vllm_omni.diffusion.models.longcat_audiodit2.pipeline_longcat_audiodit2 import load_longcat_checkpoint
 
     model, _ = load_longcat_checkpoint(checkpoint, torch.device("cpu"))
+    assert model.text_encoder.encoder.embed_tokens.weight is model.text_encoder.shared.weight
     rotary = model.generator.transformer.rotary_embed
     expected = Qwen2RotaryEmbedding(rotary.dim, rotary.max_position_embeddings, rotary.base, device="cpu")
     for name in ("inv_freq", "cos_cached", "sin_cached"):
@@ -102,3 +104,16 @@ def test_voice_cloning_requires_paired_reference(longcat_server: OmniServer, che
     _assert_wav(_post(longcat_server, input=text, ref_audio=audio, ref_text=REF_TEXT))
     assert _post(longcat_server, input=text, ref_audio=audio).status_code == 400
     assert _post(longcat_server, input=text, ref_text=REF_TEXT).status_code == 400
+
+
+@hardware_test(res={"npu": "A3"}, num_cards=1)
+def test_voice_cloning_resamples_16khz_reference(longcat_server: OmniServer, checkpoint: Path) -> None:
+    from torchaudio.functional import resample
+
+    samples, source_rate = soundfile.read(checkpoint.parent / "assets" / "prompt.wav", dtype="float32")
+    samples_16khz = resample(torch.from_numpy(samples.T), source_rate, 16000).numpy().T
+    reference = io.BytesIO()
+    soundfile.write(reference, samples_16khz, 16000, format="WAV", subtype="PCM_16")
+    encoded = base64.b64encode(reference.getvalue()).decode("ascii")
+    audio = f"data:audio/wav;base64,{encoded}"
+    _assert_wav(_post(longcat_server, input=CHINESE, ref_audio=audio, ref_text=REF_TEXT))

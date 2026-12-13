@@ -12,6 +12,7 @@ Deploy either the DMDR or NFT checkpoint on one Ascend 910C Die (64 GiB) in eage
 | Reference voice cloning | Text in `input` plus `ref_audio` and its exact transcript in `ref_text` | Complete 24 kHz mono WAV |
 
 Both tasks use `/v1/audio/speech` and accept a request `seed`. Choose the downloaded merged `dmdr/` or `nft/` directory at startup.
+When no seed is supplied, the pipeline uses `1024`. Pass a different seed to vary the output.
 
 ## Software environment
 
@@ -20,6 +21,8 @@ The A3 tests used the `quay.nju.edu.cn/atlas-ci/vllm-ascend:v0.35.0-a3` base ima
 ## Install the inference runtime
 
 Start from the matching vLLM-Ascend and vLLM-Omni NPU environment. The pinned Meituan source declares Transformers 4. The `--no-deps` flag keeps the Ascend PyTorch and Transformers 5 versions supplied by vLLM-Omni. The vLLM-Omni loader maps the tied text embeddings and rebuilds the non-persistent RoPE buffers after Transformers 5 materializes the checkpoint. It scopes the NPU random number generator to each synthesis request. [Reference source](https://github.com/meituan-longcat/LongCat-AudioDiT2/tree/e806e7335794c295a3a88b4049ea09a881dc5638)
+
+The vLLM-Omni NPU requirements include `torchaudio`. Keep it compatible with the installed PyTorch version. The pipeline imports it at startup and uses it to resample reference audio to 24 kHz.
 
 ```bash
 python -m pip install torchdiffeq==0.2.5 sentencepiece

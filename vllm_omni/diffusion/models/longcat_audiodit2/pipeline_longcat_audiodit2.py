@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
+from torchaudio.functional import resample
 from transformers import AutoTokenizer
 
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
@@ -87,8 +88,6 @@ class LongCatAudioDiT2Pipeline(nn.Module):
                 with torch.device("cpu"):
                     audio = torch.as_tensor(samples, dtype=torch.float32)
                     if sample_rate != target_rate:
-                        from torchaudio.functional import resample
-
                         audio = resample(audio, sample_rate, target_rate)
 
             seed = request.sampling_params.seed
