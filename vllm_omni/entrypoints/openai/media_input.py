@@ -85,9 +85,15 @@ def decode_base64_media(data: str, *, max_bytes: int | None, source: str) -> byt
             )
 
     try:
-        decoded = base64.b64decode(data)
+        # ``validate=True`` rejects bytes outside the base64 alphabet instead
+        # of silently dropping them; whitespace is legal in MIME line-wrapped
+        # payloads, so strip it first.
+        decoded = base64.b64decode("".join(data.split()), validate=True)
     except (binascii.Error, ValueError) as exc:
         raise InvalidInputReferenceError(f"Invalid {source}: media data is not valid base64.") from exc
+
+    if not decoded:
+        raise InvalidInputReferenceError(f"Invalid {source}: media data is empty.")
 
     if max_bytes is not None and len(decoded) > max_bytes:
         raise MediaInputTooLargeError(f"Invalid {source}: media data exceeds the {max_bytes // _MIB} MiB size limit.")

@@ -212,3 +212,22 @@ async def test_media_download_timeout_closes_a_stalled_body(mocker, install_tran
         )
 
     assert body.closed
+
+
+@pytest.mark.parametrize("payload", ["!!!!", "not-valid-base64!!ab", "AB$CD"])
+def test_decode_base64_media_rejects_non_base64_characters(payload):
+    with pytest.raises(InvalidInputReferenceError):
+        media_input.decode_base64_media(payload, max_bytes=None, source="test")
+
+
+def test_decode_base64_media_accepts_mime_line_wrapping():
+    assert media_input.decode_base64_media("UklGRjEy\r\nMzRXQVZF", max_bytes=None, source="test") == b"RIFF1234WAVE"
+
+
+def test_decode_base64_media_rejects_whitespace_only_payload():
+    with pytest.raises(InvalidInputReferenceError, match="media data is empty"):
+        media_input.decode_base64_media(" \r\n\t", max_bytes=None, source="test")
+
+
+def test_decode_base64_media_round_trips_valid_payload():
+    assert media_input.decode_base64_media("UklGRjEyMzRXQVZF", max_bytes=None, source="test") == b"RIFF1234WAVE"
