@@ -17,9 +17,11 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stage_type", ["llm", "diffusion"])
-@pytest.mark.parametrize("when", ["queued", "processing"])
-@pytest.mark.parametrize("failure", [False, True], ids=["output", "death"])
-async def test_reused_slot_drops_old_client_events(stage_type: str, when: str, failure: bool) -> None:
+@pytest.mark.parametrize(
+    ("when", "event"),
+    [("queued", "output"), ("queued", "death"), ("queued", "error"), ("processing", "output"), ("processing", "death")],
+)
+async def test_reused_slot_drops_old_client_events(stage_type: str, when: str, event: str) -> None:
     """Swap before dispatch or during processing, without relying on sleep ordering."""
     pool = StagePool(0, [])
     old = Mock(stage_type=stage_type)
@@ -44,7 +46,9 @@ async def test_reused_slot_drops_old_client_events(stage_type: str, when: str, f
         assert pool.remove_client("old") is old
         pool.add_client("new", new, replica_id=0)
         pool.bind_request_to_replica("new-request", 0)
-        if failure:
+        if event == "error":
+            raise RuntimeError("old reader failed")
+        if event == "death":
             raise EngineDeadError("old replica failed")
 
     def read_old():
@@ -58,7 +62,7 @@ async def test_reused_slot_drops_old_client_events(stage_type: str, when: str, f
             await asyncio.Event().wait()
         return batch
 
-    # The first read finishes in the reader task itself. In the death case
+    # The first read finishes in the reader task itself. In the error cases
     # that task is already done by the time membership is reconciled.
     for client, read in ((old, read_old), (new, lambda: fresh)):
         batches = iter([read])
@@ -88,3 +92,22 @@ async def test_reused_slot_drops_old_client_events(stage_type: str, when: str, f
     assert pool.get_bound_client("new-request") is new
     assert pool.membership_listener is None
     orch._finish_raw_terminal_requests.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stage_type", ["llm", "diffusion"])
+async def test_current_reader_error_still_propagates(stage_type: str) -> None:
+    pool = StagePool(0, [])
+    client = Mock(stage_type=stage_type)
+    client.get_output_async = AsyncMock(side_effect=RuntimeError("current reader failed"))
+    client.get_diffusion_output_nowait.side_effect = RuntimeError("current reader failed")
+    pool.add_client("current", client, replica_id=0)
+    orch = Orchestrator.__new__(Orchestrator)
+    orch.stage_pools = [pool]
+    orch.num_stages = 1
+    orch._shutdown_event = asyncio.Event()
+    orch._orch_monitor = Mock()
+
+    with pytest.raises(RuntimeError, match="current reader failed"):
+        await asyncio.wait_for(orch._orchestration_loop_event_driven(), timeout=3)
+    assert pool.membership_listener is None

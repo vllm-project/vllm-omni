@@ -1720,8 +1720,10 @@ class OrchestratorBase:
                         client = pool.clients[replica_id]
                         try:
                             output = pool.poll_diffusion_output(replica_id)
-                        except EngineDeadError as e:
+                        except Exception as e:  # noqa: BLE001 - preserve the failing client for dispatch
                             await ready_q.put((_time.perf_counter(), "error", stage_id, replica_id, client, e))
+                            if not isinstance(e, EngineDeadError):
+                                return
                             continue
                         if output is None:
                             continue
@@ -1864,9 +1866,12 @@ class OrchestratorBase:
                 # request. A slot number alone does not identify its producer.
                 pool = self.stage_pools[stage_id]
                 if replica_id >= 0 and pool.clients[replica_id] is not source:
-                    if kind != "error" or isinstance(payload, EngineDeadError):
-                        _reconcile_readers()
-                        continue
+                    if kind == "error":
+                        logger.debug(
+                            "Ignoring stale reader error for stage %s replica %s: %r", stage_id, replica_id, payload
+                        )
+                    _reconcile_readers()
+                    continue
                 if kind == "error":
                     # replica_id < 0 means the failure was raised by a poller
                     # task itself rather than attributed to one replica, so
