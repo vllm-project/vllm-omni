@@ -156,3 +156,42 @@ def test_twin_vsa_against_masked_attention(device):
         torch.testing.assert_close(
             actual.cpu().float()[:, valid], expected.transpose(1, 2)[:, valid], atol=0.01, rtol=0.01
         )
+
+
+@pytest.mark.parametrize("device", [pytest.param("musa", marks=hardware_marks(res={"musa": "S5000"}, num_cards=1))])
+def test_h3_twin_vsa_device_replans_with_dense_prefix(device):
+    pytest.importorskip("mate.twin_vsa")
+    prefix = 69
+    length = prefix + 128
+    bounds = torch.tensor([0, length], dtype=torch.int32, device=device)
+    metadata = AttentionMetadata(
+        packed_padding=PackedPaddingMetadata(
+            q_length=length, kv_length=length, cu_seqlens_q=bounds, cu_seqlens_k=bounds
+        ),
+        extra={"vsa_h3_prefix_segments": (5, 64)},
+        video_layout=VideoTokenLayout(
+            used_len=length, video_spans=(VideoTokenSpan(start=prefix, latent_grid=(4, 4, 8), role="target"),)
+        ),
+    )
+    impl = MiniMaxH3VSAImpl(
+        num_heads=2,
+        head_size=128,
+        softmax_scale=128**-0.5,
+        backend_kwargs={"provider": "twinvsa", "topk": 1, "fallback_on_error": False},
+    )
+    q = torch.ones(1, 256, 2, 128, dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    # Reversing the sign switches the selected 4x4x4 video tile.
+    k[:, prefix:length].view(1, 4, 4, 8, 2, 128)[:, :, :, :4] = 0.25
+    v = torch.randn(q.shape, generator=torch.Generator().manual_seed(318), dtype=q.dtype)
+    v[:, length:] = -100
+    for sign in (1, -1):
+        key = sign * k
+        actual = impl.forward_musa(q.to(device), key.to(device), v.to(device), metadata).cpu().float()
+        keep = torch.ones(length, length, dtype=torch.bool)
+        keep[prefix:, prefix:] = (torch.arange(128) % 8 < 4) == (sign == 1)
+        reference = torch.nn.functional.scaled_dot_product_attention(
+            *(t[:, :length].float().transpose(1, 2) for t in (q, key, v)), attn_mask=keep
+        )
+        torch.testing.assert_close(actual[:, :length], reference.transpose(1, 2), atol=0.01, rtol=0.01)
+        assert not actual[:, length:].count_nonzero()
