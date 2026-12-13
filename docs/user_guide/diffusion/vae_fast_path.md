@@ -49,7 +49,13 @@ stages:
 - Only CUDA, XPU and MUSA are supported. On other platforms the reference decoder runs.
 - The fast path is installed once per VAE instance when the pipeline is
   initialized (or when a lazy-loading pipeline such as `ViduS3Pipeline` loads
-  its VAE codec). It rebinds the forwards of the loaded decoder modules; parameter
+  its VAE codec). In `ViduS3Pipeline`, it is enabled by default for single-GPU
+  offline Mini (disable with `model_config={"enable_vae_fast_path": False}` or
+  `--vae-fast-path off --vae-encode-fast-path off`), while multi-GPU Mini, Pro,
+  and realtime (stepwise) execution stay opt-in via
+  `model_config={"enable_vae_fast_path": True}` (once enabled, `vae_fast_path`
+  and `vae_encode_fast_path` still select the decoder/encoder levels).
+  Installation rebinds the forwards of the loaded decoder modules; parameter
   names, `state_dict` keys and weight loading are unchanged.
 - Installation is skipped, with a logged reason, if a custom forward wrapper
   or forward hook would be replaced or bypassed by the fused paths. Wrappers

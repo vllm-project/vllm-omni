@@ -189,6 +189,10 @@ def vidu_s3_post_process(output: tuple[bytes, int | None] | dict, output_type: s
     return result
 
 
+def _default_enable_vae_fast_path(variant: str, od_config: OmniDiffusionConfig) -> bool:
+    return variant == "mini" and not od_config.step_execution and od_config.parallel_config.world_size == 1
+
+
 def get_vidu_s3_post_process_func(od_config: OmniDiffusionConfig):
     del od_config
     return vidu_s3_post_process
@@ -248,6 +252,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             Capture and replay the refiner transformer blocks with
             GraphedForward; incompatible with stage_residency="cpu_offload"
             (default: False).
+        enable_vae_fast_path (bool):
+            Apply vLLM-Omni's ``vae_fast_path`` and ``vae_encode_fast_path``
+            hooks when loading the video VAE codec. Defaults to True for
+            single-GPU offline Mini and False for multi-GPU Mini, Pro, and
+            realtime (stepwise) execution, keeping unvalidated multi-rank and
+            streaming paths opt-in.
     """
 
     supports_request_batch: ClassVar[bool] = False
@@ -352,6 +362,21 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         if not isinstance(sm90_int8_kernel, bool):
             raise ValueError("sm90_int8_kernel must be a boolean")
         self.sm90_int8_kernel = sm90_int8_kernel
+        enable_vae_fast_path = cfg.get(
+            "enable_vae_fast_path",
+            _default_enable_vae_fast_path(self.variant, od_config),
+        )
+        if type(enable_vae_fast_path) is not bool:
+            raise ValueError("model_config.enable_vae_fast_path must be a boolean")
+        self.enable_vae_fast_path = enable_vae_fast_path
+        if not enable_vae_fast_path and "channels_last" in (
+            od_config.vae_fast_path,
+            od_config.vae_encode_fast_path,
+        ):
+            logger.warning(
+                "Vidu S3 skips Wan VAE fast paths when model_config.enable_vae_fast_path is False; "
+                "set model_config={'enable_vae_fast_path': True} to opt in"
+            )
         self._offloaded_stage_bytes = 0
         self._active_session: str | None = None
         self._bound_ar_kv: ARDiffusionSegmentedKVState | None = None
@@ -498,13 +523,18 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         return fits
 
     def load_vae(self) -> ViduS3VideoCodec:
+        """Construct the video VAE codec and apply configured Wan VAE fast paths when enabled."""
         codec = ViduS3VideoCodec(
             self.wan_vae_path(),
             self.model_root / "lightvae" / "decoder.safetensors",
             group=get_world_group().device_group if self.variant == "pro" else None,
             device=self.device,
         )
-        apply_vae_fast_paths(codec, self.od_config, platform=current_omni_platform)
+        enable_vae_fast_path = getattr(self, "enable_vae_fast_path", None)
+        if enable_vae_fast_path is None:
+            enable_vae_fast_path = _default_enable_vae_fast_path(self.variant, self.od_config)
+        if enable_vae_fast_path:
+            apply_vae_fast_paths(codec, self.od_config, platform=current_omni_platform)
         return codec
 
     def load_backbone(self) -> nn.Module:

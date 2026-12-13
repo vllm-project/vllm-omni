@@ -2255,3 +2255,114 @@ def test_load_vae_skips_fast_path_on_unsupported_platform(tmp_path, monkeypatch,
     codec = pipe.load_vae()
     assert not is_installed(codec.vae)
     assert not is_encoder_installed(codec.vae)
+
+
+class _DummyWorldGroup:
+    device_group = None
+
+
+@pytest.mark.parametrize(
+    ("model_variant", "step_execution", "ulysses_degree", "override", "expected_installed"),
+    [
+        ("editing-pro", False, 1, None, False),
+        ("editing-mini", True, 1, None, False),
+        ("editing-mini", False, 4, None, False),
+        ("editing-mini", False, 4, True, True),
+        ("editing-pro", True, 1, None, False),
+        ("editing-pro", True, 1, True, True),
+        ("editing-mini", False, 1, False, False),
+    ],
+)
+def test_load_vae_keeps_fast_path_opt_in_for_pro_and_realtime(
+    tmp_path,
+    monkeypatch,
+    model_variant: str,
+    step_execution: bool,
+    ulysses_degree: int,
+    override: bool | None,
+    expected_installed: bool,
+):
+    from vllm_omni.diffusion.distributed.autoencoders.wan_vae_fastpath import (
+        is_encoder_installed,
+        is_installed,
+    )
+    from vllm_omni.diffusion.models.vidu_s3.vae import ViduS3VideoCodec
+    from vllm_omni.diffusion.models.vidu_s3.weights import ViduS3Checkpoint
+
+    task, variant = model_variant.split("-", 1)
+    (tmp_path / "model_index.json").write_text('{"_class_name": "ViduS3Pipeline"}')
+    monkeypatch.setattr(
+        ViduS3Checkpoint,
+        "from_snapshot",
+        classmethod(lambda cls, root, v, validate=False: cls(task, variant, root, root)),
+    )
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(pipeline_vidu_s3, "current_omni_platform", _FakePlatform(cuda=True))
+    monkeypatch.setattr(pipeline_vidu_s3, "get_world_group", lambda: _DummyWorldGroup())
+    monkeypatch.setattr(ViduS3VideoCodec, "load_vae", lambda self, teacher, student: _tiny_vidu_wan_vae())
+
+    model_cfg: dict = {"model_variant": model_variant}
+    if override is not None:
+        model_cfg["enable_vae_fast_path"] = override
+    od_kwargs: dict = {
+        "model": str(tmp_path),
+        "dtype": torch.bfloat16,
+        "enforce_eager": True,
+        "vae_fast_path": "lossless",
+        "vae_encode_fast_path": "lossless",
+        "model_config": model_cfg,
+    }
+    if variant == "pro":
+        od_kwargs["parallel_config"] = DiffusionParallelConfig(tensor_parallel_size=4)
+    elif ulysses_degree > 1:
+        od_kwargs["parallel_config"] = DiffusionParallelConfig(ulysses_degree=ulysses_degree)
+    if step_execution:
+        od_kwargs["step_execution"] = True
+        od_kwargs["streaming_output"] = True
+        od_kwargs["engine_backend"] = pipeline_vidu_s3.AR_ENGINE
+
+    pipe = ViduS3Pipeline(od_config=OmniDiffusionConfig(**od_kwargs))
+    assert pipe.enable_vae_fast_path is expected_installed
+    monkeypatch.setattr(pipe, "wan_vae_path", lambda: tmp_path / "Wan2.2_VAE.pth")
+
+    if step_execution and variant == "pro" and override is None:
+        monkeypatch.setattr(pipe, "ensure_loaded", lambda: None)
+        monkeypatch.setattr(pipe, "load_backbone", lambda: torch.nn.Identity())
+        monkeypatch.setattr(pipe, "load_refiner", lambda: torch.nn.Identity())
+        monkeypatch.setattr(
+            pipeline_vidu_s3.current_omni_platform,
+            "get_device_memory",
+            lambda device: (0, 80 * 1024**3),
+            raising=False,
+        )
+        pipe.load_weights(())
+        codec = pipe.vae
+        assert codec is not None
+    else:
+        codec = pipe.load_vae()
+
+    assert is_installed(codec.vae) is expected_installed
+    assert is_encoder_installed(codec.vae) is expected_installed
+
+
+@pytest.mark.parametrize("bad_value", ["true", 1, None])
+def test_enable_vae_fast_path_rejects_non_bool(tmp_path, monkeypatch, bad_value):
+    from vllm_omni.diffusion.models.vidu_s3.weights import ViduS3Checkpoint
+
+    (tmp_path / "model_index.json").write_text('{"_class_name": "ViduS3Pipeline"}')
+    monkeypatch.setattr(
+        ViduS3Checkpoint,
+        "from_snapshot",
+        classmethod(lambda cls, root, v, validate=False: cls("editing", "mini", root, root)),
+    )
+    monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
+
+    with pytest.raises(ValueError, match="model_config.enable_vae_fast_path must be a boolean"):
+        ViduS3Pipeline(
+            od_config=OmniDiffusionConfig(
+                model=str(tmp_path),
+                dtype=torch.bfloat16,
+                enforce_eager=True,
+                model_config={"model_variant": "editing-mini", "enable_vae_fast_path": bad_value},
+            )
+        )
