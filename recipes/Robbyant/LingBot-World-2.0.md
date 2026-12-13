@@ -80,16 +80,20 @@ available to the forward, avoiding per-layer device reads.
 
 ## Optional Ascend Q/K RMSNorm fusion
 
-Set this boolean in the streaming stage's `model_config` to select fused
-normalization for the self-attention and cross-attention Q/K projections:
+LingBot supports Ascend Q/K RMSNorm fusion **only in eager mode**. Leave
+`lingbot_npu_fused_rmsnorm` disabled when using `torch.compile`.
+
+To enable fusion for the self-attention and cross-attention Q/K projections,
+use these settings on the streaming stage.
 
 ```yaml
+enforce_eager: true
 model_config:
   lingbot_npu_fused_rmsnorm: true
 ```
 
-The default is `false`. The pipeline validates the value and enables the
-option when the instance is constructed; it is not a per-request option.
+`lingbot_npu_fused_rmsnorm` defaults to `false`. The pipeline validates and
+applies this option at construction time. Requests cannot override it.
 The fused operator requires TP1 and NPU tensors. FP16 and BF16 inputs accept
 weights of the same dtype or FP32; FP32 inputs require FP32 weights. Other
 devices, tensor-parallel sizes and dtype combinations use the original
