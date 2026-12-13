@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
 from itertools import accumulate
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -290,3 +291,65 @@ def test_vidu_bf16_expert_projections(device: torch.device) -> None:
         ]
     )
     torch.testing.assert_close(out.cpu(), expected.bfloat16(), rtol=0.01, atol=0.063)
+
+
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+@pytest.mark.parametrize("api", ["npu_moe_init_routing_v2", "npu_moe_token_unpermute"])
+def test_vidu_fused_experts_missing_routing_api(
+    device: torch.device, monkeypatch: pytest.MonkeyPatch, api: str
+) -> None:
+    import torch_npu
+
+    from vllm_omni.platforms.npu.models.vidu_s3 import get_fused_bf16_experts
+
+    monkeypatch.setattr(torch_npu, api, None, raising=False)
+    # Exercise the resolver without changing the process-wide cache.
+    assert get_fused_bf16_experts.__wrapped__() is None
+
+
+@pytest.mark.parametrize("device", _ASCEND, indirect=True)
+@pytest.mark.parametrize("ep_rank", [None, 0, 1, 3])
+def test_vidu_bf16_fused_experts(
+    device: torch.device, monkeypatch: pytest.MonkeyPatch, ep_rank: int | None
+) -> None:
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.forward_context import ForwardContext, get_forward_context, override_forward_context
+    from vllm_ascend import ascend_config
+
+    from vllm_omni.diffusion.models.vidu_s3.moe_backbone import MoE
+    from vllm_omni.platforms.npu.models import vidu_s3
+
+    generator = torch.Generator().manual_seed(42)
+    if ep_rank is None:
+        model = MoE(128, 16, 96, 8, quantized=False)
+    else:
+        # Rank 3 owns only unused experts. No text EP group is initialized.
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.distributed, "get_world_size", lambda group: 4)
+            mp.setattr(torch.distributed, "get_rank", lambda group: ep_rank)
+            model = MoE(128, 16, 96, 8, object(), quantized=False, parallel_mode="ep")
+    model = model.to(device)
+    x = torch.randn(17, 128, generator=generator, dtype=torch.bfloat16).to(device)
+    # Irregular expert loads, multiple unused experts and non-uniform FP32 scores.
+    scores = torch.rand(17, 12, generator=generator)
+    weights, indices = scores.topk(8)
+    weights = (weights / weights.sum(dim=1, keepdim=True)).to(device)
+    indices = indices.to(device)
+    outer = ForwardContext(no_compile_layers={}, attn_metadata={}, slot_mapping={})
+    config = VllmConfig()
+    monkeypatch.setattr(ascend_config, "_ASCEND_CONFIG", None)
+    with torch.no_grad(), set_current_vllm_config(config), override_forward_context(outer):
+        ascend_config.init_ascend_config(config)
+        for param in model.experts.parameters():
+            param.copy_(torch.randn(param.shape, generator=generator) * 0.1)
+        impl = vidu_s3.get_fused_bf16_experts()
+        assert impl is not None
+        fused = Mock(wraps=impl)
+        monkeypatch.setattr(vidu_s3, "get_fused_bf16_experts", lambda: fused)
+        actual = model.run_experts(x, weights, indices)
+        assert get_forward_context() is outer
+        assert model(x[:0]).shape == (0, 128)
+        fused.assert_called_once()
+        monkeypatch.setattr(vidu_s3, "get_fused_bf16_experts", lambda: None)
+        reference = model.run_experts(x, weights, indices)
+    torch.testing.assert_close(actual, reference, rtol=0, atol=0)

@@ -194,6 +194,11 @@ The refiner defaults to the released INT8 checkpoint. Set
 `model_config.refiner_precision` to `bf16` only with a complete BF16 export
 in `refiner/<task>/bf16/`.
 
+On Ascend NPUs, Pro BF16 experts use vLLM-Ascend's `fused_experts` by
+default with either TP or EP. Vidu keeps its top-k scores and non-gated
+GELU. If the required Ascend routing APIs are missing, Vidu logs a warning
+and uses native MoE. W4A8 experts keep the native path.
+
 For Avatar Mini, start the service from the repository root:
 
 ```bash

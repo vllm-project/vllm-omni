@@ -789,6 +789,7 @@ class MoE(nn.Module):
         self.tp_group = tp_group
         self.router = Router(hidden, experts, top_k, tp_group)
         self.expert_parallel = parallel_mode == "ep"
+        self.quantized = quantized
         size = dist.get_world_size(tp_group) if tp_group is not None else 1
         local_hidden = _local_ffn_width(expert_hidden, size, quantized) if size > 1 else expert_hidden
         if self.expert_parallel:
@@ -813,6 +814,21 @@ class MoE(nn.Module):
             self.experts.linear_fc2.tp_partition = "row"
 
     def run_experts(self, x: Tensor, weights: Tensor, indices: Tensor) -> Tensor:
+        if not self.quantized and x.device.type == "npu" and x.dtype == torch.bfloat16 and x.shape[0]:
+            from vllm_omni.platforms.npu.models.vidu_s3 import get_fused_bf16_experts
+
+            fused_experts = get_fused_bf16_experts()
+            if fused_experts is not None:
+                return fused_experts(
+                    x,
+                    weights,
+                    indices,
+                    self.experts.linear_fc1.weight,
+                    self.experts.linear_fc2.weight,
+                    num_experts=self.router.gate.out_features,
+                    expert_start=self.expert_start if self.expert_parallel else 0,
+                )
+
         if self.expert_parallel:
             return self.run_local_experts(x, weights, indices)
         routing = dispatch(indices, self.router.gate.out_features)
