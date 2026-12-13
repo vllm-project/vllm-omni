@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+from importlib.util import find_spec
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -18,37 +20,51 @@ class _ReachedBaseRunnerError(Exception):
     """Stop before the real base runner allocates accelerator state."""
 
 
-def _init_runner(monkeypatch, stage: str) -> None:
+def test_talker_blacklist_is_idempotent():
+    updated = runner_module._talker_blacklist(("TopKV2",), "ScatterPaKvCache")
+    assert updated == ("TopKV2", "ScatterPaKvCache")
+    assert runner_module._talker_blacklist(updated, "ScatterPaKvCache") == updated
+
+
+@pytest.mark.parametrize("stage", ["llm", "tts"])
+def test_runner_only_excludes_static_op_for_talker(monkeypatch, stage):
     def stop_before_device_init(self, *args, **kwargs):
         raise _ReachedBaseRunnerError
 
     monkeypatch.setattr(runner_module.NPUOmniV2RunnerMixin, "__init__", stop_before_device_init)
+    exclude = Mock()
+    monkeypatch.setattr(runner_module, "_exclude_talker_static_kernel_op", exclude)
     monkeypatch.setenv("MINICPMO_TALKER_STATIC_EXCLUDED_OP", "ScatterPaKvCache")
     config = SimpleNamespace(model_config=SimpleNamespace(model_stage=stage, architectures=[]))
     with pytest.raises(_ReachedBaseRunnerError):
         runner_module.NPUOmniARModelRunner(config)
+    if stage == "tts":
+        exclude.assert_called_once_with("ScatterPaKvCache")
+    else:
+        exclude.assert_not_called()
 
 
+@pytest.mark.skipif(find_spec("vllm_ascend.compilation.static_kernel") is None, reason="Legacy vLLM-Ascend")
 def test_talker_exclusion_uses_ascend_static_kernel_blacklist(monkeypatch):
-    static_kernel = pytest.importorskip("vllm_ascend.compilation.static_kernel")
+    from vllm_ascend.compilation import static_kernel
+
     monkeypatch.delattr(compiler_interface, "_set_static_kernel_blacklist", raising=False)
     original = ("TopKV2",)
     monkeypatch.setattr(static_kernel, "STATIC_KERNEL_BLACKLIST", original)
 
-    _init_runner(monkeypatch, "llm")
-    assert static_kernel.STATIC_KERNEL_BLACKLIST == original
-
-    _init_runner(monkeypatch, "tts")
-    _init_runner(monkeypatch, "tts")
+    runner_module._exclude_talker_static_kernel_op("ScatterPaKvCache")
     assert static_kernel.STATIC_KERNEL_BLACKLIST == ("TopKV2", "ScatterPaKvCache")
 
 
 def test_talker_exclusion_keeps_legacy_ascend_blacklist_hook(monkeypatch):
-    monkeypatch.setattr(runner_module, "find_spec", lambda _: None, raising=False)
+    def legacy_find_spec(name):
+        return None if name == "vllm_ascend.compilation.static_kernel" else find_spec(name)
+
+    monkeypatch.setattr("importlib.util.find_spec", legacy_find_spec)
     received: list[list[str]] = []
     monkeypatch.setattr(compiler_interface, "_set_static_kernel_blacklist", received.append, raising=False)
 
-    _init_runner(monkeypatch, "tts")
+    runner_module._exclude_talker_static_kernel_op("ScatterPaKvCache")
     blacklist = ["TopKV2"]
     compiler_interface._set_static_kernel_blacklist(blacklist)
     assert received == [["TopKV2", "ScatterPaKvCache"]]

@@ -14,8 +14,7 @@ the same step.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Mapping
-from importlib.util import find_spec
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -45,28 +44,33 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
+def _talker_blacklist(blacklist: Sequence[str], excluded_op: str) -> tuple[str, ...]:
+    return tuple(blacklist) if excluded_op in blacklist else (*blacklist, excluded_op)
+
+
 def _exclude_talker_static_kernel_op(excluded_op: str) -> None:
+    from importlib.util import find_spec
+
     if find_spec("vllm_ascend.compilation.static_kernel") is not None:
         from vllm_ascend.compilation import static_kernel
 
         blacklist = getattr(static_kernel, "STATIC_KERNEL_BLACKLIST", None)
         if blacklist is not None:
-            if excluded_op not in blacklist:
-                static_kernel.STATIC_KERNEL_BLACKLIST = (*blacklist, excluded_op)
+            static_kernel.STATIC_KERNEL_BLACKLIST = _talker_blacklist(blacklist, excluded_op)
             return
 
     from vllm_ascend.compilation import compiler_interface
 
-    set_blacklist = getattr(compiler_interface, "_set_static_kernel_blacklist", None)
-    if set_blacklist is None:
+    legacy_setter = getattr(compiler_interface, "_set_static_kernel_blacklist", None)
+    if legacy_setter is None:
         logger.warning("vLLM-Ascend has no static-kernel blacklist hook for the Talker exclusion %s", excluded_op)
         return
 
-    def set_talker_blacklist(blacklist: list[str]) -> None:
-        set_blacklist(blacklist if excluded_op in blacklist else [*blacklist, excluded_op])
+    def apply_legacy_talker_exclusion(blacklist: list[str]) -> None:
+        legacy_setter(list(_talker_blacklist(blacklist, excluded_op)))
         logger.info("MiniCPM-o Talker static kernel keeps %s on the default path", excluded_op)
 
-    compiler_interface._set_static_kernel_blacklist = set_talker_blacklist
+    compiler_interface._set_static_kernel_blacklist = apply_legacy_talker_exclusion
 
 
 def _bound_kv_caches_for_transfer(
