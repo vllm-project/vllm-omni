@@ -58,8 +58,7 @@ class MisoTTSAdapter(ARTTSAdapter):
     def _load_supported_speakers(self) -> list[str]:
         return list(MISO_SPEAKERS)
 
-    def _validate_sampling(self, request: "OpenAICreateSpeechRequest") -> str | None:
-        options = _sampling_options(request)
+    def _validate_sampling(self, options: dict[str, Any]) -> str | None:
         if options.get("top_p") is not None:
             return "Miso TTS does not support extra_params.top_p"
         temperature = options.get("temperature")
@@ -96,20 +95,32 @@ class MisoTTSAdapter(ARTTSAdapter):
             return f"Invalid speaker '{request.voice}'. Supported: {', '.join(MISO_SPEAKERS)}"
         return (
             self._validate_max_new_tokens(request)
-            or self._validate_sampling(request)
+            or self._validate_sampling(_sampling_options(request))
             or self._validate_prompt_budget(request)
         )
 
     async def build(
         self, request: "OpenAICreateSpeechRequest", sampling_params_list: list, has_inline_ref_audio: bool
     ) -> PreparedRequest:
+        stage0 = sampling_params_list[0] if sampling_params_list else None
+        options = _sampling_options(request).copy()
+        for name in ("temperature", "top_k"):
+            if options.get(name) is None:
+                value = getattr(stage0, name, None)
+                # vLLM's unrestricted top-k sentinels need a positive size for
+                # Miso's internal torch.topk sampler.
+                if name == "top_k" and value in (-1, 0):
+                    value = MISO_AUDIO_VOCAB_SIZE
+                options[name] = value
+        if error := self._validate_sampling(options):
+            raise ValueError(error)
+        seed = request.seed if request.seed is not None else getattr(stage0, "seed", None)
         speaker = int((request.voice or MISO_DEFAULT_SPEAKER).strip())
         additional: dict[str, list[Any]] = {"text": [request.input], "speaker": [speaker]}
         if request.max_new_tokens is not None:
             additional["max_generation_frames"] = [request.max_new_tokens]
-        if request.seed is not None:
-            additional["seed"] = [request.seed]
-        options = _sampling_options(request)
+        if seed is not None:
+            additional["seed"] = [seed]
         if options.get("temperature") is not None:
             additional["temperature"] = [float(options["temperature"])]
         if options.get("top_k") is not None:
