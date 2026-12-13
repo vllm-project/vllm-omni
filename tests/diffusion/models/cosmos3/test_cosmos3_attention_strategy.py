@@ -149,6 +149,7 @@ def test_cosmos3_pipeline_selects_layout_by_generation_tokens():
     assert layout_at_step(large) == "mixed"
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_nano_mixed60_recipe():
