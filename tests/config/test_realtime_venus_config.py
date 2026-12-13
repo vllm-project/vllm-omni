@@ -158,6 +158,8 @@ def test_venus_deploy_inherits_minicpm_settings(mode, suffix, platform):
     assert config.duplex_session.max_sessions == 16
     if platform == "cuda":
         thinker, talker, vocoder = expected.stages
+        if mode == "duplex":
+            del thinker.engine_extras["hf_overrides"]["duplex_encoder_instance"]
         thinker.max_num_seqs = talker.max_num_seqs = 16
         vocoder.max_num_seqs = 8
         vocoder.num_replicas, vocoder.devices = 2, "0,0"

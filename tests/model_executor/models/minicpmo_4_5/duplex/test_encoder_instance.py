@@ -24,6 +24,36 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance import
 pytestmark = [pytest.mark.cpu, pytest.mark.core_model]
 
 
+@pytest.mark.parametrize(
+    ("session_mode", "tp_size", "encoder_only", "expected_worker"),
+    [("duplex", 1, False, True), ("duplex", 1, True, False), ("duplex", 2, False, False), ("turn", 1, False, False)],
+)
+def test_cuda_encoder_placement(monkeypatch, session_mode, tp_size, encoder_only, expected_worker):
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
+        MiniCPMO45OmniLLMForConditionalGeneration,
+        MiniCPMOConfig,
+    )
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(MiniCPMO45OmniLLMForConditionalGeneration, "_init_language_model", lambda *args: None)
+    model_config = SimpleNamespace(
+        hf_config=MiniCPMOConfig(duplex_encoder_instance=True, init_audio=False),
+        multimodal_config=SimpleNamespace(get_limit_per_prompt=lambda modality: 0),
+        session_mode=session_mode,
+        enforce_eager=True,
+    )
+    model = MiniCPMO45OmniLLMForConditionalGeneration(
+        vllm_config=SimpleNamespace(
+            model_config=model_config,
+            parallel_config=SimpleNamespace(tensor_parallel_size=tp_size),
+            additional_config={},
+        ),
+        encoder_only=encoder_only,
+    )
+    assert model.uses_encoder_worker is expected_worker
+
+
 @pytest.mark.parametrize("ipc_buffer", [None, torch.empty(8, dtype=torch.uint8)])
 def test_ec_round_trip_preserves_frame_and_request_boundaries(tmp_path, monkeypatch, ipc_buffer):
     monkeypatch.setattr(

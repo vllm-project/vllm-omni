@@ -16,6 +16,9 @@ platforms:
     stages:
       - stage_id: 0
         max_num_seqs: 16
+        hf_overrides_defaults:
+          vision_cuda_graph: true
+          duplex_overlap_encoders: true
       - stage_id: 1
         speculative_config:
           method: ngram

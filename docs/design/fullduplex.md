@@ -50,10 +50,10 @@ and serves sessions only. See [process runtime usage, ownership, and limits](../
 
 ### MiniCPM-o encoder placement
 
-The single-GPU CUDA profile can place MiniCPM-o's vision and audio towers in a
-child process of the Thinker. The child owns the streaming audio encoder cache
-for each session. The Thinker owns the language KV cache for both prefill and
-decode. When the CPU budget allows, the Thinker can preprocess camera frames
+The default MiniCPM-o CUDA duplex deployment places the vision and audio towers
+in a child process on the single-rank Thinker's GPU. The child owns each
+session's streaming audio encoder cache. The Thinker owns the language KV cache
+for both prefill and decode. When the CPU budget allows, the Thinker can preprocess camera frames
 as appends arrive. The Thinker allocates a 16 MiB CUDA IPC buffer that the child
 maps once. For same-dtype CPU camera patches that fit, the Thinker copies the
 pixels into the buffer and sends their layout and target sizes over a private

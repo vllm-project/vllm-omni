@@ -3371,13 +3371,13 @@ class MiniCPMO45OmniLLMForConditionalGeneration(nn.Module, SupportsMultiModal, S
         config: MiniCPMOConfig = vllm_config.model_config.hf_config
         multimodal_config = vllm_config.model_config.multimodal_config
 
-        consumer = getattr(config, "duplex_encoder_instance", False) is True and not encoder_only
-        if consumer and (
-            getattr(vllm_config.model_config, "session_mode", "turn") != "duplex"
-            or not current_omni_platform.is_cuda()
-            or vllm_config.parallel_config.tensor_parallel_size != 1
-        ):
-            raise ValueError("duplex_encoder_instance requires a CUDA duplex Thinker with tensor_parallel_size=1")
+        consumer = (
+            getattr(config, "duplex_encoder_instance", False) is True
+            and not encoder_only
+            and getattr(vllm_config.model_config, "session_mode", "turn") == "duplex"
+            and current_omni_platform.is_cuda()
+            and vllm_config.parallel_config.tensor_parallel_size == 1
+        )
         self.uses_encoder_worker = consumer
         self.config = config
         self._duplex_max_sessions = int(getattr(vllm_config.model_config, "duplex_max_sessions", 1) or 1)
