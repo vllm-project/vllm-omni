@@ -17,15 +17,25 @@ FENCE = re.compile(r"^\s*(`{3,}|~{3,})\s*(\S*)")
 SERVE = re.compile(r"^\s*(?:\$\s+)?(?:[\w./-]+=\S+\s+)*(?:uv run\s+)?(?:\S*/)?vllm\s+serve(?=\s|$)")
 REMOVED_FLAG = "--stage-configs-path"
 CONTINUATION = re.compile(r"\\\r?\n")
+SHELL_BOUNDARY = re.compile(
+    r"""\\.|'(?:[^']*)(?:'|$)|"(?:\\.|[^"\\])*(?:\\?$|")|(?<![^\s;&|])#.*|(?P<separator>[;&|]+)"""
+)
+
+
+def _shell_commands(line: str) -> Iterator[str]:
+    start = 0
+    for match in SHELL_BOUNDARY.finditer(line):
+        if match.lastgroup == "separator":
+            yield line[start : match.start()]
+            start = match.end()
+    yield line[start:]
 
 
 def has_removed_flag(command: str) -> bool:
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|")
+    lexer = shlex.shlex(command, posix=True)
     lexer.whitespace_split = True
     try:
         for arg in lexer:
-            if arg and all(char in ";&|" for char in arg):
-                return False
             if arg.partition("=")[0] == REMOVED_FLAG:
                 return True
     except ValueError:
@@ -61,9 +71,7 @@ def _check_serve_commands(path: Path) -> bool:
             continue
         logical_line = CONTINUATION.sub("", command)
         command = ""
-        if not SERVE.match(logical_line):
-            continue
-        if has_removed_flag(logical_line):
+        if any(SERVE.match(part) and has_removed_flag(part) for part in _shell_commands(logical_line.rstrip("\r\n"))):
             print(f"{path}:{start}: Replace {REMOVED_FLAG} with --deploy-config and check the deploy YAML format.")
             failed = True
     return failed

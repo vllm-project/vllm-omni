@@ -36,7 +36,10 @@ def check_new_findings(
                 previous = (
                     subprocess.check_output(["git", "show", f"{base}:{old_path}"]) if old_path in tracked else b""
                 )
-                old.update((key, msg) for _, key, msg in findings(old_path, previous))
+                try:
+                    old = Counter((key, msg) for _, key, msg in findings(old_path, previous))
+                except (SyntaxError, ValueError):
+                    pass
             for line, fingerprint, message in findings(path, current):
                 key = (fingerprint, message)
                 if old[key]:

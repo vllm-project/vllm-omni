@@ -1,10 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Pytest marks and decorators for hardware / resource selection (CUDA, ROCm, …).
-
-Module import is stdlib-only so ``tools/pre_commit/check_marks.py`` can load
-this file without pytest or vllm. Decorator helpers import pytest lazily.
-"""
+"""Pytest marks and decorators for hardware / resource selection (CUDA, ROCm, …)."""
 
 from __future__ import annotations
 

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.pre_commit import check_marks, check_tts_adapter
+from tools.pre_commit import check_marks, check_tts_adapter, git_baseline
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -303,3 +303,41 @@ def test_rejects_removed_flag_with_unclosed_quote(tmp_path: Path, separator: str
 
     assert result.returncode == 1
     assert "Replace --stage-configs-path with --deploy-config" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("vllm serve a && vllm serve b --stage-configs-path cfg.yaml", 1),
+        ('echo ready; vllm serve b --stage-configs-path="unclosed', 1),
+        ("vllm serve a | echo --stage-configs-path cfg.yaml", 0),
+        ('echo "hello; vllm serve b --stage-configs-path cfg.yaml"', 0),
+        ("echo ready # ; vllm serve b --stage-configs-path cfg.yaml", 0),
+    ],
+)
+def test_removed_flag_in_shell_command_lists(tmp_path, command, expected):
+    script = tmp_path / "serve.sh"
+    script.write_text(command + "\n", encoding="utf-8")
+
+    result = subprocess.run(
+        [sys.executable, str(REMOVED_CONFIG_CHECKER), str(script)], capture_output=True, check=False
+    )
+
+    assert result.returncode == expected
+
+
+@pytest.mark.parametrize(("source", "expected"), [("pass", 0), ("(", 1), ("import pickle", 1)])
+def test_invalid_old_baseline_still_checks_current_source(tmp_path, monkeypatch, source, expected):
+    path = tmp_path / "sample.py"
+    path.write_text(source, encoding="utf-8")
+    filename = str(path)
+    monkeypatch.delenv("VLLM_OMNI_PRE_COMMIT_FULL_SCAN", raising=False)
+    monkeypatch.setattr(git_baseline, "_git_baseline", lambda: ("HEAD", {filename}, {filename: filename}))
+    monkeypatch.setattr(git_baseline.subprocess, "check_output", lambda _: b"(")
+
+    def detect(_, content):
+        for node in ast.parse(content).body:
+            if isinstance(node, ast.Import):
+                yield node.lineno, "import", "unexpected import"
+
+    assert git_baseline.check_new_findings([filename], detect) == expected
