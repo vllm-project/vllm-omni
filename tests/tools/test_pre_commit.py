@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from tools.pre_commit import check_marks, check_tts_adapter, git_baseline
+from tools.pre_commit import check_buildkite, check_marks, check_tts_adapter, git_baseline
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -341,3 +341,69 @@ def test_invalid_old_baseline_still_checks_current_source(tmp_path, monkeypatch,
                 yield node.lineno, "import", "unexpected import"
 
     assert git_baseline.check_new_findings([filename], detect) == expected
+
+
+def test_git_baseline_skips_unchanged_and_compares_renames(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    for name in ("VLLM_OMNI_PRE_COMMIT_FULL_SCAN", "PRE_COMMIT_FROM_REF", "PRE_COMMIT_TO_REF"):
+        monkeypatch.delenv(name, raising=False)
+    old_path = tmp_path / "old.py"
+    new_path = tmp_path / "renamed.py"
+    source = "# Existing file content\n" * 10 + "import pickle\n"
+    old_path.write_text(source, encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], check=True)
+    subprocess.run(["git", "add", old_path.name], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Baseline",
+        ],
+        check=True,
+    )
+    inspected = []
+
+    def detect(filename, content):
+        inspected.append(filename)
+        for line, statement in enumerate(content.splitlines(), 1):
+            if statement == b"import pickle":
+                yield line, "pickle", "unexpected import"
+
+    assert git_baseline.check_new_findings([old_path.name], detect) == 0
+    assert inspected == []
+
+    subprocess.run(["git", "mv", old_path.name, new_path.name], check=True)
+    assert git_baseline.check_new_findings([new_path.name], detect) == 0
+    assert inspected == [old_path.name, new_path.name]
+    assert capsys.readouterr().out == ""
+
+    new_path.write_text(source + "import pickle\n", encoding="utf-8")
+    assert git_baseline.check_new_findings([new_path.name], detect) == 1
+    assert capsys.readouterr().out == f"{new_path.name}:12: unexpected import\n"
+
+
+def test_cuda_buildkite_preset_card_limit():
+    check_buildkite._check_cuda_presets({"steps": [{"mirror_hardwares": "l4_4"}]})
+    with pytest.raises(ValueError, match="h100_8.*8 GPUs"):
+        check_buildkite._check_cuda_presets({"steps": [{"mirror_hardwares": "h100_8"}]})
+
+
+@pytest.mark.parametrize(
+    ("steps", "expected"),
+    [
+        ([{"key": "a", "depends_on": "upload-ready-pipeline"}, {"key": "b", "depends_on": "a"}], []),
+        ([{"key": "a", "depends_on": "b"}, {"key": "b", "depends_on": "a"}], ["dependency cycle blocks: a, b"]),
+        ([{"key": "a", "depends_on": {"step": "missing"}}], ["unknown dependency 'missing'"]),
+        ([{"key": "a"}, {"identifier": "a"}], ["duplicate step key 'a'"]),
+    ],
+)
+def test_cuda_buildkite_step_dependencies(steps, expected):
+    path = REPO_ROOT / ".buildkite/cuda/test-ready.yml"
+    assert check_buildkite._dependency_errors(path, {"steps": steps}) == expected

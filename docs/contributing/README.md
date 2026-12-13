@@ -56,6 +56,10 @@ first parent. Pushes compare with the previous branch tip for fast-forward
 updates, or with the merge base for rewritten history and new branches.
 Each hook checks the full contents of matching files. Buildkite uses the same
 range to decide when shared inputs require revalidating consuming pipelines.
+Changes to `tests/helpers/mark.py` or `pyproject.toml` trigger that Buildkite
+revalidation because its renderer reads both files. Automated `check-mark`
+runs stay scoped to changed files while existing marker violations are
+addressed. Use a manual whole-tree run to revalidate markers on existing tests.
 Manual workflow runs scan the whole tree with every file-checking hook,
 including the extra mypy versions. The commit message sign-off hook runs at
 the local `commit-msg` stage.
