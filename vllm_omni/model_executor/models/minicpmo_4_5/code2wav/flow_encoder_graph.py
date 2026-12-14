@@ -31,6 +31,7 @@ from torch.nn import functional as F
 from vllm.logger import init_logger
 from vllm.utils.gc_utils import freeze_gc_for_cudagraph_capture
 
+from vllm_omni.platforms.interface import pause_gc_during_capture
 from vllm_omni.utils.cuda_stream import create_cuda_stream
 
 from ..encoder_graph import NPUEncoderGraphRunners
@@ -74,7 +75,7 @@ def _capture_on_side_stream(device: torch.device, amp: tuple[bool, torch.dtype],
             for _ in range(2):
                 fn()
             graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(graph, stream=stream):
+            with pause_gc_during_capture(), torch.cuda.graph(graph, stream=stream):
                 outputs = fn()
     finally:
         caller.wait_stream(stream)

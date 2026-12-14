@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import gc
 import logging
 import sys
 import weakref
@@ -3246,3 +3247,92 @@ def test_short_group_overlaps_full_groups_without_reordering(monkeypatch, rows):
         torch.testing.assert_close(*snapshots, rtol=0, atol=0)
     assert parallel._stats["peak_secondary_streams"] == rows // 4
     assert all(key[1] == 4 for peer in parallel._companions for key in peer._cache)
+
+
+class _StaleGraphOwner:
+    """A reference cycle that owns a captured graph, like a model's graph cache."""
+
+    def __init__(self, graph: torch.cuda.CUDAGraph) -> None:
+        self.graph = graph
+        self.cycle = self
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA graphs")
+def test_whole_euler_capture_pauses_gc_before_finalizing_stale_graph(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Regression for #12265: automatic GC must not free a graph owner during capture."""
+    pool = torch.cuda.graph_pool_handle()
+    monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
+
+    stale_static = torch.zeros(4, device="cuda")
+    stale_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(stale_graph):
+        stale_static.add_(1)
+    # Keep the old graph alive outside a cycle until the captured body drops it,
+    # so only cyclic GC can destroy it while the new capture is in flight.
+    stale_holder = [stale_graph]
+    del stale_graph
+
+    injected: list[weakref.ReferenceType[_StaleGraphOwner]] = []
+
+    estimator = _WholeEulerDiT().eval().cuda()
+    original_forward = estimator.blocks_forward_chunk
+
+    def blocks_forward_chunk(*args, **kwargs):
+        if torch.cuda.is_current_stream_capturing() and not injected:
+            graph = stale_holder.pop()
+            owner = _StaleGraphOwner(graph)
+            injected.append(weakref.ref(owner))
+            del owner, graph
+            # Ordinary Python allocations trigger automatic cyclic GC when the
+            # threshold is low, as during serving's graph capture.
+            churn: list[list[object]] = [[] for _ in range(32)]
+            del churn
+        return original_forward(*args, **kwargs)
+
+    monkeypatch.setattr(estimator, "blocks_forward_chunk", blocks_forward_chunk)
+    wrapper = WholeEulerCFMGraphWrapper(estimator=estimator, n_timesteps=10, max_graphs=16)
+
+    x = torch.randn(2, 4, 10, device="cuda")
+    mu = torch.randn(2, 4, 10, device="cuda")
+    speakers = torch.randn(2, 4, device="cuda")
+    cond = torch.randn(2, 4, 10, device="cuda")
+    mu_cfg = torch.cat((mu, torch.zeros_like(mu)), dim=0)
+    speakers_cfg = torch.cat((speakers, torch.zeros_like(speakers)), dim=0)
+    cond_cfg = torch.cat((cond, torch.zeros_like(cond)), dim=0)
+
+    was_enabled = gc.isenabled()
+    previous_threshold = gc.get_threshold()
+    collections_during_capture: list[int] = []
+
+    def record_collection(phase: str, info: dict) -> None:
+        if phase == "start" and torch.cuda.is_current_stream_capturing():
+            collections_during_capture.append(info["generation"])
+
+    gc.collect()
+    gc.enable()
+    gc.set_threshold(1, 1, 1)
+    gc.callbacks.append(record_collection)
+    try:
+        result = wrapper.replay(
+            x=x,
+            mu_cfg=mu_cfg,
+            speakers_cfg=speakers_cfg,
+            cond_cfg=cond_cfg,
+            cnn_cache=None,
+            att_cache=None,
+            attn_mask=None,
+        )
+    finally:
+        gc.callbacks.remove(record_collection)
+        gc.set_threshold(*previous_threshold)
+        (gc.enable if was_enabled else gc.disable)()
+        gc.collect()
+    torch.accelerator.synchronize()
+
+    assert result is not None
+    assert wrapper.enabled
+    assert wrapper._stats["captures"] == 1
+    assert len(injected) == 1
+    assert collections_during_capture == []
+    # The dead owner and its graph are still collected, after capture.
+    assert injected[0]() is None
