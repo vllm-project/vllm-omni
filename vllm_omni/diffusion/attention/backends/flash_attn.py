@@ -1510,8 +1510,6 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         try:
             from mindiesd import attention_forward
         except ModuleNotFoundError as exc:
-            # All models can use native dense BSND attention here. Preserve
-            # import errors from dependencies of an installed MindIE-SD.
             if (
                 exc.name != "mindiesd"
                 or self.qkv_layout != "BSND"

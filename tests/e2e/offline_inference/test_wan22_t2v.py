@@ -104,7 +104,6 @@ def _generate_ti2v_5b(backend: str) -> np.ndarray:
 def test_ti2v_5b_sol_attn():
     from vllm_omni.diffusion.attention.backends.sol_attn import _sol_unavailable_reason
 
-    # Cross the dense-to-Sol boundary in one short generation.
     if reason := _sol_unavailable_reason():
         pytest.skip(reason)
     _generate_ti2v_5b("SOL_ATTN")

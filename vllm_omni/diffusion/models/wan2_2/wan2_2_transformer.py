@@ -59,7 +59,6 @@ def _morton_block_inputs(
     timestep_proj: torch.Tensor,
     order: torch.Tensor,
 ) -> tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
-    # I2V carries one timestep per video token. T2V broadcasts a per-sample timestep.
     if timestep_proj.ndim == 4:
         timestep_proj = timestep_proj.index_select(1, order)
     cos, sin = rotary_emb

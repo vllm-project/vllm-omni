@@ -67,8 +67,6 @@ def _sol_unavailable_reason() -> str | None:
     ):
         return "missing NPU operator mindiesd::sol_attn"
 
-    # The torch plugin registers schemas independently of the SoC binaries
-    # shipped in the CANN custom OPP package.
     roots = [
         Path(path) / "op_impl/ai_core/tbe/kernel"
         for path in os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)

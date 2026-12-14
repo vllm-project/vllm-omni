@@ -28,8 +28,9 @@ For a two-step end-to-end smoke test, run
 
 The example shows the defaults. `tau` scales the diagonal routing threshold.
 The first `dense_steps` denoising steps and the first `dense_layers` transformer
-blocks use FlashAttention. On sparse steps Wan reorders video tokens and their
-positional conditioning into Morton order around the block stack. Cross-attention
+blocks use FlashAttention. On sparse steps Wan reorders video tokens, rotary
+embeddings and per-token timesteps together into Morton order around the DiT
+block stack. Per-sample timesteps still broadcast across all tokens. Cross-attention
 keeps its independently selected backend. Use eager inference with DiT caching
 and denoise graph capture disabled. Approximate blocks use pooled keys and values,
 so generated frames can differ from the dense baseline.
@@ -39,8 +40,9 @@ so generated frames can differ from the dense baseline.
 Before the first sparse step, the single-NPU worker checks for a callable
 `mindiesd.sol_attn`, a supported SoC (910B or 950 in MindIE-SD PR 929),
 the fused `mindiesd::sol_attn` operator with NPU dispatch, and the compiled objects referenced
-by the CANN kernel manifests for that SoC in the custom OPP paths. A stale object
-from a different build does not satisfy this check. If any capability is missing, the worker
+by the CANN kernel manifests for that SoC in the custom OPP paths. The check
+ignores old objects outside the paths named by the manifests. It does not
+verify file contents. If any capability is missing, the worker
 logs one warning naming the reason and `FLASH_ATTN`. All Wan video
 self-attention layers continue in full attention, in their original token
 order, for the lifetime of that worker. Cross-attention keeps its own backend.

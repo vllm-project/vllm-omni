@@ -408,10 +408,6 @@ class NPUOmniPlatform(OmniPlatform, NPUPlatform):
                 backend_upper = "FLASH_ATTN"
 
             if backend_upper in ("FLASH_ATTN", "RAINFUSION_ATTN", "SOL_ATTN") and find_spec("mindiesd"):
-                # Eager-import mindiesd only for backends that actually reach
-                # MindIE-SD kernels for dense or sparse attention.
-                # Other backends (e.g. TORCH_SDPA) never touch
-                # mindiesd, so a broken optional install must not block them.
                 # CANN snapshots the custom-op registry at the first
                 # custom-op regInfo lookup in the process (e.g. a
                 # vllm-ascend custom op during model load/warmup). Import
