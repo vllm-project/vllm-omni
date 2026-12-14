@@ -23,6 +23,7 @@ from tests.dfx.reliability.scenarios import (
 )
 from tests.dfx.reliability.test_minicpmo_4_5 import MiniCPMO45
 from tests.helpers.mark import hardware_marks
+from vllm_omni.platforms import current_omni_platform
 
 _DEPLOY_DIR = Path(__file__).resolve().parents[3] / "vllm_omni" / "deploy"
 _NATIVE_CHAT_TEMPLATE = (
@@ -31,8 +32,7 @@ _NATIVE_CHAT_TEMPLATE = (
 
 
 class MiniCPMO45Replica(MiniCPMO45):
-    # Replica fault coverage is intentionally CUDA-only.
-    res = {"cuda": "H100"}
+    res = {"cuda": "H100", "rocm": "MI325"}
     num_cards = 3
     deploy_dir = _DEPLOY_DIR
     scenarios = [
@@ -80,28 +80,22 @@ def test_replica_crash_at_load(omni_server_function, online_client_function) -> 
 
 
 @scenario_params(MODEL, ReplicaCrashAtExit)
-@pytest.mark.skip(
-    reason="Stage1 wakeup FIFO remains after shutdown: https://github.com/vllm-project/vllm-omni/issues/10391"
-)
 def test_replica_crash_at_exit(omni_server_function, online_client_function) -> None:
     """Begin normal shutdown, kill one stage-1 replica, and require timely cleanup of the whole instance."""
     ReplicaCrashAtExit().run(MODEL, omni_server_function, online_client_function)
 
 
-@launch_scenario_params(
-    MODEL,
-    ReplicaCrashAtLaunch,
-    skip_reason="Replica crash aborts startup: https://github.com/vllm-project/vllm-omni/issues/10378",
+@pytest.mark.skipif(
+    not current_omni_platform.is_cuda(),
+    reason="Startup replica fault validated on CUDA only: https://github.com/vllm-project/vllm-omni/issues/10378",
 )
+@launch_scenario_params(MODEL, ReplicaCrashAtLaunch)
 def test_replica_crash_at_launch(launch_params) -> None:
     """Kill a stage-1 replica before readiness; require the original instance to serve."""
     ReplicaCrashAtLaunch().run(MODEL, launch_params)
 
 
 @scenario_params(MODEL, ReplicaGracefulShutdown)
-@pytest.mark.skip(
-    reason="Stage1 wakeup FIFOs remain after normal shutdown: https://github.com/vllm-project/vllm-omni/issues/10391"
-)
 def test_graceful_shutdown(omni_server_function, online_client_function) -> None:
     """SIGTERM the healthy root; all children and resources must clear within 60s."""
     ReplicaGracefulShutdown().run(MODEL, omni_server_function, online_client_function)

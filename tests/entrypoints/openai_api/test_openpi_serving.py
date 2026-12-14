@@ -17,6 +17,7 @@ from vllm import SamplingParams
 from vllm_omni.entrypoints.openpi import connection as openpi_connection
 from vllm_omni.entrypoints.openpi import serving as openpi_serving
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.outputs import OmniRequestOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -52,6 +53,8 @@ def _engine_with_policy_config(policy_config=None):
 
 
 class RecordingEngine:
+    stage_configs: list = []
+
     def __init__(self):
         self.od_config = SimpleNamespace(model_config={"policy_server_config": TEST_POLICY_SERVER_CONFIG})
         self.generate_calls = []
@@ -185,6 +188,45 @@ def test_policy_server_config_reads_omegaconf_stage_config():
     serving = openpi_serving.ServingRealtimeRobotOpenPI(engine_client=engine_client)
 
     assert serving.policy_server_config.to_dict() == {"custom_model_key": "from-omegaconf"}
+
+
+@pytest.mark.parametrize(
+    "config,message",
+    [
+        ({"action_horizon": 50, "max_action_horizon": 30}, "exceeds"),
+        ({"action_horizon": 0}, "action_horizon"),
+        ({"max_action_horizon": True}, "max_action_horizon"),
+        ({"action_dim": 3.0}, "action_dim"),
+        ({"action_keys": "arm"}, "list of strings"),
+        ({"action_keys": ["arm", 1]}, "list of strings"),
+        ({"action_keys": ["arm", "arm"]}, "duplicate"),
+        ({"action_keys": ["arm", "gripper"], "action_dim": 3}, "ambiguous"),
+        ({"action_space": " "}, "action_space"),
+    ],
+)
+@pytest.mark.parametrize("factory", ["__init__", "create_policy_server"])
+def test_invalid_action_config_fails_before_serving(config, message, factory):
+    engine = _engine_with_policy_config(config)
+    # Also exercise the factory: invalid capabilities must raise, not silently
+    # disable the endpoint as a missing policy_server_config would.
+    build = openpi_serving.ServingRealtimeRobotOpenPI
+    if factory == "create_policy_server":
+        build = build.create_policy_server
+    with pytest.raises(ValueError, match=message):
+        build(engine_client=engine)
+
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        {},
+        {"action_keys": ["default"], "action_dim": 80},
+        {"action_keys": ["arm", "gripper"], "custom": "preserved"},
+    ],
+)
+def test_valid_action_config_is_preserved_at_startup(config):
+    serving = openpi_serving.ServingRealtimeRobotOpenPI(engine_client=_engine_with_policy_config(config))
+    assert serving.policy_server_config.to_dict() == config
 
 
 def test_policy_server_config_is_required():
@@ -416,7 +458,7 @@ def test_infer_yields_event_loop_while_engine_is_running():
     assert asyncio.run(run_test()) >= 2
 
 
-def test_two_websocket_clients_without_session_id_do_not_conflict(monkeypatch):
+def test_two_websocket_clients_with_identical_session_ids_are_isolated(monkeypatch):
     monkeypatch.setattr(openpi_connection, "_pack", _json_pack)
     monkeypatch.setattr(openpi_connection, "_unpack", _json_unpack)
 
@@ -435,7 +477,7 @@ def test_two_websocket_clients_without_session_id_do_not_conflict(monkeypatch):
                 metadata = _json_unpack(websocket.receive_bytes())
                 assert metadata["needs_session_id"] is True
 
-                websocket.send_bytes(_json_pack({"prompt": prompt}))
+                websocket.send_bytes(_json_pack({"prompt": prompt, "session_id": "shared"}))
                 actions = _json_unpack(websocket.receive_bytes())
                 np.testing.assert_array_equal(
                     np.asarray(actions, dtype=np.float32),
@@ -453,11 +495,12 @@ def test_two_websocket_clients_without_session_id_do_not_conflict(monkeypatch):
     request_ids = [call["request_id"] for call in engine.generate_calls]
     assert len(request_ids) == 2
     assert len(set(request_ids)) == 2
-    assert all(request_id.startswith("robot-default-") for request_id in request_ids)
+    assert all(request_id.startswith("robot-openpi-") for request_id in request_ids)
     assert engine.saw_overlap is True
 
     sampling_params = [call["sampling_params_list"][0] for call in engine.generate_calls]
-    assert [params.extra_args["session_id"] for params in sampling_params] == ["default", "default"]
+    ids = [params.extra_args["session_id"] for params in sampling_params]
+    assert len(set(ids)) == 2 and all(s.endswith(":shared") for s in ids)
     assert [params.extra_args["reset"] for params in sampling_params] == [True, True]
 
 
@@ -640,6 +683,62 @@ def test_extract_actions_does_not_iterate_result_object():
     np.testing.assert_allclose(actions, np.array([[1.0, 2.0, 3.0]], dtype=np.float32))
 
 
+@pytest.mark.parametrize("metadata", [{"actions": {"horizon": 2}}, {"actions": []}, []])
+def test_extract_actions_rejects_invalid_action_metadata(metadata):
+    serving = openpi_serving.ServingRealtimeRobotOpenPI(engine_client=_engine_with_policy_config())
+    result = OmniRequestOutput.from_diffusion(
+        request_id="contract-test", images=[], multimodal_output={"actions": [[1.0, 2.0]], "metadata": metadata}
+    )
+    with pytest.raises(ValueError):
+        serving._extract_actions(result)
+
+
+def test_extract_actions_checks_handshake_constraints():
+    serving = openpi_serving.ServingRealtimeRobotOpenPI(
+        engine_client=_engine_with_policy_config({"action_horizon": 2, "action_dim": 2})
+    )
+    with pytest.raises(ValueError, match="horizon"):
+        serving._extract_actions(
+            OmniRequestOutput.from_diffusion(
+                request_id="contract-test", images=[], multimodal_output={"actions": [[1.0, 2.0]]}
+            )
+        )
+
+
+@pytest.mark.parametrize("horizon", [2, 3])
+def test_websocket_action_contract_preserves_response_and_generic_errors(monkeypatch, horizon):
+    monkeypatch.setattr(openpi_connection, "_pack", _json_pack)
+    monkeypatch.setattr(openpi_connection, "_unpack", _json_unpack)
+
+    class ContractEngine(RecordingEngine):
+        async def generate(self, **kwargs):
+            yield OmniRequestOutput.from_diffusion(
+                request_id=kwargs["request_id"],
+                images=[],
+                multimodal_output={
+                    "actions": [[1.0, 2.0], [3.0, 4.0]],
+                    "metadata": {"actions": {"horizon": horizon, "valid_steps": 1}},
+                },
+            )
+
+    serving = openpi_serving.ServingRealtimeRobotOpenPI(engine_client=ContractEngine())
+    app = FastAPI()
+
+    @app.websocket("/v1/realtime/robot/openpi")
+    async def endpoint(websocket: WebSocket):
+        await openpi_connection.RobotRealtimeConnection(websocket, serving).handle_connection()
+
+    with TestClient(app) as client, client.websocket_connect("/v1/realtime/robot/openpi") as websocket:
+        assert _json_unpack(websocket.receive_bytes()) == serving.policy_server_config.to_dict()
+        websocket.send_bytes(_json_pack({"prompt": "pick"}))
+        response = _json_unpack(websocket.receive_bytes())
+        if horizon == 2:
+            # Keep all generated steps and the existing actions-only wire response.
+            assert response == [[1.0, 2.0], [3.0, 4.0]]
+        else:
+            assert response == {"type": "error", "message": "Internal inference error"}
+
+
 def test_drop_session_calls_dreamzero_close_hook():
     closed: list[str] = []
     pipeline = SimpleNamespace(close_ar_diffusion_session=lambda session_id: closed.append(session_id))
@@ -652,3 +751,84 @@ def test_drop_session_calls_dreamzero_close_hook():
     serving.drop_session("rollout-1")
 
     assert closed == ["rollout-1"]
+
+
+@pytest.mark.parametrize("ending", ["disconnect", "reset", "timeout", "failure"])
+def test_owned_sessions_release_worker_slots_across_reconnections(ending):
+    fail = ending == "failure"
+
+    class StatefulEngine(RecordingEngine):
+        def __init__(self):
+            super().__init__()
+            self.od_config.model_config["policy_server_config"] = {
+                **TEST_POLICY_SERVER_CONFIG,
+                "supports_close_session": True,
+            }
+            self.live = set()
+            self.closed = []
+
+        async def generate(self, *, prompt, request_id, sampling_params_list):
+            extra = sampling_params_list[0].extra_args
+            session_id = extra["session_id"]
+            if extra.get("close_session"):
+                self.live.discard(session_id)
+                self.closed.append(session_id)
+            else:
+                assert not self.live
+                self.live.add(session_id)
+                if fail:
+                    raise RuntimeError("inference failed after allocating state")
+            yield SimpleNamespace(multimodal_output={"actions": np.zeros((1, 13), np.float32)})
+
+    engine = StatefulEngine()
+    serving = openpi_serving.ServingRealtimeRobotOpenPI(engine)
+    app = FastAPI()
+
+    @app.websocket("/policy")
+    async def policy(websocket: WebSocket):
+        await openpi_connection.RobotRealtimeConnection(
+            websocket, serving, idle_timeout=0.01 if ending == "timeout" else None
+        ).handle_connection()
+
+    with TestClient(app) as client:
+        for _ in range(6):
+            with client.websocket_connect("/policy") as ws:
+                openpi_connection._unpack(ws.receive_bytes())
+                ws.send_bytes(openpi_connection._pack({"session_id": "same-client-id"}))
+                result = openpi_connection._unpack(ws.receive_bytes())
+                assert isinstance(result, dict) if fail else isinstance(result, np.ndarray)
+                if ending == "reset":
+                    ws.send_bytes(openpi_connection._pack({"endpoint": "reset"}))
+                    assert openpi_connection._unpack(ws.receive_bytes())["status"] == "reset successful"
+                elif ending == "timeout":
+                    from starlette.websockets import WebSocketDisconnect
+
+                    with pytest.raises(WebSocketDisconnect):
+                        ws.receive_bytes()
+            assert not engine.live
+    assert len(set(engine.closed)) == 6
+
+
+def test_single_worker_requires_resolved_topology():
+    assert not openpi_serving.ServingRealtimeRobotOpenPI(_engine_with_policy_config()).has_single_worker()
+
+
+@pytest.mark.parametrize("deployment,dim", [("praxis1", 13), ("praxis1_yam", 26)])
+@pytest.mark.parametrize("horizon", [21, 24])
+def test_praxis_deployment_accepts_first_and_later_action_chunks(deployment, dim, horizon):
+    """Validate native chunk lengths against the actual deployment handshake."""
+    from pathlib import Path
+
+    import yaml
+
+    path = Path(__file__).resolve().parents[3] / "vllm_omni/deploy" / f"{deployment}.yaml"
+    config = yaml.safe_load(path.read_text())["stages"][0]["model_config"]["policy_server_config"]
+    serving = openpi_serving.ServingRealtimeRobotOpenPI(_engine_with_policy_config(config))
+    result = OmniRequestOutput.from_diffusion(
+        request_id="praxis", images=[], multimodal_output={"actions": np.zeros((horizon, dim))}
+    )
+    assert serving._extract_actions(result).shape == (horizon, dim)
+    for shape, message in [((25, dim), "exceeds"), ((horizon, dim + 1), "dimension")]:
+        result.multimodal_output["actions"] = np.zeros(shape)
+        with pytest.raises(ValueError, match=message):
+            serving._extract_actions(result)

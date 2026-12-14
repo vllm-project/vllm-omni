@@ -16,6 +16,7 @@ depends_on:
 validation_paths:
   - tests/benchmarks/**
   - tests/dfx/perf/**
+  - tests/entrypoints/test_bench_startup.py
 upstream_refs:
   - vllm.benchmarks
 last_reviewed: 2026-07-16
@@ -52,6 +53,46 @@ when an enabled workload requires `server_vad`. This CPU preflight uses the
 effective deploy configuration, including inherited VAD model paths. It does
 not create the model engine or a duplex session.
 
+HunyuanImage distilled performance cases on A3 share the GPU workload
+JSONs and DFX Omni runner. The four-device layouts are AR TP2 plus DiT SP2
+(EP2, VAE patch2, image edits, concurrency 1/16), and standalone DiT SP4
+(EP4, VAE patch4, image generation, concurrency 1/4).
+DiT uses `quantization_config: {method: int8, quantize_experts: true}` for
+online INT8 routed experts and supported dense linears. Unsupported wide
+linear shards retain the existing BF16 fallback. AR uses the structured
+`quantization_config: {moe: {weight: int8_per_channel_static}}` spec for
+routed experts; its dense linears remain BF16 because the AR online registry
+has no INT8 linear method. The diffusion shorthand must not be passed as
+the AR engine's `quantization` method on Ascend.
+VAE tiling is enabled.
+The A3 image-edit case enables `custom_ensure_client_side_data` so the shared
+dataset loader fetches the input image and encodes it as a PNG data URL before
+warmup and measurement. Requests reuse that payload instead of asking the
+server to download the remote image for every request. The image-edit backend
+uploads fully inlined images as multipart image files, avoiding the server's
+size limit for ordinary text fields. Mixed HTTP/inline image references retain
+URL fields to preserve their order; their existing text-field limit remains.
+Initial dataset preparation still requires access to the image source.
+Two excluded warmups precede the fixed eight-step, guidance-2.5, seed-42
+workloads. The A3 DiT SP4 case checks its baseline calibrated from
+[NPU CI build #13654](https://buildkite.com/vllm/vllm-omni-npu-ci/builds/13654).
+The A3 AR plus DiT case checks its baseline calibrated from
+[NPU CI build #13665](https://buildkite.com/vllm/vllm-omni-npu-ci/builds/13665),
+which completed all 16 C1 and 96 C16 measured requests without failures.
+Both are independent of the GPU FP8 and legacy chat-client baselines.
+The legacy diffusion runner remains available for other models.
+
+The Realtime benchmark probe lives in `vllm_omni.clients.realtime` and reuses
+the public duplex event collector. Benchmark modules import client libraries
+only when executing a workload, keeping the server CLI import graph free of
+client code. Metrics consume the collected events directly without a replay
+copy.
+
+The probe's PCM/video streaming uses the public client's native unit boundaries:
+the first frame accompanies the 1000 ms reservation, then each subsequent
+1000 ms reservation. MiniCPM-o supplies the first mel window's padding inside
+Stage 0; clients do not delay the first camera frame to 1030 ms.
+
 The Realtime benchmark client treats `server_vad_unavailable` and
 `semantic_vad_unavailable` as terminal backend configuration errors. It stops
 streaming and waiting while preserving the protocol error code and message.
@@ -63,11 +104,40 @@ existing behavior.
 Request failures are logged with their cause, and the DFX assertion includes
 the completed count and the first recorded request error.
 
+For opted-in multi-stage serving diagnostics, DFX result JSON preserves one
+compact stage snapshot per measured request. The snapshot keeps generation,
+engine phase, scheduler, transfer, pipeline, and event-driven dispatch timing;
+when the server orchestrator monitor is enabled it also keeps bounded queue and
+inflight current/high-water values. Per-token latency arrays remain excluded so
+result size is bounded by the configured request and stage counts.
+
 DFX's opt-in `--require-baseline` validates metrics with the same 10% regression
 tolerance as `--assert-baseline`, but fails when the measured hardware has no
 matching baseline. Existing `--assert-baseline` callers retain their warning and
 skip behavior for missing calibration. Baselines are selected by runtime device
 labels; a pytest selection marker does not establish physical hardware identity.
+
+In Buildkite, a DFX pytest run exits with status 42 when all reported failures
+are performance metrics exceeding baseline thresholds. Hardware steps using
+the shared retry policy and opted-in AMD nightly steps rerun the job up to twice
+for that status. Benchmark sweeps evaluate each point once per job.
+
+## Qwen3-Omni dataset accuracy and performance
+
+Qwen3-Omni's dataset scenarios use the shared DFX JSON runner. An explicit
+accuracy flag selects scoring independently of concurrency. Accuracy scenarios
+share their measured inference requests with performance collection and use the
+complete pinned dataset. Performance-only Seed-TTS tiers use fixed manifest
+prefixes with explicit sample counts. The shared DFX parameter fixture prepares
+pinned sources through the existing dataset modules. JSON declares evaluator
+environment, input packing, score thresholds and deployment metadata. The
+ordinary runner and result writer check complete requests, audio, scoring and
+metric samples, and persist diagnostics before asserting. Smoke subsets are identified
+separately from full-dataset accuracy and regular performance subsets.
+Numerical performance floors require
+hardware-specific calibration; collect mode still checks measurement validity.
+The [scenario contract](../../contributing/ci/qwen3_omni_benchmark.md) defines
+the matrix, scoring, placement and reproduction commands.
 
 ## LingBot performance and accuracy
 

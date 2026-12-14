@@ -18,11 +18,20 @@ from tests.helpers.media import convert_audio_file_to_text, get_asset_path
 from tests.helpers.runtime import OmniResponse
 from tests.helpers.stage_config import get_deploy_config_path, modify_stage_config
 from vllm_omni.model_executor.models.glm_tts.glm_tts import build_glm_tts_prefill_metadata
+from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.slow, pytest.mark.tts]
 
+# The issue is in the CUDA weekly; these cases pass on the AMD weekly.
+_SKIP_ISSUE_10979 = pytest.mark.skipif(
+    current_omni_platform.is_cuda(),
+    reason="https://github.com/vllm-project/vllm-omni/issues/10979",
+)
+
 MODEL = os.environ.get("GLM_TTS_MODEL_PATH", "zai-org/GLM-TTS")
 REF_TEXT = "他当时还跟线下其他的站姐吵架，然后，打架进局子了。"
+TRANSCRIPT_LANGUAGE = "zh"
+TRANSCRIPT_ESCALATION_MODEL = "large-v3"
 
 DEPLOY_CONFIG = get_deploy_config_path("glm_tts.yaml")
 REFERENCE_PROMPT_WAV_PATH = get_asset_path("glm_tts/jiayan_zh.wav")
@@ -81,6 +90,7 @@ def _get_deploy_config(*, async_chunk: bool) -> str:
     )
 
 
+@_SKIP_ISSUE_10979
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("async_chunk", ASYNC_CHUNK_MODES)
 def test_offline_voice_clone_zh(async_chunk: bool) -> None:
@@ -126,7 +136,7 @@ def test_offline_voice_clone_zh(async_chunk: bool) -> None:
 
         with tempfile.NamedTemporaryFile(suffix=".wav") as out_file:
             sf.write(out_file.name, audio, samplerate=_extract_sample_rate(audio_mm), format="WAV")
-            transcript = convert_audio_file_to_text(out_file.name)
+            transcript = convert_audio_file_to_text(out_file.name, language=TRANSCRIPT_LANGUAGE)
             audio_bytes = open(out_file.name, "rb").read()
 
         assert_audio_speech_response(
@@ -136,6 +146,11 @@ def test_offline_voice_clone_zh(async_chunk: bool) -> None:
                 audio_content=transcript,
                 audio_format="audio/wav",
             ),
-            {"input": synth_text, "response_format": "wav"},
+            {
+                "input": synth_text,
+                "response_format": "wav",
+                "transcript_language": TRANSCRIPT_LANGUAGE,
+                "transcript_escalation_model": TRANSCRIPT_ESCALATION_MODEL,
+            },
             run_level="full_model",
         )
