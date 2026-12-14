@@ -14,7 +14,7 @@ the same step.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -44,8 +44,10 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 
-def _talker_blacklist(blacklist: Sequence[str], excluded_op: str) -> tuple[str, ...]:
-    return tuple(blacklist) if excluded_op in blacklist else (*blacklist, excluded_op)
+def _talker_blacklist(blacklist: list[str] | tuple[str, ...], excluded_op: str) -> list[str] | tuple[str, ...]:
+    if excluded_op in blacklist:
+        return blacklist
+    return [*blacklist, excluded_op] if isinstance(blacklist, list) else (*blacklist, excluded_op)
 
 
 def _exclude_talker_static_kernel_op(excluded_op: str) -> None:

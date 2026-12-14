@@ -17,7 +17,7 @@ pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
 class _ReachedBaseRunnerError(Exception):
-    """Stop before the real base runner allocates accelerator state."""
+    pass
 
 
 def test_talker_blacklist_is_idempotent():
@@ -45,15 +45,18 @@ def test_runner_only_excludes_static_op_for_talker(monkeypatch, stage):
 
 
 @pytest.mark.skipif(find_spec("vllm_ascend.compilation.static_kernel") is None, reason="Legacy vLLM-Ascend")
-def test_talker_exclusion_uses_ascend_static_kernel_blacklist(monkeypatch):
+@pytest.mark.parametrize("container", [list, tuple])
+def test_talker_exclusion_uses_ascend_static_kernel_blacklist(monkeypatch, container):
     from vllm_ascend.compilation import static_kernel
 
     monkeypatch.delattr(compiler_interface, "_set_static_kernel_blacklist", raising=False)
-    original = ("TopKV2",)
+    original = container(["TopKV2"])
     monkeypatch.setattr(static_kernel, "STATIC_KERNEL_BLACKLIST", original)
 
     runner_module._exclude_talker_static_kernel_op("ScatterPaKvCache")
-    assert static_kernel.STATIC_KERNEL_BLACKLIST == ("TopKV2", "ScatterPaKvCache")
+    runner_module._exclude_talker_static_kernel_op("ScatterPaKvCache")
+    assert original == container(["TopKV2"])
+    assert static_kernel.STATIC_KERNEL_BLACKLIST == container(["TopKV2", "ScatterPaKvCache"])
 
 
 def test_talker_exclusion_keeps_legacy_ascend_blacklist_hook(monkeypatch):
