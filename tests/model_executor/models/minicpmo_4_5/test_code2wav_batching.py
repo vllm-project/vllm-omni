@@ -278,7 +278,8 @@ def _config(minimum: int = 1, initial: int = 0, *, runtime_prompt_cache_size: in
 
 
 @pytest.mark.parametrize(
-    ("replica_id", "enabled", "expected"), [("0", True, False), ("1", False, False), ("1", True, True)]
+    ("replica_id", "enabled", "expected"),
+    [("0", True, False), ("1", False, False), ("1", None, False), ("1", True, True)],
 )
 def test_code2wav_tight_memory_is_configured_per_secondary_replica(monkeypatch, replica_id, enabled, expected):
     from tests.helpers.stage_config import get_deploy_config_path
@@ -290,7 +291,10 @@ def test_code2wav_tight_memory_is_configured_per_secondary_replica(monkeypatch, 
     deploy = load_deploy_config(get_deploy_config_path("minicpmo_4_5_2device.yaml"))
     resolved = _apply_platform_overrides(deploy, platform="npu")
     extra = dict(resolved.connectors["connector_of_shared_memory"]["extra"])
-    if not enabled:
+    if enabled is None:
+        extra.pop("secondary_vocoder_tight_memory", None)
+        monkeypatch.setenv("MINICPMO_CODE2WAV_SECONDARY_TIGHT_MEMORY", "1")
+    elif not enabled:
         extra["secondary_vocoder_tight_memory"] = False
     config = _config()
     config.model_config.stage_connector_config["extra"].update(extra)
@@ -300,6 +304,7 @@ def test_code2wav_tight_memory_is_configured_per_secondary_replica(monkeypatch, 
     assert extra["token2wav_setup_host_cache_size"] == (64 if expected else 512)
     assert extra["micro_batch_size"] == (4 if expected else 8)
     assert model._cfm_graph_config["att_copy_max_bytes"] == (64 * 2**20 if expected else 0)
+    assert model._cfm_graph_config["segmented_att_copy_max_bytes"] == (64 * 2**20 if expected else 0)
 
 
 @pytest.mark.parametrize(
