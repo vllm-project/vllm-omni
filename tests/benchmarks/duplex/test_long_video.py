@@ -172,6 +172,25 @@ def test_variable_option_counts_load_prompt_and_score(tmp_path, count):
     assert json.loads((tmp_path / "ovo-bench/0001-37/result.json").read_text())["prediction"] is None
 
 
+def test_nonfinite_metrics_preserve_other_questions_and_artifacts(tmp_path):
+    annotation, _ = _annotation(tmp_path)
+    (case,) = load_video_questions(annotation, tmp_path, dataset="ovo-bench")
+    sample = LongVideoSampleRequest(prompt="", prompt_len=0, expected_output_len=0, case=case, output_dir=tmp_path)
+    first = MixRequestFuncOutput(success=True, generated_text="C")
+    first.long_video_result = {"session_metrics": {"values": [1.5, float("nan"), float("inf"), -float("inf")]}}
+    first.long_video_events = [{"type": "response.done", "usage": {"duration": float("nan")}}]
+    second = MixRequestFuncOutput(success=True, generated_text="A")
+
+    report = finalize_long_video([sample, sample], [first, second])
+    assert report["completed"] == 2 and report["accuracy"] == 0.5
+    assert report["items"][0]["session_metrics"]["values"] == [1.5, None, None, None]
+    folder = tmp_path / "ovo-bench/0000-37"
+    assert json.loads((folder / "result.json").read_text())["session_metrics"] == report["items"][0]["session_metrics"]
+    assert json.loads((folder / "events.json").read_text())[0]["usage"] == {"duration": None}
+    assert json.loads((tmp_path / "accuracy.json").read_text())["accuracy"] == 0.5
+    assert (folder / ".done").is_file() and (tmp_path / "ovo-bench/0001-37/.done").is_file()
+
+
 def test_failed_and_invalid_answers_remain_in_denominator(tmp_path):
     annotation, _ = _annotation(tmp_path)
     (case,) = load_video_questions(annotation, tmp_path, dataset="ovo-bench")
@@ -592,6 +611,46 @@ def test_score_when_final_response_and_close_arrive_together(tmp_path, monkeypat
     assert output.success == bool(correct)
     assert output.generated_text == ("C" if correct else "")
     assert finalize_long_video([sample], [output])["correct"] == correct
+
+
+@pytest.mark.parametrize("expires_first", ["request", "observation"])
+def test_timeout_releases_request_with_blocked_close_send(tmp_path, monkeypatch, expires_first):
+    from vllm_omni.clients.duplex import DuplexClient
+
+    original = DuplexClient._send_command
+    closing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def backpressured(client, event):
+        if event["type"] == "session.close":
+            closing.set()
+            await release.wait()
+        elif event["type"] == "input_audio_buffer.append":
+            await release.wait()
+        await original(client, event)
+
+    monkeypatch.setattr(DuplexClient, "_send_command", backpressured)
+    exercise, _, commands = _long_video_session(
+        tmp_path,
+        monkeypatch,
+        step_timeout_s=0.15 if expires_first == "observation" else 5,
+        total_timeout_s=0.15 if expires_first == "request" else 5,
+    )
+
+    async def check():
+        task = asyncio.create_task(exercise())
+        try:
+            await asyncio.wait_for(closing.wait(), timeout=3)
+            done, _ = await asyncio.wait({task}, timeout=0.5)
+            assert task in done
+            output = await task
+            assert output.timed_out and not output.success
+            assert "input_audio_buffer.commit" not in commands
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(check())
 
 
 @pytest.mark.parametrize("method", ["append_audio", "commit", "send"])

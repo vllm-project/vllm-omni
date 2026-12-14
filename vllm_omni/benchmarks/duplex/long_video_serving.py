@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import random
 import tempfile
 import time
@@ -110,8 +111,8 @@ async def request_long_video(request, output, *, headers, pbar, total_timeout_s:
     if result and not output.error:
         output.generated_text = result["text"]
         output.output_tokens = result["output_tokens"]
-        output.duplex_request_metrics = result["request_metrics"]
-        output.duplex_session_metrics = result["session_metrics"]
+        output.duplex_request_metrics = _finite_json(result["request_metrics"])
+        output.duplex_session_metrics = _finite_json(result["session_metrics"])
         # Serve TTFT covers available responses across the session, including
         # observations; final-question latency is saved separately as query_ttft_ms.
         output.ttft = (metric_mean(result["session_metrics"].get("ttft_ms")) or 0.0) / 1000
@@ -140,7 +141,7 @@ def finalize_long_video(samples, outputs) -> dict | None:
         case = sample.case
         root = sample.output_dir
         assert case is not None and root is not None
-        result = getattr(output, "long_video_result", {})
+        result = _finite_json(getattr(output, "long_video_result", {}))
         prediction = extract_choice(output.generated_text, case.labels) if output.success else None
         rows.append(
             {
@@ -164,7 +165,7 @@ def finalize_long_video(samples, outputs) -> dict | None:
             directory = root / case.dataset / f"{index:04d}-{case.id}"
             directory.mkdir(parents=True, exist_ok=True)
             _write_json(directory / "result.json", rows[-1])
-            _write_json(directory / "events.json", getattr(output, "long_video_events", []))
+            _write_json(directory / "events.json", _finite_json(getattr(output, "long_video_events", [])))
             _write_json(directory / (".done" if output.success else ".failed.json"), {"error": output.error})
         except OSError as exc:
             artifact_errors.append(str(exc))
@@ -192,6 +193,16 @@ def finalize_long_video(samples, outputs) -> dict | None:
     if artifact_errors:
         summary["artifact_error"] = "; ".join(dict.fromkeys(artifact_errors))
     return summary
+
+
+def _finite_json(value):
+    if isinstance(value, dict):
+        return {key: _finite_json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_json(item) for item in value]
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    return value
 
 
 def _write_json(path: Path, value) -> None:

@@ -893,6 +893,35 @@ async def test_aexit_sends_session_close_on_error_path():
     assert "session.close" in sock.sent_types()
 
 
+@pytest.mark.asyncio
+async def test_cancel_during_graceful_close_aborts_websocket(monkeypatch):
+    from types import SimpleNamespace
+
+    sock = FakeSocket()
+    sock.feed(SESSION_CREATED)
+    client, _ = make_client(sock)
+    closing = asyncio.Event()
+    aborted = asyncio.Event()
+    monkeypatch.setattr(sock, "transport", SimpleNamespace(abort=aborted.set), raising=False)
+
+    async def stalled_close():
+        closing.set()
+        await aborted.wait()
+
+    monkeypatch.setattr(sock, "close", stalled_close)
+
+    async def session():
+        async with client:
+            sock.feed({"type": "session.closed"})
+
+    task = asyncio.create_task(session())
+    await asyncio.wait_for(closing.wait(), timeout=2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert aborted.is_set()
+
+
 def test_target_url_forces_autostart_off():
     client = DuplexClient("ws://test-host:8099/v1/realtime?autostart=1", model="m")
     query = parse_qs(urlsplit(client._target_url()).query)
