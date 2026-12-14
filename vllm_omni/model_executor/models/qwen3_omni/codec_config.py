@@ -31,6 +31,7 @@ _CODEC_KERNEL_DEFAULTS = {
     "codec_cudnn_fp32_fallback": True,
     "codec_cudnn_benchmark": False,
     "codec_fused_snake": False,
+    "codec_time_major_conv": False,
 }
 
 

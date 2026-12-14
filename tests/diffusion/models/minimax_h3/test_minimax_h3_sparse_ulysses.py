@@ -260,6 +260,7 @@ def _worker(rank, offload_mode, init_method):
         parallel_state.destroy_distributed_env()
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("offload_mode", ["model", "layerwise"])
 def test_sparse_offloading(offload_mode):
@@ -277,6 +278,7 @@ def test_sparse_ulysses_offloading(tmp_path, offload_mode):
     torch.multiprocessing.spawn(_worker, args=(offload_mode, f"file://{tmp_path / 'rendezvous'}"), nprocs=2)
 
 
+@pytest.mark.nvidia_only
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @torch.inference_mode()
 def test_minimax_sparse_recipe_constructs_model_and_dispatches(monkeypatch):
@@ -323,7 +325,7 @@ def test_minimax_sparse_recipe_constructs_model_and_dispatches(monkeypatch):
             "rope_inv_freq_len": 16,
         },
         diffusion_attention_config=AttentionConfig(**recipe),
-        parallel_config=SimpleNamespace(ring_degree=1, ulysses_degree=1),
+        parallel_config=SimpleNamespace(ring_degree=1, ulysses_degree=1, use_hsdp=False, hsdp_shard_layers=-1),
         dtype=torch.bfloat16,
         diffusion_kv_cache_dtype=None,
         diffusion_kv_cache_skip_step_indices=None,

@@ -129,6 +129,7 @@ class MTPState:
         self._stage_offsets = DeviceStager()  # per-step MTP row offsets, read in place by the GPU
         self._mtp_sample_uniforms: torch.Tensor | None = None
         self._mtp_sample_uniforms_step: torch.Tensor | None = None
+        self._seeded_uniform_fuser = None
         self._mtp_runner: Any | None = None
         # Captured whole-MTP graph entry per batch size, once a replay through
         # the wrapper has resolved it: (padded rows, entry).
@@ -162,6 +163,24 @@ class MTPState:
                         dtype=torch.float32,
                         device=device,
                     )
+                    if (
+                        getattr(model, "mtp_fused_seeded_uniforms", False)
+                        and self._mtp_sample_uniforms.is_cuda
+                        and torch.version.hip is None
+                    ):
+                        from vllm_omni.worker_v2.model_states.seeded_mtp_uniforms import SeededMTPUniforms
+
+                        fuser = SeededMTPUniforms()
+                        warmup_uniforms = self._mtp_sample_uniforms[:1]
+                        if fuser.draw(warmup_uniforms, [torch.Generator(device=device)]):
+                            self._seeded_uniform_fuser = fuser
+                        else:
+                            logger.warning_once(
+                                "Talker MTP skipped fused warmup despite code_predictor_fused_seeded_uniforms=True "
+                                "(shape=%s, device=%s). Using native random draws.",
+                                tuple(warmup_uniforms.shape),
+                                warmup_uniforms.device,
+                            )
             self._mtp_runner = self._init_mtp_runner(model)
             if getattr(model, "has_talker_mtp", False):
                 self.embeds = torch.zeros((max_bs, self.owner._embed_dim), dtype=self.owner.dtype, device=device)
@@ -1164,19 +1183,10 @@ class MTPState:
 
         active = sample_uniforms[:bsz]
         if bool(getattr(self.owner.model, "mtp_sample_uniforms_preserve_eager_stream", False)):
-            if (
-                bool(getattr(self.owner.model, "mtp_fused_seeded_uniforms", False))
-                and sample_uniforms.is_cuda
-                and torch.version.hip is None
-            ):
-                from vllm_omni.worker_v2.model_states.seeded_mtp_uniforms import SeededMTPUniforms
-
-                fuser = getattr(self, "_seeded_uniform_fuser", None)
-                if fuser is None:
-                    fuser = self._seeded_uniform_fuser = SeededMTPUniforms()
-                if fuser.draw(sample_uniforms[:num_tokens], generators):
-                    logger.info_once("Talker MTP exact seeded uniforms: fused CUDA path")
-                    return sample_uniforms[:num_tokens]
+            fuser = self._seeded_uniform_fuser
+            if fuser is not None and fuser.draw(sample_uniforms[:num_tokens], generators):
+                logger.info_once("Talker MTP exact seeded uniforms: fused CUDA path")
+                return sample_uniforms[:num_tokens]
             # Qwen3-Omni's eager predictor draws once per residual step. With
             # per-row generators it then draws each row separately; without
             # them it draws one contiguous [batch, vocab] tensor. Keep those
