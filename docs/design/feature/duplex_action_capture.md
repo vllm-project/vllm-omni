@@ -241,8 +241,9 @@ every fenced entry point — `start_weight_update(update_id)`,
 `update_weights(update_info)`, `finish_weight_update(weight_version)`,
 `add_lora(lora_request)` and `remove_lora(adapter_id)` — and refuses the call
 while any session is *appending*. A session is appending once one of its stage
-submits completed or while one is in flight, until it closes; a session that is
-closing but still draining stays appending. The submit site counts a submit in
+submits completed or while one is in flight, until its stage cleanup completes;
+a session that is closing, draining, or awaiting cleanup retry stays appending.
+The submit site counts a submit in
 flight before it awaits and notes the completed submit after it, each in the
 same critical section as its gate check. An append that passed the gate before
 the fence armed is therefore counted when the arming call reads the fence, and
@@ -278,9 +279,10 @@ The fence is in-process only. `ProcessDuplexEngineClient` has no reachable
 manager, so on that backend the fenced calls proceed unfenced and log one
 warning per process naming the backend. `DuplexOmni.duplex_weight_sync_state()`
 returns `{"armed": bool, "dirty": bool, "sessions": list[str]}`: whether input
-is refused (an update session is open or a fenced call is in flight), whether
-an update failed and has not yet finished cleanly, and the sorted ids of the
-appending sessions. It is a check a driver consults before opening
+is refused (an update session is open, a fenced call is in flight, or the fence
+is dirty), whether an update failed and has not yet finished cleanly, and the
+sorted ids of the appending sessions. It is a check a driver consults before
+opening
 episodes or before a sync, not a quiesce: closing the named sessions and
 waiting for the list to empty are the driver's job. On the process backend it
 raises `unsupported_operation`. `pause_generation` holds `generate()` but no

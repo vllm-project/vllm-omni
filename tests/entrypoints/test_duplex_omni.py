@@ -701,6 +701,30 @@ async def test_only_a_failed_weight_write_leaves_the_fence_dirty(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["update_weights", "finish_weight_update"])
+async def test_failed_weight_write_without_open_start_reports_armed_and_refuses_input(
+    monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """A failed weight write or finish outside an open start session still refuses input, so ``armed`` is True."""
+    omni, engine = _make_omni(monkeypatch)
+    _patch_weight_sync_base(monkeypatch, omni, fail=frozenset({operation}))
+    try:
+        fence = engine.duplex_weight_sync_fence
+        with pytest.raises(RuntimeError, match="boom"):
+            await getattr(omni, operation)(*_WEIGHT_SYNC_CALLS[operation])
+        assert fence.updating is False
+        assert omni.duplex_weight_sync_state() == {"armed": True, "dirty": True, "sessions": []}
+        refusal = fence.refusal()
+        assert isinstance(refusal, DuplexWeightSyncInProgressError)
+        assert refusal.code == "weight_sync_in_progress"
+        with pytest.raises(DuplexWeightSyncInProgressError) as excinfo:
+            fence.begin_submit("duplex-append")
+        assert excinfo.value.code == "weight_sync_in_progress"
+    finally:
+        omni.shutdown()
+
+
+@pytest.mark.asyncio
 async def test_open_update_session_refuses_input_and_lora_until_finish_weight_update(monkeypatch) -> None:
     """After ``start_weight_update`` succeeds, input and LoRA stay refused until ``finish_weight_update`` succeeds."""
     omni, engine = _make_omni(monkeypatch)

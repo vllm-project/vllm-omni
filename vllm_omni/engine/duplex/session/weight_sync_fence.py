@@ -91,15 +91,15 @@ class DuplexWeightSyncFence:
     def state(self) -> dict[str, Any]:
         """``{"armed": bool, "dirty": bool, "sessions": list[str]}``: the sessions are the appending ones, sorted.
 
-        ``armed`` means input is refused: an update session is open or a fenced
-        call is in flight. ``dirty`` means a weight write or finish failed and
-        no subsequent finish has succeeded yet. A session is appending once one
-        of its stage submits completed or while one is in flight, until it is
-        forgotten.
+        ``armed`` means input is refused: an update session is open, a fenced
+        call is in flight, or a failed update left the weights mixed. ``dirty``
+        means a weight write or finish failed and no subsequent finish has
+        succeeded yet. A session is appending once one of its stage submits
+        completed or while one is in flight, until it is forgotten.
         """
         with self._lock:
             return {
-                "armed": self._updating or self._armed > 0,
+                "armed": self._updating or self._failed or self._armed > 0,
                 "dirty": self._failed,
                 "sessions": sorted(self._appended | self._inflight.keys()),
             }

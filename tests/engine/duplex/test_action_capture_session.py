@@ -1297,6 +1297,104 @@ def test_capture_flush_status_table(recorded: int, unclaimed: int, elapsed: floa
     assert capture_flush_status(recorded, unclaimed, elapsed=elapsed) == expected
 
 
+@pytest.mark.asyncio
+async def test_expiry_during_capture_drain_runs_one_teardown(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Lease expiry landing during a close drain owns the single teardown; the close does not overwrite it."""
+    from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
+
+    monkeypatch.setattr(runner_module, "GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(runner_module, "GRACEFUL_CLOSE_FLUSH_TIMEOUT_S", 10.0)
+    now = 100.0
+    h = await open_capture_harness(
+        auto_response=False,
+        runtime_config=DuplexSessionRuntimeConfig(idle_ttl_s=2.0),
+        clock=lambda: now,
+    )
+    cleanup_gate = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    cleanup_entered = 0
+    original_cleanup = h.port.cleanup
+
+    async def gated_first_cleanup(request_ids: list[str], *, abort: bool = False) -> None:
+        nonlocal cleanup_entered
+        cleanup_entered += 1
+        if cleanup_entered == 1:
+            cleanup_started.set()
+            await cleanup_gate.wait()
+        await original_cleanup(request_ids, abort=abort)
+
+    monkeypatch.setattr(h.port, "cleanup", gated_first_cleanup)
+    try:
+        await commit_with_unit_in_flight(h)
+        request_id = h.stage0_request_id()
+        close_task = asyncio.create_task(
+            h.manager.handle(
+                CloseDuplexSessionMessage(control_id="c-close-race", session_id=SESSION_ID, reason="client_close")
+            )
+        )
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while not h.runner.run.draining:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.005)
+        now += 3.0
+        reap_task = asyncio.create_task(h.manager.reap_expired())
+        await asyncio.wait_for(cleanup_started.wait(), timeout=2.0)
+        pending_expire = h.manager._closing[SESSION_ID]
+        assert pending_expire.kind == "expired"
+
+        await asyncio.wait_for(close_task, timeout=2.0)
+        await asyncio.wait_for(h.results.get(), timeout=2.0)
+        assert h.manager._closing.get(SESSION_ID) is pending_expire
+        assert cleanup_entered == 1
+
+        cleanup_gate.set()
+        assert await asyncio.wait_for(reap_task, timeout=2.0) == 1
+        events = await settle_closed(h)
+        assert h.port.cleanups == [([request_id], True)]
+        assert SESSION_ID not in h.manager._closing
+        assert SESSION_ID not in h.manager.runners
+        assert types(events) == ["session.expired"]
+        assert events[0].reason == "idle_ttl_expired"
+    finally:
+        cleanup_gate.set()
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_fail_sessions_during_capture_drain_cuts_drain_short(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A replica failure during a capture drain sets ``run.closing`` so the drain exits early."""
+    monkeypatch.setattr(runner_module, "GRACEFUL_CLOSE_FIRST_UNIT_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(runner_module, "GRACEFUL_CLOSE_FLUSH_TIMEOUT_S", 10.0)
+    h = await open_capture_harness(auto_response=False)
+    try:
+        await commit_with_unit_in_flight(h)
+        request_id = h.stage0_request_id()
+        h.submit(commands.CloseSession(reason="client_close"))
+        deadline = asyncio.get_running_loop().time() + 2.0
+        while not h.runner.run.draining:
+            assert asyncio.get_running_loop().time() < deadline
+            await asyncio.sleep(0.005)
+        assert h.runner.run.closing is False
+        assert h.runner.closing is True
+
+        started = asyncio.get_running_loop().time()
+        await h.manager.fail_sessions([SESSION_ID], reason="replica died")
+        assert h.runner.run.closing is True
+        events = await settle_closed(h, timeout_s=2.0)
+        if h.manager._dispatched_control_tasks:
+            await asyncio.wait_for(asyncio.gather(*tuple(h.manager._dispatched_control_tasks)), timeout=2.0)
+        events += await h.settle()
+        elapsed = asyncio.get_running_loop().time() - started
+        assert elapsed < 2.0
+        assert types(events) == ["error", "session.closed"]
+        assert events[0].code == "replica_unavailable"
+        assert h.port.cleanups == [([request_id], True)]
+        assert SESSION_ID not in h.manager.runners
+        assert SESSION_ID not in h.manager._closing
+    finally:
+        await close_harness(h)
+
+
 # --------------------------------------------------------------------------- #
 # Weight-sync fence                                                           #
 # --------------------------------------------------------------------------- #
@@ -1326,6 +1424,100 @@ async def test_a_session_is_appending_from_its_first_submit_in_flight_until_it_c
         assert fence.state()["sessions"] == []
     finally:
         h.port.submit_gate.set()
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+async def test_fence_keeps_closing_session_until_stage_cleanup_completes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A closing session stays in the fence while cleanup is parked or failed, leaving only when cleanup succeeds."""
+    from vllm_omni.entrypoints.duplex_omni import DuplexOmni
+
+    h = await open_harness()
+    cleanup_gate = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    cleanup_entered = 0
+    original_cleanup = h.port.cleanup
+
+    async def gated_first_cleanup(request_ids: list[str], *, abort: bool = False) -> None:
+        nonlocal cleanup_entered
+        cleanup_entered += 1
+        if cleanup_entered == 1:
+            cleanup_started.set()
+            await cleanup_gate.wait()
+        await original_cleanup(request_ids, abort=abort)
+
+    monkeypatch.setattr(h.port, "cleanup", gated_first_cleanup)
+    try:
+        fence = h.manager.weight_sync_fence
+        await h.run(append_audio(event_id="submitted"))
+        request_id = h.stage0_request_id()
+        assert fence.state()["sessions"] == [SESSION_ID]
+
+        h.port.cleanup_failures_remaining = 1
+        close_task = asyncio.create_task(
+            h.manager.handle(
+                CloseDuplexSessionMessage(control_id="c-close-cleanup", session_id=SESSION_ID, reason="client_close")
+            )
+        )
+        await asyncio.wait_for(cleanup_started.wait(), timeout=2.0)
+        assert SESSION_ID in h.manager._closing
+        assert fence.state()["sessions"] == [SESSION_ID]
+        with pytest.raises(DuplexSessionError) as exc_info:
+            DuplexOmni._refuse_sessions_open(fence, "start_weight_update")
+        assert exc_info.value.code == "weight_sync_sessions_open"
+
+        cleanup_gate.set()
+        await asyncio.wait_for(close_task, timeout=2.0)
+        await asyncio.wait_for(h.results.get(), timeout=2.0)
+        assert SESSION_ID in h.manager._closing
+        assert fence.state()["sessions"] == [SESSION_ID]
+        with pytest.raises(DuplexSessionError) as retry_exc:
+            DuplexOmni._refuse_sessions_open(fence, "start_weight_update")
+        assert retry_exc.value.code == "weight_sync_sessions_open"
+
+        assert await h.manager.reap_expired() == 1
+        assert h.port.cleanups == [([request_id], True), ([request_id], True)]
+        assert SESSION_ID not in h.manager._closing
+        assert fence.state()["sessions"] == []
+    finally:
+        cleanup_gate.set()
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cleanup_path", ["orchestrator_finalize", "reaper_retry"])
+async def test_fence_keeps_request_cleanup_session_until_finalized(cleanup_path: str) -> None:
+    """``close_sessions_for_request_ids`` keeps the session fenced until cleanup finalizes."""
+    from vllm_omni.entrypoints.duplex_omni import DuplexOmni
+
+    h = await open_harness()
+    try:
+        fence = h.manager.weight_sync_fence
+        await h.run(append_audio(event_id="submitted"))
+        request_id = h.stage0_request_id()
+        assert fence.state()["sessions"] == [SESSION_ID]
+
+        closed = h.manager.close_sessions_for_request_ids([request_id], abort=True, cleanup_in_progress=True)
+        assert closed == {SESSION_ID: [request_id]}
+        assert fence.state()["sessions"] == [SESSION_ID]
+        with pytest.raises(DuplexSessionError) as exc_info:
+            DuplexOmni._refuse_sessions_open(fence, "start_weight_update")
+        assert exc_info.value.code == "weight_sync_sessions_open"
+
+        if cleanup_path == "orchestrator_finalize":
+            await h.manager.finalize_closed_sessions([SESSION_ID])
+        else:
+            h.port.cleanup_failures_remaining = 1
+            h.manager.defer_request_cleanups([SESSION_ID])
+            assert await h.manager.reap_expired() == 0
+            assert fence.state()["sessions"] == [SESSION_ID]
+            assert await h.manager.reap_expired() == 1
+            assert h.port.cleanups == [([request_id], True), ([request_id], True)]
+
+        await h.settle()
+        assert SESSION_ID not in h.manager._closing
+        assert fence.state()["sessions"] == []
+    finally:
         await close_harness(h)
 
 

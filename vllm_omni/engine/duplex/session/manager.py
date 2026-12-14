@@ -712,6 +712,7 @@ class DuplexSessionManager:
 
     def _release_session_admission(self, session_id: str) -> None:
         self.stage_port.release_session(session_id)
+        self.weight_sync_fence.forget(session_id)
         self._closing.pop(session_id)
         self._notify_admission_change()
 
@@ -969,7 +970,7 @@ class DuplexSessionManager:
         """Fail replica owners, including idle sessions with no submitted request."""
         for session_id in session_ids:
             runner = self.runners.get(session_id)
-            if runner is None or runner.closing:
+            if runner is None or runner.run.closing:
                 continue
             # Fence every affected owner before awaiting any stage cleanup.
             runner.session.begin_close(reason=reason)
@@ -1025,6 +1026,8 @@ class DuplexSessionManager:
         session = runner.session
         if kind == "close":
             await runner.flush_capture_before_close()
+            if self.runners.get(session.session_id) is not runner:
+                return
         submitted = tuple(session.resource_request_ids(submitted=True))
         reserved = tuple(session.resource_request_ids(submitted=False))
         session.begin_close(reason=reason)
@@ -1048,7 +1051,6 @@ class DuplexSessionManager:
         except Exception:
             logger.exception("duplex runner %s failed for session %s", kind, session.session_id)
         session.close()
-        self.weight_sync_fence.forget(session.session_id)
         # Stash sealed sets before the session becomes unreachable.
         self._stash_terminal_action_records(session)
         try:
@@ -1386,7 +1388,6 @@ class DuplexSessionManager:
             self._session_snapshots[session_id] = session
             self._closing[session_id] = closing
             self.runners.pop(session_id, None)
-            self.weight_sync_fence.forget(session_id)
             task = asyncio.create_task(runner.expire("request_cleanup"), name=f"duplex-request-cleanup-{session_id}")
             self._track_task(task)
         return closed

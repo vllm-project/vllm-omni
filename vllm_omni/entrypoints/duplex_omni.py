@@ -460,11 +460,11 @@ class DuplexOmni(AsyncOmni):
 
         Returns:
             ``{"armed": bool, "dirty": bool, "sessions": list[str]}``: whether
-            input is refused (an update session is open or a fenced call is in
-            flight), whether a failed weight update left the weights mixed, and
-            the sorted ids of the open sessions that appended data. Closing the
-            named sessions and waiting for the list to empty are the driver's
-            job.
+            input is refused (an update session is open, a fenced call is in
+            flight, or the fence is dirty), whether a failed weight update left
+            the weights mixed, and the sorted ids of the sessions whose
+            appended stage requests are still live. Closing the named sessions
+            and waiting for the list to empty are the driver's job.
 
         Raises:
             DuplexSessionError: ``unsupported_operation`` on the process duplex
