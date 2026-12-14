@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from vllm_omni.engine.duplex.session.runner import DuplexSessionRunner
 
 logger = init_logger(__name__)
+_NATIVE_FRAME_TIMEOUT_S = 60.0
 
 
 class NativeToolInput:
@@ -34,6 +35,7 @@ class NativeToolInput:
         self.runner = runner
         self.commands: deque[DuplexCommand] = deque()
         self.inflight = False
+        self.inflight_started_at = 0.0
         self.started = False
         self.generation = 0
         self.wake_pending = False
@@ -119,6 +121,7 @@ class NativeToolInput:
     def _watch_append(self, task: asyncio.Task[bool]) -> None:
         self.units_started += 1
         self.inflight = True
+        self.inflight_started_at = self.runner.session._clock()
         generation = self.generation
 
         def done(result: asyncio.Task[bool]) -> None:
@@ -126,6 +129,12 @@ class NativeToolInput:
                 self.runner._enqueue_tool_input_tick(generation, failed=True)
 
         task.add_done_callback(done)
+
+    def _close_stalled(self, message: str) -> None:
+        runner = self.runner
+        runner._emit_error("tool_reply_stalled", message)
+        runner._begin_close("tool_reply_stalled")
+        runner.manager.close_from_runner(runner, "tool_reply_stalled")
 
     async def tick(self, generation: int, *, failed: bool = False) -> None:
         if generation != self.generation:
@@ -139,7 +148,15 @@ class NativeToolInput:
         session = runner.session
         if not self.started or runner.run.closing or session.state != DuplexSessionState.OPEN:
             return
-        if self.failed or self.inflight or time.monotonic() < self.deadline:
+        if self.failed:
+            return
+        if self.inflight:
+            if session._clock() - self.inflight_started_at >= _NATIVE_FRAME_TIMEOUT_S:
+                self._close_stalled(
+                    f"The native Stage-0 frame did not finish within {_NATIVE_FRAME_TIMEOUT_S:g} seconds"
+                )
+            return
+        if time.monotonic() < self.deadline:
             return
         pending = any(
             (call := runner.tool_calls.record(origin.call_id)) is not None
@@ -199,15 +216,11 @@ class NativeToolInput:
                 # retiring a worker-owned batch must not remove this credit.
                 injection_budget = max(0, injection_units - self.injection_units_at_input) if mode == "reply" else 0
                 if self.tool_units >= 512 + injection_budget:
-                    runner._emit_error(
-                        "tool_reply_stalled", "The native tool reply did not finish within its frame budget"
-                    )
-                    runner._begin_close("tool_reply_stalled")
-                    runner.manager.close_from_runner(runner, "tool_reply_stalled")
+                    self._close_stalled("The native tool reply did not finish within its frame budget")
                     return
                 self.tool_units += 1
             else:
-                limit = runner.plugin.auto_response_max_continuation_units or 64
+                limit = runner.model._response_continuation_limit(auto_response=True)
                 if self.idle_units >= limit:
                     if session.active_response_id is not None:
                         await runner.model._finish_response_at_continuation_limit(

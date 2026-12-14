@@ -183,7 +183,7 @@ async def run_delayed_tool_result(
                 assert overlap.size and np.sqrt(np.mean(overlap**2)) > 1e-4, (name, tool_windows)
             for event in driver._events(collector, "response.output_item.done"):
                 item = event.get("item", {})
-                if item.get("type") == "function_call":
+                if isinstance(item, dict) and item.get("type") == "function_call":
                     assert item["name"] in {"generate_random_number", "get_weather"}, item
                     expected_arguments: dict[str, object] = (
                         {"min": 1, "max": 50} if item["name"] == "generate_random_number" else {"city": "Paris"}
