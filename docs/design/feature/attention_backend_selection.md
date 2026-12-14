@@ -87,8 +87,8 @@ execution path. Scheduling must preserve that distinction; see the
 Backend-specific settings remain typed fields on `AttentionSpec` rather than
 unstructured keyword dictionaries:
 
-- `quant` is consumed by FlashInfer and TRTLLM with backend-specific value
-  validation;
+- `quant` is consumed by FlashInfer, TRTLLM and FLASH_ATTN with backend-specific
+  value validation;
 - `skip_softmax` is consumed by TRTLLM; and
 - `block_sparse` is consumed by block-sparse backends such as RainFusion; and
 - `fastvideo_vsa_topk` is consumed by FastVideo VSA; and
@@ -97,6 +97,13 @@ unstructured keyword dictionaries:
 A backend reads only the fields it owns and rejects incompatible values. New
 options should be added to a shared typed spec only when more than one backend
 shares their semantics; otherwise add a dedicated typed block.
+
+For FLASH_ATTN MindIE execution options, configuration validation resolves
+`quant.precision` or the global `diffusion_kv_cache_dtype` before checking option
+compatibility. FP8 modes require FP8, and MXFP4 options require MXFP4. Options
+without a matching selected precision are rejected for default, per-role and
+scheduled specs. Skip-step, skip-layer and model opt-outs do not change this
+configuration contract; they may still select native attention at execution.
 
 ## Model integration contract
 

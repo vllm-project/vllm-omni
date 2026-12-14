@@ -276,7 +276,7 @@ def _attach_async_chunk_prewarm_payload(
     stage_client: Any,
     request_id: str,
     stage_id: int,
-) -> None:
+) -> dict[str, Any] | None:
     """Add the stage's prewarm payload to its placeholder's additional_information.
 
     Keys are flat ``f"{ASYNC_CHUNK_PREWARM_NS}.{name}"`` so tensor values stay
@@ -284,7 +284,7 @@ def _attach_async_chunk_prewarm_payload(
     """
     payload_func = getattr(stage_client, "async_chunk_prewarm_payload_func", None)
     if not callable(payload_func):
-        return
+        return None
     try:
         payload = payload_func(prompt)
     except Exception:
@@ -295,14 +295,15 @@ def _attach_async_chunk_prewarm_payload(
             stage_id,
             exc_info=True,
         )
-        return
+        return None
     if not isinstance(payload, dict) or not payload:
-        return
+        return None
     additional_information = base_input.get("additional_information")
     base_input["additional_information"] = {
         **(additional_information if isinstance(additional_information, dict) else {}),
         **{f"{ASYNC_CHUNK_PREWARM_NS}.{key}": value for key, value in payload.items()},
     }
+    return payload
 
 
 def _update_stale_request_metadata(
@@ -4119,13 +4120,19 @@ class OrchestratorBase:
                 if attach_prewarm_payload and not req_state.session_owned and not downstream_resumable:
                     # Pass the original prompt: base_input has already dropped
                     # multi_modal_data, which the payload function may read.
-                    _attach_async_chunk_prewarm_payload(
+                    payload = _attach_async_chunk_prewarm_payload(
                         base_input,
                         req_state.prompt,
                         next_pool.stage_client,
                         request_id,
                         next_stage_id,
                     )
+                    if payload and not route_kwargs and next_pool.route_by_reference:
+                        ref = payload.get("ref_audio")
+                        if isinstance(ref, torch.Tensor) and ref.device.type == "cpu":
+                            replica = next_pool.select_reference_replica(request_id, ref)
+                            if replica is not None:
+                                route_kwargs["pinned_replica_id"] = replica
                 request = build_engine_core_request_from_tokens(
                     request_id=request_id,
                     prompt=base_input,
@@ -4544,7 +4551,7 @@ class Orchestrator(OrchestratorBase):
             entry_spec_config = getattr(active_configs[0], "speculative_config", None)
             native_resume = (
                 entry_spec_config is not None
-                and entry_spec_config.use_dflash()
+                and entry_spec_config.method == "dflash"
                 and all(
                     uses_native_qwen3_omni_resumable(getattr(config, "model_config", None))
                     and not getattr(getattr(config, "scheduler_config", None), "async_scheduling", False)
@@ -4560,7 +4567,7 @@ class Orchestrator(OrchestratorBase):
                     spec_config = getattr(vllm_config, "speculative_config", None)
                     if getattr(hf_config, "model_type", None) != "qwen3_omni_moe":
                         continue
-                    if spec_config is None or not spec_config.use_dflash():
+                    if spec_config is None or spec_config.method != "dflash":
                         continue
                     if (
                         self.async_chunk

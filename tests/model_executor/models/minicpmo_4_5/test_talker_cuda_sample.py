@@ -67,3 +67,40 @@ def test_invalid_probability_flag(bad):
     valid = torch.empty(1, device="cuda", dtype=torch.bool)
     _validate_argmax[(1,)](probabilities, probabilities, output, valid, 6562, triton.next_power_of_2(6562))
     assert not valid.item()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA")
+@pytest.mark.parametrize(
+    "k,p", [(1, 0.85), (25, 0.85), (25, 1e-10), (25, 0.5), (25, 1 - 1e-12), (32, 0.5), (8192, 0.85)]
+)
+def test_cuda_codec_nucleus_matches_full_filter_and_draw(k, p):
+    from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import VOCAB_SIZE, _truncate_codec_logits
+
+    rng = torch.Generator(device="cuda").manual_seed(43912)
+    logits = torch.randn(8, VOCAB_SIZE, device="cuda", generator=rng)
+    noise = torch.empty_like(logits).exponential_(generator=rng)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        target = logits.clone()
+        out = _truncate_codec_logits(target, top_k=k, top_p=p)
+        tokens = (out.softmax(-1) / noise).argmax(-1)
+
+    assert out.data_ptr() == target.data_ptr()
+    for _ in range(3):
+        logits.normal_(generator=rng)
+        logits[1].round_()
+        logits[2].fill_(0)
+        logits[3, 8:] = -torch.inf
+        logits[4].fill_(-torch.inf)
+        logits[5, :3] = torch.inf
+        logits[6, ::257] = torch.nan
+        logits[6, ::277] = -float("nan")
+        logits[7, ::2] = 0.0
+        logits[7, 1::2] = -0.0
+        noise.exponential_(generator=rng)
+        state = rng.get_state()
+        graph.replay()
+        expected = _truncate_codec_logits(logits.clone(), top_k=k, top_p=p, fused_tail=False)
+        assert torch.equal(out.view(torch.int32), expected.view(torch.int32))
+        assert torch.equal(tokens, (expected.softmax(-1) / noise).argmax(-1))
+        assert torch.equal(rng.get_state(), state)

@@ -1199,7 +1199,7 @@ def test_standard_sample_loading_prepares_media_before_timing(tmp_path: Path, mo
 
 
 def _request(case: data.OmniInteractCase, options: data.OmniInteractSessionOptions) -> RequestFuncInput:
-    request = RequestFuncInput(
+    request = benchmark_patch.MixRequestFuncInput(
         model=MODEL,
         model_name=MODEL,
         prompt="",

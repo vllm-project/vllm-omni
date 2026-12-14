@@ -60,6 +60,7 @@ from vllm_omni.benchmarks.data_modules.mixed_omni_dataset import (
 )
 from vllm_omni.benchmarks.data_modules.omniinteract_dataset import (
     DEFAULT_OMNIINTERACT_REPO,
+    OmniInteractCase,
     OmniInteractDataset,
     OmniInteractEvaluationOptions,
     OmniInteractPreparedInput,
@@ -73,6 +74,7 @@ from vllm_omni.benchmarks.data_modules.seed_tts_dataset import (
     SeedTTSDesignDataset,
     SeedTTSSampleRequest,
     SeedTTSTextDataset,
+    SeedTTSTurn,
 )
 from vllm_omni.benchmarks.data_modules.sound_effect_dataset import SoundEffectDataset
 from vllm_omni.benchmarks.data_modules.ttsd_dataset import TTSDDataset
@@ -1112,6 +1114,9 @@ def get_samples(args, tokenizer, **kwargs):
     # Handle random-mm dataset (Omni's synthetic multimodal dataset)
     if args.dataset_name == "random-mm":
         dataset = OmniRandomMultiModalDataset(random_seed=args.seed, dataset_path=args.dataset_path)
+        video_options = {}
+        if (video_encode_fps := getattr(args, "random_mm_video_encode_fps", None)) is not None:
+            video_options["video_encode_fps"] = video_encode_fps
         input_requests = dataset.sample(
             tokenizer=tokenizer,
             num_requests=args.num_prompts,
@@ -1125,6 +1130,7 @@ def get_samples(args, tokenizer, **kwargs):
             bucket_config=args.random_mm_bucket_config,
             request_id_prefix=args.request_id_prefix,
             no_oversample=args.no_oversample,
+            **video_options,
         )
         return input_requests
     else:
@@ -1145,6 +1151,27 @@ class AudioStreamDetails(TypedDict):
     chunk_arrival_times_s: list[float]
     chunk_sizes_bytes: list[int]
     response_end_s: float | None
+
+
+@dataclass
+class MixRequestFuncInput(RequestFuncInput):
+    """Non-slots request input carrying vLLM-Omni per-request metadata.
+
+    ``video_sample`` and ``measured`` stay undeclared: tests branch on ``hasattr``.
+    """
+
+    omni_chat_messages: list[dict[str, Any]] | None = None
+    mm_position: Literal["first", "last"] | None = None
+    seed_tts_row: bool = False
+    seed_tts_system_prompt: str | None = None
+    seed_tts_speech_extra: dict[str, Any] | None = None
+    seed_tts_turns: tuple[SeedTTSTurn, ...] = ()
+    seed_tts_utterance_id: str | None = None
+    seed_tts_input_audio: str | None = None
+    omniinteract_case: OmniInteractCase | None = None
+    omniinteract_options: OmniInteractSessionOptions | None = None
+    omniinteract_prepared_input: OmniInteractPreparedInput | None = None
+    duplex_eval_sample: OmniDuplexEvalSampleRequest | None = None
 
 
 @dataclass
@@ -4197,7 +4224,7 @@ async def benchmark(
         or isinstance(test_mm_content, dict)
         or (isinstance(test_mm_content, list) and all(isinstance(item, dict) for item in test_mm_content))
     ), "multi_modal_data must be a dict or list[dict]"
-    test_input = RequestFuncInput(
+    test_input: RequestFuncInput = MixRequestFuncInput(
         model=model_id,
         model_name=model_name,
         prompt=test_prompt,
@@ -4399,7 +4426,7 @@ async def benchmark(
                     req_lora_module = next(lora_iter)
                     req_model_id, req_model_name = req_lora_module, req_lora_module
 
-                request_func_input = RequestFuncInput(
+                request_func_input = MixRequestFuncInput(
                     model=req_model_id,
                     model_name=req_model_name,
                     prompt=prompt,
