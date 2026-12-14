@@ -22,7 +22,7 @@ def test_cpu_fallback_preserves_rng():
     assert torch.equal(expected_rng.get_state(), actual_rng.get_state())
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("width", [25, 626, 6562])
 @pytest.mark.parametrize("sparse", [False, True])
 def test_cuda_sample_and_graph_preserve_tokens_and_rng(width, sparse):
@@ -37,11 +37,13 @@ def test_cuda_sample_and_graph_preserve_tokens_and_rng(width, sparse):
         assert torch.equal(expected, _sample_cuda(probabilities, actual_rng))
     assert torch.equal(expected_rng.get_state(), actual_rng.get_state())
     graphs, outputs = [], []
-    for fn in (
-        lambda: torch.multinomial(probabilities, 1, generator=expected_rng).reshape(1),
-        lambda: _sample_cuda(probabilities, actual_rng),
+    for rng, fn in (
+        (expected_rng, lambda: torch.multinomial(probabilities, 1, generator=expected_rng).reshape(1)),
+        (actual_rng, lambda: _sample_cuda(probabilities, actual_rng)),
     ):
         graph = torch.cuda.CUDAGraph()
+        # ROCm torch rejects RNG ops on an unregistered generator during capture.
+        graph.register_generator_state(rng)
         with torch.cuda.graph(graph):
             output = fn()
         graphs.append(graph)
@@ -55,7 +57,7 @@ def test_cuda_sample_and_graph_preserve_tokens_and_rng(width, sparse):
     assert torch.equal(expected_rng.get_state(), actual_rng.get_state())
 
 
-@hardware_test(res={"cuda": "L4"}, num_cards=1)
+@hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), -0.1, 0.0])
 def test_invalid_probability_flag(bad):
     from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import _validate_argmax

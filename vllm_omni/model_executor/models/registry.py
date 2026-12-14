@@ -206,6 +206,11 @@ _OMNI_MODELS = {
         "personaplex_code2wav",
         "PersonaPlexCode2Wav",
     ),
+    "MagentaRT3ForConditionalGeneration": (
+        "magenta_realtime_3",
+        "mrt3",
+        "MagentaRT3ForConditionalGeneration",
+    ),
     ## nemotron_voicechat (NVIDIA-NemotronLabs-VoiceChat-11B, full-duplex S2S;
     ## 3-stage offline speech->speech pipeline: thinker/talker/code2wav)
     "NemotronVoiceChatThinkerForConditionalGeneration": (
@@ -597,6 +602,17 @@ _OMNI_MODELS = {
         "yue2",
         "runtime",
         "Yue2ForCausalLM",
+    ),
+    ## ACE-Music-V1-Flash (text-to-music; looped Qwen3.5 AR -> 2B DiT + 48 kHz SpecDecoder)
+    "AceMusicFlashARForConditionalGeneration": (
+        "ace_music_flash",
+        "loop_lm",
+        "AceMusicFlashARForConditionalGeneration",
+    ),
+    "AceMusicFlashAcousticForConditionalGeneration": (
+        "ace_music_flash",
+        "acoustic",
+        "AceMusicFlashAcousticForConditionalGeneration",
     ),
 }
 

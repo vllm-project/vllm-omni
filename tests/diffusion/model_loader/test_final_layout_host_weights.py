@@ -301,6 +301,7 @@ class _FakeH3Attention(nn.Module):
     def __init__(self, **kwargs: object) -> None:
         del kwargs
         super().__init__()
+        self.attn_backend = SimpleNamespace(get_name=lambda: "FLASH_ATTN")
 
     def add_schedule_candidate_check(self, check: object) -> None:
         del check
