@@ -24,11 +24,14 @@ import uuid
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Literal, TypedDict, overload
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, overload
 
 import numpy as np
 import soundfile as sf
 from PIL import Image
+
+if TYPE_CHECKING:
+    from transformers import WhisperForConditionalGeneration, WhisperProcessor
 
 logger = logging.getLogger(__name__)
 
@@ -802,10 +805,10 @@ def _get_whisper_model(model_size: str) -> Any:
     return model
 
 
-_HF_WHISPER_MODELS: dict[str, tuple[Any, Any]] = {}
+_HF_WHISPER_MODELS: dict[str, tuple["WhisperForConditionalGeneration", "WhisperProcessor"]] = {}
 
 
-def _get_hf_whisper_model(model_id: str) -> tuple[Any, Any]:
+def _get_hf_whisper_model(model_id: str) -> tuple["WhisperForConditionalGeneration", "WhisperProcessor"]:
     global _WHISPER_LOADED_DEVICE
     cached = _HF_WHISPER_MODELS.get(model_id)
     if cached is None:
