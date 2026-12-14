@@ -1,5 +1,3 @@
-# Opt-in frame-local KV and fused predictor; see docs/configuration/stage_configs.md.
-# Fused sampling requires do_sample, temperature > 0, top_p == 1 and fp32 uniforms.
 base_config: qwen3_tts.yaml
 
 connectors:
