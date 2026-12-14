@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from pytest_mock import MockerFixture
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from tests.helpers.vae_tile_controlled_backend import ControlledBackend
 from vllm_omni.diffusion.data import OmniDiffusionConfig
@@ -26,6 +27,11 @@ from vllm_omni.diffusion.vae_tile_serving import (
 from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker, _vae_tile_runtime_of
 
 pytestmark = [pytest.mark.core_model, pytest.mark.diffusion, pytest.mark.cpu]
+
+
+@pytest.fixture(autouse=True)
+def _mock_device_sync(mocker: MockerFixture):
+    mocker.patch("vllm_omni.diffusion.worker.diffusion_worker.current_omni_platform.synchronize")
 
 
 class _HunyuanLike(DistributedAutoencoderKLHunyuan):  # type: ignore[misc]
@@ -162,7 +168,7 @@ def test_build_examples_balances_across_ranks():
 
     class _Exec:
         def _balance_tasks(self, task_list, num_rank):
-            assigned = [[] for _ in range(num_rank)]
+            assigned: list[list[TileTask]] = [[] for _ in range(num_rank)]
             for i, task in enumerate(task_list):
                 assigned[i % num_rank].append(task)
             return assigned
@@ -180,10 +186,9 @@ def _setup_worker_with_fake_cuda_vae(mocker: MockerFixture, od_config: OmniDiffu
     vae = _HunyuanLike()
     fake_param = SimpleNamespace(device=torch.device("cuda", 0), dtype=torch.float32)
     mocker.patch.object(vae.decoder, "parameters", return_value=iter([fake_param, fake_param]))
-    mocker.patch(
-        "vllm_omni.diffusion.vae_tile_serving.build_hunyuan_example_tiles",
-        return_value=[[TileTask(i, (i,), torch.zeros(1, 4, 1, 4, 4)) for i in range(4)]],
-    )
+    with FakeTensorMode():
+        tiles = [TileTask(i, (i,), torch.zeros(1, 4, 1, 4, 4, device=fake_param.device)) for i in range(4)]
+    mocker.patch("vllm_omni.diffusion.vae_tile_serving.build_hunyuan_example_tiles", return_value=[tiles])
     mocker.patch(
         "vllm_omni.diffusion.vae_tile_serving.current_omni_platform.get_free_memory",
         return_value=10**12,
@@ -197,6 +202,7 @@ def _setup_worker_with_fake_cuda_vae(mocker: MockerFixture, od_config: OmniDiffu
 
 def test_setup_rocm_serial_backend_k4_succeeds_and_graph_k1_skips(mocker: MockerFixture):
     """ROCm returns EagerTileBackend (max_streams=1); setup must not crash."""
+    mocker.patch.object(EagerTileBackend, "synchronize")
     mocker.patch(
         "vllm_omni.diffusion.vae_tile_serving.create_vae_tile_backend",
         side_effect=lambda device, **kw: EagerTileBackend(device),
@@ -233,6 +239,7 @@ def test_setup_detaches_and_unregisters_on_admission_failure(mocker: MockerFixtu
     )
     report = setup_hunyuan_vae_tile_runner(worker)
     assert report is not None and report.get("failed")
+    assert report["failed"]["hunyuan-image3-rank0"]["report"]["limited_by"] == "memory"
     assert vae.vae_tile_runner is None
     assert not _vae_tile_runtime_of(worker).has_runners
 
@@ -248,14 +255,17 @@ def test_setup_detaches_and_unregisters_on_prepare_exception(mocker: MockerFixtu
     mocker.patch.object(worker, "prepare_vae_tile_runners", side_effect=RuntimeError("capture OOM"))
     report = setup_hunyuan_vae_tile_runner(worker)
     assert report is not None and report.get("failed")
+    assert report["failed"]["hunyuan-image3-rank0"]["error"] == "capture OOM"
     assert vae.vae_tile_runner is None
     assert not _vae_tile_runtime_of(worker).has_runners
 
 
 def test_setup_honors_explicit_graph_under_enforce_eager(mocker: MockerFixture):
     backend = ControlledBackend(max_streams=4)
-    backend.enable_graph = True
-    backend.capture_replicas = lambda reps, fn, replicas, *, authorization: {"captured": {}, "capture_peak_bytes": 0}
+    mocker.patch.object(backend, "enable_graph", True, create=True)
+    capture = mocker.patch.object(
+        backend, "capture_replicas", return_value={"captured": {}, "capture_peak_bytes": 0}, create=True
+    )
     mocker.patch(
         "vllm_omni.diffusion.vae_tile_serving.create_vae_tile_backend",
         return_value=backend,
@@ -268,3 +278,4 @@ def test_setup_honors_explicit_graph_under_enforce_eager(mocker: MockerFixture):
     assert report is not None and not report.get("failed")
     assert vae.vae_tile_runner is not None
     assert vae.vae_tile_runner.contract.capture_safe is True
+    capture.assert_called_once()
