@@ -2,8 +2,6 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """CPU regression tests for HunyuanVideo 1.5 conditioning and denoising."""
 
-from unittest.mock import MagicMock
-
 import PIL.Image
 import pytest
 import torch
@@ -17,7 +15,7 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams, OmniTextPrompt
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
-def _pipeline(cls):
+def _pipeline(cls, mocker):
     pipe = cls.__new__(cls)
     torch.nn.Module.__init__(pipe)
     pipe.device = torch.device("cpu")
@@ -28,34 +26,34 @@ def _pipeline(cls):
     pipe.vision_num_semantic_tokens = 3
     pipe.vision_states_dim = 4
     pipe.scheduler = FlowMatchEulerDiscreteScheduler()
-    pipe.transformer = MagicMock()
+    pipe.transformer = mocker.MagicMock()
     pipe.transformer.transformer_blocks[0].norm1.linear.weight = torch.ones(1)
 
     def predict_text_value(hidden_states, encoder_hidden_states, **kwargs):
         return (torch.full_like(hidden_states[:, :2], encoder_hidden_states.item()),)
 
     pipe.transformer.side_effect = predict_text_value
-    pipe.vae = MagicMock(dtype=torch.float32)
+    pipe.vae = mocker.MagicMock(dtype=torch.float32)
     pipe.vae.config.scaling_factor = 2.0
     pipe.vae.decode.side_effect = lambda x, return_dict: (x + 1,)
-    pipe._get_mllm_prompt_embeds = MagicMock(
+    pipe._get_mllm_prompt_embeds = mocker.MagicMock(
         side_effect=[(torch.ones(1, 1, 1), torch.ones(1, 1)), (torch.zeros(1, 1, 1), torch.ones(1, 1))]
     )
-    pipe._get_byte5_prompt_embeds = MagicMock(return_value=(torch.zeros(1, 1, 1), torch.ones(1, 1)))
+    pipe._get_byte5_prompt_embeds = mocker.MagicMock(return_value=(torch.zeros(1, 1, 1), torch.ones(1, 1)))
     return pipe
 
 
 @pytest.mark.parametrize("cls", [HunyuanVideo15Pipeline, HunyuanVideo15I2VPipeline])
 @pytest.mark.parametrize("guidance", [1.0, 6.0])
-def test_forward_conditioning(cls, guidance):
-    pipe = _pipeline(cls)
+def test_forward_conditioning(cls, guidance, mocker):
+    pipe = _pipeline(cls, mocker)
     pipe.use_meanflow = guidance == 1.0
     is_i2v = cls is HunyuanVideo15I2VPipeline
     prompt = OmniTextPrompt(prompt="a wave", negative_prompt="blur")
     if is_i2v:
         prompt["multi_modal_data"] = {"image": [PIL.Image.new("L", (48, 32), 7), PIL.Image.new("RGB", (48, 32))]}
-        pipe._get_image_embeds = MagicMock(return_value=torch.ones(1, 3, 4))
-        pipe._get_image_latents = MagicMock(return_value=torch.full((1, 2, 1, 2, 3), 5.0))
+        pipe._get_image_embeds = mocker.MagicMock(return_value=torch.ones(1, 3, 4))
+        pipe._get_image_latents = mocker.MagicMock(return_value=torch.full((1, 2, 1, 2, 3), 5.0))
 
     params = OmniDiffusionSamplingParams(
         height=32,
@@ -102,8 +100,8 @@ def test_forward_conditioning(cls, guidance):
 
 
 @pytest.mark.parametrize("cls", [HunyuanVideo15Pipeline, HunyuanVideo15I2VPipeline])
-def test_forward_validates_inputs_before_encoding(cls):
-    pipe = _pipeline(cls)
+def test_forward_validates_inputs_before_encoding(cls, mocker):
+    pipe = _pipeline(cls, mocker)
     requests = [
         OmniDiffusionRequest(prompt=text, sampling_params=OmniDiffusionSamplingParams(seed=42), request_id=text)
         for text in ("one", "two")

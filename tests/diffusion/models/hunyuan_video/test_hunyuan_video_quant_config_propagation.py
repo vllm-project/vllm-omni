@@ -3,7 +3,6 @@
 """Component loading and quantization in both HunyuanVideo 1.5 pipelines."""
 
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import PIL.Image
 import pytest
@@ -32,12 +31,12 @@ def test_i2v_pre_process_uses_single_request_prompt():
 
 
 @pytest.mark.parametrize("pipeline_cls", [t2v_module.HunyuanVideo15Pipeline, i2v_module.HunyuanVideo15I2VPipeline])
-def test_pipeline_component_loading(monkeypatch, pipeline_cls):
+def test_pipeline_component_loading(monkeypatch, mocker, pipeline_cls):
     is_i2v = pipeline_cls is i2v_module.HunyuanVideo15I2VPipeline
-    prefetch = MagicMock()
-    load = MagicMock()
-    transformer = MagicMock()
-    processor = MagicMock()
+    prefetch = mocker.MagicMock()
+    load = mocker.MagicMock()
+    transformer = mocker.MagicMock()
+    processor = mocker.MagicMock()
     monkeypatch.setattr(t2v_module, "get_local_device", lambda: "cpu")
     monkeypatch.setattr(t2v_module, "prefetch_subfolders", prefetch)
     monkeypatch.setattr(t2v_module, "from_pretrained_with_prefetch", load)
@@ -49,12 +48,12 @@ def test_pipeline_component_loading(monkeypatch, pipeline_cls):
         "T5EncoderModel",
         "FlowMatchEulerDiscreteScheduler",
     ):
-        monkeypatch.setattr(t2v_module, component, MagicMock())
+        monkeypatch.setattr(t2v_module, component, mocker.MagicMock())
     monkeypatch.setattr(i2v_module, "SiglipImageProcessor", processor)
     monkeypatch.setattr(t2v_module, "get_transformer_config_kwargs", lambda *_: {})
     monkeypatch.setattr(t2v_module, "HunyuanVideo15Transformer3DModel", transformer)
 
-    config = MagicMock(
+    config = mocker.MagicMock(
         spec=OmniDiffusionConfig,
         model="fake-model",
         dtype=torch.bfloat16,
