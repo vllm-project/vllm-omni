@@ -870,6 +870,34 @@ def test_session_update_syncs_speak_cap_without_clobbering_delegate_cap() -> Non
     assert 1 not in capped
 
 
+@pytest.mark.parametrize(
+    ("created", "echoed"),
+    [(True, True), (True, False), (False, True), (False, False)],
+    ids=["true-echo", "true-opposite", "false-opposite", "false-echo"],
+)
+def test_session_update_accepts_an_echoed_allow_speech_interruption(created: bool, echoed: bool) -> None:
+    """Sage consumes the key at creation: an update echoing it beside a real change keeps the creation value."""
+    from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import _tokenizer_key
+
+    plugin = SageInteractionDuplexPlugin(_encode_audio_noop)
+    model_config = SimpleNamespace(model="/fake/sage", revision=None)
+    plugin._tokenizers[_tokenizer_key(model_config)] = _FakeSageTokenizer()
+    cfg = DuplexSessionConfig(modalities=("text",), max_tokens=20, extra_body={"allow_speech_interruption": created})
+    rt = asyncio.run(plugin.prepare_runtime_config(cfg, model_config=model_config))
+    assert rt[SAGE_ALLOW_INTERRUPTION_KEY] is created
+
+    updated = DuplexSessionConfig(
+        modalities=("text",),
+        max_tokens=5,
+        instructions=cfg.instructions,
+        extra_body={"allow_speech_interruption": echoed},
+    )
+    rt_updated = plugin.runtime_config_for_update(updated, rt)
+    assert rt_updated[SAGE_MAX_SPEAK_TOKENS_KEY] == 5
+    assert rt_updated[SAGE_ALLOW_INTERRUPTION_KEY] is created
+    assert "allow_speech_interruption" not in updated.extra_body
+
+
 def test_code2wav_resolve_prompt_only_errors_when_default_missing_at_load() -> None:
     from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_code2wav import MiniCPMO45Code2Wav
 

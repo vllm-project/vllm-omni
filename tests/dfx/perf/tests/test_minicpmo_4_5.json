@@ -6,7 +6,8 @@
       {
         "hardware_marks": {
           "res": {
-            "cuda": ["H100", "B200"]
+            "cuda": ["H100", "B200"],
+            "rocm": "MI325"
           },
           "num_cards": 2
         }
@@ -118,7 +119,8 @@
       {
         "hardware_marks": {
           "res": {
-            "cuda": ["H100", "B200"]
+            "cuda": ["H100", "B200"],
+            "rocm": "MI325"
           },
           "num_cards": 2
         }
@@ -211,7 +213,8 @@
       {
         "hardware_marks": {
           "res": {
-            "cuda": ["H100", "B200"]
+            "cuda": ["H100", "B200"],
+            "rocm": "MI325"
           },
           "num_cards": 2
         }
@@ -385,7 +388,7 @@
         "percentile-metrics": "ttft,tpot,e2el,audio_ttfp,audio_rtf,audio_duration,audio_icl",
         "baseline": {
           "A3": {
-            "mean_audio_rtf": 0.898745,
+            "mean_audio_rtf": 0.7832,
             "mean_audio_ttfp_ms": 2260.61992
           }
         }

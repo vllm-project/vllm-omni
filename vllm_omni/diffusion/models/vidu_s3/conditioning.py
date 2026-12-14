@@ -24,6 +24,7 @@ import math
 import shutil
 import subprocess
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 
 import numpy as np
@@ -33,6 +34,8 @@ from PIL import Image, ImageOps
 from safetensors import safe_open
 from torch import nn
 from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2Model
+
+from vllm_omni.platforms import current_omni_platform
 
 from .utils import resolve_gpu_device
 
@@ -128,15 +131,17 @@ def _iter_pyav_24fps_frames(path: Path, frame_limit: int | None):
         raise OSError(f"Could not decode Editing source video {resolved}: {exc}") from exc
 
 
-def probe_editing_source(path: Path, frame_limit: int | None) -> tuple[int, int, int]:
+def probe_editing_source(path: Path, frame_limit: int | None, *, max_frames: int | None = None) -> tuple[int, int, int]:
     """Probe an Editing source at 24 fps: ``(width, height, frames)``.
 
-    Counts at most ``frame_limit`` frames, or the whole source when it is ``None``.
+    Counts at most ``frame_limit`` frames, or the whole source when it is ``None``
+    (stopping after ``max_frames + 1`` frames when ``max_frames`` is set).
     """
+    read_limit = frame_limit if frame_limit is not None else (max_frames + 1 if max_frames is not None else None)
     if shutil.which("ffmpeg") is None:
         frames = 0
         dims: tuple[int, int] | None = None
-        for frame in _iter_pyav_24fps_frames(path, frame_limit):
+        for frame in _iter_pyav_24fps_frames(path, read_limit):
             if dims is None:
                 dims = (int(frame.width), int(frame.height))
             frames += 1
@@ -146,7 +151,7 @@ def probe_editing_source(path: Path, frame_limit: int | None) -> tuple[int, int,
         return dims[0], dims[1], frames
 
     records = (
-        read_video(path, EDITING_FPS, frame_limit, ["-c:v", "wrapped_avframe", "-f", "framecrc"])
+        read_video(path, EDITING_FPS, read_limit, ["-c:v", "wrapped_avframe", "-f", "framecrc"])
         .decode("ascii")
         .splitlines()
     )
@@ -184,6 +189,12 @@ def canvas_size(side: float, aspect: float) -> tuple[int, int]:
     return max(16, round(height * aspect / 16) * 16), max(16, round(height / 16) * 16)
 
 
+def editing_canvas_size(side: float, width: int, height: int) -> tuple[int, int]:
+    """Fit the native Editing canvas by rounding each scaled axis down."""
+    scale = math.sqrt(side * side / (width * height))
+    return max(1, int(width * scale / 16)) * 16, max(1, int(height * scale / 16)) * 16
+
+
 def load_image(
     path: str | Path,
     size: tuple[int, int] | None = None,
@@ -196,12 +207,24 @@ def load_image(
     dimensions; callers that need the model canvas pass it explicitly.
     """
     with Image.open(path) as source:
-        image = ImageOps.exif_transpose(source)
-        rgb = np.asarray(
-            image.convert("RGB").resize(size or image.size, resample),
-            dtype=np.float32,
-        )
+        return pil_to_tensor(ImageOps.exif_transpose(source), size, resample=resample)
+
+
+def pil_to_tensor(image: Image.Image, size: tuple[int, int] | None, *, resample: Image.Resampling) -> torch.Tensor:
+    rgb = np.asarray(image.convert("RGB").resize(size or image.size, resample), dtype=np.float32)
     return torch.from_numpy(rgb / 127.5 - 1).permute(2, 0, 1)[None, :, None]
+
+
+def load_editing_reference(image: str | Image.Image, size: tuple[int, int]) -> torch.Tensor:
+    image_context = nullcontext(image) if isinstance(image, Image.Image) else Image.open(image)
+    with image_context as source:
+        reference = ImageOps.exif_transpose(source)
+        if "A" in reference.getbands() or "transparency" in reference.info:
+            reference = reference.convert("RGBA")
+            background = Image.new("RGB", reference.size, "white")
+            background.paste(reference, mask=reference.getchannel("A"))
+            reference = background
+        return pil_to_tensor(reference, size, resample=Image.Resampling.BILINEAR)
 
 
 def load_video(
@@ -629,6 +652,11 @@ class DacAudioVAE(nn.Module):
                 if k.startswith("encoder.")
             }
         self.encoder.load_state_dict(encoder_weights, strict=True)
+        for module in self.encoder.modules():
+            if nn.utils.parametrize.is_parametrized(module, "weight"):
+                nn.utils.parametrize.remove_parametrizations(module, "weight", leave_parametrized=True)
+            elif "weight_g" in module._parameters and "weight_v" in module._parameters:
+                nn.utils.remove_weight_norm(module)
 
         if self.norm_latents:
             mean, var = config.get("latents_mean"), config.get("latents_var")
@@ -656,7 +684,15 @@ class DacAudioVAE(nn.Module):
             raise ValueError(f"audio must be [C, L] or [B, C, L], got {tuple(audio.shape)}")
         if audio.shape[1] != self.io_channels:
             raise ValueError(f"audio must have {self.io_channels} channels, got {audio.shape[1]}")
-        latents = self.encoder(audio.to(self.encoder.proj_out.weight)).chunk(2, dim=1)[0]
+        native_convolutions = (
+            torch.backends.cudnn.flags(
+                enabled=False, benchmark=None, benchmark_limit=None, deterministic=None, allow_tf32=None
+            )
+            if current_omni_platform is not None and current_omni_platform.is_rocm()
+            else nullcontext()
+        )
+        with native_convolutions:
+            latents = self.encoder(audio.to(self.encoder.proj_out.weight)).chunk(2, dim=1)[0]
         if self.norm_latents:
             latents = (latents - self.latents_mean.view(1, -1, 1)) / self.latents_std.view(1, -1, 1)
         return latents
