@@ -292,7 +292,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         self._init_dtps_scheduler()
         from vllm_omni.core.sched.hybrid_checkpoint import HybridCheckpointCoordinator
 
-        max_ckpt_slots = int(getattr(self.vllm_config.scheduler_config, "max_num_seqs", 64))
+        max_ckpt_slots = int(getattr(self.vllm_config.scheduler_config, "max_num_seqs", 64)) * 2
         self._hybrid_checkpoint_coordinator = HybridCheckpointCoordinator(max_slots=max_ckpt_slots)
         # Track requests that need KV cache transfer when finished
         # Value is {"seq_len": int, "block_ids": list[int]}
@@ -369,14 +369,32 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
         if ckpt_coord is not None and request.request_id in self.requests:
             existing = self.requests[request.request_id]
-            if existing.status == RequestStatus.RUNNING:
+            req_buf = getattr(request, "model_intermediate_buffer", None)
+            is_incoming_interruption = isinstance(req_buf, dict) and req_buf.get("fish_resident_interruption") is True
+            if is_incoming_interruption:
+                existing._queued_interruption_barriers = (
+                    int(getattr(existing, "_queued_interruption_barriers", 0) or 0) + 1
+                )
+                if existing.status == RequestStatus.RUNNING and not getattr(
+                    existing, "_is_interruption_barrier", False
+                ):
+                    # Stop an active mid-generation response promptly on the next
+                    # decode token so the queued interruption barrier runs immediately.
+                    cur_out = int(getattr(existing, "num_output_tokens", 0) or 0)
+                    if existing.max_tokens is None or existing.max_tokens > cur_out + 1:
+                        existing.max_tokens = cur_out + 1
+            has_pending_interruption = bool(
+                getattr(existing, "_is_interruption_barrier", False)
+                or int(getattr(existing, "_queued_interruption_barriers", 0) or 0) > 0
+            )
+            if existing.status == RequestStatus.RUNNING and not has_pending_interruption:
                 from vllm_omni.core.sched.hybrid_checkpoint import (
                     DeferredCheckpointRestore,
                     extract_checkpoint_directive,
                 )
 
                 for info in (
-                    getattr(request, "model_intermediate_buffer", None),
+                    req_buf,
                     getattr(request, "additional_information", None),
                 ):
                     save_tag, restore_tag, expected_gen, enc_cursor, pause_park = extract_checkpoint_directive(info)
@@ -2530,6 +2548,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             new_mm_features=new_mm_features,
             expected_generation=expected_gen,
         )
+        if hasattr(session, "block_hashes") and isinstance(session.block_hashes, list):
+            hash_bs = int(getattr(self, "hash_block_size", 0) or 0)
+            if hash_bs > 0:
+                del session.block_hashes[session.num_computed_tokens // hash_bs :]
         if hasattr(session, "update_block_hashes"):
             session.update_block_hashes()
         if save_tag is not None:
@@ -2544,8 +2566,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if in_kv_holding:
             self.kv_holding_waiting.remove_requests((session,))
         should_enqueue = in_kv_holding if enqueue is None else enqueue
-        if should_enqueue and session not in self.waiting:
+        if should_enqueue and session not in self.running and session not in self.waiting:
             self._enqueue_waiting_request(session)
+        if getattr(self, "queued_workload_tally", None) is not None and hasattr(self, "_refresh_queued_workload"):
+            self._refresh_queued_workload(session)
         set_request_perf_chunk(session, perf_chunk)
 
     def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> bool:
@@ -2621,6 +2645,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             getattr(update, "model_intermediate_buffer", None),
             getattr(update, "additional_information", None),
         )
+        upd_buf = update_infos[0]
+        is_upd_interruption = bool(isinstance(upd_buf, dict) and upd_buf.get("fish_resident_interruption") is True)
+        session._is_interruption_barrier = is_upd_interruption
+        if is_upd_interruption:
+            queued_barriers = int(getattr(session, "_queued_interruption_barriers", 0) or 0)
+            session._queued_interruption_barriers = max(0, queued_barriers - 1)
         # Hybrid (KV + GDN/Mamba) state checkpoint directives on streaming updates.
         ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
         if ckpt_coord is not None:
@@ -2631,13 +2661,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
             for info in update_infos:
                 save_tag, restore_tag, expected_gen, enc_cursor, pause_park = extract_checkpoint_directive(info)
+                if save_tag is None and restore_tag is None and not pause_park:
+                    continue
                 update_mm_features = getattr(update, "mm_features", None)
                 if pause_park:
                     was_parked = session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
                     quiescent_now = ckpt_coord.request_pause_and_park(session, discard_uncommitted=True)
                     if quiescent_now:
-                        if session in self.running:
-                            self.running.remove(session)
                         if not was_parked:
                             self.num_waiting_for_streaming_input += 1
                     elif restore_tag is not None:
@@ -2674,6 +2704,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                     return True
                 if save_tag is not None:
                     ckpt_coord.arm_save(req_id, tag=save_tag, encoder_cursor=enc_cursor)
+                break
         if self.chunk_transfer_adapter and self.chunk_transfer_adapter.receives_chunks:
             self.chunk_transfer_adapter.requests_num_chunks_sent.pop(session.external_req_id, None)
             if stage_id != 0:

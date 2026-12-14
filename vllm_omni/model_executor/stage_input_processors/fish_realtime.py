@@ -160,7 +160,12 @@ def _extract_spoken_text(source_output: Any) -> str:
         raw = str(source_output.get("text", "") or "")
     if not raw:
         return ""
-    router = FishRealtimeOutputRouter(starts_in_think=raw.lstrip().startswith("<think>"))
+    if bool(getattr(source_output, "from_partial_router", False)):
+        return raw.strip()
+    # Thinker's generation prompt ends with ``<think>\n``, so raw outputs often
+    # omit the opening ``<think>`` tag and contain only the closing ``</think>``.
+    starts_in_think = raw.lstrip().startswith("<think>") or "</think>" in raw
+    router = FishRealtimeOutputRouter(starts_in_think=starts_in_think)
     router.feed(raw, is_final=True)
     return router.spoken_full.strip()
 
@@ -217,6 +222,14 @@ def _extract_ref_audio_wav_sr(info: Mapping[str, Any]) -> tuple[torch.Tensor, in
     return wav_t, sr
 
 
+def _is_close_only(source_output: Any, info: Mapping[str, Any]) -> bool:
+    if bool(getattr(source_output, "close_only", False)):
+        return True
+    if isinstance(source_output, Mapping) and bool(source_output.get("close_only", False)):
+        return True
+    return bool(_unwrap_scalar(info.get("fish_tts_close_only", False)))
+
+
 def thinker2s2pro(
     source_outputs: list[Any],
     prompt: Any = None,
@@ -240,10 +253,11 @@ def thinker2s2pro(
 
     next_inputs: list[OmniTokensPrompt] = []
     for source_output in source_outputs:
-        spoken = _sanitize_fish_speech_text(_extract_spoken_text(source_output))
-        if not spoken:
-            continue
         info = _source_additional_info(source_output, prompt)
+        close_only = _is_close_only(source_output, info)
+        spoken = "" if close_only else _sanitize_fish_speech_text(_extract_spoken_text(source_output))
+        if not spoken and not close_only:
+            continue
         tokenizer = _load_cached_tokenizer(
             info,
             backend="s2_pro",
@@ -251,6 +265,19 @@ def thinker2s2pro(
             trust_remote_code=True,
             processor_name="thinker2s2pro",
         )
+        if close_only:
+            prompt_ids, normalized_text = build_fish_text_only_prompt_ids(tokenizer, "")
+            next_inputs.append(
+                OmniTokensPrompt(
+                    prompt_token_ids=prompt_ids,
+                    additional_information={
+                        "text": [normalized_text],
+                        "max_new_tokens": [1],
+                        "fish_tts_close_only": [True],
+                    },
+                )
+            )
+            continue
         max_new_tokens = _unwrap_scalar(info.get("tts_max_new_tokens"))
         ref_audio = _extract_ref_audio_wav_sr(info)
         ref_text = _unwrap_scalar(info.get("ref_text", info.get("tts_ref_text")))
@@ -307,10 +334,11 @@ def thinker2qwen3tts(
     del requires_multimodal_data
     next_inputs: list[OmniTokensPrompt] = []
     for source_output in source_outputs:
-        spoken = _extract_spoken_text(source_output)
-        if not spoken:
-            continue
         info = _source_additional_info(source_output, prompt)
+        close_only = _is_close_only(source_output, info)
+        spoken = "" if close_only else _extract_spoken_text(source_output)
+        if not spoken and not close_only:
+            continue
         task_type = str(info.get("tts_task_type", "CustomVoice"))
         language = str(info.get("tts_language", "Auto"))
         instruct = str(info.get("tts_instruct", ""))
@@ -319,8 +347,10 @@ def thinker2qwen3tts(
             "language": [language],
             "instruct": [instruct],
             "text": [spoken],
-            "max_new_tokens": [int(info.get("tts_max_new_tokens", 2048))],
+            "max_new_tokens": [1 if close_only else int(info.get("tts_max_new_tokens", 2048))],
         }
+        if close_only:
+            tts_info["fish_tts_close_only"] = [True]
         if task_type == "Base":
             if info.get("tts_ref_audio") is not None:
                 tts_info["ref_audio"] = [info["tts_ref_audio"]]
@@ -379,10 +409,11 @@ def thinker2drama3(
 
     next_inputs: list[OmniTokensPrompt] = []
     for source_output in source_outputs:
-        spoken = _extract_spoken_text(source_output)
-        if not spoken:
-            continue
         info = _source_additional_info(source_output, prompt)
+        close_only = _is_close_only(source_output, info)
+        spoken = "" if close_only else _extract_spoken_text(source_output)
+        if not spoken and not close_only:
+            continue
         tokenizer = _load_cached_tokenizer(
             info,
             backend="drama3",
@@ -391,6 +422,9 @@ def thinker2drama3(
             processor_name="thinker2drama3",
         )
         drama_info: dict[str, Any] = {"text": spoken}
+        if close_only:
+            drama_info["max_new_tokens"] = 1
+            drama_info["fish_tts_close_only"] = True
         ref_codes = _unwrap_scalar(info.get("ref_codes", info.get("ref_audio_codes")))
         ref_text = _unwrap_scalar(info.get("ref_text", info.get("tts_ref_text")))
         if ref_codes is not None:

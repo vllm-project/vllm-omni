@@ -356,9 +356,23 @@ class FishRealtimeThinkerMultiModalProcessor(OmniMultiModalProcessor[FishRealtim
             adv_raw = mm_kwargs.get("audio_advance_cache", mm_kwargs.get("advance_encoder_cache", True))
             rst_raw = mm_kwargs.get("audio_reset_cache", mm_kwargs.get("reset_encoder_cache", False))
             num_audios = len(audio_feats)
+            if isinstance(adv_raw, (list, tuple)):
+                adv_list = [int(bool(v)) for v in adv_raw]
+                if len(adv_list) < num_audios:
+                    adv_list.extend([adv_list[-1] if adv_list else 1] * (num_audios - len(adv_list)))
+                adv_tensor = torch.tensor(adv_list[:num_audios], dtype=torch.long).unsqueeze(1)
+            else:
+                adv_tensor = torch.full((num_audios, 1), int(bool(adv_raw)), dtype=torch.long)
+            if isinstance(rst_raw, (list, tuple)):
+                rst_list = [int(bool(v)) for v in rst_raw]
+                if len(rst_list) < num_audios:
+                    rst_list.extend([0] * (num_audios - len(rst_list)))
+                rst_tensor = torch.tensor(rst_list[:num_audios], dtype=torch.long).unsqueeze(1)
+            else:
+                rst_tensor = torch.full((num_audios, 1), int(bool(rst_raw)), dtype=torch.long)
             batch["audio_stream_id"] = torch.full((num_audios, 1), sid, dtype=torch.long)
-            batch["audio_advance_cache"] = torch.full((num_audios, 1), int(bool(adv_raw)), dtype=torch.long)
-            batch["audio_reset_cache"] = torch.full((num_audios, 1), int(bool(rst_raw)), dtype=torch.long)
+            batch["audio_advance_cache"] = adv_tensor
+            batch["audio_reset_cache"] = rst_tensor
         return BatchFeature(batch)
 
     def _get_mm_fields_config(

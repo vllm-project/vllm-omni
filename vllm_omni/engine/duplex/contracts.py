@@ -46,6 +46,7 @@ class DuplexInputCapacity:
 class DuplexAppendPlan:
     prompt: dict[str, object]
     input_capacity: DuplexInputCapacity | None = None
+    sampling_params: object | None = None
 
 
 @dataclass(frozen=True)

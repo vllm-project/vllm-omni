@@ -2865,29 +2865,23 @@ class OrchestratorBase:
         if request_finished and not req_state.session_owned:
             await self._cleanup_request_ids([req_id, *self._cfg_tracker.cleanup_parent(req_id)])
 
-    def _is_turn_controller_stage(self, stage_id: int) -> bool:
-        """Return whether ``stage_id`` is a control-plane sidecar stage (e.g. Fish ATD)."""
-        if stage_id < 0 or stage_id >= len(self.stage_pools):
-            return False
-        pool = self.stage_pools[stage_id]
-        stage_cfg = getattr(pool, "stage_config", None)
-        if getattr(stage_cfg, "duplex_plane_role", "data") == "turn_controller":
-            return True
-        model_config = getattr(getattr(pool, "stage_vllm_config", None), "model_config", None)
-        return getattr(model_config, "model_stage", None) == "turn_controller"
+    def _is_auxiliary_stage(self, stage_id: int) -> bool:
+        """Return whether ``stage_id`` is an out-of-band auxiliary stage skipped by sequential forwarding."""
+        del stage_id
+        return False
 
     def _resolve_next_stage_id(self, src_stage_id: int, target_stage_id: int | None = None) -> int:
-        """Resolve the downstream data-plane stage for ``src_stage_id``, skipping sidecar turn controllers."""
+        """Resolve the downstream stage for ``src_stage_id``, skipping auxiliary out-of-band stages."""
         if target_stage_id is not None:
             return int(target_stage_id)
         for candidate in range(src_stage_id + 1, len(self.stage_metadata)):
-            if self._is_turn_controller_stage(candidate):
+            if self._is_auxiliary_stage(candidate):
                 continue
             sources = getattr(self.stage_metadata[candidate], "engine_input_source", None)
             if sources and src_stage_id in sources:
                 return candidate
         candidate = src_stage_id + 1
-        while candidate < len(self.stage_pools) and self._is_turn_controller_stage(candidate):
+        while candidate < len(self.stage_pools) and self._is_auxiliary_stage(candidate):
             candidate += 1
         return candidate
 
@@ -4033,7 +4027,7 @@ class OrchestratorBase:
             return False
 
         for next_stage_id in range(entry_stage_id + 1, req_state.final_stage_id + 1):
-            if self._is_turn_controller_stage(next_stage_id):
+            if self._is_auxiliary_stage(next_stage_id):
                 continue
             next_pool = self.stage_pools[next_stage_id]
             params = req_state.sampling_params_list[next_stage_id]

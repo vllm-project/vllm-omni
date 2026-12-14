@@ -21,6 +21,7 @@ import re
 from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any, Literal
 
 import numpy as np
@@ -69,6 +70,7 @@ from vllm_omni.engine.duplex.turn_controller import (
     TurnControllerEvent,
     TurnControllerOutput,
 )
+from vllm_omni.outputs.duplex import get_duplex_output_decision
 
 from ..audio_frontend import MelCalibration, StreamingLogMel
 from ..decode_chain import DEFAULT_TURN_TOKEN_IDS
@@ -79,6 +81,22 @@ from .turn_controller import FishAtdTurnController
 _XML_FUNC_RE = re.compile(r"<function=([^>\s]+)>([\s\S]*?)</function>")
 _XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>([\s\S]*?)</parameter>")
 logger = logging.getLogger(__name__)
+
+
+def _estimate_spoken_duration_ms(text: str) -> float:
+    """Conservative duration estimate used only while audio is still streaming mid-utterance."""
+    total = 0.0
+    for ch in text:
+        if ch.isspace():
+            total += 40.0
+        elif "\u4e00" <= ch <= "\u9fff" or "\u3400" <= ch <= "\u4dbf":
+            total += 220.0
+        elif ch in "，。！？；：、,.!?;:":
+            total += 120.0
+        else:
+            total += 65.0
+    return total
+
 
 THINKER_BLOCK_SAMPLES = 16000  # 1.0 s @ 16 kHz -> 100 mel frames -> 13 audio tokens
 
@@ -132,7 +150,77 @@ class FishRealtimeDuplexSession:
         self.assistant_playing: bool = False
         self._encoder_cursor: int = 0
         self._user_pcm_buf: np.ndarray = np.zeros(0, dtype=np.float32)
+        self._eager_pending_pcm: list[np.ndarray] = []
+        self._clause_marks: list[tuple[float, int]] = []
+        self._generated_audio_ms: float = 0.0
+        self._audio_turn_complete: bool = False
+        self._has_floor_checkpoint: bool = False
+        self._has_turn_checkpoint: bool = False
         self._draft_counter: int = 0
+
+    def _reset_playback_marks(self) -> None:
+        self._clause_marks.clear()
+        self._generated_audio_ms = 0.0
+        self._audio_turn_complete = False
+
+    def mark_clause_audio_boundary(self, char_end: int) -> None:
+        """Record a genuine clause-level ``(audio_ms, spoken_char_end)`` alignment anchor."""
+        end = max(0, int(char_end))
+        if self._generated_audio_ms > 0.0 and end > 0:
+            if not self._clause_marks or (
+                self._generated_audio_ms > self._clause_marks[-1][0] and end > self._clause_marks[-1][1]
+            ):
+                self._clause_marks.append((self._generated_audio_ms, end))
+
+    def mark_audio_turn_complete(self) -> None:
+        self._audio_turn_complete = True
+
+    def truncate_spoken_for_playback(
+        self,
+        *,
+        played_ms: int = 0,
+        committed_ms: int = 0,
+        generated_ms: int = 0,
+        sent_ms: int = 0,
+    ) -> str:
+        """Estimate the text actually heard by the user from ``DuplexPlaybackView`` ms counters."""
+        spoken = self.output_router.spoken_full
+        if not spoken:
+            return ""
+        heard_ms = max(0, int(committed_ms)) if int(committed_ms) > 0 else max(0, int(played_ms))
+        if heard_ms <= 0:
+            return ""
+        measured_ms = max(float(generated_ms), float(sent_ms), self._generated_audio_ms)
+        if self._clause_marks:
+            prev_ms = 0.0
+            prev_chars = 0
+            for mark_ms, mark_chars in self._clause_marks:
+                if float(heard_ms) <= mark_ms:
+                    span_ms = max(1e-6, mark_ms - prev_ms)
+                    frac = max(0.0, min(1.0, (float(heard_ms) - prev_ms) / span_ms))
+                    cut = prev_chars + int(round(frac * (mark_chars - prev_chars)))
+                    return spoken[: max(0, min(len(spoken), cut))]
+                prev_ms = mark_ms
+                prev_chars = mark_chars
+            if self._audio_turn_complete and measured_ms > prev_ms:
+                if float(heard_ms) >= measured_ms:
+                    return spoken
+                frac = max(0.0, min(1.0, (float(heard_ms) - prev_ms) / max(1e-6, measured_ms - prev_ms)))
+                cut = prev_chars + int(round(frac * (len(spoken) - prev_chars)))
+                return spoken[: max(0, min(len(spoken), cut))]
+        if self._audio_turn_complete:
+            if measured_ms <= 0.0 or float(heard_ms) >= measured_ms:
+                return spoken
+            total_ms = measured_ms
+        else:
+            # While audio is still streaming, Thinker text runs ahead of DAC audio;
+            # never let a single short audio chunk claim the entire spoken text was heard.
+            total_ms = max(measured_ms, _estimate_spoken_duration_ms(spoken))
+            if total_ms <= 0.0:
+                return ""
+        ratio = max(0.0, min(1.0, float(heard_ms) / total_ms))
+        cut = int(round(len(spoken) * ratio))
+        return spoken[: max(0, min(len(spoken), cut))]
 
     def set_assistant_playing(self, playing: bool) -> None:
         """Reverse playback feedback fed into ATD on every 320 ms chunk."""
@@ -146,6 +234,7 @@ class FishRealtimeDuplexSession:
             block = self._user_pcm_buf[: self.block_samples].copy()
             self._user_pcm_buf = self._user_pcm_buf[self.block_samples :]
             self._encoder_cursor += 13  # 100 mel frames -> 13 Thinker audio tokens
+            self._has_floor_checkpoint = True
             actions.append(
                 FishRealtimeDuplexAction(
                     kind="prefill_audio_block",
@@ -174,10 +263,13 @@ class FishRealtimeDuplexSession:
         tc_outputs = await self.turn_controller.step(arr, assistant_playing=self.assistant_playing)
         actions: list[FishRealtimeDuplexAction] = []
 
-        # While the user already holds the floor, buffer audio for 1s Thinker incremental prefills.
+        # While the user holds the floor, buffer audio for 1s Thinker incremental prefills.
+        # While eager drafting, stash incoming PCM separately so RESUMED never drops a frame.
         if self.turn_state == DuplexTurnState.USER_SPEAKING and arr.size > 0:
             self._user_pcm_buf = np.concatenate((self._user_pcm_buf, arr))
             actions.extend(self._drain_full_1s_blocks())
+        elif self.turn_state == DuplexTurnState.EAGER_DRAFTING and arr.size > 0:
+            self._eager_pending_pcm.append(arr.copy())
 
         for out in tc_outputs:
             ev = out.event
@@ -193,7 +285,24 @@ class FishRealtimeDuplexSession:
                 )
                 continue
 
-            # 2. User takes floor (either fresh onset or Barge-in during playback).
+            # 2. User takes floor (fresh onset, SPEAK from IDLE, or Barge-in during playback).
+            if (
+                ev == TurnControllerEvent.SPEAK
+                and self.turn_state == DuplexTurnState.IDLE
+                and not self.assistant_playing
+            ):
+                # Fish ATD's TurnStateMachine allows a turn to open with BG_SPEAK
+                # (without emitting EV_TAKEN) and later close with EAGER_END/TURN_END.
+                # Transition IDLE -> USER_SPEAKING and recover onset lookback audio.
+                self._eager_pending_pcm.clear()
+                self._reset_playback_marks()
+                self.output_router.reset(starts_in_think=True)
+                self.turn_state = DuplexTurnState.USER_SPEAKING
+                recovered = self.lookback.slice_lookback(out.onset_lookback_ms or 640)
+                self._user_pcm_buf = recovered.copy()
+                actions.extend(self._drain_full_1s_blocks())
+                continue
+
             if ev == TurnControllerEvent.TAKEN:
                 is_barge_in = self.assistant_playing or self.turn_state in (
                     DuplexTurnState.ASSISTANT_GENERATING,
@@ -204,40 +313,58 @@ class FishRealtimeDuplexSession:
                 prev_spoken = self.output_router.spoken_full
                 self.epoch += 1
                 self.eager_gate.discard()
+                self._eager_pending_pcm.clear()
+                self._reset_playback_marks()
                 self.output_router.reset(starts_in_think=True)
                 self.assistant_playing = False
                 self.turn_state = DuplexTurnState.USER_SPEAKING
 
                 recovered = self.lookback.slice_lookback(out.onset_lookback_ms or 640)
-                self._user_pcm_buf = recovered.copy()
 
                 if is_barge_in:
+                    # Barge-in submits ``recovered`` immediately on the action; keep
+                    # ``_user_pcm_buf`` empty so the onset audio is never submitted twice.
+                    self._user_pcm_buf = np.zeros(0, dtype=np.float32)
                     y_played = played_text_on_barge_in if played_text_on_barge_in is not None else prev_spoken
+                    barge_directives: dict[str, Any] = {
+                        CHECKPOINT_PAUSE_AND_PARK_KEY: True,
+                        CHECKPOINT_RESTORE_TAG_KEY: "turn",
+                    }
+                    self._has_turn_checkpoint = False
+                    self._has_floor_checkpoint = False
                     actions.append(
                         FishRealtimeDuplexAction(
                             kind="barge_in",
                             epoch=self.epoch,
                             pcm=recovered,
                             advance_encoder_cache=True,
-                            checkpoint_directives={
-                                CHECKPOINT_PAUSE_AND_PARK_KEY: True,
-                                CHECKPOINT_RESTORE_TAG_KEY: "turn",
-                            },
+                            checkpoint_directives=barge_directives,
                             history_text=self.output_router.format_clean_assistant_history_turn(y_played),
                             metadata={"onset_lookback_ms": out.onset_lookback_ms},
                         )
                     )
-                actions.extend(self._drain_full_1s_blocks())
+                else:
+                    self._user_pcm_buf = recovered.copy()
+                    actions.extend(self._drain_full_1s_blocks())
                 continue
 
             # 3. Eager turn end -> hold draft behind EagerDraftGate, DO NOT advance encoder cache on tail.
             if ev == TurnControllerEvent.EAGER_END:
+                if self.turn_state == DuplexTurnState.IDLE and not self.assistant_playing:
+                    # Ultra-short utterance where ATD jumped straight from BG_SPEAK/IDLE to EAGER_END.
+                    self._reset_playback_marks()
+                    self.output_router.reset(starts_in_think=True)
+                    self.turn_state = DuplexTurnState.USER_SPEAKING
+                    self._user_pcm_buf = self.lookback.slice_lookback(out.onset_lookback_ms or 640).copy()
                 if self.turn_state == DuplexTurnState.USER_SPEAKING:
                     self._draft_counter += 1
                     draft_id = f"draft-{self.epoch}-{self._draft_counter}"
                     self.eager_gate.start_draft(draft_id=draft_id, epoch=self.epoch)
+                    self._eager_pending_pcm.clear()
+                    self._reset_playback_marks()
                     self.output_router.reset(starts_in_think=True)
                     self.turn_state = DuplexTurnState.EAGER_DRAFTING
+                    self._has_turn_checkpoint = True
                     tail_pcm = self._user_pcm_buf.copy()
                     actions.append(
                         FishRealtimeDuplexAction(
@@ -245,7 +372,11 @@ class FishRealtimeDuplexSession:
                             epoch=self.epoch,
                             pcm=tail_pcm,
                             # Critical C_floor invariant: do NOT mutate encoder ring KV on sub-1s tail!
+                            # Save C_turn in its own slot right before draft decode so promote_eager_draft
+                            # never needs a second Thinker RPC and strip_think_history / barge_in always
+                            # have a valid C_turn even while C_floor stays preserved for RESUMED.
                             advance_encoder_cache=False,
+                            checkpoint_directives={CHECKPOINT_SAVE_TAG_KEY: "turn"},
                             metadata={"draft_id": draft_id, "encoder_cursor": self._encoder_cursor},
                         )
                     )
@@ -255,24 +386,38 @@ class FishRealtimeDuplexSession:
             if ev == TurnControllerEvent.RESUMED:
                 if self.turn_state == DuplexTurnState.EAGER_DRAFTING:
                     dropped = self.eager_gate.discard()
+                    self._reset_playback_marks()
                     self.output_router.reset(starts_in_think=True)
                     self.turn_state = DuplexTurnState.USER_SPEAKING
+                    self._has_turn_checkpoint = False
+                    rollback_directives: dict[str, Any] = {
+                        CHECKPOINT_PAUSE_AND_PARK_KEY: True,
+                        CHECKPOINT_ENCODER_CURSOR_KEY: self._encoder_cursor,
+                    }
+                    if self._has_floor_checkpoint:
+                        rollback_directives[CHECKPOINT_RESTORE_TAG_KEY] = "floor"
                     actions.append(
                         FishRealtimeDuplexAction(
                             kind="rollback_eager_draft",
                             epoch=self.epoch,
-                            checkpoint_directives={
-                                CHECKPOINT_PAUSE_AND_PARK_KEY: True,
-                                CHECKPOINT_RESTORE_TAG_KEY: "floor",
-                                CHECKPOINT_ENCODER_CURSOR_KEY: self._encoder_cursor,
-                            },
+                            checkpoint_directives=rollback_directives,
                             metadata={"dropped_items": dropped},
                         )
                     )
+                    if self._eager_pending_pcm:
+                        resumed_pcm = np.concatenate(self._eager_pending_pcm)
+                        self._eager_pending_pcm.clear()
+                        self._user_pcm_buf = (
+                            np.concatenate((self._user_pcm_buf, resumed_pcm))
+                            if self._user_pcm_buf.size > 0
+                            else resumed_pcm
+                        )
+                        actions.extend(self._drain_full_1s_blocks())
                 continue
 
             # 5. Confirmed turn end -> promote eager draft immediately OR commit final tail & save C_turn.
             if ev == TurnControllerEvent.TURN_END:
+                self._eager_pending_pcm.clear()
                 if self.turn_state == DuplexTurnState.EAGER_DRAFTING and self.eager_gate.is_holding:
                     release = self.eager_gate.promote()
                     self.turn_state = DuplexTurnState.ASSISTANT_GENERATING
@@ -285,11 +430,20 @@ class FishRealtimeDuplexSession:
                             pcm=tail_pcm,
                             advance_encoder_cache=True,
                             promoted_release=release,
-                            checkpoint_directives={CHECKPOINT_SAVE_TAG_KEY: "turn"},
                         )
                     )
-                elif self.turn_state == DuplexTurnState.USER_SPEAKING:
+                    if release.is_complete:
+                        self.mark_audio_turn_complete()
+                        actions.append(self.on_assistant_turn_complete())
+                elif self.turn_state == DuplexTurnState.USER_SPEAKING or (
+                    self.turn_state == DuplexTurnState.IDLE and not self.assistant_playing
+                ):
+                    if self.turn_state == DuplexTurnState.IDLE:
+                        self._user_pcm_buf = self.lookback.slice_lookback(out.onset_lookback_ms or 640).copy()
+                    self._reset_playback_marks()
+                    self.output_router.reset(starts_in_think=True)
                     self.turn_state = DuplexTurnState.ASSISTANT_GENERATING
+                    self._has_turn_checkpoint = True
                     tail_pcm = self._user_pcm_buf.copy()
                     self._user_pcm_buf = np.zeros(0, dtype=np.float32)
                     actions.append(
@@ -310,6 +464,7 @@ class FishRealtimeDuplexSession:
         *,
         token_ids: list[int] | None = None,
         is_final: bool = False,
+        fallback_unclosed_think: bool = False,
     ) -> tuple[RoutedThinkerDelta, bool]:
         """Route one Thinker text delta through ``OutputRouter`` and ``EagerDraftGate``.
 
@@ -317,7 +472,11 @@ class FishRealtimeDuplexSession:
         the caller must NOT emit text/TTS audio to the client yet; it will flush
         atomically on ``promote_eager_draft``.
         """
-        routed = self.output_router.feed(text_delta, is_final=is_final)
+        routed = self.output_router.feed(
+            text_delta,
+            is_final=is_final,
+            fallback_unclosed_think=fallback_unclosed_think,
+        )
         held = False
         if self.eager_gate.is_holding:
             held = True
@@ -329,14 +488,22 @@ class FishRealtimeDuplexSession:
 
     def on_tts_audio_chunk(self, pcm_bytes: bytes, *, sample_rate_hz: int = 24000) -> bool:
         """Returns True if audio was held behind ``EagerDraftGate``; False if ready to emit live."""
+        if pcm_bytes and sample_rate_hz > 0:
+            num_samples = len(pcm_bytes) // 2
+            self._generated_audio_ms += num_samples * 1000.0 / float(sample_rate_hz)
         return self.eager_gate.push_audio(pcm_bytes, sample_rate_hz=sample_rate_hz)
 
     def on_assistant_turn_complete(self) -> FishRealtimeDuplexAction:
         """Emit background ``C_turn`` rollback + clean ``<think>``-stripped assistant prefill."""
         spoken = self.output_router.spoken_full
         self.eager_gate.finish()
+        # Keep _generated_audio_ms / _audio_turn_complete / output_router.spoken_full
+        # intact until the next user turn starts so post-completion barge-in during
+        # client audio playback can accurately truncate Y_played via playback.ack.
         self.assistant_playing = False
         self.turn_state = DuplexTurnState.IDLE
+        self._has_turn_checkpoint = False
+        self._has_floor_checkpoint = False
         return FishRealtimeDuplexAction(
             kind="strip_think_history",
             epoch=self.epoch,
@@ -407,6 +574,47 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
         allow_emit: bool,
     ) -> PcmAppendReservation | None:
         del chunk_period_ms
+        if payload.get("resident_interruption") is True:
+            if allow_emit:
+                res = _FishRealtimePcmReservation(operation_id, dict(payload), 0)
+                self._reserved = res
+                return res
+            self._pending.append(dict(payload))
+            return None
+        # In control-plane ATD mode, only submit to Thinker when ATD actually
+        # emitted a Thinker-bound action (1s audio block prefill, eager draft,
+        # commit, rollback, barge-in, or history strip). Empty/listen chunks and
+        # promote_eager_draft (whose held audio was already released by the
+        # control-plane hook) must NOT prematurely trigger Thinker generation.
+        actions_key = (
+            "control_plane_actions"
+            if "control_plane_actions" in payload
+            else ("fish_realtime_actions" if "fish_realtime_actions" in payload else None)
+        )
+        if actions_key is not None:
+            actions = payload.get(actions_key)
+            thinker_actions = [
+                a
+                for a in (actions if isinstance(actions, list) else ())
+                if isinstance(a, FishRealtimeDuplexAction)
+                and a.kind
+                in (
+                    "prefill_audio_block",
+                    "start_eager_draft",
+                    "rollback_eager_draft",
+                    "commit_user_turn",
+                    "barge_in",
+                    "strip_think_history",
+                )
+            ]
+            if not thinker_actions:
+                return None
+            if allow_emit:
+                filtered = dict(payload)
+                filtered[actions_key] = thinker_actions
+                res = _FishRealtimePcmReservation(operation_id, filtered, 0)
+                self._reserved = res
+                return res
         raw_audio = payload.get("audio")
         if isinstance(raw_audio, (str, bytes, bytearray)):
             nbytes = len(raw_audio)
@@ -424,13 +632,14 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
 
     def prepare_commit(self, *, operation_id: str, chunk_period_ms: int) -> PcmAppendReservation:
         del chunk_period_ms
+        pending_bytes = self._pending_bytes
         merged = self.flush(chunk_period_ms=320) or {
             "type": "audio",
             "audio": "",
             "format": "pcm_f32le",
             "sample_rate_hz": 16000,
         }
-        res = _FishRealtimePcmReservation(operation_id, merged, 0)
+        res = _FishRealtimePcmReservation(operation_id, merged, pending_bytes)
         self._reserved = res
         return res
 
@@ -455,9 +664,13 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
         saw_ndarray = False
 
         for item in items:
-            if "fish_realtime_actions" in item:
+            if "control_plane_actions" in item or "fish_realtime_actions" in item:
                 has_actions_key = True
-                act = item.get("fish_realtime_actions")
+                act = (
+                    item.get("control_plane_actions")
+                    if "control_plane_actions" in item
+                    else item.get("fish_realtime_actions")
+                )
                 if isinstance(act, list):
                     merged_actions.extend(act)
             raw = item.get("audio")
@@ -488,6 +701,7 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
             merged["format"] = "pcm_f32le"
 
         if has_actions_key:
+            merged["control_plane_actions"] = merged_actions
             merged["fish_realtime_actions"] = merged_actions
         return merged
 
@@ -495,7 +709,7 @@ class FishRealtimePcmBuffer(PcmAppendBuffer):
 class FishRealtimeSessionState(DefaultDuplexModelSessionState):
     """Per-session state hosted inside ``DuplexSessionRunner`` for Fish Realtime1-Mini."""
 
-    def __init__(self, *, tts_mode: TTSStreamMode = "streamed_text", atd_timeout_s: float = 2.0) -> None:
+    def __init__(self, *, tts_mode: TTSStreamMode = "streamed_text", atd_timeout_s: float = 0.5) -> None:
         super().__init__(audio_buffer=FishRealtimePcmBuffer())
         # Control-plane ATD sidecar bookkeeping (epoch-independent).
         self.turn_controller_request_id: str | None = None
@@ -504,7 +718,6 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
         self._atd_reset_generation: int = 0
         self._atd_chunk_seq: int = 0
         self._atd_inflight: dict[str, deque[tuple[int, asyncio.Future[torch.Tensor]]]] = {}
-        self._atd_dropped_count: dict[str, int] = {}
         self._atd_mel = StreamingLogMel(MelCalibration())
         self.coordinator = FishRealtimeDuplexSession(
             turn_controller=FishAtdTurnController(
@@ -516,12 +729,13 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
         self._active_stage_port: DuplexStagePort | None = None
         self._active_session: Any | None = None
         self._pending_post_turn_actions: list[FishRealtimeDuplexAction] = []
+        self._system_prompt_sent: bool = False
+        self._user_turn_open: bool = False
 
     def _cancel_inflight_atd(self, req_id: str | None) -> None:
         if not req_id:
             return
         pending = self._atd_inflight.pop(req_id, None)
-        self._atd_dropped_count.pop(req_id, None)
         if pending:
             for _, fut in pending:
                 if not fut.done():
@@ -548,7 +762,6 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
         chunk_index: int,
     ) -> torch.Tensor:
         """Submit one 320 ms mel window to the persistent ATD sidecar stage and await 8-way logits."""
-        del chunk_index
         stage_port = self._active_stage_port
         session = self._active_session
         if stage_port is None or session is None:
@@ -566,8 +779,11 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
                 )
         req_id = self.turn_controller_request_id
         tag = "<|asst_playing|>" if assistant_playing else "<|asst_idle|>"
+        # Exact Fish ATD 8-token chunk layout (feedback="none"):
+        # chunk 0 starts with <|background_user_silent|>; chunks >= 1 start with <|turn_slot|>.
+        lead_tok = "<|background_user_silent|>" if chunk_index == 0 else "<|turn_slot|>"
         prompt = {
-            "prompt": f"<|audio_start|><|audio_pad|><|audio_end|>{tag}",
+            "prompt": f"{lead_tok}<|audio_start|><|audio_pad|><|audio_end|>{tag}",
             "multi_modal_data": {"audio": [(mel_window, 16000)]},
         }
         loop = asyncio.get_running_loop()
@@ -597,7 +813,7 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
             return await asyncio.wait_for(fut, timeout=self.atd_timeout_s)
         except asyncio.TimeoutError:
             logger.warning(
-                "Fish ATD sidecar timed out after %.2fs for req=%s seq=%d; dropping stale frame",
+                "Fish ATD sidecar timed out after %.2fs for req=%s seq=%d; rotating sidecar generation",
                 self.atd_timeout_s,
                 req_id,
                 seq,
@@ -606,14 +822,26 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
             if not fut.done():
                 fut.cancel()
             if submitted and req_id == self.turn_controller_request_id:
-                self._atd_dropped_count[req_id] = self._atd_dropped_count.get(req_id, 0) + 1
+                # Rotate sidecar generation so late/lost outputs from req_id can never
+                # poison or stall subsequent frames.
+                self.turn_controller_request_id = None
+                self.turn_controller_submitted = False
+                self._atd_reset_generation += 1
+                self._cancel_inflight_atd(req_id)
+                try:
+                    await stage_port.close_turn_controller(req_id, abort=True)
+                except Exception:
+                    logger.debug("Failed closing timed-out ATD sidecar req=%s", req_id, exc_info=True)
             return torch.zeros(len(DEFAULT_TURN_TOKEN_IDS), dtype=torch.float32)
         except BaseException:
             self._remove_inflight_entry(req_id, seq)
             if not fut.done():
                 fut.cancel()
             if submitted and req_id == self.turn_controller_request_id:
-                self._atd_dropped_count[req_id] = self._atd_dropped_count.get(req_id, 0) + 1
+                self.turn_controller_request_id = None
+                self.turn_controller_submitted = False
+                self._atd_reset_generation += 1
+                self._cancel_inflight_atd(req_id)
             raise
 
     def _remove_inflight_entry(self, req_id: str, seq: int) -> None:
@@ -631,13 +859,6 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
         if not isinstance(rid, str) or rid != self.turn_controller_request_id:
             # Output belongs to a reset/previous ATD generation: discard unconditionally.
             return
-        dropped = self._atd_dropped_count.get(rid, 0)
-        if dropped > 0:
-            if dropped == 1:
-                self._atd_dropped_count.pop(rid, None)
-            else:
-                self._atd_dropped_count[rid] = dropped - 1
-            return
         queue = self._atd_inflight.get(rid)
         if not queue:
             return
@@ -653,7 +874,8 @@ class FishRealtimeSessionState(DefaultDuplexModelSessionState):
         outputs = getattr(output, "outputs", None)
         if outputs:
             logprobs = getattr(outputs[0], "logprobs", None)
-            lp_map = logprobs[0] if logprobs else None
+            # Resumable ATD requests accumulate logprobs across chunks; read the latest chunk.
+            lp_map = logprobs[-1] if logprobs else None
             if isinstance(lp_map, Mapping):
                 for idx, tid in enumerate(DEFAULT_TURN_TOKEN_IDS):
                     entry = lp_map.get(tid)
@@ -672,7 +894,11 @@ class FishRealtimeDataPlane(DuplexDataPlane):
         self._terminal: set[str] = set()
         self._routers: dict[str, FishRealtimeOutputRouter] = {}
         self._partial_routers: dict[str, FishRealtimeOutputRouter] = {}
+        self._partial_seen_raw_len: dict[str, int] = {}
+        self._partial_emits: dict[str, int] = {}
         self._seen_raw_len: dict[str, int] = {}
+        self._seen_audio_samples: dict[str, int] = {}
+        self._segment_queue: dict[str, deque[str]] = {}
         self._session_states: dict[str, FishRealtimeSessionState] = {}
         self._pending_promoted_releases: dict[str, list[EagerDraftRelease]] = {}
         self.thinker_stage_id: int = 0
@@ -686,9 +912,13 @@ class FishRealtimeDataPlane(DuplexDataPlane):
         self._pending_promoted_releases.setdefault(session_id, []).append(release)
 
     def begin_request(self, request_id: str) -> None:
+        # ModelChannel calls begin_request() on EVERY accepted append of a resumable
+        # request. Preserve cumulative text/audio cursors across appends; only
+        # close_stream() / close_session() tears down per-request cursor state.
         self._terminal.discard(request_id)
-        self._routers[request_id] = FishRealtimeOutputRouter(starts_in_think=True)
-        self._seen_raw_len[request_id] = 0
+        self._routers.setdefault(request_id, FishRealtimeOutputRouter(starts_in_think=True))
+        self._seen_raw_len.setdefault(request_id, 0)
+        self._seen_audio_samples.setdefault(request_id, 0)
 
     def is_terminal(self, request_id: str | None) -> bool:
         return bool(request_id and request_id in self._terminal)
@@ -696,31 +926,91 @@ class FishRealtimeDataPlane(DuplexDataPlane):
     def mark_terminal(self, request_id: str) -> None:
         self._terminal.add(request_id)
 
+    def _enqueue_segment_kind(self, request_id: str, kind: str) -> None:
+        self._segment_queue.setdefault(request_id, deque()).append(kind)
+
+    def _peek_segment_kind(self, request_id: str) -> str | None:
+        q = self._segment_queue.get(request_id)
+        return q[0] if q else None
+
+    def _pop_segment_kind(self, request_id: str) -> str | None:
+        q = self._segment_queue.get(request_id)
+        if not q:
+            return None
+        kind = q.popleft()
+        if not q:
+            self._segment_queue.pop(request_id, None)
+        return kind
+
+    def _drop_superseded_generate_segments(self, request_id: str) -> None:
+        """Drop in-flight generate entries when pause_and_park aborts a draft without an interruption barrier."""
+        q = self._segment_queue.get(request_id)
+        if not q or "interruption" in q:
+            return
+        kept = deque(k for k in q if k != "generate")
+        if kept:
+            self._segment_queue[request_id] = kept
+        else:
+            self._segment_queue.pop(request_id, None)
+
     def close_stream(self, request_id: str) -> None:
         self._terminal.add(request_id)
         self._routers.pop(request_id, None)
         self._partial_routers.pop(request_id, None)
+        self._partial_seen_raw_len.pop(request_id, None)
+        self._partial_emits.pop(request_id, None)
         self._seen_raw_len.pop(request_id, None)
+        self._seen_audio_samples.pop(request_id, None)
+        self._segment_queue.pop(request_id, None)
 
     def close_session(self, session_id: str, *, active_request_id: str | None = None) -> None:
         if active_request_id:
             self._routers.pop(active_request_id, None)
             self._partial_routers.pop(active_request_id, None)
+            self._partial_seen_raw_len.pop(active_request_id, None)
+            self._partial_emits.pop(active_request_id, None)
             self._seen_raw_len.pop(active_request_id, None)
+            self._seen_audio_samples.pop(active_request_id, None)
+            self._segment_queue.pop(active_request_id, None)
             self._terminal.discard(active_request_id)
         self._terminal = {
             rid for rid in self._terminal if not duplex_resource_request_belongs_to_session(rid, session_id)
         }
+        for rid in [r for r in self._segment_queue if duplex_resource_request_belongs_to_session(r, session_id)]:
+            self._segment_queue.pop(rid, None)
         for rid in [r for r in self._routers if duplex_resource_request_belongs_to_session(r, session_id)]:
             self._routers.pop(rid, None)
         for rid in [r for r in self._partial_routers if duplex_resource_request_belongs_to_session(r, session_id)]:
             self._partial_routers.pop(rid, None)
+        for rid in [r for r in self._partial_seen_raw_len if duplex_resource_request_belongs_to_session(r, session_id)]:
+            self._partial_seen_raw_len.pop(rid, None)
+        for rid in [r for r in self._partial_emits if duplex_resource_request_belongs_to_session(r, session_id)]:
+            self._partial_emits.pop(rid, None)
         for rid in [r for r in self._seen_raw_len if duplex_resource_request_belongs_to_session(r, session_id)]:
             self._seen_raw_len.pop(rid, None)
+        for rid in [r for r in self._seen_audio_samples if duplex_resource_request_belongs_to_session(r, session_id)]:
+            self._seen_audio_samples.pop(rid, None)
         state = self._session_states.pop(session_id, None)
         if state is not None:
             state._cancel_inflight_atd(state.turn_controller_request_id)
+            state._active_session = None
+            state._active_stage_port = None
         self._pending_promoted_releases.pop(session_id, None)
+
+    @staticmethod
+    def _ctx_get(context: object | None, key: str, default: Any = None) -> Any:
+        if isinstance(context, Mapping):
+            return context.get(key, default)
+        if context is not None:
+            return getattr(context, key, default)
+        return default
+
+    @staticmethod
+    def _normalize_audio_format(fmt: object) -> str:
+        raw = str(fmt or "pcm").strip().lower()
+        if raw in ("", "pcm16", "pcm_16", "pcm_s16le", "s16le"):
+            return "pcm"
+        return raw
 
     def build_promoted_release_event(
         self,
@@ -728,33 +1018,36 @@ class FishRealtimeDataPlane(DuplexDataPlane):
         *,
         request_id: str,
         model_turn_id: int | None = None,
-        response_format: str = "pcm16",
+        response_format: str = "pcm",
         speed: float | None = None,
         modalities: Iterable[object] = ("text", "audio"),
     ) -> dict[str, object] | None:
         """Convert a promoted ``EagerDraftRelease`` into a standard ``ModelChannel`` event."""
+        norm_fmt = self._normalize_audio_format(response_format)
+        mods = tuple(modalities) or ("text", "audio")
         joined_text = "".join(release.text_chunks)
         joined_audio_b64 = ""
         dur_ms = 0.0
         sr = int(release.sample_rate_hz) if int(release.sample_rate_hz) > 0 else self.default_audio_sample_rate_hz
-        if release.audio_chunks:
+        if release.audio_chunks and "audio" in set(mods):
             raw_pcm16 = b"".join(release.audio_chunks)
             pcm_f32 = np.frombuffer(raw_pcm16, dtype=np.int16).astype(np.float32) / 32768.0
             dur_ms = pcm_f32.size * 1000.0 / float(sr)
-            joined_audio_b64 = self._encode_audio(pcm_f32, sr, response_format, speed) or "" if pcm_f32.size > 0 else ""
-        if not joined_text and not joined_audio_b64:
+            joined_audio_b64 = self._encode_audio(pcm_f32, sr, norm_fmt, speed) or "" if pcm_f32.size > 0 else ""
+        if not joined_text and not joined_audio_b64 and not release.is_complete:
             return None
         return self._build_channel_event(
             request_id=request_id,
             model_turn_id=model_turn_id,
             text=joined_text,
             audio_data=joined_audio_b64,
-            audio_format=response_format,
+            audio_format=norm_fmt,
             audio_duration_ms=dur_ms,
             sample_rate_hz=sr,
-            end_of_turn=False,
-            audio_complete=False,
-            modalities=modalities,
+            end_of_turn=bool(release.is_complete),
+            audio_complete=bool(release.is_complete and "audio" in set(mods)),
+            modalities=mods,
+            model_context_text=joined_text if (release.is_complete and joined_text) else None,
         )
 
     @staticmethod
@@ -839,15 +1132,20 @@ class FishRealtimeDataPlane(DuplexDataPlane):
     def project(self, result: object, *, context: object | None = None) -> Iterable[dict[str, object]]:
         if not isinstance(result, Mapping):
             return ()
-        ctx: Mapping[str, object] = context if isinstance(context, Mapping) else {}
-        modalities_raw = ctx.get("modalities", ("text", "audio"))
+        modalities_raw = self._ctx_get(context, "modalities", ("text", "audio"))
         modalities: tuple[object, ...] = (
-            tuple(modalities_raw) if isinstance(modalities_raw, (list, tuple, set, frozenset)) else ("text", "audio")
+            tuple(modalities_raw)
+            if isinstance(modalities_raw, (list, tuple, set, frozenset)) and len(modalities_raw) > 0
+            else ("text", "audio")
         )
-        response_format = str(ctx.get("response_format", "pcm16") or "pcm16")
-        speed_raw = ctx.get("speed")
+        response_format = self._normalize_audio_format(self._ctx_get(context, "response_format", "pcm"))
+        speed_raw = self._ctx_get(context, "speed", None)
         speed: float | None = float(speed_raw) if isinstance(speed_raw, (int, float)) else None
-        active_turn_raw = ctx.get("active_response_turn_id", ctx.get("turn_id"))
+        active_turn_raw = self._ctx_get(context, "model_turn_id", None)
+        if active_turn_raw is None:
+            active_turn_raw = self._ctx_get(context, "active_response_turn_id", None)
+        if active_turn_raw is None:
+            active_turn_raw = self._ctx_get(context, "turn_id", None)
         ctx_turn_id: int | None = int(active_turn_raw) if isinstance(active_turn_raw, int) else None
 
         outputs = result.get("data_plane_outputs")
@@ -880,7 +1178,40 @@ class FishRealtimeDataPlane(DuplexDataPlane):
                 stage_id_raw = getattr(output, "stage_id", None)
                 stage_id = int(stage_id_raw) if isinstance(stage_id_raw, int) else self.thinker_stage_id
                 completion = next(iter(getattr(output, "outputs", ()) or ()), None)
-                finished = bool(getattr(output, "finished", False))
+                finished = bool(getattr(output, "finished", False) or getattr(output, "is_segment_finished", False))
+                decision = get_duplex_output_decision(output)
+                decision_meta = getattr(decision, "metadata", None) if decision is not None else None
+                is_prefill_only_decision = bool(
+                    isinstance(decision_meta, Mapping) and decision_meta.get("prefill_only")
+                )
+                is_interruption_completed = bool(
+                    isinstance(decision_meta, Mapping) and decision_meta.get("interruption_completed")
+                )
+
+                # Always deliver the framework's ordered resident interruption
+                # completion signal even while the user is actively speaking.
+                if is_interruption_completed:
+                    if stage_id == self.thinker_stage_id:
+                        raw_text = str(getattr(completion, "text", "") or getattr(output, "text", "") or "")
+                        self._seen_raw_len[rid] = len(raw_text)
+                    inter_ev: dict[str, object] = {
+                        "interruption_completed": True,
+                        "data_plane_request_id": rid,
+                    }
+                    if model_turn_id is not None:
+                        inter_ev["model_turn_id"] = model_turn_id
+                    events.append(inter_ev)
+                    continue
+
+                # Isolate cancelled/rolled-back draft outputs once the user has resumed
+                # speaking or barged in: never play late audio or flip turn_state to IDLE.
+                if state is not None and state.coordinator.turn_state == DuplexTurnState.USER_SPEAKING:
+                    if stage_id == self.thinker_stage_id:
+                        raw_text = str(getattr(completion, "text", "") or getattr(output, "text", "") or "")
+                        self._seen_raw_len[rid] = len(raw_text)
+                    elif finished:
+                        self._seen_audio_samples.pop(rid, None)
+                    continue
 
                 emitted_text = ""
                 tool_call_xml: str | None = None
@@ -889,27 +1220,46 @@ class FishRealtimeDataPlane(DuplexDataPlane):
 
                 if stage_id == self.thinker_stage_id:
                     raw_text = str(getattr(completion, "text", "") or getattr(output, "text", "") or "")
+                    head_kind = self._peek_segment_kind(rid)
+                    if is_prefill_only_decision or head_kind in ("prefill", "interruption"):
+                        # Track the exact raw_text length (supports both cumulative growth
+                        # and post-checkpoint-restore length reset) without leaking dummy tokens.
+                        self._seen_raw_len[rid] = len(raw_text)
+                        if not is_prefill_only_decision and finished and head_kind in ("prefill", "interruption"):
+                            self._pop_segment_kind(rid)
+                        continue
                     seen = self._seen_raw_len.get(rid, 0)
                     delta = raw_text[seen:] if len(raw_text) >= seen else raw_text
+                    # Never reset _seen_raw_len back to 0 on a resumable Stage 0 request:
+                    # vLLM's RequestOutput.outputs[0].text is cumulative across segments.
                     self._seen_raw_len[rid] = len(raw_text)
                     token_ids_raw = getattr(completion, "token_ids", None)
                     token_ids = list(token_ids_raw) if isinstance(token_ids_raw, (list, tuple)) else None
+                    is_clean_stop = getattr(completion, "finish_reason", None) == "stop"
+                    thinker_finished = finished or is_clean_stop
                     if state is not None:
                         routed, held_by_gate = state.coordinator.on_thinker_delta(
                             delta,
                             token_ids=token_ids,
-                            is_final=finished,
+                            is_final=thinker_finished,
+                            fallback_unclosed_think=is_clean_stop,
                         )
                         spoken_full = state.coordinator.output_router.spoken_full
                     else:
                         router = self._routers.setdefault(rid, FishRealtimeOutputRouter(starts_in_think=True))
-                        routed = router.feed(delta, is_final=finished)
+                        routed = router.feed(
+                            delta,
+                            is_final=thinker_finished,
+                            fallback_unclosed_think=is_clean_stop,
+                        )
                         spoken_full = router.spoken_full
+                        if thinker_finished:
+                            router.reset(starts_in_think=True)
                     if not held_by_gate:
                         emitted_text = routed.spoken_delta
                         if routed.tool_calls:
                             tool_call_xml = routed.tool_calls[-1]
-                        if finished and spoken_full:
+                        if thinker_finished and spoken_full:
                             model_context_text = spoken_full
 
                 encoded_audio = ""
@@ -921,24 +1271,50 @@ class FishRealtimeDataPlane(DuplexDataPlane):
                     default_rate=self.default_audio_sample_rate_hz,
                 )
                 if audio_arr is not None and audio_arr.size > 0 and "audio" in modalities:
-                    pcm16_bytes = (np.clip(audio_arr, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
-                    if state is not None and state.coordinator.on_tts_audio_chunk(
-                        pcm16_bytes, sample_rate_hz=sample_rate_hz
-                    ):
-                        held_by_gate = True
+                    # Downstream DAC stages deliver cumulative waveforms across streaming
+                    # steps (matching CumulativeAudioTextDataPlane); slice only new samples
+                    # so each wire delta carries incremental audio rather than repeating 0..N.
+                    seen_samples = self._seen_audio_samples.get(rid, 0)
+                    if audio_arr.size >= seen_samples:
+                        delta_audio = audio_arr[seen_samples:]
                     else:
-                        audio_duration_ms = audio_arr.size * 1000.0 / float(sample_rate_hz)
-                        encoded_audio = self._encode_audio(audio_arr, sample_rate_hz, response_format, speed) or ""
+                        delta_audio = audio_arr
+                    self._seen_audio_samples[rid] = int(audio_arr.size)
+                    if delta_audio.size > 0:
+                        pcm16_bytes = (np.clip(delta_audio, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
+                        if state is not None and state.coordinator.on_tts_audio_chunk(
+                            pcm16_bytes, sample_rate_hz=sample_rate_hz
+                        ):
+                            held_by_gate = True
+                        else:
+                            audio_duration_ms = delta_audio.size * 1000.0 / float(sample_rate_hz)
+                            encoded_audio = (
+                                self._encode_audio(delta_audio, sample_rate_hz, response_format, speed) or ""
+                            )
 
                 is_final_stage = stage_id == self.audio_stage_id or self.audio_stage_id == self.thinker_stage_id
                 end_of_turn = bool(finished and is_final_stage)
                 audio_complete = bool(finished and stage_id == self.audio_stage_id and "audio" in modalities)
+                if end_of_turn:
+                    self._seen_audio_samples.pop(rid, None)
 
+                is_holding = bool(state is not None and state.coordinator.eager_gate.is_holding)
                 if end_of_turn and state is not None:
-                    state._pending_post_turn_actions.append(state.coordinator.on_assistant_turn_complete())
+                    state.coordinator.mark_audio_turn_complete()
+                    if is_holding:
+                        # Generation finished before ATD confirmed TURN_END: keep the
+                        # held release intact and defer completion until promote/discard!
+                        state.coordinator.eager_gate.mark_complete()
+                        held_by_gate = True
+                    else:
+                        state._pending_post_turn_actions.append(state.coordinator.on_assistant_turn_complete())
 
-                if not held_by_gate and (
-                    emitted_text or encoded_audio or tool_call_xml or model_context_text is not None or end_of_turn
+                if (
+                    not held_by_gate
+                    and not is_holding
+                    and (
+                        emitted_text or encoded_audio or tool_call_xml or model_context_text is not None or end_of_turn
+                    )
                 ):
                     events.append(
                         self._build_channel_event(
@@ -1020,7 +1396,6 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         self._tts_backend: str = "s2_pro"
         self._tts_mode: TTSStreamMode = "sentence"
         self._tts_model_path: str | None = None
-        self._session_states: dict[str, FishRealtimeSessionState] = {}
 
     def _register_tts_model_path(self, model_path: str | None) -> None:
         if isinstance(model_path, str) and model_path.strip():
@@ -1119,6 +1494,10 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
     def create_session_state(self) -> FishRealtimeSessionState:
         return FishRealtimeSessionState(tts_mode=self._tts_mode)
 
+    def interruption_payload(self) -> dict[str, object] | None:
+        """Preserve the resident Stage 0 Thinker KV+GDN request on barge-in (ordered resident interruption)."""
+        return {"type": "control", "resident_interruption": True}
+
     def draining_stage_ids(self, *, stage_count: int) -> frozenset[int]:
         if self.tts_stage_id is None or stage_count <= self.tts_stage_id:
             return frozenset()
@@ -1192,40 +1571,81 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         state._active_session = session
         session_id = getattr(session, "session_id", None)
         if isinstance(session_id, str) and session_id:
-            self._session_states[session_id] = state
             self._fish_data_plane.bind_session_state(session_id, state)
         state.coordinator.set_assistant_playing(assistant_playing)
         pcm = _decode_audio_to_f32(event)
-        played_text = None
-        if hasattr(session, "playback_for_response") and getattr(session, "active_response_id", None):
-            cursor = session.playback_for_response(session.active_response_id)
-            played_text = getattr(cursor, "played_text", None)
+        played_text: str | None = None
+        pb_resp_id = getattr(session, "active_response_id", None) or getattr(session, "last_response_id", None)
+        if hasattr(session, "playback_for_response") and pb_resp_id:
+            cursor = session.playback_for_response(pb_resp_id)
+            if cursor is not None:
+                explicit_played_text = getattr(cursor, "played_text", None)
+                if isinstance(explicit_played_text, str):
+                    played_text = explicit_played_text
+                else:
+                    played_text = state.coordinator.truncate_spoken_for_playback(
+                        played_ms=int(getattr(cursor, "played_ms", 0) or 0),
+                        committed_ms=int(getattr(cursor, "committed_ms", 0) or 0),
+                        generated_ms=int(getattr(cursor, "generated_ms", 0) or 0),
+                        sent_ms=int(getattr(cursor, "sent_ms", 0) or 0),
+                    )
         tc_outputs, new_actions = await state.coordinator.on_client_audio(
             pcm,
             played_text_on_barge_in=played_text,
         )
+        # When a promoted eager draft was already complete, defer strip_think_history
+        # into _pending_post_turn_actions just like normal streaming completion so it
+        # never races with an imminent barge-in while the client plays the promoted audio.
+        if any(a.kind == "promote_eager_draft" for a in new_actions) and any(
+            a.kind == "strip_think_history" for a in new_actions
+        ):
+            state._pending_post_turn_actions.extend(a for a in new_actions if a.kind == "strip_think_history")
+            new_actions = [a for a in new_actions if a.kind != "strip_think_history"]
         actions: list[FishRealtimeDuplexAction] = []
         if state._pending_post_turn_actions:
-            actions.extend(state._pending_post_turn_actions)
-            state._pending_post_turn_actions.clear()
+            # A barge-in supersedes any queued full-turn strip_think_history with
+            # its truncated Y_played rollback. While assistant audio is still playing
+            # on the client, keep strip_think_history deferred so barge-in can cleanly
+            # supersede it without racing on Stage 0.
+            if any(a.kind == "barge_in" for a in new_actions):
+                state._pending_post_turn_actions.clear()
+            elif not assistant_playing:
+                actions.extend(state._pending_post_turn_actions)
+                state._pending_post_turn_actions.clear()
         actions.extend(new_actions)
         promoted_model_events: list[dict[str, object]] = []
         active_req_id = getattr(session, "active_request_id", None)
         active_turn_id = getattr(session, "turn_id", None)
+        sess_cfg = getattr(session, "config", None)
+        sess_fmt = self._fish_data_plane._normalize_audio_format(getattr(sess_cfg, "response_format", "pcm"))
+        sess_speed = getattr(sess_cfg, "speed", None)
+        sess_mods = getattr(sess_cfg, "modalities", ("text", "audio")) or ("text", "audio")
         if isinstance(session_id, str) and session_id:
             for act in actions:
-                if act.kind == "promote_eager_draft" and act.promoted_release is not None:
+                if act.kind in ("rollback_eager_draft", "barge_in"):
+                    if isinstance(active_req_id, str) and active_req_id:
+                        self._fish_data_plane._seen_audio_samples.pop(active_req_id, None)
+                        abort_ds = getattr(stage_port, "abort_downstream_stages", None)
+                        if callable(abort_ds) and self.tts_stage_id is not None:
+                            await abort_ds(active_req_id, from_stage_id=self.tts_stage_id)
+                elif act.kind == "promote_eager_draft" and act.promoted_release is not None:
                     if isinstance(active_req_id, str) and active_req_id:
                         ev = self._fish_data_plane.build_promoted_release_event(
                             act.promoted_release,
                             request_id=active_req_id,
                             model_turn_id=int(active_turn_id) if isinstance(active_turn_id, int) else None,
+                            response_format=sess_fmt,
+                            speed=float(sess_speed) if isinstance(sess_speed, (int, float)) else None,
+                            modalities=sess_mods,
                         )
                         if ev is not None:
                             promoted_model_events.append(ev)
                     else:
                         self._fish_data_plane.queue_promoted_release(session_id, act.promoted_release)
-        result: dict[str, object] = {"fish_realtime_actions": actions}
+        result: dict[str, object] = {
+            "control_plane_payload": {"control_plane_actions": actions},
+            "fish_realtime_actions": actions,
+        }
         if promoted_model_events:
             result["promoted_model_events"] = promoted_model_events
         if tc_outputs:
@@ -1255,7 +1675,8 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         final: bool,
         sampling_params: object,
     ) -> DuplexAppendPlan:
-        del request_id, session_config, seq, turn_seq, sampling_params
+        del session_config, turn_seq
+        state = self._fish_data_plane._session_states.get(fence.session_id)
         addl: dict[str, Any] = {
             "session_id": fence.session_id,
             "epoch": fence.epoch,
@@ -1267,34 +1688,121 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
             addl["tts_model"] = tts_model.strip()
         prompt_text = ""
         mm_audio: list[tuple[np.ndarray, int]] = []
+        mm_advance_flags: list[bool] = []
+        mm_reset_flags: list[bool] = []
         ckpt_buf: dict[str, Any] = {}
-        advance_encoder_cache = True
-        reset_encoder_cache = False
+        pending_reset = False
+        has_actions_key = False
+        is_generating = bool(final)
+
+        instructions = str(runtime_config.get("instructions") or "").strip()
+        if state is not None and not state._system_prompt_sent:
+            if instructions:
+                prompt_text += f"<|im_start|>system\n{instructions}<|im_end|>\n"
+            state._system_prompt_sent = True
+        elif state is None and seq == 0 and instructions:
+            prompt_text += f"<|im_start|>system\n{instructions}<|im_end|>\n"
+
+        def _ensure_user_turn_open() -> None:
+            nonlocal prompt_text
+            if state is not None:
+                if not state._user_turn_open:
+                    prompt_text += "<|im_start|>user\n"
+                    state._user_turn_open = True
+            elif "<|im_start|>user\n" not in prompt_text:
+                prompt_text += "<|im_start|>user\n"
+
+        is_interruption = False
+        has_pause_park = False
         if isinstance(payload, Mapping):
-            has_actions_key = "fish_realtime_actions" in payload
-            actions = payload.get("fish_realtime_actions")
+            if payload.get("resident_interruption") is True:
+                # Ordered resident barge-in control frame from DuplexSessionRunner:
+                # run a 1-token control barrier (WITHOUT pause_and_park, which would
+                # park without emitting an output) so Stage 0 immediately emits
+                # `interruption_completed` and clears `pending_interruptions` before
+                # the following `barge_in` append atomically restores C_turn.
+                addl["fish_resident_interruption"] = True
+                ckpt_buf["fish_resident_interruption"] = True
+                is_interruption = True
+                has_actions_key = True
+                is_generating = False
+            else:
+                has_actions_key = "control_plane_actions" in payload or "fish_realtime_actions" in payload
+            actions = (
+                payload.get("control_plane_actions")
+                if "control_plane_actions" in payload
+                else payload.get("fish_realtime_actions")
+            )
             if isinstance(actions, list):
                 for action in actions:
                     if isinstance(action, FishRealtimeDuplexAction):
                         addl.update(action.checkpoint_directives)
                         ckpt_buf.update(action.checkpoint_directives)
+                        if action.checkpoint_directives.get(CHECKPOINT_PAUSE_AND_PARK_KEY):
+                            has_pause_park = True
+                        if action.kind in ("start_eager_draft", "commit_user_turn"):
+                            is_generating = True
                         if action.kind in ("barge_in", "strip_think_history"):
-                            reset_encoder_cache = True
+                            pending_reset = True
+                            if state is not None:
+                                state._user_turn_open = False
                         if action.history_text:
-                            prompt_text += action.history_text
+                            hist = action.history_text
+                            # C_turn is saved right after `<|im_start|>assistant\n<think>\n`, so
+                            # restoring C_turn closes the empty think block instead of duplicating
+                            # the `<|im_start|>assistant\n` turn header.
+                            if action.checkpoint_directives.get(
+                                CHECKPOINT_RESTORE_TAG_KEY
+                            ) == "turn" and hist.startswith("<|im_start|>assistant\n"):
+                                hist = "</think>\n" + hist[len("<|im_start|>assistant\n") :]
+                            prompt_text += hist
                         if action.pcm is not None and action.pcm.size > 0:
+                            _ensure_user_turn_open()
                             mm_audio.append((action.pcm, 16000))
+                            mm_advance_flags.append(bool(action.advance_encoder_cache))
+                            mm_reset_flags.append(pending_reset)
+                            pending_reset = False
                             prompt_text += "<|audio_start|><|audio_pad|><|audio_end|>"
-                            advance_encoder_cache = action.advance_encoder_cache
             if not has_actions_key and not mm_audio and payload.get("audio") is not None:
                 pcm = _decode_audio_to_f32(payload)
                 if pcm.size > 0:
+                    _ensure_user_turn_open()
                     mm_audio.append((pcm, 16000))
+                    mm_advance_flags.append(True)
+                    mm_reset_flags.append(pending_reset)
+                    pending_reset = False
                     prompt_text += "<|audio_start|><|audio_pad|><|audio_end|>"
             if isinstance(payload.get("text"), str) and payload["text"]:
+                _ensure_user_turn_open()
                 prompt_text += str(payload["text"])
-        if final and prompt_text and not prompt_text.endswith("<|im_start|>assistant\n<think>\n"):
-            prompt_text += "<|im_end|>\n<|im_start|>assistant\n<think>\n"
+                is_generating = True
+
+        if is_generating:
+            if not has_actions_key and state is not None:
+                state.coordinator.output_router.reset(starts_in_think=True)
+            if prompt_text and not prompt_text.endswith("<|im_start|>assistant\n<think>\n"):
+                prompt_text += "<|im_end|>\n<|im_start|>assistant\n<think>\n"
+            elif not prompt_text:
+                prompt_text = "<|im_end|>\n<|im_start|>assistant\n<think>\n"
+            if state is not None:
+                state._user_turn_open = False
+            self._fish_data_plane._enqueue_segment_kind(request_id, "generate")
+            sp_override: object | None = None
+        else:
+            # Prefill-only step (1s streaming audio block, eager rollback, barge-in
+            # or clean history strip): sample 1 discarded token and park in
+            # WAITING_FOR_STREAMING_REQ without triggering TTS or WS output.
+            addl["fish_prefill_only"] = True
+            if has_pause_park:
+                self._fish_data_plane._drop_superseded_generate_segments(request_id)
+            self._fish_data_plane._enqueue_segment_kind(request_id, "interruption" if is_interruption else "prefill")
+            if isinstance(sampling_params, SamplingParams):
+                sp_override = sampling_params.clone()
+                sp_override.max_tokens = 1
+                sp_override.temperature = 0.0
+            else:
+                sp_override = None
+
         prompt: dict[str, object] = {
             "prompt": prompt_text or "<|im_start|>user\n",
             "additional_information": addl,
@@ -1305,10 +1813,10 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
             prompt["multi_modal_data"] = {"audio": mm_audio}
             prompt["mm_processor_kwargs"] = {
                 "audio_stream_id": encode_audio_stream_id(fence.session_id),
-                "audio_advance_cache": advance_encoder_cache,
-                "audio_reset_cache": reset_encoder_cache,
+                "audio_advance_cache": mm_advance_flags if len(mm_advance_flags) > 1 else mm_advance_flags[0],
+                "audio_reset_cache": mm_reset_flags if len(mm_reset_flags) > 1 else mm_reset_flags[0],
             }
-        return DuplexAppendPlan(prompt=prompt)
+        return DuplexAppendPlan(prompt=prompt, sampling_params=sp_override)
 
     def decide_output(
         self,
@@ -1327,6 +1835,31 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
                 action=DuplexOutputAction.DIRECT_RESPONSE,
                 metadata={"control_plane": True},
                 final_output_type="text",
+            )
+        req_id = getattr(output, "request_id", None)
+        if stage_id == self.thinker_stage_id and isinstance(req_id, str):
+            seg_kind = self._fish_data_plane._peek_segment_kind(req_id)
+            if seg_kind in ("prefill", "interruption"):
+                inter_completed = False
+                if segment_finished:
+                    popped = self._fish_data_plane._pop_segment_kind(req_id)
+                    inter_completed = popped == "interruption"
+                return DuplexOutputDecision(
+                    action=DuplexOutputAction.DIRECT_RESPONSE,
+                    metadata={
+                        "prefill_only": True,
+                        "segment_finished": bool(segment_finished),
+                        "interruption_completed": inter_completed,
+                    },
+                    final_output_type="text",
+                )
+            if seg_kind == "generate" and segment_finished:
+                self._fish_data_plane._pop_segment_kind(req_id)
+        if stage_id == self.audio_stage_id and segment_finished:
+            return DuplexOutputDecision(
+                action=DuplexOutputAction.DIRECT_RESPONSE,
+                metadata={"audio_turn_complete": True},
+                final_output_type="audio",
             )
         if stage_id == self.thinker_stage_id and final_stage_id == self.thinker_stage_id and segment_finished:
             return DuplexOutputDecision(
@@ -1348,32 +1881,102 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
         del orchestrator, replica_id
         if stage_id != self.thinker_stage_id or self.tts_stage_id is None:
             return None
+        req_id = getattr(req_state, "request_id", "")
         outputs = getattr(output, "outputs", None)
         if not outputs:
             return None
         raw_text = str(getattr(outputs[0], "text", "") or "")
-        finished = bool(getattr(output, "finished", False))
-        if not raw_text and not finished:
-            return None
-        req_id = getattr(req_state, "request_id", "")
         router = self._fish_data_plane._partial_routers.setdefault(
             req_id,
             FishRealtimeOutputRouter(starts_in_think=True, tts_mode=self._tts_mode),
         )
-        # Compute incremental delta against previously seen raw length stored on router.
-        seen = int(getattr(router, "_seen_raw_len", 0))
+        session_id = duplex_session_id_from_request_id(req_id) if isinstance(req_id, str) else None
+        state = self._fish_data_plane._session_states.get(session_id) if session_id is not None else None
+        if self._fish_data_plane._peek_segment_kind(req_id) in ("prefill", "interruption") or (
+            state is not None and state.coordinator.turn_state == DuplexTurnState.USER_SPEAKING
+        ):
+            # Advance cumulative cursor without forwarding dummy prefill tokens or
+            # cancelled eager-draft tokens to Talker/DAC.
+            self._fish_data_plane._partial_seen_raw_len[req_id] = len(raw_text)
+            if hasattr(req_state, "skip_legacy_stage_forward"):
+                req_state.skip_legacy_stage_forward = True
+            return None
+        streaming_state = getattr(req_state, "streaming", None)
+        seg_fn = getattr(streaming_state, "segment", None)
+        seg_finished = bool(getattr(seg_fn(stage_id), "finished", False)) if callable(seg_fn) else False
+        finished = bool(
+            getattr(output, "finished", False) or getattr(output, "is_segment_finished", False) or seg_finished
+        )
+        if not raw_text and not finished:
+            return None
+        prior_emits = self._fish_data_plane._partial_emits.get(req_id, 0)
+        seen = self._fish_data_plane._partial_seen_raw_len.get(req_id, 0)
         delta = raw_text[seen:] if len(raw_text) >= seen else raw_text
-        setattr(router, "_seen_raw_len", len(raw_text))
-        routed = router.feed(delta, is_final=finished)
-        if not routed.tts_chunks and not finished:
-            return None
+        self._fish_data_plane._partial_seen_raw_len[req_id] = len(raw_text)
+        is_clean_stop = getattr(outputs[0], "finish_reason", None) == "stop"
+        routed = router.feed(
+            delta,
+            is_final=finished,
+            fallback_unclosed_think=finished and is_clean_stop,
+        )
         spoken_chunk = "".join(routed.tts_chunks)
-        if not spoken_chunk and not finished:
-            return None
+        close_only = False
+        if finished:
+            router.reset(starts_in_think=True)
+            # Keep _partial_seen_raw_len separated from per-turn parser state.
+            self._fish_data_plane._partial_seen_raw_len[req_id] = len(raw_text)
+            self._fish_data_plane._partial_emits[req_id] = 0
+        if not spoken_chunk:
+            if not finished:
+                return None
+            if prior_emits > 0:
+                close_only = True
+            else:
+                if hasattr(req_state, "skip_legacy_stage_forward"):
+                    req_state.skip_legacy_stage_forward = True
+                return None
+        elif not finished:
+            self._fish_data_plane._partial_emits[req_id] = prior_emits + 1
+
+        # Follow AURA's sentence-TTS termination protocol: if a final chunk follows
+        # earlier clauses on an already-running Talker, queue a separate close-only
+        # sentinel so the final clause is not discarded as an end sentinel.
+        queue_close_after = bool(spoken_chunk) and finished and not close_only and prior_emits > 0
+        view = SimpleNamespace(
+            request_id=req_id,
+            finished=finished and not queue_close_after,
+            close_only=close_only,
+            from_partial_router=True,
+            outputs=[SimpleNamespace(text=spoken_chunk)],
+        )
         return PartialStageForward(
-            output={"text": spoken_chunk, "request_id": req_id},
-            is_final_update=finished,
-            close_only=finished and not spoken_chunk,
+            output=view,
+            is_final_update=finished and not queue_close_after,
+            close_only=close_only,
+            queue_close_after=queue_close_after,
+            source_stage_id=self.thinker_stage_id,
+            target_stage_id=self.tts_stage_id,
+        )
+
+    def partial_stage_followup(
+        self,
+        plan: PartialStageForward,
+        req_state: object,
+    ) -> PartialStageForward | None:
+        """Emit the close-only sentinel after the final clause of a multi-clause turn."""
+        if not getattr(plan, "queue_close_after", False) or self.tts_stage_id is None:
+            return None
+        req_id = getattr(req_state, "request_id", "")
+        view = SimpleNamespace(
+            request_id=req_id,
+            finished=True,
+            close_only=True,
+            outputs=[SimpleNamespace(text="")],
+        )
+        return PartialStageForward(
+            output=view,
+            is_final_update=True,
+            close_only=True,
             source_stage_id=self.thinker_stage_id,
             target_stage_id=self.tts_stage_id,
         )

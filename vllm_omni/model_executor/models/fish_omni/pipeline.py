@@ -67,14 +67,17 @@ FISH_OMNI_PIPELINE = PipelineConfig(
 )
 
 
-def resolve_fish_omni_pipeline(hf_config: PretrainedConfig | None = None) -> PipelineConfig:
+def resolve_fish_omni_pipeline(hf_config: PretrainedConfig | None = None) -> PipelineConfig | None:
     """Dispatch ``model_type="fish_omni"`` between Realtime1-Mini Thinker and Drama 3 TTS."""
-    if hf_config is not None:
-        if isinstance(hf_config, FishOmniConfig) and hf_config.is_thinker_only:
-            return FISH_REALTIME_THINKER_PIPELINE
-        archs = getattr(hf_config, "architectures", None) or ()
-        if "FishOmniModel" in archs and getattr(hf_config, "audio_decoder_config", None) is None:
-            return FISH_REALTIME_THINKER_PIPELINE
+    if hf_config is None:
+        return FISH_OMNI_PIPELINE
+    if not isinstance(hf_config, FishOmniConfig) and getattr(hf_config, "model_type", None) != "fish_omni":
+        return None
+    if isinstance(hf_config, FishOmniConfig) and hf_config.is_thinker_only:
+        return FISH_REALTIME_THINKER_PIPELINE
+    archs = getattr(hf_config, "architectures", None) or ()
+    if "FishOmniModel" in archs and getattr(hf_config, "audio_decoder_config", None) is None:
+        return FISH_REALTIME_THINKER_PIPELINE
     return FISH_OMNI_PIPELINE
 
 

@@ -234,7 +234,7 @@ class OmniMambaHybridModelState(OmniModelState, MambaHybridModelState):
 
     def __init__(self, vllm_config: Any, model: Any, encoder_cache: Any, device: torch.device) -> None:
         super().__init__(vllm_config, model, encoder_cache, device)
-        max_slots = int(getattr(vllm_config.scheduler_config, "max_num_seqs", 64))
+        max_slots = int(getattr(vllm_config.scheduler_config, "max_num_seqs", 64)) * 2
         self.hybrid_checkpoint_pool = HybridCheckpointPool(max_slots=max_slots)
         self._mamba_live_state_tensors: list[torch.Tensor] = []
         self._mamba_tensor_group_ids: list[int] = []

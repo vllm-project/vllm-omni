@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -207,16 +208,17 @@ async def test_duplex_session_eager_draft_rollback_promote_and_barge_in():
     assert acts3[0].checkpoint_directives[CHECKPOINT_PAUSE_AND_PARK_KEY] is True
     assert acts3[0].checkpoint_directives[CHECKPOINT_RESTORE_TAG_KEY] == "floor"
 
-    # Step 4: Second EAGER_END + pre-synthesized audio held in gate.
+    # Step 4: Second EAGER_END saves C_turn in its own dual-tag slot + holds pre-synthesized audio.
     _, acts4 = await sess.on_client_audio(np.zeros(3200, dtype=np.float32))
     assert acts4[0].kind == "start_eager_draft"
+    assert acts4[0].checkpoint_directives[CHECKPOINT_SAVE_TAG_KEY] == "turn"
     sess.on_thinker_delta("ok</think>Hello world!", token_ids=[10, 11])
     sess.on_tts_audio_chunk(b"AUDIO_FRAME_1")
 
-    # Step 5: TURN_END -> instantaneous promote flushing pre-synthesized audio + SAVE C_turn!
+    # Step 5: TURN_END -> instantaneous promote flushing pre-synthesized audio (C_turn already saved)!
     _, acts5 = await sess.on_client_audio(np.zeros(3200, dtype=np.float32))
     assert acts5[0].kind == "promote_eager_draft"
-    assert acts5[0].checkpoint_directives[CHECKPOINT_SAVE_TAG_KEY] == "turn"
+    assert CHECKPOINT_SAVE_TAG_KEY not in acts5[0].checkpoint_directives
     assert acts5[0].promoted_release is not None
     assert acts5[0].promoted_release.text_chunks == ("Hello world!",)
     assert acts5[0].promoted_release.audio_chunks == (b"AUDIO_FRAME_1",)
@@ -567,7 +569,7 @@ def test_data_plane_project_unwraps_model_channel_outputs_and_stage_routing():
     assert events[0]["text"] == "Hello!"
     assert events[0]["data_plane_request_id"] == rid
     assert events[0]["model_turn_id"] == 2
-    assert events[0]["sample_rate_hz"] == 24000
+    assert events[0]["sample_rate_hz"] == 44100
     assert events[0]["end_of_turn"] is False
 
     audio_out = SimpleNamespace(
@@ -685,25 +687,27 @@ async def test_atd_timeout_drops_stale_output_without_polluting_next_chunk():
     state._active_stage_port = _SlowThenFastPort()  # type: ignore[assignment]
     state._active_session = SimpleNamespace(session_id="sess-timeout")
 
-    # Chunk 0 times out cleanly without hanging.
+    # Chunk 0 times out cleanly without hanging and rotates to a fresh ATD sidecar generation.
     timed_out_logits = await state._score_atd_chunk_via_stage(np.zeros((128, 300), dtype=np.float32), False, 0)
     assert torch.all(timed_out_logits == 0.0)
-    req_id = submitted_reqs[0]
-    assert state._atd_dropped_count.get(req_id) == 1
+    req_id_0 = submitted_reqs[0]
+    assert state._atd_reset_generation == 1
 
-    # Chunk 1 starts; late chunk-0 output arrives first and MUST be discarded, then chunk-1 output resolves.
+    # Chunk 1 starts on a new request_id; late chunk-0 output arrives first and MUST be discarded.
     task1 = asyncio.create_task(state._score_atd_chunk_via_stage(np.zeros((128, 300), dtype=np.float32), False, 1))
     await asyncio.sleep(0.01)
+    req_id_1 = submitted_reqs[1]
+    assert req_id_1 != req_id_0
     # Deliver stale chunk-0 result (high score on stale_tid).
     state.resolve_atd_output(
-        SimpleNamespace(request_id=req_id, outputs=[SimpleNamespace(logprobs=[{stale_tid: -0.1}])]),
-        request_id=req_id,
+        SimpleNamespace(request_id=req_id_0, outputs=[SimpleNamespace(logprobs=[{stale_tid: -0.1}])]),
+        request_id=req_id_0,
     )
     assert not task1.done()
     # Deliver fresh chunk-1 result (high score on fresh_tid).
     state.resolve_atd_output(
-        SimpleNamespace(request_id=req_id, outputs=[SimpleNamespace(logprobs=[{fresh_tid: -0.2}])]),
-        request_id=req_id,
+        SimpleNamespace(request_id=req_id_1, outputs=[SimpleNamespace(logprobs=[{fresh_tid: -0.2}])]),
+        request_id=req_id_1,
     )
     fresh_logits = await task1
     assert int(torch.argmax(fresh_logits).item()) == 5
@@ -1068,6 +1072,25 @@ def test_dac_44k_model_outputs_tensor_sr_and_partial_router_isolation():
     assert events[0]["audio_duration_ms"] == pytest.approx(100.0, abs=0.5)
     assert encoded_calls[-1] == 44100
 
+    # 2b. Second cumulative DAC delivery ([4410, 4410] = 8820 total samples) must
+    # slice ONLY the new 4410-sample delta (100 ms), never re-emitting sample 0..4410.
+    dac_out_2 = SimpleNamespace(
+        request_id=rid,
+        stage_id=3,
+        finished=True,
+        outputs=[],
+        multimodal_output={
+            "model_outputs": [
+                torch.ones(4410, dtype=torch.float32) * 0.1,
+                torch.ones(4410, dtype=torch.float32) * 0.2,
+            ],
+            "sr": [torch.tensor(44100, dtype=torch.int32)],
+        },
+    )
+    events_2 = list(plugin._fish_data_plane.project({"data_plane_outputs": [dac_out_2]}))
+    assert len(events_2) == 1
+    assert events_2[0]["audio_duration_ms"] == pytest.approx(100.0, abs=0.5)
+
     # 3. EagerDraftGate holding + promotion preserves 44.1 kHz sample rate.
     state.coordinator.eager_gate.start_draft(draft_id="d-44k", epoch=1)
     held_events = list(plugin._fish_data_plane.project({"data_plane_outputs": [dac_out]}))
@@ -1079,3 +1102,695 @@ def test_dac_44k_model_outputs_tensor_sr_and_partial_router_isolation():
     assert promoted_ev["sample_rate_hz"] == 44100
     assert promoted_ev["audio_duration_ms"] == pytest.approx(100.0, abs=0.5)
     assert encoded_calls[-1] == 44100
+
+
+@pytest.mark.asyncio
+async def test_third_round_review_regressions_all_ten():
+    """Real non-mocked regressions for all 10 third-round Toxic Review findings."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import pybase64 as base64
+
+    from vllm_omni.engine.duplex.config import DuplexPlaybackView
+    from vllm_omni.engine.duplex.contracts import (
+        DuplexFence,
+        DuplexStageRequestContext,
+        DuplexStageSubmission,
+        duplex_ephemeral_stage_request_id,
+    )
+    from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext
+    from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator
+    from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
+    from vllm_omni.entrypoints.openai.protocol.audio import CreateAudio
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import (
+        FishRealtimeDuplexAction,
+        FishRealtimeDuplexPlugin,
+        FishRealtimePcmBuffer,
+        FishRealtimeSessionState,
+    )
+    from vllm_omni.model_executor.stage_input_processors.fish_realtime import thinker2s2pro
+
+    # --- Bug #2: Real AudioMixin encoder + DuplexDataPlaneContext -> bit-exact 44.1 kHz PCM silence ---
+    mixin = AudioMixin()
+
+    def _real_encode_audio(audio: object, sr: int, fmt: str, speed: float | None) -> str:
+        resp = mixin.create_audio(
+            CreateAudio(
+                audio_tensor=np.asarray(audio, dtype=np.float32),
+                sample_rate=int(sr),
+                response_format=str(fmt),
+                speed=float(speed) if speed is not None else 1.0,
+                base64_encode=True,
+            )
+        )
+        assert resp.audio_metadata is not None and resp.audio_metadata.format == "pcm"
+        return str(resp.audio_data)
+
+    plugin = FishRealtimeDuplexPlugin(_real_encode_audio)
+    plugin.configure_pipeline(FISH_REALTIME_DUPLEX_PIPELINE)
+    assert not hasattr(plugin, "_session_states")  # Bug #9: single source of truth in DataPlane
+
+    rid_sil = duplex_ephemeral_stage_request_id(DuplexFence(session_id="sess-sil", epoch=1, turn_id=1), stage_id=0)
+    dp_ctx = DuplexDataPlaneContext(response_format="pcm", speed=1.0, modalities=("audio",))
+    silence_out = SimpleNamespace(
+        request_id=rid_sil,
+        stage_id=3,
+        finished=False,
+        outputs=[],
+        multimodal_output={
+            "model_outputs": [torch.zeros(4410, dtype=torch.float32)],
+            "sr": [torch.tensor(44100, dtype=torch.int32)],
+        },
+    )
+    sil_events = list(plugin._fish_data_plane.project({"data_plane_outputs": [silence_out]}, context=dp_ctx))
+    assert len(sil_events) == 1
+    assert sil_events[0]["audio_format"] == "pcm"
+    raw_pcm = base64.b64decode(str(sil_events[0]["audio_data"]))
+    assert len(raw_pcm) == 8820  # exact 4410 * 2 bytes, ZERO 44-byte RIFF header!
+    assert not raw_pcm.startswith(b"RIFF")
+    decoded = np.frombuffer(raw_pcm, dtype=np.int16)
+    assert decoded.size == 4410 and int(np.count_nonzero(decoded)) == 0
+
+    # --- Bug #4: Eager Draft early completion before TURN_END must NOT discard reply ---
+    tc_early = _ScriptedTurnController(
+        [
+            [TurnControllerOutput(TurnControllerEvent.TAKEN, chunk_index=0, onset_lookback_ms=320)],
+            [TurnControllerOutput(TurnControllerEvent.EAGER_END, chunk_index=1)],
+            [TurnControllerOutput(TurnControllerEvent.TURN_END, chunk_index=2)],
+        ]
+    )
+    state_early = FishRealtimeSessionState(tts_mode="sentence")
+    state_early.coordinator = FishRealtimeDuplexSession(tc_early, tts_mode="sentence")
+    plugin._fish_data_plane.bind_session_state("sess-early", state_early)
+    await state_early.coordinator.on_client_audio(np.full(5120, 0.1, dtype=np.float32))
+    await state_early.coordinator.on_client_audio(np.full(5120, 0.2, dtype=np.float32))
+    assert state_early.coordinator.turn_state == DuplexTurnState.EAGER_DRAFTING
+    assert state_early.coordinator.eager_gate.is_holding is True
+
+    rid_early = duplex_ephemeral_stage_request_id(DuplexFence(session_id="sess-early", epoch=1, turn_id=1), stage_id=0)
+    t_out = SimpleNamespace(
+        request_id=rid_early,
+        stage_id=0,
+        finished=True,
+        outputs=[SimpleNamespace(text="plan</think>北京。", token_ids=[1, 2])],
+    )
+    a_out = SimpleNamespace(
+        request_id=rid_early,
+        stage_id=3,
+        finished=True,
+        outputs=[],
+        multimodal_output={"model_outputs": [torch.zeros(4410, dtype=torch.float32)], "sr": [torch.tensor(44100)]},
+    )
+    early_ev = list(plugin._fish_data_plane.project({"data_plane_outputs": [t_out, a_out]}, context=dp_ctx))
+    assert early_ev == []  # still held behind gate!
+    assert state_early.coordinator.turn_state == DuplexTurnState.EAGER_DRAFTING
+    assert state_early.coordinator.eager_gate.is_holding is True
+    assert state_early._pending_post_turn_actions == []
+
+    _, turn_end_acts = await state_early.coordinator.on_client_audio(np.zeros(5120, dtype=np.float32))
+    kinds = [a.kind for a in turn_end_acts]
+    assert kinds == ["promote_eager_draft", "strip_think_history"]
+    rel = turn_end_acts[0].promoted_release
+    assert rel is not None and rel.is_complete is True
+    prom_ev = plugin._fish_data_plane.build_promoted_release_event(
+        rel, request_id=rid_early, model_turn_id=1, response_format="pcm"
+    )
+    assert prom_ev is not None
+    assert prom_ev["text"] == "北京。"
+    assert prom_ev["end_of_turn"] is True and prom_ev["audio_complete"] is True
+    assert not base64.b64decode(str(prom_ev["audio_data"])).startswith(b"RIFF")
+
+    # --- Bug #5: RESUMED must NOT drop the 320 ms chunk (4-chunk amplitude check) ---
+    tc_res = _ScriptedTurnController(
+        [
+            [TurnControllerOutput(TurnControllerEvent.TAKEN, chunk_index=0, onset_lookback_ms=320)],
+            [TurnControllerOutput(TurnControllerEvent.EAGER_END, chunk_index=1)],
+            [TurnControllerOutput(TurnControllerEvent.RESUMED, chunk_index=2)],
+            [TurnControllerOutput(TurnControllerEvent.TURN_END, chunk_index=3)],
+        ]
+    )
+    sess_res = FishRealtimeDuplexSession(tc_res, tts_mode="sentence")
+    committed_pcms: list[np.ndarray] = []
+    for amp in (0.1, 0.2, 0.3, 0.4):
+        _, acts = await sess_res.on_client_audio(np.full(5120, amp, dtype=np.float32))
+        for a in acts:
+            if a.kind in ("prefill_audio_block", "commit_user_turn") and a.pcm is not None and a.pcm.size > 0:
+                committed_pcms.append(a.pcm)
+    all_pcm = np.concatenate(committed_pcms)
+    unique_amps = sorted({round(float(x), 1) for x in all_pcm})
+    assert unique_amps == [0.1, 0.2, 0.3, 0.4]
+    assert all_pcm.size == 4 * 5120
+
+    # --- Bug #6: Real DuplexPlaybackView played_ms/committed_ms barge-in truncation ---
+    tc_b = _ScriptedTurnController(
+        [[TurnControllerOutput(TurnControllerEvent.TAKEN, chunk_index=0, onset_lookback_ms=320)]]
+    )
+    state_b = FishRealtimeSessionState(tts_mode="sentence")
+    state_b.coordinator = FishRealtimeDuplexSession(tc_b, tts_mode="sentence")
+    state_b.coordinator.turn_state = DuplexTurnState.ASSISTANT_PLAYING
+    state_b.coordinator.assistant_playing = True
+    state_b.coordinator.on_thinker_delta("secret</think>一二三四五六七八九十。")
+    fake_sess = SimpleNamespace(
+        session_id="sess-pb",
+        active_response_id="resp-1",
+        active_request_id="req-pb",
+        turn_id=1,
+        config=SimpleNamespace(response_format="pcm", speed=None, modalities=("text", "audio")),
+        playback_for_response=lambda _rid: DuplexPlaybackView(
+            generated_ms=2000, sent_ms=2000, played_ms=0, committed_ms=0
+        ),
+    )
+    cp_res = await plugin.step_control_plane_audio(
+        state_b,
+        SimpleNamespace(turn_controller_stage_id=lambda: None),  # type: ignore[arg-type]
+        {"audio": np.ones(5120, dtype=np.float32) * 0.1, "format": "pcm_f32le"},
+        assistant_playing=True,
+        session=fake_sess,
+    )
+    b_acts = cp_res["fish_realtime_actions"]
+    assert isinstance(b_acts, list) and b_acts[0].kind == "barge_in"
+    assert b_acts[0].history_text == "<|im_start|>assistant\n<|im_end|>\n"  # 0 ms heard -> empty text!
+
+    # Partial playback (50% heard) truncates proportionally.
+    state_b.coordinator.output_router.reset(starts_in_think=False)
+    state_b.coordinator.on_thinker_delta("一二三四五六七八九十")
+    half = state_b.coordinator.truncate_spoken_for_playback(
+        played_ms=1000, committed_ms=1000, generated_ms=2000, sent_ms=2000
+    )
+    assert half == "一二三四五"
+
+    # --- Bug #7: Per-audio-item audio_advance_cache preserved when batching prefill + eager draft ---
+    plan_multi = plugin.plan_append(
+        request_id="req-m",
+        fence=DuplexFence(session_id="sess-m", epoch=1, turn_id=1),
+        session_config={},
+        runtime_config={},
+        seq=0,
+        turn_seq=0,
+        payload={
+            "fish_realtime_actions": [
+                FishRealtimeDuplexAction(
+                    kind="prefill_audio_block",
+                    epoch=1,
+                    pcm=np.ones(16000, dtype=np.float32),
+                    advance_encoder_cache=True,
+                ),
+                FishRealtimeDuplexAction(
+                    kind="start_eager_draft",
+                    epoch=1,
+                    pcm=np.ones(4480, dtype=np.float32),
+                    advance_encoder_cache=False,
+                ),
+            ]
+        },
+        final=False,
+        sampling_params=None,
+    )
+    assert plan_multi.prompt["mm_processor_kwargs"]["audio_advance_cache"] == [True, False]
+
+    # --- Bug #8: FishRealtimePcmBuffer.prepare_commit reports accurate byte_count ---
+    pcm_buf = FishRealtimePcmBuffer()
+    pcm_buf.prepare_append(
+        {"audio": b"\x00" * 10240, "format": "pcm16"},
+        operation_id="op-c1",
+        chunk_period_ms=320,
+        allow_emit=False,
+    )
+    assert pcm_buf.pending_byte_count == 10240
+    res_commit = pcm_buf.prepare_commit(operation_id="op-commit", chunk_period_ms=320)
+    assert res_commit.byte_count == 10240
+    assert pcm_buf.pending_byte_count == 0
+
+    # --- Bug #3: S2-Pro close_only + queue_close_after termination protocol ---
+    req_st = SimpleNamespace(request_id="req-s2-close")
+    p1 = plugin.plan_partial_stage_output(
+        None,
+        0,
+        0,
+        SimpleNamespace(outputs=[SimpleNamespace(text="plan</think>中国的首都是北京。")], finished=False),
+        req_st,
+    )
+    assert p1 is not None and p1.close_only is False and p1.is_final_update is False
+    p2 = plugin.plan_partial_stage_output(
+        None,
+        0,
+        0,
+        SimpleNamespace(outputs=[SimpleNamespace(text="plan</think>中国的首都是北京。")], finished=True),
+        req_st,
+    )
+    assert p2 is not None and p2.close_only is True and p2.is_final_update is True
+    assert getattr(p2.output, "finished", False) is True
+
+    class _FakeS2Tok:
+        unk_token_id = 0
+        _sp = {"<|im_start|>": 10, "<|im_end|>": 11, "<|voice|>": 12}
+
+        def convert_tokens_to_ids(self, tok: str) -> int:
+            return self._sp.get(tok, 0)
+
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            del add_special_tokens
+            return [20] * len(text)
+
+    close_prompts = thinker2s2pro([p2.output], prompt={"additional_information": {"_tts_tokenizer": _FakeS2Tok()}})
+    assert len(close_prompts) == 1
+    assert close_prompts[0]["additional_information"]["fish_tts_close_only"] == [True]
+    assert close_prompts[0]["additional_information"]["max_new_tokens"] == [1]
+
+    # --- Bug #10: ATD timeout rotates generation so lost frame never cascades to next frame ---
+    closed_atd: list[str] = []
+    submitted_atd: list[str] = []
+
+    class _TimeoutPort:
+        def turn_controller_stage_id(self) -> int:
+            return 1
+
+        def sampling_defaults(self) -> tuple[object, ...]:
+            return (None, None)
+
+        async def submit_turn_controller(
+            self, ctx: DuplexStageRequestContext, prompt: Any, *, already_submitted: bool
+        ) -> Any:
+            del prompt, already_submitted
+            submitted_atd.append(ctx.request_id)
+            return SimpleNamespace(request_id=ctx.request_id, stage_id=1, replica_id=0)
+
+        async def close_turn_controller(self, request_id: str, *, abort: bool = True) -> None:
+            del abort
+            closed_atd.append(request_id)
+
+    st_to = FishRealtimeSessionState(atd_timeout_s=0.05)
+    st_to._active_stage_port = _TimeoutPort()  # type: ignore[assignment]
+    st_to._active_session = SimpleNamespace(session_id="sess-to")
+    # Frame 1 times out and its output is permanently lost.
+    out_to = await st_to._score_atd_chunk_via_stage(np.zeros((128, 300), dtype=np.float32), False, 0)
+    assert out_to.shape == (8,)
+    assert len(closed_atd) == 1 and closed_atd[0] == submitted_atd[0]
+    # Frame 2 gets a brand-new generation req_id and resolves immediately.
+    task2 = asyncio.create_task(st_to._score_atd_chunk_via_stage(np.zeros((128, 300), dtype=np.float32), False, 1))
+    await asyncio.sleep(0.01)
+    assert len(submitted_atd) == 2 and submitted_atd[1] != submitted_atd[0]
+    from vllm_omni.model_executor.models.fish_realtime.decode_chain import DEFAULT_TURN_TOKEN_IDS
+
+    st_to.resolve_atd_output(
+        SimpleNamespace(
+            request_id=submitted_atd[1],
+            outputs=[SimpleNamespace(logprobs=[{DEFAULT_TURN_TOKEN_IDS[0]: -0.2}])],
+        ),
+        request_id=submitted_atd[1],
+    )
+    out_ok = await task2
+    assert float(out_ok[0]) == pytest.approx(-0.2, abs=1e-4)
+
+    # --- Bug #1: DuplexOrchestrator.submit(resumable=True) preprocesses multimodal Thinker prompt ---
+    built_calls: list[tuple[int, bool]] = []
+
+    class _FakePool:
+        stage_vllm_config = SimpleNamespace(model_config=SimpleNamespace())
+
+        def bind_request_to_replica(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        async def submit_initial(self, *_a: Any, **_kw: Any) -> int:
+            return 0
+
+    from vllm_omni.engine.duplex_orchestrator import DuplexOrchestratorRequestState
+
+    fake_orch = DuplexOrchestrator.__new__(DuplexOrchestrator)
+    req_state_mm = DuplexOrchestratorRequestState(
+        request_id="req-mm-resumable",
+        prompt={},
+        sampling_params_list=[None, None, None, None],
+        final_stage_id=3,
+        entry_stage_id=0,
+        request_timestamp=0.0,
+        session_owned=True,
+        session_id="sess-mm",
+        fence=DuplexFence(session_id="sess-mm", epoch=1, turn_id=1),
+        config_generation=0,
+    )
+    fake_orch.request_states = {"req-mm-resumable": req_state_mm}
+    fake_orch.stage_pools = [_FakePool()]  # type: ignore[assignment]
+    fake_orch.session_manager = SimpleNamespace(register_request=lambda *_a: None)  # type: ignore[assignment]
+    fake_orch.async_chunk = False
+    fake_orch._window_replicas = {}
+    fake_orch._session_route = lambda *_a: None  # type: ignore[assignment]
+    fake_orch._register_running_request = lambda *_a: None  # type: ignore[assignment]
+    fake_orch._prewarm_downstream_stages = lambda *_a: asyncio.sleep(0)  # type: ignore[assignment]
+
+    async def _fake_build(req_id: str, stage_id: int, prompt: dict[str, Any], params: Any, **kw: Any) -> Any:
+        del prompt, params
+        built_calls.append((stage_id, bool(kw.get("resumable"))))
+        return SimpleNamespace(request_id=req_id, prompt_token_ids=[1, 2, 3], mm_features=["mm0"])
+
+    fake_orch._build_next_stage_request = _fake_build  # type: ignore[assignment]
+    ctx_sub = DuplexStageRequestContext(
+        request_id="req-mm-resumable",
+        session_id="sess-mm",
+        fence=DuplexFence(session_id="sess-mm", epoch=1, turn_id=1),
+        stage_id=0,
+        final_stage_id=3,
+        config_generation=0,
+        sampling_params=(None, None, None, None),
+    )
+    sub = DuplexStageSubmission(
+        context=ctx_sub,
+        prompt={
+            "prompt": "<|audio_start|><|audio_pad|><|audio_end|>",
+            "multi_modal_data": {"audio": [(np.zeros(16000, dtype=np.float32), 16000)]},
+            "additional_information": {"tts_model": "/models/s2-pro"},
+        },
+        already_submitted=False,
+        resumable=True,
+    )
+    await fake_orch.submit(sub)
+    assert built_calls == [(0, True)]
+    assert fake_orch.request_states["req-mm-resumable"].prompt == {
+        "additional_information": {"tts_model": "/models/s2-pro"}
+    }
+    assert fake_orch.request_states["req-mm-resumable"].mm_features == ["mm0"]
+
+    # Bug #9 cleanup verification
+    plugin._fish_data_plane.close_session("sess-pb")
+    assert state_b._active_session is None and state_b._active_stage_port is None
+
+
+@pytest.mark.asyncio
+async def test_round4_regressions_multiturn_cursor_late_draft_barge_in_dedup_and_playback_ack():
+    """Regression suite covering Round-4 Toxic Review + Full-Duplex Framework alignment fixes."""
+    from vllm.v1.request import RequestStatus
+
+    from vllm_omni.core.sched.hybrid_checkpoint import HybridCheckpointCoordinator
+    from vllm_omni.engine.duplex.config import DuplexTurnState
+    from vllm_omni.engine.duplex.contracts import DuplexFence, duplex_resource_request_id
+    from vllm_omni.engine.duplex.plugin import DuplexDataPlaneContext
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import (
+        FishRealtimeDuplexPlugin,
+        FishRealtimeDuplexSession,
+        FishRealtimeSessionState,
+    )
+    from vllm_omni.outputs import OmniRequestOutput
+    from vllm_omni.outputs.duplex import attach_duplex_output_decision
+
+    # 1. Cumulative multi-turn cursor survives begin_request() + prefill-only + Turn 2 without Turn 1/<think> leak.
+    plugin = FishRealtimeDuplexPlugin(lambda *_a: "B64")
+    plugin.thinker_stage_id = 0
+    plugin.tts_stage_id = 2
+    plugin.audio_stage_id = 3
+    plugin._fish_data_plane.thinker_stage_id = 0
+    plugin._fish_data_plane.audio_stage_id = 3
+
+    rid = duplex_resource_request_id(DuplexFence(session_id="sess-r4", epoch=1, turn_id=1), "thinker")
+    state = FishRealtimeSessionState(tts_mode="sentence")
+    plugin._fish_data_plane.bind_session_state("sess-r4", state)
+    req_state = SimpleNamespace(
+        request_id=rid,
+        streaming=SimpleNamespace(segment=lambda _sid: SimpleNamespace(finished=True)),
+        skip_legacy_stage_forward=False,
+    )
+    dp_ctx = DuplexDataPlaneContext(response_format="pcm", speed=None, modalities=("text", "audio"))
+
+    # Prefill-only segment #1: decide_output pops FIFO queue even when ModelChannel forces output.finished=False!
+    plugin._fish_data_plane._enqueue_segment_kind(rid, "prefill")
+    plugin._fish_data_plane.begin_request(rid)
+    raw_pre = SimpleNamespace(request_id=rid, stage_id=0, finished=False, outputs=[SimpleNamespace(text="你")])
+    assert plugin.plan_partial_stage_output(None, 0, 0, raw_pre, req_state) is None
+    dec_pre = plugin.decide_output(
+        stage_id=0,
+        final_stage_id=3,
+        segment_finished=True,
+        segment_token_ids=(),
+        segment_output_metadata={},
+        output=raw_pre,
+    )
+    assert dec_pre is not None and dec_pre.metadata.get("prefill_only") is True
+    assert plugin._fish_data_plane._peek_segment_kind(rid) is None
+    eo_pre = attach_duplex_output_decision(
+        OmniRequestOutput.from_stage_output(raw_pre, request_id=rid, stage_id=0, final_output_type="text"),
+        dec_pre,
+    )
+    eo_pre.finished = False  # Simulates ModelChannel._build_stage_output() on intermediate stage 0
+    assert list(plugin._fish_data_plane.project({"data_plane_outputs": [eo_pre]}, context=dp_ctx)) == []
+
+    # Turn 1 generation (cumulative raw_text includes prefill dummy token "你").
+    state.coordinator.turn_state = DuplexTurnState.ASSISTANT_GENERATING
+    state.coordinator.output_router.reset(starts_in_think=True)
+    plugin._fish_data_plane.begin_request(rid)  # Must NOT reset _seen_raw_len back to 0!
+    raw_t1 = SimpleNamespace(
+        request_id=rid,
+        stage_id=0,
+        finished=False,
+        outputs=[SimpleNamespace(text="你思考中</think>北京。")],
+    )
+    plan_t1 = plugin.plan_partial_stage_output(None, 0, 0, raw_t1, req_state)
+    assert plan_t1 is not None and plan_t1.output.outputs[0].text == "北京。"
+    ev_t1 = list(plugin._fish_data_plane.project({"data_plane_outputs": [raw_t1]}, context=dp_ctx))
+    assert "".join(str(e.get("text", "")) for e in ev_t1) == "北京。"
+
+    # Turn 2 generation on SAME resumable request_id after another begin_request() call.
+    state.coordinator.output_router.reset(starts_in_think=True)
+    plugin._fish_data_plane.begin_request(rid)
+    raw_t2 = SimpleNamespace(
+        request_id=rid,
+        stage_id=0,
+        finished=False,
+        outputs=[SimpleNamespace(text="你思考中</think>北京。第二轮思考</think>故宫。")],
+    )
+    plan_t2 = plugin.plan_partial_stage_output(None, 0, 0, raw_t2, req_state)
+    assert plan_t2 is not None and plan_t2.output.outputs[0].text == "故宫。"
+    ev_t2 = list(plugin._fish_data_plane.project({"data_plane_outputs": [raw_t2]}, context=dp_ctx))
+    assert "".join(str(e.get("text", "")) for e in ev_t2) == "故宫。"
+    assert "</think>" not in "".join(str(e.get("text", "")) for e in ev_t2)
+
+    # 2. Dual-tag HybridCheckpointCoordinator keeps C_floor AND C_turn simultaneously during eager draft.
+    coord = HybridCheckpointCoordinator(max_slots=4)
+    fake_req = SimpleNamespace(
+        request_id="req-dual",
+        prompt_token_ids=[1, 2, 3, 4],
+        _all_token_ids=[1, 2, 3, 4],
+        _output_token_ids=[],
+        num_prompt_tokens=4,
+        num_tokens=4,
+        num_computed_tokens=4,
+        num_cached_tokens=0,
+        num_output_placeholders=0,
+        spec_token_ids=[],
+        status=RequestStatus.WAITING_FOR_STREAMING_REQ,
+        hybrid_checkpoint=None,
+    )
+    kv_mgr = SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=[]))
+    coord.arm_save("req-dual", tag="floor")
+    op_floor = coord.emit_save_op_if_segment_prefill_complete(fake_req, post_step_computed_tokens=4)
+    assert op_floor is not None and op_floor.tag == "floor"
+    fake_req.prompt_token_ids = [1, 2, 3, 4, 5, 6]
+    fake_req.num_prompt_tokens = 6
+    coord.arm_save("req-dual", tag="turn")
+    op_turn = coord.emit_save_op_if_segment_prefill_complete(fake_req, post_step_computed_tokens=6)
+    assert op_turn is not None and op_turn.tag == "turn" and op_turn.slot_id != op_floor.slot_id
+    # Both tags coexist; restoring floor invalidates turn and frees its slot cleanly.
+    assert coord.get_record("req-dual", tag="floor") is not None
+    assert coord.get_record("req-dual", tag="turn") is not None
+    op_rest = coord.prepare_restore(fake_req, kv_mgr, tag="floor")
+    assert op_rest.tag == "floor" and coord.get_record("req-dual", tag="turn") is None
+
+    # 3. Late DAC final arriving AFTER RESUMED must emit zero audio and keep turn_state=USER_SPEAKING.
+    state.coordinator.turn_state = DuplexTurnState.USER_SPEAKING
+    late_dac = SimpleNamespace(
+        request_id=rid,
+        stage_id=3,
+        finished=True,
+        outputs=[SimpleNamespace(text="")],
+        multimodal_output={"audio": np.ones(4410, dtype=np.float32) * 0.1, "sr": 44100},
+    )
+    assert list(plugin._fish_data_plane.project({"data_plane_outputs": [late_dac]}, context=dp_ctx)) == []
+    assert state.coordinator.turn_state == DuplexTurnState.USER_SPEAKING
+
+    # 4. Barge-in onset PCM must NEVER be duplicated into the subsequent prefill_audio_block.
+    script_bi = [
+        [TurnControllerOutput(TurnControllerEvent.TAKEN, chunk_index=0, onset_lookback_ms=640)],
+        [TurnControllerOutput(TurnControllerEvent.SPEAK, chunk_index=1)],
+        [TurnControllerOutput(TurnControllerEvent.SPEAK, chunk_index=2)],
+        [TurnControllerOutput(TurnControllerEvent.SPEAK, chunk_index=3)],
+        [TurnControllerOutput(TurnControllerEvent.SPEAK, chunk_index=4)],
+    ]
+    sess_bi = FishRealtimeDuplexSession(_ScriptedTurnController(script_bi))
+    sess_bi.turn_state = DuplexTurnState.ASSISTANT_PLAYING
+    sess_bi.assistant_playing = True
+    # Fill lookback with distinct values 5.0, 6.0 before barge-in, then feed 7.0, 8.0, 9.0, 10.0.
+    sess_bi.lookback.append(np.full(5120, 5.0, dtype=np.float32))
+    _, acts_bi = await sess_bi.on_client_audio(np.full(5120, 6.0, dtype=np.float32), played_text_on_barge_in="前")
+    assert len(acts_bi) == 1 and acts_bi[0].kind == "barge_in"
+    assert acts_bi[0].pcm is not None and np.allclose(acts_bi[0].pcm[:5120], 5.0)
+    assert np.allclose(acts_bi[0].pcm[5120:], 6.0)
+    prefill_blocks: list[np.ndarray] = []
+    for val in (7.0, 8.0, 9.0, 10.0):
+        _, acts_next = await sess_bi.on_client_audio(np.full(5120, val, dtype=np.float32))
+        for a in acts_next:
+            if a.kind == "prefill_audio_block" and a.pcm is not None:
+                prefill_blocks.append(a.pcm)
+    assert len(prefill_blocks) == 1
+    assert not np.any(np.isclose(prefill_blocks[0], 5.0))
+    assert not np.any(np.isclose(prefill_blocks[0], 6.0))
+    assert np.allclose(prefill_blocks[0][:5120], 7.0)
+
+    # 5. Honest Playback ACK truncation: Thinker running ahead of TTS must NOT claim all 11 chars at 100ms.
+    sess_pb = FishRealtimeDuplexSession(_ScriptedTurnController([]))
+    sess_pb.on_thinker_delta("</think>一二三四五六七八九十。")
+    # Two 100ms chunks arrive while audio is still streaming (not complete yet).
+    sess_pb.on_tts_audio_chunk(b"\x00\x00" * 4410, sample_rate_hz=44100)
+    sess_pb.on_tts_audio_chunk(b"\x00\x00" * 4410, sample_rate_hz=44100)
+    trunc_streaming = sess_pb.truncate_spoken_for_playback(played_ms=100, generated_ms=200)
+    assert len(trunc_streaming) < 5
+    # Once audio is marked complete at 200ms total, 100ms played -> ~half of 11 chars (5 or 6), never 11.
+    sess_pb.mark_audio_turn_complete()
+    trunc_done = sess_pb.truncate_spoken_for_playback(played_ms=100, generated_ms=200)
+    assert 4 <= len(trunc_done) <= 7
+
+    # 6. Resident interruption_payload() preserves Thinker KV+GDN request and emits interruption_completed.
+    inter = plugin.interruption_payload()
+    assert inter is not None and inter.get("resident_interruption") is True
+    plan_inter = plugin.plan_append(
+        request_id=rid,
+        fence=DuplexFence(session_id="sess-r4", epoch=1, turn_id=2),
+        session_config={},
+        runtime_config={},
+        seq=2,
+        turn_seq=2,
+        payload=inter,
+        final=False,
+        sampling_params=None,
+    )
+    assert plan_inter.prompt["additional_information"]["fish_resident_interruption"] is True
+    assert CHECKPOINT_PAUSE_AND_PARK_KEY not in plan_inter.prompt["additional_information"]
+    raw_inter = SimpleNamespace(request_id=rid, stage_id=0, finished=False, outputs=[SimpleNamespace(text="x")])
+    dec_inter = plugin.decide_output(
+        stage_id=0,
+        final_stage_id=3,
+        segment_finished=True,
+        segment_token_ids=(),
+        segment_output_metadata={},
+        output=raw_inter,
+    )
+    assert dec_inter is not None and dec_inter.metadata.get("interruption_completed") is True
+    eo_inter = attach_duplex_output_decision(
+        OmniRequestOutput.from_stage_output(raw_inter, request_id=rid, stage_id=0, final_output_type="text"),
+        dec_inter,
+    )
+    eo_inter.finished = False
+    state.coordinator.turn_state = DuplexTurnState.USER_SPEAKING
+    ev_inter = list(
+        plugin._fish_data_plane.project(
+            {"data_plane_outputs": [eo_inter]},
+            context=SimpleNamespace(response_format="pcm", speed=None, modalities=("text", "audio"), model_turn_id=2),
+        )
+    )
+    assert len(ev_inter) == 1 and ev_inter[0]["interruption_completed"] is True and ev_inter[0]["model_turn_id"] == 2
+
+    # 7. BG_SPEAK while IDLE opens USER_SPEAKING so turns without EV_TAKEN are never dropped.
+    tc_speak = _ScriptedTurnController(
+        [
+            [TurnControllerOutput(TurnControllerEvent.SPEAK, chunk_index=0)],
+            [TurnControllerOutput(TurnControllerEvent.EAGER_END, chunk_index=1)],
+            [TurnControllerOutput(TurnControllerEvent.TURN_END, chunk_index=2)],
+        ]
+    )
+    sess_speak = FishRealtimeDuplexSession(tc_speak, tts_mode="sentence")
+    _, acts_s0 = await sess_speak.on_client_audio(np.full(5120, 0.25, dtype=np.float32))
+    assert sess_speak.turn_state == DuplexTurnState.USER_SPEAKING
+    _, acts_s1 = await sess_speak.on_client_audio(np.full(5120, 0.25, dtype=np.float32))
+    assert any(a.kind == "start_eager_draft" for a in acts_s1)
+    assert sess_speak.turn_state == DuplexTurnState.EAGER_DRAFTING
+
+    # 8. Post-completion barge-in reads last_response_id playback cursor & cancels deferred strip_think_history.
+    from vllm_omni.engine.duplex.config import DuplexPlaybackView
+
+    tc_post = _ScriptedTurnController(
+        [
+            [TurnControllerOutput(TurnControllerEvent.TAKEN, chunk_index=0, onset_lookback_ms=320)],
+        ]
+    )
+    state_post = FishRealtimeSessionState(tts_mode="sentence")
+    state_post.coordinator = FishRealtimeDuplexSession(tc_post, tts_mode="sentence")
+    state_post.coordinator.on_thinker_delta("</think>一二三四五六七八九十")
+    state_post.coordinator.on_tts_audio_chunk(b"\x00\x00" * 44100, sample_rate_hz=44100)  # 1000ms
+    state_post.coordinator.mark_audio_turn_complete()
+    state_post._pending_post_turn_actions.append(state_post.coordinator.on_assistant_turn_complete())
+    fake_post_sess = SimpleNamespace(
+        session_id="sess-post-bi",
+        active_response_id=None,
+        last_response_id="resp-done",
+        active_request_id="req-post-bi",
+        turn_id=2,
+        config=SimpleNamespace(response_format="pcm", speed=None, modalities=("text", "audio")),
+        playback_for_response=lambda rid_arg: (
+            DuplexPlaybackView(generated_ms=1000, sent_ms=1000, played_ms=500, committed_ms=500)
+            if rid_arg == "resp-done"
+            else None
+        ),
+    )
+    cp_post = await plugin.step_control_plane_audio(
+        state_post,
+        SimpleNamespace(turn_controller_stage_id=lambda: None),  # type: ignore[arg-type]
+        {"audio": np.ones(5120, dtype=np.float32) * 0.1, "format": "pcm_f32le"},
+        assistant_playing=True,
+        session=fake_post_sess,
+    )
+    post_acts = cp_post["control_plane_payload"]["control_plane_actions"]
+    assert [a.kind for a in post_acts] == ["barge_in"]
+    assert state_post._pending_post_turn_actions == []
+    assert post_acts[0].history_text == "<|im_start|>assistant\n一二三四五<|im_end|>\n"
+
+    # 9. Clean EOS without </think> promotes direct answer; length-truncated think never leaks.
+    r_direct = FishRealtimeOutputRouter(starts_in_think=True, tts_mode="sentence")
+    d1 = r_direct.feed("7乘以8", is_final=False)
+    assert d1.spoken_delta == "" and d1.tts_chunks == ()
+    d2 = r_direct.feed("等于56。", is_final=True, fallback_unclosed_think=True)
+    assert d2.spoken_delta == "7乘以8等于56。" and d2.tts_chunks == ("7乘以8等于56。",)
+    r_trunc = FishRealtimeOutputRouter(starts_in_think=True, tts_mode="sentence")
+    t_trunc = r_trunc.feed("仍在内部思考中", is_final=True, fallback_unclosed_think=False)
+    assert t_trunc.spoken_delta == "" and t_trunc.tts_chunks == ()
+
+    # 10. DuplexOrchestrator.abort_downstream_stages clears finished Stage 2/3 pools & OutputProcessor
+    #     so Turn 2+ DAC waveforms never accumulate and replay prior turns' audio.
+    from vllm_omni.engine.duplex_orchestrator import DuplexOrchestrator
+
+    aborted_pools: list[int] = []
+    cleared_ops: list[int] = []
+
+    class _FakeOutProc:
+        def __init__(self, sid: int) -> None:
+            self.sid = sid
+            self.request_states: dict[str, object] = {"req-mt": object()}
+
+        def abort_requests(self, rids: list[str], internal: bool = False) -> None:
+            del internal
+            for r in rids:
+                if self.request_states.pop(r, None) is not None:
+                    cleared_ops.append(self.sid)
+
+    class _FakePool:
+        def __init__(self, sid: int) -> None:
+            self.sid = sid
+            self.output_processor = _FakeOutProc(sid)
+
+        async def abort_requests(self, rids: list[str]) -> None:
+            if "req-mt" in rids:
+                aborted_pools.append(self.sid)
+
+    fake_orch = DuplexOrchestrator.__new__(DuplexOrchestrator)
+    fake_orch._is_auxiliary_stage = lambda sid: sid == 1  # type: ignore[method-assign]
+    fake_orch.stage_pools = [_FakePool(0), _FakePool(1), _FakePool(2), _FakePool(3)]
+    fake_req_state = SimpleNamespace(
+        request_id="req-mt",
+        final_stage_id=3,
+        stage_submit_ts={0: 1.0, 2: 1.1, 3: 1.2},
+        finished_stage_ids={2, 3},
+        streaming=SimpleNamespace(segments={0: object(), 2: object(), 3: object()}),
+    )
+    fake_orch.request_states = {"req-mt": fake_req_state}
+    await fake_orch.abort_downstream_stages("req-mt", from_stage_id=2)
+    assert aborted_pools == [2, 3]
+    assert cleared_ops == [2, 3]
+    assert fake_req_state.stage_submit_ts == {0: 1.0}
+    assert fake_req_state.finished_stage_ids == set()

@@ -35,9 +35,8 @@ connectors:
       codec_chunk_frames: 25
       codec_left_context_frames: 25
       initial_codec_chunk_frames: 4
+      fish_speech_tensor_codes: true
       fish_speech_dac_dtype: fp16
-      fish_speech_dac_cuda_graphs: true
-      fish_speech_dac_stateful: true
 
 stages:
   - stage_id: 0

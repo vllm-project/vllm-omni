@@ -2160,8 +2160,9 @@ class DuplexSessionRunner:
                 event = {**event, **cp_event}
                 if "turn_controller_event" in cp_event:
                     payload["turn_controller_event"] = cp_event["turn_controller_event"]
-                if "fish_realtime_actions" in cp_event:
-                    payload["fish_realtime_actions"] = cp_event["fish_realtime_actions"]
+                cp_payload = cp_event.get("control_plane_payload")
+                if isinstance(cp_payload, Mapping):
+                    payload.update(cp_payload)
                 promoted_events = cp_event.get("promoted_model_events")
                 if isinstance(promoted_events, list) and promoted_events:
                     for promoted_ev in promoted_events:

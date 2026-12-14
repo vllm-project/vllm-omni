@@ -87,3 +87,4 @@ Open `http://127.0.0.1:7862` in a browser to test live full-duplex audio, backch
 - `--omni` is required.
 - `fishaudio/realtime1-mini-thinker` and `fishaudio/realtime1-mini-atd` require Hugging Face access credentials while gated/private (`HF_TOKEN`).
 - Stage 2 in `fish_realtime_duplex_s2_pro.yaml` intentionally keeps `enable_chunked_prefill: false`, `async_scheduling: false`, and `max_num_batched_tokens == max_model_len == 16384` to match `vllm_omni/deploy/fish_qwen3_omni.yaml`.
+- On a cold Blackwell (`sm_120` / RTX PRO 6000) node without pre-warmed FlashInfer MoE kernels, first-launch JIT compilation for Stage 0 can exceed the default 300 s stage init timeout; pass `--stage-init-timeout 900 --init-timeout 1200` (and persist `FLASHINFER_WORKSPACE_BASE` on fast storage) so subsequent warm starts complete in ~2–3 minutes.

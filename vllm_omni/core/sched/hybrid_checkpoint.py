@@ -365,15 +365,32 @@ class HybridCheckpointCoordinator:
 
     def __init__(self, max_slots: int = 64) -> None:
         self.allocator = HybridCheckpointSlotAllocator(max_slots=max_slots)
-        self._records: dict[str, HybridCheckpointRecord] = {}
+        self._records: dict[str, dict[HybridCheckpointTag, HybridCheckpointRecord]] = {}
+        self._latest_tag: dict[str, HybridCheckpointTag] = {}
         self._generations: dict[str, int] = {}
         self._armed_saves: dict[str, tuple[HybridCheckpointTag, int]] = {}
         self._pending_pause_and_park: set[str] = set()
         self._deferred_restores: dict[str, DeferredCheckpointRestore] = {}
         self._pending_ops: list[HybridCheckpointOp] = []
 
-    def get_record(self, request_id: str) -> HybridCheckpointRecord | None:
-        return self._records.get(request_id)
+    @staticmethod
+    def _slot_key(request_id: str, tag: HybridCheckpointTag) -> str:
+        return f"{request_id}:{tag}"
+
+    def get_record(
+        self,
+        request_id: str,
+        tag: HybridCheckpointTag | None = None,
+    ) -> HybridCheckpointRecord | None:
+        req_records = self._records.get(request_id)
+        if not req_records:
+            return None
+        if tag is not None:
+            return req_records.get(tag)
+        latest = self._latest_tag.get(request_id)
+        if latest is not None and latest in req_records:
+            return req_records[latest]
+        return next(iter(req_records.values()))
 
     def is_pause_pending(self, request_id: str) -> bool:
         return request_id in self._pending_pause_and_park
@@ -464,7 +481,7 @@ class HybridCheckpointCoordinator:
         if post_step_computed_tokens < prompt_len:
             return None
         tag, encoder_cursor = self._armed_saves.pop(req_id)
-        slot_id = self.allocator.acquire(req_id)
+        slot_id = self.allocator.acquire(self._slot_key(req_id, tag))
         generation = self._generations.get(req_id, 0) + 1
         self._generations[req_id] = generation
         record = HybridCheckpointRecord(
@@ -475,7 +492,8 @@ class HybridCheckpointCoordinator:
             saved_prompt_len=prompt_len,
             saved_encoder_cursor=encoder_cursor,
         )
-        self._records[req_id] = record
+        self._records.setdefault(req_id, {})[tag] = record
+        self._latest_tag[req_id] = tag
         request.hybrid_checkpoint = record
         op = HybridCheckpointOp(
             op="save",
@@ -516,18 +534,36 @@ class HybridCheckpointCoordinator:
             raise HybridCheckpointError(
                 f"Cannot restore checkpoint for {req_id} with {placeholders} in-flight async placeholders"
             )
-        record = self._records.get(req_id)
-        if record is None:
+        req_records = self._records.get(req_id)
+        if not req_records:
             raise HybridCheckpointError(f"No active hybrid checkpoint for request {req_id}")
-        if record.tag != tag:
+        record = req_records.get(tag)
+        if record is None:
+            active_tag = self._latest_tag.get(req_id) or next(iter(req_records))
             raise HybridCheckpointError(
-                f"Checkpoint tag mismatch for {req_id}: requested {tag!r}, active is {record.tag!r}"
+                f"Checkpoint tag mismatch for {req_id}: requested {tag!r}, active is {active_tag!r}"
             )
         if expected_generation is not None and record.generation != expected_generation:
             raise HybridCheckpointError(
                 f"Checkpoint generation mismatch for {req_id}: "
                 f"requested {expected_generation}, active is {record.generation}"
             )
+        # Rolling back to C_floor invalidates any speculative C_turn saved during an eager draft.
+        if tag == "floor" and "turn" in req_records:
+            stale_turn = req_records.pop("turn")
+            stale_slot = self.allocator.release(self._slot_key(req_id, "turn"))
+            if stale_slot is not None:
+                self._pending_ops.append(
+                    HybridCheckpointOp(
+                        op="release",
+                        request_id=req_id,
+                        slot_id=stale_slot,
+                        tag="turn",
+                        generation=stale_turn.generation,
+                    )
+                )
+            self._latest_tag[req_id] = "floor"
+            request.hybrid_checkpoint = record
 
         target_len = record.saved_num_computed_tokens
         append_ids = list(new_prompt_token_ids) if new_prompt_token_ids else []
@@ -588,26 +624,30 @@ class HybridCheckpointCoordinator:
         return op
 
     def on_request_preempted_or_finished(self, request: Any) -> HybridCheckpointOp | None:
-        """Fail-safe cleanup on preemption, finish, or abort: release slot & drop record."""
+        """Fail-safe cleanup on preemption, finish, or abort: release all slots & drop records."""
         req_id = request.request_id
         self._armed_saves.pop(req_id, None)
         self._pending_pause_and_park.discard(req_id)
         self._deferred_restores.pop(req_id, None)
-        record = self._records.pop(req_id, None)
-        slot_id = self.allocator.release(req_id)
+        self._latest_tag.pop(req_id, None)
+        req_records = self._records.pop(req_id, None) or {}
         if hasattr(request, "hybrid_checkpoint"):
             request.hybrid_checkpoint = None
-        if slot_id is None:
-            return None
-        op = HybridCheckpointOp(
-            op="release",
-            request_id=req_id,
-            slot_id=slot_id,
-            tag=record.tag if record is not None else None,
-            generation=record.generation if record is not None else 0,
-        )
-        self._pending_ops.append(op)
-        return op
+        last_op: HybridCheckpointOp | None = None
+        for tag, record in req_records.items():
+            slot_id = self.allocator.release(self._slot_key(req_id, tag))
+            if slot_id is None:
+                continue
+            op = HybridCheckpointOp(
+                op="release",
+                request_id=req_id,
+                slot_id=slot_id,
+                tag=record.tag,
+                generation=record.generation,
+            )
+            self._pending_ops.append(op)
+            last_op = op
+        return last_op
 
     def drain_ops(self) -> list[HybridCheckpointOp]:
         """Return and clear all checkpoint ops queued for the current ``OmniSchedulerOutput``."""

@@ -873,18 +873,44 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             route_kwargs: dict[str, Any] = {} if pinned_replica_id is None else {"pinned_replica_id": pinned_replica_id}
             request_state.streaming.enabled = submission.resumable
             if submission.resumable:
-                request = build_engine_core_request_from_tokens(
-                    request_id=context.request_id,
-                    prompt=dict(submission.prompt),
-                    params=context.stage_sampling_params,
-                    model_config=self.stage_pools[context.stage_id].stage_vllm_config.model_config,
-                    resumable=True,
+                prompt_dict = dict(submission.prompt)
+                has_precomputed = (
+                    prompt_dict.get("prompt_token_ids") is not None or prompt_dict.get("prompt_embeds") is not None
                 )
+                if has_precomputed:
+                    request = build_engine_core_request_from_tokens(
+                        request_id=context.request_id,
+                        prompt=prompt_dict,
+                        params=context.stage_sampling_params,
+                        model_config=self.stage_pools[context.stage_id].stage_vllm_config.model_config,
+                        resumable=True,
+                    )
+                else:
+                    # Preserve additional_information (e.g. TTS speaker/model metadata)
+                    # without leaking Stage0's model_intermediate_buffer downstream.
+                    addl_info = prompt_dict.get("additional_information")
+                    if isinstance(addl_info, dict):
+                        request_state.prompt = {"additional_information": dict(addl_info)}
+                    validation = (
+                        {}
+                        if submission.input_capacity is None
+                        else {"validate_input_tokens": self._input_capacity_validator(submission.input_capacity)}
+                    )
+                    request = await self._build_next_stage_request(
+                        context.request_id,
+                        context.stage_id,
+                        prompt_dict,
+                        context.stage_sampling_params,
+                        resumable=True,
+                        **validation,
+                    )
+                    if self.request_states.get(context.request_id) is not request_state:
+                        raise RuntimeError("duplex request cancelled during input preprocessing")
                 if keeps_window and isinstance(request.model_intermediate_buffer, dict):
                     duplex = request.model_intermediate_buffer.get("duplex")
                     if isinstance(duplex, dict):
                         duplex["session_window_owned"] = context.session_id in self._window_replicas
-                if submission.input_capacity is not None:
+                if has_precomputed and submission.input_capacity is not None:
                     self._input_capacity_validator(submission.input_capacity)(
                         length_from_prompt_token_ids_or_embeds(request.prompt_token_ids, request.prompt_embeds)
                     )
@@ -977,6 +1003,17 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             replica_id=replica_id,
         )
 
+    def _is_auxiliary_stage(self, stage_id: int) -> bool:
+        """Return whether ``stage_id`` is a duplex control-plane sidecar stage (e.g. turn controller)."""
+        if stage_id < 0 or stage_id >= len(self.stage_pools):
+            return False
+        pool = self.stage_pools[stage_id]
+        stage_cfg = getattr(pool, "stage_config", None)
+        if getattr(stage_cfg, "duplex_plane_role", "data") == "turn_controller":
+            return True
+        model_config = getattr(getattr(pool, "stage_vllm_config", None), "model_config", None)
+        return getattr(model_config, "model_stage", None) == "turn_controller"
+
     @staticmethod
     def _partial_forward_source_stage(plan: PartialStageForward, stage_id: int) -> int:
         """Stage to forward from. ``None`` means the producing stage."""
@@ -1006,6 +1043,33 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         The orchestrator owns this await so abort cancels the submit with the
         poll, and a failed submit surfaces instead of a fire-and-forget task.
         """
+        target_stage = self._resolve_next_stage_id(source_stage_id, plan.target_stage_id)
+        needs_downstream_restart = target_stage in req_state.finished_stage_ids or (
+            self.async_chunk
+            and target_stage not in req_state.stage_submit_ts
+            and any(
+                self._stage_receives_async_chunks(stage_idx)
+                and stage_idx not in req_state.stage_submit_ts
+                and not self._is_auxiliary_stage(stage_idx)
+                for stage_idx in range(target_stage + 1, req_state.final_stage_id + 1)
+            )
+        )
+        if needs_downstream_restart:
+            # Resumable upstream stage (e.g. Fish Thinker) starting a new turn after
+            # non-resumable downstream TTS/DAC stages finished or were cancelled on a
+            # prior turn: abort any still-open downstream stage, clear stale markers,
+            # and freshly prewarm downstream async-chunk stages.
+            await self.abort_downstream_stages(req_state.request_id, from_stage_id=target_stage)
+            if self.async_chunk:
+                from types import SimpleNamespace as _SimpleNamespace
+
+                prewarmed = await self._prewarm_async_chunk_stages(
+                    req_state.request_id,
+                    _SimpleNamespace(prompt_token_ids=[0]),
+                    req_state,
+                )
+                if not prewarmed:
+                    return
         await self._forward_to_next_stage(
             req_state.request_id,
             source_stage_id,
@@ -1172,6 +1236,51 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         data_plane_ids = [rid for rid in request_ids if not duplex_is_turn_controller_request(rid)]
         if data_plane_ids:
             await self._cleanup_request_ids(data_plane_ids, abort=abort)
+
+    async def abort_downstream_stages(self, request_id: str, *, from_stage_id: int) -> None:
+        """Abort and reset turn-scoped downstream stages (e.g. Talker/DAC) without touching Thinker/ATD."""
+        req_state = self.request_states.get(request_id)
+        if req_state is None:
+            return
+        for stage_idx in range(max(0, int(from_stage_id)), req_state.final_stage_id + 1):
+            if self._is_auxiliary_stage(stage_idx):
+                continue
+            was_submitted = stage_idx in req_state.stage_submit_ts
+            if stage_idx < len(self.stage_pools):
+                pool = self.stage_pools[stage_idx]
+                if was_submitted:
+                    # Always abort turn-scoped downstream stages (even after a turn
+                    # finished) so parked resumable DAC/Talker engines and their
+                    # cumulative OutputProcessor audio buffers reset cleanly for the
+                    # next turn instead of replaying prior turns' audio.
+                    try:
+                        await pool.abort_requests([request_id])
+                    except Exception:
+                        logger.debug(
+                            "[DuplexOrchestrator] abort_downstream_stages(%s, stage=%d) ignored error",
+                            request_id,
+                            stage_idx,
+                            exc_info=True,
+                        )
+                out_proc = getattr(pool, "output_processor", None)
+                if out_proc is not None and (
+                    request_id in getattr(out_proc, "external_req_ids", ())
+                    or request_id in getattr(out_proc, "request_states", ())
+                ):
+                    try:
+                        out_proc.abort_requests([request_id], internal=False)
+                    except Exception:
+                        logger.debug(
+                            "[DuplexOrchestrator] output_processor cleanup(%s, stage=%d) ignored error",
+                            request_id,
+                            stage_idx,
+                            exc_info=True,
+                        )
+            req_state.stage_submit_ts.pop(stage_idx, None)
+            req_state.finished_stage_ids.discard(stage_idx)
+            req_state.streaming.segments.pop(stage_idx, None)
+            if isinstance(req_state, DuplexOrchestratorRequestState):
+                req_state.stage_fences.pop(stage_idx, None)
 
     async def abort_requests(self, request_ids: list[str]) -> None:
         data_plane_ids = [rid for rid in dict.fromkeys(request_ids) if not duplex_is_turn_controller_request(rid)]

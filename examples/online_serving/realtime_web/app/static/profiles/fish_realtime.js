@@ -37,10 +37,10 @@
     initialMessages(config, instructions) {
       const session = {
         modalities: ['audio', 'text'],
-        overlap_policy: 'barge_in_on_speech',
+        overlap_policy: 'turn_controller',
         audio: {
           input: { format: { type: 'audio/pcm', rate: 16000 } },
-          output: { format: { type: 'audio/pcm', rate: 24000 } },
+          output: { format: { type: 'audio/pcm', rate: 44100 } },
         },
         extra_body: { auto_response: true },
       };
