@@ -30,7 +30,6 @@ def test_stage_expert_selection(monkeypatch, stage, spec, method):
     from vllm_omni.quantization.factory import build_quant_config
 
     config = build_quant_config(spec)
-    # Exercise targeting on all SKUs without constructing a kernel for a different SKU.
     if stage == "ar":
         layer = Mock(spec=RoutedExperts, moe_config=object())
         monkeypatch.setattr(online_moe, "AscendOnlineMoEMethod", lambda mode, moe: mode)

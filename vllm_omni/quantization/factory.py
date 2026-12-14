@@ -482,8 +482,6 @@ def build_quant_config(
         spec = dict(spec)
 
         per_component = _is_per_component_dict(spec)
-        # Preserve existing component configs when string and null values are
-        # ambiguous. A structured online slot has no component method key.
         if (
             spec
             and spec.keys() <= {"linear", "moe", "ignore", "targets"}

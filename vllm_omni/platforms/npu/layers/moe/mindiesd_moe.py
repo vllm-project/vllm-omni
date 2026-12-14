@@ -55,7 +55,6 @@ class MindIESDExpertMethod(QuantizeMethodBase):
                 weight_dtype = torch.int8
                 scale = torch.empty(layer.local_experts, n, dtype=torch.float32 if name == "w13" else dtype)
 
-            # Checkpoint-facing [E,N,K] view; its transpose is contiguous in GMM order.
             data = torch.empty(layer.local_experts, k, n, dtype=weight_dtype)
             weight = nn.Parameter(data.transpose(1, 2), requires_grad=False)
             weight.weight_loader = layer.weight_loader
@@ -75,8 +74,6 @@ class MindIESDExpertMethod(QuantizeMethodBase):
         if self.mode == "int8" and not layer.packed_nz:
             import torch_npu
 
-            # Both online and serialized INT8 finish loading in checkpoint order.
-            # Pack the local experts once in the layout used by grouped matmul.
             packed = [
                 torch_npu.npu_format_cast(w.transpose(1, 2).contiguous(), 29)
                 for w in (layer.w13_weight, layer.w2_weight)
@@ -268,7 +265,6 @@ class MindIESDFusedMoE(nn.Module):
         if layout is None or (not self.inputs_sharded and layout.valid_tokens == layout.padded_tokens):
             return self._forward_rows(hidden_states, router_logits, self.inputs_sharded)
 
-        # SP replicas share the text prefix. Only image rows are rank-local.
         hidden = hidden_states.unflatten(0, (-1, layout.padded_tokens))
         logits = router_logits.unflatten(0, (-1, layout.padded_tokens))
         out = torch.zeros_like(hidden)

@@ -1712,8 +1712,6 @@ class HunYuanSparseMoeBlock(nn.Module):
         self.n_logical_experts = self.n_routed_experts
         self.n_redundant_experts = 0
 
-        # Preserve the FP32 router for floating-point checkpoints and load the
-        # serialized router method when ModelSlim explicitly quantizes it.
         gate_quant_config = None
         if quant_config is not None and current_omni_platform.is_npu():
             from vllm_omni.platforms.npu.platform import get_modelslim_layer_quant_type
