@@ -63,6 +63,11 @@ vllm serve openbmb/MiniCPM-o-4_5 \
     --host 0.0.0.0 --port 8099
 ```
 
+For eight concurrent duplex sessions on one L20X, pass
+`--deploy-config vllm_omni/deploy/minicpmo_4_5_duplex_l20x_c8.yaml` to the
+same command. This profile enables CPU packing for BF16 camera inputs,
+incremental audio features and FP8 Thinker language projections.
+
 For local ModelScope checkpoints, replace `openbmb/MiniCPM-o-4_5` with the
 checkpoint path. For native full-duplex, connect `/v1/realtime?duplex=1` on
 this same server.

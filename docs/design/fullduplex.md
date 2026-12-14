@@ -1807,6 +1807,13 @@ vision CUDA graphs and the fused scaled softmax remain enabled in that profile.
 Selecting SDPA explicitly allows fused encoder layers, but can change BF16 vision
 outputs and requires rechecking long-video recognition for the workload.
 
+On CUDA, `duplex_bf16_vision_input` opts a BF16 vision tower into CPU frame
+packing. The processor uses the checkpoint's slicing and checks packed BF16
+patches and grids against the checkpoint processor for each new layout. An
+unsupported processor, a different tower dtype, or a mismatched layout uses
+the checkpoint path. The single-L20X C8 profile pairs this with incremental
+audio feature extraction and FP8 language projections in the Thinker.
+
 On Ascend, the default MiniCPM-o 4.5 duplex deployment prepares compatible
 camera frames in an affinity-aware CPU pool when the three native MRv2 stages
 share one 910B1 device and each stage has one replica. The two CPU pools share a

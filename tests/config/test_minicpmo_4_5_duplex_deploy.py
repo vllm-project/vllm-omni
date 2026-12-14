@@ -100,6 +100,19 @@ def test_duplex_cuda_profile(monkeypatch, deploy_name) -> None:
         }
 
 
+def test_duplex_l20x_c8_profile(monkeypatch) -> None:
+    config, stages = _resolve_stages(monkeypatch, "cuda", "minicpmo_4_5_duplex_l20x_c8.yaml")
+    assert config.duplex_session.max_sessions == 8
+    assert all(stage.yaml_engine_args["duplex_max_sessions"] == 8 for stage in stages)
+    thinker = stages[0].yaml_engine_args
+    assert thinker["quantization"] == "fp8_per_tensor"
+    assert thinker["hf_overrides"]["duplex_bf16_vision_input"] is True
+    assert thinker["hf_overrides"]["duplex_incremental_fbank"] is True
+    assert thinker["compilation_config"]["cudagraph_mode"] == "FULL"
+    assert thinker["speculative_config"]["method"] == "ngram"
+    assert all(stage.yaml_engine_args.get("quantization") is None for stage in stages[1:])
+
+
 @pytest.mark.parametrize("platform", ["cpu", "cuda", "npu", "rocm", "xpu", "musa"])
 @pytest.mark.parametrize("path", sorted(Path(get_deploy_config_path(_DEPLOY)).parent.glob("minicpmo_4_5*.yaml")))
 def test_platform_hf_overrides_replace_the_shared_map(path, platform):
