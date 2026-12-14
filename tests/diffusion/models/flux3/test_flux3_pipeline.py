@@ -959,6 +959,88 @@ class TestTextConditioning:
         assert pipe.transformer.shapes == expected_shapes
         set_cfg.assert_called_once_with(pipe.transformer, separate)
 
+    def test_batched_cfg_updates_real_cache_dit_step_accounting(self, request):
+        from cache_dit import ForwardPattern
+        from torch import nn
+
+        from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig, CacheDiTBackend
+        from vllm_omni.diffusion.data import DiffusionCacheConfig
+        from vllm_omni.diffusion.models.flux3.pipeline_flux3 import Flux3Pipeline
+
+        class Block(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.linear = nn.Linear(128, 128, dtype=torch.bfloat16)
+
+            def forward(self, hidden_states, **kwargs):
+                return hidden_states + 0.01 * self.linear(hidden_states)
+
+        class Transformer(nn.Module):
+            _cache_dit_adapter_config = CacheDiTAdapterConfig(
+                block_forward_patterns={"transformer_blocks": ForwardPattern.Pattern_3},
+                check_forward_pattern=False,
+            )
+
+            def __init__(self):
+                super().__init__()
+                self.transformer_blocks = nn.ModuleList([Block() for _ in range(4)])
+                self.shapes = []
+
+            def precompute_static_conditioning(self, *args, **kwargs):
+                return {}
+
+            def forward(self, **kwargs):
+                self.shapes.append(tuple(kwargs["ctx"].shape))
+                hidden_states = kwargs["x_image"]
+                for block in self.transformer_blocks:
+                    hidden_states = block(hidden_states)
+                return {"x_image": hidden_states}
+
+        class NoopProgress:
+            def update(self):
+                pass
+
+        @contextmanager
+        def progress_bar(*, total):
+            yield NoopProgress()
+
+        def branch(length):
+            return (
+                torch.zeros(2, length, 32, dtype=torch.bfloat16),
+                torch.zeros(2, length, 4),
+                torch.zeros(2, self.VEC_DIM, dtype=torch.bfloat16),
+                torch.zeros(2, length, dtype=torch.bfloat16),
+            )
+
+        pipe = object.__new__(Flux3Pipeline)
+        nn.Module.__init__(pipe)
+        pipe.od_config = SimpleNamespace(dtype=torch.bfloat16)
+        pipe.batch_cfg = True
+        pipe.transformer = Transformer().eval()
+        pipe.progress_bar = progress_bar
+        backend = CacheDiTBackend(DiffusionCacheConfig())
+        backend.enable(pipe)
+        request.addfinalizer(lambda: backend.disable(pipe))
+        for negative_length, positive_length, separate, expected in (
+            (8, 8, False, [(4, 8, 32)] * 2),
+            (8, 16, True, [(2, 16, 32), (2, 8, 32)] * 2),
+        ):
+            backend.refresh(pipe, 2, verbose=False)
+            pipe.transformer.shapes.clear()
+            with torch.no_grad():
+                pipe.diffuse(
+                    torch.ones(2, 2, 128, dtype=torch.bfloat16),
+                    torch.zeros(2, 2, 4),
+                    timesteps=torch.tensor([1.0, 0.5, 0.0], dtype=torch.bfloat16),
+                    text_conditioning=(branch(negative_length), branch(positive_length)),
+                    guidance_scale=3.5,
+                )
+            context = pipe.transformer._context_manager.get_context(pipe.transformer._context_names[0])
+            assert context.cache_config.enable_separate_cfg is separate
+            assert context.executed_steps == 2
+            assert context.transformer_executed_steps == (4 if separate else 2)
+            assert pipe.transformer.shapes == expected
+
     def test_flow_map_diffuse_passes_next_timestep_without_cfg(self):
         import torch.nn as nn
 
