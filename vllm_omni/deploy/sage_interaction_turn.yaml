@@ -9,7 +9,6 @@ platforms:
       connector_of_shared_memory:
         extra:
           token2wav_runtime_prompt_cache_size: 4
-          ref_setup_batch_size: 4
           micro_batch_size: 4
     stages:
       - stage_id: 0

@@ -53,7 +53,6 @@ from vllm_omni.model_executor.models.minicpmo_4_5.handoff import (
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.ops.talker_frame_state import (
     build_stop_rows,
-    stop_rows_supported,
     warmup_stop_rows,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import (
@@ -2408,6 +2407,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 cache[key] = workspace
             workspace.warmup_native_prelude(self._codec_eos_id, enabled=self._codec_fused_prelude)
         if target.type == "cuda" and torch.version.hip is None:
+            warmup_stop_rows(torch.empty((2, 2), device=target, dtype=dtype))
             from .ops.talker_frame_io import warmup_frame_io
 
             warmup_frame_io(
@@ -2735,7 +2735,6 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             workspace = TalkerCudaKStepState.allocate(len(infos), frames, hidden.device)
             cache[key] = workspace
         workspace.warmup_native_prelude(self._codec_eos_id, enabled=self._codec_fused_prelude)
-        warmup_stop_rows(hidden)
         device = hidden.device
         workspace.tokens.zero_()
         workspace.emits.zero_()
@@ -2851,11 +2850,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             batched_noise=bool(self._cuda_kstep_rng_increment),
         )
         feedback = self.emb_code[0](tokens).reshape(hidden.shape[0], -1)
-        if stop_rows_supported(hidden, workspace.stops, frame):
-            return feedback, build_stop_rows(hidden, workspace.stops, frame)
-        stop_rows = hidden.new_full((hidden.shape[0], 2), float("-inf"))
-        stop_rows.scatter_(1, workspace.stops[frame, :, None].long(), 0.0)
-        return feedback, stop_rows
+        return feedback, build_stop_rows(hidden, workspace.stops, frame)
 
     def commit_cuda_kstep(self, hidden: torch.Tensor) -> OmniOutput:
         """Return fixed-width device deltas and defer packed host bookkeeping.

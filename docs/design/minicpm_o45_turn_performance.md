@@ -382,13 +382,6 @@ waiting-queue isolation share that decision, including when the maximum wait
 deadline passes during scheduling. Deferring a fresh prefill preserves K-step
 drafts only while the running requests still have uniform decode spans.
 
-In CUDA turn mode the Talker can defer new prefills when at least 32 requests
-are running (`ar_prefill_admission_min_running`). It stops deferring once 12
-requests are waiting (`ar_prefill_admission_min_batch`) or the oldest reaches
-150 ms since arrival (`ar_prefill_admission_max_wait_ms`). This trades some
-arrivals' first-audio latency for larger batches under load. The threshold is
-checked at scheduling boundaries and does not guarantee a latency bound.
-
 The profile enables CUDA MPS for the colocated stages. CUDA Graphs are captured
 on demand for the batch sizes seen by the Talker. To prewarm a newly started
 C16 replica, send several request waves at different concurrency levels before
@@ -839,10 +832,8 @@ Speaker replay also checks the selected backend, so CPU ONNX Runtime and
 TensorRT overrides remain usable. The development runs used private CUDA MPS
 on one L20X; the CUDA tuning is not qualified for other platforms.
 
-CUDA stages admit up to 64 sequences each. The shared CUDA duplex profile
-targets four fresh Talker prefills with a 100 ms age threshold while another
-request is running. The CUDA turn profile instead uses the 12-request target
-and 150 ms threshold above when at least 32 requests are running.
+CUDA stages admit up to 64 sequences each. Talker admits fresh prefills in
+groups of four, waiting at most 100 ms while another request is running.
 Code2Wav waits up to 12 ms for four ready requests without an additional
 regular-batch cap; sequence and token budgets still apply.
 Refill coalescing keeps its disabled backend default. These existing controls
@@ -891,7 +882,7 @@ The runtime bundle includes:
   path uses upstream batched exponential noise and returns before this helper.
   Default-deployment throughput measurements therefore do not isolate or
   establish a benefit from the single-row helper.
-- `ref_setup_batch_size` (backend default 1, CUDA duplex 4, CUDA turn 16): group equal-shaped reference features for
+- `ref_setup_batch_size` (backend default 1; deployment default 4): group equal-shaped reference features for
   encoder/CFM setup, preserve voice order, separate output state ownership and
   bounded setup-cache retention.
 - `token2wav_ref_cpu_prefetch_workers` (default 0): experimental CPU-only

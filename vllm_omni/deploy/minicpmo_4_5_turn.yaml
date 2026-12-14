@@ -12,7 +12,6 @@ platforms:
       connector_of_shared_memory:
         extra:
           micro_batch_size: 8
-          ref_setup_batch_size: 16
     stages:
       - stage_id: 0
         enable_prefix_caching: true
@@ -28,10 +27,6 @@ platforms:
           prompt_lookup_max: 4
       - stage_id: 1
         hf_overrides_defaults: {}
-        additional_config:
-          ar_prefill_admission_min_batch: 12
-          ar_prefill_admission_max_wait_ms: 150
-          ar_prefill_admission_min_running: 32
   rocm:
     stages:
       - stage_id: 0
