@@ -121,3 +121,58 @@ def test_vae_dtype_reaches_loaded_vae(vae_dtype, expected):
 def test_invalid_vae_dtype_fails_pipeline_construction():
     with pytest.raises(ValueError, match="vae_dtype"):
         _build_pipeline("fp8_nope")
+
+
+def _tiny_real_vae(dtype: torch.dtype):
+    """A small real AutoencoderKLWan (random init, no weight download).
+
+    ``z_dim`` must match the fixed-size ``latents_mean``/``latents_std``
+    statistics (16 channels in the default Wan VAE config), and the shape
+    lists must be plain lists because the diffusers blocks concatenate
+    ``[1] + dim_mult`` while building channel dims.
+    """
+    from diffusers import AutoencoderKLWan
+
+    vae = AutoencoderKLWan(
+        base_dim=8,
+        decoder_base_dim=8,
+        z_dim=16,
+        dim_mult=[1, 2],
+        num_res_blocks=1,
+        attn_scales=[],
+        temperal_downsample=[False, True],
+        dropout=0.0,
+    ).to(dtype=dtype)
+    return vae.eval()
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bfloat16", "float16"])
+def test_real_vae_encode_decode_runs_at_selected_dtype(dtype):
+    """The loaded-dtype VAE must actually run encode and decode, not just load.
+
+    The mocked propagation tests pin that ``torch_dtype`` reaches
+    ``from_pretrained``; this test exercises the casts the PR body cites on
+    CPU: a float32 latent is normalized and cast to the VAE dtype before
+    ``decode``, and float32 pixels are cast before ``encode``.
+    """
+    torch.manual_seed(0)
+    vae = _tiny_real_vae(dtype)
+
+    # decode: normalized float32 latent, cast to the loaded VAE dtype
+    latents = torch.randn(1, 16, 1, 8, 8, dtype=torch.float32)
+    mean = torch.as_tensor(vae.config.latents_mean).view(1, 16, 1, 1, 1)
+    std = torch.as_tensor(vae.config.latents_std).view(1, 16, 1, 1, 1)
+    latents = ((latents - mean) / std).to(dtype)
+    with torch.no_grad():
+        video = vae.decode(latents, return_dict=False)[0]
+    assert video.dtype == dtype
+    assert torch.isfinite(video.to(torch.float32)).all()
+    assert video.shape[1] == 3
+
+    # encode: float32 pixels cast by the caller as the pipeline does
+    pixels = torch.randn(1, 3, 1, 32, 32, dtype=torch.float32)
+    with torch.no_grad():
+        posterior = vae.encode(pixels.to(dtype))
+        latent = posterior.latent_dist.mode() if hasattr(posterior, "latent_dist") else posterior[0]
+    assert latent.dtype == dtype
+    assert latent.shape[1] == 16

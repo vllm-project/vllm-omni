@@ -1087,6 +1087,7 @@ class OmniServeCommand(CLISubcommand):
         omni_config_group.add_argument(
             "--vae-dtype",
             type=str,
+            choices=("float32", "float16", "bfloat16"),
             default=None,
             help=(
                 "VAE weight dtype name. Only HeliosPipeline reads this; other models ignore it. "
