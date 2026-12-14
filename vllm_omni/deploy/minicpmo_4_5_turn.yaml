@@ -4,23 +4,29 @@ session_mode: turn
 
 stages:
   - stage_id: 0
-    # Inherit CUDA ngram speculation; it requires prefix caching disabled.
     enable_prefix_caching: false
 
 platforms:
   cuda:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          micro_batch_size: 8
     stages:
       - stage_id: 0
+        enable_prefix_caching: true
         hf_overrides_defaults: {}
         additional_config_defaults: {}
         # Keep the turn engine's upstream kernel and compilation defaults.
         kernel_config: {}
         compilation_config: {}
+        speculative_config:
+          method: ngram
+          num_speculative_tokens: 15
+          prompt_lookup_min: 1
+          prompt_lookup_max: 4
       - stage_id: 1
         hf_overrides_defaults: {}
-      - stage_id: 2
-        num_replicas: 4
-        devices: "0,0,0,0"
   rocm:
     stages:
       - stage_id: 0

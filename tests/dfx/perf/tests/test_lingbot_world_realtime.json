@@ -58,13 +58,13 @@
         ],
         "baseline": {
           "H100": {
-            "request_throughput": 0.015,
-            "mean_e2el_ms": 66173.3047,
-            "mean_video_ttfc_ms": 8272.8679,
-            "min_video_fps": 6.0879,
-            "mean_video_rtf": 1.6646,
-            "mean_video_steady_interval_ms": 1484.9326,
-            "p95_video_steady_interval_ms": 1677.3178
+            "request_throughput": 0.0182,
+            "mean_e2el_ms": 54981.4884,
+            "mean_video_ttfc_ms": 2974.2173,
+            "min_video_fps": 8.4569,
+            "mean_video_rtf": 1.3831,
+            "mean_video_steady_interval_ms": 1333.8288,
+            "p95_video_steady_interval_ms": 1504.1544
           }
         },
         "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",
@@ -131,15 +131,77 @@
         ],
         "baseline": {
           "A2": {
-            "request_throughput": 0.0071,
-            "mean_e2el_ms": 139990.7149,
-            "mean_video_ttfc_ms": 6332.3904,
-            "min_video_fps": 3.3589,
-            "mean_video_rtf": 3.5217,
-            "mean_video_steady_interval_ms": 3467.8152,
-            "p95_video_steady_interval_ms": 4198.492
+            "request_throughput": 0.0081,
+            "mean_e2el_ms": 124173.445,
+            "mean_video_ttfc_ms": 5104.1772,
+            "min_video_fps": 3.8205,
+            "mean_video_rtf": 3.1238,
+            "mean_video_steady_interval_ms": 3079.0264,
+            "p95_video_steady_interval_ms": 3713.4307
           }
         },
+        "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",
+        "metric_percentiles": "50,95,99"
+      }
+    ]
+  },
+  {
+    "test_name": "test_lingbot_world_realtime_mi325",
+    "description": "The CUDA recipe on 2 MI300/MI325 devices (same deploy config, workload and metadata). No MI300 baseline yet: --assert-baseline records the numbers until MI300 references are calibrated from repeated runs. MI325X reference run (2026-12-13, ROCm CI image 4fcab36c7): request_throughput 0.0121, mean_e2el_ms 82972.4, mean_video_ttfc_ms 2569.3, min_video_fps 5.70, mean_video_rtf 2.087, mean_video_steady_interval_ms 2088.2, p95_video_steady_interval_ms 2284.9.",
+    "mark": [
+      {
+        "hardware_marks": {
+          "res": {
+            "rocm": "MI325"
+          },
+          "num_cards": 2
+        }
+      },
+      "full_model",
+      "diffusion"
+    ],
+    "server_params": {
+      "model": "robbyant/lingbot-world-v2-14b-causal-fast-diffusers",
+      "serve_args": {
+        "deploy-config": "tests/e2e/accuracy/lingbot_world/configs/usp2_compiled.yaml",
+        "revision": "59cccf49f2d2dd27418ae7a04b82b10868d455c2"
+      }
+    },
+    "benchmark_params": [
+      {
+        "name": "boardwalk42_832x480_chunks40",
+        "dataset_name": "realtime-video",
+        "backend": "realtime-video",
+        "endpoint": "/v1/realtime/video",
+        "num_prompts": 3,
+        "max_concurrency": 1,
+        "num_warmups": 1,
+        "realtime_video_num_chunks": 40,
+        "realtime_video_warmup_num_chunks": 8,
+        "realtime_video_warmup_chunks": 6,
+        "realtime_video_width": 832,
+        "realtime_video_height": 480,
+        "realtime_video_fps": 16,
+        "realtime_video_target_fps": 12,
+        "realtime_video_seed": 42,
+        "realtime_video_camera_pattern": "forward",
+        "realtime_video_prompt": "The camera moves through a wooden boardwalk in a green wetland.",
+        "realtime_video_first_chunk_timeout": 900,
+        "realtime_video_chunk_timeout": 120,
+        "realtime_video_image": "https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
+        "realtime_video_flow_shift": 5.0,
+        "metadata": [
+          "recipe=boardwalk42_832x480_chunks40",
+          "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2",
+          "deploy_config=tests/e2e/accuracy/lingbot_world/configs/usp2_compiled.yaml",
+          "workload_image=https://vllm-public-assets.s3.us-west-2.amazonaws.com/vision_model_images/2560px-Gfp-wisconsin-madison-the-nature-boardwalk.jpg",
+          "workload_seed=42",
+          "workload_geometry=832x480",
+          "measured_chunks=40",
+          "session_warmup_chunks=8",
+          "attention_warmup_chunks=6",
+          "sequence_parallel_size=2"
+        ],
         "percentile_metrics": "e2el,video_ttfc,video_fps,video_rtf,video_steady_interval",
         "metric_percentiles": "50,95,99"
       }
