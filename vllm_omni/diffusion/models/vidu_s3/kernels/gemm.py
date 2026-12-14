@@ -156,6 +156,39 @@ def _grouped_matmul(
     )
 
 
+# Ampere-class tiles for the grouped INT8 product. Each group's INT32 dot and
+# the FP32 accumulation over groups run in the same order for every tile, so
+# every candidate returns the same bits. The first is the previous fixed choice.
+INT8_TILES = [
+    triton.Config({"BLOCK_M": bm, "BLOCK_N": bn}, num_warps=w, num_stages=st)
+    for bm, bn, w, st in (
+        (128, 128, 8, 2),
+        (128, 128, 8, 3),
+        (128, 128, 4, 3),
+        (64, 128, 4, 3),
+        (128, 64, 4, 3),
+        (64, 64, 4, 4),
+        (128, 256, 8, 3),
+        (256, 128, 8, 3),
+    )
+]
+
+_grouped_matmul_tuned = triton.autotune(
+    configs=INT8_TILES,
+    key=["M", "N", "K", "GROUPS"],
+    cache_results=True,
+)(_grouped_matmul)
+
+
+def bench_tile(kernel_call, quantiles):
+    """Time one tile candidate with a shorter run than Triton's default 25 ms warm-up and 100 ms.
+
+    Realtime Pro tunes several hundred candidates at startup, so the default
+    durations alone would take more than a minute.
+    """
+    return triton.testing.do_bench(kernel_call, warmup=5, rep=20, quantiles=quantiles)
+
+
 def _prepare_quant_buffers(
     m: int, k: int, group_size: int, device: torch.device, *, transposed_scales: bool
 ) -> tuple[Tensor, Tensor, int, int, int]:
@@ -223,6 +256,10 @@ def _swiglu_quantize_rows(
     return quantized, scales
 
 
+def _is_hopper(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.get_device_capability(device) == (9, 0)
+
+
 def _int8_tile(m: int, n: int, group_size: int, device: torch.device) -> tuple[int, int, int, int, int]:
     """Return ``(block_m, block_n, block_k, warps, stages)`` for the grouped INT8 matmul.
 
@@ -235,7 +272,7 @@ def _int8_tile(m: int, n: int, group_size: int, device: torch.device) -> tuple[i
             return (128, 256, 32, 16, 1) if m >= 4096 else (64, 256, 32, 8, 1)
         return 16, 128 if n >= 128 else 64, 64, 4, 1
     block_k = max(32, triton.next_power_of_2(group_size))
-    hopper = device.type == "cuda" and torch.cuda.get_device_capability(device) == (9, 0)
+    hopper = _is_hopper(device)
     stages = 3 if hopper else 2
     if min(m, n) < 128 or block_k > 128:
         return 16, 64, block_k, 4, stages
@@ -286,6 +323,29 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output):
     group_size = k // groups
     is_musa = quantized.device.type == "musa"
     block_m, block_n, block_k, warps, stages = _int8_tile(m, n, group_size, quantized.device)
+    tune = quantized.device.type == "cuda" and not _is_hopper(quantized.device) and min(m, n) >= 128 and block_k <= 128
+    if tune:
+
+        def tuned_grid(meta):
+            return (triton.cdiv(m, meta["BLOCK_M"]) * triton.cdiv(n, meta["BLOCK_N"]),)
+
+        _grouped_matmul_tuned[tuned_grid](
+            quantized,
+            scales,
+            weight,
+            weight_scale,
+            output,
+            M=m,
+            N=n,
+            K=k,
+            GROUPS=groups,
+            GROUP_SIZE=group_size,
+            BLOCK_K=block_k,
+            GROUP_M=8,
+            FP16_DOT=False,
+            enable_fp_fusion=False,
+        )
+        return
     grid = (triton.cdiv(m, block_m) * triton.cdiv(n, block_n),)
     _grouped_matmul[grid](
         quantized,
@@ -519,16 +579,28 @@ def _packed_matmul(
     GROUP_SCALE,
     CHANNEL_SCALE,
     OUTPUT,
-    M: tl.constexpr,
+    M,
+    ROW_BUCKET,  # autotune key only: power-of-two bucket of M
     N: tl.constexpr,
     PADDED_K: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
     FP16_DOT: tl.constexpr = False,
 ):
-    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
-    columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    pid = tl.program_id(0)
+    num_pid_m = tl.cdiv(M, BLOCK_M)
+    num_pid_n = tl.cdiv(N, BLOCK_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_SIZE_M
+    group_size_m = tl.minimum(num_pid_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    columns = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     lanes = tl.arange(0, BLOCK_K)
     acc_dtype: tl.constexpr = tl.float32 if FP16_DOT else tl.int32
     accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0 if FP16_DOT else 0, acc_dtype)
@@ -569,6 +641,64 @@ def _packed_matmul(
     )
 
 
+def _prune_w4a8_tiles(configs, named_args, **kwargs):
+    """Drop tiles that cannot help or cannot compile for this product.
+
+    A row tile wider than the row bucket only adds masked rows. ``BLOCK_K ==
+    PADDED_K == 128`` hits a Triton compiler bug (see ``moe_gemm``), so a
+    single-step K loop is never offered.
+    """
+    rows = named_args["ROW_BUCKET"]
+    padded_k = named_args["PADDED_K"]
+    kept = []
+    for config in configs:
+        block_m = config.kwargs["BLOCK_M"]
+        block_k = config.kwargs["BLOCK_K"]
+        if block_m > max(16, rows) or block_k > padded_k:
+            continue
+        if block_k == padded_k == 128:
+            continue
+        kept.append(config)
+    return kept
+
+
+# Candidate (BLOCK_M, BLOCK_N, BLOCK_K, warps, stages). The first four are the
+# previous hand-written choices, so tuning never picks a slower tile than
+# before; the rest add larger tiles for GPUs with more shared memory.
+W4A8_TILES = [
+    triton.Config({"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk, "GROUP_SIZE_M": 8}, num_warps=w, num_stages=st)
+    for bm, bn, bk, w, st in (
+        (64, 128, 128, 8, 3),
+        (64, 64, 128, 4, 3),
+        (32, 64, 128, 4, 3),
+        (16, 64, 128, 4, 3),
+        (64, 128, 64, 8, 3),
+        (64, 64, 64, 4, 3),
+        (32, 64, 64, 4, 3),
+        (16, 64, 64, 4, 3),
+        (128, 128, 128, 8, 3),
+        (128, 128, 64, 8, 4),
+        (128, 64, 128, 4, 3),
+        (128, 256, 64, 8, 3),
+        (64, 256, 128, 8, 3),
+        (64, 128, 128, 4, 4),
+        (32, 128, 128, 4, 3),
+        (16, 128, 128, 4, 4),
+    )
+]
+
+# The INT32 dot is exact and the FP32 epilogue is per element, so every
+# candidate returns the same bits: the tile only changes speed. The choices are
+# kept in Triton's disk cache, so a restarted server does not tune again.
+_packed_matmul_tuned = triton.autotune(
+    configs=W4A8_TILES,
+    key=["ROW_BUCKET", "N", "PADDED_K"],
+    prune_configs_by={"early_config_prune": _prune_w4a8_tiles},
+    do_bench=bench_tile,
+    cache_results=True,
+)(_packed_matmul)
+
+
 def _w4a8_quantize_rows(flat: Tensor, inv_smooth: Tensor) -> tuple[Tensor, Tensor]:
     m, k = flat.shape
     padded_k = inv_smooth.shape[0]
@@ -599,8 +729,37 @@ def _packed_matmul_into(
     output: Tensor,
 ) -> None:
     m, n = output.shape
-    is_musa = quantized.device.type == "musa"
-    _packed_matmul[(triton.cdiv(m, 16), triton.cdiv(n, 64))](
+    padded_k = quantized.shape[1]
+    row_bucket = triton.next_power_of_2(m)
+    if quantized.device.type == "musa":
+        # MUSA keeps its single validated tile and the FP16 dot.
+        grid = (triton.cdiv(m, 16) * triton.cdiv(n, 64),)
+        _packed_matmul[grid](
+            quantized,
+            row_scale,
+            weight,
+            group_scale,
+            channel_scale,
+            output,
+            m,
+            row_bucket,
+            n,
+            padded_k,
+            16,
+            64,
+            64,
+            8,
+            True,
+            num_warps=4,
+            num_stages=1,
+            enable_fp_fusion=False,
+        )
+        return
+
+    def grid(meta):
+        return (triton.cdiv(m, meta["BLOCK_M"]) * triton.cdiv(n, meta["BLOCK_N"]),)
+
+    _packed_matmul_tuned[grid](
         quantized,
         row_scale,
         weight,
@@ -608,16 +767,83 @@ def _packed_matmul_into(
         channel_scale,
         output,
         m,
+        row_bucket,
         n,
-        quantized.shape[1],
-        16,
-        64,
-        64 if is_musa else 128,
-        is_musa,
-        num_warps=4,
-        num_stages=1 if is_musa else 3,
+        padded_k,
         enable_fp_fusion=False,
     )
+
+
+@triton.jit
+def _scale_accumulator(
+    ACCUMULATOR,
+    ROW_SCALE,
+    CHANNEL_SCALE,
+    OUTPUT,
+    M,
+    N: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """The packed kernel's epilogue, applied to an INT32 product computed elsewhere."""
+    rows = tl.program_id(0) * BLOCK_M + tl.arange(0, BLOCK_M)
+    columns = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    valid = (rows[:, None] < M) & (columns[None, :] < N)
+    offsets = rows[:, None].to(tl.int64) * N + columns[None, :]
+    accumulator = tl.load(ACCUMULATOR + offsets, valid, other=0)
+    row_scale = tl.load(ROW_SCALE + rows, rows < M, other=0)
+    channel_scale = tl.load(CHANNEL_SCALE + columns, columns < N, other=0)
+    output = (accumulator.to(tl.float32) * row_scale[:, None]) * channel_scale[None, :]
+    tl.store(OUTPUT + offsets, output, valid)
+
+
+def expand_w4a8_weight(weight: Tensor, group_scale: Tensor) -> Tensor:
+    """Return the INT8 ``[N, padded K]`` matrix the packed W4A8 kernel multiplies by.
+
+    Each K128 block keeps columns 0..63 in low nibbles and 64..127 in high
+    nibbles. A value is its sign-magnitude nibble times the G16 integer scale,
+    narrowed to INT8 the same way the packed kernel narrows it.
+    """
+    n, half = weight.shape
+    padded_k = 2 * half
+    packed = weight.view(n, padded_k // 128, 64)
+    nibble = torch.cat((packed & 15, packed >> 4), dim=-1).reshape(n, padded_k).to(torch.int32)
+    scale = group_scale.to(torch.int32).repeat_interleave(16, dim=1)
+    magnitude = (nibble & 7) * scale
+    return torch.where((nibble & 8) != 0, -magnitude, magnitude).to(torch.int8)
+
+
+def int8_weight_linear(x: Tensor, weight: Tensor, channel_scale: Tensor, inv_smooth: Tensor) -> Tensor:
+    """``w4a8_linear`` on a weight from ``expand_w4a8_weight``, with the product in cuBLAS.
+
+    The rows are quantized by the same kernel, the INT32 product is exact in
+    any order, and the epilogue repeats the packed kernel's, so the result has
+    the same bits.
+    """
+    k, n = x.shape[-1], weight.shape[0]
+    flat = x.reshape(-1, k).contiguous()
+    m = flat.shape[0]
+    output = torch.empty((m, n), device=x.device, dtype=x.dtype)
+    if m:
+        with current_omni_platform.device(x.device):
+            quantized, row_scale = _w4a8_quantize_rows(flat, inv_smooth)
+            if m <= 16:
+                # cuBLASLt INT8 needs more than 16 rows; zero rows leave the others unchanged.
+                quantized = torch.cat((quantized, quantized.new_zeros((32 - m, quantized.shape[1]))))
+            accumulator = torch._int_mm(quantized, weight.t())
+            _scale_accumulator[(triton.cdiv(m, 64), triton.cdiv(n, 128))](
+                accumulator,
+                row_scale,
+                channel_scale,
+                output,
+                m,
+                n,
+                64,
+                128,
+                num_warps=8,
+                enable_fp_fusion=False,
+            )
+    return output.reshape(*x.shape[:-1], n)
 
 
 def w4a8_linear(

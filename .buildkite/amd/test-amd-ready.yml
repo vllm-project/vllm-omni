@@ -585,7 +585,7 @@ steps:
       commands:
         - eval "$$(python .buildkite/amd/scripts/aiter_mha_cache.py prepare)"
         - >-
-          bash .buildkite/amd/scripts/assert-pytest-collection.sh 61
+          bash .buildkite/amd/scripts/assert-pytest-collection.sh 76
           tests/diffusion/models/flux3/test_flux3_transformer.py
           tests/diffusion/models/vidu_s3/test_cuda_kernels.py
           -m 'core_model and rocm and MI325 and cards_1 and not nvidia_only'
