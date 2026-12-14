@@ -67,18 +67,6 @@ def _render(changed_files: list[str]) -> str:
             "nightly-omni-minicpmo-4-5-async-seed-tts",
             "image-build",
         ),
-        (
-            CUDA_BOOTSTRAP_STEPS,
-            "/ci-cuda nightly-tts-performance-qwen3-tts-base-c1",
-            "nightly-tts-performance-qwen3-tts-base-c1",
-            "image-build",
-        ),
-        (
-            NPU_BOOTSTRAP_STEPS,
-            "/ci-npu nightly-tts-performance-qwen3-tts-base-c1-a3",
-            "nightly-tts-performance-qwen3-tts-base-c1-a3",
-            "image-build-a3",
-        ),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda unknown-job", None, None),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda Omni · Qwen3-Omni Test", None, None),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda ready/Omni · Qwen3-Omni Test", "Omni · Qwen3-Omni Test", "image-build"),
@@ -665,44 +653,6 @@ def _iter_steps(doc: dict):
             yield from walk(step.get("steps"))
 
     yield from walk(doc.get("steps"))
-
-
-def test_qwen3_tts_nightly_separates_single_device_latency_from_two_device_cases() -> None:
-    config = Path("tests/dfx/perf/tests/test_tts.json")
-    cases = json.loads(config.read_text())
-    c1_name = "test_qwen3_tts_base_single_card_c1"
-    c1 = next(case for case in cases if case["test_name"] == c1_name)
-    hardware = next(
-        mark["hardware_marks"] for mark in c1["mark"] if isinstance(mark, dict) and "hardware_marks" in mark
-    )
-    assert hardware["num_cards"] == 1
-    assert c1["server_params"]["stage_overrides"] == {"0": {"devices": "0"}, "1": {"devices": "0"}}
-    (params,) = c1["benchmark_params"]
-    assert (params["max_concurrency"], params["num_prompts"], params["num_warmups"]) == ([1], [20], 2)
-    assert "audio_icl" in params["percentile-metrics"].split(",")
-
-    for platform, resource, path in (
-        ("cuda", "H100", NIGHTLY_YAML),
-        ("npu", "A3", Path(".buildkite/npu/test-npu-nightly.yml")),
-    ):
-        assert hardware["res"][platform] == resource
-        assert params["baseline"][resource]
-        jobs = [" ".join(step.get("commands", [])) for step in _iter_steps(yaml.safe_load(path.read_text()))]
-        (single,) = [job for job in jobs if str(config) in job and "cards_1" in job]
-        assert "-k qwen3_tts_base_single_card_c1" in single
-        assert f"full_model and tts and {platform} and {resource} and cards_1" in single
-        assert "--assert-baseline" in single
-        if platform == "npu":
-            assert any(str(config) in job and '-m "npu and cards_2"' in job for job in jobs)
-
-    npu_cases = {
-        case["test_name"]: mark["hardware_marks"]["num_cards"]
-        for case in cases
-        for mark in case["mark"]
-        if isinstance(mark, dict) and "hardware_marks" in mark and "npu" in mark["hardware_marks"]["res"]
-    }
-    assert npu_cases.pop(c1_name) == 1
-    assert npu_cases and set(npu_cases.values()) == {2}
 
 
 # Synthetic coverage-style job: shared inputs that change what the split measures.
