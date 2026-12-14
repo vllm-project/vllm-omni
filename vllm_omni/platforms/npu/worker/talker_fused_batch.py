@@ -207,6 +207,7 @@ def run_fused_batch_step(runner, batch_desc, model_inputs, batch, run_model):
         or embeds.shape[0] != size
         or positions is None
         or positions.shape != (size,)
+        or not positions.is_contiguous()
         or not isinstance(metadata, dict)
         or not metadata
         or (graph is not None and tuple(graph.metadata) != tuple(metadata))

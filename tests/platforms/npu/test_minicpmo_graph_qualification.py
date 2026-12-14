@@ -190,12 +190,10 @@ def test_fused_decode_checks_shadow_before_commit(monkeypatch, matches):
     assert graph.run.call_count == (2 if matches else 1)
 
 
-@pytest.mark.parametrize("mismatch", ["", "codec", "stops", "kv", "codec,stops,kv"])
-def test_fused_batch_restores_kv_before_qualification(monkeypatch, mismatch):
+def _make_fused_batch():
     rows, width = 2, talker_fused_batch.WIDTH
     size = rows * width
     slots = torch.arange(size)
-    cache = slots.clone()
     metadata = Mock(seq_lens_device=torch.full((rows,), width), block_tables=torch.zeros(rows, 4), slot_mapping=slots)
     runner = Mock(
         model=Mock(talker=Mock(batch_stop_logits=torch.tensor([0.0, -torch.inf]).expand(size, -1))),
@@ -207,6 +205,46 @@ def test_fused_batch_restores_kv_before_qualification(monkeypatch, mismatch):
         ),
     )
     runner.model_state._request_token_spans.return_value = [(0, width), (width, size)]
+    batch = Mock(num_reqs=rows, has_prefill=False, seq_lens_np=np.full(rows, width))
+    inputs = {
+        "model_intermediate_buffer": [{} for _ in range(rows)],
+        "inputs_embeds": torch.zeros(size, 2, dtype=torch.bfloat16),
+        "positions": slots,
+    }
+    descriptor = Mock(num_reqs=rows, num_tokens=size)
+    return runner, descriptor, inputs, batch
+
+
+def test_fused_batch_noncontiguous_positions_preserve_cached_graph(monkeypatch):
+    runner, descriptor, inputs, batch = _make_fused_batch()
+    rows = batch.num_reqs
+    packed = torch.zeros(talker_fused_batch.WIDTH, rows, 4, dtype=torch.long)
+    packed[..., 1].fill_(1)
+    graph = Mock(qualified=True, metadata=runner.model_state.attn_metadata, packed=packed)
+    runner._talker_fused_batch_graphs = {rows: graph}
+    monkeypatch.setattr(talker_fused_batch, "prepare_request", Mock(return_value=object()))
+    monkeypatch.setattr(talker_fused_batch, "commit_batch", Mock(return_value="fused"))
+    runner._run_kstep_frames.return_value = "baseline"
+
+    inputs["positions"] = torch.arange(descriptor.num_tokens * 2)[::2]
+    assert not inputs["positions"].is_contiguous()
+    assert talker_fused_batch.run_fused_batch_step(runner, descriptor, inputs, batch, None) == "baseline"
+    graph.bind_step.assert_not_called()
+    graph.graph.replay.assert_not_called()
+    assert runner._talker_fused_batch_graphs[rows] is graph
+
+    inputs["positions"] = inputs["positions"].contiguous()
+    assert talker_fused_batch.run_fused_batch_step(runner, descriptor, inputs, batch, None) == "fused"
+    graph.graph.replay.assert_called_once_with()
+    runner._run_kstep_frames.assert_called_once()
+
+
+@pytest.mark.parametrize("mismatch", ["", "codec", "stops", "kv", "codec,stops,kv"])
+def test_fused_batch_restores_kv_before_qualification(monkeypatch, mismatch):
+    runner, descriptor, inputs, batch = _make_fused_batch()
+    rows, width = batch.num_reqs, talker_fused_batch.WIDTH
+    slots = inputs["positions"]
+    cache = slots.clone()
     graph = talker_fused_batch.BatchedTalkerGraph.__new__(talker_fused_batch.BatchedTalkerGraph)
     graph.runner, graph.rows, graph.capacity = runner, rows, talker_fused_batch.CAPACITY
     graph.graph, graph.qualified = None, False
@@ -250,13 +288,6 @@ def test_fused_batch_restores_kv_before_qualification(monkeypatch, mismatch):
     monkeypatch.setattr(talker_fused_batch, "prepare_request", Mock(return_value=object()))
     runner._run_kstep_frames.side_effect = baseline
 
-    batch = Mock(num_reqs=rows, has_prefill=False, seq_lens_np=np.full(rows, width))
-    inputs = {
-        "model_intermediate_buffer": [{} for _ in range(rows)],
-        "inputs_embeds": torch.zeros(size, 2, dtype=torch.bfloat16),
-        "positions": slots,
-    }
-    descriptor = Mock(num_reqs=rows, num_tokens=size)
     logger = Mock()
     monkeypatch.setattr(talker_fused_batch, "logger", logger)
     stats = Mock(return_value={"allocated_bytes.all.peak": 100, "reserved_bytes.all.peak": 200})
