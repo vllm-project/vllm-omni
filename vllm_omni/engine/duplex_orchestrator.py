@@ -999,10 +999,11 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             and request_state.final_stage_id > context.stage_id
             and self.plugin.prewarms_downstream_stages(context.request_id)
         ):
-            if self.plugin.isolate_draining_requests:
+            if self._isolates_draining_requests():
                 draining = self.plugin.draining_stage_ids(stage_count=len(self.stage_pools))
-                if draining:
-                    self._bind_downstream_workers(request_state, min(draining))
+                draining_ids = [sid for sid in draining if isinstance(sid, int)] if draining else []
+                if draining_ids:
+                    self._bind_downstream_workers(request_state, min(draining_ids))
             prewarmed = await self._prewarm_async_chunk_stages(context.request_id, request, request_state)
             if not prewarmed:
                 # The prewarm already failed the request, aborted it and
@@ -1020,6 +1021,10 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             stage_id=context.stage_id,
             replica_id=replica_id,
         )
+
+    def _isolates_draining_requests(self) -> bool:
+        """Whether the active plugin explicitly opts into per-turn downstream worker IDs."""
+        return getattr(self.plugin, "isolate_draining_requests", False) is True
 
     def _is_auxiliary_stage(self, stage_id: int) -> bool:
         """Return whether ``stage_id`` is a duplex control-plane sidecar stage (e.g. turn controller)."""
@@ -1062,7 +1067,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
     ) -> list[Any]:
         # Check at dispatch, not read time: an old batch may have been sitting
         # in the event-driven ready queue when the previous turn was aborted.
-        if not self.plugin.isolate_draining_requests:
+        if not self._isolates_draining_requests():
             return await super()._process_llm_stage_outputs(stage_id, replica_id, raw_outputs, raw_terminal_request_ids)
         live = []
         for eco in raw_outputs.outputs:
@@ -1112,7 +1117,7 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
             if self.async_chunk:
                 from types import SimpleNamespace as _SimpleNamespace
 
-                if self.plugin.isolate_draining_requests and isinstance(req_state, DuplexOrchestratorRequestState):
+                if self._isolates_draining_requests() and isinstance(req_state, DuplexOrchestratorRequestState):
                     self._bind_downstream_workers(req_state, target_stage)
                 prewarmed = await self._prewarm_async_chunk_stages(
                     req_state.request_id,

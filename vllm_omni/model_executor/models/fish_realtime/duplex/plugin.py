@@ -1652,7 +1652,7 @@ class FishRealtimeDuplexPlugin(DuplexModelPlugin):
             supports_multi_session_same_replica=supports_multi_session,
             supports_session_lease=True,
             supports_audio_truncate=True,
-            supports_text_only_turn=True,
+            supports_text_only_turn=False,
             tool_mode="declared",
             function_call_output_continuation="client_response_create",
             max_tools=None,

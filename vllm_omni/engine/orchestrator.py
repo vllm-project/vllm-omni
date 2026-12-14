@@ -2874,10 +2874,11 @@ class OrchestratorBase:
         """Resolve the downstream stage for ``src_stage_id``, skipping auxiliary out-of-band stages."""
         if target_stage_id is not None:
             return int(target_stage_id)
-        for candidate in range(src_stage_id + 1, len(self.stage_metadata)):
+        stage_metadata = getattr(self, "stage_metadata", None) or ()
+        for candidate in range(src_stage_id + 1, len(stage_metadata)):
             if self._is_auxiliary_stage(candidate):
                 continue
-            sources = getattr(self.stage_metadata[candidate], "engine_input_source", None)
+            sources = getattr(stage_metadata[candidate], "engine_input_source", None)
             if sources and src_stage_id in sources:
                 return candidate
         candidate = src_stage_id + 1
@@ -4037,7 +4038,9 @@ class OrchestratorBase:
                 # execute before that conditioning payload arrives.
                 continue
 
-            src_candidates = getattr(self.stage_metadata[next_stage_id], "engine_input_source", None)
+            stage_metadata = getattr(self, "stage_metadata", None)
+            meta = stage_metadata[next_stage_id] if stage_metadata and next_stage_id < len(stage_metadata) else None
+            src_candidates = getattr(meta, "engine_input_source", None)
             prev_stage_id = int(src_candidates[0]) if src_candidates else next_stage_id - 1
             for route_stage_id in (prev_stage_id, next_stage_id):
                 try:

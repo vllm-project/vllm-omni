@@ -122,9 +122,14 @@ class _FakeRequest:
     output_token_ids: list[int] = field(default_factory=list)
     model_intermediate_buffer: dict[str, Any] | None = None
     additional_information: dict[str, Any] | None = None
+    client_index: int = 0
+    streaming_queue: list[Any] | None = None
 
     def __hash__(self) -> int:
         return hash(self.request_id)
+
+    def is_finished(self) -> bool:
+        return RequestStatus.is_finished(self.status)
 
     def __post_init__(self) -> None:
         self._all_token_ids = list(self.prompt_token_ids)
@@ -703,3 +708,170 @@ def test_scheduler_pause_and_park_preempts_running_and_avoids_double_enqueue():
     applied = OmniARScheduler._update_request_as_session(sched, req, update)  # type: ignore[arg-type]
     assert applied is True
     assert len(enqueued) == 0  # _handle_stopped_request owns the single enqueue!
+
+
+def test_scheduler_missing_checkpoint_restore_fails_only_its_own_session():
+    """Missing/preempted checkpoint restore must fail only that session, never crash Stage 0."""
+    from vllm.v1.engine import FinishReason
+
+    from vllm_omni.core.sched.hybrid_checkpoint import (
+        CHECKPOINT_PAUSE_AND_PARK_KEY,
+        CHECKPOINT_RESTORE_TAG_KEY,
+    )
+    from vllm_omni.core.sched.omni_ar_scheduler import OmniARScheduler
+
+    class _MiniQueue(list):
+        def add_request(self, req: Any) -> None:
+            self.append(req)
+
+        def remove_requests(self, reqs: Any) -> None:
+            for r in reqs:
+                if r in self:
+                    self.remove(r)
+
+    def _make_scheduler() -> tuple[OmniARScheduler, _FakeRequest, list[tuple[tuple[str, ...], RequestStatus]]]:
+        pool = _FakeBlockPool()
+        attn_mgr = _FakeFullAttentionManager(block_size=16, pool=pool)
+        mamba_mgr = _FakeMambaManager(pool=pool)
+        kv_mgr = SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=[attn_mgr, mamba_mgr]))
+
+        healthy = _FakeRequest(request_id="r-healthy", prompt_token_ids=[1, 2, 3])
+        healthy.status = RequestStatus.RUNNING
+        healthy.client_index = 0
+
+        sched = OmniARScheduler.__new__(OmniARScheduler)
+        sched.requests = {"r-healthy": healthy}
+        sched.running = [healthy]
+        sched.waiting = _MiniQueue()
+        sched.kv_holding_waiting = _MiniQueue()
+        sched.deferred_waiting = set()
+        sched.num_waiting_for_streaming_input = 0
+        sched._window_policy = None
+        sched._streaming_context_overflow = {}
+        sched._overflowed_streaming_requests = set()
+        sched._hybrid_checkpoint_coordinator = HybridCheckpointCoordinator(max_slots=4)
+        sched.kv_cache_manager = kv_mgr
+        sched.vllm_config = SimpleNamespace(model_config=SimpleNamespace(stage_id=0))
+        sched.chunk_transfer_adapter = None
+        sched._new_prompt_len_snapshot = {}
+
+        finished_calls: list[tuple[tuple[str, ...], RequestStatus]] = []
+
+        def _fake_finish(request_ids: Any, finished_status: RequestStatus) -> list[Any]:
+            ids = (request_ids,) if isinstance(request_ids, str) else tuple(request_ids)
+            finished_calls.append((ids, finished_status))
+            done = []
+            for rid in ids:
+                req = sched.requests.pop(rid, None)
+                if req is None:
+                    continue
+                if req.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+                    sched.num_waiting_for_streaming_input -= 1
+                sched.waiting.remove_requests((req,))
+                sched.kv_holding_waiting.remove_requests((req,))
+                if req in sched.running:
+                    sched.running.remove(req)
+                req.status = finished_status
+                done.append(req)
+            return done
+
+        sched.finish_requests = _fake_finish  # type: ignore[method-assign]
+        return sched, healthy, finished_calls
+
+    # Case 1: Parked session after KV preemption (checkpoint dropped while session stays open).
+    sched, healthy, finished_calls = _make_scheduler()
+    preempted = _FakeRequest(request_id="r-preempted", prompt_token_ids=[10, 11, 12])
+    preempted.status = RequestStatus.WAITING_FOR_STREAMING_REQ
+    preempted.client_index = 2
+    preempted.streaming_queue = ["stale-queued-update"]
+    preempted.arrival_time = 0.0
+    preempted.sampling_params = None
+    sched.requests["r-preempted"] = preempted
+    sched.kv_holding_waiting.add_request(preempted)
+    sched.num_waiting_for_streaming_input = 1
+
+    coord = sched._hybrid_checkpoint_coordinator
+    coord.arm_save("r-preempted", tag="turn")
+    preempted.num_computed_tokens = 3
+    assert coord.emit_save_op_if_segment_prefill_complete(preempted, post_step_computed_tokens=3) is not None
+    coord.on_request_preempted_or_finished(preempted)
+
+    update = SimpleNamespace(
+        prompt_token_ids=[20],
+        mm_features=None,
+        arrival_time=1.0,
+        sampling_params=None,
+        model_intermediate_buffer={CHECKPOINT_RESTORE_TAG_KEY: "turn"},
+        additional_information=None,
+    )
+    applied = OmniARScheduler._update_request_as_session(sched, preempted, update)  # type: ignore[arg-type]
+    assert applied is False
+    assert finished_calls == [(("r-preempted",), RequestStatus.FINISHED_ERROR)]
+    assert sched.num_waiting_for_streaming_input == 0
+    assert preempted.streaming_queue == []
+    assert "r-preempted" in sched._overflowed_streaming_requests
+    assert "r-healthy" in sched.requests and healthy in sched.running
+
+    outputs: dict[int, list[Any]] = {}
+    sched._emit_streaming_context_overflow_outputs(outputs)
+    assert len(outputs[2]) == 1
+    assert outputs[2][0].request_id == "r-preempted"
+    assert outputs[2][0].finish_reason == FinishReason.ERROR
+    assert "No active hybrid checkpoint" in str(outputs[2][0].stop_reason)
+    assert 0 not in outputs
+
+    # Case 2: Running session receives pause_and_park + restore without a saved turn checkpoint.
+    sched2, healthy2, finished_calls2 = _make_scheduler()
+    barge = _FakeRequest(request_id="r-barge", prompt_token_ids=[30, 31])
+    barge.status = RequestStatus.RUNNING
+    barge.num_in_flight_tokens = 0
+    barge.num_output_placeholders = 0
+    barge.client_index = 1
+    barge.arrival_time = 0.0
+    barge.sampling_params = None
+    sched2.requests["r-barge"] = barge
+    sched2.running.append(barge)
+
+    incoming = _FakeRequest(request_id="r-barge", prompt_token_ids=[40])
+    incoming.arrival_time = 1.0
+    incoming.sampling_params = None
+    incoming.model_intermediate_buffer = {
+        CHECKPOINT_PAUSE_AND_PARK_KEY: True,
+        CHECKPOINT_RESTORE_TAG_KEY: "turn",
+    }
+    incoming.additional_information = None
+    OmniARScheduler.add_request(sched2, incoming)  # type: ignore[arg-type]
+
+    assert finished_calls2 == [(("r-barge",), RequestStatus.FINISHED_ERROR)]
+    assert sched2.num_waiting_for_streaming_input == 0
+    assert "r-barge" in sched2._streaming_context_overflow
+    assert "r-healthy" in sched2.requests and healthy2 in sched2.running
+
+    # Case 3: Stopped-request path leaves single free to _handle_stopped_request (no double free).
+    sched3, healthy3, finished_calls3 = _make_scheduler()
+    stopped = _FakeRequest(request_id="r-stopped", prompt_token_ids=[50, 51])
+    stopped.status = RequestStatus.FINISHED_STOPPED
+    stopped.num_in_flight_tokens = 0
+    stopped.num_output_placeholders = 0
+    stopped.client_index = 3
+    stopped.arrival_time = 0.0
+    stopped.sampling_params = None
+    sched3.requests["r-stopped"] = stopped
+
+    stopped_update = SimpleNamespace(
+        prompt_token_ids=[60],
+        mm_features=None,
+        arrival_time=1.0,
+        sampling_params=None,
+        model_intermediate_buffer={
+            CHECKPOINT_PAUSE_AND_PARK_KEY: True,
+            CHECKPOINT_RESTORE_TAG_KEY: "turn",
+        },
+        additional_information=None,
+    )
+    applied3 = OmniARScheduler._update_request_as_session(sched3, stopped, stopped_update)  # type: ignore[arg-type]
+    assert applied3 is False
+    assert finished_calls3 == []
+    assert sched3.num_waiting_for_streaming_input == 0
+    assert "r-stopped" in sched3._streaming_context_overflow
+    assert "r-healthy" in sched3.requests and healthy3 in sched3.running

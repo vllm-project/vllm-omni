@@ -2489,3 +2489,12 @@ async def test_round5_cancel_dual_ckpt_partial_reset_defer_and_atd_timeout():
 
     # #8: Dead mark_clause_audio_boundary removed.
     assert not hasattr(state_defer.coordinator, "mark_clause_audio_boundary")
+
+
+def test_fish_realtime_plugin_disables_text_only_turns():
+    """Fish Realtime1-Mini duplex plugin rejects text-only turns until text prompt + turn boundary are wired."""
+    from vllm_omni.model_executor.models.fish_realtime.duplex.plugin import FishRealtimeDuplexPlugin
+
+    plugin = FishRealtimeDuplexPlugin(encode_audio=lambda *_a, **_kw: (b"", "pcm"))
+    caps = plugin.capabilities(max_sessions=4)
+    assert caps.supports_text_only_turn is False

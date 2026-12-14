@@ -1624,13 +1624,18 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # Emit armed hybrid checkpoint save ops for any request finishing segment prefill this step.
         ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
         if ckpt_coord is not None:
+            from vllm_omni.core.sched.hybrid_checkpoint import HybridCheckpointError
+
             for req_id, num_sched in scheduler_output.num_scheduled_tokens.items():
                 req = self.requests.get(req_id)
                 if req is not None and num_sched > 0:
-                    ckpt_coord.emit_save_op_if_segment_prefill_complete(
-                        req,
-                        post_step_computed_tokens=req.num_computed_tokens,
-                    )
+                    try:
+                        ckpt_coord.emit_save_op_if_segment_prefill_complete(
+                            req,
+                            post_step_computed_tokens=req.num_computed_tokens,
+                        )
+                    except HybridCheckpointError as exc:
+                        logger.error("[Omni] %s: %s; skipping hybrid checkpoint save", req_id, exc)
             checkpoint_ops = ckpt_coord.drain_ops()
         else:
             checkpoint_ops = []
@@ -2524,6 +2529,39 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         return engine_core_outputs
 
+    def _fail_hybrid_checkpoint_session(
+        self,
+        session: Request,
+        exc: Exception,
+        *,
+        caller_owns_free: bool = False,
+        undo_park_count: bool = False,
+    ) -> None:
+        """Fail only this streaming session on a hybrid checkpoint error instead of crashing EngineCore."""
+        req_id = session.request_id
+        reason = str(exc)
+        logger.error("[Omni] %s: %s; failing streaming session", req_id, reason)
+        overflow = getattr(self, "_streaming_context_overflow", None)
+        if overflow is None:
+            overflow = self._streaming_context_overflow = {}
+        overflow[req_id] = (int(getattr(session, "client_index", 0) or 0), reason)
+        overflowed = getattr(self, "_overflowed_streaming_requests", None)
+        if overflowed is None:
+            overflowed = self._overflowed_streaming_requests = set()
+        overflowed.add(req_id)
+        pending_updates = getattr(session, "streaming_queue", None)
+        if pending_updates is not None:
+            pending_updates.clear()
+        ckpt_coord = getattr(self, "_hybrid_checkpoint_coordinator", None)
+        if ckpt_coord is not None:
+            ckpt_coord.on_request_preempted_or_finished(session)
+        if caller_owns_free:
+            if undo_park_count:
+                self.num_waiting_for_streaming_input -= 1
+            return
+        if not RequestStatus.is_finished(session.status):
+            self.finish_requests((req_id,), RequestStatus.FINISHED_ERROR)
+
     def _apply_hybrid_checkpoint_restore(
         self,
         session: Request,
@@ -2538,21 +2576,34 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         sampling_params: Any | None,
         perf_chunk: Any | None,
         enqueue: bool | None = None,
-    ) -> None:
+        caller_owns_free: bool = False,
+        undo_park_count: bool = False,
+    ) -> bool:
         """Atomically restore a quiescent session to its saved checkpoint and re-admit it."""
+        from vllm_omni.core.sched.hybrid_checkpoint import HybridCheckpointError
+
         ckpt_coord = self._hybrid_checkpoint_coordinator
         if sampling_params is not None:
             session.sampling_params = sampling_params
             if getattr(sampling_params, "max_tokens", None) is not None:
                 session.max_tokens = sampling_params.max_tokens
-        ckpt_coord.prepare_restore(
-            session,
-            self.kv_cache_manager,
-            tag=restore_tag,
-            new_prompt_token_ids=new_prompt_token_ids,
-            new_mm_features=new_mm_features,
-            expected_generation=expected_gen,
-        )
+        try:
+            ckpt_coord.prepare_restore(
+                session,
+                self.kv_cache_manager,
+                tag=restore_tag,
+                new_prompt_token_ids=new_prompt_token_ids,
+                new_mm_features=new_mm_features,
+                expected_generation=expected_gen,
+            )
+        except HybridCheckpointError as exc:
+            self._fail_hybrid_checkpoint_session(
+                session,
+                exc,
+                caller_owns_free=caller_owns_free,
+                undo_park_count=undo_park_count,
+            )
+            return False
         if hasattr(session, "block_hashes") and isinstance(session.block_hashes, list):
             hash_bs = int(getattr(self, "hash_block_size", 0) or 0)
             if hash_bs > 0:
@@ -2576,6 +2627,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if getattr(self, "queued_workload_tally", None) is not None and hasattr(self, "_refresh_queued_workload"):
             self._refresh_queued_workload(session)
         set_request_perf_chunk(session, perf_chunk)
+        return True
 
     def _update_request_as_session(self, session: Request, update: StreamingUpdate) -> bool:
         """Apply the next streaming update to a persistent session.
@@ -2672,12 +2724,15 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 if save_tag is None and restore_tag is None and not pause_park:
                     continue
                 update_mm_features = getattr(update, "mm_features", None)
+                caller_owns_free = RequestStatus.is_finished(session.status)
+                parked_by_update = False
                 if pause_park:
                     was_parked = session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
                     quiescent_now = ckpt_coord.request_pause_and_park(session, discard_uncommitted=True)
                     if quiescent_now:
                         if not was_parked:
                             self.num_waiting_for_streaming_input += 1
+                            parked_by_update = True
                     elif restore_tag is not None:
                         # Tick 1 of 2-tick protocol: let the <=1 in-flight step drain
                         # in update_from_output() before atomically restoring on Tick 2.
@@ -2697,7 +2752,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                         )
                         return False
                 if restore_tag is not None:
-                    self._apply_hybrid_checkpoint_restore(
+                    return self._apply_hybrid_checkpoint_restore(
                         session,
                         restore_tag=restore_tag,
                         expected_gen=expected_gen,
@@ -2708,8 +2763,9 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                         arrival_time=update.arrival_time,
                         sampling_params=update.sampling_params,
                         perf_chunk=perf_chunk,
+                        caller_owns_free=caller_owns_free,
+                        undo_park_count=parked_by_update,
                     )
-                    return True
                 if save_tag is not None:
                     pending_save = (save_tag, enc_cursor)
                 break
