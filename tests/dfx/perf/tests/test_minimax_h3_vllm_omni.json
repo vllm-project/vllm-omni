@@ -379,7 +379,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request) on 4 cards with the DiT resident, the adaLN weights kept on the host and the text encoder layer-offloaded, USP4, encoder-TP4 and VAE-PP4 tile on Ascend, serving through the MindIE-SD (mindiesd) ascend_laser_attention operator path",
+    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request) on 4 cards with the DiT resident, the adaLN weights kept on the host with a 2048 MiB projection cache (validated on 910B1, uncalibrated on A3), and the text encoder layer-offloaded, USP4, encoder-TP4 and VAE-PP4 tile on Ascend, serving through the MindIE-SD (mindiesd) ascend_laser_attention operator path",
     "server_params": {
       "model": "MiniMaxAI/MiniMax-H3",
       "serve_args": {
