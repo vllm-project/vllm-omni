@@ -1117,7 +1117,27 @@ def test_minicpmo_two_card_npu_routing_reaches_engine_args(monkeypatch):
     stage = _from_pipeline_key("minicpmo_4_5", deploy_config_path="minicpmo_4_5_2device").stage_by_id(2)
     engine_args = build_engine_args_dict_from_omni_stage_config(stage, model="test-model")
     assert engine_args["additional_config"] == stage.runtime_config.additional_config
-    assert engine_args["additional_config"]["minicpmo_vocoder_replica_route"] == "adaptive_secondary"
+    assert engine_args["additional_config"]["replica_routing_policy"] == "adaptive_secondary"
+
+
+def test_minicpmo_two_card_npu_cli_legacy_null_disables_routing(tmp_path, monkeypatch):
+    from vllm_omni.config.resolver import resolve_omni_config
+    from vllm_omni.platforms import current_omni_platform
+
+    monkeypatch.setattr(current_omni_platform, "device_name", "npu")
+    (tmp_path / "config.json").write_text('{"model_type":"minicpmo_4_5"}', encoding="utf-8")
+    resolution = resolve_omni_config(
+        str(tmp_path),
+        trust_remote_code=False,
+        deploy_config_path=str(_DEPLOY_DIR / "minicpmo_4_5_2device.yaml"),
+        cli_overrides=None,
+        stage_overrides={"2": {"additional_config": {"minicpmo_vocoder_replica_route": None}}},
+        strategy_config_path=None,
+    )
+    options = resolution.stage_by_id(2).runtime_config.additional_config
+    assert options["replica_routing_policy"] is None
+    assert "minicpmo_vocoder_replica_route" not in options
+    assert options["generation_max_regular_batch"] == 16
 
 
 def test_diffusion_additional_config_keeps_diffusion_owner():
@@ -2228,6 +2248,8 @@ def test_sub_config_fields_match_structured_scopes():
         "task_type",
         "codec_frame_rate_hz",
         "supports_native_mrv2_data_plane",
+        "supports_duplex_mrv2",
+        "supports_live_sessions",
         "enforce_eager",
         "max_cudagraph_capture_size",
         "enable_flashinfer_autotune",

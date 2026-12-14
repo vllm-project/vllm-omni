@@ -47,6 +47,7 @@ import io
 import json
 import os
 import subprocess
+import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
@@ -111,7 +112,9 @@ from .utils import (
     ViduS3EditingBackboneRequest,
     ViduS3EditingRefinerRequest,
     ascend_avatar_acceleration,
+    is_gpu_device,
     parse_prompt_timeline,
+    same_device,
     watermark_frames,
 )
 from .vae import ViduS3VideoCodec
@@ -243,6 +246,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             hashes no media. Defaults to 4 for Mini and 0 for Pro; realtime
             keeps none. Under tensor parallelism the text encoder runs on every
             rank and is not cached, so on Pro the option covers media only.
+        refiner_cuda_graph (bool):
+            Capture and replay the refiner transformer blocks with
+            GraphedForward; incompatible with stage_residency="cpu_offload"
+            (default: False).
     """
 
     supports_request_batch: ClassVar[bool] = False
@@ -328,7 +335,27 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 raise ValueError("model_config.avatar_cuda_graph is only supported for avatar-mini")
             if self.stage_residency == "cpu_offload":
                 raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
+        self.refiner_cuda_graph = cfg.get("refiner_cuda_graph", False)
+        if type(self.refiner_cuda_graph) is not bool:
+            raise ValueError("model_config.refiner_cuda_graph must be a boolean")
+        if self.refiner_cuda_graph and self.stage_residency == "cpu_offload":
+            raise ValueError("model_config.refiner_cuda_graph cannot be combined with stage_residency='cpu_offload'")
+        self.fp8_linear = str(cfg.get("fp8_linear", "off"))
+        if self.fp8_linear not in ("off", "refiner", "all"):
+            raise ValueError(f"Vidu S3 fp8_linear must be 'off', 'refiner' or 'all', got {self.fp8_linear!r}")
+        if self.fp8_linear != "off":
+            from .kernels.int8_sm90 import fp8_linear_supported
+
+            if not fp8_linear_supported(self.device):
+                raise ValueError("Vidu S3 fp8_linear requires an NVIDIA SM89+ CUDA GPU")
+            if self.variant == "pro" and self.fp8_linear == "all":
+                raise ValueError("Vidu S3 Pro MoE backbone uses W4A8; use fp8_linear='refiner' instead of 'all'")
+        sm90_int8_kernel = cfg.get("sm90_int8_kernel", False)
+        if not isinstance(sm90_int8_kernel, bool):
+            raise ValueError("sm90_int8_kernel must be a boolean")
+        self.sm90_int8_kernel = sm90_int8_kernel
         self._offloaded_stage_bytes = 0
+        self._audio_stage_lock = threading.Lock()
         self._active_session: str | None = None
         self._bound_ar_kv: ARDiffusionSegmentedKVState | None = None
 
@@ -431,7 +458,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         # ── audio components (Avatar only) ────────────────────────────────────
         if self.task == "avatar" and conditioning_rank:
-            audio_device = self.text_encoder_device if self.ascend_avatar_fast else torch.device("cpu")
+            if self.ascend_avatar_fast or (
+                is_gpu_device(self.text_encoder_device) and not same_device(self.text_encoder_device, self.device)
+            ):
+                audio_device = self.text_encoder_device
+            else:
+                audio_device = torch.device("cpu")
             self.audio_vae = DacAudioVAE(self.model_root / "audio_vae", device=audio_device)
             local_w2v = self.model_root / "local" / "wav2vec"
             w2v_path = str(local_w2v) if local_w2v.is_dir() else HF_WAV2VEC
@@ -444,20 +476,23 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
 
         The ranks run their collectives together, so one rank that reloads each
         stage sets the pace for all of them: residency is all or none. Only
-        CUDA devices are measured; every rank shares the device type, so on
+        GPU devices are measured; every rank shares the device type, so on
         any other device all of them answer False without a collective. A rank
         that cannot measure its room votes False, so every rank still reaches
         the reduction.
         """
-        if self.device.type != "cuda":
+        if not is_gpu_device(self.device):
             return False
         try:
-            if self.avatar_cuda_graph:
+            extra_working_bytes = (AVATAR_GRAPH_POOL_BYTES if self.avatar_cuda_graph else 0) + (
+                REFINER_GRAPH_POOL_BYTES if self.refiner_cuda_graph else 0
+            )
+            if extra_working_bytes:
                 fits = models_fit_resident(
                     self.checkpoint,
                     self.device,
                     self.wan_vae_path(),
-                    extra_working_bytes=AVATAR_GRAPH_POOL_BYTES,
+                    extra_working_bytes=extra_working_bytes,
                 )
             else:
                 fits = models_fit_resident(self.checkpoint, self.device, self.wan_vae_path())
@@ -502,6 +537,12 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 task=self.task,
                 cp_group=cp_group,
             )
+        fp8_linear = getattr(self, "fp8_linear", "off")
+        if fp8_linear == "all":
+            backbone.enable_fp8_linear()
+            current_omni_platform.empty_cache()
+        elif getattr(self, "sm90_int8_kernel", False):
+            backbone.enable_sm90_int8()
         if getattr(self, "avatar_cuda_graph", False):
             backbone.enable_avatar_graph()
         return backbone
@@ -513,12 +554,25 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         # Pro backbone shard, so the refiner always shards its token sequence
         # over the whole world.
         with set_current_diffusion_config(self.od_config):
-            return ViduS3DenseRefiner(
+            refiner = ViduS3DenseRefiner(
                 path=self.checkpoint.refiner,
                 device=self.device,
                 task=self.task,
                 cp_group=get_world_group().device_group,
             )
+        fp8_linear = getattr(self, "fp8_linear", "off")
+        if fp8_linear in ("refiner", "all"):
+            refiner.enable_fp8_linear()
+            current_omni_platform.empty_cache()
+        elif getattr(self, "sm90_int8_kernel", False):
+            refiner.enable_sm90_int8()
+        if getattr(self, "refiner_cuda_graph", False):
+            if getattr(self, "stage_residency", "auto") == "cpu_offload":
+                raise ValueError(
+                    "model_config.refiner_cuda_graph cannot be combined with stage_residency='cpu_offload'"
+                )
+            refiner.enable_refiner_graph()
+        return refiner
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Trigger lazy loading and drain the (empty) weight iterator."""
@@ -531,6 +585,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                 self.stage_residency = "resident" if total_bytes >= 64 * 1024**3 else "cpu_offload"
             if self.avatar_cuda_graph and self.stage_residency == "cpu_offload":
                 raise ValueError("model_config.avatar_cuda_graph cannot be combined with stage_residency='cpu_offload'")
+            if self.refiner_cuda_graph and self.stage_residency == "cpu_offload":
+                raise ValueError(
+                    "model_config.refiner_cuda_graph cannot be combined with stage_residency='cpu_offload'"
+                )
             self.vae = self.load_vae()
             self.backbone = self.load_backbone()
             if self.stage_residency == "cpu_offload":
@@ -573,6 +631,10 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             graph_kv_bytes = (
                 4 * layers * heads * head_size * (static_kv_tokens + cond_kv_tokens) + AVATAR_GRAPH_POOL_BYTES
             )
+        elif avatar and self.variant == "mini" and self.device.type == "musa":
+            static_kv_tokens = (limit + frames) * self.ar_grid_tokens + BODY_AUDIO + MAX_TEXT_TOKENS
+            graph_kv_bytes = 4 * layers * heads * head_size * static_kv_tokens
+        refiner_graph_bytes = REFINER_GRAPH_POOL_BYTES if getattr(self, "refiner_cuda_graph", False) else 0
         return ARDiffusionKVCacheSpec(
             num_layers=layers,
             num_kv_heads=heads,
@@ -584,7 +646,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
             kv_branches=(ARDiffusionKVBranchSpec(AR_KV_BRANCH, 0),),
             session_capacity=1,
             model_owned_state_bytes_per_session=(
-                condition_bytes + media_bytes + self._offloaded_stage_bytes + graph_kv_bytes
+                condition_bytes + media_bytes + self._offloaded_stage_bytes + graph_kv_bytes + refiner_graph_bytes
             ),
             segmented=ARDiffusionSegmentedKVSpec(
                 block_size=128,
@@ -683,6 +745,28 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         embeds, masks = self._encode_text([prompt], get_world_group())
         return embeds[0], masks[0]
 
+    def _encode_avatar_audio(self, wave: torch.Tensor, duration: float) -> torch.Tensor:
+        with self._audio_stage_lock:
+            stage_on_gpu = (
+                self.audio_vae is not None and is_gpu_device(self.device) and not is_gpu_device(self.audio_vae.device)
+            )
+            try:
+                if stage_on_gpu:
+                    self.audio_vae.to(self.device)
+                    self.audio_vae.device = self.device
+                return build_avatar_audio(
+                    wave,
+                    duration,
+                    self.audio_vae,
+                    self.speech_encoder,
+                    device=self.device,
+                ).cpu()
+            finally:
+                if stage_on_gpu:
+                    cpu = torch.device("cpu")
+                    self.audio_vae.to(cpu)
+                    self.audio_vae.device = cpu
+
     def _prepare_rollout(self, payload: dict, group) -> _ViduS3Rollout:
         task = payload["task"]
         num_frames = payload["num_frames"]
@@ -735,9 +819,7 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
                     conditions = self.conditioning.get(
                         "audio",
                         lambda: (duration, hashlib.sha256(wave.numpy().tobytes()).hexdigest()),
-                        lambda: build_avatar_audio(
-                            wave, duration, self.audio_vae, self.speech_encoder, device=self.device
-                        ).cpu(),
+                        lambda: self._encode_avatar_audio(wave, duration),
                     )
                     soundtrack_holder.append(F.pad(wave[0], (SAMPLES_PER_FRAME, 0)))
                     return conditions
@@ -1090,6 +1172,7 @@ def validate_configuration(od_config: OmniDiffusionConfig) -> None:
 
 RESIDENT_WORKING_BYTES = 16 << 30
 AVATAR_GRAPH_POOL_BYTES = 12 << 30
+REFINER_GRAPH_POOL_BYTES = 4 << 30
 
 
 def out_of_memory(error: BaseException) -> bool:
@@ -1110,7 +1193,7 @@ def models_fit_resident(
     card is already taken. ``RESIDENT_WORKING_BYTES`` stands for the activations,
     KV windows and allocator slack a request needs beside the weights.
     """
-    if device.type != "cuda":
+    if not is_gpu_device(device):
         return False
     weights = wan_vae.stat().st_size
     for directory in (checkpoint.backbone, checkpoint.refiner):

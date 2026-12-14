@@ -313,6 +313,18 @@ def _resolve_model_tokenizer_paths(model: str, engine_args: dict[str, Any]) -> s
         model = os.path.join(resolved_base, model_subdir)
         logger.info("[stage_init] Using model subdirectory: %s", model)
 
+    # Resolve relative speculative_config.model subdirectories (e.g. "drafter") against resolved_base.
+    spec_cfg = engine_args.get("speculative_config")
+    if isinstance(spec_cfg, dict) and isinstance(spec_cfg.get("model"), str):
+        spec_model = spec_cfg["model"]
+        if not os.path.isabs(spec_model) and not os.path.exists(spec_model):
+            candidate = os.path.join(resolved_base, spec_model)
+            if os.path.isdir(candidate):
+                spec_cfg = dict(spec_cfg)
+                spec_cfg["model"] = candidate
+                engine_args["speculative_config"] = spec_cfg
+                logger.info("[stage_init] Resolved speculative_config.model subdirectory: %s", candidate)
+
     if tokenizer_subdir is not None:
         tokenizer_path = os.path.join(tokenizer_base, tokenizer_subdir) if tokenizer_subdir else tokenizer_base
         engine_args["tokenizer"] = tokenizer_path
