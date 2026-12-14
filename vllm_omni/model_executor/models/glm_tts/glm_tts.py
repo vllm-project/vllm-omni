@@ -74,22 +74,12 @@ logger = init_logger(__name__)
 _GLM_TTS_TOKENIZER_SUBDIR = "vq32k-phoneme-tokenizer"
 _GLM_TTS_MAX_PROMPT_SPEECH_TOKENS = 1024
 
-# Keys the processor carries for voice cloning; all are forwarded to stage 1.
+_GLM_TTS_CONDITIONING_KEYS = ("prompt_speech_token", "prompt_feat", "embedding")
 _GLM_TTS_VOICE_CLONE_KEYS = (
-    "prompt_speech_token",
+    *_GLM_TTS_CONDITIONING_KEYS,
     "prompt_speech_token_len",
     "glm_tts_prompt_text_token_len",
-    "prompt_feat",
-    "embedding",
     "glm_tts_text_token_len",
-)
-# The subset stage 1 actually conditions on.  Length metadata alone does not
-# rebuild a reference prefix, and stage 1's ``_validate_voice_clone`` rejects a
-# partial set, so a prefill must reach all three or none.
-_GLM_TTS_CONDITIONING_KEYS = (
-    "prompt_speech_token",
-    "prompt_feat",
-    "embedding",
 )
 
 
@@ -433,32 +423,6 @@ def _glm_tts_int_value(value: Any) -> int | None:
     if isinstance(value, (int, float)):
         return int(value)
     return None
-
-
-def _glm_tts_mm_conditioning(mm_features: Any) -> dict[str, Any]:
-    """Return the voice-clone tensors carried on a request's audio mm feature.
-
-    Model Runner V2 hands neither ``forward()`` nor the output hooks any
-    multimodal kwargs, so the processor's per-item tensors
-    (``prompt_speech_token``/``prompt_feat``/``embedding``/lengths) are only
-    reachable through the request's ``MultiModalFeatureSpec`` data.  The
-    first audio item wins: a GLM-TTS request carries exactly one reference
-    audio.
-    """
-    for feature in mm_features or ():
-        if getattr(feature, "modality", None) != "audio":
-            continue
-        data = getattr(feature, "data", None)
-        if data is None:
-            return {}
-        conditioning: dict[str, Any] = {}
-        for key in _GLM_TTS_VOICE_CLONE_KEYS:
-            element = data.get(key) if hasattr(data, "get") else None
-            value = element if isinstance(element, torch.Tensor) else getattr(element, "data", None)
-            if value is not None:
-                conditioning[key] = value
-        return conditioning
-    return {}
 
 
 def _decode_glm_tts_audio_data(value: Any) -> tuple[torch.Tensor | None, int | None]:
@@ -904,18 +868,7 @@ class GLMTTSMultiModalProcessor(OmniMultiModalProcessor[GLMTTSMultiModalProcessi
         hf_inputs: BatchFeature,
         hf_processor_mm_kwargs: Mapping[str, object],
     ) -> Mapping[str, MultiModalFieldConfig]:
-        return {
-            key: MultiModalFieldConfig.batched("audio")
-            for key in (
-                "prompt_speech_token",
-                "prompt_speech_token_len",
-                "glm_tts_prompt_text_token_len",
-                "prompt_feat",
-                "embedding",
-                "glm_tts_text_token_len",
-            )
-            if key in hf_inputs
-        }
+        return {key: MultiModalFieldConfig.batched("audio") for key in _GLM_TTS_VOICE_CLONE_KEYS if key in hf_inputs}
 
     def _cached_apply_hf_processor(self, inputs: ProcessorInputs, timing_ctx: Any):
         # GLM-TTS builds the actual AR prompt from both the request text and
@@ -1506,11 +1459,6 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
         Streaming contract: **delta**.  Each decode step emits exactly one
         speech token (or a prefill placeholder).  The engine's output
         processor concatenates per-step deltas into the final tensor.
-
-        Voice-clone conditioning is emitted once per request as one row of a
-        per-request list, because the runner resolves element ``i`` for
-        request ``i``'s payload.  Rows that already emitted carry no tensor:
-        the output processor concatenates every emission of the same key.
         """
         if isinstance(model_outputs, OmniOutput):
             return model_outputs
@@ -1531,10 +1479,15 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
             if isinstance(tokens, torch.Tensor) and tokens.numel() > 0:
                 speech_tokens_list.append(tokens)
             row: dict[str, Any] = {}
-            if not info.get("_voice_clone_emitted"):
-                row = {key: info.get(key) for key in _GLM_TTS_VOICE_CLONE_KEYS if info.get(key) is not None}
+            emitted = info.get("_voice_clone_emitted_keys", ())
+            if len(emitted) < len(_GLM_TTS_VOICE_CLONE_KEYS):
+                row = {
+                    key: info[key]
+                    for key in _GLM_TTS_VOICE_CLONE_KEYS
+                    if key not in emitted and info.get(key) is not None
+                }
                 if row:
-                    info["_voice_clone_emitted"] = True
+                    info["_voice_clone_emitted_keys"] = frozenset(row).union(emitted)
             conditioning_rows.append(row)
 
         for key in _GLM_TTS_VOICE_CLONE_KEYS:
@@ -1627,22 +1580,19 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
                 if prompt_speech_len is not None:
                     info_update["prompt_speech_token_len"] = prompt_speech_len
                 mm_features = info_dict.get("mm_features") or ()
-                conditioning = _glm_tts_mm_conditioning(mm_features)
-                if conditioning:
-                    info_update.update(conditioning)
-                # Lengths alone do not rebuild the reference prefix: stage 1
-                # ignores them without a conditioning tensor.  Stage 1's
-                # `_validate_voice_clone` rejects a partial set too, so each
-                # conditioning tensor must be reachable from this feature or
-                # from conditioning copied on an earlier span.
-                has_audio_feature = any(getattr(feature, "modality", None) == "audio" for feature in mm_features)
-                missing_conditioning = [
-                    key
-                    for key in _GLM_TTS_CONDITIONING_KEYS
-                    if info_update.get(key) is None and info_dict.get(key) is None
-                ]
-                if has_audio_feature and missing_conditioning:
-                    info_update["request_error"] = _glm_tts_missing_conditioning_error(missing_conditioning)
+                audio = next((feature for feature in mm_features if feature.modality == "audio"), None)
+                if audio is not None:
+                    if audio.data is not None:
+                        for key in _GLM_TTS_VOICE_CLONE_KEYS:
+                            if key in audio.data and audio.data[key].data is not None:
+                                info_update[key] = audio.data[key].data
+                    missing = [
+                        key
+                        for key in _GLM_TTS_CONDITIONING_KEYS
+                        if info_update.get(key) is None and info_dict.get(key) is None
+                    ]
+                    if missing:
+                        info_update["request_error"] = _glm_tts_missing_conditioning_error(missing)
             return input_ids_out, input_embeds.to(dtype=self._model_dtype()), info_update
 
         # Decode: span_len == 1
@@ -1677,12 +1627,10 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
 
         multimodal_outputs = kwargs.get("multimodal_outputs")
         if isinstance(multimodal_outputs, dict):
-            copied_conditioning = False
             for key in ("prompt_speech_token", "prompt_speech_token_len", "prompt_feat", "embedding"):
                 val = multimodal_outputs.get(key)
                 if val is not None:
                     update[key] = _first_glm_tts_value(val)
-                    copied_conditioning = True
 
             prompt_text_len = multimodal_outputs.get("glm_tts_prompt_text_token_len")
             if prompt_text_len is not None:
@@ -1692,8 +1640,11 @@ class GLMTTSForConditionalGeneration(nn.Module, SupportsMultiModal):
             if text_token_len is not None:
                 update["glm_tts_text_token_len"] = torch.tensor([int(text_token_len)], dtype=torch.long)
 
-            if copied_conditioning:
-                update["_voice_clone_emitted"] = True
+            emitted = update.keys() & _GLM_TTS_VOICE_CLONE_KEYS
+            if emitted:
+                update["_voice_clone_emitted_keys"] = frozenset(emitted).union(
+                    kwargs.get("_voice_clone_emitted_keys", ())
+                )
 
         return update
 

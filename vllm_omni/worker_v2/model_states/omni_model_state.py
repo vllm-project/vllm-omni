@@ -126,6 +126,7 @@ class OmniModelState(DefaultModelState):
     preprocess_keeps_mm_inputs = False
     _supports_prefill_token_mask = False
     _forward_metadata_names: frozenset[str] | None = None
+    _preprocess_error: tuple[torch.Tensor, dict[str, str]] | None = None
 
     def get_request_lifecycle(self, scheduler_output: SchedulerOutput) -> RequestLifecycleUpdate | None:
         """Translate model-specific scheduling metadata without accessing the runner."""
@@ -289,11 +290,8 @@ class OmniModelState(DefaultModelState):
 
         The runner copies the mask with its other outputs and only reads it
         after D2H completes. A failure terminates that request, not the batch.
-        ``reason`` is one message for every failed row, or a mapping from
-        request id to that request's own reason, so a model's error text
-        reaches its request instead of a shared generic one.
         """
-        return getattr(self, "_preprocess_error", None)
+        return self._preprocess_error
 
     def on_requests_finished(self, req_ids: set[str]) -> None:
         self._mtp_state.finish_audio(req_ids)

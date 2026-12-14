@@ -499,13 +499,7 @@ def test_static_decode_embeddings_refresh_from_input_ids():
     assert OmniModelState._preprocess_result_needs_writeback(original, original.view_as(original)) is True
 
 
-@pytest.mark.parametrize(
-    "declared,mm_inputs,encoder_dim,reuses",
-    [(True, True, 4, True), (False, True, 4, False), (True, False, 4, False), (True, True, 6, False)],
-)
-def test_preprocess_model_reuses_encoder_buffer_only_when_declared(
-    monkeypatch, declared, mm_inputs, encoder_dim, reuses
-):
+def _make_encoder_state(monkeypatch, model, encoder_dim=4, mm_inputs=True):
     def default_init(self, vllm_config, model, encoder_cache, device):
         self.vllm_config = vllm_config
         self.model_config = vllm_config.model_config
@@ -519,6 +513,18 @@ def test_preprocess_model_reuses_encoder_buffer_only_when_declared(
         if self.supports_mm_inputs:
             self.encoder_runner = SimpleNamespace(inputs_embeds=torch.zeros(8, encoder_dim))
 
+    monkeypatch.setattr(DefaultModelState, "__init__", default_init)
+    config = SimpleNamespace(model_config=SimpleNamespace(), scheduler_config=SimpleNamespace(max_num_seqs=2))
+    return OmniModelState(config, model, object() if mm_inputs else None, torch.device("cpu"))
+
+
+@pytest.mark.parametrize(
+    "declared,mm_inputs,encoder_dim,reuses",
+    [(True, True, 4, True), (False, True, 4, False), (True, False, 4, False), (True, True, 6, False)],
+)
+def test_preprocess_model_reuses_encoder_buffer_only_when_declared(
+    monkeypatch, declared, mm_inputs, encoder_dim, reuses
+):
     class Model(torch.nn.Module):
         has_preprocess = True
         preprocess_keeps_mm_inputs = declared
@@ -526,9 +532,7 @@ def test_preprocess_model_reuses_encoder_buffer_only_when_declared(
         def embed_input_ids(self, input_ids):
             return torch.zeros(input_ids.shape[0], 4)
 
-    monkeypatch.setattr(DefaultModelState, "__init__", default_init)
-    config = SimpleNamespace(model_config=SimpleNamespace(), scheduler_config=SimpleNamespace(max_num_seqs=2))
-    state = OmniModelState(config, Model(), object() if mm_inputs else None, torch.device("cpu"))
+    state = _make_encoder_state(monkeypatch, Model(), encoder_dim, mm_inputs)
     assert state.preprocess_keeps_mm_inputs is reuses
     assert state._static_inputs_embeds.shape == (8, 4)
     encoder_runner = getattr(state, "encoder_runner", None)
@@ -537,19 +541,6 @@ def test_preprocess_model_reuses_encoder_buffer_only_when_declared(
 
 def test_glm_tts_stage0_reuses_encoder_embeds(monkeypatch):
     from vllm_omni.model_executor.models.glm_tts.glm_tts import GLMTTSForConditionalGeneration
-
-    def default_init(self, vllm_config, model, encoder_cache, device):
-        self.vllm_config = vllm_config
-        self.model_config = vllm_config.model_config
-        self.scheduler_config = vllm_config.scheduler_config
-        self.model = model
-        self.device = device
-        self.max_num_reqs = 2
-        self.max_num_tokens = 8
-        self.dtype = torch.float32
-        self.supports_mm_inputs = encoder_cache is not None
-        if self.supports_mm_inputs:
-            self.encoder_runner = SimpleNamespace(inputs_embeds=torch.zeros(8, 4))
 
     class Backbone(torch.nn.Module):
         def __init__(self):
@@ -563,17 +554,13 @@ def test_glm_tts_stage0_reuses_encoder_embeds(monkeypatch):
     model.has_preprocess = True
 
     assert GLMTTSForConditionalGeneration.preprocess_keeps_mm_inputs is True
-    monkeypatch.setattr(DefaultModelState, "__init__", default_init)
-    config = SimpleNamespace(model_config=SimpleNamespace(), scheduler_config=SimpleNamespace(max_num_seqs=2))
-    state = OmniModelState(config, model, object(), torch.device("cpu"))
+    state = _make_encoder_state(monkeypatch, model)
 
     assert state.preprocess_keeps_mm_inputs is True
     assert state._static_inputs_embeds is state.encoder_runner.inputs_embeds
 
 
 def test_run_preprocess_carries_each_requests_own_failure_reason() -> None:
-    # A model-scoped prefill failure must reach its own request with the
-    # model's reason; the healthy row keeps running.
     state = _make_state(max_num_reqs=2, has_preprocess=True)
     _fill_buffers(state, "stripped", "valid")
 

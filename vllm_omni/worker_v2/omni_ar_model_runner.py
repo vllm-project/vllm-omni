@@ -56,8 +56,6 @@ logger = init_logger(__name__)
 _ASYNC_MM_SNAPSHOT_MAX_BUCKETS_PER_SLOT = 64
 _SPARSE_AUDIO_META_FIELDS = frozenset({"req_id", "sparse_audio"})
 _SPARSE_AUDIO_PROTOCOL_KEYS = frozenset({"meta.req_id", "meta.sparse_audio"})
-# A model state reporting per-request reasons should cover every row it marks;
-# this keeps a mismatch a request failure instead of a batch-wide exception.
 _PREPROCESS_FAILURE_FALLBACK = "Model preprocess failed for this request"
 # Per-request last-layer hidden states for opted-in requests ride the
 # ``multimodal_output`` channel (``CompletionOutput.multimodal_output``) under
@@ -1598,14 +1596,11 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
             flags, reason = self._request_errors
             output = self.model_runner_output
             output.request_errors = {}
-            # A model state may report each failed request's own reason; a
-            # stage-wide string applies to every failed row.
-            reasons_by_req = reason if isinstance(reason, dict) else None
             for index, (req_id, failed) in enumerate(zip(output.req_ids, flags.tolist(), strict=True)):
                 if not failed:
                     continue
                 output.request_errors[req_id] = (
-                    reason if reasons_by_req is None else reasons_by_req.get(req_id, _PREPROCESS_FAILURE_FALLBACK)
+                    reason if isinstance(reason, str) else reason.get(req_id, _PREPROCESS_FAILURE_FALLBACK)
                 )
                 # Never publish failed audio or an ordinary EOS to the native
                 # data plane; the scheduler supplies the ERROR termination.

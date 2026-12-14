@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from vllm.multimodal.inputs import MultiModalKwargsItems
+from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItems, PlaceholderRange
 
 from vllm_omni.model_executor.models.common.nucleus_ras_sampling import nucleus_sample_one, ras_sample_one
 from vllm_omni.model_executor.models.glm_tts import glm_tts as glm_tts_module
@@ -453,15 +453,19 @@ def test_glm_tts_embed_multimodal_treats_scalar_tensor_list_as_one_item() -> Non
     assert out[0].squeeze(-1).tolist() == [1001.0, 1002.0]
 
 
-def test_glm_tts_preprocess_treats_one_token_text_tail_as_prefill() -> None:
+@pytest.fixture
+def glm_tts_model() -> GLMTTSForConditionalGeneration:
     model = object.__new__(GLMTTSForConditionalGeneration)
     model._pad = 0
     model._ats = 1000
     model._ate = 2000
     model._eoa = 3000
     model._model_dtype = lambda: torch.float32
+    return model
 
-    input_ids, input_embeds, info = model.preprocess(
+
+def test_glm_tts_preprocess_treats_one_token_text_tail_as_prefill(glm_tts_model) -> None:
+    input_ids, input_embeds, info = glm_tts_model.preprocess(
         torch.tensor([123]),
         torch.tensor([[1.0, 2.0]]),
         glm_tts_mm_prefill_done=True,
@@ -473,16 +477,10 @@ def test_glm_tts_preprocess_treats_one_token_text_tail_as_prefill() -> None:
     assert info["speech_tokens"].tolist() == [[-1]]
 
 
-def test_glm_tts_preprocess_initializes_generation_bounds_before_sampling() -> None:
-    model = object.__new__(GLMTTSForConditionalGeneration)
-    model._pad = 0
-    model._ats = 1000
-    model._ate = 2000
-    model._eoa = 3000
-    model._model_dtype = lambda: torch.float32
-    model.config = SimpleNamespace(min_token_text_ratio=2.0, max_token_text_ratio=20.0)
+def test_glm_tts_preprocess_initializes_generation_bounds_before_sampling(glm_tts_model) -> None:
+    glm_tts_model.config = SimpleNamespace(min_token_text_ratio=2.0, max_token_text_ratio=20.0)
 
-    _, _, info = model.preprocess(
+    _, _, info = glm_tts_model.preprocess(
         torch.tensor([11, 12]),
         torch.tensor([[1.0], [2.0]]),
         glm_tts_text_token_len=[torch.tensor([27])],
@@ -504,23 +502,25 @@ def test_glm_tts_make_omni_output_emits_prompt_speech_len_once() -> None:
     assert out.multimodal_outputs["prompt_speech_token_len"][0].item() == 9
     assert out.multimodal_outputs["glm_tts_text_token_len"][0].item() == 5
 
+    row.update(prompt_speech_token=torch.tensor([1, 2]), prompt_feat=torch.ones(3, 4), embedding=torch.ones(4))
+    later = model.make_omni_output(torch.randn(1, 4), model_intermediate_buffer=[row])
+    assert set(later.multimodal_outputs) == set(_GLM_TTS_CONDITIONING_KEYS)
+    for key in _GLM_TTS_CONDITIONING_KEYS:
+        torch.testing.assert_close(later.multimodal_outputs[key][0], row[key])
+    repeated = model.make_omni_output(torch.randn(1, 4), model_intermediate_buffer=[row])
+    assert not repeated.multimodal_outputs
 
-def _audio_mm_feature(**hf_inputs: object) -> SimpleNamespace:
-    """Build the audio ``MultiModalFeatureSpec`` exactly as vLLM slices it."""
+
+def _audio_mm_feature(**hf_inputs: object) -> MultiModalFeatureSpec:
     processor = object.__new__(GLMTTSMultiModalProcessor)
     fields = processor._get_mm_fields_config(hf_inputs, {})
-    item = MultiModalKwargsItems.from_hf_inputs(hf_inputs, fields)["audio"][0]
-    return SimpleNamespace(modality="audio", data=item)
+    item = MultiModalKwargsItems.from_hf_inputs(hf_inputs, fields)["audio"][0] if fields else None
+    return MultiModalFeatureSpec(
+        modality="audio", data=item, identifier="ref", mm_position=PlaceholderRange(offset=0, length=1)
+    )
 
 
-def test_glm_tts_preprocess_copies_mm_voice_clone_conditioning() -> None:
-    model = object.__new__(GLMTTSForConditionalGeneration)
-    model._pad = 0
-    model._ats = 1000
-    model._ate = 2000
-    model._eoa = 3000
-    model._model_dtype = lambda: torch.float32
-
+def test_glm_tts_preprocess_copies_mm_voice_clone_conditioning(glm_tts_model) -> None:
     feature = _audio_mm_feature(
         prompt_speech_token=torch.tensor([[1, 2, 3]]),
         prompt_speech_token_len=[torch.tensor([3])],
@@ -530,7 +530,7 @@ def test_glm_tts_preprocess_copies_mm_voice_clone_conditioning() -> None:
         glm_tts_text_token_len=[torch.tensor([7])],
     )
 
-    _, _, info = model.preprocess(
+    _, _, info = glm_tts_model.preprocess(
         torch.tensor([11, 12]),
         torch.tensor([[1.0], [2.0]]),
         mm_features=[feature],
@@ -543,42 +543,24 @@ def test_glm_tts_preprocess_copies_mm_voice_clone_conditioning() -> None:
     assert int(info["glm_tts_text_token_len"].reshape(-1)[0]) == 7
 
 
-def test_glm_tts_preprocess_reports_audio_without_conditioning() -> None:
-    model = object.__new__(GLMTTSForConditionalGeneration)
-    model._pad = 0
-    model._ats = 1000
-    model._ate = 2000
-    model._eoa = 3000
-    model._model_dtype = lambda: torch.float32
-
-    stripped = SimpleNamespace(modality="audio", data=None)
-    _, _, info = model.preprocess(
+def test_glm_tts_preprocess_reports_audio_without_conditioning(glm_tts_model) -> None:
+    stripped = _audio_mm_feature()
+    _, _, info = glm_tts_model.preprocess(
         torch.tensor([11, 12]),
         torch.tensor([[1.0], [2.0]]),
         mm_features=[stripped],
     )
 
-    # A request-scoped error, not a stage-wide exception: run_preprocess
-    # consumes this key into its per-row failure mask.
     assert info["request_error"] == _glm_tts_missing_conditioning_error(list(_GLM_TTS_CONDITIONING_KEYS))
     assert "prompt_speech_token" not in info
 
 
-def test_glm_tts_preprocess_reports_length_only_audio_feature() -> None:
-    model = object.__new__(GLMTTSForConditionalGeneration)
-    model._pad = 0
-    model._ats = 1000
-    model._ate = 2000
-    model._eoa = 3000
-    model._model_dtype = lambda: torch.float32
-
-    # Length metadata alone does not rebuild the reference prefix stage 1
-    # conditions on, so it must not bypass the missing-conditioning guard.
+def test_glm_tts_preprocess_reports_length_only_audio_feature(glm_tts_model) -> None:
     feature = _audio_mm_feature(
         prompt_speech_token_len=[torch.tensor([3])],
         glm_tts_text_token_len=[torch.tensor([7])],
     )
-    _, _, info = model.preprocess(
+    _, _, info = glm_tts_model.preprocess(
         torch.tensor([11, 12]),
         torch.tensor([[1.0], [2.0]]),
         mm_features=[feature],
@@ -589,18 +571,9 @@ def test_glm_tts_preprocess_reports_length_only_audio_feature() -> None:
         assert key not in info
 
 
-def test_glm_tts_preprocess_reports_partial_conditioning() -> None:
-    model = object.__new__(GLMTTSForConditionalGeneration)
-    model._pad = 0
-    model._ats = 1000
-    model._ate = 2000
-    model._eoa = 3000
-    model._model_dtype = lambda: torch.float32
-
-    # Stage 1 rejects a partial payload, so one conditioning tensor must not
-    # let the prefill through.
+def test_glm_tts_preprocess_reports_partial_conditioning(glm_tts_model) -> None:
     feature = _audio_mm_feature(prompt_speech_token=torch.tensor([[1, 2, 3]]))
-    _, _, info = model.preprocess(
+    _, _, info = glm_tts_model.preprocess(
         torch.tensor([11, 12]),
         torch.tensor([[1.0], [2.0]]),
         mm_features=[feature],
@@ -608,40 +581,29 @@ def test_glm_tts_preprocess_reports_partial_conditioning() -> None:
 
     assert info["request_error"] == _glm_tts_missing_conditioning_error(["prompt_feat", "embedding"])
 
-    # The same holds when only part of the set was copied to the buffer.
-    _, _, buffered = model.preprocess(
+    _, _, buffered = glm_tts_model.preprocess(
         torch.tensor([13, 14]),
         torch.tensor([[1.0], [2.0]]),
-        mm_features=[SimpleNamespace(modality="audio", data=None)],
+        mm_features=[_audio_mm_feature()],
         prompt_speech_token=torch.tensor([1, 2, 3]),
     )
     assert buffered["request_error"] == _glm_tts_missing_conditioning_error(["prompt_feat", "embedding"])
 
 
-def test_glm_tts_preprocess_keeps_conditioning_on_later_prefill_spans() -> None:
-    model = object.__new__(GLMTTSForConditionalGeneration)
-    model._pad = 0
-    model._ats = 1000
-    model._ate = 2000
-    model._eoa = 3000
-    model._model_dtype = lambda: torch.float32
-
-    _, _, info = model.preprocess(
+def test_glm_tts_preprocess_keeps_conditioning_on_later_prefill_spans(glm_tts_model) -> None:
+    _, _, info = glm_tts_model.preprocess(
         torch.tensor([13, 14]),
         torch.tensor([[1.0], [2.0]]),
-        mm_features=[SimpleNamespace(modality="audio", data=None)],
+        mm_features=[_audio_mm_feature()],
         prompt_speech_token=torch.tensor([1, 2, 3]),
         prompt_feat=torch.zeros(2, 4),
         embedding=torch.zeros(4),
     )
 
-    # A later prefill span may re-read a feature whose data was released; the
-    # conditioning copied on the first span stays valid in the request buffer.
     assert "request_error" not in info
     assert "prompt_speech_token" not in info
 
-    # The same holds for a feature whose data still carries only lengths.
-    _, _, length_only = model.preprocess(
+    _, _, length_only = glm_tts_model.preprocess(
         torch.tensor([13, 14]),
         torch.tensor([[1.0], [2.0]]),
         mm_features=[_audio_mm_feature(prompt_speech_token_len=[torch.tensor([3])])],
@@ -652,25 +614,22 @@ def test_glm_tts_preprocess_keeps_conditioning_on_later_prefill_spans() -> None:
     assert "request_error" not in length_only
 
 
-def test_glm_tts_preprocess_ignores_text_only_mm_features() -> None:
-    model = object.__new__(GLMTTSForConditionalGeneration)
-    model._pad = 0
-    model._ats = 1000
-    model._ate = 2000
-    model._eoa = 3000
-    model._model_dtype = lambda: torch.float32
-
-    _, _, info = model.preprocess(
+def test_glm_tts_preprocess_ignores_text_only_mm_features(glm_tts_model) -> None:
+    _, _, info = glm_tts_model.preprocess(
         torch.tensor([11, 12]),
         torch.tensor([[1.0], [2.0]]),
-        mm_features=[SimpleNamespace(modality="image", data=None)],
+        mm_features=[
+            MultiModalFeatureSpec(
+                modality="image", data=None, identifier="img", mm_position=PlaceholderRange(offset=0, length=1)
+            )
+        ],
     )
 
     assert "prompt_speech_token" not in info
     assert "request_error" not in info
 
 
-def test_glm_tts_make_omni_output_emits_conditioning_per_request_once() -> None:
+def test_glm_tts_conditioning_rows_split_per_request_payload_once() -> None:
     model = object.__new__(GLMTTSForConditionalGeneration)
     rows = [
         {"prompt_speech_token": torch.tensor([1, 2]), "embedding": torch.zeros(4)},
@@ -682,26 +641,12 @@ def test_glm_tts_make_omni_output_emits_conditioning_per_request_once() -> None:
     assert extras is not None
     assert [tokens.tolist() for tokens in extras["prompt_speech_token"]] == [[1, 2], [3]]
     assert [bool(embedding[0]) for embedding in extras["embedding"]] == [False, True]
-    assert all(row["_voice_clone_emitted"] for row in rows)
+    for idx in range(2):
+        for key in ("prompt_speech_token", "embedding"):
+            torch.testing.assert_close(to_payload_element(extras[key], idx, 0, 1), rows[idx][key])
 
     repeated = model.make_omni_output(torch.randn(3, 4), model_intermediate_buffer=rows)
     assert "prompt_speech_token" not in (repeated.multimodal_outputs or {})
-
-
-def test_glm_tts_conditioning_rows_split_per_request_payload() -> None:
-    """Each request's payload resolves to its own conditioning row."""
-    model = object.__new__(GLMTTSForConditionalGeneration)
-    rows = [
-        {"prompt_speech_token": torch.tensor([1, 2]), "embedding": torch.zeros(4)},
-        {"prompt_speech_token": torch.tensor([3]), "embedding": torch.ones(4)},
-    ]
-
-    out = model.make_omni_output(torch.randn(3, 4), model_intermediate_buffer=rows)
-    extras = out.multimodal_outputs
-    assert extras is not None
-    for idx in range(2):
-        for key in ("prompt_speech_token", "embedding"):
-            assert torch.equal(to_payload_element(extras[key], idx, 0, 1), rows[idx][key])
 
 
 def test_glm_tts_postprocess_caches_prompt_speech_token_len() -> None:

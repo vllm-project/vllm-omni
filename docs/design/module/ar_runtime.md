@@ -228,6 +228,21 @@ prefix. Retained GPU storage is bounded by each slot's largest payload rather
 than accumulating a buffer for every prefill length; published CPU outputs
 own their storage independently of subsequent slot reuse.
 
+## GLM-TTS voice cloning
+
+Stage 0 keeps the encoder's multimodal embeddings during prefill. It copies
+the reference audio fields from the request's audio feature into the request
+buffer. The DiT stage requires `prompt_speech_token`, `prompt_feat`, and
+`embedding` together. If an audio feature and the buffer cannot supply all
+three, prefill reports a request-local error.
+
+Each field travels once per request. Sending a length does not mark any
+reference tensor as sent. A batch with a new prefill and an ongoing decode
+keeps one list entry per request, in batch order. A `None` entry means that
+the request has no update for this field. The sync connector retains the
+previous value. The async chunk processor caches the reference at the first
+step and includes it in the first chunk.
+
 ## Request-local model errors
 
 MRV2 model states can return an owned, step-local failure mask from
