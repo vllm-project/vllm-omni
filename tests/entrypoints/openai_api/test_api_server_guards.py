@@ -307,6 +307,75 @@ async def test_omni_run_server_worker_forwards_client_config(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    ("disable_compression", "uvicorn_kwargs", "expected_deflate"),
+    [
+        (False, {}, False),
+        (False, {"ws_per_message_deflate": True}, True),
+        (True, {"ws_per_message_deflate": True}, False),
+    ],
+)
+async def test_omni_run_server_worker_disables_ws_deflate_by_default_for_duplex(
+    monkeypatch,
+    disable_compression,
+    uvicorn_kwargs,
+    expected_deflate,
+):
+    app = FastAPI()
+
+    class _FakeDuplexEngineClient(api_server.DuplexOmni):
+        weight_transfer_enabled = False
+
+        def __init__(self) -> None:
+            self.engine = SimpleNamespace(
+                tracer_provider=None,
+                duplex_frontend_group_count=0,
+            )
+            self._vllm_config = _FakeVllmConfig(_FakeParallelConfig(_api_process_rank=0))
+
+        @property
+        def stage_configs(self):
+            return []
+
+        @property
+        def endpoint_restrictions(self):
+            return {}
+
+        def get_diffusion_od_config(self):
+            return None
+
+        async def get_vllm_config(self):
+            return self._vllm_config
+
+        async def get_supported_tasks(self) -> tuple[str, ...]:
+            return ("generate",)
+
+    @asynccontextmanager
+    async def fake_build_async_omni(*_args, **_kwargs):
+        yield _FakeDuplexEngineClient()
+
+    captured_kwargs: dict[str, object] = {}
+
+    async def fake_serve_http(_app, **kwargs):
+        captured_kwargs.update(kwargs)
+        task = asyncio.create_task(asyncio.sleep(0))
+        await asyncio.sleep(0)
+        return task
+
+    monkeypatch.setattr(api_server, "build_async_omni", fake_build_async_omni)
+    monkeypatch.setattr(api_server, "build_openai_app", lambda *_args: app)
+    monkeypatch.setattr(api_server, "omni_init_app_state", lambda *_args: asyncio.sleep(0))
+    monkeypatch.setattr(api_server, "shutdown_unsupported_routes", lambda *_args: None)
+    monkeypatch.setattr(api_server.STORAGE_MANAGER, "start", lambda *, on_expire: asyncio.sleep(0))
+    monkeypatch.setattr(api_server, "serve_http", fake_serve_http)
+
+    args = _minimal_args(model="dummy", disable_websocket_compression=disable_compression)
+    await api_server.omni_run_server_worker("127.0.0.1:8000", _FakeSocket(), args, None, **uvicorn_kwargs)
+
+    assert captured_kwargs["ws_per_message_deflate"] is expected_deflate
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "cli_options, request_headers, expected_status, expected_origin",
     [
         pytest.param([], {}, 400, None, id="default"),

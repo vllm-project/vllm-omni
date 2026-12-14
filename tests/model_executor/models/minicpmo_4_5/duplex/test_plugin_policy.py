@@ -14,7 +14,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.engine.duplex.contracts import DuplexOutputAction, DuplexOutputDecision
 from vllm_omni.model_executor.models.minicpmo_4_5.duplex.plugin import (
@@ -62,6 +62,29 @@ def test_plugin_owns_stage_sampling_overrides_without_mutating_defaults() -> Non
     assert configured[1].stop_token_ids == [151645]
     assert defaults[0].max_tokens == 4
     assert 151645 not in (defaults[1].stop_token_ids or [])
+
+
+def test_plugin_configures_delta_output_kind_for_stage0_and_code2wav_without_mutating_defaults() -> None:
+    defaults = (SamplingParams(max_tokens=4), SamplingParams(max_tokens=8), SamplingParams(max_tokens=16))
+
+    configured = _plugin().configure_sampling_params(runtime_config={}, defaults=defaults)
+
+    assert configured[0].output_kind is RequestOutputKind.DELTA
+    assert configured[1] is defaults[1]
+    assert configured[1].output_kind is RequestOutputKind.CUMULATIVE
+    assert configured[2].output_kind is RequestOutputKind.DELTA
+    assert defaults[0].output_kind is RequestOutputKind.CUMULATIVE
+    assert defaults[2].output_kind is RequestOutputKind.CUMULATIVE
+
+    (thinker_only,) = _plugin().configure_sampling_params(runtime_config={}, defaults=(defaults[0],))
+    assert thinker_only.output_kind is RequestOutputKind.DELTA
+
+    overridden = _plugin().configure_sampling_params(
+        runtime_config={"duplex_stage_sampling_params": {"2": {"output_kind": RequestOutputKind.CUMULATIVE}}},
+        defaults=defaults,
+    )
+    assert overridden[0].output_kind is RequestOutputKind.DELTA
+    assert overridden[2].output_kind is RequestOutputKind.CUMULATIVE
 
 
 def test_listen_decision_uses_the_raw_streaming_token_snapshot() -> None:
