@@ -3,6 +3,7 @@
 
 import importlib
 import inspect
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 import torch.nn as nn
@@ -667,6 +668,8 @@ def initialize_model(
     od_config: OmniDiffusionConfig,
     model_init_kwargs: dict | None = None,
     loader: "DiffusersPipelineLoader | None" = None,
+    *,
+    prepare_mmap_source: Callable[["DiffusersPipelineLoader.ComponentSource"], dict[str, str]] | None = None,
 ) -> nn.Module:
     """Initialize a diffusion model from the registry.
 
@@ -691,6 +694,13 @@ def initialize_model(
         kwargs = dict(model_init_kwargs or {})
         if loader is not None and "checkpoint_loader" in inspect.signature(model_class).parameters:
             kwargs["checkpoint_loader"] = loader
+        supports_mmap = model_class.__dict__.get("supports_dormant_vision_mmap", False)
+        if not supports_mmap and (getattr(od_config, "additional_config", None) or {}).get(
+            "minimax_h3_dormant_vision_mmap", False
+        ):
+            raise ValueError("Dormant vision mmap requires the single-stage MiniMaxH3Pipeline")
+        if prepare_mmap_source is not None and supports_mmap:
+            kwargs["prepare_mmap_source"] = prepare_mmap_source
         with set_current_diffusion_config(od_config):
             model = model_class(od_config=od_config, **kwargs)
 

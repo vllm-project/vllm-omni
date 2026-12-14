@@ -32,8 +32,23 @@ from vllm_omni.diffusion.models.minimax_h3.quality_policy import MINIMAX_H3_HIGH
 from vllm_omni.diffusion.models.minimax_h3.time_request import minimax_h3_time_shift_sigmas
 from vllm_omni.diffusion.sampler import SamplingState
 from vllm_omni.diffusion.worker.utils import StepRequestState
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
+from vllm_omni.model_executor.models.minimax_h3.conditioning import MINIMAX_H3_PRESENTATION_TASK_KEY
+from vllm_omni.model_executor.stage_input_processors.minimax_h3 import prepare_encoder_prompt
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
+
+
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_split_encoder_infers_t2va_for_empty_references(modality):
+    prompt = {"prompt": "hello", "multi_modal_data": {modality: []}}
+    sampling = OmniDiffusionSamplingParams(height=256, width=448, extra_args={"aspect_ratio": "16:9"})
+
+    transformed = prepare_encoder_prompt(prompt, [sampling])
+
+    assert transformed["multi_modal_data"] is None
+    assert transformed["mm_processor_kwargs"][MINIMAX_H3_PRESENTATION_TASK_KEY] == "t2va"
+
 
 _ItemT = TypeVar("_ItemT")
 _ResultT = TypeVar("_ResultT")
@@ -1006,6 +1021,9 @@ def test_pipeline_loads_task_selected_components_with_encoder_ownership(
     if expect_encoder:
         expected_prefixes.append("text_encoder.")
     assert [source.prefix for source in pipeline.weights_sources] == expected_prefixes
+    if expect_encoder:
+        assert isinstance(pipeline.text_encoder, FakeModule)
+        assert not pipeline.weights_sources[-1].excluded_weight_names
     expected_patterns = pipeline_module.MINIMAX_H3_DIFFUSION_DOWNLOAD_PATTERNS[expected_partition]
     if expect_encoder:
         expected_patterns = (

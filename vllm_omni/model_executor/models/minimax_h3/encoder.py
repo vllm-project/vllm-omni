@@ -98,6 +98,9 @@ class MiniMaxH3Encoder(MiniMaxH3TextEncoderBackbone):
     _offload_vae = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model") -> None:
+        additional = getattr(vllm_config, "additional_config", None)
+        if isinstance(additional, Mapping) and additional.get("minimax_h3_dormant_vision_mmap", False):
+            raise ValueError("MiniMax H3 vision mmap requires single-stage deployment")
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         try:
             tp_group = get_tp_group()
