@@ -348,3 +348,24 @@ def test_execute_releases_copied_buffers(monkeypatch, boundary: str, return_view
         else torch.arange(6, dtype=torch.float32).reshape(2, 3).repeat_interleave(2, 0).repeat_interleave(2, 1)
     )
     torch.testing.assert_close(output, expected, rtol=0, atol=0)
+
+
+def test_execute_dispatches_local_tiles_through_exec_many(monkeypatch):
+    executor = DistributedVaeExecutor()
+    executor.world_size = 1
+    monkeypatch.setattr(executor, "gather_tensors", lambda tensor: [tensor.clone()])
+    batches: list[list[int]] = []
+
+    class BatchOperator(E2EOperator):
+        def exec(self, task):
+            pytest.fail("single-tile path invoked despite exec_many")
+
+        def exec_many(self, tasks):
+            batches.append([task.tile_id for task in tasks])
+            return [(task.tile_id, torch.full_like(task.tensor, task.tile_id)) for task in tasks]
+
+    result = executor.execute(torch.zeros(4, 6), BatchOperator(), broadcast_result=False)
+
+    assert batches == [list(range(6))]
+    expected = torch.arange(6, dtype=torch.float32).reshape(2, 3).repeat_interleave(2, 0).repeat_interleave(2, 1)
+    torch.testing.assert_close(result, expected)

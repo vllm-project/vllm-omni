@@ -175,46 +175,18 @@ def select_streams(
 ) -> AdmissionReport:
     """Derive N for one preparation profile, or raise if N=1 is not admissible.
 
-    * ``concurrent_safe=False`` (or a missing/unqualified cost record for any
-      signature) pins the qualified cap to 1: no automatic multi-stream.
-    * A signature without a cost record never enables N>1 and is reported as a
-      fallback reason; N=1 then needs no replica accounting beyond ``shared``.
-    * If N=1 does not fit, admission fails. N is never clamped to 1 silently.
+    Every active signature needs a cost bound even for serial execution.
+    Without a concurrency guarantee only a single stream may be admitted.
     """
-    cap = profile.max_streams if qualified_cap is None else min(profile.max_streams, qualified_cap)
-    cap = max(1, cap)
-    reasons: list[str] = []
-    if not concurrent_safe:
-        cap = 1
-        reasons.append("concurrent_safe not declared")
-    missing = [sig for sig in work.units if sig not in profile.signatures]
+    missing = [sig for sig, units in work.units.items() if units > 0 and sig not in profile.signatures]
     if missing:
-        cap = 1
-        reasons.append(f"missing cost for {len(missing)} signature(s)")
+        raise VaeTileAdmissionError(f"Cannot bound N=1: missing cost for {len(missing)} active signature(s)")
 
+    cap = profile.max_streams if qualified_cap is None else min(profile.max_streams, qualified_cap)
+    cap = max(1, cap) if concurrent_safe else 1
     local_cap = max(1, work.local_work_cap)
     upper = min(cap, local_cap)
     limited_by = "qualified_cap" if cap <= local_cap else "local_work"
-
-    if missing:
-        predicted = profile.shared_bytes + budget.peak_headroom_bytes
-        if predicted > budget.limit_bytes:
-            raise VaeTileAdmissionError(
-                f"N=1 does not fit: shared {profile.shared_bytes} + headroom "
-                f"{budget.peak_headroom_bytes} exceeds budget {budget.limit_bytes}"
-            )
-        return AdmissionReport(
-            selected_n=1,
-            qualified_cap=cap,
-            local_work_cap=local_cap,
-            limit_bytes=budget.limit_bytes,
-            peak_headroom_bytes=budget.peak_headroom_bytes,
-            predicted_peak_bytes=predicted,
-            predicted_by_n={1: predicted},
-            replicas={},
-            limited_by="missing_cost",
-            fallback_reason="; ".join(reasons),
-        )
 
     predicted_by_n: dict[int, int] = {}
     selected = 0
@@ -255,5 +227,5 @@ def select_streams(
         predicted_by_n=predicted_by_n,
         replicas=replica_counts(work, selected),
         limited_by=limited_by,
-        fallback_reason="; ".join(reasons) or None,
+        fallback_reason=None if concurrent_safe else "concurrent_safe not declared",
     )

@@ -243,13 +243,13 @@ class VaeTileRunner:
             raise RuntimeError("Runner is unavailable after failed backend cleanup")
 
     def _release(self, reason: str) -> None:
-        self._prepared = None
         try:
             self.backend.synchronize()
             self.backend.release(reason)
         except BaseException:
             self._cleanup_failed = True
             raise
+        self._prepared = None
 
     @property
     def prepared_report(self) -> AdmissionReport | None:
@@ -493,6 +493,7 @@ class VaeTileRunner:
             if new_generation <= self.generation:
                 raise ValueError(f"generation must advance: {new_generation} <= {self.generation}")
             self.generation = new_generation
+            self._prepared = None
             self._release(reason)
             self.last_run = {"invalidated": True, "reason": reason, "generation": new_generation}
 
