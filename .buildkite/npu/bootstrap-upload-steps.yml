@@ -89,6 +89,20 @@ steps:
     command: |
       python3 .buildkite/common/scripts/upload_pipeline.py --upload .buildkite/npu/test-npu-ready.yml
 
+  - label: "Upload Weekly Pipeline"
+    key: upload-weekly-pipeline
+    commands:
+      - |
+        # shellcheck disable=SC1091
+        source .buildkite/common/scripts/release_line_branch.sh
+        EXTRA=""
+        if is_release_line_push; then
+          EXTRA="--all"
+        fi
+        python3 .buildkite/common/scripts/upload_pipeline.py --upload $$EXTRA .buildkite/npu/test-npu-weekly.yml
+    agents:
+      queue: "medium_cpu_queue_premerge"
+
   # L4 Test — release-line+NIGHTLY=1 (scheduled), or PR nightly-test label
   - label: "Upload Nightly Pipeline"
     key: upload-nightly-pipeline

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""MiniMax-H3 DP2+DLO waves, split across Merge and Nightly.
+"""MiniMax-H3 DP2+DLO waves, split across weekly and Nightly.
 
 ``--task-type combined`` loads both DiTs. Each full-wave request still
 selects its task through ``extra_params.task`` (``run_fl2va`` /
@@ -14,9 +14,9 @@ The Ref2VA partition case boots ``--task-type ref2va`` so a live accelerator
 still takes the per-partition download, checks ``expected_partition ==
 "ref2va"``, and denoises on ``self.transformer`` (not ``transformers_ref``).
 It is marked ``full_model`` only. The full waves are marked
-``advanced_model`` only. Merge ``-m advanced_model`` and the Nightly
-Function Test ``-m full_model`` therefore never collect them in one
-process. Running this file with no level marker does.
+``slow`` only. Weekly ``-m slow`` and the Nightly Function Test
+``-m full_model`` therefore never collect them in one process.
+Running this file with no level marker does.
 """
 
 from __future__ import annotations
@@ -108,7 +108,7 @@ def _run_small_ref2va(client: OpenAIClientHandler, seed: int) -> bytes:
     )
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.parametrize("omni_server", [_COMBINED_SERVER], indirect=True)
 def test_minimax_h3_dlo_dp2_fl2va(omni_server: OmniServer, openai_client: OpenAIClientHandler) -> None:
     """Validate a complete concurrent DLO/DP2 wave with two FL2VA jobs."""
@@ -116,7 +116,7 @@ def test_minimax_h3_dlo_dp2_fl2va(omni_server: OmniServer, openai_client: OpenAI
         assert_h3_video(video, width=1344, height=768)
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.parametrize("omni_server", [_COMBINED_SERVER], indirect=True)
 def test_minimax_h3_dlo_dp2_ref2va(omni_server: OmniServer, openai_client: OpenAIClientHandler) -> None:
     """Validate a complete concurrent DLO/DP2 wave with two image-only Ref2VA jobs."""

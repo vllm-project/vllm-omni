@@ -20,7 +20,7 @@ from ._common import (
     turbo_params,
 )
 
-pytestmark = [pytest.mark.advanced_model, pytest.mark.diffusion]
+pytestmark = [pytest.mark.slow, pytest.mark.diffusion]
 TWO_CARD_MARKS = hardware_marks(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=2)
 
 

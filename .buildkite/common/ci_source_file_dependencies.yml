@@ -916,7 +916,7 @@ source_file_dependencies:
     - tools/prepare_ci_telemetry.py
     - .buildkite/cuda/scripts/build-ci-image.sh
 
-  ci_npu:
+  ci_npu: &ci_npu
     - vllm_omni/platforms/npu/__init__.py
     - vllm_omni/platforms/npu/platform.py
     - vllm_omni/platforms/npu/ascend_warmup_patch.py
@@ -1204,6 +1204,7 @@ source_file_dependencies:
     - .buildkite/amd/scripts/assert-pytest-collection.sh
     - *qwen3_tts
     - tests/e2e/features/prefill_phase/
+    - tests/e2e/features/prefill_phase/test_chunked_prefill_tail.py
     - tests/e2e/offline_inference/test_qwen3_tts_base.py
     - tests/e2e/offline_inference/test_qwen3_tts_customvoice.py
     - tests/e2e/online_serving/test_qwen3_tts_base.py
@@ -1217,7 +1218,7 @@ source_file_dependencies:
     - vllm_omni/utils/forced_aligner.py
 
   # Alias the shared list. A bare key name here would be a path prefix.
-  tts_qwen3_tts_npu_function:
+  tts_qwen3_tts_npu_function: &tts_qwen3_tts_npu_function
     - *tts_qwen3_tts_function
     - vllm_omni/platforms/npu/models/qwen3_tts.py
     - vllm_omni/platforms/npu/models/qwen3_tts_tokenizer_v2.py
@@ -1566,7 +1567,7 @@ source_file_dependencies:
     - tests/e2e/offline_inference/test_yue2.py
     - examples/offline_inference/yue2/end2end.py
 
-  tts_cosyvoice3_function:
+  tts_cosyvoice3_function: &tts_cosyvoice3_function
     - .buildkite/amd/scripts/run-rocm-full-model-nightly.sh
     - *cosyvoice3
     - tests/assets/cosyvoice3/
@@ -1610,7 +1611,7 @@ source_file_dependencies:
     - tests/assets/semantic_vad/complete.wav
     - tests/helpers/assertions.py
 
-  tts_moss_tts_local_npu_function:
+  tts_moss_tts_local_npu_function: &tts_moss_tts_local_npu_function
     - tests/e2e/online_serving/test_moss_tts_local_npu.py
     - tests/platforms/npu/test_moss_tts_local_model_state.py
     - tests/helpers/client.py
@@ -1626,6 +1627,11 @@ source_file_dependencies:
     - vllm_omni/platforms/npu/models/moss_tts_streaming_decode_wrapper.py
     - vllm_omni/platforms/npu/graph_tools.py
     - vllm_omni/worker_v2/
+
+  tts_npu_weekly_online_serving:
+    - *tts_qwen3_tts_npu_function
+    - *tts_moss_tts_local_npu_function
+    - *ci_npu
 
   tts_qwen3_tts_perf:
     - *qwen3_tts
@@ -1683,13 +1689,17 @@ source_file_dependencies:
     - vllm_omni/config/pipeline_registry.py
 
   # --- diffusion jobs ---
-  diffusion_wan22_function:
+  diffusion_wan22_function: &diffusion_wan22_function
     - *wan22
     - tests/e2e/offline_inference/test_wan22_t2v.py
     - tests/e2e/offline_inference/test_wan22_autoround_w4a16_expansion.py
     - tests/e2e/offline_inference/test_device_postprocess_equivalence.py
     - tests/e2e/online_serving/test_wan22_t2v.py
     - tests/e2e/online_serving/test_wan22_expansion.py
+
+  diffusion_npu_weekly_online_serving:
+    - *diffusion_wan22_function
+    - *ci_npu
 
   diffusion_wan22_device_postprocess:
     - *wan22

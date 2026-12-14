@@ -25,7 +25,7 @@ WAN22_RUNNER_PARAM = (
 )
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.diffusion
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards={"cuda": 1, "rocm": 1})
 @pytest.mark.parametrize("omni_runner", [WAN22_RUNNER_PARAM], indirect=True)
@@ -52,7 +52,7 @@ def test_structured_diffusion_config_reaches_runtime(omni_runner) -> None:
     assert od_config.output_type == "pil"
 
 
-@pytest.mark.advanced_model
+@pytest.mark.slow
 @pytest.mark.diffusion
 @hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards={"cuda": 1, "rocm": 1})
 @pytest.mark.parametrize("omni_runner", [WAN22_RUNNER_PARAM], indirect=True)

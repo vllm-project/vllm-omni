@@ -239,42 +239,11 @@ steps:
         env:
           VLLM_WORKER_MULTIPROC_METHOD: spawn
         commands:
-          # The A3 dummy-weight probe returned a header-only WAV (44 bytes).
-          # Keep real weights for payload checks; Whisper runs in Nightly.
           - >-
             pytest -s -v
             tests/platforms/npu/test_moss_tts_local_model_state.py
-            tests/e2e/online_serving/test_moss_tts_local_npu.py
             -m 'core_model and npu and A3'
             --run-level 'advanced_model'
-
-      - label: ":sound: TTS · Qwen3-TTS CustomVoice Test"
-        cancel_on_build_failing: true
-        source_file_dependencies: [tts_qwen3_tts_npu_function, ci_npu]
-        depends_on: image-build-a3
-        mirror_hardwares: a3_npu_2
-        env:
-          VLLM_WORKER_MULTIPROC_METHOD: spawn
-          VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
-          HF_TOKEN: "${HF_TOKEN}"
-        commands:
-          - pytest -s -v tests/e2e/online_serving/test_qwen3_tts_customvoice.py -m 'core_model and npu' --run-level 'core_model'
-
-      - label: "Diffusion · Wan22 Test"
-        cancel_on_build_failing: true
-        source_file_dependencies: [diffusion_wan22_function, ci_npu]
-        depends_on: image-build-a3
-        mirror_hardwares: a3_npu_2
-        env:
-            VLLM_WORKER_MULTIPROC_METHOD: spawn
-            VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
-        commands:
-            - |
-                timeout 40m bash -c "
-                export VLLM_IMAGE_FETCH_TIMEOUT=60
-                pytest -s -v tests/e2e/online_serving/test_wan22_t2v.py -m 'core_model and npu' --run-level 'core_model'
-                "
-        timeout_in_minutes: 60
 
       - label: "Diffusion · Hunyuan Image Test"
         cancel_on_build_failing: true

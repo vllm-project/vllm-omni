@@ -34,8 +34,9 @@ the tier with no jobs.
 | `/ci-cuda weekly-test` or `/ci-cuda weekly` | CUDA Weekly (L5) PR jobs |
 | `/ci-npu ready` | NPU Ready (L2) |
 | `/ci-npu nightly-test` or `/ci-npu nightly` | NPU Nightly (L4) PR jobs |
+| `/ci-npu weekly-test` or `/ci-npu weekly` | NPU Weekly (L5) PR jobs |
 
-NPU has no merge or weekly pipeline; those selectors are rejected. Scheduled-only
+NPU has no merge pipeline; `/ci-npu merge` is rejected. Scheduled-only
 steps that a PR with the tier label would not run are omitted. Examples: CUDA
 nightly `Simple · CPU Coverage Test` and `:email: Nightly Collection & Email`
 (gated only on `NIGHTLY=1`), and the CUDA weekly E2E group gated only on
@@ -113,6 +114,7 @@ Canonical layout (prefer these paths for new changes):
 │   ├── pipeline-npu-a3.yml          # A3 variant (when used)
 │   ├── test-npu-ready.yml           # L2
 │   ├── test-npu-nightly.yml         # L4
+│   ├── test-npu-weekly.yml          # L5
 │   └── scripts/
 ├── amd/
 │   ├── test-amd-ready.yml           # L2 job definitions (template input)
@@ -146,7 +148,7 @@ Canonical layout (prefer these paths for new changes):
 | Platform | Bootstrap entry | Test job files | Upload mechanism | Job hardware in YAML |
 | -------- | ---------------- | -------------- | ---------------- | -------------------- |
 | **CUDA** | `cuda/pipeline.yml` | `test-ready.yml`, `test-merge.yml`, `test-nightly.yml`, `test-weekly.yml` | `upload_pipeline.py --upload` (expands uploader-only keys) | omit `mirror_hardwares` (from `-m`) / preset string + `MIRROR_HW` |
-| **NPU** | `npu/pipeline-npu.yml` | `test-npu-ready.yml`, `test-npu-nightly.yml` | `upload_pipeline.py --upload` | `mirror_hardwares: a2b3_npu_1` / `a2b3_npu_4` / `a3_npu_2` |
+| **NPU** | `npu/pipeline-npu.yml` | `test-npu-ready.yml`, `test-npu-nightly.yml`, `test-npu-weekly.yml` | `upload_pipeline.py --upload` | `mirror_hardwares: a2b3_npu_1` / `a2b3_npu_4` / `a3_npu_2` |
 | **AMD** | `amd/scripts/bootstrap-amd-omni.sh` | `test-amd-ready.yml`, `test-amd-merge.yml`, `test-amd-nightly.yml`, `test-amd-weekly.yml` | Jinja (`test-template-amd-omni.j2`) → `pipeline upload` | `agent_pool` + `mirror_hardwares: [amdproduction]` (array, template filter) |
 | **Intel** | `intel/scripts/bootstrap-intel-omni.sh` | `intel/pipeline-intel.yml` (steps inline) | Direct `pipeline upload` | Inline `agents.queue` on each step |
 
@@ -221,7 +223,7 @@ Canonical layout (prefer these paths for new changes):
 
     **Bootstrap:** [`npu/pipeline-npu.yml`](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/npu/pipeline-npu.yml) + [`npu/bootstrap-upload-steps.yml`](https://github.com/vllm-project/vllm-omni/blob/main/.buildkite/npu/bootstrap-upload-steps.yml)—same split as CUDA; builds A2/B3, A3, A5, and 310P CI images, then uploads child test pipelines.
 
-    **Test YAML:** `npu/test-npu-ready.yml` (L2), `test-npu-nightly.yml` (L4).
+    **Test YAML:** `npu/test-npu-ready.yml` (L2), `test-npu-nightly.yml` (L4), `test-npu-weekly.yml` (L5). Weekly upload follows CUDA: a release-line push passes `--all`; a `weekly-test` label keeps changed-file filtering. `/ci-npu weekly` uploads that tier.
 
     **L2 trigger:** PR label `ready` (CUDA/AMD L2). PR labels `ready` + `npu-test` trigger NPU CI only.
 
@@ -234,7 +236,7 @@ Canonical layout (prefer these paths for new changes):
     - A5: `a5_npu_2`, `a5_npu_4`, `a5_npu_8`, `a5_npu_16`
     - 310P: `310p_npu_1`, `310p_npu_2`, `310p_npu_4`
 
-    **Path filter in YAML:** NPU reuses the shared `source_file_dependencies` presets and composes `ci_npu`. Files that exist only on NPU go in an NPU key that aliases the shared preset with a YAML anchor. The NPU step lists that key and `ci_npu`. CUDA jobs keep the shared preset, so those files do not select them. Filtering applies to **L2 E2E Test** jobs in `test-npu-ready.yml` on PRs labeled `ready` and `npu-test`, and to **L4** leaf jobs in `test-npu-nightly.yml` on PRs labeled `nightly-test`. A release line (`main` or `release/vX.Y.Z`) with `NIGHTLY=1` keeps every nightly job. If no job-key prefix matches, a change to the pipeline YAML being uploaded or to any path under `source_filter_fallback` keeps every job in that upload. See [Step filtering](#step-filtering).
+    **Path filter in YAML:** NPU reuses the shared `source_file_dependencies` presets and composes `ci_npu`. Files that exist only on NPU go in an NPU key that aliases the shared preset with a YAML anchor. The NPU step lists that key and `ci_npu`. CUDA jobs keep the shared preset, so those files do not select them. Filtering applies to **L2 E2E Test** jobs in `test-npu-ready.yml` on PRs labeled `ready` and `npu-test`, to **L4** leaf jobs in `test-npu-nightly.yml` on PRs labeled `nightly-test`, and to **L5** leaf jobs in `test-npu-weekly.yml` on PRs labeled `weekly-test` the same way as a `/ci-npu weekly` upload. A release line (`main` or `release/vX.Y.Z`) with `NIGHTLY=1` keeps every nightly job, and with `WEEKLY=1` or `NON_CRITICAL=1` keeps every weekly job. If no job-key prefix matches, a change to the pipeline YAML being uploaded or to any path under `source_filter_fallback` keeps every job in that upload. An upload that then contains no jobs is an accepted result. See [Step filtering](#step-filtering).
 
     **Conventions**
 
@@ -243,7 +245,7 @@ Canonical layout (prefer these paths for new changes):
 
     **Adding a job**
 
-    1. Edit `test-npu-ready.yml` (L2) or `test-npu-nightly.yml` (L4).
+    1. Edit `test-npu-ready.yml` (L2), `test-npu-nightly.yml` (L4), or `test-npu-weekly.yml` (L5).
     2. Add a step with `mirror_hardwares` (add a new preset in `ci_mirror_hardwares.yml` first if needed).
     3. Set `commands` to your pytest file and markers. For L2 E2E Test and L4 jobs, set `source_file_dependencies` to a job key from `ci_source_file_dependencies.yml` that aliases the model anchor and lists that pytest file. Put NPU-only paths in an NPU key that aliases the shared preset, then list that NPU key and `ci_npu` on the NPU step.
     4. Dry-run:
@@ -630,7 +632,7 @@ Register new files in `L2_YAML_FILES`, `L3_YAML_FILES`, or `L45_YAML_FILES` in `
 | L3 | `.buildkite/amd/test-amd-merge.yml` | amd |
 | L4/L5 | `.buildkite/cuda/test-nightly.yml`, `test-weekly.yml` | cuda |
 | L4/L5 | `.buildkite/amd/test-amd-nightly.yml`, `test-amd-weekly.yml` | amd |
-| L4/L5 | `.buildkite/npu/test-npu-nightly.yml` | npu |
+| L4/L5 | `.buildkite/npu/test-npu-nightly.yml`, `test-npu-weekly.yml` | npu |
 
 ##### Yaml-gated category branches
 
@@ -679,7 +681,7 @@ Unit coverage: `tests/buildkite/test_skip_ci.py`.
 
 #### Step filtering {#step-filtering}
 
-CUDA **L2** (`.buildkite/cuda/test-ready.yml`), **L3** (`.buildkite/cuda/test-merge.yml`), **L4** (`.buildkite/cuda/test-nightly.yml`), **L5** (`.buildkite/cuda/test-weekly.yml`), and NPU **L4** (`.buildkite/npu/test-npu-nightly.yml`). Bootstrap upload entry: `upload_pipeline.py --upload .buildkite/cuda/bootstrap-upload-steps.yml` (or `npu/bootstrap-upload-steps.yml`).
+CUDA **L2** (`.buildkite/cuda/test-ready.yml`), **L3** (`.buildkite/cuda/test-merge.yml`), **L4** (`.buildkite/cuda/test-nightly.yml`), **L5** (`.buildkite/cuda/test-weekly.yml`), NPU **L4** (`.buildkite/npu/test-npu-nightly.yml`), and NPU **L5** (`.buildkite/npu/test-npu-weekly.yml`). Bootstrap upload entry: `upload_pipeline.py --upload .buildkite/cuda/bootstrap-upload-steps.yml` (or `npu/bootstrap-upload-steps.yml`).
 
 **When filtering applies:** **PR label** uploads (`ready`, `merge-test`, `nightly-test`, `weekly-test`) and **post-merge release-line L3** (`main` or `release/vX.Y.Z`, `test-merge.yml`). Scheduled **release-line + env** uploads that pass `--all` (`NIGHTLY=1`, `WEEKLY=1` / `NON_CRITICAL=1`) or `--e2e` (`WEEKLY=1` on L2/L3) keep every selected job and still strip the key. If **no** job-key prefix matches the diff, a change to the pipeline YAML being uploaded, or any path under the `source_filter_fallback` key in `ci_source_file_dependencies.yml`, keeps every job in that upload. `source_filter_fallback` is not a job key — do not attach it to a step. When any job-key prefix already matches, normal filtering wins (the fallback does not expand the selection).
 
