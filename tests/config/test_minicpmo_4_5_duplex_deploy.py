@@ -577,6 +577,10 @@ def test_reference_optimizations_are_cuda_only(monkeypatch, deploy_name, platfor
     stage_extra = get_stage_connector_spec(transfer, stage_id=2, async_chunk=True)["extra"]
     resolved_extra = deploy.connectors["connector_of_shared_memory"]["extra"]
     for extra in (stage_extra, resolved_extra):
+        assert extra["token2wav_n_timesteps"] == 5
+        assert extra.get("flow_reference_max_codec_frames", 0) == (50 if platform == "cuda" else 0)
+        assert extra.get("flow_cache_suffix_frames", 100) == (50 if platform == "cuda" else 100)
+        assert extra.get("flow_cuda_relative_sdpa", False) is (platform == "cuda")
         for flag in (
             "token2wav_float16",
             "token2wav_spk_cuda_graph",
@@ -584,6 +588,9 @@ def test_reference_optimizations_are_cuda_only(monkeypatch, deploy_name, platfor
         ):
             assert extra.get(flag, False) is (platform == "cuda")
         assert extra.get("cfm_drop_upstream_att_buffer", False) is (platform in ("cuda", "npu"))
+        if platform == "cuda" and deploy_name == _DEPLOY:
+            assert extra["micro_batch_size"] == 8
+            assert extra["token2wav_setup_cache_size"] == 16
         if platform == "npu":
             assert (extra["token2wav_setup_cache_size"], extra["token2wav_setup_host_cache_size"]) == (4, 64)
             assert extra["cfm_graph_capture_frames"] == [64, 80]
