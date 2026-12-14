@@ -1460,7 +1460,8 @@ def fused_qkv_split_norm_rope(
     """Split QKV and apply Q/K norm and RoPE. The fallback also returns its raw Q/K views."""
     packed = qkv.unflatten(-1, (-1, head_dim))
     head_counts = [num_heads, num_kv_heads, num_kv_heads]
-    if current_omni_platform.is_npu():
+    # MindIE-SD Eagle requires the packed QKV element count to fit in a positive int32.
+    if current_omni_platform.is_npu() and 0 < qkv.numel() < 2**31:
         try:
             from mindiesd.fused_ops import eagle_split_norm_rope_concat
         except ImportError:

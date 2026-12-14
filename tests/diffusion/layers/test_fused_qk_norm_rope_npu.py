@@ -225,6 +225,26 @@ def test_npu_eagle_receives_original_packed_qkv(monkeypatch: pytest.MonkeyPatch)
 
 
 @pytest.mark.cpu
+@pytest.mark.parametrize("tokens", [0, 2**21])
+def test_packed_qkv_outside_eagle_numel_range(monkeypatch: pytest.MonkeyPatch, tokens: int) -> None:
+    from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
+
+    # 2**21 rows of 1024 elements reach INT32_MAX + 1 without allocating device memory.
+    qkv = torch.empty(tokens, sum(_HEAD_COUNTS) * _HEAD_DIM, device="meta")
+    weight = torch.empty(_HEAD_DIM, device="meta")
+    table = torch.empty(tokens, _ROTARY_DIM, device="meta")
+    monkeypatch.setattr(fused.current_omni_platform, "is_npu", lambda: True)
+    eagle = Mock(side_effect=AssertionError("unexpected Eagle invocation"))
+    monkeypatch.setitem(sys.modules, "mindiesd.fused_ops", types.SimpleNamespace(eagle_split_norm_rope_concat=eagle))
+    monkeypatch.setattr(fused, "fused_qk_norm_rope", lambda q, k, *args: (q, k))
+
+    q, k, v, q_raw, k_raw = _run_packed(qkv, weight, weight, table)
+
+    assert q is q_raw and k is k_raw
+    assert [x.shape[1] for x in (q, k, v)] == list(_HEAD_COUNTS)
+
+
+@pytest.mark.cpu
 @pytest.mark.parametrize("is_npu", [True, False], ids=["npu-without-eagle", "non-npu-with-eagle"])
 def test_packed_qkv_fallback(monkeypatch: pytest.MonkeyPatch, is_npu: bool) -> None:
     from vllm_omni.diffusion.layers import fused_qk_norm_rope as fused
