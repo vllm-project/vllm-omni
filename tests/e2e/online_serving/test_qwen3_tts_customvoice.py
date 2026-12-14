@@ -130,7 +130,6 @@ _FAST_PATH_STAGE_CONFIG = modify_stage_config(
 
 @pytest.mark.core_model
 @pytest.mark.advanced_model
-@pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize(
@@ -159,7 +158,6 @@ def test_cached_predictor_streaming_audio(omni_server, online_client, run_level)
 # These three cases must stay adjacent and share one module-scoped OmniServer.
 @pytest.mark.core_model
 @pytest.mark.advanced_model
-@pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
@@ -181,7 +179,6 @@ def test_default_cuda_graph_startup(omni_server) -> None:
 
 @pytest.mark.core_model
 @pytest.mark.advanced_model
-@pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
@@ -209,7 +206,6 @@ def test_text_to_audio_001(omni_server, online_client, run_level) -> None:
 
 @pytest.mark.core_model
 @pytest.mark.advanced_model
-@pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", tts_server_params, indirect=True)
@@ -264,7 +260,6 @@ def _output_to_wav(output: str) -> bytes:
 
 @pytest.mark.core_model
 @pytest.mark.advanced_model
-@pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", run_server_params, indirect=True)
@@ -288,7 +283,6 @@ def test_run_stage_chain_returns_speech(omni_server, run_level: str) -> None:
 
 @pytest.mark.core_model
 @pytest.mark.advanced_model
-@pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 def test_run_stage_chain_across_single_stage_servers(run_level: str) -> None:
@@ -313,7 +307,6 @@ def test_run_stage_chain_across_single_stage_servers(run_level: str) -> None:
 
 
 @pytest.mark.core_model
-@pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", run_server_params, indirect=True)
