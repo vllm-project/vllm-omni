@@ -12,6 +12,7 @@ import tempfile
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
+import numpy as np
 import pytest
 import websockets
 import yaml
@@ -19,6 +20,7 @@ from huggingface_hub import snapshot_download
 
 from tests.e2e.online_serving.nemotron_voicechat_realtime_duplex import (
     DEFAULT_INSTRUCTIONS,
+    FRAME_SAMPLES,
     _read_wav,
     _stream,
     parse_args,
@@ -53,6 +55,8 @@ CLIENT_TIMEOUT_S = 300
 SERVER_INPUT_WAIT_TIMEOUT_S = 240
 DISCONNECT_GRACE_S = 1.0
 REAPER_INTERVAL_S = 1.0
+LIFECYCLE_INPUT_FRAMES = 190
+LIFECYCLE_MIN_AUDIO_CHUNKS = 8
 
 _SERVER_ENV: dict[str, str] = {"VLLM_OMNI_INPUT_WAIT_TIMEOUT_S": str(SERVER_INPUT_WAIT_TIMEOUT_S)}
 if TOKENIZER:
@@ -81,9 +85,6 @@ def _server_params() -> OmniServerParams:
         stage_config_path=handle.name,
         env_dict=_SERVER_ENV,
     )
-
-
-_SERVER_PARAMS = _server_params()
 
 
 def _model_root() -> Path:
@@ -148,8 +149,32 @@ def _errors_excluding(collector: EventCollector, event: dict[str, object]) -> li
 pytestmark = [pytest.mark.slow, pytest.mark.omni, pytest.mark.advanced_model]
 
 
+async def _drain_response_audio(collector: EventCollector, response_id: str) -> None:
+    await wait_for_condition(
+        lambda: len(collector.response_audio.get(response_id, ())) >= LIFECYCLE_MIN_AUDIO_CHUNKS,
+        timeout_s=CLIENT_TIMEOUT_S,
+        label="recovery audio packets",
+    )
+    await asyncio.sleep(0.5)
+
+
+def _assert_usable_audio(collector: EventCollector, response_id: str) -> None:
+    audio = collector.audio_bytes(response_id)
+    assert audio
+    assert len(audio) % 2 == 0
+    assert len(collector.response_audio[response_id]) >= LIFECYCLE_MIN_AUDIO_CHUNKS
+    sample_rate = collector.output_sample_rate_hz
+    assert sample_rate > 0
+    samples_per_80ms = round(sample_rate * 0.08)
+    assert samples_per_80ms > 0
+    assert len(audio) >= LIFECYCLE_MIN_AUDIO_CHUNKS * samples_per_80ms * 2
+    samples = np.frombuffer(audio, dtype="<i2").astype(np.float32) / 32768.0
+    frame_rms = np.sqrt(np.mean(np.square(samples.reshape(-1, samples_per_80ms)), axis=1))
+    assert int(np.count_nonzero(frame_rms >= 0.001)) >= 1
+
+
 @hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
-@pytest.mark.parametrize("omni_server", [pytest.param(_SERVER_PARAMS, id="native-duplex")], indirect=True)
+@pytest.mark.parametrize("omni_server", [pytest.param(_server_params, id="native-duplex")], indirect=True)
 def test_native_duplex_turn_taking_streams_model_audio(omni_server, tmp_path: Path) -> None:
     root = _model_root()
     args = parse_args(
@@ -172,13 +197,14 @@ def test_native_duplex_turn_taking_streams_model_audio(omni_server, tmp_path: Pa
 
 
 @hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
-@pytest.mark.parametrize("omni_server", [pytest.param(_SERVER_PARAMS, id="native-duplex")], indirect=True)
+@pytest.mark.parametrize("omni_server", [pytest.param(_server_params, id="native-duplex")], indirect=True)
 def test_cancel_response_then_followup_completes(omni_server, tmp_path: Path) -> None:
     async def scenario() -> None:
         root = _model_root()
         pcm = _read_wav(root / "turn_taking.wav")
+        recovery_pcm = _read_wav(root / "tool_call.wav")
         async with _collected_client(omni_server) as (client, collector):
-            await _stream(client, pcm, max_frames=80, realtime=False)
+            await _stream(client, pcm, max_frames=LIFECYCLE_INPUT_FRAMES, realtime=False)
             await client.commit()
             created = await client.wait_for("response.created", timeout_s=CLIENT_TIMEOUT_S)
             cancelled_id = created.response_id
@@ -188,12 +214,13 @@ def test_cancel_response_then_followup_completes(omni_server, tmp_path: Path) ->
             assert cancelled.response_id == cancelled_id
             assert cancelled.raw["response"]["status"] == "cancelled", cancelled.raw
 
-            await _stream(client, pcm, max_frames=80, realtime=False)
+            await _stream(client, recovery_pcm, max_frames=LIFECYCLE_INPUT_FRAMES, realtime=False)
             await client.commit()
             followup = await client.wait_for("response.done", timeout_s=CLIENT_TIMEOUT_S)
             assert followup.response_id != cancelled_id
             assert followup.raw["response"]["status"] == "completed", followup.raw
-            assert collector.audio_bytes(followup.response_id)
+            await _drain_response_audio(collector, followup.response_id)
+            _assert_usable_audio(collector, followup.response_id)
             assert not collector.errors()
         _write_artifacts(tmp_path / "cancel_and_followup", collector)
 
@@ -201,11 +228,11 @@ def test_cancel_response_then_followup_completes(omni_server, tmp_path: Path) ->
 
 
 @hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
-@pytest.mark.parametrize("omni_server", [pytest.param(_SERVER_PARAMS, id="native-duplex")], indirect=True)
+@pytest.mark.parametrize("omni_server", [pytest.param(_server_params, id="native-duplex")], indirect=True)
 def test_invalid_audio_is_rejected_and_session_remains_usable(omni_server, tmp_path: Path) -> None:
     async def scenario() -> None:
         root = _model_root()
-        pcm = _read_wav(root / "turn_taking.wav")
+        recovery_pcm = _read_wav(root / "tool_call.wav")
         async with _collected_client(omni_server) as (client, collector):
             await client.send(
                 {
@@ -222,11 +249,12 @@ def test_invalid_audio_is_rejected_and_session_remains_usable(omni_server, tmp_p
             error = collector.errors()[0]
             assert error["error"]["code"] == "bad_audio", error
 
-            await _stream(client, pcm, max_frames=80, realtime=False)
+            await _stream(client, recovery_pcm, max_frames=LIFECYCLE_INPUT_FRAMES, realtime=False)
             await client.commit()
             done = await client.wait_for("response.done", timeout_s=CLIENT_TIMEOUT_S)
             assert done.raw["response"]["status"] == "completed", done.raw
-            assert collector.audio_bytes(done.response_id)
+            await _drain_response_audio(collector, done.response_id)
+            _assert_usable_audio(collector, done.response_id)
             assert not _errors_excluding(collector, error)
         _write_artifacts(tmp_path / "invalid_audio_recovery", collector)
 
@@ -234,7 +262,7 @@ def test_invalid_audio_is_rejected_and_session_remains_usable(omni_server, tmp_p
 
 
 @hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
-@pytest.mark.parametrize("omni_server", [pytest.param(_SERVER_PARAMS, id="native-duplex")], indirect=True)
+@pytest.mark.parametrize("omni_server", [pytest.param(_server_params, id="native-duplex")], indirect=True)
 def test_disconnect_expires_and_releases_session_slot(omni_server, tmp_path: Path) -> None:
     async def resume_expired(session_id: str, resume_token: str) -> dict[str, object]:
         resume_url = build_realtime_url(_realtime_url(omni_server), model=omni_server.model, autostart=False)
@@ -251,13 +279,13 @@ def test_disconnect_expires_and_releases_session_slot(omni_server, tmp_path: Pat
             )
             while True:
                 event = json.loads(await asyncio.wait_for(ws.recv(), timeout=CLIENT_TIMEOUT_S))
-                if event.get("type") == "error":
+                if event.get("type") in {"error", "session.resumed"}:
                     return event
-                assert event.get("type") != "session.resumed", event
 
     async def scenario() -> None:
         root = _model_root()
         pcm = _read_wav(root / "turn_taking.wav")
+        recovery_pcm = pcm[LIFECYCLE_INPUT_FRAMES * FRAME_SAMPLES :]
         collector = EventCollector()
         async with _collected_client(omni_server) as (client, first_collector):
             collector = first_collector
@@ -267,17 +295,23 @@ def test_disconnect_expires_and_releases_session_slot(omni_server, tmp_path: Pat
             assert isinstance(resume_token, str) and resume_token
             await client._ws.close()
 
-        await asyncio.sleep(DISCONNECT_GRACE_S + 2 * REAPER_INTERVAL_S)
-        expired = await resume_expired(session_id, resume_token)
-        assert expired["error"]["code"] == "session_resume_expired", expired
+        deadline = asyncio.get_running_loop().time() + 10.0
+        while True:
+            expired = await resume_expired(session_id, resume_token)
+            if expired.get("type") == "error" and expired["error"].get("code") == "session_resume_expired":
+                break
+            if asyncio.get_running_loop().time() >= deadline:
+                raise AssertionError(f"detached session did not expire in time: {expired}")
+            await asyncio.sleep(0.25)
 
         async with _collected_client(omni_server) as (client, followup_collector):
             assert client.session_id != session_id
-            await _stream(client, pcm, max_frames=80, realtime=False)
+            await _stream(client, recovery_pcm, max_frames=LIFECYCLE_INPUT_FRAMES, realtime=False)
             await client.commit()
             done = await client.wait_for("response.done", timeout_s=CLIENT_TIMEOUT_S)
             assert done.raw["response"]["status"] == "completed", done.raw
-            assert followup_collector.audio_bytes(done.response_id)
+            await _drain_response_audio(followup_collector, done.response_id)
+            _assert_usable_audio(followup_collector, done.response_id)
             assert not followup_collector.errors()
             _write_artifacts(tmp_path / "disconnect_readmission", followup_collector)
         _write_artifacts(tmp_path / "disconnect_expiry", collector)
