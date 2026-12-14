@@ -3816,6 +3816,8 @@ class TestPlatformOverrides:
         assert graphs.decode_cudagraph_capture_request_sizes == engine_graphs["decode_cudagraph_capture_request_sizes"]
         assert graphs.prefill_cudagraph_capture_token_sizes == engine_graphs["prefill_cudagraph_capture_token_sizes"]
         assert graphs.cudagraph_mode.name == ("PIECEWISE" if override_npu else "FULL_AND_PIECEWISE")
+        assert len(graphs.decode_cudagraph_capture_request_sizes) == (3 if override_npu else 11)
+        assert len(graphs.prefill_cudagraph_capture_token_sizes) == (4 if override_npu else 17)
         assert max(graphs.decode_cudagraph_capture_request_sizes) == (4 if override_npu else 64)
         assert max(graphs.prefill_cudagraph_capture_token_sizes) == (8 if override_npu else 4608)
         assert [stage.model_config.use_v2_model_runner for stage in structured.stage_configs] == [True] * 3
