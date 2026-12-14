@@ -48,7 +48,7 @@ def test_camera_encode_prefetches_in_order(monkeypatch) -> None:
     geometry = {"height": 2, "width": 2, "num_frames": 2}
     caller_thread = get_ident()
     second_load_started = Event()
-    encoded = []
+    encoded: list[torch.Tensor] = []
     env: dict[str, str] = {}
 
     def load(path, *, height, width, max_frames):
