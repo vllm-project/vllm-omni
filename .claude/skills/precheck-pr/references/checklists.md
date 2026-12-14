@@ -93,6 +93,14 @@ Judgment calls that don't grep cleanly — apply them while reading the diff, no
 
 ---
 
+## Pytest evidence
+
+Match the command and selected tests to the revision and changed path.
+Verify that the relevant assertions ran. Report skips and deselections
+that leave gaps, even when the summary shows no failures.
+
+---
+
 ## Performance PRs
 
 ### Quick
@@ -111,7 +119,7 @@ Judgment calls that don't grep cleanly — apply them while reading the diff, no
 - [ ] **VRAM measured:** peak GPU memory before and after
 - [ ] **Benchmark script checked in:** under `tests/` or `examples/`, runnable by reviewer
 - [ ] **Exact command line in PR:** not pseudocode, not "run the benchmark"
-- [ ] **Pytest scope and results:** match the command and selected tests to the changed path. Identify relevant skips and deselections before claiming coverage.
+- [ ] Check [pytest evidence](#pytest-evidence).
 - [ ] **Config changes documented:** if `max_num_seqs`, `gpu_memory_utilization`, or deploy YAML changed, old and new values stated with reasoning
 
 ---
@@ -140,7 +148,8 @@ Judgment calls that don't grep cleanly — apply them while reading the diff, no
 - [ ] **Accuracy:** at least one test compares output against reference; audio = valid WAV at correct sample rate; determinism verified if seed claimed. ⚠ if missing and not explicitly deferred to a follow-up PR or RFC section; — if explicitly deferred (the deferral target SHOULD be linked in the PR body).
 - [ ] **Performance:** hardware, software versions, warmup, and metrics (RTF, VRAM, RPS, latency) stated. ⚠ if missing and not explicitly deferred; — if explicitly deferred.
 - [ ] **Benchmark settings:** model config (TP, PP, max_model_len, enforce_eager, quant), runtime config (batch, input/output spec), environment versions
-- [ ] **Benchmark script checked in + exact command line + pytest summary**
+- [ ] **Benchmark script checked in with the exact command line**
+- [ ] Check [pytest evidence](#pytest-evidence).
 
 ---
 
