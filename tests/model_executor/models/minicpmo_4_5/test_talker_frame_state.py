@@ -4,6 +4,7 @@
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 import torch
@@ -30,7 +31,13 @@ def _expected(hidden, flags):
 @pytest.mark.cpu
 @pytest.mark.skipif(not HAS_TRITON, reason="Triton is unavailable")
 def test_stop_rows_interpreter():
-    subprocess.run([sys.executable, __file__], env={**os.environ, "TRITON_INTERPRET": "1"}, check=True, timeout=180)
+    subprocess.run(
+        [sys.executable, "-m", "tests.model_executor.models.minicpmo_4_5.test_talker_frame_state"],
+        cwd=Path(__file__).resolve().parents[4],
+        env={**os.environ, "TRITON_INTERPRET": "1"},
+        check=True,
+        timeout=180,
+    )
 
 
 @pytest.mark.cpu
