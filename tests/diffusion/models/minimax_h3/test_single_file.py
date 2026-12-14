@@ -459,6 +459,13 @@ def test_single_file_rejects_grouped_qkv_fusion_adapters(tmp_path, checkpoint_te
         pipeline_module.MiniMaxH3Pipeline(od_config=config)
 
 
+def test_single_file_rejects_transformer_checkpoint(tmp_path, checkpoint_tensors, monkeypatch):
+    _, config = _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch)
+    config.additional_config["transformer_checkpoint"] = str(tmp_path / "merged" / "transformer")
+    with pytest.raises(ValueError, match="both supply the DiT"):
+        pipeline_module.MiniMaxH3Pipeline(od_config=config)
+
+
 def test_single_file_ignores_packed_dit_in_base_tree(tmp_path, checkpoint_tensors, monkeypatch):
     root, config = _single_file_pipeline_inputs(tmp_path, checkpoint_tensors, monkeypatch)
     (root / "transformer").mkdir()
