@@ -1,5 +1,5 @@
 # Qwen3-Omni-MoE default deploy with streaming codec tuning.
-# Two-GPU placement: stage 0 on cuda:0, stages 1+2 on cuda:1.
+# CUDA turn serving: Thinker and Code2Wav share GPU 0. Talker uses GPU 1.
 #
 #   The Thinker prefix cache is on for CUDA (stage 0). Other platforms, the
 #   duplex and H200 profiles, and the Talker and Code2Wav stages keep it off.
@@ -198,3 +198,25 @@ platforms:
         enforce_eager: true
         max_cudagraph_capture_size: 0
         devices: "4"
+
+# Apply only to direct launches. Inherited profiles keep their own placement.
+standalone_platforms:
+  cuda:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          codec_state_slots: 64
+          atomic_chunk_shm: true
+          talker_compact_frames: true
+          inline_short_text: true
+    stages:
+      - stage_id: 0
+        compilation_config:
+          custom_ops: ["+rotary_embedding"]
+          prefill_cudagraph_capture_token_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192, 224, 256, 288, 320, 384, 448, 512, 640, 768, 896, 1024]
+      - stage_id: 1
+        compilation_config:
+          prefill_cudagraph_capture_token_sizes: [1, 2, 4, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192, 208, 224]
+      - stage_id: 2
+        devices: "0"
+        gpu_memory_utilization: 0.06

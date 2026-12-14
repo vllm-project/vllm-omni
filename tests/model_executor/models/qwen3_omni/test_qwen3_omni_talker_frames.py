@@ -129,7 +129,7 @@ def test_default_cuda_code2wav_selects_supported_decoder(monkeypatch, async_chun
     assert model._get_codec_ramp_windows() == []
     if async_chunk and not enforce_eager:
         stream = model.codec_stream
-        assert (stream.first, stream.steady, stream.capacity) == (4, 25, 32)
+        assert (stream.first, stream.steady, stream.capacity) == (4, 25, 64)
     else:
         assert not hasattr(model, "codec_stream")
 

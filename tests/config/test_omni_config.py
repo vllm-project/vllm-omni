@@ -1613,7 +1613,7 @@ def _qwen3_omni_pipeline() -> PipelineConfig:
     return replace(pipeline, stages=tuple(replace(s, supports_native_mrv2_data_plane=True) for s in pipeline.stages))
 
 
-@pytest.mark.parametrize("tuned", [False, True])
+@pytest.mark.parametrize("tuned", [True, False], ids=["default", "inherited"])
 def test_qwen3_omni_cuda_projects_one_replica_per_stage(monkeypatch, tmp_path, tuned):
     from vllm_omni.engine.stage_init_utils import (
         build_engine_args_dict_from_omni_stage_config,
@@ -1624,20 +1624,9 @@ def test_qwen3_omni_cuda_projects_one_replica_per_stage(monkeypatch, tmp_path, t
 
     monkeypatch.setattr(current_omni_platform, "device_name", "cuda")
     path = _DEPLOY_DIR / "qwen3_omni_moe.yaml"
-    if tuned:
+    if not tuned:
         overlay = tmp_path / "speech.yaml"
-        overlay.write_text(
-            f"base_config: {path.as_posix()}\n"
-            "platforms:\n"
-            "  cuda:\n"
-            "    stages:\n"
-            "      - {stage_id: 0, gpu_memory_utilization: 0.82}\n"
-            '      - {stage_id: 2, devices: "0"}\n'
-            "    connectors:\n"
-            "      connector_of_shared_memory:\n"
-            "        extra: {codec_state_slots: 64, atomic_chunk_shm: true, inline_short_text: true, "
-            "talker_compact_frames: true}\n"
-        )
+        overlay.write_text(f"base_config: {path.as_posix()}\n")
         path = overlay
     deploy = load_deploy_config(path)
     pipeline = _qwen3_omni_pipeline()
@@ -1658,7 +1647,12 @@ def test_qwen3_omni_cuda_projects_one_replica_per_stage(monkeypatch, tmp_path, t
     assert extra["codec_time_major_conv"] is True
     assert extra["talker_text_projection_cache"] is True
     assert extra["code_predictor_fused_seeded_uniforms"] is True
-    assert thinker_args["gpu_memory_utilization"] == (0.82 if tuned else 0.92)
+    assert thinker_args["gpu_memory_utilization"] == 0.92
+    assert deploy.stages[2].gpu_memory_utilization == (0.06 if tuned else 0.1)
+    for stage, limit in zip(deploy.stages[:2], (1024, 224), strict=True):
+        sizes = (stage.compilation_config or {}).get("prefill_cudagraph_capture_token_sizes", [])
+        assert max(sizes, default=0) == (limit if tuned else 0)
+    assert deploy.stages[0].compilation_config["custom_ops"] == ["+rotary_embedding"]
     transfer = load_omni_transfer_config_for_model("test-model", str(path))
     for stage_id, stage in enumerate(structured.stage_configs):
         runtime = get_stage_connector_spec(
@@ -1709,6 +1703,8 @@ def test_qwen3_omni_derived_cuda_profiles_keep_codec_ramp(profile):
     if profile == "qwen3_omni_moe_h200.yaml":
         assert [s.gpu_memory_utilization for s in deploy.stages] == [0.60, 0.22, 0.10]
     extra = deploy.connectors["connector_of_shared_memory"]["extra"]
+    assert not any(extra.get(flag) for flag in ("atomic_chunk_shm", "inline_short_text", "talker_compact_frames"))
+    assert all("prefill_cudagraph_capture_token_sizes" not in (s.compilation_config or {}) for s in deploy.stages)
     assert extra["codec_chunk_ramp"] == [1, 2, 4, 8, 16, 25]
     assert extra["talker_first_audio"] is True
     assert extra["code_predictor_fused_seeded_uniforms"] is False

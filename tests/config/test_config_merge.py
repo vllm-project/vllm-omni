@@ -55,6 +55,25 @@ def test_non_mapping_overlay_replaces_mapping(value):
     }
 
 
+def test_standalone_platforms_are_local_to_each_deploy(tmp_path):
+    base = tmp_path / "base.yaml"
+    base.write_text(
+        "platforms:\n  cuda:\n    stages: [{stage_id: 0, block_size: 16}]\n"
+        'standalone_platforms:\n  cuda:\n    stages: [{stage_id: 0, devices: "0"}]\n'
+    )
+    child = tmp_path / "child.yaml"
+    child.write_text(
+        'base_config: base.yaml\nstandalone_platforms:\n  cuda:\n    stages: [{stage_id: 0, devices: "1"}]\n'
+    )
+    leaf = tmp_path / "leaf.yaml"
+    leaf.write_text("base_config: child.yaml\n")
+    shared = {"stage_id": 0, "block_size": 16}
+    for path, expected in ((base, {"devices": "0"}), (child, {"devices": "1"}), (leaf, {})):
+        resolved = resolve_deploy_yaml(path)
+        assert "standalone_platforms" not in resolved
+        assert resolved["platforms"]["cuda"]["stages"] == [shared | expected]
+
+
 def test_recursive_deploy_inheritance(tmp_path):
     # Test raw YAML merging independently of the current flat speech schema.
     (tmp_path / "base.yaml").write_text("speech_cache:\n  nested:\n    a: 1\n    b: 2\n")

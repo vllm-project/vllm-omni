@@ -3741,9 +3741,13 @@ class TestPlatformOverrides:
 
         cuda = _apply_platform_overrides(load_deploy_config(deploy_path), platform="cuda")
         cuda_stages = merge_pipeline_deploy(pipeline, cuda)
-        expected = {"custom_ops": ["+rotary_embedding"]}
-        assert cuda_stages[0].yaml_engine_args["compilation_config"] == expected
-        assert all("compilation_config" not in stage.yaml_engine_args for stage in cuda_stages[1:])
+        thinker, talker, decoder = (stage.yaml_engine_args for stage in cuda_stages)
+        assert thinker["compilation_config"]["custom_ops"] == ["+rotary_embedding"]
+        for args, limit in ((thinker, 1024), (talker, 224)):
+            sizes = args["compilation_config"]["prefill_cudagraph_capture_token_sizes"]
+            assert sizes == sorted(set(sizes))
+            assert sizes[0] == 1 and sizes[-1] == limit
+        assert "compilation_config" not in decoder
 
         for platform in ("cpu", "musa", "npu", "rocm", "xpu"):
             deploy = _apply_platform_overrides(

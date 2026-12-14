@@ -1391,9 +1391,15 @@ def _normalize_deploy_overlay(raw: dict[str, Any], pipeline_name: Any) -> None:
                     _normalize_deploy_option_keys(options, pipeline.deploy_config_key_aliases)
 
 
-def resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
+def resolve_deploy_yaml(path: str | Path, *, _as_base: bool = False) -> dict[str, Any]:
     """Load a deploy YAML with optional ``base_config`` inheritance."""
     raw_dict = to_dict(load_yaml_config(path))
+
+    standalone = raw_dict.pop("standalone_platforms", None)
+    if standalone is not None and not _as_base:
+        if not isinstance(standalone, dict) or not all(isinstance(v, dict) for v in standalone.values()):
+            raise ValueError("standalone_platforms must map platform names to deployment overrides")
+        raw_dict["platforms"] = _merge_platforms(raw_dict.get("platforms"), standalone)
 
     base_path = raw_dict.pop("base_config", None)
     if base_path is None:
@@ -1402,7 +1408,7 @@ def resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
 
     # Resolve relative to the overlay file's directory
     base_path = Path(path).parent / base_path
-    base_dict = resolve_deploy_yaml(base_path)
+    base_dict = resolve_deploy_yaml(base_path, _as_base=True)
     _normalize_deploy_overlay(raw_dict, raw_dict.get("pipeline", base_dict.get("pipeline")))
 
     # Merge top-level scalars: overlay wins. Structured sections are merged

@@ -4,12 +4,12 @@
 
 `vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni` selects
 `qwen3_omni_moe.yaml`. On CUDA, the Thinker runs on GPU 0 with 16-token KV
-blocks for shared prompts. The Talker and Code2Wav share GPU 1 through MPS.
+blocks for shared prompts. Code2Wav shares GPU 0 with the Thinker through MPS. The Talker runs on GPU 1.
 The Talker caches static text projections and fuses seeded residual-codebook
 draws. Audio starts with four codec frames and continues in 25-frame chunks.
 The CUDA Thinker uses a 0.92 memory fraction to leave room for a full-context KV cache on H100 80 GB.
 
-Code2Wav retains transformer and convolution history in 32 request-owned slots.
+Code2Wav retains transformer and convolution history in 64 request-owned slots.
 A request that misses slot admission uses the windowed decoder throughout
 its stream. A sequence gap also switches the request to that decoder, which
 reconstructs history from the transmitted left-context frames. Deployments
@@ -42,15 +42,14 @@ from 34.34 to 43.95 requests/s. Mean client text TTFT rose from 75.18 to
 108.87 ms. Each setting completed 1,088 requests after 64 warmups.
 [Timings and paired outputs](https://github.com/psv666/vllm-omni/tree/975637d165354859ca69ba8b1396eb17430ff04a/review-3502835/seedtts)
 
-## Large-memory CUDA turn serving
+## CUDA turn serving at high concurrency
 
-The [two-GPU serving example](https://github.com/vllm-project/vllm-omni/blob/main/examples/online_serving/qwen3_omni/README.md#high-concurrency-speech-on-two-large-gpus)
-uses a `base_config` overlay for two GPUs with at least 140 GiB each.
-It places Code2Wav on GPU 0 with the Thinker, reduces the Thinker memory
-fraction to 0.82 and leaves GPU 1 to the Talker. It raises codec state
-capacity to 64 streams and captures prefill graphs through 1,024 tokens
-for the Thinker and 224 for the Talker. Packet sizes and left context
-stay unchanged. Omit the overlay to return to the default placement.
+The default launch captures prefill graphs through 1,024 tokens for the
+Thinker and 224 for the Talker. The `standalone_platforms.cuda` block in
+`qwen3_omni_moe.yaml` applies only when launching that deployment directly.
+To use the earlier placement and connector settings, pass an overlay
+containing only `base_config` with the absolute path to that file.
+The CUDA chunk boundaries and left context stay the same.
 
 Once a non-resumable stream has finished, emitted EOS and drained its text
 queue, the Talker reuses the pad embedding. The Talker selects the final
@@ -60,7 +59,7 @@ the final flush.
 
 The stages publish complete packets using the [single-consumer shared memory path](feature/omni_connectors/shared_memory_connector.md). They must share the same Linux `/dev/shm` namespace.
 
-The large-memory layout sets `inline_short_text` for at most three user or system messages
+The default CUDA deployment sets `inline_short_text` for at most three user or system messages
 of up to 2,048 characters each. Each message must be a string or one text
 part. Tools, documents, request templates and deferred multimodal inputs
 use the asynchronous path. Inline rendering preserves the cache salt and
@@ -128,7 +127,9 @@ Other deployments retain the regular Code2Wav path.
 
 To keep the four-frame first packet and 25-frame continuations but use the
 windowed decoder for every request, set `codec_state_slots: 0` under
-`platforms.cuda.connectors.connector_of_shared_memory.extra`.
+`standalone_platforms.cuda.connectors.connector_of_shared_memory.extra`
+in the default file or `platforms.cuda.connectors.connector_of_shared_memory.extra`
+in a custom overlay.
 
 To restore the upstream ramp and direct first-frame delivery on eligible CUDA
 Talkers, place this overlay alongside `qwen3_omni_moe.yaml` or set

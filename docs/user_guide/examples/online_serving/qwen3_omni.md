@@ -14,10 +14,16 @@ Please refer to [README.md](https://github.com/vllm-project/vllm-omni/tree/main/
 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091
 ```
 
-For two H100 80 GB GPUs, use the default command above. For high concurrency
-on two GPUs with at least 140 GiB each, see the
-[optional two-GPU example](https://github.com/vllm-project/vllm-omni/blob/main/examples/online_serving/qwen3_omni/README.md#high-concurrency-speech-on-two-large-gpus).
-The default placement stays the same on larger GPUs.
+The default two-GPU CUDA launch enables high-concurrency speech tuning.
+The Thinker and Code2Wav share GPU 0 through MPS. The Talker runs on GPU 1.
+The Thinker uses a 0.92 memory fraction. The decoder keeps 64 streams of
+codec history. All stages need a shared Linux `/dev/shm` tmpfs with
+`O_TMPFILE` support and access to `/proc/self/fd`.
+
+For a custom topology, use a `base_config` overlay pointing to
+`qwen3_omni_moe.yaml`. The overlay inherits the original GPU 0 / 1 / 1
+layout and 32 codec slots. The single-H200 and duplex profiles keep
+their own settings.
 
 For a local deployment with multiple API frontend processes sharing one set
 of stage engines, add `--api-server-count`:
@@ -138,7 +144,7 @@ inside its `vllm_omni/transformers_utils/chat_templates` directory.
 ### Launch individual stages (stage-based CLI)
 
 Adopt the stage-based CLI architecture to independently instantiate execution processes per functional stage.
-The example below pins Stage 0 to GPU 0 and Stage 1/2 to GPU 1 via
+The example below pins stages 0 and 2 to GPU 0 and stage 1 to GPU 1 via
 `CUDA_VISIBLE_DEVICES`.
 
 #### 1. Stage 0 (Thinker + API server)
@@ -164,7 +170,7 @@ CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
 #### 3. Stage 2 (Code2Wav)
 
 ```bash
-CUDA_VISIBLE_DEVICES=1 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
+CUDA_VISIBLE_DEVICES=0 vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni \
     --stage-id 2 \
     --headless \
     --omni-master-address 127.0.0.1 \

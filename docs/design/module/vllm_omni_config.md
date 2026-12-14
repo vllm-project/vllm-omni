@@ -78,6 +78,14 @@ can provide a scalar budget. The platform pass applies explicit platform
 overrides and resolves any remaining mapping to a scalar or an unset value
 before either config representation projects engine arguments.
 
+A deploy file can use `standalone_platforms` for settings specific to its
+own launch topology. When the file is selected directly, its
+`standalone_platforms` entries override its `platforms` entries using
+the same stage ID and connector name merge rules. A child that references
+the file through `base_config` inherits only the ordinary platform settings.
+This lets the Qwen3-Omni CUDA turn deployment tune both GPUs without
+changing the single-H200 or duplex deployments.
+
 Ownership exclusions remain deliberate. Stage topology owns `scheduler_cls`,
 cache owns `disable_hybrid_kv_cache_manager`, and Omni runtime owns
 `distributed_executor_backend` and `worker_cls`; vLLM's private API-process
