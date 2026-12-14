@@ -56,6 +56,7 @@ from vllm_omni.quantization import build_quant_config
 if TYPE_CHECKING:
     from vllm.config import KVTransferConfig, ProfilerConfig
 
+    from vllm_omni.distributed.weight_sharing.session import SharedWeightGroupConfig
     from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 
 # Import after TYPE_CHECKING to avoid circular imports at runtime
@@ -1063,6 +1064,9 @@ class OmniDiffusionConfig:
     # (e.g. ``{"backend": "ipc"}``); converted to the typed config when the
     # diffusion VllmConfig is built. ``None`` disables weight transfer.
     weight_transfer_config: dict[str, Any] | None = None
+
+    if TYPE_CHECKING:
+        weight_sharing: SharedWeightGroupConfig = field(init=False)
 
     # Engine backend selection, resolved by ``DiffusionEngine.resolve_engine_class``
     # (mirrors ``DiffusionExecutor.get_class``). Config files use a string:
