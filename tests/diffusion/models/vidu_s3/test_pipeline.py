@@ -681,9 +681,9 @@ def test_rope_accepts_musa_device_and_rejects_cpu():
         (True, (8, 9), 2048, 4096, 32, (64, 128, 32, 4, 2), (128, 256, 32, 16, 1)),
         (True, (9, 0), 64, 4096, 64, (16, 64, 64, 4, 3), (16, 128, 64, 4, 1)),
         (True, (9, 0), 1728, 12288, 64, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
-        (False, (9, 4), 9216, 21760, 64, (128, 128, 64, 8, 2), (128, 256, 32, 16, 1)),
         (True, (9, 0), 8192, 4096, 64, (64, 128, 64, 4, 3), (128, 256, 32, 16, 1)),
         (False, (9, 4), 8192, 4096, 64, (128, 128, 64, 8, 2), (128, 256, 32, 16, 1)),
+        (False, (9, 4), 9216, 21760, 64, (128, 128, 64, 8, 2), (128, 256, 32, 16, 1)),
     ],
 )
 def test_int8_tile_follows_the_product_size_and_the_card(
@@ -701,35 +701,6 @@ def test_vidu_int8_tile_keeps_small_groups_on_musa_fallback():
     from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
 
     assert gemm._int8_tile(1728, 4096, 16, _DeviceDouble("musa", 0)) == (16, 128, 64, 4, 1)
-
-
-@pytest.mark.parametrize(
-    ("device", "m", "n", "k", "full_tiles"),
-    [
-        ("musa", 9216, 12288, 4096, True),
-        ("musa", 9216, 21760, 4096, True),
-        ("musa", 1728, 12288, 4096, False),
-        ("musa", 9216, 4097, 4096, False),
-        ("musa", 65536, 32768, 4096, False),
-        ("musa", 65536, 4096, 32768, False),
-        ("musa", 4096, 65536, 32768, False),
-        ("cuda", 9216, 12288, 4096, False),
-        ("xpu", 9216, 12288, 4096, False),
-    ],
-)
-def test_vidu_int8_full_tile_dispatch(monkeypatch, device, m, n, k, full_tiles):
-    from unittest.mock import MagicMock
-
-    from vllm_omni.diffusion.models.vidu_s3.kernels import gemm
-
-    kernel = MagicMock()
-    monkeypatch.setattr(gemm, "_grouped_matmul", kernel)
-    monkeypatch.setattr(gemm, "cuda_capability", lambda device: (8, 9) if device.type == "cuda" else None)
-    quantized = SimpleNamespace(shape=(m, k), device=_DeviceDouble(device, 0))
-    scales = SimpleNamespace(shape=(n, k // 64))
-    act_scales = torch.empty((k // 64, m), device="meta")
-    gemm._int8_matmul(quantized, act_scales, None, scales, None, autotune=False)
-    assert kernel.__getitem__.return_value.call_args.kwargs["MUSA_FULL_TILES"] is full_tiles
 
 
 def test_editing_probe_and_load_video_fallback_to_pyav_without_ffmpeg(tmp_path, monkeypatch):

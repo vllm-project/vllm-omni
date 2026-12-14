@@ -291,6 +291,22 @@ def test_musa_large_tile_int8_and_swiglu_linear_parity(dtype: torch.dtype, m: in
 
 
 @hardware_test(res={"musa": "S5000"}, num_cards=1)
+@pytest.mark.parametrize(("m", "n", "group_size"), [(16, 128, 64), (512, 512, 64), (512, 4096, 128)])
+def test_musa_int8_full_tiles_match_masked_loads(m: int, n: int, group_size: int) -> None:
+    dev = _require_musa()
+    torch.manual_seed(42)
+    k = 512
+    x = torch.randn((m + 1, k), device=dev, dtype=torch.bfloat16)
+    weight = torch.randint(-127, 128, (n, k), device=dev, dtype=torch.int8)
+    scales = torch.rand((n, k // group_size), device=dev, dtype=torch.float32) * 0.02 + 1e-3
+
+    # One extra row forces masked loads with the same tile and the same first m inputs.
+    full = int8_linear(x[:m], weight, scales)
+    masked = int8_linear(x, weight, scales)
+    torch.testing.assert_close(full, masked[:m], rtol=0, atol=0)
+
+
+@hardware_test(res={"musa": "S5000"}, num_cards=1)
 def test_musa_fused_norm_rotary_and_refiner_affine_parity() -> None:
     dev = _require_musa()
     torch.manual_seed(5)
