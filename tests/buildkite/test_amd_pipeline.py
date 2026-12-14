@@ -3810,19 +3810,19 @@ def test_cosmos3_weekly_is_blocking_and_replaces_narrow_nightly_owner() -> None:
     assert step["timeout_in_minutes"] == 390
     assert step["source_file_dependencies"] == [
         "diffusion_cosmos3_function",
-        ".buildkite/amd/scripts/prewarm_cosmos3_aiter.py",
+        ".buildkite/amd/scripts/prewarm_aiter_mha.py",
         "rocm_diffusion_nightly_runner",
     ]
     assert step["env"] == {"VLLM_ROCM_USE_AITER": "1", "VLLM_IMAGE_FETCH_TIMEOUT": "60"}
     assert step["artifact_paths"] == ["artifacts/rocm-cosmos3-weekly/**/*"]
     assert "retry" not in step
-    assert Path(".buildkite/amd/scripts/prewarm_cosmos3_aiter.py").is_file()
+    assert Path(".buildkite/amd/scripts/prewarm_aiter_mha.py").is_file()
     assert 'export AITER_JIT_DIR="/tmp/vllm-omni-cosmos3-aiter-$$BUILDKITE_JOB_ID"' in step["commands"]
     assert (
         'export TORCH_EXTENSIONS_DIR="/tmp/vllm-omni-cosmos3-torch-extensions-$$BUILDKITE_JOB_ID"' in step["commands"]
     )
     assert 'mkdir -p "$$AITER_JIT_DIR" "$$TORCH_EXTENSIONS_DIR"' in step["commands"]
-    prewarm_command = next(item for item in step["commands"] if "prewarm_cosmos3_aiter.py" in item)
+    prewarm_command = next(item for item in step["commands"] if "prewarm_aiter_mha.py" in item)
     assert "timeout --signal=TERM --kill-after=2m 75m" in prewarm_command
     runner_command = next(item for item in step["commands"] if "run-rocm-diffusion-nightly.sh" in item)
     assert step["commands"].index(prewarm_command) < step["commands"].index(runner_command)
@@ -6669,6 +6669,22 @@ def test_qwen3_omni_async_perf_renders_after_the_no_async_perf() -> None:
     assert async_chunk["depends_on"] == no_async["key"]
     assert async_chunk["allow_dependency_failure"] is True
     assert no_async["soft_fail"] is async_chunk["soft_fail"] is True
+
+
+@pytest.mark.parametrize(
+    ("label", "size"),
+    [
+        ("Diffusion X2I · Perf · Qwen-Image-2.1-Turbo · 1-GPU", "16Gi"),
+        ("Diffusion X2V · Perf · LingBot World realtime · 2-GPU", "32Gi"),
+        ("Diffusion X2I · Perf · HunyuanImage3 Distil FP8 AR TP2 + DiT SP2 · 4-GPU", "64Gi"),
+    ],
+)
+def test_pod_dev_shm_scales_with_gpu_count(label: str, size: str) -> None:
+    """Multi-GPU stages pass KV caches through /dev/shm; 16 GiB per GPU (16.6 GB peak seen on 4 GPUs)."""
+    rendered = _rendered_ready_step(label, AMD_NIGHTLY_PIPELINE)
+    pod = rendered["plugins"][0]["kubernetes"]["podSpecPatch"]
+    devshm = next(volume for volume in pod["volumes"] if volume["name"] == "devshm")
+    assert devshm["emptyDir"] == {"medium": "Memory", "sizeLimit": size}
 
 
 def test_distributed_buffer_ready_pins_two_gpu_smokes() -> None:
