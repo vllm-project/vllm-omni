@@ -1461,6 +1461,8 @@ class ModelChannel:
         }
         if response_id is not None:
             payload["response_id"] = response_id
+            if auto_response or not self.response_continuations_remaining(response_id):
+                payload["response_terminal"] = True
         ended_turn_id = self._terminal_listen_turn_id(
             model_result, model_turn_id=model_turn_id, data_plane_request_id=data_plane_request_id
         )
@@ -2313,6 +2315,7 @@ class ModelChannel:
         self._attach_runtime_metadata(payload, {"model_turn_id": response_turn_id})
         if response_id is not None:
             payload["response_id"] = response_id
+            payload["response_terminal"] = True
         self._out.emit(payload)
         if self._ctx.run.closing:
             return

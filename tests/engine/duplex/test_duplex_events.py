@@ -52,6 +52,7 @@ from vllm_omni.engine.duplex.realtime_events import (
     resolve_truncate_item,
     retrieve_item_events,
 )
+from vllm_omni.protocol.realtime.audio import convert_output_audio
 from vllm_omni.protocol.realtime.session import RealtimeInputDefaults
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -274,6 +275,144 @@ def test_turn_event_and_overlap_decision_carry_session_identity_on_the_wire():
 
 def _types(events: list[DuplexEvent]) -> list[str]:
     return [event.type for event in events]
+
+
+def _project_pcm(
+    state: RealtimeProjectionState, response_id: str, pcm: bytes, *, final: bool = False
+) -> list[DuplexEvent]:
+    return project_internal_event(
+        state,
+        {
+            "type": "response.output_audio.delta",
+            "response_id": response_id,
+            "audio": base64.b64encode(pcm).decode("ascii"),
+            "format": "pcm16",
+            "sample_rate_hz": 24000,
+            "end_of_turn": final,
+        },
+    )
+
+
+@pytest.mark.parametrize("codec", ["g711_alaw", "g711_ulaw"])
+@pytest.mark.parametrize("finish_on_delta", [False, True])
+def test_g711_output_preserves_waveform_and_length_across_deltas(codec: str, finish_on_delta: bool):
+    state = RealtimeProjectionState(
+        session_id="phone", defaults=RealtimeInputDefaults(output_audio_format=codec, output_sample_rate_hz=8000)
+    )
+    project_internal_event(state, {"type": "response.created", "response_id": "r"})
+    pcm = b"".join((((i * 193) % 20000) - 10000).to_bytes(2, "little", signed=True) for i in range(2400))
+
+    first = _project_pcm(state, "r", pcm[:2000])
+    second = _project_pcm(state, "r", pcm[2000:], final=finish_on_delta)
+    ending = project_internal_event(state, {"type": "response.done", "response_id": "r"})
+    events = [*first, *second, *ending]
+    deltas = [event for event in events if isinstance(event, AudioDelta)]
+    data = b"".join(base64.b64decode(event.delta) for event in deltas)
+    reference, _, _ = convert_output_audio(
+        base64.b64encode(pcm).decode("ascii"),
+        source_fmt="pcm16",
+        target_fmt=codec,
+        source_sample_rate_hz=24000,
+        target_sample_rate_hz=8000,
+    )
+
+    assert len(data) == 800
+    assert data == base64.b64decode(reference)
+    assert all(event.format == codec and event.sample_rate_hz == 8000 for event in deltas)
+    assert _types(events).count("response.output_audio.done") == 1
+    assert _types(events).count("response.done") == 1
+    assert events.index(deltas[-1]) < _types(events).index("response.output_audio.done")
+
+
+@pytest.mark.parametrize("codec", ["g711_alaw", "g711_ulaw"])
+@pytest.mark.parametrize("terminal", [{"type": "audio.cancelled"}, {"type": "response.done", "status": "failed"}])
+def test_g711_output_discards_the_tail_on_cancel_or_failure(codec: str, terminal: dict[str, str]):
+    state = RealtimeProjectionState(session_id="phone", defaults=RealtimeInputDefaults(output_audio_format=codec))
+    project_internal_event(state, {"type": "response.created", "response_id": "old"})
+    pcm = b"\x12\x34" * 300
+    initial = _project_pcm(state, "old", pcm)
+    deltas = [event for event in initial if isinstance(event, AudioDelta)]
+    assert 0 < sum(len(base64.b64decode(event.delta)) for event in deltas) < 100
+
+    ending = project_internal_event(state, {**terminal, "response_id": "old"})
+    assert not any(isinstance(event, AudioDelta) for event in ending)
+    assert "old" not in state.response_states
+    assert _project_pcm(state, "old", pcm) == []
+
+    project_internal_event(state, {"type": "response.created", "response_id": "new"})
+    events = _project_pcm(state, "new", pcm, final=True)
+    next_audio = [event for event in events if isinstance(event, AudioDelta)]
+    reference, _, _ = convert_output_audio(
+        base64.b64encode(pcm).decode("ascii"), source_fmt="pcm16", target_fmt=codec, source_sample_rate_hz=24000
+    )
+    assert b"".join(base64.b64decode(event.delta) for event in next_audio) == base64.b64decode(reference)
+
+
+def test_g711_output_flushes_short_audio_before_an_empty_end_of_turn():
+    state = RealtimeProjectionState(session_id="phone", defaults=RealtimeInputDefaults(output_audio_format="g711_alaw"))
+    project_internal_event(state, {"type": "response.created", "response_id": "r"})
+    first = _project_pcm(state, "r", b"\x00\x10" * 10)
+    assert not any(isinstance(event, AudioDelta) for event in first)
+
+    state.apply_session_defaults({"audio": {"output": {"format": {"type": "audio/g711_alaw", "rate": 8000}}}})
+    events = _project_pcm(state, "r", b"", final=True)
+    delta = next(event for event in events if isinstance(event, AudioDelta))
+    assert len(base64.b64decode(delta.delta)) == 4
+    assert _types(events)[:3] == [
+        "response.output_audio.delta",
+        "response.output_audio_transcript.delta",
+        "response.output_audio.done",
+    ]
+
+
+def test_g711_output_discards_pending_audio_when_codec_changes():
+    state = RealtimeProjectionState(session_id="phone", defaults=RealtimeInputDefaults(output_audio_format="g711_alaw"))
+    project_internal_event(state, {"type": "response.created", "response_id": "r"})
+    _project_pcm(state, "r", b"\x00\x10" * 10)
+    state.apply_session_defaults({"output_audio_format": "g711_ulaw"})
+    events = _project_pcm(state, "r", b"\x00\x00" * 30, final=True)
+
+    deltas = [event for event in events if isinstance(event, AudioDelta)]
+    assert len(deltas) == 1
+    assert deltas[0].format == "g711_ulaw"
+    assert base64.b64decode(deltas[0].delta) == b"\xff" * 10
+
+
+@pytest.mark.parametrize("codec", ["g711_alaw", "g711_ulaw"])
+def test_g711_output_flushes_before_a_terminal_listen(codec: str):
+    state = RealtimeProjectionState(session_id="phone", defaults=RealtimeInputDefaults(output_audio_format=codec))
+    project_internal_event(state, {"type": "response.created", "response_id": "r"})
+    first = _project_pcm(state, "r", b"\x00\x10" * 300)
+
+    listen = project_internal_event(state, {"type": "response.listen", "response_id": "r", "response_terminal": True})
+    ending = project_internal_event(state, {"type": "response.done", "response_id": "r"})
+
+    assert _types(listen) == [
+        "response.output_audio.delta",
+        "response.output_audio_transcript.delta",
+        "response.listen",
+    ]
+    audio = [event.audio for event in [*first, *listen] if isinstance(event, AudioDelta)]
+    assert len(b"".join(audio)) == 100
+    assert "response_terminal" not in listen[-1].to_realtime()
+    assert not any(isinstance(event, AudioDelta) for event in ending)
+
+
+def test_g711_output_keeps_history_across_a_nonterminal_listen():
+    codec = "g711_alaw"
+    state = RealtimeProjectionState(session_id="phone", defaults=RealtimeInputDefaults(output_audio_format=codec))
+    project_internal_event(state, {"type": "response.created", "response_id": "r"})
+    pcm = b"\x00\x10" * 300 + b"\x00\x20" * 300
+    first = _project_pcm(state, "r", pcm[:600])
+    listen = project_internal_event(state, {"type": "response.listen", "response_id": "r"})
+    final = _project_pcm(state, "r", pcm[600:], final=True)
+
+    assert _types(listen) == ["response.listen"]
+    audio = [event.audio for event in [*first, *final] if isinstance(event, AudioDelta)]
+    reference, _, _ = convert_output_audio(
+        base64.b64encode(pcm).decode("ascii"), source_fmt="pcm16", target_fmt=codec, source_sample_rate_hz=24000
+    )
+    assert b"".join(audio) == base64.b64decode(reference)
 
 
 def test_projection_of_the_main_internal_event_sequence():
