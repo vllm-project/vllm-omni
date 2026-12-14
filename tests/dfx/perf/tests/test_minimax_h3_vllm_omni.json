@@ -802,7 +802,7 @@
       "full_model",
       "diffusion"
     ],
-    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request) on 4 GPUs (USP4, no HSDP, adaLN weights on the host with a 2048 MiB projection cache, encoder-TP4, VAE-PP4 tile)",
+    "description": "MiniMax-H3 T2VA at 50 steps and 5 s of video requested by duration (1344x768, no frame count in the request) on 4 GPUs (USP4, no HSDP, adaLN weights on the host with a 2048 MiB projection cache, encoder-TP4, VAE-PP4 tile; validated on 4x H200, uncalibrated on H100/B200)",
     "server_params": {
       "model": "MiniMaxAI/MiniMax-H3",
       "serve_args": {
