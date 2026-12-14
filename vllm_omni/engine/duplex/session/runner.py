@@ -194,6 +194,7 @@ class _DeferredSilenceContinuation:
     # increases every time a continuation stores the slot, so an older sleeper
     # cannot clear or replace one stored while it was waiting.
     defer_generation: int
+    playback_backpressured: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,7 +303,6 @@ class DuplexSessionRunner:
         # only if the append then submits nothing (overlap drop / ack /
         # continue_output). A real submission clears it.
         self._deferred_silence: _DeferredSilenceContinuation | None = None
-        self._playback_deferred_silence: tuple[int | None, str | None, int | None] | None = None
         self._silence_defer_generation = 0
         self._worker: asyncio.Task[None] | None = None
         self._worker_stopped = False
@@ -1037,11 +1037,11 @@ class DuplexSessionRunner:
             finally:
                 if isinstance(item, AppendAudio | AppendText):
                     self._pending_input_appends -= 1
-                    if self._pending_input_appends == 0:
-                        if self._deferred_silence is not None:
-                            self.spawn(self._rearm_deferred_silence(), name="duplex-continue")
-                        if self._playback_deferred_silence is not None:
+                    if self._pending_input_appends == 0 and self._deferred_silence is not None:
+                        if self._deferred_silence.playback_backpressured:
                             self._maybe_rearm_playback_deferred_silence()
+                        else:
+                            self.spawn(self._rearm_deferred_silence(), name="duplex-continue")
 
     def _report_handler_failure(self, item: object, exc: Exception) -> None:
         """Log a command handler's exception and answer the command with an ``internal_error`` carrying its id."""
@@ -2414,7 +2414,6 @@ class DuplexSessionRunner:
             # This append is being admitted. Do not also replay a continuation
             # that was waiting to see whether the same audio would be dropped.
             self._deferred_silence = None
-            self._playback_deferred_silence = None
             self._mark_pending_silence_superseded()
             if on_append_accepted is None:
                 # A real (non-silence) input re-anchors the silence pacing
@@ -2623,7 +2622,8 @@ class DuplexSessionRunner:
         if deferred is None:
             return
         if (
-            deferred.expected_epoch == expected_epoch
+            not deferred.playback_backpressured
+            and deferred.expected_epoch == expected_epoch
             and deferred.expected_response_id == expected_response_id
             and deferred.expected_model_turn_id == expected_model_turn_id
             and deferred.append_tail is append_tail
@@ -2666,12 +2666,41 @@ class DuplexSessionRunner:
             defer_generation=self._silence_defer_generation,
         )
 
+    def _active_deferred_silence(self) -> _DeferredSilenceContinuation | None:
+        deferred = self._deferred_silence
+        if deferred is None or not deferred.playback_backpressured:
+            return deferred
+        session = self.session
+        stale_owner = (
+            session.active_response_id != deferred.expected_response_id
+            if deferred.expected_response_id is not None
+            else (
+                session.active_response_id is not None
+                or (deferred.expected_model_turn_id is not None and session.turn_id != deferred.expected_model_turn_id)
+            )
+        )
+        if (
+            not self._silence_continuation_enabled()
+            or self.run.closing
+            or session.state != DuplexSessionState.OPEN
+            or self.run.interruption_pending
+            or session.active_request_id is None
+            or (deferred.expected_epoch is not None and session.epoch != deferred.expected_epoch)
+            or stale_owner
+        ):
+            self._deferred_silence = None
+            return None
+        return deferred
+
     async def _rearm_deferred_silence(self) -> None:
         """Replay one blocked continuation after an append submitted nothing."""
-        deferred = self._deferred_silence
+        deferred = self._active_deferred_silence()
         if deferred is None or self.run.closing:
             return
-        if self._pending_input_appends > 0:
+        if deferred.playback_backpressured:
+            if self._real_input_waiting() or self.model.silence_continuation_playback_backpressured():
+                return
+        elif self._pending_input_appends > 0:
             # The final queued append will rearm us. It may leave only partial
             # PCM, which no longer blocks a text-opened response.
             return
@@ -2690,53 +2719,13 @@ class DuplexSessionRunner:
             expected_response_id=deferred.expected_response_id,
         )
 
-    def _prune_stale_playback_deferred_silence(self) -> tuple[int | None, str | None, int | None] | None:
-        deferred = self._playback_deferred_silence
-        if deferred is None:
-            return None
-        expected_epoch, expected_response_id, expected_model_turn_id = deferred
-        session = self.session
-        stale_owner = (
-            session.active_response_id != expected_response_id
-            if expected_response_id is not None
-            else (
-                session.active_response_id is not None
-                or (expected_model_turn_id is not None and session.turn_id != expected_model_turn_id)
-            )
-        )
-        if (
-            not self._silence_continuation_enabled()
-            or self.run.closing
-            or session.state != DuplexSessionState.OPEN
-            or self.run.interruption_pending
-            or session.active_request_id is None
-            or (expected_epoch is not None and session.epoch != expected_epoch)
-            or stale_owner
-        ):
-            self._playback_deferred_silence = None
-            return None
-        return deferred
-
     def _maybe_rearm_playback_deferred_silence(self) -> None:
-        if self._prune_stale_playback_deferred_silence() is None:
+        deferred = self._active_deferred_silence()
+        if deferred is None or not deferred.playback_backpressured:
             return
         if self.model.silence_continuation_playback_backpressured():
             return
-        self.spawn(self._rearm_playback_deferred_silence(), name="duplex-continue")
-
-    async def _rearm_playback_deferred_silence(self) -> None:
-        deferred = self._prune_stale_playback_deferred_silence()
-        if deferred is None:
-            return
-        if self._real_input_waiting() or self.model.silence_continuation_playback_backpressured():
-            return
-        expected_epoch, expected_response_id, expected_model_turn_id = deferred
-        self._playback_deferred_silence = None
-        await self.model.maybe_continue_response(
-            expected_epoch=expected_epoch,
-            expected_model_turn_id=expected_model_turn_id,
-            expected_response_id=expected_response_id,
-        )
+        self.spawn(self._rearm_deferred_silence(), name="duplex-continue")
 
     async def _input_clock_wait_for_append(self, clock: InputClock, append: asyncio.Task[bool]) -> bool:
         """Wait for ``append`` from a command, but not for a submission the input clock has timed out.
@@ -2812,7 +2801,15 @@ class DuplexSessionRunner:
         def defer_if_playback_backpressured() -> bool:
             if fast_path or not self.model.silence_continuation_playback_backpressured():
                 return False
-            self._playback_deferred_silence = (expected_epoch, response_id, expected_model_turn_id)
+            self._silence_defer_generation += 1
+            self._deferred_silence = _DeferredSilenceContinuation(
+                expected_epoch=expected_epoch,
+                expected_response_id=response_id,
+                expected_model_turn_id=expected_model_turn_id,
+                append_tail=None,
+                defer_generation=self._silence_defer_generation,
+                playback_backpressured=True,
+            )
             return True
 
         append_tail = self.tasks.append_tail
@@ -3180,8 +3177,7 @@ class DuplexSessionRunner:
             # A clear only observes inputs preceding it in the session mailbox.
             or self._real_input_waiting(include_queued=False)
             or self.model_state.committed_audio_payload is not None
-            or self._deferred_silence is not None
-            or self._prune_stale_playback_deferred_silence() is not None
+            or self._active_deferred_silence() is not None
             or any(t.get_name() == "duplex-continue" and not t.done() for t in self._background_tasks)
         ):
             return False
@@ -3226,7 +3222,6 @@ class DuplexSessionRunner:
         self.run.pending_interruptions += 1
         self.model_state.clear_continuation()
         self._deferred_silence = None
-        self._playback_deferred_silence = None
         self.memory.cancel_interaction()
         cancelled = await self._cancel_active_response(
             self.tasks.active_response_task, reason=reason, preserve_request=True
@@ -3269,7 +3264,8 @@ class DuplexSessionRunner:
         preserve_request: bool = False,
     ) -> bool:
         session = self.session
-        self._playback_deferred_silence = None
+        if self._deferred_silence is not None and self._deferred_silence.playback_backpressured:
+            self._deferred_silence = None
         has_running_task = active_task is not None and not active_task.done()
         old_request_id = session.active_request_id
         draining_ids = [

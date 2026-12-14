@@ -1810,6 +1810,18 @@ def test_unowned_window_handoff_while_interrupting_first_unit(mode, trim):
     assert new._minicpmo45_window_units[-1]["generated_token_ids"] == []
 
 
+def _make_duplex_mgr(req_id: str, *, blocks=(0, 1), num_cached: int = 1, remove_fn=None):
+    duplex_mgr = MiniCPMO45DuplexWindowManager.__new__(MiniCPMO45DuplexWindowManager)
+    duplex_mgr.enable_caching = False
+    duplex_mgr.block_size = 16
+    duplex_mgr._null_block = -1
+    duplex_mgr.req_to_blocks = {req_id: list(blocks)}
+    duplex_mgr.num_cached_block = {req_id: num_cached}
+    if remove_fn is not None:
+        duplex_mgr._remove_blocks_in_range = remove_fn
+    return duplex_mgr
+
+
 @pytest.mark.parametrize(
     ("max_len_source", "limit", "sample_room", "expect_overflow"),
     [
@@ -1833,12 +1845,7 @@ def test_tail_rollback_max_model_len_overflow_finishes_request_without_mutating_
 
     duplex_mgr = None
     if expect_overflow:
-        duplex_mgr = MiniCPMO45DuplexWindowManager.__new__(MiniCPMO45DuplexWindowManager)
-        duplex_mgr.enable_caching = False
-        duplex_mgr.block_size = 16
-        duplex_mgr._null_block = -1
-        duplex_mgr.req_to_blocks = {session.request_id: [0, 1]}
-        duplex_mgr.num_cached_block = {session.request_id: 1}
+        duplex_mgr = _make_duplex_mgr(session.request_id)
         sched.kv_cache_manager = SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=[duplex_mgr]))
     if max_len_source == "scheduler":
         sched.max_model_len = limit
@@ -1890,12 +1897,7 @@ def test_mode_off_tail_rollback_drops_handed_carried_window(in_place: bool) -> N
     _start(sched, new)
 
     if in_place:
-        duplex_mgr = MiniCPMO45DuplexWindowManager.__new__(MiniCPMO45DuplexWindowManager)
-        duplex_mgr.enable_caching = False
-        duplex_mgr.block_size = 16
-        duplex_mgr._null_block = -1
-        duplex_mgr.req_to_blocks = {new.request_id: [0, 1]}
-        duplex_mgr.num_cached_block = {new.request_id: 1}
+        duplex_mgr = _make_duplex_mgr(new.request_id)
         duplex_mgr._remove_blocks_in_range = lambda req_id, start, end: duplex_mgr.req_to_blocks[req_id].__setitem__(
             slice(start, end), [-1] * (end - start)
         )
@@ -1966,13 +1968,7 @@ def test_tail_rollback_falls_back_to_replace_when_computed_tokens_below_cut_pos(
     _first_input(session, "basic")
     session.num_computed_tokens = 0
 
-    duplex_mgr = MiniCPMO45DuplexWindowManager.__new__(MiniCPMO45DuplexWindowManager)
-    duplex_mgr.enable_caching = False
-    duplex_mgr.block_size = 16
-    duplex_mgr._null_block = -1
-    duplex_mgr.req_to_blocks = {session.request_id: [0, 1]}
-    duplex_mgr.num_cached_block = {session.request_id: 1}
-    duplex_mgr._remove_blocks_in_range = MagicMock()
+    duplex_mgr = _make_duplex_mgr(session.request_id, remove_fn=MagicMock())
     sched.kv_cache_manager = SimpleNamespace(coordinator=SimpleNamespace(single_type_managers=[duplex_mgr]))
 
     update = _second_append("basic", high=100, low=80)

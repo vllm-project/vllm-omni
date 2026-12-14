@@ -1599,14 +1599,33 @@ def test_flattened_layout_preflight_preserves_storage():
     torch.testing.assert_close(storage, before)
 
 
-def test_truncate_tail_blocks_frees_unplayed_pages_and_clamps_cached_count():
+def _make_duplex_mgr(
+    req_id: str,
+    blocks: list[int],
+    *,
+    num_cached: int | None = None,
+    null_block: int | None = -1,
+    block_pool=None,
+    remove_fn=None,
+):
     mgr = MiniCPMO45DuplexWindowManager.__new__(MiniCPMO45DuplexWindowManager)
     mgr.enable_caching = False
     mgr.block_size = 16
-    mgr._null_block = -1
-    mgr.req_to_blocks = {"req-tail": [10, 11, 12, 13, 14]}
-    mgr.num_cached_block = {"req-tail": 5}
+    if null_block is not None:
+        mgr._null_block = null_block
+    mgr.req_to_blocks = {req_id: list(blocks)}
+    if num_cached is not None:
+        mgr.num_cached_block = {req_id: num_cached}
+    if block_pool is not None:
+        mgr.block_pool = block_pool
+    if remove_fn is not None:
+        mgr._remove_blocks_in_range = remove_fn
+    return mgr
+
+
+def test_truncate_tail_blocks_frees_unplayed_pages_and_clamps_cached_count():
     removed_ranges: list[tuple[str, int, int]] = []
+    mgr = _make_duplex_mgr("req-tail", [10, 11, 12, 13, 14], num_cached=5)
 
     def _remove(req_id: str, start: int, end: int) -> None:
         removed_ranges.append((req_id, start, end))
@@ -1621,10 +1640,7 @@ def test_truncate_tail_blocks_frees_unplayed_pages_and_clamps_cached_count():
     assert mgr.req_to_blocks["req-tail"] == [10, 11, 12]
     assert mgr.num_cached_block["req-tail"] == 2
 
-    unsupported = MiniCPMO45DuplexWindowManager.__new__(MiniCPMO45DuplexWindowManager)
-    unsupported.enable_caching = False
-    unsupported.block_size = 16
-    unsupported.req_to_blocks = {"req-tail": [10, 11, 12]}
+    unsupported = _make_duplex_mgr("req-tail", [10, 11, 12], null_block=None)
     with pytest.raises(RuntimeError, match="block removal support"):
         unsupported.truncate_tail_blocks("req-tail", keep_tokens=16)
     assert unsupported.req_to_blocks["req-tail"] == [10, 11, 12]
@@ -1882,15 +1898,11 @@ def test_tail_rollback_in_place_and_fallback_symmetry_between_scheduler_and_work
         u3_gen_ids,
         synthetic_seq=None if invalid_cache in {"short_closed_embeds", "input_len"} else 2,
     )
-    duplex_mgr = None
-    if in_place:
-        duplex_mgr = MiniCPMO45DuplexWindowManager.__new__(MiniCPMO45DuplexWindowManager)
-        duplex_mgr.enable_caching = False
-        duplex_mgr.block_size = 16
-        duplex_mgr._null_block = -1
-        duplex_mgr.req_to_blocks = {session.request_id: [0, 1, 2, 3, 4]}
-        duplex_mgr.block_pool = mocker.Mock()
-        duplex_mgr.num_cached_block = {session.request_id: 4}
+    duplex_mgr = (
+        _make_duplex_mgr(session.request_id, [0, 1, 2, 3, 4], num_cached=4, block_pool=mocker.Mock())
+        if in_place
+        else None
+    )
     scheduler = _rollback_scheduler(duplex_mgr)
 
     runtime_cfg = {
@@ -2044,12 +2056,7 @@ def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserve
     assert len(exact_history_before_u2) == len(capped_current_history) == 512
 
     session = _rollback_request(rollback_runtime, prefix_tokens, [u1_gen_ids, u2_gen_ids], u3_gen_ids)
-    duplex_mgr = MiniCPMO45DuplexWindowManager.__new__(MiniCPMO45DuplexWindowManager)
-    duplex_mgr.enable_caching = False
-    duplex_mgr.block_size = 16
-    duplex_mgr._null_block = -1
-    duplex_mgr.req_to_blocks = {session.request_id: [0, 1, 2, 3, 4]}
-    duplex_mgr.num_cached_block = {session.request_id: 4}
+    duplex_mgr = _make_duplex_mgr(session.request_id, [0, 1, 2, 3, 4], num_cached=4)
 
     runtime_cfg = {
         "duplex_first_append_context_tokens": prefix_tokens,
@@ -2080,17 +2087,6 @@ def test_tail_rollback_restores_exact_history_evicts_over_watermark_and_preserve
     update = _rollback_update(runtime_cfg)
 
     policy = MiniCPMO45SchedulerWindowPolicy()
-    overflow_len = policy.prepare_append(
-        _rollback_scheduler(duplex_mgr, max_model_len=30),
-        session,
-        update,
-        segment_output_ids=u3_gen_ids,
-        completed_terminator=chunk_eos_id,
-    )
-    assert overflow_len == 30
-    assert duplex_mgr.req_to_blocks[session.request_id] == [0, 1, 2, 3, 4]
-    assert [u["seq"] for u in session._minicpmo45_window_units] == [1, 2]
-
     replacement_len = policy.prepare_append(
         _rollback_scheduler(duplex_mgr, max_model_len=40),
         session,

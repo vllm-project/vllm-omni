@@ -816,7 +816,8 @@ async def test_silence_continuation_pauses_at_playback_lead_limit_and_resumes_on
     )
     response_id = find(events, "response.created").response_id
     assert len(h.port.submissions) == 1
-    assert h.runner._playback_deferred_silence is not None
+    assert h.runner._deferred_silence is not None
+    assert h.runner._deferred_silence.playback_backpressured is True
 
     if partial_input:
         await h.run(append_audio(samples=4000))
@@ -828,7 +829,7 @@ async def test_silence_continuation_pauses_at_playback_lead_limit_and_resumes_on
     assert len(h.port.submissions) == 2
     duplex_env = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]
     assert duplex_env.get("silence_continuation") is True
-    assert h.runner._playback_deferred_silence is None
+    assert h.runner._deferred_silence is None
     assert h.session.playback.played_ms == h.session.playback.sent_ms == 1000
     assert h.runner.model.silence_continuation_playback_backpressured()
 
@@ -889,12 +890,13 @@ async def test_playback_deferred_silence_resumes_on_session_update_cap_relaxatio
         stage_id=2,
     )
     assert len(h.port.submissions) == 1
-    assert h.runner._playback_deferred_silence is not None
+    assert h.runner._deferred_silence is not None
+    assert h.runner._deferred_silence.playback_backpressured is True
 
     await h.run(commands.UpdateSession(patch={"extra_body": {"silence_continuation_max_lead_units": 0}}))
     await h.settle()
     assert len(h.port.submissions) == 2
-    assert h.runner._playback_deferred_silence is None
+    assert h.runner._deferred_silence is None
 
 
 @pytest.mark.asyncio
@@ -1267,15 +1269,18 @@ async def test_empty_text_unit_does_not_consume_the_continuation_audio(h, mocker
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
-@pytest.mark.parametrize("decisions_arrived", [False, True])
-async def test_early_pcm_before_listen_and_speak_keeps_the_heard_input(h, decisions_arrived):
+@pytest.mark.parametrize("mode", ["single_pending", "single_decided", "two_early_tts"])
+async def test_early_pcm_before_stage0_decisions_preserves_only_heard_prefix(h, mode):
     await h.run(append_audio())
     await h.run(append_audio())
     request_id = h.stage0_request_id()
     events = await h.deliver_and_settle(tts_output(request_id, tts_is_last_chunk=True), stage_id=2)
+    if mode == "two_early_tts":
+        await h.deliver_and_settle(tts_output(request_id, samples=48000, tts_is_last_chunk=True), stage_id=2)
     await h.run(commands.AckPlayback(response_id=find(events, "response.created").response_id, played_ms=100))
-    await h.run(append_audio())
-    if decisions_arrived:
+    if mode != "two_early_tts":
+        await h.run(append_audio())
+    if mode == "single_decided":
         await h.deliver_and_settle(
             _stage0(request_id, [LISTEN], "", stop=True), stage_id=0, segment_finished=True, model_turn_id=0
         )
@@ -1286,21 +1291,7 @@ async def test_early_pcm_before_listen_and_speak_keeps_the_heard_input(h, decisi
 
     await h.run(commands.CancelResponse())
     ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
-    assert ctrl["rollback_after_seq"] == 2
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
-async def test_two_early_tts_segments_can_roll_back_only_the_unheard_one(h):
-    await h.run(append_audio())
-    await h.run(append_audio())
-    request_id = h.stage0_request_id()
-    first = await h.deliver_and_settle(tts_output(request_id, tts_is_last_chunk=True), stage_id=2)
-    await h.deliver_and_settle(tts_output(request_id, samples=48000, tts_is_last_chunk=True), stage_id=2)
-    await h.run(commands.AckPlayback(response_id=find(first, "response.created").response_id, played_ms=100))
-    await h.run(commands.CancelResponse())
-    ctrl = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
-    assert ctrl["rollback_after_seq"] == 1
+    assert ctrl["rollback_after_seq"] == (1 if mode == "two_early_tts" else 2)
 
 
 @pytest.mark.asyncio
@@ -1463,7 +1454,8 @@ async def test_backpressured_natural_end_of_turn_clears_stale_deferred_silence_f
         stage_id=2,
     )
     response_id = find(events, "response.created").response_id
-    assert h.runner._playback_deferred_silence is not None
+    assert h.runner._deferred_silence is not None
+    assert h.runner._deferred_silence.playback_backpressured is True
 
     await h.deliver_and_settle(
         tts_output(request_id, samples=24000, text="first.", tts_is_last_chunk=True, turn_end=True, turn_id=0),
@@ -1471,7 +1463,7 @@ async def test_backpressured_natural_end_of_turn_clears_stale_deferred_silence_f
     )
     await h.run(commands.AckPlayback(response_id=response_id, played_ms=1000))
     await h.settle()
-    assert h.runner._playback_deferred_silence is None
+    assert h.runner._deferred_silence is None
     assert len(h.port.submissions) == 1
 
     cleared = await h.run(commands.ClearOutputAudio())
@@ -1714,9 +1706,6 @@ async def test_early_tts_with_multiple_undecided_units_does_not_double_count_bac
     response_id = find(events, "response.created").response_id
     await h.run(commands.AckPlayback(response_id=response_id, played_ms=240))
 
-    # Finishing seq=1's TTS already queued synthetic silence continuation seq=2.
-    # Submit real input seq=3 so two undecided units exist when early TTS for seq=2
-    # arrives ahead of stage0_unit_forwarded (recording through_seq=3).
     assert len(h.port.submissions) == 2
     assert h.runner.run.submitted_unit_ledger[-1].silence_continuation is True
     await h.run(append_audio())
@@ -1727,82 +1716,56 @@ async def test_early_tts_with_multiple_undecided_units_does_not_double_count_bac
         tts_output(request_id, samples=5760 * 2, text="two ", tts_is_last_chunk=True, turn_id=0), stage_id=2
     )
     assert [seg.through_seq for seg in model._pending_tts] == [3]
-    # Because seq=2's early TTS is not double-counted as both voiced and unvoiced,
-    # the 2-unit lead cap allowed seq=4 (synthetic silence) to be submitted immediately.
     assert len(h.port.submissions) == 4
     assert h.runner.run.submitted_unit_ledger[-1].silence_continuation is True
-    # Once seq=4 (unvoiced synthetic silence) is queued, voiced(seq=2) + unvoiced(seq=4) reaches 2.
     assert model.silence_continuation_playback_backpressured() is True
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
-async def test_stale_turnless_stage0_forwarded_after_interruption_does_not_mark_new_unit(h):
+@pytest.mark.parametrize("pipelined", [False, True])
+async def test_post_interruption_stage0_forwarded_fences_stale_and_keeps_pipelined(h, pipelined):
     from vllm_omni.engine.duplex.session.runner import _Internal
 
     await h.run(append_audio())
     request_id = h.stage0_request_id()
     stale_generation = h.runner.run.submitted_unit_ledger_generation
-
     await h.run(commands.BargeIn())
     assert h.runner.run.interruption_pending
+
+    if pipelined:
+        await h.run(append_audio())
+        assert len(h.runner.run.submitted_unit_ledger) == 1
+        assert h.runner.run.submitted_unit_ledger[0].stage0_decided is None
+        h.deliver(_control(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
+        assert h.runner.run.interruption_pending
+        h.deliver(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=1)
+        await h.settle()
+        assert not h.runner.run.interruption_pending
+        assert h.runner.run.submitted_unit_ledger[0].stage0_decided == "speak"
+        return
+
     await h.deliver_and_settle(_control(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
     assert not h.runner.run.interruption_pending
-
     await h.run(append_audio())
     assert len(h.runner.run.submitted_unit_ledger) == 1
     assert h.runner.run.submitted_unit_ledger[0].stage0_decided is None
 
-    # A late turnless stage0_unit_forwarded from before the interruption must be ignored.
-    await h.runner._on_internal(
-        _Internal(
-            "stage0_unit_forwarded",
-            {
-                "epoch": h.session.epoch,
-                "model_turn_id": None,
-                "ledger_generation": stale_generation,
-            },
+    for generation, expected in (
+        (stale_generation, None),
+        (h.runner.run.submitted_unit_ledger_generation, "speak"),
+    ):
+        await h.runner._on_internal(
+            _Internal(
+                "stage0_unit_forwarded",
+                {
+                    "epoch": h.session.epoch,
+                    "model_turn_id": None,
+                    "ledger_generation": generation,
+                },
+            )
         )
-    )
-    assert h.runner.run.submitted_unit_ledger[0].stage0_decided is None
-
-    # A current-generation notification still marks the post-interruption unit as speaking.
-    await h.runner._on_internal(
-        _Internal(
-            "stage0_unit_forwarded",
-            {
-                "epoch": h.session.epoch,
-                "model_turn_id": None,
-                "ledger_generation": h.runner.run.submitted_unit_ledger_generation,
-            },
-        )
-    )
-    assert h.runner.run.submitted_unit_ledger[0].stage0_decided == "speak"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("h", [{"stages": 3}], indirect=True)
-async def test_pipelined_post_interruption_stage0_forwarded_is_not_dropped_before_control_drains(h):
-    await h.run(append_audio())
-    request_id = h.stage0_request_id()
-    await h.run(commands.BargeIn())
-    assert h.runner.run.interruption_pending
-
-    # Submit a post-interruption unit before the interruption control output settles.
-    await h.run(append_audio())
-    assert len(h.runner.run.submitted_unit_ledger) == 1
-    assert h.runner.run.submitted_unit_ledger[0].stage0_decided is None
-
-    # Deliver both the interruption completion and the pipelined post-interruption
-    # Stage-0 forward synchronously before the runner drains its mailbox.
-    h.deliver(_control(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
-    assert h.runner.run.interruption_pending
-    h.deliver(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=1)
-    await h.settle()
-
-    assert not h.runner.run.interruption_pending
-    assert len(h.runner.run.submitted_unit_ledger) == 1
-    assert h.runner.run.submitted_unit_ledger[0].stage0_decided == "speak"
+        assert h.runner.run.submitted_unit_ledger[0].stage0_decided == expected
 
 
 @pytest.mark.asyncio
@@ -1813,7 +1776,6 @@ async def test_buffering_result_removes_oldest_undecided_unit_in_fifo_order(h):
     request_id = h.stage0_request_id()
     assert [u.seq for u in h.runner.run.submitted_unit_ledger] == [1, 2]
 
-    # Stage-0 buffering notification belongs to the oldest undecided submission (seq=1).
     await h.runner.model._send_one_model_output_event(
         {"is_buffering": True, "prefill_success": False, "reason": "buffering"},
         expected_epoch=h.session.epoch,
@@ -1843,7 +1805,6 @@ async def test_draining_earlier_turn_preserves_completed_audio_and_completes_on_
     turn0_resp = find(first_events, "response.created").response_id
     await h.run(commands.AckPlayback(response_id=turn0_resp, played_ms=200))
 
-    # Turn 0 has a second speaking unit whose TTS is still draining when Turn 1 opens.
     await h.run(append_audio())
     await h.deliver_and_settle(_speak_segment_end(request_id), stage_id=0, segment_finished=True, model_turn_id=0)
     h.session.bind_draining_request("draining-t0-tts", turn0_resp)
@@ -1857,16 +1818,12 @@ async def test_draining_earlier_turn_preserves_completed_audio_and_completes_on_
     )
 
     model = h.runner.model
-    # While Turn 0's seq=2 is still draining, interrupting Turn 1 must keep Turn 0's
-    # already-completed seq=1 instead of rolling it back under Turn 1's 0 ms cursor.
     snap_draining = model.capture_interruption_playback_snapshot()
     assert snap_draining is not None
     assert snap_draining.active_turn == 0
     assert snap_draining.playback_owner_turn == 1
     assert model.resolve_interruption_rollback_seq(snap_draining) == 1
 
-    # Once Turn 0's draining TTS finishes through the normal output handler, exact-turn
-    # settlement closes seq=2 without disturbing Turn 1's units.
     await model._send_one_model_output_event(
         {
             "stage_role": "tts",

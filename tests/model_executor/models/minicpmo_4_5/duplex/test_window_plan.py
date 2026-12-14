@@ -408,14 +408,15 @@ def test_plan_tail_rollback_respects_already_heard_and_interruption_barriers():
     assert plan.cut_pos == 20 + u1["length"] + u2_ctrl["length"]
 
 
-def test_closed_unit_record_tracks_turn_closure():
+def test_closed_unit_record_tracks_turn_closure_and_speech_context():
     listen, turn_eos, chunk_eos = 151705, 151717, 151718
-    for generated, terminator, closed in (
-        ([201, 202, 203], chunk_eos, False),
-        ([201, 202, turn_eos], chunk_eos, True),
-        ([], listen, True),
+    for generated, terminator, payload_extra, closed, has_speech in (
+        ([201, 202, 203], chunk_eos, {}, False, False),
+        ([201, 202, turn_eos], chunk_eos, {}, True, False),
+        ([], listen, {"force_listen": True}, True, False),
+        ([201, 202], chunk_eos, {"is_speech": False, "prepend_text_token_ids": [42, 43]}, False, True),
     ):
-        payload = {"type": "audio", "force_listen": terminator == listen}
+        payload = {"type": "audio", **payload_extra}
         record = closed_unit_record(
             session=SimpleNamespace(
                 num_prompt_tokens=31, model_intermediate_buffer={"duplex": {"seq": 1, "payload": payload}}
@@ -429,6 +430,11 @@ def test_closed_unit_record_tracks_turn_closure():
             special_ids={listen, turn_eos, chunk_eos},
         )
         assert record["turn_closed"] is closed, (generated, terminator)
+        assert record["has_speech_context"] is has_speech
+        if has_speech:
+            plan = plan_tail_rollback(keep_seq=0, first_unit_start=20, closed_units=[], open_unit=record)
+            assert plan is not None
+            assert plan.replayed_has_speech_context is True
 
 
 def test_plan_tail_rollback_treats_head_compacted_fragments_and_sink_end_as_barriers():
@@ -466,29 +472,3 @@ def test_plan_tail_rollback_treats_head_compacted_fragments_and_sink_end_as_barr
         )
         is None
     )
-
-
-def test_closed_unit_record_marks_prepend_text_token_ids_as_speech_context():
-    listen, turn_eos, chunk_eos = 151705, 151717, 151718
-    record = closed_unit_record(
-        session=SimpleNamespace(
-            num_prompt_tokens=31,
-            model_intermediate_buffer={
-                "duplex": {
-                    "seq": 1,
-                    "payload": {"type": "audio", "is_speech": False, "prepend_text_token_ids": [42, 43]},
-                }
-            },
-        ),
-        current_duplex={"seq": 2, "payload": {"type": "text", "duplex_interruption": True}},
-        runtime_config={"duplex_boundary_token_ids": {"listen_token_id": listen, "turn_eos_token_id": turn_eos}},
-        open_start=20,
-        unit_len=15,
-        generated_ids=[201, 202],
-        completed_terminator=chunk_eos,
-        special_ids={listen, turn_eos, chunk_eos},
-    )
-    assert record["has_speech_context"] is True
-    plan = plan_tail_rollback(keep_seq=0, first_unit_start=20, closed_units=[], open_unit=record)
-    assert plan is not None
-    assert plan.replayed_has_speech_context is True

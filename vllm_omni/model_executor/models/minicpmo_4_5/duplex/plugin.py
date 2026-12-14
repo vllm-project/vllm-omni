@@ -660,21 +660,25 @@ def _apply_first_append_context_tokens(
     """
     if "duplex_first_append_context_tokens" in runtime_config:
         return
-    if tokenizer is not None:
-        prefix, suffix = MiniCPMO45DuplexPolicy.session_context_texts(
-            instructions,
-            ref_sample_count is not None,
-            initial_user_text,
-        )
-        try:
-            prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
-            suffix_ids = tokenizer.encode(suffix, add_special_tokens=False)
-        except Exception:
-            tokenizer = None
-    if tokenizer is None:
+
+    def _assign_reserve() -> None:
         reserve = duplex_first_append_context_reserve(runtime_config)
         runtime_config["duplex_first_append_context_tokens"] = reserve
         runtime_config["duplex_window_prefix_tokens"] = reserve
+
+    if tokenizer is None:
+        _assign_reserve()
+        return
+    prefix, suffix = MiniCPMO45DuplexPolicy.session_context_texts(
+        instructions,
+        ref_sample_count is not None,
+        initial_user_text,
+    )
+    try:
+        prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
+        suffix_ids = tokenizer.encode(suffix, add_special_tokens=False)
+    except Exception:
+        _assign_reserve()
         return
     ref_tokens = MiniCPMO45DuplexPolicy.audio_token_count(ref_sample_count or 0)
     runtime_config["duplex_first_append_context_tokens"] = len(prefix_ids) + ref_tokens + len(suffix_ids)

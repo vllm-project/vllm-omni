@@ -108,7 +108,6 @@ class DuplexRunState:
     #: Client frames dropped because the model was on the fast path.
     fast_path_dropped_frames: int = 0
     submitted_unit_ledger: list[SubmittedUnitAudioSpan] = field(default_factory=list)
-    #: Monotonic fence incremented whenever the unit ledger is retired across an interruption or epoch change.
     submitted_unit_ledger_generation: int = 0
 
     @property

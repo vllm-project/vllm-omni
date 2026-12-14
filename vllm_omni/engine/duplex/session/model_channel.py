@@ -2662,7 +2662,7 @@ class ModelChannel:
                 unit.turn_id = max(unit.turn_id, turn_id)
 
     def _pending_output_unit(
-        self, turn_id: int | None, *, decision: str | None = None
+        self, turn_id: int | None, *, decision: str | None = None, exact_turn: bool = False
     ) -> SubmittedUnitAudioSpan | None:
         epoch = self._ctx.session.epoch
         oldest = None
@@ -2671,6 +2671,8 @@ class ModelChannel:
                 continue
             if turn_id is None or unit.turn_id == turn_id:
                 return unit
+            if exact_turn:
+                continue
             if decision is None:
                 if unit.turn_id < turn_id:
                     self._advance_queued_unit_turns(turn_id)
@@ -2765,48 +2767,36 @@ class ModelChannel:
             if turn_id is not None
             else (session.active_response_turn_id if session.active_response_turn_id is not None else session.turn_id)
         )
-        if exact_turn_only:
-            target: SubmittedUnitAudioSpan | _PendingTTSSegment | None = next(
-                (
-                    u
-                    for u in self._ctx.run.submitted_unit_ledger
-                    if u.epoch == session.epoch
-                    and u.stage0_decided == "speak"
-                    and not u.audio_completed
-                    and u.turn_id == resolved_turn
-                ),
-                None,
-            )
-            if target is None:
+        target: SubmittedUnitAudioSpan | _PendingTTSSegment | None = self._pending_output_unit(
+            resolved_turn, decision="speak", exact_turn=exact_turn_only
+        )
+        if target is None:
+            if exact_turn_only:
                 target = next(
                     (s for s in self._pending_tts if s.turn_id == resolved_turn and not s.audio_completed),
                     None,
                 )
-            if target is None:
-                return
-        else:
-            target = self._pending_output_unit(resolved_turn, decision="speak")
-            if target is None:
-                if (
-                    self._pending_tts
-                    and self._pending_tts[-1].turn_id == resolved_turn
-                    and not self._pending_tts[-1].audio_completed
-                ):
-                    target = self._pending_tts[-1]
-                else:
-                    ledger = self._ctx.run.submitted_unit_ledger
-                    last = next(
-                        (
-                            u
-                            for u in reversed(ledger)
-                            if u.epoch == session.epoch and u.stage0_decided is None and u.turn_id <= resolved_turn
-                        ),
-                        None,
-                    )
-                    if last is None:
-                        return
+            elif (
+                self._pending_tts
+                and self._pending_tts[-1].turn_id == resolved_turn
+                and not self._pending_tts[-1].audio_completed
+            ):
+                target = self._pending_tts[-1]
+            else:
+                ledger = self._ctx.run.submitted_unit_ledger
+                last = next(
+                    (
+                        u
+                        for u in reversed(ledger)
+                        if u.epoch == session.epoch and u.stage0_decided is None and u.turn_id <= resolved_turn
+                    ),
+                    None,
+                )
+                if last is not None:
                     target = _PendingTTSSegment(resolved_turn, last.seq)
                     self._pending_tts.append(target)
+        if target is None:
+            return
         prev_ms = 0 if previous_sent_ms is None else max(0, int(previous_sent_ms))
         if has_audio and mark_duration_ms is not None and mark_duration_ms > prev_ms:
             if target.audio_start_ms is None:

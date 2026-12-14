@@ -333,8 +333,6 @@ class MiniCPMO45DuplexWindowManager(ChunkWindowManager):
             raise RuntimeError("duplex block-table truncation requires prefix caching to be disabled")
         blocks = getattr(self, "req_to_blocks", {}).get(request_id)
         if blocks is None:
-            blocks = getattr(self, "blocks", None)
-        if blocks is None:
             return 0
         block_size = int(getattr(self, "block_size", 16) or 16)
         keep = max(0, int(keep_tokens))
@@ -344,9 +342,6 @@ class MiniCPMO45DuplexWindowManager(ChunkWindowManager):
         if keep_blocks < end:
             if hasattr(self, "_remove_blocks_in_range") and hasattr(self, "_null_block"):
                 self._remove_blocks_in_range(request_id, keep_blocks, end)
-                self.compact_block_table(request_id, sink_blocks=keep_blocks)
-            elif hasattr(self, "free_blocks_range") and hasattr(self, "_null_block"):
-                self.free_blocks_range(request_id, keep_blocks, end)
                 self.compact_block_table(request_id, sink_blocks=keep_blocks)
             else:
                 raise RuntimeError("duplex block-table truncation requires block removal support")
