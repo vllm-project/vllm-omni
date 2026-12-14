@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 from typing import TYPE_CHECKING, Any
 
@@ -50,21 +51,52 @@ def _minicpmo_mixed_long_prefill(config: VllmConfig, batch: AscendInputBatch) ->
     return bool(long_prefill.any() and (~prefill).any())
 
 
+def _optional_import(module_name: str):
+    """Import ``module_name``, returning None only when that module is absent.
+
+    A failure raised while the found module executes its own imports is a real
+    problem in the installed package, so it propagates instead of being
+    mistaken for a revision that simply does not ship the module.
+    """
+    try:
+        return importlib.import_module(module_name)
+    except ModuleNotFoundError as exc:
+        if exc.name == module_name or (exc.name is not None and module_name.startswith(f"{exc.name}.")):
+            return None
+        raise
+
+
 def _install_talker_static_kernel_blacklist() -> None:
     from vllm_ascend.compilation import compiler_interface
 
-    set_blacklist = compiler_interface._set_static_kernel_blacklist
-    if getattr(set_blacklist, "_minicpmo_talker_blacklist", False) is True:
+    prefix = "MiniCPM-o Talker static kernel keeps ScatterPaKvCache on the default path"
+    set_blacklist = getattr(compiler_interface, "_set_static_kernel_blacklist", None)
+    if callable(set_blacklist):
+        if getattr(set_blacklist, "_minicpmo_talker_blacklist", False) is True:
+            return
+
+        def set_talker_blacklist(blacklist):
+            if "ScatterPaKvCache" not in blacklist:
+                blacklist = [*blacklist, "ScatterPaKvCache"]
+            set_blacklist(blacklist)
+
+        setattr(set_talker_blacklist, "_minicpmo_talker_blacklist", True)
+        compiler_interface._set_static_kernel_blacklist = set_talker_blacklist
+        logger.info(prefix)
         return
 
-    def set_talker_blacklist(blacklist):
-        if "ScatterPaKvCache" not in blacklist:
-            blacklist = [*blacklist, "ScatterPaKvCache"]
-        set_blacklist(blacklist)
-
-    setattr(set_talker_blacklist, "_minicpmo_talker_blacklist", True)
-    compiler_interface._set_static_kernel_blacklist = set_talker_blacklist
-    logger.info("MiniCPM-o Talker static kernel keeps ScatterPaKvCache on the default path")
+    # Current vllm_ascend drops the setter. The runtime expands
+    # STATIC_KERNEL_BLACKLIST on every initialize_static_kernel_runtime call, so
+    # extending that tuple reaches the same decision point.
+    static_kernel = _optional_import("vllm_ascend.compilation.static_kernel")
+    blacklist = getattr(static_kernel, "STATIC_KERNEL_BLACKLIST", None)
+    if not isinstance(blacklist, tuple):
+        logger.info_once("vllm_ascend exposes no static kernel blacklist hook; MiniCPM-o uses the stock kernels")
+        return
+    if "ScatterPaKvCache" in blacklist:
+        return
+    static_kernel.STATIC_KERNEL_BLACKLIST = (*blacklist, "ScatterPaKvCache")
+    logger.info(prefix)
 
 
 class MiniCPMONPUARModelRunner(NPUOmniARModelRunner):

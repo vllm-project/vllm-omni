@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -89,7 +90,8 @@ def test_talker_static_kernel_blacklist_is_idempotent(monkeypatch):
     from vllm_ascend.compilation import compiler_interface
 
     setter = Mock()
-    monkeypatch.setattr(compiler_interface, "_set_static_kernel_blacklist", setter)
+    # Newer vllm_ascend revisions drop the hook, so inject it when absent.
+    monkeypatch.setattr(compiler_interface, "_set_static_kernel_blacklist", setter, raising=False)
     minicpmo_runner._install_talker_static_kernel_blacklist()
     wrapped = compiler_interface._set_static_kernel_blacklist
     minicpmo_runner._install_talker_static_kernel_blacklist()
@@ -99,6 +101,53 @@ def test_talker_static_kernel_blacklist_is_idempotent(monkeypatch):
     setter.reset_mock()
     wrapped(["ScatterPaKvCache"])
     setter.assert_called_once_with(["ScatterPaKvCache"])
+
+
+def test_talker_static_kernel_blacklist_extends_runtime_tuple(monkeypatch):
+    """Current vllm_ascend expands STATIC_KERNEL_BLACKLIST instead of taking a setter."""
+    from vllm_ascend.compilation import compiler_interface
+
+    static_kernel = SimpleNamespace(STATIC_KERNEL_BLACKLIST=("StockKernel",))
+    monkeypatch.setitem(sys.modules, "vllm_ascend.compilation.static_kernel", static_kernel)
+    monkeypatch.delattr(compiler_interface, "_set_static_kernel_blacklist", raising=False)
+
+    minicpmo_runner._install_talker_static_kernel_blacklist()
+    minicpmo_runner._install_talker_static_kernel_blacklist()
+
+    assert static_kernel.STATIC_KERNEL_BLACKLIST == ("StockKernel", "ScatterPaKvCache")
+    assert list(static_kernel.STATIC_KERNEL_BLACKLIST).count("ScatterPaKvCache") == 1
+    assert not hasattr(compiler_interface, "_set_static_kernel_blacklist")
+
+
+def test_talker_static_kernel_blacklist_is_noop_without_supported_contract(monkeypatch):
+    from vllm_ascend.compilation import compiler_interface
+
+    module_name = "vllm_ascend.compilation.static_kernel"
+    unsupported = SimpleNamespace(STATIC_KERNEL_BLACKLIST=["StockKernel"])
+    monkeypatch.setitem(sys.modules, module_name, unsupported)
+    monkeypatch.delattr(compiler_interface, "_set_static_kernel_blacklist", raising=False)
+
+    minicpmo_runner._install_talker_static_kernel_blacklist()
+
+    assert unsupported.STATIC_KERNEL_BLACKLIST == ["StockKernel"]
+    assert not hasattr(compiler_interface, "_set_static_kernel_blacklist")
+
+    monkeypatch.setitem(sys.modules, module_name, None)
+    minicpmo_runner._install_talker_static_kernel_blacklist()
+
+    assert not hasattr(compiler_interface, "_set_static_kernel_blacklist")
+
+
+def test_optional_import_propagates_internal_import_failure(monkeypatch, tmp_path):
+    package = tmp_path / "minicpmo_optional_probe"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    (package / "inner.py").write_text("import minicpmo_probe_missing_dependency\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    assert minicpmo_runner._optional_import("minicpmo_optional_probe.absent") is None
+    with pytest.raises(ModuleNotFoundError, match="minicpmo_probe_missing_dependency"):
+        minicpmo_runner._optional_import("minicpmo_optional_probe.inner")
 
 
 @pytest.mark.parametrize(
