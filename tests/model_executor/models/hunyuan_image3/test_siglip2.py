@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """SigLIP2 vision tower falls back to the checkpoint dtype for dims that block-scaled
-weight quantization cannot cover. Platform-independent."""
+weight quantization, or ROCm's per-rank FP8 GEMM alignment, cannot cover. Runs on CPU."""
 
 from types import SimpleNamespace
 
@@ -70,6 +70,8 @@ def _encoder_quant_config(monkeypatch, quant_config, hidden_size, intermediate_s
     ],
 )
 def test_vision_tower_drops_unusable_quantization(monkeypatch, hidden_size, intermediate_size, keeps_quantization):
+    # Isolate the block-size rule from the ROCm alignment rule tested below.
+    monkeypatch.setattr(siglip2.current_omni_platform, "is_rocm", lambda: False)
     quant_config = _online_quant_config("mxfp8")
 
     passed = _encoder_quant_config(monkeypatch, quant_config, hidden_size, intermediate_size)
@@ -77,3 +79,28 @@ def test_vision_tower_drops_unusable_quantization(monkeypatch, hidden_size, inte
     assert (passed is quant_config) == keeps_quantization
     if not keeps_quantization:
         assert passed is None
+
+
+@pytest.mark.parametrize(
+    ("is_rocm", "tp_size", "vit_data_parallel", "keeps_quantization"),
+    [
+        # ROCm FP8 GEMMs need 16-aligned per-rank dims; TP2 shards fc1/fc2 to 4304 / 2 = 2152.
+        (True, 2, False, False),
+        # Unsharded the dims are 16-aligned: TP1, or the ViT encoding data-parallel.
+        (True, 1, False, True),
+        (True, 2, True, True),
+        # CUTLASS pads misaligned FP8 weights, so CUDA keeps the quantized tower.
+        (False, 2, False, True),
+    ],
+)
+def test_vision_tower_drops_fp8_misaligned_for_rocm(
+    monkeypatch, is_rocm, tp_size, vit_data_parallel, keeps_quantization
+):
+    monkeypatch.setattr(siglip2.current_omni_platform, "is_rocm", lambda: is_rocm)
+    monkeypatch.setattr(siglip2, "get_tensor_model_parallel_world_size", lambda: tp_size)
+    monkeypatch.setattr(siglip2, "is_vit_use_data_parallel", lambda: vit_data_parallel)
+    quant_config = _online_quant_config("fp8_per_tensor")
+
+    passed = _encoder_quant_config(monkeypatch, quant_config, 1152, 4304)
+
+    assert (passed is quant_config) == keeps_quantization

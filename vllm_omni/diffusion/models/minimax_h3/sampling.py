@@ -11,13 +11,19 @@ import torch
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.cancellation import check_request_cancellation
-from vllm_omni.diffusion.forward_context import get_forward_context, is_forward_context_available
+from vllm_omni.diffusion.forward_context import (
+    get_forward_context,
+    is_forward_context_available,
+    record_attention_schedule_step,
+)
 from vllm_omni.diffusion.sampler import ModelEvaluation, SamplingState
 
 from .latent_mask import MiniMaxH3LatentEdit
 from .scheduling_minimax_h3_euler_ancestral import minimax_h3_rf_v_to_x0
 
 if TYPE_CHECKING:
+    from vllm_omni.diffusion.attention.schedule import AttentionScheduleTrace
+
     from .denoise_loop import MiniMaxH3DenoiseBranch
 
 logger = init_logger(__name__)
@@ -49,10 +55,12 @@ class MiniMaxH3Model:
         model_rows: tuple[torch.Tensor, torch.Tensor] | None = None,
         attention_schedule=None,
         attention_sigma_schedule=(),
+        attention_schedule_trace: AttentionScheduleTrace | None = None,
     ):
         self.transformer, self.branch, self.rows = transformer, branch, rows
         self.attention_schedule = attention_schedule
         self.attention_sigma_schedule = attention_sigma_schedule
+        self.attention_schedule_trace = attention_schedule_trace
         self.edits, self.cond_timesteps = edits, cond_timesteps
         # Fixed condition rows stay in this buffer; each prediction replaces
         # the target rows. Keep it for the entire request, including retries.
@@ -204,6 +212,9 @@ class MiniMaxH3ModelBatch:
         # step-gated attention stays dense, its safe default.
         minimax_h3_publish_denoise_progress(*(request_progress[0] if uniform_progress else (None, None, None)))
         context = get_forward_context() if is_forward_context_available() else None
+        scheduled = context is not None and bool(
+            getattr(context, "attention_schedule", None) or getattr(context, "attention_sigma_schedule", None)
+        )
         try:
             transformer = models[0].transformer
             pdd = (
@@ -211,9 +222,6 @@ class MiniMaxH3ModelBatch:
                 or getattr(getattr(transformer, "final_layer", None), "fused_pdd_heads", None) is not None
             )
             if len(models) > 1:
-                scheduled = context is not None and bool(
-                    getattr(context, "attention_schedule", None) or getattr(context, "attention_sigma_schedule", None)
-                )
                 reason = self._unpacked_reason(models, pdd=pdd, scheduled=scheduled, uniform_progress=uniform_progress)
                 if reason is not None:
                     level, message = reason
@@ -250,6 +258,8 @@ class MiniMaxH3ModelBatch:
             if reference_kv_state is not None:
                 reference_kv_state.begin_step(evaluations[0].state.step_index, sigma=float(evaluations[0].sigmas[0]))
             video, audio = models[0].transformer(**kwargs)
+            if scheduled:
+                record_attention_schedule_step(*(model.attention_schedule_trace for model in models))
             if reference_kv_state is not None:
                 reference_kv_state.end_step()
             check_request_cancellation()
