@@ -1064,6 +1064,12 @@ async def generate_sample(
             raise ValueError(
                 f"existing response {output} has no chunk times; pass --overwrite or choose another response directory"
             )
+        if backend == BACKEND_REALTIME and os.getenv("VLLM_OMNI_DUPLEX_AUDIO_DIR"):
+            logger.warning(
+                "DuplexEval: cached response %s contains no PCM. No WAV exported. "
+                "Use --overwrite or a fresh response directory to collect audio.",
+                output,
+            )
         return GenerateSampleResult(output=output, generated=False)
     if prepared is not None and prepared.mix != mix:
         raise ValueError(f"prepared input uses mix={prepared.mix!r}, not {mix!r}")
@@ -1307,7 +1313,8 @@ async def generate_sample(
             logger.warning("DuplexEval: session close not delivered for sample %s: %s", sample.id, exc)
         events = list(client.events.events)
         collector = client.events
-        _persist_response_audio(collector, sample, output)
+        if audio_dir := os.getenv("VLLM_OMNI_DUPLEX_AUDIO_DIR"):
+            await asyncio.to_thread(_persist_response_audio, collector, sample, Path(audio_dir))
     if drain_timeout_state is not None:
         drain_timeout_state["completion_state_events_after_timeout"] = _completion_trace(
             collector,
@@ -1430,29 +1437,25 @@ def _pad_pcm16_to_whole_units(
     return pcm + b"\x00" * (unit_bytes - remainder)
 
 
-def _persist_response_audio(collector: object, sample: DuplexSample, output: Path) -> None:
-    """Write each response's PCM next to the sample's JSON so WER can be scored.
+def _persist_response_audio(collector: RealtimeEventCollector, sample: DuplexSample, root: Path) -> None:
+    from urllib.parse import quote
 
-    Set ``VLLM_OMNI_DUPLEX_AUDIO_DIR`` to enable. The collector keeps response
-    audio in memory and the sample JSON stores only timings, so without this an
-    accuracy gate has no audio to read back. Diagnostics only: never raises.
-    """
-    root = os.getenv("VLLM_OMNI_DUPLEX_AUDIO_DIR")
-    if not root:
+    from vllm_omni.clients.duplex import write_pcm16_wav
+
+    if sample.split in {"", ".", ".."}:
+        logger.warning("DuplexEval: invalid audio split %r", sample.split)
         return
-    try:
-        from vllm_omni.clients.duplex import write_pcm16_wav
-
-        out_dir = Path(root) / sample.split
-        out_dir.mkdir(parents=True, exist_ok=True)
-        rate = int(getattr(collector, "output_sample_rate_hz", 16000) or 16000)
-        for response_id in getattr(collector, "response_ids", ()):
+    out_dir = root / quote(sample.split, safe="")
+    for response_id in collector.response_ids:
+        try:
             pcm = collector.audio_bytes(response_id)
             if not pcm:
                 continue
-            write_pcm16_wav(out_dir / f"{sample.id}__{response_id}.wav", pcm, sample_rate_hz=rate)
-    except Exception:  # noqa: BLE001 - diagnostics must not fail a sample
-        logger.warning("DuplexEval: could not persist response audio for %s", sample.id, exc_info=True)
+            name = f"{quote(sample.id, safe='')}__{quote(response_id, safe='')}.wav"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            write_pcm16_wav(out_dir / name, pcm, sample_rate_hz=collector.output_sample_rate_hz)
+        except Exception:
+            logger.warning("DuplexEval: could not export WAV for %s/%s", sample.id, response_id, exc_info=True)
 
 
 async def _generate_live_sample(

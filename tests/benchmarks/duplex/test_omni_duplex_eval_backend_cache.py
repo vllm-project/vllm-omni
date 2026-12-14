@@ -4,7 +4,9 @@
 """Backend identity and Live input-unit handling in the standalone DuplexEval CLI."""
 
 import json
+import wave
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -106,3 +108,37 @@ def test_live_input_is_padded_to_a_whole_unit():
     assert len(padded) == 64_000
     assert padded[:32_002] == b"\x01" * 32_002
     assert padded[32_002:] == b"\x00" * (64_000 - 32_002)
+
+
+@pytest.mark.parametrize("export", [False, True])
+async def test_cached_response_warns_only_for_audio_export(tmp_path, monkeypatch, export):
+    output = _write_artifact(tmp_path, backend=runner.BACKEND_REALTIME)
+    output.write_text(json.dumps({"chunks": []}), encoding="utf-8")
+    if export:
+        monkeypatch.setenv("VLLM_OMNI_DUPLEX_AUDIO_DIR", str(tmp_path / "wav"))
+    else:
+        monkeypatch.delenv("VLLM_OMNI_DUPLEX_AUDIO_DIR", raising=False)
+    warning = Mock()
+    monkeypatch.setattr(runner.logger, "warning", warning)
+    result = await runner.generate_sample(
+        _sample(), url="ws://localhost:8000/v1/realtime", model="test-model", ref_audio=None, output_root=tmp_path
+    )
+    assert not result.generated
+    assert warning.call_count == int(export)
+    if export:
+        assert "--overwrite" in warning.call_args.args[0]
+    assert not (tmp_path / "wav").exists()
+
+
+def test_export_nonempty_responses_at_negotiated_rate(tmp_path):
+    from vllm_omni.clients.realtime import RealtimeEventCollector
+
+    collector = RealtimeEventCollector()
+    collector.output_sample_rate_hz = 22050
+    collector.response_ids = ["empty", "one", "two/3"]
+    collector.response_audio = {"one": [b"ab", b"cd"], "two/3": [b"ef"]}
+    runner._persist_response_audio(collector, _sample(), tmp_path)
+    assert sorted(p.name for p in (tmp_path / "dev").iterdir()) == ["s1__one.wav", "s1__two%2F3.wav"]
+    with wave.open(str(tmp_path / "dev/s1__one.wav"), "rb") as wav:
+        assert wav.getframerate() == 22050
+        assert wav.readframes(2) == b"abcd"

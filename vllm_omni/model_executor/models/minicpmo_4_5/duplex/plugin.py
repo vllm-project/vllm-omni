@@ -1091,35 +1091,24 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
 
     @staticmethod
     def _configure_colocated_thinker_graphs(thinker: StageConfigType, device: int) -> None:
-        """Upgrade the stock Thinker graph profile on the validated Duplex topology.
-
-        A single-card duplex Thinker re-prefills the session on every append, so
-        prefill is on the critical path. FULL graphs with captured prefill
-        token buckets keep those steps on the graph instead of replaying the
-        decode-only profile, which measured as the largest stage-0 win.
-        """
         compilation = thinker.compilation_config
         if (
             thinker.model_config.enforce_eager
+            or thinker.compilation_config_overridden
             or compilation is None
             or compilation.cudagraph_mode is not CUDAGraphMode.FULL_DECODE_ONLY
             or compilation.prefill_cudagraph_capture_token_sizes is not None
-            # An explicit prefill cap means the deployment already chose its own
-            # profile; do not overwrite it.
             or compilation.max_prefill_cudagraph_capture_tokens is not None
-            or not supports_colocated_npu_duplex_preparation()
+            or not supports_colocated_npu_duplex_preparation(device)
         ):
             return
-        # 0.35 rejects the deprecated cudagraph_capture_sizes being set
-        # alongside the new prefill/decode capture fields, and replace()
-        # re-validates the whole config while that deprecated field is still
-        # None. Assign the two fields we own instead: the config is only
-        # consumed after this hook, so nothing observes a half-updated object.
+        compilation = deepcopy(compilation)
         compilation.cudagraph_mode = CUDAGraphMode.FULL
         compilation.prefill_cudagraph_capture_token_sizes = [80, 96, 160, 240, 320, 400]
+        thinker.compilation_config = compilation
         logger.info(
             "MiniCPM-o single-card Duplex Thinker: FULL graphs with prefill buckets %s",
-            thinker.compilation_config.prefill_cudagraph_capture_token_sizes,
+            compilation.prefill_cudagraph_capture_token_sizes,
         )
 
     def validate_client_extra_body(self, extra_body: object) -> None:

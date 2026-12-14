@@ -360,6 +360,7 @@ class _StageEngineValues:
     lora: _LoRAEngineOverrides
     diffusion: _DiffusionEngineOverrides
     compilation_config: Mapping[str, Any] | VllmCompilationConfig | None
+    compilation_config_overridden: bool
     kernel_config: Mapping[str, Any] | KernelConfig | None
     profiler_config: Mapping[str, Any] | VllmProfilerConfig | None
     speculative_config: Mapping[str, Any] | VllmSpeculativeConfig | None
@@ -1981,6 +1982,7 @@ def _stage_engine_values(
         lora=cast(_LoRAEngineOverrides, _select_engine_overrides(engine, lora_engine_fields)),
         diffusion=_DiffusionEngineOverrides(_select_engine_overrides(diffusion_kwargs, _DIFFUSION_STAGE_ENGINE_FIELDS)),
         compilation_config=_copy_value(engine.get("compilation_config")),
+        compilation_config_overridden=bool(stage_cli_overrides and "compilation_config" in stage_cli_overrides),
         kernel_config=_copy_value(engine.get("kernel_config")),
         profiler_config=_copy_value(engine.get("profiler_config")),
         # Same category as the other vLLM config objects above: pass it through
@@ -2052,6 +2054,10 @@ class BaseVllmOmniStageConfig:
     speculative_config: Mapping[str, Any] | None = None
     weight_transfer_config: Mapping[str, Any] | VllmWeightTransferConfig | None = None
     quantization_config: _QuantizationConfigType = None
+
+    @property
+    def compilation_config_overridden(self) -> bool:
+        return getattr(self, "_compilation_config_overridden", False)
 
     @property
     def stage_id(self) -> int:
@@ -2367,7 +2373,7 @@ def _build_stage_config(
         builder = _STAGE_CONFIG_BUILDERS[topology.execution_type]
     except KeyError as exc:
         raise ValueError(f"Unsupported stage execution type: {topology.execution_type!r}") from exc
-    return cast(
+    stage = cast(
         StageConfigType,
         builder(
             pipeline,
@@ -2378,6 +2384,8 @@ def _build_stage_config(
             model=model,
         ),
     )
+    object.__setattr__(stage, "_compilation_config_overridden", engine.compilation_config_overridden)
+    return stage
 
 
 def _build_quantization_config(
