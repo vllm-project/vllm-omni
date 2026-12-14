@@ -801,8 +801,8 @@ def test_multiview_preprocess_checks_shared_prompt_and_camera_captions(fake_cosm
         get_cosmos3_multiview_pre_process_func,
     )
 
-    initialized = []
-    checked = []
+    initialized: list[SimpleNamespace] = []
+    checked: list[str] = []
     fake_cosmos3_guardrails.is_guardrails_enabled = _server_and_request_guardrail_gate
     fake_cosmos3_guardrails.ensure_initialized = initialized.append
     fake_cosmos3_guardrails.check_text_safety = checked.append
@@ -911,7 +911,7 @@ def test_multiview_postprocess_preserves_camera_order_lidar_and_metadata(output_
 def test_multiview_postprocess_releases_converted_view_before_next_camera(monkeypatch, output_type: str) -> None:
     from vllm_omni.diffusion.models.cosmos3 import pipeline_cosmos3_multiview as pipeline_module
 
-    converted_views = []
+    converted_views: list[weakref.ReferenceType] = []
 
     class TrackingVideoProcessor(pipeline_module.VideoProcessor):
         def postprocess_video(self, video, output_type="np"):
@@ -986,14 +986,17 @@ def stub_real_pipeline_init(monkeypatch: pytest.MonkeyPatch):
     class _StubAutoTokenizer:
         @classmethod
         def from_pretrained(cls, *args, **kwargs):
-            return SimpleNamespace()
+            return SimpleNamespace(revision=kwargs.get("revision"))
 
     class _StubDiffusersVAE:
+        revision: str | None
         config = SimpleNamespace(scale_factor_temporal=4, scale_factor_spatial=8)
 
         @classmethod
         def from_pretrained(cls, *args, **kwargs):
-            return cls()
+            vae = cls()
+            vae.revision = kwargs.get("revision")
+            return vae
 
         def to(self, _device):
             return self
@@ -1076,6 +1079,19 @@ def test_pipeline_init_skips_tokenizer_when_sound_disabled(stub_real_pipeline_in
     assert pipeline.transformer.sound_gen is False
     assert not hasattr(pipeline.transformer, "audio_proj_in")
     assert not hasattr(pipeline.transformer, "audio_proj_out")
+
+
+def test_pipeline_init_uses_same_revision_for_components(stub_real_pipeline_init) -> None:
+    from vllm_omni.diffusion.models.cosmos3.pipeline_cosmos3 import Cosmos3OmniDiffusersPipeline
+
+    od_config = _make_od_config(sound_gen=False)
+    od_config.revision = "video-checkpoint"
+    pipeline = Cosmos3OmniDiffusersPipeline(od_config=od_config)
+
+    assert stub_real_pipeline_init.load_config_calls[0]["kwargs"]["revision"] == od_config.revision
+    assert pipeline.tokenizer.revision == od_config.revision
+    assert pipeline.vae.revision == od_config.revision
+    assert pipeline.weights_sources[0].revision == od_config.revision
 
 
 def test_pipeline_init_uses_flow_unipc_with_cosmos3_defaults(stub_real_pipeline_init) -> None:
