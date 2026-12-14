@@ -14,6 +14,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.encoder_instance import
     _connector,
     _consume,
     _cuda_ipc_buffer,
+    _ec_temp_dir,
     _ProducerRuntime,
     _publish,
     _receive,
@@ -153,7 +154,7 @@ def test_vision_call_after_close_never_writes_the_ipc_slot(monkeypatch):
     stage.assert_not_called()
 
 
-def test_serve_loop_survives_unknown_session_and_one_way_release(tmp_path, monkeypatch):
+def test_serve_loop_survives_request_errors_and_one_way_release(tmp_path, monkeypatch):
     monkeypatch.setattr(
         "vllm.platforms.current_platform", SimpleNamespace(device_type="cpu", is_cuda_alike=lambda: False)
     )
@@ -161,10 +162,22 @@ def test_serve_loop_survives_unknown_session_and_one_way_release(tmp_path, monke
     consumer = _connector(str(tmp_path), "ec_consumer")
     encoder = object.__new__(_ProducerRuntime)
     encoder.sessions = {}
+    fail_publish = {"flag": False}
+    orig_save = producer.save_caches
+
+    def maybe_fail_save(*args, **kwargs):
+        if fail_publish["flag"]:
+            fail_publish["flag"] = False
+            raise OSError("tmpfs full")
+        return orig_save(*args, **kwargs)
+
+    producer.save_caches = maybe_fail_save
 
     def encode(requests):
         outputs = []
         for request in requests:
+            if request.batch_feature.get("oom"):
+                raise RuntimeError("CUDA out of memory")
             count = (request.state.audio_past_key_values or 0) + 1
             request.state.audio_past_key_values = count
             outputs.append(torch.full((1, 2), float(count), dtype=torch.float32))
@@ -197,10 +210,19 @@ def test_serve_loop_survives_unknown_session_and_one_way_release(tmp_path, monke
             ok, err = _receive(parent)
             assert ok is False and "ValueError" in err
 
+            _send(parent, ("audio", [("a", 1, {"oom": True})]))
+            ok, err = _receive(parent)
+            assert ok is False and "CUDA out of memory" in err
+
+            fail_publish["flag"] = True
+            _send(parent, ("audio", [("a", 1, {})]))
+            ok, err = _receive(parent)
+            assert ok is False and "tmpfs full" in err
+
             _send(parent, ("audio", [("a", 1, {})]))
             ok, desc = _receive(parent)
             assert ok is True
-            torch.testing.assert_close(_consume(consumer, tmp_path, desc)[0], torch.full((1, 2), 2.0))
+            torch.testing.assert_close(_consume(consumer, tmp_path, desc)[0], torch.full((1, 2), 3.0))
 
             _send(parent, ("release", "a"))
             _send(parent, ("audio", [("a", 1, {})]))
@@ -265,7 +287,7 @@ def test_on_requests_finished_completes_local_cleanup_when_encoder_release_fails
     assert set(released) == {"s1", "s2"}
 
 
-def test_reply_timeout_closes_runtime():
+def test_reply_timeout_and_eof_close_runtime():
     runtime = object.__new__(EncoderConsumerRuntime)
     runtime._lock = RLock()
     runtime._finalize = Mock()
@@ -275,3 +297,27 @@ def test_reply_timeout_closes_runtime():
     with pytest.raises(TimeoutError, match="timed out"):
         runtime._reply()
     runtime._finalize.assert_called_once_with()
+
+    runtime._finalize.reset_mock()
+    peer, eof_channel = Pipe()
+    with eof_channel:
+        peer.close()
+        runtime._channel = eof_channel
+        with pytest.raises(EOFError):
+            runtime._reply()
+    runtime._finalize.assert_called_once_with()
+
+
+def test_ec_temp_dir_falls_back_when_dev_shm_unavailable(tmp_path, monkeypatch):
+    import tempfile
+
+    orig = tempfile.TemporaryDirectory
+
+    def fake_tempdir(*, prefix="", dir=None):
+        if dir == "/dev/shm":
+            raise FileNotFoundError("/dev/shm")
+        return orig(prefix=prefix, dir=str(tmp_path))
+
+    monkeypatch.setattr(tempfile, "TemporaryDirectory", fake_tempdir)
+    with _ec_temp_dir() as directory:
+        assert directory.startswith(str(tmp_path))

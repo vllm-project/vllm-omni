@@ -19,7 +19,7 @@ import tempfile
 import threading
 import traceback
 import weakref
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from math import prod
 from multiprocessing.connection import Connection
@@ -213,14 +213,24 @@ def _close_worker(channel, process, resources):
         resources.close()
 
 
+def _ec_temp_dir():
+    try:
+        return tempfile.TemporaryDirectory(prefix="minicpmo-ec-", dir="/dev/shm")
+    except OSError as exc:
+        logger.warning("MiniCPM-o encoder falling back from /dev/shm to system temp dir: %s", exc)
+        return tempfile.TemporaryDirectory(prefix="minicpmo-ec-")
+
+
 class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
     def __init__(self, stage_model, **kwargs):
         from vllm.platforms import current_platform
 
+        from vllm_omni.platforms import current_omni_platform
+
         super().__init__(stage_model, **kwargs)
         self._lock = threading.RLock()
         resources = ExitStack()
-        self._directory = resources.enter_context(tempfile.TemporaryDirectory(prefix="minicpmo-ec-", dir="/dev/shm"))
+        self._directory = resources.enter_context(_ec_temp_dir())
         self._consumer = _connector(self._directory, "ec_consumer")
         self._ipc_buffer = None
         parent, child = socket.socketpair()
@@ -257,8 +267,9 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
             gpu = str(cuda_get_device_properties(device_index, ("uuid",), init_cuda=True)[0])
             if gpu != producer_gpu:
                 raise RuntimeError(f"MiniCPM-o encoder and PD must share a GPU: {producer_gpu} vs {gpu}")
+            device = torch.device(current_omni_platform.device_type, device_index)
             ipc_resources = resources.enter_context(ExitStack())
-            ipc_buffer, handle = ipc_resources.enter_context(_cuda_ipc_buffer(torch.device("cuda", device_index)))
+            ipc_buffer, handle = ipc_resources.enter_context(_cuda_ipc_buffer(device))
             if ipc_buffer is not None:
                 _send(self._channel, ("open_ipc", handle))
                 if self._reply():
@@ -267,11 +278,14 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
                     logger.info("MiniCPM-o encoder using CUDA IPC for embedding batches")
                 else:
                     ipc_resources.close()
+            free_mem, total_mem = current_omni_platform.get_device_memory(device)
             logger.info(
-                "MiniCPM-o EC consumer pid=%d connected to encoder producer pid=%d GPU=%s",
+                "MiniCPM-o EC consumer pid=%d connected to encoder producer pid=%d GPU=%s (free %.2f / %.2f GiB)",
                 os.getpid(),
                 self._process.pid,
                 gpu,
+                free_mem / (1024**3),
+                total_mem / (1024**3),
             )
         except BaseException:
             self.close()
@@ -285,7 +299,11 @@ class EncoderConsumerRuntime(MiniCPMO45Stage0DuplexRuntime):
         if not self._channel.poll(600):
             self.close()
             raise TimeoutError("MiniCPM-o encoder instance timed out")
-        ok, result = _receive(self._channel)
+        try:
+            ok, result = _receive(self._channel)
+        except (EOFError, BrokenPipeError, ConnectionResetError):
+            self.close()
+            raise
         if not ok:
             raise RuntimeError(f"MiniCPM-o encoder instance failed:\n{result}")
         return result
@@ -403,11 +421,13 @@ def _weights(model_path, revision=None, cache_dir=None):
 def _serve(channel, *, device=None):
     from vllm.platforms import current_platform
 
+    from vllm_omni.platforms import current_omni_platform
+
     from ..minicpmo_4_5_omni_llm import MiniCPMO45OmniLLMForConditionalGeneration, MiniCPMOConfig
 
     settings = _EncoderSettings(**_receive(channel))
     if device is None:
-        device = f"cuda:{settings.device_index}"
+        device = f"{current_omni_platform.device_type}:{settings.device_index}"
         current_platform.set_device(torch.device(device))
     dtype = getattr(torch, settings.dtype)
     config = MiniCPMOConfig.from_dict(settings.hf_config)
@@ -469,14 +489,14 @@ def _serve_loop(channel, runtime, connector, device):
                     operation, payload = "vision", _mapped_vision_inputs(payload, ipc_buffer)
                 try:
                     output = runtime.dispatch(operation, payload)
-                except (KeyError, ValueError):
+                    result = _publish(connector, output, ipc_buffer)
+                except Exception:
                     if uses_input_slot:
-                        torch.accelerator.current_stream(ipc_buffer.device).synchronize()
+                        with suppress(Exception):
+                            torch.accelerator.current_stream(ipc_buffer.device).synchronize()
                     _send(channel, (False, traceback.format_exc()))
                     continue
-                result = _publish(connector, output, ipc_buffer)
                 if uses_input_slot and not isinstance(result[0], dict):
-                    # Empty and EC replies must also finish reading the input slot before reuse.
                     torch.accelerator.current_stream(ipc_buffer.device).synchronize()
             _send(channel, (True, result))
 
