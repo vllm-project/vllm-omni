@@ -1523,27 +1523,11 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         if stopped_running_reqs:
             self.running = remove_all(self.running, stopped_running_reqs)
         if stopped_preempted_reqs:
-            # ``_handle_stopped_request`` re-enqueues a resumable segment as
-            # WAITING_FOR_STREAMING_REQ before this cleanup runs.  A
-            # downstream async-chunk request can have entered the update with
-            # the older WAITING_FOR_CHUNK status, which puts it in
-            # ``stopped_preempted_reqs``; deleting it here would immediately
-            # undo the requeue and the receiver would never poll chunk 1.
-            removable = {
-                request
-                for request in stopped_preempted_reqs
-                if not (
-                    request.resumable
-                    and request.status
-                    in (
-                        RequestStatus.WAITING,
-                        RequestStatus.WAITING_FOR_STREAMING_REQ,
-                    )
-                )
-            }
-            self.waiting.remove_requests(removable)
-            self.kv_holding_waiting.remove_requests(removable)
-            self.deferred_waiting.difference_update(removable)
+            self.waiting.remove_requests(stopped_preempted_reqs)
+            self.kv_holding_waiting.remove_requests(stopped_preempted_reqs)
+            if (async_kv_waiting := getattr(self, "async_kv_waiting", None)) is not None:
+                async_kv_waiting.remove_requests(stopped_preempted_reqs)
+            self.deferred_waiting.difference_update(stopped_preempted_reqs)
 
     def _resume_native_chunk_receiver(self, request: Request) -> bool:
         coordinator = getattr(self, "input_coordinator", None)
@@ -1559,7 +1543,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         self._resume_chunk_receivers.add(request.request_id)
         request._omni_waiting_native_prompt = True
         request.status = RequestStatus.WAITING
-        self._enqueue_waiting_request(request)
         return True
 
     def _resume_downstream_chunk_receiver(self, request: Request) -> None:
@@ -1578,9 +1561,6 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
         request._omni_segment_generation = int(getattr(request, "_omni_segment_generation", 0) or 0) + 1
         self.num_waiting_for_streaming_input -= 1
         request.status = RequestStatus.WAITING
-        self.deferred_waiting.discard(request)
-        self.kv_holding_waiting.remove_requests((request,))
-        self._enqueue_waiting_request(request)
 
     def _aggregate_kv_connector_stats(
         self,
@@ -2051,7 +2031,11 @@ class OmniSchedulerMixin(_SchedulerMixinBase):
             return
         parked = sum(
             1
-            for queue in (getattr(self, "waiting", None), getattr(self, "kv_holding_waiting", None))
+            for queue in (
+                getattr(self, "waiting", None),
+                getattr(self, "kv_holding_waiting", None),
+                getattr(self, "async_kv_waiting", None),
+            )
             if queue
             for request in queue
             if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ

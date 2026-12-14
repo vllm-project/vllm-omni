@@ -465,17 +465,9 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
             and self.chunk_transfer_adapter is not None
             and self.chunk_transfer_adapter.receives_chunks
         ):
-            # Downstream async-chunk stages receive the next segment from the
-            # connector, not from an API StreamingUpdate. Enqueue them as
-            # schedulable before the base class can defer a streaming-input wait.
             request.status = RequestStatus.WAITING
-            self._enqueue_waiting_request(request)
             return False
-        finished = super()._handle_stopped_request(request)
-        if not finished:
-            # The pin no longer enqueues inside the base stop handler.
-            self._enqueue_waiting_request(request)
-        return finished
+        return super()._handle_stopped_request(request)
 
     def _requeue_completed_native_chunks(self) -> None:
         """Return completed native generation chunks to the admission queue.
@@ -976,6 +968,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         # row index from req_ids like the pin's scheduler does.
         req_indices = {req_id: i for i, req_id in enumerate(model_runner_output.req_ids)}
         stopped_preempted_reqs: set[Request] = set()
+        continuing_reqs: list[Request] = []
         for req_id, num_tokens_scheduled in num_scheduled_tokens.items():
             assert num_tokens_scheduled > 0
             request = self.requests.get(req_id)
@@ -1152,6 +1145,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 if finished and self._native_data_plane:
                     self._pending_data_plane_terminal_req_ids.add(req_id)
                 if not finished:
+                    continuing_reqs.append(request)
                     # for streaming input request only
                     if self.chunk_transfer_adapter:
                         self.chunk_transfer_adapter.segment_finished_requests.discard(req_id)
@@ -1162,11 +1156,9 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                             request.request_id,
                             getattr(request, "external_req_id", None),
                         )
-                if status_before_stop == RequestStatus.WAITING_FOR_CHUNK:
-                    stopped_running_reqs.add(request)
+                stopped_running_reqs.add(request)
+                if status_before_stop != RequestStatus.RUNNING:
                     stopped_preempted_reqs.add(request)
-                else:
-                    stopped_running_reqs.add(request)
 
             # Extract sample logprobs if needed.
             if request.sampling_params is not None and request.sampling_params.num_logprobs is not None and logprobs:
@@ -1208,6 +1200,7 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
         for request in self._pending_finish_reqs:
             if request in stopped_running_reqs or request.is_finished():
                 continue
+            status_before_stop = request.status
             request.status = RequestStatus.FINISHED_STOPPED
             if (
                 self._native_data_plane is True
@@ -1222,6 +1215,8 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 request.resumable = False
             finish_reason = request.get_finished_reason()
             finished = self._handle_stopped_request(request)
+            if not finished:
+                continuing_reqs.append(request)
             is_segment_finished = not finished
             kv_transfer_params = None
             ec_transfer_params = None
@@ -1244,12 +1239,16 @@ class OmniGenerationScheduler(OmniSchedulerMixin, VLLMScheduler):
                 is_segment_finished=is_segment_finished,
             )
             stopped_running_reqs.add(request)
+            if status_before_stop != RequestStatus.RUNNING:
+                stopped_preempted_reqs.add(request)
         self._pending_finish_reqs.clear()
 
         self._remove_stopped_requests_from_queues(
             stopped_running_reqs,
             stopped_preempted_reqs,
         )
+        for request in continuing_reqs:
+            self._enqueue_waiting_request(request)
 
         OmniSchedulerMixin._finish_error_requests(self, outputs)
 
