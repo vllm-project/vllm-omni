@@ -109,7 +109,6 @@ def _run_small_ref2va(client: OpenAIClientHandler, seed: int) -> bytes:
 
 
 @pytest.mark.advanced_model
-@pytest.mark.slow
 @pytest.mark.parametrize("omni_server", [_COMBINED_SERVER], indirect=True)
 def test_minimax_h3_dlo_dp2_fl2va(omni_server: OmniServer, openai_client: OpenAIClientHandler) -> None:
     """Validate a complete concurrent DLO/DP2 wave with two FL2VA jobs."""
@@ -118,7 +117,6 @@ def test_minimax_h3_dlo_dp2_fl2va(omni_server: OmniServer, openai_client: OpenAI
 
 
 @pytest.mark.advanced_model
-@pytest.mark.slow
 @pytest.mark.parametrize("omni_server", [_COMBINED_SERVER], indirect=True)
 def test_minimax_h3_dlo_dp2_ref2va(omni_server: OmniServer, openai_client: OpenAIClientHandler) -> None:
     """Validate a complete concurrent DLO/DP2 wave with two image-only Ref2VA jobs."""
