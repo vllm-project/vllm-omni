@@ -365,6 +365,10 @@ class FishSpeechDACDecoder(nn.Module):
 
         q = self._num_codebooks
         codes = codes.to(device=device, dtype=torch.long, non_blocking=True).contiguous()
+        if codes.ndim == 1 and codes.numel() > 0 and codes.numel() % q == 0:
+            # The async-chunk processor ships codebook-major flat codes unless
+            # fish_speech_tensor_codes is enabled; recover [q, frames].
+            codes = codes.reshape(q, -1)
         if codes.ndim != 2 or codes.shape[0] != q:
             logger.warning(
                 "DAC tensor codes must have shape [num_codebooks, frames], got %s for num_codebooks=%d.",

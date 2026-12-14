@@ -1,3 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
+
 """Fish Speech S2 Pro -- Slow AR model (Stage 0).
 
 Uses vLLM's ``Qwen3Model`` as the transformer backbone.  Adds:
@@ -191,6 +194,10 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
         self._num_codebooks = int(self.text_config.num_codebooks)
 
         self.have_multimodal_outputs = True
+        # MRv2: declare current-step MTP so OmniModelState's MTP handling
+        # picks up the existing talker_mtp hook (Fast AR codebook prediction).
+        self.has_talker_mtp = True
+        self.mtp_output_key = ("codes", "audio")
         self.has_preprocess = True
         self.has_postprocess = True
         self.mtp_hidden_size = int(self.text_config.hidden_size)
@@ -270,6 +277,7 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
         im_end_id = 151645
         if im_end_id < vocab:
             semantic_mask[im_end_id] = True
+        self._im_end_id = im_end_id
         self.register_buffer("_semantic_allowed_mask", semantic_mask, persistent=False)
 
         # In-memory LRU cache for DAC-encoded reference audio codes.
@@ -364,6 +372,31 @@ class FishSpeechSlowARForConditionalGeneration(nn.Module):
         return OmniOutput(text_hidden_states=hidden, multimodal_outputs=mm)
 
     # -------------------- preprocess / postprocess --------------------
+
+    def mtp_frame_valid(self, layer0: torch.Tensor) -> torch.Tensor:
+        """A frame is real unless the sampled token ended the turn.
+
+        Unlike qwen3_tts (where the sampled token IS a codec CB0 id),
+        fish's sampled token is a text-vocabulary token while the audio
+        codes come from Fast AR on the hidden state. The logits are
+        masked to semantic tokens + ``im_end`` only, so every sampled
+        token except ``im_end`` produced a real Fast AR frame; the
+        end-of-turn step's Fast AR output must not become audio.
+        """
+        return layer0 != self._im_end_id
+
+    def create_mtp_output_placeholders(self, input_batch, device):
+        """Allocate the codes/validity tensors MRv2's post_sample fills in.
+
+        Called by the MTP state when the sampler path produced no multimodal
+        outputs (models with only the V1 talker_mtp hook). Returns
+        (codes_tensor, validity_tensor) sized for the batch's token span.
+        """
+        num_tokens = int(input_batch.query_start_loc[-1])
+        return (
+            torch.zeros((num_tokens, self._num_codebooks), dtype=torch.long, device=device),
+            torch.zeros(num_tokens, dtype=torch.bool, device=device),
+        )
 
     def preprocess(
         self,
