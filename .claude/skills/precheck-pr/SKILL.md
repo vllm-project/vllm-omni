@@ -117,12 +117,13 @@ Check the most recent commit message (or branch name if no commit yet) against t
 | Diff contains | PR type |
 |---------------|---------|
 | New files under `vllm_omni/model_executor/models/<name>/` | **New Model** |
-| Changes to `vllm_omni/diffusion/` | **Diffusion Model** |
+| Changes to diffusion models, runtime, kernels or effective diffusion settings | **Diffusion Model** |
 | `[Bugfix]` prefix or single-file fix | **Bug Fix** |
 | Perf/benchmark/throughput claims in commit msg or diff | **Performance** |
 | Everything else | **General** |
 
-If multiple rows apply (e.g., a diffusion model is also a new model), union the checklists.
+Combine applicable checklists. A new diffusion model also uses **New Model**.
+An optimization to an existing diffusion path also uses **Performance**.
 
 ### Step 4: Run Checklist
 

@@ -146,7 +146,14 @@ Judgment calls that don't grep cleanly — apply them while reading the diff, no
 
 ## Diffusion Model PRs
 
-Diffusion models live under `vllm_omni/diffusion/`. In addition to the New Model checklist above, verify:
+Use the [diffusion review questions](diffusion-review.md) for the behavior
+affected by the diff, including configuration changes outside
+`vllm_omni/diffusion/`. For existing models, check the integration items
+below where the change affects them.
+
+### Model and pipeline integration
+
+For new diffusion models, apply the New Model checklist above and verify:
 
 - [ ] **Transformer adapter follows contract:** inherits from `nn.Module`, implements `load_weights()`, uses `vllm_omni.diffusion.attention.layer.Attention`
 - [ ] **Pipeline has both offline and online paths:** `forward()` for batch generation, streaming path for online serving
