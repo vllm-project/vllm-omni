@@ -72,3 +72,46 @@ def test_pair_reproduces_the_global_rms_across_two_ranks(monkeypatch):
         )
         assert torch.allclose(out_q, expected_q[..., lo:hi], atol=1e-6)
         assert torch.allclose(out_k, expected_k[..., lo:hi], atol=1e-6)
+
+
+def test_gqa_mismatched_shapes_fall_back_to_two_norms(monkeypatch):
+    """GQA/MQA Q and K differ in the last dim; the pair path must not raise.
+
+    qkv.split yields Q of (..., num_heads * head_dim) and K of
+    (..., num_kv_heads * head_dim), which are unequal whenever
+    num_kv_heads != num_heads. The self-attention forward then takes the two
+    separate norms, so the output must match the pre-merge behaviour exactly.
+    """
+    monkeypatch.setattr(helios_transformer, "get_tensor_model_parallel_world_size", lambda: 1)
+    monkeypatch.setattr(helios_transformer, "tensor_model_parallel_all_reduce", lambda tensor: tensor)
+
+    query = torch.randn(1, 5, 16)
+    key = torch.randn(1, 5, 8)
+    with pytest.raises(ValueError):
+        # The shared-collective helper itself still rejects unequal shapes.
+        helios_transformer.distributed_rms_norm_pair(query, torch.ones(16), key, torch.ones(8), 1e-6)
+
+    norm_q = helios_transformer.DistributedRMSNorm(16)
+    norm_k = helios_transformer.DistributedRMSNorm(8)
+    with torch.no_grad():
+        out_q = norm_q(query)
+        out_k = norm_k(key)
+    assert torch.equal(out_q, _reference(query, norm_q.weight, norm_q.eps))
+    assert torch.equal(out_k, _reference(key, norm_k.weight, norm_k.eps))
+    assert out_q.shape == query.shape and out_k.shape == key.shape
+
+
+def test_equal_shapes_keep_the_single_collective(monkeypatch):
+    """The merged path stays the default when Q and K share a shape."""
+    shapes = []
+    monkeypatch.setattr(helios_transformer, "get_tensor_model_parallel_world_size", lambda: 2)
+    monkeypatch.setattr(
+        helios_transformer,
+        "tensor_model_parallel_all_reduce",
+        lambda tensor: shapes.append(tuple(tensor.shape)) or tensor,
+    )
+    query = torch.randn(1, 5, 16)
+    key = torch.randn(1, 5, 16)
+    out_q, out_k = helios_transformer.distributed_rms_norm_pair(query, torch.ones(16), key, torch.ones(16), 1e-6)
+    assert shapes == [(1, 5, 2)]
+    assert out_q.shape == query.shape and out_k.shape == key.shape

@@ -411,14 +411,20 @@ class HeliosSelfAttention(nn.Module):
         kv_size = self.num_kv_heads * self.head_dim
         query, key, value = qkv.split([q_size, kv_size, kv_size], dim=-1)
 
-        # Both norms share one collective; see distributed_rms_norm_pair.
-        query, key = distributed_rms_norm_pair(
-            query,
-            self.norm_q.weight,
-            key,
-            self.norm_k.weight,
-            self.norm_q.eps,
-        )
+        # MHA (num_kv_heads == num_heads) shares one collective for both norms;
+        # GQA/MQA splits Q and K with different last dims, so fall back to the
+        # two separate norms there. See distributed_rms_norm_pair.
+        if query.shape == key.shape:
+            query, key = distributed_rms_norm_pair(
+                query,
+                self.norm_q.weight,
+                key,
+                self.norm_k.weight,
+                self.norm_q.eps,
+            )
+        else:
+            query = self.norm_q(query)
+            key = self.norm_k(key)
 
         query = query.unflatten(2, (self.num_heads, self.head_dim))
         key = key.unflatten(2, (self.num_kv_heads, self.head_dim))
