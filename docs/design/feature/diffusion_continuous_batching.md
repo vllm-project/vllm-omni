@@ -122,7 +122,11 @@ binds one schedule per batch, plus whether the request sent it. An omitted
 schedule does not share a key with the same ranges sent explicitly, because an
 explicit schedule is checked against the step count while an inherited default
 is not. `[]` never shares a batch with an omitted schedule, and different
-ranges never share.
+ranges never share. The key also holds the request's `attention_sigma_schedule`
+resolved against the service default, because the runner binds one set of
+sigma windows per batch. Sigma windows have no source bit: nothing checks
+explicit windows differently from inherited ones, so an inherited default and
+the same windows sent explicitly share a key, while different windows never do.
 
 Admission is FIFO and conservative. An incompatible request at the front of the
 waiting queue can prevent later compatible requests from joining the current
@@ -193,8 +197,9 @@ denoise forward, then applies scheduler updates per request:
 
 `StepBatchSamplingParamsKey` protects the batched tensor contract. Requests can
 have different total step counts and current step indices, but shape-sensitive,
-CFG-sensitive, LoRA, and `attention_schedule` fields must be compatible. FIFO
-head-of-line blocking also applies here.
+CFG-sensitive, LoRA, `attention_schedule` (with its source), and
+`attention_sigma_schedule` fields must be compatible, resolved as in the
+request-batch key. FIFO head-of-line blocking also applies here.
 
 Chunk-capable pipelines may emit intermediate results. Final-only step
 pipelines emit when the request finishes even if `streaming_output=True`.
@@ -265,10 +270,23 @@ Attention backend capability does **not** restrict heterogeneous scheduling.
 The packed layout can execute through any of the existing attention routes:
 
 - Native multi-document varlen uses `cu_seqlens` to isolate requests.
-- A mask-capable dense backend groups equal image lengths and pads/masks
-  request-level text within each group.
+- A mask-capable dense backend groups documents by image length. Text is
+  padded and masked within each group. When all image lengths match, it
+  reshapes the chunk stream directly into batch rows and concatenates streams
+  without per-document gather/scatter. The key mask is built on first use of
+  this route and cached with the layout. Padded request-stream Q/K/V is zeroed
+  before attention, and padded outputs remain zero. Per-request RoPE and
+  conditioning still run through the packed model boundaries.
+  Outputs from every stream are contiguous before model projections, including
+  request streams whose equal lengths need no mask. This preserves the grouped
+  route's layout across both CFG branches.
 - Other dense paths group exact joint text-plus-image lengths without masks.
   Effective KV quantization policy is included in the varlen capability check.
+
+These routes are selected by backend capability, not accelerator vendor.
+CUDA backends with mask support but no native multi-document varlen support
+also use the dense route. CUDA FlashAttention stays on the native varlen
+route when that capability is available.
 
 Capability probes use the layer's effective backend and spec, including a
 scheduled candidate when one is active. The runner binds the batch's attention

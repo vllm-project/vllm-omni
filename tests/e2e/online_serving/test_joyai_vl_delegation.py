@@ -21,7 +21,7 @@ from tests.helpers.mark import hardware_test
 from vllm_omni.clients.duplex import DuplexClient, EventCollector, SessionConfig
 from vllm_omni.model_executor.models.joyai_vl_interaction.duplex.delegation import delegation_tool_definition
 
-pytestmark = [pytest.mark.advanced_model, pytest.mark.full_model, pytest.mark.omni]
+pytestmark = [pytest.mark.slow, pytest.mark.omni]
 
 #: The answer the application fabricates for the delegated question.
 DELEGATED_ANSWER = "the code is ZB-4471"
@@ -252,7 +252,7 @@ async def run_delegation(url, model, output_dir):
             (output_dir / "delegation-events.json").write_text(json.dumps(collector.events, indent=2), encoding="utf-8")
 
 
-@hardware_test(res={"cuda": ["H100", "B200"]}, num_cards=1)
+@hardware_test(res={"cuda": ["H100", "B200"], "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize(
     "omni_server",
     [joyai_server_params()],

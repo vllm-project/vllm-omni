@@ -300,7 +300,9 @@ def input_audio_duration_ms(event: dict[str, object], payload: dict[str, object]
     if fmt == "pcm_f32le" and isinstance(sample_rate_hz, int) and sample_rate_hz > 0 and isinstance(audio, str):
         # Measured, not decoded: the runner's segments are base64 this process encoded.
         size = base64_decoded_size(audio) or 0
-        return int((size // 4) * 1000 / sample_rate_hz)
+        raw_channels = payload.get("channels", 1)
+        channels = int(raw_channels) if isinstance(raw_channels, int | float) else 1
+        return int((size // 4) * 1000 / sample_rate_hz / max(1, channels))
     return 0
 
 
@@ -312,6 +314,10 @@ def merge_audio_payloads(first: dict[str, object], second: dict[str, object]) ->
         for frame in source
         if isinstance(frame, str) and frame
     ]
+    if first.get("video_frames") and not first.get("audio"):
+        # Coalesce the response, not its committed visual history. A camera
+        # payload has no PCM format; the audio fallback below would drop it.
+        return {**second, "video_frames": merged_frames}
     if (
         first.get("format") == "pcm_f32le"
         and first.get("audio")

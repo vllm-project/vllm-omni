@@ -95,12 +95,12 @@ turn_test_params = [
             model=_MODEL,
             stage_config_path=modify_stage_config(
                 _CI_DEPLOY,
-                updates={"session_mode": "turn"},
-                # The K-step frames are booked by the duplex frame loop only;
-                # the Talker fails closed at load otherwise ("remove the
-                # stage-1 speculative_config from turn sessions"), so a turn
-                # session must not inherit the platform blocks' stage-1
-                # speculative_config.
+                updates={
+                    "session_mode": "turn",
+                    # This smoke test uses the single-frame Talker.
+                    "platforms.npu.stages.1.default_sampling_params.stop_token_ids": [],
+                    "platforms.cuda.stages.1.default_sampling_params.stop_token_ids": [],
+                },
                 deletes={
                     "platforms.npu.stages.1.speculative_config": None,
                     "platforms.cuda.stages.1.speculative_config": None,
@@ -141,21 +141,23 @@ talker_dspark_params = [
         OmniServerParams(
             model=_MODEL,
             stage_config_path=modify_stage_config(
-                get_deploy_config_path("minicpmo_4_5_turn_mrv2.yaml"),
+                get_deploy_config_path("minicpmo_4_5_turn.yaml"),
                 updates={
-                    # modify_stage_config resolves the base chain
-                    # (turn_mrv2 -> turn -> minicpmo_4_5), so the overlay is
-                    # self-contained and needs no base_config re-anchoring.
-                    # The resolved CUDA stage list is [stage 0 (Thinker),
-                    # stage 1 (Talker)]: index 1 is the Talker that owns
-                    # the DSpark draft.
-                    "platforms.cuda.stages.1.speculative_config": {
-                        "method": "dspark",
-                        "model": str(_TALKER_DRAFT_DIR),
-                        "num_speculative_tokens": 7,
-                        "draft_sample_method": "probabilistic",
+                    # Stage 1 is the Talker. Set the draft on the shared stage, not a
+                    # platform overlay, so every platform's Talker verifies drafts.
+                    "stages": {
+                        0: {"default_sampling_params.max_tokens": 64},
+                        1: {
+                            "async_scheduling": True,
+                            "default_sampling_params.stop_token_ids": [],
+                            "speculative_config": {
+                                "method": "dspark",
+                                "model": str(_TALKER_DRAFT_DIR),
+                                "num_speculative_tokens": 7,
+                                "draft_sample_method": "probabilistic",
+                            },
+                        },
                     },
-                    "stages": {0: {"default_sampling_params.max_tokens": 64}},
                 },
             ),
             use_stage_cli=False,
@@ -171,7 +173,7 @@ talker_dspark_params = [
                 "VLLM_LOGGING_CONFIG_PATH": str(_PROMPT_LOGGING_CONFIG_PATH),
             },
         ),
-        id="turn_mrv2_talker_dspark",
+        id="turn_talker_dspark",
     ),
 ]
 
@@ -314,7 +316,7 @@ def test_text_to_audio_001(omni_server, openai_client) -> None:
 
 @pytest.mark.advanced_model
 @pytest.mark.omni
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
 def test_text_to_audio_with_reference_audio(omni_server, openai_client) -> None:
     request_config = {
@@ -340,7 +342,7 @@ def test_text_to_audio_with_reference_audio(omni_server, openai_client) -> None:
 
 @pytest.mark.advanced_model
 @pytest.mark.omni
-@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", test_params, indirect=True)
 def test_text_to_audio_with_default_reference(omni_server, openai_client) -> None:
     request_config = {
@@ -426,13 +428,13 @@ def test_text_to_text_001(omni_server, openai_client) -> None:
 
 @pytest.mark.advanced_model
 @pytest.mark.omni
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 @pytest.mark.usefixtures("minicpmo_talker_draft")
 @pytest.mark.parametrize("omni_server", talker_dspark_params, indirect=True)
 def test_text_to_audio_talker_dspark(omni_server, openai_client) -> None:
     """
-    Test the MRv2 Talker verifying DSpark draft codes in turn sessions.
-    Deploy Setting: turn MRv2 profile, DSpark draft on stage 1
+    Test the Talker verifying DSpark draft codes in turn sessions.
+    Deploy Setting: turn profile, DSpark draft on stage 1
     Input Modal: text
     Output Modal: text + audio
     Input Setting: stream=True

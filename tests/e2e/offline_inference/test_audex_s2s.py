@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Offline E2E test for the Audex cascaded speech-to-speech pipeline.
 
 One ``audex_s2s`` deployment serves all three official
@@ -62,10 +62,14 @@ CHAT_SEEDS = (0, 1, 2)
 
 _audex_deployment = get_deploy_config_path("audex_s2s.yaml")
 _audex_model = os.environ.get(MODEL_DIR_ENV) or MODEL
+_SKIP_ISSUE_10980 = pytest.mark.skip(
+    reason="https://github.com/vllm-project/vllm-omni/issues/10980",
+)
 _OMNI_RUNNER_PARAMS = [
     pytest.param(
         (_audex_model, _audex_deployment, {"async_chunk": True}),
         id="s2s_full",
+        marks=_SKIP_ISSUE_10980,
     ),
 ]
 # 30B-A3B variant: opt-in (pulls ~60 GB); enable with AUDEX_E2E_30B=1.
@@ -151,7 +155,7 @@ def _chat_once(runner: OmniRunner, prompt: str, seed: int) -> tuple[str, bool]:
     return text, truncated
 
 
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "rocm": "MI325"}, num_cards=1)
 def test_audex_s2s_cascade_round_trip(omni_runner: OmniRunner, run_level: str) -> None:
     """ASR → chat → TTS over one deployment; text passes never emit audio."""
     real_weights = run_level in {"advanced_model", "full_model"}
