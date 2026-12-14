@@ -49,6 +49,11 @@ curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
 | `/v1/videos/{video_id}/content` | `GET` | Download generated content; `variant=video` (default) returns the MP4, `variant=lidar` returns a job's numeric LiDAR file when its record carries a `lidar` descriptor |
 | `/v1/videos/{video_id}` | `DELETE` | Delete a video job and stored output |
 
+Use the `id` returned by `POST /v1/videos` as `{video_id}`. Video jobs require a
+single API worker. Restarting the server clears the job records, so status
+and download requests for previous IDs return HTTP 404. MiniMax H3 can still
+use or delete persisted continuation sources when `latent_cache_dir` is set.
+
 ### Request Parameters
 
 `POST /v1/videos` and `POST /v1/videos/sync` accept `multipart/form-data`.

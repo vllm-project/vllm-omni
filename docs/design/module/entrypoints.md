@@ -130,6 +130,31 @@ return HTTP 503 before reaching the engine. Diffusion image models also support
 image generation through Chat Completions. Segmentation and depth routes check
 their own model capabilities.
 
+Image and video generation expose asynchronous jobs at `/v1/images` and
+`/v1/videos`. The synchronous endpoints remain `/v1/images/generations` and
+`/v1/videos/sync`. Both job APIs require a single API worker because
+`stores.JOB_STORE` and `stores.JOB_TASKS` are process-local. Each route checks
+the job type before accessing a record. Lists filter by type before pagination.
+Video continuation rejects image jobs and unfinished video jobs. With a
+configured latent cache directory, a persisted clip and its completion marker
+can supply a continuation source after a restart.
+
+`generation_jobs.py` handles registration and rollback, status updates, errors,
+pagination, downloads, and deletion. Diffusion scheduler admission marks a job
+`in_progress`. Image pipelines without admission events mark it when generation
+starts. Image jobs save the synchronous response as JSON, an image file, or a
+ZIP archive. Video generation handles encoding, upload cleanup, metrics, and
+optional LiDAR output. Jobs reach `completed` and 100% progress after all output
+writes finish.
+
+Cancellation waits for pending writes before removing partial files. Deletion
+rechecks the job after the engine abort in case generation finished meanwhile.
+If the engine cannot confirm cancellation, active image jobs remain available
+for a DELETE retry (HTTP 409). Video jobs retain best-effort cancellation.
+The storage expiration callback removes records for expired files. If cleanup
+of a video's persisted latents fails, it retains the failed record for a
+deletion retry. Restarting the server clears all in-memory job records.
+
 Diffusion pipelines can declare additional output modalities alongside their
 default output. LingBot Video serves both images and videos; its image requests
 must set `num_frames=1` to override shared video defaults. LingBot World retains
