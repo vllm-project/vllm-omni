@@ -23,6 +23,11 @@
 #   On a slower GPU class, lower max_num_seqs (e.g. 4) and/or codec_chunk_frames
 #   first. Raising connector_get_sleep_s also relaxes the consumer's polling
 #   cadence, but trades against TTFP — keep it as a last resort.
+#
+# Code2Wav admission: the stage keeps per-request state (streaming HiFT state,
+# reference conditioning) until a stream completes, so a stream parked between
+# talker chunks keeps its code2wav slot. Code2Wav runs at most max_num_seqs
+# live streams; a later stream waits for one to finish.
 pipeline: cosyvoice3
 async_chunk: true
 connectors:
