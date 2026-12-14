@@ -32,13 +32,21 @@ consequences are worth stating plainly:
   session, and why R-SWA -- the one upstream type that can -- is not usable on a
   FlashAttention-3 Stage 0.
 
-What the sliding-window spec is then for is sizing. ``SlidingWindowSpec`` is the
-only attention type in vLLM whose ``max_admission_blocks_per_request`` bounds a
-request at its window rather than at ``max_model_len``, which is what lets
-``max_sessions`` concurrent streams share a Stage 0 that advertises a 40k-token
-context. Its own eviction is overridden to stay inert: a masked free and a
-compaction must not race for the same pages, so the gap is freed by
+What the sliding window is then for is sizing. A sliding-window manager is the
+only allocation policy in vLLM whose ``max_admission_blocks`` bounds a request at
+its window rather than at ``max_model_len``, which is what lets ``max_sessions``
+concurrent streams share a Stage 0 that advertises a 40k-token context. Its own
+eviction is overridden to stay inert: a masked free and a compaction must not
+race for the same pages, so the gap is freed by
 :meth:`MiniCPMO45DuplexWindowManager.reanchor_block_table` and nothing else.
+
+vLLM 0.35 split that policy from the layout: a layer reports a
+``KVCacheLayerConfig`` -- a plain physical ``AttentionSpec`` plus a
+``ManagerConfig`` naming the manager and its window -- through
+``Attention.get_kv_cache_config``, and the worker reads the mask reach from the
+manager (``KVCacheGroup.sliding_window_reach``), not from the spec. So the layer
+change below overrides that hook, and :func:`duplex_window_layer_config` keeps
+upstream's physical layout while swapping in the duplex spec and manager.
 
 Reuse, not reimplementation
 ---------------------------
@@ -71,14 +79,15 @@ neighboring ``test_window_wiring.py`` checks :func:`rotate_cached_keys`
 against attention and BF16 rotation references.
 ``tests/worker_v2/test_minicpmo_duplex_block_table.py`` exercises MRv2's actual
 GPU block-table gather across the allocation bound and after compaction. The
-spec disables ordinary sliding-window masking: that bound sizes admission,
-but does not authorize the worker to hide the manager's retained pages.
+manager reports a dense reach, which disables ordinary sliding-window masking:
+that bound sizes admission, but does not authorize the worker to hide the
+manager's retained pages.
 
 Wiring, in the order the pieces get used
 ----------------------------------------
-1. Model module: import this module for its spec registration, call
+1. Model module: call
    :func:`install_duplex_window_layers` on the Stage 0 backbone right after
-   ``init_vllm_registered_model`` so the profiler sees the windowed spec, and run
+   ``init_vllm_registered_model`` so the profiler sees the windowed config, and run
    :func:`validate_duplex_window_install` as the startup assertion.
 2. Scheduler: an append becomes an ordinary session *extension*, so
    ``_update_request_as_session`` runs instead of ``_replace_streaming_session``
@@ -103,12 +112,13 @@ from __future__ import annotations
 import functools
 import time
 from collections.abc import Iterable, Mapping
+from dataclasses import fields as dataclass_fields
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import torch
-from vllm.v1.kv_cache_interface import KVCacheSpec, SlidingWindowSpec
-from vllm.v1.kv_cache_spec_registry import register_kv_cache_spec
+from vllm.v1.core.single_type_kv_cache_manager import SlidingWindowManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheLayerConfig, ManagerConfig
 
 from vllm_omni.core.sched.window_policy import WindowCut, WindowOperation, duplex_window_replay_enabled
 from vllm_omni.engine.duplex.contracts import parse_duplex_resource_request_id
@@ -219,8 +229,23 @@ class MiniCPMO45DuplexWindowManager(ChunkWindowManager):
     :meth:`compact_block_table` for the deletion itself. Overridden: the
     automatic eviction, which for this model would free a head the session still
     has to attend. It is inert rather than removed so that admission, which reads
-    the same spec, still sees a bounded request.
+    the same window from the inherited ``Params``, still sees a bounded request.
     """
+
+    @classmethod
+    def sliding_window_reach(cls, config: ManagerConfig) -> int:
+        """Disable MRv2's ordinary sliding-window block-table masking.
+
+        Zero is the dense value: BlockTables then preserves the manager's
+        complete table. ``Params.sliding_window`` is an admission bound, not an
+        attention mask: only this manager may remove history, retaining sink
+        pages and reanchoring the remaining positions. Sessions with windowing
+        off can also exceed that bound, and masking their leading blocks would
+        silently lose live context. ``max_admission_blocks`` reads the params
+        directly, so the bound itself is unaffected.
+        """
+        del config
+        return 0
 
     def get_num_skipped_tokens(self, num_computed_tokens: int) -> int:
         """Never free behind the compaction's back."""
@@ -297,36 +322,23 @@ class MiniCPMO45DuplexWindowManager(ChunkWindowManager):
         )
 
 
-@register_kv_cache_spec(manager_class=MiniCPMO45DuplexWindowManager, uniform_type_base_spec=None)
 class MiniCPMO45DuplexWindowSpec(ChunkWindowSpec):
-    """A :class:`ChunkWindowSpec` that resolves to the duplex manager above.
+    """A :class:`ChunkWindowSpec` carrying the chunk/sink geometry the manager reads.
 
-    Adds no fields. Registration exists only because dispatch walks the spec's
-    MRO, so an unregistered subclass silently keeps the parent manager and the
-    trim entry point is never reachable.
+    Adds no fields. The manager is named by the layer's ``ManagerConfig`` (see
+    :func:`duplex_window_layer_config`).
     """
 
-    @property
-    def num_retained_tokens(self) -> int:
-        """Disable MRv2's ordinary sliding-window block-table masking.
 
-        Zero tells BlockTables to preserve the manager's complete table. Our
-        sliding_window is an admission bound, not an attention mask: only the
-        duplex manager may remove history, retaining sink pages and reanchoring
-        the remaining positions. Sessions with windowing off can also exceed
-        that bound. Masking their leading blocks silently loses live context.
-        """
-        return 0
-
-
-def duplex_window_spec(geometry: DuplexWindowGeometry, layer_spec: SlidingWindowSpec) -> MiniCPMO45DuplexWindowSpec:
-    """Re-express a layer's sliding-window spec as the duplex one.
+def duplex_window_spec(geometry: DuplexWindowGeometry, layer_spec: AttentionSpec) -> MiniCPMO45DuplexWindowSpec:
+    """Re-express a layer's physical spec as the duplex one.
 
     ``layer_spec`` is what an upstream ``Attention`` reports once it has a
-    sliding window. Its ``block_size`` was chosen by the kernel, not by
-    ``--block-size``, so every count below is in the pages the cache will
-    actually use -- and it has to be the pages the planner counts in too, or
-    ``plan.sink_blocks`` and ``spec.sink_chunks`` describe different tables.
+    sliding window: a plain ``AttentionSpec``. Its ``block_size`` was chosen by
+    the kernel, not by ``--block-size``, so every count below is in the pages
+    the cache will actually use -- and it has to be the pages the planner counts
+    in too, or ``plan.sink_blocks`` and ``spec.sink_chunks`` describe different
+    tables.
     """
     if layer_spec.block_size != geometry.block_size:
         raise ValueError(
@@ -339,14 +351,12 @@ def duplex_window_spec(geometry: DuplexWindowGeometry, layer_spec: SlidingWindow
     # attended, short enough that the allocator admits a session by what it
     # holds rather than by max_model_len.
     bound = align_up(resident_bound(geometry), block_size)
+    # Everything upstream decided about the page (packing, padding,
+    # quantisation, sharding) is carried over as it is; only the window fields
+    # are this module's.
+    physical = {field.name: getattr(layer_spec, field.name) for field in dataclass_fields(AttentionSpec)}
     return MiniCPMO45DuplexWindowSpec(
-        block_size=block_size,
-        num_kv_heads=layer_spec.num_kv_heads,
-        head_size=layer_spec.head_size,
-        head_size_v=layer_spec.head_size_v,
-        dtype=layer_spec.dtype,
-        kv_quant_mode=layer_spec.kv_quant_mode,
-        page_size_padded=layer_spec.page_size_padded,
+        **physical,
         sliding_window=bound,
         chunk_size=block_size,
         window_chunks=bound // block_size,
@@ -355,16 +365,45 @@ def duplex_window_spec(geometry: DuplexWindowGeometry, layer_spec: SlidingWindow
     )
 
 
+def duplex_window_layer_config(geometry: DuplexWindowGeometry, layer_config: KVCacheLayerConfig) -> KVCacheLayerConfig:
+    """Re-express an upstream sliding-window layer config as the duplex one.
+
+    Upstream's config is edited rather than rebuilt, so its draft flag and its
+    remaining manager params survive. Two things change: the spec becomes the
+    duplex spec, whose chunk/sink fields :class:`ChunkWindowManager` reads when
+    it frees and compacts, and the manager becomes the duplex manager.
+
+    The window is also moved from ``resident_bound(geometry)`` to the spec's
+    page-aligned bound. Admission holds ``cdiv(window - 1 + in_flight, block) +
+    1`` blocks, and the unaligned window comes out one block short of the
+    aligned one whenever ``in_flight`` is a whole number of pages, so the
+    aligned value is what keeps the pool sized as it was before the policy
+    moved off the spec.
+    """
+    spec = duplex_window_spec(geometry, layer_config.spec)
+    manager_config = layer_config.manager_config
+    return replace(
+        layer_config,
+        spec=spec,
+        manager_config=replace(
+            manager_config,
+            manager_cls=MiniCPMO45DuplexWindowManager,
+            params=replace(manager_config.params, sliding_window=spec.sliding_window),
+        ),
+    )
+
+
 def install_duplex_window_layers(model: torch.nn.Module, *, geometry: DuplexWindowGeometry) -> list[str]:
     """Point a decoder's attention layers at :class:`MiniCPMO45DuplexWindowSpec`.
 
     Stage 0 builds its backbone through ``init_vllm_registered_model`` on a
     Qwen3/Qwen2 text config, so its layers are stock vLLM ``Attention`` modules
-    reporting ``FullAttentionSpec``. ``RSWAAttention`` shows the way to change
-    that without a model file: the only difference is what ``get_kv_cache_spec``
-    returns. So each layer is re-classed and given the two attributes its
-    override reads -- the window length that makes the parent emit a
-    sliding-window spec at all, and the geometry that turns it into this one.
+    reporting a full-attention config. ``RSWAAttention`` shows the way to change
+    that without a model file: the only difference is what
+    ``get_kv_cache_config`` returns. So each layer is re-classed and given the
+    two attributes its override reads -- the window length that makes the parent
+    emit a sliding-window config at all, and the geometry that turns it into
+    this one.
 
     The window length is ``resident_bound(geometry)``, and it exists for sizing
     only. The layer's ``impl`` was built before this call with no window, and
@@ -396,22 +435,25 @@ def install_duplex_window_layers(model: torch.nn.Module, *, geometry: DuplexWind
 
 @functools.lru_cache(maxsize=1)
 def _duplex_window_attention_class():
-    """``Attention`` that reports the duplex spec instead of a plain one.
+    """``Attention`` that reports the duplex layer config instead of a plain one.
 
     Subclassing at call time leaves upstream in charge of the parts that are the
     backend's business -- the kernel-chosen block size, page padding,
-    quantisation mode -- and converts only the class of the result.
+    quantisation mode -- and converts only the spec class and the manager of
+    the result.
     """
     from vllm.model_executor.layers.attention import Attention
 
     class MiniCPMO45DuplexWindowAttention(Attention):
         _duplex_window_geometry: DuplexWindowGeometry
 
-        def get_kv_cache_spec(self, vllm_config) -> KVCacheSpec | None:
-            spec = super().get_kv_cache_spec(vllm_config)
-            if spec is None or not isinstance(spec, SlidingWindowSpec) or isinstance(spec, ChunkWindowSpec):
-                return spec
-            return duplex_window_spec(self._duplex_window_geometry, spec)
+        def get_kv_cache_config(self, vllm_config) -> KVCacheLayerConfig | None:
+            config = super().get_kv_cache_config(vllm_config)
+            # Anything but upstream's plain sliding window (no cache at all, or
+            # a draft layer's own manager) is not this module's to re-express.
+            if config is None or config.manager_cls is not SlidingWindowManager:
+                return config
+            return duplex_window_layer_config(self._duplex_window_geometry, config)
 
     return MiniCPMO45DuplexWindowAttention
 
