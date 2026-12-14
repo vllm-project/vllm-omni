@@ -39,6 +39,7 @@ class MindIEParallelResource:
         device: torch.device,
         rf: RainFusionConfig,
         cp_group: dist.ProcessGroup | None,
+        ring_degree: int = 1,
     ):
         self.device = device
         self.config = config = rf.parallel
@@ -54,6 +55,7 @@ class MindIEParallelResource:
             optimize_attention_pipeline=config.optimize_attention_pipeline,
             bsa_backend=rf.bsa_backend,
             quantized_comm=config.quantized_comm,
+            **({"ring_degree": ring_degree} if ring_degree > 1 else {}),
         )
         self.failed = False
         self.active = False
@@ -121,10 +123,16 @@ def supports_mindiesd_ulysses(strategy) -> bool:
     coordinator = ulysses._sp_group
     if hybrid and (strategy._sp_group is not coordinator or coordinator.ulysses_group is not ulysses._ulysses_pg):
         return False
+    if coordinator.ring_world_size > 1 and (
+        hybrid
+        or getattr(coordinator, "ring_group", None) is None
+        or coordinator.ulysses_world_size <= 1
+        or coordinator.ulysses_group is not ulysses._ulysses_pg
+    ):
+        return False
     return (
         get_ulysses_mode(default="strict") == "strict"
         and ulysses._ulysses_pg is not None
-        and coordinator.ring_world_size == 1
         and (
             coordinator.allgather_world_size > 1
             and coordinator.ulysses_world_size > 1
@@ -180,7 +188,9 @@ def _validate_mindiesd_parameters(attention, query, key, value, metadata, resolv
         return None
     ulysses = strategy._ulysses if strategy.name == "ulysses_allgather_kv" else strategy
     coordinator = ulysses._sp_group
-    cp_group = coordinator.allgather_group if coordinator.allgather_world_size > 1 else None
+    cp_group = coordinator.ring_group if coordinator.ring_world_size > 1 else None
+    if coordinator.allgather_world_size > 1:
+        cp_group = coordinator.allgather_group
     world = dist.get_world_size(ulysses._ulysses_pg)
     if world <= 1 or query.shape[2] % world:
         return None
@@ -197,6 +207,10 @@ def _validate_mindiesd_parameters(attention, query, key, value, metadata, resolv
             raise ValueError("CP x Ulysses requires globally pre_rearranged=True input shards")
         if query.shape[-1] != 128 or dist.get_world_size() != world * cp_size:
             raise ValueError("MindIE CP x Ulysses requires D128 and one complete sequence world")
+        if coordinator.ring_world_size > 1:
+            capacity = world * query.shape[1]
+            if capacity % 128 or plan.used_len <= (cp_size - 1) * capacity:
+                raise ValueError("MindIE Ring requires whole 128-row CP segments with valid rows in each segment")
     if precision == "mxfp8" and query.shape[-1] != 128:
         raise ValueError("native MXFP8 BSA requires head_dim=128")
     return impl, coordinator, ulysses._ulysses_pg, cp_group, plan, pre_rearranged
@@ -227,9 +241,12 @@ def try_distributed_sparse_attention(
     if not spans:
         assert plan.latent_shape is not None
         spans = [{"start": plan.prefix_len, "latent_shape": list(plan.latent_shape)}]
+    cache_key = ("mindiesd", group, cp_group, query.device, rf.sparse_type, rf.precision, rf.bsa_backend)
+    if coordinator.ring_world_size > 1:
+        cache_key += ("ring", coordinator.ring_world_size)
     resource = coordinator.resources.get_or_create(
-        ("mindiesd", group, cp_group, query.device, rf.sparse_type, rf.precision, rf.bsa_backend),
-        lambda: MindIEParallelResource(group, query.device, rf, cp_group),
+        cache_key,
+        lambda: MindIEParallelResource(group, query.device, rf, cp_group, coordinator.ring_world_size),
     )
     if resource.config != rf.parallel:
         raise RuntimeError("MindIE parallel configuration must agree across layers sharing a communicator/device")
