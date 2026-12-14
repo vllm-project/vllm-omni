@@ -905,3 +905,32 @@ def test_outer_wrapper_forwards_on_requests_finished():
     wrapper.model = _Inner()
     wrapper.on_requests_finished({"req-1", "req-2"})
     assert finished == [{"req-1", "req-2"}]
+
+
+def test_npu_enables_device_spk_by_default(monkeypatch, tmp_path):
+    import vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav as mod
+    from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import (
+        StepAudio2Token2WavForConditionalGeneration,
+    )
+
+    model_dir = tmp_path / "Step-Audio-2-mini"
+    (model_dir / "token2wav").mkdir(parents=True)
+    monkeypatch.delenv("STEP_AUDIO2_TOKEN2WAV_DEVICE_SPK", raising=False)
+    monkeypatch.delenv("STEP_AUDIO2_TOKEN2WAV_TRT", raising=False)
+
+    fake_npu = SimpleNamespace(is_cuda=lambda: False, is_npu=lambda: True)
+    monkeypatch.setattr("vllm_omni.platforms.current_omni_platform", fake_npu)
+
+    device_spk_calls: list[bool] = []
+    monkeypatch.setattr(
+        mod.StepAudio2Token2WavCore,
+        "enable_device_spk_embedding",
+        lambda self, *, use_trt=True: device_spk_calls.append(use_trt),
+    )
+
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(model=str(model_dir), dtype=torch.bfloat16, hf_config=SimpleNamespace()),
+        device_config=SimpleNamespace(device="cpu"),
+    )
+    StepAudio2Token2WavForConditionalGeneration(vllm_config=cfg)
+    assert device_spk_calls == [False]

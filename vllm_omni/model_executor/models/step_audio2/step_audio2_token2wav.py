@@ -1138,7 +1138,8 @@ class StepAudio2Token2WavCore(nn.Module):
         """
         if not batch_items:
             return []
-        if len(batch_items) == 1 or not use_batched_cfm:
+        estimator = self.flow.decoder.estimator
+        if len(batch_items) == 1 or not use_batched_cfm or not self._can_batch_cfm(estimator, 2, 0, 0):
             return [
                 self.stream_chunk_for(tokens, prompt_wav=prompt_wav, last_chunk=last_chunk, state=state)
                 for tokens, prompt_wav, last_chunk, state in batch_items
