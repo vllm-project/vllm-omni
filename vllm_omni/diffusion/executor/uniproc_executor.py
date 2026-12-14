@@ -102,6 +102,8 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
         reply rank is named, a one-element list otherwise).
         """
         self._ensure_open()
+        worker = self.driver_worker
+        assert worker is not None  # _ensure_open raised otherwise
         if timeout is not None and not self._warned_about_timeout:
             self._warned_about_timeout = True
             logger.info(
@@ -109,7 +111,7 @@ class UniProcDiffusionExecutor(DiffusionExecutor):
                 "the worker runs on the calling thread, so a hung call blocks it."
             )
         try:
-            result = self.driver_worker.execute_method(method, *(args or ()), **(kwargs or {}))
+            result = worker.execute_method(method, *(args or ()), **(kwargs or {}))
             if isinstance(result, DiffusionOutput):
                 result._record_device_ready()
             elif isinstance(result, RunnerOutput):
