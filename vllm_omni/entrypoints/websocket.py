@@ -37,7 +37,6 @@ class WebSocketTransport:
         except TimeoutError:
             raise
         except OSError as exc:
-            # ASGI servers can report a closed connection directly on send.
             self._disconnected = True
             raise WebSocketDisconnect(code=1006) from exc
         except RuntimeError as exc:
@@ -70,7 +69,7 @@ class WebSocketTransport:
             await self._websocket.send_bytes(payload)
 
     async def close(self, *, code: int, reason: str) -> None:
-        # A failed send can leave the reader open. Let the endpoint close it.
+        """Close the socket even if a failed send already marked it disconnected."""
         self._disconnected = True
         await self._websocket.close(code=code, reason=reason)
 

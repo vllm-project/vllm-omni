@@ -185,7 +185,9 @@ class OmniDuplexSessionHandler:
         envelope = RealtimeEnvelope.from_query_params(websocket.query_params)
 
         transport = WebSocketTransport(websocket)
-        send_json = transport.send_json
+
+        async def send_json(payload: Mapping[str, object]) -> None:
+            await transport.send_json(dict(payload))
 
         attachment: _Attachment | None = None
         pending_command: dict[str, object] | None = None
