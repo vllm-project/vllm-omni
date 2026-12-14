@@ -110,6 +110,17 @@ The adapter uses the existing generic Omni model states and does not change
 attention. NPU execution requires an Ascend runtime matching the repository's
 vLLM version; the retained v0.33 NPU image is not qualified for vLLM 0.34.
 
+### AR rollout metadata in Python
+
+For two-stage image generation, read
+`result.multimodal_output["metadata"]["text"]` on the final image result.
+`ar_prompt_token_ids` and `ar_generated_token_ids` preserve the original
+AR sequence, including structural tokens that disappear from `ar_generated_text`.
+To also get `ar_generated_logprobs`, set `logprobs=0` on the AR stage's
+`SamplingParams` and use `FINAL_ONLY` or `CUMULATIVE` output. Each value
+corresponds to the generated ID at the same position. The field is absent
+when the AR stage supplies no logprobs or only a partial history.
+
 ### Shared T2I/IT2I offline examples
 
 Text-to-image and image-editing route through the shared task examples, with

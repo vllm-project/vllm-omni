@@ -146,6 +146,13 @@ use those generated IDs for CoT sections, then build the uncached image suffix
 with the existing template. Decoding and re-encoding generated text is not an
 identity operation, even when the token count stays the same.
 
+Both request and step execution return the same AR token IDs in the image
+result's `multimodal_output["metadata"]["text"]`. The generated IDs retain
+structural tokens after the display text ends. When the bridge receives a
+complete logprob history, it selects one value per sampled token ID. A
+partial history cannot reconstruct the rollout and is omitted. This metadata
+belongs to the Python result and does not extend the HTTP output allowlist.
+
 Before importing AR KV, the conditional prefix must match the original AR
 sequence token by token. Dense reuse is bounded by the actual key and value
 coverage of every decoder layer; native transfer uses confirmed computed-token
