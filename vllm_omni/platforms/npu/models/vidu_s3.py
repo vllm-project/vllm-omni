@@ -81,8 +81,6 @@ def _a5_groupwise_int8(
 
     groups = weight.shape[1]
     unit_scale = torch.ones(n, dtype=torch.float32, device=quantized.device)
-    # Bound INT32 partials to 512 MiB (or a single large projection) and
-    # apply FP32 scales in the same 64 MiB reduction tiles as the A5 baseline.
     max_groups = min(groups, 1024, max(1, (128 << 20) // (m * n)))
     reduce_step = min(max_groups, max(1, (16 << 20) // (m * n)))
     batch = groups if groups == max_groups else (max_groups // reduce_step) * reduce_step

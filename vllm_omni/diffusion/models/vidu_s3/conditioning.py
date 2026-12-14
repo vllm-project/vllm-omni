@@ -541,8 +541,6 @@ class _ExplicitPadConv1d(nn.Conv1d):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.device.type != "cpu":
             return super().forward(x)
-        # oneDNN's SVE-256 kernel can corrupt the DAC's dilation-9 convolution
-        # with implicit padding. Padding the time axis first preserves its values.
         pad = self.padding[0]
         return F.conv1d(F.pad(x, (pad, pad)), self.weight, self.bias, self.stride, 0, self.dilation, self.groups)
 

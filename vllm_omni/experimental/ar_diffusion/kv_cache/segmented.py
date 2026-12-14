@@ -279,7 +279,6 @@ class ARDiffusionSegmentedKVState:
         end = start + pending.slots.numel()
         key_rows, value_rows = key[start:end], value[start:end]
         if start and key.device.type == "npu":
-            # aclnnInplaceIndexCopy can reject a contiguous source with a nonzero storage offset.
             key_rows, value_rows = key_rows.clone(), value_rows.clone()
         self.cache._k_pools[layer_idx].index_copy_(0, pending.slots, key_rows)
         self.cache._v_pools[layer_idx].index_copy_(0, pending.slots, value_rows)
