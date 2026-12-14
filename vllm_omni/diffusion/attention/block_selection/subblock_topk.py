@@ -181,8 +181,8 @@ def _pool_kernel(
     scale,
 ):
     """Mean-pool token sub-blocks in the input dtype, masking token and head tails."""
-    cell = tl.program_id(0)
-    batch_head = tl.program_id(1)
+    cell = tl.program_id(0).to(tl.int64)
+    batch_head = tl.program_id(1).to(tl.int64)
     b = batch_head // heads
     h = batch_head % heads
     offs_t = cell * subblock_size + tl.arange(0, subblock_size)
@@ -254,9 +254,9 @@ def _score_kernel(
     block_d: tl.constexpr,
     heads_per_kv: tl.constexpr,
 ):
-    pid_m = tl.program_id(0)
-    pid_n = tl.program_id(1)
-    pid_l = tl.program_id(2)
+    pid_m = tl.program_id(0).to(tl.int64)
+    pid_n = tl.program_id(1).to(tl.int64)
+    pid_l = tl.program_id(2).to(tl.int64)
 
     offs_m = pid_m * block_m + tl.arange(0, block_m)
     offs_n = pid_n * block_n + tl.arange(0, block_n)
@@ -353,7 +353,7 @@ def _fused_scores(qp, kp, out, *, n_k, n_valid, n_q, m_valid, heads_per_kv=1):
 @triton.jit
 def _topk_kernel(scores_ptr, output_ptr, columns, topk, block_size: tl.constexpr):
     """Select the exact score budget, breaking cutoff ties by column index."""
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, block_size)
     valid = offs < columns
     scores = tl.load(scores_ptr + row * columns + offs, mask=valid, other=-float("inf")).to(tl.float32)
