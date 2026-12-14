@@ -110,7 +110,14 @@ Note: Pre-built wheels are currently available for vLLM-Omni 0.11.0rc1, 0.12.0rc
 
     --8<-- "docs/getting_started/installation/gpu/musa.inc.md:build-docker"
 
-## Check an existing Hygon BW1000 environment
+## Troubleshoot Hygon BW1000 startup and verify image generation
+
+If Omni fails before the first image request, check device discovery and
+HIP library loading before debugging the model. On the tested BW1000,
+the vendor HCU adapter provided vLLM's `HcuPlatform` and Omni selected
+`RocmOmniPlatform` automatically. No platform override was needed.
+
+### Check device discovery and HIP on BW1000
 
 Use this check before loading a model in a vendor DTK environment. It was
 tested on one BW1000 (`gfx936`) with DTK 26.10, the vendor builds of
@@ -145,7 +152,8 @@ device = current_omni_platform.get_torch_device(0)
 props = torch.cuda.get_device_properties(device)
 print(device, props.name, props.gcnArchName, props.total_memory)
 x = torch.ones((32, 32), device=device, dtype=torch.float16)
-assert x.is_cuda and (x @ x).eq(32).all().item()
+if not x.is_cuda or not (x @ x).eq(32).all().item():
+    raise RuntimeError("Expected FP16 matrix multiplication on the DCU to return all 32s")
 print("DCU matmul passed")
 PY
 ```
@@ -164,8 +172,9 @@ a CLIP text encoder, a conditional UNet, a VAE and a DDIM scheduler. The
 by your checkpoint.
 
 In the same environment, check that `rocminfo` lists a compute unit count.
-If it reports that `lsmod` is missing, make the distribution's `kmod`
-utilities available in the container. Start the server on loopback.
+If `lsmod` is missing, `rocminfo` can fail to report the count and LightOP
+can fail during startup. Make the distribution's `kmod` utilities available
+in the container and rerun `rocminfo` before retrying Omni. Start the server on loopback.
 Omit `--enforce-eager` because the tested Diffusers backend rejects it.
 
 ```bash
