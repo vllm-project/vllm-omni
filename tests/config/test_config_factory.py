@@ -1896,9 +1896,7 @@ stages:
         assert not extra["codec_chunk_ramp"] and not extra["talker_first_audio"]
         for opt in (
             "atomic_chunk_shm",
-            "talker_batch_decode",
             "talker_compact_frames",
-            "batch_sampled_embeddings",
             "inline_short_text",
         ):
             assert extra[opt] and not default.get(opt)

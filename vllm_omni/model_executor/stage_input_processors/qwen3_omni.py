@@ -1078,6 +1078,14 @@ def _last_codec_row(codes: Any) -> torch.Tensor | None:
     return codes[-1:].to(torch.long).clone()
 
 
+def _fixed_chunk_window(length: int, segment_chunk_id: int, initial: int, steady: int) -> tuple[int, int]:
+    if initial <= 0:
+        return length, steady
+    if segment_chunk_id == 0:
+        return length, initial
+    return length - initial, steady
+
+
 def talker2code2wav_async_chunk(
     transfer_manager: Any,
     multimodal_output: OmniPayload | dict[str, Any],
@@ -1189,11 +1197,9 @@ def talker2code2wav_async_chunk(
     # The transport chunk ID stays monotonic for the lifetime of the request.
     segment_counts = getattr(transfer_manager, "ramp_chunk_count", None)
     segment_chunk_id = chunk_id if segment_counts is None else segment_counts.get(request_id, 0)
-    if configured_initial_chunk_size > 0:
-        if segment_chunk_id == 0:
-            chunk_size_config = configured_initial_chunk_size
-        else:
-            length -= configured_initial_chunk_size
+    length, chunk_size_config = _fixed_chunk_window(
+        length, segment_chunk_id, configured_initial_chunk_size, chunk_size_config
+    )
 
     chunk_length = length % chunk_size_config
     if chunk_length != 0 and not is_finished:
@@ -1241,10 +1247,8 @@ def _defer_frame(manager: Any, request_id: str, payload: dict) -> bool:
     length = len(frames) + 1
     if initial < 0 or steady <= 0:
         return False
-    if initial and not manager.ramp_chunk_count.get(request_id, 0):
-        if length >= initial:
-            return False
-    elif (length - initial) % steady == 0:
+    length, width = _fixed_chunk_window(length, manager.ramp_chunk_count.get(request_id, 0), initial, steady)
+    if length % width == 0:
         return False
     frames.append(payload["codes.audio"])
     return True

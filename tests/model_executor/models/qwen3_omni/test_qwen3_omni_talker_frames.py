@@ -293,26 +293,16 @@ def _rows(*values: float) -> torch.Tensor:
     return torch.tensor([[value] * _H for value in values])
 
 
-def test_batch_decode_preserves_request_order_and_waits_for_terminal_text():
+def test_text_exhausted_requires_drained_terminal_stream():
     model = _talker()
-    inputs = torch.zeros((2, _H))
-    infos = [
-        {"meta": {"prefill_consumed_text_tokens": 1}, "embed": {"decode": _rows(7, 9)}},
-        {"meta": {"decode_flag": True, "num_processed_tokens": 5, "eos_emitted": True}},
-    ]
-    _, _, hidden, steps, updates = model._talker_batch_decode(
-        input_ids=torch.tensor([11, 12]), input_embeds=inputs, req_infos=infos
-    )
-    assert hidden.shape == (2, 0)
-    assert torch.equal(steps, _rows(7, -2))
-    assert torch.equal(updates[0]["embed"]["cached_decode"], _rows(9))
-    assert updates[0]["meta"]["num_processed_tokens"] == 2
-    assert updates[1]["meta"]["num_processed_tokens"] == 6
-    assert not model._text_exhausted(infos[1])
-    infos[1]["meta"]["finished"] = True
-    assert model._text_exhausted(infos[1])
-    infos[1]["meta"]["resumable"] = True
-    assert not model._text_exhausted(infos[1])
+    info = {"meta": {"eos_emitted": True}}
+    assert not model._text_exhausted(info)
+    info["meta"]["finished"] = True
+    assert model._text_exhausted(info)
+    for key in ("cached_decode", "decode"):
+        assert not model._text_exhausted({**info, "embed": {key: _rows(7)}})
+    info["meta"]["resumable"] = True
+    assert not model._text_exhausted(info)
 
 
 def test_frame_finalizer_uses_owned_offsets_and_last_valid_rows(mocker):

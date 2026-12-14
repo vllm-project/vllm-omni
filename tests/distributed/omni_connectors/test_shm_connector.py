@@ -839,7 +839,17 @@ def test_registration_rejects_stale_prefetched_deployment_id():
         ensure_matching_deployment_id(expected="prefetch-old", actual="register-new")
 
 
+def _consume_chunk(config, key, expected_size):
+    reader = SharedMemoryConnector({**config, "stage_id": 1})
+    try:
+        assert reader.get("0", "1", key) == ({"tokens": [4, 25]}, expected_size)
+    finally:
+        reader.close()
+
+
 def test_atomic_chunks_are_scoped_and_single_use(tmp_path, monkeypatch):
+    import multiprocessing
+
     monkeypatch.setattr(SharedMemoryConnector, "shm_directory", str(tmp_path))
     config = {"atomic_chunk_shm": True, "wakeup_scope": "first"}
     producer = SharedMemoryConnector({**config, "stage_id": 0})
@@ -851,8 +861,14 @@ def test_atomic_chunks_are_scoped_and_single_use(tmp_path, monkeypatch):
         assert ok and size > 0
         assert not producer.put("0", "1", key, {"tokens": [99]})[0]
         assert other.get("0", "1", key) is None
-        assert reader.get("0", "1", key, metadata) == ({"tokens": [4, 25]}, size)
-        assert reader.get("0", "1", key) is None
+        worker = multiprocessing.get_context("fork").Process(target=_consume_chunk, args=(config, key, size))
+        worker.start()
+        worker.join(5)
+        if worker.is_alive():
+            worker.kill()
+            worker.join()
+        assert worker.exitcode == 0
+        assert reader.get("0", "1", key, metadata) is None
         assert not producer.cleanup(key)
         assert producer.put("0", "1", "r_0", False)[0]
         assert producer.cleanup_prefix("r_") == 1

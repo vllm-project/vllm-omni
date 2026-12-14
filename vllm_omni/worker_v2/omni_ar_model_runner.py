@@ -1440,16 +1440,15 @@ class OmniAsyncOutput(AsyncModelRunnerOutput):
                     # once its completion event has been observed.
                     extra_outputs, extra_ready = extra_multimodal_outputs
                     copy_stream.wait_event(extra_ready)
-                    extra_cpu = _async_copy_mm(
-                        extra_outputs,
-                        self._total_tokens,
-                        copy_stream=copy_stream,
-                        pin_memory=pin_memory,
+                    self._mm_snapshot = _merge_payload_trees(
+                        self._mm_snapshot,
+                        _async_copy_mm(
+                            extra_outputs,
+                            self._total_tokens,
+                            copy_stream=copy_stream,
+                            pin_memory=pin_memory,
+                        ),
                     )
-                    embed = extra_cpu.get("embed")
-                    if isinstance(embed, dict) and "_sampled_batch" in embed:
-                        embed["sampled"] = list(embed.pop("_sampled_batch").split(1, dim=0))
-                    self._mm_snapshot = _merge_payload_trees(self._mm_snapshot, extra_cpu)
             elif self._need_pooler and self._defer_full_payload_d2h:
                 with _stream(main_stream, copy_stream):
                     if text_hidden is not None:

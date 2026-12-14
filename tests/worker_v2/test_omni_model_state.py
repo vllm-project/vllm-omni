@@ -2028,23 +2028,3 @@ def test_non_npu_eager_mtp_keeps_per_step_generators_with_uniform_buffer(monkeyp
         mtp_state._mtp_forward(order, torch.tensor([101, 202]), torch.zeros(2, 3), torch.zeros(2, 3), torch.zeros(2, 3))
     mtp_state._prepare_mtp_sample_uniforms.assert_not_called()
     torch.testing.assert_close(mtp_state._mtp_sample_uniforms, torch.full((2, 2, 4), 0.25))
-
-
-def test_sampled_embeddings_batch_only_complete_rows(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "Event", _FakeEvent)
-    state = _make_state()
-    state.model.publishes_sampled_embeddings = True
-    state.model.batch_sampled_embeddings = True
-    state.model.embed_input_ids = lambda ids: ids[:, None].repeat(1, 3)
-    batch = _DummyInputBatch([0, 1])
-    batch.num_computed_prefill_tokens_np = np.array([2, 0])
-    batch.prefill_len_np = np.array([2, 1])
-    batch.is_prefilling_np = np.array([False, True])
-    ids = torch.tensor([[11], [22]])
-    extra, _ = state.publish_sampled_embeddings(batch, ids)
-    assert torch.equal(extra["embed"]["_sampled_batch"], ids.repeat(1, 3))
-    batch.prefill_len_np[1] = 2
-    extra, _ = state.publish_sampled_embeddings(batch, ids)
-    kept, partial = extra["embed"]["sampled"]
-    assert kept.tolist() == [[11, 11, 11]]
-    assert partial.numel() == 0

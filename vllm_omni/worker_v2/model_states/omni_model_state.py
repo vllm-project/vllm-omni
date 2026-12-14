@@ -38,7 +38,7 @@ from vllm.v1.worker.utils import AttentionGroup
 
 from vllm_omni.model_executor.models.interfaces import requires_request_sample_eligibility
 from vllm_omni.model_executor.models.output_templates import OmniOutput, OwnedBatchTensor
-from vllm_omni.utils.device_copy import index_to_device, to_device_nonblocking
+from vllm_omni.utils.device_copy import index_to_device
 from vllm_omni.worker_v2.model_states.intermediate_buffer import (
     OmniIntermediateBuffer,
 )
@@ -598,7 +598,7 @@ class OmniModelState(DefaultModelState):
     ) -> list[torch.Tensor]:
         """Move compatible variable-length rows with one device transfer."""
         lengths = [int(tensor.shape[0]) for tensor in tensors]
-        staged = to_device_nonblocking(torch.cat(tensors, dim=0), device)
+        staged = torch.cat(tensors, dim=0).to(device=device, non_blocking=True)
         return list(staged.split(lengths, dim=0))
 
     def _stage_batched_preprocess_inputs(
@@ -1071,20 +1071,17 @@ class OmniModelState(DefaultModelState):
         kept = self._sample_keep_mask(input_batch)
         rows = np.flatnonzero(kept).tolist()
         device = sampled_token_ids.device
-        first = sampled_token_ids.reshape(num_reqs, -1)[:, 0]
-        extra: dict[str, Any]
-        if len(rows) == num_reqs and getattr(self.model, "batch_sampled_embeddings", False):
-            extra = {"embed": {"_sampled_batch": self.model.embed_input_ids(first.long())}}
-        else:
-            sampled: list[torch.Tensor] = [torch.empty(0)] * num_reqs
-            if rows:
-                first = first.index_select(0, index_to_device(rows, device))
-                embeds = self.model.embed_input_ids(first.long())
-                for k, row in enumerate(rows):
-                    sampled[row] = embeds[k : k + 1]
-            extra = {"embed": {"sampled": sampled}}
+        # Preserve the empty per-row prefill marker even when every request
+        # is prefilling; absence would look like a broken decode handoff.
+        sampled: list[torch.Tensor] = [torch.empty(0)] * num_reqs
+        if rows:
+            first = sampled_token_ids.reshape(num_reqs, -1)[:, 0].index_select(0, index_to_device(rows, device))
+            embeds = self.model.embed_input_ids(first.long())
+            for k, row in enumerate(rows):
+                sampled[row] = embeds[k : k + 1]
         done = torch.cuda.Event()
         done.record()
+        extra: dict[str, Any] = {"embed": {"sampled": sampled}}
         return extra, done
 
     # ------------------------------------------------------------------

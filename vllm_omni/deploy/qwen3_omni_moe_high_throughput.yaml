@@ -7,9 +7,7 @@ platforms:
         extra:
           codec_state_slots: 64
           atomic_chunk_shm: true
-          talker_batch_decode: true
           talker_compact_frames: true
-          batch_sampled_embeddings: true
           inline_short_text: true
     stages:
       - stage_id: 0

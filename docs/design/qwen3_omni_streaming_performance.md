@@ -51,14 +51,13 @@ four-frame first packet, 25-frame continuation and 25-frame left context.
 Larger mixed prefill graphs cover up to 1024 Thinker and 224 Talker tokens.
 These settings need additional graph and codec state memory.
 
-On complete sampling steps the Thinker copies one batch of embeddings to
-the host and restores one view per request. Partial prefills retain their
-empty row markers. During decode the Talker stages text rows together.
-Only a finished, non-resumable stream with an empty text queue and an
-emitted EOS can use the constant pad step. Each completed CPU snapshot
-selects the last valid codec row for each request. Interior frames can
-accumulate locally. Packet boundaries, ramps and terminal flushes still
-use the regular chunk builder.
+Once a non-resumable stream has finished, emitted EOS and drained its text
+queue, the Talker reuses the pad embedding. The Talker selects the final
+codec row of each request from the completed CPU snapshot and keeps only
+valid frames. Interior frames accumulate locally until a packet boundary or
+the final flush.
+
+The stages publish complete packets using the [single-consumer shared memory path](feature/omni_connectors/shared_memory_connector.md). They must share the same Linux `/dev/shm` namespace.
 
 Short text-only chat requests can render inline with the same template and
 cache salt. This trades event-loop time for fewer dispatches. Check first

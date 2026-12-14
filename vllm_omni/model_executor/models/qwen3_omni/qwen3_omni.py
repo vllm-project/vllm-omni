@@ -350,7 +350,6 @@ class Qwen3OmniMoeForConditionalGeneration(
             # Speculative sampling can change the token width between steps.
             # Keep the existing capture-stream handoff for the entire request.
             self.publishes_sampled_embeddings = self.is_staged_run and vllm_config.speculative_config is None
-            self.batch_sampled_embeddings = self._get_codec_connector_extra().get("batch_sampled_embeddings") is True
             # MRv2: every Thinker output row is on the token axis before
             # sampling, so prefix-cache hits can be merged from cached rows.
             self.supports_mrv2_prefix_cache_outputs = True
@@ -447,15 +446,15 @@ class Qwen3OmniMoeForConditionalGeneration(
             self.suppressed_tokens = self._get_talker_suppressed_tokens()
             self._projected_text = None
             extra = self._get_codec_connector_extra()
-            if extra.get("talker_batch_decode") is True and vllm_config.model_config.async_chunk:
-                self.batched_gpu_staging_keys = {("embed", "decode")}
-                self.preprocess_decode_batch_mrv2 = self._talker_batch_decode
-                logger.info("Talker batched MRv2 decode enabled")
-                if extra.get("talker_compact_frames") and not extra.get("talker_first_audio"):
-                    self.eager_decode_settled = self._text_exhausted
-                    self.eager_settled_text_step = self._pad_step
-                    self.make_frame_finalizer = self._frame_finalizer
-                    logger.info("Compact Talker frame snapshots enabled")
+            if (
+                extra.get("talker_compact_frames")
+                and vllm_config.model_config.async_chunk
+                and not extra.get("talker_first_audio")
+            ):
+                self.eager_decode_settled = self._text_exhausted
+                self.eager_settled_text_step = self._pad_step
+                self.make_frame_finalizer = self._frame_finalizer
+                logger.info("Compact Talker frame snapshots enabled")
             if (
                 extra.get("talker_text_projection_cache") is True
                 and getattr(vllm_config.model_config, "use_v2_model_runner", False)
@@ -1306,37 +1305,6 @@ class Qwen3OmniMoeForConditionalGeneration(
 
         return finalize
 
-    @staticmethod
-    def _initialize_decode(meta: OmniPayloadMeta, update: OmniPayload) -> None:
-        if meta.get("decode_flag", False):
-            return
-        consumed = meta.get("prefill_consumed_text_tokens")
-        if consumed is None:
-            raise RuntimeError("Missing prefill_consumed_text_tokens for talker decode handoff.")
-        meta["num_processed_tokens"] = consumed
-        update.setdefault("meta", {})["decode_flag"] = True
-
-    def _talker_batch_decode(
-        self, *, input_ids: torch.Tensor, input_embeds: torch.Tensor, req_infos: list[OmniPayload]
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, list[OmniPayload]]:
-        """MRv2 already computed the previous frame in post_sample.
-
-        Only the text contribution is consumed by apply_frame_embeddings.
-        The five-value hook still requires a tensor with a batch dimension
-        in the legacy hidden position. Use a zero-width view for that slot.
-        """
-        steps, updates = [], []
-        device = input_ids.device
-        for info in req_infos:
-            meta = info.setdefault("meta", {})
-            update: OmniPayload = {}
-            self._initialize_decode(meta, update)
-            text = self._thinker_decode_to_talker_decode(info, device, update)
-            update.setdefault("meta", {})["num_processed_tokens"] = meta.get("num_processed_tokens", 0) + 1
-            steps.append(text.reshape(1, -1))
-            updates.append(update)
-        return input_ids, input_embeds, input_embeds[:, :0], torch.cat(steps, dim=0), updates
-
     def talker_preprocess(self, input_ids: torch.Tensor, input_embeds: torch.Tensor, **info_dict: dict):
         """
         Preprocess talker embeds. Noted that we set the MTP here.
@@ -1367,7 +1335,15 @@ class Qwen3OmniMoeForConditionalGeneration(
             update_dict.setdefault("codes", {})["audio"] = code_predictor_codes
         else:
             # decode
-            self._initialize_decode(meta, update_dict)
+            if not meta.get("decode_flag", False):
+                # Prefill already consumed the first text token via the
+                # assistant bootstrap path, so decode starts from the
+                # remaining-text boundary rather than cumulative index 0.
+                prefill_consumed_text_tokens = meta.get("prefill_consumed_text_tokens")
+                if prefill_consumed_text_tokens is None:
+                    raise RuntimeError("Missing prefill_consumed_text_tokens for talker decode handoff.")
+                meta["num_processed_tokens"] = prefill_consumed_text_tokens
+                update_dict.setdefault("meta", {})["decode_flag"] = True
 
             last_talker_hidden, text_step, update_dict = self.talker_preprocess_decode(
                 input_ids, input_embeds, update_dict, payload
