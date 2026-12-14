@@ -108,6 +108,7 @@ def _grouped_matmul(
     GROUP_M: tl.constexpr = 8,
     UNROLL: tl.constexpr = 1,
     FP16_DOT: tl.constexpr = False,
+    MUSA_FULL_TILES: tl.constexpr = False,
 ):
     if GROUP_M > 0:
         pid = tl.program_id(0)
@@ -123,8 +124,11 @@ def _grouped_matmul(
         pid_m = tl.program_id(0)
         pid_n = tl.program_id(1)
 
-    rows = pid_m.to(tl.int64) * BLOCK_M + tl.arange(0, BLOCK_M)
-    columns = pid_n.to(tl.int64) * BLOCK_N + tl.arange(0, BLOCK_N)
+    if not MUSA_FULL_TILES:
+        pid_m = pid_m.to(tl.int64)
+        pid_n = pid_n.to(tl.int64)
+    rows = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    columns = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     even_k: tl.constexpr = GROUP_SIZE == BLOCK_K
     lanes = tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K)
 
@@ -139,16 +143,24 @@ def _grouped_matmul(
     accumulator = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
 
     for group in tl.range(GROUPS, loop_unroll_factor=UNROLL):
-        act_scale = tl.load(sa_base + group * STRIDE_SA, mask_m, other=0.0)
-        weight_scale = tl.load(sb_base + group, mask_n, other=0.0)
+        if MUSA_FULL_TILES:
+            act_scale = tl.load(sa_base + group * STRIDE_SA)
+            weight_scale = tl.load(sb_base + group)
+        else:
+            act_scale = tl.load(sa_base + group * STRIDE_SA, mask_m, other=0.0)
+            weight_scale = tl.load(sb_base + group, mask_n, other=0.0)
         if FP16_DOT:
             scale = act_scale[:, None] * weight_scale[None, :]
             group_dot = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
             for sub in tl.static_range(0, GROUP_SIZE, BLOCK_K):
                 k = group * GROUP_SIZE + sub + lanes
-                in_group = (sub + lanes) < GROUP_SIZE
-                a = tl.load(a_base + k[None, :], mask_m[:, None] & in_group[None, :], other=0).to(tl.float16)
-                b = tl.load(b_base + k[:, None], mask_n[None, :] & in_group[:, None], other=0).to(tl.float16)
+                if MUSA_FULL_TILES:
+                    a = tl.load(a_base + k[None, :]).to(tl.float16)
+                    b = tl.load(b_base + k[:, None]).to(tl.float16)
+                else:
+                    in_group = (sub + lanes) < GROUP_SIZE
+                    a = tl.load(a_base + k[None, :], mask_m[:, None] & in_group[None, :], other=0).to(tl.float16)
+                    b = tl.load(b_base + k[:, None], mask_n[None, :] & in_group[:, None], other=0).to(tl.float16)
                 group_dot = tl.dot(a, b, group_dot)
             accumulator = tl.fma(group_dot, scale, accumulator)
         else:
@@ -423,6 +435,15 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output, *, autotune: b
     grid_m = triton.cdiv(m, block_m)
     grid_n = triton.cdiv(n, block_n)
     grid = (grid_m * grid_n,) if group_m > 0 else (grid_m, grid_n)
+    # Full tiles allow unmasked loads when every input and output offset fits in int32.
+    musa_full_tiles = (
+        is_musa
+        and block_m == 128
+        and m % block_m == 0
+        and n % block_n == 0
+        and group_size % block_k == 0
+        and max(m * k, n * k, m * n, groups * scales.stride(0)) < 2**31
+    )
     _grouped_matmul[grid](
         quantized,
         scales,
@@ -441,6 +462,7 @@ def _int8_matmul(quantized, scales, weight, weight_scale, output, *, autotune: b
         group_m,
         unroll,
         is_musa,
+        MUSA_FULL_TILES=musa_full_tiles,
         num_warps=warps,
         num_stages=stages,
         enable_fp_fusion=False,
