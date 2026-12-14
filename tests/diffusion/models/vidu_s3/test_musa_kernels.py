@@ -266,13 +266,13 @@ def test_musa_pro_projection_shapes_reference_parity(dtype: torch.dtype) -> None
 
 @hardware_test(res={"musa": "S5000"}, num_cards=1)
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize("m", [512, 4096])
-def test_musa_large_tile_int8_and_swiglu_linear_parity(dtype: torch.dtype, m: int) -> None:
+@pytest.mark.parametrize(("m", "n"), [(512, 512), (1728, 4096), (4096, 512)])
+def test_musa_large_tile_int8_and_swiglu_linear_parity(dtype: torch.dtype, m: int, n: int) -> None:
     dev = _require_musa()
     torch.manual_seed(4)
     tol = (1e-4, 1e-4) if dtype == torch.float32 else (1.6e-2, 1e-2)
 
-    k, n, group_size = 512, 512, 64
+    k, group_size = 512, 64
     x = torch.randn((m, k), device=dev, dtype=dtype)
     w = torch.randint(-64, 64, (n, k), device=dev, dtype=torch.int8)
     s = torch.rand((n, k // group_size), device=dev, dtype=torch.float32) * 0.02 + 1e-3

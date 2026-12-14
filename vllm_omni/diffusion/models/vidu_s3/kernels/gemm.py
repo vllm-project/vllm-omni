@@ -320,7 +320,10 @@ def _int8_tile(
     """
     if device.type == "musa":
         if m >= 512 and n >= 256 and group_size % 32 == 0:
-            return (128, 256, 32, 16, 1) if m >= 4096 else (64, 256, 32, 8, 1)
+            # Wide video projections favor the larger row tile even for shorter sequences on S5000.
+            if m >= 4096 or n >= 4096:
+                return 128, 256, 32, 16, 1
+            return 64, 256, 32, 8, 1
         return 16, 128 if n >= 128 else 64, 64, 4, 1
     block_k = max(32, triton.next_power_of_2(group_size))
     capability = cuda_capability(device)
