@@ -33,6 +33,7 @@ from __future__ import annotations
 import itertools
 import re
 from collections.abc import Iterable
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -44,6 +45,7 @@ from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMetho
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 
 from vllm_omni.diffusion.layers.norm import RMSNorm as DiffusionRMSNorm
+from vllm_omni.diffusion.models.minimax_h3.qwen3vl_offload import Qwen3VLBlockOffloader
 from vllm_omni.diffusion.offloader.module_residency import (
     BoundedAllocatorCache,
     PinnedModuleStager,
@@ -79,6 +81,22 @@ def _default_weight_loader(
 
 def _tp_range(group: Any) -> tuple[int, int]:
     return group.rank_in_group, group.world_size
+
+
+_QKV_PROJECTION_RE = re.compile(
+    r"^(layers\.\d+\.self_attn\.)(?P<part>[qkv])_proj\.(?P<kind>weight(?:_packed|_scale)?)$"
+)
+_GATE_UP_PROJECTION_RE = re.compile(
+    r"^(layers\.\d+\.mlp\.)(?P<part>gate|up)_proj\.(?P<kind>weight(?:_packed|_scale)?)$"
+)
+_MINIMAX_H3_TEXT_LAYER_PREFIX = "text_encoder.text_model.layers"
+
+
+def _is_serialized_mxfp_auto_round(config: Any) -> bool:
+    if not isinstance(config, dict):
+        return False
+    method = str(config.get("quant_method", "")).lower().replace("_", "-")
+    return method in {"auto-round", "inc"} and "mx_fp" in str(config.get("data_type", "")).lower()
 
 
 # ---------------------------------------------------------------------------
@@ -358,7 +376,15 @@ class MiniMaxH3Qwen3VLRowParallelLinear(LinearBase):
         self, param: nn.Parameter, loaded_weight: torch.Tensor, loaded_shard_id: str | None = None
     ) -> None:
         del loaded_shard_id
-        shard_size = self.input_size_per_partition
+        # The stored width is input_size_per_partition for BF16 weights and
+        # input_size_per_partition/{2,32} for MXFP4 packed weights/scales.
+        shard_size = param.data.shape[1]
+        expected_size = shard_size * self._tp_size
+        if loaded_weight.shape[1] != expected_size:
+            raise ValueError(
+                f"row-parallel weight width {loaded_weight.shape[1]} does not match "
+                f"TP{self._tp_size} shard width {shard_size}"
+            )
         start_idx = self._tp_rank * shard_size
         param.data.copy_(loaded_weight.narrow(1, start_idx, shard_size))
 
@@ -497,7 +523,8 @@ class MiniMaxH3Qwen3VLVisionRotaryEmbedding(nn.Module):
         self.theta = theta
         # Plain attribute (not a registered buffer): the reference keeps this
         # table in float32 and module-wide dtype casts must not touch it.
-        self._inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float) / dim))
+        freq_device = "cpu" if torch.get_default_device().type == "meta" else None
+        self._inv_freq = 1.0 / (theta ** (torch.arange(0, dim, 2, dtype=torch.float, device=freq_device) / dim))
 
     def forward(self, seqlen: int) -> torch.Tensor:
         inv_freq = self._inv_freq.to(device=self._inv_freq.device)
@@ -944,6 +971,7 @@ class MiniMaxH3Qwen3VLTextModel(nn.Module):
         self.vocab_size = config.vocab_size
         self.hidden_size = config.hidden_size
         self.num_layers = min(int(getattr(config, "num_hidden_layers", 0)), selected_layer)
+        self.block_offloader: Qwen3VLBlockOffloader | None = None
         self.embed_tokens = MiniMaxH3Qwen3VLVocabParallelEmbedding(
             group, num_embeddings=config.vocab_size, embedding_dim=config.hidden_size, dtype=dtype
         )
@@ -984,14 +1012,17 @@ class MiniMaxH3Qwen3VLTextModel(nn.Module):
     ) -> torch.Tensor:
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, positions, inv_freq=rotary_inv_freq)
-        for layer_idx, decoder_layer in enumerate(self.layers):
-            hidden_states = decoder_layer(hidden_states, position_embeddings=position_embeddings)
-            if deepstack_visual_embeds is not None and layer_idx in range(len(deepstack_visual_embeds)):
-                hidden_states = self._deepstack_process(
-                    hidden_states,
-                    visual_pos_masks,
-                    deepstack_visual_embeds[layer_idx],
-                )
+        offloader = self.block_offloader
+        with offloader.run() if offloader is not None else nullcontext():
+            for layer_idx, decoder_layer in enumerate(self.layers):
+                with offloader.layer(layer_idx) if offloader is not None else nullcontext(decoder_layer) as layer:
+                    hidden_states = layer(hidden_states, position_embeddings=position_embeddings)
+                if deepstack_visual_embeds is not None and layer_idx in range(len(deepstack_visual_embeds)):
+                    hidden_states = self._deepstack_process(
+                        hidden_states,
+                        visual_pos_masks,
+                        deepstack_visual_embeds[layer_idx],
+                    )
         return hidden_states
 
 
@@ -1100,6 +1131,10 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
     """
 
     quant_config: QuantizationConfig | None = None
+    # cuDNN SDPA picks its execution plan per process, so a request can encode
+    # to slightly different states after a restart. Disabling it uses PyTorch's
+    # other SDPA backends, which are reproducible across processes.
+    cudnn_sdp: bool = True
 
     def __init__(
         self,
@@ -1128,13 +1163,34 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         self._tp_size = int(encoder_group.world_size) if encoder_group is not None else 1
         from .checkpoint_quantization import FastH3NVFP4Config
 
-        if getattr(config, "quantization_config", {}).get("quant_method") == "nvfp4":
+        hf_quant_config = getattr(config, "quantization_config", None)
+        if not isinstance(hf_quant_config, dict):
+            hf_quant_config = {}
+        if hf_quant_config.get("quant_method") == "nvfp4":
             from .vae_nvfp4 import require_nvfp4_linear
 
             require_nvfp4_linear(device)
             quant_config = FastH3NVFP4Config.from_encoder(
                 Path(model_path), rank=encoder_group.rank_in_group if encoder_group is not None else 0
             )
+            self.quant_config = quant_config
+        elif _is_serialized_mxfp_auto_round(hf_quant_config):
+            from vllm_omni.quantization.inc_config import OmniINCConfig
+
+            quant_config = OmniINCConfig.from_config(hf_quant_config)
+            # The checkpoint names modules under the HF ``model.language_model``
+            # and ``model.visual`` namespaces while this encoder builds them
+            # under ``text_encoder.text_model`` and ``text_encoder.vision``.
+            # Remap the full config so per-layer ``extra_config`` exceptions
+            # (for example a BF16 ``down_proj``) still resolve at runtime.
+            quant_config.apply_prefix_map(
+                {
+                    "model.language_model.": "text_encoder.text_model.",
+                    "model.visual.": "text_encoder.vision.",
+                }
+            )
+            if not quant_config.block_name_to_quantize:
+                quant_config.block_name_to_quantize = [_MINIMAX_H3_TEXT_LAYER_PREFIX]
             self.quant_config = quant_config
         _validate_encoder_quant_config(quant_config)
         dtype = torch.bfloat16
@@ -1175,30 +1231,17 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             match = re.match(r"layers\.(\d+)\.", rest)
             if match is not None and int(match.group(1)) >= MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER:
                 return None
-            if ".self_attn.q_proj.weight" in rest:
+            match = _QKV_PROJECTION_RE.match(rest)
+            if match is not None:
                 return (
-                    "text_model." + rest.replace(".self_attn.q_proj.weight", ".self_attn.qkv_proj.weight"),
-                    "q",
+                    "text_model." + match.group(1) + "qkv_proj." + match.group("kind"),
+                    match.group("part"),
                 )
-            if ".self_attn.k_proj.weight" in rest:
+            match = _GATE_UP_PROJECTION_RE.match(rest)
+            if match is not None:
                 return (
-                    "text_model." + rest.replace(".self_attn.k_proj.weight", ".self_attn.qkv_proj.weight"),
-                    "k",
-                )
-            if ".self_attn.v_proj.weight" in rest:
-                return (
-                    "text_model." + rest.replace(".self_attn.v_proj.weight", ".self_attn.qkv_proj.weight"),
-                    "v",
-                )
-            if ".mlp.gate_proj.weight" in rest:
-                return (
-                    "text_model." + rest.replace(".mlp.gate_proj.weight", ".mlp.gate_up_proj.weight"),
-                    0,
-                )
-            if ".mlp.up_proj.weight" in rest:
-                return (
-                    "text_model." + rest.replace(".mlp.up_proj.weight", ".mlp.gate_up_proj.weight"),
-                    1,
+                    "text_model." + match.group(1) + "gate_up_proj." + match.group("kind"),
+                    0 if match.group("part") == "gate" else 1,
                 )
             return ("text_model." + rest, None)
         return None
@@ -1211,11 +1254,15 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         loaded: set[str] = set()
         # Seeded from modules that own a multi-shard loader, so a fused weight
         # receiving no source shard is caught as well as a partially filled one.
-        expected_fused_shards: dict[str, tuple[tuple[str, str | int], ...]] = {
-            f"{module_name}.weight": sources
-            for module_name, module in self.named_modules()
-            if (sources := _fused_source_shards(module)) is not None and f"{module_name}.weight" in params
-        }
+        expected_fused_shards: dict[str, tuple[tuple[str, str | int], ...]] = {}
+        for module_name, module in self.named_modules():
+            sources = _fused_source_shards(module)
+            if sources is None:
+                continue
+            for suffix in ("weight", "weight_packed", "weight_scale"):
+                param_name = f"{module_name}.{suffix}"
+                if param_name in params:
+                    expected_fused_shards[param_name] = sources
         loaded_fused_shards: dict[str, set[str | int]] = {name: set() for name in expected_fused_shards}
         for name, tensor in weights:
             if name in serialized_map:
@@ -1244,8 +1291,16 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             raise RuntimeError(f"MiniMax H3 text encoder weights not loaded: {len(missing)} params: {missing}")
         return loaded
 
+    def enable_block_offload(self, root: str | Path, *, num_slots: int = 3) -> Qwen3VLBlockOffloader:
+        offloader = Qwen3VLBlockOffloader(self, root, num_slots=num_slots)
+        self.text_model.block_offloader = offloader
+        return offloader
+
     def load_to_device(self) -> None:
         if not self.is_loaded:
+            return
+        if self.text_model.block_offloader is not None:
+            self.text_model.block_offloader.activate()
             return
         if getattr(self, "_omni_layerwise_enabled", False):
             stager = getattr(self, "_omni_non_block_stager", None)
@@ -1266,6 +1321,9 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
 
     def offload_to_cpu(self) -> None:
         if not self.is_loaded:
+            return
+        if self.text_model.block_offloader is not None:
+            self.text_model.block_offloader.deactivate()
             return
         if getattr(self, "_omni_layerwise_enabled", False):
             for hook in self._omni_layerwise_hooks:
@@ -1444,7 +1502,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             raise RuntimeError("call load_to_device() before encode_ids()")
 
         cudnn_sdp_enabled = torch.backends.cuda.cudnn_sdp_enabled()
-        torch.backends.cuda.enable_cudnn_sdp(True)
+        torch.backends.cuda.enable_cudnn_sdp(self.cudnn_sdp)
         try:
             hidden = self._encode(
                 input_ids,

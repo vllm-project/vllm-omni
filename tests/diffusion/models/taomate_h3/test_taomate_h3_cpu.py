@@ -351,6 +351,104 @@ def test_attention_preserves_upstream_vdn_argument_on_base_path(monkeypatch, vdn
     assert base_forward.call_args.kwargs["vdn_window"] is window
 
 
+def _streaming_rows(query_rows: int, kv_rows: int, *, heads: int = 2, head_dim: int = 8):
+    generator = torch.Generator().manual_seed(8301)
+    query = torch.randn(query_rows, 3, heads, head_dim, generator=generator).unbind(1)[0]
+    key = torch.randn(kv_rows, heads, head_dim, generator=generator)
+    value = torch.randn(kv_rows, heads, head_dim, generator=generator)
+    return query, key, value
+
+
+@pytest.mark.parametrize(("query_rows", "kv_rows"), [(7, 7), (5, 11)], ids=["condition", "media"])
+def test_platform_attention_runs_one_tnd_document_through_the_ascend_backend(monkeypatch, query_rows, kv_rows):
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.attention import layer as layer_mod
+    from vllm_omni.diffusion.attention.backends.flash_attn import FlashAttentionBackend
+    from vllm_omni.diffusion.models.taomate_h3 import attention as streaming
+    from vllm_omni.platforms import current_omni_platform
+
+    heads, head_dim = 2, 8
+    scale = head_dim**-0.5
+    query, key, value = _streaming_rows(query_rows, kv_rows, heads=heads, head_dim=head_dim)
+    assert not query.is_contiguous()
+    expected = streaming._dense_attention(query, key, value, scale=scale, flash_attn_func=None)
+
+    def varlen_kernel(q, k, v, cu_seqlens_q, cu_seqlens_k, *, softmax_scale):
+        assert q.is_contiguous() and k.is_contiguous() and v.is_contiguous()
+        assert (cu_seqlens_q, cu_seqlens_k) == ([0, query_rows], [0, kv_rows])
+        return streaming._dense_attention(q, k, v, scale=softmax_scale, flash_attn_func=None)
+
+    kernel = Mock(side_effect=varlen_kernel)
+    dense = Mock()
+    monkeypatch.delenv("MINDIE_SD_FA_TYPE", raising=False)
+    monkeypatch.setitem(
+        sys.modules, "mindiesd", SimpleNamespace(attention_forward=dense, attention_forward_varlen=kernel)
+    )
+    monkeypatch.setattr(layer_mod, "get_attn_backend_for_role", lambda **_: (FlashAttentionBackend, None))
+    monkeypatch.setattr(current_omni_platform, "is_rocm", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_cuda", lambda: False)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: True)
+
+    attention = streaming._build_platform_attention(
+        num_heads=heads, head_dim=head_dim, softmax_scale=scale, prefix="blocks.0.attn.stream"
+    )
+    actual = streaming._platform_dense_attention(attention, query, key, value)
+
+    assert (attention.role, attention.role_category) == ("taomate_h3.stream", "self")
+    assert attention.skip_sequence_parallel
+    torch.testing.assert_close(actual, expected)
+    kernel.assert_called_once()
+    assert kernel.call_args.kwargs == {"softmax_scale": scale}
+    dense.assert_not_called()
+
+
+def test_dense_attention_keeps_cpu_rows_off_the_platform_layer():
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.taomate_h3.attention import _dense_attention
+
+    query, key, value = (rows.to(torch.bfloat16) for rows in _streaming_rows(5, 11))
+    platform_attention = Mock()
+    expected = _dense_attention(query, key, value, scale=0.5, flash_attn_func=None)
+
+    actual = _dense_attention(query, key, value, scale=0.5, flash_attn_func=None, platform_attention=platform_attention)
+
+    platform_attention.assert_not_called()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("is_npu", [False, True], ids=["other", "npu"])
+def test_streaming_attention_builds_the_platform_layer_only_on_npu(monkeypatch, is_npu):
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.taomate_h3 import attention as streaming
+    from vllm_omni.platforms import current_omni_platform
+
+    def base_init(self, *, prefix):
+        nn.Module.__init__(self)
+        self.num_heads, self.head_dim, self.softmax_scale, self._prefix = 8, 4, 0.5, prefix
+
+    platform_attention = nn.Identity()
+    build = Mock(return_value=platform_attention)
+    monkeypatch.setattr(streaming.MiniMaxH3Attention, "__init__", base_init)
+    monkeypatch.setattr(streaming, "_ulysses_state", lambda: (4, 0, None))
+    monkeypatch.setattr(streaming, "_resolve_flash_attention", lambda: None)
+    monkeypatch.setattr(streaming, "_build_platform_attention", build)
+    monkeypatch.setattr(current_omni_platform, "is_npu", lambda: is_npu)
+
+    attention = streaming.TaoMateH3StreamingAttention(prefix="blocks.3.attn")
+
+    if is_npu:
+        assert attention.platform_attention is platform_attention
+        build.assert_called_once_with(num_heads=2, head_dim=4, softmax_scale=0.5, prefix="blocks.3.attn.stream")
+    else:
+        assert attention.platform_attention is None
+        build.assert_not_called()
+
+
 def test_streaming_attention_rejects_vdn_before_running_kernels(vdn_window):
     from unittest.mock import Mock
 
@@ -371,6 +469,118 @@ def test_streaming_attention_rejects_vdn_before_running_kernels(vdn_window):
             max_seqlen=2,
             vdn_window=vdn_window,
         )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"reference_kv_state": object()},
+        {"reference_kv_compact": True},
+        {"reference_kv_layer_index": 3},
+    ],
+    ids=["state", "compact", "layer_index"],
+)
+def test_streaming_attention_rejects_reference_kv_reuse(kwargs):
+    """Any reference-KV request inside a streaming context fails fast, including
+    a lone ``reference_kv_layer_index`` that the guard previously ignored."""
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.taomate_h3.attention import (
+        StreamContext,
+        TaoMateH3StreamingAttention,
+        stream_context,
+    )
+
+    attention = object.__new__(TaoMateH3StreamingAttention)
+    nn.Module.__init__(attention)
+    attention.layer_name = "blocks.0.attn"
+    with (
+        stream_context(Mock(spec=StreamContext)),
+        pytest.raises(ValueError, match="does not support reference KV reuse"),
+    ):
+        attention(
+            torch.zeros(2, 4),
+            rope_table=None,
+            cu_seqlens=torch.tensor([0, 2]),
+            max_seqlen=2,
+            **kwargs,
+        )
+
+
+def test_dit_block_without_reference_kv_runs_streaming_attention():
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3DiTBlock
+    from vllm_omni.diffusion.models.taomate_h3.attention import (
+        StreamContext,
+        TaoMateH3StreamingAttention,
+        stream_context,
+    )
+
+    # Exercise both forward methods without model weights or accelerator kernels.
+    hidden = torch.ones(2, 4)
+    block = object.__new__(MiniMaxH3DiTBlock)
+    nn.Module.__init__(block)
+    block.layer_index = 3
+    block.adaln_proj = Mock(return_value=(torch.zeros(1, 4),) * 6)
+    block.norm1 = block.norm2 = Mock(weight=torch.ones(4), variance_epsilon=1e-6)
+    block.mlp = nn.Identity()
+    attn = object.__new__(TaoMateH3StreamingAttention)
+    nn.Module.__init__(attn)
+    block.attn = attn
+    attn.layer_name = "blocks.3.attn"
+    attn.ulysses_world_size = attn.num_heads = 1
+    attn.head_dim = 4
+    qkv = hidden.unsqueeze(1)
+    attn._project_qkv = Mock(return_value=(qkv, qkv, qkv, None, None))
+    attn._streaming_attention = Mock(return_value=qkv)
+    attn.out_proj = Mock(return_value=(hidden, None))
+
+    context = Mock(spec=StreamContext)
+    with stream_context(context):
+        result = block(
+            hidden,
+            t_emb=torch.zeros(1, 4),
+            combined_indices=torch.zeros(2, dtype=torch.long),
+            rope_table=torch.ones(2, 4),
+            cu_seqlens=torch.tensor([0, 2]),
+            max_seqlen=2,
+            packed_total=2,
+        )
+    attn._streaming_attention.assert_called_once_with(qkv, qkv, qkv, context)
+    torch.testing.assert_close(result, hidden)
+
+
+def test_streaming_attention_forwards_reference_kv_kwargs_on_base_path(monkeypatch):
+    """Outside a streaming context (refiner / teacher path) the three
+    reference-KV kwargs reach ``MiniMaxH3Attention.forward`` unchanged."""
+    from unittest.mock import Mock
+
+    from vllm_omni.diffusion.models.taomate_h3.attention import (
+        MiniMaxH3Attention,
+        TaoMateH3StreamingAttention,
+    )
+
+    attention = object.__new__(TaoMateH3StreamingAttention)
+    nn.Module.__init__(attention)
+    attention.layer_name = None
+    hidden = torch.zeros(2, 4)
+    base_forward = Mock(return_value=hidden)
+    monkeypatch.setattr(MiniMaxH3Attention, "forward", base_forward)
+    kv_state = object()
+    output = attention(
+        hidden,
+        rope_table=None,
+        cu_seqlens=torch.tensor([0, 2]),
+        max_seqlen=2,
+        reference_kv_state=kv_state,
+        reference_kv_layer_index=3,
+        reference_kv_compact=False,
+    )
+    assert output is hidden
+    assert base_forward.call_args.kwargs["reference_kv_state"] is kv_state
+    assert base_forward.call_args.kwargs["reference_kv_layer_index"] == 3
+    assert base_forward.call_args.kwargs["reference_kv_compact"] is False
 
 
 # ----------------------------------------------------------------------------
@@ -521,7 +731,7 @@ def _native_manager_case(tmp_path, monkeypatch, *, merge, scale, device="cpu"):
         pipeline._tm_teacher_graph = pipeline._tm_text_graph = None
         pipeline._tm_teacher = TaoMateAudioTeacher(transformer, manager=None, device=device)
         pipeline._turbo_lora_specs = {}
-        pipeline._native_lora_adapter_ids = set()
+        pipeline._native_lora_specs = {}
         base = {name: layer.weight for name, layer in originals.items()}
         manager = DiffusionLoRAManager(pipeline, device, torch.bfloat16, lora_path=adapter_dir, lora_scale=0.0)
         try:
@@ -546,6 +756,7 @@ def test_native_artifact_uses_real_manager_and_preserves_teacher(tmp_path, monke
 
     with _native_manager_case(tmp_path, monkeypatch, merge=merge, scale=scale) as case:
         pipeline, manager, prepared, base, originals = case
+        assert pipeline._lora_manager_ref() is manager
         assert pipeline._tm_teacher.manager is manager and pipeline._tm_prepared_lora is None
 
         def unexpected_reload(*args, **kwargs):
@@ -580,6 +791,7 @@ def test_native_artifact_uses_real_manager_and_preserves_teacher(tmp_path, monke
                 torch.testing.assert_close(layer(x)[0], expected, rtol=0, atol=0)
                 assert pointers == (layer.lora_a_stacked[0].data_ptr(), layer.lora_b_stacked[0].data_ptr())
         manager.close()
+        assert pipeline._lora_manager_ref is None
         assert pipeline._tm_teacher.manager is None
         assert all(pipeline.get_submodule(name) is original for name, original in originals.items())
         assert all(original.weight is base[name] for name, original in originals.items())
@@ -766,6 +978,7 @@ def prepare_encode_pipeline(monkeypatch):
     pipe._tm_output_rank = True
     pipe._tm_audio_kv_reset_requests = 12
     pipe._tm_pad_text_tokens = 0
+    pipe._tm_vae_cuda_graph = False
     pipe.transformer = SimpleNamespace(
         arch=SimpleNamespace(num_layers=1, attention_head_dim=4), streaming_local_heads=1
     )
@@ -952,8 +1165,8 @@ def test_teacher_warm_shapes_cover_the_request_cycle(monkeypatch) -> None:
     """Session-start warming runs one forward per distinct teacher document shape (three)."""
     from types import SimpleNamespace
 
+    from vllm_omni.diffusion.cuda_graph import kwargs_signature
     from vllm_omni.diffusion.models.taomate_h3.audio_teacher import TaoMateAudioTeacher
-    from vllm_omni.diffusion.models.taomate_h3.cuda_graph import kwargs_signature
     from vllm_omni.diffusion.models.taomate_h3.geometry import CanvasGeometry
 
     teacher = TaoMateAudioTeacher(SimpleNamespace(), manager=None, device=torch.device("cpu"))
@@ -1048,7 +1261,8 @@ def test_prepare_ahead_layout_matches_a_fresh_one_and_noise_is_reused(ahead_sess
     # Across the request boundary: the noise draws of request 1 are made ahead and consumed.
     session.begin_phase(3, transformer=transformer, device=device)
     session.prepare_ahead(completed_phase_index=3)
-    assert session.noise_ahead is not None and session.noise_ahead[0] == 1
+    assert session.noise_ahead is not None
+    assert session.noise_ahead.result()[0] == 1
     expected_audio, expected_video = session._request_noise(1)
     session.finish_request()
     request = session.begin_request(
@@ -1072,6 +1286,174 @@ def test_prepare_ahead_layout_matches_a_fresh_one_and_noise_is_reused(ahead_sess
     )
     phase_state = session.begin_phase(0, transformer=transformer, device=device)
     assert phase_state.branch.text_len == 50 and session.layout_ahead is None
+
+
+def test_student_forward_kwargs_matches_branch_forward_kwargs(ahead_session) -> None:
+    from vllm_omni.diffusion.models.taomate_h3.student_inputs import student_forward_kwargs
+
+    session, transformer = ahead_session
+    device = torch.device("cpu")
+    session.begin_request(
+        text_embeddings=torch.zeros(40, 5120), text_tags=torch.ones(40, dtype=torch.long), device=device
+    )
+    branch = session.begin_phase(0, transformer=transformer, device=device).branch
+    gen = torch.Generator().manual_seed(3)
+    video_rows = torch.rand((branch.img_pos.numel(), branch.x_base.shape[-1]), generator=gen)
+    audio_rows = torch.rand((branch.audio_pos.numel(), branch.audio_x_base.shape[-1]), generator=gen)
+    # The two production call sites: the student step (moving timesteps) and
+    # the clean commit (all ones); the parity must hold under the documented
+    # conditioning invariant (imgvid_cond_timestep == t_video, audio_ref == 1.0).
+    for t_video, t_audio in ((0.75, 0.25), (1.0, 1.0)):
+        got = student_forward_kwargs(
+            branch, video_rows=video_rows, audio_rows=audio_rows, t_video=t_video, t_audio=t_audio
+        )
+        ref = branch.forward_kwargs(
+            video_rows=video_rows,
+            audio_rows=audio_rows,
+            t_video=t_video,
+            t_audio=t_audio,
+            imgvid_cond_timestep=t_video,
+            audio_ref_cond_timestep=1.0,
+        )
+        assert set(got) == set(ref)
+        for key in ("x", "audio_x", "unique_timesteps", "inverse_indices"):
+            assert torch.equal(got[key], ref[key]), key
+
+
+def test_session_close_with_pending_noise_future_is_clean(ahead_session) -> None:
+    from types import SimpleNamespace
+
+    session, transformer = ahead_session
+    # The bare _session() helper has no decoders; close() resets them.
+    session.video_decoder = SimpleNamespace(reset=lambda: None)
+    session.audio_decoder = SimpleNamespace(reset=lambda: None)
+    device = torch.device("cpu")
+    session.begin_request(
+        text_embeddings=torch.zeros(40, 5120), text_tags=torch.ones(40, dtype=torch.long), device=device
+    )
+    session.begin_phase(3, transformer=transformer, device=device)
+    session.prepare_ahead(completed_phase_index=3)
+    assert session.noise_ahead is not None
+    session.close()
+    assert session.noise_ahead is None and session._noise_executor is None
+    session.close()  # idempotent
+
+
+class _FakeVideoModel:
+    # The temporal-window contract StreamingVideoDecoder pins at construction.
+    tokens_chunk_size = 5
+    token_overlap = 2
+    frame_pre_padding = 3
+    frame_overlap = 5
+    isolated_first_frame = False
+    isolated_last_frame = False
+
+    def _adaptive_decode(self, clip: torch.Tensor) -> torch.Tensor:
+        # [1, 24, n, H, W] -> [1, 3, 4n, 2H, 2W]; frame f carries clip[0, 0, f // 4].
+        per_frame = clip[0, 0].repeat_interleave(4, dim=0)
+        per_frame = per_frame.repeat_interleave(2, dim=1).repeat_interleave(2, dim=2)
+        return per_frame[None, None].expand(1, 3, *per_frame.shape).contiguous()
+
+    def blend(self, overlap: torch.Tensor, primary: torch.Tensor, frames: int, dim: int) -> torch.Tensor:
+        # Linear ramp over the first ``frames`` frames on the temporal axis.
+        shape = [frames if d == (dim % primary.ndim) else 1 for d in range(primary.ndim)]
+        ramp = torch.linspace(0.0, 1.0, frames + 2, dtype=primary.dtype)[1:-1].view(shape)
+        out = primary.clone()
+        out[:, :, :frames] = overlap[:, :, :frames] * (1.0 - ramp) + primary[:, :, :frames] * ramp
+        return out
+
+
+class _FakeVideoVAE:
+    def __init__(self) -> None:
+        self.model = _FakeVideoModel()
+
+    def _denormalize_latent(self, latents: torch.Tensor) -> torch.Tensor:
+        return latents.to(torch.float32)
+
+    def _decode_tiling_context(self, clip: torch.Tensor):
+        from contextlib import nullcontext
+
+        return nullcontext()
+
+    def _revert_decoded_inplace(self, frames: torch.Tensor) -> torch.Tensor:
+        return frames
+
+
+def test_flush_device_overlap_path_matches_eager_flush_path() -> None:
+    import numpy as np
+
+    from vllm_omni.diffusion.models.taomate_h3.stream_decode import StreamingVideoDecoder
+
+    gen = torch.Generator().manual_seed(11)
+    chunks = [torch.rand((1, 24, 7, 1, 2), generator=gen) for _ in range(2)]
+
+    def overlap_path() -> list[tuple[int, np.ndarray | None]]:
+        decoder = StreamingVideoDecoder(_FakeVideoVAE(), device=torch.device("cpu"), height=2, width=4)
+        results = []
+        for index, chunk in enumerate(chunks):
+            # post_decode's decode-overlap branch: flush_device on the final
+            # chunk, concatenated in the device domain, fetched once at the end.
+            frame_start, frames = decoder.push_device(chunk)
+            if index == len(chunks) - 1:
+                flush_start, flushed = decoder.flush_device()
+                if flushed is not None:
+                    if frames is None:
+                        frames, frame_start = flushed, flush_start
+                    elif isinstance(frames, torch.Tensor):
+                        frames = torch.cat((frames, flushed), dim=0)
+                    else:
+                        frames = np.concatenate((frames, flushed), axis=0)
+            results.append((frame_start, StreamingVideoDecoder.to_host(frames)))
+        return results
+
+    def eager_path() -> list[tuple[int, np.ndarray | None]]:
+        decoder = StreamingVideoDecoder(_FakeVideoVAE(), device=torch.device("cpu"), height=2, width=4)
+        results = []
+        for index, chunk in enumerate(chunks):
+            # post_decode's eager branch: fetch first, then flush on the host.
+            frame_start, frames_device = decoder.push_device(chunk)
+            frames = StreamingVideoDecoder.to_host(frames_device)
+            if index == len(chunks) - 1:
+                flush_start, flushed = decoder.flush()
+                if flushed is not None:
+                    frames = flushed if frames is None else np.concatenate((frames, flushed), axis=0)
+                    if frames is flushed:
+                        frame_start = flush_start
+            results.append((frame_start, frames))
+        return results
+
+    overlap, eager = overlap_path(), eager_path()
+    assert len(overlap) == len(eager)
+    for (start_overlap, frames_overlap), (start_eager, frames_eager) in zip(overlap, eager, strict=True):
+        assert start_overlap == start_eager
+        assert frames_overlap is not None and frames_eager is not None
+        assert frames_overlap.shape == frames_eager.shape
+        assert np.array_equal(frames_overlap, frames_eager)
+    # The final chunk must carry the held overlap: one 17-frame window per
+    # push, plus the five-frame tail concatenated on the final one.
+    assert [None if frames is None else frames.shape[0] for _, frames in eager] == [17, 17 + 5]
+
+
+def test_decode_range_device_matches_host_decode_range() -> None:
+    import numpy as np
+
+    from vllm_omni.diffusion.models.taomate_h3.stream_decode import StreamingAudioDecoder
+
+    def latents() -> torch.Tensor:
+        tensor = torch.zeros(2, 32, 603)
+        tensor[0, 0] = torch.arange(603, dtype=torch.float32)
+        return tensor
+
+    spans = ((0, 800), (800, 1600), (453_333, 482_666))
+    host_decoder = StreamingAudioDecoder(_FakeAudioVAE(), device=torch.device("cpu"))
+    host_decoder.append(latents())
+    device_decoder = StreamingAudioDecoder(_FakeAudioVAE(), device=torch.device("cpu"))
+    device_decoder.append(latents())
+    for s0, s1 in spans:
+        host = host_decoder.decode_range(s0, s1)
+        device = device_decoder.decode_range_device(s0, s1).cpu().numpy()
+        assert host.shape == device.shape, (s0, s1)
+        assert np.array_equal(host, device), (s0, s1)
 
 
 @pytest.mark.parametrize("scale", [0.5, 1.0, 1.5])
@@ -1332,3 +1714,25 @@ def test_model_kv_requires_current_matching_ar_binding(prepare_encode_pipeline):
     pipe._ar_diffusion_kv_state = None
     with pytest.raises(RuntimeError, match="requires the AR-Diffusion engine"):
         _ = session.cache
+
+
+def test_streaming_attention_preserves_minimax_forward_contract() -> None:
+    from inspect import Parameter, signature
+
+    from vllm_omni.diffusion.models.minimax_h3.minimax_h3_blocks import MiniMaxH3Attention
+    from vllm_omni.diffusion.models.taomate_h3.attention import TaoMateH3StreamingAttention
+
+    base = signature(MiniMaxH3Attention.forward).parameters
+    streaming = signature(TaoMateH3StreamingAttention.forward).parameters
+    for name, param in base.items():
+        assert name in streaming, name
+        if param.kind is Parameter.KEYWORD_ONLY:
+            assert streaming[name].kind is Parameter.KEYWORD_ONLY, name
+        assert streaming[name].default == param.default, (
+            f"{name}: streaming default {streaming[name].default!r} diverges from base {param.default!r}"
+        )
+    for name, param in streaming.items():
+        if name not in base:
+            assert param.default is not Parameter.empty, (
+                f"{name}: streaming-only parameter must have a default so base callers stay valid"
+            )

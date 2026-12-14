@@ -667,6 +667,27 @@ class HiFTGenerator(nn.Module):
         )
         self.f0_predictor = f0_predictor
 
+    def enable_parallel_cuda_resblocks(self, device: torch.device) -> None:
+        """Create side streams before capturing MiniCPM's inference graphs."""
+        self._resblock_streams = tuple(torch.cuda.Stream(device=device) for _ in range(self.num_kernels - 1))
+
+    def _parallel_resblocks(self, stage: int, x: torch.Tensor, streams) -> torch.Tensor:
+        main = torch.cuda.current_stream(x.device)
+        offset = stage * self.num_kernels
+        branches = []
+        for j, stream in enumerate(streams, 1):
+            stream.wait_stream(main)
+            with torch.cuda.stream(stream):
+                branch = self.resblocks[offset + j](x)
+                x.record_stream(stream)
+            branch.record_stream(main)
+            branches.append(branch)
+        total = self.resblocks[offset](x)
+        for branch, stream in zip(branches, streams, strict=True):
+            main.wait_stream(stream)
+            total += branch
+        return total / self.num_kernels
+
     def enable_cached_istft(self) -> None:
         """Opt into CUDA ISTFT with a cached overlap envelope."""
         self._use_cached_istft = True
@@ -694,6 +715,7 @@ class HiFTGenerator(nn.Module):
         self.register_buffer("_npu_istft_basis", inverse.to(parameter.device), persistent=False)
         self._npu_istft_window = self.stft_window.detach().float().cpu().clone()
         self._npu_istft_envelopes: dict[tuple, torch.Tensor] = {}
+        self._npu_istft_envelope_accesses: set[tuple] | None = None
 
     def remove_weight_norm(self) -> int:
         """Fold the generator's frozen weight norms into plain weights.
@@ -796,11 +818,13 @@ class HiFTGenerator(nn.Module):
             # Validate NOLA once on CPU. Window-only data is independent of
             # the queued forward and is primed during HiFT graph warmup.
             envelope = _istft_envelope(self._npu_istft_window, n_fft, hop, n_frames).to(magnitude.device)
-            # The finalizer is eager and its returned waveform owns storage;
-            # no graph retains these envelopes. Bound arbitrary tail lengths.
+            # Bound arbitrary tail lengths in the eager cache. Captured graphs
+            # retain only the exact envelope keys they touched separately.
             if len(self._npu_istft_envelopes) >= 64:
                 self._npu_istft_envelopes.pop(next(iter(self._npu_istft_envelopes)))
             self._npu_istft_envelopes[key] = envelope
+        if self._npu_istft_envelope_accesses is not None:
+            self._npu_istft_envelope_accesses.add(key)
         magnitude = magnitude.clamp(max=1e2)
         real, imag = magnitude * phase.cos(), magnitude * phase.sin()
         with torch.autocast("npu", enabled=False):
@@ -837,6 +861,7 @@ class HiFTGenerator(nn.Module):
         s_stft_real, s_stft_imag = self._stft(s.squeeze(1))
         s_stft = torch.cat([s_stft_real, s_stft_imag], dim=1)
 
+        streams = getattr(self, "_resblock_streams", ()) if x.is_cuda and x.shape[0] <= 8 and not self.training else ()
         x = self.conv_pre(x)
         for i in range(self.num_upsamples):
             x = F.leaky_relu(x, self.lrelu_slope)
@@ -850,6 +875,9 @@ class HiFTGenerator(nn.Module):
             si = self.source_resblocks[i](si)
             x = x + si
 
+            if streams:
+                x = self._parallel_resblocks(i, x, streams)
+                continue
             xs = None
             for j in range(self.num_kernels):
                 if xs is None:
