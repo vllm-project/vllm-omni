@@ -1,6 +1,5 @@
 # VoxCPM2 deploy: single-stage AR pipeline with per-request state batching.
-# CUDA defaults to MRV2 with incremental VAE decoding.
-# Other platforms retain their existing runner and audio settings.
+# CUDA uses incremental VAE decoding.
 # Runs on large (H20 141GB) and small (24GB L4) cards alike: the KV cache is
 # pinned to a right-sized budget instead of ballooning to fill the card.
 #
@@ -68,7 +67,6 @@ stages:
 
 platforms:
   cuda:
-    model_runner: v2
     stages:
       - stage_id: 0
         engine_extras:
@@ -80,5 +78,3 @@ platforms:
               enable_exact_patch_batch: false
               # Incremental unified graphs batch VAE internally.
               enable_batched_vae_decode: false
-  npu:
-    model_runner: v2

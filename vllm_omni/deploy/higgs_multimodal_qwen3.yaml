@@ -1,17 +1,15 @@
 # Higgs-audio v3 deploy: Stage 0 (talker) -> Stage 1 (code2wav) via shared memory.
 #
-# Auto-discovered default for model_type=higgs_multimodal_qwen3. The MRV2
-# feature switches self-enable from the runner selection. The CUDA default
+# Auto-discovered default for model_type=higgs_multimodal_qwen3. The Talker
+# optimizations are enabled by default. The CUDA default
 # uses the graph shape below; other platforms keep their eager configuration.
-# vLLM 0.34 only supports model_runner: v2. The H200-tuned profile is
-# higgs_multimodal_qwen3_mrv2_h200.yaml.
+# For H200 tuning, use higgs_multimodal_qwen3_h200.yaml.
 #
 # Plain TTS only (no voice cloning). async_chunk streams codec chunks from
 # Stage 0 to Stage 1 as they are produced (TTFA approaches one AR loop's
 # worth of work). Stage 1 honors meta.left_context_size + meta.right_holdback_size
 # so the per-chunk codec windows stitch into a coherent PCM stream.
 async_chunk: true
-model_runner: v2
 
 connectors:
   connector_of_shared_memory:
@@ -25,7 +23,7 @@ connectors:
       #   codec_right_holdback_frames trailing frames held back so the codec
       #                              has future context for emit-region tail samples
       #   initial_codec_chunk_frames smaller first chunk to minimize TTFA
-      # Under model_runner: v2 the Stage-1 codec CUDA graph windows are sized
+      # The Stage-1 codec CUDA graph windows are sized
       # to this shape (25 + 8 left context = 33 frames) and the first chunk is
       # one 8-frame window (~320 ms; the previous default used a 1-frame first chunk).
       codec_chunk_frames: 25
@@ -40,13 +38,13 @@ stages:
   - stage_id: 0
     max_num_seqs: 16
     gpu_memory_utilization: 0.6
-    # MRV2 runs the decode step on the external CUDA graph; the local MLP CUDA
+    # The Talker runs the decode step on the external CUDA graph; the local MLP CUDA
     # graph of the explicit eager profile is not used here; this default selects
     # the external FULL graph instead.
     enforce_eager: false
     attention_backend: FLASH_ATTN
     trust_remote_code: true
-    # Required by the MRV2 talker path.
+    # The Talker uses async scheduling for its audio payload.
     async_scheduling: true
     enable_prefix_caching: false
     compilation_config:
@@ -122,10 +120,10 @@ platforms:
           - 15
           - 16
   # Preserve the existing non-CUDA eager shape and connector geometry. The
-  # six CUDA-tuned MRV2 optimizations stay disabled; these non-CUDA paths are
+  # six CUDA-tuned optimizations stay disabled; these non-CUDA paths are
   # retained for configuration/test coverage only and are unsupported until
   # platform-specific validation is available.
-  # Async payload/prompt mode remain enabled, as required by the V2 runner.
+  # Async payload/prompt mode remain enabled, as required by the sampler.
   rocm:
     # Platform geometry takes precedence over top-level codec_* values.
     connectors: &eager_connector_geometry
@@ -140,13 +138,13 @@ platforms:
         enforce_eager: true
         async_scheduling: true
         enable_prefix_caching: true
-        hf_overrides: &eager_mrv2_options
-          audio_mrv2_static_inputs: false
-          audio_mrv2_slot_parameters: false
-          audio_mrv2_direct_payload: false
-          audio_mrv2_sample_graph_buckets: false
-          audio_mrv2_async_state_indices: false
-          audio_mrv2_fused_state: false
+        hf_overrides: &eager_audio_options
+          audio_static_inputs: false
+          audio_slot_parameters: false
+          audio_direct_payload: false
+          audio_sample_graph_buckets: false
+          audio_async_state_indices: false
+          audio_fused_state: false
   npu:
     connectors: *eager_connector_geometry
     stages:
@@ -154,7 +152,7 @@ platforms:
         enforce_eager: true
         async_scheduling: true
         enable_prefix_caching: true
-        hf_overrides: *eager_mrv2_options
+        hf_overrides: *eager_audio_options
   xpu:
     connectors: *eager_connector_geometry
     stages:
@@ -165,7 +163,7 @@ platforms:
         enforce_eager: true
         async_scheduling: true
         enable_prefix_caching: true
-        hf_overrides: *eager_mrv2_options
+        hf_overrides: *eager_audio_options
       - stage_id: 1
         gpu_memory_utilization: 0.15
   musa:
@@ -175,4 +173,4 @@ platforms:
         enforce_eager: true
         async_scheduling: true
         enable_prefix_caching: true
-        hf_overrides: *eager_mrv2_options
+        hf_overrides: *eager_audio_options
