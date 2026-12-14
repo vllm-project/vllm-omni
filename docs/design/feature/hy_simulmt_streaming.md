@@ -167,7 +167,7 @@ Queued partials alone do not invalidate running results. The controller keeps th
 current until the callback returns and does not publish superseded text into
 prompt context. Terminal error events do not use this success-validity check.
 
-- `append_pcm(bytes)` validates sample alignment and the remaining audio budget
+- `append_pcm(bytes)` validates the input type, sample alignment, and remaining audio budget
   before consuming anything. It returns partial admission or `None` when no
   partial is due. `BACKPRESSURE` here means audio **was accepted**, but no
   partial snapshot was scheduled. At the exact reset boundary the owner must
@@ -214,7 +214,9 @@ explicit error, and queue delay, inference time, and admission-to-result
 latency in monotonic seconds. An injected clock makes these measurements
 deterministic in tests. Delivery time is excluded. Counters record admissions,
 backpressure, coalescing, cancellation, stale results, completions, errors,
-abort failures and maximum pending depth. `pending_depth` includes running
+and abort failures. The coalescing counter covers partials that replace other
+partials. Final admission does not increment it. The controller also records
+maximum pending depth. `pending_depth` includes running
 and cancellation-awaiting-release reservations. Metrics export can consume
 these hooks without changing scheduling. Counter values are per session;
 there are no unbounded metric label maps or retained timing samples.

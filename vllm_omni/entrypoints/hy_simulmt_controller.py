@@ -8,6 +8,7 @@ an untracked task. No model, WebSocket, or metrics-export dependency lives here.
 """
 
 import asyncio
+import builtins
 import logging
 import math
 from collections import deque
@@ -114,6 +115,8 @@ class StreamingSessionController:
 
     def append_pcm(self, pcm16: bytes) -> Admission | None:
         self._check_open()
+        if not isinstance(pcm16, builtins.bytes):
+            raise ValueError("audio must be PCM16 bytes")
         if not pcm16 or len(pcm16) % 2:
             raise ValueError("audio must contain positive whole PCM16 samples")
         self.session.append_samples(len(pcm16) // 2)
@@ -155,7 +158,6 @@ class StreamingSessionController:
         if replace:
             # Drop the old PCM before allocating its replacement.
             self._pending.clear()
-            self.counters.coalesced += 1
         try:
             audio, context, queued_at = bytes(self._audio), self.context, self._clock()
             revision = self.session.commit(admission, end_input=end_input) if final else self.session.partial(admission)
@@ -172,6 +174,8 @@ class StreamingSessionController:
             self.counters.errors += 1
             self._start_cancel()
             raise
+        if admission is Admission.COALESCED:
+            self.counters.coalesced += 1
         self.counters.accepted += 1
         self.counters.pending_high_water = max(self.counters.pending_high_water, self.pending_depth)
         self._kick()

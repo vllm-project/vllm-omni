@@ -98,7 +98,7 @@ async def test_slow_inference_coalesces_and_final_replaces_pending():
     event = await h.event()
     await settle(c)
     assert event.hypothesis.text == "authoritative"
-    assert c.counters.coalesced == 1000
+    assert c.counters.coalesced == 999
     assert c.counters.stale_results == 1
     assert c.pending_depth == c.audio_bytes == 0
     assert c.context == "authoritative"
@@ -420,15 +420,53 @@ async def test_output_backpressure_retains_reservation():
     await c.close()
 
 
-@pytest.mark.parametrize("pcm", [b"", b"x", PCM * 3])
+@pytest.mark.parametrize("pcm", [b"", b"x", PCM * 3, "abcd", [0, 0]])
 async def test_rejected_audio_is_atomic(pcm):
     h = Harness(reset=2)
     c = h.controller
     with pytest.raises(ValueError):
         c.append_pcm(pcm)
-    assert c.audio_bytes == c.session.segment_samples == 0
+    assert c.audio_bytes == c.session.segment_samples == c.session.context_samples == 0
     assert c.end_input() is Admission.ACCEPTED
     await c.close()
+
+
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"max_context_chars": 0}, "max_context_chars"),
+        ({"max_context_chars": True}, "max_context_chars"),
+        ({"max_context_chars": 2.0}, "max_context_chars"),
+        ({"worker_join_timeout_s": -1.0}, "worker_join_timeout_s"),
+        ({"worker_join_timeout_s": float("nan")}, "worker_join_timeout_s"),
+        ({"worker_join_timeout_s": float("inf")}, "worker_join_timeout_s"),
+    ],
+)
+async def test_invalid_controller_config(options, message):
+    h = Harness()
+    with pytest.raises(ValueError, match=message):
+        StreamingSessionController(h.controller.session.config, h.backend, h.events.put, **options)
+
+
+async def test_backpressured_partial_still_accepts_audio_for_final():
+    h = Harness(cap=1)
+    c = h.controller
+    c.append_pcm(PCM)
+    first = await h.backend.take()
+    try:
+        assert c.append_pcm(PCM) is Admission.BACKPRESSURE
+        assert c.audio_bytes == 2 * len(PCM)
+        assert c.pending_depth == c.counters.backpressured == 1
+        assert h.backend.started.empty()
+        h.backend.reply(first)
+        await h.event()
+        await settle(c)
+        assert c.end_input() is Admission.ACCEPTED
+        final = await h.backend.take()
+        assert final.revision.status == "final"
+        assert final.pcm16 == PCM * 2
+    finally:
+        await c.close()
 
 
 async def test_final_delivery_remains_a_barrier():
