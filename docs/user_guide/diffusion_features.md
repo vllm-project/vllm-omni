@@ -238,8 +238,7 @@ The following tables show which models support each feature:
 | **LingBot-Video**            |     ❌     |     ❌      |           ❌           |       ❌        |         ❌         |         ❌         |   ❌    |             ✅             |          ❌           |       ❌        |        ❌         |
 | **LongCat-Video-Avatar-1.5** |     ❌     |     ❌      |           ❌           |       ❌        |         ❌         |         ❌         |   ❌    |             ❌             |          ❌           |       ❌        |        ❌         |
 | **MiniMax-H3** ([FastH3 single-card guide](https://github.com/vllm-project/vllm-omni/blob/main/recipes/FastVideo/FastH3%20RefOmni%20Single%20Card.md)) | ✅ (FL2VA) | ✅ | ✅ | ❌ | ✅ (DiT/TE) | ❌ | ✅ | ✅ | ✅ (tile) | ✅ (DiT) | ❌ |
-| **Pika H3 Flex** | ❓ | ❓ | ❓ | ❌ | ❓ | ❌ | ❓ | ❓ | ❓ | ❓ | ❓ (CPU tests) |
-| **Regenerate IC 2K** | ❌ | ❌ | ❓ | ❌ | ❓ | ❓ | ❓ | ❌ (DiT) | ❓ | ❌ | ❌ |
+| **[Regenerate IC](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md)** | ❌ | ❌ | ❓ | ❌ | ❓ | ❓ | ❓ | ❌ (DiT) | ❓ | ❌ | ❌ |
 | **PAN 2 T2V I2V**            |     ❌     |     ✅      | ✅ (Ulysses only)<sup>6</sup> |       ✅        |         ✅         |         ❌         |   ✅    |             ✅             |      ✅ (decode)      |       ❓        |        ❌         |
 | **MAGI-2 Preview**           |     ❌     |     ✅      |      ✅ (Ulysses)       |    ✅ (2-way)   |         ✅         |         ❌         |   ✅    | ✅ (1-GPU/LW; DLO DP-AG/SP no-AG) |       ✅ (tile)       |       ❌        |        ❌         |
 | **SANA-WM**                  |     ❌     |     ❌      |          ❌<sup>5</sup> |       ✅        |         ✅         |         ❌         |   ❌    |             ❌             |          ❌           |       ❌        |        ❌         |
@@ -275,10 +274,6 @@ The following tables show which models support each feature:
 > generated window through `/v1/realtime/video`. See the
 > [H200 realtime recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-H200.md)
 > and the [RTX 5090 offline recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/GensPI/Vidu-S3-RTX-5090.md).
-
-> See the [Pika H3 Flex recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/Pika-H3-Flex.md)
-> and [Regenerate IC recipe](https://github.com/vllm-project/vllm-omni/blob/main/recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md)
-> for fixed-adapter settings and tested deployment configurations.
 
 > **Step execution note:** Helios supports single-request step execution only;
 > use `max_num_seqs=1`.

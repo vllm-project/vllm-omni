@@ -1190,10 +1190,9 @@ def test_i2v_resize_policy_can_defer_to_pipeline(monkeypatch):
     }
 
 
-@pytest.mark.parametrize("architecture", ["MiniMaxH3Pipeline", "PikaH3Pipeline"])
-def test_i2v_minimax_h3_preserves_reference_geometry(architecture):
+def test_i2v_minimax_h3_preserves_reference_geometry():
     engine = FakeAsyncOmni()
-    engine.model_class_name = architecture
+    engine.model_class_name = "MiniMaxH3Pipeline"
     handler = OmniOpenAIServingVideo.for_diffusion(
         diffusion_engine=engine,
         model_name="MiniMaxAI/MiniMax-H3",
@@ -1215,9 +1214,6 @@ def test_i2v_minimax_h3_preserves_reference_geometry(architecture):
     assert input_image.size == (48, 32)
     sampling_params = engine.captured_sampling_params_list[0]
     assert (sampling_params.width, sampling_params.height) == (96, 64)
-    if architecture == "PikaH3Pipeline":
-        assert sampling_params.num_inference_steps == 6
-        assert sampling_params.lora_request is None
 
 
 @pytest.mark.parametrize(
@@ -1661,10 +1657,8 @@ def test_r5_mixed_image_video_audio_references_and_fanout(test_client, mocker: M
 
 
 @pytest.mark.parametrize("endpoint", ["/v1/videos", "/v1/videos/sync"])
-@pytest.mark.parametrize("architecture", ["MiniMaxH3Pipeline", "PikaH3Pipeline"])
 def test_multi_video_generation_preserves_uploaded_files_until_generation(
     endpoint,
-    architecture,
     test_client,
     mocker: MockerFixture,
 ):
@@ -1672,7 +1666,7 @@ def test_multi_video_generation_preserves_uploaded_files_until_generation(
         "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
         return_value=b"fake-video",
     )
-    test_client.app.state.openai_serving_video._engine_client.model_class_name = architecture
+    test_client.app.state.openai_serving_video._engine_client.model_class_name = "MiniMaxH3Pipeline"
     response = test_client.post(
         endpoint,
         data={
@@ -1859,101 +1853,59 @@ def test_h3_latent_edit_uploads_reach_generation_and_are_cleaned(endpoint, test_
     assert not Path(multi_modal_data["source_audio"]).exists()
 
 
-@pytest.mark.parametrize("architecture", ["MiniMaxH3Pipeline", "RegenerateH3Pipeline"])
-def test_only_refinement_model_accepts_maskless_source_video(test_client, mocker: MockerFixture, architecture):
-    mocker.patch(
-        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
-        return_value=b"fake-video",
-    )
-    engine = test_client.app.state.openai_serving_video._engine_client
-    engine.model_class_name = architecture
-
-    response = test_client.post(
-        "/v1/videos/sync",
-        data={"prompt": "A red fox in fresh snow."},
-        files=[("source_video", ("draft.mp4", b"draft-video", "video/mp4"))],
-    )
-
-    if architecture == "MiniMaxH3Pipeline":
-        assert response.status_code == 400
-        assert "requires at least one" in response.json()["detail"]
-        return
-
-    assert response.status_code == 200
-    multi_modal_data = engine.captured_prompt["multi_modal_data"]
-    assert engine.captured_latent_edit_source_bytes == {"source_video": b"draft-video"}
-    assert "video_noise_mask" not in multi_modal_data and "audio_noise_mask" not in multi_modal_data
-    assert "latent_cache_key" not in engine.captured_sampling_params_list[0].extra_args
-
-
 @pytest.mark.parametrize("path", ["/v1/videos", "/v1/videos/sync"])
-def test_ic_output_size_preserves_source_defaults(test_client, mocker: MockerFixture, path):
+@pytest.mark.parametrize(
+    "fields, output", [({}, "2560x1440"), ({"seconds": "15", "output_size": "3840x2160"}, "3840x2160")]
+)
+def test_ic_output_size_keeps_the_source_canvas(test_client, mocker, path, fields, output):
     mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
     engine = test_client.app.state.openai_serving_video._engine_client
     engine.model_class_name = "RegenerateH3Pipeline"
     response = test_client.post(
         path,
-        data={"prompt": "A red fox in fresh snow.", "output_size": "1920x1080"},
-        files=[("source_video", ("source.mp4", b"source-video", "video/mp4"))],
+        data={"prompt": "fox", "size": "1344x768", **fields},
+        files={"source_video": ("source.mp4", b"draft", "video/mp4")},
     )
-
     assert response.status_code == 200
     if path == "/v1/videos":
-        assert response.json()["size"] == "1920x1080"
-        return
+        assert response.json()["size"] == output
+        _wait_for_status(test_client, response.json()["id"], VideoGenerationStatus.COMPLETED.value)
     params = engine.captured_sampling_params_list[0]
-    assert (params.width, params.height, params.num_frames, params.fps) == (1344, 768, 124, 24)
-    assert params.extra_args["output_size"] == "1920x1080"
-    assert "latent_upscale" not in params.extra_args
+    assert engine.captured_latent_edit_source_bytes == {"source_video": b"draft"}
+    assert (params.width, params.height, params.fps) == (1344, 768, 24)
+    assert params.extra_args["output_size"] == output
+    if "seconds" in fields:
+        assert params.extra_args["duration"] == 15
 
 
-@pytest.mark.parametrize("length", [{"seconds": "15"}, {"num_frames": "360"}])
-def test_ic_accepts_one_complete_uhd_source_request(test_client, mocker: MockerFixture, length):
-    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+@pytest.mark.parametrize("fields", [{"output_size": "1000x1000"}, {"extra_params": '{"latent_upscale":2}'}])
+def test_ic_rejects_invalid_delivery_size(test_client, fields):
+    test_client.app.state.openai_serving_video._engine_client.model_class_name = "RegenerateH3Pipeline"
+    response = test_client.post("/v1/videos", data={"prompt": "fox", **fields})
+    assert response.status_code == 400
+    assert "output_size" in response.json()["detail"]
+
+
+def test_h3_regenerate_forwards_a_maskless_draft(test_client, mocker: MockerFixture):
+    mocker.patch(
+        "vllm_omni.entrypoints.openai.serving_video._encode_video_bytes",
+        return_value=b"fake-video",
+    )
     engine = test_client.app.state.openai_serving_video._engine_client
-    engine.model_class_name = "RegenerateH3Pipeline"
+    engine.model_class_name = "MiniMaxH3Pipeline"
+
     response = test_client.post(
         "/v1/videos/sync",
-        data={"prompt": "A red fox in fresh snow.", "output_size": "3840x2160", **length},
-        files={"source_video": ("source.mp4", b"whole-clip", "video/mp4")},
+        data={"prompt": "A red fox in fresh snow.", "extra_params": json.dumps({"regenerate": True})},
+        files=[("source_video", ("draft.mp4", b"draft-video", "video/mp4"))],
     )
+
     assert response.status_code == 200
-    assert engine.captured_latent_edit_source_bytes == {"source_video": b"whole-clip"}
-    params = engine.captured_sampling_params_list[0]
-    assert params.extra_args["output_size"] == "3840x2160"
-    if "seconds" in length:
-        assert params.extra_args["duration"] == 15
-    else:
-        assert params.num_frames == 360
-
-
-@pytest.mark.parametrize(
-    ("architecture", "fields", "message"),
-    [
-        ("MiniMaxH3Pipeline", {"output_size": "1920x1080"}, "requires a source-video refinement model"),
-        ("RegenerateH3Pipeline", {"output_size": "1000x1000"}, "IC output_size must be one of"),
-        (
-            "RegenerateH3Pipeline",
-            {"extra_params": '{"latent_upscale":2}'},
-            "Set output_size to select the IC output dimensions",
-        ),
-        (
-            "RegenerateH3Pipeline",
-            {"extra_params": '{"output_size":"1920x1080"}'},
-            "Send output_size as a multipart form field",
-        ),
-    ],
-)
-def test_video_rejects_unsupported_output_size(test_client, architecture, fields, message):
-    engine = test_client.app.state.openai_serving_video._engine_client
-    engine.model_class_name = architecture
-    response = test_client.post(
-        "/v1/videos",
-        data={"prompt": "A red fox in fresh snow.", **fields},
-        files=[("source_video", ("source.mp4", b"source-video", "video/mp4"))],
-    )
-    assert response.status_code == 400
-    assert message in response.json()["detail"]
+    multi_modal_data = engine.captured_prompt["multi_modal_data"]
+    assert engine.captured_latent_edit_source_bytes == {"source_video": b"draft-video"}
+    assert "video_noise_mask" not in multi_modal_data and "audio_noise_mask" not in multi_modal_data
+    # A 2K regenerate is never continued, so its job is not tagged for the latent cache.
+    assert "latent_cache_key" not in engine.captured_sampling_params_list[0].extra_args
 
 
 @pytest.mark.parametrize(

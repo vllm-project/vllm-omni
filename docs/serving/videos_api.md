@@ -60,7 +60,7 @@ curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
 | `prompt` | string | **required** | Text prompt for video generation |
 | `model` | string | server's model | Optional model name |
 | `seconds` | string | null | Requested clip duration in seconds |
-| `size` | string | null | Requested size in `WIDTHxHEIGHT` format. For IC this describes the input canvas. |
+| `size` | string | null | Requested output size in `WIDTHxHEIGHT` format |
 | `user` | string | null | Optional user identifier |
 
 #### vLLM-Omni extension fields
@@ -78,8 +78,8 @@ curl -L "http://localhost:8091/v1/videos/${video_id}/content" -o output.mp4
 | `image_reference` | string | null | JSON-encoded reference image payload; do not combine with `input_reference` or `video_reference` |
 | `video_reference` | string | null | JSON-encoded reference video payload; do not combine with `input_reference` or `image_reference` |
 | `audio_reference` | string | null | JSON-encoded audio reference for speech-to-video: `{"audio_url": "..."}` — supports HTTP(s) URLs or base64 data URLs |
-| `source_video` | file | null | MiniMax H3 latent-edit source or [IC refinement input](#source-video-refinement). The upload limit is 512 MiB. |
-| `output_size` | string | 2560x1440 | IC delivery size. Choose `1920x1080`, `2560x1440` or `3840x2160`. |
+| `source_video` | file | null | MiniMax H3 latent-edit or IC refinement source video (`.mp4` or `.mov`, up to 512 MiB) |
+| `output_size` | string | 2560x1440 | [Regenerate IC](gh-file:recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md) delivery dimensions. Use `size` for the input canvas. |
 | `source_audio` | file | null | Optional MiniMax H3 latent-edit source audio (`.wav` or `.mp3`, up to 512 MiB) |
 | `video_noise_mask` | file | null | UTF-8 JSON MiniMax H3 video mask; `0` preserves and `1` regenerates a token |
 | `audio_noise_mask` | file | null | UTF-8 JSON MiniMax H3 audio mask; `0` preserves and `1` regenerates a token |
@@ -425,34 +425,30 @@ For example, each mask file in the request above may contain the JSON scalar
 `0.5`.
 
 The server streams source files to temporary request-scoped storage and removes
-them after synchronous or asynchronous generation finishes. Models with latent-mask editing or source-video refinement support accept the relevant source fields.
+them after synchronous or asynchronous generation finishes. Models that do not
+declare latent-mask editing support reject these fields.
 
-### Source-video refinement
+### MiniMax H3 Regenerate
 
-Serve [Open-H3-Regenerate-2K-IC](gh-file:recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC.md)
-as a standalone refiner. Submit one 1344×768 MP4 at 24 fps and a scene
-prompt. IC accepts 24–360 frames (1–15 seconds) and the 362-frame draft
-that Pika can produce for 15 seconds. Omit `seconds` and `num_frames` to
-keep the source frame count. For exactly 15 seconds from a 360- or 362-frame
-draft, send `seconds=15` or `num_frames=360`. On windowed inputs the
-framework defaults `num_frames=1` and `num_frames=124` both mean “follow
-the source”. Other explicit lengths must match the source. Use continuous
-video timestamps starting at zero and either AAC audio or a silent MP4.
+A server started with the
+[Open-H3-Regenerate-2K](gh-file:recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-H200.md)
+release re-renders a 768P H3 draft at a higher resolution. Send the draft as
+`source_video` with `extra_params` `{"regenerate": true}` and no noise masks;
+`width`, `height` and the frame count describe the draft canvas, and
+`latent_upscale` the output size (2560x1440 by default):
 
 ```bash
-curl --fail-with-body --max-time 3600 http://localhost:8001/v1/videos/sync \
-  -F 'prompt=A red fox walking through fresh snow' \
-  -F 'output_size=3840x2160' -F 'seconds=15' \
-  -F 'source_video=@source.mp4;type=video/mp4' \
-  -o refined.mp4
+curl -s http://localhost:8091/v1/videos/sync \
+  -F "prompt=The prompt the draft was generated from" \
+  -F "width=1344" -F "height=768" -F "aspect_ratio=16:9" -F "num_frames=124" -F "fps=24" \
+  -F 'extra_params={"task":"t2va","regenerate":true}' \
+  -F "source_video=@draft.mp4;type=video/mp4" \
+  -o regenerated.mp4
 ```
 
-Send `output_size` as a multipart field. The default is 2560×1440.
-IC handles overlapping windows internally and returns a single MP4.
-Windowed refinement requires one GPU and one output. It automatically
-enables MP4 encoding and copies the original AAC soundtrack once, if
-present. Silent input is also supported. See the [UHD recipe](gh-file:recipes/Efficient-Large-Model/Open-H3-Regenerate-2K-IC-B300.md)
-for timeout settings and frame checks.
+The output is refined at the upscaled size, so `latent_upscale` must land on
+the 32-pixel grid (`align` 32, the default). A regenerated video is not cached
+for `continue_from`: continue the draft, then regenerate the result.
 
 ### MiniMax H3 Timeline Guides
 

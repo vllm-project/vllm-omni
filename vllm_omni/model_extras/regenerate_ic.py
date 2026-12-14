@@ -31,8 +31,6 @@ def is_regenerate_ic_model(model: str) -> bool:
     if model.rstrip("/") == IC_MODEL_ID:
         return True
     path = Path(model) / "config.json"
-    if not path.is_file():
-        return False
     try:
         config = json.loads(path.read_text())
     except (OSError, UnicodeError, json.JSONDecodeError):
@@ -43,8 +41,7 @@ def is_regenerate_ic_model(model: str) -> bool:
 def get_regenerate_ic_video_generation_defaults(
     extra_body: Mapping[str, object] | None = None,
 ) -> VideoGenerationDefaults:
-    if extra_body is not None:
-        resolve_ic_output_size(extra_body)
+    width, height = resolve_ic_output_size(extra_body or {})
     return VideoGenerationDefaults(
         width=1344,
         height=768,
@@ -53,6 +50,7 @@ def get_regenerate_ic_video_generation_defaults(
         fps=24.0,
         flow_shift=12.0,
         dimension_multiple=32,
-        output="regenerate-ic-2k.mp4",
+        output_size=f"{width}x{height}",
+        output="regenerate-ic.mp4",
         default_negative_prompt=None,
     )

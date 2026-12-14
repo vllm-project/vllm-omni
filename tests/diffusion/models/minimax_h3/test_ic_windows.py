@@ -121,7 +121,7 @@ def test_one_request_one_mp4_with_the_original_track(monkeypatch, tmp_path, coun
     pipeline.od_config = SimpleNamespace()
     pipeline.video_vae = SimpleNamespace(chunk_value_range=(0.0, 1.0))
     pipeline.default_audio_shift = 3.0
-    pipeline._refinement_adapter = SimpleNamespace(video_shift=12.0, check_request=lambda _: 3)
+    pipeline._regenerate = SimpleNamespace(video_shift=12.0, check_request=lambda _: 3)
     pipeline._release_stage_cache = lambda: None
     pipeline._prepare_refinement_inputs = lambda inputs, *_args, **_kwargs: inputs
     windows = []
@@ -160,3 +160,17 @@ def test_one_request_one_mp4_with_the_original_track(monkeypatch, tmp_path, coun
     with av.open(io.BytesIO(result.output.video)) as container:
         assert container.streams.video[0].frames == count
         assert container.streams.video[0].average_rate == 24
+
+
+def test_invalid_packet_after_valid_mp4_header_is_a_client_error(tmp_path, monkeypatch):
+    from unittest.mock import MagicMock
+
+    from vllm_omni.diffusion.models.regenerate_ic import windowed
+
+    reader = MagicMock()
+    reader.__next__.side_effect = av.InvalidDataError(1094995529, "invalid packet")
+    container = MagicMock()
+    container.__enter__.return_value.decode.return_value = reader
+    monkeypatch.setattr(av, "open", lambda *args, **kwargs: container)
+    with pytest.raises(OmniClientError, match="could not decode"):
+        next(windowed.source_windows(tmp_path / "clip.mp4", [0], WINDOW))

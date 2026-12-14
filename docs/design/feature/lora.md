@@ -111,12 +111,6 @@ contract depends on runtime activation. See
 
 ## Merged LoRA mode
 
-The direct Pika H3 Flex pipeline activates its released adapter at scale 1.
-Regenerate IC fuses HyperFlow, LMS Sharp and IC in that order at initialization;
-its endpoint time embedder starts from the original base before fusion. These
-pipelines reject request adapter overrides and are explicitly excluded from
-engine-side merged policy updates in the capability registry.
-
 Engine-side merged LoRA updates live dense weights in place (`W = W_base + (B @ A) * scale` in fp32 from a host-resident pristine bank) without installing runtime LoRA wrappers into the forward module tree.
 
 ### Application modes by stage type

@@ -1,52 +1,40 @@
-# Open-H3-Regenerate-2K-IC at UHD on one B300
+# Open-H3 Regenerate IC on one B300
 
-Start the [IC server](Open-H3-Regenerate-2K-IC.md#3-serve-the-refiner) and run
-this request from the directory containing `source.mp4` and the scene
-`prompt.txt`. Use a 1344×768 MP4 at 24 fps, with 24–360 frames or 362
-frames for a grid-aligned Pika draft. The server configuration is the same
-for 2K and UHD. Set both `VLLM_OMNI_VIDEO_SYNC_TIMEOUT=3600` and
-`VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT=3600` when starting the server to allow
-time for sequential refinement passes.
+Refine a 1344×768, 24 fps MP4 to 1920×1080, 2560×1440 (default) or 3840×2160.
+Use an existing draft or generate one with [MiniMax H3](../MiniMaxAI/MiniMax-H3.md).
+Stop the draft server before reusing its GPU. IC loads its own adapters and
+the native Ref2VA base at the pinned revisions. Use eager, unquantized inference
+with local encoders. The token limit includes the draft, target and prompt.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 VLLM_WORKER_MULTIPROC_METHOD=spawn OMP_NUM_THREADS=8 \
+VLLM_OMNI_VIDEO_SYNC_TIMEOUT=3600 VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT=3600 \
+VLLM_OMNI_VAE_LEGACY_TEMPORAL=1 PYTORCH_ALLOC_CONF=expandable_segments:True \
+vllm serve Efficient-Large-Model/Open-H3-Regenerate-2K-IC --omni \
+  --trust-remote-code --task-type ref2va --enforce-eager --num-gpus 1 \
+  --vae-use-tiling --diffusion-attention-backend CUDNN_ATTN \
+  --additional-config '{"latent_refine_max_tokens_per_rank":380000,"latent_upscaler_chunk_frames":8}' \
+  --host 127.0.0.1 --port 8001
+```
+
+Save the scene description in `prompt.txt` and submit the full draft once.
 
 ```bash
 curl --fail-with-body --max-time 3600 http://127.0.0.1:8001/v1/videos/sync \
-  --form-string "prompt=$(cat prompt.txt)" \
-  -F 'source_video=@source.mp4' -F 'output_size=3840x2160' \
-  -F 'seed=42' -F 'extra_params={"preencode_mp4":true,"preencode_batch_frames":4}' \
-  --output ic-4k.mp4
+  --form-string "prompt=$(cat prompt.txt)" -F 'source_video=@source.mp4' \
+  -F 'output_size=3840x2160' -F 'seed=42' -o ic-4k.mp4
+ffprobe -v error -show_entries stream=width,height,nb_frames,duration,sample_rate,channels ic-4k.mp4
 ```
 
-IC refines directly from 1344×768, denoising on a 3840×2176 canvas and
-center-cropping to 3840×2160 during output. For 1920×1080, use
-`output_size=1920x1080`. That request uses a 1920×1088 canvas before
-cropping.
+IC defaults to three steps (`up3`). The original 124-frame path uses H3's
+audio codec. Other lengths use a single MP4 output with the source AAC track
+copied once, or no audio for silent input. Use continuous timestamps from
+zero and 24–360 frames. A 362-frame Pika draft keeps its aligned length unless
+you set `seconds=15` or `num_frames=360`. The defaults 1 and 124 follow the
+source length for windowed inputs.
 
-## Refine a 15-second Pika draft
-
-Use the same request for the entire draft. With no duration fields, the
-output has the same number of frames as the source. Pika's frame grid can
-extend a 15-second draft to 362 frames. To deliver exactly 360 frames from
-that draft, add `-F 'seconds=15'` or `-F 'num_frames=360'` to the request.
-
-IC processes a 360-frame video in three 124-frame windows on one GPU.
-Each pair of adjacent windows shares six frames. IC blends frames with
-matching timestamps before encoding the output once. It copies the
-original AAC soundtrack from the MP4 in one pass. Silent input also works.
-Windowed requests produce one output and automatically enable
-`preencode_mp4`, so you can omit the explicit setting above.
-
-## Check the result
-
-```bash
-ffprobe -v error \
-  -show_entries stream=codec_name,width,height,nb_frames,r_frame_rate,duration,sample_rate,channels \
-  ic-4k.mp4
-```
-
-For exactly 15 seconds, check for 3840×2160 at 24 fps and 360 frames.
-For a Pika draft with sound, check the stereo 32 kHz AAC track and listen
-across the joins near 5 and 10 seconds. Inspect fast motion for visible
-transitions where the windows overlap.
-
-The [verified UHD sample](https://github.com/lishunyang12/vllm-omni/releases/download/pr9777-pika-ic-837701736/ic-4k.mp4)
-has 124 frames at 24 fps and stereo 32 kHz audio.
+At exactly 15 seconds, expect 360 frames and matching audio duration.
+IC runs three 124-frame passes, blending six shared frames at each boundary.
+Inspect motion near 5 and 10 seconds. A short clip is padded inside the model
+and trimmed at delivery. The UHD output keeps the center 2160 rows of a
+3840×2176 canvas.

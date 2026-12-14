@@ -24,10 +24,7 @@ from vllm_omni.model_extras.regenerate_ic import (
 )
 from vllm_omni.platforms import current_omni_platform
 
-from ..minimax_h3.latent_upscaler import MiniMaxH3LatentRefineSpec, MiniMaxH3LatentUpscaleTarget
-from ..minimax_h3.packed_tokens import minimax_h3_unpack_audio_tokens, minimax_h3_unpatchify_video_tokens
 from ..minimax_h3.pipeline_minimax_h3 import (
-    MiniMaxH3EncoderConditioning,
     MiniMaxH3Pipeline,
     _broadcast_rank0_result,
     _dit_cpu_rank_world,
@@ -114,7 +111,7 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
             "minimax_h3_adaln_offload": False,
         }
         super().__init__(od_config=od_config, prefix=prefix)
-        if not self.load_text_encoder or not self.load_vae_encoder or self._refinement_adapter is None:
+        if not self.load_text_encoder or not self.load_vae_encoder or self._regenerate is None:
             raise ValueError("IC currently needs local text/vision and VAE encoding")
 
     @torch.no_grad()
@@ -209,12 +206,12 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
             execution_facts=_minimax_h3_execution_facts(
                 height,
                 width,
-                {"video_shift": self._refinement_adapter.video_shift, "audio_shift": self.default_audio_shift},
+                {"video_shift": self._regenerate.video_shift, "audio_shift": self.default_audio_shift},
             ),
         )
 
     def _refine_window(self, context: dict[str, Any], joiner: windowed.WindowJoiner) -> None:
-        video, audio = context["refine_source_latents"]
+        video, audio = context["regenerate_source"]
         upscaled = self._upscaled_latent(video, context["latent_upscale"])
         refined, _ = self._refined_latents(upscaled, audio, context=context, seed=context["seed"])
         check_request_cancellation()
@@ -247,7 +244,7 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
         except ValueError as exc:
             raise OmniClientError(str(exc)) from exc
         sampling.extra_args = {**extra, "task": "ref2va"}
-        num_steps = self._refinement_adapter.check_request(sampling)
+        num_steps = self._regenerate.check_request(sampling)
         conditioning, _ = self._prepare_local_conditioning(
             {**raw_prompt, "multi_modal_data": media}, sampling, refine_source_video=True
         )
@@ -263,7 +260,6 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
         )
         if adapter is None:
             raise ValueError("IC bundle is missing the released IC adapter")
-        adapter.check_serving_contract(partition=self.partition, od_config=od_config)
         adapter.install(self.transformer)
         return adapter
 
@@ -279,133 +275,5 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
             branch, video_rows.bfloat16().float(), audio_rows.bfloat16().float(), **kwargs
         )
 
-    def _resolve_refinement_canvas(
-        self,
-        *,
-        output_size: tuple[int, int],
-        latent_h: int,
-        latent_w: int,
-    ) -> tuple[MiniMaxH3LatentUpscaleTarget | None, int]:
-        width, height = output_size
-        upscale = {"width": width, "height": height, "align": 32}
-        target = self._resolve_latent_upscale({"latent_upscale": upscale}, latent_h=latent_h, latent_w=latent_w)
-        canvas_w, canvas_h = (target.width, target.height) if target is not None else (latent_w * 16, latent_h * 16)
-        if canvas_w != width or canvas_h < height:
-            raise OmniClientError(f"IC could not prepare a canvas for output_size={width}x{height}.")
-        return target, (canvas_h - height) // 2
-
-    def _prepare_refinement_inputs(
-        self,
-        conditioning: MiniMaxH3EncoderConditioning,
-        sampling: Any,
-        *,
-        num_steps: int,
-        output_size: tuple[int, int],
-    ) -> dict[str, Any]:
-        """Prepare the encoded source and reference for one IC refine pass."""
-        extra = sampling.extra_args or {}
-        source = conditioning.video_edit_clean_rows
-        if source is None or conditioning.video_edit_mask is None or bool(conditioning.video_edit_mask.any()):
-            raise OmniClientError("Regenerate IC needs the draft as source_video and no video_noise_mask")
-        if conditioning.audio_edit_mask is not None and bool(conditioning.audio_edit_mask.any()):
-            raise OmniClientError("Regenerate IC does not take an audio_noise_mask")
-        latent_t, latent_h, latent_w = conditioning.latent_t, conditioning.height // 16, conditioning.width // 16
-        video_latent = minimax_h3_unpatchify_video_tokens(
-            source.to(device=self.device, dtype=torch.float32),
-            latent_shape=(latent_t, latent_h // 2, latent_w // 2, 24),
-            patch_size=(1, 2, 2),
-        )
-        silence = self._refinement_adapter.silence_rows(
-            num_frames=conditioning.num_frames, audio_t=conditioning.audio_t
-        )
-        audio_latent = minimax_h3_unpack_audio_tokens(silence, audio_t=2 * conditioning.audio_t, audio_channel=2)
-        draft_audio = conditioning.audio_edit_clean_rows
-        if draft_audio is not None:
-            draft_audio = minimax_h3_unpack_audio_tokens(
-                draft_audio.float(), audio_t=2 * conditioning.audio_t, audio_channel=2
-            )
-        target, crop_top = self._resolve_refinement_canvas(
-            output_size=output_size, latent_h=latent_h, latent_w=latent_w
-        )
-        ic_blocks = [
-            {"kind": "video", "latent_t": latent_t, "latent_h": latent_h, "latent_w": latent_w, "ref_audio_t": 0}
-        ]
-        self._validate_refine_token_budget(
-            task=conditioning.task,
-            target=target,
-            latent_t=latent_t,
-            latent_h=latent_h,
-            latent_w=latent_w,
-            audio_t=conditioning.audio_t,
-            text_len=int(conditioning.hidden_states.shape[0]),
-            keyframe_count=0,
-            ref_blocks=ic_blocks,
-        )
-        quality_plan = self._quality_policy.resolve(
-            quality=sampling.quality,
-            num_inference_steps=num_steps,
-            extra_args=extra,
-        )
-        if quality_plan.cache_dit is not None:
-            raise OmniClientError("Regenerate IC requires uncached denoising; set quality=lossless")
-        cache_backend = str(self.od_config.cache_backend or "none").lower()
-        if cache_backend not in ("none", "cache_dit"):
-            raise OmniClientError(f"Regenerate IC does not support --cache-backend {cache_backend}")
-        self._cache_dit_runtime.prepare(None)
-        self._prepare_adaln_adapter(sampling)
-        return {
-            "continuation": None,
-            "control_rows": None,
-            "control_context_scale": 1.0,
-            "refine_source_latents": (video_latent, audio_latent),
-            "crop_top": crop_top,
-            "source_audio_latent": draft_audio.to(device=self.device) if draft_audio is not None else None,
-            "task": conditioning.task,
-            "latent_upscale": target,
-            "latent_refine": MiniMaxH3LatentRefineSpec(strength=1.0),
-            "keyframe_images": [],
-            "height": conditioning.height,
-            "width": conditioning.width,
-            "num_frames": conditioning.num_frames,
-            "latent_t": latent_t,
-            "latent_h": latent_h,
-            "latent_w": latent_w,
-            "audio_t": conditioning.audio_t,
-            "text_embeddings": conditioning.hidden_states.to(device=self.device, dtype=torch.bfloat16),
-            "text_tags": conditioning.token_tags.to(device=self.device, dtype=torch.long),
-            "visual_condition": source.to(device=self.device),
-            "visual_condition_shape": (latent_t, latent_h, latent_w),
-            "audio_condition": None,
-            "ref_audio_t": None,
-            "ref_blocks": ic_blocks,
-            "visual_condition_shapes": [(latent_t, latent_h, latent_w)],
-            "audio_condition_lengths": None,
-            "locked_audio_rows": silence.to(device=self.device),
-            "keyframe_frame_indices": None,
-            "guide_blocks": None,
-            "pad_seq_len": None,
-            "seed": int(sampling.seed if sampling.seed is not None else 42),
-            "sampler": "euler",
-            "num_steps": num_steps,
-            "video_shift": self._refinement_adapter.video_shift,
-            "audio_shift": self.default_audio_shift,
-            "base_schedule": self._refinement_adapter.schedule(num_steps).base_schedule,
-            "num_outputs": _resolve_minimax_h3_num_outputs(sampling.num_outputs_per_prompt),
-            "preencode_mp4": bool(extra.get("preencode_mp4", False)),
-            "preencode_batch_frames": (
-                normalize_preencode_batch_frames(extra.get("preencode_batch_frames", 17))
-                if extra.get("preencode_mp4", False)
-                else 17
-            ),
-            "video_codec_options": normalize_video_codec_options(
-                extra.get("video_codec_options", {"preset": "ultrafast", "threads": "0"})
-                if extra.get("preencode_mp4", False)
-                else None
-            ),
-            "video_edit_clean_rows": None,
-            "video_edit_mask_rows": None,
-            "video_edit_restore_mask_rows": None,
-            "audio_edit_clean_rows": None,
-            "audio_edit_mask_rows": None,
-            "audio_edit_restore_mask_rows": None,
-        }
+    def _regenerate_silence_rows(self, num_frames: int, audio_t: int) -> torch.Tensor:
+        return self._regenerate.silence_rows(num_frames=num_frames, audio_t=audio_t)

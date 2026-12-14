@@ -17,8 +17,10 @@ from vllm_omni.diffusion.sched.sigma_schedule import DMD2SigmaSchedule
 from vllm_omni.errors import OmniClientError
 
 from ..minimax_h3.fasth3 import MiniMaxH3WeightFusion, _ParamPatch, _resolve_native_target, _split_adapter_key
+from ..minimax_h3.regenerate import REGENERATE_UPSCALER_FILE as IC_UPSCALER_FILE
+from ..minimax_h3.regenerate import MiniMaxH3RegenerateError as RegenerateICError
+from ..minimax_h3.regenerate import _read_lora_patches
 
-IC_UPSCALER_FILE = "latent_upsampler/minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors"
 IC_LORA_FILE = "lora/open_h3_regenerate_2k_ic_lora.safetensors"
 IC_HYPERFLOW_FILE = "lora/minimax_h3_hyperflow_8step_v1.0.safetensors"
 IC_SHARP_FILE = "lora/minimax_h3_lms_v1.0_r64.safetensors"
@@ -43,42 +45,6 @@ def ic_initial_noise(reference: torch.Tensor, *, rows: int, seed: int, device: t
     anchor = 0.999 * reference + 0.001 * torch.randn(reference.shape, generator=generator, device=device)
     target = torch.randn((1, rows, 96), generator=generator, device=device, dtype=torch.float32)
     return anchor, target[0]
-
-
-class RegenerateICError(ValueError):
-    """The IC bundle does not match the released transformer contract."""
-
-
-def _read_lora_patches(path: Path, *, num_blocks: int, num_refiner_blocks: int) -> dict[str, _ParamPatch]:
-    patches: dict[str, _ParamPatch] = {}
-    blocks_seen: dict[str, set[int]] = {}
-    with safe_open(path, framework="pt", device="cpu") as checkpoint:
-        metadata = checkpoint.metadata() or {}
-        if metadata.get("format") != "lora":
-            raise RegenerateICError(f"{path} is not a 'lora' artifact: {metadata.get('format')!r}")
-        for name in checkpoint.keys():
-            split = _split_adapter_key(name.removeprefix("transformer."))
-            target = None if split is None or split[1] not in ("lora_a", "lora_b") else _resolve_native_target(split[0])
-            if target is None:
-                raise RegenerateICError(f"{path} has a tensor that names no H3 LoRA target: {name}")
-            native_module, layout, block = target
-            if block is not None:
-                blocks_seen.setdefault(block[0], set()).add(block[1])
-            patch = patches.setdefault(f"{native_module}.weight", _ParamPatch(layout=layout))
-            a, b = patch.low_rank.get(layout, (None, None))
-            tensor = checkpoint.get_tensor(name)
-            patch.low_rank[layout] = (tensor, b) if split[1] == "lora_a" else (a, tensor)
-    for native_param, patch in patches.items():
-        for slot, (a, b) in patch.low_rank.items():
-            if a is None or b is None or a.shape[0] != b.shape[1]:
-                raise RegenerateICError(f"{path} has an unpaired LoRA factor for {native_param} slot {slot!r}")
-    for prefix, count in (("blocks.", num_blocks), ("token_refiner.blocks.", num_refiner_blocks)):
-        if blocks_seen.get(prefix, set()) != set(range(count)):
-            raise RegenerateICError(
-                f"{path} edits {len(blocks_seen.get(prefix, set()))} of the model's {count} {prefix}* blocks; "
-                "it is not the IC LoRA for this checkpoint"
-            )
-    return patches
 
 
 def _insert(patches: dict[str, _ParamPatch], module: str, a: torch.Tensor, b: torch.Tensor) -> None:
@@ -191,8 +157,8 @@ def _read_sharp(path: Path, *, blocks: int) -> dict[str, _ParamPatch]:
 class MiniMaxH3RegenerateICAdapter:
     source: Path
     fusion: MiniMaxH3WeightFusion
-    hyperflow: MiniMaxH3WeightFusion | None = None
-    sharp: MiniMaxH3WeightFusion | None = None
+    hyperflow: MiniMaxH3WeightFusion
+    sharp: MiniMaxH3WeightFusion
     gate: float = 0.25
     video_shift: ClassVar[float] = 12.0
 
@@ -243,7 +209,6 @@ class MiniMaxH3RegenerateICAdapter:
         model._mark_missing_params_required()
 
     def apply(self, weights):
-        assert self.hyperflow is not None and self.sharp is not None
         for name, value in weights:
             if name.startswith("time_embedder."):
                 endpoint = name.replace("time_embedder.", "hyperflow_endpoint.", 1)
@@ -251,7 +216,6 @@ class MiniMaxH3RegenerateICAdapter:
             yield name, self.fusion.fuse(name, self.sharp.fuse(name, self.hyperflow.fuse(name, value)))
 
     def validate_fully_applied(self, loaded=None) -> None:
-        assert self.hyperflow is not None and self.sharp is not None
         required = {
             f"hyperflow_endpoint.{linear}.{kind}" for linear in ("proj_in", "proj_out") for kind in ("weight", "bias")
         }

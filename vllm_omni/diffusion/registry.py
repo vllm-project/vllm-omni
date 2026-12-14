@@ -145,16 +145,7 @@ _DIFFUSION_MODELS = {
         "pipeline_minimax_h3",
         "MiniMaxH3Pipeline",
     ),
-    "RegenerateH3Pipeline": (
-        "regenerate_ic",
-        "pipeline",
-        "RegenerateH3Pipeline",
-    ),
-    "PikaH3Pipeline": (
-        "minimax_h3",
-        "pipeline_pika_h3",
-        "PikaH3Pipeline",
-    ),
+    "RegenerateH3Pipeline": ("regenerate_ic", "pipeline", "RegenerateH3Pipeline"),
     "MiniMaxH3ModularPipeline": (
         "minimax_h3",
         "pipeline_minimax_h3",
@@ -861,7 +852,6 @@ _DIFFUSION_POST_PROCESS_FUNCS = {
     "LTX2I2VDMD2Pipeline": "get_ltx2_post_process_func",
     "MiniMaxH3Pipeline": "get_minimax_h3_post_process_func",
     "RegenerateH3Pipeline": "get_minimax_h3_post_process_func",
-    "PikaH3Pipeline": "get_minimax_h3_post_process_func",
     "MiniMaxH3ModularPipeline": "get_minimax_h3_post_process_func",
     "MiniMaxH3DecoderPipeline": "get_minimax_h3_post_process_func",
     "MiniMaxH3ImagePipeline": "get_minimax_h3_image_post_process_func",

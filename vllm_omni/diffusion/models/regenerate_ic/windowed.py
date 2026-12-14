@@ -82,10 +82,13 @@ def source_windows(source: Path, starts: list[int], frames: int) -> Iterator[np.
             if retained:
                 rgb[:retained] = rgb[WINDOW - retained :]
             for index in range(retained, min(WINDOW, frames - start)):
-                frame = next(reader, None)
-                if frame is None or frame.pts is None or frame.pts * frame.time_base != Fraction(used, FPS):
-                    raise OmniClientError("IC source must have continuous 24 fps timestamps starting at zero")
-                rgb[index] = frame.to_ndarray(format="rgb24")
+                try:
+                    frame = next(reader, None)
+                    if frame is None or frame.pts is None or frame.pts * frame.time_base != Fraction(used, FPS):
+                        raise OmniClientError("IC source must have continuous 24 fps timestamps starting at zero")
+                    rgb[index] = frame.to_ndarray(format="rgb24")
+                except av.FFmpegError as exc:
+                    raise OmniClientError("IC could not decode the source video") from exc
                 used += 1
             if frames < WINDOW:
                 rgb[frames:] = rgb[frames - 1]

@@ -22,6 +22,7 @@ class VideoGenerationDefaults:
     dimension_multiple: int = 16
     default_negative_prompt: str | None = ""
     duration_seconds: float | None = None
+    output_size: str | None = None
 
     @property
     def max_area(self) -> int:

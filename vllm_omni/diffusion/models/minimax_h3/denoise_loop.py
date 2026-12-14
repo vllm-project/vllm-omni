@@ -13,7 +13,6 @@ import logging
 import math
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
-from functools import partial
 from typing import Any
 
 import torch
@@ -33,9 +32,8 @@ from vllm_omni.platforms import current_omni_platform
 
 from .latent_mask import MiniMaxH3LatentEdit
 from .packed_sequence import MINIMAX_H3_SEQ_ALIGN
-from .pika import PikaNoise
 from .reference_isolation import MiniMaxH3ReferenceIsolation, reference_isolation_enabled
-from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch, sample_h3_renoise
+from .sampling import MiniMaxH3Model, MiniMaxH3ModelBatch
 
 MINIMAX_H3_IMGVID_COND_TIMESTEP = 0.999
 # ref2va audio reference anchor timestep
@@ -495,7 +493,6 @@ def minimax_h3_denoise_loop(
     update_progress: Callable[[int, torch.Tensor, torch.Tensor], None] | None = None,
     step_profiler: Callable[[int], AbstractContextManager] | None = None,
     sampler: str = "euler",
-    renoise_noise: PikaNoise | None = None,
     base: MiniMaxH3DenoiseBranch | None = None,
     keep_steps: int | None = None,
     base_cond_rows: torch.Tensor | None = None,
@@ -598,7 +595,6 @@ def minimax_h3_denoise_loop(
             (video_rows, audio_rows),
             (video_edit, audio_edit),
             (imgvid_cond_noise_aug_for_inference, audio_cond_noise_aug_for_inference),
-            renoise=renoise_noise is not None,
         )
         state = SamplingState((video_rows[update], audio_rows[audio_update]), (sigmas_video, sigmas_audio))
 
@@ -635,12 +631,7 @@ def minimax_h3_denoise_loop(
             return step_profiler(states[0].step_index) if step_profiler is not None else nullcontext()
 
         with torch.inference_mode():
-            run_sampler = (
-                sampler_object(sampler).sample
-                if renoise_noise is None
-                else partial(sample_h3_renoise, noises={state: renoise_noise})
-            )
-            run_sampler(
+            sampler_object(sampler).sample(
                 MiniMaxH3ModelBatch({state: adapter}),
                 [state],
                 callback=write_back_and_update_progress,

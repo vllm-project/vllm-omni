@@ -1928,7 +1928,6 @@ class OmniDiffusionConfig:
             get_diffusion_model_index,
             resolve_native_diffusion_model_class,
         )
-        from vllm_omni.model_extras.registry import resolve_native_model_override
 
         assert self.model is not None
 
@@ -1939,9 +1938,6 @@ class OmniDiffusionConfig:
             self.diffusers_pipeline_cls = None
             self.set_tf_model_config(TransformerConfig())
             return
-
-        if self.diffusion_load_format != "diffusers" and self.model_class_name is None:
-            self.model_class_name = resolve_native_model_override(self.model)
 
         try:
             config_dict = get_diffusion_model_index(
