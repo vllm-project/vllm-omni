@@ -1907,6 +1907,26 @@ def test_ic_output_size_preserves_source_defaults(test_client, mocker: MockerFix
     assert "latent_upscale" not in params.extra_args
 
 
+@pytest.mark.parametrize("length", [{"seconds": "15"}, {"num_frames": "360"}])
+def test_ic_accepts_one_complete_uhd_source_request(test_client, mocker: MockerFixture, length):
+    mocker.patch("vllm_omni.entrypoints.openai.serving_video._encode_video_bytes", return_value=b"fake-video")
+    engine = test_client.app.state.openai_serving_video._engine_client
+    engine.model_class_name = "RegenerateH3Pipeline"
+    response = test_client.post(
+        "/v1/videos/sync",
+        data={"prompt": "A red fox in fresh snow.", "output_size": "3840x2160", **length},
+        files={"source_video": ("source.mp4", b"whole-clip", "video/mp4")},
+    )
+    assert response.status_code == 200
+    assert engine.captured_latent_edit_source_bytes == {"source_video": b"whole-clip"}
+    params = engine.captured_sampling_params_list[0]
+    assert params.extra_args["output_size"] == "3840x2160"
+    if "seconds" in length:
+        assert params.extra_args["duration"] == 15
+    else:
+        assert params.num_frames == 360
+
+
 @pytest.mark.parametrize(
     ("architecture", "fields", "message"),
     [

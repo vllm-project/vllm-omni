@@ -10,8 +10,11 @@ from typing import Any, ClassVar
 
 import torch
 
-from vllm_omni.diffusion.data import OmniDiffusionConfig, TransformerConfig
+from vllm_omni.diffusion.cancellation import check_request_cancellation
+from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig, TransformerConfig
+from vllm_omni.diffusion.utils.chunked_video import ChunkedVideoMP4Session
 from vllm_omni.diffusion.utils.media_utils import normalize_preencode_batch_frames, normalize_video_codec_options
+from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.errors import OmniClientError
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 from vllm_omni.model_extras.regenerate_ic import (
@@ -19,15 +22,21 @@ from vllm_omni.model_extras.regenerate_ic import (
     IC_REVISION,
     resolve_ic_output_size,
 )
+from vllm_omni.platforms import current_omni_platform
 
 from ..minimax_h3.latent_upscaler import MiniMaxH3LatentRefineSpec, MiniMaxH3LatentUpscaleTarget
 from ..minimax_h3.packed_tokens import minimax_h3_unpack_audio_tokens, minimax_h3_unpatchify_video_tokens
 from ..minimax_h3.pipeline_minimax_h3 import (
     MiniMaxH3EncoderConditioning,
     MiniMaxH3Pipeline,
+    _broadcast_rank0_result,
+    _dit_cpu_rank_world,
+    _minimax_h3_execution_facts,
+    _MiniMaxH3EncodedOutput,
     _resolve_minimax_h3_num_outputs,
     get_minimax_h3_post_process_func,
 )
+from . import windowed
 from .adapter import (
     IC_HYPERFLOW_FILE,
     IC_LORA_FILE,
@@ -107,6 +116,115 @@ class RegenerateH3Pipeline(MiniMaxH3Pipeline):
         super().__init__(od_config=od_config, prefix=prefix)
         if not self.load_text_encoder or not self.load_vae_encoder or self._refinement_adapter is None:
             raise ValueError("IC currently needs local text/vision and VAE encoding")
+
+    @torch.no_grad()
+    def forward(self, request: DiffusionRequestBatch) -> DiffusionOutput:
+        """Refine a whole draft as one MP4 without re-encoding the source soundtrack."""
+        if len(request.prompts) != 1:
+            raise OmniClientError("IC supports one request at a time")
+        prompt = request.prompts[0]
+        _, media = self._extract_prompt(prompt)
+        source = media.get("source_video")
+        if not isinstance(source, (str, Path)):
+            raise OmniClientError("IC requires a local source_video")
+        source = Path(source)
+        check_request_cancellation()
+        _, rank, world_size = _dit_cpu_rank_world()
+        count = 0
+        error = None
+        if rank == 0:
+            try:
+                count = windowed.source_frame_count(source)
+            except (OSError, ValueError) as exc:
+                error = exc
+        count = _broadcast_rank0_result(count, error)
+        if count == windowed.WINDOW:
+            return super().forward(request)
+        sampling = copy.copy(request.sampling_params)
+        if (
+            world_size != 1
+            or not self.load_vae_decoder
+            or _resolve_minimax_h3_num_outputs(sampling.num_outputs_per_prompt) != 1
+        ):
+            raise OmniClientError("Windowed IC requires one GPU, local decoding and a single output")
+        input_width, input_height = windowed.SOURCE_SIZE
+        if (
+            sampling.width not in (None, input_width)
+            or sampling.height not in (None, input_height)
+            or sampling.fps not in (None, windowed.FPS)
+        ):
+            raise OmniClientError("Windowed IC requires a 1344x768 input at 24 fps")
+        extra = dict(sampling.extra_args or {})
+        if (
+            extra.get("preencode_mp4") is False
+            or extra.get("video_encoder_backend", "pyav") != "pyav"
+            or sampling.enable_frame_interpolation
+        ):
+            raise OmniClientError("Windowed IC requires preencoded PyAV MP4 output without frame interpolation")
+        if any(extra.get(k) is not None for k in ("target", "duration_seconds", "start_time_seconds")):
+            raise OmniClientError("Windowed IC follows the source timeline. Omit target and time overrides")
+        frames = windowed.output_frames(count, sampling.num_frames, extra.pop("duration", None))
+        sampling.num_frames = windowed.WINDOW
+        sampling.width, sampling.height = windowed.SOURCE_SIZE
+        sampling.extra_args = {**extra, "preencode_mp4": True}
+        try:
+            width, height = resolve_ic_output_size(extra)
+        except ValueError as exc:
+            raise OmniClientError(str(exc)) from exc
+        starts = windowed.window_starts(frames)
+        session = ChunkedVideoMP4Session(
+            value_range=self.video_vae.chunk_value_range,
+            fps=windowed.FPS,
+            crop=(height, width),
+            crop_top=(-height % 32) // 2,
+            batch_frames=normalize_preencode_batch_frames(extra.get("preencode_batch_frames", 4)),
+            video_codec_options=normalize_video_codec_options(extra.get("video_codec_options")),
+        )
+        joiner = windowed.WindowJoiner(frames, starts, session.push)
+        try:
+            for index, rgb in enumerate(windowed.source_windows(source, starts, frames)):
+                chunk_prompt = {**prompt, "multi_modal_data": {**media, "source_video": rgb}}
+                context = self._prepare_request_inputs(chunk_prompt, sampling)
+                check_request_cancellation()
+                joiner.begin(index, starts[index])
+                self._refine_window(context, joiner)
+                if joiner.pos != starts[index] + windowed.WINDOW:
+                    raise RuntimeError("Incomplete IC decode window")
+                del context
+            check_request_cancellation()
+            (video,) = session.finish()
+            if session.frame_counts != [frames]:
+                raise RuntimeError("IC output frame count differs from source")
+        except BaseException:
+            session.abort()
+            raise
+        finally:
+            self._release_stage_cache()
+        return DiffusionOutput(
+            output=_MiniMaxH3EncodedOutput(
+                video=windowed.copy_soundtrack(video, source, frames), frame_counts=[frames]
+            ),
+            post_process_func=get_minimax_h3_post_process_func(self.od_config),
+            stage_durations=(self.stage_durations if hasattr(self, "_stage_durations") else {}),
+            execution_facts=_minimax_h3_execution_facts(
+                height,
+                width,
+                {"video_shift": self._refinement_adapter.video_shift, "audio_shift": self.default_audio_shift},
+            ),
+        )
+
+    def _refine_window(self, context: dict[str, Any], joiner: windowed.WindowJoiner) -> None:
+        video, audio = context["refine_source_latents"]
+        upscaled = self._upscaled_latent(video, context["latent_upscale"])
+        refined, _ = self._refined_latents(upscaled, audio, context=context, seed=context["seed"])
+        check_request_cancellation()
+        with self._file_backed_vaes(), self._component_on_device(self.video_vae.decoder_component):
+            with current_omni_platform.create_autocast_context(
+                device_type=self.device.type,
+                dtype=self.video_vae.decode_dtype,
+                enabled=self.video_vae.decode_dtype != torch.float32,
+            ):
+                self.video_vae.decode_with_chunks(refined, on_chunk=joiner)
 
     def _prepare_request_inputs(self, raw_prompt, sampling):
         sampling = copy.copy(sampling)

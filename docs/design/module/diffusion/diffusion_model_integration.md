@@ -157,7 +157,19 @@ a separate time embedder initialized from the original base
 before adapter fusion. Reference and target tokens both count toward the
 refinement budget. For IC's explicit 1080p and UHD outputs, the budget uses
 the full patch-aligned canvas. Both tensor and chunked MP4 paths keep the
-center rows after decode. A release-specific silence asset fixes supported duration.
+center rows after decode.
+
+The released silence asset fixes each IC pass at 124 frames. The original
+124-frame path stays unchanged. For other supported lengths, IC owns window
+planning, frame alignment and final MP4 assembly on one GPU. It measures
+the source video track at 24 fps and preserves its frame count by default,
+including a 362-frame draft aligned to Pika's `17k + 5` grid. An explicit
+15-second request keeps 360 frames.
+
+For 360 frames, three passes start at frame indices 0, 118 and 236. IC
+crossfades the six matching timestamps at each boundary before encoding
+one video stream. It muxes the original AAC track once across the output
+timeline when present. The conditioning silence stays internal to each pass.
 
 ## HunyuanImage3 AR KV token identity
 

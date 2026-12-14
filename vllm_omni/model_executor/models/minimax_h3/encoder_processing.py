@@ -753,12 +753,40 @@ def prepare_encoder_inputs(
     encoded_video_inputs: list[torch.Tensor] = []
     video_audio_inputs: list[tuple[torch.Tensor, int] | None] = []
 
+    def append_qwen_video(path: str, full_frames: np.ndarray) -> None:
+        sampled = sample_reference_video_frames(
+            path,
+            decoded_frames=full_frames,
+        )
+        video_timestamps.append(sampled["block_timestamps"])
+        frames = np.stack(sampled["frames"])
+        frame_count = int(frames.shape[0])
+        qwen_video_inputs.append(
+            (
+                frames,
+                {
+                    "total_num_frames": frame_count,
+                    "fps": MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS,
+                    "duration": frame_count / MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS,
+                    "video_backend": "minimax_h3",
+                    "frames_indices": list(range(frame_count)),
+                    "do_sample_frames": False,
+                },
+            )
+        )
+
+    refinement_frames = source_video if refine_source_video and isinstance(source_video, np.ndarray) else None
     if task == "fl2va":
         condition_labels.extend(("image", index) for index in range(1, len(images) + 1))
     elif task == "ref2va":
         condition_labels.extend(("image", index) for index in range(1, len(images) + 1))
         prepared_videos: list[dict[str, Any]] = []
-        if videos:
+        if refinement_frames is not None:
+            if refinement_frames.shape != (output_frames, height, width, 3) or refinement_frames.dtype != np.uint8:
+                raise OmniClientError("Refinement frame shape does not match the source canvas")
+            append_qwen_video("source_video", refinement_frames)
+            video_audio_inputs.append(None)
+        elif videos:
             with tempfile.TemporaryDirectory(prefix="minimax_h3_encoder_") as workdir:
                 prepared_videos = _reuse_prepared_reference_videos(
                     prepared_reference_videos, expected_count=len(videos)
@@ -790,26 +818,7 @@ def prepare_encoder_inputs(
                         full_frames = load_video_frames(item["prepared_path"])
                         if not refine_source_video:
                             encoded_video_inputs.append(_frames_to_tensor(full_frames))
-                        sampled = sample_reference_video_frames(
-                            item["prepared_path"],
-                            decoded_frames=full_frames,
-                        )
-                        video_timestamps.append(sampled["block_timestamps"])
-                        frames = np.stack(sampled["frames"])
-                        frame_count = int(frames.shape[0])
-                        qwen_video_inputs.append(
-                            (
-                                frames,
-                                {
-                                    "total_num_frames": frame_count,
-                                    "fps": MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS,
-                                    "duration": frame_count / MINIMAX_H3_QWEN_VIDEO_SAMPLE_FPS,
-                                    "video_backend": "minimax_h3",
-                                    "frames_indices": list(range(frame_count)),
-                                    "do_sample_frames": False,
-                                },
-                            )
-                        )
+                        append_qwen_video(item["prepared_path"], full_frames)
                         if audio_future is not None:
                             waveform, sample_rate = audio_future.result()
                             video_audio_inputs.append((waveform.float().contiguous(), int(sample_rate)))
@@ -829,7 +838,9 @@ def prepare_encoder_inputs(
 
     video_edit: torch.Tensor | None = None
     edit_video_metadata: dict[str, Any] | None = None
-    if video_edit_mask is not None:
+    if refinement_frames is not None:
+        video_edit = _frames_to_tensor(refinement_frames)
+    elif video_edit_mask is not None:
         with tempfile.TemporaryDirectory(prefix="minimax_h3_edit_") as workdir:
             try:
                 edit_video_metadata = prepare_edit_video(

@@ -6,9 +6,12 @@ the original H3 VAE and carries the source soundtrack into the output.
 
 ## 1. Prepare a source MP4
 
-Place a 1344×768 MP4 with 124 frames at 24 fps at `source.mp4`. Save a
-description of its scene in `prompt.txt`. You can use an existing clip or
-generate one with the [Pika H3 Flex recipe](../MiniMaxAI/Pika-H3-Flex.md#generate-a-draft).
+Save a 1344×768 MP4 at 24 fps as `source.mp4` and its scene description
+as `prompt.txt`. Use 24–360 frames (1–15 seconds) or a 362-frame Pika draft.
+For windowed input, video timestamps must start at zero and advance by
+1/24 second per frame. Use a silent MP4 or an AAC soundtrack such as Pika's
+32 kHz stereo audio. You can use an existing clip or generate one with the
+[Pika H3 Flex recipe](../MiniMaxAI/Pika-H3-Flex.md#generate-a-draft).
 If you reuse a GPU occupied by the generator, stop that server before starting IC.
 
 ## 2. Download the IC assets
@@ -37,7 +40,8 @@ hf download MiniMaxAI/MiniMax-H3 \
 ```bash
 CUDA_VISIBLE_DEVICES=0 OMP_NUM_THREADS=8 \
 VLLM_WORKER_MULTIPROC_METHOD=spawn VLLM_OMNI_VAE_LEGACY_TEMPORAL=1 \
-VLLM_OMNI_VIDEO_SYNC_TIMEOUT=3600 PYTORCH_ALLOC_CONF=expandable_segments:True \
+VLLM_OMNI_VIDEO_SYNC_TIMEOUT=3600 VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT=3600 \
+PYTORCH_ALLOC_CONF=expandable_segments:True \
 vllm serve ./models/Open-H3-Regenerate-2K-IC --omni --trust-remote-code \
   --served-model-name Efficient-Large-Model/Open-H3-Regenerate-2K-IC \
   --task-type ref2va --num-gpus 1 --tensor-parallel-size 1 \
@@ -62,9 +66,14 @@ curl --fail-with-body --max-time 3600 http://127.0.0.1:8001/v1/videos/sync \
 ```
 
 Choose `output_size=1920x1080`, `2560x1440` or `3840x2160`. If omitted,
-IC outputs 2560×1440. The server defaults to a 1344×768 input canvas,
-124 frames and 24 fps. The existing `size` field still describes the input
-canvas.
+IC outputs 2560×1440. The existing `size` field describes the input canvas.
+
+The request above preserves the source frame count. If Pika aligned a
+15-second draft to 362 frames, IC keeps all 362. Add `-F 'seconds=15'` or
+`-F 'num_frames=360'` to return exactly 15 seconds. The original 124-frame
+path is unchanged. Other lengths use fixed 124-frame windows on one GPU
+and return one MP4. The server enables MP4 encoding automatically for
+windowed requests.
 
 Set `num_inference_steps=4` for `up4` or `8` for `hf8`.
 The linked B300 run covers `up3`.
