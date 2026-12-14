@@ -373,3 +373,41 @@ def test_invalid_guidance_scale_is_rejected(stepwise, invalid_cfg):
             model.prepare_encode(step_state(params))
         else:
             model(DiffusionRequestBatch([request(params)]))
+
+
+def test_qwen_image_prepare_encode_preserves_default_true_cfg_scale_for_zero():
+    from vllm_omni.diffusion.models.qwen_image.pipeline_qwen_image import QwenImagePipeline
+    from vllm_omni.diffusion.worker.input_batch import _cfg_scalars
+
+    qwen = QwenImagePipeline.__new__(QwenImagePipeline)
+    qwen.default_sample_size = 64
+    qwen.vae_scale_factor = 8
+    qwen.tokenizer_max_length = 128
+    qwen.scheduler = MOSSImageScheduler(shift=5)
+    seen_scales = []
+
+    def fake_prepare_generation_context(**kwargs):
+        seen_scales.append(kwargs["true_cfg_scale"])
+        return {
+            "prompt_embeds": torch.zeros(1, 2, 4),
+            "prompt_embeds_mask": torch.ones(1, 2, dtype=torch.bool),
+            "negative_prompt_embeds": torch.zeros(1, 2, 4),
+            "negative_prompt_embeds_mask": torch.ones(1, 2, dtype=torch.bool),
+            "latents": torch.zeros(1, 2, 2, 2),
+            "timesteps": torch.tensor([1000.0]),
+            "do_true_cfg": True,
+            "guidance": None,
+            "img_shapes": [[(1, 2, 2)]],
+            "txt_seq_lens": [2],
+            "negative_txt_seq_lens": [2],
+        }
+
+    qwen._prepare_generation_context = fake_prepare_generation_context
+    state = StepRequestState(
+        request_id="qwen-zero",
+        sampling=OmniDiffusionSamplingParams(true_cfg_scale=0.0),
+        prompt={"prompt": "cat", "negative_prompt": "blurry"},
+    )
+    qwen.prepare_encode(state)
+    assert seen_scales == [4.0]
+    assert _cfg_scalars(state) == (True, 4.0, True)
