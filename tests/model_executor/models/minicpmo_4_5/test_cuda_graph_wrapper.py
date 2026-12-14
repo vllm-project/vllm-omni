@@ -3259,7 +3259,12 @@ class _StaleGraphOwner:
 
 @pytest.mark.skipif(not torch.cuda.is_available() or torch.version.hip is not None, reason="NVIDIA CUDA graphs")
 def test_whole_euler_capture_pauses_gc_before_finalizing_stale_graph(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Regression for #12265: automatic GC must not free a graph owner during capture."""
+    """Regression for #12265: automatic GC must not free a graph owner during capture.
+
+    Keeps a stale graph outside a cycle until the captured body drops it, so
+    only cyclic GC can destroy it while the new capture is in flight, and
+    churns ordinary Python allocations under a low GC threshold.
+    """
     pool = torch.cuda.graph_pool_handle()
     monkeypatch.setattr(current_platform, "get_global_graph_pool", lambda: pool)
 
@@ -3267,8 +3272,6 @@ def test_whole_euler_capture_pauses_gc_before_finalizing_stale_graph(monkeypatch
     stale_graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(stale_graph):
         stale_static.add_(1)
-    # Keep the old graph alive outside a cycle until the captured body drops it,
-    # so only cyclic GC can destroy it while the new capture is in flight.
     stale_holder = [stale_graph]
     del stale_graph
 
@@ -3283,8 +3286,6 @@ def test_whole_euler_capture_pauses_gc_before_finalizing_stale_graph(monkeypatch
             owner = _StaleGraphOwner(graph)
             injected.append(weakref.ref(owner))
             del owner, graph
-            # Ordinary Python allocations trigger automatic cyclic GC when the
-            # threshold is low, as during serving's graph capture.
             churn: list[list[object]] = [[] for _ in range(32)]
             del churn
         return original_forward(*args, **kwargs)
@@ -3334,5 +3335,4 @@ def test_whole_euler_capture_pauses_gc_before_finalizing_stale_graph(monkeypatch
     assert wrapper._stats["captures"] == 1
     assert len(injected) == 1
     assert collections_during_capture == []
-    # The dead owner and its graph are still collected, after capture.
     assert injected[0]() is None
