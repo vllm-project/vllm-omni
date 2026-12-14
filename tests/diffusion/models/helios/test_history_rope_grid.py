@@ -14,6 +14,9 @@ import socket
 import pytest
 import torch
 
+from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend
+from vllm_omni.diffusion.config import set_current_diffusion_config
+from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.parallel_state import (
     destroy_distributed_environment,
     destroy_model_parallel,
@@ -50,20 +53,43 @@ def single_rank_tp():
 
 
 def _tiny_model() -> HeliosTransformer3DModel:
+    """Build the tiny model with the attention backend pinned to TORCH_SDPA.
+
+    Without a diffusion config in scope the Attention layers resolve to the
+    platform default, which is FlashAttention on the CUDA/AMD CI images and
+    rejects the CPU tensors these tests pass. The platform default on a local
+    CPU-only host is SDPA, so the failure is invisible locally. Pin the backend
+    the way test_helios_usp_2rank does (via the attention config's default
+    spec) so the model builds the same CPU-capable backend everywhere.
+    """
     torch.manual_seed(0)
-    return HeliosTransformer3DModel(
-        patch_size=(1, 2, 2),
-        num_attention_heads=HEADS,
-        attention_head_dim=HEAD_DIM,
-        in_channels=IN_CHANNELS,
-        out_channels=IN_CHANNELS,
-        text_dim=32,
-        freq_dim=32,
-        ffn_dim=128,
-        num_layers=1,
-        rope_dim=(4, 6, 6),
-        has_multi_term_memory_patch=True,
-    ).eval()
+    with set_current_diffusion_config(
+        OmniDiffusionConfig.from_kwargs(
+            model="test_model",
+            dtype=torch.float32,
+            diffusion_attention_config={"default": {"backend": "TORCH_SDPA"}},
+        )
+    ):
+        return HeliosTransformer3DModel(
+            patch_size=(1, 2, 2),
+            num_attention_heads=HEADS,
+            attention_head_dim=HEAD_DIM,
+            in_channels=IN_CHANNELS,
+            out_channels=IN_CHANNELS,
+            text_dim=32,
+            freq_dim=32,
+            ffn_dim=128,
+            num_layers=1,
+            rope_dim=(4, 6, 6),
+            has_multi_term_memory_patch=True,
+        ).eval()
+
+
+def _assert_sdpa_backend(model: HeliosTransformer3DModel) -> None:
+    """The pin must resolve to SDPA, not merely avoid FlashAttention."""
+    for block in model.blocks:
+        assert block.attn1.attn.attn_backend is SDPABackend
+        assert block.attn2.attn.attn_backend is SDPABackend
 
 
 def _spy_rope(model: HeliosTransformer3DModel) -> list[tuple[int, int, tuple[float, ...]]]:
@@ -121,6 +147,7 @@ def test_pooled_rope_shapes_line_up_with_patch_outputs():
 def test_forward_with_mid_history_only(single_rank_tp):
     """Mid history alone must run through forward without the short branch."""
     model = _tiny_model()
+    _assert_sdpa_backend(model)
     calls = _spy_rope(model)
     latents = torch.randn(1, IN_CHANNELS, 2, 6, 16)
     mid = torch.randn(1, IN_CHANNELS, 2, 6, 16)
@@ -143,6 +170,7 @@ def test_forward_with_mid_history_only(single_rank_tp):
 def test_forward_with_long_history_only(single_rank_tp):
     """Long history alone must run through forward without the short branch."""
     model = _tiny_model()
+    _assert_sdpa_backend(model)
     calls = _spy_rope(model)
     latents = torch.randn(1, IN_CHANNELS, 2, 16, 32)
     long_history = torch.randn(1, IN_CHANNELS, 4, 16, 32)
@@ -171,6 +199,7 @@ def test_mid_grid_is_independent_of_short_history(single_rank_tp):
     mid_indices = torch.arange(2, dtype=torch.float32).unsqueeze(0) + 5
 
     model = _tiny_model()
+    _assert_sdpa_backend(model)
     calls = _spy_rope(model)
     with torch.no_grad():
         model(
