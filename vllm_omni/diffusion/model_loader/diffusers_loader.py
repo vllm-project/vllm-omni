@@ -122,11 +122,17 @@ def _is_offline_quantized_checkpoint(quant_config: object) -> bool:
         "is_checkpoint_quantized",
         "is_checkpoint_fp8_serialized",
         "is_checkpoint_nvfp4_serialized",
-        "is_checkpoint_mixed_precision_serialized",
     )
     if getattr(quant_config, "data_type", None) == "mx_fp":
         return True
-    return any(bool(getattr(quant_config, marker, False)) for marker in checkpoint_markers)
+    if any(bool(getattr(quant_config, marker, False)) for marker in checkpoint_markers):
+        return True
+    layers = getattr(quant_config, "quantized_layers", None)
+    return bool(
+        getattr(getattr(quant_config, "nvfp4_config", None), "is_checkpoint_nvfp4_serialized", False)
+        and layers
+        and all(layer.get("quant_algo") in ("FP8", "NVFP4") for layer in layers.values())
+    )
 
 
 DIFFUSION_MODEL_WEIGHTS_INDEX = "diffusion_pytorch_model.safetensors.index.json"
@@ -1236,7 +1242,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
                 quant_method.process_weights_after_loading(module)
 
-                if needs_device_move:
+                if needs_device_move or (module_device is not None and module_device.type == "cpu"):
                     module.to(module_device)
 
     def load_weights(
