@@ -111,7 +111,7 @@ def test_self_attention_rope_is_shared_only_within_one_forward(differential, mon
         expected.sum().backward()
         assert torch.isfinite(x.grad).all()
         with torch.no_grad():
-            calls = Counter()
+            calls: Counter[torch._ops.OpOverload] = Counter()
             with CountTrig():
                 actual = model(x[:, :length])
             assert calls == {torch.ops.aten.sin.default: 1, torch.ops.aten.cos.default: 1}
