@@ -20,7 +20,8 @@ This method supports three modes:
 
 | Device | Online | Offline (Native) | Offline (AutoRound) |
 | -------- | -------- | ------------------ | --------------------- |
-| NVIDIA Blackwell/Rubin GPU (SM 100, 103, 107, 120, 121) | ✅ | ❌ | ⭕ |
+| NVIDIA Blackwell/Rubin GPU (SM 100, 103, 107, 120) | ✅ | ❌ | ⭕ |
+| NVIDIA Blackwell GPU (SM 121) | ⭕ | ❌ | ⭕ |
 | NVIDIA Ada/Hopper GPU (SM 89/90) | ❌ | ❌ | ⭕ |
 | NVIDIA Ampere GPU (SM 80/86) | ❌ | ❌ | ⭕ |
 | AMD ROCm | ⭕ | ⭕ | ⭕ |
@@ -46,6 +47,11 @@ On an RTX 5090 (SM120), online MXFP8 was exercised with FLUX.3 Image Klein
 text-to-image generation at 512×512 and 16 steps. This is a functional
 validation, not a quality guarantee; validate output quality for your workload.
 Other diffusion models and SM121 have not been validated on SM12x.
+
+Online MXFP8 is not always faster. In the same FLUX.3 Image Klein eager
+workload, MXFP8 had lower latency than BF16 on RTX 5090 and RTX 6000D but
+higher latency on B100, B300A and GB200. Measure latency on your GPU before
+enabling it.
 
 ## Model Type Support
 
