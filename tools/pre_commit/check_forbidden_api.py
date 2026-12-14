@@ -6,9 +6,7 @@ import sys
 from collections.abc import Iterator
 
 import regex as re
-from git_baseline import check_new_findings
-
-_SHARED_MODELS = ("vllm_omni/model_executor/models/", "vllm_omni/diffusion/models/")
+from shared_model_checks import check_shared_models
 
 # Match `torch.cuda.xxx` device/memory/seed helpers that have portable Omni
 # platform equivalents. CUDAGraph / is_available / stream capture are not in
@@ -93,8 +91,6 @@ def scan_file(path: str) -> int:
 
 
 def _shared_model_findings(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
-    if not path.startswith(_SHARED_MODELS):
-        return
     tree = ast.parse(source, filename=path)
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
@@ -120,9 +116,7 @@ def main():
     paths = [path for path in map(_normalize_path, sys.argv[1:]) if not _is_allowed(path)]
     for path in paths:
         returncode |= scan_file(path)
-    return returncode | check_new_findings(
-        (path for path in paths if path.startswith(_SHARED_MODELS)), _shared_model_findings
-    )
+    return returncode | check_shared_models(paths, _shared_model_findings)
 
 
 if __name__ == "__main__":

@@ -14,9 +14,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 
 import regex as re
-from git_baseline import check_new_findings
+from shared_model_checks import check_shared_models
 
-_SHARED_MODELS = ("vllm_omni/model_executor/models/", "vllm_omni/diffusion/models/")
 _VENDOR_MODULES = {"torch_npu", "vllm_ascend"}
 
 # Hub entry points that must go through the vLLM-tagged repo_utils helpers.
@@ -228,8 +227,6 @@ def check_file(path: str) -> int:
 
 
 def _shared_model_findings(path: str, source: bytes) -> Iterator[tuple[int, str, str]]:
-    if not path.startswith(_SHARED_MODELS):
-        return
     tree = ast.parse(source, filename=path)
     for node in tree.body:
         if isinstance(node, ast.Import):
@@ -247,9 +244,7 @@ def main():
     returncode = 0
     for path in paths:
         returncode |= check_file(path)
-    return returncode | check_new_findings(
-        (path for path in paths if path.startswith(_SHARED_MODELS)), _shared_model_findings
-    )
+    return returncode | check_shared_models(paths, _shared_model_findings)
 
 
 def test_regex():
