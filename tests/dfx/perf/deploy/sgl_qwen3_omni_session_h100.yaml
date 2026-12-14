@@ -39,6 +39,8 @@ stages:
   thinker:
     gpu: 0
     gpu_memory_fraction: 0.82
+    comm:
+      cuda_ipc_pool_size_mb: 1536
     engine:
       cuda_graph_backend_prefill: breakable
       cuda_graph_max_bs_prefill: 2048
