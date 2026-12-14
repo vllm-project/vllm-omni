@@ -545,7 +545,7 @@ _ATT_FRAME_ALIGN = 16
 _minus_ones = functools.partial(torch.full, fill_value=-1)
 
 
-def _capture_query_width(mel_width: int, bucket: int | tuple[int, ...]) -> int:
+def _capture_query_width(mel_width: int, bucket: int | tuple[int, ...], tail_width: int = 0) -> int:
     """Snap the query axis onto the Whole-Euler capture grid.
 
     ``_cfm_pad_frames`` already aligns onto ``bucket_frames=16``, which is why
@@ -565,6 +565,8 @@ def _capture_query_width(mel_width: int, bucket: int | tuple[int, ...]) -> int:
         return int(mel_width)
     if mel_width <= bucket:
         return int(bucket)
+    if mel_width <= tail_width:
+        return tail_width
     return _align_up(int(mel_width), int(bucket))
 
 
@@ -1149,8 +1151,8 @@ class WholeEulerExecutionArena:
     def get_speakers_staging(self, batch_size: int, spk_dim: int) -> torch.Tensor:
         return self._buffer("speakers", (2 * batch_size, spk_dim))
 
-    def get_x_staging(self, batch_size: int, channels: int, mel_width: int) -> torch.Tensor:
-        return self._buffer("x", (batch_size, channels, mel_width))
+    def get_x_staging(self, batch_size: int, channels: int, mel_width: int, *, dtype: torch.dtype) -> torch.Tensor:
+        return self._buffer("x", (batch_size, channels, mel_width), dtype=dtype)
 
     def get_mu_staging(self, batch_size: int, channels: int, mel_width: int) -> torch.Tensor:
         return self._buffer("mu", (2 * batch_size, channels, mel_width))
@@ -1540,6 +1542,7 @@ class WholeEulerCFMGraphWrapper:
         else:
             self.query_bucket_frames = int(query_bucket_frames or 0)
             self.query_widths = (self.query_bucket_frames,) if self.query_bucket_frames > 1 else ()
+        self._tail_query_width = 0
         self.offset_bucket_frames = int(offset_bucket_frames)
         self.micro_batch_size = 4 if micro_batch_size is None else int(micro_batch_size)
         # ``max_serial_batch`` only caps the default ``max_graph_batch``.
@@ -1579,8 +1582,9 @@ class WholeEulerCFMGraphWrapper:
             "peak_reserved": 0,
         }
 
-        self.timeline, self.dt_steps = _euler_timeline(self.n_timesteps, self.device, self.dtype)
-        self.time_steps = [self.timeline[i] for i in range(self.n_timesteps)]
+        self.timeline, self.dt_steps = _euler_timeline(self.n_timesteps, self.device, self._euler_dtype)
+        time_inputs = self.timeline.to(dtype=self.dtype)
+        self.time_steps = [time_inputs[i] for i in range(self.n_timesteps)]
         arena_args = {
             "estimator": self.estimator,
             "n_timesteps": self.n_timesteps,
@@ -1646,6 +1650,11 @@ class WholeEulerCFMGraphWrapper:
         self.slot_pool = None
         self._capture_key_masks.clear()
 
+    @property
+    def _euler_dtype(self) -> torch.dtype:
+        # Keep the solver state and step sizes in FP32 for the FP16 Ascend DiT.
+        return torch.float32 if self.device.type == "npu" and self.dtype == torch.float16 else self.dtype
+
     def _run_euler_loop(
         self,
         statics: _WholeEulerStatics,
@@ -1659,9 +1668,11 @@ class WholeEulerCFMGraphWrapper:
         # A slot-pool graph attends to the pool in place: no cache goes in.
         slotted = statics.slot_rows is not None
         no_cache = [None] * len(self.estimator.blocks)
+        mixed_precision = self._euler_dtype != self.dtype
         for step in range(self.n_timesteps):
             dt = self.dt_steps[step]
-            x_cfg = torch.cat((cur_x, cur_x), dim=0)
+            model_x = cur_x.to(dtype=self.dtype) if mixed_precision else cur_x
+            x_cfg = torch.cat((model_x, model_x), dim=0)
             speaker_features = statics.speakers_cfg.unsqueeze(-1).expand(-1, -1, width)
             estimator_input = torch.cat((x_cfg, statics.mu_cfg, speaker_features, statics.cond_cfg), dim=1)
             args = (
@@ -1697,6 +1708,8 @@ class WholeEulerCFMGraphWrapper:
                 )
                 _unpack_att_cache(packed_out, out_att_cache[step])
 
+            if mixed_precision:
+                estimate = estimate.float()
             cur_x = _euler_step(cur_x, estimate, dt, self.inference_cfg_rate, batch_size)
 
         return cur_x
@@ -1840,7 +1853,7 @@ class WholeEulerCFMGraphWrapper:
         **slots: torch.Tensor,
     ) -> _WholeEulerStatics:
         return _WholeEulerStatics(
-            x=arena.get_x_staging(graph_batch, channels, query_cap),
+            x=arena.get_x_staging(graph_batch, channels, query_cap, dtype=self._euler_dtype),
             mu_cfg=arena.get_mu_staging(graph_batch, channels, query_cap),
             speakers_cfg=arena.get_speakers_staging(graph_batch, spk_dim),
             cond_cfg=arena.get_cond_staging(graph_batch, channels, query_cap),
@@ -2469,6 +2482,7 @@ class WholeEulerCFMGraphWrapper:
         channels: int,
         spk_dim: int,
         max_graph_bytes: int = 1 << 30,
+        setup_batch_limit: int = 1,
         keep: tuple[int, int] | None = None,
         tail_frames: int = 0,
     ) -> int:
@@ -2483,14 +2497,26 @@ class WholeEulerCFMGraphWrapper:
         if not widths:
             return 0
         keys = [(b, w, o) for b in sorted(self._graph_batches(), reverse=True) for w in widths for o in grid]
-        # Final chunks include lookahead (50 + 6 -> 100). Warm their
-        # existing replay buckets before serving, after the steady graphs
-        # so a tight cache budget still prioritizes the common shapes.
         if tail_frames > 0:
-            tail_widths = sorted({_capture_query_width(w + tail_frames, widths) for w in widths} - set(widths))
+            if (
+                self.device.type == "cuda"
+                and torch.version.hip is None
+                and len(widths) == 1
+                and tail_frames < widths[0]
+            ):
+                self._tail_query_width = widths[0] + tail_frames
+            tail_widths = sorted(
+                {_capture_query_width(w + tail_frames, widths, self._tail_query_width) for w in widths} - set(widths)
+            )
             keys.extend(
                 (b, w, o) for b in sorted(self._graph_batches(), reverse=True) for w in tail_widths for o in grid
             )
+        if setup_batch_limit > 1 and keep is not None:
+            prompt_width = _capture_query_width(keep[0], widths, self._tail_query_width)
+            for batch in self._graph_batches():
+                key = (batch, prompt_width, 0)
+                if 1 < batch <= setup_batch_limit and key not in keys:
+                    keys.append(key)
         room = self.max_graphs - (len(self._cache) + len(self._slot_graphs))
         if len(keys) > room:
             logger.warning(
@@ -2501,7 +2527,7 @@ class WholeEulerCFMGraphWrapper:
                 room,
             )
             keys = keys[: max(0, room)]
-        x = torch.empty((1, int(channels), 1), device=self.device, dtype=self.dtype)
+        x = torch.empty((1, int(channels), 1), device=self.device, dtype=self._euler_dtype)
         ensure = functools.partial(self._ensure_graph, x=x, spk_dim=int(spk_dim), fill=self._precapture_fill)
         before = self._stats["captures"]
         for graph_batch, query_cap, offset in keys:
@@ -2621,7 +2647,7 @@ class WholeEulerCFMGraphWrapper:
         if att_keep is not None:
             self._att_capacity = max(self._att_capacity, sum(att_keep))
 
-        query_cap = _capture_query_width(mel_width, self.query_widths)
+        query_cap = _capture_query_width(mel_width, self.query_widths, self._tail_query_width)
         x_cap, mu_cap, cond_cap = _pad_query_for_capture(x, mu_cfg, cond_cfg, query_cap)
         row_lengths = [mel_width] * batch_size if valid_lengths is None else [int(n) for n in valid_lengths]
         lengths: torch.Tensor | int | None = None
@@ -2686,7 +2712,7 @@ class WholeEulerCFMGraphWrapper:
             start = 0
             for index, (_, rows) in enumerate(groups):
                 stop = start + rows
-                cap = _capture_query_width(max(row_lengths[start:stop]), self.query_widths)
+                cap = _capture_query_width(max(row_lengths[start:stop]), self.query_widths, self._tail_query_width)
                 if 0 < cap < query_cap:
                     group_caps[index] = cap
                     row_caps[start:stop] = [cap] * rows

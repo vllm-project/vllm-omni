@@ -56,6 +56,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import (
     TalkerCodecDeviceState,
     TalkerCodecSampleResult,
     TalkerCudaKStepState,
+    _truncate_codec_logits,
     codec_sample_result,
     draw_seeded_codec_ids,
     greedy_codec_sample,
@@ -595,22 +596,32 @@ def _cuda_kstep_host_signature(model: Any, request_id: str, state: dict) -> tupl
     )
 
 
-def _cuda_kstep_upload(model: Any, workspace: Any, name: str, row: int, values: Any) -> None:
-    """Reuse a host staging row; a blocking copy completes before its next write."""
-    staging = getattr(model, "_cuda_kstep_host_staging", None)
-    if staging is None:
-        staging = model._cuda_kstep_host_staging = {}
-    target = getattr(workspace, name)[row : row + 1]
-    key = (id(workspace), name)
-    host = staging.get(key)
-    if host is None:
-        host = torch.empty(target.shape, dtype=target.dtype, pin_memory=target.is_cuda)
-        staging[key] = host
-    if isinstance(values, (list, tuple)):
-        host.view(-1)[: len(values)].copy_(torch.as_tensor(values, dtype=host.dtype, device="cpu"))
-    else:
-        host.fill_(values)
-    target.copy_(host, non_blocking=False)
+def _set_cuda_kstep_parameters(workspace: TalkerCudaKStepState, rows: list[tuple]) -> None:
+    previous = getattr(workspace, "_bound_parameters", ())
+    if rows == previous:
+        return
+    names = ("min_tokens", "max_tokens", "temperatures", "penalties", "top_k", "top_p", "stop_mask")
+    for column, (name, values) in enumerate(zip(names, zip(*rows, strict=True), strict=True)):
+        if previous and all(value == row[column] for value, row in zip(values, previous, strict=True)):
+            continue
+        target = getattr(workspace, name)
+        uniform = all(value == values[0] for value in values)
+        if name == "stop_mask":
+            if uniform:
+                target.zero_()
+                if values[0]:
+                    target[:, list(values[0])] = True
+            else:
+                mask = torch.zeros(target.shape, dtype=target.dtype, device="cpu")
+                for row, stop_ids in enumerate(values):
+                    if stop_ids:
+                        mask[row, list(stop_ids)] = True
+                target.copy_(mask, non_blocking=True)
+        elif uniform:
+            target.fill_(values[0])
+        else:
+            target.copy_(torch.tensor(values, dtype=target.dtype, device="cpu"), non_blocking=True)
+    workspace._bound_parameters = rows
 
 
 def _cuda_kstep_pinned_buffer(model: Any, frames: int, rows: int) -> torch.Tensor:
@@ -689,7 +700,7 @@ def _apply_cuda_kstep_host_frames(
                     )
         history = model._request_codec_history.setdefault(request_id, [])
         history.extend(emitted)
-        del history[:-HISTORY_WINDOW]
+        del history[:-_DUPLEX_TURN_END_CODEC_TOKENS]
         if emitted:
             state["last_code"] = emitted[-1]
         bank = getattr(model, "_cuda_kstep_request_bank", None)
@@ -1679,7 +1690,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
 
         ids = info_dict.get("ids")
         previous_codes = ids.get("streaming_prompt_previous_codes") if isinstance(ids, Mapping) else None
-        if self._k_step_frames > 0 and previous_codes is not None:
+        if not isinstance(previous_codes, (torch.Tensor, list, tuple)):
+            raise ValueError("streaming prompt recompute is missing confirmed codec ids")
+        count = previous_codes.numel() if isinstance(previous_codes, torch.Tensor) else len(previous_codes)
+        if count >= _DUPLEX_TURN_END_CODEC_TOKENS:
+            raise ValueError(f"streaming prompt recompute has too many codec ids: {count}")
+        if self._k_step_frames > 0 and count:
             # K-step: the scheduler's confirmed slice carries the 0/1 control
             # rows the two-wide head emits, not codec ids -- feeding them to
             # emb_code would silently rebuild the prompt from continue/stop
@@ -1689,21 +1705,17 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             # values in. The slice only ever covers the frames confirmed
             # since the current prompt, i.e. the tail of that history.
             codec_history = getattr(self, "_request_codec_history", {}).get(request_id)
-            if codec_history is None or len(codec_history) < len(previous_codes):
+            if codec_history is None or len(codec_history) < count:
                 raise ValueError(
                     "K-step streaming prompt recompute is missing confirmed codec frames: "
                     f"history={len(codec_history) if codec_history is not None else 0}, "
-                    f"confirmed={len(previous_codes)}"
+                    f"confirmed={count}"
                 )
-            previous_codes = codec_history[-len(previous_codes) :]
+            previous_codes = codec_history[-count:]
         if isinstance(previous_codes, torch.Tensor):
             code_ids = previous_codes.to(device=self.emb_code[0].weight.device, dtype=torch.long).reshape(-1)
-        elif isinstance(previous_codes, (list, tuple)):
-            code_ids = torch.as_tensor(previous_codes, device=self.emb_code[0].weight.device, dtype=torch.long)
         else:
-            raise ValueError("streaming prompt recompute is missing confirmed codec ids")
-        if code_ids.numel() > _DUPLEX_TURN_END_CODEC_TOKENS - 1:
-            raise ValueError(f"streaming prompt recompute has too many codec ids: {code_ids.numel()}")
+            code_ids = torch.as_tensor(previous_codes, device=self.emb_code[0].weight.device, dtype=torch.long)
         if code_ids.numel() and bool(((code_ids < 0) | (code_ids >= self._codec_eos_id)).any()):
             raise ValueError("streaming prompt recompute codec ids include an invalid or terminal token")
 
@@ -2390,6 +2402,12 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 workspace = TalkerCudaKStepState.allocate(rows, int(frames), target)
                 cache[key] = workspace
             workspace.warmup_native_prelude(self._codec_eos_id, enabled=self._codec_fused_prelude)
+        if target.type == "cuda" and torch.version.hip is None:
+            from .ops.talker_frame_io import warmup_frame_io
+
+            warmup_frame_io(
+                target, dtype, frames, self._hidden_size, self._codec_eos_id, self._codec_fused_prelude, max_rows
+            )
         # The exponential fill draws on throwaway generators: warming it must not
         # advance the RNG stream a real request depends on. Its state table is
         # packed (3, rows), so an odd row count leaves the offset pointer off the
@@ -2399,13 +2417,17 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
         if vocab_size:
             widths.add(int(vocab_size))
         for rows in (1, 2):
+            generators = [torch.Generator(device=target) for _ in range(rows)]
             for width in sorted(w for w in widths if w > 0):
                 draws = torch.empty((rows, width), dtype=torch.float32, device=target)
-                fill_exponential_rows(
-                    draws,
-                    [torch.Generator(device=target) for _ in range(rows)],
-                    list(range(rows)),
-                )
+                fill_exponential_rows(draws, generators, list(range(rows)))
+            steps = torch.empty((frames, rows, _CODEC_VOCAB_SIZE), dtype=torch.float32, device=target)
+            fill_exponential_steps(steps, tuple(generators))
+            if rows == 1:
+                from .ops.codec_nucleus import draw_frame_noise
+
+                scores = _truncate_codec_logits(torch.zeros_like(steps[0]), top_k=32, top_p=0.5)
+                draw_frame_noise(scores.softmax(-1), steps, torch.zeros((), dtype=torch.long, device=target))
 
     kstep_continue_token_id = CONTINUE_TOKEN_ID
 
@@ -2720,9 +2742,7 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             bank = self._cuda_kstep_request_bank = _CudaKStepRequestBank(workspace, capacity)
         slots: list[int] = []
         refresh: list[tuple[int, tuple, list[int]]] = []
-        row_cache = getattr(self, "_cuda_kstep_row_params", None)
-        if row_cache is None:
-            row_cache = self._cuda_kstep_row_params = {}
+        row_params = []
         sampling = []
         for index, (request_id, state) in enumerate(zip(request_ids, states)):
             signature = _cuda_kstep_host_signature(self, request_id, state)
@@ -2746,25 +2766,19 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             row_top_k = _codec_int_param(state, "codec_top_k", self._codec_top_k)
             row_top_p = _codec_float_param(state, "codec_top_p", self._codec_top_p)
             stop_ids = tuple(_codec_stop_ids(state))
-            values = (
-                ("min_tokens", _codec_int_param(state, "min_tokens", self._codec_min_tokens)),
-                ("max_tokens", _codec_int_param(state, "max_tokens", self._codec_max_tokens)),
-                ("temperatures", temperature),
-                ("penalties", _codec_float_param(state, "codec_repetition_penalty", self._codec_repetition_penalty)),
-                ("top_k", row_top_k),
-                ("top_p", row_top_p),
+            row_params.append(
+                (
+                    _codec_int_param(state, "min_tokens", self._codec_min_tokens),
+                    _codec_int_param(state, "max_tokens", self._codec_max_tokens),
+                    temperature,
+                    _codec_float_param(state, "codec_repetition_penalty", self._codec_repetition_penalty),
+                    row_top_k,
+                    row_top_p,
+                    stop_ids,
+                )
             )
-            previous = row_cache.get((key, index), {})
-            for name, value in values:
-                if previous.get(name) != value:
-                    _cuda_kstep_upload(self, workspace, name, index, value)
-            if previous.get("stop_ids") != stop_ids:
-                mask = [False] * workspace.stop_mask.shape[1]
-                for token in stop_ids:
-                    mask[int(token)] = True
-                _cuda_kstep_upload(self, workspace, "stop_mask", index, mask)
-            row_cache[(key, index)] = dict(values, stop_ids=stop_ids)
             sampling.append((temperature, row_top_k, row_top_p, stop_ids))
+        _set_cuda_kstep_parameters(workspace, row_params)
         self._cuda_kstep_bank_indices = bank.gather(workspace, tuple(slots), refresh)
         sampling = tuple(sampling)
         generators = tuple(
@@ -2896,20 +2910,18 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
                 self._cuda_kstep_rng_offsets,
                 getattr(self, "_cuda_kstep_rng_increment", 0),
             )
-        finished_snapshot = workspace.finished.clone()
-        last_snapshot = workspace.last_tokens.clone()
-        deltas: list[torch.Tensor] = []
-        valids: list[torch.Tensor] = []
-        finished_flags: list[torch.Tensor] = []
-        emits = workspace.emits
-        tokens = workspace.tokens
+        tokens = workspace.tokens.T.clone(memory_format=torch.contiguous_format)
+        emits = workspace.emits.T.clone(memory_format=torch.contiguous_format)
+        deltas = list(tokens.unsqueeze(-1).unbind())
+        valids = list(emits.unbind())
+        finished_flags = list(workspace.finished.clone().split(1))
+        last_codes = workspace.last_tokens.clone().split(1)
         native_valid_counts = getattr(self, "_cuda_kstep_native_valid_counts", None)
         for row, (info, state) in enumerate(zip(infos, states)):
             # Keep the full width and let the consumer crop via the
             # ``meta.codec_frame_valid`` contract; masked_select would need a
             # blocking read of the replay just launched.
-            delta = tokens[:, row].clone().unsqueeze(1)
-            valid = emits[:, row].clone()
+            delta = deltas[row]
             old_codes = state.get("codes")
             if not isinstance(old_codes, torch.Tensor):
                 old_codes = hidden.new_empty((0,), dtype=torch.long)
@@ -2926,12 +2938,9 @@ class MiniCPMO45OmniTTSForConditionalGeneration(nn.Module, SupportsPP):
             # ``last_tokens`` keeps the pre-step id when nothing emits, so the
             # unconditional snapshot matches the host loop's ``if emitted``
             # without a device->host read.
-            state["_kstep_last_code"] = last_snapshot[row : row + 1].clone()
+            state["_kstep_last_code"] = last_codes[row]
             info["audio_state"] = state
             info["audio_codes"] = {"current": current, "accumulated": state["codes"]}
-            deltas.append(delta)
-            valids.append(valid)
-            finished_flags.append(finished_snapshot[row : row + 1].clone())
         # compute_logits expects request-major [B*K, 2] control rows.
         stop = workspace.stops.transpose(0, 1).reshape(-1, 1).long()
         self.batch_stop_logits = hidden.new_full((stop.shape[0], 2), float("-inf")).scatter_(1, stop, 0.0)

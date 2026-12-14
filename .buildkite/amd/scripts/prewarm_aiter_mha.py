@@ -2,7 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
-"""Prebuild the BF16 AITER MHA modules used by Cosmos3 on ROCm."""
+"""Prebuild the masked and unmasked BF16 AITER MHA modules on ROCm.
+
+A cold build of either module takes 10+ minutes on a CI pod, longer than the
+900-second orchestrator startup window and the 600-second DLO DP wave timeout.
+Build them into the job-local ``AITER_JIT_DIR`` before any server starts.
+"""
 
 from __future__ import annotations
 
@@ -22,7 +27,7 @@ ATTENTION_VARIANTS = (
 
 def main() -> None:
     if not current_omni_platform.is_rocm():
-        raise RuntimeError("The Cosmos3 AITER prewarm must run on ROCm")
+        raise RuntimeError("The AITER MHA prewarm must run on ROCm")
     if fa.flash_attn_func is None:
         raise RuntimeError("ROCm FlashAttention/AITER is unavailable")
 
@@ -71,7 +76,7 @@ def main() -> None:
         module_path = cache_dir / f"{expected_module}.so"
         if not module_path.is_file():
             raise RuntimeError(f"Expected AITER module was not built: {module_path}")
-        print(f"Prebuilt Cosmos3 AITER module: {module_path}", flush=True)
+        print(f"Prebuilt AITER module: {module_path}", flush=True)
 
 
 if __name__ == "__main__":
