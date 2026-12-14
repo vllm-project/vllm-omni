@@ -982,9 +982,6 @@ def test_qwen_image_21_patches_enable_prefix_shard(monkeypatch: pytest.MonkeyPat
     assert calls == ["rotary", "dtype", "vae"]
 
 
-
-
-
 def test_worker_base_applies_model_patches_on_310p(monkeypatch: pytest.MonkeyPatch) -> None:
     """Regression: the worker base must install the 310P per-model patches
     (Qwen3-TTS talker/code2wav/builder specializations) before the model is

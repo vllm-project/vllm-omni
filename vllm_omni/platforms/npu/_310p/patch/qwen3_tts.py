@@ -83,21 +83,13 @@ class _Qwen3TTSTalker310P(qwen3_tts_talker.Qwen3TTSTalkerForConditionalGeneratio
 class _Qwen3TTSPromptEmbedsBuilder310P(prompt_embeds_builder.Qwen3TTSPromptEmbedsBuilder):
     """Qwen3-TTS prompt-embeds builder specialized for the 310P NPU path."""
 
-    # 310P has no torch.stft kernels, so the mel front-end defaults to CPU.
-    # The FFT overrides below are bound locally to this builder (not patched
-    # process-wide onto torch), so stock torch window/FFT APIs keep their
-    # native behavior everywhere else.
+    # 310P has no torch.stft kernels; the on-device mel override below is
+    # bound here instead of patching torch globally.
     _mel_spectrogram_on_cpu = True
 
     def extract_speaker_embedding(self, wav: np.ndarray, sr: int) -> torch.Tensor:
-        """NPU-native variant of the speaker-embedding front-end.
-
-        Identical to the base implementation except that the mel spectrogram
-        is computed with the 310P FFT/STFT re-implementation directly on the
-        model device — no per-request CPU<->NPU round-trip, and no global
-        torch API replacement. Falls back to the base (CPU mel) path if the
-        fft_ops module is unavailable.
-        """
+        """Mel spectrogram via fft_ops on the model device; CPU fallback if
+        fft_ops is unavailable."""
         try:
             from vllm_omni.platforms.npu._310p import fft_ops
         except ImportError:

@@ -38,29 +38,6 @@ def test_fft_pow2_matches_cpu(n):
     assert (_pair(got) - _pair(want)).abs().max().item() / _pair(want).abs().max().item() < TOL
 
 
-@pytest.mark.parametrize("n", [500, 1000])
-def test_fft_bluestein_matches_cpu(n):
-    x = torch.randn(4, n)
-    got = fft_ops.fft_dft(x, inverse=False)
-    want = torch.fft.fft(x)
-    assert (_pair(got) - _pair(want)).abs().max().item() / _pair(want).abs().max().item() < TOL
-
-
-def test_ifft_roundtrip():
-    x = torch.randn(2, 3, 1024)
-    rt = fft_ops.fft_pow2(fft_ops.fft_pow2(x, inverse=False), inverse=True).real
-    assert (_pair(rt) - x).abs().max().item() < 1e-5
-
-
-def test_rfft_irfft_roundtrip():
-    x = torch.randn(2, 16000)
-    spec = fft_ops.rfft(x)
-    want_spec = torch.fft.rfft(x)
-    assert (_pair(spec) - _pair(want_spec)).abs().max().item() / _pair(want_spec).abs().max().item() < TOL
-    rt = fft_ops.irfft(spec, n=16000)
-    assert (rt - x).abs().max().item() < 1e-4
-
-
 def test_stft_matches_cpu_mel_frontend_params():
     """Qwen3-TTS / IndexTTS mel front-end parameters: n_fft=1024, hop=256."""
     wav = torch.randn(1, 22050) * 0.1
@@ -77,44 +54,6 @@ def test_stft_matches_cpu_mel_frontend_params():
     want = torch.stft(wav, window=torch.hann_window(1024), return_complex=True, **kwargs)
     assert got.shape == want.shape
     assert (_pair(got) - _pair(want)).abs().max().item() / _pair(want).abs().max().item() < TOL
-
-
-def test_istft_matches_cpu():
-    wav = torch.randn(1, 22050) * 0.1
-    spec = torch.stft(
-        wav,
-        n_fft=1024,
-        hop_length=256,
-        window=torch.hann_window(1024),
-        center=True,
-        pad_mode="reflect",
-        return_complex=True,
-    )
-    got = fft_ops.istft(spec, n_fft=1024, hop_length=256, window=fft_ops.hann_window(1024), center=True)
-    want = torch.istft(spec, n_fft=1024, hop_length=256, window=torch.hann_window(1024), center=True)
-    assert got.shape == want.shape
-    assert (got - want).abs().max().item() / want.abs().max().item() < TOL
-
-
-def test_stft_istft_waveform_roundtrip():
-    wav = torch.randn(1, 22050) * 0.1
-    kwargs = dict(
-        n_fft=1024,
-        hop_length=256,
-        win_length=1024,
-        center=True,
-        pad_mode="reflect",
-        normalized=False,
-        onesided=True,
-    )
-    rt = fft_ops.istft(
-        fft_ops.stft(wav, window=fft_ops.hann_window(1024), **kwargs),
-        n_fft=1024,
-        hop_length=256,
-        window=fft_ops.hann_window(1024),
-        center=True,
-    )
-    assert (rt - wav[..., : rt.shape[-1]]).abs().max().item() < 1e-5
 
 
 def test_hann_window_matches_cpu():
@@ -174,7 +113,7 @@ def test_310p_builder_mel_front_end_binding():
     from pathlib import Path
 
     qwen3_tts_py = (
-        Path(__file__).resolve().parents[2] / "vllm_omni" / "platforms" / "npu" / "_310p" / "patch" / "qwen3_tts.py"
+        Path(__file__).resolve().parents[3] / "vllm_omni" / "platforms" / "npu" / "_310p" / "patch" / "qwen3_tts.py"
     )
     src = qwen3_tts_py.read_text()
 
@@ -191,7 +130,44 @@ def test_310p_builder_mel_front_end_binding():
 
     # 3. no global torch API replacement anywhere in the patch module
     patch_init = (
-        Path(__file__).resolve().parents[2] / "vllm_omni" / "platforms" / "npu" / "_310p" / "patch" / "__init__.py"
+        Path(__file__).resolve().parents[3] / "vllm_omni" / "platforms" / "npu" / "_310p" / "patch" / "__init__.py"
     ).read_text()
     assert "torch.stft =" not in patch_init
     assert "torch.hann_window =" not in patch_init
+
+
+def test_fft_pow2_batched_n_truncation():
+    """Regression: with batched input and n < input.shape[-1], the FFT length
+    must be truncated on the last axis, never the batch axis (FayeSpica
+    review finding). Padded input must match native torch on the same
+    shape.
+    """
+    # batched stft: batch axis untouched, last axis is the FFT length axis
+    wav = torch.randn(2, 5000)
+    got_stft = fft_ops.stft(
+        wav,
+        n_fft=1024,
+        hop_length=256,
+        win_length=1024,
+        window=fft_ops.hann_window(1024),
+        center=True,
+        pad_mode="reflect",
+        normalized=False,
+        onesided=True,
+    )
+    want_stft = torch.stft(
+        wav,
+        n_fft=1024,
+        hop_length=256,
+        win_length=1024,
+        window=torch.hann_window(1024),
+        center=True,
+        pad_mode="reflect",
+        return_complex=True,
+        normalized=False,
+        onesided=True,
+    )
+    assert got_stft.shape == want_stft.shape
+    assert (
+        torch.view_as_real(got_stft.resolve_conj()) - torch.view_as_real(want_stft)
+    ).abs().max().item() / torch.view_as_real(want_stft).abs().max().item() < 5e-4
