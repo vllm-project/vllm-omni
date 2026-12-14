@@ -976,6 +976,16 @@ def build_stage_metrics_from_snapshots(
     return result
 
 
+def measured_audio_ttfp(output: RequestFuncOutput) -> float | None:
+    if not output.success:
+        return None
+    value = float(getattr(output, defs.AUDIO_TTFP, 0.0) or 0.0)
+    session = getattr(output, "duplex_session_metrics", None)
+    if isinstance(session, dict):
+        return value if session.get("ttfp_ms") is not None else None
+    return value if value > 0 else None
+
+
 def calculate_metrics(
     input_requests: list[SampleRequest],
     outputs: list[RequestFuncOutput],
@@ -1098,14 +1108,7 @@ def calculate_metrics(
             itls += outputs[i].itl
             session_metrics = getattr(outputs[i], "duplex_session_metrics", None)
             ttft_measured = not isinstance(session_metrics, dict) or session_metrics.get("ttft_ms") is not None
-            audio_ttfp_value = float(getattr(outputs[i], defs.AUDIO_TTFP, 0.0) or 0.0)
-            # Duplex records an explicit ttfp_ms presence bit. Other backends reuse
-            # audio_ttfp == 0.0 as "first packet not observed"; that sentinel must
-            # not satisfy an audio_ttfp SLO.
-            if isinstance(session_metrics, dict):
-                audio_ttfp_measured = session_metrics.get("ttfp_ms") is not None
-            else:
-                audio_ttfp_measured = audio_ttfp_value > 0
+            audio_ttfp = measured_audio_ttfp(outputs[i])
             audio_duration_value = float(getattr(outputs[i], defs.AUDIO_DURATION, 0.0) or 0.0)
             if isinstance(session_metrics, dict):
                 audio_rtf_measured = session_metrics.get("rtf") is not None
@@ -1137,12 +1140,12 @@ def calculate_metrics(
             else:
                 if ttft_measured:
                     ttfts.append(outputs[i].ttft)
-                if audio_ttfp_measured:
-                    audio_ttfps.append(audio_ttfp_value)
+                if audio_ttfp is not None:
+                    audio_ttfps.append(audio_ttfp)
                 if audio_rtf_measured:
                     audio_rtfs.append(getattr(outputs[i], defs.AUDIO_RTF, 0.0))
             goodput_ttfts.append(outputs[i].ttft if ttft_measured else None)
-            goodput_audio_ttfps.append(audio_ttfp_value if audio_ttfp_measured else None)
+            goodput_audio_ttfps.append(audio_ttfp)
             audio_duration.append(audio_duration_value)
             audio_frames.append(getattr(outputs[i], defs.AUDIO_FRAMES, 0))
             image_count = int(getattr(outputs[i], defs.IMAGE_COUNT, 0) or 0)

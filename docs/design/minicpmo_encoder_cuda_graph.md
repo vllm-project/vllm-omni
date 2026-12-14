@@ -6,6 +6,37 @@ default, and captures on the second call with the same shape and CUDA stream.
 Startup profiling can consume slots. Graphs are never evicted: once the cache
 is full, other shapes run eagerly for the lifetime of the model.
 
+On CUDA the native duplex profile also enables packed SigLIP and resampler
+graphs via `hf_overrides.vision_cuda_graph`. That path retains up to 16 graph
+managers and does not consult `encoder_cuda_graph_max_graphs` or
+`encoder_cuda_graph_min_free_bytes`. Set `vision_cuda_graph: false` in the
+stage 0 HF overrides to disable packed capture. The MiniCPM-o, Realtime-Venus
+and Sage-Interaction turn profiles use the checkpoint's vision settings unless
+the deployment supplies its own stage 0 HF overrides.
+
+On a singleton append with camera frames and audio, `duplex_overlap_encoders`
+lets streaming Whisper run on a side stream while the packed vision encoder
+runs on the owner stream. Whisper uses an isolated graph pool. Its static
+buffers accept one host submission at a time. A CUDA event orders their reuse
+after the previous replay has copied the output embeddings and KV history.
+
+The default MiniCPM-o, Realtime-Venus and Sage-Interaction deployments each
+admit up to 16 live sessions and use two Code2Wav replicas on CUDA. The
+native MiniCPM-o Talker keeps up to the stage scheduler's maximum number of
+sequences in decoder graph views, capped at 16. Each captured view retains its
+CUDA graph and buffers. Different metadata or backing storage can use distinct
+entries at the same row count.
+Start the MiniCPM-o deployment with:
+
+```bash
+vllm-omni serve openbmb/MiniCPM-o-4_5 --omni --trust-remote-code \
+  --deploy-config vllm_omni/deploy/minicpmo_4_5.yaml
+```
+
+This profile uses a one-token minimum for n-gram proposals. On a step with a
+native duplex request, the Thinker scheduler drops the proposed drafts before
+booking tokens.
+
 The following `--stage-overrides` JSON configures both encoders on stage 0.
 
 ```json
