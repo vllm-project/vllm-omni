@@ -653,12 +653,21 @@ def prepare_stage0_window(
             return False
         drop_count = max(0, len(units) - max_units)
         dropped_len = sum(int(unit["length"]) for unit in units[:drop_count])
-    floor = duplex.get("playback_rollback_floor_seq", seq)
+    floor = duplex.get("playback_rollback_floor_seq")
     idle_ranges = duplex.get("playback_rollback_idle_ranges", [])
     if mode in {"basic", "context"}:
-        previous = record_window_eviction(session, units[:drop_count], floor, idle_ranges, previous_max=previous_max)
-        if not drop_count and not carried_units:
-            duplex["stage0_window"].update(playback_rollback_floor_seq=floor, playback_rollback_idle_ranges=idle_ranges)
+        previous = record_window_eviction(
+            session,
+            units[:drop_count],
+            seq if floor is None else floor,
+            idle_ranges,
+            previous_max=previous_max,
+        )
+        if floor is not None and not drop_count and not carried_units:
+            duplex["stage0_window"].update(
+                playback_rollback_floor_seq=floor,
+                playback_rollback_idle_ranges=idle_ranges,
+            )
     if mode == "context":
         marker = [
             int(token_id)
@@ -703,13 +712,14 @@ def prepare_stage0_window(
         "replace": True,
         "mode": mode,
         "drop_units": drop_count,
-        "playback_rollback_floor_seq": floor,
-        "playback_rollback_idle_ranges": idle_ranges,
         "dropped_tokens": dropped_len,
         "previous_token_ids": previous_ids,
         "previous_marker_token_ids": marker_ids,
         "replacement_prompt_len": replacement_len,
     }
+    if floor is not None:
+        duplex["stage0_window"]["playback_rollback_floor_seq"] = floor
+        duplex["stage0_window"]["playback_rollback_idle_ranges"] = idle_ranges
     if carried_units:
         duplex["stage0_window"]["carried_units"] = len(carried_units)
         duplex["stage0_window"]["carried_unit_lengths"] = [int(unit["length"]) for unit in carried_units]
