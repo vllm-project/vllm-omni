@@ -122,10 +122,10 @@ response = client.images.generate(
 
 ### Endpoint
 
-```text
-POST /v1/images/generations
-Content-Type: application/json
-```
+Both endpoints accept a JSON request body.
+
+- `POST /v1/images/generations` returns the generated images in the response.
+- `POST /v1/images` returns a job ID for [asynchronous generation](#asynchronous-jobs).
 
 ### Request Parameters
 
@@ -152,6 +152,10 @@ Content-Type: application/json
 
 ### Response Format
 
+By default, `POST /v1/images/generations` returns JSON in the following format.
+Asynchronous jobs with `response_format` set to `b64_json` use the same format
+for the downloaded result.
+
 ```json
 {
   "created": 1701234567,
@@ -164,6 +168,67 @@ Content-Type: application/json
   ]
 }
 ```
+
+## Asynchronous Jobs
+
+Use `POST /v1/images` when generation may outlast the client connection.
+It accepts the same [request parameters](#request-parameters) as
+`POST /v1/images/generations`. The response contains an `id` and an initial
+`status` of `queued`. Use that `id` as `{job_id}` in subsequent requests.
+
+| Method | Endpoint | Description |
+| --- | --- | --- |
+| POST | `/v1/images` | Submit a generation request |
+| GET | `/v1/images` | List image jobs using `after`, `limit`, and `order` |
+| GET | `/v1/images/{job_id}` | Retrieve status and metadata |
+| GET | `/v1/images/{job_id}/content` | Download the completed result |
+| DELETE | `/v1/images/{job_id}` | Cancel an active job or delete a finished job and its output |
+
+### Submit, Poll, and Download
+
+The following example requests two images in a ZIP archive.
+
+```bash
+base=http://localhost:8000/v1/images
+job_id=$(curl -fsS "$base" \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"A small robot reading beside a window","n":2,"response_format":"file"}' \
+  | jq -r '.id')
+
+while true; do
+  job=$(curl -sS "$base/$job_id") || break
+  case $(jq -r '.status' <<< "$job") in
+    queued|in_progress) sleep 2 ;;
+    completed) curl -fSL "$base/$job_id/content" -o images.zip; break ;;
+    *) echo "$job" >&2; break ;;
+  esac
+done
+```
+
+With `response_format: "file"`, a single image downloads directly. Multiple
+images download as a ZIP. The default `b64_json` saves the same JSON response
+as synchronous generation, with one Base64 image per entry in `data`.
+`output_format` selects the image encoding in either mode. Status and list
+responses contain only metadata.
+
+### Status and Storage
+
+Jobs progress from `queued` to `in_progress` and then `completed` or `failed`.
+The server sets `progress` to 100 after saving the output. Intermediate
+percentages are unavailable. A failed status query returns the job record
+with the stored error's HTTP status. Downloads return 404 for unfinished or
+missing jobs and 422 for failed jobs. An aborted generation or an empty image
+result fails the job without publishing a file.
+
+If the engine cannot confirm cancellation while the job is active, or cleanup
+is still in progress, DELETE returns 409. Check the job status and retry
+deletion using the same ID.
+
+Generation continues after the client disconnects. Job records require a
+single API worker and are lost on restart. The server stores outputs under
+`VLLM_OMNI_SERVER_STORAGE__PATH`. Image jobs use the same
+[storage expiration settings](videos_api.md#storage-expiration) as video jobs.
+A successful expiration sweep removes both the output and its job record.
 
 ## Examples
 
