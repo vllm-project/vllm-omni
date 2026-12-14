@@ -624,13 +624,37 @@ class DuplexOrchestrator(Orchestrator, DuplexStagePort):
         model to opt into a scheduler-window policy.
         """
         pool = self.stage_pools[0]
-        releases = [
-            client.call_utility_async("omni_release_session_state", session_id)
-            for replica_id in pool.live_replica_ids()
-            if (client := pool.clients[replica_id]) is not None
-        ]
-        if releases:
-            await asyncio.wait_for(asyncio.gather(*releases), timeout=pool.RELEASE_RPC_TIMEOUT_S)
+        replica_ids = pool.live_replica_ids()
+        releases = []
+        for replica_id in replica_ids:
+            client = pool.clients[replica_id]
+            if client is None:
+                continue
+            call_utility = getattr(client, "call_utility_async", None)
+            if call_utility is None:
+                continue
+            releases.append(call_utility("omni_release_session_state", session_id))
+        if not releases:
+            return
+        try:
+            results = await asyncio.wait_for(
+                asyncio.gather(*releases, return_exceptions=True), timeout=pool.RELEASE_RPC_TIMEOUT_S
+            )
+        except Exception as exc:
+            logger.warning(
+                "Timed out or failed releasing model-owned state for session %s on Stage-0 replicas: %r",
+                session_id,
+                exc,
+            )
+            return
+        for replica_id, result in zip(replica_ids, results, strict=False):
+            if isinstance(result, BaseException):
+                logger.warning(
+                    "Failed releasing model-owned state for session %s on Stage-0 replica %s: %r",
+                    session_id,
+                    replica_id,
+                    result,
+                )
 
     async def release_session_window(self, session_id: str) -> None:
         owners = getattr(self, "_window_replicas", {})
