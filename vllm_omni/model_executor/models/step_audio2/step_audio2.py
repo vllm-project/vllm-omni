@@ -175,6 +175,12 @@ class StepAudio2ForConditionalGeneration(nn.Module, SupportsMultiModal, Supports
         """Load weights"""
         return self.model.load_weights(weights)
 
+    def on_requests_finished(self, finished_req_ids) -> None:
+        """Forward request-completion cleanup to the active stage model."""
+        handler = getattr(self.model, "on_requests_finished", None)
+        if callable(handler):
+            handler(finished_req_ids)
+
     def move_submodules_to_devices(
         self,
         *,

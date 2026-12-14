@@ -265,6 +265,13 @@ class _TrtDiTEstimatorAdapter(nn.Module):
         self._cached_mask_valid = False
 
     def _mask_all_valid(self, mask: torch.Tensor) -> bool:
+        if mask.is_inference():
+            if mask is not self._cached_mask:
+                self._cached_mask = mask
+                self._cached_mask_version = -1
+                self._cached_mask_valid = bool(mask.min().item() > 0)
+            return self._cached_mask_valid
+
         mask_version = int(getattr(mask, "_version", -1))
         if mask is not self._cached_mask or mask_version != self._cached_mask_version:
             self._cached_mask = mask
@@ -900,7 +907,7 @@ class StepAudio2Token2WavCore(nn.Module):
 
         pre_lookahead = DEFAULT_STREAM_CONFIG.pre_lookahead_len
         with self._flow_autocast():
-            state.stream_cache = self.flow.setup_cache(
+            stream_cache = self.flow.setup_cache(
                 torch.cat(
                     [prompt_speech_tokens, prompt_speech_tokens[:, :pre_lookahead]],
                     dim=1,
@@ -909,6 +916,7 @@ class StepAudio2Token2WavCore(nn.Module):
                 spk_emb,
                 n_timesteps=self.n_timesteps,
             )
+        state.stream_cache = self._clone_estimator_caches(stream_cache)
         state.hift_cache_dict = {
             "mel": torch.zeros(1, prompt_mels.shape[2], 0, device=self.device),
             "source": torch.zeros(1, 1, 0, device=self.device),
@@ -941,13 +949,14 @@ class StepAudio2Token2WavCore(nn.Module):
             token_tensor = torch.tensor([audio_tokens], dtype=torch.int32, device=self.device)
 
         with self._flow_autocast():
-            chunk_mel, state.stream_cache = self.flow.inference_chunk(
+            chunk_mel, stream_cache = self.flow.inference_chunk(
                 token=token_tensor,
                 spk=spk_emb,
                 cache=state.stream_cache,
                 last_chunk=last_chunk,
                 n_timesteps=self.n_timesteps,
             )
+        state.stream_cache = self._clone_estimator_caches(stream_cache)
 
         # Trim estimator attention cache to avoid unbounded growth
         keep = DEFAULT_STREAM_CONFIG.estimator_cache_keep
@@ -1012,10 +1021,15 @@ class StepAudio2Token2WavCore(nn.Module):
         spks = torch.cat([item["spk"] for item in items], dim=0)
         cond = torch.cat([item["cond"] for item in items], dim=0)
         chunk_len = int(mu.shape[2])
+        offset = int(items[0].get("att_len", 0))
 
         rand_noise = getattr(decoder, "rand_noise", None)
-        if rand_noise is not None and rand_noise.shape[2] >= chunk_len:
-            x = rand_noise[:, :, :chunk_len].to(device=mu.device, dtype=mu.dtype).repeat(batch_size, 1, 1)
+        if rand_noise is not None and rand_noise.shape[2] >= offset + chunk_len:
+            x = (
+                rand_noise[:, :, offset : offset + chunk_len]
+                .to(device=mu.device, dtype=mu.dtype)
+                .repeat(batch_size, 1, 1)
+            )
         else:
             x = torch.randn_like(mu)
 
@@ -1082,6 +1096,33 @@ class StepAudio2Token2WavCore(nn.Module):
             item["new_est_cnn"] = torch.stack(per_item_new_cnn[i], dim=0)
             item["new_est_att"] = torch.stack(per_item_new_att[i], dim=0)
 
+    @staticmethod
+    def _clone_estimator_caches(cache: dict[str, Any]) -> dict[str, Any]:
+        """Clone estimator cache tensors so concurrent streams do not alias decoder buffers."""
+        cloned = dict(cache)
+        for key in ("estimator_cnn_cache", "estimator_att_cache"):
+            val = cloned.get(key)
+            if isinstance(val, torch.Tensor):
+                cloned[key] = val.clone()
+        return cloned
+
+    @staticmethod
+    def _can_batch_cfm(estimator: Any, batch_size: int, chunk_len: int, att_len: int) -> bool:
+        """Return True only when *estimator* can execute a 2*batch_size CFG batch."""
+        if batch_size <= 1:
+            return False
+        if isinstance(estimator, _TrtDiTEstimatorAdapter):
+            return estimator._within_profile(2 * batch_size, chunk_len, att_len)
+        cnn_buf = getattr(estimator, "cnn_cache_buffer", None)
+        if isinstance(cnn_buf, torch.Tensor) and int(cnn_buf.shape[1]) < 2 * batch_size:
+            return False
+        att_buf = getattr(estimator, "att_cache_buffer", None)
+        if isinstance(att_buf, torch.Tensor) and (
+            int(att_buf.shape[1]) < 2 * batch_size or int(att_buf.shape[3]) < att_len + chunk_len
+        ):
+            return False
+        return True
+
     def stream_chunks_batch_for(
         self,
         batch_items: list[tuple[list[int] | torch.Tensor, str, bool, _StreamState]],
@@ -1136,9 +1177,12 @@ class StepAudio2Token2WavCore(nn.Module):
                 att_len = int(est_att.shape[4]) if est_att is not None else 0
                 item = {
                     "idx": idx,
+                    "audio_tokens": audio_tokens,
+                    "prompt_wav": prompt_wav,
                     "state": state,
                     "last_chunk": last_chunk,
                     "prompt_mels": prompt_mels,
+                    "att_len": att_len,
                     "mu": mu,
                     "spk": spk_proj,
                     "cond": cond,
@@ -1150,12 +1194,19 @@ class StepAudio2Token2WavCore(nn.Module):
                 prepared.append(item)
                 buckets.setdefault((int(mu.shape[2]), att_len), []).append(item)
 
-            for bucket in buckets.values():
-                self._solve_batched_cfm_bucket(bucket)
+            estimator = self.flow.decoder.estimator
+            batched_items: list[dict[str, Any]] = []
+            fallback_items: list[dict[str, Any]] = []
+            for (chunk_len, att_len), bucket in buckets.items():
+                if self._can_batch_cfm(estimator, len(bucket), chunk_len, att_len):
+                    self._solve_batched_cfm_bucket(bucket)
+                    batched_items.extend(bucket)
+                else:
+                    fallback_items.extend(bucket)
 
         waveforms: list[torch.Tensor | None] = [None] * len(batch_items)
         keep = DEFAULT_STREAM_CONFIG.estimator_cache_keep
-        for item in prepared:
+        for item in batched_items:
             state = item["state"]
             prompt_mels = item["prompt_mels"]
             est_att = item["new_est_att"]
@@ -1174,6 +1225,14 @@ class StepAudio2Token2WavCore(nn.Module):
                 "estimator_att_cache": est_att,
             }
             waveforms[item["idx"]] = self._run_hift_chunk(item["chunk_mel"], item["last_chunk"], state)
+
+        for item in fallback_items:
+            waveforms[item["idx"]] = self.stream_chunk_for(
+                item["audio_tokens"],
+                prompt_wav=item["prompt_wav"],
+                last_chunk=item["last_chunk"],
+                state=item["state"],
+            )
 
         return [w for w in waveforms if w is not None]
 
@@ -1267,7 +1326,8 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
         if env_device_spk is not None:
             use_device_spk = env_device_spk
         else:
-            use_device_spk = bool(getattr(self.config, "token2wav_device_spk", use_trt if is_cuda else False))
+            default_device_spk = is_npu or (is_cuda and use_trt)
+            use_device_spk = bool(getattr(self.config, "token2wav_device_spk", default_device_spk))
 
         if use_device_spk and is_npu:
             self.token2wav.enable_device_spk_embedding(use_trt=False)
@@ -1295,7 +1355,7 @@ class StepAudio2Token2WavForConditionalGeneration(nn.Module, SupportsPP):
         self._use_batched_cfm = (
             env_batched_cfm
             if env_batched_cfm is not None
-            else bool(getattr(self.config, "token2wav_batched_cfm", True))
+            else bool(getattr(self.config, "token2wav_batched_cfm", False))
         )
 
         self.have_multimodal_outputs = True

@@ -136,7 +136,7 @@ def test_step_audio2_token2wav_async_chunk_multi_request_batch(monkeypatch):
     assert len(audio_list) == 2
     assert torch.allclose(audio_list[0], torch.tensor([1.0, 2.0]))
     assert torch.allclose(audio_list[1], torch.tensor([3.0, 4.0]))
-    assert batch_calls == [(2, True, [[10, 11], [20, 21, 22]])]
+    assert batch_calls == [(2, False, [[10, 11], [20, 21, 22]])]
     assert len(setup_ids) == 2
     assert len(reset_states) == 1
     assert model._stream_states_by_req["req-a"].finished is False
@@ -608,3 +608,300 @@ def test_step_audio2_token2wav_on_requests_finished_cleans_cancelled_stream(monk
     assert model._stream_states_by_req["req-next"].finished is True
     model.on_requests_finished({"req-next"})
     assert model._stream_states_by_req == {}
+
+
+def test_trt_estimator_adapter_handles_inference_mode_mask():
+    from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import _TrtDiTEstimatorAdapter
+
+    torch_calls: list[str] = []
+    trt_calls: list[int] = []
+
+    class _FakeTorchEstimator(torch.nn.Module):
+        def forward(self, x, mask, mu, t, spks=None, cond=None):
+            torch_calls.append("forward")
+            return torch.ones_like(x)
+
+    class _FakeTrtStepper:
+        max_batch = 8
+        max_len = 32
+        max_cache_len = 64
+
+        def step(self, x, mu, t, spks, cond, cnn_cache=None, att_cache=None):
+            trt_calls.append(int(x.shape[0]))
+            return torch.full_like(x, 2.0), None, None
+
+    adapter = _TrtDiTEstimatorAdapter(_FakeTorchEstimator(), _FakeTrtStepper())
+    x = torch.zeros(2, 80, 4)
+    mu = torch.zeros(2, 80, 4)
+    t = torch.tensor([0.5, 0.5])
+    spks = torch.zeros(2, 80)
+    cond = torch.zeros(2, 80, 4)
+
+    with torch.inference_mode():
+        valid_mask = torch.ones(2, 1, 4)
+        padded_mask = torch.ones(2, 1, 4)
+        padded_mask[0, 0, 3] = 0.0
+
+        out_trt = adapter.forward(x, valid_mask, mu, t, spks=spks, cond=cond)
+        assert torch.allclose(out_trt, torch.full_like(x, 2.0))
+        assert trt_calls == [2]
+
+        out_fallback = adapter.forward(x, padded_mask, mu, t, spks=spks, cond=cond)
+        assert torch.allclose(out_fallback, torch.ones_like(x))
+        assert torch_calls == ["forward"]
+
+    adapter.reset_mask_cache()
+    assert adapter._cached_mask is None
+
+
+def _build_real_dit_and_cfm(seed: int = 0):
+    from cosyvoice2.flow.decoder_dit import DiT
+    from cosyvoice2.flow.flow_matching import CausalConditionalCFM
+
+    torch.manual_seed(seed)
+    dit = DiT(in_channels=80 * 4, out_channels=80, depth=1, num_heads=8, head_dim=64, hidden_size=512)
+    # DiT initializes final_layer and adaLN gates to zero; re-init so predictions are non-zero.
+    for mod in dit.modules():
+        if isinstance(mod, torch.nn.Linear):
+            torch.nn.init.normal_(mod.weight, std=0.02)
+            if mod.bias is not None:
+                torch.nn.init.zeros_(mod.bias)
+    cfm = CausalConditionalCFM(dit, inference_cfg_rate=0.7)
+    cfm.rand_noise = torch.randn(1, 80, 128)
+    return dit, cfm
+
+
+def _build_real_cfm_core(dit, cfm):
+    from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import StepAudio2Token2WavCore
+
+    core = object.__new__(StepAudio2Token2WavCore)
+    torch.nn.Module.__init__(core)
+    core.device = torch.device("cpu")
+    core.float16 = False
+    core.n_timesteps = 2
+    core.cache = {}
+    core.mel_cache_len = 2
+    core.source_cache_len = 2
+    core.speech_window = None
+
+    class _MiniFlow(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.decoder = cfm
+
+        @staticmethod
+        def spk_embed_affine_layer(spk):
+            return spk[:, :80]
+
+        @staticmethod
+        def input_embedding(tok):
+            b, t = tok.shape
+            vals = tok.to(torch.float32).unsqueeze(-1).expand(b, t, 80) * 0.01
+            return vals
+
+        class encoder:
+            @staticmethod
+            def forward_chunk(xs, last_chunk, cnn_cache, att_cache):
+                b, t, c = xs.shape
+                h = torch.cat([xs, xs], dim=1)
+                return h, cnn_cache.clone(), att_cache.clone()
+
+        @staticmethod
+        def encoder_proj(h):
+            return h
+
+        def setup_cache(self, prompt_tokens, prompt_mels, spk_emb, n_timesteps=2):
+            prompt_len = int(prompt_mels.shape[1])
+            _, cnn, att = self.decoder.forward_chunk(
+                mu=torch.zeros(1, 80, prompt_len),
+                spks=self.spk_embed_affine_layer(spk_emb),
+                cond=torch.zeros(1, 80, prompt_len),
+                n_timesteps=n_timesteps,
+            )
+            return {
+                "conformer_cnn_cache": torch.zeros(1, 1, 4, 2),
+                "conformer_att_cache": torch.zeros(1, 1, 2, 4, 4),
+                "estimator_cnn_cache": cnn,
+                "estimator_att_cache": att,
+            }
+
+        def inference_chunk(self, token, spk, cache, last_chunk=False, n_timesteps=2):
+            t_len = int(token.shape[1]) * 2
+            mu = torch.linspace(0.01, 0.05, t_len).reshape(1, 80 // 80, t_len).expand(1, 80, t_len).clone()
+            mu = mu + float(token[0, 0].item()) * 0.01
+            mel, new_cnn, new_att = self.decoder.forward_chunk(
+                mu=mu,
+                spks=self.spk_embed_affine_layer(spk),
+                cond=torch.zeros(1, 80, t_len),
+                n_timesteps=n_timesteps,
+                cnn_cache=cache["estimator_cnn_cache"],
+                att_cache=cache["estimator_att_cache"],
+            )
+            return mel, {
+                "conformer_cnn_cache": cache["conformer_cnn_cache"],
+                "conformer_att_cache": cache["conformer_att_cache"],
+                "estimator_cnn_cache": new_cnn,
+                "estimator_att_cache": new_att,
+            }
+
+    class _PassthroughHiFT:
+        @staticmethod
+        def inference(speech_feat, cache_source=None):
+            wav = speech_feat.mean(dim=1)
+            return wav, torch.zeros(1, 1, wav.shape[1])
+
+    core._flow = _MiniFlow()
+    core._hift = _PassthroughHiFT()
+    core._models_loaded = True
+    core.cache["prompt_a.wav"] = (
+        torch.zeros(1, 2, dtype=torch.int32),
+        torch.tensor([2], dtype=torch.int32),
+        torch.full((1, 192), 0.1),
+        torch.zeros(1, 4, 80),
+        torch.tensor([4], dtype=torch.int32),
+    )
+    core.cache["prompt_b.wav"] = (
+        torch.zeros(1, 2, dtype=torch.int32),
+        torch.tensor([2], dtype=torch.int32),
+        torch.full((1, 192), 0.7),
+        torch.zeros(1, 4, 80),
+        torch.tensor([4], dtype=torch.int32),
+    )
+    return core
+
+
+def test_real_dit_interleaved_streams_do_not_share_cache():
+    from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import _StreamState
+
+    dit, cfm = _build_real_dit_and_cfm(seed=123)
+    core = _build_real_cfm_core(dit, cfm)
+
+    s_ref = _StreamState()
+    core.setup_stream_for("prompt_a.wav", s_ref)
+    ref_c1 = core.stream_chunk_for([1, 2], "prompt_a.wav", last_chunk=False, state=s_ref)
+    ref_c2 = core.stream_chunk_for([3, 4], "prompt_a.wav", last_chunk=True, state=s_ref)
+
+    s_a, s_b = _StreamState(), _StreamState()
+    core.setup_stream_for("prompt_a.wav", s_a)
+    core.setup_stream_for("prompt_b.wav", s_b)
+    got_a1 = core.stream_chunk_for([1, 2], "prompt_a.wav", last_chunk=False, state=s_a)
+    _ = core.stream_chunk_for([50, 60], "prompt_b.wav", last_chunk=False, state=s_b)
+    got_a2 = core.stream_chunk_for([3, 4], "prompt_a.wav", last_chunk=True, state=s_a)
+
+    assert torch.equal(got_a1, ref_c1)
+    assert torch.equal(got_a2, ref_c2)
+
+
+def test_batched_cfm_falls_back_on_pytorch_dit_and_matches_single_stream_with_offset():
+    from vllm_omni.model_executor.models.step_audio2.step_audio2_token2wav import _StreamState
+
+    dit, cfm = _build_real_dit_and_cfm(seed=456)
+    core = _build_real_cfm_core(dit, cfm)
+
+    # 1. Real PyTorch DiT has a 2-row cnn_cache_buffer, so batching >1 streams must fall back cleanly.
+    s_ref = _StreamState()
+    core.setup_stream_for("prompt_a.wav", s_ref)
+    ref_1 = core.stream_chunk_for([1, 2], "prompt_a.wav", last_chunk=False, state=s_ref)
+
+    s1, s2 = _StreamState(), _StreamState()
+    core.setup_stream_for("prompt_a.wav", s1)
+    core.setup_stream_for("prompt_b.wav", s2)
+    out1, _ = core.stream_chunks_batch_for(
+        [
+            ([1, 2], "prompt_a.wav", False, s1),
+            ([10, 20], "prompt_b.wav", False, s2),
+        ],
+        use_batched_cfm=True,
+    )
+    assert torch.equal(out1, ref_1)
+
+    # 2. With a 2*B-capable estimator, batched CFM must slice rand_noise at att_cache_len offset
+    # and match single-stream outputs bit-identically across multiple chunks.
+    class _MultiStreamEstimator(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+
+        def forward_chunk(self, x, mu, t, spks, cond, cnn_cache=None, att_cache=None):
+            b = int(x.shape[0]) // 2
+            outs, cnns, atts = [], [], []
+            for i in range(b):
+                idx = [i, b + i]
+                o, c, a = dit.forward_chunk(
+                    x=x[idx],
+                    mu=mu[idx],
+                    t=t[idx],
+                    spks=spks[idx],
+                    cond=cond[idx],
+                    cnn_cache=cnn_cache[:, idx].clone() if cnn_cache is not None else None,
+                    att_cache=att_cache[:, idx].clone() if att_cache is not None else None,
+                )
+                outs.append(o)
+                cnns.append(c.clone())
+                atts.append(a.clone())
+            out = torch.cat([o[0:1] for o in outs] + [o[1:2] for o in outs], dim=0)
+            new_cnn = torch.cat([c[:, 0:1] for c in cnns] + [c[:, 1:2] for c in cnns], dim=1)
+            new_att = torch.cat([a[:, 0:1] for a in atts] + [a[:, 1:2] for a in atts], dim=1)
+            return out, new_cnn, new_att
+
+    # Align _MiniFlow.inference_chunk mu construction with stream_chunks_batch_for (encoder_proj(h)).
+    core._flow.inference_chunk = lambda token, spk, cache, last_chunk=False, n_timesteps=2: (
+        lambda mu, res: (
+            res[0],
+            {
+                "conformer_cnn_cache": cache["conformer_cnn_cache"],
+                "conformer_att_cache": cache["conformer_att_cache"],
+                "estimator_cnn_cache": res[1],
+                "estimator_att_cache": res[2],
+            },
+        )
+    )(
+        mu := core._flow.input_embedding(token).repeat(1, 2, 1).transpose(1, 2).contiguous(),
+        cfm.forward_chunk(
+            mu=mu,
+            spks=core._flow.spk_embed_affine_layer(torch.nn.functional.normalize(spk, dim=1)),
+            cond=torch.zeros_like(mu),
+            n_timesteps=n_timesteps,
+            cnn_cache=cache["estimator_cnn_cache"],
+            att_cache=cache["estimator_att_cache"],
+        ),
+    )
+
+    s_a_ref, s_b_ref = _StreamState(), _StreamState()
+    core.setup_stream_for("prompt_a.wav", s_a_ref)
+    core.setup_stream_for("prompt_b.wav", s_b_ref)
+    ref_a1 = core.stream_chunk_for([1, 2], "prompt_a.wav", last_chunk=False, state=s_a_ref)
+    ref_a2 = core.stream_chunk_for([3, 4], "prompt_a.wav", last_chunk=True, state=s_a_ref)
+    ref_b1 = core.stream_chunk_for([5, 6], "prompt_b.wav", last_chunk=False, state=s_b_ref)
+    ref_b2 = core.stream_chunk_for([7, 8], "prompt_b.wav", last_chunk=True, state=s_b_ref)
+
+    cfm.estimator = _MultiStreamEstimator()
+    s_a_bat, s_b_bat = _StreamState(), _StreamState()
+    core.setup_stream_for("prompt_a.wav", s_a_bat)
+    core.setup_stream_for("prompt_b.wav", s_b_bat)
+    bat_a1, bat_b1 = core.stream_chunks_batch_for(
+        [([1, 2], "prompt_a.wav", False, s_a_bat), ([5, 6], "prompt_b.wav", False, s_b_bat)],
+        use_batched_cfm=True,
+    )
+    bat_a2, bat_b2 = core.stream_chunks_batch_for(
+        [([3, 4], "prompt_a.wav", True, s_a_bat), ([7, 8], "prompt_b.wav", True, s_b_bat)],
+        use_batched_cfm=True,
+    )
+    assert torch.equal(bat_a1, ref_a1)
+    assert torch.equal(bat_a2, ref_a2)
+    assert torch.equal(bat_b1, ref_b1)
+    assert torch.equal(bat_b2, ref_b2)
+
+
+def test_outer_wrapper_forwards_on_requests_finished():
+    from vllm_omni.model_executor.models.step_audio2.step_audio2 import StepAudio2ForConditionalGeneration
+
+    wrapper = object.__new__(StepAudio2ForConditionalGeneration)
+    finished = []
+
+    class _Inner:
+        def on_requests_finished(self, req_ids):
+            finished.append(set(req_ids))
+
+    wrapper.model = _Inner()
+    wrapper.on_requests_finished({"req-1", "req-2"})
+    assert finished == [{"req-1", "req-2"}]
