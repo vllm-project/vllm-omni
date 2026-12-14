@@ -438,7 +438,9 @@ class NemotronVoiceChatDataPlaneSession(DuplexDataPlane):
             if wants_audio and audio is not None
             else None
         )
-        end_of_turn = bool(state.pending_speech_end_frames and _rendered_speech_frames(state) >= state.pending_speech_end_frames[0])
+        end_of_turn = bool(
+            state.pending_speech_end_frames and _rendered_speech_frames(state) >= state.pending_speech_end_frames[0]
+        )
         if end_of_turn:
             state.completed_through_frame = state.pending_speech_end_frames.pop(0)
         elif (
