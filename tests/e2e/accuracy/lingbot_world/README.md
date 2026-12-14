@@ -16,7 +16,7 @@ floors is rejected.
   generation, MI325X scoring), the lower of the two scores minus 0.05. The
   largest per-dimension spread across these and two MI325X captures was 0.0339.
 
-### ROCm scoring
+## ROCm scoring
 
 AMD NIGHTLY runs the same three tests on two MI300-family GPUs, generation and
 scoring in one step. The evaluator lock `requirements/video-quality-rocm.txt`
