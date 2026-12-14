@@ -49,37 +49,26 @@ def test_cuda_factory_preserves_merged_admission_and_pool_options(monkeypatch):
 
 
 @pytest.mark.cpu
-def test_npu_precapture_returns_zero_below_free_memory_floor(monkeypatch):
-    """A device under the floor must not spend graph slots."""
+def test_npu_precapture_skips_capture_below_free_memory_floor(monkeypatch):
+    from unittest.mock import Mock
+
     import vllm_omni.platforms as platforms
+    from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
 
     graph = EncoderNPUGraph(lambda x, mask: x.sin(), max_graphs=4, min_free_bytes=1 << 30)
-    seen = []
+    get_free_memory = Mock(return_value=1 << 20)
+    monkeypatch.setattr(platforms, "current_omni_platform", SimpleNamespace(get_free_memory=get_free_memory))
     monkeypatch.setattr(
-        platforms,
-        "current_omni_platform",
-        SimpleNamespace(get_free_memory=lambda device: seen.append(1) or (1 << 20)),
+        torch,
+        "npu",
+        SimpleNamespace(graph_pool_handle=lambda: 1, is_current_stream_capturing=lambda: False),
+        raising=False,
     )
+    monkeypatch.setattr(NPUExactGraphRunner, "is_supported", staticmethod(lambda: True))
     weight = SimpleNamespace(device=SimpleNamespace(type="npu"))
-    assert graph.precapture_unmasked(weight, 1152, ((1, 1032),)) == 0
-    assert seen, "free-memory guard was not consulted"
-
-
-@pytest.mark.cpu
-def test_npu_precapture_consults_floor_once_per_attempt(monkeypatch):
-    """The floor check must run before any capture loop iteration."""
-    import vllm_omni.platforms as platforms
-
-    graph = EncoderNPUGraph(lambda x, mask: x.sin(), max_graphs=4, min_free_bytes=1 << 30)
-    calls = []
-    monkeypatch.setattr(
-        platforms,
-        "current_omni_platform",
-        SimpleNamespace(get_free_memory=lambda device: calls.append(device) or (1 << 20)),
-    )
-    weight = SimpleNamespace(device=SimpleNamespace(type="npu"))
-    graph.precapture_unmasked(weight, 1152, ((1, 1032), (2, 1032)))
-    assert len(calls) >= 1
+    assert graph.precapture_unmasked(weight, 1152, ((1, 1032), (2, 1032))) == 0
+    get_free_memory.assert_called_once_with(weight.device)
+    assert graph._graph_runners.captures == 0
 
 
 @pytest.mark.cpu
@@ -165,3 +154,22 @@ def test_npu_replay_updates_mask_and_retains_outputs():
     torch.testing.assert_close(old, expected_old)
     torch.testing.assert_close(graph(x, None), x.sin())
     assert graph._graph_runners.captures == 2
+
+
+@pytest.mark.skipif(not hasattr(torch, "npu"), reason="torch-npu required")
+@torch.inference_mode()
+def test_npu_precapture_unmasked_real_free_memory_and_replay():
+    weight = torch.randn(64, device="npu", dtype=torch.bfloat16)
+    graph = EncoderNPUGraph(lambda x, mask: x + 1, max_graphs=4)
+    assert graph.min_free_bytes == 1 << 30
+    assert graph.precapture_unmasked(weight, 64, ((1, 16),)) == 1
+    assert graph._graph_runners.captures == 1
+    x = torch.randn(1, 16, 64, device="npu", dtype=torch.bfloat16)
+    torch.testing.assert_close(graph(x, None), x + 1)
+    x.add_(1)
+    expected = x + 1
+    torch.testing.assert_close(graph(x, None), expected)
+    assert graph._graph_runners.captures == 1
+    blocked = EncoderNPUGraph(lambda x, mask: x + 1, max_graphs=4, min_free_bytes=1 << 62)
+    assert blocked.precapture_unmasked(weight, 64, ((1, 16),)) == 0
+    assert blocked._graph_runners.captures == 0

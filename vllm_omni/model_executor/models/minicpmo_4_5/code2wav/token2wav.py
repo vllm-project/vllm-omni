@@ -2430,7 +2430,6 @@ class BatchedToken2Wav(nn.Module):
 
     @staticmethod
     def _stack_segmented_att_step(rows: list[torch.Tensor | SegmentedAttCache], step: int, offset: int) -> torch.Tensor:
-        """Copy only the current solver step into the padded CFG batch."""
         first = rows[0]
         batch = len(rows)
         shape = (1, *first.shape[1:3], 2 * batch, first.shape[4], offset, first.shape[-1])

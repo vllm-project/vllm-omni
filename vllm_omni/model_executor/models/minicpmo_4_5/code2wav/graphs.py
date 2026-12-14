@@ -1300,8 +1300,6 @@ class ResidentAttCache:
 
 
 class SegmentedAttCache:
-    """Read-only frame slices in logical order, independent of the replay arena."""
-
     def __init__(self, parts: tuple[torch.Tensor, ...], *, max_copy_bytes: int = 0) -> None:
         self.parts = parts
         self.max_copy_bytes = max_copy_bytes
@@ -1464,13 +1462,6 @@ class StreamingAttCache:
 
 
 def _materialize_att_rows(rows: list, *, keep_streaming: bool = False) -> list[torch.Tensor]:
-    """Materialize the lazily-owned cache rows of a batch into plain tensors.
-
-    ``keep_streaming`` leaves ``StreamingAttCache`` rows live so the graph path
-    can update the ring in place. The replay path uses
-    :func:`_materialize_replay_rows` instead, which also keeps
-    ``SegmentedAttCache`` live.
-    """
     types: tuple[type, ...] = (
         (ResidentAttCache, SegmentedAttCache)
         if keep_streaming
@@ -1480,12 +1471,6 @@ def _materialize_att_rows(rows: list, *, keep_streaming: bool = False) -> list[t
 
 
 def _materialize_replay_rows(rows: list, *, keep_streaming: bool) -> list:
-    """Prepare caller-owned cache rows for an arena replay.
-
-    ``keep_streaming`` leaves the ring rows live so the graph can update them
-    in place. ``SegmentedAttCache`` always survives: it is read-only and the
-    segmented output branch rebuilds the next part list from it.
-    """
     types: tuple[type, ...] = (
         (ResidentAttCache,) if keep_streaming else (ResidentAttCache, StreamingAttCache, PromptBackedAttCache)
     )

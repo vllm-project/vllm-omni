@@ -1091,7 +1091,6 @@ class MiniCPMO45DuplexPlugin(DuplexModelPlugin):
 
     @staticmethod
     def _configure_colocated_thinker_graphs(thinker: StageConfigType, device: int) -> None:
-        """Upgrade the stock Thinker graph profile on the validated Duplex topology."""
         compilation = thinker.compilation_config
         if (
             thinker.model_config.enforce_eager

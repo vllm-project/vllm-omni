@@ -86,7 +86,6 @@ class EncoderNPUGraph:
         )
 
     def precapture_unmasked(self, weight: torch.Tensor, hidden_size: int, shapes: tuple[tuple[int, int], ...]) -> int:
-        """Spend existing graph slots on representative unmasked vision shapes."""
         from vllm_omni.platforms import current_omni_platform
         from vllm_omni.platforms.npu.graph_tools import NPUExactGraphRunner
 
