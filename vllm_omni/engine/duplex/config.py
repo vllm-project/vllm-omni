@@ -906,10 +906,9 @@ class DuplexSessionConfig:
             self.extra_body["realtime_output_audio_format"] = response_format.lower()
         if isinstance(payload.get("temperature"), int | float):
             self.temperature = float(payload["temperature"])
-        if "top_p" in payload:
-            self.top_p = _session_top_p(payload["top_p"])
-        if "top_k" in payload:
-            self.top_k = _session_top_k(payload["top_k"])
+        top_p = _session_top_p(payload["top_p"]) if "top_p" in payload else self.top_p
+        top_k = _session_top_k(payload["top_k"]) if "top_k" in payload else self.top_k
+        self.top_p, self.top_k = top_p, top_k
         if "action_capture" in payload:
             action_capture_patch = _session_action_capture(payload["action_capture"])
             if action_capture_patch != self.action_capture:

@@ -163,6 +163,16 @@ async def test_session_update_moves_the_knobs_into_the_live_sampler_and_the_echo
         await close_harness(h)
 
 
+def test_apply_realtime_update_validates_both_knobs_before_applying_either() -> None:
+    config = DuplexSessionConfig.from_event({})
+    with pytest.raises(DuplexConfigError, match="top_k") as exc_info:
+        config.apply_realtime_update({"top_p": 0.5, "top_k": 0})
+    assert exc_info.value.code == "invalid_top_k"
+    assert (config.top_p, config.top_k) == (None, None)
+    config.apply_realtime_update({"top_p": 0.5, "top_k": 50})
+    assert (config.top_p, config.top_k) == (0.5, 50)
+
+
 async def test_session_update_with_an_invalid_knob_is_an_error_and_changes_nothing() -> None:
     h = await open_harness()
     try:
