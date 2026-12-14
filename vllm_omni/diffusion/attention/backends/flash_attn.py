@@ -147,33 +147,21 @@ class FA4SparseAdapter(BlockSparseAdapter):
 
         return flash_attn_func, BlockSparseTensorsTorch, version("flash-attn-4")
 
-    @staticmethod
-    @cache
-    def _version_ignores_sm80_block_sparsity(dependency_version: str) -> bool:
-        """Return whether a flash-attn-4 version silently ignores block sparsity on SM 8.x and SM 12.x.
-
-        Non-PEP 440 version strings return False so custom or test versions are not falsely rejected.
-        """
-        try:
-            return Version(dependency_version) < FA4SparseAdapter._MIN_SM80_SM120_SPARSE_VERSION
-        except InvalidVersion:
-            return False
-
     @classmethod
     def _validate_device_support(cls, device: torch.device, dependency_version: str) -> None:
-        """Reject CUDA SM 8.x and SM 12.x devices on flash-attn-4 releases earlier than 4.0.0b42.
-
-        Those releases route both architectures through FlashAttentionForwardSm80, which ignores
-        block_sparse_tensors and computes dense attention instead. Raises ValueError when an
-        affected device and version combination is detected.
-        """
-        if device.type != "cuda" or not cls._version_ignores_sm80_block_sparsity(dependency_version):
+        if device.type != "cuda":
             return
-        device_id = (
-            device.index
-            if device.index is not None
-            else (torch.accelerator.current_device_index() if torch.cuda.is_available() else 0)
-        )
+        try:
+            if Version(dependency_version) >= cls._MIN_SM80_SM120_SPARSE_VERSION:
+                return
+        except InvalidVersion:
+            return
+        if device.index is not None:
+            device_id = device.index
+        elif torch.cuda.is_available():
+            device_id = torch.accelerator.current_device_index()
+        else:
+            return
         capability = current_omni_platform.get_device_capability(device_id)
         if capability is not None and capability.major in cls._SM80_SPARSE_AFFECTED_MAJORS:
             raise ValueError(
@@ -188,8 +176,7 @@ class FA4SparseAdapter(BlockSparseAdapter):
     @classmethod
     def _run(cls, query, key, value, indices, scale, block_size, counts):
         """Pass the logical sparse geometry directly to FA4, without retile conversion."""
-        flash_attn_func, sparse_type, dependency_version = cls._load_api()
-        cls._validate_device_support(query.device, dependency_version)
+        flash_attn_func, sparse_type, _ = cls._load_api()
         sparse = sparse_type(
             mask_block_cnt=counts,
             mask_block_idx=indices,
@@ -230,8 +217,6 @@ class FA4SparseAdapter(BlockSparseAdapter):
         block_size: tuple[int, int],
     ) -> None:
         self.validate_selection(implementation, head_size)
-        if device.type != "cuda":
-            raise ValueError("FA4 block-sparse attention requires CUDA")
         # FA4 tile compatibility is intentionally deferred to execute() with
         # actual Q/K/V; see docs/design/feature/fa4_subblock_poc.md.
         _, _, dependency_version = self._load_api()
