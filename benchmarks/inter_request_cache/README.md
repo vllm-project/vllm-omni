@@ -6,9 +6,53 @@ skip the full denoise loop (exact match) or resume from an intermediate step
 
 See `vllm_omni/diffusion/cache/inter_request/` for the implementation.
 
-## T2I — Qwen-Image
+## Exact replay on Ascend, December 14, 2026
 
-7975 prompts, 1024x1024, 44 steps, seed=42. GeneVal spatial-relation prompts.
+The tested runtime is Git tree `19804380e99b2fa38929b7d854c6643a4c64140d`
+under `vllm_omni/`. The run used base commit `ee568e71` with a local patch
+whose SHA-256 is `c663243481936be48da1ba70cc12e281db7fa39f358b981bb30772f59e701093`.
+Compare a checkout with `git rev-parse HEAD:vllm_omni`.
+
+Each phase used the same four requests, sent serially over loopback HTTP.
+The table reports total client time from the first POST through the last
+complete response, including server encoding and transfer. It excludes
+service startup and client-side decoding. The first pass populated the cache.
+All four requests hit on replay. The decoded RGB pixels or frames matched
+the cache-disabled outputs for each prompt in both phases.
+
+| Model | Cache off | First pass | Exact replay | Cache off / replay |
+| --- | ---: | ---: | ---: | ---: |
+| Qwen-Image, TP2 | 10.474 s | 11.168 s | 0.255 s | 41.09× |
+| Wan2.2-T2V-A14B, TP8 | 608.685 s | 605.110 s | 5.454 s | 111.60× |
+
+- Qwen-Image used 512×512, 12 steps and seed 142 via `vllm serve --omni`.
+  Each service first received the untimed prompt “A yellow ceramic vase
+  on a windowsill.” Each rank ran 12 DiT forwards per request on the baseline
+  and first pass and zero on replay. The first pass took 6.6% longer than the baseline.
+- Wan used offsets 0, 50, 100 and 150 from the
+  [four-request workload](t2v_wan22_4/summary.json), 832×480, 81 frames,
+  24 fps, 40 steps, seed 42, guidance scale 4 and UniPC. The first request
+  after startup was included. Each rank ran 34 and 46 forwards through the
+  two experts per request on the baseline and first pass, then zero on replay.
+
+The Qwen-Image client sent these prompts in order. Per-request times exclude
+the brief intervals between requests included in the phase totals.
+
+| Prompt | Cache off (s) | First pass (s) | Exact replay (s) |
+| --- | ---: | ---: | ---: |
+| A blue teacup on a wooden table. | 2.557385 | 2.859079 | 0.058539 |
+| A red sailboat on a quiet lake. | 2.573435 | 2.802988 | 0.067693 |
+| An old bicycle beside a stone wall. | 2.706864 | 2.816622 | 0.065274 |
+| A lighthouse on a cliff at sunrise. | 2.635087 | 2.688642 | 0.062551 |
+
+These ratios describe one run per model on a shared host with four exact
+hits out of four. Mixed traffic and semantic reuse can behave differently.
+
+## T2I — Qwen-Image historical run
+
+The archive contains 7,975 prompts at 1024×1024, 44 steps and seed 42.
+It does not record a code revision or separate exact and semantic timings.
+These results cannot establish exact replay performance for the current code.
 
 | stage | wallclock (s) | throughput (req/s) | mean latency (s) | p50 (s) | CLIP score |
 | ------- | --------------- | -------------------- | ------------------- | --------- | ------------ |
@@ -46,9 +90,9 @@ These historical stages predate the current cache implementation. The
 [summary](t2v_wan22_200/summary.json) includes the original workload and
 summary fingerprints so the timings can be traced to the archived run.
 
-## T2V — Four-request Wan2.2 HTTP replay
+## T2V — Earlier four-request Wan2.2 HTTP replay
 
-A fresh run used four prompts at zero-based positions 0, 50, 100, and 150 in the
+Revision `37d095d6` was measured on four prompts at zero-based positions 0, 50, 100, and 150 in the
 archived 200-prompt workload. It used eight Ascend NPU devices (TP=8),
 832×480, 81 frames, 40 denoising steps, 24 fps, seed 42, and guidance scale 4.
 Each stage sent the four requests serially.
@@ -67,5 +111,6 @@ and server times. Other workloads ran on the same host.
 For every request, the decoded RGB frames matched across all three stages.
 On each rank the two Wan transformers ran 34 and 46 times per request during
 the baseline and first pass, then zero times during exact replay. This sample
-measures a 100% exact-hit workload. Mixed traffic and semantic hits have
-different execution paths.
+measures a 100% exact-hit workload. For these four requests, the baseline
+client time divided by the exact replay time was 104.14×. Mixed traffic and
+semantic hits have different execution paths.
