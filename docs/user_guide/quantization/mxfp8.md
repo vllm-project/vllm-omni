@@ -50,8 +50,11 @@ Other diffusion models and SM121 have not been validated on SM12x.
 
 Online MXFP8 is not always faster. In the same FLUX.3 Image Klein eager
 workload, MXFP8 had lower latency than BF16 on RTX 5090 and RTX 6000D but
-higher latency on B100, B300A and GB200. Measure latency on your GPU before
-enabling it.
+higher latency on B100, B300A and GB200. In a separate matched B100 test,
+MXFP8 with CUDA graph replay was faster than BF16 for the tested workload
+(see [graph replay PR](https://github.com/vllm-project/vllm-omni/pull/12209)).
+Graph results for B300A and GB200 have not been established. Measure latency
+on your GPU before enabling it.
 
 ## Model Type Support
 

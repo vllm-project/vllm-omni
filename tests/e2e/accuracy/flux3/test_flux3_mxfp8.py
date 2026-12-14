@@ -23,6 +23,7 @@ MODEL = "black-forest-labs/flux-3-image-klein"
 
 @hardware_test(res={"cuda": "RTX5090"}, num_cards=1)
 def test_flux3_online_mxfp8_matches_bf16(accuracy_artifact_root: Path):
+    """Generate calibration artifacts; no quality gate is active without supplied bounds."""
     if not current_platform.is_cuda() or "RTX 5090" not in current_platform.get_device_name():
         pytest.skip("RTX 5090 calibration device required")
     model = os.environ.get("FLUX3_MODEL", MODEL)
