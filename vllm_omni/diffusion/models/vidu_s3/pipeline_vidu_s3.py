@@ -3,7 +3,7 @@
 """Vidu S3 pipeline for vLLM-Omni.
 
 Supports Avatar (audio-driven talking-head) and Editing (reference-guided
-video editing) for both the Mini (Dense INT8, 1 GPU or CP4) and Pro
+video editing) for both the Mini (Dense INT8, 1/2/4/8 GPUs via Ulysses) and Pro
 (MoE W4A8, TP4) variants.
 
 Supports offline requests and AR-Diffusion realtime streaming. Avatar runs
@@ -506,10 +506,13 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         return fits
 
     def load_vae(self) -> ViduS3VideoCodec:
+        world_group = get_world_group()
+        vae_parallel = self.variant == "pro" or self.od_config.parallel_config.vae_patch_parallel_size > 1
+        group = world_group.device_group if vae_parallel and world_group.world_size > 1 else None
         return ViduS3VideoCodec(
             self.wan_vae_path(),
             self.model_root / "lightvae" / "decoder.safetensors",
-            group=get_world_group().device_group if self.variant == "pro" else None,
+            group=group,
             device=self.device,
         )
 
@@ -609,11 +612,14 @@ class ViduS3Pipeline(nn.Module, InteractionMixin, SupportImageInput, SupportAudi
         config, _ = resolve_checkpoint(self.checkpoint.backbone, None)
         heads = config["num_attention_heads"]
         head_size = config["hidden_size"] // heads
-        heads //= (
+        divisor = (
             self.od_config.parallel_config.ulysses_degree
             if self.variant == "mini"
             else self.od_config.parallel_config.tensor_parallel_size
         )
+        if heads % divisor:
+            raise ValueError(f"Attention heads ({heads}) must be divisible by parallel degree ({divisor})")
+        heads //= divisor
         layers = config["num_layers"]
         sink, limit = CACHE_FRAME_LIMITS[self.task]
         avatar = self.task == "avatar"
@@ -1244,6 +1250,11 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
                 f"tensor_parallel_size=4 on 4 devices, got tensor_parallel_size="
                 f"{parallel.tensor_parallel_size} over {parallel.world_size} devices"
             )
+        if parallel.vae_patch_parallel_size not in (1, parallel.world_size):
+            raise ValueError(
+                "Vidu S3 Pro supports vae_patch_parallel_size 1 or "
+                f"{parallel.world_size}, got {parallel.vae_patch_parallel_size}"
+            )
         return
     if parallel.world_size != parallel.sequence_parallel_size:
         raise ValueError(
@@ -1254,8 +1265,13 @@ def validate_parallelism(od_config: OmniDiffusionConfig, variant: str) -> None:
         )
     if parallel.ring_degree != 1 or parallel.allgather_degree != 1:
         raise ValueError("Vidu S3 Mini supports ulysses_degree only: leave ring_degree and allgather_degree at 1")
-    if parallel.ulysses_degree not in (1, 2, 4):
-        raise ValueError(f"Vidu S3 Mini supports ulysses_degree 1, 2 or 4, got {parallel.ulysses_degree}")
+    if parallel.ulysses_degree not in (1, 2, 4, 8):
+        raise ValueError(f"Vidu S3 Mini supports ulysses_degree 1, 2, 4 or 8, got {parallel.ulysses_degree}")
+    if parallel.vae_patch_parallel_size not in (1, parallel.world_size):
+        raise ValueError(
+            "Vidu S3 Mini supports vae_patch_parallel_size 1 or matching ulysses_degree "
+            f"({parallel.world_size}), got {parallel.vae_patch_parallel_size}"
+        )
 
 
 def build_payload(
