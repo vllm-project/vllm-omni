@@ -167,6 +167,12 @@ Expect `sample_rate=48000`, `channels=1`, and a positive even PCM byte count.
 
 ## Qualification evidence
 
+This qualification run is pinned to vLLM-Omni commit
+[`f94dce606`](https://github.com/vllm-project/vllm-omni/commit/f94dce606566fa91c6ad237e2c48b515212a2813)
+and its listed container and checkpoint revisions, so these measured hardware
+and quality results do not establish acceptance for the current checkout (see
+[the recipes README](../README.md)).
+
 This run used one MI300X at the listed source and checkpoint revisions and
 concurrency 1. The bundled profile selected `TRITON_ATTN`. A new service
 process reached application startup in 53.45 s with the checkpoint and
