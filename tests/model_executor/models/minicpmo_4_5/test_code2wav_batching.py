@@ -81,7 +81,8 @@ def test_npu_clone_oom_allows_lazy_whole_euler_capture():
     x = Mock()
     x.clone.side_effect = torch.OutOfMemoryError("clone")
 
-    def capture(features):
+    def capture(features, *, setup_batch_limit):
+        assert setup_batch_limit == 4
         return WholeEulerCFMGraphWrapper._record(
             graph, (), SimpleNamespace(x=x), None, None, graph_batch=1, where="prompt"
         )
@@ -92,9 +93,11 @@ def test_npu_clone_oom_allows_lazy_whole_euler_capture():
         prepare_prompt=lambda *args: object(),
         precapture_whole_euler=capture,
         precapture_flow_encoder=Mock(return_value=0),
-        precapture_chunk_encoder=lambda features: 0,
+        precapture_chunk_encoder=lambda features, *, setup_batch_limit: 0,
     )
-    model = SimpleNamespace(backend=backend, _normalized_default_prompt=lambda: (None, "prompt"))
+    model = SimpleNamespace(
+        backend=backend, _normalized_default_prompt=lambda: (None, "prompt"), _ref_setup_batch_size=4
+    )
     MiniCPMO45Code2Wav._precapture_default_prompt(model)
     x.clone.assert_called_once()
     backend.precapture_flow_encoder.assert_called_once()
@@ -104,7 +107,8 @@ def test_npu_clone_oom_allows_lazy_whole_euler_capture():
 def test_encoder_precapture_failure_is_not_reported_as_lazy_fallback():
     graph = SimpleNamespace(_failed=False)
 
-    def fail(features):
+    def fail(features, *, setup_batch_limit):
+        assert setup_batch_limit == 4
         graph._failed = True
         raise RuntimeError("encoder capture failed")
 
@@ -112,16 +116,20 @@ def test_encoder_precapture_failure_is_not_reported_as_lazy_fallback():
         _chunk_encoder_graph=graph,
         precapture_hift=lambda: 0,
         prepare_prompt=lambda *args: object(),
-        precapture_whole_euler=lambda features: 0,
+        precapture_whole_euler=lambda features, *, setup_batch_limit: 0,
         precapture_flow_encoder=lambda features: 0,
         precapture_chunk_encoder=fail,
     )
-    model = SimpleNamespace(backend=backend, _normalized_default_prompt=lambda: (None, "prompt"))
+    model = SimpleNamespace(
+        backend=backend, _normalized_default_prompt=lambda: (None, "prompt"), _ref_setup_batch_size=4
+    )
     with pytest.raises(RuntimeError, match="encoder capture failed"):
         MiniCPMO45Code2Wav._precapture_default_prompt(model)
 
 
 class _FakeEncoder(nn.Module):
+    encoders = ()
+
     def __init__(self):
         super().__init__()
         self.calls: list[int] = []
@@ -2883,3 +2891,82 @@ def test_pad_hidden_rows_preserves_request_order_and_owns_output(lengths):
     for row in rows:
         row.zero_()
     torch.testing.assert_close(out, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("suffix", [0, -2, 25, True])
+def test_flow_cache_suffix_rejects_invalid_upsampled_lengths(suffix):
+    with pytest.raises(ValueError, match="positive even"):
+        BatchedToken2Wav(_FakeToken2Wav(), connector_config={"flow_cache_suffix_frames": suffix})
+
+
+def test_flow_cache_suffix_retains_both_sides_of_each_row():
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import _trim_streaming_cache
+
+    cache = torch.arange(2 * 20).reshape(2, 20, 1)
+    output = _trim_streaming_cache(cache, prompt_len=6, suffix=4)
+    torch.testing.assert_close(output, torch.cat((cache[:, :6], cache[:, -4:]), dim=1))
+    assert _trim_streaming_cache(cache, prompt_len=18, suffix=4) is cache
+
+
+@pytest.mark.parametrize("ragged", [False, True])
+def test_conformer_continuation_retains_prompt_and_latest_history_at_both_rates(ragged):
+    adapter = BatchedToken2Wav(_FakeToken2Wav(), connector_config={"flow_cache_suffix_frames": 4})
+    _enable_fake_ragged_kernel(adapter)
+    encoder = adapter.flow.encoder
+    encoder.encoders = (object(),)
+    encoder.pre_lookahead_layer = SimpleNamespace(pre_lookahead_len=3)
+
+    def forward_chunk(xs, last_chunk=False, cnn_cache=None, att_cache=None):
+        current = xs if last_chunk else xs[:, :-3]
+        low = current[None, :, None]
+        high = low.repeat_interleave(2, dim=-2)
+        if att_cache is not None:
+            low = torch.cat((att_cache[:1, ..., : att_cache.size(-2) // 2, :], low), dim=-2)
+            high = torch.cat((att_cache[1:], high), dim=-2)
+        packed = torch.cat((low.repeat(1, 1, 1, 2, 1), high))
+        return current.repeat_interleave(2, dim=1), xs[:, :1].transpose(1, 2).contiguous(), packed
+
+    encoder.forward_chunk = forward_chunk
+    prompt = adapter.prepare_prompt("shared", "/fake/prompt.wav")
+    states = adapter.setup_batch(prompt, 2)
+    for step in range(3):
+        starts = (10 + 10 * step, 50 + 10 * step)
+        tokens = [torch.arange(starts[0], starts[0] + 5), torch.arange(starts[1], starts[1] + (6 if ragged else 5))]
+        if ragged:
+            _, states = adapter.decode_ragged_batch(tokens, prompt, states, last_chunks=[False, False])
+        else:
+            _, states = adapter.decode_batch(torch.stack(tokens), prompt, states, last_chunk=False)
+        for row, state in zip(tokens, states, strict=True):
+            expected = torch.cat((prompt.speech_tokens.flatten(), row[-5:-3])).float()
+            packed = state.flow_cache["conformer_att_cache"][:, 0, 0, :, 0]
+            torch.testing.assert_close(packed[0], expected.repeat(2))
+            torch.testing.assert_close(packed[1], expected.repeat_interleave(2))
+
+
+def test_trim_conformer_cache_handles_odd_prompt_and_wrapped_cache():
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.graphs import PromptBackedAttCache
+    from vllm_omni.model_executor.models.minicpmo_4_5.code2wav.token2wav import _trim_streaming_cache
+
+    adapter = BatchedToken2Wav(_FakeToken2Wav(), connector_config={"flow_cache_suffix_frames": 4})
+    adapter.flow.encoder.encoders = (object(),)
+
+    low = torch.arange(7, dtype=torch.float32).reshape(1, 1, 1, 7, 1)
+    high = torch.arange(14, dtype=torch.float32).reshape(1, 1, 1, 14, 1)
+    packed = torch.cat((low.repeat(1, 1, 1, 2, 1), high), dim=0)
+
+    trimmed = adapter._trim_conformer_cache(packed, prompt_len=5)
+    assert trimmed.shape[-2] == 10
+    expected_low = torch.tensor([0.0, 1.0, 2.0, 5.0, 6.0])
+    expected_high = torch.tensor([0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 10.0, 11.0, 12.0, 13.0])
+    torch.testing.assert_close(trimmed[0, 0, 0, :, 0], expected_low.repeat(2))
+    torch.testing.assert_close(trimmed[1, 0, 0, :, 0], expected_high)
+
+    odd_frames = torch.arange(2 * 13, dtype=torch.float32).reshape(2, 1, 1, 13, 1)
+    trimmed_odd = adapter._trim_conformer_cache(odd_frames, prompt_len=5)
+    torch.testing.assert_close(trimmed_odd, torch.cat((odd_frames[..., :6, :], odd_frames[..., -4:, :]), dim=-2))
+
+    prompt = torch.arange(6, dtype=torch.float32).reshape(1, 1, 1, 1, 1, 6, 1)
+    tail = torch.arange(6, 14, dtype=torch.float32).reshape(1, 1, 1, 1, 1, 8, 1)
+    wrapped = PromptBackedAttCache.prepend(prompt, tail)
+    trimmed_wrapped = adapter._trim_conformer_cache(wrapped, prompt_len=6)
+    torch.testing.assert_close(trimmed_wrapped, _trim_streaming_cache(wrapped, prompt_len=6, suffix=4))
