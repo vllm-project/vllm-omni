@@ -119,10 +119,55 @@ class SharedMemoryConnector(OmniConnectorBase):
         self._visibility_path: str | None = None
         self._publish_visibility()
         self._atomic_dir: str | None = None
+        self._scope_fd: int | None = None
         if config.get("atomic_chunk_shm") and type(self) is SharedMemoryConnector:
-            self._atomic_dir = self._visibility_directory() + "_chunks"
-            os.makedirs(self._atomic_dir, mode=0o700, exist_ok=True)
+            self._atomic_dir = self._visibility_directory() + "_locked_chunks"
+            self._scope_fd = self._join_chunk_scope(self._atomic_dir)
+            pattern = f"{self.shm_directory}/omni_shm_visible_{os.getuid()}_" + "[0-9a-f]" * 24 + "_locked_chunks"
+            for path in glob.iglob(pattern):
+                if path != self._atomic_dir:
+                    self._retire_chunk_scope(path)
             logger.info("Atomic SHM chunks enabled for stage %s", self.stage_id)
+
+    @staticmethod
+    def _join_chunk_scope(path: str) -> int:
+        while True:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            except FileNotFoundError:
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH)
+                info = os.fstat(fd)
+                if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    raise PermissionError(f"Unsafe SHM scope {path}")
+                if info.st_nlink:
+                    return fd
+            except OSError:
+                os.close(fd)
+                raise
+            os.close(fd)
+
+    @staticmethod
+    def _retire_chunk_scope(path: str) -> None:
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                info = os.fstat(fd)
+                if not info.st_nlink or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    return
+                for key in os.listdir(fd):
+                    if len(key) == 64 and all(c in "0123456789abcdef" for c in key):
+                        os.unlink(key, dir_fd=fd)
+                os.rmdir(path)
+            finally:
+                os.close(fd)
+        except (FileNotFoundError, BlockingIOError):
+            return
+        except OSError as exc:
+            logger.warning("Cannot retire SHM chunk scope %s: %s", path, exc)
 
     def _visibility_directory(self) -> str:
         # Key by deployment, as the wakeup directory does: an unrelated
@@ -316,12 +361,7 @@ class SharedMemoryConnector(OmniConnectorBase):
                 if not n:
                     raise OSError("Short write to shared memory")
                 payload = payload[n:]
-            source = f"/proc/self/fd/{fd}"
-            try:
-                os.link(source, path, src_dir_fd=fd, follow_symlinks=True)
-            except FileNotFoundError:
-                os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-                os.link(source, path, src_dir_fd=fd, follow_symlinks=True)
+            os.link(f"/proc/self/fd/{fd}", path, src_dir_fd=fd, follow_symlinks=True)
         finally:
             os.close(fd)
 
@@ -502,11 +542,10 @@ class SharedMemoryConnector(OmniConnectorBase):
             self.cleanup(key)
         self._drop_visibility()
         self._close_wakeups()
-        if self._atomic_dir:
-            try:
-                os.rmdir(self._atomic_dir)
-            except OSError:
-                pass
+        if self._scope_fd is not None and self._atomic_dir:
+            os.close(self._scope_fd)
+            self._scope_fd = None
+            self._retire_chunk_scope(self._atomic_dir)
 
     def reap_consumed(self, *, max_keys: int = 64) -> None:
         """Bounded round-robin sweep; receivers unlink SHM in another process."""

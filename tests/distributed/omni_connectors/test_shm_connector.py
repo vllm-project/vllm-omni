@@ -901,6 +901,47 @@ def atomic_connector(atomic_directory):
         c.close()
 
 
+def test_atomic_new_scope_reclaims_unread_chunk_only_after_last_peer_dies(atomic_directory, monkeypatch):
+    import multiprocessing
+    import signal
+    from contextlib import closing
+    from pathlib import Path
+
+    ctx = multiprocessing.get_context("fork")
+    published = ctx.Event()
+    link = os.link
+    old = {"atomic_chunk_shm": True, "wakeup_scope": "old"}
+
+    def write():
+        def pause_after_link(*args, **kwargs):
+            link(*args, **kwargs)
+            published.set()
+            signal.pause()
+
+        writer = SharedMemoryConnector(old)
+        monkeypatch.setattr(os, "link", pause_after_link)
+        writer.put("0", "1", "unread", [42])
+
+    root = Path(SharedMemoryConnector.shm_directory)
+    with closing(SharedMemoryConnector({**old, "wakeup_scope": "live"})) as peer:
+        assert peer.put("0", "1", "live", [1])[0]
+        writer = ctx.Process(target=write)
+        writer.start()
+        try:
+            assert published.wait(5)
+            (orphan,) = (p for p in root.glob("*_chunks") if p != Path(peer._atomic_dir))
+            with closing(SharedMemoryConnector({**old, "wakeup_scope": "second"})):
+                assert len(list(orphan.iterdir())) == 1
+        finally:
+            writer.kill()
+            writer.join(5)
+        assert writer.exitcode == -signal.SIGKILL
+        assert len(list(orphan.iterdir())) == 1
+        with closing(SharedMemoryConnector({**old, "wakeup_scope": "third"})):
+            assert not orphan.exists()
+            assert peer.get("0", "1", "live")[0] == [1]
+
+
 def test_atomic_peer_closes_before_publication(atomic_connector, monkeypatch):
     peer = SharedMemoryConnector(atomic_connector.config)
     link = os.link

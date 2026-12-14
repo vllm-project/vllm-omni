@@ -81,7 +81,10 @@ before either config representation projects engine arguments.
 A bundled deployment can declare a `platforms.cuda.high_memory` block.
 `min_device_memory_gib` lists the minimum total GiB per visible device in
 ordinal order. The platform pass uses NVML before projecting either config
-representation. It merges the block by stage ID and connector name only
+representation. Full GPU UUIDs select the named devices. With numeric or
+unset visibility, CUDA and NVML ordinals can differ, so every NVML device
+must meet the largest minimum. An ambiguous mixed host keeps the standard
+layout. It merges the block by stage ID and connector name only
 when every required device qualifies. Missing devices or unavailable NVML
 keep the ordinary CUDA settings. External files and `base_config` children
 do not inherit automatic placement.

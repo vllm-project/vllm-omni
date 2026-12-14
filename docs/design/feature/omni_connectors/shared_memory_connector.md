@@ -30,6 +30,13 @@ remains keyed by the original request and chunk IDs. Cancellation and reads
 compete to unlink the same key. A failed decode is logged and returns
 `None` without counting a successful read. The claimed chunk cannot be retried.
 
+Each connector holds a shared lock on its chunk directory for its lifetime.
+Closing the last peer or starting a different deployment can retire that
+directory only after acquiring an exclusive lock. This also reclaims
+published but unread chunks left by a killed sender. The cleanup scans
+only this user's locked scopes and leaves live peers and older unguarded
+directories alone.
+
 ## Notes
 
 - Auto-mode uses SharedMemoryConnector if no connector is declared for an edge.

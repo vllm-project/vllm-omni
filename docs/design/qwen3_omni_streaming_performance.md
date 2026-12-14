@@ -7,7 +7,9 @@
 blocks for shared prompts. The Talker runs on GPU 1. The two stages sharing a GPU use MPS.
 The Talker caches static text projections and fuses seeded residual-codebook
 draws. Audio starts with four codec frames and continues in 25-frame chunks.
-The bundled default checks the first two visible CUDA devices with NVML.
+The bundled default uses NVML to check GPU UUIDs. If visibility is unset
+or numeric, CUDA and NVML can order GPUs differently. In that case every
+GPU on the host must meet the threshold.
 
 | Visible device capacity | Code2Wav | Thinker budget | Codec slots | Prefill graph sizes |
 | --- | --- | ---: | ---: | --- |

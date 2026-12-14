@@ -16,7 +16,8 @@ vllm serve Qwen/Qwen3-Omni-30B-A3B-Instruct --omni --port 8091
 
 On two H100 80 GB GPUs this command keeps the standard Thinker budget
 (0.92) and Code2Wav on GPU 1 alongside the Talker. When the first two
-visible GPUs have at least 140 GiB each, the bundled CUDA
+visible GPUs have at least 140 GiB each (all GPUs when visibility is
+unset or numeric), the bundled CUDA
 default [moves Code2Wav to GPU 0](../../../design/qwen3_omni_streaming_performance.md#large-memory-cuda-turn-serving)
 and reserves 64 codec slots. This layout requires Linux tmpfs at
 `/dev/shm` with `O_TMPFILE` support, a shared IPC namespace and
