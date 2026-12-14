@@ -1657,6 +1657,11 @@ class EventCollector:
             sample_rate_hz = wrapped.sample_rate_hz
             if sample_rate_hz:
                 self.output_sample_rate_hz = sample_rate_hz
+            stored_event["_client_pcm_duration_s"] = (
+                self._format_for_bytes().duration_ms(len(chunk)) / 1000
+                if chunk and len(chunk) % PCM16_BYTES_PER_SAMPLE == 0
+                else None
+            )
 
     def count(self, event_type: str) -> int:
         return sum(event.get("type") == event_type for event in self.events)

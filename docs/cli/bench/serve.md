@@ -765,6 +765,17 @@ measure the full user-speech-end to first-output latency. Per-response `client_r
 through the last audio packet, divided by emitted audio duration, when an append send was recorded. The server start
 point differs between model plugins, so compare server keys only within one model; client append keys are only
 comparable within one adapter / chunk size.
+
+Omni-DuplexEval with `server_vad` also reports `real_time_factor`. For each reply, divide
+the time between receiving its first and last nonempty PCM packets by the audio duration
+**before** the last packet. This measures delivery after playback can start. A value above
+1 means delivery took longer than the preceding audio lasts. Check TTFP separately.
+The report pools replies across successful sessions (linear p50, p90 and p99).
+`real_time_factor_coverage` counts sessions and replies, including silent, single-packet
+and failed-session exclusions. Interrupted and unfinished replies are flagged separately
+and can contribute if their session succeeded and at least two packets arrived.
+With no measurable replies the percentiles are `null`.
+
 `duplex_busy_rtf` and `duplex_stall_ratio` are not substitutes for `duplex_client_rtf`. They come from
 `session.stats` (RFC #8325): OmniInteract and Omni-DuplexEval ask once before close; Seed-TTS asks per turn.
 The keys appear only when serve has `duplex_session.collect_stats: true` and the turn is final; otherwise the

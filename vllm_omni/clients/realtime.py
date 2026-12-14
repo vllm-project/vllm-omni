@@ -149,11 +149,14 @@ class RealtimeDuplexClient:
         try:
             while True:
                 raw = await self._ws.recv()
+                received_at_s = time.monotonic()
                 if not isinstance(raw, str):
                     continue
                 event = json.loads(raw)
                 if isinstance(event, dict):
                     event.setdefault("_media_clock_ms", self._media_clock_ms)
+                    if event.get("type") in {"response.output_audio.delta", "response.audio.delta"}:
+                        event["_client_packet_received_at_s"] = received_at_s
                     self.events.add(event)
         except ConnectionClosed:
             return

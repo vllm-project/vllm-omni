@@ -4724,6 +4724,9 @@ async def benchmark(
         from vllm_omni.benchmarks.duplex_session_metrics import duplex_stream_metrics
 
         result.update(duplex_stream_metrics(duplex_session_metrics))
+        if coverage := result.get("real_time_factor_coverage"):
+            coverage["sessions_attempted"] = len(outputs)
+            coverage["sessions_successful"] = sum(output.success for output in outputs)
     if long_video_summary is not None:
         from vllm_omni.clients.duplex import distribution_summary
 

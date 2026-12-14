@@ -88,6 +88,11 @@ only when executing a workload, keeping the server CLI import graph free of
 client code. Metrics consume the collected events directly without a replay
 copy.
 
+Omni-DuplexEval server VAD reports per-reply `real_time_factor` from client
+PCM arrival times. The interval starts at the first nonempty packet and ends
+at the last. Its denominator excludes the last packet. Percentiles pool
+measurable replies across successful sessions, with coverage reported alongside.
+
 The probe's PCM/video streaming uses the public client's native unit boundaries:
 the first frame accompanies the 1000 ms reservation, then each subsequent
 1000 ms reservation. MiniCPM-o supplies the first mel window's padding inside

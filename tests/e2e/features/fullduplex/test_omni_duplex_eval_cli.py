@@ -1200,6 +1200,8 @@ async def test_generate_server_vad_sends_image_items_and_waits_for_server_turns(
 
     # A large append can contain both an endpoint and a new onset. The first
     # endpoint must reach ServerTurnDetector before the next speech starts.
+    assert result.session_metrics["real_time_factor_coverage"]["one_packet"] == 2
+    assert all(row["real_time_factor"] is None for row in result.request_metrics)
     assert len(commits) == 2, commits
     assert len(speech_starts) == 2, speech_starts
     assert commits == [(speech_frames + 16) * 32, (speech_frames + silence_frames + 21 + 16) * 32]
