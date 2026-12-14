@@ -13,13 +13,17 @@ pytest.importorskip("vllm_ascend")
 import vllm.v1.worker.gpu.spec_decode.speculator  # noqa: F401
 import vllm_ascend.ops  # noqa: F401
 from vllm.config import CacheConfig, ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec, KVCacheTensor
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig, KVCacheGroup, KVCacheTensor
 from vllm_ascend.ascend_config import KVPPConfig
 from vllm_ascend.worker import worker as ascend_worker
 from vllm_ascend.worker.v2 import attn_utils
 
 from tests.helpers.mark import hardware_marks
-from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import MiniCPMO45DuplexWindowSpec
+from vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv import (
+    MiniCPMO45DuplexWindowManager,
+    MiniCPMO45DuplexWindowSpec,
+)
 from vllm_omni.platforms.npu.minicpmo_shared_kv import can_share_minicpmo_kv, install_minicpmo_shared_kv
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
@@ -33,7 +37,6 @@ def config(monkeypatch):
         spec=VllmConfig,
         model_config=MagicMock(
             spec=ModelConfig,
-            use_v2_model_runner=True,
             model_stage="llm",
             architectures=["MiniCPMO45OmniForConditionalGeneration"],
             hf_text_config=SimpleNamespace(model_type="qwen3"),
@@ -54,7 +57,7 @@ def config(monkeypatch):
 def specs():
     fields = dict(block_size=128, num_kv_heads=2, head_size=64, dtype=torch.bfloat16)
     return (
-        FullAttentionSpec(**fields),
+        AttentionSpec(**fields),
         MiniCPMO45DuplexWindowSpec(
             **fields, sliding_window=1024, chunk_size=128, window_chunks=8, sink_chunks=1, reset_at_boundary=False
         ),
@@ -67,13 +70,17 @@ def test_budget_and_allocator_share_the_same_policy(config, specs, monkeypatch):
     monkeypatch.setattr(
         attn_utils, "can_share_full_and_sliding_kv_cache", attn_utils.can_share_full_and_sliding_kv_cache
     )
-    groups = [KVCacheGroupSpec(layer_names=[name], kv_cache_spec=spec) for name, spec in zip(("full", "window"), specs)]
+    layer_configs = {
+        "full": FullAttentionManager.layer_config(specs[0]),
+        "window": MiniCPMO45DuplexWindowManager.layer_config(specs[1], sliding_window=specs[1].sliding_window),
+    }
+    groups = [KVCacheGroup.from_layers({name: layer_config}) for name, layer_config in layer_configs.items()]
     worker = ascend_worker.NPUWorker.__new__(ascend_worker.NPUWorker)
     worker.vllm_config = config
     worker.model_config = config.model_config
     worker.use_v2_model_runner = True
     worker.model_runner = SimpleNamespace(supports_standardized_shared_kv_backing=True)
-    worker.get_kv_cache_spec = lambda: dict(zip(("full", "window"), specs))
+    worker.get_kv_cache_layer_configs = lambda: layer_configs
     monkeypatch.setattr(ascend_worker, "get_kv_cache_groups", lambda *_: groups)
     assert worker._scale_kv_cache_memory_for_multi_group(1024) == 512
     install_minicpmo_shared_kv(config)
@@ -127,7 +134,6 @@ def test_budget_and_allocator_share_the_same_policy(config, specs, monkeypatch):
 @pytest.mark.parametrize(
     "scope,value",
     [
-        ("use_v2_model_runner", False),
         ("model_stage", "tts"),
         ("architectures", ["Qwen3ForCausalLM"]),
         ("method", "ngram"),
@@ -170,13 +176,13 @@ def test_preserves_original_policy(config, specs, monkeypatch):
     assert not attn_utils.can_share_full_and_sliding_kv_cache(config, specs)
 
 
-def test_no_install_for_other_models_or_runners(config, monkeypatch):
-    original = attn_utils.can_share_full_and_sliding_kv_cache
-    config.model_config.use_v2_model_runner = False
-    install_minicpmo_shared_kv(config)
-    assert attn_utils.can_share_full_and_sliding_kv_cache is original
-    config.model_config.use_v2_model_runner = True
-    config.model_config.architectures = ["Qwen3ForCausalLM"]
+@pytest.mark.parametrize("attribute,value", [("model_stage", "tts"), ("architectures", ["Qwen3ForCausalLM"])])
+def test_no_install_outside_minicpmo_thinker(config, monkeypatch, attribute, value):
+    def original(cfg, specs):
+        return False
+
+    monkeypatch.setattr(attn_utils, "can_share_full_and_sliding_kv_cache", original)
+    setattr(config.model_config, attribute, value)
     install_minicpmo_shared_kv(config)
     assert attn_utils.can_share_full_and_sliding_kv_cache is original
 
