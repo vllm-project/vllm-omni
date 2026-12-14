@@ -40,6 +40,11 @@ turn-based stack free of duplex code, and exposes the same session to three
 consumers: the OpenAI Realtime WebSocket route, the in-process Python API and
 the model plugins.
 
+Frame-locked plugins may declare `input_audio_channels` when their engine-side
+PCM is interleaved multi-channel audio. The input clock counts scalar samples
+per channel, while the model's append buffer validates complete channel frames;
+the default remains mono for existing speech plugins.
+
 ## Runtime process placement
 
 The optional process runtime isolates the orchestrator from the frontend GIL

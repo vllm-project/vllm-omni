@@ -19,7 +19,6 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
@@ -52,6 +51,13 @@ from vllm_omni.model_executor.models.minicpmo_4_5.duplex.policy import (
     record_turn_sample,
 )
 from vllm_omni.model_executor.models.minicpmo_4_5.handoff import caches_turn_outputs
+from vllm_omni.model_executor.models.minicpmo_4_5.live.encoder import (
+    LIVE_AUDIO_KEY,
+    LIVE_ENCODER_KEY,
+    LiveEncoderState,
+    apply_live_audio,
+    live_preempted_rows,
+)
 from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni_llm import (
     MiniCPMO45OmniLLMDummyInputsBuilder,
     MiniCPMO45OmniLLMForConditionalGeneration,
@@ -357,10 +363,14 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         # preprocess for duplex audio, while the Talker converts the
         # tts_token_ids/tts_hidden_states handoff into its conditioning
         # embeddings and initializes request-local codec generation state.
-        self.has_preprocess = self.model_stage == "tts" or (self.model_stage == "llm" and is_duplex)
+        # Live sessions keep turn-mode request lifecycles but stream unit audio
+        # through the same ``model_intermediate_buffer`` hook, so the Thinker
+        # must run ``preprocess`` on every resumable update.
+        is_live = bool(getattr(vllm_config.model_config, "supports_live_sessions", False))
+        self.has_preprocess = self.model_stage == "tts" or (self.model_stage == "llm" and (is_duplex or is_live))
         # The duplex Thinker also serves media chat requests, whose image,
         # audio and video features come from the native MRv2 encoder.
-        self.preprocess_keeps_mm_inputs = self.model_stage == "llm" and is_duplex
+        self.preprocess_keeps_mm_inputs = self.model_stage == "llm" and (is_duplex or is_live)
         # Neither AR stage has a postprocess, so step outputs can use the
         # runner's async snapshot instead of a blocking per-step D2H.
         self.use_async_omni_output = self.model_stage in {"llm", "tts"}
@@ -581,6 +591,26 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             return self.get_input_embeddings(input_ids)
         return super().embed_input_ids(input_ids, multimodal_embeddings, is_multimodal=is_multimodal)
 
+    def _live_encoder_state(self, req_id: Any) -> LiveEncoderState | None:
+        """The request's streaming audio encoder cache, kept across resumable appends.
+
+        MRv2 rebuilds a streaming session's intermediate buffer from each
+        update, so the cache cannot live there: the next unit's audio must
+        attend to every unit before it, as the official ``streaming_prefill``
+        does. The state is dropped with the request (``on_requests_finished``).
+        """
+        if req_id is None:
+            return None
+        states = getattr(self, "_live_encoder_states", None)
+        if not isinstance(states, dict):
+            states = {}
+            self._live_encoder_states = states
+        key = str(req_id)
+        state = states.get(key)
+        if state is None:
+            state = states[key] = LiveEncoderState()
+        return state
+
     def preprocess(
         self,
         input_ids: torch.Tensor,
@@ -605,6 +635,16 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
                 if not hasattr(self, "_mrv2_sampling_infos"):
                     self._mrv2_sampling_infos = {}
                 self._mrv2_sampling_infos[str(req_id)] = kwargs
+        if isinstance(kwargs.get(LIVE_AUDIO_KEY), dict):
+            # /v1/live/sessions: streaming-encoded unit audio (live/encoder.py).
+            embeds = input_embeds if input_embeds is not None else self.get_input_embeddings(input_ids)
+            live_state = self._live_encoder_state(req_id)
+            if live_state is not None:
+                kwargs[LIVE_ENCODER_KEY] = live_state
+            applied = apply_live_audio(self.thinker, input_ids, embeds, kwargs)
+            if applied is None:
+                return input_ids, embeds, {}
+            return input_ids, applied[0], applied[1]
 
         duplex = kwargs.get("duplex")
         if not isinstance(duplex, dict) or duplex.get("data_plane") is not True:
@@ -1146,6 +1186,7 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             multimodal_outputs["latent"] = model_outputs
             multimodal_outputs["latent_input_ids"] = input_batch.input_ids[:num_tokens].reshape(-1, 1)
             multimodal_outputs["latent_positions"] = input_batch.positions[:num_tokens].reshape(-1, 1)
+        multimodal_outputs.update(live_preempted_rows(model_intermediate_buffer))
         if model_intermediate_buffer and any(
             isinstance(info, dict) and info.get("duplex") for info in model_intermediate_buffer
         ):
@@ -1198,27 +1239,18 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
             if spec is None:
                 return duplex_sampler, None
 
+            from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+
+            verifier_cls = RejectionSampler
             if current_omni_platform.is_npu() and spec.method == "dspark":
                 if self.vllm_config.scheduler_config.async_scheduling:
                     raise ValueError("MiniCPM-o MRv2 duplex DSpark requires synchronous Thinker scheduling")
-                if os.environ.get("MINICPMO_NPU_DSPARK_NATIVE_GATHER") == "1":
-                    from vllm.v1.worker.gpu.spec_decode import rejection_sampler as rejection_module
+                from vllm_omni.platforms.npu.models.minicpmo_dspark_sampler import MiniCPMONPUDSparkRejectionSampler
 
-                    def gather_draft_sampled(
-                        input_ids, positions, logits_indices, expanded_idx_mapping, expanded_local_pos, prefill_len
-                    ):
-                        rows = logits_indices.long()
-                        ids = input_ids.index_select(0, rows)
-                        pos = positions.index_select(0, rows)
-                        prefill = prefill_len.index_select(0, expanded_idx_mapping.long())
-                        placeholders = (expanded_local_pos > 0) & (pos - expanded_local_pos < prefill)
-                        return ids.masked_fill(placeholders, -1), pos
+                verifier_cls = MiniCPMONPUDSparkRejectionSampler
+                logger.info("MiniCPM-o MRv2 DSpark uses the native NPU draft gather")
 
-                    rejection_module.gather_draft_sampled = gather_draft_sampled
-                    logger.info("MiniCPM-o MRv2 DSpark uses the native NPU draft gather")
-            from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
-
-            return duplex_sampler, RejectionSampler(sampler, spec, sampler.req_states.draft_tokens.device)
+            return duplex_sampler, verifier_cls(sampler, spec, sampler.req_states.draft_tokens.device)
         # Keep the runner's defaults, including the rejection sampler that
         # verifies draft tokens.
         return None
@@ -1360,6 +1392,10 @@ class MiniCPMO45OmniForConditionalGeneration(nn.Module, SupportsMultiModal, Supp
         mrv2_sampler = getattr(self, "_mrv2_duplex_sampler", None)
         if mrv2_sampler is not None and hasattr(mrv2_sampler, "forget_requests"):
             mrv2_sampler.forget_requests(finished_req_ids)
+        live_states = getattr(self, "_live_encoder_states", None)
+        if isinstance(live_states, dict):
+            for request_id in finished_req_ids:
+                live_states.pop(str(request_id), None)
         if hasattr(self.model, "on_requests_finished"):
             self.model.on_requests_finished(finished_req_ids)
 

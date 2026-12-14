@@ -957,9 +957,7 @@ def test_omniinteract_result_accepts_complete_artifacts():
 def _duplex_eval_result():
     return {
         "completed": 1,
-        "duplex_session_metrics": [
-            {"client_ttft_ms": {"count": 1, "mean": 100.0}, "client_ttfp_ms": {"count": 1, "mean": 200.0}}
-        ],
+        "duplex_session_metrics": [{"client_ttfp_ms": {"count": 1, "mean": 200.0}}],
         "omni_duplex_eval": {
             "published": 1,
             "published_with_unfinished_responses": 0,
@@ -1064,7 +1062,7 @@ def test_duplex_eval_nested_baseline_requires_hardware_label(monkeypatch):
         )
 
 
-@pytest.mark.parametrize("field", ["client_ttft_ms", "client_ttfp_ms"])
+@pytest.mark.parametrize("field", ["client_ttfp_ms"])
 @pytest.mark.parametrize("metric", [{}, {"count": 0, "mean": 0.0}, {"count": 1, "mean": float("nan")}])
 def test_duplex_eval_result_rejects_missing_measurements(field, metric):
     from tests.dfx.perf.scripts.run_benchmark import assert_result
@@ -1084,7 +1082,6 @@ def test_minicpmo_duplex_eval_skips_per_session_client_latency():
     ][1]
     result["test_name"] = "test_minicpmo_4_5_omni_duplex_eval"
     for session in result["duplex_session_metrics"]:
-        session["client_ttft_ms"] = {"count": 0, "mean": 0.0}
         session["client_ttfp_ms"] = {"count": 0, "mean": 0.0}
     assert_result(result, params, count)
 
@@ -1156,7 +1153,6 @@ def test_minicpmo_duplex_eval_config_replays_pr_correction_ids_at_c8(monkeypatch
     assert params["required_duplex_metrics"] == [
         "duplex_client_rtf",
         "duplex_client_ttfp_ms",
-        "duplex_client_ttft_ms",
         "duplex_busy_rtf",
         "duplex_stall_ratio",
     ]
@@ -2091,7 +2087,7 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
     from vllm_omni.benchmarks.realtime_video.serving import build_serve_args
 
     configs = load_benchmark_configs(str(Path(__file__).with_name("test_lingbot_world_realtime.json")))
-    assert len(configs) == 2
+    assert len(configs) == 3
     monkeypatch.setattr(runner, "BENCHMARK_CONFIGS", configs)
     calls = []
 
@@ -2107,24 +2103,29 @@ def test_realtime_video_json_uses_standard_candidate_runner_with_hardware_baseli
         )
         assert f"workload_image={args.realtime_video_image}" in args.metadata
         assert "model_revision=59cccf49f2d2dd27418ae7a04b82b10868d455c2" in args.metadata
-        assert kwargs["baseline_config"] == configs[len(calls) - 1]["benchmark_params"][0]["baseline"]
+        assert kwargs["baseline_config"] == configs[len(calls) - 1]["benchmark_params"][0].get("baseline")
         assert args.backend == args.dataset_name == "realtime-video"
         return _realtime_video_perf_record()
 
     monkeypatch.setattr(runner, "run_benchmark", benchmark)
-    expected = [("cuda", "H100", 2, "usp2_compiled.yaml"), ("npu", "A2", 4, "npu_usp4_offload.yaml")]
+    expected = [
+        ("cuda", "H100", 2, "usp2_compiled.yaml"),
+        ("npu", "A2", 4, "npu_usp4_offload.yaml"),
+        ("rocm", "MI325", 2, "usp2_compiled.yaml"),
+    ]
     for config, (platform, resource, cards, deploy) in zip(configs, expected, strict=True):
         assert config["mark"][0]["hardware_marks"] == {"res": {platform: resource}, "num_cards": cards}
         assert config["server_params"]["serve_args"]["deploy-config"].endswith(deploy)
         params = config["benchmark_params"][0]
-        assert set(params["baseline"]) == {resource}
+        # ROCm collects MI300 numbers before any MI300 reference exists.
+        assert set(params.get("baseline", {})) == (set() if platform == "rocm" else {resource})
         monkeypatch.setattr(runner, "get_runtime_resource_label", lambda resource=resource: resource)
         runner.test_performance_benchmark(
             SimpleNamespace(host="localhost", port=8000, model="fixture-model"),
             {"test_name": config["test_name"], "params": params},
             pytestconfig=pytestconfig,
         )
-    assert len(calls) == 2  # One candidate recipe per hardware, with no reference loop.
+    assert len(calls) == 3  # One candidate recipe per hardware, with no reference loop.
 
 
 @pytest.mark.parametrize("failure", ["warmup", "session", "finalization", "missing_scalar", "nonfinite"])
@@ -2301,10 +2302,7 @@ def _qwen3_joint_result(dataset):
             "failed": 0,
             "pr": {"samples": count, "mean_all_success": 0.5},
         }
-        result["duplex_session_metrics"] = [
-            {"client_ttft_ms": {"count": 1, "mean": 100.0}, "client_ttfp_ms": {"count": 1, "mean": 200.0}}
-            for _ in range(count)
-        ]
+        result["duplex_session_metrics"] = [{"client_ttfp_ms": {"count": 1, "mean": 200.0}} for _ in range(count)]
     return result, params, count, summary["accuracy"]
 
 
@@ -2445,7 +2443,6 @@ def test_minicpmo_omniinteract_local_config_uses_c8_and_ephemeral_artifacts():
     assert params["required_duplex_metrics"] == [
         "duplex_client_rtf",
         "duplex_client_ttfp_ms",
-        "duplex_client_ttft_ms",
         "duplex_busy_rtf",
         "duplex_stall_ratio",
     ]
@@ -2594,7 +2591,7 @@ def test_offline_model_resolution_uses_the_pinned_revision(monkeypatch, extra):
 def test_minicpmo_cuda_nightly_seed_tts_shares_async_service(mode):
     from tests.dfx.conftest import create_paired_omni_benchmark_pytest_params
     from tests.dfx.perf.scripts.run_benchmark import DEPLOY_CONFIGS_DIR, _cli_flag_value
-    from vllm_omni.config.stage_config import resolve_deploy_yaml
+    from vllm_omni.config.stage_config import _apply_platform_overrides, load_deploy_config, resolve_deploy_yaml
 
     configs = json.loads((Path(__file__).parent / "test_minicpmo_4_5.json").read_text())
     cuda_seed_tts = {
@@ -2629,14 +2626,17 @@ def test_minicpmo_cuda_nightly_seed_tts_shares_async_service(mode):
     if mode == "duplex":
         assert deploy["duplex_session"]["max_sessions"] == 64
     assert deploy["async_chunk"] is True
+    effective_deploy = _apply_platform_overrides(load_deploy_config(deploy_path), platform="cuda")
+    extra = effective_deploy.connectors["connector_of_shared_memory"]["extra"]
+    assert extra["micro_batch_size"] == 8
     cuda_stages = {stage["stage_id"]: stage for stage in deploy["platforms"]["cuda"]["stages"]}
     assert cuda_stages[0]["enable_prefix_caching"] is (mode == "turn")
     assert cuda_stages[0]["kernel_config"] == {}
     if mode == "duplex":
         assert cuda_stages[0]["compilation_config"] == {"cudagraph_mode": "FULL"}
     assert cuda_stages[0]["speculative_config"]["method"] == "ngram"
-    assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == 7
-    assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 15
+    assert cuda_stages[0]["speculative_config"]["num_speculative_tokens"] == (15 if mode == "turn" else 7)
+    assert cuda_stages[1]["speculative_config"]["num_speculative_tokens"] == 24
 
 
 def test_minicpmo_cuda_nightly_daily_omni_keeps_async_prefix():
