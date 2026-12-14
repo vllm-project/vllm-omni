@@ -556,6 +556,18 @@ steps:
         commands:
           - pytest -sv tests/diffusion/distributed/ -m 'full_model and cuda and H100 and B200 and cards_4' --run-level "full_model"
 
+      - label: ":full_moon: Diffusion · Cosmos3 Ring recipes with parallel guidance · 4-GPU"
+        source_file_dependencies: diffusion_sparse_models
+        mirror_hardwares: h100_4
+        timeout_in_minutes: 45
+        commands:
+          - "python -c \"from importlib.metadata import version; print(chr(10).join(f'{p}=={version(p)}' for p in ('torch', 'triton', 'vllm')))\" > /tmp/sparse-ci-constraints.txt"
+          - "uv pip install --system --constraint /tmp/sparse-ci-constraints.txt -e '.[fa4]'"
+          - "python -c \"from flash_attn.cute.interface import flash_attn_func; assert callable(flash_attn_func)\""
+          - "python -c \"import torch; assert torch.cuda.device_count() >= 4; assert torch.cuda.get_device_capability() == (9, 0)\""
+          - "python .buildkite/cuda/scripts/check_vllm_runtime.py"
+          - pytest -sv tests/diffusion/models/cosmos3/test_cosmos3_strategy_parallel_compile.py -m 'core_model and cuda and H100 and cards_4' --run-level=core_model
+
       - label: ":full_moon: Diffusion · Offloader Test"
         source_file_dependencies: diffusion_offloader
         timeout_in_minutes: 60
