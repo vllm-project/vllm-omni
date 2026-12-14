@@ -26,6 +26,48 @@ from vllm_omni.platforms.npu.worker import prefill_graph
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 
 
+@torch.inference_mode()
+def test_npu_precapture_unmasked_real_free_memory_and_replay():
+    from vllm_omni.model_executor.models.minicpmo_4_5.encoder_graph import EncoderNPUGraph
+    from vllm_omni.model_executor.models.minicpmo_4_5.minicpmo_4_5_omni import (
+        MiniCPMO45OmniForConditionalGeneration,
+    )
+    from vllm_omni.platforms.npu.worker.base import OmniNPUWorkerBase
+
+    graph = EncoderNPUGraph(lambda x, mask: x + 1, max_graphs=2)
+    vision = SimpleNamespace(
+        training=False,
+        config=SimpleNamespace(hidden_size=1152),
+        embeddings=SimpleNamespace(
+            patch_embedding=SimpleNamespace(weight=torch.ones(1, device="npu", dtype=torch.bfloat16))
+        ),
+        _encoder_graph=graph,
+    )
+    model = object.__new__(MiniCPMO45OmniForConditionalGeneration)
+    torch.nn.Module.__init__(model)
+    model._colocated_npu_duplex = True
+    model.thinker = SimpleNamespace(
+        vpm=vision,
+        vision_packed_encode=False,
+        config=SimpleNamespace(vision_batch_size=16),
+        resampler_max_frames=16,
+    )
+    worker = object.__new__(OmniNPUWorkerBase)
+    worker.model_runner = SimpleNamespace(model=model)
+
+    worker._capture_auxiliary_graphs()
+    assert graph.min_free_bytes == 1 << 30
+    assert graph._graph_runners.captures == 2
+    for batch in (1, 2):
+        x = torch.randn(batch, 1032, 1152, device="npu", dtype=torch.bfloat16)
+        torch.testing.assert_close(graph(x, None), x + 1)
+    assert graph._graph_runners.captures == 2
+
+    vision._encoder_graph = EncoderNPUGraph(lambda x, mask: x + 1, max_graphs=2, min_free_bytes=1 << 62)
+    worker._capture_auxiliary_graphs()
+    assert vision._encoder_graph._graph_runners.captures == 0
+
+
 def test_prefill_rejects_flash_attention_v3_metadata():
     # FA3 can have the same single-request shape without guaranteeing a fresh KV cache.
     metadata = SimpleNamespace(

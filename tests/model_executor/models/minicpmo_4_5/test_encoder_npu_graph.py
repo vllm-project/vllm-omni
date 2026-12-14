@@ -158,22 +158,3 @@ def test_npu_replay_updates_mask_and_retains_outputs():
     torch.testing.assert_close(old, expected_old)
     torch.testing.assert_close(graph(x, None), x.sin())
     assert graph._graph_runners.captures == 2
-
-
-@pytest.mark.skipif(not hasattr(torch, "npu"), reason="torch-npu required")
-@torch.inference_mode()
-def test_npu_precapture_unmasked_real_free_memory_and_replay():
-    weight = torch.randn(64, device="npu", dtype=torch.bfloat16)
-    graph = EncoderNPUGraph(lambda x, mask: x + 1, max_graphs=4)
-    assert graph.min_free_bytes == 1 << 30
-    assert graph.precapture_unmasked(weight, 64, ((1, 16),)) == 1
-    assert graph._graph_runners.captures == 1
-    x = torch.randn(1, 16, 64, device="npu", dtype=torch.bfloat16)
-    torch.testing.assert_close(graph(x, None), x + 1)
-    x.add_(1)
-    expected = x + 1
-    torch.testing.assert_close(graph(x, None), expected)
-    assert graph._graph_runners.captures == 1
-    blocked = EncoderNPUGraph(lambda x, mask: x + 1, max_graphs=4, min_free_bytes=1 << 62)
-    assert blocked.precapture_unmasked(weight, 64, ((1, 16),)) == 0
-    assert blocked._graph_runners.captures == 0
