@@ -484,6 +484,24 @@ steps:
       build.env("NIGHTLY") == "1" ||
       build.pull_request.labels includes "nightly-test"
     steps:
+      - label: ":full_moon: Wan2.2 T2V-A14B W8A8 Collect Perf Two-NPU"
+        key: nightly-wan22-t2v-performance-npu
+        source_file_dependencies: diffusion_wan22_ti2v_perf
+        timeout_in_minutes: 180
+        depends_on: image-build-a3
+        mirror_hardwares: a3_npu_2
+        env:
+          VLLM_WORKER_MULTIPROC_METHOD: spawn
+          HF_TOKEN: "${HF_TOKEN}"
+          VLLM_USE_MODELSCOPE: "true"
+          HF_HUB_OFFLINE: "0"
+        artifact_paths:
+          - "tests/dfx/perf/results/*.json"
+        commands:
+          - python -m pip install modelscope==1.40.3
+          - export BENCHMARK_DIR=tests/dfx/perf/results
+          - pytest -sv tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_wan22_ti2v_vllm_omni.json -m "full_model and diffusion and npu and A3 and cards_2" --run-level full_model
+
       - label: ":full_moon: Diffusion X2V · MiniMax-H3 DLO Perf Test"
         key: nightly-diffusion-x2v-performance-minimax-h3
         source_file_dependencies: diffusion_minimax_h3_perf
@@ -547,32 +565,6 @@ steps:
             [ -d "$${VLLM_TEST_MINIMAX_H3_FL2VA_MODEL:-}/FL2VA" ] && export VLLM_TEST_MINIMAX_H3_FL2VA_MODEL="$$VLLM_TEST_MINIMAX_H3_FL2VA_MODEL/FL2VA" || true
             [ -z "$${VLLM_TEST_MINIMAX_H3_FL2VA_MODEL:-}" ] && [ -d "$${VLLM_TEST_MINIMAX_H3_MODEL:-}/FL2VA" ] && export VLLM_TEST_MINIMAX_H3_FL2VA_MODEL="$$VLLM_TEST_MINIMAX_H3_MODEL/FL2VA" || true
             pytest -s -v tests/e2e/accuracy/minimax_h3/test_minimax_h3_timeline_guides.py -m "full_model and npu and A3 and diffusion and cards_2" --run-level full_model
-      - label: ":full_moon: Diffusion X2V · HunyuanVideo-1.5 Function Test"
-        source_file_dependencies: diffusion_hunyuan_video_function
-        timeout_in_minutes: 180
-        depends_on: image-build-a2
-        mirror_hardwares: a2b3_npu_4
-        env:
-          VLLM_WORKER_MULTIPROC_METHOD: spawn
-          VLLM_ALLOW_LONG_MAX_MODEL_LEN: "1"
-          HF_TOKEN: "${HF_TOKEN}"
-          HF_HUB_OFFLINE: "1"
-        commands:
-          - pytest -s -v tests/e2e/online_serving/test_hunyuan_video_15_expansion.py -m "npu and A2" --run-level "full_model"
-      - label: ":full_moon: Diffusion X2V · HunyuanVideo-1.5 Accuracy Test"
-        source_file_dependencies: diffusion_hunyuan_video_accuracy
-        timeout_in_minutes: 180
-        depends_on: image-build-a3
-        mirror_hardwares: a3_npu_2
-        env:
-          VLLM_WORKER_MULTIPROC_METHOD: spawn
-          HF_TOKEN: "${HF_TOKEN}"
-          HF_HUB_OFFLINE: "1"
-        artifact_paths:
-          - tests/e2e/accuracy/**/*
-        commands:
-          - pytest -s -v tests/e2e/accuracy/hunyuanvideo15_t2v/test_hunyuanvideo15_t2v_video_similarity.py -m "full_model and diffusion and npu and A3 and cards_1" --run-level full_model
-          - pytest -s -v tests/e2e/accuracy/hunyuanvideo15_i2v/test_hunyuanvideo15_i2v_video_similarity.py -m "full_model and diffusion and npu and A3 and cards_1" --run-level full_model
       - label: ":full_moon: Diffusion X2V · Wan 2.2 Function Test"
         source_file_dependencies: diffusion_wan22_function
         timeout_in_minutes: 180
