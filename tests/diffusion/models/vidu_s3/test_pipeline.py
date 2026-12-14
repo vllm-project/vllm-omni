@@ -2126,18 +2126,11 @@ def test_sm90_int8_dispatch_guards_and_scale_cache(tmp_path, monkeypatch):
 
 
 def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatch):
-    from vllm_omni.diffusion.models.vidu_s3.weights import ViduS3Checkpoint
-
-    (tmp_path / "model_index.json").write_text('{"_class_name": "ViduS3Pipeline"}')
-    monkeypatch.setattr(
-        ViduS3Checkpoint,
-        "from_snapshot",
-        classmethod(lambda cls, root, variant, validate=False: cls("avatar", "mini", root, root)),
-    )
+    root = _make_model_index(tmp_path, variants=("avatar-mini",))
     monkeypatch.setattr(pipeline_vidu_s3, "get_local_device", lambda: torch.device("cpu"))
 
     od_config = OmniDiffusionConfig(
-        model=str(tmp_path),
+        model=str(root),
         dtype=torch.bfloat16,
         enforce_eager=True,
         model_config={"model_variant": "avatar-mini", "fp8_linear": "invalid"},
@@ -2146,7 +2139,7 @@ def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatc
         ViduS3Pipeline(od_config=od_config)
 
     unsupported_config = OmniDiffusionConfig(
-        model=str(tmp_path),
+        model=str(root),
         dtype=torch.bfloat16,
         enforce_eager=True,
         model_config={"model_variant": "avatar-mini", "fp8_linear": "refiner"},
@@ -2155,7 +2148,7 @@ def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatc
         ViduS3Pipeline(od_config=unsupported_config)
 
     bad_sm90_config = OmniDiffusionConfig(
-        model=str(tmp_path),
+        model=str(root),
         dtype=torch.bfloat16,
         enforce_eager=True,
         model_config={"model_variant": "avatar-mini", "sm90_int8_kernel": "yes"},
@@ -2165,7 +2158,7 @@ def test_vidu_s3_fp8_linear_and_sm90_int8_config_validation(tmp_path, monkeypatc
 
     default_pipe = ViduS3Pipeline(
         od_config=OmniDiffusionConfig(
-            model=str(tmp_path),
+            model=str(root),
             dtype=torch.bfloat16,
             enforce_eager=True,
             model_config={"model_variant": "avatar-mini"},
