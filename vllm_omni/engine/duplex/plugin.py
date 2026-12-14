@@ -769,6 +769,16 @@ class DuplexModelPlugin(ABC):
         """
         return DEFAULT_IMAGE_HISTORY_MAX_ITEMS, DEFAULT_IMAGE_HISTORY_MAX_BYTES
 
+    def validate_image_item(
+        self, *, state: DuplexModelSessionState, fence: DuplexFence, image_urls: Sequence[str]
+    ) -> None:
+        """Refuse an image message the model cannot use, before it enters the history.
+
+        Called with every image of one ``conversation.item.create``. Raise
+        ``DuplexRuntimeConfigError`` to answer with its code; the session goes on.
+        """
+        del state, fence, image_urls
+
     def auxiliary_policy(
         self,
         *,

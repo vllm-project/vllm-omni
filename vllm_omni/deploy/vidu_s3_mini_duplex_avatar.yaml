@@ -1,8 +1,8 @@
 # Vidu S3 Mini Avatar over the full-duplex Realtime endpoint (/v1/realtime).
 #
-# Every client unit is one AR-Diffusion tick: a request-mode diffusion request
-# (step_execution: false) that renders one chunk while the engine keeps the
-# session's sink+window KV, so a session runs as long as the client streams.
+# A session is one streaming AR-Diffusion request under step execution. Each
+# client unit is an interaction that renders one chunk, and the request waits at
+# the chunk boundary for the next one, so a session runs as long as the client streams.
 # Sessions must be input-clocked (extra_body.clock = "input"); see
 # vllm_omni.clients.vidu_s3.create_duplex_session_config.
 pipeline: vidu_s3_avatar_duplex
@@ -26,8 +26,8 @@ stages:
     enforce_eager: true
     model_class_name: ViduS3Pipeline
     engine_backend: vllm_omni.experimental.ar_diffusion.engine.ARDiffusionEngine
-    step_execution: false
-    streaming_output: false
+    step_execution: true
+    streaming_output: true
     default_sampling_params:
       num_inference_steps: 1
       fps: 24

@@ -27,7 +27,18 @@ EDITING_CHUNK_PERIOD_MS = round(1000 * EDITING_UNIT_FRAMES / VIDEO_FPS)  # 167
 #: Editing references a conversation image item may carry.
 EDITING_MAX_REFERENCE_IMAGES = 2
 
-TASKS = ("avatar", "editing")
+#: Images (and their encoded bytes) one session may keep in its history. Every
+#: reference swap adds an item, so the framework default of 8 images / 4 MiB
+#: would end swapping after a few; a client deletes old items past this limit.
+IMAGE_HISTORY_MAX_ITEMS = 64
+IMAGE_HISTORY_MAX_BYTES = 64 * 1024 * 1024
+
+#: ``multi_modal_data`` key (and interaction modality) of one unit, and the keys
+#: inside it. The plugin writes them, the pipeline reads them.
+UNIT_KEY = "vidu_s3_unit"
+UNIT_AUDIO_KEY = "audio"  # float32 samples at SAMPLE_RATE
+UNIT_VIDEO_FRAMES_KEY = "video_frames"  # encoded JPEG/PNG bytes
+UNIT_REFERENCES_KEY = "reference_images"  # encoded JPEG/PNG bytes
 
 #: JPEG quality of the frames sent on ``response.output_audio.delta.video``.
 OUTPUT_JPEG_QUALITY = 90
@@ -39,9 +50,14 @@ __all__ = [
     "EDITING_FIRST_UNIT_FRAMES",
     "EDITING_MAX_REFERENCE_IMAGES",
     "EDITING_UNIT_FRAMES",
+    "IMAGE_HISTORY_MAX_BYTES",
+    "IMAGE_HISTORY_MAX_ITEMS",
     "OUTPUT_JPEG_QUALITY",
     "SAMPLES_PER_FRAME",
     "SAMPLE_RATE",
-    "TASKS",
+    "UNIT_AUDIO_KEY",
+    "UNIT_KEY",
+    "UNIT_REFERENCES_KEY",
+    "UNIT_VIDEO_FRAMES_KEY",
     "VIDEO_FPS",
 ]

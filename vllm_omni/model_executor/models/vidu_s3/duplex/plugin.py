@@ -2,14 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Vidu S3 full-duplex model plugins (Avatar and Editing).
 
-Vidu S3 is a single diffusion stage served by the AR-Diffusion engine. Each
-client unit becomes one AR-Diffusion tick: a diffusion request that renders one
-chunk and keeps the model's sink+window KV in a persistent session keyed by the
-duplex session and epoch, so a session runs for as long as the client streams.
+Vidu S3 is a single diffusion stage served by the AR-Diffusion engine with step
+execution. One streaming request renders a duplex epoch: its first unit opens
+it, every later unit is an interaction on it and renders one chunk, and the
+request waits at the chunk boundary until the next unit arrives. A session runs
+for as long as the client streams.
 
-* Avatar: 0.5 s of 48 kHz mono ``pcm_f32le`` per tick; the portrait is the
-  latest ``input_image`` conversation item when the epoch starts.
-* Editing: four camera frames per tick; the latest ``input_image`` item (one or
+* Avatar: 0.5 s of 48 kHz mono ``pcm_f32le`` per unit; the portrait is the
+  latest ``input_image`` conversation item when the epoch starts, and another
+  one is refused until the epoch ends.
+* Editing: one camera frame for the first unit, then four; the latest ``input_image`` item (one or
   two images) is the reference set and is swapped in when it changes.
 * The session ``instructions`` are the prompt; ``session.update`` swaps it.
 """
@@ -17,7 +19,7 @@ duplex session and epoch, so a session runs for as long as the client streams.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -27,7 +29,6 @@ import pybase64 as base64
 
 from vllm_omni.engine.duplex.config import DuplexCapabilities, DuplexSessionConfig, input_clocked
 from vllm_omni.engine.duplex.contracts import (
-    DIFFUSION_UNIT_EXTRA_ARGS_KEY,
     DuplexAppendPlan,
     DuplexFence,
     DuplexOutputDecision,
@@ -40,14 +41,20 @@ from vllm_omni.engine.duplex.plugin import (
     EncodeAudio,
     PcmAppendBuffer,
 )
-from vllm_omni.experimental.ar_diffusion.tick_protocol import ARDiffusionTickRequest
 from vllm_omni.model_executor.common.duplex.payload import decode_pcm_f32le_payload
 from vllm_omni.model_executor.models.vidu_s3.duplex.capabilities import vidu_s3_capabilities
 from vllm_omni.model_executor.models.vidu_s3.duplex.config import (
     AVATAR_CHUNK_SAMPLES,
+    EDITING_FIRST_UNIT_FRAMES,
     EDITING_MAX_REFERENCE_IMAGES,
     EDITING_UNIT_FRAMES,
+    IMAGE_HISTORY_MAX_BYTES,
+    IMAGE_HISTORY_MAX_ITEMS,
     SAMPLE_RATE,
+    UNIT_AUDIO_KEY,
+    UNIT_KEY,
+    UNIT_REFERENCES_KEY,
+    UNIT_VIDEO_FRAMES_KEY,
 )
 from vllm_omni.model_executor.models.vidu_s3.duplex.data_plane import ViduS3DataPlane
 from vllm_omni.model_executor.models.vidu_s3.duplex.input import ViduS3PcmAppendBuffer, ViduS3VideoAppendBuffer
@@ -55,25 +62,31 @@ from vllm_omni.model_executor.models.vidu_s3.duplex.input import ViduS3PcmAppend
 if TYPE_CHECKING:
     from vllm.config import ModelConfig
 
+    from vllm_omni.config.stage_config import DuplexSessionRuntimeConfig
+
 PROMPT_KEY = "vidu_s3_prompt"
 #: Runtime-config keys the server derives from the session fields.
 PRIVATE_RUNTIME_CONFIG_KEYS = frozenset({PROMPT_KEY})
 #: Prompt-config keys ``prepare_prompt_config`` adds for ``plan_append``.
 REFERENCES_KEY = "vidu_s3_references"
-REFERENCE_LEDGER_KEY = "vidu_s3_reference_ledger"
-#: Keys of the stage prompt's ``multi_modal_data`` the Vidu S3 pipeline reads in tick mode.
-TICK_AUDIO_KEY = "audio"
-TICK_VIDEO_FRAMES_KEY = "vidu_s3_video_frames"
-TICK_REFERENCES_KEY = "vidu_s3_reference_images"
+STATE_KEY = "vidu_s3_state"
+
+
+@dataclass(frozen=True, slots=True)
+class SentConditions:
+    """The prompt and reference set one rollout holds on the stage."""
+
+    rollout: str
+    prompt: str
+    references: str
 
 
 @dataclass
 class ViduS3SessionState(DefaultDuplexModelSessionState):
-    """Per-session model state: the framing buffer and the reference set the stage last received."""
+    """Per-session model state: the framing buffer and the conditions the stage last received."""
 
     audio_buffer: PcmAppendBuffer = field(default_factory=ViduS3PcmAppendBuffer)
-    #: ``(tick session id, reference digest)`` of the references the stage holds.
-    sent_references: tuple[str, str] | None = None
+    sent: SentConditions | None = None
 
     @property
     def context_locked(self) -> bool:
@@ -86,9 +99,9 @@ class ViduS3SessionState(DefaultDuplexModelSessionState):
 
 
 @dataclass(frozen=True, slots=True)
-class _PendingReferences:
+class _PendingConditions:
     state: ViduS3SessionState
-    sent: tuple[str, str]
+    sent: SentConditions
 
 
 def prompt_text(value: object) -> str:
@@ -122,8 +135,12 @@ def latest_reference_urls(conversation: object) -> list[str]:
     return []
 
 
-def tick_session_id(fence: DuplexFence) -> str:
-    """The AR-Diffusion session of one duplex epoch: a new epoch starts a fresh rollout."""
+def reference_digest(urls: Sequence[str]) -> str:
+    return hashlib.sha256("\n".join(urls).encode()).hexdigest()
+
+
+def rollout_id(fence: DuplexFence) -> str:
+    """The rollout of one duplex epoch: a new epoch starts a fresh one."""
     return f"{fence.session_id}/epoch{fence.epoch}"
 
 
@@ -140,9 +157,19 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
     def __init__(self, encode_audio: EncodeAudio) -> None:
         super().__init__(encode_audio)
         self.data_plane = ViduS3DataPlane(encode_audio)
-        self._pending_references: dict[str, _PendingReferences] = {}
+        self._pending_conditions: dict[str, _PendingConditions] = {}
 
     # ---- engine policy ----
+
+    def configure_server(self, runtime_config: DuplexSessionRuntimeConfig) -> None:
+        super().configure_server(runtime_config)
+        # A replica runs one rollout: a second session on it would wait for the first to end.
+        # least_sessions is the only policy that keeps sessions on separate replicas.
+        if runtime_config.max_sessions > 1 and runtime_config.replica_policy != "least_sessions":
+            raise DuplexRuntimeConfigError(
+                "A Vidu S3 replica serves one duplex session: set max_sessions to 1, or add replicas and set "
+                "replica_policy: least_sessions with max_sessions_per_replica: 1"
+            )
 
     def configure_sampling_params(
         self,
@@ -159,7 +186,7 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
         del payload
         config = dict(config)
         config[REFERENCES_KEY] = latest_reference_urls(config.get("conversation"))
-        config[REFERENCE_LEDGER_KEY] = state
+        config[STATE_KEY] = state
         return config
 
     def plan_append(
@@ -178,7 +205,7 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
         del turn_seq, final, sampling_params
         if not isinstance(payload, Mapping):
             raise ValueError("Vidu S3 append payload must be a mapping")
-        multi_modal: dict[str, object] = {}
+        unit: dict[str, object] = {}
         if self.task == "avatar":
             raw = decode_pcm_f32le_payload(
                 payload,
@@ -187,63 +214,71 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
                 model="Vidu S3 Avatar",
                 allow_raw_bytes=True,
             )
-            multi_modal[TICK_AUDIO_KEY] = (np.frombuffer(raw, dtype="<f4").copy(), SAMPLE_RATE)
+            unit[UNIT_AUDIO_KEY] = np.frombuffer(raw, dtype="<f4").copy()
         else:
             frames = payload.get("video_frames")
-            if not isinstance(frames, list) or len(frames) != EDITING_UNIT_FRAMES:
-                raise ValueError(f"Vidu S3 Editing unit must carry {EDITING_UNIT_FRAMES} video frames")
-            multi_modal[TICK_VIDEO_FRAMES_KEY] = [base64.b64decode(frame, validate=True) for frame in frames]
+            # A rollout restarted mid-session opens with a whole unit (see ViduS3VideoAppendBuffer).
+            allowed = (EDITING_FIRST_UNIT_FRAMES, EDITING_UNIT_FRAMES) if seq <= 1 else (EDITING_UNIT_FRAMES,)
+            if not isinstance(frames, list) or len(frames) not in allowed:
+                raise ValueError(f"Vidu S3 Editing unit {seq} must carry {allowed[0]} video frames")
+            unit[UNIT_VIDEO_FRAMES_KEY] = [base64.b64decode(frame, validate=True) for frame in frames]
 
-        session_id = tick_session_id(fence)
+        # The first unit opens the request with every condition; later ones carry what changed.
+        state = session_config.get(STATE_KEY)
+        assert isinstance(state, ViduS3SessionState)
         first = seq <= 1
-        references = self._references_to_send(request_id, session_config, session_id=session_id, first=first)
-        if references is not None:
-            multi_modal[TICK_REFERENCES_KEY] = references
+        urls = self._reference_urls(session_config, required=first)
+        sent = SentConditions(rollout_id(fence), str(runtime_config.get(PROMPT_KEY) or ""), reference_digest(urls))
+        if self.task == "avatar" and not first:
+            # The portrait anchors the whole rollout; ``validate_image_item`` refuses another one.
+            send_references = False
+        else:
+            send_references = first or state.sent is None or state.sent.references != sent.references
+        if send_references:
+            unit[UNIT_REFERENCES_KEY] = [base64.b64decode(url.split(",", 1)[1], validate=True) for url in urls]
+        prompt: dict[str, object] = {"multi_modal_data": {UNIT_KEY: unit}}
+        if first or state.sent is None or state.sent.prompt != sent.prompt:
+            prompt["prompt"] = sent.prompt
+        self._pending_conditions[request_id] = _PendingConditions(state, sent)
+        return DuplexAppendPlan(prompt=prompt)
 
-        prompt = str(runtime_config.get(PROMPT_KEY) or "")
-        tick = ARDiffusionTickRequest(
-            session_id=session_id,
-            request_id=f"{request_id}-unit{seq}",
-            chunk_index=seq - 1,
-            prompt=prompt,
-            reset=first,
-        )
-        return DuplexAppendPlan(
-            prompt={
-                "prompt": prompt,
-                "multi_modal_data": multi_modal,
-                DIFFUSION_UNIT_EXTRA_ARGS_KEY: tick.to_extra_args(),
-            }
-        )
-
-    def _references_to_send(
-        self, request_id: str, session_config: Mapping[str, object], *, session_id: str, first: bool
-    ) -> list[bytes] | None:
+    def _reference_urls(self, session_config: Mapping[str, object], *, required: bool) -> list[str]:
         urls = session_config.get(REFERENCES_KEY)
-        state = session_config.get(REFERENCE_LEDGER_KEY)
         urls = list(urls) if isinstance(urls, list) else []
-        if first and not urls:
+        if required and not urls:
             what = "portrait" if self.task == "avatar" else "reference image"
             raise ValueError(f"Vidu S3 needs a {what}: send an input_image conversation item first")
-        if self.task == "editing" and len(urls) > EDITING_MAX_REFERENCE_IMAGES:
-            raise ValueError(f"Vidu S3 Editing takes at most {EDITING_MAX_REFERENCE_IMAGES} reference images")
-        if self.task == "avatar":
-            # The portrait anchors the whole rollout; a new one takes a new epoch.
-            urls = urls[-1:]
-            if not first:
-                return None
-        digest = hashlib.sha256("\n".join(urls).encode()).hexdigest()
-        sent = (session_id, digest)
-        if not first and isinstance(state, ViduS3SessionState) and state.sent_references == sent:
-            return None
-        if isinstance(state, ViduS3SessionState):
-            self._pending_references[request_id] = _PendingReferences(state, sent)
-        return [base64.b64decode(url.split(",", 1)[1], validate=True) for url in urls]
+        return urls[-1:] if self.task == "avatar" else urls
+
+    def image_history_limits(self) -> tuple[int, int]:
+        return IMAGE_HISTORY_MAX_ITEMS, IMAGE_HISTORY_MAX_BYTES
+
+    def validate_image_item(
+        self, *, state: DuplexModelSessionState, fence: DuplexFence, image_urls: Sequence[str]
+    ) -> None:
+        if self.task == "editing":
+            if len(image_urls) > EDITING_MAX_REFERENCE_IMAGES:
+                raise DuplexRuntimeConfigError(
+                    f"Vidu S3 Editing takes at most {EDITING_MAX_REFERENCE_IMAGES} reference images",
+                    code="invalid_image",
+                )
+            return
+        assert isinstance(state, ViduS3SessionState)
+        # The first unit may still be on its way to the stage with the previous portrait.
+        planned = [pending.sent for pending in self._pending_conditions.values() if pending.state is state]
+        portrait = reference_digest(image_urls[-1:])
+        for sent in [state.sent, *planned]:
+            if sent is not None and sent.rollout == rollout_id(fence) and sent.references != portrait:
+                raise DuplexRuntimeConfigError(
+                    "The Vidu S3 Avatar portrait is fixed once speech was sent; "
+                    "cancel the response or open a new session to change it",
+                    code="portrait_locked",
+                )
 
     def commit_append_plan(self, request_id: str) -> None:
-        pending = self._pending_references.pop(request_id, None)
+        pending = self._pending_conditions.pop(request_id, None)
         if pending is not None:
-            pending.state.sent_references = pending.sent
+            pending.state.sent = pending.sent
 
     def decide_output(
         self,
@@ -289,7 +324,7 @@ class ViduS3DuplexPlugin(DuplexModelPlugin):
     ) -> dict[str, object]:
         self.validate_client_extra_body(config.extra_body)
         runtime_config = deepcopy(dict(current))
-        # The next tick carries the new prompt; the pipeline re-encodes it at that chunk.
+        # The next unit carries the new prompt; the pipeline applies it at the chunk boundary.
         runtime_config[PROMPT_KEY] = prompt_text(config.instructions)
         return runtime_config
 
@@ -306,13 +341,10 @@ class ViduS3EditingDuplexPlugin(ViduS3DuplexPlugin):
 
 __all__ = [
     "PRIVATE_RUNTIME_CONFIG_KEYS",
-    "TICK_AUDIO_KEY",
-    "TICK_REFERENCES_KEY",
-    "TICK_VIDEO_FRAMES_KEY",
     "ViduS3AvatarDuplexPlugin",
     "ViduS3DuplexPlugin",
     "ViduS3EditingDuplexPlugin",
     "ViduS3SessionState",
     "latest_reference_urls",
-    "tick_session_id",
+    "rollout_id",
 ]

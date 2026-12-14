@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Vidu S3 output projection: one rendered chunk into one ``response.output_audio.delta``.
 
-Each tick output carries the chunk's RGB frames and, for Avatar, the 48 kHz
+Each chunk output carries the chunk's RGB frames and, for Avatar, the 48 kHz
 driving audio that plays under them. The delta's ``audio`` is that audio
 (silence of the same length for Editing, so playback stays on the audio clock)
 and its ``video`` is the JPEG frames plus an :class:`AVChunkClock`.
@@ -75,7 +75,7 @@ def chunk_audio(multimodal: dict[str, object], num_frames: int) -> np.ndarray:
 
 
 class ViduS3DataPlane(DuplexDataPlane):
-    """Project Vidu S3 tick outputs into audio deltas that carry their video frames."""
+    """Project Vidu S3 chunk outputs into audio deltas that carry their video frames."""
 
     def __init__(self, encode_audio: EncodeAudio) -> None:
         self._encode_audio = encode_audio
@@ -120,7 +120,7 @@ class ViduS3DataPlane(DuplexDataPlane):
         output, completion = unwrap_request_output(output)
         frames = chunk_frames(output)
         if frames is None:
-            # A tick that rendered nothing (Editing's first chunk still waiting for frames).
+            # Not a rendered chunk: nothing to send.
             return None
         request_id = getattr(output, "request_id", None)
         if not isinstance(request_id, str) or not request_id:
@@ -157,7 +157,7 @@ class ViduS3DataPlane(DuplexDataPlane):
             "end_of_turn": False,
             "uses_model_runner_scheduler": True,
             "runner_kv_backed": True,
-            "runtime_impl": "diffusion_tick",
+            "runtime_impl": "diffusion_stream",
             "owned_runtime": False,
         }
 

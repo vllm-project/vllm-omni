@@ -19,7 +19,10 @@ from vllm_omni.diffusion.models.hy_nomas.interaction import (
     HyNomasCameraInteractionHandler,
     HyNomasPromptInteractionHandler,
 )
-from vllm_omni.diffusion.models.vidu_s3.interaction import ViduS3PromptInteractionHandler
+from vllm_omni.diffusion.models.vidu_s3.interaction import (
+    ViduS3PromptInteractionHandler,
+    ViduS3UnitInteractionHandler,
+)
 
 STRUCTURED_HANDLER_REGISTRY: dict[str, dict[str, type[InteractionHandler]]] = {
     "HyNomasPipeline": {
@@ -51,5 +54,7 @@ STRUCTURED_HANDLER_REGISTRY: dict[str, dict[str, type[InteractionHandler]]] = {
     },
     "ViduS3Pipeline": {
         "prompt": ViduS3PromptInteractionHandler,
+        # Duplex sessions: one unit of speech or camera frames per chunk.
+        ViduS3UnitInteractionHandler.modality: ViduS3UnitInteractionHandler,
     },
 }

@@ -14,8 +14,8 @@ def vidu_s3_capabilities(*, task: str, max_sessions: int = 1) -> DuplexCapabilit
     """What a Vidu S3 session advertises in ``session.created``.
 
     Vidu S3 is input-clocked video generation: every client unit (0.5 s of
-    speech for Avatar, four camera frames for Editing) renders one video chunk,
-    sent as ``response.output_audio.delta`` with the frames in ``video``. The
+    speech for Avatar; one camera frame, then four at a time for Editing)
+    renders one video chunk, sent as ``response.output_audio.delta`` with the frames in ``video``. The
     model never decides to listen or speak and has no text output, so there are
     no commits, no barge-in and no chat completions. Reference images arrive as
     ``input_image`` conversation items; the prompt is the session instructions.
@@ -54,7 +54,7 @@ def vidu_s3_capabilities(*, task: str, max_sessions: int = 1) -> DuplexCapabilit
         required_input_modalities=frozenset({"audio"}) if avatar else frozenset({"video"}),
         optional_input_modalities=frozenset(),
         supports_image_input=True,
-        adapter_patterns=["diffusion_tick"],
+        adapter_patterns=["diffusion_stream"],
         signal_sources=["client_event"],
         stage_handoff_transport=None,
         chunk_period_ms=AVATAR_CHUNK_PERIOD_MS if avatar else EDITING_CHUNK_PERIOD_MS,

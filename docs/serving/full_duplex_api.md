@@ -160,6 +160,9 @@ over this endpoint today. Qwen3-Omni's duplex profile selects Model Runner V2
 on every platform.
 **PersonaPlex** uses `vllm_omni/deploy/personaplex.yaml` and its
 `PersonaPlexDuplexPlugin` on CUDA, with duplex mode and `async_chunk` enabled.
+**Vidu S3** Avatar and Editing render video over the same endpoint
+(`vllm_omni/deploy/vidu_s3_{mini,pro}_duplex_{avatar,editing}.yaml`); see
+[Vidu S3 video sessions](realtime_duplex_api.md#vidu-s3-video-sessions).
 
 For Nemotron VoiceChat Python clients, use
 `vllm_omni.clients.nemotron_voicechat.create_duplex_session_config()` with

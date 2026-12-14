@@ -556,6 +556,11 @@ class SessionControl:
                     f"Image context exceeds {max_images} images or {max_image_bytes} encoded bytes; delete old items",
                 )
                 return
+            try:
+                self._ctx.plugin.validate_image_item(state=self._ctx.model_state, fence=session.fence, image_urls=urls)
+            except DuplexRuntimeConfigError as exc:
+                self._out.emit_error(exc.code, str(exc), event_id=event.get("realtime_event_id"))
+                return
         message = realtime_item_to_history_message(item)
         item_id = item.get("id") if isinstance(item, dict) else None
         if message is not None:

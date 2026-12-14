@@ -28,6 +28,7 @@ Weight layout on disk::
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import torch
@@ -280,6 +281,27 @@ class ViduS3VideoCodec(nn.Module):
             dim=-2,
         )
 
+    def _encode_sharded(
+        self, pixels: torch.Tensor, size: int, encode_local: Callable[[torch.Tensor], torch.Tensor]
+    ) -> torch.Tensor:
+        """Encode this rank's spatial shard (one latent of margin per side) and gather all of them."""
+        rank = dist.get_rank(self.group)
+        h, w = pixels.shape[-2:]
+        pad_h, pad_w = (-h // 16) % size, (-w // 16) % size
+        axis = -1 if pad_w <= pad_h else -2
+        pad = min(pad_h, pad_w)
+        original = pixels.size(axis) // 16
+        pixels = F.pad(pixels, (0, 16 * pad, 0, 0) if axis == -1 else (0, 0, 0, 16 * pad))
+        width = pixels.size(axis) // (16 * size)
+        start = rank * width
+        left = min(max(start - 1, 0), max(0, width * size - width - 2))
+        end = min(left + width + 2, width * size)
+        z = encode_local(pixels.narrow(axis, left * 16, (end - left) * 16))
+        z = z.narrow(axis, start - left, width).contiguous()
+        parts = [torch.empty_like(z) for _ in range(size)]
+        dist.all_gather(parts, z, group=self.group)
+        return torch.cat(parts, dim=axis).narrow(axis, 0, original).float()
+
     @torch.inference_mode()
     def encode(self, pixels: torch.Tensor, *, image: bool = False) -> torch.Tensor:
         """Spatially-sharded encode; returns float32 normalised latents.
@@ -303,24 +325,15 @@ class ViduS3VideoCodec(nn.Module):
                 use_tiling = not image and pixels.size(-2) * pixels.size(-1) > 1376 * 224
                 result = (self.encode_tiles(pixels) if use_tiling else self.encode_tile(pixels)).float()
             else:
-                rank = dist.get_rank(self.group)
-                h, w = pixels.shape[-2:]
-                pad_h, pad_w = (-h // 16) % size, (-w // 16) % size
-                axis = -1 if pad_w <= pad_h else -2
-                pad = min(pad_h, pad_w)
-                original = pixels.size(axis) // 16
-                pixels = F.pad(pixels, (0, 16 * pad, 0, 0) if axis == -1 else (0, 0, 0, 16 * pad))
-                width = pixels.size(axis) // (16 * size)
-                start = rank * width
-                left = min(max(start - 1, 0), max(0, width * size - width - 2))
-                end = min(left + width + 2, width * size)
-                local = pixels.narrow(axis, left * 16, (end - left) * 16)
-                use_tiling = not image and local.size(-2) * local.size(-1) > 1376 * 224
-                z = self.encode_tiles(local) if use_tiling else self.encode_tile(local)
-                z = z.narrow(axis, start - left, width).contiguous()
-                parts = [torch.empty_like(z) for rank_index in range(size)]
-                dist.all_gather(parts, z, group=self.group)
-                result = torch.cat(parts, dim=axis).narrow(axis, 0, original).float()
+                result = self._encode_sharded(
+                    pixels,
+                    size,
+                    lambda local: (
+                        self.encode_tiles(local)
+                        if not image and local.size(-2) * local.size(-1) > 1376 * 224
+                        else self.encode_tile(local)
+                    ),
+                )
             return result
         finally:
             # Restore the decoder state wiped by the encoder's clear_cache().
@@ -356,30 +369,10 @@ class ViduS3VideoCodec(nn.Module):
         both ``decode_chunk()`` (``self.vae._feat_map``) and single-image ``encode(image=True)``
         calls (reference image hot-swap / tail-frame re-encode).
         """
-        saved_feat_map = self.vae._feat_map
-        try:
-            size = 1 if self.group is None else dist.get_world_size(self.group)
-            if size == 1:
-                return self._encode_chunk_local(pixels)
-            rank = dist.get_rank(self.group)
-            h, w = pixels.shape[-2:]
-            pad_h, pad_w = (-h // 16) % size, (-w // 16) % size
-            axis = -1 if pad_w <= pad_h else -2
-            pad = min(pad_h, pad_w)
-            original = pixels.size(axis) // 16
-            padded = F.pad(pixels, (0, 16 * pad, 0, 0) if axis == -1 else (0, 0, 0, 16 * pad))
-            width = padded.size(axis) // (16 * size)
-            start = rank * width
-            left = min(max(start - 1, 0), max(0, width * size - width - 2))
-            end = min(left + width + 2, width * size)
-            local = padded.narrow(axis, left * 16, (end - left) * 16)
-            z = self._encode_chunk_local(local)
-            z = z.narrow(axis, start - left, width).contiguous()
-            parts = [torch.empty_like(z) for _ in range(size)]
-            dist.all_gather(parts, z, group=self.group)
-            return torch.cat(parts, dim=axis).narrow(axis, 0, original).float()
-        finally:
-            self.vae._feat_map = saved_feat_map
+        size = 1 if self.group is None else dist.get_world_size(self.group)
+        if size == 1:
+            return self._encode_chunk_local(pixels)
+        return self._encode_sharded(pixels, size, self._encode_chunk_local)
 
     # ── decode ───────────────────────────────────────────────────────────────
 

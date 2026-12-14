@@ -4,8 +4,8 @@
 
 Avatar takes 48 kHz mono ``pcm_f32le`` cut into 0.5 s units (the PersonaPlex
 pattern: :class:`FixedFramePcmAppendBuffer` validates the format and rate and
-refuses anything else). Editing takes camera frames only, cut into units of
-four; the pipeline keeps the one-frame head of its first chunk itself.
+refuses anything else). Editing takes camera frames only: the first unit is one
+frame, the head of the causal VAE, and every later one is four.
 """
 
 from __future__ import annotations
@@ -19,6 +19,7 @@ from vllm_omni.model_executor.models.vidu_s3.duplex.config import (
     AVATAR_CHUNK_PERIOD_MS,
     AVATAR_CHUNK_SAMPLES,
     EDITING_CHUNK_PERIOD_MS,
+    EDITING_FIRST_UNIT_FRAMES,
     EDITING_UNIT_FRAMES,
     SAMPLE_RATE,
 )
@@ -78,17 +79,22 @@ class ViduS3VideoAppendReservation(PcmAppendReservation):
 
 
 class ViduS3VideoAppendBuffer(PcmAppendBuffer):
-    """Transactionally cut Editing camera frames into units of four.
+    """Transactionally cut Editing camera frames into a one-frame unit, then units of four.
 
     An Editing append carries ``video_frames`` and no audio; audio is refused.
     A flush pads a short tail by repeating its last frame, so every unit the
     model receives is a whole chunk.
+
+    Only the first unit cut in a session is short. The buffer is not told when
+    a cancel restarts the rollout, so a later rollout opens with a whole unit
+    and the pipeline starts from that unit's newest frame.
     """
 
     model = "Vidu S3 Editing"
 
     def __init__(self) -> None:
         self._frames: list[str] = []
+        self._unit_frames = EDITING_FIRST_UNIT_FRAMES
         self._reservations: list[ViduS3VideoAppendReservation] = []
 
     @property
@@ -100,7 +106,7 @@ class ViduS3VideoAppendBuffer(PcmAppendBuffer):
 
     def has_ready_unit(self, *, chunk_period_ms: int) -> bool:
         del chunk_period_ms
-        return len(self._frames) >= EDITING_UNIT_FRAMES
+        return len(self._frames) >= self._unit_frames
 
     def has_reserved(self) -> bool:
         return any(reservation.active for reservation in self._reservations)
@@ -131,13 +137,13 @@ class ViduS3VideoAppendBuffer(PcmAppendBuffer):
         if not isinstance(frames, list) or not frames or not all(isinstance(frame, str) and frame for frame in frames):
             raise ValueError(f"{self.model} append requires video_frames")
         self._frames.extend(frames)
-        if not allow_emit or len(self._frames) < EDITING_UNIT_FRAMES:
+        if not allow_emit or len(self._frames) < self._unit_frames:
             return None
         return self._reserve_unit(operation_id=operation_id, flush=False)
 
     def prepare_backlog(self, *, operation_id: str, chunk_period_ms: int) -> ViduS3VideoAppendReservation | None:
         self._require_chunk_period(chunk_period_ms)
-        if len(self._frames) < EDITING_UNIT_FRAMES:
+        if len(self._frames) < self._unit_frames:
             return None
         return self._reserve_unit(operation_id=operation_id, flush=False)
 
@@ -160,14 +166,16 @@ class ViduS3VideoAppendBuffer(PcmAppendBuffer):
             raise ValueError(f"{self.model} chunk_period_ms must be {EDITING_CHUNK_PERIOD_MS}")
 
     def _reserve_unit(self, *, operation_id: str, flush: bool) -> ViduS3VideoAppendReservation:
-        taken = self._frames[:EDITING_UNIT_FRAMES]
+        size = self._unit_frames
+        taken = self._frames[:size]
         del self._frames[: len(taken)]
         unit = list(taken)
         if flush:
-            unit.extend([unit[-1]] * (EDITING_UNIT_FRAMES - len(unit)))
+            unit.extend([unit[-1]] * (size - len(unit)))
         payload: dict[str, object] = {"type": "video", "video_frames": unit}
         if flush:
             payload["final"] = True
+        self._unit_frames = EDITING_UNIT_FRAMES
         reservation = ViduS3VideoAppendReservation(owner=self, operation_id=operation_id, payload=payload, frames=taken)
         self._reservations.append(reservation)
         return reservation
