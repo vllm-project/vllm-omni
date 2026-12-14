@@ -75,17 +75,22 @@ def test_unqualified_concurrency_pins_n_to_one():
     assert "concurrent_safe" in (report.fallback_reason or "")
 
 
-def test_missing_signature_cost_never_enables_multi_stream():
-    report = select_streams(
-        WorkShape({"A": 8, "B": 8}),
-        _profile({"A": SignatureCost(1, 1)}),
-        VaeTileBudget(limit_bytes=10**9),
-        concurrent_safe=True,
-        **NO_MARGIN,
-    )
-    assert report.selected_n == 1
-    assert report.limited_by == "missing_cost"
-    assert "missing cost" in (report.fallback_reason or "")
+@pytest.mark.parametrize("limit", [599, 10**9])
+@pytest.mark.parametrize("concurrent_safe", [True, False])
+def test_missing_cost_cannot_establish_a_serial_bound(limit, concurrent_safe):
+    work = WorkShape({"A": 1, "B": 1})
+    profile = _profile({"A": SignatureCost(500, 0)}, shared=100)
+    with pytest.raises(VaeTileAdmissionError, match="missing cost"):
+        select_streams(work, profile, VaeTileBudget(limit), concurrent_safe=concurrent_safe, **NO_MARGIN)
+
+
+def test_unused_signature_does_not_hide_measured_costs():
+    work = WorkShape({"A": 1, "B": 0})
+    profile = _profile({"A": SignatureCost(500, 0)}, shared=100)
+    with pytest.raises(VaeTileAdmissionError, match="600"):
+        select_streams(work, profile, VaeTileBudget(599), concurrent_safe=True, **NO_MARGIN)
+    report = select_streams(work, profile, VaeTileBudget(600), concurrent_safe=True, **NO_MARGIN)
+    assert report.predicted_peak_bytes == 600
 
 
 def test_full_batches_and_separate_tail_replica_counts():

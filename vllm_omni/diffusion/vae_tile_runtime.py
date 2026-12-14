@@ -241,7 +241,7 @@ class VaeTileRuntime:
 
     def register(self, runner: VaeTileRunner, examples: Callable[[], Sequence[Sequence[TileTask]]]) -> None:
         """Register a runner with the bounded examples used to prepare it."""
-        with self._lock:
+        with self.gate.lease(), self._lock:
             if runner.decoder_identity in self._entries:
                 raise ValueError(f"Runner '{runner.decoder_identity}' is already registered")
             if runner.generation != self.generation:
@@ -252,10 +252,31 @@ class VaeTileRuntime:
             self._entries[runner.decoder_identity] = _Entry(runner, examples)
 
     def unregister(self, decoder_identity: str) -> None:
+        self._retire(decoder_identity)
+
+    def _retire(self, decoder_identity: str | None) -> None:
         with self._lock:
-            entry = self._entries.pop(decoder_identity, None)
-        if entry is not None:
-            entry.runner.close()
+            if not self._entries or (decoder_identity is not None and decoder_identity not in self._entries):
+                return
+
+        with self.gate.closed("vae_tile_retire", drain_hooks=self._drain_hooks):
+            with self._lock:
+                entries = [
+                    (name, entry)
+                    for name, entry in self._entries.items()
+                    if decoder_identity is None or name == decoder_identity
+                ]
+            errors: list[Exception] = []
+            for name, entry in entries:
+                try:
+                    entry.runner.close()
+                except Exception as exc:
+                    errors.append(exc)
+                else:
+                    with self._lock:
+                        del self._entries[name]
+            if errors:
+                raise errors[0]
 
     def submission(self):
         """Lease for any device submitter (inference, copies, tile runner)."""
@@ -273,11 +294,11 @@ class VaeTileRuntime:
         budget = self.budget
         if budget is None:
             raise RuntimeError("VaeTileRuntime budget is not set; the Worker must assign a per-device budget first")
-        with self._lock:
-            entries = dict(self._entries)
         prepared: dict[str, dict[str, Any]] = {}
         failed: dict[str, dict[str, Any]] = {}
         with self.gate.authorize_capture("vae_tile_prepare", timeout=timeout, drain_hooks=self._drain_hooks) as auth:
+            with self._lock:
+                entries = dict(self._entries)
             reservations = {
                 name: report.budget_charge_bytes
                 for name, entry in entries.items()
@@ -363,8 +384,4 @@ class VaeTileRuntime:
             return self._mutation is not None
 
     def close(self) -> None:
-        with self._lock:
-            entries = list(self._entries.values())
-            self._entries.clear()
-        for entry in entries:
-            entry.runner.close()
+        self._retire(None)
