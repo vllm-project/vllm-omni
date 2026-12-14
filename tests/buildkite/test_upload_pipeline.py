@@ -240,20 +240,6 @@ def _comment_upload(
             {"image-build-a2", "image-build-a3"},
             set(),
         ),
-        (
-            NPU_BOOTSTRAP_STEPS,
-            "/ci-npu weekly-test",
-            "weekly",
-            {"image-build-a3"},
-            set(),
-        ),
-        (
-            NPU_BOOTSTRAP_STEPS,
-            "/ci-npu weekly",
-            "weekly",
-            {"image-build-a3"},
-            set(),
-        ),
     ],
 )
 def test_comment_tier_upload(monkeypatch, bootstrap, body, tier, image_keys, forbidden_labels):
@@ -404,7 +390,6 @@ def _comment_step_command(step: dict) -> str:
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda weekly-test", "weekly", ["docs/guide.md"]),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu ready", "ready", ["docs/foo.md"]),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu nightly-test", "nightly", ["docs/foo.md"]),
-        (NPU_BOOTSTRAP_STEPS, "/ci-npu weekly", "weekly", ["docs/foo.md"]),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda ready", "ready", [".buildkite/cuda/test-merge.yml"]),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda merge", "merge", [".buildkite/cuda/test-ready.yml"]),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda ready", "ready", [".buildkite/cuda/test-nightly.yml"]),
@@ -483,6 +468,8 @@ def test_comment_nightly_changed_file_filter_can_leave_no_jobs(monkeypatch):
     [
         (NPU_BOOTSTRAP_STEPS, "/ci-npu merge"),
         (NPU_BOOTSTRAP_STEPS, "/ci-npu merge-test"),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu weekly"),
+        (NPU_BOOTSTRAP_STEPS, "/ci-npu weekly-test"),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda retry"),
         (CUDA_BOOTSTRAP_STEPS, "/ci-cuda retry fail"),
     ],
@@ -600,21 +587,6 @@ def test_docs_only_allows_main_scheduled_nightly_weekly_only() -> None:
     assert "merge-test" not in rendered
     assert 'labels includes "ready"' not in rendered
     assert "if: false" not in rendered
-
-
-def test_weekly_bootstrap_gate_is_cuda_and_npu_only() -> None:
-    """AMD weekly selection stays in select_test_suites.py, not this bootstrap gate."""
-    decision = resolve_ci_decision(["docs/foo.md"])
-    amd = upload_pipeline._compute_bootstrap_if_exprs(decision=decision, platform="amd")
-    cuda = upload_pipeline._compute_bootstrap_if_exprs(decision=decision, platform="cuda")
-    npu = upload_pipeline._compute_bootstrap_if_exprs(decision=decision, platform="npu")
-    assert amd["weekly"] == "false"
-    assert "WEEKLY" not in amd["image"]
-    assert "WEEKLY" in cuda["weekly"]
-    assert "WEEKLY" in npu["weekly"]
-    assert upload_pipeline._comment_platform_tiers("amd") == ("ready", "merge", "nightly")
-    assert "weekly" in upload_pipeline._comment_platform_tiers("cuda")
-    assert "weekly" in upload_pipeline._comment_platform_tiers("npu")
 
 
 def test_npu_docs_only_does_not_upload_ready_on_nightly() -> None:
@@ -1109,7 +1081,6 @@ def test_pipeline_source_file_dependency_keys_are_registered() -> None:
         | _pipeline_dep_keys(Path(".buildkite/amd/test-amd-weekly.yml"))
         | _pipeline_dep_keys(Path(".buildkite/npu/test-npu-ready.yml"))
         | _pipeline_dep_keys(Path(".buildkite/npu/test-npu-nightly.yml"))
-        | _pipeline_dep_keys(Path(".buildkite/npu/test-npu-weekly.yml"))
     )
     missing = used - set(registry)
     assert not missing, f"unregistered source_file_dependencies keys: {sorted(missing)}"

@@ -128,6 +128,8 @@ _FAST_PATH_STAGE_CONFIG = modify_stage_config(
 )
 
 
+@pytest.mark.core_model
+@pytest.mark.advanced_model
 @pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
@@ -155,6 +157,8 @@ def test_cached_predictor_streaming_audio(omni_server, online_client, run_level)
 
 
 # These three cases must stay adjacent and share one module-scoped OmniServer.
+@pytest.mark.core_model
+@pytest.mark.advanced_model
 @pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
@@ -175,6 +179,8 @@ def test_default_cuda_graph_startup(omni_server) -> None:
     assert omni_server.proc.poll() is None
 
 
+@pytest.mark.core_model
+@pytest.mark.advanced_model
 @pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "npu": "A3", "rocm": "MI325"}, num_cards=1)
@@ -201,6 +207,8 @@ def test_text_to_audio_001(omni_server, online_client, run_level) -> None:
     online_client.send_audio_speech_request(request_config, request_num=get_max_batch_size())
 
 
+@pytest.mark.core_model
+@pytest.mark.advanced_model
 @pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "npu": "A3", "rocm": "MI325"}, num_cards=1)
@@ -254,6 +262,8 @@ def _output_to_wav(output: str) -> bytes:
     return wav.getvalue()
 
 
+@pytest.mark.core_model
+@pytest.mark.advanced_model
 @pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
@@ -276,6 +286,8 @@ def test_run_stage_chain_returns_speech(omni_server, run_level: str) -> None:
     assert_audio_speech_response(response, request_config, run_level)
 
 
+@pytest.mark.core_model
+@pytest.mark.advanced_model
 @pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)
@@ -300,6 +312,7 @@ def test_run_stage_chain_across_single_stage_servers(run_level: str) -> None:
     assert_audio_speech_response(response, request_config, run_level)
 
 
+@pytest.mark.core_model
 @pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)

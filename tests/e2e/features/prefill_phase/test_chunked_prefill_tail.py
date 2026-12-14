@@ -20,7 +20,7 @@ from vllm_omni.model_executor.models.qwen3_tts.prompt_embeds_builder import Qwen
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.transformers_utils.repo_utils import hf_api
 
-pytestmark = [pytest.mark.slow, pytest.mark.tts]
+pytestmark = [pytest.mark.advanced_model, pytest.mark.slow, pytest.mark.tts]
 
 # Retain the existing localized and aggregate ROCm waveform bounds.
 _ROCM_MAX_AUDIO_ABS_DIFF = 5.0e-2

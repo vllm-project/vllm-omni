@@ -60,6 +60,7 @@ def get_prompt():
     return "Hello, this is a test for text to audio."
 
 
+@pytest.mark.advanced_model
 @pytest.mark.slow
 @pytest.mark.tts
 @hardware_test(res={"cuda": "L4", "rocm": "MI325"}, num_cards=1)

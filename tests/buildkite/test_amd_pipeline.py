@@ -5914,8 +5914,6 @@ def test_minicpmo_ready_core_model_cases_declare_mi325() -> None:
 def test_wan22_ready_fail_closes_on_the_one_card_rocm_node() -> None:
     """Wan2.2 T2V-A14B leaves Ready and Merge. Weekly selects the slow cases."""
     online = Path("tests/e2e/online_serving/test_wan22_t2v.py").read_text(encoding="utf-8")
-    assert "pytest.mark.core_model" not in online
-    assert "pytest.mark.advanced_model" not in online
     assert "pytest.mark.slow" in online
     for pipeline in (AMD_READY_PIPELINE, AMD_MERGE_PIPELINE):
         text = pipeline.read_text(encoding="utf-8")
@@ -5960,8 +5958,7 @@ _QWEN3_TTS_CUSTOMVOICE = Path("tests/e2e/online_serving/test_qwen3_tts_customvoi
 def test_qwen3_tts_ready_pins_selected_customvoice_core_nodes() -> None:
     """CustomVoice leaves Ready. Weekly collects the slow ROCm cases."""
     source = _QWEN3_TTS_CUSTOMVOICE.read_text(encoding="utf-8")
-    assert "pytest.mark.core_model" not in source
-    assert "pytest.mark.advanced_model" not in source
+    assert "pytest.mark.slow" in source
     assert source.count('"rocm": "MI325"') == 7
     assert "test_qwen3_tts_customvoice.py" not in AMD_READY_PIPELINE.read_text(encoding="utf-8")
     weekly = [

@@ -140,26 +140,21 @@ def _compute_bootstrap_if_exprs(*, decision, platform: str) -> dict[str, str]:
     if platform == "npu":
         ready_upload = READY_LABEL_IF
         merge_upload = BOOTSTRAP_DISABLED_IF
-        weekly_label_if = WEEKLY_LABEL_IF
-    elif platform == "cuda":
+        weekly_label_if = BOOTSTRAP_DISABLED_IF
+    else:
         ready_upload = READY_UPLOAD_IF
         merge_upload = MERGE_UPLOAD_IF
         weekly_label_if = WEEKLY_LABEL_IF
-    else:
-        ready_upload = BOOTSTRAP_DISABLED_IF
-        merge_upload = BOOTSTRAP_DISABLED_IF
-        weekly_label_if = BOOTSTRAP_DISABLED_IF
-    weekly_on = weekly_label_if != BOOTSTRAP_DISABLED_IF
 
     if decision.skip_all:
         # Docs / skip-mark only: no PR-label escape hatch. Main scheduled
         # NIGHTLY=1 still runs L4; WEEKLY=1 / NON_CRITICAL=1 still run L5.
         # main+WEEKLY=1 also uploads L2/L3 (those steps then pass --e2e).
-        image_expr = f"({NIGHTLY_MAIN_IF}) || ({WEEKLY_MAIN_IF})" if weekly_on else NIGHTLY_MAIN_IF
+        image_expr = f"({NIGHTLY_MAIN_IF}) || ({WEEKLY_MAIN_IF})" if platform == "cuda" else NIGHTLY_MAIN_IF
         ready_expr = WEEKLY_E2E_IF if platform == "cuda" else BOOTSTRAP_DISABLED_IF
         merge_expr = WEEKLY_E2E_IF if platform == "cuda" else BOOTSTRAP_DISABLED_IF
         nightly_expr = NIGHTLY_MAIN_IF
-        weekly_expr = WEEKLY_MAIN_IF if weekly_on else BOOTSTRAP_DISABLED_IF
+        weekly_expr = WEEKLY_MAIN_IF if platform == "cuda" else BOOTSTRAP_DISABLED_IF
     elif decision.skip_l2_l3:
         l2_enabled = decision.is_run("npu", "l2") if platform == "npu" else decision.is_run("cuda", "l2")
         l3_enabled = platform == "cuda" and decision.is_run("cuda", "l3")
@@ -167,10 +162,10 @@ def _compute_bootstrap_if_exprs(*, decision, platform: str) -> dict[str, str]:
         ready_expr = ready_upload if l2_enabled else BOOTSTRAP_DISABLED_IF
         merge_expr = merge_upload if l3_enabled else BOOTSTRAP_DISABLED_IF
         nightly_expr = NIGHTLY_LABEL_IF
-        weekly_expr = weekly_label_if
+        weekly_expr = weekly_label_if if platform == "cuda" else BOOTSTRAP_DISABLED_IF
 
         image_parts = [f"({NIGHTLY_LABEL_IF})"]
-        if weekly_on:
+        if platform == "cuda":
             image_parts.append(f"({weekly_label_if})")
         if l2_enabled:
             image_parts.insert(0, f"({ready_upload})")
@@ -182,7 +177,7 @@ def _compute_bootstrap_if_exprs(*, decision, platform: str) -> dict[str, str]:
         ready_expr = ready_upload
         merge_expr = merge_upload if platform == "cuda" else BOOTSTRAP_DISABLED_IF
         nightly_expr = NIGHTLY_LABEL_IF
-        weekly_expr = weekly_label_if
+        weekly_expr = weekly_label_if if platform == "cuda" else BOOTSTRAP_DISABLED_IF
 
     return {
         "image": _format_bootstrap_if(image_expr),
@@ -978,11 +973,7 @@ _COMMENT_TIER_ALIASES = {
 
 
 def _comment_platform_tiers(platform: str) -> tuple[str, ...]:
-    if platform == "npu":
-        return ("ready", "nightly", "weekly")
-    if platform == "cuda":
-        return ("ready", "merge", "nightly", "weekly")
-    return ("ready", "merge", "nightly")
+    return ("ready", "nightly") if platform == "npu" else ("ready", "merge", "nightly", "weekly")
 
 
 def _comment_test_yaml(bootstrap_path: Path, platform: str, tier: str) -> Path:
