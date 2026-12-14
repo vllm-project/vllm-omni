@@ -579,15 +579,10 @@ class DuplexSessionConfig:
                 "turn_detection.type='semantic_vad' requires a turn-based (committing) session",
                 code="unsupported_turn_detection",
             )
-        from vllm_omni.engine.duplex.turn_detection import normalize_turn_detection_session_payload
-
-        payload: dict[str, object] = {"turn_detection": dict(defaults)}
-        _, config = normalize_turn_detection_session_payload(payload)
-        assert config is not None
         return replace(
             self,
-            overlap_policy=config.overlap_policy,
-            extra_body={**self.extra_body, "realtime_turn_detection": payload["turn_detection"]},
+            overlap_policy=DuplexOverlapPolicy.BARGE_IN_ON_SPEECH.value,
+            extra_body={**self.extra_body, "realtime_turn_detection": dict(defaults)},
         )
 
     @property

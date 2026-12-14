@@ -79,6 +79,7 @@ from vllm_omni.engine.duplex.session.perf_ledger import SessionPerfLedger
 from vllm_omni.engine.duplex.turn_detection import (
     SileroVADBackendProvider,
     SmartTurnBackendProvider,
+    normalize_turn_detection_session_payload,
     validate_realtime_turn_detection,
 )
 from vllm_omni.engine.duplex.vad_batcher import TurnDetectionBatcher
@@ -180,10 +181,15 @@ class DuplexSessionManager:
         self._output_sink = output_sink
         self._result_sink = result_sink
         self._clock = clock or time.monotonic
+        self._default_turn_detection: dict[str, object] | None = None
         if runtime_config.default_turn_detection is not None:
-            error = validate_realtime_turn_detection({"turn_detection": runtime_config.default_turn_detection})
+            payload: dict[str, object] = {"turn_detection": runtime_config.default_turn_detection}
+            error = validate_realtime_turn_detection(payload)
             if error is not None:
                 raise ValueError(f"duplex_session.default_turn_detection: {error}")
+            normalize_turn_detection_session_payload(payload)
+            assert isinstance(payload["turn_detection"], dict)
+            self._default_turn_detection = payload["turn_detection"]
         self.executor = executor or concurrent.futures.ThreadPoolExecutor(
             max_workers=4,
             thread_name_prefix="duplex-session",
@@ -772,7 +778,7 @@ class DuplexSessionManager:
                 input_modalities=self.plugin.input_clock_input_modalities,
             )
             config = message.session_config.with_turn_detection_defaults(
-                self.runtime_config.default_turn_detection,
+                self._default_turn_detection,
                 auto_responds=session_auto_responds(capabilities, message.session_config.extra_body),
             ).with_output_capabilities(capabilities)
             if config.action_capture and not capabilities.supports_action_capture:

@@ -47,6 +47,7 @@ from vllm_omni.clients.duplex import (
     write_pcm16_wav,
 )
 from vllm_omni.clients.inline_duplex import InlineDuplexClient
+from vllm_omni.clients.realtime import RealtimeDuplexClient
 from vllm_omni.engine.duplex import commands as duplex_commands
 from vllm_omni.engine.duplex import events as duplex_events
 from vllm_omni.engine.duplex.messages import DuplexSessionError
@@ -261,6 +262,32 @@ def test_session_config_payload_defaults():
     assert payload["extra_body"] == {"auto_response": True}
     assert "voice" not in payload
     assert "ref_audio" not in payload
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"auto_response": True},
+        {"auto_response": False},
+        {"auto_response": False, "turn_detection": None},
+        {"auto_response": False, "turn_detection": {"type": "server_vad"}},
+    ],
+)
+async def test_turn_detection_handshake(options):
+    config = SessionConfig(**options)
+    socket = FakeSocket()
+    probe = RealtimeDuplexClient("ws://test")
+    probe._ws = socket
+    probe.events.add(SESSION_CREATED)
+    await probe.configure("m", **options)
+    for payload in (config.to_session_payload(model="m"), socket.sent[0]["session"]):
+        assert isinstance(payload, dict)
+        if "turn_detection" in options or options["auto_response"]:
+            assert payload["turn_detection"] == options.get("turn_detection")
+        else:
+            assert "turn_detection" not in payload
+            assert "overlap_policy" not in payload
 
 
 def test_session_config_payload_omits_unset_modalities():

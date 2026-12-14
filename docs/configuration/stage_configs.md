@@ -143,6 +143,9 @@ options inherits the base detector when omitted. A new `default_turn_detection`
 object replaces the entire detector, and `null` disables it. A semantic VAD
 default requires a session that supports commits. An auto-responding session
 must override that default with `null` or `server_vad` at open.
+The session manager validates detector settings at startup. Use a YAML boolean
+for `create_response`. Omit duration fields to use their defaults. Explicit
+durations must be nonnegative numbers.
 
 The `qwen3_omni_duplex.yaml` profile sets `default_turn_detection` to
 `{type: semantic_vad, eagerness: high}`. Prepare the pinned Silero and Smart Turn

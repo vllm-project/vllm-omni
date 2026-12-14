@@ -146,9 +146,10 @@ def validate_realtime_turn_detection(session_payload: Mapping[str, object]) -> s
         if not _valid_vad_number(threshold, minimum=SILERO_VAD_MIN_THRESHOLD, strict=True, maximum=1):
             return f"{field}.threshold must be greater than {SILERO_VAD_MIN_THRESHOLD} and at most 1"
         for name in ("prefix_padding_ms", "silence_duration_ms", "min_speech_duration_ms"):
-            value = turn_detection.get(name)
-            if value is not None and not _valid_vad_number(value, minimum=0):
+            if name in turn_detection and not _valid_vad_number(turn_detection[name], minimum=0):
                 return f"{field}.{name} must be a non-negative number"
+        if not isinstance(turn_detection.get("create_response", True), bool):
+            return f"{field}.create_response must be a boolean"
         if turn_detection.get("interrupt_response", True) is not True:
             return (
                 f"{field}.interrupt_response=false is unsupported; use turn_detection=null for model-owned listen/speak"

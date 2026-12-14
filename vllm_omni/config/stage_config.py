@@ -1274,8 +1274,6 @@ def resolve_deploy_yaml(path: str | Path) -> dict[str, Any]:
         {k: v for k, v in raw_dict.items() if k not in ("connectors", "stages", "platforms")},
         deep_merge_keys=_DEPLOY_DEEP_MERGE_KEYS,
     )
-    # A local model-path overlay should keep the deployment detector. Replace
-    # it as a unit (including null) and leave other session merge rules intact.
     base_session = base_dict.get("duplex_session")
     overlay_session = raw_dict.get("duplex_session")
     if (

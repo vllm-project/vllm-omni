@@ -2428,10 +2428,14 @@ class DuplexEngineSession:
             copied_tracing = _copy_mapping(realtime_tracing)
             if copied_tracing is not None:
                 payload["tracing"] = copied_tracing
-        # The last update may omit turn detection. Echo the effective setting,
-        # including an explicit null, independently of that patch.
         if "realtime_turn_detection" in extra_body:
-            payload["turn_detection"] = _copy_mapping(extra_body["realtime_turn_detection"])
+            detector = _copy_mapping(extra_body["realtime_turn_detection"])
+            payload["turn_detection"] = detector
+            if realtime_audio is not None:
+                audio_input = _copy_mapping(realtime_audio.get("input"))
+                if audio_input is not None and "turn_detection" in audio_input:
+                    audio_input["turn_detection"] = detector
+                    realtime_audio["input"] = audio_input
         copied_session = _copy_mapping(extra_body.get("realtime_session_payload"))
         if copied_session is not None:
             for key, value in copied_session.items():

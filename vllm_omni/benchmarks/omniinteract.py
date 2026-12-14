@@ -1018,6 +1018,7 @@ class _RealtimeSession:
             self.session_config = SessionConfig(
                 ref_audio=reference_audio,
                 instructions=config.instructions,
+                turn_detection=None,
                 overlap_policy="listen_only",
                 playback_commit_policy="ack_only",
                 idle_timeout_s=float(config.timeout_s),

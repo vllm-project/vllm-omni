@@ -601,6 +601,62 @@ def test_invalid_deployment_turn_detection_is_rejected(defaults: dict[str, objec
         Harness.create(default_turn_detection=defaults)
 
 
+@pytest.mark.parametrize(
+    "defaults",
+    [
+        {"type": "server_vad", "silence_duration_ms": None},
+        {"type": "server_vad", "prefix_padding_ms": None},
+        {"type": "server_vad", "min_speech_duration_ms": None},
+        {"type": "server_vad", "create_response": 0},
+        {"type": "semantic_vad", "create_response": "false"},
+    ],
+)
+def test_invalid_vad_field_rejected_at_startup(defaults) -> None:
+    with pytest.raises(ValueError, match="default_turn_detection"):
+        Harness.create(default_turn_detection=defaults)
+
+
+@pytest.mark.parametrize("kind", ["semantic_vad", "server_vad"])
+async def test_vad_backend_failure_echo_and_recovery(kind, tmp_path) -> None:
+    detector = {"type": kind}
+    async with Harness.create(
+        default_turn_detection=detector,
+        server_vad_model_path=str(tmp_path / "missing-silero.onnx"),
+        semantic_vad_model_path=str(tmp_path / "missing-smart-turn.onnx"),
+    ) as harness:
+        config = DuplexSessionConfig.from_realtime(
+            {"audio": {"input": {"turn_detection": detector}}} if kind == "server_vad" else {}
+        )
+        assert (await harness.open("sid", config)).ok
+        await harness.events("sid")
+        control = harness.manager.runners["sid"].control
+        await control.run_turn_detection({"audio": bytes(4096), "format": "pcm_f32le", "sample_rate_hz": 16000})
+        [error] = await harness.events("sid")
+        assert isinstance(error, ErrorEvent) and error.code == f"{kind}_unavailable"
+        assert control._detector is None
+        harness.command("sid", UpdateSession(patch={"instructions": "Be brief"}))
+        await _settle()
+        [updated] = await harness.events("sid")
+        assert isinstance(updated, SessionUpdated)
+        assert updated.session["turn_detection"] is None
+        assert updated.session["audio"]["input"].get("turn_detection") is None
+        assert updated.session["overlap_policy"] == "listen_only"
+        harness.command("sid", UpdateSession(patch={"turn_detection": detector}))
+        await _settle()
+        [restored] = await harness.events("sid")
+        assert isinstance(restored, SessionUpdated)
+        assert restored.session["turn_detection"]["type"] == kind
+        assert control._detector is not None
+
+
+async def test_default_vad_preserves_explicit_false() -> None:
+    async with Harness.create(default_turn_detection={"type": "server_vad", "create_response": False}) as harness:
+        assert (await harness.open("sid")).ok
+        detector = harness.manager.runners["sid"].control._detector
+        assert isinstance(detector, ServerTurnDetector)
+        assert detector.config.create_response is False
+
+
 async def test_default_vad_survives_instructions_update() -> None:
     defaults = {"type": "semantic_vad", "eagerness": "high"}
     async with Harness.create(default_turn_detection=defaults) as harness:
