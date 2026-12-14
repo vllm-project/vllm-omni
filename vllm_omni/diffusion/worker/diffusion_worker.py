@@ -1818,6 +1818,11 @@ class DiffusionWorker:
             except Exception:
                 logger.exception("Failed to shut down diffusion offload backend during shutdown")
             try:
+                if hasattr(getattr(model_runner, "pipeline", None), "close_checkpoint_mappings"):
+                    model_runner.pipeline.close_checkpoint_mappings()
+            except Exception:
+                logger.exception("Failed to close diffusion checkpoint mappings during shutdown")
+            try:
                 if mgr is not None:
                     mgr.close()
             except Exception:

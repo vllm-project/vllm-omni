@@ -269,6 +269,7 @@ class _PoolingEngineOverrides(TypedDict, total=False):
 class _LoadEngineOverrides(TypedDict, total=False):
     tokenizer: str
     download_dir: str
+    safetensors_load_strategy: str
     skip_tokenizer_init: bool
     load_format: str
     tokenizer_mode: str
@@ -1492,6 +1493,7 @@ _DIFFUSION_MOVED_SHARED_FIELDS = frozenset(
         "max_model_len",
         "enable_sleep_mode",
         "enforce_eager",
+        "safetensors_load_strategy",
         "enable_multithread_weight_load",
         "enable_broadcast_weight_load",
         "num_weight_load_threads",

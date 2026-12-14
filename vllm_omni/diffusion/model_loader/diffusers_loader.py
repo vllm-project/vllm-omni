@@ -267,6 +267,13 @@ def _meta_components_outside_plan(
     ]
 
 
+def validate_mmap_load_format(od_config: OmniDiffusionConfig, load_format: str) -> None:
+    if load_format != "default" and (getattr(od_config, "additional_config", None) or {}).get(
+        "minimax_h3_dormant_vision_mmap", False
+    ):
+        raise ValueError("MiniMax H3 vision mmap requires the default pipeline loader")
+
+
 class DiffusersPipelineLoader(HWRLoaderMixin):
     """Model loader that can load diffusers pipeline components from disk."""
 
@@ -298,6 +305,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         _prepared_weights: tuple[str, list[str], bool] | None = dataclasses.field(
             default=None, init=False, repr=False, compare=False
         )
+
+        excluded_weight_names: frozenset[str] = frozenset()
+        """Exact checkpoint keys owned by a separate backing."""
 
     counter_before_loading_weights: float = 0.0
     counter_after_loading_weights: float = 0.0
@@ -331,7 +341,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         subfolder: str | None,
         revision: str | None,
         index_files: Sequence[str],
-    ) -> list[str] | None:
+    ) -> dict[str, str] | None:
         """Resolve an index and return its authoritative shard manifest."""
         is_local = os.path.isdir(model_name_or_path)
         index_paths: list[tuple[str, Path]] = []
@@ -371,7 +381,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             raise ValueError(f"Weight index {index_file} must contain a non-empty `weight_map`")
         if not all(isinstance(filename, str) and filename for filename in weight_map.values()):
             raise ValueError(f"Weight index {index_file} contains an invalid shard filename")
-        return sorted(set(weight_map.values()))
+        return weight_map
 
     def _prepare_weights(
         self,
@@ -380,6 +390,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         revision: str | None,
         fall_back_to_pt: bool,
         allow_patterns_overrides: list[str] | None,
+        *,
+        shard_paths: dict[str, str] | None = None,
     ) -> tuple[str, list[str], bool]:
         """Prepare weights for the model.
 
@@ -389,16 +401,18 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         is_local = os.path.isdir(model_name_or_path)
         load_format = self.load_config.load_format
         use_safetensors = False
+        weight_map = None
         indexed_weight_files = None
         if allow_patterns_overrides is None:
             for index_files in (SAFETENSORS_INDEX_FILES, PT_INDEX_FILES):
-                indexed_weight_files = self._resolve_weight_index(
+                weight_map = self._resolve_weight_index(
                     model_name_or_path,
                     subfolder,
                     revision,
                     index_files,
                 )
-                if indexed_weight_files is not None:
+                if weight_map is not None:
+                    indexed_weight_files = sorted(set(weight_map.values()))
                     break
 
         # only hf is supported currently
@@ -443,6 +457,8 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
 
         if indexed_weight_files is not None:
             hf_weights_files = [os.path.join(hf_folder, filename) for filename in indexed_weight_files]
+            if shard_paths is not None and weight_map is not None:
+                shard_paths.update((key, os.path.join(hf_folder, name)) for key, name in weight_map.items())
             missing_files = [filename for filename in hf_weights_files if not os.path.isfile(filename)]
             if missing_files:
                 raise FileNotFoundError(f"Weight files referenced in index but missing: {missing_files}")
@@ -485,6 +501,39 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         if callable(callback):
             callback(prefix, weights_dir, tuple(weight_files) if weight_files is not None else None)
 
+    def prepare_mmap_source(self, source: "ComponentSource") -> dict[str, str]:
+        """Resolve a local indexed safetensors source for mmap and the serial lazy reader."""
+        root = Path(source.model_or_path) / (source.subfolder or "")
+        # Claiming tensors requires a per-key safe_open reader for the entire
+        # component. The upstream default (None) can prefetch on network filesystems.
+        if self.od_config.enable_multithread_weight_load:
+            raise ValueError("Dormant vision mmap requires --disable-multithread-weight-load")
+        for strategy in (
+            self.load_config.safetensors_load_strategy,
+            getattr(self.od_config, "safetensors_load_strategy", None),
+        ):
+            if strategy not in (None, "lazy"):
+                raise ValueError(
+                    f"Dormant vision mmap requires default or lazy safetensors load strategy, got {strategy!r}"
+                )
+        if source.allow_patterns_overrides is not None:
+            raise ValueError("Dormant vision mmap does not support custom checkpoint file patterns")
+        if not any((root / name).is_file() for name in SAFETENSORS_INDEX_FILES):
+            raise ValueError(f"Dormant vision mmap: canonical safetensors index missing from {root}")
+        shard_paths: dict[str, str] = {}
+        source._prepared_weights = self._prepare_weights(
+            source.model_or_path,
+            source.subfolder,
+            source.revision,
+            source.fall_back_to_pt,
+            source.allow_patterns_overrides,
+            shard_paths=shard_paths,
+        )
+        _, files, use_safetensors = source._prepared_weights
+        if files and use_safetensors and all(Path(file).suffix == ".safetensors" for file in files):
+            return shard_paths
+        raise ValueError("Dormant vision mmap requires indexed safetensors shards")
+
     def _get_weights_iterator(
         self,
         source: "ComponentSource",
@@ -494,11 +543,13 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         hf_folder, hf_weights_files, use_safetensors = self.prepare_source(source)
         source._prepared_weights = None
         self._notify_weight_source_resolved(model, source.prefix, hf_folder, hf_weights_files)
+        strategy = self.load_config.safetensors_load_strategy
         use_multithread = (
             use_safetensors
             and source.weight_name_patterns is None
+            and not source.excluded_weight_names
             and self.od_config.enable_multithread_weight_load
-            and self.load_config.safetensors_load_strategy != "torchao"
+            and strategy != "torchao"
         )
         if use_multithread:
             num_threads = self.od_config.num_weight_load_threads
@@ -517,9 +568,11 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 self.load_config.use_tqdm_on_load,
                 self.load_config.pt_load_map_location,
             )
-        elif use_safetensors and source.weight_name_patterns is not None:
-            if self.load_config.safetensors_load_strategy == "torchao":
-                raise ValueError("Tensor-name filtered loading does not support safetensors_load_strategy='torchao'.")
+        elif source.weight_name_patterns is not None or source.excluded_weight_names:
+            if strategy == "torchao" or (source.excluded_weight_names and strategy not in (None, "lazy")):
+                raise ValueError(
+                    f"Tensor-name filtered loading does not support safetensors_load_strategy={strategy!r}."
+                )
 
             from safetensors import safe_open
 
@@ -529,7 +582,9 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
                 for filename in sorted(hf_weights_files, key=_natural_sort_key):
                     with safe_open(filename, framework="pt") as handle:
                         for name in handle.keys():  # noqa: SIM118
-                            if any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns):
+                            if name not in source.excluded_weight_names and (
+                                patterns is None or any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
+                            ):
                                 yield name, handle.get_tensor(name)
 
             weights_iterator = filtered_safetensors_iterator()
@@ -537,7 +592,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             weights_iterator = safetensors_weights_iterator(
                 hf_weights_files,
                 self.load_config.use_tqdm_on_load,
-                self.load_config.safetensors_load_strategy,
+                strategy,
             )
 
         if self.counter_before_loading_weights == 0.0:
@@ -1631,6 +1686,7 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
         backbone_meta: bool = False,
     ) -> nn.Module:
         """Initialize the model from a specified load format."""
+        validate_mmap_load_format(self.od_config, load_format)
         if load_format == "custom_pipeline":
             # NOTE: Custom pipelines call HuggingFace `from_pretrained(...).to(device)`
             # internally. If we construct them under `with target_device:` (CUDA),
@@ -1666,7 +1722,12 @@ class DiffusersPipelineLoader(HWRLoaderMixin):
             with device_ctx:
                 if load_format == "default":
                     model_init_kwargs = {"backbone_meta": True} if backbone_meta else None
-                    model = initialize_model(self.od_config, model_init_kwargs=model_init_kwargs, loader=self)
+                    model = initialize_model(
+                        self.od_config,
+                        model_init_kwargs=model_init_kwargs,
+                        loader=self,
+                        prepare_mmap_source=self.prepare_mmap_source,
+                    )
                 elif load_format == "diffusers":
                     model = DiffusersAdapterPipeline(od_config=self.od_config, device=target_device)
                 else:

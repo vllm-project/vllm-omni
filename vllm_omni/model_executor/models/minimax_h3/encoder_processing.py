@@ -66,7 +66,7 @@ MINIMAX_H3_MIN_OUTPUT_SECONDS = 4.0
 MINIMAX_H3_MAX_OUTPUT_SECONDS = 15.0
 
 
-def _items(value: Any) -> list[Any]:
+def normalize_reference_items(value: Any) -> list[Any]:
     if value is None:
         return []
     if isinstance(value, list):
@@ -279,17 +279,18 @@ def resolve_minimax_h3_shape(
 
 def _resolve_task(
     extra_args: Mapping[str, Any],
-    multi_modal_data: Mapping[str, Any],
+    *,
+    images: list[Any],
+    videos: list[Any],
+    raw_audio: Any,
 ) -> str:
     requested = extra_args.get("task")
     if requested is not None:
         return str(requested).lower()
-    has_reference_audio = (
-        multi_modal_data.get("audio") is not None and extra_args.get("audio_mode", "native") != "lock_source"
-    )
-    if multi_modal_data.get("video") is not None or has_reference_audio:
+    has_reference_audio = raw_audio is not None and extra_args.get("audio_mode", "native") != "lock_source"
+    if videos or has_reference_audio:
         return "ref2va"
-    if multi_modal_data.get("image") is not None:
+    if images:
         return "fl2va"
     return "t2va"
 
@@ -602,8 +603,8 @@ def prepare_encoder_inputs(
     if not isinstance(multi_modal_data, Mapping):
         raise TypeError("multi_modal_data must be a mapping")
 
-    image_values = _items(multi_modal_data.get("image"))
-    videos = _items(multi_modal_data.get("video"))
+    image_values = normalize_reference_items(multi_modal_data.get("image"))
+    videos = normalize_reference_items(multi_modal_data.get("video"))
     raw_audio = multi_modal_data.get("audio")
     audio_values = _audio_items(raw_audio)
     diffusion_sampling_params = sampling
@@ -614,7 +615,8 @@ def prepare_encoder_inputs(
     lock_audio = audio_mode == "lock_source"
     if lock_audio and len(audio_values) != 1:
         raise OmniClientError("MiniMax H3 lock_source requires exactly one driving audio")
-    task = task if task is not None else _resolve_task(extra_args, multi_modal_data)
+    if task is None:
+        task = _resolve_task(extra_args, images=image_values, videos=videos, raw_audio=raw_audio)
     raw_images = load_minimax_h3_images(image_values) if image_values else []
 
     if task == "t2va":

@@ -757,6 +757,7 @@ class StageDeployConfig:
     enable_flashinfer_autotune: bool | None = None
     config_format: str | None = None
     load_format: str | None = None
+    safetensors_load_strategy: str | None = None
     tokenizer_mode: str | None = None
 
     # === Diffusion stage runtime fields ===
