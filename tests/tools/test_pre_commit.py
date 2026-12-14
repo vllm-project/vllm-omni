@@ -40,29 +40,14 @@ def test_branch_detection(label, src, expected):
 
 
 def test_dict_dispatch_is_a_known_gap():
-    """Documented limitation, asserted so it is a decision and not a surprise.
-
-    Table dispatch keyed on the model type reads as zero branches. The ratchet
-    guards against drift in the shape people actually write; catching every
-    indirection is a review question, not a lint one.
-    """
     assert _count('TABLE = {"foo": 1}\nvalue = TABLE[self._tts_model_type]') == 0
 
 
 def test_gate_passes_on_current_tree():
-    """The recorded budgets must match reality, or the ratchet is decorative."""
     assert check_tts_adapter.main([]) == 0
 
 
 def test_budgets_are_not_exceeded():
-    """Budgets are a ceiling, not a target.
-
-    This used to assert equality, which re-imposed through pytest exactly what
-    #6008 removed from the checker: a PR that deleted branches failed CI unless
-    it also hand-edited the constant. That is what broke `main` for 5h19m in
-    #5746. The checker reports an under-budget count as a passing notice
-    (check_tts_adapter.py:140); the test must agree.
-    """
     serving = REPO_ROOT / "vllm_omni" / "entrypoints" / "openai" / "serving_speech.py"
     assert (
         len(check_tts_adapter._model_type_branches(ast.parse(serving.read_text())))

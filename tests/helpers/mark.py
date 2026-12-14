@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Pytest marks and decorators for hardware / resource selection (CUDA, ROCm, …)."""
-
 from __future__ import annotations
 
 import re

@@ -1,12 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Check forbidden API calls, including CUDA-specific calls in shared code.
-
-Modeled on vllm/tools/pre_commit/check_torch_cuda.py. Call sites should use
-current_omni_platform / OmniPlatform instead of CUDA-only torch.cuda APIs.
-"""
-
 import ast
 import sys
 from collections.abc import Iterator
