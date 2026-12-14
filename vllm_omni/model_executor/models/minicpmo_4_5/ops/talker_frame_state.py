@@ -1,24 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""One-launch codec-frame transition and continue/stop row.
-
-``TalkerCudaKStepState.advance`` and ``cuda_kstep_frame`` are integer predicate
-moves, so each folds into one kernel with identical bits. The eager chains serve
-CPU, NPU, ROCm, a Triton-less install and any layout these kernels reject;
-nothing is fused until ``warmup_frame_state`` ran outside capture.
-"""
+"""CUDA codec state transitions and stop logits for MiniCPM-o K-step decoding."""
 
 from __future__ import annotations
-
-from types import SimpleNamespace
 
 import torch
 from vllm.logger import init_logger
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
-logger = init_logger(__name__)
+from ..talker_codec_sample import HISTORY_WINDOW, VOCAB_SIZE, TalkerCudaKStepState
 
-_WINDOW = 16
+logger = init_logger(__name__)
 
 if HAS_TRITON:
 
@@ -84,36 +76,26 @@ def _flags(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.view(torch.uint8)
 
 
-def advance_supported(state) -> bool:
-    """Whether ``state`` matches the layout both kernels were warmed for.
+def advance_supported(state: TalkerCudaKStepState) -> bool:
+    """Check layout without synchronizing. The allocator fixes row IDs to arange(rows)."""
+    tokens, device = state.tokens, state.tokens.device
+    if not tokens.is_cuda or tokens.ndim != 2:
+        return False
+    frames, rows = tokens.shape
+    if not frames or not rows or not _STATE.get(("advance", VOCAB_SIZE, device.index or 0)):
+        return False
 
-    ``allocate`` is the only allocator of this workspace and fixes
-    ``row_ids`` to ``arange(rows)``, so the kernel indexes ``stop_mask`` by its
-    program row instead of reading that vector. The history window, the
-    ``stop_mask`` columns and every 1-D row field are checked, so ``row`` stays
-    inside ``rows`` and ``column`` inside ``vocab``; no value is read back, so
-    this stays host-sync free.
-    """
-    tokens, history, stop_mask = state.tokens, state.history, state.stop_mask
-    if tokens.ndim != 2 or history.ndim != 2 or stop_mask.ndim != 2:
-        return False
-    rows, vocab, device = int(tokens.shape[1]), int(stop_mask.shape[1]), tokens.device
-    if min(rows, vocab) < 1 or not tokens.is_cuda or stop_mask.device != device:
-        return False
-    if (int(history.shape[0]), int(history.shape[1])) != (rows, _WINDOW) or int(stop_mask.shape[0]) != rows:
-        return False
-    frames = int(tokens.shape[0])
-    if tuple(state.emits.shape) != (frames, rows) or tuple(state.stops.shape) != (frames, rows):
-        return False
-    for field in (state.steps, state.last_tokens, state.max_tokens, state.row_ids, state.finished):
-        if field.ndim != 1 or int(field.shape[0]) != rows:
-            return False
-    if _STATE.get(("advance", vocab, device.index or 0)) is not True:
-        return False
-    longs = (tokens, state.steps, state.last_tokens, state.max_tokens, history, state.row_ids)
-    flags = (state.emits, state.stops, state.finished, stop_mask)
-    return all(t.dtype is torch.long and t.device == device and t.is_contiguous() for t in longs) and all(
-        t.dtype is torch.bool and t.device == device and t.is_contiguous() for t in flags
+    def matches(tensor, shape, dtype):
+        return tensor.shape == shape and tensor.dtype == dtype and tensor.device == device and tensor.is_contiguous()
+
+    return (
+        matches(tokens, (frames, rows), torch.long)
+        and matches(state.history, (rows, HISTORY_WINDOW), torch.long)
+        and matches(state.stop_mask, (rows, VOCAB_SIZE), torch.bool)
+        and matches(state.emits, tokens.shape, torch.bool)
+        and matches(state.stops, tokens.shape, torch.bool)
+        and matches(state.finished, (rows,), torch.bool)
+        and all(matches(t, (rows,), torch.long) for t in (state.steps, state.last_tokens, state.max_tokens))
     )
 
 
@@ -135,7 +117,7 @@ def advance_frame(state, sampled: torch.Tensor, frame: int, eos_token_id: int) -
         rows,
         int(state.stop_mask.shape[1]),
         int(eos_token_id),
-        hist_width=_WINDOW,
+        hist_width=HISTORY_WINDOW,
         num_warps=1,
     )
     return state.last_tokens
@@ -162,13 +144,8 @@ def build_stop_rows(hidden: torch.Tensor, stops: torch.Tensor, frame: int) -> to
 
 
 def warmup_frame_state(vocab: int, device: torch.device, eos_token_id: int, dtype: torch.dtype) -> bool:
-    """Compile and launch both kernels outside capture; arm them on success.
-
-    Success and failure are cached per (vocab, device) and (device, dtype), so
-    the decode path never retries a warmup; ``dtype`` is the hidden-state dtype
-    the stop row is written in, i.e. the specialization the served graph replays.
-    """
-    if device.type != "cuda" or torch.version.hip is not None or not dtype.is_floating_point:
+    """Cache warmup success and failure outside CUDA graph capture."""
+    if vocab != VOCAB_SIZE or device.type != "cuda" or torch.version.hip is not None or not dtype.is_floating_point:
         return False
     keys = (("advance", int(vocab), device.index or 0), ("stop", device.index or 0, dtype))
     if all(_STATE.get(key, False) for key in keys):
@@ -182,24 +159,12 @@ def warmup_frame_state(vocab: int, device: torch.device, eos_token_id: int, dtyp
         logger.warning("Talker fused codec-frame state warmed inside capture; using eager")
         return False
 
-    def zeros(*shape: int, dtype: torch.dtype = torch.long) -> torch.Tensor:
-        return torch.zeros(shape, dtype=dtype, device=device)
-
     rows = 2
-    probe = SimpleNamespace(
-        tokens=zeros(2, rows),
-        emits=zeros(2, rows, dtype=torch.bool),
-        stops=zeros(2, rows, dtype=torch.bool),
-        steps=zeros(rows),
-        finished=zeros(rows, dtype=torch.bool),
-        last_tokens=zeros(rows),
-        history=zeros(rows, _WINDOW),
-        stop_mask=zeros(rows, int(vocab), dtype=torch.bool),
-        max_tokens=torch.ones(rows, dtype=torch.long, device=device),
-    )
     try:
-        advance_frame(probe, zeros(rows), 0, eos_token_id)
-        _KERNELS[1][(rows,)](zeros(rows, 2, dtype=dtype), _flags(probe.stops), 0, rows, num_warps=1)
+        probe = TalkerCudaKStepState.allocate(rows, 1, device)
+        sampled = torch.zeros(rows, dtype=torch.long, device=device)
+        advance_frame(probe, sampled, 0, eos_token_id)
+        build_stop_rows(torch.empty((rows, 2), dtype=dtype, device=device), probe.stops, 0)
         torch.cuda.current_stream(device).synchronize()
     except Exception as exc:
         logger.warning("Talker fused codec-frame state disabled after a kernel failure: %s", exc)

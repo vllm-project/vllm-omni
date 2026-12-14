@@ -1,13 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""MiniCPM-o CUDA HiFT: float16 conv stack, channels-last residual conv2d.
-
-The residual convs read channels-last weights as height-1 conv2d, Snake runs a
-channel-contiguous Triton kernel, and everything else (f0, source, STFT/ISTFT,
-exp/sin epilogue) keeps the checkpoint dtype. Submodules are replaced -- never
-methods or hooks -- and ``enable`` declines anything but a real non-causal,
-folded, float32 HiFTGenerator on CUDA outside training.
-"""
+"""Mixed-precision HiFT convolutions for MiniCPM-o CUDA inference."""
 
 import torch
 import torch.nn as nn
@@ -42,7 +35,7 @@ _KERNEL = _snake_kernel if HAS_TRITON else None
 
 
 def _channel_inner(x: torch.Tensor) -> bool:
-    """Whether ``(B, C, T)`` is stored with ``C`` innermost, i.e. dense BTC."""
+    """Whether ``(B, C, T)`` is stored with ``C`` innermost."""
     _, channels, length = x.shape
     return x.stride() == (channels * length, 1, channels)
 
@@ -91,12 +84,7 @@ class _Snake(nn.Module):
 
 
 class _Conv(nn.Module):
-    """A folded Conv1d as a height-1 conv2d over a channels-last float16 weight.
-
-    ``groups`` and ``dilation`` follow the source layer, and ``out_dtype`` also
-    restores row-major order, so conv_post hands the checkpoint dtype back to
-    the exp/sin epilogue and the ISTFT.
-    """
+    """Use a height-one channels-last convolution and restore FP32 at conv_post."""
 
     def __init__(self, conv: nn.Conv1d, out_dtype: torch.dtype | None = None):
         super().__init__()
@@ -121,37 +109,8 @@ class _Conv(nn.Module):
         return out if self.out_dtype is None else out.to(self.out_dtype).contiguous()
 
 
-class _Upsample(nn.Module):
-    """A folded ConvTranspose1d in float16; its width layout needs no change."""
-
-    def __init__(self, up: nn.ConvTranspose1d):
-        super().__init__()
-        self.stride, self.padding = up.stride[0], up.padding[0]
-        self.output_padding, self.dilation, self.groups = up.output_padding[0], up.dilation[0], up.groups
-        self.weight = nn.Parameter(up.weight.detach().half())
-        self.bias = None if up.bias is None else nn.Parameter(up.bias.detach().half())
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.conv_transpose1d(
-            x.half(),
-            self.weight,
-            self.bias,
-            self.stride,
-            self.padding,
-            self.output_padding,
-            self.groups,
-            self.dilation,
-        )
-
-
 def _eligible(hift) -> bool:
-    """A real non-causal generator, folded, float32, on CUDA and not training.
-
-    ``enable`` reads each weight once, so a live weight norm makes it decline:
-    the copy would go stale the moment the parametrization recomputed it. The
-    folded conv2d only knows static zero padding, so ``padding="same"`` or a
-    non-zero ``padding_mode`` is declined rather than silently changed.
-    """
+    """Only copy folded inference weights with static zero padding."""
     if type(hift) is not HiFTGenerator or hift.training:
         return False
     parameter = next(hift.parameters(), None)
@@ -175,8 +134,7 @@ def _eligible(hift) -> bool:
 def _apply(hift) -> None:
     """Replace the conv stack's submodules; ``ResBlock.forward`` is not touched."""
     with torch.inference_mode(False), torch.no_grad():
-        for index, up in enumerate(hift.ups):
-            hift.ups[index] = _Upsample(up)
+        hift.ups.half()
         for index, conv in enumerate(hift.source_downs):
             hift.source_downs[index] = _Conv(conv)
         for block in (*hift.resblocks, *hift.source_resblocks):
@@ -187,9 +145,7 @@ def _apply(hift) -> None:
                     snakes[index] = _Snake(snake)
         hift.conv_pre = _Conv(hift.conv_pre)
         hift.conv_post = _Conv(hift.conv_post, out_dtype=torch.float32)
-    hift.eval()
-    for parameter in hift.parameters():
-        parameter.requires_grad_(False)
+    hift.eval().requires_grad_(False)
 
 
 def enable(hift) -> bool:

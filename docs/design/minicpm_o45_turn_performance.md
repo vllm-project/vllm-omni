@@ -629,9 +629,8 @@ generators; seeded requests still require an admitted request id.
 ## Reference reuse across concurrent bursts
 
 The Code2Wav backend keeps a runtime reference cache of 4 unless a deployment
-sets `token2wav_runtime_prompt_cache_size`. The shared CUDA duplex deployment
-raises that target to 16 and the CUDA turn deployment to 768 per replica.
-Each retained entry keeps its
+sets `token2wav_runtime_prompt_cache_size`. The CUDA deployment raises that
+target to 16. Each retained entry keeps its
 temporary reference WAV and cached speech tokens, speaker embedding and mel
 features. Unowned, unpinned entries are evicted when the total exceeds the
 target. Active requests and prefetch pins keep their existing ownership rules
@@ -642,8 +641,8 @@ English SeedTTS requests use nine different references, so a capacity of four
 cannot retain the full warmed set. Fresh references still require extraction;
 a warm-reference speedup does not establish cold-reference performance.
 Override `token2wav_runtime_prompt_cache_size` in connector `extra` to trade
-retention memory and temporary-file space for reuse. Lower this value for
-workloads with little reuse or limited temporary storage.
+retention memory and temporary-file space for reuse. The backend default remains
+four; the CUDA deployment sets it to 16 in connector `extra`.
 
 On CUDA, the reference encoder can replay a startup graph when the prompt
 width, device, precision and position tables match. A partial batch occupies
@@ -674,7 +673,7 @@ The sampler uses the existing per-request random draws.
 
 Compared `4dc28a45f8` with only `token2wav_runtime_prompt_cache_size` changed
 from 4 to 16. Same reserved NVIDIA L20X GPU 1, vLLM 0.32.0, Torch 2.13.0+cu130,
-MPS and Torch speaker backend; all three stages stay on MRv2. This historical measurement used an overlay; CUDA duplex now sets 16 and CUDA turn sets 768.
+MPS and Torch speaker backend; all three stages stay on MRv2. This historical measurement used an overlay; the CUDA deployment now sets 16.
 
 Fixed English SeedTTS order, C16/N16, 16 warmup requests per startup, five
 measured rounds per startup, two independent starts per configuration.
@@ -766,9 +765,9 @@ latency/throughput tradeoff, rather than a universally optimal scheduler setting
 Refill coalescing only considers near-full K-step batches with one or two free
 slots and at least eight running requests. C16 cannot exercise this guard with
 a 64-request Talker capacity; a capacity-16 comparison must confirm that it fires.
-Each Code2Wav replica targets 16 idle reference entries in the shared CUDA
-duplex profile and 768 in CUDA turn. CPU background reference extraction
-remains off in both profiles.
+Each replica retains up to 16 idle reference features; CPU background reference
+extraction remains off. These settings are shared by
+automatic deployment selection and the turn YAML, without a tuning overlay.
 The realtime session admission limit remains 16, independently of the HTTP
 stage queues. HTTP Seed-TTS RTF and realtime duplex busy RTF measure different
 workloads and must be validated separately.

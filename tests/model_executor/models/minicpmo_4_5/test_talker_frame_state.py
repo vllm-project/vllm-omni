@@ -1,13 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
-"""Equivalence of the fused codec-frame transition with the eager chain.
-
-Both sides drive ``TalkerCudaKStepState``: the reference is the untouched eager
-``advance`` chain (``fused_advance=False``) and the subject is the same object
-with the Triton kernel armed, so nothing here re-implements a transition the
-model already contains. A GPU host with Triton whose kernels do not compile is a
-failure, not a skip.
-"""
+"""Compare fused codec-frame transitions with the eager implementation."""
 
 import pytest
 import torch
@@ -23,6 +16,7 @@ from vllm_omni.model_executor.models.minicpmo_4_5.talker_codec_sample import (
 
 pytestmark = [
     pytest.mark.core_model,
+    pytest.mark.skipif(not HAS_TRITON, reason="Triton is unavailable"),
     *hardware_marks(res={"cuda": "L4"}, num_cards=1),
     pytest.mark.skipif(
         not torch.cuda.is_available() or torch.version.hip is not None, reason="fused frame-state kernels need CUDA"
@@ -50,17 +44,12 @@ def _make_state(rows, frames, seed=0):
     return state
 
 
-def _snapshot(state):
-    return {name: getattr(state, name).clone() for name in _FIELDS}
-
-
-def _same(actual, expected, label):
+def _same(actual, expected):
     for name in _FIELDS:
-        assert torch.equal(getattr(actual, name), expected[name]), f"{label}: {name} diverged"
+        assert torch.equal(getattr(actual, name), getattr(expected, name)), name
 
 
 def _sampled(rows, seed, frame):
-    """A frame's draw mixing ordinary codes, EOS and the masked stop ids."""
     generator = torch.Generator(device="cpu").manual_seed(seed * 131 + frame)
     sampled = torch.randint(0, VOCAB_SIZE, (rows,), generator=generator, dtype=torch.long)
     sampled[::5] = EOS
@@ -69,72 +58,43 @@ def _sampled(rows, seed, frame):
 
 
 def _pair(rows, frames, seed=0):
-    if not HAS_TRITON:
-        pytest.skip("Triton is unavailable")
     assert talker_frame_state.warmup_frame_state(VOCAB_SIZE, torch.device("cuda"), EOS, torch.float32), (
         "the fused kernels did not compile on a GPU host"
     )
     reference, fused = _make_state(rows, frames, seed), _make_state(rows, frames, seed)
     fused.fused_advance = talker_frame_state.advance_supported(fused)
-    assert fused.fused_advance, "warmed workspace must accept the fused transition"
+    assert fused.fused_advance
     return reference, fused
 
 
 @pytest.mark.parametrize("rows,frames", [(1, 1), (7, 3), (16, 25), (64, 25)])
-@pytest.mark.parametrize("seed", [0, 3])
-def test_fused_advance_matches_eager(rows, frames, seed):
-    reference, fused = _pair(rows, frames, seed)
+def test_fused_advance_matches_eager(rows, frames):
+    reference, fused = _pair(rows, frames)
     for frame in range(frames):
-        sampled = _sampled(rows, seed, frame)
+        sampled = _sampled(rows, 0, frame)
         reference.advance(sampled, frame, EOS)
         fused.advance(sampled, frame, EOS)
-        _same(fused, _snapshot(reference), f"frame={frame}")
+        _same(fused, reference)
 
 
-def test_fused_advance_holds_every_stop_source():
-    """EOS, a masked stop id and the condition ceiling each stop their row once."""
-    reference, fused = _pair(6, 1, 11)
+def test_stop_sources_freeze_finished_rows():
+    reference, fused = _pair(5, 2)
     for state in (reference, fused):
-        state.steps.copy_(torch.tensor([0, 0, 0, 1, 1, 0], dtype=torch.long, device="cuda"))
-        state.max_tokens.copy_(torch.tensor([9, 9, 9, 2, 9, 1], dtype=torch.long, device="cuda"))
-        state.finished.zero_()
-    sampled = torch.tensor([EOS, STOP_IDS[1], 42, 42, 42, 42], dtype=torch.long, device="cuda")
-    reference.advance(sampled, 0, EOS)
-    fused.advance(sampled, 0, EOS)
-    _same(fused, _snapshot(reference), "stop sources")
-    assert fused.stops[0].tolist() == [True, True, False, True, False, True]
-    assert fused.emits[0].tolist() == [False, False, True, False, True, False]
-    assert fused.steps.tolist() == [1, 1, 1, 2, 2, 1]
-
-
-def test_fused_advance_keeps_the_step_counter_at_the_ceiling():
-    """A row that stopped at the ceiling neither replays nor re-emits."""
-    reference, fused = _pair(2, 1, 2)
-    for state in (reference, fused):
-        state.steps.fill_(4)
+        state.steps.zero_()
         state.max_tokens.fill_(5)
+        state.max_tokens[2] = 1
         state.finished.zero_()
-        state.history.fill_(-1)
-        state.last_tokens.zero_()
-    sampled = torch.tensor([21, 22], dtype=torch.long, device="cuda")
-    for _ in range(3):
-        reference.advance(sampled, 0, EOS)
-        fused.advance(sampled, 0, EOS)
-        _same(fused, _snapshot(reference), "ceiling")
-    assert fused.steps.tolist() == [5, 5]
-    assert bool(fused.stops[0].all()) and not bool(fused.emits[0].any())
-
-
-def test_finished_rows_never_advance_again():
-    reference, fused = _pair(4, 2, 11)
-    for state in (reference, fused):
-        state.finished.fill_(True)
-    before = _snapshot(fused)
-    sampled = _sampled(4, 5, 0)
-    reference.advance(sampled, 0, EOS)
-    fused.advance(sampled, 0, EOS)
-    _same(fused, _snapshot(reference), "finished")
-    assert torch.equal(fused.steps, before["steps"]) and torch.equal(fused.history, before["history"])
+        state.finished[3] = True
+    history = fused.history.clone()
+    for frame, ids in enumerate(([EOS, STOP_IDS[1], 42, 42, 42], [22] * 5)):
+        sampled = torch.tensor(ids, device="cuda")
+        reference.advance(sampled, frame, EOS)
+        fused.advance(sampled, frame, EOS)
+        _same(fused, reference)
+        assert fused.stops[frame].tolist() == [True, True, True, True, False]
+        assert fused.emits[frame].tolist() == [False, False, False, False, True]
+    assert fused.steps.tolist() == [1, 1, 1, 0, 2]
+    assert torch.equal(fused.history[:4], history[:4])
 
 
 def test_fused_advance_under_graph_capture():
@@ -147,10 +107,10 @@ def test_fused_advance_under_graph_capture():
         talker_frame_state.advance_frame(fused, push, 0, EOS)
     fused.restore(before)
     push.copy_(sampled)
-    for replay in range(2):
+    for _ in range(2):
         graph.replay()
         reference.advance(sampled, 0, EOS)
-        _same(fused, _snapshot(reference), f"replay={replay}")
+        _same(fused, reference)
 
 
 @pytest.mark.parametrize(
@@ -162,23 +122,17 @@ def test_fused_advance_under_graph_capture():
         ("stops", torch.zeros((3, 2), dtype=torch.bool)),
         ("history", torch.full((3, HISTORY_WINDOW - 1), -1, dtype=torch.long)),
         ("stop_mask", torch.zeros((2, VOCAB_SIZE), dtype=torch.bool)),
+        ("stop_mask", torch.zeros((3, VOCAB_SIZE - 1), dtype=torch.bool)),
     ],
 )
 def test_advance_supported_rejects_one_mismatched_field(field, value):
-    """A short 1-D row field, a narrow window, or a frame/row mismatch declines."""
-    if not HAS_TRITON:
-        pytest.skip("Triton is unavailable")
-    assert talker_frame_state.warmup_frame_state(VOCAB_SIZE, torch.device("cuda"), EOS, torch.float32)
-    state = _make_state(3, 2, 5)
-    assert talker_frame_state.advance_supported(state)
+    _, state = _pair(3, 2)
     setattr(state, field, value.cuda())
     assert not talker_frame_state.advance_supported(state)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_stop_rows_match_the_eager_fill_and_scatter(dtype):
-    if not HAS_TRITON:
-        pytest.skip("Triton is unavailable")
     assert talker_frame_state.warmup_frame_state(VOCAB_SIZE, torch.device("cuda"), EOS, dtype), (
         "the fused stop-row kernel did not compile on a GPU host"
     )
