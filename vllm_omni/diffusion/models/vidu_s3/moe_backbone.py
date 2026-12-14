@@ -15,7 +15,9 @@ import torch.distributed as dist
 from torch import Tensor, nn
 from torch.nn import functional as F
 
+from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.experimental.ar_diffusion.kv_cache.segmented import ARDiffusionSegmentedKVState
+from vllm_omni.platforms import current_omni_platform
 
 from .kernels.moe_gemm import ExpertRouting, dispatch
 from .kernels.rope import RotaryPhases, apply_rotary, temporal_rotary, video_rotary
@@ -883,6 +885,19 @@ class MoEAttention(nn.Module):
         size = dist.get_world_size(tp_group) if tp_group is not None else 1
         self.heads, self.head_dim = heads // size, hidden // heads
         self.head_start = self.heads * (dist.get_rank(tp_group) if tp_group is not None else 0)
+        self._attention = (
+            None
+            if current_omni_platform.is_npu()
+            else Attention(
+                self.heads,
+                self.head_dim,
+                causal=False,
+                softmax_scale=self.head_dim**-0.5,
+                role="vidu_s3.backbone",
+                role_category="self",
+                skip_sequence_parallel=True,
+            )
+        )
         linear = W4A8Linear
         self.x_qkv = linear(hidden, 3 * hidden // size, bias=False, dtype=torch.bfloat16)
         self.x_proj = linear(hidden, hidden, bias=False, dtype=torch.bfloat16)
@@ -920,16 +935,12 @@ class MoEAttention(nn.Module):
                 if self.c_proj is not None:
                     self.c_proj.tp_partition = "row"
 
-    @staticmethod
-    def attend(q: Tensor, k: Tensor, v: Tensor) -> Tensor:
-        """SDPA over ``[batch, tokens, heads, head_dim]``.
-
-        ``F.scaled_dot_product_attention`` expects ``[batch, heads, tokens,
-        head_dim]``; the caller holds the checkpoint layout, so the middle two
-        axes are swapped here and back on the result.
-        """
-        out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
-        return out.transpose(1, 2)
+    def attend(self, q: Tensor, k: Tensor, v: Tensor) -> Tensor:
+        """Attention over ``[batch, tokens, heads, head_dim]``."""
+        if q.device.type == "npu" or self._attention is None:
+            out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2))
+            return out.transpose(1, 2)
+        return self._attention(q, k, v)
 
     def avatar(
         self,
@@ -965,16 +976,31 @@ class MoEAttention(nn.Module):
         else:
             ck, cv = caption_kv
         identity = self.r_embed.weight[0].to(q.dtype)
-        q = apply_rotary(self.q_layernorm(q), pos.video) + identity
-        k = apply_rotary(self.k_layernorm(raw_k), pos.video) + identity
-        aq = apply_rotary(self.a_q_layernorm(aq), pos.audio)
-        ak = apply_rotary(self.a_k_layernorm(raw_ak), pos.audio)
+        q = (
+            apply_rotary(q, pos.video, norm_weight=self.q_layernorm.weight, apply_norm=True, norm_bf16_gain=True)
+            + identity
+        )
+        k = (
+            apply_rotary(raw_k, pos.video, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True)
+            + identity
+        )
+        aq = apply_rotary(aq, pos.audio, norm_weight=self.a_q_layernorm.weight, apply_norm=True, norm_bf16_gain=True)
+        ak = apply_rotary(
+            raw_ak, pos.audio, norm_weight=self.a_k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
+        )
         video_keys, video_values, audio_keys, audio_values = [], [], [], []
         if history:
             hk, hv, hak, history_audio_value = (torch.cat(parts) for parts in zip(*history))
-            video_keys.append(apply_rotary(self.k_layernorm(hk), pos.history_video) + identity)
+            video_keys.append(
+                apply_rotary(
+                    hk, pos.history_video, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
+                )
+                + identity
+            )
             video_values.append(hv)
-            hak = apply_rotary(self.a_k_layernorm(hak), pos.history_audio)
+            hak = apply_rotary(
+                hak, pos.history_audio, norm_weight=self.a_k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
+            )
             video_keys.append(hak)
             video_values.append(history_audio_value)
             audio_keys.append(hak)
@@ -990,13 +1016,23 @@ class MoEAttention(nn.Module):
             refs = gather_sequence(refs, ref_counts, self.tp_group)
             rq, rk, rv = (x.contiguous() for x in self.x_qkv(refs).unflatten(-1, shape).unbind(-2))
             identity = self.r_embed(pos.reference_ids).to(rk.dtype).unsqueeze(1)
-            rk = apply_rotary(self.k_layernorm(rk), pos.references) + identity
+            rk = (
+                apply_rotary(
+                    rk, pos.references, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True
+                )
+                + identity
+            )
             if reference_pending is not None:
                 reference_pending.append((rk, rv))
             video_keys.append(rk)
             video_values.append(rv)
             if self.c_proj is not None:
-                rq = apply_rotary(self.q_layernorm(rq), pos.references) + identity
+                rq = (
+                    apply_rotary(
+                        rq, pos.references, norm_weight=self.q_layernorm.weight, apply_norm=True, norm_bf16_gain=True
+                    )
+                    + identity
+                )
                 # Keep each image's Q quantization boundary, as in RIST2V.
                 outputs = [self.attend(query[None], rk[None], rv[None])[0] for query in rq.split(pos.reference_sizes)]
                 ref_out = self.x_proj(heads_to_sequence(torch.cat(outputs), ref_counts, self.tp_group).flatten(1))
@@ -1028,8 +1064,12 @@ class MoEAttention(nn.Module):
                 self.tp_group,
             )
             rq, rk, rv = (x.contiguous() for x in rqkv.unbind(-2))
-            rq = apply_rotary(self.q_layernorm(rq), rope, fused=True)
-            rk = apply_rotary(self.k_layernorm(rk), rope, fused=True)
+            rq = apply_rotary(
+                rq, rope, norm_weight=self.q_layernorm.weight, apply_norm=True, norm_bf16_gain=True, fused=True
+            )
+            rk = apply_rotary(
+                rk, rope, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True, fused=True
+            )
             # Segment rotations intentionally happen in BF16 after spatial RoPE.
             ref_queries.append(apply_rotary(rq, reference_segment, low_precision=True))
             ref_keys.append(apply_rotary(rk, reference_segment, low_precision=True))
@@ -1078,14 +1118,20 @@ class MoEAttention(nn.Module):
         q, k, v = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
         del qkv
         normalized_k = self.k_layernorm(k)
-        q = apply_rotary(self.q_layernorm(q), pos.video, fused=True)
+        q = apply_rotary(
+            q, pos.video, norm_weight=self.q_layernorm.weight, apply_norm=True, norm_bf16_gain=True, fused=True
+        )
         k = apply_rotary(normalized_k, pos.video, fused=True)
         if source is not None:
             qkv = self.x_qkv(gather_sequence(source, counts, self.tp_group))
             sq, sk, sv = (x.contiguous() for x in qkv.unflatten(-1, shape).unbind(-2))
             del qkv
-            sq = apply_rotary(self.q_layernorm(sq), pos.video, fused=True)
-            sk = apply_rotary(self.k_layernorm(sk), pos.video, fused=True)
+            sq = apply_rotary(
+                sq, pos.video, norm_weight=self.q_layernorm.weight, apply_norm=True, norm_bf16_gain=True, fused=True
+            )
+            sk = apply_rotary(
+                sk, pos.video, norm_weight=self.k_layernorm.weight, apply_norm=True, norm_bf16_gain=True, fused=True
+            )
             sq = apply_rotary(sq, pos.source_segment, low_precision=True)
             sk = apply_rotary(sk, pos.source_segment, low_precision=True)
         if source is None:
