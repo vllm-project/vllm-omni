@@ -54,7 +54,14 @@ def tensor_version(tensor: torch.Tensor) -> int | None:
 def comparison_snapshot(
     source: torch.Tensor, version: int | None, *, immutable_accelerator_source: bool = False
 ) -> torch.Tensor | None:
-    """Snapshot versionless sources unless their owner guarantees immutability."""
+    """Snapshot versionless sources unless their owner guarantees immutability.
+
+    The owner contract for ``immutable_accelerator_source=True``: the source is
+    request-owned, non-CPU, and *replaced* — not mutated in place — when the
+    prompt changes (the pipeline assigns a fresh tensor from
+    ``encode_prompt``). Reuse for such sources is decided by object identity,
+    metadata and projection revision alone, with no value comparison.
+    """
     if version is not None or (immutable_accelerator_source and source.device.type != "cpu"):
         return None
     return source.detach().clone()
