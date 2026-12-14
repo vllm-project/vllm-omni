@@ -22,21 +22,6 @@ from vllm_omni.diffusion.offloader.config import resolve_offload
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
-@pytest.mark.parametrize("size", [2, 4])
-def test_head_shard_preserves_projection_and_scales(size):
-    heads, width = 8, 4
-    generator = torch.Generator().manual_seed(11925)
-    weight = torch.randint(-16, 16, (16, 3 * heads * width), generator=generator).float()
-    scale = torch.rand(3 * heads * width, generator=generator)
-    tokens = torch.randint(-8, 8, (32, 16), generator=generator).float()
-    reference = (tokens @ weight * scale).reshape(len(tokens), 3, heads, width)
-    for rank in range(size):
-        local = rank_head_slice(weight, heads, rank, size, width)
-        local_scale = rank_head_slice(scale, heads, rank, size, width)
-        result = (tokens @ local * local_scale).reshape(len(tokens), 3, heads // size, width)
-        torch.testing.assert_close(result, reference.chunk(size, dim=2)[rank], rtol=0, atol=0)
-
-
 @pytest.mark.parametrize(
     ("change", "expected"),
     [
@@ -53,20 +38,17 @@ def test_head_shard_preserves_projection_and_scales(size):
         ({"use_hsdp": True}, False),
     ],
 )
-@pytest.mark.parametrize("components", [["text_encoder"], ["dit", "text_encoder"]])
-def test_strict_ulysses_policy(change, expected, components, tmp_path):
+def test_strict_ulysses_policy(change, expected, tmp_path):
     config = OmniDiffusionConfig(
         model=str(tmp_path),
         model_class_name="MiniMaxH3Pipeline",
         enforce_eager=True,
         parallel_config=DiffusionParallelConfig(ulysses_degree=2),
-        diffusion_offload_config={"mode": "layer", "components": components},
+        diffusion_offload_config={"mode": "layer", "components": ["text_encoder"]},
     )
     for name, value in change.items():
         setattr(config.parallel_config, name, value)
-    assert supports_input_exchange(config, resolve_offload(config), "int8", "Ascend910_9392") is (
-        expected and "dit" not in components
-    )
+    assert supports_input_exchange(config, resolve_offload(config), "int8", "Ascend910_9392") is expected
 
 
 @pytest.mark.parametrize(
@@ -80,6 +62,11 @@ def test_strict_ulysses_policy(change, expected, components, tmp_path):
         ({"lora_path": "adapter"}, "int8", "Ascend910_9392"),
         ({"additional_config": {"minimax_h3_sp_input_exchange": False}}, "int8", "Ascend910_9392"),
         ({"additional_config": {"minimax_h3_file_backed_offload": True}}, "int8", "Ascend910_9392"),
+        (
+            {"diffusion_offload_config": {"mode": "layer", "components": ["dit", "text_encoder"]}},
+            "int8",
+            "Ascend910_9392",
+        ),
         (
             {
                 "diffusion_offload_config": {
@@ -270,8 +257,10 @@ def _check_group_decisions(rank, group):
         torch.testing.assert_close(strategy.post_attention(heads, ctx), q)
 
 
-@pytest.mark.parametrize(("tp", "sp"), [(1, 2), (1, 4), (2, 2)])
-def test_project_gathers_scales_once_per_layer_and_rope_once_per_forward(monkeypatch, tp, sp):
+@pytest.mark.parametrize(
+    ("tp", "sp", "rank"), [(tp, sp, rank) for tp, sp in [(1, 2), (1, 4), (2, 2)] for rank in range(sp)]
+)
+def test_project_preserves_head_shards_and_reuses_rope(monkeypatch, tp, sp, rank):
     from vllm_omni.diffusion.models.minimax_h3.npu import sp_input_exchange as mod
 
     group = object()
@@ -284,6 +273,8 @@ def test_project_gathers_scales_once_per_layer_and_rope_once_per_forward(monkeyp
     exchange = InputExchange(rope)
     exchange.group = group
     gathered = []
+    full_rows = (x + torch.arange(sp)[:, None]).to(torch.int8)
+    token_scales = torch.arange(sp).float() + 2
 
     def gather(local, pg):
         assert pg is group
@@ -292,8 +283,10 @@ def test_project_gathers_scales_once_per_layer_and_rope_once_per_forward(monkeyp
 
     def matmul(rows, weight, scale, *, pertoken_scale, output_dtype):
         assert output_dtype == x.dtype
-        assert torch.equal(pertoken_scale, torch.arange(sp).float() + 2)
-        assert torch.equal(rows, (x + torch.arange(sp)[:, None]).to(torch.int8))
+        assert torch.equal(pertoken_scale, token_scales)
+        assert torch.equal(rows, full_rows)
+        assert torch.equal(weight, layer.qkv_proj.weight.view(4, 3, sp, -1)[:, :, rank].reshape(4, -1))
+        assert torch.equal(scale, layer.qkv_proj.weight_scale.view(3, sp, -1)[:, rank].flatten())
         return ((rows.float() @ weight.float()) * scale * pertoken_scale[:, None]).to(x.dtype)
 
     def split(y, qn, kn, table, eps, **kwargs):
@@ -304,19 +297,13 @@ def test_project_gathers_scales_once_per_layer_and_rope_once_per_forward(monkeyp
     ops = SimpleNamespace(npu_dynamic_quant=lambda t: (t.to(torch.int8), torch.tensor([2.0])), npu_quant_matmul=matmul)
     monkeypatch.setitem(sys.modules, "torch_npu", ops)
     monkeypatch.setattr(dist, "get_world_size", lambda pg: sp)
-    monkeypatch.setattr(dist, "get_rank", lambda pg: sp - 1)
+    monkeypatch.setattr(dist, "get_rank", lambda pg: rank)
     monkeypatch.setattr(mod, "_gather_rows", gather)
     monkeypatch.setattr(mod, "fused_qkv_split_norm_rope", split)
-    ref = matmul(
-        gather(x.to(torch.int8), group),
-        layer.qkv_proj.weight,
-        layer.qkv_proj.weight_scale,
-        pertoken_scale=torch.arange(sp).float() + 2,
-        output_dtype=x.dtype,
-    ).reshape(sp, 3, heads, 128)
-    gathered.clear()
+    projected = full_rows.float() @ layer.qkv_proj.weight.float()
+    ref = (projected * layer.qkv_proj.weight_scale * token_scales[:, None]).to(x.dtype).reshape(sp, 3, heads, 128)
     for _ in range(2):
         q, k, v, pg = exchange.project(layer, x)
         assert pg is group
-        torch.testing.assert_close(torch.stack((q, k, v), dim=1), ref[:, :, -local_heads:], rtol=0, atol=0)
+        torch.testing.assert_close(torch.stack((q, k, v), dim=1), ref.chunk(sp, dim=2)[rank], rtol=0, atol=0)
     assert len(gathered) == 5 and sum(t is rope for t in gathered) == 1
