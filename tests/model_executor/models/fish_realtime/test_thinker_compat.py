@@ -267,3 +267,20 @@ def test_flashinfer_gdn_install_skipped_for_mtp_and_prefix_caching(monkeypatch):
         assert m_ok.enable_fused_gdn_decode is False
         assert installed == [m_ok]
         installed.clear()
+
+
+def test_import_vllm_omni_defers_streaming_parser_and_patches_on_import():
+    """Importing vllm_omni must not eagerly load vllm.parser / openai_harmony, yet still patch on first import."""
+    import subprocess
+    import sys
+
+    code = (
+        "import sys; "
+        "import vllm_omni; "
+        "assert 'vllm.parser.engine.streaming_parser_engine' not in sys.modules, 'streaming_parser_engine loaded eagerly'; "
+        "assert 'openai_harmony' not in sys.modules, 'openai_harmony loaded eagerly'; "
+        "from vllm.parser.engine import streaming_parser_engine as spe; "
+        "assert getattr(spe._build_drop_info, '_omni_drop_info_cached', False) is True"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

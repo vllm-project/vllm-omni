@@ -921,8 +921,11 @@ def _patch_weak_ref_tensors_dict_payloads() -> None:
 _patch_weak_ref_tensors_dict_payloads()
 
 
-def _patch_streaming_parser_drop_info_cache() -> None:
-    """Cache vLLM's streaming parser special-token drop-info compilation.
+_STREAMING_PARSER_ENGINE_MODULE = "vllm.parser.engine.streaming_parser_engine"
+
+
+def _apply_streaming_parser_drop_info_cache(spe: Any) -> None:
+    """Wrap ``spe._build_drop_info`` with a bounded LRU cache (idempotent).
 
     vLLM's ``_build_drop_info`` compiles one pattern per unused special token
     every time a streaming parser is instantiated. For vocabularies with
@@ -932,11 +935,6 @@ def _patch_streaming_parser_drop_info_cache() -> None:
     parser's full terminal/preserve configuration so mutations invalidate
     automatically without retaining tokenizer references.
     """
-    try:
-        from vllm.parser.engine import streaming_parser_engine as spe
-    except ImportError:
-        return
-
     original = getattr(spe, "_build_drop_info", None)
     if not callable(original) or getattr(original, "_omni_drop_info_cached", False):
         return
@@ -993,6 +991,62 @@ def _patch_streaming_parser_drop_info_cache() -> None:
     _cached_build_drop_info.cache_info = _cached_compile.cache_info  # type: ignore[attr-defined]
     _cached_build_drop_info.cache_clear = _cached_compile.cache_clear  # type: ignore[attr-defined]
     spe._build_drop_info = _cached_build_drop_info
+
+
+class _StreamingParserPatchLoader:
+    """Loader wrapper that applies the drop-info cache right after module exec."""
+
+    def __init__(self, wrapped: Any) -> None:
+        self._wrapped = wrapped
+
+    def create_module(self, spec: Any) -> Any:
+        create = getattr(self._wrapped, "create_module", None)
+        return create(spec) if callable(create) else None
+
+    def exec_module(self, module: Any) -> None:
+        self._wrapped.exec_module(module)
+        _apply_streaming_parser_drop_info_cache(module)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._wrapped, name)
+
+
+class _StreamingParserPatchFinder:
+    """Defer patching ``streaming_parser_engine`` until it is actually imported.
+
+    Importing ``vllm.parser`` eagerly from ``vllm_omni.patch`` pulls in
+    ``openai_harmony`` (a Rust cdylib with a PT_TLS segment) on every
+    ``import vllm_omni``, which can push unrelated CUDA/cuDNN test processes
+    over glibc's dynamic TLS slotinfo limit.
+    """
+
+    def find_spec(self, fullname: str, path: Any, target: Any = None) -> Any:
+        if fullname != _STREAMING_PARSER_ENGINE_MODULE:
+            return None
+        try:
+            sys.meta_path.remove(self)
+        except ValueError:
+            pass
+        for finder in list(sys.meta_path):
+            find_spec = getattr(finder, "find_spec", None)
+            if not callable(find_spec):
+                continue
+            spec = find_spec(fullname, path, target)
+            if spec is not None:
+                if spec.loader is not None and not isinstance(spec.loader, _StreamingParserPatchLoader):
+                    spec.loader = _StreamingParserPatchLoader(spec.loader)
+                return spec
+        return None
+
+
+def _patch_streaming_parser_drop_info_cache() -> None:
+    """Cache vLLM's streaming parser special-token drop-info compilation lazily."""
+    spe = sys.modules.get(_STREAMING_PARSER_ENGINE_MODULE)
+    if spe is not None:
+        _apply_streaming_parser_drop_info_cache(spe)
+        return
+    if not any(isinstance(f, _StreamingParserPatchFinder) for f in sys.meta_path):
+        sys.meta_path.insert(0, _StreamingParserPatchFinder())  # type: ignore[arg-type]
 
 
 _patch_streaming_parser_drop_info_cache()
