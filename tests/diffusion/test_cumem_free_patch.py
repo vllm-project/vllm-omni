@@ -8,6 +8,8 @@ block through ``_python_free_callback``. Blocks already swept by
 C extension can release, instead of raising and poisoning later frees.
 """
 
+from types import SimpleNamespace
+
 import pytest
 from vllm.device_allocator import AllocationData
 from vllm.device_allocator import cumem as cumem_module
@@ -22,8 +24,10 @@ EMPTY_HANDLE: tuple[int, int, int, list[int]] = (*HANDLE[:3], [])
 PTR = HANDLE[2]
 
 
-@pytest.fixture(params=["module", "class"])
+@pytest.fixture(params=["module", "class", "native"])
 def allocator_api(request, monkeypatch):
+    if request.param == "native":
+        return (CuMemAllocator, "_") if hasattr(CuMemAllocator, "_unmap_and_release") else (cumem_module, "")
     for name in ("unmap_and_release", "create_and_map", "release_cpu_backup"):
         hook = getattr(CuMemAllocator, "_" + name, None)
         if hook is None:
@@ -207,3 +211,37 @@ def test_patch_installation_is_idempotent(allocator, allocator_api):
 
     assert CuMemAllocator._python_free_callback is callback
     assert getattr(owner, prefix + "unmap_and_release") is unmap
+
+
+@pytest.mark.parametrize("allocator_api", ["native"], indirect=True)
+def test_native_trim_preserves_swept_handle(allocator):
+    allocator, is_rocm = allocator
+    allocator.pointer_to_data[PTR] = AllocationData(HANDLE, "weights")
+    pool = SimpleNamespace(snapshot=lambda: [{"address": PTR, "allocated_size": 0}])
+
+    allocator._trim(pool)
+
+    assert allocator.pointer_to_data == {}
+    assert allocator.__dict__["_omni_swept_handles"] == {PTR: HANDLE}
+    assert allocator._python_free_callback(PTR) == (EMPTY_HANDLE if is_rocm else HANDLE)
+    assert allocator.calls == [("unmap", HANDLE)] + ([] if is_rocm else [("map", HANDLE)])
+
+
+def test_missing_backup_helper_preserves_free_and_shutdown(allocator, allocator_api, monkeypatch):
+    allocator, _ = allocator
+    owner, prefix = allocator_api
+    monkeypatch.delattr(owner, prefix + "release_cpu_backup", raising=False)
+    monkeypatch.setattr(CuMemAllocator, "_python_free_callback", lambda self, ptr: None)
+    omni_patch._patch_cumem_free_callback_cuda()
+    backup = object()
+    free_data = AllocationData(HANDLE, "weights", cpu_backup_tensor=backup)
+    allocator.pointer_to_data[PTR] = free_data
+
+    assert allocator._python_free_callback(PTR) == HANDLE
+    assert free_data.cpu_backup_tensor is None
+    shutdown_data = AllocationData(HANDLE, "weights", cpu_backup_tensor=backup)
+    allocator.pointer_to_data[PTR] = shutdown_data
+    assert omni_patch.release_cumem_allocations_for_shutdown(allocator) == HANDLE[1]
+    assert shutdown_data.cpu_backup_tensor is None
+    assert allocator.get_current_usage() == 0
+    assert allocator.calls == [("unmap", HANDLE)]
