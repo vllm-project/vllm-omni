@@ -13,6 +13,7 @@
 #   * Stage 0 uses the existing platform graph defaults.
 #     Stage 1 defaults to false so Code2Wav can use its inner cudagraph;
 #     set true to disable that path in eager mode.
+pipeline: qwen3_tts_2stage
 async_chunk: true
 
 connectors:

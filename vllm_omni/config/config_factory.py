@@ -394,7 +394,7 @@ class StageConfigFactory:
             user_deploy_config,
         )
         if deploy_config_pipe is not None:
-            return deploy_config_pipe
+            return cls._reconcile_qwen3_tts_explicit_deploy(deploy_config_pipe, user_deploy_config)
 
         # Pipeline isn't set in the yaml spec, so we need infer it ourselves.
         if model_type and model_type in OMNI_PIPELINES:
@@ -409,7 +409,7 @@ class StageConfigFactory:
                 ),
             )
             if pipeline_cfg is not None:
-                return pipeline_cfg
+                return cls._reconcile_qwen3_tts_explicit_deploy(pipeline_cfg, user_deploy_config)
 
         if hf_config is not None:
             if model_type is not None:
@@ -441,8 +441,34 @@ class StageConfigFactory:
                     if isinstance(pipeline_cfg, PipelineConfig) and hf_archs.intersection(
                         pipeline_cfg.hf_architectures
                     ):
-                        return pipeline_cfg
+                        return cls._reconcile_qwen3_tts_explicit_deploy(pipeline_cfg, user_deploy_config)
         return None
+
+    @staticmethod
+    def _reconcile_qwen3_tts_explicit_deploy(
+        pipeline_cfg: PipelineConfig,
+        user_deploy_config: DeployConfig | None,
+    ) -> PipelineConfig:
+        """Preserve two-stage resolution for standalone Qwen3-TTS deploy YAMLs without stream decode.
+
+        Saved copies of pre-change ``qwen3_tts.yaml`` omit both ``pipeline`` and
+        ``talker_stream_decode``. Auto-selecting the single-stage CUDA default
+        for them would skip loading ``qwen3_tts_fused_single_gpu.yaml`` and fail
+        the Talker's ``talker_stream_decode=True`` startup guard.
+        """
+        if user_deploy_config is None:
+            return pipeline_cfg
+        from vllm_omni.model_executor.models.qwen3_tts.pipeline import (
+            _QWEN3_TTS_CUDA_DEFAULT_PIPELINE,
+            QWEN3_TTS_PIPELINE,
+            deploy_config_requests_stream_decode,
+        )
+
+        if pipeline_cfg is _QWEN3_TTS_CUDA_DEFAULT_PIPELINE and not deploy_config_requests_stream_decode(
+            user_deploy_config
+        ):
+            return QWEN3_TTS_PIPELINE
+        return pipeline_cfg
 
     @classmethod
     def _get_deploy_override_pipe_config(

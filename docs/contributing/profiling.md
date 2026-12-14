@@ -359,7 +359,7 @@ PROFILE='{"profiler":"torch","torch_profiler_dir":"/tmp/qwen3_tts_profile",'\
 '"torch_profiler_use_gzip":true,"torch_profiler_dump_cuda_time_total":true}'
 
 vllm serve Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice --omni \
-  --deploy-config vllm_omni/deploy/qwen3_tts_high_concurrency.yaml \
+  --deploy-config vllm_omni/deploy/qwen3_tts.yaml \
   --stage-overrides "{\"0\":{\"profiler_config\":$PROFILE},\"1\":{\"profiler_config\":$PROFILE}}"
 ```
 

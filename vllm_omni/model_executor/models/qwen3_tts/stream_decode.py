@@ -42,9 +42,9 @@ def talker_stream_decode_enabled(vllm_config: VllmConfig) -> bool:
         and not vllm_config.cache_config.enable_prefix_caching
     ):
         raise ValueError(
-            "talker_stream_decode requires CUDA, MRv2, async_chunk=True, TP=PP=1, "
-            "an in-process worker and enable_prefix_caching=False; "
-            "use qwen3_tts_fused_single_gpu.yaml"
+            "talker_stream_decode (qwen3_tts_fused_single_gpu.yaml) requires CUDA, MRv2, "
+            "async_chunk=True, TP=PP=1, an in-process worker and enable_prefix_caching=False; "
+            "pass --deploy-config vllm_omni/deploy/qwen3_tts.yaml for the two-stage pipeline"
         )
     if Predictor._parse_bool_config(extra.get("talker_first_audio")):
         raise ValueError("talker_stream_decode and talker_first_audio are mutually exclusive")

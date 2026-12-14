@@ -105,16 +105,17 @@ def _single_stage_server(stage_id: int, run_level: str) -> OmniServer:
     return OmniServer(MODEL, serve_args, env_dict=params.env_dict)
 
 
-# Exercise the throughput path in the existing L4 lane with smaller capacities.
-# The production H200 profile retains its own admission and graph buckets.
+# Exercise the cached-predictor + streaming audio path in the L4/MI325 lane
+# with smaller capacities.
 _FAST_PATH_STAGE_CONFIG = modify_stage_config(
-    get_deploy_config_path("qwen3_tts_high_concurrency_single_gpu.yaml"),
+    get_deploy_config_path("qwen3_tts.yaml"),
     updates={
-        # The temporary overlay lives outside deploy/, so anchor its parent.
-        "base_config": get_deploy_config_path("qwen3_tts_high_concurrency_b2.yaml"),
-        "cuda_mps": False,
+        "connectors.connector_of_shared_memory.extra.code_predictor_kv_cache": True,
+        "connectors.connector_of_shared_memory.extra.code_predictor_fused_sampling": True,
         "connectors.connector_of_shared_memory.extra.decode_batch_max_size": 2,
         "connectors.connector_of_shared_memory.extra.decode_cudagraph_batch_sizes": [1, 2],
+        "connectors.connector_of_shared_memory.extra.decode_time_major_conv": True,
+        "connectors.connector_of_shared_memory.extra.decode_cudnn_benchmark": True,
         "stages": {
             0: {
                 "max_num_seqs": 4,
@@ -338,3 +339,44 @@ def test_run_rejects_edited_stage_input_and_keeps_serving(omni_server, edit: dic
 
     assert edited.status_code == 400
     requests.post(url, json=next_request, timeout=300).raise_for_status()
+
+
+default_cuda_fused_server_params = [
+    pytest.param(
+        OmniServerParams(
+            model=MODEL,
+            stage_config_path=None,
+            server_args=["--trust-remote-code"],
+        ),
+        id="default_cuda_fused",
+    )
+]
+
+
+def _default_pipeline_is_single_stage() -> bool:
+    from vllm_omni.config.pipeline_registry import resolve_pipeline_config
+
+    pipeline = resolve_pipeline_config("qwen3_tts")
+    return pipeline is not None and len(pipeline.stages) == 1
+
+
+@pytest.mark.advanced_model
+@pytest.mark.tts
+@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@pytest.mark.skipif(
+    not _default_pipeline_is_single_stage(),
+    reason="Default single-stage Qwen3-TTS pipeline requires a >= 32 GiB CUDA GPU",
+)
+@pytest.mark.parametrize("omni_server", default_cuda_fused_server_params, indirect=True)
+def test_default_cuda_single_stage_streaming_speech(omni_server, online_client, run_level: str) -> None:
+    """Exercise the default >= 32 GiB CUDA single-stage pipeline without an explicit deploy config."""
+    request_config = {
+        "model": omni_server.model,
+        "input": get_prompt(),
+        "voice": "vivian",
+        "stream": True,
+        "stream_format": "audio",
+        "response_format": "wav",
+        **codec_budget(run_level),
+    }
+    online_client.send_audio_speech_request(request_config)
