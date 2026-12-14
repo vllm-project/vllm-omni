@@ -44,6 +44,7 @@ _ARCH_TO_MODEL_TYPE: dict[str, str] = {
     "IndexTTS2TalkerForConditionalGeneration": "indextts2",
     "IndexTTS25S2MelDecoder": "indextts2_5",
     "IndexTTS25TalkerForConditionalGeneration": "indextts2_5",
+    "MagentaRT3ForConditionalGeneration": "magenta_realtime_3",
     "MisoTTSTalkerForConditionalGeneration": "miso_tts",
     "MisoTTSMimiDecoder": "miso_tts",
     "OmniVoiceModel": "omnivoice",
@@ -65,7 +66,7 @@ _ARCH_TO_MODEL_TYPE: dict[str, str] = {
 # Model types whose official Hub repo ships no config.json, so
 # ``_patch_empty_hf_config`` writes one for a Hub id as well as for a local
 # directory instead of letting transformers fail on the missing file.
-_CONFIG_LESS_MODEL_TYPES: frozenset[str] = frozenset({"chatterbox", "miso_tts"})
+_CONFIG_LESS_MODEL_TYPES: frozenset[str] = frozenset({"chatterbox", "magenta_realtime_3", "miso_tts"})
 
 # Model types whose local bundles may hold only checkpoint files; a missing
 # config.json is patched for a local directory only.
@@ -121,6 +122,7 @@ def _register_omni_hf_configs() -> None:
         from vllm_omni.transformers_utils.configs.chatterbox import ChatterboxConfig
         from vllm_omni.transformers_utils.configs.cosyvoice3 import CosyVoice3Config
         from vllm_omni.transformers_utils.configs.glm_tts import GLMTTSConfig
+        from vllm_omni.transformers_utils.configs.magenta_realtime_3 import MagentaRealtime3Config
         from vllm_omni.transformers_utils.configs.ming3_audio import (
             BailingMoeV3AudioConfig,
         )
@@ -163,6 +165,7 @@ def _register_omni_hf_configs() -> None:
         ("voxcpm2", VoxCPM2Config),
         ("chatterbox", ChatterboxConfig),
         ("realtime_venus_omni", RealtimeVenusOmniConfig),
+        ("magenta_realtime_3", MagentaRealtime3Config),
     ]:
         try:
             AutoConfig.register(model_type, config_cls)

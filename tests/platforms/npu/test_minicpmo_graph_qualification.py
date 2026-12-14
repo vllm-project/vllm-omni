@@ -2,9 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 """Prefill and decode graphs must qualify against the reference path."""
 
-import asyncio
 from contextlib import nullcontext
-from unittest.mock import AsyncMock, Mock
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -15,18 +15,35 @@ pytest.importorskip("vllm_ascend")
 from vllm.config import CUDAGraphMode
 
 from tests.helpers.mark import hardware_marks
-from vllm_omni.platforms.npu.worker import prefill_graph, prefill_startup, talker_batched_decode, talker_fused_decode
+from vllm_omni.platforms.npu.models import (
+    minicpmo_talker_batched_decode as talker_batched_decode,
+)
+from vllm_omni.platforms.npu.models import (
+    minicpmo_talker_fused_decode as talker_fused_decode,
+)
+from vllm_omni.platforms.npu.worker import prefill_graph
 
 pytestmark = [pytest.mark.core_model, pytest.mark.omni, *hardware_marks(res={"npu": "A3"}, num_cards=1)]
 
 
+def test_prefill_rejects_flash_attention_v3_metadata():
+    # FA3 can have the same single-request shape without guaranteeing a fresh KV cache.
+    metadata = SimpleNamespace(
+        num_actual_tokens=128,
+        max_query_len=128,
+        causal=True,
+        slot_mapping=torch.arange(128),
+        scheduler_metadata={},
+    )
+    assert not prefill_graph._supports_prefill_graph({"layer": metadata}, 128)
+
+
 @pytest.mark.parametrize("mismatch", [None, "hidden", "kv"])
-@pytest.mark.parametrize("thinker", [False, True], ids=["talker", "thinker-ngram"])
-def test_startup_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch, thinker):
-    marker = tmp_path / "prefill"
-    lengths = prefill_graph.THINKER_STARTUP_LENGTHS if thinker else prefill_graph.TALKER_STARTUP_LENGTHS
-    prefix = prefill_graph.THINKER_STARTUP_PREFIX if thinker else prefill_graph.TALKER_STARTUP_PREFIX
-    length = lengths.start
+@pytest.mark.parametrize(
+    ("thinker", "length", "bucket"),
+    [(False, 7, 32), (False, 33, 64), (True, prefill_graph.THINKER_PREFILL_LENGTHS.start, None)],
+)
+def test_prefill_qualifies_before_replay(monkeypatch, mismatch, thinker, length, bucket):
     output = torch.ones(length, 4, dtype=torch.bfloat16)
     cache = torch.zeros_like(output)
     metadata = Mock(
@@ -40,6 +57,7 @@ def test_startup_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch
     )
 
     def reference(**kwargs):
+        assert context.skip_compiled is not thinker
         cache.fill_(2 if mismatch == "kv" else 1)
         return output
 
@@ -66,14 +84,18 @@ def test_startup_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch
         is_dummy=False,
         num_tokens=length,
         num_tokens_after_padding=length,
-        req_ids=[f"{prefix}0"],
+        req_ids=["ordinary-request"],
     )
+
+    captures = []
 
     class Graph:
         skip_compiled = False
 
         def __init__(self, *args, **kwargs):
-            self.hidden = output + (1 if mismatch == "hidden" else 0)
+            bucket = kwargs["bucket"]
+            captures.append(bucket)
+            self.hidden = torch.ones(bucket or length, 4, dtype=output.dtype) + (1 if mismatch == "hidden" else 0)
             self.kv = [("layer", cache)]
             self.metadata = {"layer": metadata}
             self.graph = Mock()
@@ -84,6 +106,7 @@ def test_startup_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch
             pass
 
     monkeypatch.setattr(prefill_graph, "PrefillGraph", Graph)
+    monkeypatch.setattr(prefill_graph, "_talker_bucket_fits_kv", lambda *_: True)
     context = Mock(slot_mapping={}, attn_metadata={"layer": metadata}, skip_compiled=False)
     monkeypatch.setattr(prefill_graph, "get_forward_context", lambda: context)
     monkeypatch.setattr(torch.npu, "Stream", lambda: None)
@@ -92,19 +115,58 @@ def test_startup_prefill_qualifies_before_replay(tmp_path, monkeypatch, mismatch
     if thinker:
         inputs["input_ids"] = torch.arange(length)
     descriptor = Mock(cg_mode=CUDAGraphMode.NONE)
-    assert prefill_graph.run_prefill(runner, inputs, batch, descriptor, startup_path=marker, thinker=thinker) is None
-    marker.touch()
-    first = prefill_graph.run_prefill(runner, inputs, batch, descriptor, startup_path=marker, thinker=thinker)
+    options = {"thinker": thinker}
+    first = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
     assert first is output and model.call_count == 1
-    marker.unlink()
-    second = prefill_graph.run_prefill(runner, inputs, batch, descriptor, startup_path=marker, thinker=thinker)
+    assert captures == [bucket]
+    assert context.skip_compiled is False
+    second = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
     if mismatch:
-        assert runner._exact_prefill_disabled and second is None
+        if not thinker:
+            assert runner._disabled_prefill_buckets == {bucket}
+        else:
+            assert runner._exact_prefill_disabled
+        assert second is None
         assert not runner._exact_prefill_passed
     else:
         assert runner._exact_prefill_passed == {length}
         assert torch.equal(second, output) and second.data_ptr() != output.data_ptr()
         assert model.call_count == 1
+        if not thinker:
+            next_length = length + 1
+            metadata.actual_seq_lengths_q = [next_length]
+            metadata.num_actual_tokens = next_length
+            metadata.slot_mapping = torch.arange(next_length)
+            batch.num_tokens = next_length
+            batch.num_tokens_after_padding = next_length
+            output = torch.ones(next_length, 4, dtype=torch.bfloat16)
+            cache = torch.zeros_like(output)
+            runner._exact_prefill_graphs[bucket].kv = [("layer", cache)]
+            inputs.update(inputs_embeds=output, positions=torch.arange(next_length))
+            assert prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options) is output
+            assert captures == [bucket]
+            assert context.skip_compiled is False
+            replay = prefill_graph.run_prefill(runner, inputs, batch, descriptor, **options)
+            assert torch.equal(replay, output)
+            assert replay.data_ptr() != runner._exact_prefill_graphs[bucket].hidden.data_ptr()
+            assert model.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("size", "bucket", "page_size", "sequence_length", "fits"),
+    [
+        (7, 32, 128, 7, True),
+        (33, 64, 32, 33, True),
+        (7, 32, 16, 7, False),
+        (7, 32, 128, 8, False),
+    ],
+)
+def test_talker_bucket_padding_requires_owned_kv_page(size, bucket, page_size, sequence_length, fits):
+    cache = torch.empty(2, page_size, 1, 4)
+    impl = Mock(spec=prefill_graph.OmniStaticShapeAttentionBackendImpl, key_cache=cache)
+    metadata = {"layer": Mock(seq_lens_list=[sequence_length])}
+    layers = {"layer": Mock(impl=impl)}
+    assert prefill_graph._talker_bucket_fits_kv(metadata, layers, size, bucket) is fits
 
 
 def test_thinker_prefill_shapes_share_the_worker_pool(monkeypatch):
@@ -127,57 +189,6 @@ def test_thinker_prefill_shapes_share_the_worker_pool(monkeypatch):
 
     pool_handle.assert_called_once_with()
     assert [call.kwargs for call in capture.call_args_list] == [{"pool": pool, "stream": warmup}] * 2
-
-
-@pytest.mark.asyncio
-async def test_talker_prefill_cold_pair_and_timeout_cleanup(tmp_path, monkeypatch):
-    marker = tmp_path / "talker"
-    engine = Mock()
-    engine.model_config.hf_config.tts_config = {"llm_dim": 4}
-    engine.get_tokenizer = AsyncMock(return_value=Mock(encode=Mock(return_value=[1, 2])))
-    engine.default_sampling_params_list = [None, None]
-    limits = []
-
-    async def wait_for(drain, timeout):
-        drain.close()
-        limits.append(timeout)
-        if len(limits) == 3:
-            raise asyncio.TimeoutError
-
-    error = Mock()
-    monkeypatch.setattr(prefill_startup, "asyncio", Mock(wait_for=wait_for, TimeoutError=asyncio.TimeoutError))
-    monkeypatch.setattr(prefill_startup.logger, "error", error)
-    with pytest.raises(asyncio.TimeoutError):
-        await prefill_startup._precapture_talker_prefill(engine, marker)
-
-    assert limits == [180, 180, 30]
-    assert not marker.exists()
-    error.assert_called_once()
-    _, request_id, elapsed, limit = error.call_args.args
-    assert request_id == f"{prefill_graph.TALKER_STARTUP_PREFIX}1-0"
-    assert elapsed >= 0 and limit == 30
-
-
-@pytest.mark.asyncio
-async def test_shared_prefill_startup_runs_once_and_waits_for_completion(tmp_path, monkeypatch):
-    entered = asyncio.Event()
-    finish = asyncio.Event()
-    calls = []
-
-    async def warmup(engine):
-        calls.append(engine)
-        entered.set()
-        await finish.wait()
-
-    monkeypatch.setattr(prefill_startup, "_run_prefill_precapture", warmup)
-    first = asyncio.create_task(prefill_startup.precapture_prefill("first", shared_dir=str(tmp_path)))
-    await asyncio.wait_for(entered.wait(), timeout=5)
-    second = asyncio.create_task(prefill_startup.precapture_prefill("second", shared_dir=str(tmp_path)))
-    await asyncio.sleep(0)
-    assert not second.done()
-    finish.set()
-    await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
-    assert calls == ["first"]
 
 
 @pytest.mark.parametrize("matches", [False, True])
@@ -241,12 +252,12 @@ def test_compact_projection_uses_wide_frame_positions(rows, frame):
     [
         (2, 512, None, "turn", None),
         (8, 256, None, "turn", None),
-        (12, 256, "half", "turn", None),
-        (13, 256, "half", "turn", None),
+        (12, 256, "alternate", "turn", None),
+        (13, 256, "alternate", "turn", None),
         (14, 256, None, "turn", None),
         (14, 256, "half", "duplex", None),
-        (14, 256, "half", "turn", None),
-        (16, 512, None, "turn", None),
+        (14, 256, "alternate", "turn", None),
+        (16, None, None, "turn", None),
         (8, 256, None, "turn", "hidden"),
         (16, 256, None, "turn", "kv"),
     ],
@@ -264,8 +275,8 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
     runner.vllm_config = Mock(
         cache_config=Mock(block_size=128),
         additional_config={
-            "minicpmo_talker_wide_graph_capacity": wide_capacity,
-            "minicpmo_talker_replica_route": replica_route,
+            "wide_decode_graph_max_context": wide_capacity,
+            "replica_routing_policy": replica_route,
         },
     )
     runner.model_config = Mock(max_model_len=512, session_mode=session_mode)
@@ -278,7 +289,7 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
         "positions": torch.arange(tokens),
     }
 
-    if rows == 12 or (13 <= rows <= 14 and (replica_route, session_mode) != ("half", "turn")):
+    if rows == 12 or (13 <= rows <= 14 and (replica_route, session_mode) != ("alternate", "turn")):
         assert talker_batched_decode.prepare(runner, None, inputs, batch, 16) is None
         return
     if rows > 8 and wide_capacity == 256:
@@ -292,7 +303,7 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
             self.slots = torch.arange(rows)
             self.kv = kv
             if rows > 8:
-                assert args[-3:] == (rows, wide_capacity, tokens)
+                assert args[-3:] == (rows, wide_capacity or 512, tokens)
 
         def prepare_step(self, *args):
             pass
@@ -324,3 +335,11 @@ def test_compact_batch_checks_the_entire_kstep(monkeypatch, rows, wide_capacity,
         assert reference.call_count == 16
     else:
         assert not runner._talker_compact_ready and runner._talker_compact_rejected
+
+
+@pytest.mark.parametrize(
+    ("length", "bucket"),
+    [(6, None), (7, 32), (32, 32), (33, 64), (64, 64), (65, None)],
+)
+def test_talker_prefill_bucket_rounds_live_lengths(length, bucket):
+    assert prefill_graph.talker_prefill_bucket(length) == bucket
