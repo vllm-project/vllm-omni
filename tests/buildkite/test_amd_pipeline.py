@@ -4691,7 +4691,12 @@ def test_qwen3_tts_nightly_splits_c1_latency_from_throughput_and_stress() -> Non
         assert step["depends_on"] == "amd-build"
         assert step["mirror_hardwares"] == ["amdproduction"]
         assert step["timeout_in_minutes"] == 180
-        assert step["source_file_dependencies"] == ["tts_qwen3_tts_perf", "rocm_tts_perf_runner"]
+        assert step["source_file_dependencies"] == [
+            "tts_qwen3_tts_perf",
+            "rocm_tts_perf_runner",
+            "ci_rocm",
+            "omni_gpu_workers",
+        ]
         assert step["env"] == {
             "MIOPEN_FIND_MODE": "FAST",
             "VLLM_ALLOW_LONG_MAX_MODEL_LEN": "1",
@@ -4765,7 +4770,7 @@ def test_minicpmo_accuracy_nightly_jobs_block_on_one_gpu() -> None:
         assert step["agent_pool"] == "mi300_1"
         assert step["mirror_hardwares"] == ["amdproduction"]
         assert step["timeout_in_minutes"] == 180
-        assert step["source_file_dependencies"] == "omni_minicpmo_4_5_accuracy"
+        assert step["source_file_dependencies"] == ["omni_minicpmo_4_5_accuracy", "ci_rocm", "omni_gpu_workers"]
         assert step["artifact_paths"] == [f"artifacts/{artifact}/**/*"]
         assert step["env"]["ROCM_E2E_TIMEOUT_MINUTES"] == "165"
         commands = "\n".join(step["commands"])
@@ -4870,7 +4875,7 @@ def test_qwen_image_21_accuracy_nightly_splits_the_qualified_case(case: str, gra
     assert step["agent_pool"] == "mi300_1"
     assert step["mirror_hardwares"] == ["amdproduction"]
     assert step["timeout_in_minutes"] == 180
-    assert step["source_file_dependencies"] == "diffusion_qwen_image_21_accuracy"
+    assert step["source_file_dependencies"] == ["diffusion_qwen_image_21_accuracy", "ci_rocm"]
     commands = "\n".join(step["commands"])
     assert "full_model and diffusion and rocm and MI325 and cards_1" in commands
     assert step["env"]["QWEN_IMAGE_21_CALIBRATE"] == "0"
@@ -4936,7 +4941,7 @@ def test_qwen_image_backend_similarity_is_one_blocking_nightly_job() -> None:
     assert step["agent_pool"] == "mi300_1"
     assert step["mirror_hardwares"] == ["amdproduction"]
     assert step["timeout_in_minutes"] == 180
-    assert step["source_file_dependencies"] == "diffusion_qwen_image_accuracy"
+    assert step["source_file_dependencies"] == ["diffusion_qwen_image_accuracy", "ci_rocm"]
     assert step["env"]["DIFFUSION_ATTENTION_BACKEND"] == "TORCH_SDPA"
     assert step["artifact_paths"] == ["artifacts/rocm-qwen-image-backend-similarity/**/*"]
     commands = "\n".join(step["commands"])
