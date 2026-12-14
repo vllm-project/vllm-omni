@@ -1445,8 +1445,10 @@ class MiniMaxH3Pipeline(
         if comfy_path is not None:
             if not isinstance(comfy_path, str) or not comfy_path:
                 raise ValueError("minimax_h3_comfy_fp8_path must be a local file path")
-            if not is_a5(self.device) or od_config.num_gpus != 1:
-                raise ValueError("Comfy FP8 requires one Ascend A5 device")
+            if not is_a5(self.device):
+                raise ValueError("Comfy FP8 requires Ascend A5")
+            if self.parallel_config.use_hsdp or od_config.num_gpus != self.parallel_config.ulysses_degree:
+                raise ValueError("Comfy FP8 requires --usp equal to --num-gpus and HSDP disabled")
             if (
                 modular
                 or self.partition != "fl2va"

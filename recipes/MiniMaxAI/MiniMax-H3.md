@@ -544,7 +544,7 @@ step path. Cache acceleration (`--cache-backend`) is not available in step mode.
 
 ### Comfy-Org pruned FP8 on Ascend A5
 
-For single-device T2VA, keep the native MiniMax-H3 FL2VA directory as the model. The [Comfy-Org checkpoint](https://huggingface.co/Comfy-Org/MiniMax-H3/blob/3a0baa48f785be7ad84a00f48428c207a7bafb96/diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors) replaces only the DiT. The text encoder, VAEs and RoPE frequencies still come from FL2VA.
+For T2VA, keep the native MiniMax-H3 FL2VA directory as the model. The [Comfy-Org checkpoint](https://huggingface.co/Comfy-Org/MiniMax-H3/blob/3a0baa48f785be7ad84a00f48428c207a7bafb96/diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors) replaces only the DiT. The text encoder, VAEs and RoPE frequencies still come from FL2VA.
 
 ```bash
 hf download Comfy-Org/MiniMax-H3 \
@@ -557,6 +557,13 @@ Add the following option to the FL2VA server command. Use the path visible to th
 ```bash
 --additional-config '{"minimax_h3_comfy_fp8_path":"weights/comfy/diffusion_models/minimax_h3_fl2va_pruned_fp8_scaled.safetensors"}'
 ```
+
+For multiple A5 devices, use Ulysses sequence parallelism. Set `--usp` to the device count and keep DiT tensor parallelism at 1 with HSDP disabled. Each rank needs access to the same checkpoint. For example, replace the single-device parallel options with one of these sets.
+
+| A5 devices | Server options |
+| --- | --- |
+| 4 | `--num-gpus 4 --usp 4 --ring 1 --text-encoder-tp-size 4 --vae-patch-parallel-size 4` |
+| 8 | `--num-gpus 8 --usp 8 --ring 1 --text-encoder-tp-size 8 --vae-patch-parallel-size 8` |
 
 Use the [four-step Turbo LoRA](#turbo-lora) as usual. Omit online quantization options. The attention projections and first MLP projection use the stored FP8 scales. The second MLP projection loads in BF16.
 

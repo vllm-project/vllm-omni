@@ -76,3 +76,24 @@ def test_reject_wrong_projection_dtype(checkpoint: Path) -> None:
     source = ComfyFP8Checkpoint(checkpoint, checkpoint.parent)
     with pytest.raises(ValueError, match="E4M3"):
         dict(source.adapt([("blocks.0.mlp.fc1.weight", torch.ones(1))]))
+
+
+@pytest.mark.parametrize("devices", [1, 4, 8])
+def test_comfy_ulysses_reaches_checkpoint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, devices: int) -> None:
+    from vllm_omni.diffusion.data import DiffusionParallelConfig, OmniDiffusionConfig
+    from vllm_omni.diffusion.models.minimax_h3 import pipeline_minimax_h3 as pipeline
+
+    model = tmp_path / "FL2VA"
+    model.mkdir()
+    (model / "model_index.json").write_text('{"_minimax_h3": {"partition": "fl2va"}}')
+    monkeypatch.setattr(pipeline, "get_local_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(pipeline, "is_a5", lambda device: True)
+    config = OmniDiffusionConfig(
+        model=str(model),
+        task_type="fl2va",
+        num_gpus=devices,
+        parallel_config=DiffusionParallelConfig(ulysses_degree=devices, text_encoder_tp_size=devices),
+        additional_config={"minimax_h3_comfy_fp8_path": str(tmp_path / "missing.safetensors")},
+    )
+    with pytest.raises(ValueError, match="must point to a local"):
+        pipeline.MiniMaxH3Pipeline(od_config=config)

@@ -127,7 +127,7 @@ and also rejects `null` child entries when this path is enabled. See the
 [MXFP8 guide](../../user_guide/quantization/mxfp8.md) for supported checkpoints
 and residency modes.
 
-The [MiniMax-H3 Comfy-Org FL2VA checkpoint](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3.md#comfy-org-pruned-fp8-on-ascend-a5) is a model-specific DiT replacement selected by `minimax_h3_comfy_fp8_path` in `additional_config`. On one Ascend A5, the H3 pipeline reads the serialized projection scales, restores the pruned time table and keeps the native encoder, VAEs and RoPE. It rejects simultaneous quantization overrides.
+The [MiniMax-H3 Comfy-Org FL2VA checkpoint](https://github.com/vllm-project/vllm-omni/blob/main/recipes/MiniMaxAI/MiniMax-H3.md#comfy-org-pruned-fp8-on-ascend-a5) is a model-specific DiT replacement selected by `minimax_h3_comfy_fp8_path` in `additional_config`. On Ascend A5, Ulysses sequence parallelism splits tokens while each rank uses the same DiT weights and scales. The H3 pipeline reads the serialized projection scales, restores the pruned time table and keeps the native encoder, VAEs and RoPE. It rejects simultaneous quantization overrides.
 
 ## Online and pre-quantized checkpoints
 
