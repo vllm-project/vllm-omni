@@ -1579,12 +1579,12 @@ async def test_export_off_rejects_header_only_and_partial_frame_streams(mocker: 
     )
     odd_declared = bytearray(final_wav[:44])
     odd_declared[40:44] = (5).to_bytes(4, "little")
-    odd_declared = bytes(odd_declared) + b"\x00\x01\x00\x02\x00"
+    partial_frame_wav = bytes(odd_declared) + b"\x00\x01\x00\x02\x00"
     for name, wav_bytes, match in (
         ("finalized-header-only", final_wav[:44], "ended before delivering the declared data size"),
         ("finalized-one-byte", final_wav[:45], "ended before delivering the declared data size"),
         ("finalized-truncated", final_wav[:49], "ended before delivering the declared data size"),
-        ("partial-frame", odd_declared, "incomplete final PCM frame"),
+        ("partial-frame", partial_frame_wav, "incomplete final PCM frame"),
         (
             "placeholder-header-only",
             _create_wav_header(48000, 1, 16)[:44],
