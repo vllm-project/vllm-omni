@@ -3095,24 +3095,6 @@ class OrchestratorBase:
     ) -> Any:
         """Process a bypassing request's raw prompt with the input processor that also prepares the
         prompts forwarded to this stage, so the stage keeps a single multimodal cache sender."""
-        startup_marker = os.getenv("MINICPMO_NPU_TALKER_PREFILL_STARTUP")
-        if (
-            stage_id == 1
-            and startup_marker
-            and req_id.startswith("minicpmo-talker-startup-")
-            and os.path.isfile(startup_marker)
-            and self._next_stage_input_is_tokens(prompt)
-        ):
-            # A synthetic Talker handoff is already tokenized. Use the same
-            # constructor as a normal Thinker-to-Talker transfer.
-            request = await self._build_next_stage_request(
-                req_id,
-                stage_id,
-                prompt,
-                req_state.sampling_params_list[stage_id],
-                replica_id=replica_id,
-            )
-            return apply_omni_final_stage_metadata(request, req_state.final_stage_id)
         if replica_id is not None:
             prompt = await asyncio.to_thread(self._scope_stage_mm_cache_to_replica, stage_id, prompt, replica_id)
         request = await self._process_stage_inputs(
@@ -4486,11 +4468,15 @@ class Orchestrator(OrchestratorBase):
         )
 
     def _native_mrv2_receiver_stage(self, final_stage_id: int) -> int | None:
-        """First downstream stage up to ``final_stage_id`` that receives on MRv2's native data plane."""
+        """First downstream stage without native streaming-session support on MRv2.
+
+        A stage whose pipeline declares ``supports_duplex_mrv2`` owns a V2
+        streaming-prompt implementation, so resumable prompts may cross it.
+        """
         for stage_id in range(1, min(final_stage_id, len(self.stage_pools) - 1) + 1):
             vllm_config = getattr(self.stage_pools[stage_id], "stage_vllm_config", None)
             model_config = getattr(vllm_config, "model_config", None)
-            if uses_native_mrv2_data_plane(model_config):
+            if uses_native_mrv2_data_plane(model_config) and not getattr(model_config, "supports_duplex_mrv2", False):
                 return stage_id
         return None
 

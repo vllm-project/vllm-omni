@@ -84,6 +84,12 @@ from vllm_omni.benchmarks.data_modules.videomme_dataset import (
     VideoMMESampleRequest,
     resolve_videomme_local_root,
 )
+from vllm_omni.benchmarks.duplex.long_video_serving import (
+    attach_long_video,
+    finalize_long_video,
+    get_long_video_samples,
+    request_long_video,
+)
 from vllm_omni.benchmarks.duplex.omni_duplex_eval_serving import (
     OmniDuplexEvalSampleRequest,
     attach_duplex_eval,
@@ -761,6 +767,9 @@ def get_samples(args, tokenizer, **kwargs):
 
     if args.dataset_name == "realtime-video":
         return get_realtime_video_samples(args)
+    if args.dataset_name in {"ovo-bench", "videomme-streaming"}:
+        return get_long_video_samples(args)
+
     # Daily-Omni: explicit dataset name, or hf + matching path/hf-name
     is_daily_omni = args.dataset_name == "daily-omni" or (
         args.dataset_name == "hf" and _daily_omni_repo_from_args(args) is not None
@@ -3364,7 +3373,9 @@ async def _async_request_omniinteract(
     return output
 
 
-async def _async_request_duplex_eval(request: RequestFuncInput, *, pbar: tqdm | None) -> MixRequestFuncOutput:
+async def _async_request_duplex_eval(
+    request: RequestFuncInput, *, pbar: tqdm | None, backend: str = "openai-realtime-duplex"
+) -> MixRequestFuncOutput:
     from vllm_omni.benchmarks.duplex.omni_duplex_eval_runner import AdmissionMetrics, generate_sample
     from vllm_omni.clients.duplex import DuplexProtocolError, metric_mean
 
@@ -3406,6 +3417,7 @@ async def _async_request_duplex_eval(request: RequestFuncInput, *, pbar: tqdm | 
                         instructions=sample.instructions,
                         additional_headers=headers or None,
                         extra_body=dict(request.extra_body or {}),
+                        backend=backend,
                     ),
                     timeout=deadline,
                 )
@@ -3485,7 +3497,7 @@ async def _async_request_duplex_eval(request: RequestFuncInput, *, pbar: tqdm | 
         logger.error("Omni-DuplexEval Realtime request failed: %s", output.error)
     except Exception:
         output.error = traceback.format_exc()
-        logger.error("Omni-DuplexEval Realtime request failed: %s", output.error)
+        logger.error("Omni-DuplexEval %s request failed: %s", backend, output.error)
     output.duplex_admission_retries = admission.retry_count
     output.duplex_admission_wait_ms = admission.wait_ms
     output.latency = time.perf_counter() - output.start_time
@@ -3697,6 +3709,16 @@ async def async_request_openai_realtime_duplex(
     from vllm_omni.clients.duplex import summarize_session_request_metrics, wait_for_condition
 
     del session
+    if getattr(request_func_input, "long_video_sample", None) is not None:
+        headers = _get_headers()
+        _update_headers_common(headers, request_func_input)
+        return await request_long_video(
+            request_func_input,
+            MixRequestFuncOutput(),
+            headers=headers,
+            pbar=pbar,
+            total_timeout_s=_omni_request_timeout_s(),
+        )
     if getattr(request_func_input, "omniinteract_case", None) is not None:
         return await _async_request_omniinteract(request_func_input, pbar=pbar)
     if getattr(request_func_input, "duplex_eval_sample", None) is not None:
@@ -3883,6 +3905,23 @@ async def async_request_openai_realtime_duplex(
     return output
 
 
+async def async_request_openai_live(
+    request_func_input: RequestFuncInput,
+    session: aiohttp.ClientSession,
+    pbar: tqdm | None = None,
+) -> MixRequestFuncOutput:
+    """OpenAI Live ``/v1/live/sessions`` sessions; Omni-DuplexEval samples only."""
+    del session
+    if getattr(request_func_input, "duplex_eval_sample", None) is not None:
+        return await _async_request_duplex_eval(request_func_input, pbar=pbar, backend="openai-live")
+    output = MixRequestFuncOutput()
+    output.prompt_len = request_func_input.prompt_len
+    output.error = "--backend openai-live requires --dataset-name omni-duplex-eval"
+    if pbar:
+        pbar.update(1)
+    return output
+
+
 async def async_request_openai_realtime_chat(
     request_func_input: RequestFuncInput,
     session: aiohttp.ClientSession,
@@ -3941,6 +3980,9 @@ if "openai-audio-speech" not in OPENAI_COMPATIBLE_BACKENDS:
 ASYNC_REQUEST_FUNCS["openai-realtime-duplex"] = async_request_openai_realtime_duplex
 if "openai-realtime-duplex" not in OPENAI_COMPATIBLE_BACKENDS:
     OPENAI_COMPATIBLE_BACKENDS.append("openai-realtime-duplex")
+ASYNC_REQUEST_FUNCS["openai-live"] = async_request_openai_live
+if "openai-live" not in OPENAI_COMPATIBLE_BACKENDS:
+    OPENAI_COMPATIBLE_BACKENDS.append("openai-live")
 ASYNC_REQUEST_FUNCS["openai-realtime-tts"] = async_request_openai_realtime_duplex
 if "openai-realtime-tts" not in OPENAI_COMPATIBLE_BACKENDS:
     OPENAI_COMPATIBLE_BACKENDS.append("openai-realtime-tts")
@@ -4243,6 +4285,7 @@ async def benchmark(
     _attach_omniinteract_to_request_func_input(input_requests[0], test_input)
     attach_duplex_eval(input_requests[0], test_input)
     test_input = bind_realtime_video(input_requests[0], test_input)
+    attach_long_video(input_requests[0], test_input)
 
     if ready_check_timeout_sec > 0:
 
@@ -4446,6 +4489,7 @@ async def benchmark(
                 _attach_omniinteract_to_request_func_input(request, request_func_input)
                 attach_duplex_eval(request, request_func_input)
                 request_func_input = bind_realtime_video(request, request_func_input)
+                attach_long_video(request, request_func_input)
                 request_func_inputs.append(request_func_input)
                 tasks.append(
                     asyncio.create_task(
@@ -4497,6 +4541,7 @@ async def benchmark(
         )
         return {**video_result, **profile_status}
 
+    long_video_summary = await asyncio.to_thread(finalize_long_video, input_requests, outputs)
     duplex_eval_summary = await asyncio.to_thread(finalize_duplex_eval, input_requests, outputs)
     if duplex_eval_summary is not None:
         duplex_eval_summary.update(_duplex_retry_tally(outputs))
@@ -4676,24 +4721,27 @@ async def benchmark(
     ]
     if duplex_session_metrics:
         result["duplex_session_metrics"] = duplex_session_metrics
+        from vllm_omni.benchmarks.duplex_session_metrics import duplex_stream_metrics
+
+        result.update(duplex_stream_metrics(duplex_session_metrics))
+    if long_video_summary is not None:
         from vllm_omni.clients.duplex import distribution_summary
 
-        for session_key, result_key, digits in (
-            ("stream_ttft_ms", "duplex_stream_ttft_ms", 3),
-            ("stream_ttfp_ms", "duplex_stream_ttfp_ms", 3),
-            ("stream_rtf", "duplex_stream_rtf", 6),
+        result["long_video_qa"] = long_video_summary
+        print(
+            "\nVisual-session QA accuracy: "
+            f"{long_video_summary['correct']}/{long_video_summary['samples']} "
+            f"({long_video_summary['accuracy']:.2%})"
+        )
+        for key, label in (
+            ("query_ttft_ms", "Question-to-first-text (ms)"),
+            ("query_completion_ms", "Question-to-completion (ms)"),
+            ("pacing_max_lag_s", "Per-session max pacing lag (s)"),
         ):
-            values = [
-                float(value)
-                for metric in duplex_session_metrics
-                if isinstance((value := metric.get(session_key)), int | float)
-                and not isinstance(value, bool)
-                and np.isfinite(value)
-                and value >= 0
-            ]
-            summary = distribution_summary(values, digits=digits)
-            if summary is not None:
-                result[result_key] = summary
+            values = [row[key] for row in long_video_summary["items"] if row.get(key) is not None]
+            if values:
+                result[f"long_video_{key}"] = distribution_summary(values, digits=3)
+                print(f"Mean {label}: {sum(values) / len(values):.3f}")
     if omniinteract_summary is not None:
         result["omniinteract"] = omniinteract_summary
     if duplex_eval_summary is not None:

@@ -179,6 +179,19 @@ def test_platform_uses_flat_settings_after_nested_extras(nested_first, with_defa
     assert resolved["additional_config"] == expected
 
 
+def test_empty_flat_platform_config_clears_nested_scheduling_options():
+    stage = {
+        "stage_id": 0,
+        "engine_extras": {"additional_config": {"generation_min_batch_size": 4}},
+        "additional_config": {},
+    }
+    deploy = DeployConfig(stages=[StageDeployConfig(stage_id=0)], platforms={"npu": {"stages": [stage]}})
+
+    resolved = _apply_platform_overrides(deploy, platform="npu").stages[0]
+
+    assert resolved.engine_extras["additional_config"] == {}
+
+
 def test_single_stage_streaming_capability_uses_central_async_resolver():
     from vllm_omni.config.stage_config import DeployConfig, _resolve_pipeline_async_chunk_enabled
     from vllm_omni.model_executor.models.qwen3_tts.pipeline import QWEN3_TTS_FUSED_PIPELINE
