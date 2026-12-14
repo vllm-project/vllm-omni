@@ -468,6 +468,27 @@ curl -X POST http://localhost:8091/v1/audio/voices \
   -F "speaker_description=warm narrator"
 ```
 
+## Asynchronous Jobs
+
+`POST /v1/audio/speech/jobs` accepts the speech generation parameters and returns an `id` with `status: queued` immediately. Submit a non-streaming request with `stream=false` and `stream_format` omitted. `response_format` selects the saved audio format, including WAV, PCM, FLAC, MP3, or Opus.
+
+```bash
+curl http://localhost:8000/v1/audio/speech/jobs \
+  -H 'Content-Type: application/json' \
+  -d '{"input":"Hello from vLLM-Omni.","response_format":"wav"}'
+
+curl http://localhost:8000/v1/audio/speech/jobs/SPEECH_ID
+curl -L http://localhost:8000/v1/audio/speech/jobs/SPEECH_ID/content -o speech.wav
+```
+
+Poll until `status` is `completed` before downloading. Jobs follow the video's `queued`, `in_progress`, `completed`, and `failed` states. Diffusion TTS uses the diffusion scheduler's start event. AR TTS has no equivalent admission event, so `in_progress` means the serving layer has handed the request to generation. `progress` becomes 100 after the complete audio file is saved; intermediate percentages are unavailable. Speech validation, automatic generation retries, and encoding use the existing speech serving implementation.
+
+The status record's `output_headers` preserves the generated audio's available sample rate, channel count, duration, truncation, usage, and word timestamp headers. The download response also includes these headers.
+
+`GET /v1/audio/speech/jobs` lists jobs using `after`, `limit`, and `order`. `DELETE /v1/audio/speech/jobs/SPEECH_ID` aborts the current engine request, including a retry, and removes the task and output. A cancellation that has not finished within the bounded wait returns 409 and can be retried. Failed status queries return the stored error's HTTP status with the task record. Downloads return 404 for missing or unfinished jobs and 422 for failed jobs.
+
+Like video jobs, speech jobs continue after client disconnect, require one API process, and keep metadata in memory. Server restarts lose task records and old IDs return 404. The shared `VLLM_OMNI_SERVER_STORAGE__PATH`, `FILE_TTL`, and `TTL_SWEEP_INTERVAL` settings control output storage and expiration. Successful expiration also removes the task record.
+
 ## Streaming Text Input (WebSocket)
 
 The `/v1/audio/speech/stream` WebSocket endpoint accepts text incrementally.

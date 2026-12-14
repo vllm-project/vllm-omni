@@ -92,6 +92,31 @@ Returns binary audio data with the appropriate `Content-Type` header:
 | `pcm` | `audio/pcm` |
 | `opus` | `audio/opus` |
 
+## Asynchronous Jobs
+
+Use `/v1/audio/generate/jobs` to submit a generation request and receive an ID without holding the connection open. It accepts the same JSON parameters as `/v1/audio/generate`. This is separate from text-to-speech jobs at `/v1/audio/speech/jobs`.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/v1/audio/generate/jobs` | Submit a job; returns `id` and `status=queued` |
+| GET | `/v1/audio/generate/jobs` | List jobs; supports `after`, `limit`, and `order` |
+| GET | `/v1/audio/generate/jobs/{job_id}` | Query status and errors |
+| GET | `/v1/audio/generate/jobs/{job_id}/content` | Download completed audio |
+| DELETE | `/v1/audio/generate/jobs/{job_id}` | Cancel or delete a job and its output |
+
+```bash
+job_id=$(curl -s http://localhost:8091/v1/audio/generate/jobs \
+    -H 'Content-Type: application/json' \
+    -d '{"input":"Rain on a window","audio_length":5,"response_format":"wav"}' | jq -r .id)
+curl -s "http://localhost:8091/v1/audio/generate/jobs/${job_id}"
+# Download after status becomes completed.
+curl -fL "http://localhost:8091/v1/audio/generate/jobs/${job_id}/content" -o rain.wav
+```
+
+States are `queued`, `in_progress`, `completed`, and `failed`. `in_progress` starts at diffusion scheduler admission; progress is best effort and becomes 100 after output storage succeeds. Failed queries return the task record with an appropriate HTTP error status. Downloading a running task returns 404; downloading a failed task returns 422. Deletion can return 409 while cancellation cleanup is still running; retry the deletion later.
+
+The task object is `audio`, and a successful deletion returns `audio.deleted`. Jobs use process-local metadata and require one API server process. Restarting the server loses their IDs; this API does not provide restart recovery. Stored output expiration also removes the associated metadata.
+
 ## Examples
 
 ### Basic Generation

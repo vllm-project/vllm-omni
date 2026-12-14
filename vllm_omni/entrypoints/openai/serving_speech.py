@@ -4,6 +4,7 @@
 import asyncio
 import base64
 import contextlib
+import copy
 import hashlib
 import io
 import json
@@ -45,6 +46,7 @@ from vllm_omni.config.speech_cache import SpeechCacheConfig
 from vllm_omni.config.stage_config import StagePipelineConfig
 from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin, StreamingAudioResampler
 from vllm_omni.entrypoints.openai.errors import InvalidPresetVoiceReferenceError, InvalidVoiceReferenceError
+from vllm_omni.entrypoints.openai.generation_jobs import MediaJobContext
 from vllm_omni.entrypoints.openai.protocol.audio import (
     AudioResponse,
     BatchSpeechRequest,
@@ -2915,6 +2917,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
     async def _create_diffusion_speech(
         self,
         request: OpenAICreateSpeechRequest,
+        job_context: MediaJobContext | None = None,
     ) -> Response:
         """Handle speech generation for pure diffusion TTS models (e.g. OmniVoice)."""
         from vllm_omni.outputs import OmniRequestOutput
@@ -2934,7 +2937,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             if validation_error:
                 raise ValueError(validation_error)
 
-            request_id = f"speech-{random_uuid()}"
+            request_id = job_context.job_id if job_context is not None else f"speech-{random_uuid()}"
             sampling_params_list = self._diffusion_engine.default_sampling_params_list
             if not sampling_params_list or not isinstance(sampling_params_list[0], OmniDiffusionSamplingParams):
                 raise TypeError("Diffusion speech stage 0 requires OmniDiffusionSamplingParams.")
@@ -2946,8 +2949,6 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 extra["seed"] = request.seed
 
             if extra:
-                import copy
-
                 sampling_params_list = copy.deepcopy(sampling_params_list)
                 sampling = sampling_params_list[0]
 
@@ -2994,6 +2995,11 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             )
             prepared = await adapter.build(request, sampling_params_list, has_inline_ref_audio)
             prompt = prepared.prompt
+            if job_context is not None:
+                sampling_params_list = copy.deepcopy(sampling_params_list)
+                for params in sampling_params_list:
+                    if isinstance(params, OmniDiffusionSamplingParams):
+                        params.emit_request_lifecycle = True
 
             self._log_request(
                 "Diffusion TTS speech request %s: model=%s voice_clone=%s",
@@ -3019,6 +3025,8 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
 
             final_output: OmniRequestOutput | None = None
             async for res in generator:
+                if job_context is not None and await job_context.consume_lifecycle(res):
+                    continue
                 final_output = res
 
             if final_output is None:
@@ -3064,6 +3072,8 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             )
 
         except asyncio.CancelledError:
+            if job_context is not None:
+                raise
             return self._diffusion_error_response("Client disconnected")
         except (EngineGenerateError, EngineDeadError):
             raise  # Propagate to the global Omni exception handler
@@ -3113,6 +3123,8 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         self,
         request: OpenAICreateSpeechRequest,
         raw_request: Request | None = None,
+        *,
+        job_context: MediaJobContext | None = None,
     ):
         """
         Create Speech API similar to OpenAI's API.
@@ -3157,14 +3169,16 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 return self._diffusion_error_response(
                     "word_timestamps is not supported by diffusion speech models.", status_code=400
                 )
-            return await self._create_diffusion_speech(request)
+            return await self._create_diffusion_speech(
+                request, **({"job_context": job_context} if job_context is not None else {})
+            )
 
         error_check_ret = await self._check_model(request)
         if error_check_ret is not None:
             logger.error("Error with model %s", error_check_ret)
             return error_check_ret
 
-        request_id = f"speech-{random_uuid()}"
+        request_id = job_context.job_id if job_context is not None else f"speech-{random_uuid()}"
         request_start_s = time.perf_counter()
         request_arrival_ts = (
             float(getattr(raw_request.state, "request_timestamp", time.time()))
@@ -3256,6 +3270,11 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
 
             collect: dict = {}
             usage_box: list[SpeechTokenUsage] = []
+            if job_context is not None:
+                # AR TTS has no diffusion scheduler admission event. Its
+                # in_progress state starts at the generation handoff.
+                await job_context.set_request_id(request_id)
+                await job_context.mark_started()
             try:
                 audio_bytes, media_type = await self._generate_audio_bytes(
                     request,
@@ -3275,6 +3294,8 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 retry_seed = int(random_uuid()[:8], 16)
                 retry_request = request.model_copy(update={"seed": retry_seed})
                 retry_request_id = f"speech-{random_uuid()}"
+                if job_context is not None:
+                    await job_context.set_request_id(retry_request_id)
                 collect.clear()
                 usage_box.clear()
                 logger.warning(
@@ -3329,6 +3350,8 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 bool(request.stream),
                 total_ms,
             )
+            if job_context is not None:
+                raise
             return self.create_error_response("Client disconnected")
         except (EngineGenerateError, EngineDeadError):
             total_ms = (time.perf_counter() - request_start_s) * 1000.0

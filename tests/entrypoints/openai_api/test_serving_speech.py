@@ -49,6 +49,7 @@ from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.entrypoints.omni_base import OmniEngineDeadError
 from vllm_omni.entrypoints.openai import api_server as api_server_module
 from vllm_omni.entrypoints.openai import serving_speech as serving_speech_module
+from vllm_omni.entrypoints.openai import stores
 from vllm_omni.entrypoints.openai.audio_utils_mixin import AudioMixin
 from vllm_omni.entrypoints.openai.errors import InvalidPresetVoiceReferenceError, InvalidVoiceReferenceError
 from vllm_omni.entrypoints.openai.protocol.audio import (
@@ -636,13 +637,13 @@ def test_app(mocker: MockerFixture, tmp_path, monkeypatch):
     # Skip TTS validation in tests (mock doesn't set up supported_speakers)
     speech_server._validate_tts_request = mocker.MagicMock(return_value=None)
 
-    # Patch the signature of create_speech to remove 'raw_request' for FastAPI route introspection
+    # Hide server-only context parameters from the test HTTP request schema.
     original_create_speech = speech_server.create_speech
     _ = mocker.MagicMock(side_effect=original_create_speech)
 
     sig = signature(original_create_speech)
 
-    new_parameters = [param for name, param in sig.parameters.items() if name != "raw_request"]
+    new_parameters = [param for name, param in sig.parameters.items() if name not in {"raw_request", "job_context"}]
 
     new_sig = Signature(parameters=new_parameters, return_annotation=sig.return_annotation)
 
@@ -930,7 +931,7 @@ async def test_server_worker_applies_speech_only_endpoint_restrictions(
     speech_handler.create_speech.assert_awaited_once()
     speech_handler.create_speech_batch.assert_awaited_once()
     speech_handler.shutdown.assert_called_once()
-    storage_start.assert_awaited_once_with(on_expire=api_server_module.VIDEO_STORE.remove_many)
+    storage_start.assert_awaited_once_with(on_expire=stores.JOB_STORE.remove_many)
     storage_stop.assert_awaited_once_with()
     engine.generate.assert_not_awaited()
     sock.close.assert_called_once()
@@ -4756,7 +4757,7 @@ def _build_streaming_speech_app(
 
     original_create_speech = speech_server.create_speech
     sig = signature(original_create_speech)
-    new_parameters = [p for name, p in sig.parameters.items() if name != "raw_request"]
+    new_parameters = [p for name, p in sig.parameters.items() if name not in {"raw_request", "job_context"}]
     new_sig = Signature(parameters=new_parameters, return_annotation=sig.return_annotation)
 
     async def awaitable_create_speech(*args, **kwargs):
@@ -5033,7 +5034,7 @@ class TestStreamingResponse:
 
         original_create_speech = speech_server.create_speech
         sig = signature(original_create_speech)
-        new_parameters = [p for name, p in sig.parameters.items() if name != "raw_request"]
+        new_parameters = [p for name, p in sig.parameters.items() if name not in {"raw_request", "job_context"}]
         new_sig = Signature(parameters=new_parameters, return_annotation=sig.return_annotation)
 
         async def awaitable_create_speech(*args, **kwargs):
@@ -6297,7 +6298,7 @@ class TestWAVStreaming:
 
         original_create_speech = speech_server.create_speech
         sig = signature(original_create_speech)
-        new_parameters = [p for name, p in sig.parameters.items() if name != "raw_request"]
+        new_parameters = [p for name, p in sig.parameters.items() if name not in {"raw_request", "job_context"}]
         new_sig = Signature(parameters=new_parameters, return_annotation=sig.return_annotation)
 
         async def awaitable_create_speech(*args, **kwargs):
