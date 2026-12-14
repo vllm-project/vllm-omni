@@ -266,6 +266,9 @@ class QwenImagePipeline(
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
+    # Step count forward() uses when the request leaves it unset. The model runner
+    # reads it to size the cache backend's context before forward() starts.
+    default_num_inference_steps: ClassVar[int] = 50
 
     supports_step_execution: ClassVar[bool] = True
     # Opt-in: this pipeline packs mixed-resolution requests into one denoise
@@ -828,7 +831,7 @@ class QwenImagePipeline(
             negative_prompt=negative_prompt,
             height=sampling.height or self.default_sample_size * self.vae_scale_factor,
             width=sampling.width or self.default_sample_size * self.vae_scale_factor,
-            num_inference_steps=sampling.num_inference_steps or 50,
+            num_inference_steps=sampling.num_inference_steps or self.default_num_inference_steps,
             sigmas=sampling.sigmas,
             guidance_scale=sampling.guidance_scale if sampling.guidance_scale_provided else 1.0,
             num_images_per_prompt=sampling.num_outputs_per_prompt if sampling.num_outputs_per_prompt > 0 else 1,
@@ -1052,7 +1055,7 @@ class QwenImagePipeline(
         height = common_sampling_params.height or self.default_sample_size * self.vae_scale_factor
         width = common_sampling_params.width or self.default_sample_size * self.vae_scale_factor
         height, width = normalize_min_aligned_size(height, width, self.vae_scale_factor * 2)
-        num_inference_steps = common_sampling_params.num_inference_steps or 50
+        num_inference_steps = common_sampling_params.num_inference_steps or self.default_num_inference_steps
         sigmas = common_sampling_params.sigmas
         max_sequence_length = common_sampling_params.max_sequence_length or 1024
         num_images_per_prompt = (
