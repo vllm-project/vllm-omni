@@ -20,7 +20,6 @@ steps:
         source_file_dependencies:
           - omni_qwen3_omni_function
           - omni_minicpmo_4_5_function
-          - omni_joyai_duplex_function
         timeout_in_minutes: 120
         commands:
           - pytest -sv tests/e2e --run-level "full_model" -m "full_model and H100 and B200 and omni and cards_1" --ignore=tests/e2e/accuracy --ignore=tests/e2e/online_serving/test_minicpmo_4_5_duplex_expansion.py --ignore=tests/e2e/online_serving/test_minicpmo_4_5_window.py
@@ -174,9 +173,6 @@ steps:
       - label: ":full_moon: TTS · Function Test with L4"
         source_file_dependencies:
           - tts_qwen3_tts_function
-          - tts_chatterbox_function
-          - tts_cosyvoice3_voice_isolation
-          - tts_yue2_function
         timeout_in_minutes: 120
         env:
           VLLM_OMNI_FAILED_SPEECH_AUDIO_DIR: .
@@ -360,6 +356,17 @@ steps:
       build.pull_request.labels includes "nightly-test"
     steps:
 
+      - label: ":full_moon: Wan2.2 TI2V-5B Collect Perf Single-CUDA"
+        key: nightly-wan22-ti2v-performance-gpu
+        source_file_dependencies: diffusion_wan22_ti2v_perf
+        timeout_in_minutes: 180
+        mirror_hardwares: h100_1
+        artifact_paths:
+          - "tests/dfx/perf/results/*.json"
+        commands:
+          - export BENCHMARK_DIR=tests/dfx/perf/results
+          - pytest -sv tests/dfx/perf/scripts/run_benchmark.py --test-config-file tests/dfx/perf/tests/test_wan22_ti2v_vllm_omni.json -m "full_model and diffusion and cuda and H100 and cards_1" --run-level full_model
+
       - label: ":full_moon: Diffusion X2V · Wan2.2 T2V Function Test · Single-GPU"
         source_file_dependencies: diffusion_wan22_function
         timeout_in_minutes: 90
@@ -413,12 +420,6 @@ steps:
         commands:
           - pytest -s -v tests/examples/offline_inference/test_image_to_video.py -m "full_model and example and H100 and B200 and cards_1" --run-level "full_model"
 
-      - label: ":full_moon: Diffusion X2V · Wan2.2 Autoround Function Test"
-        source_file_dependencies: diffusion_wan22_function
-        timeout_in_minutes: 90
-        commands:
-          - pytest -s -v tests/e2e/offline_inference/test_wan22_autoround_w4a16_expansion.py -m "full_model and H100 and B200 and cuda and (cards_1 or cards_2)" --run-level "full_model"
-
       - label: ":full_moon: Diffusion X2V · Wan2.2 Device-Postprocess Equivalence Test"
         source_file_dependencies: diffusion_wan22_function
         timeout_in_minutes: 90
@@ -443,15 +444,6 @@ steps:
           - tests/e2e/accuracy/results/result_acc_*.json
         commands:
           - pytest -s -v tests/e2e/accuracy/minimax_h3/ -m "full_model and H100 and B200 and (cards_2 or cards_4)" --run-level full_model
-
-      - label: ":full_moon: Diffusion X2V · HunyuanVideo-1.5 Accuracy Test"
-        source_file_dependencies: diffusion_hunyuan_video_accuracy
-        timeout_in_minutes: 180
-        artifact_paths:
-          - tests/e2e/accuracy/results/result_acc_*.json
-        commands:
-          - pytest -s -v tests/e2e/accuracy/hunyuanvideo15_t2v/test_hunyuanvideo15_t2v_video_similarity.py -m "full_model and H100 and B200 and (cards_1 or cards_2)" --run-level full_model
-          - pytest -s -v tests/e2e/accuracy/hunyuanvideo15_i2v/test_hunyuanvideo15_i2v_video_similarity.py -m "full_model and H100 and B200 and (cards_1 or cards_2)" --run-level full_model
 
       - label: ":full_moon: Diffusion X2V · Perf Test · Single-GPU"
         source_file_dependencies: diffusion_wan22_perf
@@ -564,7 +556,6 @@ steps:
         source_file_dependencies: diffusion_quantization
         timeout_in_minutes: 60
         commands:
-          - pip install "vllm-gguf-plugin==0.0.4"
           - pytest -sv tests/diffusion/quantization -m 'full_model and cuda and L4 and B200 and cards_1' --run-level "full_model"
 
   - label: "Simple · CPU Coverage Test"

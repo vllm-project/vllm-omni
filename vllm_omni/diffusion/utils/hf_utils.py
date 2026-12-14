@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import json
 import os
 from collections.abc import Mapping
 from functools import lru_cache
@@ -29,6 +30,16 @@ _FASTWAM_MODEL_IDS = ("amd/CAE-FastWAM", "yuanty/fastwam")
 _FASTWAM_SIGNATURES = (
     ("policy.pt", "action_vae.pt", "stats/libero_spatial.json"),  # CAE-FastWAM
     ("libero_uncond_2cam224.pt", "libero_uncond_2cam224_dataset_stats.json"),  # FastWAM
+)
+
+# Stability ships SA3 in its own format: ``model_config.json`` + weights, with
+# no Diffusers index and no root ``config.json``.
+_STABLE_AUDIO_3_MODEL_IDS = frozenset(
+    {
+        "stabilityai/stable-audio-3-medium",
+        "stabilityai/stable-audio-3-small-music",
+        "stabilityai/stable-audio-3-small-sfx",
+    }
 )
 
 
@@ -96,6 +107,33 @@ def _looks_like_fastwam(model_name: str) -> bool:
     return any(_has_files(normalized, signature) for signature in _FASTWAM_SIGNATURES)
 
 
+def _looks_like_stable_audio_3(model_name: str) -> bool:
+    """Detect an official SA3 Hub ID or a local copy of its native checkpoint.
+
+    Hub IDs match case-insensitively, as the Hub resolves them. A local
+    directory must have SA3's native ``model_config.json`` layout (diffusion,
+    pretransform and a T5Gemma text conditioner, which Stable Audio Open's
+    ``t5`` lacks) and no Diffusers index, which stays authoritative. An existing
+    directory is always read as one, even when its path spells an official ID.
+    """
+    model_dir = str(model_name)
+    if not os.path.isdir(model_dir):
+        return model_dir.lower() in _STABLE_AUDIO_3_MODEL_IDS
+    config_path = os.path.join(model_dir, "model_config.json")
+    if not os.path.isfile(config_path):
+        return False
+    if any(os.path.isfile(os.path.join(model_dir, index)) for index in DIFFUSION_MODEL_INDEX_FILES):
+        return False
+    try:
+        with open(config_path, encoding="utf-8") as f:
+            model = json.load(f)["model"]
+        if "diffusion" not in model or "pretransform" not in model:
+            return False
+        return any(cond.get("type") == "t5gemma" for cond in model["conditioning"]["configs"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def _looks_like_praxis1(model_name: str, *, revision: str | None = None) -> bool:
     """Recognize a native Praxis-1 checkpoint (``model_type: praxis``) without importing its runtime."""
     try:
@@ -129,6 +167,8 @@ def resolve_native_diffusion_model_class(model_name: str) -> str | None:
         return "KyutaiAuraPipeline"  # the pipeline explains a checkpoint that is not supported yet
     if _looks_like_magi2(model_name):
         return "Magi2Pipeline"
+    if _looks_like_stable_audio_3(model_name):
+        return "StableAudio3Pipeline"
     if resolve_checkpoint(model_name) is not None:
         return "VideoDepthAnythingPipeline"
     if resolve_variant(model_name) is not None:
