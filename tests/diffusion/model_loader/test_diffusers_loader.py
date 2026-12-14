@@ -3056,3 +3056,65 @@ def test_fused_source_shapes_must_match_each_projection(tmp_path, keys, source_s
         expected_shapes=expected_shapes,
     )
     _validate_source_metadata({"encoder.proj.weight": target}, {"encoder.proj.weight": aligned})
+
+
+@pytest.mark.parametrize(
+    ("fs_type", "num_threads", "ckpt_bytes", "avail_bytes", "load_strategy", "expect_prefetch_iterator"),
+    [
+        ("lustre", 4, 1024, 1024 * 1024, None, True),
+        ("nfs", 4, 1024, 1024 * 1024, None, True),
+        ("ext4", 4, 1024, 1024 * 1024, None, False),
+        ("lustre", 8, 1024, 1024 * 1024, None, False),
+        ("nfs4", 4, 950, 1000, None, False),
+        ("lustre", 4, 1024, 1024 * 1024, "eager", False),
+        ("oserror", 4, 1024, 1024 * 1024, None, False),
+        ("importerror", 4, 1024, 1024 * 1024, None, False),
+    ],
+)
+def test_network_fs_prefetch_iterator_routing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fs_type: str,
+    num_threads: int,
+    ckpt_bytes: int,
+    avail_bytes: int,
+    load_strategy: str | None,
+    expect_prefetch_iterator: bool,
+) -> None:
+    import vllm.model_executor.model_loader.weight_utils as vllm_weight_utils
+
+    import vllm_omni.diffusion.model_loader.diffusers_loader as loader_mod
+    from vllm_omni.diffusion.data import OmniDiffusionConfig
+
+    save_file({"weight": torch.zeros(2, 2)}, str(tmp_path / "model.safetensors"))
+    od_config = OmniDiffusionConfig(model=str(tmp_path), num_weight_load_threads=num_threads)
+    loader = DiffusersPipelineLoader(LoadConfig(safetensors_load_strategy=load_strategy), od_config=od_config)
+
+    if fs_type == "oserror":
+
+        def _raise_oserror(_files: list[str]) -> str:
+            raise OSError("unreadable /proc/mounts")
+
+        monkeypatch.setattr(vllm_weight_utils, "_get_fs_type", _raise_oserror)
+    elif fs_type == "importerror":
+        monkeypatch.delattr(vllm_weight_utils, "_get_fs_type")
+    else:
+        monkeypatch.setattr(vllm_weight_utils, "_get_fs_type", lambda _files: fs_type)
+        monkeypatch.setattr(vllm_weight_utils, "_get_checkpoints_size_bytes", lambda _files: ckpt_bytes)
+        monkeypatch.setattr(vllm_weight_utils, "get_available_memory", lambda: avail_bytes)
+
+    routed: list[str] = []
+    monkeypatch.setattr(
+        loader_mod,
+        "safetensors_weights_iterator",
+        lambda *_args, **_kwargs: (routed.append("sequential"), iter([("weight", torch.zeros(2, 2))]))[1],
+    )
+    monkeypatch.setattr(
+        loader_mod,
+        "multi_thread_safetensors_weights_iterator",
+        lambda *_args, **_kwargs: (routed.append("multithread"), iter([("weight", torch.zeros(2, 2))]))[1],
+    )
+
+    src = DiffusersPipelineLoader.ComponentSource(model_or_path=str(tmp_path), subfolder=None, revision=None)
+    assert len(list(loader._get_weights_iterator(src))) == 1
+    assert routed == ["sequential" if expect_prefetch_iterator else "multithread"]
