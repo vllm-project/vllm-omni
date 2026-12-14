@@ -111,6 +111,10 @@ def assistant_playback_active(session: DuplexEngineSession) -> bool:
 
 def audio_payload_size_bytes(payload: Mapping[str, object]) -> int:
     audio = payload.get("audio") or payload.get("data")
+    if isinstance(audio, memoryview):
+        return audio.nbytes
+    if isinstance(audio, (bytes, bytearray)):
+        return len(audio)
     if not isinstance(audio, str):
         return 0
     # Measured, not decoded: by here the audio is base64 this process encoded.
@@ -219,6 +223,7 @@ def audio_committed_payload(
     realtime_item_id: object | None = None,
     realtime_event_id: object | None = None,
     transcript: object | None = None,
+    submitted_payload: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     message = committed.message if committed is not None else None
     if not isinstance(message, dict):
@@ -242,6 +247,12 @@ def audio_committed_payload(
         payload["transcript"] = transcript
     if isinstance(realtime_item_id, str) and realtime_item_id:
         payload["realtime_item_id"] = realtime_item_id
+        if (
+            session.capabilities.supports_input_processing_ack
+            and submitted_payload is not None
+            and submitted_payload.get("realtime_item_id") == realtime_item_id
+        ):
+            payload["processing_required"] = True
     if isinstance(realtime_event_id, str):
         payload["realtime_event_id"] = realtime_event_id
     return payload

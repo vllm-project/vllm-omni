@@ -53,15 +53,15 @@ if current_platform.is_cuda():
         pytest.param(
             OmniServerParams(
                 model=MODEL,
-                stage_config_path=get_deploy_config_path("higgs_multimodal_qwen3_mrv2_h200.yaml"),
+                stage_config_path=get_deploy_config_path("higgs_multimodal_qwen3_h200.yaml"),
                 server_args=SERVER_ARGS,
                 env_dict=SERVER_ENV,
             ),
-            id="higgs_audio_v3_mrv2_h200",
+            id="higgs_audio_v3_h200",
         )
     )
 
-# The explicit CUDA profiles must boot the same MRV2 audio path as the
+# The explicit CUDA profiles must boot the same audio path as the
 # auto-discovered default; a valid request also checks codec payload delivery.
 CUDA_PROFILE_PARAMS = [
     pytest.param(
@@ -210,7 +210,7 @@ class TestHiggsAudioV3OnlineHappyPath:
         """A client aborting mid-stream must not wedge the server.
 
         Exiting the streaming context mid-iteration closes the connection
-        (client-side cancel). Guards MRV2 owned-audio-output cleanup and
+        (client-side cancel). Guards owned-audio-output cleanup and
         connector request recycling. A follow-up request proves the server survived.
         """
         long_text = (
@@ -246,7 +246,7 @@ class TestHiggsAudioV3OnlineHappyPath:
     def test_long_input_text(self, omni_server, online_client) -> None:
         """A long prompt near the stage-0 context budget must synthesize fully.
 
-        Guards the MRV2 decode-state capacity paths (_ensure_slot_capacity /
+        Guards the decode-state capacity paths (_ensure_slot_capacity /
         _ensure_decode_state_capacity) across many steps under one long sequence.
         """
         long_input = "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. " * 90
@@ -301,8 +301,8 @@ class TestHiggsAudioV3OnlineHappyPath:
 @hardware_test(res={"cuda": "H100"}, num_cards=1)
 @pytest.mark.parametrize("omni_server", CUDA_PROFILE_PARAMS, indirect=True)
 @pytest.mark.parametrize("stream", [False, True], ids=["wav", "concurrent_pcm"])
-def test_mrv2_profile_audio(omni_server, online_client, stream) -> None:
-    """Explicit profiles boot MRV2 and deliver audio through both stages."""
+def test_cuda_profile_audio(omni_server, online_client, stream) -> None:
+    """Explicit CUDA profiles deliver audio through both stages."""
     online_client.send_audio_speech_request(
         {
             "model": omni_server.model,
@@ -482,8 +482,8 @@ class TestHiggsAudioV3OnlineVoiceClone:
     ],
     indirect=True,
 )
-def test_full_response_v1_preserves_audio(omni_server, online_client) -> None:
-    """Non-chunk V1 must retain codec rows through the terminal talker step."""
+def test_full_response_preserves_audio(omni_server, online_client) -> None:
+    """Full-response mode must retain codec rows through the terminal talker step."""
     online_client.send_audio_speech_request(
         {
             "model": omni_server.model,

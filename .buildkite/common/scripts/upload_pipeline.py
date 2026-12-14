@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import os
 import re
 import subprocess
@@ -104,6 +105,7 @@ from tests.helpers.mark import (  # noqa: E402
 # --- Constants ---
 
 LOG = "upload_pipeline"
+CUDA_RUNTIME_SETUP = ". .buildkite/cuda/scripts/setup_cuda_compat.sh"
 CUDA_RUNTIME_CHECK = "python3 .buildkite/cuda/scripts/check_vllm_runtime.py"
 
 # --- Logging ---
@@ -600,12 +602,13 @@ def _expand_mirror_hardwares(step: dict[str, Any]) -> dict[str, Any] | None:
     # alias; restore the conventional name after Buildkite has merged env.
     if any(preset_name == chip or preset_name.startswith(f"{chip}_") for chip in _cuda_mirror_chips()):
         commands = merged.get("commands")
+        setup = [CUDA_HF_TOKEN_EXPORT, CUDA_RUNTIME_SETUP, CUDA_RUNTIME_CHECK]
         if isinstance(commands, list):
-            merged["commands"] = [CUDA_HF_TOKEN_EXPORT, CUDA_RUNTIME_CHECK, *commands]
+            merged["commands"] = [*setup, *commands]
         elif commands is None:
-            merged["commands"] = [CUDA_HF_TOKEN_EXPORT, CUDA_RUNTIME_CHECK]
+            merged["commands"] = setup
         else:
-            merged["commands"] = [CUDA_HF_TOKEN_EXPORT, CUDA_RUNTIME_CHECK, commands]
+            merged["commands"] = [*setup, commands]
     # A step-level retry fully replaces the preset retry. It is not merged, so a
     # step that sets only automatic drops manual.permit_on_passed.
     if "retry" in step:
@@ -682,6 +685,9 @@ def _shard_timings() -> dict[str, float] | None:
 
 
 def _plan_automatic_shard(step: dict[str, Any]) -> dict[str, Any]:
+    if "automatic_shard" not in step:
+        return step
+
     from runtime_shard import apply_automatic_shard
 
     return apply_automatic_shard(step, timings=_shard_timings(), root=ROOT, log=_log)
@@ -955,6 +961,277 @@ def _upload_to_buildkite(content: str) -> None:
     )
 
 
+_COMMENT_TIER_ALIASES = {
+    "ready": "ready",
+    "merge": "merge",
+    "merge-test": "merge",
+    "nightly": "nightly",
+    "nightly-test": "nightly",
+    "weekly": "weekly",
+    "weekly-test": "weekly",
+}
+
+
+def _comment_platform_tiers(platform: str) -> tuple[str, ...]:
+    return ("ready", "nightly") if platform == "npu" else ("ready", "merge", "nightly", "weekly")
+
+
+def _comment_test_yaml(bootstrap_path: Path, platform: str, tier: str) -> Path:
+    prefix = "test-npu" if platform == "npu" else "test"
+    return bootstrap_path.with_name(f"{prefix}-{tier}.yml")
+
+
+def _comment_group_dependency(platform: str, tier: str) -> str | None:
+    return None if platform == "npu" else f"upload-{tier}-pipeline"
+
+
+def _comment_entry_runs_for_pr_label(entry: dict[str, Any], tier: str) -> bool:
+    condition = entry.get("if")
+    if not condition:
+        return True
+    label = "ready" if tier == "ready" else f"{tier}-test"
+    return condition.rsplit(" || ", 1)[-1] == f'build.pull_request.labels includes "{label}"'
+
+
+def _comment_dependency_keys(dependency: Any) -> set[str]:
+    keys: set[str] = set()
+    if isinstance(dependency, str):
+        keys.add(dependency)
+    elif isinstance(dependency, list):
+        for item in dependency:
+            if isinstance(item, str):
+                keys.add(item)
+            elif isinstance(item, dict) and isinstance(item.get("step"), str):
+                keys.add(item["step"])
+    return keys
+
+
+def _comment_collect_image_keys(steps: list[Any]) -> set[str]:
+    needed: set[str] = set()
+    for entry in steps:
+        if not isinstance(entry, dict):
+            continue
+        if "group" in entry:
+            needed |= _comment_collect_image_keys(entry.get("steps") or [])
+            continue
+        needed |= _comment_dependency_keys(entry.get("depends_on")) & BOOTSTRAP_IMAGE_BUILD_KEYS
+    return needed
+
+
+def _comment_job_selector(platform: str) -> str:
+    if not os.environ.get("BUILDKITE_PULL_REQUEST", "").isdigit():
+        raise ValueError("comment builds require a GitHub PR conversation comment")
+    webhook = subprocess.check_output(
+        ["buildkite-agent", "meta-data", "get", "buildkite:webhook"], text=True, encoding="utf-8"
+    )
+    payload = json.loads(webhook)
+    body = payload["comment"]["body"].strip()
+    command = f"/ci-{platform}"
+    match = re.fullmatch(rf"{command}[ \t]+([^\r\n]+)", body)
+    if payload.get("action") != "created" or not match:
+        raise ValueError(f"expected a new PR comment of the form {command} <tier|step key|exact YAML label>")
+    return match[1]
+
+
+def _render_comment_pipeline(selector: str, bootstrap_path: Path) -> str:
+    platform = _get_bootstrap_platform(bootstrap_path)
+    tiers = _comment_platform_tiers(platform)
+    if selector in _COMMENT_TIER_ALIASES:
+        tier = _COMMENT_TIER_ALIASES[selector]
+        if tier not in tiers:
+            available = ", ".join(("ready", "nightly-test", "nightly"))
+            raise ValueError(f"{platform.upper()} has no {tier} pipeline; use {available}")
+        return _render_comment_tier(tier, bootstrap_path)
+    return _render_comment_job(selector, bootstrap_path)
+
+
+def _select_comment_tier_entries(
+    doc: dict[str, Any],
+    *,
+    platform: str,
+    tier: str,
+) -> list[dict[str, Any]]:
+    group_dependency = _comment_group_dependency(platform, tier)
+    selected_entries: list[dict[str, Any]] = []
+    for entry in doc["steps"]:
+        if not isinstance(entry, dict) or entry.get("depends_on") != group_dependency:
+            continue
+        if "group" in entry:
+            if not _comment_entry_runs_for_pr_label(entry, tier):
+                continue
+            group = copy.deepcopy(entry)
+            group.pop("if", None)
+            selected_entries.append(group)
+            continue
+        if platform != "cuda" or not _comment_entry_runs_for_pr_label(entry, tier):
+            continue
+        step = copy.deepcopy(entry)
+        step.pop("if", None)
+        selected_entries.append(step)
+    return selected_entries
+
+
+def _comment_tier_for_test_yaml(path: Path) -> str | None:
+    name = path.name
+    if name.startswith("test-npu-") and name.endswith(".yml"):
+        tier = name[len("test-npu-") : -len(".yml")]
+    elif name.startswith("test-") and name.endswith(".yml"):
+        tier = name[len("test-") : -len(".yml")]
+    else:
+        return None
+    if tier in {"ready", "merge", "nightly", "weekly"}:
+        return tier
+    return None
+
+
+def _render_comment_tier_tests(
+    tier: str,
+    path: Path,
+    *,
+    force_all: bool = False,
+    e2e_only: bool = False,
+) -> str:
+    platform = _get_bootstrap_platform(path)
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    selected_entries = _select_comment_tier_entries(doc, platform=platform, tier=tier)
+    if not selected_entries:
+        raise ValueError(f"no {platform.upper()} PR steps found for tier {tier!r}")
+    ctx = resolve_ci_context_from_git()
+    changed_files = _changed_files_for_source_filter(ctx, force_all=force_all, e2e_only=e2e_only)
+    selected = _render_test_pipeline(
+        {**doc, "steps": selected_entries},
+        changed_files,
+        pipeline_path=path,
+        e2e_only=e2e_only,
+    )
+    return yaml.safe_dump(selected, sort_keys=False, width=4096)
+
+
+def _comment_needed_image_keys(platform: str, tier: str, bootstrap_path: Path, upload_step: dict[str, Any]) -> set[str]:
+    if platform == "cuda":
+        needed = _comment_dependency_keys(upload_step.get("depends_on")) & BOOTSTRAP_IMAGE_BUILD_KEYS
+    else:
+        path = _comment_test_yaml(bootstrap_path, platform, tier)
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        selected_entries = _select_comment_tier_entries(doc, platform=platform, tier=tier)
+        needed = _comment_collect_image_keys(selected_entries)
+    if not needed:
+        raise ValueError(f"could not identify CI image builds for {platform.upper()} tier {tier!r}")
+    return needed
+
+
+def _render_comment_tier(tier: str, bootstrap_path: Path) -> str:
+    platform = _get_bootstrap_platform(bootstrap_path)
+    bootstrap_yaml = _load_bootstrap_steps(bootstrap_path)
+    rendered = _render_bootstrap_pipeline(
+        bootstrap_yaml,
+        decision=resolve_ci_context_from_git().decision,
+        path=bootstrap_path,
+    )
+    doc = yaml.safe_load(rendered)
+    original = yaml.safe_load(bootstrap_yaml)
+    upload_key = f"upload-{tier}-pipeline"
+    original_steps = original["steps"]
+    upload_step = next(
+        (step for step in original_steps if isinstance(step, dict) and step.get("key") == upload_key), None
+    )
+    if upload_step is None:
+        raise ValueError(f"no {platform.upper()} bootstrap upload step for tier {tier!r}")
+    needed_images = _comment_needed_image_keys(platform, tier, bootstrap_path, upload_step)
+    rendered_by_key = {
+        step.get("key"): step for step in doc.get("steps") or [] if isinstance(step, dict) and step.get("key")
+    }
+    kept: list[Any] = []
+    for step in original_steps:
+        if not isinstance(step, dict):
+            continue
+        key = step.get("key")
+        if key != upload_key and key not in needed_images:
+            continue
+        kept_step = rendered_by_key.get(key)
+        if kept_step is None:
+            kept_step = copy.deepcopy(step)
+        kept_step.pop("if", None)
+        kept.append(kept_step)
+    doc["steps"] = kept
+    return yaml.safe_dump(doc, sort_keys=False, width=4096)
+
+
+def _render_comment_job(selector: str, bootstrap_path: Path) -> str:
+    """Upload one command step plus its image prerequisite, independent of PR labels."""
+    platform = _get_bootstrap_platform(bootstrap_path)
+    tiers = _comment_platform_tiers(platform)
+    prefix, separator, name = selector.partition("/")
+    if separator and prefix in tiers:
+        tiers = (prefix,)
+        selector = name
+
+    matches = []
+    for tier in tiers:
+        path = _comment_test_yaml(bootstrap_path, platform, tier)
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+        group_dependency = _comment_group_dependency(platform, tier)
+        for entry in doc["steps"]:
+            if not isinstance(entry, dict) or entry.get("depends_on") != group_dependency:
+                continue
+            if "group" not in entry:
+                # A standalone CUDA test can omit its usual tier uploader edge.
+                # The selected step will instead depend on the image build.
+                if platform == "cuda" and selector in (entry.get("key"), entry.get("label")):
+                    step = dict(entry)
+                    step.pop("depends_on")
+                    matches.append((doc, path, step))
+                continue
+            if not _comment_entry_runs_for_pr_label(entry, tier):
+                continue
+            for step in entry.get("steps", []):
+                if isinstance(step, dict) and selector in (step.get("key"), step.get("label")):
+                    matches.append((doc, path, step))
+
+    if not matches:
+        raise ValueError(f"no {platform.upper()} PR step matches {selector!r}")
+    if len(matches) > 1:
+        raise ValueError(
+            f"multiple {platform.upper()} PR steps match {selector!r}; "
+            "use a unique step key or prefix the label with its tier/"
+        )
+    doc, path, step = matches[0]
+    dependency = step.get("depends_on")
+    if (
+        not (step.get("command") or step.get("commands"))
+        or {"if", "skip"}.intersection(step)
+        or (
+            dependency is not None
+            and (platform != "npu" or not isinstance(dependency, str) or dependency not in BOOTSTRAP_IMAGE_BUILD_KEYS)
+        )
+        or step.get("parallelism", 1) != 1
+    ):
+        raise ValueError(f"step {selector!r} cannot run as an independent job")
+
+    selected = _render_test_pipeline({**doc, "steps": [step]}, None, pipeline_path=path)
+    if not selected["steps"]:
+        raise ValueError(f"step {selector!r} is unavailable with the configured CUDA hardware selector")
+    job = selected["steps"][0]
+    bootstrap = yaml.safe_load(_load_bootstrap_steps(bootstrap_path))
+    image_steps = [step for step in bootstrap["steps"] if step.get("key") in BOOTSTRAP_IMAGE_BUILD_KEYS]
+    if platform == "npu":
+        # Match the rendered preset's image to the image actually published by
+        # each bootstrap step. This also covers A2/B3, whose tag has no suffix.
+        image_steps = [
+            step
+            for step in image_steps
+            if "{IMAGE_REGISTRY}/{IMAGE_NAME}:{VLLM_IMAGE_TAG}".format_map(step["env"]) == job.get("image")
+        ]
+    if len(image_steps) != 1:
+        raise ValueError(f"could not identify a unique CI image build for step {selector!r}")
+    (image,) = image_steps
+    if dependency is not None and dependency != image["key"]:
+        raise ValueError(f"step {selector!r} declares a dependency that does not match its CI image")
+    job["depends_on"] = image["key"]
+    selected["steps"].insert(0, image)
+    return yaml.safe_dump(selected, sort_keys=False, width=4096)
+
+
 # --- CLI ---
 
 
@@ -991,7 +1268,36 @@ def main() -> int:
         _log(f"missing pipeline file: {path}")
         return 1
 
-    rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
+    comment_event = os.environ.get("BUILDKITE_GITHUB_EVENT") == "issue_comment"
+    platform_dir = path.resolve().parent in (ROOT / ".buildkite/cuda", ROOT / ".buildkite/npu")
+    if comment_event and platform_dir and path.name == BOOTSTRAP_STEPS_FILENAME:
+        try:
+            rendered = _render_comment_pipeline(_comment_job_selector(_get_bootstrap_platform(path)), path)
+        except (ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            _log(str(exc))
+            return 1
+    elif comment_event and platform_dir and (tier := _comment_tier_for_test_yaml(path)) is not None:
+        try:
+            selector = _comment_job_selector(_get_bootstrap_platform(path))
+        except (ValueError, KeyError, subprocess.CalledProcessError) as exc:
+            _log(str(exc))
+            return 1
+        selected_tier = _COMMENT_TIER_ALIASES.get(selector)
+        if selected_tier == tier:
+            try:
+                rendered = _render_comment_tier_tests(
+                    tier,
+                    path,
+                    force_all=args.all,
+                    e2e_only=args.e2e,
+                )
+            except (ValueError, KeyError) as exc:
+                _log(str(exc))
+                return 1
+        else:
+            rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
+    else:
+        rendered = _render_pipeline(path, force_all=args.all, e2e_only=args.e2e)
     if args.upload:
         _upload_shard_file_lists()
         _upload_to_buildkite(rendered)

@@ -476,6 +476,10 @@ class VLLMOmniClient:
                 f"MiniMax-H3 control is supported only for MiniMax-H3, not {model}; "
                 "for a custom served name, connect MiniMax-H3 Video Params."
             )
+        if control is not None and fps != TIMELINE_GUIDE_FPS:
+            raise ValueError(
+                f"MiniMax-H3 control requires {TIMELINE_GUIDE_FPS} FPS; set fps to {TIMELINE_GUIDE_FPS} (got {fps})."
+            )
         if (first_frame is not None or last_frame is not None) and not is_minimax_h3:
             raise ValueError("first_frame and last_frame are supported only for MiniMax-H3; use frame for this model.")
 
@@ -484,6 +488,14 @@ class VLLMOmniClient:
             if not is_minimax_h3:
                 raise ValueError(f"timeline_guides are supported only for MiniMax-H3, not {model}.")
             validate_timeline_guides(timeline_guides)
+            if (
+                control is not None
+                and control["control_context_scale"] != 0
+                and any(guide.get("image") is not None or guide.get("video") is not None for guide in timeline_guides)
+            ):
+                raise ValueError(
+                    "MiniMax-H3 control with nonzero strength cannot be combined with image or video timeline guides."
+                )
             if fps != TIMELINE_GUIDE_FPS:
                 raise ValueError(
                     f"timeline_guides are placed on a {TIMELINE_GUIDE_FPS} FPS timeline; "
