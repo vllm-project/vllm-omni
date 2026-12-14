@@ -55,6 +55,12 @@ existing `get_diffusion_attn_backend_cls()` implementation. It must:
 - account for head size and other platform-visible constraints; and
 - return a qualified class path implementing `AttentionBackend`.
 
+On Ascend, the shared `FLASH_ATTN` backend can run unmasked, non-causal
+dense `BSND` attention through `torch_npu.npu_fusion_attention` when
+`mindiesd` is absent. This applies to all models, including direct
+`FLASH_ATTN` callers. It does not change automatic backend selection.
+See [FlashAttention on Ascend NPU](../../user_guide/diffusion/attention_backends/dense_backends.md#flashattention-on-ascend-npu).
+
 Wan's NPU `SOL_ATTN` includes a full-attention execution path. When its
 optional sparse kernels are unavailable, it warns once per worker and uses
 `FLASH_ATTN` before applying any sparse token layout. Sol configuration

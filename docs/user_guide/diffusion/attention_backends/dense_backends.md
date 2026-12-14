@@ -41,6 +41,21 @@ when a compatible package is installed.
 vllm-omni serve <model> --diffusion-attention-backend FLASH_ATTN
 ```
 
+### FlashAttention on Ascend NPU
+
+When MindIE-SD is absent, automatic backend selection defaults to
+`TORCH_SDPA`. If you select `FLASH_ATTN` explicitly, or another backend
+delegates to it, any model can use `torch_npu.npu_fusion_attention` for
+unmasked, non-causal dense self-attention or cross-attention with an explicit
+`BSND` layout (batch, sequence, heads, head dimension). Kernel performance
+and numerical results can differ from MindIE-SD.
+
+This fallback requires the `mindiesd` package itself to be missing. A missing
+dependency inside an installed package still raises an import error. The
+fallback excludes masked requests, packed variable-length requests
+(`npu_attn_varlen`), quantized attention and any layout other than explicit
+`BSND`. Causal and piecewise attention have separate native paths.
+
 ### FlashAttention 4 on Blackwell
 
 Install the optional CUDA 13 extra:

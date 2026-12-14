@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM-Omni project
 
+import sys
+
 import pytest
 import torch
 
@@ -39,6 +41,24 @@ def _bottom_right_causal_reference(
     probabilities = torch.softmax(valid_scores, dim=-1)
     output[:, valid_rows] = torch.einsum("bhqk,bkhd->bqhd", probabilities, value.float())
     return output
+
+
+@pytest.mark.skipif(not current_omni_platform.is_npu(), reason="Native FlashAttention requires Ascend NPU")
+def test_npu_flash_cross_attention_without_mindiesd(monkeypatch):
+    generator = torch.Generator().manual_seed(17)
+    query = torch.randn(1, 8, 2, 64, generator=generator, dtype=torch.bfloat16)
+    key, value = torch.randn(2, 1, 16, 2, 64, generator=generator, dtype=torch.bfloat16)
+    scale = 0.25
+    expected = torch.nn.functional.scaled_dot_product_attention(
+        query.float().transpose(1, 2), key.float().transpose(1, 2), value.float().transpose(1, 2), scale=scale
+    ).transpose(1, 2)
+
+    impl = FlashAttentionImpl(num_heads=2, head_size=64, softmax_scale=scale, qkv_layout="BSND", role="cross")
+    device = torch.device(current_omni_platform.device_type)
+    monkeypatch.setitem(sys.modules, "mindiesd", None)
+    output = impl.forward_npu(query.to(device), key.to(device), value.to(device))
+
+    torch.testing.assert_close(output.float().cpu(), expected, rtol=2e-2, atol=2e-2)
 
 
 @pytest.mark.skipif(not current_omni_platform.is_npu(), reason="Native causal attention requires Ascend NPU")

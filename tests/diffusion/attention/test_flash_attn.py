@@ -1034,7 +1034,7 @@ def _fake_mindiesd(monkeypatch, *, attention_forward=None, attention_forward_var
 
 
 def _fake_torch_npu(monkeypatch, *, npu_fusion_attention=None):
-    """Install the minimal torch_npu surface used by causal NPU attention."""
+    """Install the minimal torch_npu surface used by native NPU attention."""
     fake = SimpleNamespace(
         npu_fusion_attention=npu_fusion_attention or Mock(return_value=(torch.zeros(1), None, None, None, 0, 0, 0)),
     )
@@ -1597,6 +1597,66 @@ def test_npu_varlen_opt_in_unset_takes_mask_path(monkeypatch):
     impl._forward_prefix_kv_slice_npu.assert_not_called()
     fake_forward.assert_called_once()
     assert out is fake_forward.return_value
+
+
+@pytest.mark.cpu
+def test_npu_flash_without_mindiesd_uses_native_bsnd(monkeypatch, mocker):
+    monkeypatch.setitem(sys.modules, "mindiesd", None)
+    query, key, value = torch.randn(3, 1, 8, 2, 4)
+    expected = torch.empty_like(query)
+    native = mocker.Mock(return_value=(expected,))
+    _fake_torch_npu(monkeypatch, npu_fusion_attention=native)
+    impl = FlashAttentionImpl(num_heads=2, head_size=4, softmax_scale=0.25, qkv_layout="BSND")
+
+    assert impl.forward_npu(query, key, value) is expected
+    native.assert_called_once_with(
+        query,
+        key,
+        value,
+        head_num=2,
+        input_layout="BSND",
+        atten_mask=None,
+        scale=0.25,
+        keep_prob=1.0,
+        inner_precise=0,
+        sparse_mode=0,
+    )
+
+
+@pytest.mark.cpu
+@pytest.mark.parametrize(
+    ("layout", "metadata"),
+    [
+        pytest.param(None, None, id="unspecified-layout"),
+        pytest.param("BNSD", None, id="other-layout"),
+        pytest.param("BSND", AttentionMetadata(attn_mask=torch.tensor([[True, False]])), id="masked"),
+        pytest.param("BSND", AttentionMetadata(extra={"npu_attn_varlen": True}), id="packed"),
+    ],
+)
+def test_npu_flash_without_mindiesd_rejects_unsupported_inputs(monkeypatch, layout, metadata):
+    monkeypatch.setitem(sys.modules, "mindiesd", None)
+    native = _fake_torch_npu(monkeypatch).npu_fusion_attention
+    impl = FlashAttentionImpl(num_heads=2, head_size=4, softmax_scale=0.5, qkv_layout=layout)
+    q = torch.zeros(1, 2, 2, 4)
+
+    with pytest.raises(ModuleNotFoundError, match="mindiesd"):
+        impl.forward_npu(q, q, q, metadata)
+    native.assert_not_called()
+
+
+@pytest.mark.cpu
+def test_npu_flash_propagates_missing_mindiesd_dependency(monkeypatch, tmp_path):
+    monkeypatch.delitem(sys.modules, "mindiesd", raising=False)
+    native = _fake_torch_npu(monkeypatch).npu_fusion_attention
+    monkeypatch.syspath_prepend(str(tmp_path))
+    (tmp_path / "mindiesd.py").write_text("import missing_mindiesd_dependency\n")
+    impl = FlashAttentionImpl(num_heads=2, head_size=4, softmax_scale=0.5, qkv_layout="BSND")
+    q = torch.zeros(1, 2, 2, 4)
+
+    with pytest.raises(ModuleNotFoundError) as exc:
+        impl.forward_npu(q, q, q)
+    assert exc.value.name == "missing_mindiesd_dependency"
+    native.assert_not_called()
 
 
 # --- Test group C: native NPU causal attention dispatch ----------------------

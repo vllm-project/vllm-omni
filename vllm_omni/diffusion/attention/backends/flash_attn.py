@@ -1293,7 +1293,7 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         value: torch.Tensor,
         attn_metadata: AttentionMetadata | None = None,
     ) -> torch.Tensor:
-        """NPU attention implementation using mindiesd."""
+        """Dispatch NPU attention to MindIE-SD or native torch_npu kernels."""
 
         extra = attn_metadata.extra if attn_metadata else {}
         method = extra.get("kv_cache_dtype")
@@ -1460,8 +1460,8 @@ class FlashAttentionImpl(AttentionImpl[AttentionMetadata]):
         try:
             from mindiesd import attention_forward
         except ModuleNotFoundError as exc:
-            # Plain unmasked Wan attention can use the native BSND Flash kernel
-            # when the optional MindIE-SD package is entirely absent.
+            # All models can use native dense BSND attention here. Preserve
+            # import errors from dependencies of an installed MindIE-SD.
             if (
                 exc.name != "mindiesd"
                 or self.qkv_layout != "BSND"

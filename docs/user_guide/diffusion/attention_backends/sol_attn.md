@@ -47,8 +47,9 @@ order, for the lifetime of that worker. Cross-attention keeps its own backend.
 With a fully dense schedule there is no sparse step to probe.
 
 Invalid configurations, driver errors and errors from executing a registered
-kernel (including out-of-memory errors) propagate to the caller. On a worker
-without the entire MindIE-SD package, unmasked BSND attention uses the native
-NPU Flash kernel. To compare fallback output to explicit Flash on an NPU with
+kernel (including out-of-memory errors) propagate to the caller. If MindIE-SD
+is absent, both self-attention and cross-attention using `FLASH_ATTN` follow
+the [shared Ascend fallback rules](dense_backends.md#flashattention-on-ascend-npu).
+To compare fallback output to explicit Flash on an NPU with
 an older MindIE-SD wheel, run
 `pytest -q tests/e2e/offline_inference/test_wan22_t2v.py::test_ti2v_5b_sol_fallback_matches_flash`.
