@@ -216,7 +216,7 @@ that configuration.
 
 | Hardware | Image | digest | vllm-omni tag | commit | CANN | torch_npu | Measured at |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 910 | quay.io/ascend/vllm-omni:v0.34.0-a3 | sha256:584e105786b352505427ef81b9080b90267e12114462221f3db41b7988eb044b | v0.34.0 | 06a28821a7f7 | CANN 9.3.0 | 2.10.0.post7 | 2026-12-07 |
+| Atlas 800I A3 | quay.io/ascend/vllm-omni:v0.34.0-a3 | sha256:584e105786b352505427ef81b9080b90267e12114462221f3db41b7988eb044b | v0.34.0 | 06a28821a7f7 | CANN 9.3.0 | 2.10.0.post7 | 2026-12-07 |
 
 ### Text-to-image latency (s, median)
 
